@@ -3,6 +3,7 @@
 pub mod plt1;
 pub mod plt1_simd;
 pub mod tmac;
+pub mod vnni_moe;
 
 use crate::{
     Config, Error, GenerationMode, Result,

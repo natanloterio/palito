@@ -15,9 +15,10 @@ Standard GGUF files were designed for CPU SIMD, which forces GPUs to waste cycle
 2. **Offline Rotation & `RMSNorm` Folding (`FOLDED_RMSNORM | FOLDED_RESIDUAL_RHT`):**
    - Layer `RMSNorm` weights ($\gamma$) and a shared global residual-stream Hadamard rotation $R_1$ are folded into the projection matrices offline during conversion.
    - At runtime, `hyb_r1_enter` / `hyb_r1_exit` run once per step instead of 14 transforms per layer, and `residual_unit_norm` fuses residual addition + unit-variance `RMSNorm` (eliminating 63 kernel launches per step).
-3. **Pre-Swizzled Tensor-Core Tiles + Native Speculative Decoding (`EAGLE-3` + `SuffixDecoding`):**
-   - Tiles are pre-swizzled offline into exact `mma.sync.aligned.m16n8k16` A-fragment register order, allowing Palito to verify up to **8–16 draft tokens** in nearly the same time as 1 token on RTX 5090.
-   - **Zero-sync GPU-chained `EAGLE-3` (`Q4_K`, 239 MB)** drafts 5–7 tokens ahead in a single uninterrupted GPU chain (`eagle3_argmax_d2t`), paired with zero-weight **`SuffixDecoding`** for instant drafts on code, refactoring, and RAG.
+3. **Pre-Swizzled Tensor-Core Tiles, Large-M Prefill & Native Speculative Decoding (`EAGLE-3` + `SuffixDecoding`):**
+   - Tiles are pre-swizzled offline into exact `mma.sync.aligned.m16n8k16` A-fragment register order for both **large-M Tensor-Core prefill** (up to `1024`-token dense / `2048`-token MoE chunks with FP16 KV cache and GQA-4/GQA-8 FlashAttention enabled by default in `palito chat`/`serve`) and **8–16 token speculative verification**.
+   - **On-disk PTX caching** compiles `PLT1` kernels once for the active GPU architecture (`compute_{major}{minor}`) and reuses cached PTX on subsequent startups (~1.6–2.3 s warm load on 8B models).
+   - **Zero-sync GPU-chained `EAGLE-3` (`Q4_K`, 239 MB)** drafts 5–7 tokens ahead in a single uninterrupted GPU chain (`eagle3_argmax_d2t`), paired with zero-weight **`SuffixDecoding`** for instant drafts on code, refactoring, and RAG (automatically gated above 4k context so long-context decode stays at full CUDA Graph speed).
    - Output is **100% lossless** (`exact_parity=true` against single-token greedy decoding).
 
 ---

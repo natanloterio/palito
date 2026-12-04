@@ -438,3 +438,46 @@ fn response_format_constrains_replies_to_the_schema() {
     let (status, _) = request(&server, "POST", "/v1/chat/completions", Some(bad), None);
     assert_eq!(status, 400);
 }
+
+#[test]
+#[ignore = "requires models/SmolLM2-135M-Instruct-Q4_K_M.gguf"]
+fn api_log_file_records_non_streaming_and_sse() {
+    let log_path = std::env::temp_dir().join(format!("palito-api-log-{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&log_path);
+    let log_str = log_path.to_str().unwrap().to_owned();
+    let server = start(18097, &["--api-key", "topsecret", "--log-file", &log_str]);
+
+    let chat = json!({"messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 8});
+    assert_eq!(
+        request(&server, "POST", "/v1/chat/completions", Some(chat.clone()), Some("topsecret")).0,
+        200
+    );
+    let mut streaming = chat;
+    streaming["stream"] = json!(true);
+    streaming["stream_options"] = json!({"include_usage": true});
+    assert_eq!(
+        request(&server, "POST", "/v1/chat/completions", Some(streaming), Some("topsecret")).0,
+        200
+    );
+    // Give the SSE stream drop a moment to flush the final JSONL line.
+    std::thread::sleep(Duration::from_millis(100));
+    let raw = std::fs::read_to_string(&log_path).unwrap();
+    let _ = std::fs::remove_file(&log_path);
+    assert!(!raw.contains("topsecret"), "API key must never appear in audit log");
+
+    let lines: Vec<Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "expected 2 JSONL entries, got {lines:?}");
+    assert_eq!(lines[0]["stream"], false);
+    assert_eq!(lines[0]["status"], 200);
+    assert_eq!(lines[0]["path"], "/v1/chat/completions");
+    assert!(lines[0]["response"]["choices"][0]["message"]["content"].is_string());
+
+    assert_eq!(lines[1]["stream"], true);
+    assert_eq!(lines[1]["completed"], true);
+    assert_eq!(lines[1]["status"], 200);
+    assert!(!lines[1]["response"]["content"].as_str().unwrap().is_empty());
+    assert!(lines[1]["response"]["usage"]["total_tokens"].as_u64().unwrap() > 0);
+}

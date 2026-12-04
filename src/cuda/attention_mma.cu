@@ -592,6 +592,14 @@ attention_prefill_mma_fast_mha_f16(const float *q, const kv_f16 *keys, const kv_
     attention_prefill_fast_impl<4, 1, 128>(q, keys, values, output, heads, kv_heads, tokens, count);
 }
 
+// GQA group 4 with head_dim == 128 (e.g. Llama 3.1 8B, Qwen 3 8B): 8 warps x 4 tokens = 32 tokens/block.
+extern "C" __global__ void __launch_bounds__(256)
+attention_prefill_mma_fast_g4d128_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
+                                      float *output, int heads, int kv_heads, int tokens,
+                                      int count) {
+    attention_prefill_fast_impl<8, 4, 128>(q, keys, values, output, heads, kv_heads, tokens, count);
+}
+
 // GQA group 4 with head_dim == 64 (e.g. Llama 3.2 1B): 4 warps x 4 tokens.
 extern "C" __global__ void __launch_bounds__(128)
 attention_prefill_mma_fast_g4d64_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,

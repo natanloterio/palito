@@ -1572,3 +1572,524 @@ hyb_moe_b1_swiglu(const unsigned* __restrict__ t0,
                       blockIdx.x, blockIdx.z, assign, used);
 }
 
+// ============================================================================
+// Large-M PLT1 HYB Q=5 Tensor-Core Prefill Kernels (M > 16, zero reconversion)
+// - Direct in-register HYB Q=5 decode via warp-register LUT -> mma.m16n8k16.
+// - 16 warps/CTA = 256 rows = exact H_256 chunk size; fused output FWHT in
+//   a 16 KB SMEM union (zero partial_output VRAM, zero weight SMEM).
+// - Dense: hyb_matmul_mma32_multi (17 <= M < 128) & hyb_matmul_mma64_multi (M >= 128).
+// - MoE:   hyb_moe_mma32_gate_up & hyb_moe_mma32_down (consumes self.work.groups
+//          from group_experts_fast32, removing the MOE_MAX_ASSIGNS = 256 cap).
+// ============================================================================
+
+#if __CUDA_ARCH__ >= 800
+
+typedef unsigned short hyb_f16;
+
+__device__ __forceinline__ unsigned hyb_cvt_f16x2(float lo, float hi) {
+    unsigned h2;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(h2) : "f"(lo), "f"(hi));
+    return h2;
+}
+
+__device__ __forceinline__ void hyb_ldmatrix4(unsigned (&r)[4], const void* smem_ptr) {
+    const unsigned addr = (unsigned)__cvta_generic_to_shared(smem_ptr);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ void hyb_mma_m16n8k16(float (&c)[4], const unsigned (&a)[4],
+                                                 unsigned b0, unsigned b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// Step 1: Prepare FP16 rotated inputs xr_f16[tokens, cols] once per projection group.
+// - HYB_SKIP_IN_RHT == 1 (QKV, Gate+Up): pure F32 -> F16 cast.
+// - HYB_SKIP_IN_RHT == 0 (O, Down): optional fused SwiGLU + col_signs + H_256 / 16 -> F16.
+//   Dividing by 16 gives 4 extra bits of FP16 headroom; compensated by scale * 16 in GEMM.
+// Grid: (ceil((cols / 256) / 8), tokens, 1), Block: 256 (8 warps = 8 chunks of 256).
+template <bool SwiGLU>
+__device__ __forceinline__ void hyb_prep_input_f16_body(const float* __restrict__ x,
+                                                        const float* __restrict__ x_up,
+                                                        const float* __restrict__ col_signs,
+                                                        hyb_f16* __restrict__ xr_f16,
+                                                        int cols) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int chunk = blockIdx.x * 8 + warp;
+    const int c = chunk * HYB_CHUNK;
+    if (c >= cols) return;
+
+    const size_t row_off = (size_t)blockIdx.y * cols + c;
+    const float* xt = x + row_off;
+    float v[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        v[e] = __ldg(xt + lane + 32 * e);
+    }
+    if (SwiGLU) {
+        const float* ut = x_up + row_off;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float g = v[e];
+            const float u = __ldg(ut + lane + 32 * e);
+            v[e] = (g / (1.0f + expf(-g))) * u;
+        }
+    }
+#if !HYB_SKIP_IN_RHT
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        v[e] *= __ldg(col_signs + c + lane + 32 * e);
+    }
+    hyb_fwht256_warp(v);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        v[e] *= 0.0625f;
+    }
+#endif
+    unsigned* dst = reinterpret_cast<unsigned*>(xr_f16 + row_off);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const float other = __shfl_xor_sync(0xffffffffu, v[e], 1);
+        if ((lane & 1) == 0) {
+            dst[(lane >> 1) + 16 * e] = hyb_cvt_f16x2(v[e], other);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+hyb_prep_input_f16(const float* __restrict__ x, const float* __restrict__ col_signs,
+                   hyb_f16* __restrict__ xr_f16, int cols) {
+    hyb_prep_input_f16_body<false>(x, nullptr, col_signs, xr_f16, cols);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+hyb_prep_input_f16_swiglu(const float* __restrict__ x, const float* __restrict__ x_up,
+                          const float* __restrict__ col_signs, hyb_f16* __restrict__ xr_f16,
+                          int cols) {
+    hyb_prep_input_f16_body<true>(x, x_up, col_signs, xr_f16, cols);
+}
+
+__device__ __forceinline__ void hyb_decode_tile_mma(unsigned word, unsigned reg_lut,
+                                                    int w0_idx, int w1_idx,
+#if HYB_B == 6
+                                                    int w2_idx,
+#endif
+                                                    int shift, unsigned (&a)[4]) {
+    const unsigned r0 = __shfl_sync(0xffffffffu, word, w0_idx);
+    const unsigned r1 = __shfl_sync(0xffffffffu, word, w1_idx);
+#if HYB_B == 6
+    const unsigned r2 = __shfl_sync(0xffffffffu, word, w2_idx);
+#endif
+    const unsigned bits0 = __funnelshift_r(r0, r1, shift);
+#if HYB_B == 6
+    const unsigned bits1 = __funnelshift_r(r1, r2, shift);
+#endif
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+#if HYB_B == 6
+        const unsigned state = (p < 3) ? ((bits0 >> (p * 6)) & HYB_STATE_MASK)
+                                       : (((bits0 >> 18) | (bits1 << 14)) & HYB_STATE_MASK);
+#else
+        const unsigned state = (bits0 >> (p * HYB_B)) & HYB_STATE_MASK;
+#endif
+        const unsigned h = state * HYB_HASH_MULT;
+        a[p] = __shfl_sync(0xffffffffu, reg_lut, (h >> 5) & 31u) ^ (h & 0x80008000u);
+    }
+}
+
+template <int BN>
+__device__ __forceinline__ void hyb_matmul_mma_block(
+    const unsigned* __restrict__ tiles, const unsigned* __restrict__ lut_global,
+    const float* __restrict__ row_signs, const hyb_f16* __restrict__ xr_f16,
+    float* __restrict__ y, int rows, int cols, int tokens, float scale, int row_block) {
+    constexpr int S = 2;
+    constexpr int STRIDE = 40;
+    constexpr int N_TILES = BN / 8;
+
+    __shared__ union {
+        __align__(16) hyb_f16 xs[2][BN][STRIDE];
+        float out[16][HYB_CHUNK];
+    } smem;
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int group_id = lane >> 2;
+    const int tid = lane & 3;
+    const unsigned reg_lut = __ldg(lut_global + lane);
+
+    const int col_tiles = cols / HYB_TILE;
+    const int steps = col_tiles / S;
+    const int group = row_block * HYB_FUSED_WARPS + warp;
+    const int token0 = blockIdx.y * BN;
+    const unsigned* base = tiles + (size_t)group * col_tiles * HYB_WORDS;
+
+    const int bit = lane * 4 * HYB_B;
+    const int w0_idx = (bit / 32) % HYB_WORDS;
+    const int w1_idx = (w0_idx + 1) % HYB_WORDS;
+#if HYB_B == 6
+    const int w2_idx = (w0_idx + 2) % HYB_WORDS;
+#endif
+    const int shift = bit & 31;
+
+    const int lm_m = lane >> 3, lm_r = lane & 7;
+    const int b_tok = (lm_m >> 1) * 8 + lm_r;
+    const int b_col = (lm_m & 1) * 8;
+
+    const int x_j = threadIdx.x;
+    const bool x_active = x_j < (BN * 4);
+    const int x_tok = x_j >> 2;
+    const int x_part = x_j & 3;
+    const bool x_valid = x_active && (token0 + x_tok < tokens);
+    const uint4* x_src =
+        x_valid ? (reinterpret_cast<const uint4*>(xr_f16 + (size_t)(token0 + x_tok) * cols) + x_part)
+                : nullptr;
+
+    float c[N_TILES][4];
+#pragma unroll
+    for (int n = 0; n < N_TILES; ++n) {
+        c[n][0] = c[n][1] = c[n][2] = c[n][3] = 0.0f;
+    }
+
+    const uint4 zero4 = make_uint4(0, 0, 0, 0);
+    const bool loads_w = lane < HYB_WORDS;
+    unsigned words[S];
+#pragma unroll
+    for (int u = 0; u < S; ++u) {
+        words[u] = loads_w ? __ldg(base + (size_t)u * HYB_WORDS + lane) : 0u;
+    }
+    uint4 xv = x_valid ? x_src[0] : zero4;
+
+    for (int k = 0; k < steps; ++k) {
+        const int buf = k & 1;
+        if (x_active) {
+            *reinterpret_cast<uint4*>(&smem.xs[buf][x_tok][x_part * 8]) = xv;
+        }
+        unsigned cur[S];
+#pragma unroll
+        for (int u = 0; u < S; ++u) cur[u] = words[u];
+
+        if (k + 1 < steps) {
+#pragma unroll
+            for (int u = 0; u < S; ++u) {
+                const int tile = (k + 1) * S + u;
+                words[u] = loads_w ? __ldg(base + (size_t)tile * HYB_WORDS + lane) : 0u;
+            }
+            if (x_valid) xv = x_src[4 * (k + 1)];
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int u = 0; u < S; ++u) {
+            unsigned a[4];
+            hyb_decode_tile_mma(cur[u], reg_lut, w0_idx, w1_idx,
+#if HYB_B == 6
+                                w2_idx,
+#endif
+                                shift, a);
+#pragma unroll
+            for (int n = 0; n < N_TILES; n += 2) {
+                unsigned bf[4];
+                hyb_ldmatrix4(bf, &smem.xs[buf][n * 8 + b_tok][16 * u + b_col]);
+                hyb_mma_m16n8k16(c[n], a, bf[0], bf[1]);
+                hyb_mma_m16n8k16(c[n + 1], a, bf[2], bf[3]);
+            }
+        }
+    }
+
+    const float eff_scale =
+#if !HYB_SKIP_IN_RHT
+        scale * 16.0f;
+#else
+        scale;
+#endif
+#if HYB_SKIP_OUT_RHT
+    const int row0 = group * HYB_TILE + group_id;
+    const int row1 = row0 + 8;
+#pragma unroll
+    for (int n = 0; n < N_TILES; ++n) {
+        const int t0 = token0 + n * 8 + 2 * tid;
+        if (t0 < tokens) {
+            y[(size_t)t0 * rows + row0] = c[n][0] * eff_scale;
+            y[(size_t)t0 * rows + row1] = c[n][2] * eff_scale;
+        }
+        if (t0 + 1 < tokens) {
+            y[(size_t)(t0 + 1) * rows + row0] = c[n][1] * eff_scale;
+            y[(size_t)(t0 + 1) * rows + row1] = c[n][3] * eff_scale;
+        }
+    }
+#else
+    for (int n = 0; n < N_TILES; n += 2) {
+        __syncthreads();
+        const int t0 = 2 * tid;
+        smem.out[t0][warp * HYB_TILE + group_id] = c[n][0];
+        smem.out[t0][warp * HYB_TILE + group_id + 8] = c[n][2];
+        smem.out[t0 + 1][warp * HYB_TILE + group_id] = c[n][1];
+        smem.out[t0 + 1][warp * HYB_TILE + group_id + 8] = c[n][3];
+        smem.out[8 + t0][warp * HYB_TILE + group_id] = c[n + 1][0];
+        smem.out[8 + t0][warp * HYB_TILE + group_id + 8] = c[n + 1][2];
+        smem.out[8 + t0 + 1][warp * HYB_TILE + group_id] = c[n + 1][1];
+        smem.out[8 + t0 + 1][warp * HYB_TILE + group_id + 8] = c[n + 1][3];
+        __syncthreads();
+
+        const int tok = token0 + n * 8 + warp;
+        if (tok < tokens) {
+            float v[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                v[e] = smem.out[warp][lane + 32 * e];
+            }
+            hyb_fwht256_warp(v);
+            float* yt = y + (size_t)tok * rows;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int row = row_block * HYB_CHUNK + lane + 32 * e;
+                yt[row] = v[e] * __ldg(row_signs + row) * eff_scale;
+            }
+        }
+    }
+#endif
+}
+
+template <int BN>
+__device__ __forceinline__ void hyb_matmul_mma_multi_body(
+    const unsigned* __restrict__ t0, const unsigned* __restrict__ t1, const unsigned* __restrict__ t2,
+    const unsigned* __restrict__ l0, const unsigned* __restrict__ l1, const unsigned* __restrict__ l2,
+    const float* __restrict__ r0, const float* __restrict__ r1, const float* __restrict__ r2,
+    float* __restrict__ y0, float* __restrict__ y1, float* __restrict__ y2,
+    float s0, float s1, float s2, int rows0, int rows1, int rows2, int rb0, int rb1,
+    const hyb_f16* __restrict__ xr_f16, int cols, int tokens) {
+    int rb = blockIdx.x;
+    const unsigned *tiles = t0, *lut = l0;
+    const float* row_signs = r0;
+    float* y = y0;
+    float scale = s0;
+    int rows = rows0;
+    if (rb >= rb0) {
+        rb -= rb0;
+        tiles = t1; lut = l1; row_signs = r1; y = y1; scale = s1; rows = rows1;
+        if (rb >= rb1) {
+            rb -= rb1;
+            tiles = t2; lut = l2; row_signs = r2; y = y2; scale = s2; rows = rows2;
+        }
+    }
+    hyb_matmul_mma_block<BN>(tiles, lut, row_signs, xr_f16, y, rows, cols, tokens, scale, rb);
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+hyb_matmul_mma32_multi(
+    const unsigned* __restrict__ t0, const unsigned* __restrict__ t1, const unsigned* __restrict__ t2,
+    const unsigned* __restrict__ l0, const unsigned* __restrict__ l1, const unsigned* __restrict__ l2,
+    const float* __restrict__ r0, const float* __restrict__ r1, const float* __restrict__ r2,
+    float* __restrict__ y0, float* __restrict__ y1, float* __restrict__ y2,
+    float s0, float s1, float s2, int rows0, int rows1, int rows2, int rb0, int rb1,
+    const hyb_f16* __restrict__ xr_f16, int cols, int tokens) {
+    hyb_matmul_mma_multi_body<32>(t0, t1, t2, l0, l1, l2, r0, r1, r2, y0, y1, y2, s0, s1, s2,
+                                  rows0, rows1, rows2, rb0, rb1, xr_f16, cols, tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+hyb_matmul_mma64_multi(
+    const unsigned* __restrict__ t0, const unsigned* __restrict__ t1, const unsigned* __restrict__ t2,
+    const unsigned* __restrict__ l0, const unsigned* __restrict__ l1, const unsigned* __restrict__ l2,
+    const float* __restrict__ r0, const float* __restrict__ r1, const float* __restrict__ r2,
+    float* __restrict__ y0, float* __restrict__ y1, float* __restrict__ y2,
+    float s0, float s1, float s2, int rows0, int rows1, int rows2, int rb0, int rb1,
+    const hyb_f16* __restrict__ xr_f16, int cols, int tokens) {
+    hyb_matmul_mma_multi_body<64>(t0, t1, t2, l0, l1, l2, r0, r1, r2, y0, y1, y2, s0, s1, s2,
+                                  rows0, rows1, rows2, rb0, rb1, xr_f16, cols, tokens);
+}
+
+template <int TILE_N, bool AssignmentMajor>
+__device__ __forceinline__ void hyb_moe_matmul_mma_block(
+    const unsigned* __restrict__ tiles, const unsigned* __restrict__ lut_global,
+    const float* __restrict__ scales, const float* __restrict__ row_signs,
+    const hyb_f16* __restrict__ xr_f16, const int* __restrict__ groups,
+    float* __restrict__ y, int rows, int cols, int used, int row_block, int slot) {
+    const int* desc = groups + slot * (TILE_N + 1);
+    const int expert = __ldg(desc);
+    if (expert < 0) return;
+
+    constexpr int S = 2;
+    constexpr int STRIDE = 40;
+    constexpr int N_TILES = TILE_N / 8;
+
+    __shared__ int dest[TILE_N];
+    __shared__ union {
+        __align__(16) hyb_f16 xs[2][TILE_N][STRIDE];
+        float out[16][HYB_CHUNK];
+    } smem;
+
+    if (threadIdx.x < TILE_N) {
+        dest[threadIdx.x] = __ldg(desc + 1 + threadIdx.x);
+    }
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int group_id = lane >> 2;
+    const int tid = lane & 3;
+    const unsigned reg_lut = __ldg(lut_global + lane);
+    const float scale = __ldg(scales + expert);
+
+    const int col_tiles = cols / HYB_TILE;
+    const int steps = col_tiles / S;
+    const size_t expert_stride = (size_t)(rows / HYB_TILE) * col_tiles * HYB_WORDS;
+    const int group = row_block * HYB_FUSED_WARPS + warp;
+    const unsigned* base =
+        tiles + (size_t)expert * expert_stride + (size_t)group * col_tiles * HYB_WORDS;
+
+    const int bit = lane * 4 * HYB_B;
+    const int w0_idx = (bit / 32) % HYB_WORDS;
+    const int w1_idx = (w0_idx + 1) % HYB_WORDS;
+#if HYB_B == 6
+    const int w2_idx = (w0_idx + 2) % HYB_WORDS;
+#endif
+    const int shift = bit & 31;
+
+    const int lm_m = lane >> 3, lm_r = lane & 7;
+    const int b_tok = (lm_m >> 1) * 8 + lm_r;
+    const int b_col = (lm_m & 1) * 8;
+
+    const int x_j = threadIdx.x;
+    const bool x_active = x_j < (TILE_N * 4);
+    const int x_slot = x_j >> 2;
+    const int x_part = x_j & 3;
+    const int x_assign = x_active ? dest[x_slot] : -1;
+    const int x_src_idx = (x_assign >= 0) ? (AssignmentMajor ? x_assign : (x_assign / used)) : -1;
+    const uint4* x_src =
+        (x_src_idx >= 0)
+            ? (reinterpret_cast<const uint4*>(xr_f16 + (size_t)x_src_idx * cols) + x_part)
+            : nullptr;
+
+    float c[N_TILES][4];
+#pragma unroll
+    for (int n = 0; n < N_TILES; ++n) c[n][0] = c[n][1] = c[n][2] = c[n][3] = 0.0f;
+
+    const uint4 zero4 = make_uint4(0, 0, 0, 0);
+    const bool loads_w = lane < HYB_WORDS;
+    unsigned words[S];
+#pragma unroll
+    for (int u = 0; u < S; ++u) words[u] = loads_w ? __ldg(base + (size_t)u * HYB_WORDS + lane) : 0u;
+    uint4 xv = (x_src != nullptr) ? x_src[0] : zero4;
+
+    for (int k = 0; k < steps; ++k) {
+        const int buf = k & 1;
+        if (x_active) *reinterpret_cast<uint4*>(&smem.xs[buf][x_slot][x_part * 8]) = xv;
+        unsigned cur[S];
+#pragma unroll
+        for (int u = 0; u < S; ++u) cur[u] = words[u];
+        if (k + 1 < steps) {
+#pragma unroll
+            for (int u = 0; u < S; ++u) {
+                words[u] = loads_w ? __ldg(base + (size_t)((k + 1) * S + u) * HYB_WORDS + lane) : 0u;
+            }
+            if (x_src != nullptr) xv = x_src[4 * (k + 1)];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < S; ++u) {
+            unsigned a[4];
+            hyb_decode_tile_mma(cur[u], reg_lut, w0_idx, w1_idx,
+#if HYB_B == 6
+                                w2_idx,
+#endif
+                                shift, a);
+#pragma unroll
+            for (int n = 0; n < N_TILES; n += 2) {
+                unsigned bf[4];
+                hyb_ldmatrix4(bf, &smem.xs[buf][n * 8 + b_tok][16 * u + b_col]);
+                hyb_mma_m16n8k16(c[n], a, bf[0], bf[1]);
+                hyb_mma_m16n8k16(c[n + 1], a, bf[2], bf[3]);
+            }
+        }
+    }
+
+    const float eff_scale =
+#if !HYB_SKIP_IN_RHT
+        scale * 16.0f;
+#else
+        scale;
+#endif
+#if HYB_SKIP_OUT_RHT
+    const int row0 = group * HYB_TILE + group_id;
+    const int row1 = row0 + 8;
+#pragma unroll
+    for (int n = 0; n < N_TILES; ++n) {
+        const int a0 = dest[n * 8 + 2 * tid];
+        const int a1 = dest[n * 8 + 2 * tid + 1];
+        if (a0 >= 0) {
+            y[(size_t)a0 * rows + row0] = c[n][0] * eff_scale;
+            y[(size_t)a0 * rows + row1] = c[n][2] * eff_scale;
+        }
+        if (a1 >= 0) {
+            y[(size_t)a1 * rows + row0] = c[n][1] * eff_scale;
+            y[(size_t)a1 * rows + row1] = c[n][3] * eff_scale;
+        }
+    }
+#else
+    for (int n = 0; n < N_TILES; n += 2) {
+        __syncthreads();
+        const int t0 = 2 * tid;
+        smem.out[t0][warp * HYB_TILE + group_id] = c[n][0];
+        smem.out[t0][warp * HYB_TILE + group_id + 8] = c[n][2];
+        smem.out[t0 + 1][warp * HYB_TILE + group_id] = c[n][1];
+        smem.out[t0 + 1][warp * HYB_TILE + group_id + 8] = c[n][3];
+        smem.out[8 + t0][warp * HYB_TILE + group_id] = c[n + 1][0];
+        smem.out[8 + t0][warp * HYB_TILE + group_id + 8] = c[n + 1][2];
+        smem.out[8 + t0 + 1][warp * HYB_TILE + group_id] = c[n + 1][1];
+        smem.out[8 + t0 + 1][warp * HYB_TILE + group_id + 8] = c[n + 1][3];
+        __syncthreads();
+
+        const int assign = dest[n * 8 + warp];
+        if (assign >= 0) {
+            float v[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) v[e] = smem.out[warp][lane + 32 * e];
+            hyb_fwht256_warp(v);
+            float* yt = y + (size_t)assign * rows;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int row = row_block * HYB_CHUNK + lane + 32 * e;
+                yt[row] = v[e] * __ldg(row_signs + row) * eff_scale;
+            }
+        }
+    }
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+hyb_moe_mma32_gate_up(
+    const unsigned* __restrict__ t0, const unsigned* __restrict__ t1,
+    const unsigned* __restrict__ l0, const unsigned* __restrict__ l1,
+    const float* __restrict__ sc0, const float* __restrict__ sc1,
+    const float* __restrict__ r0, const float* __restrict__ r1,
+    float* __restrict__ y0, float* __restrict__ y1,
+    int rows0, int rows1, int rb0,
+    const hyb_f16* __restrict__ xr_f16, const int* __restrict__ groups, int cols, int used) {
+    if (blockIdx.x < rb0) {
+        hyb_moe_matmul_mma_block<32, false>(t0, l0, sc0, r0, xr_f16, groups, y0, rows0, cols, used,
+                                            blockIdx.x, blockIdx.y);
+    } else {
+        hyb_moe_matmul_mma_block<32, false>(t1, l1, sc1, r1, xr_f16, groups, y1, rows1, cols, used,
+                                            blockIdx.x - rb0, blockIdx.y);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+hyb_moe_mma32_down(
+    const unsigned* __restrict__ t0, const unsigned* __restrict__ l0,
+    const float* __restrict__ sc0, const float* __restrict__ r0,
+    float* __restrict__ y0, int rows0,
+    const hyb_f16* __restrict__ xr_f16, const int* __restrict__ groups, int cols, int used) {
+    hyb_moe_matmul_mma_block<32, true>(t0, l0, sc0, r0, xr_f16, groups, y0, rows0, cols, used,
+                                       blockIdx.x, blockIdx.y);
+}
+
+#endif // __CUDA_ARCH__ >= 800
+

@@ -278,7 +278,7 @@ impl RuntimeArgs {
         });
         let is_plt1 = palito::plt1::is_plt1_file(&self.model);
         options.matmul = self.cuda_matmul.unwrap_or(if is_plt1 {
-            palito::cuda::CudaMatmul::F32Tiled
+            palito::cuda::CudaMatmul::Int8Fast
         } else {
             palito::cuda::CudaMatmul::default()
         });

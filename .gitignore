@@ -10,3 +10,5 @@ bindings/csharp/**/bin/
 bindings/csharp/**/obj/
 __pycache__/
 bindings/node/package-lock.json
+.tasks/
+.worktrees/

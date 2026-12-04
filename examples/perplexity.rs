@@ -68,13 +68,11 @@ fn negative_log_likelihood(logits: &[f32], target: i32) -> f64 {
 fn main() -> Result<()> {
     let args = Args::parse();
     let mut backend = open(&args)?;
-    let bos = *backend
-        .tokenize("")?
-        .first()
-        .ok_or_else(|| Error::Invalid("model adds no BOS token".into()))?;
+    // Models without a BOS (Qwen) score raw windows, as llama-perplexity does.
+    let bos = backend.tokenize("")?.first().copied();
     let text = fs::read_to_string(&args.text)?;
     let mut tokens = backend.tokenize(&text)?;
-    if tokens.first() == Some(&bos) {
+    if bos.is_some() && tokens.first() == bos.as_ref() {
         tokens.remove(0);
     }
     let context = args.context as usize;
@@ -94,7 +92,9 @@ fn main() -> Result<()> {
     let started = Instant::now();
     for chunk in 0..chunks {
         let mut window = tokens[chunk * context..(chunk + 1) * context].to_vec();
-        window[0] = bos;
+        if let Some(bos) = bos {
+            window[0] = bos;
+        }
         backend.reset()?;
         let start = if args.prefill {
             backend.evaluate(&window[..first_scored], 0)?;

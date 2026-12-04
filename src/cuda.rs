@@ -941,6 +941,9 @@ pub struct CudaBackend {
     /// Canonical path of the loaded PLT1 projection overlay (guards against double-folding).
     #[cfg(feature = "qtip-research")]
     plt1_path: Option<std::path::PathBuf>,
+    /// Device compute capability `(major, minor)` and optional on-disk PTX cache directory.
+    compute_cap: (i32, i32),
+    kernel_cache_dir: Option<std::path::PathBuf>,
     /// Cached CUDA Graphs for `verify_chain_greedy` keyed by chain length `n` (`2..=16`).
     verify_graphs: HashMap<usize, cudarc::driver::CudaGraph>,
     /// Device-resident `[0, position, 0]` control buffer for `verify_graphs` (independent of `self.decode`).
@@ -1339,6 +1342,7 @@ impl CudaBackend {
                     "attention_prefill_mma_fast_mha_f16",
                     "attention_prefill_mma_fast_mha96_f16",
                     "attention_prefill_mma_fast_g4d64_f16",
+                    "attention_prefill_mma_fast_g4d128_f16",
                     "attention_decode_mma_f16",
                     "attention_decode_mma_decode_f16",
                     "attention_combine_rows",
@@ -1621,6 +1625,8 @@ impl CudaBackend {
             plt1_hyb: None,
             #[cfg(feature = "qtip-research")]
             plt1_path: None,
+            compute_cap: (major, minor),
+            kernel_cache_dir: options.kernel_cache_dir.clone(),
             verify_graphs: HashMap::new(),
             verify_control,
             prompt_history: Vec::new(),
@@ -3517,7 +3523,13 @@ impl CudaBackend {
                 "PLT1 projections are already loaded; cannot load a different PLT1 file",
             ));
         }
-        let rt = plt1::Plt1HybRuntime::open(path, self.stream.context(), self.stream.clone())?;
+        let rt = plt1::Plt1HybRuntime::open(
+            path,
+            self.stream.context(),
+            self.stream.clone(),
+            self.compute_cap,
+            self.kernel_cache_dir.as_deref(),
+        )?;
         if rt.layers.len() != self.weights.layers.len() {
             return Err(invalid(format!(
                 "PLT1 has {} layers but target model has {}",
@@ -3630,7 +3642,12 @@ impl CudaBackend {
         let mut capacity = prefill_capacity(&self.weights.spec);
         #[cfg(feature = "qtip-research")]
         if self.plt1_hyb.is_some() {
-            capacity = capacity.min(16);
+            let plt1_cap = if self.weights.spec.experts > 0 {
+                2048
+            } else {
+                1024
+            };
+            capacity = capacity.min(plt1_cap);
         }
         let use_decode_graph = self.decode.as_ref().is_some_and(|d| d.has_graph());
         let eagle3_active = self.auto_eagle3_active(position as usize + tokens.len());

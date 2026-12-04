@@ -108,13 +108,19 @@ Pure decode on an RTX 5090, against `llama.cpp` CUDA:
   <img src="docs/charts/decode-vs-llama-cpp.svg" alt="Decode speed on RTX 5090: Qwen3-30B-A3B MoE 412 vs 340 tok/s, Llama 3.1 8B 347 vs 341, Llama 3.2 1B 1,361 vs 1,053 (Palito vs llama.cpp)" width="720">
 </p>
 
-Long-context decode on `.palito` with `--cuda-matmul int8-fast` (FP16 KV cache and Tensor Core attention, half the KV memory of F32):
+Long-context decode on `.palito` (default `int8-fast` with FP16 KV cache and Tensor Core FlashAttention, half the KV memory of F32):
 
 <p align="center">
   <img src="docs/charts/long-context-decode.svg" alt="Long-context decode, FP16 vs F32 KV cache: Qwen3-30B-A3B 328.9 vs 246.7 tok/s at 9.3k tokens and 242.3 vs 141.0 at 22.9k; Llama 3.1 8B 253.9 vs 220.8 and 207.8 vs 135.5; Qwen 3 8B 241.5 vs 200.2 and 190.3 vs 120.0" width="720">
 </p>
 
-With speculative decoding (automatically gated above 4k context so long-context decode stays at full CUDA Graph speed), Llama 3.1 8B reaches **1,119 tok/s** on code refactoring, Qwen 3 8B reaches **763 tok/s**, and Qwen3-30B-A3B reaches **590 tok/s** (`exact_parity=true`). Full tables and methodology: [performance](docs/performance.md) and [reproducible benchmarks](benchmarks/vs-llama-cpp/README.md).
+End-to-end time to first token (`palito serve` vs `llama-server -fa on`, no prompt cache):
+
+<p align="center">
+  <img src="docs/charts/prefill-ttft-vs-llama-cpp.svg" alt="Time to first token on RTX 5090: Qwen3-30B-A3B .palito 47/197/615 ms vs llama.cpp Q4_K_M 68/273/752 ms at 1k/4k/10k tokens; Qwen3-30B-A3B Q4_K_M 66/223/682 ms; Llama 3.1 8B .palito 85/329/888 ms vs llama.cpp IQ3_XXS 64/248/668 ms" width="720">
+</p>
+
+With speculative decoding (automatically gated above 4k context so long-context decode stays at full CUDA Graph speed), Llama 3.1 8B reaches **1,116 tok/s** on code refactoring, Qwen 3 8B reaches **787 tok/s**, and Qwen3-30B-A3B reaches **609 tok/s** (`exact_parity=true`). Full tables and methodology: [performance](docs/performance.md) and [reproducible benchmarks](benchmarks/vs-llama-cpp/README.md).
 
 ## Supported models
 

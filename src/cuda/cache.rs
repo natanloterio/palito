@@ -30,6 +30,18 @@ struct Entry {
     ptx: String,
 }
 
+/// Returns `--gpu-architecture=compute_120a` on Blackwell SM 12.0 when `block_scaled`
+/// is requested so native `NVFP4`/`MXFP4`/`MXFP8` PTX instructions (`mma.sync.aligned`
+/// `.block_scale`, `cvt.rn.f16x2.e2m1x2`) assemble via NVRTC, or `compute_{major}{minor}`
+/// otherwise.
+pub(crate) fn nvrtc_arch_flag(compute_cap: (i32, i32), block_scaled: bool) -> String {
+    if block_scaled && compute_cap == (12, 0) {
+        "--gpu-architecture=compute_120a".to_owned()
+    } else {
+        format!("--gpu-architecture=compute_{}{}", compute_cap.0, compute_cap.1)
+    }
+}
+
 pub(super) fn compile(
     directory: Option<&Path>,
     source: &str,

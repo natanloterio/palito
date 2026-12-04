@@ -20,7 +20,9 @@ mod kernels;
 #[cfg(feature = "ktransformers")]
 pub mod ktransformers;
 pub mod tokenizer;
+pub mod nvfp4;
 pub mod plt1;
+pub mod plt2;
 #[cfg(feature = "qtip-research")]
 pub mod qtip;
 pub mod speculative;

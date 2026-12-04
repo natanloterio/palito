@@ -33,6 +33,9 @@ pub(crate) struct PullArgs {
     /// Branch, tag or commit, for user/repo [default: the registry pin, or main].
     #[arg(long, value_name = "REV")]
     revision: Option<String>,
+    /// Pre-build host-native CPU T-MAC (`vpshufb` / `NEON`) bit-plane slabs in the ISA cache.
+    #[arg(long)]
+    optimize_host: bool,
     /// Print only errors (and the path on stdout).
     #[arg(short, long, conflicts_with = "json")]
     quiet: bool,
@@ -278,6 +281,23 @@ pub(crate) fn pull(args: PullArgs) -> Result<()> {
     };
     let (installed, status) = pull_model(&model, &options)?;
     let manifest = &installed.manifest;
+    let optimized_tensors = if args.optimize_host {
+        let count = palito::cpu::tmac::HostIsaCache::optimize_palito_file(
+            &installed.path,
+            manifest.sha256.as_deref(),
+            3,
+        )?;
+        if !options.quiet && count > 0 {
+            eprintln!(
+                "Optimized {count} tensor(s) for host ISA '{}' in {}",
+                palito::cpu::tmac::HostIsaCache::host_isa_tag(),
+                palito::cpu::tmac::HostIsaCache::base_dir().display()
+            );
+        }
+        Some(count)
+    } else {
+        None
+    };
     if !options.quiet {
         match status {
             Status::UpToDate => eprintln!(
@@ -311,6 +331,7 @@ pub(crate) fn pull(args: PullArgs) -> Result<()> {
                 "size": manifest.size,
                 "sha256": manifest.sha256,
                 "license": manifest.license,
+                "optimized_host_tensors": optimized_tensors,
             }))?
         );
     } else {

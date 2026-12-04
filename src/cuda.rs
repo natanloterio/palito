@@ -876,6 +876,8 @@ macro_rules! affine_ffn {
 mod arithmetic;
 mod batch;
 mod eagle3;
+pub mod nvfp4;
+pub mod paged_kv;
 #[cfg(feature = "qtip-research")]
 pub mod plt1;
 mod cache;

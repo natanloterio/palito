@@ -74,7 +74,31 @@ longctx = chart(
     [("FP16 KV cache (int8-fast)", ORANGE), ("F32 KV cache (f32-tiled)", GRAY)],
     rows, 350, [0, 100, 200, 300])
 
+ttft_rows = []
+for model, sub, pairs in [
+    ("Qwen3-30B-A3B MoE", ".palito 11.1 GiB vs llama.cpp Q4_K_M",
+     [("1k", 46.8, 67.6), ("4k", 197.1, 272.5), ("10k", 614.6, 751.5)]),
+    ("Qwen3-30B-A3B GGUF", "same Q4_K_M 18.6 GiB file",
+     [("1k", 65.5, 67.6), ("4k", 222.6, 272.5), ("10k", 681.8, 751.5)]),
+    ("Llama 3.1 8B", ".palito 3.5 GiB vs llama.cpp IQ3_XXS",
+     [("1k", 85.4, 64.2), ("4k", 328.7, 247.5), ("10k", 888.4, 668.4)]),
+]:
+    for i, (prompt, p_ms, l_ms) in enumerate(pairs):
+        ratio = l_ms / p_ms
+        note = f"{ratio:.2f}×" if ratio >= 1.0 else f"{ratio:.2f}×"
+        ttft_rows.append((
+            model if i == 0 else "",
+            f"{prompt} prompt" + (f" · {sub}" if i == 0 else ""),
+            [(p_ms, ORANGE, f"{p_ms:.0f} ms"), (l_ms, GRAY, f"{l_ms:.0f} ms")],
+            note,
+        ))
+ttft = chart(
+    "Time to first token on RTX 5090 — palito serve vs llama-server -fa on (ms, lower is better)",
+    [("Palito (default int8-fast)", ORANGE), ("llama.cpp CUDA (-fa on)", GRAY)],
+    ttft_rows, 950, [0, 250, 500, 750])
+
 out = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent / "docs" / "charts"
 out.mkdir(parents=True, exist_ok=True)
 (out / "decode-vs-llama-cpp.svg").write_text(decode)
 (out / "long-context-decode.svg").write_text(longctx)
+(out / "prefill-ttft-vs-llama-cpp.svg").write_text(ttft)

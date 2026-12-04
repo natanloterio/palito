@@ -912,7 +912,92 @@ impl CudaBackend {
                 }
                 let tree_mask_ptr: u64 =
                     tree.map_or(0u64, |(_, m)| m.device_ptr(&self.stream).0);
-                if device_pos {
+                // Use shared-KV tile kernel (8x less KV HBM reads) at long context (>= 512)
+                // or under int8-fast; keep per-token attention_split_group_batch at short
+                // context in f32-tiled for bit-exact B=1 vs B=2..16 parity.
+                let use_shared_kv = tree.is_none()
+                    && (self.matmul.kv_f16() || position >= 512);
+                if use_shared_kv {
+                    let tok_tiles = (n as u32).div_ceil(8);
+                    if device_pos {
+                        let control = &self.verify_control;
+                        let split_fn =
+                            self.functions["attention_split_group_shared_graph"].clone();
+                        let mut b = self.stream.launch_builder(&split_fn);
+                        b.arg(&self.work.q)
+                            .arg(&self.keys[index])
+                            .arg(&self.values[index])
+                            .arg(&mut *partials)
+                            .arg(&dim)
+                            .arg(&heads)
+                            .arg(&kv_heads)
+                            .arg(&n)
+                            .arg(control);
+                        unsafe {
+                            b.launch(LaunchConfig {
+                                grid_dim: (kv_heads as u32, chunks as u32, tok_tiles),
+                                block_dim: (32 * group, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                        }
+                        .map_err(failure)?;
+                        let comb_fn =
+                            self.functions["attention_combine_group_shared_graph"].clone();
+                        let mut b2 = self.stream.launch_builder(&comb_fn);
+                        b2.arg(&*partials)
+                            .arg(&mut self.work.attended)
+                            .arg(&dim)
+                            .arg(&heads)
+                            .arg(&chunks)
+                            .arg(&n)
+                            .arg(control);
+                        unsafe {
+                            b2.launch(LaunchConfig {
+                                grid_dim: (heads as u32, 1, n as u32),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                        }
+                        .map_err(failure)?;
+                    } else {
+                        let split_fn = self.functions["attention_split_group_shared"].clone();
+                        let mut b = self.stream.launch_builder(&split_fn);
+                        b.arg(&self.work.q)
+                            .arg(&self.keys[index])
+                            .arg(&self.values[index])
+                            .arg(&mut *partials)
+                            .arg(&dim)
+                            .arg(&heads)
+                            .arg(&kv_heads)
+                            .arg(&n)
+                            .arg(&pos);
+                        unsafe {
+                            b.launch(LaunchConfig {
+                                grid_dim: (kv_heads as u32, chunks as u32, tok_tiles),
+                                block_dim: (32 * group, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                        }
+                        .map_err(failure)?;
+                        let comb_fn = self.functions["attention_combine_group_shared"].clone();
+                        let mut b2 = self.stream.launch_builder(&comb_fn);
+                        b2.arg(&*partials)
+                            .arg(&mut self.work.attended)
+                            .arg(&dim)
+                            .arg(&heads)
+                            .arg(&chunks)
+                            .arg(&n)
+                            .arg(&pos);
+                        unsafe {
+                            b2.launch(LaunchConfig {
+                                grid_dim: (heads as u32, 1, n as u32),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                        }
+                        .map_err(failure)?;
+                    }
+                } else if device_pos {
                     let control = &self.verify_control;
                     let split_fn = self.functions["attention_split_group_batch_graph"].clone();
                     let mut b = self.stream.launch_builder(&split_fn);

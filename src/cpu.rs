@@ -2,6 +2,7 @@
 //! Consumes the shared `transformer::Weights` normalized representation used by CUDA, Metal, and Vulkan.
 pub mod plt1;
 pub mod plt1_simd;
+pub mod tmac;
 
 use crate::{
     Config, Error, GenerationMode, Result,

@@ -447,9 +447,7 @@ impl CudaBackend {
             );
         }
         #[cfg(feature = "qtip-research")]
-        if let Some(plt1) = &self.plt1_hyb
-            && tokens.len() <= 16
-        {
+        if let Some(plt1) = &self.plt1_hyb {
             plt1.r1_enter(&mut self.work.x, s.width, tokens.len())?;
         }
         let n_layers = self.weights.layers.len();
@@ -479,8 +477,14 @@ impl CudaBackend {
                         .iter()
                         .all(|t| matches!(t.kind, 12 | 14))
                 });
+            #[cfg(feature = "qtip-research")]
+            let plt1_active = self.plt1_hyb.is_some();
+            #[cfg(not(feature = "qtip-research"))]
+            let plt1_active = false;
             let (grouped_projection, group_row_tile, group_tile, group_threads) =
-                if register_groups {
+                if plt1_active && tokens.len() > 16 && s.experts > 0 {
+                    ("grouped_matmul_unroll8", 32, 32, 128)
+                } else if register_groups {
                     ("gemm_packed_grouped", 64, 32, 128)
                 } else if register_groups || integer_groups {
                     ("grouped_matmul_unroll8", 32, 32, 128)
@@ -488,8 +492,11 @@ impl CudaBackend {
                     (grouped_projection, group_row_tile, matmul.group_tile(), 256)
                 };
             // int8-fast: mixed 128/64/32 expert tiles (group_experts_mixed).
-            let group_mix = (integer_groups && matmul == CudaMatmul::Int8Fast && mixed_expert_tiles(s, n))
-                .then(|| super::mixed_group_regions(assignments, s.experts, MIX_SMALL, MIX_LARGE).0);
+            let group_mix = (!plt1_active
+                && integer_groups
+                && matmul == CudaMatmul::Int8Fast
+                && mixed_expert_tiles(s, n))
+            .then(|| super::mixed_group_regions(assignments, s.experts, MIX_SMALL, MIX_LARGE).0);
             let group_slots = if s.experts > 0 {
                 assignments.min(assignments.div_ceil(group_tile) + s.experts - 1) as u32
             } else {
@@ -525,31 +532,55 @@ impl CudaBackend {
                 &self.work.normalized,
                 s.width
             );
-            if [&l.q, &l.k, &l.v]
-                .iter()
-                .any(|t| residual_projection(matmul, t, n))
+            if !plt1_active
+                && [&l.q, &l.k, &l.v]
+                    .iter()
+                    .any(|t| residual_projection(matmul, t, n))
             {
                 prepare_residual!(self, &self.work.normalized, n * w, true);
             }
             #[cfg(feature = "qtip-research")]
-            let ran_plt1_qkv = if let Some(plt1) = &self.plt1_hyb
-                && tokens.len() <= 16
-            {
-                let pl = &plt1.layers[index];
+            let ran_plt1_qkv = if let Some(plt1) = &mut self.plt1_hyb {
                 let nt = tokens.len();
-                let zero_self = index == 0 || plt1.layers[index - 1].moe_ffn;
-                plt1.run_multi(
-                    &[
-                        (&pl.q, &mut self.work.q),
-                        (&pl.k, &mut self.work.k),
-                        (&pl.v, &mut self.work.v),
-                    ],
-                    &self.work.normalized,
-                    None,
-                    nt,
-                    &[(&mut self.work.projected, nt * pl.o.desc.rows as usize)],
-                    zero_self,
-                )?;
+                if nt <= 16 {
+                    let pl = &plt1.layers[index];
+                    let zero_self = index == 0 || plt1.layers[index - 1].moe_ffn;
+                    plt1.run_multi(
+                        &[
+                            (&pl.q, &mut self.work.q),
+                            (&pl.k, &mut self.work.k),
+                            (&pl.v, &mut self.work.v),
+                        ],
+                        &self.work.normalized,
+                        None,
+                        nt,
+                        &[(&mut self.work.projected, nt * pl.o.desc.rows as usize)],
+                        zero_self,
+                    )?;
+                } else {
+                    // Safety: we only borrow `layers[index]` fields inside a dedicated helper below.
+                    let (q_ptr, k_ptr, v_ptr) = {
+                        let pl = &plt1.layers[index];
+                        (
+                            &pl.q as *const _,
+                            &pl.k as *const _,
+                            &pl.v as *const _,
+                        )
+                    };
+                    // `run_dense_prefill_multi` only mutates `prefill_xr_f16`, never `layers`.
+                    unsafe {
+                        plt1.run_dense_prefill_multi(
+                            &[
+                                (&*q_ptr, &mut self.work.q),
+                                (&*k_ptr, &mut self.work.k),
+                                (&*v_ptr, &mut self.work.v),
+                            ],
+                            &self.work.normalized,
+                            None,
+                            nt,
+                        )?;
+                    }
+                }
                 true
             } else {
                 false
@@ -1182,6 +1213,9 @@ impl CudaBackend {
                         } else {
                             ("attention_prefill_mma_fast4_f16", (n as u32).div_ceil(8), 128)
                         }
+                    } else if self.matmul.kv_f16() && heads == 4 * kv_heads {
+                        // GQA group 4, head_dim 128 (Llama 3.1 8B, Qwen 3 8B): 32 tokens/block on FP16 tensor cores.
+                        ("attention_prefill_mma_fast_g4d128_f16", (n as u32).div_ceil(32), 256)
                     } else if self.matmul.kv_f16() && heads == kv_heads {
                         // MHA (heads == kv_heads): 64 tokens per block on FP16 tensor cores.
                         ("attention_prefill_mma_fast_mha_f16", (n as u32).div_ceil(64), 128)
@@ -1302,32 +1336,42 @@ impl CudaBackend {
                 t.width as usize
             );
             #[cfg(feature = "qtip-research")]
-            let ran_plt1_o = if let Some(plt1) = &self.plt1_hyb
-                && tokens.len() <= 16
-            {
-                let pl = &plt1.layers[index];
+            let ran_plt1_o = if let Some(plt1) = &mut self.plt1_hyb {
                 let nt = tokens.len();
-                if pl.moe_ffn {
-                    plt1.run_multi(
-                        &[(&pl.o, &mut self.work.projected)],
-                        &self.work.attended,
-                        None,
-                        nt,
-                        &[],
-                        false,
-                    )?;
+                if nt <= 16 {
+                    let pl = &plt1.layers[index];
+                    if pl.moe_ffn {
+                        plt1.run_multi(
+                            &[(&pl.o, &mut self.work.projected)],
+                            &self.work.attended,
+                            None,
+                            nt,
+                            &[],
+                            false,
+                        )?;
+                    } else {
+                        plt1.run_multi(
+                            &[(&pl.o, &mut self.work.projected)],
+                            &self.work.attended,
+                            None,
+                            nt,
+                            &[
+                                (&mut self.work.gate, nt * pl.gate.desc.rows as usize),
+                                (&mut self.work.up, nt * pl.up.desc.rows as usize),
+                            ],
+                            false,
+                        )?;
+                    }
                 } else {
-                    plt1.run_multi(
-                        &[(&pl.o, &mut self.work.projected)],
-                        &self.work.attended,
-                        None,
-                        nt,
-                        &[
-                            (&mut self.work.gate, nt * pl.gate.desc.rows as usize),
-                            (&mut self.work.up, nt * pl.up.desc.rows as usize),
-                        ],
-                        false,
-                    )?;
+                    let o_ptr = &plt1.layers[index].o as *const _;
+                    unsafe {
+                        plt1.run_dense_prefill_multi(
+                            &[(&*o_ptr, &mut self.work.projected)],
+                            &self.work.attended,
+                            None,
+                            nt,
+                        )?;
+                    }
                 }
                 true
             } else {
@@ -1394,7 +1438,6 @@ impl CudaBackend {
                 .plt1_hyb
                 .as_ref()
                 .is_some_and(|p| p.folded_rmsnorm)
-                && tokens.len() <= 16
                 && self.functions.contains_key("residual_unit_norm")
                 && !olmo2
                 && affine.is_none()
@@ -1627,121 +1670,169 @@ impl CudaBackend {
                         &self.work.router,
                     )?;
                 }
-                let groups = self
-                    .work
-                    .groups
-                    .as_mut()
-                    .ok_or_else(|| failure("expert group workspace missing"))?;
-                let slots = group_slots as i32;
-                self.work.group_mix = group_mix;
-                if cfg!(feature = "cuda-parallel-grouping-research")
-                    && integer_groups
-                    && matmul == CudaMatmul::ResidualMma3Research
-                {
-                    let counts = self
+                // Skip GGUF expert grouping when PLT1 handles small-batch MoE via hyb_moe_group_assignments.
+                if !(plt1_active && tokens.len() <= 16) {
+                    let groups = self
                         .work
-                        .group_counts
+                        .groups
                         .as_mut()
-                        .ok_or_else(|| failure("parallel expert count workspace missing"))?;
-                    let assignments = assignments as i32;
-                    launch!(self, "group_parallel_count32", (experts as u32, 1, 1);32,
-                        &self.work.ids, &mut *counts, &assignments);
-                    launch!(self, "group_parallel_emit32", (experts as u32 + 1, 1, 1);32,
-                        &self.work.ids, &*counts, &mut *groups, &assignments, &experts, &slots);
-                } else if let Some(mix) = group_mix {
-                    // GROUP_FAST_EXPERTS in gemm.cu bounds the parallel groupings.
-                    let (small, large) = (MIX_SMALL as i32, MIX_LARGE as i32);
-                    let (s128, s64, s32) = (mix[0].0 as i32, mix[1].0 as i32, mix[2].0 as i32);
-                    launch!(self, "group_experts_mixed", (1, 1, 1); 1024,
-                        &self.work.ids, &mut *groups, &experts, &used, &n,
-                        &s128, &s64, &s32, &small, &large);
-                } else {
-                    let (name, threads) = match group_tile {
-                        32 if experts <= 256 => ("group_experts_fast32", 1024),
-                        32 => ("group_experts_reg32", 256),
-                        8 => ("group_experts_tiled", 256),
-                        _ => ("group_experts", 256),
-                    };
-                    launch!(
-                        self,
-                        name,
-                        (1, 1, 1); threads,
-                        &self.work.ids,
-                        &mut *groups,
-                        &experts,
-                        &used,
-                        &n,
-                        &slots
-                    );
+                        .ok_or_else(|| failure("expert group workspace missing"))?;
+                    let slots = group_slots as i32;
+                    self.work.group_mix = group_mix;
+                    if cfg!(feature = "cuda-parallel-grouping-research")
+                        && integer_groups
+                        && matmul == CudaMatmul::ResidualMma3Research
+                    {
+                        let counts = self
+                            .work
+                            .group_counts
+                            .as_mut()
+                            .ok_or_else(|| failure("parallel expert count workspace missing"))?;
+                        let assignments = assignments as i32;
+                        launch!(self, "group_parallel_count32", (experts as u32, 1, 1);32,
+                            &self.work.ids, &mut *counts, &assignments);
+                        launch!(self, "group_parallel_emit32", (experts as u32 + 1, 1, 1);32,
+                            &self.work.ids, &*counts, &mut *groups, &assignments, &experts, &slots);
+                    } else if let Some(mix) = group_mix {
+                        // GROUP_FAST_EXPERTS in gemm.cu bounds the parallel groupings.
+                        let (small, large) = (MIX_SMALL as i32, MIX_LARGE as i32);
+                        let (s128, s64, s32) = (mix[0].0 as i32, mix[1].0 as i32, mix[2].0 as i32);
+                        launch!(self, "group_experts_mixed", (1, 1, 1); 1024,
+                            &self.work.ids, &mut *groups, &experts, &used, &n,
+                            &s128, &s64, &s32, &small, &large);
+                    } else {
+                        let (name, threads) = match group_tile {
+                            32 if experts <= 256 => ("group_experts_fast32", 1024),
+                            32 => ("group_experts_reg32", 256),
+                            8 => ("group_experts_tiled", 256),
+                            _ => ("group_experts", 256),
+                        };
+                        launch!(
+                            self,
+                            name,
+                            (1, 1, 1); threads,
+                            &self.work.ids,
+                            &mut *groups,
+                            &experts,
+                            &used,
+                            &n,
+                            &slots
+                        );
+                    }
                 }
             }
-            if integer_groups
-                || (s.experts == 0
-                    && [gate, &l.up]
-                        .iter()
-                        .any(|t| residual_projection(matmul, t, n)))
+            if !plt1_active
+                && (integer_groups
+                    || (s.experts == 0
+                        && [gate, &l.up]
+                            .iter()
+                            .any(|t| residual_projection(matmul, t, n))))
             {
                 prepare_residual!(self, &self.work.normalized, n * w);
             }
             #[cfg(feature = "qtip-research")]
-            let ran_plt1_ffn = if let Some(plt1) = &self.plt1_hyb
-                && tokens.len() <= 16
-            {
-                let pl = &plt1.layers[index];
+            let ran_plt1_ffn = if let Some(plt1) = &mut self.plt1_hyb {
                 let nt = tokens.len();
-                if pl.moe_ffn {
-                    plt1.run_moe_gate_up(
-                        &pl.gate,
-                        &pl.up,
+                let is_moe = plt1.layers[index].moe_ffn;
+                if nt <= 16 {
+                    let pl = &plt1.layers[index];
+                    if is_moe {
+                        plt1.run_moe_gate_up(
+                            &pl.gate,
+                            &pl.up,
+                            &self.work.normalized,
+                            &self.work.ids,
+                            &mut self.work.gate,
+                            &mut self.work.up,
+                            nt,
+                            s.used,
+                        )?;
+                        plt1.run_moe_down(
+                            &pl.down,
+                            &self.work.gate,
+                            &self.work.up,
+                            &self.work.ids,
+                            &mut self.work.down,
+                            nt,
+                            s.used,
+                        )?;
+                    } else {
+                        plt1.run_multi(
+                            &[
+                                (&pl.gate, &mut self.work.gate),
+                                (&pl.up, &mut self.work.up),
+                            ],
+                            &self.work.normalized,
+                            None,
+                            nt,
+                            &[(&mut self.work.down, nt * pl.down.desc.rows as usize)],
+                            false,
+                        )?;
+                        if let Some(next_pl) = plt1.layers.get(index + 1) {
+                            plt1.run_multi(
+                                &[(&pl.down, &mut self.work.down)],
+                                &self.work.gate,
+                                Some(&self.work.up),
+                                nt,
+                                &[
+                                    (&mut self.work.q, nt * next_pl.q.desc.rows as usize),
+                                    (&mut self.work.k, nt * next_pl.k.desc.rows as usize),
+                                    (&mut self.work.v, nt * next_pl.v.desc.rows as usize),
+                                ],
+                                false,
+                            )?;
+                        } else {
+                            plt1.run_multi(
+                                &[(&pl.down, &mut self.work.down)],
+                                &self.work.gate,
+                                Some(&self.work.up),
+                                nt,
+                                &[],
+                                false,
+                            )?;
+                        }
+                    }
+                } else if is_moe {
+                    let groups = self
+                        .work
+                        .groups
+                        .as_ref()
+                        .ok_or_else(|| failure("expert group workspace missing"))?;
+                    plt1.run_moe_prefill(
+                        index,
                         &self.work.normalized,
-                        &self.work.ids,
+                        groups,
+                        group_slots,
                         &mut self.work.gate,
                         &mut self.work.up,
-                        nt,
-                        s.used,
-                    )?;
-                    plt1.run_moe_down(
-                        &pl.down,
-                        &self.work.gate,
-                        &self.work.up,
-                        &self.work.ids,
                         &mut self.work.down,
                         nt,
                         s.used,
                     )?;
                 } else {
-                    plt1.run_multi(
-                        &[
-                            (&pl.gate, &mut self.work.gate),
-                            (&pl.up, &mut self.work.up),
-                        ],
-                        &self.work.normalized,
-                        None,
-                        nt,
-                        &[(&mut self.work.down, nt * pl.down.desc.rows as usize)],
-                        false,
-                    )?;
-                    if let Some(next_pl) = plt1.layers.get(index + 1) {
-                        plt1.run_multi(
-                            &[(&pl.down, &mut self.work.down)],
-                            &self.work.gate,
-                            Some(&self.work.up),
-                            nt,
+                    let (g_ptr, u_ptr, d_ptr) = {
+                        let pl = &plt1.layers[index];
+                        (
+                            &pl.gate as *const _,
+                            &pl.up as *const _,
+                            &pl.down as *const _,
+                        )
+                    };
+                    unsafe {
+                        plt1.run_dense_prefill_multi(
                             &[
-                                (&mut self.work.q, nt * next_pl.q.desc.rows as usize),
-                                (&mut self.work.k, nt * next_pl.k.desc.rows as usize),
-                                (&mut self.work.v, nt * next_pl.v.desc.rows as usize),
+                                (&*g_ptr, &mut self.work.gate),
+                                (&*u_ptr, &mut self.work.up),
                             ],
-                            false,
+                            &self.work.normalized,
+                            None,
+                            nt,
                         )?;
-                    } else {
-                        plt1.run_multi(
-                            &[(&pl.down, &mut self.work.down)],
+                        plt1.run_dense_prefill_multi(
+                            &[(&*d_ptr, &mut self.work.down)],
                             &self.work.gate,
                             Some(&self.work.up),
                             nt,
-                            &[],
-                            false,
                         )?;
                     }
                 }
@@ -2031,9 +2122,7 @@ impl CudaBackend {
             );
         }
         #[cfg(feature = "qtip-research")]
-        if let Some(plt1) = &self.plt1_hyb
-            && tokens.len() <= 16
-        {
+        if let Some(plt1) = &self.plt1_hyb {
             plt1.r1_exit(&mut self.work.x, s.width, tokens.len())?;
         }
         launch!(

@@ -14,7 +14,7 @@ use cudarc::{
     driver::{
         CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
     },
-    nvrtc::{CompileOptions, compile_ptx_with_opts},
+    nvrtc::CompileOptions,
 };
 use std::{
     collections::HashMap,
@@ -65,6 +65,12 @@ struct Plt1KernelSet {
     moe_b1_swiglu: CudaFunction,
     moe_plain: CudaFunction,
     moe_swiglu: CudaFunction,
+    prep_input: CudaFunction,
+    prep_input_swiglu: CudaFunction,
+    prefill_mma32: CudaFunction,
+    prefill_mma64: CudaFunction,
+    moe_prefill_gate_up: CudaFunction,
+    moe_prefill_down: CudaFunction,
 }
 
 pub struct Plt1HybRuntime {
@@ -79,6 +85,8 @@ pub struct Plt1HybRuntime {
     splitk_reduce_fn: CudaFunction,
     /// Scratch buffer for deterministic split-K reduction (`[splits, tokens_or_assigns, total_rows]`).
     splitk_scratch: CudaSlice<f32>,
+    /// Reusable FP16 rotated-input scratch for large-M (`tokens > 16`) prefill projections.
+    prefill_xr_f16: CudaSlice<u16>,
     moe_group_experts: CudaSlice<i32>,
     moe_group_offsets: CudaSlice<i32>,
     moe_group_assigns: CudaSlice<i32>,
@@ -91,7 +99,13 @@ pub struct Plt1HybRuntime {
 }
 
 impl Plt1HybRuntime {
-    pub fn open(path: &Path, ctx: &Arc<CudaContext>, stream: Arc<CudaStream>) -> Result<Self> {
+    pub fn open(
+        path: &Path,
+        ctx: &Arc<CudaContext>,
+        stream: Arc<CudaStream>,
+        compute_cap: (i32, i32),
+        kernel_cache_dir: Option<&Path>,
+    ) -> Result<Self> {
         let mut file = File::open(path)?;
         let index = Plt1Index::read_from(&mut file)?;
 
@@ -212,17 +226,24 @@ impl Plt1HybRuntime {
             });
         }
 
+        let arch_flag = format!("--gpu-architecture=compute_{}{}", compute_cap.0, compute_cap.1);
         let mut kernels = HashMap::new();
         let mut r1_fns = None;
         for (pair_bits, skip_in, skip_out) in kernel_keys {
             let compile_max_k = |max_k: u32,
                                  want_r1: bool,
-                                 want_moe: bool|
+                                 want_extra: bool|
              -> Result<(
                 CudaFunction,
                 CudaFunction,
                 Option<(CudaFunction, CudaFunction, CudaFunction, CudaFunction)>,
                 Option<(
+                    CudaFunction,
+                    CudaFunction,
+                    CudaFunction,
+                    CudaFunction,
+                    CudaFunction,
+                    CudaFunction,
                     CudaFunction,
                     CudaFunction,
                     CudaFunction,
@@ -239,14 +260,14 @@ impl Plt1HybRuntime {
                     usize::from(skip_out),
                     include_str!("../qtip/hyb_matvec.cu")
                 );
-                let ptx = compile_ptx_with_opts(
-                    src,
+                let ptx = super::cache::compile(
+                    kernel_cache_dir,
+                    &src,
                     CompileOptions {
-                        arch: Some("compute_120"),
+                        options: vec![arch_flag.clone()],
                         ..Default::default()
                     },
-                )
-                .map_err(cuda_err)?;
+                )?;
                 let module = ctx.load_module(ptx).map_err(cuda_err)?;
                 let r1 = if want_r1 {
                     Some((
@@ -262,7 +283,7 @@ impl Plt1HybRuntime {
                 } else {
                     None
                 };
-                let moe = if want_moe {
+                let extra = if want_extra {
                     Some((
                         module.load_function("hyb_b1_multi").map_err(cuda_err)?,
                         module
@@ -276,6 +297,24 @@ impl Plt1HybRuntime {
                         module
                             .load_function("hyb_moe_small_k_swiglu")
                             .map_err(cuda_err)?,
+                        module
+                            .load_function("hyb_prep_input_f16")
+                            .map_err(cuda_err)?,
+                        module
+                            .load_function("hyb_prep_input_f16_swiglu")
+                            .map_err(cuda_err)?,
+                        module
+                            .load_function("hyb_matmul_mma32_multi")
+                            .map_err(cuda_err)?,
+                        module
+                            .load_function("hyb_matmul_mma64_multi")
+                            .map_err(cuda_err)?,
+                        module
+                            .load_function("hyb_moe_mma32_gate_up")
+                            .map_err(cuda_err)?,
+                        module
+                            .load_function("hyb_moe_mma32_down")
+                            .map_err(cuda_err)?,
                     ))
                 } else {
                     None
@@ -286,15 +325,27 @@ impl Plt1HybRuntime {
                         .load_function("hyb_small_k_multi_swiglu")
                         .map_err(cuda_err)?,
                     r1,
-                    moe,
+                    extra,
                 ))
             };
-            let (k8_plain, k8_swiglu, r1, moe) = compile_max_k(8, r1_fns.is_none(), true)?;
+            let (k8_plain, k8_swiglu, r1, extra) = compile_max_k(8, r1_fns.is_none(), true)?;
             if r1_fns.is_none() {
                 r1_fns = r1;
             }
-            let (b1_plain, b1_swiglu, moe_b1_plain, moe_b1_swiglu, moe_plain, moe_swiglu) =
-                moe.unwrap();
+            let (
+                b1_plain,
+                b1_swiglu,
+                moe_b1_plain,
+                moe_b1_swiglu,
+                moe_plain,
+                moe_swiglu,
+                prep_input,
+                prep_input_swiglu,
+                prefill_mma32,
+                prefill_mma64,
+                moe_prefill_gate_up,
+                moe_prefill_down,
+            ) = extra.unwrap();
             let (k16_plain, k16_swiglu, _, _) = compile_max_k(16, false, false)?;
             kernels.insert(
                 (pair_bits, skip_in, skip_out),
@@ -309,6 +360,12 @@ impl Plt1HybRuntime {
                     moe_b1_swiglu,
                     moe_plain,
                     moe_swiglu,
+                    prep_input,
+                    prep_input_swiglu,
+                    prefill_mma32,
+                    prefill_mma64,
+                    moe_prefill_gate_up,
+                    moe_prefill_down,
                 },
             );
         }
@@ -366,6 +423,7 @@ impl Plt1HybRuntime {
         let splitk_scratch = stream
             .alloc_zeros::<f32>(max_scratch_elems)
             .map_err(cuda_err)?;
+        let prefill_xr_f16 = stream.alloc_zeros::<u16>(1).map_err(cuda_err)?;
         let moe_group_experts = stream.alloc_zeros::<i32>(MOE_MAX_ASSIGNS).map_err(cuda_err)?;
         let moe_group_offsets = stream
             .alloc_zeros::<i32>(MOE_MAX_ASSIGNS + 1)
@@ -384,6 +442,7 @@ impl Plt1HybRuntime {
             moe_group_fn,
             splitk_reduce_fn,
             splitk_scratch,
+            prefill_xr_f16,
             moe_group_experts,
             moe_group_offsets,
             moe_group_assigns,
@@ -895,11 +954,311 @@ impl Plt1HybRuntime {
         }
         Ok(())
     }
+
+    fn ensure_prefill_xr(&mut self, elements: usize) -> Result<u64> {
+        if self.prefill_xr_f16.len() < elements {
+            self.prefill_xr_f16 = self
+                .stream
+                .alloc_zeros::<u16>(elements)
+                .map_err(cuda_err)?;
+        }
+        Ok(self.prefill_xr_f16.device_ptr(&self.stream).0)
+    }
+
+    /// Runs 1..=3 HYB Q=5 dense projections for large-M prefill (`tokens > 16`)
+    /// using direct in-register HYB LUT decode into `mma.m16n8k16` with fused
+    /// output FWHT (zero partial_output scratch, zero weight SMEM).
+    pub fn run_dense_prefill_multi(
+        &mut self,
+        matrices: &[(&Plt1GpuTensor, &mut CudaSlice<f32>)],
+        x: &CudaSlice<f32>,
+        x_up: Option<&CudaSlice<f32>>,
+        tokens: usize,
+    ) -> Result<()> {
+        let first = matrices[0].0;
+        let cols = first.desc.cols as usize;
+        let skip_in = (first.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
+        let skip_out = (first.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
+        let xr_ptr = self.ensure_prefill_xr(tokens * cols)?;
+        let kset = &self.kernels[&(first.desc.pair_bits, skip_in, skip_out)];
+
+        let mut tiles = [0u64; 3];
+        let mut luts = [0u64; 3];
+        let mut row_signs = [0u64; 3];
+        let mut ys = [0u64; 3];
+        let mut scales = [0.0f32; 3];
+        let mut rows_arr = [0i32; 3];
+        let mut rbs = [0usize; 3];
+        let mut total_rb = 0usize;
+
+        for (i, (t, y)) in matrices.iter().enumerate() {
+            let r = t.desc.rows as usize;
+            tiles[i] = t.tiles.device_ptr(&self.stream).0;
+            luts[i] = t.lut.device_ptr(&self.stream).0;
+            row_signs[i] = t.signs.device_ptr(&self.stream).0;
+            ys[i] = y.device_ptr(&self.stream).0;
+            scales[i] = t.desc.scale;
+            rows_arr[i] = r as i32;
+            rbs[i] = r / 256;
+            total_rb += rbs[i];
+        }
+        let col_signs0 = first.signs.device_ptr(&self.stream).0
+            + (first.desc.rows as usize * std::mem::size_of::<f32>()) as u64;
+        let x_ptr = x.device_ptr(&self.stream).0;
+        let cols_i = cols as i32;
+        let tokens_i = tokens as i32;
+
+        // 1. Prepare FP16 rotated input once for the fused projection group.
+        let prep_grid_x = (cols / 256).div_ceil(8) as u32;
+        if let Some(u) = x_up {
+            let u_ptr = u.device_ptr(&self.stream).0;
+            let mut bp = self.stream.launch_builder(&kset.prep_input_swiglu);
+            bp.arg(&x_ptr)
+                .arg(&u_ptr)
+                .arg(&col_signs0)
+                .arg(&xr_ptr)
+                .arg(&cols_i);
+            unsafe {
+                bp.launch(LaunchConfig {
+                    grid_dim: (prep_grid_x, tokens as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        } else {
+            let mut bp = self.stream.launch_builder(&kset.prep_input);
+            bp.arg(&x_ptr).arg(&col_signs0).arg(&xr_ptr).arg(&cols_i);
+            unsafe {
+                bp.launch(LaunchConfig {
+                    grid_dim: (prep_grid_x, tokens as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+
+        // 2. Launch Tensor-Core GEMM (BN=32 for 17..127, BN=64 for >=128).
+        let (bn, func) = if tokens < 128 {
+            (32usize, &kset.prefill_mma32)
+        } else {
+            (64usize, &kset.prefill_mma64)
+        };
+        let rb0 = rbs[0] as i32;
+        let rb1 = if matrices.len() >= 2 {
+            rbs[1] as i32
+        } else {
+            total_rb as i32
+        };
+        let mut b = self.stream.launch_builder(func);
+        for g in [&tiles, &luts, &row_signs, &ys] {
+            b.arg(&g[0]).arg(&g[1]).arg(&g[2]);
+        }
+        b.arg(&scales[0]).arg(&scales[1]).arg(&scales[2]);
+        b.arg(&rows_arr[0]).arg(&rows_arr[1]).arg(&rows_arr[2]);
+        b.arg(&rb0)
+            .arg(&rb1)
+            .arg(&xr_ptr)
+            .arg(&cols_i)
+            .arg(&tokens_i);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (total_rb as u32, tokens.div_ceil(bn) as u32, 1),
+                block_dim: (512, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(cuda_err)?;
+        Ok(())
+    }
+
+    /// Runs grouped MoE Gate+Up + SwiGLU + Down for large-M prefill (`tokens > 16`),
+    /// consuming `groups` from `group_experts_fast32` (TILE_N=32) with no `MOE_MAX_ASSIGNS` cap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_moe_prefill(
+        &mut self,
+        layer_idx: usize,
+        x_norm: &CudaSlice<f32>,
+        groups: &CudaSlice<i32>,
+        group_slots: u32,
+        y_gate: &mut CudaSlice<f32>,
+        y_up: &mut CudaSlice<f32>,
+        y_down: &mut CudaSlice<f32>,
+        tokens: usize,
+        used: usize,
+    ) -> Result<()> {
+        let total_assigns = tokens * used;
+        let (gu_cols, d_cols, gu_key, d_key) = {
+            let pl = &self.layers[layer_idx];
+            (
+                pl.gate.desc.cols as usize,
+                pl.down.desc.cols as usize,
+                (
+                    pl.gate.desc.pair_bits,
+                    (pl.gate.desc.flags & tensor_flags::SKIP_IN_RHT) != 0,
+                    (pl.gate.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0,
+                ),
+                (
+                    pl.down.desc.pair_bits,
+                    (pl.down.desc.flags & tensor_flags::SKIP_IN_RHT) != 0,
+                    (pl.down.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0,
+                ),
+            )
+        };
+        let xr_needed = (tokens * gu_cols).max(total_assigns * d_cols);
+        let xr_ptr = self.ensure_prefill_xr(xr_needed)?;
+
+        let pl = &self.layers[layer_idx];
+        let gu_kset = &self.kernels[&gu_key];
+        let d_kset = &self.kernels[&d_key];
+
+        // 1. Prep FP16 x_norm [tokens, gu_cols] once for Gate+Up.
+        let x_ptr = x_norm.device_ptr(&self.stream).0;
+        let g_r0 = pl.gate.desc.rows as usize;
+        let u_r1 = pl.up.desc.rows as usize;
+        let g_rs = pl.gate.signs.device_ptr(&self.stream).0;
+        let u_rs = pl.up.signs.device_ptr(&self.stream).0;
+        let g_cs = g_rs + (g_r0 * std::mem::size_of::<f32>()) as u64;
+        let gu_cols_i = gu_cols as i32;
+        {
+            let mut bp = self.stream.launch_builder(&gu_kset.prep_input);
+            bp.arg(&x_ptr).arg(&g_cs).arg(&xr_ptr).arg(&gu_cols_i);
+            unsafe {
+                bp.launch(LaunchConfig {
+                    grid_dim: ((gu_cols / 256).div_ceil(8) as u32, tokens as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+
+        // 2. Launch hyb_moe_mma32_gate_up.
+        let t0 = pl.gate.tiles.device_ptr(&self.stream).0;
+        let t1 = pl.up.tiles.device_ptr(&self.stream).0;
+        let l0 = pl.gate.lut.device_ptr(&self.stream).0;
+        let l1 = pl.up.lut.device_ptr(&self.stream).0;
+        let sc0 = pl
+            .gate
+            .scales
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("MoE gate missing .scales".into()))?
+            .device_ptr(&self.stream)
+            .0;
+        let sc1 = pl
+            .up
+            .scales
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("MoE up missing .scales".into()))?
+            .device_ptr(&self.stream)
+            .0;
+        let yg_ptr = y_gate.device_ptr(&self.stream).0;
+        let yu_ptr = y_up.device_ptr(&self.stream).0;
+        let groups_ptr = groups.device_ptr(&self.stream).0;
+        let (r0_i, r1_i, rb0_i, used_i) = (
+            g_r0 as i32,
+            u_r1 as i32,
+            (g_r0 / 256) as i32,
+            used as i32,
+        );
+        let gu_total_rb = (g_r0 + u_r1) / 256;
+        {
+            let mut b = self.stream.launch_builder(&gu_kset.moe_prefill_gate_up);
+            b.arg(&t0)
+                .arg(&t1)
+                .arg(&l0)
+                .arg(&l1)
+                .arg(&sc0)
+                .arg(&sc1)
+                .arg(&g_rs)
+                .arg(&u_rs)
+                .arg(&yg_ptr)
+                .arg(&yu_ptr)
+                .arg(&r0_i)
+                .arg(&r1_i)
+                .arg(&rb0_i)
+                .arg(&xr_ptr)
+                .arg(&groups_ptr)
+                .arg(&gu_cols_i)
+                .arg(&used_i);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (gu_total_rb as u32, group_slots, 1),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+
+        // 3. Prep FP16 SwiGLU(y_gate, y_up) + col_signs + H_256/16 [total_assigns, d_cols].
+        let d_r0 = pl.down.desc.rows as usize;
+        let d_rs = pl.down.signs.device_ptr(&self.stream).0;
+        let d_cs = d_rs + (d_r0 * std::mem::size_of::<f32>()) as u64;
+        let d_cols_i = d_cols as i32;
+        {
+            let mut bp = self.stream.launch_builder(&d_kset.prep_input_swiglu);
+            bp.arg(&yg_ptr)
+                .arg(&yu_ptr)
+                .arg(&d_cs)
+                .arg(&xr_ptr)
+                .arg(&d_cols_i);
+            unsafe {
+                bp.launch(LaunchConfig {
+                    grid_dim: (
+                        (d_cols / 256).div_ceil(8) as u32,
+                        total_assigns as u32,
+                        1,
+                    ),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+
+        // 4. Launch hyb_moe_mma32_down.
+        let dt0 = pl.down.tiles.device_ptr(&self.stream).0;
+        let dl0 = pl.down.lut.device_ptr(&self.stream).0;
+        let dsc0 = pl
+            .down
+            .scales
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("MoE down missing .scales".into()))?
+            .device_ptr(&self.stream)
+            .0;
+        let yd_ptr = y_down.device_ptr(&self.stream).0;
+        let d_r0_i = d_r0 as i32;
+        {
+            let mut b = self.stream.launch_builder(&d_kset.moe_prefill_down);
+            b.arg(&dt0)
+                .arg(&dl0)
+                .arg(&dsc0)
+                .arg(&d_rs)
+                .arg(&yd_ptr)
+                .arg(&d_r0_i)
+                .arg(&xr_ptr)
+                .arg(&groups_ptr)
+                .arg(&d_cols_i)
+                .arg(&used_i);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: ((d_r0 / 256) as u32, group_slots, 1),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cudarc::nvrtc::compile_ptx_with_opts;
     use crate::qtip::{
         hyb::{HybCodebook, HybQuantizer, decode_hyb_tile_mma_l, swizzle_tile_to_mma},
         incoherence::Incoherence,

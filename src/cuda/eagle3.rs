@@ -4,7 +4,9 @@
 //! `rotary`, `cache_kv`, `attention_fused`, `swiglu`, `residual`, `embedding`, and
 //! `greedy_partials`/`greedy_finish` kernels — zero extra CUDA compilation needed.
 
-use super::{CudaBackend, DeviceTensor, failure, invalid, matvec_grid};
+use super::{
+    CudaBackend, DeviceTensor, attention_chunks, attention_splits, failure, invalid, matvec_grid,
+};
 
 fn vector(n: i32) -> (u32, u32, u32) {
     ((n as u32).div_ceil(256), 1, 1)
@@ -397,8 +399,52 @@ impl CudaBackend {
                 }
                 .map_err(failure)?;
             }
-            let attn_fn = self.functions["attention_warp128"].clone();
-            {
+            let group = (heads / kv_heads) as u32;
+            let use_split_group = count_i >= 512
+                && self.work.attention_partials.is_some()
+                && dim == 128
+                && kv_heads > 0
+                && heads % kv_heads == 0
+                && (2..=8).contains(&group);
+            if use_split_group {
+                let chunks = attention_splits(&self.weights.spec)
+                    .min(attention_chunks(&self.weights.spec)) as i32;
+                let partials = self.work.attention_partials.as_mut().unwrap();
+                let split_fn = self.functions["attention_split_group"].clone();
+                let mut b = self.stream.launch_builder(&split_fn);
+                b.arg(&e.q)
+                    .arg(&e.keys)
+                    .arg(&e.values)
+                    .arg(&mut *partials)
+                    .arg(&dim)
+                    .arg(&heads)
+                    .arg(&kv_heads)
+                    .arg(&count_i);
+                unsafe {
+                    b.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: (kv_heads as u32, chunks as u32, 1),
+                        block_dim: (32 * group, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+                let comb_fn = self.functions["attention_combine_group"].clone();
+                let mut b2 = self.stream.launch_builder(&comb_fn);
+                b2.arg(&*partials)
+                    .arg(&mut e.attn)
+                    .arg(&dim)
+                    .arg(&chunks)
+                    .arg(&count_i);
+                unsafe {
+                    b2.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: (heads as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+            } else {
+                let attn_fn = self.functions["attention_warp128"].clone();
                 let mut b = self.stream.launch_builder(&attn_fn);
                 b.arg(&e.q)
                     .arg(&e.keys)
@@ -1125,8 +1171,62 @@ impl CudaBackend {
                 }
                 .map_err(failure)?;
             }
-            let attn_fn = self.functions["attention_warp128"].clone();
-            {
+            let group = (heads / kv_heads) as u32;
+            let use_split_shared = count_i >= 512
+                && self.work.attention_partials.is_some()
+                && dim == 128
+                && kv_heads > 0
+                && heads % kv_heads == 0
+                && (2..=8).contains(&group);
+            if use_split_shared {
+                let chunks = attention_splits(&self.weights.spec)
+                    .min(attention_chunks(&self.weights.spec)) as i32;
+                let need = n * (heads as usize) * (chunks as usize) * (dim as usize + 2);
+                let partials = self.work.attention_partials.as_mut().unwrap();
+                if partials.len() < need {
+                    *partials = self.stream.alloc_zeros(need).map_err(failure)?;
+                }
+                let prefix_i = start_pos as i32;
+                let n_i = n as i32;
+                let tok_tiles = (n as u32).div_ceil(8);
+                let split_fn = self.functions["attention_split_group_shared"].clone();
+                let mut b = self.stream.launch_builder(&split_fn);
+                b.arg(&e.q)
+                    .arg(&e.keys)
+                    .arg(&e.values)
+                    .arg(&mut *partials)
+                    .arg(&dim)
+                    .arg(&heads)
+                    .arg(&kv_heads)
+                    .arg(&n_i)
+                    .arg(&prefix_i);
+                unsafe {
+                    b.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: (kv_heads as u32, chunks as u32, tok_tiles),
+                        block_dim: (32 * group, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+                let comb_fn = self.functions["attention_combine_group_shared"].clone();
+                let mut b2 = self.stream.launch_builder(&comb_fn);
+                b2.arg(&*partials)
+                    .arg(&mut e.attn)
+                    .arg(&dim)
+                    .arg(&heads)
+                    .arg(&chunks)
+                    .arg(&n_i)
+                    .arg(&prefix_i);
+                unsafe {
+                    b2.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: (heads as u32, 1, n as u32),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+            } else {
+                let attn_fn = self.functions["attention_warp128"].clone();
                 let mut b = self.stream.launch_builder(&attn_fn);
                 b.arg(&e.q)
                     .arg(&e.keys)

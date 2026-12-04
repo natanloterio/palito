@@ -76,6 +76,14 @@ pub(super) const F16_KERNELS: &[(&str, &str)] = &[
         "attention_split_group_batch_graph",
         "attention_split_group_batch_graph_f16",
     ),
+    (
+        "attention_split_group_shared",
+        "attention_split_group_shared_f16",
+    ),
+    (
+        "attention_split_group_shared_graph",
+        "attention_split_group_shared_graph_f16",
+    ),
     ("attention_prefill_flash4", "attention_prefill_flash4_f16"),
     (
         "attention_prefill_flash4_dim",

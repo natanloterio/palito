@@ -994,6 +994,202 @@ extern "C" __global__ void attention_split_group_batch_graph_f16(
 }
 #endif
 
+// Shared-KV batched chain attention for speculative verification (tokens <= 16, no tree mask).
+// Grid = (kv_heads, chunks, ceil(tokens / 8)), block = 32 * group.
+// Loads each K and V row ONCE per tile of up to 8 tokens (8x less KV HBM traffic than
+// attention_split_group_batch at long context) while keeping exact F32 online softmax.
+#define ATTENTION_SHARED_TOK_TILE 8
+
+template<typename KV>
+__device__ __forceinline__ void attention_split_group_shared_impl(
+    const float *q, const KV *keys, const KV *values, float *partial, int dim,
+    int heads, int kv_heads, int tokens, int prefix_len) {
+    int kv_head = blockIdx.x, group = heads / kv_heads;
+    int lane = threadIdx.x % 32, head = kv_head * group + threadIdx.x / 32;
+    int t0 = blockIdx.z * ATTENTION_SHARED_TOK_TILE;
+    int t_cnt = min(ATTENTION_SHARED_TOK_TILE, tokens - t0);
+    if (t_cnt <= 0) return;
+
+    int total_count = prefix_len + tokens;
+    int chunks = gridDim.y;
+    int chunk = attention_chunk(total_count, chunks, ATTENTION_GROUP_GRANULE);
+    int begin = blockIdx.y * chunk;
+    int max_count = prefix_len + t0 + t_cnt;
+    int end = min(max_count, begin + chunk);
+    if (begin >= end) return;
+
+    bool active = 4 * lane < dim;
+    float4 query[ATTENTION_SHARED_TOK_TILE];
+    float4 acc[ATTENTION_SHARED_TOK_TILE];
+    float maximum[ATTENTION_SHARED_TOK_TILE];
+    float total[ATTENTION_SHARED_TOK_TILE];
+    const float neg_inf = -__int_as_float(0x7f800000);
+    #pragma unroll
+    for (int t = 0; t < ATTENTION_SHARED_TOK_TILE; ++t) {
+        if (t < t_cnt) {
+            const float *q_tok = q + ((u64)(t0 + t) * heads + head) * dim;
+            query[t] = active ? *(const float4 *)(q_tok + 4 * lane)
+                              : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        } else {
+            query[t] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        acc[t] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        maximum[t] = neg_inf;
+        total[t] = 0.0f;
+    }
+
+    float scale = sqrtf((float)dim);
+    for (int base = begin; base < end; base += 32) {
+        int n = min(32, end - base);
+        float mine[ATTENTION_SHARED_TOK_TILE];
+        #pragma unroll
+        for (int t = 0; t < ATTENTION_SHARED_TOK_TILE; ++t) mine[t] = neg_inf;
+
+        bool full_prefix = (base + n <= prefix_len);
+        if (full_prefix) {
+            for (int u = 0; u < n; ++u) {
+                float4 kv = active
+                    ? kv_load4(keys, ((u64)(base + u) * kv_heads + kv_head) * dim + 4 * lane)
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                #pragma unroll
+                for (int t = 0; t < ATTENTION_SHARED_TOK_TILE; ++t) {
+                    if (t < t_cnt) {
+                        float sum = warp_sum(query[t].x * kv.x + query[t].y * kv.y
+                                           + query[t].z * kv.z + query[t].w * kv.w);
+                        if (lane == u) mine[t] = sum / scale;
+                    }
+                }
+            }
+        } else {
+            for (int u = 0; u < n; ++u) {
+                float4 kv = active
+                    ? kv_load4(keys, ((u64)(base + u) * kv_heads + kv_head) * dim + 4 * lane)
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                int idx = base + u;
+                #pragma unroll
+                for (int t = 0; t < ATTENTION_SHARED_TOK_TILE; ++t) {
+                    if (t < t_cnt && idx < prefix_len + t0 + t + 1) {
+                        float sum = warp_sum(query[t].x * kv.x + query[t].y * kv.y
+                                           + query[t].z * kv.z + query[t].w * kv.w);
+                        if (lane == u) mine[t] = sum / scale;
+                    }
+                }
+            }
+        }
+
+        float p[ATTENTION_SHARED_TOK_TILE];
+        #pragma unroll
+        for (int t = 0; t < ATTENTION_SHARED_TOK_TILE; ++t) {
+            if (t < t_cnt) {
+                int count_t = prefix_len + t0 + t + 1;
+                if (base < count_t) {
+                    float step = mine[t];
+                    #pragma unroll
+                    for (int offset = 16; offset > 0; offset /= 2)
+                        step = fmaxf(step, __shfl_xor_sync(0xffffffff, step, offset));
+                    float updated = fmaxf(maximum[t], step);
+                    float rescale = expf(maximum[t] - updated);
+                    float pt = (lane < n && base + lane < count_t) ? expf(mine[t] - updated) : 0.0f;
+                    total[t] = total[t] * rescale + warp_sum(pt);
+                    maximum[t] = updated;
+                    acc[t].x *= rescale;
+                    acc[t].y *= rescale;
+                    acc[t].z *= rescale;
+                    acc[t].w *= rescale;
+                    p[t] = pt;
+                } else {
+                    p[t] = 0.0f;
+                }
+            } else {
+                p[t] = 0.0f;
+            }
+        }
+
+        if (full_prefix) {
+            for (int u = 0; u < n; ++u) {
+                float4 vv = active
+                    ? kv_load4(values, ((u64)(base + u) * kv_heads + kv_head) * dim + 4 * lane)
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                #pragma unroll
+                for (int t = 0; t < ATTENTION_SHARED_TOK_TILE; ++t) {
+                    if (t < t_cnt) {
+                        float pj = __shfl_sync(0xffffffff, p[t], u);
+                        acc[t].x = fmaf(pj, vv.x, acc[t].x);
+                        acc[t].y = fmaf(pj, vv.y, acc[t].y);
+                        acc[t].z = fmaf(pj, vv.z, acc[t].z);
+                        acc[t].w = fmaf(pj, vv.w, acc[t].w);
+                    }
+                }
+            }
+        } else {
+            for (int u = 0; u < n; ++u) {
+                float4 vv = active
+                    ? kv_load4(values, ((u64)(base + u) * kv_heads + kv_head) * dim + 4 * lane)
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                int idx = base + u;
+                #pragma unroll
+                for (int t = 0; t < ATTENTION_SHARED_TOK_TILE; ++t) {
+                    if (t < t_cnt && idx < prefix_len + t0 + t + 1) {
+                        float pj = __shfl_sync(0xffffffff, p[t], u);
+                        acc[t].x = fmaf(pj, vv.x, acc[t].x);
+                        acc[t].y = fmaf(pj, vv.y, acc[t].y);
+                        acc[t].z = fmaf(pj, vv.z, acc[t].z);
+                        acc[t].w = fmaf(pj, vv.w, acc[t].w);
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < ATTENTION_SHARED_TOK_TILE; ++t) {
+        if (t < t_cnt && begin < prefix_len + t0 + t + 1) {
+            int tok = t0 + t;
+            float *out = partial + (((u64)tok * heads + head) * chunks + blockIdx.y) * (dim + 2);
+            if (active) {
+                out[4 * lane] = acc[t].x;
+                out[4 * lane + 1] = acc[t].y;
+                out[4 * lane + 2] = acc[t].z;
+                out[4 * lane + 3] = acc[t].w;
+            }
+            if (lane == 0) {
+                out[dim] = maximum[t];
+                out[dim + 1] = total[t];
+            }
+        }
+    }
+}
+
+extern "C" __global__ void attention_split_group_shared(
+    const float *q, const float *keys, const float *values, float *partial, int dim,
+    int heads, int kv_heads, int tokens, int prefix_len) {
+    attention_split_group_shared_impl(q, keys, values, partial, dim, heads, kv_heads, tokens,
+                                      prefix_len);
+}
+
+extern "C" __global__ void attention_split_group_shared_graph(
+    const float *q, const float *keys, const float *values, float *partial, int dim,
+    int heads, int kv_heads, int tokens, const int *control) {
+    attention_split_group_shared_impl(q, keys, values, partial, dim, heads, kv_heads, tokens,
+                                      control[1]);
+}
+
+#ifdef CUDA_KV_F16
+extern "C" __global__ void attention_split_group_shared_f16(
+    const float *q, const kv_f16 *keys, const kv_f16 *values, float *partial, int dim,
+    int heads, int kv_heads, int tokens, int prefix_len) {
+    attention_split_group_shared_impl(q, keys, values, partial, dim, heads, kv_heads, tokens,
+                                      prefix_len);
+}
+
+extern "C" __global__ void attention_split_group_shared_graph_f16(
+    const float *q, const kv_f16 *keys, const kv_f16 *values, float *partial, int dim,
+    int heads, int kv_heads, int tokens, const int *control) {
+    attention_split_group_shared_impl(q, keys, values, partial, dim, heads, kv_heads, tokens,
+                                      control[1]);
+}
+#endif
+
 // Causal prefill attention (flash style) for dim == 128 and GQA groups <= 8:
 // grid = (kv_heads, ceil(tokens / PREFILL_TOKENS)), block = 32 * PREFILL_TOKENS.
 // Warp w owns token blockIdx.y * PREFILL_TOKENS + w and all `group` query heads of
@@ -1162,11 +1358,12 @@ attention_prefill_flash4_dim_f16(const float *q, const kv_f16 *keys, const kv_f1
 __device__ __forceinline__ void attention_combine_wide_impl(const float *partial,
                                                            float *output, int dim,
                                                            int chunks, int count,
-                                                           int granule) {
+                                                           int granule,
+                                                           int chunk_override = 0) {
     __shared__ float weights[1024];
     __shared__ float reduce[8][ATTENTION_KV_DIM];
     __shared__ float denominator;
-    int chunk = attention_chunk(count, chunks, granule);
+    int chunk = (chunk_override > 0) ? chunk_override : attention_chunk(count, chunks, granule);
     int active = (count + chunk - 1) / chunk;
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const float *base = partial + (u64)blockIdx.x * chunks * (dim + 2);
@@ -1260,6 +1457,29 @@ extern "C" __global__ void attention_combine_group_batch_graph(
     const float *p_tok = partial + (u64)tok * heads * chunks * (dim + 2);
     float *out_tok = output + (u64)tok * heads * dim;
     attention_combine_wide_impl(p_tok, out_tok, dim, chunks, count, ATTENTION_GROUP_GRANULE);
+}
+
+extern "C" __global__ void attention_combine_group_shared(
+    const float *partial, float *output, int dim, int heads, int chunks, int tokens,
+    int prefix_len) {
+    int tok = blockIdx.z;
+    int count = prefix_len + tok + 1;
+    int chunk = attention_chunk(prefix_len + tokens, chunks, ATTENTION_GROUP_GRANULE);
+    const float *p_tok = partial + (u64)tok * heads * chunks * (dim + 2);
+    float *out_tok = output + (u64)tok * heads * dim;
+    attention_combine_wide_impl(p_tok, out_tok, dim, chunks, count, ATTENTION_GROUP_GRANULE, chunk);
+}
+
+extern "C" __global__ void attention_combine_group_shared_graph(
+    const float *partial, float *output, int dim, int heads, int chunks, int tokens,
+    const int *control) {
+    int prefix_len = control[1];
+    int tok = blockIdx.z;
+    int count = prefix_len + tok + 1;
+    int chunk = attention_chunk(prefix_len + tokens, chunks, ATTENTION_GROUP_GRANULE);
+    const float *p_tok = partial + (u64)tok * heads * chunks * (dim + 2);
+    float *out_tok = output + (u64)tok * heads * dim;
+    attention_combine_wide_impl(p_tok, out_tok, dim, chunks, count, ATTENTION_GROUP_GRANULE, chunk);
 }
 #endif
 

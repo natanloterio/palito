@@ -15,7 +15,7 @@ use crate::{
     stop,
     tools::{
         TokenRole, ToolCall, ToolEvent, ToolGate, ToolMode, ToolSpec, ToolTokens,
-        call_grammar::call_grammar,
+        call_grammar::call_grammar, gate::starts_with_brace,
     },
 };
 use std::{cell::Cell, rc::Rc};
@@ -201,6 +201,9 @@ impl<B: Backend + ?Sized> Engine<B> {
                         .token_bytes(id)
                         .is_some_and(|b| !b.is_empty() && b.iter().all(u8::is_ascii_whitespace))
                 })
+                .collect(),
+            opens_brace: (0..vocab)
+                .map(|id| self.tokenizer.token_bytes(id).is_some_and(starts_with_brace))
                 .collect(),
         })
     }

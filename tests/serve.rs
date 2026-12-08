@@ -438,3 +438,228 @@ fn response_format_constrains_replies_to_the_schema() {
     let (status, _) = request(&server, "POST", "/v1/chat/completions", Some(bad), None);
     assert_eq!(status, 400);
 }
+
+#[test]
+#[ignore = "requires models/SmolLM2-135M-Instruct-Q4_K_M.gguf"]
+fn serves_universal_openai_tool_calls_sse_and_roundtrip_on_cpu() {
+    let server = start(18097, &[]);
+    let tool = json!({"type": "function", "function": {
+        "name": "get_weather",
+        "description": "Get the current weather for a city",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "maxLength": 20},
+                "unit": {"enum": ["celsius", "fahrenheit"]}
+            },
+            "required": ["city", "unit"],
+            "additionalProperties": false
+        }
+    }});
+
+    // Turn 1 (non-streaming, required):
+    let req1 = json!({
+        "messages": [{"role": "user", "content": "What is the weather in Tokyo in celsius?"}],
+        "tools": [tool],
+        "tool_choice": "required",
+        "max_tokens": 80
+    });
+    let (status, body) = request(&server, "POST", "/v1/chat/completions", Some(req1.clone()), None);
+    assert_eq!(status, 200, "{body}");
+    let reply1: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply1["choices"][0]["finish_reason"], "tool_calls", "{body}");
+    let tc = &reply1["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(tc["function"]["name"], "get_weather");
+    let args: Value = serde_json::from_str(tc["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert!(args["city"].is_string() && args["unit"].is_string(), "{args}");
+
+    // Turn 1 (SSE streaming, named tool_choice):
+    let mut stream_req = req1.clone();
+    stream_req["stream"] = json!(true);
+    stream_req["tool_choice"] = json!({"type": "function", "function": {"name": "get_weather"}});
+    let (status, raw) = request(&server, "POST", "/v1/chat/completions", Some(stream_req), None);
+    assert_eq!(status, 200);
+    let events: Vec<Value> = chunked_body(&raw)
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|d| *d != "[DONE]")
+        .map(|d| serde_json::from_str(d).unwrap())
+        .collect();
+    let streamed_args: String = events
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"].as_str())
+        .collect();
+    assert_eq!(streamed_args, tc["function"]["arguments"].as_str().unwrap());
+    assert!(events.iter().any(|c| c["choices"][0]["finish_reason"] == "tool_calls"));
+
+    // Turn 2 (multi-turn role: "tool" roundtrip with tool_choice: "none"):
+    let req2 = json!({
+        "messages": [
+            {"role": "system", "content": "Answer concisely."},
+            {"role": "user", "content": "What is the weather in Tokyo in celsius?"},
+            reply1["choices"][0]["message"],
+            {"role": "tool", "tool_call_id": tc["id"], "content": "{\"temperature\": 18, \"unit\": \"celsius\"}"}
+        ],
+        "tools": [tool],
+        "tool_choice": "none",
+        "max_tokens": 32
+    });
+    let (status, body2) = request(&server, "POST", "/v1/chat/completions", Some(req2), None);
+    assert_eq!(status, 200, "{body2}");
+    let reply2: Value = serde_json::from_str(&body2).unwrap();
+    let final_text = reply2["choices"][0]["message"]["content"].as_str().unwrap();
+    assert!(!final_text.is_empty() && !final_text.contains("<tool_call>"), "{final_text}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires GPU and models/compat-llama31-8b/llama-3.1-8b.palito"]
+fn llama31_palito_serves_tools_sse_roundtrip_and_parallel_slots() {
+    let model = concat!(env!("CARGO_MANIFEST_DIR"), "/models/compat-llama31-8b/llama-3.1-8b.palito");
+    if !std::path::Path::new(model).exists() {
+        return;
+    }
+    let server = launch(18479, &["--backend", "cuda", "--context", "8192", "--model", model], &["--parallel", "2"]);
+    let tool = json!({"type": "function", "function": {
+        "name": "get_weather",
+        "description": "Get the current weather in a given city",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string"},
+                "unit": {"enum": ["celsius", "fahrenheit"]}
+            },
+            "required": ["city", "unit"],
+            "additionalProperties": false
+        }
+    }});
+
+    // Turn 1 in auto mode on -np 2 SlotEngine:
+    let req1 = json!({
+        "messages": [{"role": "user", "content": "What is the weather in Tokyo in celsius?"}],
+        "tools": [tool],
+        "tool_choice": "auto",
+        "max_tokens": 96
+    });
+    let (status, body) = request(&server, "POST", "/v1/chat/completions", Some(req1.clone()), None);
+    assert_eq!(status, 200, "{body}");
+    let reply1: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply1["choices"][0]["finish_reason"], "tool_calls", "{body}");
+    let tc = &reply1["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(tc["function"]["name"], "get_weather");
+    let args: Value = serde_json::from_str(tc["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args["city"], "Tokyo");
+    assert_eq!(args["unit"], "celsius");
+
+    // SSE stream parity on Llama 3.1 .palito:
+    let mut sse_req = req1.clone();
+    sse_req["stream"] = json!(true);
+    let (status, raw) = request(&server, "POST", "/v1/chat/completions", Some(sse_req), None);
+    assert_eq!(status, 200);
+    let events: Vec<Value> = chunked_body(&raw)
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|d| *d != "[DONE]")
+        .map(|d| serde_json::from_str(d).unwrap())
+        .collect();
+    let streamed_args: String = events
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"].as_str())
+        .collect();
+    assert_eq!(streamed_args, tc["function"]["arguments"].as_str().unwrap());
+    assert!(events.iter().any(|c| c["choices"][0]["finish_reason"] == "tool_calls"));
+
+    // Turn 2 with role: "tool" result -> natural language answer:
+    let req2 = json!({
+        "messages": [
+            {"role": "user", "content": "What is the weather in Tokyo in celsius?"},
+            reply1["choices"][0]["message"],
+            {"role": "tool", "tool_call_id": tc["id"], "content": "{\"temperature\": 18, \"unit\": \"celsius\", \"condition\": \"sunny\"}"}
+        ],
+        "tools": [tool],
+        "tool_choice": "auto",
+        "max_tokens": 96
+    });
+    let (status, body2) = request(&server, "POST", "/v1/chat/completions", Some(req2), None);
+    assert_eq!(status, 200, "{body2}");
+    let reply2: Value = serde_json::from_str(&body2).unwrap();
+    assert_eq!(reply2["choices"][0]["finish_reason"], "stop", "{body2}");
+    let answer = reply2["choices"][0]["message"]["content"].as_str().unwrap();
+    assert!(answer.contains("18") && answer.to_lowercase().contains("tokyo"), "{answer}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires GPU and models/compat-gemma3/gemma-3-270m-it-Q8_0.gguf"]
+fn gemma3_serves_tools_sse_and_roundtrip() {
+    let model = concat!(env!("CARGO_MANIFEST_DIR"), "/models/compat-gemma3/gemma-3-270m-it-Q8_0.gguf");
+    if !std::path::Path::new(model).exists() {
+        return;
+    }
+    let server = launch(18480, &["--backend", "cuda", "--context", "2048", "--model", model], &[]);
+    let tool = json!({"type": "function", "function": {
+        "name": "get_weather",
+        "description": "Get the current weather in a city",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "maxLength": 20},
+                "unit": {"enum": ["celsius", "fahrenheit"]}
+            },
+            "required": ["city", "unit"],
+            "additionalProperties": false
+        }
+    }});
+
+    let req1 = json!({
+        "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "What is the weather in Tokyo in celsius?"}
+        ],
+        "tools": [tool],
+        "tool_choice": "required",
+        "max_tokens": 80
+    });
+    let (status, body) = request(&server, "POST", "/v1/chat/completions", Some(req1.clone()), None);
+    assert_eq!(status, 200, "{body}");
+    let reply1: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply1["choices"][0]["finish_reason"], "tool_calls", "{body}");
+    let tc = &reply1["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(tc["function"]["name"], "get_weather");
+    let args: Value = serde_json::from_str(tc["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert!(args["city"].is_string() && args["unit"].is_string(), "{args}");
+
+    let mut sse_req = req1.clone();
+    sse_req["stream"] = json!(true);
+    let (status, raw) = request(&server, "POST", "/v1/chat/completions", Some(sse_req), None);
+    assert_eq!(status, 200);
+    let events: Vec<Value> = chunked_body(&raw)
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|d| *d != "[DONE]")
+        .map(|d| serde_json::from_str(d).unwrap())
+        .collect();
+    let streamed_args: String = events
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"].as_str())
+        .collect();
+    assert_eq!(streamed_args, tc["function"]["arguments"].as_str().unwrap());
+    assert!(events.iter().any(|c| c["choices"][0]["finish_reason"] == "tool_calls"));
+
+    let req2 = json!({
+        "messages": [
+            {"role": "system", "content": "Summarize the weather result in one sentence."},
+            {"role": "user", "content": "What is the weather in Tokyo in celsius?"},
+            reply1["choices"][0]["message"],
+            {"role": "tool", "tool_call_id": tc["id"], "content": "The weather in Tokyo is 18 degrees celsius and sunny."}
+        ],
+        "tools": [tool],
+        "tool_choice": "auto",
+        "max_tokens": 48
+    });
+    let (status, body2) = request(&server, "POST", "/v1/chat/completions", Some(req2), None);
+    assert_eq!(status, 200, "{body2}");
+    let reply2: Value = serde_json::from_str(&body2).unwrap();
+    let answer = reply2["choices"][0]["message"]["content"].as_str().unwrap();
+    assert!(!answer.is_empty() && !answer.contains("<tool_call>"), "{answer}");
+}

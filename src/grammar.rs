@@ -268,29 +268,52 @@ impl Constraint {
         Ok(token)
     }
 
-    /// Like `sample` for the body of a tool call: once the JSON is complete,
-    /// `close` is allowed and the end of generation is not. Returns the token
-    /// and whether it closed the call.
+    /// Like `sample` for the body of a tool call: when `close` is `Some(id)`,
+    /// once the JSON is complete `close` is allowed and the end of generation
+    /// is not; when `close` is `None`, any end-of-generation token closes the
+    /// call once complete. Returns the token and whether it closed the call.
     pub(crate) fn sample_call(
         &mut self,
         logits: &[f32],
-        close: i32,
+        close: Option<i32>,
         pick: &mut dyn FnMut(&[f32]) -> Result<i32>,
     ) -> Result<(i32, bool)> {
         self.mask_logits(logits)?;
         let complete = self.is_complete();
-        if complete {
+        if let (true, Some(close)) = (complete, close) {
             self.swap_end_for(close, logits);
         }
         let mut token = pick(&self.masked)?;
         if !self.allowed(token) {
             token = self.best_allowed()?;
         }
-        if complete && token == close {
-            return Ok((token, true));
+        match close {
+            Some(close) if complete && token == close => return Ok((token, true)),
+            None if self.eog.contains(&(token as u32)) => return Ok((token, true)),
+            _ => {}
         }
         self.accept(token)?;
         Ok((token, false))
+    }
+
+    /// Mask of tokens valid as the very first token of this grammar.
+    pub(crate) fn initial_allowed(&mut self, vocab_len: usize) -> Result<Vec<bool>> {
+        let vob = self
+            .matcher
+            .compute_mask_or_eos()
+            .map_err(|error| Error::Backend(format!("grammar mask: {error}")))?;
+        let mut out = vec![false; vocab_len];
+        vob.iter_set_entries(|index| {
+            if let Some(slot) = out.get_mut(index) {
+                *slot = true;
+            }
+        });
+        Ok(out)
+    }
+
+    /// Advances a fresh grammar past `token` when a call opened directly on it.
+    pub(crate) fn consume_initial(&mut self, token: i32) -> Result<()> {
+        self.accept(token)
     }
 
     fn swap_end_for(&mut self, close: i32, logits: &[f32]) {

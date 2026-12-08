@@ -1,4 +1,5 @@
-//! Chat with tool calling. Separate from `Engine::generate`, so requests
+//! Chat with tool calling across Qwen, Llama 3.x, Mistral, and universal
+//! prompt-injected chat models. Separate from `Engine::generate`, so requests
 //! without tools keep their decode path.
 
 use super::{
@@ -9,19 +10,22 @@ use super::{
 use crate::{
     Error, GenerationMode, Result,
     backend::Backend,
-    chat::{Message, ToolFormat},
+    chat::{Message, ToolDialect, ToolFormat},
     grammar::{Constraint, LogitConstraint},
     sampling::Sampler,
     stop,
     tools::{
         TokenRole, ToolCall, ToolEvent, ToolGate, ToolMode, ToolSpec, ToolTokens,
-        call_grammar::call_grammar, gate::starts_with_brace,
+        call_grammar::{CallGrammarShape, call_grammar_for},
+        gate::starts_with_brace,
     },
 };
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 const CALL_OPEN: &str = "<tool_call>";
 const CALL_CLOSE: &str = "</tool_call>";
+const LLAMA_PYTHON_TAG: &str = "<|python_tag|>";
+const MISTRAL_TOOL_CALLS: &str = "[TOOL_CALLS]";
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 
@@ -30,6 +34,17 @@ pub struct ToolCompletion {
     /// `text` holds the reply without tool call markup.
     pub completion: Completion,
     pub calls: Vec<ToolCall>,
+}
+
+/// Cached vocabulary tables for tool-call gating on this engine.
+#[derive(Clone)]
+pub(super) struct ToolVocab {
+    pub tokens: ToolTokens,
+    pub xml_open: Option<i32>,
+    pub xml_close: Option<i32>,
+    pub llama_open: Option<i32>,
+    pub mistral_open: Option<i32>,
+    pub pieces: Option<Arc<[Option<Box<[u8]>>]>>,
 }
 
 /// Publishes each token's role to the token callback, which runs while the
@@ -59,16 +74,28 @@ pub(super) struct ToolRequest {
     pub sampler: Sampler,
     pub gate: RoleGate,
     pub role: Rc<Cell<TokenRole>>,
+    pub watch_xml_open: bool,
     pub applies_stops: bool,
 }
 
 impl<B: Backend + ?Sized> Engine<B> {
     /// The model's tool call format, when Palito can generate it.
     pub fn tool_format(&self) -> Option<ToolFormat> {
+        if self.eog.is_empty() {
+            return None;
+        }
         let format = self.template.as_ref()?.tool_format()?;
-        self.single_token(CALL_OPEN)?;
-        self.single_token(CALL_CLOSE)?;
-        Some(format)
+        let resolved = match format.dialect {
+            ToolDialect::QwenXmlJson => format,
+            ToolDialect::LlamaPythonTag if self.single_token(LLAMA_PYTHON_TAG).is_some() => format,
+            ToolDialect::MistralToolCalls if self.single_token(MISTRAL_TOOL_CALLS).is_some() => {
+                format
+            }
+            ToolDialect::LlamaPythonTag
+            | ToolDialect::MistralToolCalls
+            | ToolDialect::UniversalPrompt => ToolFormat::universal(),
+        };
+        Some(resolved)
     }
 
     pub fn supports_tools(&self) -> bool {
@@ -85,7 +112,10 @@ impl<B: Backend + ?Sized> Engine<B> {
         let template = self.template.as_ref().ok_or_else(|| {
             Error::Invalid("model has no chat template; use plain completion".into())
         })?;
-        template.render_tools(messages, spec.template_tools(), enable_thinking)
+        let dialect = self
+            .tool_format()
+            .map_or(ToolDialect::UniversalPrompt, |f| f.dialect);
+        template.render_tools_for(dialect, messages, spec.template_tools(), enable_thinking)
     }
 
     /// Generates an assistant reply that may call the tools in `spec`.
@@ -97,11 +127,19 @@ impl<B: Backend + ?Sized> Engine<B> {
         options: &GenerationOptions,
         on_event: impl FnMut(ToolEvent) -> bool,
     ) -> Result<ToolCompletion> {
-        let ToolRequest { tokens, budget, room, mut sampler, mut gate, role, applies_stops } =
-            self.tool_request(messages, spec, options)?;
+        let ToolRequest {
+            tokens,
+            budget,
+            room,
+            mut sampler,
+            mut gate,
+            role,
+            watch_xml_open,
+            applies_stops,
+        } = self.tool_request(messages, spec, options)?;
         let plan = self.reply_plan(tokens.len(), budget, room);
         let stops = applies_stops.then_some(options.stop.as_slice());
-        let mut output = ToolOutput::new(plan, role, stops, on_event);
+        let mut output = ToolOutput::new(plan, role, watch_xml_open, stops, on_event);
         let result = self.executor.generate_constrained(
             &tokens,
             budget,
@@ -131,17 +169,30 @@ impl<B: Backend + ?Sized> Engine<B> {
             return Err(Error::Invalid("tools cannot be combined with JSON output".into()));
         }
         stop::validate(&options.stop)?;
+        let format = self.tool_format().ok_or_else(|| {
+            Error::Invalid("model has no chat template or EOG token for tool calling".into())
+        })?;
         let sampler = Sampler::new(options.sampling.clone())?;
         let prompt = self.render_chat_tools(messages, spec, options.enable_thinking)?;
         let tokens = self.executor.tokenize(&prompt)?;
         let (budget, room) = self.reply_budget(tokens.len(), options.max_tokens)?;
         let role = Rc::new(Cell::new(TokenRole::Text));
-        let gate = RoleGate { gate: self.tool_gate(spec, &prompt)?, role: role.clone() };
+        let (gate, watch_xml_open) = self.tool_gate(spec, &prompt, format)?;
+        let gate = RoleGate { gate, role: role.clone() };
         for warning in &spec.warnings {
             eprintln!("warning: {warning}");
         }
         let applies_stops = matches!(spec.mode, ToolMode::Auto | ToolMode::Forbidden);
-        Ok(ToolRequest { tokens, budget, room, sampler, gate, role, applies_stops })
+        Ok(ToolRequest {
+            tokens,
+            budget,
+            room,
+            sampler,
+            gate,
+            role,
+            watch_xml_open,
+            applies_stops,
+        })
     }
 
     fn reply_budget(&self, prompt: usize, max_tokens: Option<u32>) -> Result<(u32, u32)> {
@@ -159,53 +210,162 @@ impl<B: Backend + ?Sized> Engine<B> {
         Ok((budget, room))
     }
 
-    fn tool_gate(&mut self, spec: &ToolSpec, prompt: &str) -> Result<ToolGate> {
-        let tokens = self.tool_tokens()?;
-        let call = self.call_constraint(spec)?;
+    fn tool_gate(
+        &mut self,
+        spec: &ToolSpec,
+        prompt: &str,
+        format: ToolFormat,
+    ) -> Result<(ToolGate, bool)> {
         let opens_reasoning = prompt.trim_end().ends_with(THINK_OPEN);
-        Ok(ToolGate::new(tokens, call, spec.mode.clone(), spec.parallel, opens_reasoning))
+        let vocab = self.tool_vocab()?;
+        match format.dialect {
+            ToolDialect::LlamaPythonTag => {
+                let open = vocab.llama_open.ok_or_else(|| {
+                    Error::Invalid("model has no single <|python_tag|> token".into())
+                })?;
+                let shape = CallGrammarShape::Single {
+                    parameters_key: format.parameters_key,
+                };
+                let call = self.call_constraint(spec, shape)?;
+                let gate = ToolGate::new_open_to_eog(
+                    vocab.tokens,
+                    open,
+                    call,
+                    spec.mode.clone(),
+                    opens_reasoning,
+                    true,
+                )?;
+                Ok((gate, false))
+            }
+            ToolDialect::MistralToolCalls => {
+                let open = vocab.mistral_open.ok_or_else(|| {
+                    Error::Invalid("model has no single [TOOL_CALLS] token".into())
+                })?;
+                let shape = CallGrammarShape::JsonArray {
+                    parallel: spec.parallel,
+                    parameters_key: format.parameters_key,
+                };
+                let call = self.call_constraint(spec, shape)?;
+                let gate = ToolGate::new_open_to_eog(
+                    vocab.tokens,
+                    open,
+                    call,
+                    spec.mode.clone(),
+                    opens_reasoning,
+                    false,
+                )?;
+                Ok((gate, false))
+            }
+            ToolDialect::QwenXmlJson | ToolDialect::UniversalPrompt => {
+                if let (Some(open), Some(close)) = (vocab.xml_open, vocab.xml_close) {
+                    let mut tokens = vocab.tokens;
+                    tokens.call_open = open;
+                    tokens.call_close = close;
+                    let shape = CallGrammarShape::Single {
+                        parameters_key: format.parameters_key,
+                    };
+                    let call = self.call_constraint(spec, shape)?;
+                    let gate = ToolGate::new(
+                        tokens,
+                        call,
+                        spec.mode.clone(),
+                        spec.parallel,
+                        opens_reasoning,
+                    );
+                    return Ok((gate, false));
+                }
+                let pieces = self.tool_pieces()?;
+                let shape = CallGrammarShape::TaggedXml {
+                    open_already_emitted: spec.mode == ToolMode::Auto,
+                };
+                let call = self.call_constraint(spec, shape)?;
+                let watch_xml_open = spec.mode == ToolMode::Auto;
+                let gate = ToolGate::new_multi_token_xml(
+                    vocab.tokens,
+                    pieces,
+                    call,
+                    spec.mode.clone(),
+                    opens_reasoning,
+                )?;
+                Ok((gate, watch_xml_open))
+            }
+        }
     }
 
-    fn call_constraint(&mut self, spec: &ToolSpec) -> Result<Option<Constraint>> {
+    fn call_constraint(
+        &mut self,
+        spec: &ToolSpec,
+        shape: CallGrammarShape,
+    ) -> Result<Option<Constraint>> {
         if spec.mode == ToolMode::Forbidden {
             return Ok(None);
         }
-        let grammar = call_grammar(&spec.defs, &spec.mode);
+        let grammar = call_grammar_for(&spec.defs, &spec.mode, shape);
         self.json_decoder()?.lark_constraint(&grammar).map(Some)
     }
 
-    fn tool_tokens(&mut self) -> Result<ToolTokens> {
-        if self.tool_tokens.is_none() {
-            self.tool_tokens = Some(self.find_tool_tokens()?);
+    fn tool_vocab(&mut self) -> Result<ToolVocab> {
+        if self.tool_vocab.is_none() {
+            self.tool_vocab = Some(self.find_tool_vocab());
         }
-        self.tool_tokens
+        self.tool_vocab
             .clone()
-            .ok_or_else(|| Error::Backend("tool tokens missing".into()))
+            .ok_or_else(|| Error::Backend("tool vocabulary missing".into()))
     }
 
-    fn find_tool_tokens(&self) -> Result<ToolTokens> {
-        let required = |text: &str| {
-            self.single_token(text)
-                .ok_or_else(|| Error::Invalid(format!("model has no single {text} token")))
-        };
+    fn tool_pieces(&mut self) -> Result<Arc<[Option<Box<[u8]>>]>> {
         let vocab = self.executor.info().vocab_tokens as usize;
-        Ok(ToolTokens {
-            call_open: required(CALL_OPEN)?,
-            call_close: required(CALL_CLOSE)?,
-            think_open: self.single_token(THINK_OPEN),
-            think_close: self.single_token(THINK_CLOSE),
-            eog: (0..vocab as i32).filter(|&id| self.executor.is_eog(id)).collect(),
-            whitespace: (0..vocab)
-                .map(|id| {
-                    self.tokenizer
-                        .token_bytes(id)
-                        .is_some_and(|b| !b.is_empty() && b.iter().all(u8::is_ascii_whitespace))
-                })
-                .collect(),
-            opens_brace: (0..vocab)
-                .map(|id| self.tokenizer.token_bytes(id).is_some_and(starts_with_brace))
-                .collect(),
-        })
+        if self.tool_vocab.is_none() {
+            self.tool_vocab = Some(self.find_tool_vocab());
+        }
+        let pieces: Arc<[Option<Box<[u8]>>]> = match self
+            .tool_vocab
+            .as_ref()
+            .and_then(|entry| entry.pieces.clone())
+        {
+            Some(pieces) => pieces,
+            None => {
+                let built: Arc<[Option<Box<[u8]>>]> = (0..vocab)
+                    .map(|id| self.tokenizer.token_bytes(id).map(Box::from))
+                    .collect::<Vec<_>>()
+                    .into();
+                if let Some(entry) = self.tool_vocab.as_mut() {
+                    entry.pieces = Some(built.clone());
+                }
+                built
+            }
+        };
+        Ok(pieces)
+    }
+
+    fn find_tool_vocab(&self) -> ToolVocab {
+        let vocab = self.executor.info().vocab_tokens as usize;
+        let xml_open = self.single_token(CALL_OPEN);
+        let xml_close = self.single_token(CALL_CLOSE);
+        ToolVocab {
+            tokens: ToolTokens {
+                call_open: xml_open.unwrap_or(-1),
+                call_close: xml_close.unwrap_or(-1),
+                think_open: self.single_token(THINK_OPEN),
+                think_close: self.single_token(THINK_CLOSE),
+                eog: self.eog.to_vec(),
+                whitespace: (0..vocab)
+                    .map(|id| {
+                        self.tokenizer
+                            .token_bytes(id)
+                            .is_some_and(|b| !b.is_empty() && b.iter().all(u8::is_ascii_whitespace))
+                    })
+                    .collect(),
+                opens_brace: (0..vocab)
+                    .map(|id| self.tokenizer.token_bytes(id).is_some_and(starts_with_brace))
+                    .collect(),
+            },
+            xml_open,
+            xml_close,
+            llama_open: self.single_token(LLAMA_PYTHON_TAG),
+            mistral_open: self.single_token(MISTRAL_TOOL_CALLS),
+            pieces: None,
+        }
     }
 
     /// The ID of `text` when it is one vocabulary token (BOS/EOS aside).

@@ -654,9 +654,16 @@ impl CpuBackend {
             };
             if let Some(plt1) = plt1 {
                 let pl = &plt1.layers[layer_idx];
-                plt1.matmul(&pl.q, attn_input, count, &mut w.query[..count * q_width]);
-                plt1.matmul(&pl.k, attn_input, count, &mut w.key[..count * kv_width]);
-                plt1.matmul(&pl.v, attn_input, count, &mut w.value[..count * kv_width]);
+                plt1.matmul_qkv(
+                    &pl.q,
+                    &pl.k,
+                    &pl.v,
+                    attn_input,
+                    count,
+                    &mut w.query[..count * q_width],
+                    &mut w.key[..count * kv_width],
+                    &mut w.value[..count * kv_width],
+                );
             } else {
                 layer.query.multiply(
                     attn_input,
@@ -844,18 +851,13 @@ impl CpuBackend {
                         let out_tok = &mut w.projected[t * width..(t + 1) * width];
                         out_tok.fill(0.0);
                         for (expert, probability) in selected {
-                            plt1.matmul_moe_expert(
+                            plt1.matmul_moe_gate_up(
                                 &pl.gate,
-                                expert,
-                                x_tok,
-                                1,
-                                &mut w.gate[..hidden],
-                            );
-                            plt1.matmul_moe_expert(
                                 &pl.up,
                                 expert,
                                 x_tok,
                                 1,
+                                &mut w.gate[..hidden],
                                 &mut w.up[..hidden],
                             );
                             for (g, u) in w.gate.iter_mut().zip(&w.up).take(hidden) {
@@ -874,15 +876,44 @@ impl CpuBackend {
                         }
                     }
                 } else {
-                    plt1.matmul(&pl.gate, ffn_input, count, &mut w.gate[..count * hidden]);
-                    plt1.matmul(&pl.up, ffn_input, count, &mut w.up[..count * hidden]);
+                    plt1.matmul_gate_up(
+                        &pl.gate,
+                        &pl.up,
+                        ffn_input,
+                        count,
+                        &mut w.gate[..count * hidden],
+                        &mut w.up[..count * hidden],
+                    );
                     if self.gemma.is_some() {
-                        for (g, u) in w.gate.iter_mut().zip(&w.up).take(count * hidden) {
-                            let gelu = 0.5
-                                * *g
-                                * (1.0 + (0.797_884_6 * *g * (1.0 + 0.044715 * *g * *g)).tanh());
-                            *g = gelu * u;
+                        if count >= 4 {
+                            w.gate[..count * hidden]
+                                .par_chunks_mut(4096)
+                                .zip(w.up[..count * hidden].par_chunks(4096))
+                                .for_each(|(gc, uc)| {
+                                    for (g, &u) in gc.iter_mut().zip(uc) {
+                                        let gelu = 0.5
+                                            * *g
+                                            * (1.0 + (0.797_884_6 * *g * (1.0 + 0.044715 * *g * *g)).tanh());
+                                        *g = gelu * u;
+                                    }
+                                });
+                        } else {
+                            for (g, u) in w.gate.iter_mut().zip(&w.up).take(count * hidden) {
+                                let gelu = 0.5
+                                    * *g
+                                    * (1.0 + (0.797_884_6 * *g * (1.0 + 0.044715 * *g * *g)).tanh());
+                                *g = gelu * u;
+                            }
                         }
+                    } else if count >= 4 {
+                        w.gate[..count * hidden]
+                            .par_chunks_mut(4096)
+                            .zip(w.up[..count * hidden].par_chunks(4096))
+                            .for_each(|(gc, uc)| {
+                                for (g, &u) in gc.iter_mut().zip(uc) {
+                                    *g = *g / (1.0 + (-*g).exp()) * u;
+                                }
+                            });
                     } else {
                         for (g, u) in w.gate.iter_mut().zip(&w.up).take(count * hidden) {
                             *g = *g / (1.0 + (-*g).exp()) * u;

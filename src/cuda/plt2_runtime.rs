@@ -329,6 +329,7 @@ plt2_qk_norm_rope_k(
     int head_dim,
     int rotary_dim,
     int has_qk_norm,
+    int rope_neox,
     float rms_eps,
     float rope_theta
 ) {
@@ -379,10 +380,17 @@ plt2_qk_norm_rope_k(
         float angle = (float)abs_pos * freq;
         float cs = cosf(angle);
         float sn = sinf(angle);
-        float x0 = s_vec[i];
-        float x1 = s_vec[i + half_rot];
-        vec[i]            = x0 * cs - x1 * sn;
-        vec[i + half_rot] = x0 * sn + x1 * cs;
+        if (rope_neox) {
+            float x0 = s_vec[i];
+            float x1 = s_vec[i + half_rot];
+            vec[i]            = x0 * cs - x1 * sn;
+            vec[i + half_rot] = x0 * sn + x1 * cs;
+        } else {
+            float x0 = s_vec[2 * i];
+            float x1 = s_vec[2 * i + 1];
+            vec[2 * i]     = x0 * cs - x1 * sn;
+            vec[2 * i + 1] = x0 * sn + x1 * cs;
+        }
     }
     for (int d = rotary_dim + tid; d < head_dim; d += 128) {
         vec[d] = s_vec[d];
@@ -2069,6 +2077,7 @@ pub struct CudaPlt2Runtime {
     vocab_size: usize,
     rms_eps: f32,
     rope_theta: f32,
+    rope_neox: i32,
     nvfp4_rt: CudaNvFp4Runtime,
     kernels: Plt2Kernels,
     token_embd_f16: CudaSlice<u16>,
@@ -2724,6 +2733,8 @@ impl CudaPlt2Runtime {
         let final_norm = stream.clone_htod(&model.final_norm).map_err(failure)?;
         let lm_head = nvfp4_rt.upload_lm_head_two_stage(&model.lm_head)?;
 
+        let rope_neox = i32::from(!model.ir.arch_family.ends_with("-norm"));
+
         Ok(Self {
             ctx,
             stream,
@@ -2733,6 +2744,7 @@ impl CudaPlt2Runtime {
             vocab_size: model.vocab_size,
             rms_eps: model.rms_eps,
             rope_theta: model.rope_theta,
+            rope_neox,
             nvfp4_rt,
             kernels,
             token_embd_f16,
@@ -3591,6 +3603,7 @@ impl CudaPlt2Runtime {
                             .arg(&h_dim_i)
                             .arg(&r_dim_i)
                             .arg(&has_qkn)
+                            .arg(&self.rope_neox)
                             .arg(&self.rms_eps)
                             .arg(&self.rope_theta);
                         unsafe {
@@ -4325,6 +4338,7 @@ impl CudaPlt2Runtime {
                             .arg(&h_dim_i)
                             .arg(&r_dim_i)
                             .arg(&has_qkn)
+                            .arg(&self.rope_neox)
                             .arg(&self.rms_eps)
                             .arg(&self.rope_theta);
                         unsafe {
@@ -4512,6 +4526,461 @@ impl CudaPlt2Runtime {
 
         Ok(())
     }
+}
+
+// =============================================================================
+// `.palito v2` (`PALITO2\0`) File Loader + `Backend` / `SlotBackend` Adapter
+// =============================================================================
+
+impl Plt2ModelHost {
+    /// Loads a self-contained `.palito v2` (`PALITO2\0`) bundle produced by
+    /// `palito convert --codec nvfp4` (embedding `BaseGguf` + `LayerGraphIr` +
+    /// `NvFp4Blk16` / `RouterFp16` / `LmHeadTwoStage` slabs).
+    pub(crate) fn from_palito_file(path: &Path) -> Result<(Self, crate::gguf::Gguf, u64)> {
+        use crate::plt1::{Codec, Plt1Index, TensorDesc};
+        use crate::plt2::Plt2Sections;
+        use std::{
+            collections::HashMap,
+            fs::File,
+            io::{Read, Seek, SeekFrom},
+        };
+
+        let file_bytes = std::fs::metadata(path)?.len();
+        let mut f = File::open(path)?;
+        let idx = Plt1Index::read_from(&mut f)?;
+        let ir = Plt2Sections::read_layer_graph(&idx, &mut f)?.ok_or_else(|| {
+            Error::Invalid(format!(
+                "PLT2 bundle {} is missing SectionKind::LayerGraphIr",
+                path.display()
+            ))
+        })?;
+
+        let mut gguf = crate::gguf::Gguf::open(path, false)?;
+        let arch = gguf.text("general.architecture").unwrap_or("llama").to_owned();
+        let rms_eps = gguf
+            .float(&format!("{arch}.attention.layer_norm_rms_epsilon"))
+            .unwrap_or(1e-5);
+        let rope_theta = gguf
+            .float(&format!("{arch}.rope.freq_base"))
+            .unwrap_or(10_000.0);
+
+        let d_model = idx.header.d_model as usize;
+        let vocab_size = idx.header.vocab_size as usize;
+
+        let emb_t = gguf.tensor("token_embd.weight", &[d_model, vocab_size])?;
+        let mut token_embd_f16 = Vec::with_capacity(vocab_size * d_model);
+        let mut row_buf = vec![0.0f32; d_model];
+        for tok in 0..vocab_size {
+            emb_t.row(tok, &mut row_buf);
+            for &v in &row_buf {
+                token_embd_f16.push(half::f16::from_f32(v).to_bits());
+            }
+        }
+
+        fn read_gguf_vec(gguf: &mut crate::gguf::Gguf, name: &str, len: usize) -> Result<Vec<f32>> {
+            let t = gguf.tensor(name, &[len])?;
+            let mut out = vec![0.0f32; len];
+            t.row(0, &mut out);
+            Ok(out)
+        }
+        let final_norm = read_gguf_vec(&mut gguf, "output_norm.weight", d_model)?;
+
+        let desc_map: HashMap<&str, &TensorDesc> =
+            idx.tensors.iter().map(|d| (d.name.as_str(), d)).collect();
+        let read_raw = |f_ref: &mut File, name: &str| -> Result<(&TensorDesc, Vec<u8>)> {
+            let desc = desc_map
+                .get(name)
+                .copied()
+                .ok_or_else(|| Error::Invalid(format!("missing PLT2 tensor {name}")))?;
+            f_ref.seek(SeekFrom::Start(desc.data_offset))?;
+            let mut buf = vec![0u8; desc.data_size as usize];
+            f_ref.read_exact(&mut buf)?;
+            Ok((desc, buf))
+        };
+
+        let mut layers = Vec::with_capacity(ir.layers.len());
+        for l_desc in &ir.layers {
+            let l = l_desc.layer_idx;
+            let input_norm = read_gguf_vec(&mut gguf, &format!("blk.{l}.attn_norm.weight"), d_model)?;
+            let post_attn_norm = read_gguf_vec(&mut gguf, &format!("blk.{l}.ffn_norm.weight"), d_model)?;
+
+            let seq_mixer = match &l_desc.seq_mixer {
+                SeqMixerKind::GqaSoftmax {
+                    head_dim, qk_norm, ..
+                }
+                | SeqMixerKind::SlidingWindowGqa {
+                    head_dim, qk_norm, ..
+                } => {
+                    let load_2d = |f_ref: &mut File, suffix: &str| -> Result<NvFp4TensorHost> {
+                        let (desc, raw) = read_raw(f_ref, &format!("blk.{l}.{suffix}"))?;
+                        if desc.codec != Codec::NvFp4Blk16 {
+                            return Err(Error::Invalid(format!(
+                                "expected NvFp4Blk16 for blk.{l}.{suffix}, got {:?}",
+                                desc.codec
+                            )));
+                        }
+                        NvFp4TensorHost::from_bytes(&raw, desc.rows as usize, desc.cols as usize)
+                    };
+                    let w_q = load_2d(&mut f, "attn_q.weight")?;
+                    let w_k = load_2d(&mut f, "attn_k.weight")?;
+                    let w_v = load_2d(&mut f, "attn_v.weight")?;
+                    let w_o = load_2d(&mut f, "attn_output.weight")?;
+                    let (q_norm, k_norm) = if *qk_norm {
+                        (
+                            Some(read_gguf_vec(
+                                &mut gguf,
+                                &format!("blk.{l}.attn_q_norm.weight"),
+                                *head_dim as usize,
+                            )?),
+                            Some(read_gguf_vec(
+                                &mut gguf,
+                                &format!("blk.{l}.attn_k_norm.weight"),
+                                *head_dim as usize,
+                            )?),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    Plt2SeqMixerWeightsHost::Gqa(GqaWeightsHost {
+                        w_q,
+                        w_k,
+                        w_v,
+                        w_o,
+                        q_norm,
+                        k_norm,
+                    })
+                }
+                other => {
+                    return Err(Error::Invalid(format!(
+                        "PLT2 file loader does not yet deserialize seq_mixer {other:?}"
+                    )));
+                }
+            };
+
+            let ffn = match &l_desc.ffn {
+                FfnKind::DenseSwiGlu { .. } => {
+                    let (dg, rg) = read_raw(&mut f, &format!("blk.{l}.ffn_gate.weight"))?;
+                    let w_gate = NvFp4TensorHost::from_bytes(&rg, dg.rows as usize, dg.cols as usize)?;
+
+                    let (du, ru) = read_raw(&mut f, &format!("blk.{l}.ffn_up.weight"))?;
+                    let w_up = NvFp4TensorHost::from_bytes(&ru, du.rows as usize, du.cols as usize)?;
+
+                    let (dd, rd) = read_raw(&mut f, &format!("blk.{l}.ffn_down.weight"))?;
+                    let w_down = NvFp4TensorHost::from_bytes(&rd, dd.rows as usize, dd.cols as usize)?;
+
+                    Plt2FfnWeightsHost::DenseSwiGlu {
+                        w_gate,
+                        w_up,
+                        w_down,
+                    }
+                }
+                FfnKind::SparseMoe {
+                    n_experts,
+                    expert_inter_dim,
+                    ..
+                } => {
+                    let ne = *n_experts as usize;
+                    let inter = *expert_inter_dim as usize;
+                    let (dr, rr) = read_raw(&mut f, &format!("blk.{l}.ffn_gate_inp.weight"))?;
+                    let router = RouterFp16Host::from_bytes(&rr, dr.rows as usize, dr.cols as usize)?;
+
+                    let (dg, rg) = read_raw(&mut f, &format!("blk.{l}.ffn_gate_exps.weight"))?;
+                    let gate_moe = NvFp4MoeTensorHost::from_bytes(&rg, ne, inter, dg.cols as usize)?;
+
+                    let (du, ru) = read_raw(&mut f, &format!("blk.{l}.ffn_up_exps.weight"))?;
+                    let up_moe = NvFp4MoeTensorHost::from_bytes(&ru, ne, inter, du.cols as usize)?;
+
+                    let (dd, rd) = read_raw(&mut f, &format!("blk.{l}.ffn_down_exps.weight"))?;
+                    let down_moe =
+                        NvFp4MoeTensorHost::from_bytes(&rd, ne, d_model, dd.cols as usize)?;
+
+                    Plt2FfnWeightsHost::SparseMoe {
+                        router,
+                        gate_moe,
+                        up_moe,
+                        down_moe,
+                    }
+                }
+                other => {
+                    return Err(Error::Invalid(format!(
+                        "PLT2 file loader does not yet deserialize ffn {other:?}"
+                    )));
+                }
+            };
+
+            layers.push(Plt2LayerWeightsHost {
+                input_norm,
+                seq_mixer,
+                post_attn_norm,
+                ffn,
+            });
+        }
+
+        let lm_head = if let Some(lm_desc) = desc_map.get("output.weight").copied() {
+            f.seek(SeekFrom::Start(lm_desc.data_offset))?;
+            let mut raw = vec![0u8; lm_desc.data_size as usize];
+            f.read_exact(&mut raw)?;
+            LmHeadTwoStageHost::from_bytes(&raw, lm_desc.rows as usize, lm_desc.cols as usize)?
+        } else {
+            let src_t = gguf
+                .tensors
+                .get("output.weight")
+                .or_else(|| gguf.tensors.get("token_embd.weight"))
+                .ok_or_else(|| Error::Invalid("missing output.weight and token_embd.weight".into()))?;
+            let mut lw = vec![0.0f32; vocab_size * d_model];
+            for v in 0..vocab_size {
+                src_t.row(v, &mut lw[v * d_model..(v + 1) * d_model]);
+            }
+            LmHeadTwoStageHost::quantize(&lw, vocab_size, d_model)?
+        };
+
+        Ok((
+            Self {
+                ir,
+                d_model,
+                vocab_size,
+                rms_eps,
+                rope_theta,
+                token_embd_f16,
+                layers,
+                final_norm,
+                lm_head,
+                engram: None,
+            },
+            gguf,
+            file_bytes,
+        ))
+    }
+}
+
+struct CudaPlt2Backend {
+    rt: CudaPlt2Runtime,
+    info: crate::backend::ModelInfo,
+    tokenizer: Result<crate::tokenizer::Tokenizer>,
+    eog: Vec<i32>,
+    use_graph: bool,
+    logits: Vec<f32>,
+    has_logits: bool,
+    weight_bytes: u64,
+    kv_capacity_bytes: u64,
+}
+
+impl crate::backend::Backend for CudaPlt2Backend {
+    fn info(&self) -> &crate::backend::ModelInfo {
+        &self.info
+    }
+
+    fn logits(&self) -> Result<&[f32]> {
+        if !self.has_logits {
+            return Err(Error::Invalid("evaluate must run before reading logits".into()));
+        }
+        Ok(&self.logits)
+    }
+
+    fn tokenize(&self, text: &str) -> Result<Vec<i32>> {
+        self.tokenizer.as_ref().map_err(failure)?.tokenize(text)
+    }
+
+    fn detokenize(&self, tokens: &[i32]) -> Result<String> {
+        self.tokenizer.as_ref().map_err(failure)?.detokenize(tokens)
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.has_logits = false;
+        self.rt.reset_state()
+    }
+
+    fn evaluate(&mut self, tokens: &[i32], position: u32) -> Result<()> {
+        if tokens.is_empty() {
+            return Err(Error::Invalid("evaluate requires at least one token".into()));
+        }
+        let pos = position as usize;
+        if pos == 0 && self.rt.current_seq_len() > 0 {
+            self.rt.reset_state()?;
+        }
+        if pos != self.rt.current_seq_len() {
+            return Err(Error::Invalid(format!(
+                "PLT2 position {pos} does not match sequence length {}",
+                self.rt.current_seq_len()
+            )));
+        }
+        if tokens.len() == 1 && pos > 0 {
+            if self.use_graph {
+                if !self.rt.has_decode_graph() {
+                    self.rt.capture_decode_graph()?;
+                }
+                self.logits = self.rt.replay_decode_step(tokens[0], pos)?;
+            } else {
+                self.logits = self.rt.step_decode(tokens[0], pos)?;
+            }
+        } else {
+            self.logits = self.rt.prefill(tokens)?;
+        }
+        self.has_logits = true;
+        Ok(())
+    }
+
+    fn sample_greedy(&mut self) -> Result<i32> {
+        crate::reference::state::greedy(self.logits()?)
+    }
+
+    fn is_eog(&self, token: i32) -> bool {
+        self.eog.contains(&token)
+    }
+
+    fn restore_prefix(&mut self, prompt: &[i32]) -> Result<usize> {
+        self.rt.restore_prefix(prompt)
+    }
+
+    fn memory_usage(&self) -> Option<crate::backend::MemoryUsage> {
+        let logits_bytes = (self.info.vocab_tokens as u64) * 4;
+        Some(crate::backend::MemoryUsage {
+            allocation_domain: "cuda-device",
+            weights_allocated_bytes: self.weight_bytes,
+            kv_allocated_bytes: self.kv_capacity_bytes,
+            kv_live_bytes: (self.rt.current_seq_len() as u64) * 1024,
+            workspace_allocated_bytes: 16 * 1024 * 1024,
+            logits_allocated_bytes: logits_bytes,
+            token_state_allocated_bytes: self.rt.total_recurrent_bf16_state_bytes() as u64,
+            prefix_capacity_bytes: 0,
+            prefix_allocated_bytes: 0,
+            worker_scratch_bound_bytes: 0,
+            numerical_reservation_bytes: self.weight_bytes + self.kv_capacity_bytes + logits_bytes,
+        })
+    }
+}
+
+impl crate::slots::SlotBackend for CudaPlt2Backend {
+    fn slot_count(&self) -> usize {
+        1
+    }
+
+    fn select_slot(&mut self, slot: usize) -> Result<()> {
+        if slot != 0 {
+            return Err(Error::Invalid("PLT2 currently uses 1 slot".into()));
+        }
+        Ok(())
+    }
+
+    fn restorable(&self, _slot: usize, _prompt: &[i32]) -> usize {
+        0
+    }
+
+    fn abandon_slot(&mut self, slot: usize) -> Result<()> {
+        if slot != 0 {
+            return Err(Error::Invalid("PLT2 currently uses 1 slot".into()));
+        }
+        crate::backend::Backend::reset(self)
+    }
+
+    fn device_alive(&mut self) -> Result<()> {
+        self.rt.stream.synchronize().map_err(failure)
+    }
+}
+
+fn build_plt2_backend(
+    path: &Path,
+    config: &crate::Config,
+    options: super::CudaOptions,
+) -> Result<CudaPlt2Backend> {
+    if options.slots > 1 {
+        return Err(Error::Invalid(
+            "--parallel above 1 is not yet supported for PLT2 models".into(),
+        ));
+    }
+    let (model, gguf, file_bytes) = Plt2ModelHost::from_palito_file(path)?;
+    let vocab = model.vocab_size;
+    let eos = gguf.integer("tokenizer.ggml.eos_token_id").unwrap_or(0);
+    let mut eog = vec![eos as i32];
+    if let (Some(crate::gguf::Value::Strings(tokens)), Some(crate::gguf::Value::Integers(types))) = (
+        gguf.metadata.get("tokenizer.ggml.tokens"),
+        gguf.metadata.get("tokenizer.ggml.token_type"),
+    ) {
+        for (id, (text, kind)) in tokens.iter().zip(types).enumerate() {
+            if id != eos
+                && *kind == 3
+                && matches!(
+                    text.as_str(),
+                    "<|endoftext|>"
+                        | "<|im_end|>"
+                        | "<|fim_pad|>"
+                        | "<|repo_name|>"
+                        | "<|file_sep|>"
+                )
+            {
+                eog.push(id as i32);
+            }
+        }
+    }
+    let tokenizer = crate::tokenizer::Tokenizer::from_metadata(&gguf.metadata);
+    let max_seq_len = (config.context_tokens as usize).max(64);
+    let max_kv_pages = max_seq_len.div_ceil(PAGE_TOKENS) + 8;
+    let kv_capacity_bytes = (max_kv_pages * PAGE_TOKENS * model.layers.len() * 1024) as u64;
+    let arch = gguf
+        .text("general.architecture")
+        .unwrap_or("plt2")
+        .to_string();
+
+    let rt_cfg = Plt2RuntimeConfig {
+        max_seq_len,
+        max_batch_tokens: (config.batch_tokens as usize).clamp(1, DELTANET_PREFILL_CHUNK),
+        max_kv_pages,
+        kv_splits: 4,
+        lm_head_shortlist_k: 256.min(vocab),
+        teal_threshold: 0.0,
+        max_delta_checkpoints: 8,
+        checkpoint_stride_override: None,
+    };
+    let rt = CudaPlt2Runtime::open_on_device(
+        options.device,
+        model,
+        rt_cfg,
+        options.kernel_cache_dir.as_deref(),
+    )?;
+
+    let info = crate::backend::ModelInfo {
+        backend: "cuda-plt2".into(),
+        revision: env!("CARGO_PKG_VERSION").into(),
+        architecture: arch,
+        tensor_types: vec!["NVFP4".into(), "K4V4".into()],
+        weight_bytes: file_bytes,
+        parameters: 0,
+        context_tokens: max_seq_len as u32,
+        batch_tokens: config.batch_tokens.min(max_seq_len as u32),
+        vocab_tokens: vocab as u32,
+        capabilities: crate::backend::Capabilities {
+            token_step: true,
+            chunked_prefill: true,
+        },
+    };
+
+    Ok(CudaPlt2Backend {
+        rt,
+        info,
+        tokenizer,
+        eog,
+        use_graph: options.decode_graph,
+        logits: vec![0.0; vocab],
+        has_logits: false,
+        weight_bytes: file_bytes,
+        kv_capacity_bytes,
+    })
+}
+
+pub(in crate::cuda) fn open_backend(
+    path: &Path,
+    config: &crate::Config,
+    options: super::CudaOptions,
+) -> Result<Box<dyn crate::backend::Backend>> {
+    Ok(Box::new(build_plt2_backend(path, config, options)?))
+}
+
+pub(in crate::cuda) fn open_slot_backend(
+    path: &Path,
+    config: &crate::Config,
+    options: super::CudaOptions,
+) -> Result<Box<dyn crate::slots::SlotBackend>> {
+    Ok(Box::new(build_plt2_backend(path, config, options)?))
 }
 
 #[cfg(test)]

@@ -942,9 +942,47 @@ pub fn export_gguf_to_plt2_nvfp4(
         vec![1.0f32; d_model as usize]
     };
 
-    let head_dim = 128u32.min(k_rows.max(1));
-    let n_q_heads = (q_rows / head_dim).max(1);
-    let n_kv_heads = (k_rows / head_dim).max(1);
+    let arch = model.text("general.architecture").unwrap_or("llama");
+    let n_q_heads = model
+        .integer(&format!("{arch}.attention.head_count"))
+        .ok()
+        .map(|v| v as u32)
+        .unwrap_or_else(|| (q_rows / 128u32.min(k_rows.max(1))).max(1));
+    let head_dim = model
+        .integer(&format!("{arch}.attention.key_length"))
+        .ok()
+        .map(|v| v as u32)
+        .unwrap_or_else(|| (q_rows / n_q_heads.max(1)).max(1));
+    let n_kv_heads = model
+        .integer(&format!("{arch}.attention.head_count_kv"))
+        .ok()
+        .map(|v| v as u32)
+        .unwrap_or_else(|| (k_rows / head_dim.max(1)).max(1));
+    let rotary_dim = model
+        .integer(&format!("{arch}.rope.dimension_count"))
+        .ok()
+        .map(|v| v as u32)
+        .unwrap_or(head_dim);
+    let rope_neox = matches!(
+        arch,
+        "qwen2"
+            | "qwen3"
+            | "qwen3moe"
+            | "qwen35"
+            | "phi2"
+            | "phi3"
+            | "gemma"
+            | "gemma2"
+            | "gemma3"
+            | "starcoder2"
+            | "gptneox"
+            | "olmo2"
+            | "olmoe"
+    ) || model.tensors.contains_key("blk.0.attn_q_norm.weight");
+    let arch_family = format!(
+        "plt2-nvfp4-{arch}-{}",
+        if rope_neox { "neox" } else { "norm" }
+    );
     let mut layer_descs = Vec::with_capacity(n_layers as usize);
     let mut channel_perms = Vec::new();
     let mut reports = Vec::new();
@@ -1217,7 +1255,7 @@ pub fn export_gguf_to_plt2_nvfp4(
                 n_q_heads,
                 n_kv_heads,
                 head_dim,
-                rotary_dim: head_dim,
+                rotary_dim,
                 qk_norm: model.tensors.contains_key(&format!("blk.{l}.attn_q_norm.weight")),
             },
             ffn: ffn_kind,
@@ -1229,8 +1267,13 @@ pub fn export_gguf_to_plt2_nvfp4(
         });
     }
 
-    // 3. Two-Stage LM Head (`Codec::LmHeadTwoStage`) if `output.weight` exists.
-    if let Some(lm_t) = model.tensors.get("output.weight") {
+    // 3. Two-Stage LM Head (`Codec::LmHeadTwoStage`), supporting both untied `output.weight`
+    // and tied `token_embd.weight`.
+    let lm_source = model
+        .tensors
+        .get("output.weight")
+        .or_else(|| model.tensors.get("token_embd.weight"));
+    if let Some(lm_t) = lm_source {
         let (lw, v_rows, v_cols) = matrix(lm_t);
         let out_gamma = if can_fold_rht {
             read_norm("output_norm.weight", d_model as usize)
@@ -1265,7 +1308,7 @@ pub fn export_gguf_to_plt2_nvfp4(
     Plt2Sections::write_layer_graph(
         &mut writer,
         &LayerGraphIr {
-            arch_family: "plt2-nvfp4".into(),
+            arch_family,
             state_checkpoint_stride: 0,
             layers: layer_descs,
         },

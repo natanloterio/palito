@@ -1007,6 +1007,9 @@ pub fn open_backend(
     config: &Config,
     options: CudaOptions,
 ) -> Result<Box<dyn Backend>> {
+    if crate::plt1::is_plt2_file(path) {
+        return plt2_runtime::open_backend(path, config, options);
+    }
     let metadata = crate::gguf::Gguf::read_metadata(path)?;
     if matches!(metadata.get("general.architecture"), Some(crate::gguf::Value::Text(arch)) if arch == "qwen35")
     {
@@ -1022,6 +1025,9 @@ pub fn open_slot_backend(
     config: &Config,
     options: CudaOptions,
 ) -> Result<Box<dyn crate::slots::SlotBackend>> {
+    if crate::plt1::is_plt2_file(path) {
+        return plt2_runtime::open_slot_backend(path, config, options);
+    }
     let metadata = crate::gguf::Gguf::read_metadata(path)?;
     if matches!(metadata.get("general.architecture"), Some(crate::gguf::Value::Text(arch)) if arch == "qwen35")
     {

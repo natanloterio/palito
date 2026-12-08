@@ -265,7 +265,7 @@ pub(crate) fn run(args: ConvertArgs) -> Result<()> {
         export_gguf_to_plt2_nvfp4(
             &args.input,
             &layers_tmp,
-            !args.no_fold_rht,
+            false,
             args.max_layers,
             |report, done, total| {
                 eprintln!(

@@ -67,11 +67,20 @@ impl SlotEngine {
         options: &GenerationOptions,
         on_event: Box<dyn FnMut(ToolEvent) -> bool>,
     ) -> Result<SlotRun> {
-        let ToolRequest { tokens, budget, room, sampler, gate, role, applies_stops } =
-            self.tool_request(messages, spec, options)?;
+        let ToolRequest {
+            tokens,
+            budget,
+            room,
+            sampler,
+            gate,
+            role,
+            watch_xml_open,
+            applies_stops,
+        } = self.tool_request(messages, spec, options)?;
         let plan = self.reply_plan(tokens.len(), budget, room);
         let stops = applies_stops.then_some(options.stop.as_slice());
-        let output: Box<dyn ReplyOutput> = Box::new(ToolOutput::new(plan, role, stops, on_event));
+        let output: Box<dyn ReplyOutput> =
+            Box::new(ToolOutput::new(plan, role, watch_xml_open, stops, on_event));
         let gate: Box<dyn LogitConstraint> = Box::new(gate);
         Ok(SlotRun::new(tokens, budget, sampler, Some(gate), output, self.eog.clone()))
     }

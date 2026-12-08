@@ -54,13 +54,42 @@ impl Message {
     }
 }
 
-/// A template that writes tool calls as Qwen's JSON inside `<tool_call>`.
+/// How a chat template expects tool definitions, history turns, and generated calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolDialect {
+    /// `<tool_call>\n{"name": ..., "arguments": ...}\n</tool_call>` (Qwen2.5, Qwen3, Hermes).
+    QwenXmlJson,
+    /// `<|python_tag|>{"name": ..., "parameters": ...}` closed by EOG (Llama 3.1 / 3.2).
+    LlamaPythonTag,
+    /// `[TOOL_CALLS][{"name": ..., "arguments": ...}]` closed by EOG (Mistral).
+    MistralToolCalls,
+    /// Prompt-injected `<tools>` + `<tool_call>` JSON with strict role normalization
+    /// (Qwen3.5, Gemma-2/3, Phi-3, SmolLM2, OLMo-2, and templates without native JSON tool tags).
+    UniversalPrompt,
+}
+
+/// Tool-calling dialect and argument conventions of a chat template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ToolFormat {
+    pub dialect: ToolDialect,
     /// The template inserts string `arguments` as they are; otherwise it
     /// applies `tojson` to them.
     pub string_arguments: bool,
+    /// Whether generated call JSON uses `"parameters"` instead of `"arguments"`.
+    pub parameters_key: bool,
 }
+
+impl ToolFormat {
+    pub const fn universal() -> Self {
+        Self {
+            dialect: ToolDialect::UniversalPrompt,
+            string_arguments: true,
+            parameters_key: false,
+        }
+    }
+}
+
+const DEFAULT_CHATML_TEMPLATE: &str = "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}";
 
 pub struct ChatTemplate {
     env: Environment<'static>,
@@ -68,6 +97,7 @@ pub struct ChatTemplate {
     bos_token: String,
     eos_token: String,
     enable_thinking: bool,
+    supports_system: bool,
 }
 
 impl ChatTemplate {
@@ -90,12 +120,14 @@ impl ChatTemplate {
         });
         env.add_template_owned(TEMPLATE_NAME, source.to_owned())
             .map_err(template_error)?;
+        let supports_system = probe_system_role(&env);
         Ok(Self {
             env,
             source: source.to_owned(),
             bos_token: bos_token.into(),
             eos_token: eos_token.into(),
             enable_thinking: true,
+            supports_system,
         })
     }
 
@@ -111,7 +143,9 @@ impl ChatTemplate {
     ///
     /// When the tokenizer already prepends BOS, the template's `bos_token` renders
     /// empty so the prompt does not start with two BOS tokens. `override_source`
-    /// replaces the embedded template (for models without one).
+    /// replaces the embedded template (for models without one). Models whose GGUF
+    /// omits `tokenizer.chat_template` despite carrying `<|im_start|>` and `<|im_end|>`
+    /// control tokens (such as OLMo-2) fall back to standard ChatML.
     pub fn from_model(
         path: &Path,
         override_source: Option<&str>,
@@ -121,6 +155,7 @@ impl ChatTemplate {
         let source = match (override_source, metadata.get(TEMPLATE_KEY)) {
             (Some(source), _) => source.to_owned(),
             (None, Some(Value::Text(source))) => source.clone(),
+            (None, _) if has_chatml_special_tokens(&metadata) => DEFAULT_CHATML_TEMPLATE.to_owned(),
             (None, _) => {
                 return Err(Error::Invalid(format!(
                     "model has no {TEMPLATE_KEY}; supply --chat-template-file"
@@ -144,9 +179,24 @@ impl ChatTemplate {
         add_generation_prompt: bool,
         enable_thinking: bool,
     ) -> Result<String> {
-        let has_tool_turns =
-            messages.iter().any(|m| m.tool_calls.is_some() || m.tool_call_id.is_some());
-        let template_messages = if has_tool_turns {
+        if has_tool_turns(messages) {
+            let dialect = self
+                .tool_format()
+                .map_or(ToolDialect::UniversalPrompt, |f| f.dialect);
+            if dialect != ToolDialect::QwenXmlJson {
+                return self.render_tools_with_prompt(
+                    dialect,
+                    messages,
+                    None,
+                    add_generation_prompt,
+                    enable_thinking,
+                );
+            }
+        }
+        let has_extra = messages.iter().any(|m| {
+            m.tool_calls.is_some() || m.tool_call_id.is_some() || m.reasoning_content.is_some()
+        });
+        let template_messages = if has_extra {
             TemplateValue::from(Serde(messages))
         } else {
             TemplateValue::from_iter(messages.iter().map(|m| context! {
@@ -176,6 +226,99 @@ impl ChatTemplate {
         tools: Option<&[serde_json::Value]>,
         enable_thinking: bool,
     ) -> Result<String> {
+        let dialect = self
+            .tool_format()
+            .map_or(ToolDialect::UniversalPrompt, |f| f.dialect);
+        self.render_tools_for(dialect, messages, tools, enable_thinking)
+    }
+
+    /// Renders tool definitions and history using the chosen `dialect`.
+    pub fn render_tools_for(
+        &self,
+        dialect: ToolDialect,
+        messages: &[Message],
+        tools: Option<&[serde_json::Value]>,
+        enable_thinking: bool,
+    ) -> Result<String> {
+        self.render_tools_with_prompt(dialect, messages, tools, true, enable_thinking)
+    }
+
+    fn render_tools_with_prompt(
+        &self,
+        dialect: ToolDialect,
+        messages: &[Message],
+        tools: Option<&[serde_json::Value]>,
+        add_generation_prompt: bool,
+        enable_thinking: bool,
+    ) -> Result<String> {
+        match dialect {
+            ToolDialect::QwenXmlJson => {
+                self.render_raw(TemplateValue::from(Serde(messages)), tools, TemplateValue::UNDEFINED, add_generation_prompt, enable_thinking)
+            }
+            ToolDialect::LlamaPythonTag => {
+                let normalized = normalize_llama_messages(messages, self.source.contains("arguments is string"));
+                let has_first_user = messages
+                    .iter()
+                    .find(|m| m.role != "system")
+                    .is_some_and(|m| m.role == "user");
+                let in_user = if has_first_user {
+                    TemplateValue::UNDEFINED
+                } else {
+                    TemplateValue::from(false)
+                };
+                self.render_raw(normalized, tools, in_user, add_generation_prompt, enable_thinking)
+            }
+            ToolDialect::MistralToolCalls => {
+                let normalized = normalize_mistral_messages(messages, self.source.contains("arguments is string"));
+                self.render_raw(TemplateValue::from(Serde(&normalized)), tools, TemplateValue::UNDEFINED, add_generation_prompt, enable_thinking)
+            }
+            ToolDialect::UniversalPrompt => {
+                let active_tools = tools.filter(|t| !t.is_empty());
+                let template_reads_tools =
+                    self.source.contains("tools") && !self.source.contains("<function=");
+                if active_tools.is_none() && !has_tool_turns(messages) {
+                    return self.render_raw(
+                        TemplateValue::from(Serde(messages)),
+                        None,
+                        TemplateValue::UNDEFINED,
+                        add_generation_prompt,
+                        enable_thinking,
+                    );
+                }
+                if template_reads_tools && messages.is_empty() {
+                    return self.render_raw(
+                        TemplateValue::from(Serde(messages)),
+                        active_tools,
+                        TemplateValue::UNDEFINED,
+                        add_generation_prompt,
+                        enable_thinking,
+                    );
+                }
+                let normalized = normalize_universal_messages(
+                    messages,
+                    active_tools,
+                    self.supports_system,
+                    self.source.contains("<tool_response>"),
+                );
+                self.render_raw(
+                    TemplateValue::from(Serde(&normalized)),
+                    None,
+                    TemplateValue::UNDEFINED,
+                    add_generation_prompt,
+                    enable_thinking,
+                )
+            }
+        }
+    }
+
+    fn render_raw(
+        &self,
+        messages: TemplateValue,
+        tools: Option<&[serde_json::Value]>,
+        tools_in_user_message: TemplateValue,
+        add_generation_prompt: bool,
+        enable_thinking: bool,
+    ) -> Result<String> {
         let tools = tools.map_or(TemplateValue::UNDEFINED, |tools| {
             TemplateValue::from(Serde(tools))
         });
@@ -183,9 +326,10 @@ impl ChatTemplate {
             .get_template(TEMPLATE_NAME)
             .and_then(|template| {
                 template.render(context! {
-                    messages => TemplateValue::from(Serde(messages)),
+                    messages => messages,
                     tools => tools,
-                    add_generation_prompt => true,
+                    tools_in_user_message => tools_in_user_message,
+                    add_generation_prompt => add_generation_prompt,
                     bos_token => &self.bos_token,
                     eos_token => &self.eos_token,
                     enable_thinking => enable_thinking,
@@ -194,15 +338,37 @@ impl ChatTemplate {
             .map_err(template_error)
     }
 
-    /// The tool call format of this template, if Palito supports it.
+    /// The tool call format of this template.
     pub fn tool_format(&self) -> Option<ToolFormat> {
         let source = &self.source;
-        let qwen_json = source.contains("<tool_call>")
-            && source.contains("<function-name>")
-            && !source.contains("<function=");
-        qwen_json.then(|| ToolFormat {
-            string_arguments: source.contains("arguments is string"),
-        })
+        let string_arguments = source.contains("arguments is string");
+        if source.contains("<tool_call>")
+            && (source.contains("<function-name>") || source.contains("</tool_call>"))
+            && !source.contains("<function=")
+        {
+            return Some(ToolFormat {
+                dialect: ToolDialect::QwenXmlJson,
+                string_arguments,
+                parameters_key: false,
+            });
+        }
+        if source.contains("<|python_tag|>")
+            || (source.contains("Environment: ipython") && source.contains("\"parameters\""))
+        {
+            return Some(ToolFormat {
+                dialect: ToolDialect::LlamaPythonTag,
+                string_arguments,
+                parameters_key: source.contains("\"parameters\""),
+            });
+        }
+        if source.contains("[TOOL_CALLS]") {
+            return Some(ToolFormat {
+                dialect: ToolDialect::MistralToolCalls,
+                string_arguments,
+                parameters_key: false,
+            });
+        }
+        Some(ToolFormat::universal())
     }
 }
 
@@ -244,6 +410,335 @@ fn special_token<'a>(metadata: &'a HashMap<String, Value>, key: &str) -> Result<
             .ok_or_else(|| Error::Invalid(format!("{key} is outside the vocabulary"))),
         Some(_) => Err(Error::Invalid(format!("invalid {key}"))),
     }
+}
+
+fn has_chatml_special_tokens(metadata: &HashMap<String, Value>) -> bool {
+    let (Some(Value::Strings(tokens)), Some(Value::Integers(types))) = (
+        metadata.get("tokenizer.ggml.tokens"),
+        metadata.get("tokenizer.ggml.token_type"),
+    ) else {
+        return false;
+    };
+    let mut has_start = false;
+    let mut has_end = false;
+    for (token, &kind) in tokens.iter().zip(types) {
+        if matches!(kind, 3 | 4) {
+            has_start |= token == "<|im_start|>";
+            has_end |= token == "<|im_end|>";
+        }
+    }
+    has_start && has_end
+}
+
+fn probe_system_role(env: &Environment<'_>) -> bool {
+    const SYS_PROBE: &str = "__palito_sys_probe__";
+    let Ok(template) = env.get_template(TEMPLATE_NAME) else {
+        return false;
+    };
+    let messages = TemplateValue::from_iter([
+        context! { role => "system", content => SYS_PROBE },
+        context! { role => "user", content => "u" },
+    ]);
+    template
+        .render(context! {
+            messages => messages,
+            add_generation_prompt => true,
+            bos_token => "",
+            eos_token => "",
+            enable_thinking => true,
+        })
+        .is_ok_and(|rendered| rendered.contains(SYS_PROBE))
+}
+
+fn has_tool_turns(messages: &[Message]) -> bool {
+    messages.iter().any(|m| {
+        m.role == "tool"
+            || m.role == "ipython"
+            || m.tool_call_id.is_some()
+            || m.tool_calls
+                .as_ref()
+                .is_some_and(|calls| calls.as_array().is_none_or(|a| !a.is_empty()))
+    })
+}
+
+fn coerce_call_arguments(calls: &serde_json::Value, string_arguments: bool) -> serde_json::Value {
+    let Some(items) = calls.as_array() else {
+        return calls.clone();
+    };
+    serde_json::Value::Array(
+        items
+            .iter()
+            .map(|call| {
+                let mut copy = call.clone();
+                if let Some(args) = copy.get_mut("function").and_then(|f| f.get_mut("arguments")) {
+                    match args {
+                        serde_json::Value::String(s) if !string_arguments => {
+                            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
+                                *args = parsed;
+                            }
+                        }
+                        ref other if string_arguments && !other.is_string() => {
+                            *args = serde_json::Value::String(other.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+                copy
+            })
+            .collect(),
+    )
+}
+
+fn normalize_llama_messages(messages: &[Message], string_arguments: bool) -> TemplateValue {
+    let mut entries = Vec::with_capacity(messages.len());
+    for m in messages {
+        if m.role == "tool" || m.role == "ipython" {
+            let content = match serde_json::from_str::<serde_json::Value>(&m.content) {
+                Ok(val @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+                    TemplateValue::from(Serde(val))
+                }
+                _ => TemplateValue::from(m.content.as_str()),
+            };
+            entries.push(context! {
+                role => &m.role,
+                content => content,
+            });
+            continue;
+        }
+        if let Some(calls) = m.tool_calls.as_ref().and_then(|c| c.as_array()).filter(|a| !a.is_empty()) {
+            let coerced = coerce_call_arguments(&serde_json::Value::Array(calls.clone()), string_arguments);
+            let list = coerced.as_array().expect("array");
+            for (idx, call) in list.iter().enumerate() {
+                let single = serde_json::Value::Array(vec![call.clone()]);
+                let content = if idx == 0 { m.content.as_str() } else { "" };
+                entries.push(context! {
+                    role => &m.role,
+                    content => content,
+                    tool_calls => TemplateValue::from(Serde(single)),
+                });
+            }
+            continue;
+        }
+        entries.push(context! {
+            role => &m.role,
+            content => &m.content,
+        });
+    }
+    TemplateValue::from(entries)
+}
+
+fn mistral_call_id(raw: &str, seen: &mut Vec<(String, String)>) -> String {
+    if raw.len() == 9 && raw.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return raw.to_owned();
+    }
+    if let Some((_, mapped)) = seen.iter().find(|(k, _)| k == raw) {
+        return mapped.clone();
+    }
+    const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut hash: u64 = 0xcbf29ce484222325 ^ (seen.len() as u64);
+    for &b in raw.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let mut out = String::with_capacity(9);
+    let mut n = hash;
+    for _ in 0..9 {
+        out.push(ALPHABET[(n % 62) as usize] as char);
+        n /= 62;
+        if n == 0 {
+            n = hash.rotate_left(13) ^ 0x9e3779b97f4a7c15;
+        }
+    }
+    seen.push((raw.to_owned(), out.clone()));
+    out
+}
+
+fn normalize_mistral_messages(messages: &[Message], string_arguments: bool) -> Vec<Message> {
+    let mut id_map = Vec::new();
+    messages
+        .iter()
+        .map(|m| {
+            let mut copy = m.clone();
+            if let Some(calls) = &copy.tool_calls {
+                let mut coerced = coerce_call_arguments(calls, string_arguments);
+                if let Some(items) = coerced.as_array_mut() {
+                    for item in items {
+                        let raw = item
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("call_0");
+                        let mapped = mistral_call_id(raw, &mut id_map);
+                        item["id"] = serde_json::Value::String(mapped);
+                    }
+                }
+                copy.tool_calls = Some(coerced);
+            }
+            if let Some(id) = &copy.tool_call_id {
+                copy.tool_call_id = Some(mistral_call_id(id, &mut id_map));
+            } else if copy.role == "tool" {
+                let fallback = id_map
+                    .last()
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_else(|| "call00001".into());
+                copy.tool_call_id = Some(fallback);
+            }
+            copy
+        })
+        .collect()
+}
+
+fn universal_tools_prompt(tools: &[serde_json::Value]) -> String {
+    let mut out = String::from(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n<tools>",
+    );
+    for tool in tools {
+        out.push('\n');
+        out.push_str(&tojson::spaced_json(tool));
+    }
+    out.push_str(
+        "\n</tools>\n\nFor each function call, return a json object with function name and arguments \
+         within <tool_call></tool_call> XML tags:\n<tool_call>\n\
+         {\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>\n\n\
+         Tool outputs are returned within <tool_response></tool_response> XML tags. \
+         Use them to answer the user's question.",
+    );
+    out
+}
+
+fn format_xml_tool_call(call: &serde_json::Value) -> Option<String> {
+    let func = call.get("function").unwrap_or(call);
+    let name = func.get("name")?.as_str()?;
+    let args = match func.get("arguments") {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(other) => tojson::spaced_json(other),
+        None => "{}".into(),
+    };
+    let name_json = tojson::spaced_json(&name);
+    Some(format!("<tool_call>\n{{\"name\": {name_json}, \"arguments\": {args}}}\n</tool_call>"))
+}
+
+fn push_merged_turn(turns: &mut Vec<Message>, role: &str, content: String, reasoning: Option<String>) {
+    if let Some(last) = turns.last_mut().filter(|last| last.role == role) {
+        if !content.is_empty() {
+            if !last.content.is_empty() {
+                last.content.push('\n');
+            }
+            last.content.push_str(&content);
+        }
+        if last.reasoning_content.is_none() {
+            last.reasoning_content = reasoning;
+        }
+        return;
+    }
+    let mut msg = Message::new(role, content);
+    msg.reasoning_content = reasoning;
+    turns.push(msg);
+}
+
+fn normalize_universal_messages(
+    messages: &[Message],
+    tools: Option<&[serde_json::Value]>,
+    supports_system: bool,
+    strict_tool_response_bounds: bool,
+) -> Vec<Message> {
+    let mut system_parts = Vec::new();
+    let mut idx = 0;
+    while idx < messages.len() && messages[idx].role == "system" {
+        let trimmed = messages[idx].content.trim();
+        if !trimmed.is_empty() {
+            system_parts.push(trimmed.to_owned());
+        }
+        idx += 1;
+    }
+    if let Some(tools) = tools.filter(|t| !t.is_empty()) {
+        system_parts.push(universal_tools_prompt(tools));
+    }
+
+    let mut turns: Vec<Message> = Vec::new();
+    let mut pending_user_prefix = String::new();
+    let rest = &messages[idx..];
+
+    for (pos, m) in rest.iter().enumerate() {
+        match m.role.as_str() {
+            "system" => {
+                let trimmed = m.content.trim();
+                if !trimmed.is_empty() {
+                    if !pending_user_prefix.is_empty() {
+                        pending_user_prefix.push_str("\n\n");
+                    }
+                    pending_user_prefix.push_str(trimmed);
+                }
+            }
+            "tool" | "ipython" => {
+                let next_is_tool = rest
+                    .get(pos + 1)
+                    .is_some_and(|n| n.role == "tool" || n.role == "ipython");
+                let mut body = format!("<tool_response>\n{}\n</tool_response>", m.content);
+                if !next_is_tool && !strict_tool_response_bounds {
+                    body.push_str("\nUse the tool response above to answer the user's request.");
+                }
+                if !pending_user_prefix.is_empty() {
+                    body = format!("{pending_user_prefix}\n\n{body}");
+                    pending_user_prefix.clear();
+                }
+                push_merged_turn(&mut turns, "user", body, None);
+            }
+            "assistant" => {
+                if !pending_user_prefix.is_empty() {
+                    let prefix = std::mem::take(&mut pending_user_prefix);
+                    push_merged_turn(&mut turns, "user", prefix, None);
+                }
+                let mut parts = Vec::new();
+                if !m.content.is_empty() {
+                    parts.push(m.content.clone());
+                }
+                if let Some(calls) = m.tool_calls.as_ref().and_then(|v| v.as_array()) {
+                    for call in calls {
+                        if let Some(rendered) = format_xml_tool_call(call) {
+                            parts.push(rendered);
+                        }
+                    }
+                }
+                push_merged_turn(&mut turns, "assistant", parts.join("\n"), m.reasoning_content.clone());
+            }
+            _ => {
+                let mut body = m.content.clone();
+                if !pending_user_prefix.is_empty() {
+                    body = if body.is_empty() {
+                        std::mem::take(&mut pending_user_prefix)
+                    } else {
+                        format!("{}\n\n{body}", std::mem::take(&mut pending_user_prefix))
+                    };
+                }
+                push_merged_turn(&mut turns, "user", body, None);
+            }
+        }
+    }
+
+    if !pending_user_prefix.is_empty() {
+        push_merged_turn(&mut turns, "user", pending_user_prefix, None);
+    }
+
+    let system_header = system_parts.join("\n\n");
+    if !system_header.is_empty() {
+        if supports_system {
+            let mut out = Vec::with_capacity(turns.len() + 1);
+            out.push(Message::system(system_header));
+            out.extend(turns);
+            return out;
+        }
+        if let Some(first) = turns.first_mut().filter(|f| f.role == "user") {
+            first.content = if first.content.is_empty() {
+                system_header
+            } else {
+                format!("{system_header}\n\n{}", first.content)
+            };
+        } else {
+            turns.insert(0, Message::user(system_header));
+        }
+    }
+    turns
 }
 
 fn template_error(error: minijinja::Error) -> Error {
@@ -509,13 +1004,150 @@ mod tests {
     }
 
     #[test]
-    fn detects_only_the_qwen_json_tool_format() {
+    fn detects_tool_dialects_and_universal_fallback() {
         let qwen3 = ChatTemplate::new(QWEN3_TOOLS_TEMPLATE, "", "").unwrap();
-        assert_eq!(qwen3.tool_format(), Some(ToolFormat { string_arguments: true }));
+        assert_eq!(
+            qwen3.tool_format(),
+            Some(ToolFormat {
+                dialect: ToolDialect::QwenXmlJson,
+                string_arguments: true,
+                parameters_key: false,
+            })
+        );
         let qwen25 = ChatTemplate::new("<tool_call> <function-name> {{ a | tojson }}", "", "").unwrap();
-        assert_eq!(qwen25.tool_format(), Some(ToolFormat { string_arguments: false }));
+        assert_eq!(
+            qwen25.tool_format(),
+            Some(ToolFormat {
+                dialect: ToolDialect::QwenXmlJson,
+                string_arguments: false,
+                parameters_key: false,
+            })
+        );
+        let llama = ChatTemplate::new(
+            "<|python_tag|>{\"name\": \"x\", \"parameters\": {{ a | tojson }}}",
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            llama.tool_format(),
+            Some(ToolFormat {
+                dialect: ToolDialect::LlamaPythonTag,
+                string_arguments: false,
+                parameters_key: true,
+            })
+        );
+        let mistral = ChatTemplate::new("[TOOL_CALLS]{{ a | tojson }}", "", "").unwrap();
+        assert_eq!(
+            mistral.tool_format(),
+            Some(ToolFormat {
+                dialect: ToolDialect::MistralToolCalls,
+                string_arguments: false,
+                parameters_key: false,
+            })
+        );
         let qwen35 = ChatTemplate::new("<tool_call><function=x> <function-name>", "", "").unwrap();
-        assert_eq!(qwen35.tool_format(), None);
-        assert_eq!(ChatTemplate::new("{{ messages }}", "", "").unwrap().tool_format(), None);
+        assert_eq!(qwen35.tool_format(), Some(ToolFormat::universal()));
+        assert_eq!(
+            ChatTemplate::new("{{ messages }}", "", "").unwrap().tool_format(),
+            Some(ToolFormat::universal())
+        );
+    }
+
+    #[test]
+    fn llama_dialect_splits_parallel_calls_and_renders_json_tool_results() {
+        let llama_source = r#"{{- bos_token }}
+{%- if not tools_in_user_message is defined %}{%- set tools_in_user_message = true %}{%- endif %}
+{%- if messages[0]['role'] == 'system' %}{%- set system_message = messages[0]['content'] %}{%- set messages = messages[1:] %}{%- else %}{%- set system_message = "" %}{%- endif %}
+{{- "<|start_header_id|>system<|end_header_id|>\n\n" + system_message + "<|eot_id|>" }}
+{%- if tools_in_user_message and tools is defined and not tools is none %}
+{%- if messages | length != 0 %}{%- set first_user = messages[0]['content'] %}{%- set messages = messages[1:] %}{%- else %}{{- raise_exception("no first user") }}{%- endif %}
+{{- "<|start_header_id|>user<|end_header_id|>\n\n" }}{%- for t in tools %}{{ t | tojson }}{%- endfor %}{{ "\n" + first_user + "<|eot_id|>" }}
+{%- endif %}
+{%- for message in messages %}
+{%- if not (message.role == 'ipython' or message.role == 'tool' or 'tool_calls' in message) %}
+{{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] + '<|eot_id|>' }}
+{%- elif 'tool_calls' in message %}
+{%- if not message.tool_calls|length == 1 %}{{- raise_exception("single call only") }}{%- endif %}
+{%- set tc = message.tool_calls[0].function %}
+{{- '<|start_header_id|>assistant<|end_header_id|>\n\n<|python_tag|>{"name": "' + tc.name + '", "parameters": ' }}{{- tc.arguments | tojson }}{{- "}<|eom_id|>" }}
+{%- elif message.role == "tool" or message.role == "ipython" %}
+{{- "<|start_header_id|>ipython<|end_header_id|>\n\n" }}
+{%- if message.content is mapping or message.content is iterable %}{{- message.content | tojson }}{%- else %}{{- message.content }}{%- endif %}
+{{- "<|eot_id|>" }}
+{%- endif %}
+{%- endfor %}"#;
+        let template = ChatTemplate::new(llama_source, "", "<|eot_id|>").unwrap();
+        let tools = [json!({"type": "function", "function": {"name": "w", "parameters": {"type": "object"}}})];
+        let mut assistant = Message::assistant("");
+        assistant.tool_calls = Some(json!([
+            {"id": "c1", "type": "function", "function": {"name": "w", "arguments": "{\"city\": \"Tokyo\"}"}},
+            {"id": "c2", "type": "function", "function": {"name": "w", "arguments": "{\"city\": \"Rio\"}"}}
+        ]));
+        let messages = [
+            Message::system("Be concise."),
+            Message::user("Compare Tokyo and Rio."),
+            assistant,
+            Message::new("tool", "{\"temp\": 18}"),
+        ];
+        let prompt = template.render_tools(&messages, Some(&tools), true).unwrap();
+        assert!(prompt.contains("\"parameters\": {\"city\": \"Tokyo\"}"), "{prompt}");
+        assert!(prompt.contains("\"parameters\": {\"city\": \"Rio\"}"), "{prompt}");
+        assert!(prompt.contains("<|start_header_id|>ipython<|end_header_id|>\n\n{\"temp\": 18}<|eot_id|>"), "{prompt}");
+        // System-only messages fall back to tools_in_user_message=false instead of raising.
+        assert!(template.render_tools(&[Message::system("Only sys")], Some(&tools), true).is_ok());
+    }
+
+    #[test]
+    fn mistral_dialect_normalizes_tool_call_ids_to_nine_alphanumeric_chars() {
+        let mistral_source = r#"{%- for m in messages %}
+{%- if m.role == 'assistant' and m.tool_calls is defined %}
+{{- '[TOOL_CALLS][' }}
+{%- for tc in m.tool_calls %}
+{%- if tc.id|length != 9 %}{{ raise_exception('Tool call IDs should be alphanumeric strings with length 9!') }}{%- endif %}
+{{- '{"name": "' + tc.function.name + '", "arguments": ' }}{{ tc.function.arguments | tojson }}{{ ', "id": "' + tc.id + '"}' }}
+{%- endfor %}{{- ']</s>' }}
+{%- elif m.role == 'tool' %}
+{%- if m.tool_call_id|length != 9 %}{{ raise_exception('bad tool_call_id') }}{%- endif %}
+{{- '[TOOL_RESULTS]{"content": ' + m.content + ', "call_id": "' + m.tool_call_id + '"}[/TOOL_RESULTS]' }}
+{%- else %}{{- '[INST]' + m.content + '[/INST]' }}{%- endif %}
+{%- endfor %}"#;
+        let template = ChatTemplate::new(mistral_source, "<s>", "</s>").unwrap();
+        let mut assistant = Message::assistant("");
+        assistant.tool_calls = Some(json!([{
+            "id": "call-very-long-openai-id-12345",
+            "type": "function",
+            "function": {"name": "weather", "arguments": "{\"city\": \"Paris\"}"}
+        }]));
+        let mut tool_msg = Message::new("tool", "\"sunny\"");
+        tool_msg.tool_call_id = Some("call-very-long-openai-id-12345".into());
+        let prompt = template
+            .render_tools(&[Message::user("Weather?"), assistant, tool_msg], None, true)
+            .unwrap();
+        assert!(prompt.contains("[TOOL_CALLS][{\"name\": \"weather\", \"arguments\": {\"city\": \"Paris\"}"), "{prompt}");
+        assert!(prompt.contains("[TOOL_RESULTS]"), "{prompt}");
+    }
+
+    #[test]
+    fn universal_dialect_renders_strict_alternating_gemma_and_phi_templates() {
+        let gemma2 = "{{ bos_token }}{% if messages[0]['role'] == 'system' %}{{ raise_exception('System role not supported') }}{% endif %}{% for message in messages %}{% if (message['role'] == 'user') != (loop.index0 % 2 == 0) %}{{ raise_exception('Conversation roles must alternate') }}{% endif %}{{ '<start_of_turn>' + message['role'] + '\n' + message['content'] + '<end_of_turn>\n' }}{% endfor %}{% if add_generation_prompt %}{{'<start_of_turn>model\n'}}{% endif %}";
+        let template = ChatTemplate::new(gemma2, "<bos>", "<eos>").unwrap();
+        let tools = [json!({"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}})];
+        let mut assistant = Message::assistant("");
+        assistant.tool_calls = Some(json!([
+            {"id": "1", "type": "function", "function": {"name": "weather", "arguments": "{\"city\": \"Tokyo\"}"}}
+        ]));
+        let messages = [
+            Message::system("Be helpful."),
+            Message::user("Tokyo weather?"),
+            assistant,
+            Message::new("tool", "18C"),
+            Message::new("tool", "humid"),
+        ];
+        let prompt = template.render_tools(&messages, Some(&tools), false).unwrap();
+        assert!(prompt.contains("Be helpful."));
+        assert!(prompt.contains("<tools>"));
+        assert!(prompt.contains("<tool_call>\n{\"name\": \"weather\", \"arguments\": {\"city\": \"Tokyo\"}}\n</tool_call>"));
+        assert!(prompt.contains("<tool_response>\n18C\n</tool_response>\n<tool_response>\nhumid\n</tool_response>"));
     }
 }

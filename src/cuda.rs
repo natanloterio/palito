@@ -3642,7 +3642,7 @@ impl CudaBackend {
         let mut capacity = prefill_capacity(&self.weights.spec);
         #[cfg(feature = "qtip-research")]
         if self.plt1_hyb.is_some() {
-            let plt1_cap = if self.weights.spec.experts > 0 {
+            let plt1_cap = if self.weights.spec.experts > 0 || self.matmul.tensor_prefill() {
                 2048
             } else {
                 1024

@@ -567,7 +567,8 @@ impl CudaBackend {
                             &pl.v as *const _,
                         )
                     };
-                    // `run_dense_prefill_multi` only mutates `prefill_xr_f16`, never `layers`.
+                    // `run_dense_prefill_multi` only mutates prefill scratch, never `layers`.
+                    let use_imma = self.matmul.tensor_prefill();
                     unsafe {
                         plt1.run_dense_prefill_multi(
                             &[
@@ -578,6 +579,7 @@ impl CudaBackend {
                             &self.work.normalized,
                             None,
                             nt,
+                            use_imma,
                         )?;
                     }
                 }
@@ -1364,12 +1366,14 @@ impl CudaBackend {
                     }
                 } else {
                     let o_ptr = &plt1.layers[index].o as *const _;
+                    let use_imma = self.matmul.tensor_prefill();
                     unsafe {
                         plt1.run_dense_prefill_multi(
                             &[(&*o_ptr, &mut self.work.projected)],
                             &self.work.attended,
                             None,
                             nt,
+                            use_imma,
                         )?;
                     }
                 }
@@ -1798,6 +1802,7 @@ impl CudaBackend {
                         .groups
                         .as_ref()
                         .ok_or_else(|| failure("expert group workspace missing"))?;
+                    let use_imma = self.matmul.tensor_prefill();
                     plt1.run_moe_prefill(
                         index,
                         &self.work.normalized,
@@ -1808,6 +1813,7 @@ impl CudaBackend {
                         &mut self.work.down,
                         nt,
                         s.used,
+                        use_imma,
                     )?;
                 } else {
                     let (g_ptr, u_ptr, d_ptr) = {
@@ -1818,6 +1824,7 @@ impl CudaBackend {
                             &pl.down as *const _,
                         )
                     };
+                    let use_imma = self.matmul.tensor_prefill();
                     unsafe {
                         plt1.run_dense_prefill_multi(
                             &[
@@ -1827,12 +1834,14 @@ impl CudaBackend {
                             &self.work.normalized,
                             None,
                             nt,
+                            use_imma,
                         )?;
                         plt1.run_dense_prefill_multi(
                             &[(&*d_ptr, &mut self.work.down)],
                             &self.work.gate,
                             Some(&self.work.up),
                             nt,
+                            use_imma,
                         )?;
                     }
                 }

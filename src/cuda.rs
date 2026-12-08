@@ -118,6 +118,23 @@ impl CudaMatmul {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum KvCacheType {
+    /// Automatic: F32 on strict profiles; F16 on `int8-fast`, upgrading to `q8_0`
+    /// when `F16` would have to shrink context to fit device memory.
+    #[default]
+    Auto,
+    /// FP16 (`2` bytes/element).
+    F16,
+    /// 4-byte-aligned Q8_0 (`36` bytes per `32` elements = `1.125` bytes/element, `-43.75%` vs FP16).
+    #[serde(rename = "q8_0")]
+    #[value(name = "q8_0", alias = "q8")]
+    Q8_0,
+    /// Uncompressed FP32 (`4` bytes/element).
+    F32,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CudaOptions {
     pub device: usize,
@@ -127,6 +144,8 @@ pub struct CudaOptions {
     /// Opt-in private directory for persistent, checksummed NVRTC output.
     pub kernel_cache_dir: Option<PathBuf>,
     pub matmul: CudaMatmul,
+    /// KV cache storage precision (`Auto`, `F16`, `Q8_0`, `F32`).
+    pub kv_cache: KvCacheType,
     /// Opt-in bounded decode graph and token-only greedy generation.
     pub decode_graph: bool,
     /// Shrink the requested context to the largest one whose device buffers fit
@@ -147,6 +166,7 @@ impl Default for CudaOptions {
             memory_limit_bytes: u64::MAX,
             kernel_cache_dir: None,
             matmul: CudaMatmul::F32,
+            kv_cache: KvCacheType::Auto,
             decode_graph: false,
             fit_context: false,
             prefix_cache: false,
@@ -353,9 +373,10 @@ fn attention_half_stride(spec: &Spec) -> usize {
 }
 
 /// u16 elements of the int8-prefill FP16 hi/lo K/V buffer (4 planes), or 0
-/// (int8-fast reads its FP16 K/V cache directly).
-fn attention_half_elements(spec: &Spec, matmul: CudaMatmul) -> usize {
+/// (int8-fast and sub-F32 KV caches read their K/V cache directly).
+fn attention_half_elements(spec: &Spec, matmul: CudaMatmul, kv_format: kv::KvFormat) -> usize {
     if matmul == CudaMatmul::Int8Prefill
+        && kv_format == kv::KvFormat::F32
         && spec.dim == 128
         && spec.kv_heads > 0
         && spec.heads == 8 * spec.kv_heads
@@ -503,7 +524,12 @@ fn parallel_group_count_elements(spec: &Spec, matmul: CudaMatmul) -> usize {
 }
 
 impl Workspace {
-    fn new(spec: &Spec, stream: &Arc<CudaStream>, matmul: CudaMatmul) -> Result<Self> {
+    fn new(
+        spec: &Spec,
+        stream: &Arc<CudaStream>,
+        matmul: CudaMatmul,
+        kv_format: kv::KvFormat,
+    ) -> Result<Self> {
         let [w, _, qw, kw, _, _, _, gates, _, down, scores, router] = workspace_sizes(spec, matmul)?;
         let alloc = |n| stream.alloc_zeros::<f32>(n).map_err(failure);
         Ok(Self {
@@ -585,7 +611,7 @@ impl Workspace {
                 n => Some(alloc(n)?),
             },
             // Zeroed: tiles may read finite V rows past the converted positions.
-            attention_half: match attention_half_elements(spec, matmul) {
+            attention_half: match attention_half_elements(spec, matmul, kv_format) {
                 0 => None,
                 n => Some(stream.alloc_zeros(n).map_err(failure)?),
             },
@@ -923,6 +949,7 @@ pub struct CudaBackend {
     state: State,
     memory: MemoryUsage,
     matmul: CudaMatmul,
+    kv_format: kv::KvFormat,
     diagnostic: Option<diagnostics::Capture>,
     /// None: prefix cache disabled.
     prefix: Option<prefix::PrefixCache>,
@@ -1066,6 +1093,78 @@ impl CudaBackend {
                 "residual MMA3 research requires compute capability >=8.0",
             ));
         }
+        #[cfg(feature = "qtip-research")]
+        let mut weights = Weights::open_qtip3(path, config)?;
+        #[cfg(not(feature = "qtip-research"))]
+        let mut weights = Weights::open(path, config)?;
+        let s = &weights.spec;
+        let has_qtip = s
+            .info
+            .tensor_types
+            .iter()
+            .any(|kind| kind == "QTIP3" || kind == "QTIP2");
+        if has_qtip
+            && !matches!(
+                options.matmul,
+                CudaMatmul::F32 | CudaMatmul::F32Tiled | CudaMatmul::Int8Fast
+            )
+        {
+            return Err(invalid(
+                "QTIP3 CUDA requires --cuda-matmul f32, f32-tiled or int8-fast",
+            ));
+        }
+        if matches!(
+            s.info.architecture.as_str(),
+            "gpt2" | "starcoder2" | "bloom" | "gptneox" | "olmo"
+        ) && (options.decode_graph || options.matmul != CudaMatmul::F32)
+        {
+            return Err(invalid(format!(
+                "{} CUDA requires f32 matmul without a decode graph",
+                s.info.architecture
+            )));
+        }
+        if s.info.tensor_types.iter().any(|kind| kind == "Q5_K") && s.experts != 0 {
+            return Err(invalid("Q5_K CUDA currently supports dense models only"));
+        }
+        if s.info.tensor_types.iter().any(|kind| {
+            matches!(
+                kind.as_str(),
+                "Q4_0" | "Q4_1" | "Q5_1" | "Q2_K" | "Q3_K" | "IQ4_NL"
+            )
+        }) && (s.experts != 0 || options.decode_graph || options.matmul != CudaMatmul::F32)
+        {
+            return Err(invalid(
+                "Q4_0/Q4_1/Q5_1/Q2_K/Q3_K/IQ4_NL CUDA requires dense f32 matmul without a decode graph",
+            ));
+        }
+        if s.info.tensor_types.iter().any(|kind| kind == "BF16")
+            && (s.experts != 0 || options.decode_graph || options.matmul != CudaMatmul::F32)
+        {
+            return Err(invalid(
+                "BF16 CUDA requires dense f32 matmul without a decode graph",
+            ));
+        }
+        if options.decode_graph
+            && weights.gemma.is_none()
+            && !fused_attention_supported(s)
+            && !split_attention_supported(s, options.matmul)
+        {
+            return Err(invalid(
+                "decode graph requires head dimension <=256 and context <=1024 \
+                 (any context with --cuda-matmul f32-tiled)",
+            ));
+        }
+        if s.used > 65535
+            || s.hidden
+                .checked_mul(s.used)
+                .is_none_or(|n| n > i32::MAX as usize)
+        {
+            return Err(invalid("expert batch exceeds CUDA indexing"));
+        }
+        let (free, _) = result::mem_get_info().map_err(failure)?;
+        let free_u64 = free as u64;
+        let kv_format = resolve_kv_and_fit_context(path, &mut weights, &options, free_u64)?;
+
         let base_source = concat!(
             include_str!("cuda/kernels.cu"),
             "\n",
@@ -1154,10 +1253,10 @@ impl CudaBackend {
         } else {
             source
         };
-        let source = if options.matmul.kv_f16() {
-            format!("#define CUDA_KV_F16 1\n{source}")
-        } else {
-            source
+        let source = match kv_format {
+            kv::KvFormat::F16 => format!("#define CUDA_KV_F16 1\n{source}"),
+            kv::KvFormat::Q8 => format!("#define CUDA_KV_Q8 1\n{source}"),
+            kv::KvFormat::F32 => source,
         };
         let source = if cfg!(feature = "cuda-mma3-wide-rows-research")
             && options.matmul == CudaMatmul::ResidualMma3Research
@@ -1337,18 +1436,48 @@ impl CudaBackend {
                     "router_tf32_tiled",
                     "router_tf32_small",
                     "group_experts_mixed",
-                    "attention_prefill_mma_fast_f16",
-                    "attention_prefill_mma_fast4_f16",
-                    "attention_prefill_mma_fast_mha_f16",
-                    "attention_prefill_mma_fast_mha96_f16",
-                    "attention_prefill_mma_fast_g4d64_f16",
-                    "attention_prefill_mma_fast_g4d128_f16",
-                    "attention_decode_mma_f16",
-                    "attention_decode_mma_decode_f16",
-                    "attention_combine_rows",
-                    "attention_combine_rows_decode",
                 ] {
                     functions.insert(name, module.load_function(name).map_err(failure)?);
+                }
+                match kv_format {
+                    kv::KvFormat::F16 => {
+                        for (base, entry) in [
+                            ("attention_prefill_mma_fast", "attention_prefill_mma_fast_f16"),
+                            ("attention_prefill_mma_fast4", "attention_prefill_mma_fast4_f16"),
+                            ("attention_prefill_mma_fast_mha", "attention_prefill_mma_fast_mha_f16"),
+                            ("attention_prefill_mma_fast_mha96", "attention_prefill_mma_fast_mha96_f16"),
+                            ("attention_prefill_mma_fast_g4d64", "attention_prefill_mma_fast_g4d64_f16"),
+                            ("attention_prefill_mma_fast_g4d128", "attention_prefill_mma_fast_g4d128_f16"),
+                            ("attention_decode_mma", "attention_decode_mma_f16"),
+                            ("attention_decode_mma_decode", "attention_decode_mma_decode_f16"),
+                            ("attention_combine_rows", "attention_combine_rows"),
+                            ("attention_combine_rows_decode", "attention_combine_rows_decode"),
+                        ] {
+                            functions.insert(base, module.load_function(entry).map_err(failure)?);
+                        }
+                    }
+                    kv::KvFormat::Q8 => {
+                        for (base, entry) in [
+                            ("attention_prefill_mma_fast", "attention_prefill_mma_fast_q8"),
+                            ("attention_prefill_mma_fast4", "attention_prefill_mma_fast4_q8"),
+                            ("attention_prefill_mma_fast_mha", "attention_prefill_mma_fast_mha_q8"),
+                            ("attention_prefill_mma_fast_mha96", "attention_prefill_mma_fast_mha96_q8"),
+                            ("attention_prefill_mma_fast_g4d64", "attention_prefill_mma_fast_g4d64_q8"),
+                            ("attention_prefill_mma_fast_g4d128", "attention_prefill_mma_fast_g4d128_q8"),
+                            ("attention_decode_mma", "attention_decode_mma_q8"),
+                            ("attention_decode_mma_decode", "attention_decode_mma_decode_q8"),
+                            ("attention_combine_rows", "attention_combine_rows"),
+                            ("attention_combine_rows_decode", "attention_combine_rows_decode"),
+                        ] {
+                            functions.insert(base, module.load_function(entry).map_err(failure)?);
+                        }
+                    }
+                    kv::KvFormat::F32 => {
+                        functions.insert(
+                            "attention_prefill_mma",
+                            module.load_function("attention_prefill_mma").map_err(failure)?,
+                        );
+                    }
                 }
                 dynamic_shared = shared::configure(&context, &module, &functions)?;
             }
@@ -1436,84 +1565,15 @@ impl CudaBackend {
                 functions.insert(name, module.load_function(name).map_err(failure)?);
             }
         }
-        if options.matmul.kv_f16() {
-            for (name, entry) in kv::F16_KERNELS {
-                if functions.contains_key(name) {
-                    functions.insert(name, module.load_function(entry).map_err(failure)?);
-                }
+        let kv_overrides: &[(&str, &str)] = match kv_format {
+            kv::KvFormat::F16 => kv::F16_KERNELS,
+            kv::KvFormat::Q8 => kv::Q8_KERNELS,
+            kv::KvFormat::F32 => &[],
+        };
+        for &(name, entry) in kv_overrides {
+            if functions.contains_key(name) {
+                functions.insert(name, module.load_function(entry).map_err(failure)?);
             }
-        }
-        #[cfg(feature = "qtip-research")]
-        let mut weights = Weights::open_qtip3(path, config)?;
-        #[cfg(not(feature = "qtip-research"))]
-        let mut weights = Weights::open(path, config)?;
-        let s = &weights.spec;
-        let has_qtip = s
-            .info
-            .tensor_types
-            .iter()
-            .any(|kind| kind == "QTIP3" || kind == "QTIP2");
-        if has_qtip
-            && !matches!(
-                options.matmul,
-                CudaMatmul::F32 | CudaMatmul::F32Tiled | CudaMatmul::Int8Fast
-            )
-        {
-            return Err(invalid(
-                "QTIP3 CUDA requires --cuda-matmul f32, f32-tiled or int8-fast",
-            ));
-        }
-        if matches!(
-            s.info.architecture.as_str(),
-            "gpt2" | "starcoder2" | "bloom" | "gptneox" | "olmo"
-        ) && (options.decode_graph || options.matmul != CudaMatmul::F32)
-        {
-            return Err(invalid(format!(
-                "{} CUDA requires f32 matmul without a decode graph",
-                s.info.architecture
-            )));
-        }
-        if s.info.tensor_types.iter().any(|kind| kind == "Q5_K") && s.experts != 0 {
-            return Err(invalid("Q5_K CUDA currently supports dense models only"));
-        }
-        if s.info.tensor_types.iter().any(|kind| {
-            matches!(
-                kind.as_str(),
-                "Q4_0" | "Q4_1" | "Q5_1" | "Q2_K" | "Q3_K" | "IQ4_NL"
-            )
-        }) && (s.experts != 0 || options.decode_graph || options.matmul != CudaMatmul::F32)
-        {
-            return Err(invalid(
-                "Q4_0/Q4_1/Q5_1/Q2_K/Q3_K/IQ4_NL CUDA requires dense f32 matmul without a decode graph",
-            ));
-        }
-        if s.info.tensor_types.iter().any(|kind| kind == "BF16")
-            && (s.experts != 0 || options.decode_graph || options.matmul != CudaMatmul::F32)
-        {
-            return Err(invalid(
-                "BF16 CUDA requires dense f32 matmul without a decode graph",
-            ));
-        }
-        if options.decode_graph
-            && weights.gemma.is_none()
-            && !fused_attention_supported(s)
-            && !split_attention_supported(s, options.matmul)
-        {
-            return Err(invalid(
-                "decode graph requires head dimension <=256 and context <=1024 \
-                 (any context with --cuda-matmul f32-tiled)",
-            ));
-        }
-        if s.used > 65535
-            || s.hidden
-                .checked_mul(s.used)
-                .is_none_or(|n| n > i32::MAX as usize)
-        {
-            return Err(invalid("expert batch exceeds CUDA indexing"));
-        }
-        let (free, _) = result::mem_get_info().map_err(failure)?;
-        if options.fit_context {
-            fit_context(&mut weights, &options, free as u64)?;
         }
         let s = &weights.spec;
         let DeviceReservation {
@@ -1523,8 +1583,8 @@ impl CudaBackend {
             workspace_bytes,
             logits_bytes,
             reservation,
-        } = device_reservation(&weights, &options)?;
-        admit(reservation, options.memory_limit_bytes, free as u64).map_err(|error| {
+        } = device_reservation(path, &weights, &options, kv_format)?;
+        admit(reservation, options.memory_limit_bytes, free_u64).map_err(|error| {
             if options.slots > 1 {
                 invalid(format!(
                     "--parallel {} with {} context tokens per slot does not fit: {error}",
@@ -1573,12 +1633,12 @@ impl CudaBackend {
         } else {
             None
         };
-        let work = Workspace::new(s, &stream, options.matmul)?;
+        let work = Workspace::new(s, &stream, options.matmul, kv_format)?;
         let mut keys = Vec::new();
         let mut values = Vec::new();
         for _ in &weights.layers {
-            keys.push(kv::KvBuffer::zeros(&stream, kv_elements as usize, options.matmul)?);
-            values.push(kv::KvBuffer::zeros(&stream, kv_elements as usize, options.matmul)?);
+            keys.push(kv::KvBuffer::zeros(&stream, kv_elements as usize, kv_format)?);
+            values.push(kv::KvBuffer::zeros(&stream, kv_elements as usize, kv_format)?);
         }
         let logits = vec![0.0; s.info.vocab_tokens as usize];
         let parked = slots::park_slots(
@@ -1588,7 +1648,7 @@ impl CudaBackend {
                 layers: weights.layers.len(),
                 kv_elements: kv_elements as usize,
                 vocabulary: s.info.vocab_tokens as usize,
-                matmul: options.matmul,
+                kv_format,
                 decode_graph: options.decode_graph,
                 prefix_cache: options.prefix_cache,
             },
@@ -1615,6 +1675,7 @@ impl CudaBackend {
             state: State::default(),
             memory,
             matmul: options.matmul,
+            kv_format,
             diagnostic: None,
             prefix: options.prefix_cache.then(prefix::PrefixCache::default),
             #[cfg(feature = "qtip-research")]
@@ -2012,33 +2073,60 @@ impl CudaBackend {
                 && position_embedding.is_none()
                 && embedding_norm.is_none()
                 && s.rotary_dim == s.dim
-                && self.weights.rope_factors.is_some()
+                && (self.weights.rope_factors.is_some() || self.kv_format == kv::KvFormat::Q8)
             {
-                let factors = self.weights.rope_factors.as_ref().unwrap();
                 let control = &self
                     .decode
                     .as_ref()
                     .ok_or_else(|| failure("decode control missing"))?
                     .control;
-                let total_pairs = ((qw / 2 + kw / 2) as u32).div_ceil(256);
-                launch!(
-                    self,
-                    "rotary_factored_cache_kv_decode",
-                    (total_pairs, 1, 1),
-                    &mut self.work.q,
-                    &qw,
-                    &mut self.work.k,
-                    &self.work.v,
-                    &mut self.keys[index],
-                    &mut self.values[index],
-                    &kw,
-                    &dim,
-                    control,
-                    &rope_base,
-                    &neox,
-                    &factors.bytes,
-                    &s.rope_attn_factor
-                );
+                let k_threads = if self.kv_format == kv::KvFormat::Q8 {
+                    kw as u32
+                } else {
+                    (kw / 2) as u32
+                };
+                let total_pairs = (((qw / 2) as u32).div_ceil(32) * 32 + k_threads).div_ceil(256);
+                if let Some(factors) = &self.weights.rope_factors {
+                    launch!(
+                        self,
+                        "rotary_factored_cache_kv_decode",
+                        (total_pairs, 1, 1),
+                        &mut self.work.q,
+                        &qw,
+                        &mut self.work.k,
+                        &self.work.v,
+                        &mut self.keys[index],
+                        &mut self.values[index],
+                        &kw,
+                        &dim,
+                        control,
+                        &rope_base,
+                        &neox,
+                        &factors.bytes,
+                        &s.rope_attn_factor
+                    );
+                } else {
+                    let null_factors = 0u64;
+                    let unit_mag = 1.0f32;
+                    launch!(
+                        self,
+                        "rotary_factored_cache_kv_decode",
+                        (total_pairs, 1, 1),
+                        &mut self.work.q,
+                        &qw,
+                        &mut self.work.k,
+                        &self.work.v,
+                        &mut self.keys[index],
+                        &mut self.values[index],
+                        &kw,
+                        &dim,
+                        control,
+                        &rope_base,
+                        &neox,
+                        &null_factors,
+                        &unit_mag
+                    );
+                }
             } else {
                 for (norm, vector, size) in [
                     (&l.q_norm, &mut self.work.q, qw),
@@ -2179,18 +2267,18 @@ impl CudaBackend {
                 let vector = dim <= 128 && dim % 4 == 0 && chunks <= 1024;
                 let mut threads = 256;
                 let mut combine_threads = 256;
-                let rows = self.matmul.kv_f16() && dim == 128 && (2..=8).contains(&group);
+                let rows = self.matmul == CudaMatmul::Int8Fast
+                    && self.kv_format.is_sub_f32()
+                    && dim == 128
+                    && (2..=8).contains(&group);
                 let row_chunks = splits.min(ATTENTION_ROW_CHUNKS);
                 let (split, combine, grid, blocks) = if rows && row_chunks >= 1 {
-                    // FP16 cache: one warp per key range, the group's heads as MMA rows,
+                    // FP16 / Q8_0 cache: one warp per key range, the group's heads as MMA rows,
                     // so each K/V row is read once per step (attention_decode_mma).
                     threads = 32;
                     combine_threads = 1024;
                     (
-                        pick(
-                            "attention_decode_mma_decode_f16",
-                            "attention_decode_mma_f16",
-                        ),
+                        pick("attention_decode_mma_decode", "attention_decode_mma"),
                         pick("attention_combine_rows_decode", "attention_combine_rows"),
                         (kv_heads as u32, row_chunks as u32, 1),
                         row_chunks,
@@ -2917,17 +3005,67 @@ struct DeviceReservation {
     reservation: u64,
 }
 
-fn device_reservation(weights: &Weights<Tensor>, options: &CudaOptions) -> Result<DeviceReservation> {
+fn plt1_extra_bytes(path: &Path, spec: &Spec, kv_format: kv::KvFormat) -> u64 {
+    if !crate::plt1::is_plt1_file(path) {
+        return 0;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let Ok(idx) = crate::plt1::Plt1Index::read_from(&mut f) else {
+        return 0;
+    };
+    let disable_eagle3 = std::env::var("PALITO_NO_EAGLE3")
+        .is_ok_and(|v| !v.is_empty() && v != "0");
+    let has_eagle3 = !disable_eagle3
+        && idx
+            .sections
+            .iter()
+            .any(|s| s.kind == crate::plt1::SectionKind::Eagle3SpecHead);
+    let mut total = 0u64;
+    for t in &idx.tensors {
+        let is_eagle_tensor = t.name == "fc.weight"
+            || t.name == "lm_head.weight"
+            || t.name == "norm.weight"
+            || t.name.starts_with("midlayer.");
+        if is_eagle_tensor && !has_eagle3 {
+            continue;
+        }
+        total = total.saturating_add(t.data_size);
+    }
+    if has_eagle3 {
+        let eagle_kv_elems = (spec.kv_heads as u64)
+            .saturating_mul(spec.dim as u64)
+            .saturating_mul(u64::from(spec.info.context_tokens));
+        if let Some(b) = kv_format.bytes_for_elements(eagle_kv_elems) {
+            total = total.saturating_add(2 * b);
+        }
+    }
+    total
+}
+
+fn device_reservation(
+    path: &Path,
+    weights: &Weights<Tensor>,
+    options: &CudaOptions,
+    kv_format: kv::KvFormat,
+) -> Result<DeviceReservation> {
     let s = &weights.spec;
-    let weight_bytes = weights.bytes();
+    let weight_bytes = weights
+        .bytes()
+        .checked_add(plt1_extra_bytes(path, s, kv_format))
+        .ok_or_else(|| invalid("weight byte overflow"))?;
     let kv_elements = (s.kv_heads as u64)
         .checked_mul(s.dim as u64)
         .and_then(|n| n.checked_mul(u64::from(s.info.context_tokens)))
         .ok_or_else(|| invalid("KV overflow"))?;
     // Keys and values, per layer and slot.
-    let kv_bytes = kv_elements
+    let per_kv_buf_bytes = kv_format
+        .bytes_for_elements(kv_elements)
+        .ok_or_else(|| invalid("KV byte overflow"))?;
+    let kv_bytes = per_kv_buf_bytes
         .checked_mul(weights.layers.len() as u64)
-        .and_then(|n| n.checked_mul(2 * options.matmul.kv_element_bytes()))
+        .and_then(|n| n.checked_mul(2))
         .and_then(|n| n.checked_mul(u64::from(options.slots)))
         .ok_or_else(|| invalid("KV byte overflow"))?;
     let routing = routing_elements(s)? as u64;
@@ -2949,7 +3087,7 @@ fn device_reservation(weights: &Weights<Tensor>, options: &CudaOptions) -> Resul
         .ok_or_else(|| invalid("workspace byte overflow"))?;
     let workspace_bytes = workspace_bytes
         .checked_add(residual_workspace_bytes(s, options.matmul)?)
-        .and_then(|n| n.checked_add(attention_half_elements(s, options.matmul) as u64 * 2))
+        .and_then(|n| n.checked_add(attention_half_elements(s, options.matmul, kv_format) as u64 * 2))
         .ok_or_else(|| invalid("workspace byte overflow"))?;
     let logits_bytes = u64::from(s.info.vocab_tokens) * 4;
     let reservation = weight_bytes
@@ -2977,17 +3115,48 @@ fn device_reservation(weights: &Weights<Tensor>, options: &CudaOptions) -> Resul
 /// Granularity of fitted contexts.
 const FIT_CONTEXT_STEP: u32 = 256;
 
+/// Resolves `KvCacheType` to a concrete `KvFormat` and optionally fits `context_tokens`
+/// to the available VRAM budget. Under `Auto` + `Int8Fast`, keeps `F16` when the target
+/// context fits in VRAM, and automatically upgrades to `Q8_0` (`-43.75%` KV bytes) when
+/// `F16` would otherwise have to shrink context or fail admission.
+fn resolve_kv_and_fit_context(
+    path: &Path,
+    weights: &mut Weights<Tensor>,
+    options: &CudaOptions,
+    free: u64,
+) -> Result<kv::KvFormat> {
+    let dim = weights.spec.dim;
+    let can_q8 = dim > 0 && dim.is_multiple_of(32);
+    let mut kv_format = options.kv_cache.resolve(options.matmul, dim);
+    if options.kv_cache == KvCacheType::Auto && kv_format == kv::KvFormat::F16 && can_q8 {
+        let f16_res = device_reservation(path, weights, options, kv::KvFormat::F16)?.reservation;
+        if admit(f16_res, options.memory_limit_bytes, free).is_err() {
+            kv_format = kv::KvFormat::Q8;
+        }
+    }
+    if options.fit_context {
+        fit_context(path, weights, options, kv_format, free)?;
+    }
+    Ok(kv_format)
+}
+
 /// Shrinks `weights.spec` context (and prefill capacity with it) to the largest
 /// multiple of FIT_CONTEXT_STEP whose device reservation is admitted; leaves the
 /// requested context when it fits or when not even one step does (open then reports
 /// the shortfall).
-fn fit_context(weights: &mut Weights<Tensor>, options: &CudaOptions, free: u64) -> Result<()> {
+fn fit_context(
+    path: &Path,
+    weights: &mut Weights<Tensor>,
+    options: &CudaOptions,
+    kv_format: kv::KvFormat,
+    free: u64,
+) -> Result<()> {
     let requested = weights.spec.info.context_tokens;
     let batch = weights.spec.info.batch_tokens;
     let fits = |weights: &mut Weights<Tensor>, context: u32| -> Result<bool> {
         weights.spec.info.context_tokens = context;
         weights.spec.info.batch_tokens = batch.min(context);
-        let reservation = device_reservation(weights, options)?.reservation;
+        let reservation = device_reservation(path, weights, options, kv_format)?.reservation;
         Ok(admit(reservation, options.memory_limit_bytes, free).is_ok())
     };
     if fits(weights, requested)? {
@@ -3092,12 +3261,19 @@ impl Backend for CudaBackend {
     }
     fn memory_usage(&self) -> Option<MemoryUsage> {
         let mut usage = self.memory.clone();
-        usage.kv_live_bytes = self.state.position as u64
+        let live_elems = self.state.position as u64
             * self.weights.spec.kv_heads as u64
             * self.weights.spec.dim as u64
-            * self.weights.layers.len() as u64
-            * 8;
+            * self.weights.layers.len() as u64;
+        usage.kv_live_bytes = self
+            .kv_format
+            .bytes_for_elements(live_elems)
+            .unwrap_or(live_elems * 4)
+            * 2;
         Some(usage)
+    }
+    fn kv_precision(&self) -> Option<&'static str> {
+        Some(self.kv_format.name())
     }
     fn restore_prefix(&mut self, prompt: &[i32]) -> Result<usize> {
         let Some(prefix) = &mut self.prefix else {
@@ -3119,6 +3295,11 @@ impl Backend for CudaBackend {
 }
 
 impl CudaBackend {
+    /// Returns the resolved on-device KV cache precision (`"f32"`, `"f16"`, or `"q8_0"`).
+    pub fn kv_cache_format(&self) -> &'static str {
+        self.kv_format.name()
+    }
+
     /// Evaluates a speculative chain `[root, draft_0, ..., draft_{k-1}]` (`1 <= k <= 16`)
     /// at `position` in a single batched forward pass and returns the greedy argmax
     /// next-token prediction for every position `0..k`.

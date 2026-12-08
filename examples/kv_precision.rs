@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 use palito::{
     Config, Error, Result,
     backend::Backend,
-    cuda::{CudaBackend, CudaMatmul, CudaOptions},
+    cuda::{CudaBackend, CudaMatmul, CudaOptions, KvCacheType},
 };
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
@@ -32,6 +32,8 @@ enum Command {
         tokens: usize,
         #[arg(long, value_enum)]
         matmul: CudaMatmul,
+        #[arg(long, value_enum, default_value = "auto")]
+        kv_cache: KvCacheType,
         #[arg(long)]
         decode_graph: bool,
         #[arg(long, default_value_t = 4096)]
@@ -87,6 +89,7 @@ fn dump(
     prompt: PathBuf,
     tokens: usize,
     matmul: CudaMatmul,
+    kv_cache: KvCacheType,
     decode_graph: bool,
     context: u32,
     chunk: u32,
@@ -113,6 +116,7 @@ fn dump(
         &config,
         CudaOptions {
             matmul,
+            kv_cache,
             decode_graph,
             ..CudaOptions::default()
         },
@@ -231,6 +235,7 @@ fn main() -> Result<()> {
             prompt,
             tokens,
             matmul,
+            kv_cache,
             decode_graph,
             context,
             chunk,
@@ -242,6 +247,7 @@ fn main() -> Result<()> {
             prompt,
             tokens,
             matmul,
+            kv_cache,
             decode_graph,
             context,
             chunk,

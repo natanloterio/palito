@@ -86,6 +86,16 @@ pub(crate) struct ServeArgs {
     #[arg(long, env = "PALITO_CUDA_KERNEL_CACHE", value_name = "DIR",
         value_hint = ValueHint::DirPath, help_heading = "Backend", hide_short_help = true)]
     cuda_kernel_cache: Option<PathBuf>,
+    /// CUDA KV cache precision: auto, f16, q8_0 (alias q8), or f32 [default: auto].
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        visible_alias = "ctk",
+        value_enum,
+        env = "PALITO_KV_CACHE",
+        help_heading = "Backend"
+    )]
+    kv_cache: Option<palito::cuda::KvCacheType>,
     /// Require `Authorization: Bearer <key>` on /v1 routes.
     #[arg(long, env = "PALITO_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
@@ -140,6 +150,8 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
         gpu_device: args.gpu_device,
         gpu_memory_limit_bytes: args.gpu_memory_limit_bytes,
         kernel_cache_dir: args.cuda_kernel_cache.clone(),
+        #[cfg(feature = "cuda")]
+        kv_cache: args.kv_cache.unwrap_or_default(),
         prefix_cache: !args.no_prefix_cache,
         ..EngineOptions::default()
     };

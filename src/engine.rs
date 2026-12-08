@@ -181,7 +181,7 @@ pub struct Engine<B: Backend + ?Sized = dyn Backend> {
     /// Built on the first JSON-constrained request.
     json_decoder: Option<JsonDecoder>,
     /// Built on the first request with tools.
-    tool_tokens: Option<crate::tools::ToolTokens>,
+    tool_vocab: Option<tools::ToolVocab>,
 }
 
 impl Engine {
@@ -236,7 +236,7 @@ impl<B: Backend + ?Sized> Engine<B> {
             profile,
             notices: Vec::new(),
             json_decoder: None,
-            tool_tokens: None,
+            tool_vocab: None,
         })
     }
 

@@ -1,4 +1,4 @@
-//! OpenAI-style tool calling for templates that use Qwen's `<tool_call>` JSON.
+//! Multi-dialect OpenAI-style tool calling.
 
 pub(crate) mod call_grammar;
 pub mod gate;

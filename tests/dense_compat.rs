@@ -253,15 +253,18 @@ fn qwen35_lifecycle(cuda: bool) {
     };
     let path = Path::new(&path);
     let mut backend: Box<dyn Backend> = if cuda {
-        let options = CudaOptions {
-            decode_graph: true,
-            ..CudaOptions::default()
-        };
-        assert!(
-            palito::cuda::open_backend(path, &config, options)
-                .err()
-                .is_some_and(|e| e.to_string().contains("without a decode graph"))
-        );
+        let mut fast_backend = palito::cuda::open_backend(
+            path,
+            &config,
+            CudaOptions {
+                matmul: palito::cuda::CudaMatmul::Int8Fast,
+                decode_graph: true,
+                ..CudaOptions::default()
+            },
+        )
+        .unwrap();
+        exercise(fast_backend.as_mut(), &[248044, 248046, 248063, 248064, 248065]);
+        drop(fast_backend);
         palito::cuda::open_backend(path, &config, CudaOptions::default()).unwrap()
     } else {
         Box::new(ReferenceBackend::open(path, &config).unwrap())

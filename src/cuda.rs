@@ -4204,6 +4204,345 @@ mod tests {
     }
 
     #[test]
+    fn qwen35_cuda_wy_chunkwise_matches_sequential_panel_and_decode() {
+        const DIM: usize = 128;
+        const HEADS: usize = 16;
+        const INNER: usize = HEADS * DIM;
+        const CHANNELS: usize = 3 * INNER;
+
+        let Ok(context) = CudaContext::new(0) else {
+            return;
+        };
+        let major = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .unwrap_or(7);
+        let minor = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .unwrap_or(5);
+        let source = concat!(
+            "#define CUDA_PACKED_DECODE 1\n#define CUDA_NATIVE_HALF 1\n",
+            include_str!("cuda/kernels.cu"),
+            "\n#define QWEN35_HYBRID 1\n",
+            include_str!("cuda/decode.cu"),
+            "\n",
+            include_str!("cuda/qwen35_delta.cu")
+        );
+        let ptx = compile_ptx_with_opts(
+            source,
+            CompileOptions {
+                fmad: Some(false),
+                options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let module = context.load_module(ptx).unwrap();
+        let stream = context.default_stream();
+
+        let fn_panel = module.load_function("qwen35_delta_panel").unwrap();
+        let fn_batch = module.load_function("qwen35_delta_batch").unwrap();
+        let fn_wy_prep = module.load_function("qwen35_delta_wy_prep").unwrap();
+        let fn_wy_sweep = module.load_function("qwen35_delta_wy_sweep").unwrap();
+
+        let max_toks = 513usize;
+        let mut qkv_host = vec![0.0f32; max_toks * CHANNELS];
+        let mut log_alpha_host = vec![0.0f32; max_toks * HEADS];
+        let mut alpha_host = vec![0.0f32; max_toks * HEADS];
+        let mut beta_host = vec![0.0f32; max_toks * HEADS];
+
+        for t in 0..max_toks {
+            for h in 0..HEADS {
+                let q_off = t * CHANNELS + h * DIM;
+                let k_off = q_off + INNER;
+                let v_off = k_off + INNER;
+                let mut q_sq = 0.0f32;
+                let mut k_sq = 0.0f32;
+                for i in 0..DIM {
+                    let s1 = (((t * 131 + h * 17 + i * 7) % 97) as f32 - 48.0) / 48.0;
+                    let s2 = (((t * 73 + h * 29 + i * 11) % 89) as f32 - 44.0) / 44.0;
+                    let s3 = (((t * 53 + h * 41 + i * 13) % 83) as f32 - 41.0) / 82.0;
+                    qkv_host[q_off + i] = s1;
+                    qkv_host[k_off + i] = s2;
+                    qkv_host[v_off + i] = s3;
+                    q_sq += s1 * s1;
+                    k_sq += s2 * s2;
+                }
+                let q_inv = 1.0 / (q_sq + 1e-6).sqrt();
+                let k_inv = 1.0 / (k_sq + 1e-6).sqrt();
+                for i in 0..DIM {
+                    qkv_host[q_off + i] *= q_inv;
+                    qkv_host[k_off + i] *= k_inv;
+                }
+                // Include sharp log_alpha = -95.0 resets to test underflow immunity!
+                let la = if (t == 19 || t == 131 || t == 333) && h % 2 == 0 {
+                    -95.0f32
+                } else {
+                    -0.02f32 * (((t * 19 + h * 7) % 23 + 1) as f32)
+                };
+                log_alpha_host[t * HEADS + h] = la;
+                alpha_host[t * HEADS + h] = la.exp();
+                beta_host[t * HEADS + h] = 0.15f32 + 0.75f32 * (((t * 31 + h * 11) % 19) as f32 / 19.0);
+            }
+        }
+
+        let d_qkv = stream.clone_htod(&qkv_host).unwrap();
+        let d_log_alpha = stream.clone_htod(&log_alpha_host).unwrap();
+        let d_alpha = stream.clone_htod(&alpha_host).unwrap();
+        let d_beta = stream.clone_htod(&beta_host).unwrap();
+
+        let max_chunks = 9usize;
+        let mut d_wy_u = stream.alloc_zeros::<f32>(HEADS * max_chunks * 64 * DIM).unwrap();
+        let mut d_wy_w = stream.alloc_zeros::<f32>(HEADS * max_chunks * 64 * DIM).unwrap();
+        let mut d_wy_a = stream.alloc_zeros::<f32>(HEADS * max_chunks * 64 * 64).unwrap();
+        let mut d_wy_g = stream.alloc_zeros::<f32>(HEADS * max_chunks * 64).unwrap();
+
+        for &prefill_n in &[1usize, 17, 64, 192, 512] {
+            let total_n = prefill_n + 1;
+            let mut state_seq = stream.alloc_zeros::<f32>(HEADS * DIM * DIM).unwrap();
+            let mut out_seq = stream.alloc_zeros::<f32>(total_n * INNER).unwrap();
+
+            // 1. Sequential reference: panel/batch on prefill_n, then 1-token decode step
+            let n_i32 = prefill_n as i32;
+            let one_i32 = 1i32;
+            {
+                let seq_fn = if prefill_n >= 16 { &fn_panel } else { &fn_batch };
+                let mut b = stream.launch_builder(seq_fn);
+                b.arg(&d_qkv)
+                    .arg(&d_alpha)
+                    .arg(&d_beta)
+                    .arg(&mut state_seq)
+                    .arg(&mut out_seq)
+                    .arg(&n_i32);
+                unsafe {
+                    b.launch(LaunchConfig {
+                        grid_dim: (HEADS as u32, (DIM / 32) as u32, 1),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
+
+                let qkv_step = d_qkv.slice(prefill_n * CHANNELS..);
+                let alpha_step = d_alpha.slice(prefill_n * HEADS..);
+                let beta_step = d_beta.slice(prefill_n * HEADS..);
+                let mut out_step = out_seq.slice_mut(prefill_n * INNER..);
+                let mut b2 = stream.launch_builder(&fn_batch);
+                b2.arg(&qkv_step)
+                    .arg(&alpha_step)
+                    .arg(&beta_step)
+                    .arg(&mut state_seq)
+                    .arg(&mut out_step)
+                    .arg(&one_i32);
+                unsafe {
+                    b2.launch(LaunchConfig {
+                        grid_dim: (HEADS as u32, (DIM / 32) as u32, 1),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
+            }
+
+            // 2. Candidate: WY chunkwise prefill (for all prefill_n including 1, 17, 64, 192, 512!)
+            //    followed by 1-token decode step via qwen35_delta_batch
+            let mut state_wy = stream.alloc_zeros::<f32>(HEADS * DIM * DIM).unwrap();
+            let mut out_wy = stream.alloc_zeros::<f32>(total_n * INNER).unwrap();
+            let num_chunks = prefill_n.div_ceil(64) as i32;
+            {
+                let mut bp = stream.launch_builder(&fn_wy_prep);
+                bp.arg(&d_qkv)
+                    .arg(&d_log_alpha)
+                    .arg(&d_beta)
+                    .arg(&mut d_wy_u)
+                    .arg(&mut d_wy_w)
+                    .arg(&mut d_wy_a)
+                    .arg(&mut d_wy_g)
+                    .arg(&n_i32)
+                    .arg(&num_chunks);
+                unsafe {
+                    bp.launch(LaunchConfig {
+                        grid_dim: (HEADS as u32, num_chunks as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
+
+                let mut bs = stream.launch_builder(&fn_wy_sweep);
+                bs.arg(&d_qkv)
+                    .arg(&d_wy_u)
+                    .arg(&d_wy_w)
+                    .arg(&d_wy_a)
+                    .arg(&d_wy_g)
+                    .arg(&mut state_wy)
+                    .arg(&mut out_wy)
+                    .arg(&n_i32)
+                    .arg(&num_chunks);
+                unsafe {
+                    bs.launch(LaunchConfig {
+                        grid_dim: (HEADS as u32, (DIM / 16) as u32, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
+
+                let qkv_step = d_qkv.slice(prefill_n * CHANNELS..);
+                let alpha_step = d_alpha.slice(prefill_n * HEADS..);
+                let beta_step = d_beta.slice(prefill_n * HEADS..);
+                let mut out_step = out_wy.slice_mut(prefill_n * INNER..);
+                let mut b2 = stream.launch_builder(&fn_batch);
+                b2.arg(&qkv_step)
+                    .arg(&alpha_step)
+                    .arg(&beta_step)
+                    .arg(&mut state_wy)
+                    .arg(&mut out_step)
+                    .arg(&one_i32);
+                unsafe {
+                    b2.launch(LaunchConfig {
+                        grid_dim: (HEADS as u32, (DIM / 32) as u32, 1),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
+            }
+
+            let h_out_seq = stream.clone_dtoh(&out_seq).unwrap();
+            let h_out_wy = stream.clone_dtoh(&out_wy).unwrap();
+            let h_state_seq = stream.clone_dtoh(&state_seq).unwrap();
+            let h_state_wy = stream.clone_dtoh(&state_wy).unwrap();
+
+            let check = |a: &[f32], b: &[f32], label: &str| {
+                let mut max_abs = 0.0f32;
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                for (&x, &y) in a.iter().zip(b) {
+                    assert!(x.is_finite() && y.is_finite(), "non-finite in {label}");
+                    max_abs = max_abs.max((x - y).abs());
+                    dot += (x as f64) * (y as f64);
+                    na += (x as f64) * (x as f64);
+                    nb += (y as f64) * (y as f64);
+                }
+                let cos = dot / (na.sqrt() * nb.sqrt());
+                assert!(
+                    max_abs < 1e-5 && cos >= 0.999999,
+                    "{label} (prefill_n={prefill_n}): max_abs={max_abs:e}, cos={cos:.9}"
+                );
+            };
+            check(&h_out_seq, &h_out_wy, "WY output+decode");
+            check(&h_state_seq, &h_state_wy, "WY state+decode");
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark for isolated Gated-DeltaNet panel vs WY chunkwise latency"]
+    fn bench_qwen35_delta_panel_vs_wy_chunkwise() {
+        const DIM: usize = 128;
+        const HEADS: usize = 16;
+        const INNER: usize = HEADS * DIM;
+        const CHANNELS: usize = 3 * INNER;
+
+        let context = CudaContext::new(0).unwrap();
+        let major = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .unwrap();
+        let minor = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .unwrap();
+        let source = concat!(
+            "#define CUDA_PACKED_DECODE 1\n#define CUDA_NATIVE_HALF 1\n",
+            include_str!("cuda/kernels.cu"),
+            "\n#define QWEN35_HYBRID 1\n",
+            include_str!("cuda/decode.cu"),
+            "\n",
+            include_str!("cuda/qwen35_delta.cu")
+        );
+        let ptx = compile_ptx_with_opts(
+            source,
+            CompileOptions {
+                fmad: Some(false),
+                options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let module = context.load_module(ptx).unwrap();
+        let stream = context.default_stream();
+
+        let fn_panel = module.load_function("qwen35_delta_panel").unwrap();
+        let fn_wy_prep = module.load_function("qwen35_delta_wy_prep").unwrap();
+        let fn_wy_sweep = module.load_function("qwen35_delta_wy_sweep").unwrap();
+
+        let max_t = 4096usize;
+        let d_qkv = stream.alloc_zeros::<f32>(max_t * CHANNELS).unwrap();
+        let d_alpha = stream.clone_htod(&vec![0.95f32; max_t * HEADS]).unwrap();
+        let d_log_alpha = stream.clone_htod(&vec![-0.05f32; max_t * HEADS]).unwrap();
+        let d_beta = stream.clone_htod(&vec![0.5f32; max_t * HEADS]).unwrap();
+        let mut d_state = stream.alloc_zeros::<f32>(HEADS * DIM * DIM).unwrap();
+        let mut d_out = stream.alloc_zeros::<f32>(max_t * INNER).unwrap();
+
+        let max_chunks = max_t / 64;
+        let mut d_wy_u = stream.alloc_zeros::<f32>(HEADS * max_chunks * 64 * DIM).unwrap();
+        let mut d_wy_w = stream.alloc_zeros::<f32>(HEADS * max_chunks * 64 * DIM).unwrap();
+        let mut d_wy_a = stream.alloc_zeros::<f32>(HEADS * max_chunks * 64 * 64).unwrap();
+        let mut d_wy_g = stream.alloc_zeros::<f32>(HEADS * max_chunks * 64).unwrap();
+
+        for &toks in &[512usize, 2048, 4096] {
+            let n_i32 = toks as i32;
+            let num_chunks = (toks / 64) as i32;
+            let iters = 20;
+
+            for _ in 0..3 {
+                let mut b = stream.launch_builder(&fn_panel);
+                b.arg(&d_qkv).arg(&d_alpha).arg(&d_beta).arg(&mut d_state).arg(&mut d_out).arg(&n_i32);
+                unsafe { b.launch(LaunchConfig { grid_dim: (16, 4, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+            }
+            stream.synchronize().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                for _layer in 0..18 {
+                    let mut b = stream.launch_builder(&fn_panel);
+                    b.arg(&d_qkv).arg(&d_alpha).arg(&d_beta).arg(&mut d_state).arg(&mut d_out).arg(&n_i32);
+                    unsafe { b.launch(LaunchConfig { grid_dim: (16, 4, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+                }
+            }
+            stream.synchronize().unwrap();
+            let panel_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+            for _ in 0..3 {
+                let mut bp = stream.launch_builder(&fn_wy_prep);
+                bp.arg(&d_qkv).arg(&d_log_alpha).arg(&d_beta).arg(&mut d_wy_u).arg(&mut d_wy_w).arg(&mut d_wy_a).arg(&mut d_wy_g).arg(&n_i32).arg(&num_chunks);
+                unsafe { bp.launch(LaunchConfig { grid_dim: (16, num_chunks as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+                let mut bs = stream.launch_builder(&fn_wy_sweep);
+                bs.arg(&d_qkv).arg(&d_wy_u).arg(&d_wy_w).arg(&d_wy_a).arg(&d_wy_g).arg(&mut d_state).arg(&mut d_out).arg(&n_i32).arg(&num_chunks);
+                unsafe { bs.launch(LaunchConfig { grid_dim: (16, 8, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+            }
+            stream.synchronize().unwrap();
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                for _layer in 0..18 {
+                    let mut bp = stream.launch_builder(&fn_wy_prep);
+                    bp.arg(&d_qkv).arg(&d_log_alpha).arg(&d_beta).arg(&mut d_wy_u).arg(&mut d_wy_w).arg(&mut d_wy_a).arg(&mut d_wy_g).arg(&n_i32).arg(&num_chunks);
+                    unsafe { bp.launch(LaunchConfig { grid_dim: (16, num_chunks as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+                    let mut bs = stream.launch_builder(&fn_wy_sweep);
+                    bs.arg(&d_qkv).arg(&d_wy_u).arg(&d_wy_w).arg(&d_wy_a).arg(&d_wy_g).arg(&mut d_state).arg(&mut d_out).arg(&n_i32).arg(&num_chunks);
+                    unsafe { bs.launch(LaunchConfig { grid_dim: (16, 8, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+                }
+            }
+            stream.synchronize().unwrap();
+            let wy_ms = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            println!(
+                "ISOLATED_18L_DELTANET T={toks:4}: panel={panel_ms:.3} ms (1L={:.4} ms) vs WY_C64={wy_ms:.3} ms (1L={:.4} ms) -> {:.2}x speedup",
+                panel_ms / 18.0,
+                wy_ms / 18.0,
+                panel_ms / wy_ms
+            );
+        }
+    }
+
+    #[test]
     fn matvec_warps_per_row_fills_the_gpu_without_exceeding_row_blocks() {
         // Q6_K and other kinds: one 256-value block per warp step.
         assert_eq!(matvec_warps_per_row(14, 151_936, 1, 2048), 1);

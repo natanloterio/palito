@@ -134,6 +134,9 @@ fn upload_tensor(ctx: &VkContext, tensor: Tensor) -> Result<DeviceTensor> {
             }
             (*kind, bytes.as_slice())
         }
+        Storage::DeferredPacked { .. } => {
+            unreachable!("deferred GGUF storage is only used for streaming CUDA upload")
+        }
     };
     let buf = ctx.upload_bytes(bytes)?;
     Ok(DeviceTensor {

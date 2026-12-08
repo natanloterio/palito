@@ -579,6 +579,7 @@ fn cpu_product_precision(tensor: &Tensor, input: &[f32], rows: usize, tf32: bool
             }
             weights
         }
+        Storage::DeferredPacked { .. } => unreachable!(),
     };
     let mut output = vec![0.0; input.len() / tensor.dims[0] * rows];
     for (x, y) in input

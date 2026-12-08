@@ -16,6 +16,7 @@ fn decoded_weights(tensor: &Tensor) -> Vec<f32> {
             }
             values
         }
+        Storage::DeferredPacked { .. } => unreachable!(),
     }
 }
 
@@ -245,6 +246,7 @@ fn fixture(kind: u32, width: usize, rows: usize) -> Tensor {
                 }
             }
         }
+        Storage::DeferredPacked { .. } => unreachable!(),
     }
     tensor
 }

@@ -142,6 +142,47 @@ pub struct Plt1HybRuntime {
     kernels: HashMap<(u8, bool, bool), Plt1KernelSet>,
 }
 
+fn read_u32_slice_le(file: &mut File, dst: &mut [u32]) -> Result<()> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: u32 has size 4, no invalid bit patterns, and `dst` is uniquely borrowed.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len() * 4) };
+        file.read_exact(bytes)?;
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let mut raw = vec![0u8; dst.len() * 4];
+        file.read_exact(&mut raw)?;
+        for (out, chunk) in dst.iter_mut().zip(raw.chunks_exact(4)) {
+            *out = u32::from_le_bytes(chunk.try_into().unwrap());
+        }
+    }
+    Ok(())
+}
+
+fn read_f32_slice_le(file: &mut File, dst: &mut [f32]) -> Result<()> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: f32 has size 4, no invalid bit patterns, and `dst` is uniquely borrowed.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len() * 4) };
+        file.read_exact(bytes)?;
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let mut raw = vec![0u8; dst.len() * 4];
+        file.read_exact(&mut raw)?;
+        for (out, chunk) in dst.iter_mut().zip(raw.chunks_exact(4)) {
+            *out = f32::from_le_bytes(chunk.try_into().unwrap());
+        }
+    }
+    Ok(())
+}
+
+/// Bounded 8 MiB (`2M * u32`) L3-resident staging buffer reused across all PLT1 HYB uploads.
+const PLT1_STAGING_WORDS: usize = 2 << 20;
+
 impl Plt1HybRuntime {
     pub fn open(
         path: &Path,
@@ -153,26 +194,42 @@ impl Plt1HybRuntime {
         let mut file = File::open(path)?;
         let index = Plt1Index::read_from(&mut file)?;
 
-        let read_f32_vec = |file: &mut File, name: &str| -> Result<Option<Vec<f32>>> {
+        let max_hyb_words = index
+            .tensors
+            .iter()
+            .filter(|t| t.codec == Codec::QtipHybQ5)
+            .map(|t| (t.data_size as usize) / 4)
+            .max()
+            .unwrap_or(0);
+        let mut staging = vec![0u32; max_hyb_words.min(PLT1_STAGING_WORDS)];
+        let mut f32_staging: Vec<f32> = Vec::new();
+
+        let read_f32_into = |file: &mut File,
+                             name: &str,
+                             buf: &mut Vec<f32>|
+         -> Result<Option<usize>> {
             let Some(desc) = index.tensors.iter().find(|t| t.name == name) else {
                 return Ok(None);
             };
+            if desc.data_size % 4 != 0 {
+                return Err(Error::Invalid(format!(
+                    "PLT1 F32 tensor {name} data_size {} is not a multiple of 4",
+                    desc.data_size
+                )));
+            }
+            let n = (desc.data_size / 4) as usize;
+            if buf.len() < n {
+                buf.resize(n, 0.0f32);
+            }
             file.seek(SeekFrom::Start(desc.data_offset))?;
-            let mut raw = vec![0u8; desc.data_size as usize];
-            file.read_exact(&mut raw)?;
-            let vals: Vec<f32> = raw
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            Ok(Some(vals))
-        };
-        let read_f32_tensor = |file: &mut File, name: &str| -> Result<Option<CudaSlice<f32>>> {
-            read_f32_vec(file, name)?
-                .map(|vals| stream.clone_htod(&vals).map_err(cuda_err))
-                .transpose()
+            read_f32_slice_le(file, &mut buf[..n])?;
+            Ok(Some(n))
         };
 
-        let r1_signs = read_f32_tensor(&mut file, "plt1.r1_signs")?;
+        let r1_signs = match read_f32_into(&mut file, "plt1.r1_signs", &mut f32_staging)? {
+            Some(n) => Some(stream.clone_htod(&f32_staging[..n]).map_err(cuda_err)?),
+            None => None,
+        };
         let folded_rmsnorm = (index.header.flags & flags::FOLDED_RMSNORM) != 0;
         let state_bits: u32 = index
             .header
@@ -200,45 +257,71 @@ impl Plt1HybRuntime {
                 .find(|t| t.name == name && t.codec == Codec::QtipHybQ5)
                 .ok_or_else(|| Error::Invalid(format!("missing PLT1 HYB Q=5 tensor {name}")))?
                 .clone();
+            if desc.data_size % 4 != 0 {
+                return Err(Error::Invalid(format!(
+                    "PLT1 HYB tensor {name} data_size {} is not a multiple of 4",
+                    desc.data_size
+                )));
+            }
+            let n_words = (desc.data_size / 4) as usize;
             file.seek(SeekFrom::Start(desc.data_offset))?;
-            let mut raw = vec![0u8; desc.data_size as usize];
-            file.read_exact(&mut raw)?;
-            let words: Vec<u32> = raw
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            let tiles = stream.clone_htod(&words).map_err(cuda_err)?;
+            let mut tiles = unsafe { stream.alloc::<u32>(n_words) }.map_err(cuda_err)?;
+            let mut uploaded = 0usize;
+            while uploaded < n_words {
+                let chunk = (n_words - uploaded).min(staging.len());
+                read_u32_slice_le(file, &mut staging[..chunk])?;
+                stream
+                    .memcpy_htod(
+                        &staging[..chunk],
+                        &mut tiles.slice_mut(uploaded..uploaded + chunk),
+                    )
+                    .map_err(cuda_err)?;
+                uploaded += chunk;
+            }
 
             let lut_entries = 1usize << desc.lut_bits;
             file.seek(SeekFrom::Start(desc.lut_offset))?;
-            let mut lut_raw = vec![0u8; lut_entries * 4];
-            file.read_exact(&mut lut_raw)?;
-            let lut_words: Vec<u32> = lut_raw
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            let (lut_i8_words, lut_i8_scale) = pack_lut_i8(&lut_words);
-            let lut = stream.clone_htod(&lut_words).map_err(cuda_err)?;
+            let mut lut_stack = [0u32; 64];
+            let mut lut_heap = Vec::new();
+            let lut_words: &[u32] = if lut_entries <= lut_stack.len() {
+                read_u32_slice_le(file, &mut lut_stack[..lut_entries])?;
+                &lut_stack[..lut_entries]
+            } else {
+                lut_heap.resize(lut_entries, 0u32);
+                read_u32_slice_le(file, &mut lut_heap)?;
+                &lut_heap
+            };
+            let (lut_i8_words, lut_i8_scale) = pack_lut_i8(lut_words);
+            let lut = stream.clone_htod(lut_words).map_err(cuda_err)?;
             let lut_i8 = stream.clone_htod(&lut_i8_words).map_err(cuda_err)?;
             let i8_scale = desc.scale * lut_i8_scale;
 
             let signs_name = format!("{name}.signs");
-            let signs = match read_f32_tensor(file, &signs_name)? {
-                Some(s) => s,
-                None => stream
-                    .clone_htod(&vec![1.0f32; (desc.rows + desc.cols) as usize])
-                    .map_err(cuda_err)?,
-            };
-            let (scales, scales_i8) = match read_f32_vec(file, &format!("{name}.scales"))? {
-                Some(sc_vec) => {
-                    let sc_i8_vec: Vec<f32> = sc_vec.iter().map(|&s| s * lut_i8_scale).collect();
-                    (
-                        Some(stream.clone_htod(&sc_vec).map_err(cuda_err)?),
-                        Some(stream.clone_htod(&sc_i8_vec).map_err(cuda_err)?),
-                    )
+            let signs = match read_f32_into(file, &signs_name, &mut f32_staging)? {
+                Some(n) => stream.clone_htod(&f32_staging[..n]).map_err(cuda_err)?,
+                None => {
+                    let total_signs = (desc.rows + desc.cols) as usize;
+                    if f32_staging.len() < total_signs {
+                        f32_staging.resize(total_signs, 1.0f32);
+                    }
+                    f32_staging[..total_signs].fill(1.0f32);
+                    stream
+                        .clone_htod(&f32_staging[..total_signs])
+                        .map_err(cuda_err)?
                 }
-                None => (None, None),
             };
+            let (scales, scales_i8) =
+                match read_f32_into(file, &format!("{name}.scales"), &mut f32_staging)? {
+                    Some(n) => {
+                        let d_scales = stream.clone_htod(&f32_staging[..n]).map_err(cuda_err)?;
+                        for v in &mut f32_staging[..n] {
+                            *v *= lut_i8_scale;
+                        }
+                        let d_scales_i8 = stream.clone_htod(&f32_staging[..n]).map_err(cuda_err)?;
+                        (Some(d_scales), Some(d_scales_i8))
+                    }
+                    None => (None, None),
+                };
 
             let skip_in = (desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
             let skip_out = (desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
@@ -289,6 +372,10 @@ impl Plt1HybRuntime {
                 moe_ffn,
             });
         }
+
+        drop(load_hyb);
+        drop(staging);
+        drop(f32_staging);
 
         let sm_count = ctx
             .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)

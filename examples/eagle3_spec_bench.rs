@@ -456,6 +456,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut t_draft = 0.0f64;
             let mut t_verify = 0.0f64;
             let mut t_ingest = 0.0f64;
+            let mut eagle_k: usize = if args.hybrid { 4.min(draft_len) } else { draft_len };
             let t0 = Instant::now();
 
             while out.len() < args.tokens && !b.is_eog(root) {
@@ -469,6 +470,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Vec::new()
                 };
                 let use_tree = (args.tree || args.tree8) && suffix_draft.len() < 3;
+                let mut k_used = 0usize;
                 let (tree, used_suffix) = if suffix_draft.len() >= 3 {
                     (SpecTree::from_chain(root as u32, &suffix_draft), true)
                 } else if args.tree8 {
@@ -476,8 +478,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else if args.tree {
                     (b.eagle3_draft_tree(root, eagle_pos)?, false)
                 } else {
-                    let k = draft_len.min(remaining);
-                    let draft = b.eagle3_draft_chain_from_slot0(eagle_pos, k)?;
+                    k_used = if args.hybrid {
+                        eagle_k.min(remaining)
+                    } else {
+                        draft_len.min(remaining)
+                    };
+                    let draft = b.eagle3_draft_chain_from_slot0(eagle_pos, k_used)?;
                     (
                         SpecTree::from_chain(
                             root as u32,
@@ -516,6 +522,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 let pushed = accepted_i32.len();
+                if args.hybrid && !used_suffix && !use_tree && draft_len >= 3 {
+                    eagle_k = if pushed == k_used + 1 {
+                        (eagle_k + 2).min(draft_len)
+                    } else {
+                        (pushed.saturating_sub(1) + 2).clamp(3, draft_len)
+                    };
+                }
                 if use_tree {
                     b.compact_tree_kv(pos, &path_nodes[..pushed])?;
                 } else {

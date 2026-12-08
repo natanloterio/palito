@@ -483,6 +483,24 @@ impl ToolGate {
             .as_mut()
             .ok_or_else(|| Error::Backend("tool call state missing".into()))?;
         let (token, closed) = active.sample_call(logits, close, pick)?;
+        self.apply_call_step(closed);
+        Ok(token)
+    }
+
+    fn forced_call_next(&mut self) -> Result<Option<i32>> {
+        let close = self.single_close();
+        let active = self
+            .active
+            .as_mut()
+            .ok_or_else(|| Error::Backend("tool call state missing".into()))?;
+        let Some((token, closed)) = active.forced_call_next(close)? else {
+            return Ok(None);
+        };
+        self.apply_call_step(closed);
+        Ok(Some(token))
+    }
+
+    fn apply_call_step(&mut self, closed: bool) {
         if closed {
             self.active = None;
             self.gap = 0;
@@ -495,7 +513,6 @@ impl ToolGate {
         } else {
             self.role = TokenRole::CallBody;
         }
-        Ok(token)
     }
 }
 
@@ -511,6 +528,13 @@ impl LogitConstraint for ToolGate {
         let token = self.sample_outside_call(logits, pick)?;
         self.advance(token)?;
         Ok(token)
+    }
+
+    fn forced_next(&mut self) -> Result<Option<i32>> {
+        if self.phase == GatePhase::Call {
+            return self.forced_call_next();
+        }
+        Ok(None)
     }
 }
 
@@ -916,5 +940,80 @@ mod tests {
         let mut forb = ToolGate::new_multi_token_xml(toks, pieces, None, ToolMode::Forbidden, false).unwrap();
         feed_text(&mut forb, "<tool_call");
         assert!(!allowed(&forb).contains(&(b'>' as i32)));
+    }
+
+    #[test]
+    fn forced_next_splices_call_body_and_close_tag_without_raw_eog() {
+        use crate::tools::call_grammar::{CallGrammarShape, call_grammar_for};
+        let decoder = JsonDecoder::new(VOCAB, bytes, |id| id == EOG).unwrap();
+        let defs = [ToolDef {
+            name: "weather".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"city": {"const": "Tokyo"}},
+                "required": ["city"],
+                "additionalProperties": false
+            }),
+        }];
+        let single_grammar = call_grammar_for(
+            &defs,
+            &ToolMode::Named("weather".into()),
+            CallGrammarShape::Single { parameters_key: false },
+        );
+        let call = decoder.lark_constraint(&single_grammar).unwrap();
+        let mut gate = ToolGate::new(tokens(), Some(call.fresh()), ToolMode::Named("weather".into()), false, false);
+
+        // Outside Call phase, forced_next returns None.
+        assert_eq!(gate.forced_next().unwrap(), None);
+        assert_eq!(feed(&mut gate, CALL_OPEN), CALL_OPEN);
+        assert_eq!(gate.phase(), GatePhase::Call);
+
+        // Choose `{` (skipping optional leading SPACE), then `forced_next` must splice `"name": "weather", "arguments": {`!
+        assert_eq!(feed(&mut gate, b'{' as i32), b'{' as i32);
+        let mut spliced = Vec::new();
+        while let Some(tok) = gate.forced_next().unwrap() {
+            assert_eq!(gate.last_role(), TokenRole::CallBody);
+            spliced.push(tok as u8);
+        }
+        assert_eq!(
+            std::str::from_utf8(&spliced).unwrap(),
+            "\"name\": \"weather\", \"arguments\": {"
+        );
+
+        // Pick `"` to open the `"city"` key; `forced_next` splices `city"` (stopping before optional whitespace around `:`)!
+        assert_eq!(feed(&mut gate, b'"' as i32), b'"' as i32);
+        let mut key_tail = Vec::new();
+        while let Some(tok) = gate.forced_next().unwrap() {
+            key_tail.push(tok as u8);
+        }
+        assert_eq!(std::str::from_utf8(&key_tail).unwrap(), "city\"");
+        feed_text(&mut gate, ": \"");
+        let mut val_tail = Vec::new();
+        while let Some(tok) = gate.forced_next().unwrap() {
+            val_tail.push(tok as u8);
+        }
+        assert_eq!(std::str::from_utf8(&val_tail).unwrap(), "Tokyo\"");
+        feed_text(&mut gate, "}}\n\n");
+        // After exhausting trailing SPACE(1..2), CALL_CLOSE itself is uniquely forced!
+        assert_eq!(gate.forced_next().unwrap(), Some(CALL_CLOSE));
+        assert_eq!(gate.last_role(), TokenRole::CallClose);
+        assert_eq!(gate.phase(), GatePhase::AfterCall);
+        assert_eq!(gate.forced_next().unwrap(), None);
+
+        // OpenToEog (`close == None`): never fast-forwards raw EOG when complete.
+        let mut eog_gate = ToolGate::new_open_to_eog(
+            tokens(),
+            CALL_OPEN,
+            Some(call),
+            ToolMode::Named("weather".into()),
+            false,
+            false,
+        )
+        .unwrap();
+        feed(&mut eog_gate, CALL_OPEN);
+        feed_text(&mut eog_gate, "{\"name\": \"weather\", \"arguments\": {\"city\": \"Tokyo\"}}\n\n");
+        assert_eq!(eog_gate.forced_next().unwrap(), None);
+        assert_eq!(feed(&mut eog_gate, EOG), EOG);
+        assert_eq!(eog_gate.last_role(), TokenRole::CallClose);
     }
 }

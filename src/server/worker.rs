@@ -8,10 +8,11 @@
 use palito::{
     Error,
     backend::Backend,
-    chat::{Message, ToolFormat},
+    chat::{ChatTemplate, Message, ToolFormat},
     engine::{
         Completion, Engine, EngineOptions, FinishReason, GenerationOptions, SlotEngine,
     },
+    tokenizer::Tokenizer,
     tools::{ToolEvent, ToolSpec},
 };
 use super::{
@@ -73,7 +74,7 @@ pub(super) struct Job {
 }
 
 /// What the worker reports once the model is open.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ModelReport {
     /// Per slot.
     pub context_tokens: u32,
@@ -83,6 +84,8 @@ pub struct ModelReport {
     pub has_chat_template: bool,
     /// None when the template has no tool call format Palito can generate.
     pub tool_format: Option<ToolFormat>,
+    pub tokenizer: Arc<Tokenizer>,
+    pub chat_template: Option<Arc<ChatTemplate>>,
 }
 
 #[derive(Clone)]
@@ -188,6 +191,8 @@ fn report<B: Backend + ?Sized>(engine: &Engine<B>, slots: u32) -> ModelReport {
         profile: engine.profile(),
         has_chat_template: engine.has_chat_template(),
         tool_format: engine.tool_format(),
+        tokenizer: engine.shared_tokenizer(),
+        chat_template: engine.shared_chat_template(),
     }
 }
 

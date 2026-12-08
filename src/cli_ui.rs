@@ -143,6 +143,22 @@ pub(crate) fn read_token_ids(path: &Path) -> Result<Vec<i32>> {
     })
 }
 
+/// Parses an inline JSON Schema string or reads one from a file (`path` or `@path`).
+pub(crate) fn read_json_schema(spec: &str) -> Result<palito::grammar::JsonSchema> {
+    let trimmed = spec.trim();
+    if trimmed.starts_with('{') {
+        return palito::grammar::JsonSchema::parse(trimmed);
+    }
+    if let Some(path) = trimmed.strip_prefix('@') {
+        return palito::grammar::JsonSchema::parse(&read_text(Path::new(path))?);
+    }
+    let path = Path::new(trimmed);
+    if path.is_file() {
+        return palito::grammar::JsonSchema::parse(&read_text(path)?);
+    }
+    palito::grammar::JsonSchema::parse(trimmed)
+}
+
 /// Fails early, with the path and a hint, when `path` is not a model file.
 pub(crate) fn check_model(path: &Path) -> Result<()> {
     if path.is_dir() {

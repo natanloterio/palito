@@ -47,6 +47,9 @@ pub(crate) struct ChatArgs {
     /// End the reply at this text (not printed); repeat for several.
     #[arg(long, allow_hyphen_values = true, value_name = "TEXT")]
     stop: Vec<String>,
+    /// Constrain each reply to JSON matching this JSON Schema (inline JSON or file).
+    #[arg(long, value_name = "SCHEMA")]
+    json_schema: Option<String>,
 }
 
 /// Sampling flags shared by `chat` and `serve`. The four main ones are unset
@@ -196,6 +199,11 @@ pub(crate) fn run(mut args: ChatArgs) -> Result<()> {
     // Flags are checked before loading; the model's defaults fill the rest after.
     args.sampling.sampling(&Sampling::GREEDY).validate()?;
     palito::stop::validate(&args.stop)?;
+    let json_schema = args
+        .json_schema
+        .as_deref()
+        .map(cli_ui::read_json_schema)
+        .transpose()?;
     let interactive = std::io::stdin().is_terminal();
     if std::io::stderr().is_terminal() {
         let size = std::fs::metadata(&args.runtime.model).map_or(0, |m| m.len());
@@ -206,7 +214,7 @@ pub(crate) fn run(mut args: ChatArgs) -> Result<()> {
             args.runtime.backend_name()
         );
     }
-    let mut session = Session::open(&mut args)?;
+    let mut session = Session::open(&mut args, json_schema)?;
     if interactive {
         install_interrupt_handler();
         let limit = match session.options.max_tokens {
@@ -269,7 +277,10 @@ pub(crate) fn run(mut args: ChatArgs) -> Result<()> {
 }
 
 impl Session {
-    fn open(args: &mut ChatArgs) -> Result<Self> {
+    fn open(
+        args: &mut ChatArgs,
+        json_schema: Option<palito::grammar::JsonSchema>,
+    ) -> Result<Self> {
         let template = match &args.chat_template_file {
             Some(path) => Some(cli_ui::read_text(path)?),
             None => None,
@@ -300,7 +311,8 @@ impl Session {
         let context = engine.context_tokens();
         let max_tokens = runtime.chat_tokens();
         let initial: Vec<_> = args.system.iter().map(Message::system).collect();
-        let recommended = Sampling::recommended(engine.architecture(), !args.no_thinking);
+        let enable_thinking = !args.no_thinking && json_schema.is_none();
+        let recommended = Sampling::recommended(engine.architecture(), enable_thinking);
         let sampling = args.sampling.sampling(&recommended);
         Ok(Self {
             engine,
@@ -309,7 +321,7 @@ impl Session {
                 enable_thinking: !args.no_thinking,
                 sampling,
                 stop: args.stop.clone(),
-                json_schema: None,
+                json_schema,
             },
             history: initial.clone(),
             initial,

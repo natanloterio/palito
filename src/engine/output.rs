@@ -63,6 +63,7 @@ impl ReplyPlan {
         &self,
         text: String,
         finish_reason: FinishReason,
+        stop_sequence: Option<String>,
         generated: usize,
         stats: Option<RunStats>,
         clock: &TokenClock,
@@ -74,6 +75,7 @@ impl ReplyPlan {
         Completion {
             text,
             finish_reason,
+            stop_sequence,
             prompt_tokens: self.prompt_tokens,
             cached_tokens: stats.map_or(0, |stats| stats.cached_tokens),
             generated_tokens: generated,
@@ -119,15 +121,29 @@ impl<S: TextSink> TextOutput<S> {
     pub(super) fn complete(mut self, stats: Option<RunStats>) -> Result<Completion> {
         self.sink.end();
         let mut text = self.plan.tokenizer.detokenize(&self.generated)?;
-        if let Some(index) = stop::find(&text, &self.stop_list) {
+        let mut matched_stop = self.stops.matched_stop().map(str::to_owned);
+        if let Some((index, stop_seq)) = stop::find_match(&text, &self.stop_list) {
             text.truncate(index);
+            if matched_stop.is_none() {
+                matched_stop = Some(stop_seq.to_owned());
+            }
         }
         if self.trim {
             text = text.trim().to_owned();
         }
         let reason =
             self.plan.finish_reason(&self.generated, self.cancelled, self.stops.stopped());
-        Ok(self.plan.completion(text, reason, self.generated.len(), stats, &self.clock))
+        let stop_sequence = (!self.cancelled && reason == FinishReason::Stop)
+            .then_some(matched_stop)
+            .flatten();
+        Ok(self.plan.completion(
+            text,
+            reason,
+            stop_sequence,
+            self.generated.len(),
+            stats,
+            &self.clock,
+        ))
     }
 }
 
@@ -205,9 +221,22 @@ impl<F: FnMut(ToolEvent) -> bool> ToolOutput<F> {
 
     pub(super) fn complete(self, stats: Option<RunStats>) -> Result<ToolCompletion> {
         let reason = self.plan.finish_reason(&self.generated, self.cancelled, self.stopped);
+        let stop_sequence = (!self.cancelled && self.stopped && reason == FinishReason::Stop)
+            .then(|| {
+                self.stops
+                    .as_ref()
+                    .and_then(|s| s.matched_stop().map(str::to_owned))
+            })
+            .flatten();
         let text = self.text.trim().to_owned();
-        let completion =
-            self.plan.completion(text, reason, self.generated.len(), stats, &self.clock);
+        let completion = self.plan.completion(
+            text,
+            reason,
+            stop_sequence,
+            self.generated.len(),
+            stats,
+            &self.clock,
+        );
         Ok(ToolCompletion { completion, calls: self.stream.calls().to_vec() })
     }
 

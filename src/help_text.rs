@@ -19,6 +19,7 @@ pub(crate) const SERVE_EXAMPLES: &str = "\
 Examples:
   palito serve --model qwen3-8b --pull
   palito serve --model models/qwen3-8b.palito --host 0.0.0.0 --api-key \"$KEY\" -np 4
+  ANTHROPIC_BASE_URL=http://127.0.0.1:8080 claude
   curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \\
     -d '{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}'";
 

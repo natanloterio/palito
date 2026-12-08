@@ -189,3 +189,60 @@ fn completions_are_generated() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("palito"));
 }
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "full CPU model inference; run with --release")]
+fn generate_json_schema_splices_forced_tokens_and_validates() {
+    if !std::path::Path::new(SMOL_MODEL).exists() {
+        return;
+    }
+    let bad = palito(
+        &[
+            "generate",
+            "--backend",
+            "cpu",
+            "--model",
+            SMOL_MODEL,
+            "--prompt",
+            "x",
+            "--json-schema",
+            "{bad",
+        ],
+        None,
+    );
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(stderr(&bad).contains("not valid JSON"));
+
+    let schema = r#"{"type":"object","properties":{"service_identifier":{"const":"palito-anthropic-router"},"healthy":{"const":true}},"required":["service_identifier","healthy"],"additionalProperties":false}"#;
+    let out = palito(
+        &[
+            "generate",
+            "--backend",
+            "cpu",
+            "--context",
+            "256",
+            "--tokens",
+            "64",
+            "--model",
+            SMOL_MODEL,
+            "--prompt",
+            "Service status JSON:",
+            "--json-schema",
+            schema,
+        ],
+        None,
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let payload: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let generated_text = payload["text"].as_str().unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(generated_text).unwrap();
+    assert_eq!(parsed["service_identifier"], "palito-anthropic-router");
+    assert_eq!(parsed["healthy"], true);
+    let forced = payload["sample"]["forced_tokens"].as_u64().unwrap();
+    let passes = payload["sample"]["decode_passes"].as_u64().unwrap();
+    let steps = payload["sample"]["decode_steps"].as_u64().unwrap();
+    assert!(
+        forced >= 5 && passes < steps,
+        "expected jump-forward splicing (forced={forced}, passes={passes}, steps={steps})"
+    );
+}

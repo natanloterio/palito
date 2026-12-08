@@ -317,3 +317,186 @@ fn whitespace_runs_are_bounded() {
         String::from_utf8_lossy(&text)
     );
 }
+
+#[test]
+fn canonical_tokenizer_fast_forwards_multi_token_schema_and_tool_spans() {
+    use crate::gguf::{Gguf, Value as GgufVal};
+    use crate::tools::call_grammar::{CallGrammarShape, call_grammar_for};
+    use std::collections::HashMap;
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("models/SmolLM2-135M-Instruct-Q4_K_M.gguf");
+    let tokenizer = if path.exists() {
+        Arc::new(Tokenizer::open(&path).unwrap())
+    } else {
+        // Self-contained fallback BPE vocabulary with multi-byte JSON tokens.
+        let mut alphabet = [0u32; 256];
+        let mut extra = 256u32;
+        for (b, slot) in alphabet.iter_mut().enumerate() {
+            *slot = if matches!(b as u8, 33..=126 | 161..=172 | 174..=255) {
+                b as u32
+            } else {
+                let c = extra;
+                extra += 1;
+                c
+            };
+        }
+        let enc = |s: &[u8]| -> String {
+            s.iter()
+                .map(|&b| char::from_u32(alphabet[b as usize]).unwrap())
+                .collect()
+        };
+        let mut toks: Vec<String> = (0..=255u8).map(|b| enc(&[b])).collect();
+        let mut types = vec![1u64; 256];
+        toks.push("<|endoftext|>".into());
+        types.push(3);
+        let raw_merges: &[(&[u8], &[u8])] = &[
+            (b"s", b"e"),
+            (b"se", b"r"),
+            (b"ser", b"v"),
+            (b"serv", b"ice"),
+            (b"i", b"c"),
+            (b"ic", b"e"),
+            (b"n", b"a"),
+            (b"na", b"m"),
+            (b"nam", b"e"),
+            (b"\"", b":"),
+            (b"\":", b" "),
+            (b"t", b"r"),
+            (b"tr", b"u"),
+            (b"tru", b"e"),
+        ];
+        // Keep only valid incremental merges.
+        let mut valid_merges = Vec::new();
+        for &(l, r) in raw_merges {
+            let ls = enc(l);
+            let rs = enc(r);
+            if toks.contains(&ls) && toks.contains(&rs) {
+                let merged = format!("{ls}{rs}");
+                if !toks.contains(&merged) {
+                    toks.push(merged);
+                    types.push(1);
+                    valid_merges.push(format!("{ls} {rs}"));
+                }
+            }
+        }
+        let meta = HashMap::from([
+            ("tokenizer.ggml.model".into(), GgufVal::Text("gpt2".into())),
+            ("tokenizer.ggml.pre".into(), GgufVal::Text("gpt-2".into())),
+            ("tokenizer.ggml.tokens".into(), GgufVal::Strings(toks)),
+            ("tokenizer.ggml.token_type".into(), GgufVal::Integers(types)),
+            ("tokenizer.ggml.merges".into(), GgufVal::Strings(valid_merges)),
+            ("tokenizer.ggml.add_eos_token".into(), GgufVal::Bool(false)),
+            ("tokenizer.ggml.eos_token_id".into(), GgufVal::Integer(256)),
+        ]);
+        let _ = Gguf::read_metadata;
+        Arc::new(Tokenizer::from_metadata(&meta).unwrap())
+    };
+
+    let vocab = tokenizer.vocab_tokens();
+    let eog_id = (0..vocab)
+        .find(|&id| tokenizer.token_bytes(id).is_none())
+        .expect("control/EOG token") as i32;
+    let dec = JsonDecoder::with_tokenizer(vocab, tokenizer.clone(), |id| id == eog_id).unwrap();
+
+    let schema = JsonSchema::new(json!({
+        "type": "object",
+        "properties": {
+            "service_architecture_name": {"const": "palito-jump-forward"},
+            "healthy_status": {"const": true}
+        },
+        "required": ["service_architecture_name", "healthy_status"],
+        "additionalProperties": false
+    }))
+    .unwrap();
+    let validator = jsonschema::validator_for(schema.schema()).unwrap();
+    let mut constraint = dec.constraint(&schema).unwrap();
+    let mut generated = Vec::new();
+    let mut forced = 0usize;
+    let mut sampled_draws = 0usize;
+    let mut noise = Noise(99);
+    for _ in 0..256 {
+        if let Some(tok) = constraint.forced_next().unwrap() {
+            forced += 1;
+            generated.push(tok);
+            continue;
+        }
+        let mut logits = vec![0.0f32; vocab];
+        // Prefer compact JSON punctuation and EOG over optional whitespace runs.
+        logits[eog_id as usize] = 10.0;
+        for id in 0..vocab {
+            if let Some(b) = tokenizer.token_bytes(id)
+                && matches!(b, b"{" | b"{\"" | b"\"" | b":" | b": " | b"," | b", " | b"}")
+            {
+                logits[id] = 5.0;
+            }
+        }
+        let _ = &mut noise;
+        sampled_draws += 1;
+        let tok = constraint
+            .sample(&logits, |l| crate::sampling::Sampler::new(Default::default())?.sample(l))
+            .unwrap();
+        if tok == eog_id {
+            break;
+        }
+        generated.push(tok);
+    }
+    let text = tokenizer.detokenize(&generated).unwrap();
+    let parsed: Value = serde_json::from_str(&text).unwrap();
+    assert!(validator.is_valid(&parsed), "{text}");
+    assert!(
+        forced >= 4 && forced > sampled_draws,
+        "expected jump-forward splicing to dominate deterministic schema (forced={forced}, draws={sampled_draws}, text={text:?})"
+    );
+
+    // Tool-call grammar in Named mode splices the tool header deterministically.
+    let defs = [ToolDef {
+        name: "get_architecture_metrics".into(),
+        parameters: json!({
+            "type": "object",
+            "properties": {"component_name": {"const": "scheduler"}},
+            "required": ["component_name"],
+            "additionalProperties": false
+        }),
+    }];
+    let lark = call_grammar_for(
+        &defs,
+        &ToolMode::Named("get_architecture_metrics".into()),
+        CallGrammarShape::Single { parameters_key: false },
+    );
+    let mut call_c = dec.lark_constraint(&lark).unwrap();
+    let mut call_toks = Vec::new();
+    let mut call_forced = 0usize;
+    for _ in 0..256 {
+        if let Some((tok, closed)) = call_c.forced_call_next(None).unwrap() {
+            call_forced += 1;
+            call_toks.push(tok);
+            if closed {
+                break;
+            }
+            continue;
+        }
+        let mut logits = vec![0.0f32; vocab];
+        logits[eog_id as usize] = 10.0;
+        for id in 0..vocab {
+            if let Some(b) = tokenizer.token_bytes(id)
+                && matches!(b, b"{" | b"{\"" | b"\"" | b":" | b": " | b"," | b"}")
+            {
+                logits[id] = 5.0;
+            }
+        }
+        let mut sampler = crate::sampling::Sampler::new(Default::default()).unwrap();
+        let (tok, closed) = call_c
+            .sample_call(&logits, None, &mut |l| sampler.sample(l))
+            .unwrap();
+        if closed || tok == eog_id {
+            break;
+        }
+        call_toks.push(tok);
+    }
+    let call_text = tokenizer.detokenize(&call_toks).unwrap();
+    let call_val: Value = serde_json::from_str(call_text.trim()).unwrap();
+    assert_eq!(call_val["name"], "get_architecture_metrics");
+    assert_eq!(call_val["arguments"]["component_name"], "scheduler");
+    assert!(call_forced >= 5, "expected forced tool-call tokens, got {call_forced}");
+}

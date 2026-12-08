@@ -663,3 +663,446 @@ fn gemma3_serves_tools_sse_and_roundtrip() {
     let answer = reply2["choices"][0]["message"]["content"].as_str().unwrap();
     assert!(!answer.is_empty() && !answer.contains("<tool_call>"), "{answer}");
 }
+
+fn request_headers(
+    server: &Server,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    headers: &[(&str, &str)],
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let mut extra = String::new();
+    for (k, v) in headers {
+        extra.push_str(&format!("{k}: {v}\r\n"));
+    }
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let status = response[9..12].parse().unwrap();
+    let body = response.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_owned();
+    (status, body)
+}
+
+fn parse_anthropic_sse(raw_http_body: &str) -> Vec<(String, Value)> {
+    let decoded = if raw_http_body.starts_with("event:") {
+        raw_http_body.to_owned()
+    } else {
+        chunked_body(raw_http_body)
+    };
+    let mut events = Vec::new();
+    let mut current_event = String::new();
+    for line in decoded.lines() {
+        if let Some(ev) = line.strip_prefix("event:") {
+            current_event = ev.trim().to_owned();
+        } else if let Some(data) = line.strip_prefix("data:") {
+            let val: Value = serde_json::from_str(data.trim())
+                .unwrap_or_else(|e| panic!("bad SSE data {data:?}: {e}"));
+            events.push((std::mem::take(&mut current_event), val));
+        }
+    }
+    events
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "full CPU model inference; run with --release")]
+fn anthropic_messages_auth_count_tokens_sse_and_tool_roundtrip_on_cpu() {
+    if !std::path::Path::new(SMOL_MODEL).exists() {
+        return;
+    }
+    let server = start(18101, &["--api-key", "anthro-secret"]);
+
+    // 1. Auth: missing -> 401 Anthropic error envelope; x-api-key and Bearer both succeed.
+    let count_req = json!({
+        "model": "claude-sonnet-4-20250514",
+        "system": [{"type": "text", "text": "Be concise.", "cache_control": {"type": "ephemeral"}}],
+        "messages": [{"role": "user", "content": "Say hi."}]
+    });
+    let (s_no_key, b_no_key) =
+        request_headers(&server, "POST", "/v1/messages/count_tokens", Some(count_req.clone()), &[]);
+    assert_eq!(s_no_key, 401, "{b_no_key}");
+    let err_no_key: Value = serde_json::from_str(&b_no_key).unwrap();
+    assert_eq!(err_no_key["type"], "error");
+    assert_eq!(err_no_key["error"]["type"], "authentication_error");
+
+    let (s_bad_key, _) = request_headers(
+        &server,
+        "POST",
+        "/v1/messages/count_tokens",
+        Some(count_req.clone()),
+        &[("x-api-key", "wrong")],
+    );
+    assert_eq!(s_bad_key, 401);
+
+    let x_headers = [("x-api-key", "anthro-secret"), ("anthropic-version", "2023-06-01")];
+    let (s_cnt, b_cnt) = request_headers(
+        &server,
+        "POST",
+        "/v1/messages/count_tokens",
+        Some(count_req.clone()),
+        &x_headers,
+    );
+    assert_eq!(s_cnt, 200, "{b_cnt}");
+    let counted_tokens = serde_json::from_str::<Value>(&b_cnt).unwrap()["input_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(counted_tokens > 5);
+
+    // Bearer auth also works on /v1/messages/count_tokens.
+    let (s_bearer, _) = request_headers(
+        &server,
+        "POST",
+        "/v1/messages/count_tokens",
+        Some(count_req),
+        &[("Authorization", "Bearer anthro-secret")],
+    );
+    assert_eq!(s_bearer, 200);
+
+    // 2. Invalid request (missing max_tokens) returns 400 Anthropic error envelope.
+    let (s_bad_req, b_bad_req) = request_headers(
+        &server,
+        "POST",
+        "/v1/messages",
+        Some(json!({"model": "smol", "messages": [{"role": "user", "content": "Hi"}]})),
+        &x_headers,
+    );
+    assert_eq!(s_bad_req, 400, "{b_bad_req}");
+    let err_bad: Value = serde_json::from_str(&b_bad_req).unwrap();
+    assert_eq!(err_bad["type"], "error");
+    assert_eq!(err_bad["error"]["type"], "invalid_request_error");
+
+    // 3. Non-streaming + SSE streaming text parity and exact input_tokens match.
+    let msg_req = json!({
+        "model": "claude-sonnet-4-20250514",
+        "max_tokens": 16,
+        "system": [{"type": "text", "text": "Be concise."}],
+        "messages": [{"role": "user", "content": "Say hi."}]
+    });
+    let (status, body) = request_headers(&server, "POST", "/v1/messages", Some(msg_req.clone()), &x_headers);
+    assert_eq!(status, 200, "{body}");
+    let msg: Value = serde_json::from_str(&body).unwrap();
+    assert!(msg["id"].as_str().unwrap().starts_with("msg_"));
+    assert_eq!(msg["type"], "message");
+    assert_eq!(msg["role"], "assistant");
+    assert_eq!(msg["usage"]["input_tokens"].as_u64().unwrap(), counted_tokens);
+    let non_stream_text = msg["content"][0]["text"].as_str().unwrap().to_owned();
+    assert!(!non_stream_text.is_empty());
+
+    let mut stream_req = msg_req;
+    stream_req["stream"] = json!(true);
+    let (status, raw_sse) = request_headers(&server, "POST", "/v1/messages", Some(stream_req), &x_headers);
+    assert_eq!(status, 200);
+    let sse = parse_anthropic_sse(&raw_sse);
+    assert_eq!(sse.first().map(|(e, _)| e.as_str()), Some("message_start"));
+    assert_eq!(sse.last().map(|(e, _)| e.as_str()), Some("message_stop"));
+    assert_eq!(
+        sse[0].1["message"]["usage"]["input_tokens"].as_u64().unwrap(),
+        counted_tokens
+    );
+    let streamed_text: String = sse
+        .iter()
+        .filter(|(ev, d)| ev == "content_block_delta" && d["delta"]["type"] == "text_delta")
+        .filter_map(|(_, d)| d["delta"]["text"].as_str())
+        .collect();
+    assert_eq!(streamed_text, non_stream_text);
+    assert!(sse.iter().any(|(ev, _)| ev == "content_block_stop"));
+    assert!(sse.iter().any(|(ev, d)| ev == "message_delta" && d["usage"]["output_tokens"].as_u64().unwrap() > 0));
+
+    // 4. Anthropic tool_use (non-streaming + input_json_delta SSE) -> Turn 2 tool_result roundtrip.
+    let tool = json!({
+        "name": "get_weather",
+        "description": "Get weather for a city",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "maxLength": 20},
+                "unit": {"enum": ["celsius", "fahrenheit"]}
+            },
+            "required": ["city", "unit"],
+            "additionalProperties": false
+        }
+    });
+    let tool_req = json!({
+        "model": "smol",
+        "max_tokens": 80,
+        "messages": [{"role": "user", "content": "Weather in Tokyo in celsius?"}],
+        "tools": [tool],
+        "tool_choice": {"type": "any", "disable_parallel_tool_use": true}
+    });
+    let (status, body) = request_headers(&server, "POST", "/v1/messages", Some(tool_req.clone()), &x_headers);
+    assert_eq!(status, 200, "{body}");
+    let tool_msg: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(tool_msg["stop_reason"], "tool_use", "{body}");
+    let tool_block = tool_msg["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["type"] == "tool_use")
+        .expect("tool_use block");
+    let tool_id = tool_block["id"].as_str().unwrap();
+    assert!(tool_id.starts_with("toolu_"), "{tool_id}");
+    assert_eq!(tool_block["name"], "get_weather");
+    assert!(tool_block["input"]["city"].is_string() && tool_block["input"]["unit"].is_string());
+
+    // Streamed tool_use with input_json_delta:
+    let mut stream_tool_req = tool_req;
+    stream_tool_req["stream"] = json!(true);
+    stream_tool_req["tool_choice"] = json!({"type": "tool", "name": "get_weather"});
+    let (status, raw_tool_sse) =
+        request_headers(&server, "POST", "/v1/messages", Some(stream_tool_req), &x_headers);
+    assert_eq!(status, 200);
+    let tool_sse = parse_anthropic_sse(&raw_tool_sse);
+    assert!(tool_sse.iter().any(|(ev, d)| ev == "content_block_start" && d["content_block"]["type"] == "tool_use"));
+    let partial_json: String = tool_sse
+        .iter()
+        .filter(|(ev, d)| ev == "content_block_delta" && d["delta"]["type"] == "input_json_delta")
+        .filter_map(|(_, d)| d["delta"]["partial_json"].as_str())
+        .collect();
+    let parsed_stream_input: Value = serde_json::from_str(&partial_json).unwrap();
+    assert_eq!(parsed_stream_input, tool_block["input"]);
+    assert!(tool_sse.iter().any(|(ev, d)| ev == "message_delta" && d["delta"]["stop_reason"] == "tool_use"));
+
+    // Turn 2: tool_result + accompanying user text block -> assistant final text!
+    let turn2 = json!({
+        "model": "smol",
+        "max_tokens": 32,
+        "system": "Answer briefly.",
+        "messages": [
+            {"role": "user", "content": "Weather in Tokyo in celsius?"},
+            {"role": "assistant", "content": tool_msg["content"]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": tool_id, "content": [{"type": "text", "text": "{\"temperature\": 18, \"unit\": \"celsius\"}"}]},
+                {"type": "text", "text": "Give a one-sentence summary."}
+            ]}
+        ],
+        "tools": [tool],
+        "tool_choice": {"type": "none"}
+    });
+    let (status, body2) = request_headers(&server, "POST", "/v1/messages", Some(turn2), &x_headers);
+    assert_eq!(status, 200, "{body2}");
+    let reply2: Value = serde_json::from_str(&body2).unwrap();
+    let text2 = reply2["content"][0]["text"].as_str().unwrap();
+    assert!(!text2.is_empty() && !text2.contains("<tool_call>"), "{text2}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[cfg_attr(debug_assertions, ignore = "GPU server test; run with --release")]
+fn cuda_serves_cached_tokens_and_anthropic_thinking_deltas() {
+    let qwen = concat!(env!("CARGO_MANIFEST_DIR"), "/models/compat-qwen3/Qwen3-0.6B-Q4_K_M.gguf");
+    if !std::path::Path::new(qwen).exists() {
+        return;
+    }
+    // --parallel 2 uses 512-token prompt turns, so a >512-token shared system prefix
+    // exercises chunk-aligned KV prefix reuse (`cached_tokens == 512`) on Turn 2!
+    let server = launch(
+        18485,
+        &["--backend", "cuda", "--context", "4096", "--model", qwen],
+        &["--parallel", "2"],
+    );
+
+    // 1. OpenAI prompt_tokens_details.cached_tokens: 0 on Turn 1 -> >=512 on Turn 2 (sync & SSE).
+    let sys = "Reference manual section: ".to_owned() + &"CUDA tensor-core FlashAttention tile scheduling. ".repeat(80);
+    let turn1 = json!({
+        "messages": [
+            {"role": "system", "content": sys},
+            {"role": "user", "content": "What is 2 + 2?"}
+        ],
+        "max_tokens": 16,
+        "chat_template_kwargs": {"enable_thinking": false}
+    });
+    let (status, body1) = request(&server, "POST", "/v1/chat/completions", Some(turn1), None);
+    assert_eq!(status, 200, "{body1}");
+    let rep1: Value = serde_json::from_str(&body1).unwrap();
+    assert_eq!(rep1["usage"]["prompt_tokens_details"]["cached_tokens"], 0, "{body1}");
+
+    let turn2 = json!({
+        "messages": [
+            {"role": "system", "content": sys},
+            {"role": "user", "content": "What is 2 + 2?"},
+            rep1["choices"][0]["message"],
+            {"role": "user", "content": "And 3 + 3?"}
+        ],
+        "max_tokens": 16,
+        "chat_template_kwargs": {"enable_thinking": false}
+    });
+    let (status, body2) = request(&server, "POST", "/v1/chat/completions", Some(turn2.clone()), None);
+    assert_eq!(status, 200, "{body2}");
+    let rep2: Value = serde_json::from_str(&body2).unwrap();
+    let cached2 = rep2["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
+    assert!(cached2 >= 512, "expected >=512 cached_tokens on Turn 2, got: {body2}");
+
+    let mut turn2_sse = turn2;
+    turn2_sse["stream"] = json!(true);
+    turn2_sse["stream_options"] = json!({"include_usage": true});
+    let (status, raw_oai_sse) = request(&server, "POST", "/v1/chat/completions", Some(turn2_sse), None);
+    assert_eq!(status, 200);
+    let oai_chunks: Vec<Value> = chunked_body(&raw_oai_sse)
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter(|d| *d != "[DONE]")
+        .map(|d| serde_json::from_str(d).unwrap())
+        .collect();
+    assert!(
+        oai_chunks.last().unwrap()["usage"]["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap()
+            >= 512
+    );
+
+    // 2. Anthropic /v1/messages with thinking enabled: emits thinking_delta + text_delta over SSE
+    // and reports cache_read_input_tokens on shared-prefix follow-up!
+    let think_req = json!({
+        "model": "qwen3-0.6b",
+        "max_tokens": 160,
+        "system": sys,
+        "thinking": {"type": "enabled", "budget_tokens": 1024},
+        "messages": [{"role": "user", "content": "Reply with the word OK."}],
+        "stream": true
+    });
+    let (status, raw_think_sse) =
+        request_headers(&server, "POST", "/v1/messages", Some(think_req), &[]);
+    assert_eq!(status, 200);
+    let think_events = parse_anthropic_sse(&raw_think_sse);
+    let thinking_text: String = think_events
+        .iter()
+        .filter(|(ev, d)| ev == "content_block_delta" && d["delta"]["type"] == "thinking_delta")
+        .filter_map(|(_, d)| d["delta"]["thinking"].as_str())
+        .collect();
+    let final_text: String = think_events
+        .iter()
+        .filter(|(ev, d)| ev == "content_block_delta" && d["delta"]["type"] == "text_delta")
+        .filter_map(|(_, d)| d["delta"]["text"].as_str())
+        .collect();
+    assert!(!thinking_text.is_empty(), "expected non-empty thinking_delta on Qwen3");
+    assert!(!final_text.is_empty(), "expected non-empty text_delta after thinking");
+    assert!(
+        think_events
+            .iter()
+            .any(|(ev, d)| ev == "message_delta" && d["usage"]["cache_read_input_tokens"].as_u64().unwrap() >= 512),
+        "expected cache_read_input_tokens >= 512 on shared system prefix"
+    );
+}
+
+#[cfg(all(feature = "cuda", feature = "qtip-research"))]
+#[test]
+#[ignore = "requires GPU and llama-3.1-8b.palito + qwen3-8b.palito"]
+fn plt1_8b_models_serve_anthropic_sse_tool_roundtrip_and_count_tokens() {
+    let models = [
+        (18488u16, concat!(env!("CARGO_MANIFEST_DIR"), "/models/compat-llama31-8b/llama-3.1-8b.palito")),
+        (18489u16, concat!(env!("CARGO_MANIFEST_DIR"), "/models/compat-qwen3-8b/qwen3-8b.palito")),
+    ];
+    let tool = json!({
+        "name": "get_weather",
+        "description": "Get the current weather in a given city",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string"},
+                "unit": {"enum": ["celsius", "fahrenheit"]}
+            },
+            "required": ["city", "unit"],
+            "additionalProperties": false
+        }
+    });
+
+    for (port, model_path) in models {
+        if !std::path::Path::new(model_path).exists() {
+            continue;
+        }
+        let server = launch(
+            port,
+            &["--backend", "cuda", "--context", "8192", "--model", model_path],
+            &["--parallel", "2", "--api-key", "claude-code-key"],
+        );
+        let headers = [
+            ("x-api-key", "claude-code-key"),
+            ("anthropic-version", "2023-06-01"),
+        ];
+
+        // 1. /v1/messages/count_tokens:
+        let count_body = json!({
+            "model": "claude-sonnet-4-20250514",
+            "system": "Be concise and accurate.",
+            "messages": [{"role": "user", "content": "What is the weather in Tokyo in celsius?"}],
+            "tools": [tool],
+            "thinking": {"type": "disabled"}
+        });
+        let (sc, bc) = request_headers(&server, "POST", "/v1/messages/count_tokens", Some(count_body), &headers);
+        assert_eq!(sc, 200, "{model_path}: {bc}");
+        let counted = serde_json::from_str::<Value>(&bc).unwrap()["input_tokens"].as_u64().unwrap();
+        assert!(counted > 20, "{model_path}: counted={counted}");
+
+        // 2. Turn 1 SSE tool_use:
+        let turn1 = json!({
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 96,
+            "system": "Be concise and accurate.",
+            "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": "What is the weather in Tokyo in celsius?"}],
+            "tools": [tool],
+            "tool_choice": {"type": "any", "disable_parallel_tool_use": true},
+            "stream": true
+        });
+        let (s1, raw1) = request_headers(&server, "POST", "/v1/messages", Some(turn1), &headers);
+        assert_eq!(s1, 200, "{model_path}: {raw1}");
+        let sse1 = parse_anthropic_sse(&raw1);
+        assert_eq!(sse1[0].1["message"]["usage"]["input_tokens"].as_u64().unwrap(), counted);
+        let start_block = sse1
+            .iter()
+            .find(|(ev, d)| ev == "content_block_start" && d["content_block"]["type"] == "tool_use")
+            .unwrap_or_else(|| panic!("{model_path}: missing tool_use start in {sse1:?}"));
+        let tool_id = start_block.1["content_block"]["id"].as_str().unwrap().to_owned();
+        assert!(tool_id.starts_with("toolu_"));
+        assert_eq!(start_block.1["content_block"]["name"], "get_weather");
+        let input_json: String = sse1
+            .iter()
+            .filter(|(ev, d)| ev == "content_block_delta" && d["delta"]["type"] == "input_json_delta")
+            .filter_map(|(_, d)| d["delta"]["partial_json"].as_str())
+            .collect();
+        let parsed_args: Value = serde_json::from_str(&input_json)
+            .unwrap_or_else(|e| panic!("{model_path}: invalid input_json {input_json:?}: {e}"));
+        assert!(parsed_args["city"].as_str().unwrap().to_lowercase().contains("tokyo"), "{parsed_args}");
+        assert_eq!(parsed_args["unit"], "celsius");
+        assert!(sse1.iter().any(|(ev, d)| ev == "message_delta" && d["delta"]["stop_reason"] == "tool_use"));
+
+        // 3. Turn 2 tool_result -> natural language response over SSE:
+        let turn2 = json!({
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 96,
+            "thinking": {"type": "disabled"},
+            "messages": [
+                {"role": "user", "content": "What is the weather in Tokyo in celsius?"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": tool_id, "name": "get_weather", "input": parsed_args}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": tool_id, "content": "{\"temperature\": 18, \"unit\": \"celsius\", \"condition\": \"sunny\"}"}
+                ]}
+            ],
+            "tools": [tool],
+            "tool_choice": {"type": "auto"},
+            "stream": true
+        });
+        let (s2, raw2) = request_headers(&server, "POST", "/v1/messages", Some(turn2), &headers);
+        assert_eq!(s2, 200, "{model_path}: {raw2}");
+        let sse2 = parse_anthropic_sse(&raw2);
+        let answer: String = sse2
+            .iter()
+            .filter(|(ev, d)| ev == "content_block_delta" && d["delta"]["type"] == "text_delta")
+            .filter_map(|(_, d)| d["delta"]["text"].as_str())
+            .collect();
+        assert!(
+            answer.contains("18") && answer.to_lowercase().contains("tokyo"),
+            "{model_path}: unexpected Turn 2 answer {answer:?}"
+        );
+        assert!(sse2.iter().any(|(ev, d)| ev == "message_delta" && d["delta"]["stop_reason"] == "end_turn"));
+    }
+}

@@ -367,6 +367,20 @@ impl Tokenizer {
         }
     }
 
+    /// Encodes raw text without BOS/EOS, special-token splitting, or
+    /// SentencePiece leading-space injection (for mid-stream grammar forcing).
+    pub(crate) fn encode_fragment(&self, text: &str, output: &mut Vec<i32>) -> Result<()> {
+        match &self.segmenter {
+            Segmenter::ByteBpe(bpe) => bpe.ordinary(text, output),
+            Segmenter::SentencePiece(spm) => {
+                if !text.is_empty() {
+                    spm.encode_fragment(text, output);
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Recognizes embedded control/user-defined tokens and applies configured BOS/EOS.
     /// Qwen2 uses NFC normalization. No chat template is applied.
     pub fn tokenize(&self, text: &str) -> Result<Vec<i32>> {

@@ -125,7 +125,9 @@ fn open_cuda_profiles<B: Backend + ?Sized>(
     open_backend: impl Fn(&Path, &Config, crate::cuda::CudaOptions) -> Result<Box<B>>,
 ) -> Result<Opened<B>> {
     use crate::cuda::{CudaMatmul, CudaOptions};
-    let attempts = if options.cuda_matmul.is_none() && crate::plt1::is_plt1_file(path) {
+    let attempts = if options.cuda_matmul.is_none() && crate::plt1::is_plt2_file(path) {
+        vec![(CudaMatmul::Int8Fast, true)]
+    } else if options.cuda_matmul.is_none() && crate::plt1::is_plt1_file(path) {
         vec![
             (CudaMatmul::Int8Fast, true),
             (CudaMatmul::F32Tiled, true),

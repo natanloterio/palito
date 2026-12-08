@@ -185,26 +185,104 @@ struct DeviceTensor {
 }
 
 impl DeviceTensor {
+    #[cfg(test)]
     fn upload(tensor: Tensor, stream: &Arc<CudaStream>) -> Result<Self> {
-        #[cfg_attr(not(feature = "qtip-research"), allow(unused_mut))]
-        let (kind, mut bytes) = match tensor.storage {
-            Storage::Packed { kind, bytes } => (kind as i32, bytes),
-            Storage::F32(values) => (0, values.into_iter().flat_map(f32::to_le_bytes).collect()),
-        };
+        Self::upload_with_staging(tensor, stream, &mut Vec::new())
+    }
+
+    fn upload_with_staging(
+        tensor: Tensor,
+        stream: &Arc<CudaStream>,
+        staging: &mut Vec<u8>,
+    ) -> Result<Self> {
+        use std::io::{Read, Seek, SeekFrom};
         let width = tensor.dims[0];
         let rows = tensor.dims.get(1).copied().unwrap_or(1);
-        #[cfg(feature = "qtip-research")]
-        let qtip = crate::gguf::qtip_symbol_bits(kind as u32)
-            .map(|_| qtip::QtipTensor::upload(&mut bytes, kind as u32, width, rows, stream))
-            .transpose()?;
-        Ok(Self {
-            bytes: stream.clone_htod(&bytes).map_err(failure)?,
-            kind,
-            width: width as i32,
-            rows: rows as i32,
-            #[cfg(feature = "qtip-research")]
-            qtip,
-        })
+        match tensor.storage {
+            Storage::DeferredPacked {
+                file,
+                kind,
+                offset,
+                length,
+                name,
+            } => {
+                let (_, block_bytes, _) = crate::gguf::layout(kind)?;
+                let blocks_per_chunk = ((8usize << 20) / block_bytes).max(1);
+                let chunk_cap = (blocks_per_chunk * block_bytes).min(length.max(1));
+                if staging.len() < chunk_cap {
+                    staging.resize(chunk_cap, 0u8);
+                }
+                let mut dev_bytes = unsafe { stream.alloc::<u8>(length) }.map_err(failure)?;
+                let mut f = file
+                    .lock()
+                    .map_err(|_| failure("poisoned GGUF stream file lock"))?;
+                f.seek(SeekFrom::Start(offset))?;
+                let mut copied = 0usize;
+                while copied < length {
+                    let chunk_len = (length - copied).min(blocks_per_chunk * block_bytes);
+                    let buf = &mut staging[..chunk_len];
+                    f.read_exact(buf)?;
+                    for block in buf.chunks_exact(block_bytes) {
+                        if !crate::gguf::finite_packed(kind, block) {
+                            return Err(Error::Invalid(format!(
+                                "GGUF: non-finite weights in {name}"
+                            )));
+                        }
+                    }
+                    stream
+                        .memcpy_htod(buf, &mut dev_bytes.slice_mut(copied..copied + chunk_len))
+                        .map_err(failure)?;
+                    copied += chunk_len;
+                }
+                Ok(Self {
+                    bytes: dev_bytes,
+                    kind: kind as i32,
+                    width: width as i32,
+                    rows: rows as i32,
+                    #[cfg(feature = "qtip-research")]
+                    qtip: None,
+                })
+            }
+            Storage::F32(values) => {
+                #[cfg(target_endian = "little")]
+                let dev_bytes = {
+                    // SAFETY: f32 is 4 bytes with no padding; `values` lives across `clone_htod`.
+                    let raw = unsafe {
+                        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4)
+                    };
+                    stream.clone_htod(raw).map_err(failure)?
+                };
+                #[cfg(target_endian = "big")]
+                let dev_bytes = {
+                    let raw: Vec<u8> = values.into_iter().flat_map(f32::to_le_bytes).collect();
+                    stream.clone_htod(&raw).map_err(failure)?
+                };
+                Ok(Self {
+                    bytes: dev_bytes,
+                    kind: 0,
+                    width: width as i32,
+                    rows: rows as i32,
+                    #[cfg(feature = "qtip-research")]
+                    qtip: None,
+                })
+            }
+            Storage::Packed { kind, bytes } => {
+                #[cfg(feature = "qtip-research")]
+                let mut bytes = bytes;
+                #[cfg(feature = "qtip-research")]
+                let qtip = crate::gguf::qtip_symbol_bits(kind)
+                    .map(|_| qtip::QtipTensor::upload(&mut bytes, kind, width, rows, stream))
+                    .transpose()?;
+                Ok(Self {
+                    bytes: stream.clone_htod(&bytes).map_err(failure)?,
+                    kind: kind as i32,
+                    width: width as i32,
+                    rows: rows as i32,
+                    #[cfg(feature = "qtip-research")]
+                    qtip,
+                })
+            }
+        }
     }
 
     /// Whether this projection is QTIP3 or QTIP2 (always false without the feature).
@@ -1094,9 +1172,9 @@ impl CudaBackend {
             ));
         }
         #[cfg(feature = "qtip-research")]
-        let mut weights = Weights::open_qtip3(path, config)?;
+        let mut weights = Weights::open_qtip3_deferred(path, config)?;
         #[cfg(not(feature = "qtip-research"))]
-        let mut weights = Weights::open(path, config)?;
+        let mut weights = Weights::open_deferred(path, config)?;
         let s = &weights.spec;
         let has_qtip = s
             .info
@@ -1663,7 +1741,10 @@ impl CudaBackend {
                 prefix_cache: options.prefix_cache,
             },
         )?;
-        let mut weights = weights.map(|t| DeviceTensor::upload(t, &stream))?;
+        let mut upload_staging = Vec::new();
+        let mut weights =
+            weights.map(|t| DeviceTensor::upload_with_staging(t, &stream, &mut upload_staging))?;
+        drop(upload_staging);
         weights.spec.info.backend = format!(
             "rust-cuda-packed:device{}:{}",
             options.device,
@@ -4694,6 +4775,7 @@ mod tests {
                             crate::gguf::decode(*kind, chunk, &mut w[b * block..(b + 1) * block]);
                         }
                     }
+                    Storage::DeferredPacked { .. } => unreachable!(),
                 }
                 w.iter().zip(x).map(|(a, b)| (a * b).abs()).sum()
             };

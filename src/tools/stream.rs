@@ -1,13 +1,19 @@
 //! Turns generated tokens, with their roles, into text and tool call events.
 //!
-//! Works on bytes because a character can be split across tokens. The call
-//! shape is fixed by the grammar: `{"name": <string>, "arguments": <value>}`.
+//! Works on bytes because a character can be split across tokens. Supports:
+//! - `{"name": <string>, "arguments": <value>}` (Qwen / Mistral / Universal)
+//! - `{"name": <string>, "parameters": <value>}` (Llama 3.x)
+//! - JSON arrays `[{"name": ...}, {"name": ...}]` (Mistral `[TOOL_CALLS]`)
+//! - Multi-token `<tool_call>...</tool_call>` wrappers (UniversalPrompt)
 
 use super::TokenRole;
 use std::str;
 
 const NAME_PREFIX: &[u8] = b"{\"name\": ";
 const ARGUMENTS_KEY: &[u8] = b", \"arguments\": ";
+const PARAMETERS_KEY: &[u8] = b", \"parameters\": ";
+const XML_OPEN_TAG: &[u8] = b"<tool_call>";
+const XML_CLOSE_TAG: &[u8] = b"</tool_call>";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolEvent {
@@ -24,10 +30,13 @@ pub struct ToolCall {
     pub complete: bool,
 }
 
-/// The call being generated.
+/// The call (or sequence of array/XML calls) being generated.
 #[derive(Default)]
 struct ActiveCall {
     bytes: Vec<u8>,
+    cursor: usize,
+    in_array: bool,
+    saw_call: bool,
     index: Option<usize>,
     /// First byte after the name string.
     after_name: usize,
@@ -47,11 +56,17 @@ pub struct ToolStream {
     held_text: Vec<u8>,
     calls: Vec<ToolCall>,
     active: Option<ActiveCall>,
+    /// Hold trailing prefixes of `<tool_call>` in text so multi-token tags never leak.
+    watch_xml_open: bool,
 }
 
 impl ToolStream {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_xml_tag_filter(watch_xml_open: bool) -> Self {
+        Self { watch_xml_open, ..Self::default() }
     }
 
     /// Adds one token's bytes, with its role from the `ToolGate`.
@@ -60,9 +75,23 @@ impl ToolStream {
         match role {
             TokenRole::Text => self.push_text(piece, &mut events),
             TokenRole::CallOpen => {
+                if self.watch_xml_open {
+                    self.held_text.extend_from_slice(piece);
+                    if let Some(pos) = find_subslice(&self.held_text, XML_OPEN_TAG) {
+                        self.held_text.truncate(pos);
+                    }
+                }
                 self.flush_text(&mut events);
                 self.close_call(false, &mut events);
                 self.active = Some(ActiveCall::default());
+            }
+            TokenRole::CallOpenWithBody => {
+                self.flush_text(&mut events);
+                self.close_call(false, &mut events);
+                let mut active = ActiveCall::default();
+                active.bytes.extend_from_slice(piece);
+                active.advance(&mut self.calls, &mut events);
+                self.active = Some(active);
             }
             TokenRole::CallBody => {
                 if let Some(active) = &mut self.active {
@@ -97,7 +126,13 @@ impl ToolStream {
             return;
         }
         self.held_text.extend_from_slice(piece);
-        let valid = valid_prefix(&self.held_text);
+        let guard = if self.watch_xml_open {
+            trailing_prefix_len(&self.held_text, XML_OPEN_TAG)
+        } else {
+            0
+        };
+        let safe = self.held_text.len() - guard;
+        let valid = valid_prefix(&self.held_text[..safe]);
         if valid > 0 {
             let rest = self.held_text.split_off(valid);
             let text = String::from_utf8_lossy(&self.held_text).into_owned();
@@ -123,48 +158,83 @@ impl ToolStream {
 
 impl ActiveCall {
     fn advance(&mut self, calls: &mut Vec<ToolCall>, events: &mut Vec<ToolEvent>) {
-        if self.index.is_none() && !self.read_name(calls, events) {
+        loop {
+            if self.index.is_none() && !self.read_name(calls, events) {
+                return;
+            }
+            if self.arguments_start.is_none() && !self.find_arguments() {
+                return;
+            }
+            if self.is_container() {
+                self.scan_container();
+                let limit = self.arguments_end.unwrap_or(self.scan);
+                self.emit_valid(limit, calls, events);
+                if let Some(args_end) = self.arguments_end
+                    && self.try_advance_next_call(args_end, calls)
+                {
+                    continue;
+                }
+            }
             return;
-        }
-        if self.arguments_start.is_none() && !self.find_arguments() {
-            return;
-        }
-        if self.is_container() {
-            self.scan_container();
-            let limit = self.arguments_end.unwrap_or(self.scan);
-            self.emit_valid(limit, calls, events);
         }
     }
 
     fn read_name(&mut self, calls: &mut Vec<ToolCall>, events: &mut Vec<ToolEvent>) -> bool {
-        let Some(start) = self.bytes.iter().position(|b| !b.is_ascii_whitespace()) else {
-            return false;
-        };
-        let Some(text) = self.bytes[start..].strip_prefix(NAME_PREFIX) else {
-            return false;
-        };
-        let Some(length) = string_length(text) else {
-            return false;
-        };
-        let Ok(name) = serde_json::from_slice::<String>(&text[..length]) else {
-            return false;
-        };
-        self.after_name = start + NAME_PREFIX.len() + length;
-        let index = calls.len();
-        self.index = Some(index);
-        calls.push(ToolCall { name: name.clone(), arguments: String::new(), complete: false });
-        events.push(ToolEvent::CallStart { index, name });
-        true
+        loop {
+            let rest = &self.bytes[self.cursor..];
+            let Some(skip) = rest.iter().position(|b| !b.is_ascii_whitespace()) else {
+                return false;
+            };
+            self.cursor += skip;
+            let rest = &self.bytes[self.cursor..];
+            if rest.starts_with(XML_OPEN_TAG) {
+                self.cursor += XML_OPEN_TAG.len();
+                continue;
+            }
+            if XML_OPEN_TAG.starts_with(rest) {
+                return false;
+            }
+            if !self.in_array && !self.saw_call && rest.starts_with(b"[") {
+                self.in_array = true;
+                self.cursor += 1;
+                continue;
+            }
+            if self.in_array && rest.starts_with(b"]") {
+                self.cursor = self.bytes.len();
+                return false;
+            }
+            let Some(text) = rest.strip_prefix(NAME_PREFIX) else {
+                return false;
+            };
+            let Some(length) = string_length(text) else {
+                return false;
+            };
+            let Ok(name) = serde_json::from_slice::<String>(&text[..length]) else {
+                return false;
+            };
+            self.after_name = self.cursor + NAME_PREFIX.len() + length;
+            self.saw_call = true;
+            let index = calls.len();
+            self.index = Some(index);
+            calls.push(ToolCall { name: name.clone(), arguments: String::new(), complete: false });
+            events.push(ToolEvent::CallStart { index, name });
+            return true;
+        }
     }
 
     fn find_arguments(&mut self) -> bool {
-        let Some(rest) = self.bytes[self.after_name..].strip_prefix(ARGUMENTS_KEY) else {
+        let after = &self.bytes[self.after_name..];
+        let (key_len, rest) = if let Some(rest) = after.strip_prefix(ARGUMENTS_KEY) {
+            (ARGUMENTS_KEY.len(), rest)
+        } else if let Some(rest) = after.strip_prefix(PARAMETERS_KEY) {
+            (PARAMETERS_KEY.len(), rest)
+        } else {
             return false;
         };
         let Some(skip) = rest.iter().position(|b| !b.is_ascii_whitespace()) else {
             return false;
         };
-        let start = self.after_name + ARGUMENTS_KEY.len() + skip;
+        let start = self.after_name + key_len + skip;
         self.arguments_start = Some(start);
         self.scan = start;
         self.emitted = start;
@@ -202,6 +272,58 @@ impl ActiveCall {
                 _ => {}
             }
         }
+    }
+
+    /// Detects `,` inside `[call0, call1]` or `</tool_call>` followed by `<tool_call>`.
+    fn try_advance_next_call(&mut self, args_end: usize, calls: &mut [ToolCall]) -> bool {
+        let Some(index) = self.index else {
+            return false;
+        };
+        let after_args = &self.bytes[args_end..];
+        let Some(ws1) = after_args.iter().position(|b| !b.is_ascii_whitespace()) else {
+            return false;
+        };
+        if after_args[ws1] != b'}' {
+            return false;
+        }
+        let after_env = args_end + ws1 + 1;
+        let tail = &self.bytes[after_env..];
+        let Some(ws2) = tail.iter().position(|b| !b.is_ascii_whitespace()) else {
+            return false;
+        };
+        let pos = after_env + ws2;
+        let rem = &self.bytes[pos..];
+        if self.in_array && rem.starts_with(b",") {
+            calls[index].complete = true;
+            self.reset_for_next_call(pos + 1);
+            return true;
+        }
+        if rem.starts_with(XML_CLOSE_TAG) {
+            let after_close = pos + XML_CLOSE_TAG.len();
+            let after_tag = &self.bytes[after_close..];
+            if let Some(ws3) = after_tag.iter().position(|b| !b.is_ascii_whitespace()) {
+                let next_pos = after_close + ws3;
+                if self.bytes[next_pos..].starts_with(XML_OPEN_TAG) {
+                    calls[index].complete = true;
+                    self.reset_for_next_call(next_pos);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn reset_for_next_call(&mut self, next_cursor: usize) {
+        self.cursor = next_cursor;
+        self.index = None;
+        self.after_name = 0;
+        self.arguments_start = None;
+        self.scan = 0;
+        self.depth = 0;
+        self.in_string = false;
+        self.escaped = false;
+        self.arguments_end = None;
+        self.emitted = 0;
     }
 
     /// Emits up to `limit`, stopping before a character that is still split.
@@ -246,10 +368,30 @@ impl ActiveCall {
             return self.bytes.len();
         }
         let start = self.arguments_start.unwrap_or(self.bytes.len());
-        let value = self.bytes[start..].trim_ascii_end();
+        let mut value = self.bytes[start..].trim_ascii_end();
+        if let Some(stripped) = value.strip_suffix(XML_CLOSE_TAG) {
+            value = stripped.trim_ascii_end();
+        }
+        if self.in_array && let Some(stripped) = value.strip_suffix(b"]") {
+            value = stripped.trim_ascii_end();
+        }
         let value = value.strip_suffix(b"}").unwrap_or(value).trim_ascii_end();
         start + value.len()
     }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+fn trailing_prefix_len(bytes: &[u8], tag: &[u8]) -> usize {
+    let max_k = bytes.len().min(tag.len() - 1);
+    for k in (1..=max_k).rev() {
+        if bytes[bytes.len() - k..] == tag[..k] {
+            return k;
+        }
+    }
+    0
 }
 
 /// Length of the JSON string at the start of `text`, quotes included.
@@ -417,5 +559,90 @@ mod tests {
     fn truncation_after_the_arguments_keeps_only_the_arguments() {
         let (_, calls) = run_truncated("{\"name\": \"w\", \"arguments\": {\"a\": 1}}");
         assert_eq!((calls[0].arguments.as_str(), calls[0].complete), ("{\"a\": 1}", false));
+    }
+
+    #[test]
+    fn parses_llama_parameters_key_and_bare_open_with_body() {
+        let payload = "{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Tokyo\"}}";
+        for cut in 1..10 {
+            let mut stream = ToolStream::new();
+            let mut events = Vec::new();
+            let mut chunks = payload.as_bytes().chunks(cut);
+            events.extend(stream.push(TokenRole::CallOpenWithBody, chunks.next().unwrap()));
+            for chunk in chunks {
+                events.extend(stream.push(TokenRole::CallBody, chunk));
+            }
+            events.extend(stream.push(TokenRole::CallClose, b""));
+            events.extend(stream.finish());
+            let calls = stream.calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].name, "get_weather");
+            assert_eq!(calls[0].arguments, "{\"city\": \"Tokyo\"}");
+            assert!(calls[0].complete);
+            assert_eq!(concat_arguments(&events, 0), "{\"city\": \"Tokyo\"}");
+        }
+    }
+
+    #[test]
+    fn parses_mistral_json_array_parallel_calls_for_every_cut() {
+        let payload = "[{\"name\": \"w\", \"arguments\": {\"city\": \"Paris\"}}, {\"name\": \"ping\", \"arguments\": {}}]";
+        for cut in 1..12 {
+            let (events, calls) = run_cut(&[], payload, cut);
+            assert_eq!(calls.len(), 2, "cut {cut}");
+            assert_eq!((calls[0].name.as_str(), calls[0].arguments.as_str(), calls[0].complete), ("w", "{\"city\": \"Paris\"}", true));
+            assert_eq!((calls[1].name.as_str(), calls[1].arguments.as_str(), calls[1].complete), ("ping", "{}", true));
+            assert_eq!(concat_arguments(&events, 0), "{\"city\": \"Paris\"}");
+            assert_eq!(concat_arguments(&events, 1), "{}");
+        }
+    }
+
+    #[test]
+    fn multi_token_xml_filter_never_leaks_tag_bytes_into_text() {
+        let pre = b"Checking <3 now: ";
+        let stream_tail = b"<tool_call>\n{\"name\": \"w\", \"arguments\": {\"city\": \"Tokyo\"}}\n</tool_call>";
+        for cut in 1..12 {
+            let mut stream = ToolStream::with_xml_tag_filter(true);
+            let mut events = Vec::new();
+            for chunk in pre.chunks(cut) {
+                events.extend(stream.push(TokenRole::Text, chunk));
+            }
+            let mut seen = 0usize;
+            let mut opened = false;
+            for chunk in stream_tail.chunks(cut) {
+                seen += chunk.len();
+                let role = if !opened && seen >= XML_OPEN_TAG.len() {
+                    opened = true;
+                    // Simulate ToolGate: token completing `<tool_call>` (with at most whitespace after `>`)
+                    // emits CallOpen; if a chunk in this synthetic test also crossed into `{`, split at `\n`.
+                    TokenRole::CallOpen
+                } else if !opened {
+                    TokenRole::Text
+                } else {
+                    TokenRole::CallBody
+                };
+                if role == TokenRole::CallOpen {
+                    let over = seen - XML_OPEN_TAG.len();
+                    let split = chunk.len() - over;
+                    // Whitespace right after `>` stays on CallOpen token (like `>\n` in BPE);
+                    // non-whitespace body bytes start on the next CallBody token.
+                    let ws = chunk[split..]
+                        .iter()
+                        .take_while(|b| b.is_ascii_whitespace())
+                        .count();
+                    events.extend(stream.push(TokenRole::CallOpen, &chunk[..split + ws]));
+                    if split + ws < chunk.len() {
+                        events.extend(stream.push(TokenRole::CallBody, &chunk[split + ws..]));
+                    }
+                } else {
+                    events.extend(stream.push(role, chunk));
+                }
+            }
+            events.extend(stream.push(TokenRole::CallClose, b""));
+            events.extend(stream.finish());
+            assert_eq!(concat_text(&events), "Checking <3 now: ", "cut {cut}");
+            assert_eq!(stream.calls().len(), 1, "cut {cut}");
+            assert_eq!(stream.calls()[0].arguments, "{\"city\": \"Tokyo\"}", "cut {cut}");
+            assert!(stream.calls()[0].complete, "cut {cut}");
+        }
     }
 }

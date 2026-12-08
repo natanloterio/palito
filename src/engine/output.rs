@@ -185,13 +185,14 @@ impl<F: FnMut(ToolEvent) -> bool> ToolOutput<F> {
     pub(super) fn new(
         plan: ReplyPlan,
         role: Rc<Cell<TokenRole>>,
+        watch_xml_open: bool,
         stops: Option<&[String]>,
         on_event: F,
     ) -> Self {
         Self {
             plan,
             role,
-            stream: ToolStream::new(),
+            stream: ToolStream::with_xml_tag_filter(watch_xml_open),
             stops: stops.map(StopFilter::new),
             on_event,
             text: String::new(),

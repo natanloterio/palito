@@ -1,17 +1,21 @@
 //! Decides, token by token, when a reply is free text and when it is a call.
 //!
-//! The decision uses token IDs only: text that merely looks like `<tool_call>`
-//! never starts a call, and `<tool_call>` inside the reasoning is reasoning.
+//! Supports single-token `<tool_call>`/`</tool_call>` (Qwen2.5, Qwen3, Qwen3.5),
+//! EOG-closed single-token prefixes (`<|python_tag|>` on Llama 3.x with optional
+//! bare-JSON auto entry, `[TOOL_CALLS]` on Mistral), and multi-token `<tool_call>`
+//! byte-prefix detection + Lark constraints for models without dedicated tool tokens.
 
 use super::ToolMode;
 use crate::{
     Error, Result,
     grammar::{Constraint, LogitConstraint, MASKED_LOGIT},
 };
+use std::sync::Arc;
 
 /// Whitespace tokens allowed in a row where only a call or the end may follow.
 /// Without a limit, a model can emit newlines until the budget runs out.
 const MAX_GAP_TOKENS: u8 = 2;
+const XML_OPEN_TAG: &[u8] = b"<tool_call>";
 
 /// The vocabulary entries the gate needs.
 #[derive(Clone, Debug)]
@@ -45,12 +49,66 @@ pub enum GatePhase {
 pub enum TokenRole {
     Text,
     CallOpen,
+    /// Opens a call AND carries the first body slice (bare-JSON or multi-token Required).
+    CallOpenWithBody,
     CallBody,
     CallClose,
 }
 
+#[derive(Clone)]
+enum GateWire {
+    /// `<tool_call>` ... `</tool_call>` as single vocabulary tokens.
+    SingleTags { open: i32, close: i32 },
+    /// Single open token (`<|python_tag|>` or `[TOOL_CALLS]`), closed by EOG.
+    OpenToEog {
+        open: i32,
+        /// When non-empty (Llama 3.x), valid initial brace tokens in `Auto` mode
+        /// open the call directly and consume the token as the first body slice.
+        valid_bare_open: Vec<bool>,
+    },
+    /// Multi-token `<tool_call>` ... `</tool_call>`, closed by EOG.
+    MultiTokenXml {
+        pieces: Arc<[Option<Box<[u8]>>]>,
+        has_single_overshoot: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TagStep {
+    Pending(usize),
+    Completed { after: usize },
+}
+
+/// Advances KMP prefix match of `tag` across `piece`.
+pub(crate) fn advance_tag_prefix(mut matched: usize, piece: &[u8], tag: &[u8]) -> TagStep {
+    for (index, &byte) in piece.iter().enumerate() {
+        while matched > 0 && tag[matched] != byte {
+            matched = fallback_prefix(tag, matched, byte);
+        }
+        if tag[matched] == byte {
+            matched += 1;
+            if matched == tag.len() {
+                return TagStep::Completed { after: index + 1 };
+            }
+        }
+    }
+    TagStep::Pending(matched)
+}
+
+fn fallback_prefix(tag: &[u8], matched: usize, next_byte: u8) -> usize {
+    for candidate in (1..=matched).rev() {
+        if tag[candidate - 1] == next_byte
+            && tag[..candidate - 1] == tag[matched + 1 - candidate..matched]
+        {
+            return candidate - 1;
+        }
+    }
+    0
+}
+
 pub struct ToolGate {
     tokens: ToolTokens,
+    wire: GateWire,
     /// Unused grammar state, copied for every call. None only when forbidden.
     grammar: Option<Constraint>,
     active: Option<Constraint>,
@@ -59,11 +117,15 @@ pub struct ToolGate {
     phase: GatePhase,
     role: TokenRole,
     started: bool,
+    /// First token sampled inside `GatePhase::Call` must emit `CallOpenWithBody`.
+    emit_open_with_body: bool,
+    /// Matched prefix length of `<tool_call>` in `MultiTokenXml` free text (`0..11`).
+    pending_open: usize,
     /// Only whitespace so far, so `<think>` can still open the reasoning.
     leading: bool,
     /// Only whitespace since the reply (or the answer after `</think>`)
     /// began. A bare `{` here is a call written without `<tool_call>`:
-    /// it would stream as text, so in auto mode it is masked.
+    /// it would stream as text, so in auto mode it is masked unless `valid_bare_open`.
     answer_start: bool,
     /// Whitespace tokens since the last other token.
     gap: u8,
@@ -79,8 +141,72 @@ impl ToolGate {
         parallel: bool,
         prompt_opens_reasoning: bool,
     ) -> Self {
+        let wire = GateWire::SingleTags {
+            open: tokens.call_open,
+            close: tokens.call_close,
+        };
+        Self::with_wire(tokens, wire, call, mode, parallel, prompt_opens_reasoning)
+    }
+
+    /// Single open token (`<|python_tag|>` or `[TOOL_CALLS]`) closed by EOG.
+    pub(crate) fn new_open_to_eog(
+        tokens: ToolTokens,
+        open: i32,
+        mut call: Option<Constraint>,
+        mode: ToolMode,
+        prompt_opens_reasoning: bool,
+        allow_bare_json_auto: bool,
+    ) -> Result<Self> {
+        let valid_bare_open = match (&mut call, allow_bare_json_auto && mode == ToolMode::Auto) {
+            (Some(grammar), true) => {
+                let mut probe = grammar.fresh();
+                let initial = probe.initial_allowed(tokens.opens_brace.len())?;
+                tokens
+                    .opens_brace
+                    .iter()
+                    .zip(initial)
+                    .map(|(&brace, ok)| brace && ok)
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let wire = GateWire::OpenToEog { open, valid_bare_open };
+        Ok(Self::with_wire(tokens, wire, call, mode, false, prompt_opens_reasoning))
+    }
+
+    /// Multi-token `<tool_call>` ... `</tool_call>` closed by EOG.
+    pub(crate) fn new_multi_token_xml(
+        tokens: ToolTokens,
+        pieces: Arc<[Option<Box<[u8]>>]>,
+        call: Option<Constraint>,
+        mode: ToolMode,
+        prompt_opens_reasoning: bool,
+    ) -> Result<Self> {
+        let has_single_overshoot = pieces.iter().any(|piece| {
+            piece
+                .as_deref()
+                .is_some_and(|b| b.windows(XML_OPEN_TAG.len()).any(|w| w == XML_OPEN_TAG))
+        });
+        let wire = GateWire::MultiTokenXml { pieces, has_single_overshoot };
+        let mut gate = Self::with_wire(tokens, wire, call, mode, false, prompt_opens_reasoning);
+        let must_call = matches!(gate.mode, ToolMode::Required | ToolMode::Named(_));
+        if must_call && !prompt_opens_reasoning {
+            gate.enter_immediate_call()?;
+        }
+        Ok(gate)
+    }
+
+    fn with_wire(
+        tokens: ToolTokens,
+        wire: GateWire,
+        call: Option<Constraint>,
+        mode: ToolMode,
+        parallel: bool,
+        prompt_opens_reasoning: bool,
+    ) -> Self {
         Self {
             tokens,
+            wire,
             grammar: call,
             active: None,
             mode,
@@ -88,6 +214,8 @@ impl ToolGate {
             phase: if prompt_opens_reasoning { GatePhase::Reasoning } else { GatePhase::Free },
             role: TokenRole::Text,
             started: false,
+            emit_open_with_body: false,
+            pending_open: 0,
             leading: !prompt_opens_reasoning,
             answer_start: !prompt_opens_reasoning,
             gap: 0,
@@ -125,7 +253,18 @@ impl ToolGate {
             .unwrap_or(false)
     }
 
-    /// Auto mode at the start of the answer: a call must use `<tool_call>`.
+    fn valid_bare_open(&self, token: i32) -> bool {
+        match &self.wire {
+            GateWire::OpenToEog { valid_bare_open, .. } => usize::try_from(token)
+                .ok()
+                .and_then(|index| valid_bare_open.get(index))
+                .copied()
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    /// Auto mode at the start of the answer: a call must use `<tool_call>` (or valid bare JSON on Llama).
     fn guards_bare_call(&self) -> bool {
         self.mode == ToolMode::Auto && self.phase == GatePhase::Free && self.answer_start
     }
@@ -134,28 +273,85 @@ impl ToolGate {
         self.gap < MAX_GAP_TOKENS && self.is_space(token)
     }
 
+    fn single_open(&self) -> Option<i32> {
+        match &self.wire {
+            GateWire::SingleTags { open, .. } | GateWire::OpenToEog { open, .. } => Some(*open),
+            GateWire::MultiTokenXml { .. } => None,
+        }
+    }
+
+    fn single_close(&self) -> Option<i32> {
+        match &self.wire {
+            GateWire::SingleTags { close, .. } => Some(*close),
+            GateWire::OpenToEog { .. } | GateWire::MultiTokenXml { .. } => None,
+        }
+    }
+
+    fn multi_xml_allows_outside(&self, token: i32) -> bool {
+        let GateWire::MultiTokenXml { pieces, .. } = &self.wire else {
+            return true;
+        };
+        let Some(bytes) = usize::try_from(token)
+            .ok()
+            .and_then(|id| pieces.get(id))
+            .and_then(Option::as_deref)
+        else {
+            return true;
+        };
+        match advance_tag_prefix(self.pending_open, bytes, XML_OPEN_TAG) {
+            TagStep::Pending(_) => true,
+            TagStep::Completed { after } => {
+                self.mode != ToolMode::Forbidden
+                    && bytes[after..].iter().all(u8::is_ascii_whitespace)
+            }
+        }
+    }
+
     /// Whether `token` may come next, outside a call.
     fn allows(&self, token: i32) -> bool {
         let tokens = &self.tokens;
-        if self.mode == ToolMode::Forbidden && token == tokens.call_open {
-            return false;
+        if self.mode == ToolMode::Forbidden {
+            if Some(token) == self.single_open() {
+                return false;
+            }
+            if !self.multi_xml_allows_outside(token) {
+                return false;
+            }
         }
         let must_call = matches!(self.mode, ToolMode::Required | ToolMode::Named(_)) && !self.started;
         match self.phase {
             GatePhase::Reasoning => !(must_call && tokens.eog.contains(&token)),
             GatePhase::Free if must_call => {
-                token == tokens.call_open
+                Some(token) == self.single_open()
                     || self.gap_allows(token)
                     || (self.leading && Some(token) == tokens.think_open)
             }
-            GatePhase::Free => !(self.guards_bare_call() && self.opens_brace(token)),
+            GatePhase::Free => {
+                if self.guards_bare_call() && self.opens_brace(token) && !self.valid_bare_open(token) {
+                    return false;
+                }
+                self.multi_xml_allows_outside(token)
+            }
             GatePhase::AfterCall => {
                 self.gap_allows(token)
                     || tokens.eog.contains(&token)
-                    || (self.parallel && token == tokens.call_open)
+                    || (self.parallel && Some(token) == self.single_open())
             }
             GatePhase::Call => false,
         }
+    }
+
+    fn needs_outside_mask(&self) -> bool {
+        let multi_needs_mask = match &self.wire {
+            GateWire::MultiTokenXml { has_single_overshoot, .. } => {
+                self.pending_open > 0 || *has_single_overshoot
+            }
+            _ => false,
+        };
+        !(self.mode == ToolMode::Auto
+            && matches!(self.phase, GatePhase::Free | GatePhase::Reasoning)
+            && !self.guards_bare_call()
+            && !multi_needs_mask)
     }
 
     fn sample_outside_call(
@@ -163,10 +359,7 @@ impl ToolGate {
         logits: &[f32],
         pick: &mut dyn FnMut(&[f32]) -> Result<i32>,
     ) -> Result<i32> {
-        let free = self.mode == ToolMode::Auto
-            && matches!(self.phase, GatePhase::Free | GatePhase::Reasoning)
-            && !self.guards_bare_call();
-        if free {
+        if !self.needs_outside_mask() {
             return pick(logits);
         }
         let mut masked = std::mem::take(&mut self.masked);
@@ -194,22 +387,60 @@ impl ToolGate {
                 if Some(token) == self.tokens.think_close {
                     self.phase = GatePhase::Free;
                     self.answer_start = true;
+                    let must_call =
+                        matches!(self.mode, ToolMode::Required | ToolMode::Named(_)) && !self.started;
+                    if must_call && matches!(self.wire, GateWire::MultiTokenXml { .. }) {
+                        self.enter_immediate_call()?;
+                        self.role = TokenRole::Text;
+                    }
                 }
             }
             GatePhase::Free | GatePhase::AfterCall => {
-                if token == self.tokens.call_open && self.mode != ToolMode::Forbidden {
+                if Some(token) == self.single_open() && self.mode != ToolMode::Forbidden {
                     self.open_call()?;
+                } else if self.phase == GatePhase::Free
+                    && self.mode == ToolMode::Auto
+                    && self.answer_start
+                    && self.valid_bare_open(token)
+                {
+                    self.open_call_with_token(token)?;
                 } else if self.phase == GatePhase::Free
                     && self.leading
                     && Some(token) == self.tokens.think_open
                 {
                     self.phase = GatePhase::Reasoning;
+                } else if let GateWire::MultiTokenXml { pieces, .. } = &self.wire {
+                    let bytes = usize::try_from(token)
+                        .ok()
+                        .and_then(|id| pieces.get(id))
+                        .and_then(Option::as_deref)
+                        .unwrap_or_default();
+                    match advance_tag_prefix(self.pending_open, bytes, XML_OPEN_TAG) {
+                        TagStep::Completed { .. } if self.mode != ToolMode::Forbidden => {
+                            self.pending_open = 0;
+                            self.open_call()?;
+                        }
+                        TagStep::Completed { .. } => self.pending_open = 0,
+                        TagStep::Pending(next) => self.pending_open = next,
+                    }
                 }
                 self.leading = self.leading && self.is_space(token);
                 self.answer_start = self.answer_start && self.is_space(token);
             }
             GatePhase::Call => {}
         }
+        Ok(())
+    }
+
+    fn enter_immediate_call(&mut self) -> Result<()> {
+        let grammar = self
+            .grammar
+            .as_ref()
+            .ok_or_else(|| Error::Backend("tool call without a grammar".into()))?;
+        self.active = Some(grammar.fresh());
+        self.phase = GatePhase::Call;
+        self.started = true;
+        self.emit_open_with_body = true;
         Ok(())
     }
 
@@ -222,6 +453,22 @@ impl ToolGate {
         self.phase = GatePhase::Call;
         self.role = TokenRole::CallOpen;
         self.started = true;
+        self.emit_open_with_body = false;
+        Ok(())
+    }
+
+    fn open_call_with_token(&mut self, token: i32) -> Result<()> {
+        let grammar = self
+            .grammar
+            .as_ref()
+            .ok_or_else(|| Error::Backend("tool call without a grammar".into()))?;
+        let mut active = grammar.fresh();
+        active.consume_initial(token)?;
+        self.active = Some(active);
+        self.phase = GatePhase::Call;
+        self.role = TokenRole::CallOpenWithBody;
+        self.started = true;
+        self.emit_open_with_body = false;
         Ok(())
     }
 
@@ -230,7 +477,7 @@ impl ToolGate {
         logits: &[f32],
         pick: &mut dyn FnMut(&[f32]) -> Result<i32>,
     ) -> Result<i32> {
-        let close = self.tokens.call_close;
+        let close = self.single_close();
         let active = self
             .active
             .as_mut()
@@ -241,6 +488,10 @@ impl ToolGate {
             self.gap = 0;
             self.phase = GatePhase::AfterCall;
             self.role = TokenRole::CallClose;
+            self.emit_open_with_body = false;
+        } else if self.emit_open_with_body {
+            self.emit_open_with_body = false;
+            self.role = TokenRole::CallOpenWithBody;
         } else {
             self.role = TokenRole::CallBody;
         }
@@ -565,5 +816,105 @@ mod tests {
         let mut logits = [0.0; VOCAB];
         logits[CALL_CLOSE as usize] = 1.0;
         assert_eq!(gate.sample(&logits, &mut |_| Ok(EOG)).unwrap(), CALL_CLOSE);
+    }
+
+    #[test]
+    fn llama_open_to_eog_supports_python_tag_and_valid_bare_brace() {
+        use crate::tools::call_grammar::{CallGrammarShape, call_grammar_for};
+        let decoder = JsonDecoder::new(VOCAB, bytes, |id| id == EOG).unwrap();
+        let defs = [ToolDef { name: "a".into(), parameters: json!({"type": "object"}) }];
+        let shape = CallGrammarShape::Single { parameters_key: true };
+        let call = decoder
+            .lark_constraint(&call_grammar_for(&defs, &ToolMode::Auto, shape))
+            .unwrap();
+        // Via open tag (<|python_tag|>):
+        let mut gate =
+            ToolGate::new_open_to_eog(tokens(), CALL_OPEN, Some(call.fresh()), ToolMode::Auto, false, true)
+                .unwrap();
+        assert_eq!(feed(&mut gate, CALL_OPEN), CALL_OPEN);
+        assert_eq!(gate.last_role(), TokenRole::CallOpen);
+        feed_text(&mut gate, "{\"name\": \"a\", \"parameters\": {}}");
+        assert_eq!(feed(&mut gate, EOG), EOG);
+        assert_eq!(gate.last_role(), TokenRole::CallClose);
+        assert_eq!(gate.phase(), GatePhase::AfterCall);
+
+        // Via bare `{` at answer_start:
+        let mut bare_gate =
+            ToolGate::new_open_to_eog(tokens(), CALL_OPEN, Some(call), ToolMode::Auto, false, true)
+                .unwrap();
+        assert!(allowed(&bare_gate).contains(&BRACE));
+        assert_eq!(feed(&mut bare_gate, BRACE), BRACE);
+        assert_eq!(bare_gate.last_role(), TokenRole::CallOpenWithBody);
+        assert_eq!(bare_gate.phase(), GatePhase::Call);
+        feed_text(&mut bare_gate, "\"name\": \"a\", \"parameters\": {}}");
+        assert_eq!(feed(&mut bare_gate, EOG), EOG);
+        assert_eq!(bare_gate.last_role(), TokenRole::CallClose);
+    }
+
+    #[test]
+    fn multi_token_xml_handles_required_auto_and_forbidden() {
+        use crate::tools::call_grammar::{CallGrammarShape, call_grammar_for};
+        let mut toks = tokens();
+        toks.call_open = -1;
+        toks.call_close = -1;
+        toks.think_open = None;
+        toks.think_close = None;
+        let pieces: Arc<[Option<Box<[u8]>>]> = (0..VOCAB)
+            .map(|id| bytes(id).map(Box::from))
+            .collect::<Vec<_>>()
+            .into();
+        let decoder = JsonDecoder::new(VOCAB, bytes, |id| id == EOG).unwrap();
+        let defs = [ToolDef { name: "a".into(), parameters: json!({"type": "object"}) }];
+
+        // Required starts immediately in Call phase with CallOpenWithBody on token 0.
+        let req_grammar = call_grammar_for(
+            &defs,
+            &ToolMode::Required,
+            CallGrammarShape::TaggedXml { open_already_emitted: false },
+        );
+        let req_call = decoder.lark_constraint(&req_grammar).unwrap();
+        let mut req = ToolGate::new_multi_token_xml(
+            toks.clone(),
+            pieces.clone(),
+            Some(req_call),
+            ToolMode::Required,
+            false,
+        )
+        .unwrap();
+        assert_eq!(req.phase(), GatePhase::Call);
+        assert_eq!(feed(&mut req, b'<' as i32), b'<' as i32);
+        assert_eq!(req.last_role(), TokenRole::CallOpenWithBody);
+        feed_text(&mut req, "tool_call>\n{\"name\": \"a\", \"arguments\": {}}\n</tool_call>");
+        assert_eq!(feed(&mut req, EOG), EOG);
+        assert_eq!(req.last_role(), TokenRole::CallClose);
+
+        // Auto stays Free on `<topic>`, enters Call on `<tool_call>`.
+        let auto_grammar = call_grammar_for(
+            &defs,
+            &ToolMode::Auto,
+            CallGrammarShape::TaggedXml { open_already_emitted: true },
+        );
+        let auto_call = decoder.lark_constraint(&auto_grammar).unwrap();
+        let mut auto = ToolGate::new_multi_token_xml(
+            toks.clone(),
+            pieces.clone(),
+            Some(auto_call),
+            ToolMode::Auto,
+            false,
+        )
+        .unwrap();
+        feed_text(&mut auto, "<topic>ok ");
+        assert_eq!(auto.phase(), GatePhase::Free);
+        feed_text(&mut auto, "<tool_call>");
+        assert_eq!(auto.phase(), GatePhase::Call);
+        assert_eq!(auto.last_role(), TokenRole::CallOpen);
+        feed_text(&mut auto, "{\"name\": \"a\", \"arguments\": {}}\n</tool_call>");
+        assert_eq!(feed(&mut auto, EOG), EOG);
+        assert_eq!(auto.last_role(), TokenRole::CallClose);
+
+        // Forbidden masks the closing `>` of `<tool_call>`.
+        let mut forb = ToolGate::new_multi_token_xml(toks, pieces, None, ToolMode::Forbidden, false).unwrap();
+        feed_text(&mut forb, "<tool_call");
+        assert!(!allowed(&forb).contains(&(b'>' as i32)));
     }
 }

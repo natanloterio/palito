@@ -237,9 +237,7 @@ impl ReferenceBackend {
                 );
             }
             record(&mut self.trace, position, index, "attn_norm", &normalized)?;
-            l.q.multiply_columns(&normalized, 1, &mut q);
-            l.k.multiply_columns(&normalized, 1, &mut k);
-            l.v.multiply_columns(&normalized, 1, &mut v);
+            Tensor::multiply_qkv(&l.q, &l.k, &l.v, &normalized, 1, &mut q, &mut k, &mut v);
             if let Some(biases) = &l.qkv_bias {
                 for (projection, bias) in [&mut q, &mut k, &mut v].into_iter().zip(biases) {
                     for (value, bias) in projection.iter_mut().zip(bias.floats()) {
@@ -376,28 +374,60 @@ impl ReferenceBackend {
                 &selected.iter().map(|p| p.1).collect::<Vec<_>>(),
             )?;
             let mut combined = vec![0.0; w];
-            for (expert, probability) in selected {
-                if l.router.is_some() {
-                    gate_weights.multiply_expert(expert, &normalized, &mut gate);
-                    l.up.multiply_expert(expert, &normalized, &mut up);
-                } else {
-                    gate_weights.multiply_columns(&normalized, 1, &mut gate);
-                    l.up.multiply_columns(&normalized, 1, &mut up);
-                }
-                for (g, u) in gate.iter_mut().zip(&up) {
+            if l.router.is_some() && selected.len() > 1 {
+                let k_sel = selected.len();
+                let mut gates = vec![0.0; k_sel * s.hidden];
+                let mut ups = vec![0.0; k_sel * s.hidden];
+                let mut downs = vec![0.0; k_sel * w];
+                Tensor::multiply_experts_gate_up(
+                    gate_weights,
+                    &l.up,
+                    &selected,
+                    &normalized,
+                    &mut gates,
+                    &mut ups,
+                );
+                for (g, u) in gates.iter_mut().zip(&ups) {
                     if model.gemma.is_some() {
                         *g = gelu(*g) * u;
                     } else {
                         *g = *g / (1.0 + (-*g).exp()) * u;
                     }
                 }
-                if l.router.is_some() {
-                    l.down.multiply_expert(expert, &gate, &mut projected);
-                } else {
-                    l.down.multiply_columns(&gate, 1, &mut projected);
+                Tensor::multiply_experts_down(&l.down, &selected, &gates, &mut downs);
+                for (slot, &(_, probability)) in selected.iter().enumerate() {
+                    for (sum, &value) in combined
+                        .iter_mut()
+                        .zip(&downs[slot * w..(slot + 1) * w])
+                    {
+                        *sum += probability * value;
+                    }
                 }
-                for (sum, &value) in combined.iter_mut().zip(&projected) {
-                    *sum += probability * value;
+            } else {
+                for (expert, probability) in selected {
+                    if l.router.is_some() {
+                        rayon::join(
+                            || gate_weights.multiply_expert(expert, &normalized, &mut gate),
+                            || l.up.multiply_expert(expert, &normalized, &mut up),
+                        );
+                    } else {
+                        Tensor::multiply_pair(gate_weights, &l.up, &normalized, 1, &mut gate, &mut up);
+                    }
+                    for (g, u) in gate.iter_mut().zip(&up) {
+                        if model.gemma.is_some() {
+                            *g = gelu(*g) * u;
+                        } else {
+                            *g = *g / (1.0 + (-*g).exp()) * u;
+                        }
+                    }
+                    if l.router.is_some() {
+                        l.down.multiply_expert(expert, &gate, &mut projected);
+                    } else {
+                        l.down.multiply_columns(&gate, 1, &mut projected);
+                    }
+                    for (sum, &value) in combined.iter_mut().zip(&projected) {
+                        *sum += probability * value;
+                    }
                 }
             }
             let output = if let Some([_, post_ffn]) = &l.post_norms {

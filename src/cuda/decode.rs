@@ -49,16 +49,21 @@ impl DecodeState {
 
 impl Drop for CudaBackend {
     fn drop(&mut self) {
-        // Graphs refer to raw addresses; finish replay before field destruction.
+        // Graphs refer to raw addresses; finish replay and destroy graphs before buffers.
         self.stream.context().record_err(self.stream.synchronize());
+        self.verify_graphs.clear();
+        if let Some(eagle) = &mut self.eagle3 {
+            eagle.draft_graphs.clear();
+        }
     }
 }
 
-/// Maximum KV position where automatic EAGLE-3 + SuffixDecoding stays enabled
-/// when a captured single-token CUDA decode graph is available. Above this
-/// threshold, 8-token verification re-reads the KV cache 8x and becomes slower
-/// than pipelined single-token CUDA Graph decode (override with `PALITO_FORCE_EAGLE3=1`).
-pub(super) const EAGLE3_MAX_AUTO_CONTEXT: usize = 4096;
+/// Maximum KV position where automatic EAGLE-3 + SuffixDecoding stays enabled.
+/// With Shared-Prefix Split-KV Tensor-Core FlashAttention (`attention_tree_prefix_mma` +
+/// `attention_tree_combine`) reading the KV prefix ONCE across all candidate tokens and
+/// GQA heads with zero dynamic SMEM, speculative decode outperforms single-token decode
+/// all the way up to Palito's 64k CUDA context limit.
+pub(super) const EAGLE3_MAX_AUTO_CONTEXT: usize = 65535;
 
 impl CudaBackend {
     pub(super) fn auto_eagle3_active(&self, end_position: usize) -> bool {
@@ -141,44 +146,6 @@ impl CudaBackend {
             "greedy_partials",
             (blocks as u32, 1, 1),
             &self.work.logits,
-            &count,
-            &mut decode.scores,
-            &mut decode.ids,
-            &mut self.work.status
-        );
-        launch!(
-            self,
-            "greedy_finish",
-            (1, 1, 1),
-            &decode.scores,
-            &decode.ids,
-            &blocks,
-            &mut decode.control,
-            &mut decode.tokens,
-            &mut self.work.status
-        );
-        Ok(())
-    }
-
-    pub(super) fn device_sample_batch_slot(&mut self, offset: usize) -> Result<()> {
-        let count = self.weights.spec.info.vocab_tokens as i32;
-        let vocab = count as usize;
-        let logits_slice = self
-            .work
-            .batch_logits
-            .as_ref()
-            .ok_or_else(|| failure("batch_logits missing"))?
-            .slice(offset..offset + vocab);
-        let decode = self
-            .decode
-            .as_mut()
-            .ok_or_else(|| failure("decode state missing"))?;
-        let blocks = (count as u32).div_ceil(256) as i32;
-        launch!(
-            self,
-            "greedy_partials",
-            (blocks as u32, 1, 1),
-            &logits_slice,
             &count,
             &mut decode.scores,
             &mut decode.ids,
@@ -359,15 +326,22 @@ impl CudaBackend {
         let mut eagle_pos = self.prompt_history.len();
         let mut tokens = vec![first];
         let mut root = first;
+        let mut eagle_k: usize = 4;
 
         while tokens.len() < count {
             let remaining = count - tokens.len();
-            let k = DRAFT_LEN.min(remaining);
-            let suffix_draft = suffix.draft(k);
-            let tree = if suffix_draft.len() >= 3 {
+            let suffix_k = DRAFT_LEN.min(remaining);
+            let suffix_draft = suffix.draft(suffix_k);
+            let used_suffix = suffix_draft.len() >= 3;
+            let k_used = if used_suffix {
+                suffix_draft.len()
+            } else {
+                eagle_k.min(remaining)
+            };
+            let tree = if used_suffix {
                 SpecTree::from_chain(root as u32, &suffix_draft)
             } else {
-                let draft = self.eagle3_draft_chain_from_slot0(eagle_pos, k)?;
+                let draft = self.eagle3_draft_chain_from_slot0(eagle_pos, k_used)?;
                 let draft_u32: Vec<u32> = draft.iter().map(|&t| t as u32).collect();
                 SpecTree::from_chain(root as u32, &draft_u32)
             };
@@ -394,6 +368,13 @@ impl CudaBackend {
                 }
             }
             let pushed = accepted_i32.len();
+            if !used_suffix {
+                eagle_k = if pushed == k_used + 1 {
+                    (eagle_k + 2).min(DRAFT_LEN)
+                } else {
+                    (pushed.saturating_sub(1) + 2).clamp(3, DRAFT_LEN)
+                };
+            }
             pos += pushed as u32;
             self.rewind_to(pos)?;
             self.prompt_history.extend_from_slice(&accepted_i32);

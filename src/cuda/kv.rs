@@ -52,7 +52,21 @@ pub(super) const F16_KERNELS: &[(&str, &str)] = &[
     ("gemma_attention_values_decode", "gemma_attention_values_decode_f16"),
     ("attention_fused", "attention_fused_f16"),
     ("attention_warp128", "attention_warp128_f16"),
+    ("attention_warp128_decode", "attention_warp128_decode_f16"),
     ("attention_tree", "attention_tree_f16"),
+    (
+        "attention_tree_prefix_shared",
+        "attention_tree_prefix_shared_f16",
+    ),
+    (
+        "attention_tree_prefix_shared_graph",
+        "attention_tree_prefix_shared_graph_f16",
+    ),
+    ("attention_tree_combine", "attention_tree_combine_f16"),
+    (
+        "attention_tree_combine_graph",
+        "attention_tree_combine_graph_f16",
+    ),
     ("attention_fused_decode", "attention_fused_decode_f16"),
     ("attention_split", "attention_split_f16"),
     ("attention_split_decode", "attention_split_decode_f16"),
@@ -141,7 +155,21 @@ pub(super) const Q8_KERNELS: &[(&str, &str)] = &[
     ),
     ("attention_fused", "attention_fused_q8"),
     ("attention_warp128", "attention_warp128_q8"),
+    ("attention_warp128_decode", "attention_warp128_decode_q8"),
     ("attention_tree", "attention_tree_q8"),
+    (
+        "attention_tree_prefix_shared",
+        "attention_tree_prefix_shared_q8",
+    ),
+    (
+        "attention_tree_prefix_shared_graph",
+        "attention_tree_prefix_shared_graph_q8",
+    ),
+    ("attention_tree_combine", "attention_tree_combine_q8"),
+    (
+        "attention_tree_combine_graph",
+        "attention_tree_combine_graph_q8",
+    ),
     ("attention_fused_decode", "attention_fused_decode_q8"),
     ("attention_split", "attention_split_q8"),
     ("attention_split_decode", "attention_split_decode_q8"),
@@ -1071,5 +1099,636 @@ mod tests {
         );
         drop(auto_be);
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn shared_kv_tree_attention_matches_reference_up_to_16k() {
+        use cudarc::{
+            driver::{CudaContext, DevicePtr, LaunchConfig, PushKernelArg, sys},
+            nvrtc::{CompileOptions, compile_ptx_with_opts},
+        };
+
+        if super::super::nvrtc::ensure_libraries().is_err() {
+            return;
+        }
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        let major = ctx
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .unwrap();
+        let minor = ctx
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .unwrap();
+        if major < 8 {
+            return;
+        }
+
+        let source = format!(
+            "#define CUDA_PACKED_DECODE 1\n\
+             #define CUDA_REGISTER_PREFILL 1\n\
+             #define CUDA_NATIVE_HALF 1\n\
+             #define CUDA_KV_F16 1\n\
+             #define CUDA_KV_Q8 1\n\
+             {}\n{}\n{}\n{}",
+            include_str!("kernels.cu"),
+            include_str!("prefill.cu"),
+            include_str!("attention.cu"),
+            include_str!("attention_mma.cu"),
+        );
+        let ptx = compile_ptx_with_opts(
+            &source,
+            CompileOptions {
+                fmad: Some(false),
+                options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+                ..Default::default()
+            },
+        )
+        .expect("NVRTC compile of shared-KV tree attention kernels");
+        let module = ctx.load_module(ptx).unwrap();
+        let stream = ctx.default_stream();
+
+        let heads = 16i32;
+        let kv_heads = 4i32;
+        let dim = 128i32;
+        let group = (heads / kv_heads) as u32;
+        let qw = (heads * dim) as usize;
+        let kw = (kv_heads * dim) as usize;
+        let max_total = 16384 + 16;
+        let row_chunks = 64i32;
+
+        // Deterministic pseudo-random K, V up to 16,400 positions and Q up to 16 tree nodes,
+        // with realistic key/value scale so softmax forms peaked attention distributions.
+        let k_host: Vec<f32> = (0..max_total * kw)
+            .map(|i| (((i.wrapping_mul(2654435761)) >> 16) as i16 as f32) * (1.0 / 32768.0) * 1.2)
+            .collect();
+        let v_host: Vec<f32> = (0..max_total * kw)
+            .map(|i| {
+                (((i.wrapping_mul(2246822519)) >> 16) as i16 as f32) * (1.0 / 32768.0) * 0.8
+                    + 0.05
+            })
+            .collect();
+        let q_host: Vec<f32> = (0..16 * qw)
+            .map(|i| (((i.wrapping_mul(3266489917)) >> 16) as i16 as f32) * (1.0 / 32768.0) * 1.2)
+            .collect();
+
+        let d_q = stream.clone_htod(&q_host).unwrap();
+        let d_k_f32 = stream.clone_htod(&k_host).unwrap();
+        let d_v_f32 = stream.clone_htod(&v_host).unwrap();
+
+        let mut keys_f16 = KvBuffer::zeros(&stream, max_total * kw, KvFormat::F16).unwrap();
+        let mut vals_f16 = KvBuffer::zeros(&stream, max_total * kw, KvFormat::F16).unwrap();
+        let mut keys_q8 = KvBuffer::zeros(&stream, max_total * kw, KvFormat::Q8).unwrap();
+        let mut vals_q8 = KvBuffer::zeros(&stream, max_total * kw, KvFormat::Q8).unwrap();
+
+        let cache_f16 = module.load_function("cache_kv_f16").unwrap();
+        let cache_q8 = module.load_function("cache_kv_q8").unwrap();
+        let kw_i = kw as i32;
+        let zero_pos = 0i32;
+        unsafe {
+            stream
+                .launch_builder(&cache_f16)
+                .arg(&d_k_f32)
+                .arg(&d_v_f32)
+                .arg(&mut keys_f16)
+                .arg(&mut vals_f16)
+                .arg(&kw_i)
+                .arg(&zero_pos)
+                .launch(LaunchConfig {
+                    grid_dim: ((kw as u32).div_ceil(256), max_total as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+            stream
+                .launch_builder(&cache_q8)
+                .arg(&d_k_f32)
+                .arg(&d_v_f32)
+                .arg(&mut keys_q8)
+                .arg(&mut vals_q8)
+                .arg(&kw_i)
+                .arg(&zero_pos)
+                .launch(LaunchConfig {
+                    grid_dim: ((kw as u32).div_ceil(256), max_total as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+        }
+
+        let fn_tree_f32 = module.load_function("attention_tree").unwrap();
+        let fn_tree_f16 = module.load_function("attention_tree_f16").unwrap();
+        let fn_tree_q8 = module.load_function("attention_tree_q8").unwrap();
+        let fn_pref_sh_f32 = module.load_function("attention_tree_prefix_shared").unwrap();
+        let fn_pref_sh_g_f32 = module
+            .load_function("attention_tree_prefix_shared_graph")
+            .unwrap();
+        let fn_comb_f32 = module.load_function("attention_tree_combine").unwrap();
+        let fn_comb_g_f32 = module.load_function("attention_tree_combine_graph").unwrap();
+        let fn_pref_mma_f16 = module.load_function("attention_tree_prefix_mma_f16").unwrap();
+        let fn_pref_mma_g_f16 = module
+            .load_function("attention_tree_prefix_mma_graph_f16")
+            .unwrap();
+        let fn_comb_f16 = module.load_function("attention_tree_combine_f16").unwrap();
+        let fn_comb_g_f16 = module
+            .load_function("attention_tree_combine_graph_f16")
+            .unwrap();
+        let fn_pref_mma_q8 = module.load_function("attention_tree_prefix_mma_q8").unwrap();
+        let fn_pref_mma_g_q8 = module
+            .load_function("attention_tree_prefix_mma_graph_q8")
+            .unwrap();
+        let fn_comb_q8 = module.load_function("attention_tree_combine_q8").unwrap();
+        let fn_comb_g_q8 = module
+            .load_function("attention_tree_combine_graph_q8")
+            .unwrap();
+
+        let mut partials = stream
+            .alloc_zeros::<f32>(16 * heads as usize * row_chunks as usize * (dim as usize + 2))
+            .unwrap();
+
+        let make_branching_mask = |tlen: usize| -> Vec<u64> {
+            let nodes: Vec<(u32, i8)> = match tlen {
+                1 => vec![(10, -1)],
+                6 => vec![(10, -1), (11, 0), (12, 0), (13, 1), (14, 1), (15, 2)],
+                8 => vec![
+                    (10, -1),
+                    (11, 0),
+                    (12, 0),
+                    (13, 1),
+                    (14, 3),
+                    (15, 4),
+                    (16, 5),
+                    (17, 2),
+                ],
+                16 => vec![
+                    (10, -1),
+                    (11, 0),
+                    (12, 0),
+                    (13, 0),
+                    (14, 1),
+                    (15, 1),
+                    (16, 4),
+                    (17, 6),
+                    (18, 7),
+                    (19, 8),
+                    (20, 5),
+                    (21, 10),
+                    (22, 2),
+                    (23, 2),
+                    (24, 12),
+                    (25, 3),
+                ],
+                _ => unreachable!(),
+            };
+            let tree = crate::speculative::SpecTree::from_nodes(&nodes);
+            tree.attn_mask[..tlen].to_vec()
+        };
+
+        let compute_prefix_ref = |prefix_len: usize| -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+            let d = dim as usize;
+            let h_cnt = heads as usize;
+            let kvh_cnt = kv_heads as usize;
+            let g_sz = h_cnt / kvh_cnt;
+            let inv_sqrt = 1.0f64 / (d as f64).sqrt();
+            let max_tlen = 16usize;
+            let mut pref_max = vec![f64::NEG_INFINITY; max_tlen * h_cnt];
+            let mut pref_sum = vec![0.0f64; max_tlen * h_cnt];
+            let mut pref_acc = vec![0.0f64; max_tlen * h_cnt * d];
+            for kvh in 0..kvh_cnt {
+                for t in 0..prefix_len {
+                    let k_slice = &k_host[(t * kvh_cnt + kvh) * d..(t * kvh_cnt + kvh + 1) * d];
+                    let v_slice = &v_host[(t * kvh_cnt + kvh) * d..(t * kvh_cnt + kvh + 1) * d];
+                    for tok in 0..max_tlen {
+                        for g_off in 0..g_sz {
+                            let h = kvh * g_sz + g_off;
+                            let idx = tok * h_cnt + h;
+                            let q_slice = &q_host[idx * d..(idx + 1) * d];
+                            let mut dot = 0.0f64;
+                            for i in 0..d {
+                                dot += (q_slice[i] as f64) * (k_slice[i] as f64);
+                            }
+                            let sc = dot * inv_sqrt;
+                            let m_old = pref_max[idx];
+                            let m_new = m_old.max(sc);
+                            let alpha = if m_old.is_finite() {
+                                (m_old - m_new).exp()
+                            } else {
+                                0.0
+                            };
+                            let p = (sc - m_new).exp();
+                            pref_max[idx] = m_new;
+                            pref_sum[idx] = pref_sum[idx] * alpha + p;
+                            let acc_slice = &mut pref_acc[idx * d..(idx + 1) * d];
+                            for i in 0..d {
+                                acc_slice[i] = acc_slice[i] * alpha + p * (v_slice[i] as f64);
+                            }
+                        }
+                    }
+                }
+            }
+            (pref_max, pref_sum, pref_acc)
+        };
+
+        let finish_cpu_ref = |prefix_len: usize,
+                              tree_len: usize,
+                              masks: &[u64],
+                              pref_max: &[f64],
+                              pref_sum: &[f64],
+                              pref_acc: &[f64]|
+         -> Vec<f32> {
+            let d = dim as usize;
+            let h_cnt = heads as usize;
+            let kvh_cnt = kv_heads as usize;
+            let g_sz = h_cnt / kvh_cnt;
+            let inv_sqrt = 1.0f64 / (d as f64).sqrt();
+            let mut out = vec![0.0f32; tree_len * h_cnt * d];
+            for tok in 0..tree_len {
+                let mask = masks[tok];
+                for h in 0..h_cnt {
+                    let kvh = h / g_sz;
+                    let idx = tok * h_cnt + h;
+                    let q_slice = &q_host[idx * d..(idx + 1) * d];
+                    let mut m_cur = pref_max[idx];
+                    let mut s_cur = pref_sum[idx];
+                    let mut acc = pref_acc[idx * d..(idx + 1) * d].to_vec();
+                    for j in 0..tree_len {
+                        if ((mask >> j) & 1) == 0 {
+                            continue;
+                        }
+                        let t = prefix_len + j;
+                        let k_slice = &k_host[(t * kvh_cnt + kvh) * d..(t * kvh_cnt + kvh + 1) * d];
+                        let v_slice = &v_host[(t * kvh_cnt + kvh) * d..(t * kvh_cnt + kvh + 1) * d];
+                        let mut dot = 0.0f64;
+                        for i in 0..d {
+                            dot += (q_slice[i] as f64) * (k_slice[i] as f64);
+                        }
+                        let sc = dot * inv_sqrt;
+                        let m_new = m_cur.max(sc);
+                        let alpha = if m_cur.is_finite() {
+                            (m_cur - m_new).exp()
+                        } else {
+                            0.0
+                        };
+                        let p = (sc - m_new).exp();
+                        m_cur = m_new;
+                        s_cur = s_cur * alpha + p;
+                        for i in 0..d {
+                            acc[i] = acc[i] * alpha + p * (v_slice[i] as f64);
+                        }
+                    }
+                    let out_slice = &mut out[idx * d..(idx + 1) * d];
+                    for i in 0..d {
+                        out_slice[i] = (acc[i] / s_cur) as f32;
+                    }
+                }
+            }
+            out
+        };
+
+        for prefix_len in [0usize, 37, 512, 4096, 16384] {
+            let (pref_max, pref_sum, pref_acc) = compute_prefix_ref(prefix_len);
+            for tree_len in [1usize, 6, 8, 16] {
+                let masks = make_branching_mask(tree_len);
+                let expected =
+                    finish_cpu_ref(prefix_len, tree_len, &masks, &pref_max, &pref_sum, &pref_acc);
+                let d_mask = stream.clone_htod(&masks).unwrap();
+                let mask_ptr = d_mask.device_ptr(&stream).0;
+                let d_ctrl = stream.clone_htod(&[0i32, prefix_len as i32, 0i32]).unwrap();
+                let plen_i = prefix_len as i32;
+                let tlen_i = tree_len as i32;
+                let total_rows = (tree_len as u32) * group;
+                let out_len = tree_len * qw;
+
+                // 1. Online-softmax zero-dynamic-SMEM `attention_tree` (F32, F16, Q8_0)
+                let mut out_tree_f32 = stream.alloc_zeros::<f32>(out_len).unwrap();
+                let mut out_tree_f16 = stream.alloc_zeros::<f32>(out_len).unwrap();
+                let mut out_tree_q8 = stream.alloc_zeros::<f32>(out_len).unwrap();
+                let cfg_tree = LaunchConfig {
+                    grid_dim: (heads as u32, tree_len as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    stream
+                        .launch_builder(&fn_tree_f32)
+                        .arg(&d_q)
+                        .arg(&d_k_f32)
+                        .arg(&d_v_f32)
+                        .arg(&mut out_tree_f32)
+                        .arg(&dim)
+                        .arg(&heads)
+                        .arg(&kv_heads)
+                        .arg(&plen_i)
+                        .arg(&tlen_i)
+                        .arg(&d_mask)
+                        .launch(cfg_tree)
+                        .unwrap();
+                    stream
+                        .launch_builder(&fn_tree_f16)
+                        .arg(&d_q)
+                        .arg(&keys_f16)
+                        .arg(&vals_f16)
+                        .arg(&mut out_tree_f16)
+                        .arg(&dim)
+                        .arg(&heads)
+                        .arg(&kv_heads)
+                        .arg(&plen_i)
+                        .arg(&tlen_i)
+                        .arg(&d_mask)
+                        .launch(cfg_tree)
+                        .unwrap();
+                    stream
+                        .launch_builder(&fn_tree_q8)
+                        .arg(&d_q)
+                        .arg(&keys_q8)
+                        .arg(&vals_q8)
+                        .arg(&mut out_tree_q8)
+                        .arg(&dim)
+                        .arg(&heads)
+                        .arg(&kv_heads)
+                        .arg(&plen_i)
+                        .arg(&tlen_i)
+                        .arg(&d_mask)
+                        .launch(cfg_tree)
+                        .unwrap();
+                }
+                let h_tree_f32 = stream.clone_dtoh(&out_tree_f32).unwrap();
+                let h_tree_f16 = stream.clone_dtoh(&out_tree_f16).unwrap();
+                let h_tree_q8 = stream.clone_dtoh(&out_tree_q8).unwrap();
+                let (cos_tf32, err_tf32) = cosine_and_max_abs(&expected, &h_tree_f32);
+                let (cos_tf16, err_tf16) = cosine_and_max_abs(&expected, &h_tree_f16);
+                assert!(
+                    cos_tf32 >= 0.99999 && err_tf32 <= 1e-4,
+                    "attention_tree F32 plen={prefix_len} tlen={tree_len}: cos={cos_tf32} err={err_tf32}"
+                );
+                assert!(
+                    cos_tf16 >= 0.99999 && err_tf16 <= 1e-3,
+                    "attention_tree F16 plen={prefix_len} tlen={tree_len}: cos={cos_tf16} err={err_tf16}"
+                );
+
+                // 2. Shared-Prefix Split-KV (`shared` F32 + `mma` F16 + `mma` Q8_0, both host & `_graph`)
+                let mut out_sh_f32 = stream.alloc_zeros::<f32>(out_len).unwrap();
+                let mut out_mma_f16 = stream.alloc_zeros::<f32>(out_len).unwrap();
+                let mut out_mma_q8 = stream.alloc_zeros::<f32>(out_len).unwrap();
+                let use_graph = (prefix_len + tree_len) % 2 == 1;
+                unsafe {
+                    if use_graph {
+                        stream
+                            .launch_builder(&fn_pref_sh_g_f32)
+                            .arg(&d_q)
+                            .arg(&d_k_f32)
+                            .arg(&d_v_f32)
+                            .arg(&mut partials)
+                            .arg(&dim)
+                            .arg(&heads)
+                            .arg(&kv_heads)
+                            .arg(&tlen_i)
+                            .arg(&d_ctrl)
+                            .launch(LaunchConfig {
+                                grid_dim: (kv_heads as u32, row_chunks as u32, total_rows.div_ceil(16)),
+                                block_dim: (128, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                            .unwrap();
+                        stream
+                            .launch_builder(&fn_comb_g_f32)
+                            .arg(&d_q)
+                            .arg(&d_k_f32)
+                            .arg(&d_v_f32)
+                            .arg(&partials)
+                            .arg(&mut out_sh_f32)
+                            .arg(&dim)
+                            .arg(&heads)
+                            .arg(&kv_heads)
+                            .arg(&row_chunks)
+                            .arg(&d_ctrl)
+                            .arg(&tlen_i)
+                            .arg(&mask_ptr)
+                            .launch(cfg_tree)
+                            .unwrap();
+                    } else {
+                        if prefix_len > 0 {
+                            stream
+                                .launch_builder(&fn_pref_sh_f32)
+                                .arg(&d_q)
+                                .arg(&d_k_f32)
+                                .arg(&d_v_f32)
+                                .arg(&mut partials)
+                                .arg(&dim)
+                                .arg(&heads)
+                                .arg(&kv_heads)
+                                .arg(&tlen_i)
+                                .arg(&plen_i)
+                                .launch(LaunchConfig {
+                                    grid_dim: (
+                                        kv_heads as u32,
+                                        row_chunks as u32,
+                                        total_rows.div_ceil(16),
+                                    ),
+                                    block_dim: (128, 1, 1),
+                                    shared_mem_bytes: 0,
+                                })
+                                .unwrap();
+                        }
+                        stream
+                            .launch_builder(&fn_comb_f32)
+                            .arg(&d_q)
+                            .arg(&d_k_f32)
+                            .arg(&d_v_f32)
+                            .arg(&partials)
+                            .arg(&mut out_sh_f32)
+                            .arg(&dim)
+                            .arg(&heads)
+                            .arg(&kv_heads)
+                            .arg(&row_chunks)
+                            .arg(&plen_i)
+                            .arg(&tlen_i)
+                            .arg(&mask_ptr)
+                            .launch(cfg_tree)
+                            .unwrap();
+                    }
+
+                    // F16 MMA + combine
+                    if use_graph {
+                        stream
+                            .launch_builder(&fn_pref_mma_g_f16)
+                            .arg(&d_q)
+                            .arg(&keys_f16)
+                            .arg(&vals_f16)
+                            .arg(&mut partials)
+                            .arg(&dim)
+                            .arg(&heads)
+                            .arg(&kv_heads)
+                            .arg(&tlen_i)
+                            .arg(&d_ctrl)
+                            .launch(LaunchConfig {
+                                grid_dim: (kv_heads as u32, row_chunks as u32, total_rows.div_ceil(64)),
+                                block_dim: (128, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                            .unwrap();
+                        stream
+                            .launch_builder(&fn_comb_g_f16)
+                            .arg(&d_q)
+                            .arg(&keys_f16)
+                            .arg(&vals_f16)
+                            .arg(&partials)
+                            .arg(&mut out_mma_f16)
+                            .arg(&dim)
+                            .arg(&heads)
+                            .arg(&kv_heads)
+                            .arg(&row_chunks)
+                            .arg(&d_ctrl)
+                            .arg(&tlen_i)
+                            .arg(&mask_ptr)
+                            .launch(cfg_tree)
+                            .unwrap();
+                    } else {
+                        if prefix_len > 0 {
+                            stream
+                                .launch_builder(&fn_pref_mma_f16)
+                                .arg(&d_q)
+                                .arg(&keys_f16)
+                                .arg(&vals_f16)
+                                .arg(&mut partials)
+                                .arg(&dim)
+                                .arg(&heads)
+                                .arg(&kv_heads)
+                                .arg(&tlen_i)
+                                .arg(&plen_i)
+                                .launch(LaunchConfig {
+                                    grid_dim: (
+                                        kv_heads as u32,
+                                        row_chunks as u32,
+                                        total_rows.div_ceil(64),
+                                    ),
+                                    block_dim: (128, 1, 1),
+                                    shared_mem_bytes: 0,
+                                })
+                                .unwrap();
+                        }
+                        stream
+                            .launch_builder(&fn_comb_f16)
+                            .arg(&d_q)
+                            .arg(&keys_f16)
+                            .arg(&vals_f16)
+                            .arg(&partials)
+                            .arg(&mut out_mma_f16)
+                            .arg(&dim)
+                            .arg(&heads)
+                            .arg(&kv_heads)
+                            .arg(&row_chunks)
+                            .arg(&plen_i)
+                            .arg(&tlen_i)
+                            .arg(&mask_ptr)
+                            .launch(cfg_tree)
+                            .unwrap();
+                    }
+
+                    // Q8_0 MMA + combine
+                    if use_graph {
+                        stream
+                            .launch_builder(&fn_pref_mma_g_q8)
+                            .arg(&d_q)
+                            .arg(&keys_q8)
+                            .arg(&vals_q8)
+                            .arg(&mut partials)
+                            .arg(&dim)
+                            .arg(&heads)
+                            .arg(&kv_heads)
+                            .arg(&tlen_i)
+                            .arg(&d_ctrl)
+                            .launch(LaunchConfig {
+                                grid_dim: (kv_heads as u32, row_chunks as u32, total_rows.div_ceil(64)),
+                                block_dim: (128, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                            .unwrap();
+                        stream
+                            .launch_builder(&fn_comb_g_q8)
+                            .arg(&d_q)
+                            .arg(&keys_q8)
+                            .arg(&vals_q8)
+                            .arg(&partials)
+                            .arg(&mut out_mma_q8)
+                            .arg(&dim)
+                            .arg(&heads)
+                            .arg(&kv_heads)
+                            .arg(&row_chunks)
+                            .arg(&d_ctrl)
+                            .arg(&tlen_i)
+                            .arg(&mask_ptr)
+                            .launch(cfg_tree)
+                            .unwrap();
+                    } else {
+                        if prefix_len > 0 {
+                            stream
+                                .launch_builder(&fn_pref_mma_q8)
+                                .arg(&d_q)
+                                .arg(&keys_q8)
+                                .arg(&vals_q8)
+                                .arg(&mut partials)
+                                .arg(&dim)
+                                .arg(&heads)
+                                .arg(&kv_heads)
+                                .arg(&tlen_i)
+                                .arg(&plen_i)
+                                .launch(LaunchConfig {
+                                    grid_dim: (
+                                        kv_heads as u32,
+                                        row_chunks as u32,
+                                        total_rows.div_ceil(64),
+                                    ),
+                                    block_dim: (128, 1, 1),
+                                    shared_mem_bytes: 0,
+                                })
+                                .unwrap();
+                        }
+                        stream
+                            .launch_builder(&fn_comb_q8)
+                            .arg(&d_q)
+                            .arg(&keys_q8)
+                            .arg(&vals_q8)
+                            .arg(&partials)
+                            .arg(&mut out_mma_q8)
+                            .arg(&dim)
+                            .arg(&heads)
+                            .arg(&kv_heads)
+                            .arg(&row_chunks)
+                            .arg(&plen_i)
+                            .arg(&tlen_i)
+                            .arg(&mask_ptr)
+                            .launch(cfg_tree)
+                            .unwrap();
+                    }
+                }
+
+                let h_sh_f32 = stream.clone_dtoh(&out_sh_f32).unwrap();
+                let h_mma_f16 = stream.clone_dtoh(&out_mma_f16).unwrap();
+                let h_mma_q8 = stream.clone_dtoh(&out_mma_q8).unwrap();
+
+                let (cos_sf32, err_sf32) = cosine_and_max_abs(&expected, &h_sh_f32);
+                let (cos_mf16, err_mf16) = cosine_and_max_abs(&expected, &h_mma_f16);
+                let (cos_mq8_ref, err_mq8_ref) = cosine_and_max_abs(&h_tree_q8, &h_mma_q8);
+                let (cos_mq8_f32, err_mq8_f32) = cosine_and_max_abs(&expected, &h_mma_q8);
+
+                assert!(
+                    cos_sf32 >= 0.99999 && err_sf32 <= 1e-4,
+                    "tree_prefix_shared F32 plen={prefix_len} tlen={tree_len}: cos={cos_sf32} err={err_sf32}"
+                );
+                assert!(
+                    cos_mf16 >= 0.99999 && err_mf16 <= 1e-3,
+                    "tree_prefix_mma F16 plen={prefix_len} tlen={tree_len}: cos={cos_mf16} err={err_mf16}"
+                );
+                assert!(
+                    cos_mq8_ref >= 0.99999 && err_mq8_ref <= 1e-3,
+                    "tree_prefix_mma Q8 vs exact Q8 tree plen={prefix_len} tlen={tree_len}: cos={cos_mq8_ref} err={err_mq8_ref}"
+                );
+                assert!(
+                    cos_mq8_f32 >= 0.9998 && err_mq8_f32 <= 1e-2,
+                    "tree_prefix_mma Q8 vs F32 plen={prefix_len} tlen={tree_len}: cos={cos_mq8_f32} err={err_mq8_f32}"
+                );
+            }
+        }
     }
 }

@@ -5,8 +5,8 @@
 //! `greedy_partials`/`greedy_finish` kernels — zero extra CUDA compilation needed.
 
 use super::{
-    CudaBackend, DeviceTensor, attention_chunks, attention_splits, failure, invalid, kv,
-    matvec_grid,
+    ATTENTION_ROW_CHUNKS, CudaBackend, CudaMatmul, DeviceTensor, FUSED_NORM_MAX_WIDTH,
+    attention_chunks, attention_splits, failure, invalid, kv, matvec_grid, sys,
 };
 
 fn vector(n: i32) -> (u32, u32, u32) {
@@ -16,14 +16,17 @@ use crate::{
     Result,
     plt1::{Plt1Index, SectionKind},
 };
-use cudarc::driver::{CudaSlice, PushKernelArg};
+use cudarc::driver::{CudaGraph, CudaSlice, PushKernelArg};
 use std::{
+    collections::HashMap,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
 
 pub(super) struct Eagle3State {
+    pub(super) draft_graphs: HashMap<(usize, bool), CudaGraph>,
+    control: CudaSlice<i32>,
     pub(super) tap_layers: [usize; 3],
     pub(super) tap_hidden: [CudaSlice<f32>; 3],
     draft_vocab: usize,
@@ -172,8 +175,11 @@ impl CudaBackend {
 
         let d_d2t = self.stream.clone_htod(&d2t).map_err(failure)?;
         let draft_chain_dev = self.stream.alloc_zeros::<i32>(16).map_err(failure)?;
+        let control = self.stream.alloc_zeros::<i32>(3).map_err(failure)?;
 
         self.eagle3 = Some(Eagle3State {
+            draft_graphs: HashMap::new(),
+            control,
             tap_layers,
             tap_hidden,
             draft_vocab,
@@ -214,19 +220,26 @@ impl CudaBackend {
             draft_logits: alloc(draft_vocab)?,
             batch_toks: self.stream.alloc_zeros::<i32>(8).map_err(failure)?,
         });
+        self.ensure_tree_attention_partials()?;
         self.verify_graphs.clear();
+        if self.decode.as_ref().is_some_and(|d| d.has_graph()) {
+            self.capture_decode_graph()?;
+        }
         Ok(())
     }
 
     /// Runs one single-token EAGLE-3 midlayer step using `eagle.g` and `token`,
-    /// writing KV at `pos` and updating `eagle.g` in-place.
-    /// If `dev_token_slot` is `Some(slot)`, reads the token ID directly from
-    /// `eagle.draft_chain_dev[slot]` on GPU (zero CPU-GPU sync!).
+    /// writing KV at `pos` (or `eagle.control[1]` when `graph_long_ctx.is_some()`)
+    /// and updating `eagle.g` in-place.
+    /// When `fuse_final_norm` is true, also fuses `norm(eagle.g)` into `eagle.norm_buf`
+    /// inside the final residual add so `lm_head` can run immediately with zero extra launch.
     fn eagle3_midlayer_step_impl(
         &mut self,
         token: i32,
         dev_token_slot: Option<usize>,
         pos: usize,
+        graph_long_ctx: Option<bool>,
+        fuse_final_norm: bool,
     ) -> Result<()> {
         let s = &self.weights.spec;
         let width = s.width;
@@ -303,16 +316,20 @@ impl CudaBackend {
             .map_err(failure)?;
         }
 
-        // 3. Q, K, V projections (fused into 1 launch via matvec_packed_qkv_rows for Q4_K!).
+        // 3. Q, K, V projections (fused into 1 launch via matvec_packed_qkv_rows for Q8_0 / Q4_K / Q5_K / Q6_K!).
         let matvec_fn = self.functions["matvec"].clone();
         let matmul = self.matmul;
         {
             let e = self.eagle3.as_mut().unwrap();
+            let qkv_aligned = match e.q_proj.kind {
+                8 => e.q_proj.width % 32 == 0,
+                12 | 13 | 14 => e.q_proj.width % 256 == 0,
+                _ => false,
+            };
             if matmul.f32_tiled()
-                && e.q_proj.kind == 12
-                && e.k_proj.kind == 12
-                && e.v_proj.kind == 12
-                && e.q_proj.width % 256 == 0
+                && qkv_aligned
+                && e.q_proj.kind == e.k_proj.kind
+                && e.k_proj.kind == e.v_proj.kind
             {
                 let qkv_fn = self.functions["matvec_packed_qkv_rows"].clone();
                 let total_rows = e.q_proj.rows + e.k_proj.rows + e.v_proj.rows;
@@ -333,7 +350,7 @@ impl CudaBackend {
                     .arg(&e.q_proj.width);
                 unsafe {
                     b.launch(cudarc::driver::LaunchConfig {
-                        grid_dim: matvec_grid(matmul, 12, total_rows, 1, e.q_proj.width),
+                        grid_dim: matvec_grid(matmul, e.q_proj.kind, total_rows, 1, e.q_proj.width),
                         block_dim: (256, 1, 1),
                         shared_mem_bytes: 0,
                     })
@@ -368,7 +385,7 @@ impl CudaBackend {
             }
         }
 
-        // 4. Fused RoPE (Q+K) + cache_kv in 1 launch (instead of 3!), then attention_fused.
+        // 4. Fused RoPE (Q+K) + cache_kv in 1 launch, then single-layer EAGLE-3 attention.
         {
             let e = self.eagle3.as_mut().unwrap();
             let theta = e.rope_theta;
@@ -380,8 +397,32 @@ impl CudaBackend {
                 (kw / 2) as u32
             };
             let total_pairs = (((qw / 2) as u32).div_ceil(32) * 32 + k_threads).div_ceil(256);
-            let fused_rk = self.functions["rotary_factored_cache_kv_batch"].clone();
-            {
+            if graph_long_ctx.is_some() {
+                let fused_rk = self.functions["rotary_factored_cache_kv_batch_graph"].clone();
+                let mut b = self.stream.launch_builder(&fused_rk);
+                b.arg(&mut e.q)
+                    .arg(&qw)
+                    .arg(&mut e.k)
+                    .arg(&e.v)
+                    .arg(&mut e.keys)
+                    .arg(&mut e.values)
+                    .arg(&kw)
+                    .arg(&dim)
+                    .arg(&e.control)
+                    .arg(&theta)
+                    .arg(&neox)
+                    .arg(&null_factors)
+                    .arg(&mag);
+                unsafe {
+                    b.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: (total_pairs, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+            } else {
+                let fused_rk = self.functions["rotary_factored_cache_kv_batch"].clone();
                 let mut b = self.stream.launch_builder(&fused_rk);
                 b.arg(&mut e.q)
                     .arg(&qw)
@@ -405,46 +446,132 @@ impl CudaBackend {
                 }
                 .map_err(failure)?;
             }
+
             let group = (heads / kv_heads) as u32;
-            let use_split_group = count_i >= 512
+            let long_ctx = graph_long_ctx.unwrap_or(count_i >= 512);
+            let can_split = long_ctx
                 && self.work.attention_partials.is_some()
                 && dim == 128
                 && kv_heads > 0
                 && heads % kv_heads == 0
                 && (2..=8).contains(&group);
-            if use_split_group {
-                let chunks = attention_splits(&self.weights.spec)
-                    .min(attention_chunks(&self.weights.spec)) as i32;
+            if can_split {
+                let splits = attention_splits(&self.weights.spec) as i32;
+                let use_mma = matmul == CudaMatmul::Int8Fast
+                    && self.kv_format.is_sub_f32()
+                    && self.functions.contains_key("attention_decode_mma");
                 let partials = self.work.attention_partials.as_mut().unwrap();
-                let split_fn = self.functions["attention_split_group"].clone();
-                let mut b = self.stream.launch_builder(&split_fn);
+                if use_mma {
+                    let row_chunks = splits.min(ATTENTION_ROW_CHUNKS);
+                    let (split_name, comb_name) = if graph_long_ctx.is_some() {
+                        ("attention_decode_mma_decode", "attention_combine_rows_decode")
+                    } else {
+                        ("attention_decode_mma", "attention_combine_rows")
+                    };
+                    let split_fn = self.functions[split_name].clone();
+                    let mut b = self.stream.launch_builder(&split_fn);
+                    b.arg(&e.q)
+                        .arg(&e.keys)
+                        .arg(&e.values)
+                        .arg(&mut *partials)
+                        .arg(&dim)
+                        .arg(&heads)
+                        .arg(&kv_heads);
+                    if graph_long_ctx.is_some() {
+                        b.arg(&e.control);
+                    } else {
+                        b.arg(&count_i);
+                    }
+                    unsafe {
+                        b.launch(cudarc::driver::LaunchConfig {
+                            grid_dim: (kv_heads as u32, row_chunks as u32, 1),
+                            block_dim: (32, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map_err(failure)?;
+                    let comb_fn = self.functions[comb_name].clone();
+                    let mut b2 = self.stream.launch_builder(&comb_fn);
+                    b2.arg(&*partials)
+                        .arg(&mut e.attn)
+                        .arg(&dim)
+                        .arg(&row_chunks);
+                    if graph_long_ctx.is_some() {
+                        b2.arg(&e.control);
+                    } else {
+                        b2.arg(&count_i);
+                    }
+                    unsafe {
+                        b2.launch(cudarc::driver::LaunchConfig {
+                            grid_dim: (heads as u32, 1, 1),
+                            block_dim: (1024, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map_err(failure)?;
+                } else {
+                    let chunks = splits.min(attention_chunks(&self.weights.spec) as i32);
+                    let (split_name, comb_name) = if graph_long_ctx.is_some() {
+                        ("attention_split_group_decode", "attention_combine_group_decode")
+                    } else {
+                        ("attention_split_group", "attention_combine_group")
+                    };
+                    let split_fn = self.functions[split_name].clone();
+                    let mut b = self.stream.launch_builder(&split_fn);
+                    b.arg(&e.q)
+                        .arg(&e.keys)
+                        .arg(&e.values)
+                        .arg(&mut *partials)
+                        .arg(&dim)
+                        .arg(&heads)
+                        .arg(&kv_heads);
+                    if graph_long_ctx.is_some() {
+                        b.arg(&e.control);
+                    } else {
+                        b.arg(&count_i);
+                    }
+                    unsafe {
+                        b.launch(cudarc::driver::LaunchConfig {
+                            grid_dim: (kv_heads as u32, chunks as u32, 1),
+                            block_dim: (32 * group, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map_err(failure)?;
+                    let comb_fn = self.functions[comb_name].clone();
+                    let mut b2 = self.stream.launch_builder(&comb_fn);
+                    b2.arg(&*partials)
+                        .arg(&mut e.attn)
+                        .arg(&dim)
+                        .arg(&chunks);
+                    if graph_long_ctx.is_some() {
+                        b2.arg(&e.control);
+                    } else {
+                        b2.arg(&count_i);
+                    }
+                    unsafe {
+                        b2.launch(cudarc::driver::LaunchConfig {
+                            grid_dim: (heads as u32, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map_err(failure)?;
+                }
+            } else if graph_long_ctx.is_some() {
+                let attn_fn = self.functions["attention_warp128_decode"].clone();
+                let mut b = self.stream.launch_builder(&attn_fn);
                 b.arg(&e.q)
                     .arg(&e.keys)
                     .arg(&e.values)
-                    .arg(&mut *partials)
-                    .arg(&dim)
+                    .arg(&mut e.attn)
                     .arg(&heads)
                     .arg(&kv_heads)
-                    .arg(&count_i);
+                    .arg(&e.control);
                 unsafe {
                     b.launch(cudarc::driver::LaunchConfig {
-                        grid_dim: (kv_heads as u32, chunks as u32, 1),
-                        block_dim: (32 * group, 1, 1),
-                        shared_mem_bytes: 0,
-                    })
-                }
-                .map_err(failure)?;
-                let comb_fn = self.functions["attention_combine_group"].clone();
-                let mut b2 = self.stream.launch_builder(&comb_fn);
-                b2.arg(&*partials)
-                    .arg(&mut e.attn)
-                    .arg(&dim)
-                    .arg(&chunks)
-                    .arg(&count_i);
-                unsafe {
-                    b2.launch(cudarc::driver::LaunchConfig {
                         grid_dim: (heads as u32, 1, 1),
-                        block_dim: (256, 1, 1),
+                        block_dim: (32, 1, 1),
                         shared_mem_bytes: 0,
                     })
                 }
@@ -470,10 +597,14 @@ impl CudaBackend {
             }
         }
 
-        // 5. O_proj + residual into g.
+        // 5. O_proj + fused residual + post_attention_layernorm -> gate/up+swiglu -> down + residual.
+        let can_fuse_norm = matmul.f32_tiled()
+            && width <= FUSED_NORM_MAX_WIDTH
+            && self.functions.contains_key("residual_rmsnorm");
         {
             let e = self.eagle3.as_mut().unwrap();
             let zero = 0i32;
+            let eps = e.eps;
             let mut b = self.stream.launch_builder(&matvec_fn);
             b.arg(&e.o_proj.bytes)
                 .arg(&e.o_proj.kind)
@@ -493,65 +624,86 @@ impl CudaBackend {
             }
             .map_err(failure)?;
 
-            let res_fn = self.functions["residual"].clone();
-            let mut rb = self.stream.launch_builder(&res_fn);
-            rb.arg(&mut e.g).arg(&e.proj).arg(&width_i);
-            unsafe {
-                rb.launch(cudarc::driver::LaunchConfig {
-                    grid_dim: vector(width_i),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .map_err(failure)?;
-        }
-
-        // 6. post_attention_layernorm(g) -> gate/up -> swiglu -> down -> residual into g.
-        {
-            let e = self.eagle3.as_mut().unwrap();
-            let norm_fn = self.functions["normalize"].clone();
-            let eps = e.eps;
-            let mut nb = self.stream.launch_builder(&norm_fn);
-            nb.arg(&e.g)
-                .arg(&e.post_attention_layernorm)
-                .arg(&mut e.norm_buf)
-                .arg(&width_i)
-                .arg(&eps);
-            unsafe {
-                nb.launch(cudarc::driver::LaunchConfig {
-                    grid_dim: (1, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .map_err(failure)?;
-
-            let zero = 0i32;
-            if matmul.f32_tiled()
-                && e.gate_proj.kind == 12
-                && e.up_proj.kind == 12
-                && e.gate_proj.width % 256 == 0
-            {
-                let qkv_fn = self.functions["matvec_packed_qkv_rows"].clone();
-                let total_rows = e.gate_proj.rows + e.up_proj.rows;
-                let mut b = self.stream.launch_builder(&qkv_fn);
-                b.arg(&e.gate_proj.bytes)
-                    .arg(&e.gate_proj.kind)
-                    .arg(&e.gate_proj.rows)
-                    .arg(&mut e.gate)
-                    .arg(&e.up_proj.bytes)
-                    .arg(&e.up_proj.kind)
-                    .arg(&e.up_proj.rows)
-                    .arg(&mut e.up)
-                    .arg(&e.up_proj.bytes)
-                    .arg(&e.up_proj.kind)
-                    .arg(&zero)
-                    .arg(&mut e.proj)
-                    .arg(&e.norm_buf)
-                    .arg(&e.gate_proj.width);
+            if can_fuse_norm {
+                let rn_fn = self.functions["residual_rmsnorm"].clone();
+                let mut rb = self.stream.launch_builder(&rn_fn);
+                rb.arg(&mut e.g)
+                    .arg(&e.proj)
+                    .arg(&e.post_attention_layernorm)
+                    .arg(&mut e.norm_buf)
+                    .arg(&width_i)
+                    .arg(&eps);
                 unsafe {
-                    b.launch(cudarc::driver::LaunchConfig {
-                        grid_dim: matvec_grid(matmul, 12, total_rows, 1, e.gate_proj.width),
+                    rb.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (1024, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+            } else {
+                let res_fn = self.functions["residual"].clone();
+                let mut rb = self.stream.launch_builder(&res_fn);
+                rb.arg(&mut e.g).arg(&e.proj).arg(&width_i);
+                unsafe {
+                    rb.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: vector(width_i),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+
+                let norm_fn = self.functions["normalize"].clone();
+                let mut nb = self.stream.launch_builder(&norm_fn);
+                nb.arg(&e.g)
+                    .arg(&e.post_attention_layernorm)
+                    .arg(&mut e.norm_buf)
+                    .arg(&width_i)
+                    .arg(&eps);
+                unsafe {
+                    nb.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+            }
+
+            let gu_aligned = match e.gate_proj.kind {
+                8 => e.gate_proj.width % 32 == 0,
+                12 | 13 | 14 => e.gate_proj.width % 256 == 0,
+                _ => false,
+            };
+            if matmul.f32_tiled()
+                && gu_aligned
+                && e.gate_proj.kind == e.up_proj.kind
+                && e.gate_proj.rows == e.up_proj.rows
+                && e.gate_proj.width == e.up_proj.width
+                && self.functions.contains_key("matvec_packed_gate_up_rows")
+            {
+                let gu_fn = self.functions["matvec_packed_gate_up_rows"].clone();
+                let mut gb = self.stream.launch_builder(&gu_fn);
+                gb.arg(&e.gate_proj.bytes)
+                    .arg(&e.gate_proj.kind)
+                    .arg(&e.up_proj.bytes)
+                    .arg(&e.up_proj.kind)
+                    .arg(&e.norm_buf)
+                    .arg(&mut e.gate)
+                    .arg(&e.gate_proj.width)
+                    .arg(&e.gate_proj.rows)
+                    .arg(&self.work.ids)
+                    .arg(&zero);
+                unsafe {
+                    gb.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: matvec_grid(
+                            matmul,
+                            e.gate_proj.kind,
+                            e.gate_proj.rows,
+                            1,
+                            e.gate_proj.width,
+                        ),
                         block_dim: (256, 1, 1),
                         shared_mem_bytes: 0,
                     })
@@ -578,20 +730,19 @@ impl CudaBackend {
                     }
                     .map_err(failure)?;
                 }
+                let inter_i = e.gate_proj.rows;
+                let swiglu_fn = self.functions["swiglu"].clone();
+                let mut sb = self.stream.launch_builder(&swiglu_fn);
+                sb.arg(&mut e.gate).arg(&e.up).arg(&inter_i);
+                unsafe {
+                    sb.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: vector(inter_i),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
             }
-
-            let inter_i = e.gate_proj.rows;
-            let swiglu_fn = self.functions["swiglu"].clone();
-            let mut sb = self.stream.launch_builder(&swiglu_fn);
-            sb.arg(&mut e.gate).arg(&e.up).arg(&inter_i);
-            unsafe {
-                sb.launch(cudarc::driver::LaunchConfig {
-                    grid_dim: vector(inter_i),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .map_err(failure)?;
 
             let mut db = self.stream.launch_builder(&matvec_fn);
             db.arg(&e.down_proj.bytes)
@@ -618,33 +769,55 @@ impl CudaBackend {
             }
             .map_err(failure)?;
 
-            let res_fn = self.functions["residual"].clone();
-            let mut rb = self.stream.launch_builder(&res_fn);
-            rb.arg(&mut e.g).arg(&e.proj).arg(&width_i);
-            unsafe {
-                rb.launch(cudarc::driver::LaunchConfig {
-                    grid_dim: vector(width_i),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })
+            if fuse_final_norm && can_fuse_norm {
+                let rn_fn = self.functions["residual_rmsnorm"].clone();
+                let mut rb = self.stream.launch_builder(&rn_fn);
+                rb.arg(&mut e.g)
+                    .arg(&e.proj)
+                    .arg(&e.norm)
+                    .arg(&mut e.norm_buf)
+                    .arg(&width_i)
+                    .arg(&eps);
+                unsafe {
+                    rb.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (1024, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+            } else {
+                let res_fn = self.functions["residual"].clone();
+                let mut rb = self.stream.launch_builder(&res_fn);
+                rb.arg(&mut e.g).arg(&e.proj).arg(&width_i);
+                unsafe {
+                    rb.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: vector(width_i),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
             }
-            .map_err(failure)?;
         }
 
         Ok(())
     }
 
     fn eagle3_midlayer_step(&mut self, token: i32, pos: usize) -> Result<()> {
-        self.eagle3_midlayer_step_impl(token, None, pos)
+        self.eagle3_midlayer_step_impl(token, None, pos, None, false)
     }
 
     /// Projects `eagle.g` -> `norm` -> `lm_head (32k)` -> `eagle3_argmax_d2t`
     /// directly into `eagle.draft_chain_dev[slot]` on GPU with ZERO CPU sync!
-    fn eagle3_sample_greedy_to_slot(&mut self, slot: usize) -> Result<()> {
+    fn eagle3_sample_greedy_to_slot_inner(
+        &mut self,
+        slot: usize,
+        norm_already_fused: bool,
+        step_control: bool,
+    ) -> Result<()> {
         let width_i = self.weights.spec.width as i32;
         let matvec_fn = self.functions["matvec"].clone();
-        let norm_fn = self.functions["normalize"].clone();
-        let argmax_fn = self.functions["eagle3_argmax_d2t"].clone();
         let matmul = self.matmul;
         let draft_vocab = self
             .eagle3
@@ -652,23 +825,27 @@ impl CudaBackend {
             .ok_or_else(|| invalid("EAGLE-3 not loaded"))?
             .draft_vocab;
 
-        let e = self.eagle3.as_mut().unwrap();
-        let eps = e.eps;
-        let mut nb = self.stream.launch_builder(&norm_fn);
-        nb.arg(&e.g)
-            .arg(&e.norm)
-            .arg(&mut e.norm_buf)
-            .arg(&width_i)
-            .arg(&eps);
-        unsafe {
-            nb.launch(cudarc::driver::LaunchConfig {
-                grid_dim: (1, 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            })
+        if !norm_already_fused {
+            let norm_fn = self.functions["normalize"].clone();
+            let e = self.eagle3.as_mut().unwrap();
+            let eps = e.eps;
+            let mut nb = self.stream.launch_builder(&norm_fn);
+            nb.arg(&e.g)
+                .arg(&e.norm)
+                .arg(&mut e.norm_buf)
+                .arg(&width_i)
+                .arg(&eps);
+            unsafe {
+                nb.launch(cudarc::driver::LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
         }
-        .map_err(failure)?;
 
+        let e = self.eagle3.as_mut().unwrap();
         let zero = 0i32;
         let mut lb = self.stream.launch_builder(&matvec_fn);
         lb.arg(&e.lm_head.bytes)
@@ -697,22 +874,47 @@ impl CudaBackend {
 
         let count = draft_vocab as i32;
         let slot_i = slot as i32;
-        let mut ab = self.stream.launch_builder(&argmax_fn);
-        ab.arg(&e.draft_logits)
-            .arg(&count)
-            .arg(&e.d_d2t)
-            .arg(&mut e.draft_chain_dev)
-            .arg(&slot_i)
-            .arg(&mut self.work.status);
-        unsafe {
-            ab.launch(cudarc::driver::LaunchConfig {
-                grid_dim: (1, 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            })
+        if step_control {
+            let argmax_fn = self.functions["eagle3_argmax_d2t_step"].clone();
+            let mut ab = self.stream.launch_builder(&argmax_fn);
+            ab.arg(&e.draft_logits)
+                .arg(&count)
+                .arg(&e.d_d2t)
+                .arg(&mut e.draft_chain_dev)
+                .arg(&slot_i)
+                .arg(&mut e.control)
+                .arg(&mut self.work.status);
+            unsafe {
+                ab.launch(cudarc::driver::LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        } else {
+            let argmax_fn = self.functions["eagle3_argmax_d2t"].clone();
+            let mut ab = self.stream.launch_builder(&argmax_fn);
+            ab.arg(&e.draft_logits)
+                .arg(&count)
+                .arg(&e.d_d2t)
+                .arg(&mut e.draft_chain_dev)
+                .arg(&slot_i)
+                .arg(&mut self.work.status);
+            unsafe {
+                ab.launch(cudarc::driver::LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
         }
-        .map_err(failure)?;
         Ok(())
+    }
+
+    fn eagle3_sample_greedy_to_slot(&mut self, slot: usize) -> Result<()> {
+        self.eagle3_sample_greedy_to_slot_inner(slot, false, false)
     }
 
     /// Projects `eagle.g` through `norm` -> `lm_head (32k)` -> device argmax,
@@ -1385,6 +1587,408 @@ impl CudaBackend {
         Ok(())
     }
 
+    /// Tiled GEMM + Tensor-Core FlashAttention prompt prefill for EAGLE-3 (`9 <= n <= 256`).
+    /// Reuses idle target workspace buffers (`self.work.{gate,up,q,k,v,attended,projected,normalized}`)
+    /// without touching `self.work.x` and with zero extra VRAM allocation.
+    fn eagle3_prefill_chunk(
+        &mut self,
+        tokens: &[i32],
+        tap_offset: usize,
+        start_pos: usize,
+    ) -> Result<()> {
+        let n = tokens.len();
+        let n_i = n as i32;
+        let s = &self.weights.spec;
+        let width = s.width;
+        let width_i = width as i32;
+        let heads = s.heads as i32;
+        let kv_heads = s.kv_heads as i32;
+        let dim = s.dim as i32;
+        let qw = (s.heads * s.dim) as i32;
+        let kw = (s.kv_heads * s.dim) as i32;
+        let pos_i = start_pos as i32;
+        let count_i = (start_pos + 1) as i32;
+        let neox = 1i32;
+        let total_w = (n * width) as i32;
+        let matmul = self.matmul;
+
+        let gemm_fn = self.functions["gemm_packed_dense"].clone();
+        let concat_fn = self.functions["eagle3_concat3"].clone();
+        let emb_fn = self.functions["prefill_embedding"].clone();
+        let norm_cat_fn = self.functions["eagle3_norm_cat"].clone();
+        let fused_rk = self.functions["rotary_factored_cache_kv_batch"].clone();
+        let res_fn = self.functions["residual"].clone();
+        let norm_fn = self.functions["normalize"].clone();
+        let swiglu_fn = self.functions["swiglu"].clone();
+
+        let max_in = (3 * width)
+            .max(2 * width)
+            .max(self.eagle3.as_ref().unwrap().down_proj.width as usize);
+        let use_mmq = matmul == CudaMatmul::Int8Fast
+            && n >= 32
+            && self
+                .work
+                .residual_mma3
+                .as_ref()
+                .is_some_and(|w| w.values.len() >= n * max_in)
+            && self.functions.contains_key("quantize32_q8")
+            && self.functions.contains_key("mmq_c1_pipe32");
+        let q8_fn = use_mmq.then(|| self.functions["quantize32_q8"].clone());
+        let pipe32_fn = use_mmq.then(|| self.functions["mmq_c1_pipe32"].clone());
+        let pipe128_fn = use_mmq
+            .then(|| self.functions.get("mmq_c1_pipe128").cloned())
+            .flatten();
+        let pipe128_smem = self
+            .dynamic_shared
+            .get("mmq_c1_pipe128")
+            .copied()
+            .unwrap_or(0);
+
+        macro_rules! quantize_if_mmq {
+            ($x:expr, $cols:expr) => {
+                if let Some(qf) = &q8_fn {
+                    let elems = (n * ($cols as usize)) as i32;
+                    let mma3 = self.work.residual_mma3.as_mut().unwrap();
+                    let mut b = self.stream.launch_builder(qf);
+                    b.arg($x)
+                        .arg(&mut mma3.values)
+                        .arg(&mut mma3.scales)
+                        .arg(&mut mma3.sums)
+                        .arg(&elems)
+                        .arg(&mut self.work.status);
+                    unsafe {
+                        b.launch(cudarc::driver::LaunchConfig {
+                            grid_dim: ((elems as u32).div_ceil(256), 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map_err(failure)?;
+                }
+            };
+        }
+
+        macro_rules! proj_batch {
+            ($proj:expr, $x:expr, $out:expr) => {{
+                let proj: &DeviceTensor = $proj;
+                if use_mmq {
+                    let row_tiles = (proj.rows as u32).div_ceil(128);
+                    let tiles64 = (n as u32).div_ceil(64);
+                    let use_128 = pipe128_fn.is_some() && row_tiles * tiles64 >= 100;
+                    let (func, cols_tiles, smem) = if use_128 {
+                        (
+                            pipe128_fn.as_ref().unwrap(),
+                            (n as u32).div_ceil(128),
+                            pipe128_smem,
+                        )
+                    } else {
+                        (pipe32_fn.as_ref().unwrap(), (n as u32).div_ceil(32), 0u32)
+                    };
+                    let mma3 = self.work.residual_mma3.as_ref().unwrap();
+                    let one = 1i32;
+                    let zero = 0i32;
+                    let mut b = self.stream.launch_builder(func);
+                    b.arg(&proj.bytes)
+                        .arg(&proj.kind)
+                        .arg(&mma3.values)
+                        .arg(&mma3.scales)
+                        .arg(&mma3.sums)
+                        .arg($out)
+                        .arg(&proj.width)
+                        .arg(&proj.rows)
+                        .arg(&n_i)
+                        .arg(&self.work.ids)
+                        .arg(&one)
+                        .arg(&zero)
+                        .arg(&zero)
+                        .arg(&mut self.work.status);
+                    unsafe {
+                        b.launch(cudarc::driver::LaunchConfig {
+                            grid_dim: (row_tiles, cols_tiles, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: smem,
+                        })
+                    }
+                    .map_err(failure)?;
+                } else {
+                    let mut b = self.stream.launch_builder(&gemm_fn);
+                    b.arg(&proj.bytes)
+                        .arg(&proj.kind)
+                        .arg($x)
+                        .arg($out)
+                        .arg(&proj.width)
+                        .arg(&proj.rows)
+                        .arg(&n_i);
+                    unsafe {
+                        b.launch(cudarc::driver::LaunchConfig {
+                            grid_dim: (
+                                (proj.rows as u32).div_ceil(64),
+                                (n as u32).div_ceil(64),
+                                1,
+                            ),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map_err(failure)?;
+                }
+            }};
+        }
+
+        // 1. Concat [tap0, tap1, tap2] into work.gate -> fc -> work.normalized (g_batch).
+        {
+            let fc_width = self.eagle3.as_ref().unwrap().fc.width;
+            {
+                let e = self.eagle3.as_ref().unwrap();
+                let t0 = e.tap_hidden[0].slice(tap_offset * width..(tap_offset + n) * width);
+                let t1 = e.tap_hidden[1].slice(tap_offset * width..(tap_offset + n) * width);
+                let t2 = e.tap_hidden[2].slice(tap_offset * width..(tap_offset + n) * width);
+                let mut cb = self.stream.launch_builder(&concat_fn);
+                cb.arg(&t0)
+                    .arg(&t1)
+                    .arg(&t2)
+                    .arg(&mut self.work.gate)
+                    .arg(&width_i);
+                unsafe {
+                    cb.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: ((width as u32).div_ceil(256), n as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+            }
+            quantize_if_mmq!(&self.work.gate, fc_width);
+            let e = self.eagle3.as_ref().unwrap();
+            proj_batch!(&e.fc, &self.work.gate, &mut self.work.normalized);
+        }
+
+        // 2. Embeddings for `n` tokens into work.attended (emb_batch).
+        {
+            let ids = self.work.tokens.as_mut().unwrap();
+            self.stream
+                .memcpy_htod(tokens, &mut ids.slice_mut(0..n))
+                .map_err(failure)?;
+            let emb_w = &self.weights.embedding;
+            let mut b = self.stream.launch_builder(&emb_fn);
+            b.arg(&emb_w.bytes)
+                .arg(&emb_w.kind)
+                .arg(&*ids)
+                .arg(&mut self.work.attended)
+                .arg(&width_i);
+            unsafe {
+                b.launch(cudarc::driver::LaunchConfig {
+                    grid_dim: ((width as u32).div_ceil(256), n as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        }
+
+        // 3. eagle3_norm_cat(emb=work.attended, g=work.normalized) -> work.up (inp_cat).
+        {
+            let e = self.eagle3.as_ref().unwrap();
+            let eps = e.eps;
+            let mut b = self.stream.launch_builder(&norm_cat_fn);
+            b.arg(&self.work.attended)
+                .arg(&self.work.normalized)
+                .arg(&e.input_layernorm)
+                .arg(&e.hidden_norm)
+                .arg(&mut self.work.up)
+                .arg(&width_i)
+                .arg(&eps);
+            unsafe {
+                b.launch(cudarc::driver::LaunchConfig {
+                    grid_dim: (n as u32, 2, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        }
+
+        // 4. Q, K, V projections -> work.q, work.k, work.v (1 shared INT8 input quantization!).
+        {
+            let q_in_w = self.eagle3.as_ref().unwrap().q_proj.width;
+            quantize_if_mmq!(&self.work.up, q_in_w);
+            let e = self.eagle3.as_ref().unwrap();
+            proj_batch!(&e.q_proj, &self.work.up, &mut self.work.q);
+            proj_batch!(&e.k_proj, &self.work.up, &mut self.work.k);
+            proj_batch!(&e.v_proj, &self.work.up, &mut self.work.v);
+        }
+
+        // 5. Fused batched RoPE + KV cache + Tensor-Core causal FlashAttention -> work.attended.
+        {
+            let e = self.eagle3.as_mut().unwrap();
+            let theta = e.rope_theta;
+            let null_factors = 0u64;
+            let mag = 1.0f32;
+            let k_threads = if self.kv_format == kv::KvFormat::Q8 {
+                kw as u32
+            } else {
+                (kw / 2) as u32
+            };
+            let total_pairs = (((qw / 2) as u32).div_ceil(32) * 32 + k_threads).div_ceil(256);
+            let mut b = self.stream.launch_builder(&fused_rk);
+            b.arg(&mut self.work.q)
+                .arg(&qw)
+                .arg(&mut self.work.k)
+                .arg(&self.work.v)
+                .arg(&mut e.keys)
+                .arg(&mut e.values)
+                .arg(&kw)
+                .arg(&dim)
+                .arg(&pos_i)
+                .arg(&theta)
+                .arg(&neox)
+                .arg(&null_factors)
+                .arg(&mag);
+            unsafe {
+                b.launch(cudarc::driver::LaunchConfig {
+                    grid_dim: (total_pairs, n as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+
+            let mma_fast = matmul == CudaMatmul::Int8Fast && self.kv_format.is_sub_f32();
+            let (attn_name, grid_y, threads) = if dim == 128
+                && mma_fast
+                && heads == 4 * kv_heads
+                && self.functions.contains_key("attention_prefill_mma_fast_g4d128")
+            {
+                ("attention_prefill_mma_fast_g4d128", (n as u32).div_ceil(32), 256u32)
+            } else if dim == 128
+                && mma_fast
+                && heads == 8 * kv_heads
+                && self.functions.contains_key("attention_prefill_mma_fast")
+            {
+                ("attention_prefill_mma_fast", (n as u32).div_ceil(16), 256u32)
+            } else {
+                ("attention_prefill_flash4", (n as u32).div_ceil(4), 512u32)
+            };
+            let attn_fn = self.functions[attn_name].clone();
+            let mut ab = self.stream.launch_builder(&attn_fn);
+            ab.arg(&self.work.q)
+                .arg(&e.keys)
+                .arg(&e.values)
+                .arg(&mut self.work.attended)
+                .arg(&heads)
+                .arg(&kv_heads)
+                .arg(&n_i)
+                .arg(&count_i);
+            unsafe {
+                ab.launch(cudarc::driver::LaunchConfig {
+                    grid_dim: (kv_heads as u32, grid_y, 1),
+                    block_dim: (threads, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        }
+
+        // 6. O_proj + residual + post_attention_layernorm + MLP + residual.
+        {
+            let o_in_w = self.eagle3.as_ref().unwrap().o_proj.width;
+            quantize_if_mmq!(&self.work.attended, o_in_w);
+            {
+                let e = self.eagle3.as_ref().unwrap();
+                proj_batch!(&e.o_proj, &self.work.attended, &mut self.work.projected);
+            }
+
+            {
+                let mut rb = self.stream.launch_builder(&res_fn);
+                rb.arg(&mut self.work.normalized)
+                    .arg(&self.work.projected)
+                    .arg(&total_w);
+                unsafe {
+                    rb.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: vector(total_w),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+            }
+
+            {
+                let e = self.eagle3.as_ref().unwrap();
+                let eps = e.eps;
+                let mut nb = self.stream.launch_builder(&norm_fn);
+                nb.arg(&self.work.normalized)
+                    .arg(&e.post_attention_layernorm)
+                    .arg(&mut self.work.projected)
+                    .arg(&width_i)
+                    .arg(&eps);
+                unsafe {
+                    nb.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: (n as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+            }
+
+            let gu_in_w = self.eagle3.as_ref().unwrap().gate_proj.width;
+            quantize_if_mmq!(&self.work.projected, gu_in_w);
+            let total_inter = {
+                let e = self.eagle3.as_ref().unwrap();
+                proj_batch!(&e.gate_proj, &self.work.projected, &mut self.work.gate);
+                proj_batch!(&e.up_proj, &self.work.projected, &mut self.work.up);
+                (n * e.gate_proj.rows as usize) as i32
+            };
+
+            {
+                let mut sb = self.stream.launch_builder(&swiglu_fn);
+                sb.arg(&mut self.work.gate)
+                    .arg(&self.work.up)
+                    .arg(&total_inter);
+                unsafe {
+                    sb.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: vector(total_inter),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+            }
+
+            let down_in_w = self.eagle3.as_ref().unwrap().down_proj.width;
+            quantize_if_mmq!(&self.work.gate, down_in_w);
+            {
+                let e = self.eagle3.as_ref().unwrap();
+                proj_batch!(&e.down_proj, &self.work.gate, &mut self.work.projected);
+            }
+
+            {
+                let mut rb = self.stream.launch_builder(&res_fn);
+                rb.arg(&mut self.work.normalized)
+                    .arg(&self.work.projected)
+                    .arg(&total_w);
+                unsafe {
+                    rb.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: vector(total_w),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+            }
+
+            let e = self.eagle3.as_mut().unwrap();
+            let last_src = self.work.normalized.slice((n - 1) * width..n * width);
+            let mut dst = e.g.slice_mut(0..width);
+            self.stream
+                .memcpy_dtod(&last_src, &mut dst)
+                .map_err(failure)?;
+        }
+
+        Ok(())
+    }
+
     /// Ingests `tokens.len()` accepted tokens paired with the target's tapped
     /// 3-layer hidden states (`tap_hidden[0..3][0..tokens.len()]`) starting at
     /// EAGLE-3 KV position `start_pos`, returning the first drafted token.
@@ -1426,10 +2030,54 @@ impl CudaBackend {
             .is_some_and(|e| e.fc.kind == 12);
 
         if is_q4k {
+            let max_prefill_chunk = {
+                let s = &self.weights.spec;
+                let e = self.eagle3.as_ref().unwrap();
+                let qw = e.q_proj.rows as usize;
+                let kw = e.k_proj.rows as usize;
+                let inter = e.gate_proj.rows as usize;
+                let group = if s.kv_heads > 0 { s.heads / s.kv_heads } else { 0 };
+                let can_gemm = self.matmul.f32_tiled()
+                    && self.functions.contains_key("gemm_packed_dense")
+                    && self.functions.contains_key("attention_prefill_flash4")
+                    && s.dim == 128
+                    && s.kv_heads > 0
+                    && s.heads % s.kv_heads == 0
+                    && (1..=8).contains(&group)
+                    && e.fc.width % 256 == 0
+                    && e.q_proj.width % 256 == 0
+                    && e.gate_proj.width % 256 == 0
+                    && e.down_proj.width % 256 == 0;
+                if can_gemm {
+                    (self.work.gate.len() / (3 * width).max(inter))
+                        .min(self.work.up.len() / inter.max(2 * width))
+                        .min(self.work.q.len() / qw.max(width))
+                        .min(self.work.k.len() / kw)
+                        .min(self.work.v.len() / kw)
+                        .min(self.work.attended.len() / qw.max(width))
+                        .min(self.work.projected.len() / width)
+                        .min(self.work.normalized.len() / width)
+                        .min(self.work.tokens.as_ref().map_or(0, |t| t.len()))
+                        .min(512)
+                } else {
+                    8
+                }
+            };
             let q4k_fn = self.functions["matvec_q4k_multi8"].clone();
             let mut offset = 0usize;
             while offset < tokens.len() {
-                let chunk_len = (tokens.len() - offset).min(8);
+                let rem = tokens.len() - offset;
+                if rem > 8 && max_prefill_chunk > 8 {
+                    let chunk_len = rem.min(max_prefill_chunk);
+                    self.eagle3_prefill_chunk(
+                        &tokens[offset..offset + chunk_len],
+                        offset,
+                        start_pos + offset,
+                    )?;
+                    offset += chunk_len;
+                    continue;
+                }
+                let chunk_len = rem.min(8);
                 if chunk_len == 1 {
                     let j = offset;
                     let matvec_fn = self.functions["matvec"].clone();
@@ -1563,9 +2211,39 @@ impl CudaBackend {
         self.eagle3_sample_greedy_to_slot(0)
     }
 
+    fn capture_eagle3_draft_graph(&mut self, count: usize, long_ctx: bool) -> Result<()> {
+        let can_fuse_norm = self.matmul.f32_tiled()
+            && self.weights.spec.width <= FUSED_NORM_MAX_WIDTH
+            && self.functions.contains_key("residual_rmsnorm");
+        self.stream.synchronize().map_err(failure)?;
+        self.stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .map_err(failure)?;
+        let submitted = (|| -> Result<()> {
+            for step in 0..(count - 1) {
+                self.eagle3_midlayer_step_impl(0, Some(step), 0, Some(long_ctx), can_fuse_norm)?;
+                self.eagle3_sample_greedy_to_slot_inner(step + 1, can_fuse_norm, true)?;
+            }
+            Ok(())
+        })();
+        let captured = self.stream.end_capture(
+            sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+        );
+        submitted?;
+        let graph = captured
+            .map_err(failure)?
+            .ok_or_else(|| failure("EAGLE-3 draft graph capture was empty"))?;
+        self.eagle3
+            .as_mut()
+            .ok_or_else(|| invalid("EAGLE-3 not loaded"))?
+            .draft_graphs
+            .insert((count, long_ctx), graph);
+        Ok(())
+    }
+
     /// Generates `count` greedy draft tokens starting from `draft_chain_dev[0]`
     /// (written by `eagle3_ingest_tapped_to_dev`) with ZERO intermediate syncs
-    /// across `ingest` + all `count - 1` draft steps (1 single D2H read at the end!).
+    /// and a single captured CUDA Graph across all `count - 1` draft steps!
     pub fn eagle3_draft_chain_from_slot0(
         &mut self,
         start_pos: usize,
@@ -1574,9 +2252,36 @@ impl CudaBackend {
         if count == 0 {
             return Ok(Vec::new());
         }
-        for step in 0..(count - 1) {
-            self.eagle3_midlayer_step_impl(0, Some(step), start_pos + step)?;
-            self.eagle3_sample_greedy_to_slot(step + 1)?;
+        if count >= 2 {
+            let long_ctx = (start_pos + count) >= 512;
+            let can_graph = self.matmul.f32_tiled()
+                && self.functions.contains_key("eagle3_argmax_d2t_step")
+                && self.functions.contains_key("rotary_factored_cache_kv_batch_graph");
+            if can_graph {
+                let key = (count, long_ctx);
+                if !self.eagle3.as_ref().unwrap().draft_graphs.contains_key(&key) {
+                    self.capture_eagle3_draft_graph(count, long_ctx)?;
+                }
+                let e = self.eagle3.as_mut().unwrap();
+                self.stream
+                    .memcpy_htod(&[0i32, start_pos as i32, 0], &mut e.control)
+                    .map_err(failure)?;
+                e.draft_graphs[&key].launch().map_err(failure)?;
+            } else {
+                let can_fuse_norm = self.matmul.f32_tiled()
+                    && self.weights.spec.width <= FUSED_NORM_MAX_WIDTH
+                    && self.functions.contains_key("residual_rmsnorm");
+                for step in 0..(count - 1) {
+                    self.eagle3_midlayer_step_impl(
+                        0,
+                        Some(step),
+                        start_pos + step,
+                        None,
+                        can_fuse_norm,
+                    )?;
+                    self.eagle3_sample_greedy_to_slot_inner(step + 1, can_fuse_norm, false)?;
+                }
+            }
         }
         let mut drafted = vec![0i32; count];
         {
@@ -1606,13 +2311,22 @@ impl CudaBackend {
         if count == 1 {
             return Ok(vec![first_draft]);
         }
+        let can_fuse_norm = self.matmul.f32_tiled()
+            && self.weights.spec.width <= FUSED_NORM_MAX_WIDTH
+            && self.functions.contains_key("residual_rmsnorm");
         // Step 0 uses `first_draft` (host scalar); steps 1..count-1 read their
         // input token directly from `eagle.draft_chain_dev[step - 1]` on GPU!
-        self.eagle3_midlayer_step_impl(first_draft, None, start_pos)?;
-        self.eagle3_sample_greedy_to_slot(0)?;
+        self.eagle3_midlayer_step_impl(first_draft, None, start_pos, None, can_fuse_norm)?;
+        self.eagle3_sample_greedy_to_slot_inner(0, can_fuse_norm, false)?;
         for step in 1..(count - 1) {
-            self.eagle3_midlayer_step_impl(0, Some(step - 1), start_pos + step)?;
-            self.eagle3_sample_greedy_to_slot(step)?;
+            self.eagle3_midlayer_step_impl(
+                0,
+                Some(step - 1),
+                start_pos + step,
+                None,
+                can_fuse_norm,
+            )?;
+            self.eagle3_sample_greedy_to_slot_inner(step, can_fuse_norm, false)?;
         }
         let mut tail = vec![0i32; count - 1];
         {

@@ -79,6 +79,34 @@ fn read_bytes(file: &mut File, offset: u64, size: u64) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+const EAGLE3_STAGING_BYTES: usize = 8 << 20;
+
+fn stream_bytes_to_device(
+    file: &mut File,
+    offset: u64,
+    size: u64,
+    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+    staging: &mut Vec<u8>,
+) -> Result<CudaSlice<u8>> {
+    let total = size as usize;
+    let cap = total.min(EAGLE3_STAGING_BYTES).max(1);
+    if staging.len() < cap {
+        staging.resize(cap, 0u8);
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut dev = unsafe { stream.alloc::<u8>(total) }.map_err(failure)?;
+    let mut uploaded = 0usize;
+    while uploaded < total {
+        let chunk = (total - uploaded).min(EAGLE3_STAGING_BYTES);
+        file.read_exact(&mut staging[..chunk])?;
+        stream
+            .memcpy_htod(&staging[..chunk], &mut dev.slice_mut(uploaded..uploaded + chunk))
+            .map_err(failure)?;
+        uploaded += chunk;
+    }
+    Ok(dev)
+}
+
 impl CudaBackend {
     /// Loads an EAGLE-3 draft head from a PLT1 (`.palito`) file containing an
     /// `Eagle3SpecHead` section and Q8_0 projections, enabling 3-layer hidden-state
@@ -108,55 +136,74 @@ impl CudaBackend {
             .chunks_exact(4)
             .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
             .collect();
+        drop(sec_bytes);
 
-        let load_proj = |file: &mut File, name: &str| -> Result<DeviceTensor> {
-            let desc = index
-                .tensors
-                .iter()
-                .find(|t| t.name == name)
-                .ok_or_else(|| invalid(format!("missing EAGLE-3 tensor {name}")))?;
-            let raw = read_bytes(file, desc.data_offset, desc.data_size)?;
-            let bytes = self.stream.clone_htod(&raw).map_err(failure)?;
-            let kind = match desc.codec {
-                crate::plt1::Codec::Q8_0 => 8,
-                crate::plt1::Codec::Q6K => 14,
-                crate::plt1::Codec::Q4K => 12,
-                _ => 8,
+        let mut staging = Vec::new();
+        let load_proj =
+            |file: &mut File, staging: &mut Vec<u8>, name: &str| -> Result<DeviceTensor> {
+                let desc = index
+                    .tensors
+                    .iter()
+                    .find(|t| t.name == name)
+                    .ok_or_else(|| invalid(format!("missing EAGLE-3 tensor {name}")))?;
+                let bytes = stream_bytes_to_device(
+                    file,
+                    desc.data_offset,
+                    desc.data_size,
+                    &self.stream,
+                    staging,
+                )?;
+                let kind = match desc.codec {
+                    crate::plt1::Codec::Q8_0 => 8,
+                    crate::plt1::Codec::Q6K => 14,
+                    crate::plt1::Codec::Q4K => 12,
+                    _ => 8,
+                };
+                Ok(DeviceTensor {
+                    bytes,
+                    kind,
+                    width: desc.cols as i32,
+                    rows: desc.rows as i32,
+                    #[cfg(feature = "qtip-research")]
+                    qtip: None,
+                })
             };
-            Ok(DeviceTensor {
-                bytes,
-                kind,
-                width: desc.cols as i32,
-                rows: desc.rows as i32,
-                #[cfg(feature = "qtip-research")]
-                qtip: None,
-            })
-        };
-        let load_norm = |file: &mut File, name: &str| -> Result<CudaSlice<u8>> {
-            let desc = index
-                .tensors
-                .iter()
-                .find(|t| t.name == name)
-                .ok_or_else(|| invalid(format!("missing EAGLE-3 norm {name}")))?;
-            let raw = read_bytes(file, desc.data_offset, desc.data_size)?;
-            self.stream.clone_htod(&raw).map_err(failure)
-        };
+        let load_norm =
+            |file: &mut File, staging: &mut Vec<u8>, name: &str| -> Result<CudaSlice<u8>> {
+                let desc = index
+                    .tensors
+                    .iter()
+                    .find(|t| t.name == name)
+                    .ok_or_else(|| invalid(format!("missing EAGLE-3 norm {name}")))?;
+                stream_bytes_to_device(
+                    file,
+                    desc.data_offset,
+                    desc.data_size,
+                    &self.stream,
+                    staging,
+                )
+            };
 
-        let fc = load_proj(&mut file, "fc.weight")?;
-        let q_proj = load_proj(&mut file, "midlayer.self_attn.q_proj.weight")?;
-        let k_proj = load_proj(&mut file, "midlayer.self_attn.k_proj.weight")?;
-        let v_proj = load_proj(&mut file, "midlayer.self_attn.v_proj.weight")?;
-        let o_proj = load_proj(&mut file, "midlayer.self_attn.o_proj.weight")?;
-        let gate_proj = load_proj(&mut file, "midlayer.mlp.gate_proj.weight")?;
-        let up_proj = load_proj(&mut file, "midlayer.mlp.up_proj.weight")?;
-        let down_proj = load_proj(&mut file, "midlayer.mlp.down_proj.weight")?;
-        let lm_head = load_proj(&mut file, "lm_head.weight")?;
+        let fc = load_proj(&mut file, &mut staging, "fc.weight")?;
+        let q_proj = load_proj(&mut file, &mut staging, "midlayer.self_attn.q_proj.weight")?;
+        let k_proj = load_proj(&mut file, &mut staging, "midlayer.self_attn.k_proj.weight")?;
+        let v_proj = load_proj(&mut file, &mut staging, "midlayer.self_attn.v_proj.weight")?;
+        let o_proj = load_proj(&mut file, &mut staging, "midlayer.self_attn.o_proj.weight")?;
+        let gate_proj = load_proj(&mut file, &mut staging, "midlayer.mlp.gate_proj.weight")?;
+        let up_proj = load_proj(&mut file, &mut staging, "midlayer.mlp.up_proj.weight")?;
+        let down_proj = load_proj(&mut file, &mut staging, "midlayer.mlp.down_proj.weight")?;
+        let lm_head = load_proj(&mut file, &mut staging, "lm_head.weight")?;
 
-        let input_layernorm = load_norm(&mut file, "midlayer.input_layernorm.weight")?;
-        let hidden_norm = load_norm(&mut file, "midlayer.hidden_norm.weight")?;
-        let post_attention_layernorm =
-            load_norm(&mut file, "midlayer.post_attention_layernorm.weight")?;
-        let norm = load_norm(&mut file, "norm.weight")?;
+        let input_layernorm =
+            load_norm(&mut file, &mut staging, "midlayer.input_layernorm.weight")?;
+        let hidden_norm = load_norm(&mut file, &mut staging, "midlayer.hidden_norm.weight")?;
+        let post_attention_layernorm = load_norm(
+            &mut file,
+            &mut staging,
+            "midlayer.post_attention_layernorm.weight",
+        )?;
+        let norm = load_norm(&mut file, &mut staging, "norm.weight")?;
+        drop(staging);
 
         let s = &self.weights.spec;
         let width = s.width;

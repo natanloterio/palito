@@ -196,6 +196,7 @@ impl Tensor {
         match &self.storage {
             Storage::F32(values) => values.capacity() as u64 * 4,
             Storage::Packed { bytes, .. } => bytes.capacity() as u64,
+            Storage::DeferredPacked { length, .. } => *length as u64,
         }
     }
 
@@ -222,6 +223,9 @@ impl Tensor {
                 {
                     decode(*kind, input, output);
                 }
+            }
+            Storage::DeferredPacked { .. } => {
+                unreachable!("deferred GGUF storage is only used for streaming CUDA upload")
             }
         }
     }
@@ -307,6 +311,9 @@ impl Tensor {
                             return;
                         }
                         packed_row(*kind, bytes, input, width, sums, false);
+                    }
+                    Storage::DeferredPacked { .. } => {
+                        unreachable!("deferred GGUF storage is only used for streaming CUDA upload")
                     }
                 }
             });

@@ -195,6 +195,9 @@ fn upload_tensor(device: &MtlDevice, tensor: Tensor) -> Result<DeviceTensor> {
             }
             (*kind, bytes.as_slice())
         }
+        Storage::DeferredPacked { .. } => {
+            unreachable!("deferred GGUF storage is only used for streaming CUDA upload")
+        }
     };
     let buf = upload_bytes(device, bytes);
     Ok(DeviceTensor {

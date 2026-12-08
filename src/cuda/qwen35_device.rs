@@ -158,7 +158,7 @@ pub(in crate::cuda) fn open(
     if !cfg!(target_os = "linux") || options.memory_limit_bytes == 0 || config.context_tokens > 65535 {
         return Err(invalid("Qwen3.5 CUDA requires Linux, positive device budget, and context <= 65535"));
     }
-    let gguf = Gguf::open(path, false)?;
+    let gguf = Gguf::open_deferred(path)?;
     let weight_bytes: u64 = gguf.tensors.values().map(Tensor::allocated_bytes).sum();
     let mut model = Qwen35::load(gguf, config, false)?;
 
@@ -280,13 +280,9 @@ pub(in crate::cuda) fn open(
         cuda.default_stream()
     };
     let alloc = |n| stream.alloc_zeros::<f32>(n).map_err(failure);
-    let upload = |tensor| DeviceTensor::upload(tensor, &stream);
-    let plain = |tensor: Tensor| {
-        if !matches!(tensor.storage, crate::gguf::Storage::F32(_)) {
-            return Err(invalid("Qwen3.5 CUDA convolution requires F32 weights"));
-        }
-        upload(tensor)
-    };
+    let mut upload_staging = Vec::new();
+    let mut upload =
+        |tensor| DeviceTensor::upload_with_staging(tensor, &stream, &mut upload_staging);
     let kv = KV_HEADS * HEAD_DIM * context;
     let mut layers = Vec::with_capacity(model.layers.len());
     for layer in model.layers {
@@ -301,19 +297,24 @@ pub(in crate::cuda) fn open(
                 keys: alloc(kv)?,
                 values: alloc(kv)?,
             },
-            Attention::Delta(t) => DeviceAttention::Delta {
-                qkv: upload(t.qkv)?,
-                z: upload(t.z)?,
-                alpha: upload(t.alpha)?,
-                beta: upload(t.beta)?,
-                dt: upload(t.dt)?,
-                decay: upload(t.decay)?,
-                conv: plain(t.conv)?,
-                norm: upload(t.norm)?,
-                output: upload(t.output)?,
-                history: alloc(history_elems)?,
-                state: alloc(state_elems)?,
-            },
+            Attention::Delta(t) => {
+                if !matches!(t.conv.storage, crate::gguf::Storage::F32(_)) {
+                    return Err(invalid("Qwen3.5 CUDA convolution requires F32 weights"));
+                }
+                DeviceAttention::Delta {
+                    qkv: upload(t.qkv)?,
+                    z: upload(t.z)?,
+                    alpha: upload(t.alpha)?,
+                    beta: upload(t.beta)?,
+                    dt: upload(t.dt)?,
+                    decay: upload(t.decay)?,
+                    conv: upload(t.conv)?,
+                    norm: upload(t.norm)?,
+                    output: upload(t.output)?,
+                    history: alloc(history_elems)?,
+                    state: alloc(state_elems)?,
+                }
+            }
         };
         layers.push(DeviceLayer {
             attention,
@@ -378,11 +379,14 @@ pub(in crate::cuda) fn open(
         numerical_reservation_bytes: required,
     };
 
+    let embedding = upload(model.embedding)?;
+    let output_norm = upload(model.output_norm)?;
+    drop(upload_staging);
     let fast_profile = options.matmul.f32_tiled();
     let mut hybrid = Hybrid {
         decode_graph: None,
-        embedding: upload(model.embedding)?,
-        output_norm: upload(model.output_norm)?,
+        embedding,
+        output_norm,
         stream,
         functions,
         layers,

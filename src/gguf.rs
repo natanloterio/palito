@@ -28,6 +28,14 @@ pub(crate) struct Tensor {
 pub(crate) enum Storage {
     F32(Vec<f32>),
     Packed { kind: u32, bytes: Vec<u8> },
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    DeferredPacked {
+        file: std::sync::Arc<std::sync::Mutex<fs::File>>,
+        kind: u32,
+        offset: u64,
+        length: usize,
+        name: String,
+    },
 }
 
 impl Tensor {
@@ -48,7 +56,7 @@ impl Tensor {
         };
         if count == 0 || count >= total {
             return Err(invalid("invalid vector split"));
-        }
+        };
         let Storage::F32(values) = &mut self.storage else {
             return Err(invalid("vector split requires F32 storage"));
         };
@@ -86,6 +94,26 @@ impl Tensor {
                     bytes: tail,
                 }
             }
+            Storage::DeferredPacked {
+                file,
+                kind,
+                offset,
+                length,
+                name,
+            } => {
+                let head_len = *length / total * rows;
+                let tail_offset = *offset + head_len as u64;
+                let tail_len = *length - head_len;
+                let tail = Storage::DeferredPacked {
+                    file: std::sync::Arc::clone(file),
+                    kind: *kind,
+                    offset: tail_offset,
+                    length: tail_len,
+                    name: name.clone(),
+                };
+                *length = head_len;
+                tail
+            }
         };
         let right = Self {
             dims: vec![self.dims[0], total - rows],
@@ -112,9 +140,18 @@ pub(crate) struct Gguf {
 struct Reader<'a> {
     bytes: &'a [u8],
     position: usize,
+    total_len: usize,
 }
 
 impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            position: 0,
+            total_len: bytes.len(),
+        }
+    }
+
     fn take(&mut self, count: usize) -> Result<&'a [u8]> {
         let end = self
             .position
@@ -161,7 +198,7 @@ impl<'a> Reader<'a> {
             9 => {
                 let element = self.integer(4)?;
                 let count = self.count()?;
-                if count > self.bytes.len() {
+                if count > self.total_len {
                     return Err(invalid("metadata array count exceeds file size"));
                 }
                 if element == 8 {
@@ -216,7 +253,7 @@ impl<'a> Reader<'a> {
         }
         let tensor_count = self.count()?;
         let metadata_count = self.count()?;
-        if tensor_count > self.bytes.len() / 24 || metadata_count > self.bytes.len() / 12 {
+        if tensor_count > self.total_len / 24 || metadata_count > self.total_len / 12 {
             return Err(invalid("impossible directory counts"));
         }
         let mut metadata = HashMap::new();
@@ -316,7 +353,7 @@ pub(crate) fn half(bytes: &[u8], offset: usize) -> f32 {
     f16::from_bits(u16::from_le_bytes([bytes[offset], bytes[offset + 1]])).to_f32()
 }
 
-fn finite_packed(kind: u32, bytes: &[u8]) -> bool {
+pub(crate) fn finite_packed(kind: u32, bytes: &[u8]) -> bool {
     if qtip_symbol_bits(kind).is_some() {
         // Trellis bits only; the scale is checked with the companion vector.
         return true;
@@ -537,7 +574,7 @@ pub(crate) struct Directory {
 #[cfg(feature = "qtip-research")]
 impl Directory {
     pub fn read(bytes: &[u8]) -> Result<Self> {
-        let mut reader = Reader { bytes, position: 0 };
+        let mut reader = Reader::new(bytes);
         let (tensor_count, metadata) = reader.header()?;
         let metadata_count = u64::from_le_bytes(bytes[16..24].try_into().expect("header read"));
         let metadata_range = 24..reader.position;
@@ -641,6 +678,124 @@ pub(crate) fn write_gguf(
     Ok(())
 }
 
+struct ParsedTensorEntry {
+    name: String,
+    dims: Vec<usize>,
+    elements: usize,
+    kind: u32,
+    offset: usize,
+    length: usize,
+    label: &'static str,
+}
+
+struct ParsedDirectory {
+    metadata: HashMap<String, Value>,
+    entries: Vec<ParsedTensorEntry>,
+    start: usize,
+    parameters: u64,
+}
+
+fn parse_directory(
+    reader: &mut Reader<'_>,
+    section_len: usize,
+    expand: bool,
+) -> Result<ParsedDirectory> {
+    let (tensor_count, metadata) = reader.header()?;
+    let alignment = match metadata.get("general.alignment") {
+        Some(Value::Integer(value)) => {
+            usize::try_from(*value).map_err(|_| invalid("alignment exceeds address space"))?
+        }
+        None => 32,
+        _ => return Err(invalid("invalid alignment type")),
+    };
+    if !alignment.is_power_of_two() {
+        return Err(invalid("alignment must be a positive power of two"));
+    }
+    let mut entries = Vec::with_capacity(tensor_count);
+    let mut names = std::collections::HashSet::with_capacity(tensor_count);
+    for _ in 0..tensor_count {
+        let name = reader.string()?;
+        if !names.insert(name.clone()) {
+            return Err(invalid("duplicate tensor name"));
+        }
+        let rank = reader.integer(4)?;
+        if !(1..=3).contains(&rank) {
+            return Err(invalid(
+                "only vectors, matrices, and expert stacks are supported",
+            ));
+        }
+        let mut dims = Vec::with_capacity(rank as usize);
+        let mut elements = 1usize;
+        for _ in 0..rank {
+            let dim = reader.count()?;
+            if dim == 0 {
+                return Err(invalid("zero tensor dimension"));
+            }
+            elements = elements
+                .checked_mul(dim)
+                .ok_or_else(|| invalid("tensor size overflow"))?;
+            dims.push(dim);
+        }
+        let kind = reader.integer(4)? as u32;
+        let offset = reader.count()?;
+        let (block, size, label) = layout(kind)?;
+        if dims[0] % block != 0 || offset % alignment != 0 {
+            return Err(invalid("unaligned tensor or quantization block"));
+        }
+        if qtip_symbol_bits(kind).is_some()
+            && (expand || dims.len() != 2 || dims[1] % 256 != 0 || !qtip3_allowed(&name))
+        {
+            return Err(invalid(format!(
+                "{name}: QTIP needs a 256-aligned projection matrix and packed weights"
+            )));
+        }
+        let length = (elements / block)
+            .checked_mul(size)
+            .ok_or_else(|| invalid("tensor size overflow"))?;
+        entries.push(ParsedTensorEntry {
+            name,
+            dims,
+            elements,
+            kind,
+            offset,
+            length,
+            label,
+        });
+    }
+    let start = reader
+        .position
+        .checked_add(alignment - 1)
+        .ok_or_else(|| invalid("alignment overflow"))?
+        & !(alignment - 1);
+    let mut ranges = Vec::with_capacity(entries.len());
+    let mut parameters = 0u64;
+    for entry in &entries {
+        let begin = start
+            .checked_add(entry.offset)
+            .ok_or_else(|| invalid("tensor offset overflow"))?;
+        let end = begin
+            .checked_add(entry.length)
+            .ok_or_else(|| invalid("tensor end overflow"))?;
+        if end > section_len {
+            return Err(invalid("tensor extends beyond file"));
+        }
+        ranges.push((begin, end));
+        parameters = parameters
+            .checked_add(entry.elements as u64)
+            .ok_or_else(|| invalid("parameter count overflow"))?;
+    }
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(invalid("overlapping tensor data"));
+    }
+    Ok(ParsedDirectory {
+        metadata,
+        entries,
+        start,
+        parameters,
+    })
+}
+
 impl Gguf {
     /// Whether any tensor is QTIP3 or QTIP2, which only the CUDA backend executes.
     pub fn has_qtip3(&self) -> bool {
@@ -653,24 +808,183 @@ impl Gguf {
     }
 
     pub fn open(path: &Path, expand: bool) -> Result<Self> {
-        if crate::plt1::is_plt1_file(path) {
-            use std::io::{Read, Seek, SeekFrom};
+        Self::open_inner(path, expand, false)
+    }
+
+    /// Opens a GGUF or `.palito` `BaseGguf` keeping 2D/3D packed matrices as
+    /// zero-RAM `Storage::DeferredPacked` file slices so `CudaBackend` can stream
+    /// them directly to VRAM through a bounded L3-resident staging buffer.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub fn open_deferred(path: &Path) -> Result<Self> {
+        Self::open_inner(path, false, true)
+    }
+
+    fn open_inner(path: &Path, expand: bool, mut defer_packed: bool) -> Result<Self> {
+        use std::io::{Read, Seek, SeekFrom};
+        let total_file_bytes = fs::metadata(path)?.len();
+        let (base_offset, section_len_u64) = if crate::plt1::is_plt1_file(path) {
             let (offset, size) = crate::plt1::base_gguf_range(path)?;
-            let mut file = fs::File::open(path)?;
-            file.seek(SeekFrom::Start(offset))?;
-            let mut bytes = vec![0u8; size as usize];
-            file.read_exact(&mut bytes)?;
-            let mut gguf = Self::parse(&bytes, expand)?;
-            gguf.file_bytes = fs::metadata(path)?.len();
-            return Ok(gguf);
+            let end = offset
+                .checked_add(size)
+                .ok_or_else(|| invalid("offset overflow"))?;
+            if end > total_file_bytes {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated BaseGguf section",
+                )));
+            }
+            (offset, size)
+        } else {
+            (0, total_file_bytes)
+        };
+        let section_len = usize::try_from(section_len_u64)
+            .map_err(|_| invalid("count exceeds address space"))?;
+        let dir = Self::read_prefix_range(path, base_offset, section_len_u64, |reader| {
+            parse_directory(reader, section_len, expand)
+        })?;
+        if defer_packed
+            && dir
+                .entries
+                .iter()
+                .any(|e| qtip_symbol_bits(e.kind).is_some() || e.name.ends_with(QTIP3_COMPANION))
+        {
+            defer_packed = false;
         }
-        Self::parse(&fs::read(path)?, expand)
+
+        let mut file = fs::File::open(path)?;
+        let shared_file = if defer_packed {
+            Some(std::sync::Arc::new(std::sync::Mutex::new(fs::File::open(
+                path,
+            )?)))
+        } else {
+            None
+        };
+        let mut decode_buf: Vec<u8> = Vec::new();
+        let mut tensors = HashMap::with_capacity(dir.entries.len());
+        let mut tensor_types = Vec::with_capacity(dir.entries.len());
+        let mut data_locations = HashMap::with_capacity(dir.entries.len());
+
+        for entry in dir.entries {
+            let ParsedTensorEntry {
+                name,
+                dims,
+                elements,
+                kind,
+                offset,
+                length,
+                label,
+            } = entry;
+            data_locations.insert(name.clone(), (dir.start + offset, kind));
+            let abs_offset = base_offset + (dir.start + offset) as u64;
+            let (block, size, _) = layout(kind)?;
+
+            let storage = if expand || kind == 0 || dims.len() == 1 {
+                let mut values = Vec::new();
+                values.reserve_exact(elements);
+                values.resize(elements, 0.0f32);
+                file.seek(SeekFrom::Start(abs_offset))?;
+                if kind == 0 {
+                    #[cfg(target_endian = "little")]
+                    {
+                        // SAFETY: f32 has size 4, no invalid bit patterns, and `values` holds
+                        // `elements` initialized f32s (`length == elements * 4`).
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<u8>(), length)
+                        };
+                        file.read_exact(dst)?;
+                    }
+                    #[cfg(target_endian = "big")]
+                    {
+                        let blocks_per_chunk = ((1usize << 20) / 4).max(1);
+                        let needed = blocks_per_chunk.min(elements) * 4;
+                        if decode_buf.len() < needed {
+                            decode_buf.resize(needed, 0u8);
+                        }
+                        for out_chunk in values.chunks_mut(blocks_per_chunk) {
+                            let buf_slice = &mut decode_buf[..out_chunk.len() * 4];
+                            file.read_exact(buf_slice)?;
+                            for (inp, out) in buf_slice.chunks_exact(4).zip(out_chunk.iter_mut()) {
+                                *out = f32::from_le_bytes(inp.try_into().unwrap());
+                            }
+                        }
+                    }
+                } else {
+                    let blocks_per_chunk = ((1usize << 20) / size).max(1);
+                    let total_blocks = elements / block;
+                    let needed = blocks_per_chunk.min(total_blocks) * size;
+                    if decode_buf.len() < needed {
+                        decode_buf.resize(needed, 0u8);
+                    }
+                    for out_chunk in values.chunks_mut(blocks_per_chunk * block) {
+                        let chunk_blocks = out_chunk.len() / block;
+                        let buf_slice = &mut decode_buf[..chunk_blocks * size];
+                        file.read_exact(buf_slice)?;
+                        for (inp, out) in buf_slice
+                            .chunks_exact(size)
+                            .zip(out_chunk.chunks_exact_mut(block))
+                        {
+                            decode(kind, inp, out);
+                        }
+                    }
+                }
+                if values.iter().any(|value| !value.is_finite()) {
+                    return Err(invalid(format!("non-finite weights in {name}")));
+                }
+                Storage::F32(values)
+            } else if let Some(shared) = &shared_file {
+                Storage::DeferredPacked {
+                    file: std::sync::Arc::clone(shared),
+                    kind,
+                    offset: abs_offset,
+                    length,
+                    name: name.clone(),
+                }
+            } else {
+                let mut packed = Vec::new();
+                packed.reserve_exact(length);
+                packed.resize(length, 0u8);
+                file.seek(SeekFrom::Start(abs_offset))?;
+                file.read_exact(&mut packed)?;
+                for block_bytes in packed.chunks_exact(size) {
+                    if !finite_packed(kind, block_bytes) {
+                        return Err(invalid(format!("non-finite weights in {name}")));
+                    }
+                }
+                Storage::Packed {
+                    kind,
+                    bytes: packed,
+                }
+            };
+
+            tensor_types.push(label.to_owned());
+            tensors.insert(
+                name,
+                Tensor {
+                    dims,
+                    storage,
+                    accelerated: crate::kernels::avx2_available(),
+                    block_elements: if kind == 0 { elements } else { block },
+                },
+            );
+        }
+        drop(decode_buf);
+        fold_qtip3_companions(&mut tensors)?;
+        tensor_types.sort();
+        tensor_types.dedup();
+        Ok(Self {
+            metadata: dir.metadata,
+            tensors,
+            tensor_types,
+            file_bytes: total_file_bytes,
+            parameters: dir.parameters,
+            data_locations,
+        })
     }
 
     /// Header metadata only: reads a growing file prefix (16 MiB first) instead of
     /// the whole model, retrying with more bytes while the header is truncated.
     pub fn read_metadata(path: &Path) -> Result<HashMap<String, Value>> {
-        Ok(Self::read_prefix(path, |reader| Ok(reader.header()?.1))?)
+        Self::read_prefix(path, |reader| Ok(reader.header()?.1))
     }
 
     /// Header metadata and tensor names, without reading tensor data.
@@ -700,12 +1014,22 @@ impl Gguf {
         path: &Path,
         read: impl Fn(&mut Reader<'_>) -> Result<T>,
     ) -> Result<T> {
-        use std::io::{Read, Seek, SeekFrom};
         let (base_offset, length) = if crate::plt1::is_plt1_file(path) {
             crate::plt1::base_gguf_range(path)?
         } else {
             (0, fs::metadata(path)?.len())
         };
+        Self::read_prefix_range(path, base_offset, length, read)
+    }
+
+    fn read_prefix_range<T>(
+        path: &Path,
+        base_offset: u64,
+        length: u64,
+        read: impl Fn(&mut Reader<'_>) -> Result<T>,
+    ) -> Result<T> {
+        use std::io::{Read, Seek, SeekFrom};
+        let total_len = usize::try_from(length).unwrap_or(usize::MAX);
         let mut size: u64 = 16 << 20;
         loop {
             let take = size.min(length);
@@ -718,6 +1042,11 @@ impl Gguf {
             let mut reader = Reader {
                 bytes: &bytes,
                 position: 0,
+                total_len: if take == length {
+                    bytes.len()
+                } else {
+                    total_len
+                },
             };
             match read(&mut reader) {
                 Err(Error::Invalid(message)) if message.contains("truncated") && take < length => {
@@ -728,95 +1057,26 @@ impl Gguf {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn parse(bytes: &[u8], expand: bool) -> Result<Self> {
-        let mut reader = Reader { bytes, position: 0 };
-        let (tensor_count, metadata) = reader.header()?;
-        let alignment = match metadata.get("general.alignment") {
-            Some(Value::Integer(value)) => {
-                usize::try_from(*value).map_err(|_| invalid("alignment exceeds address space"))?
-            }
-            None => 32,
-            _ => return Err(invalid("invalid alignment type")),
-        };
-        if !alignment.is_power_of_two() {
-            return Err(invalid("alignment must be a positive power of two"));
-        }
-        let mut entries = Vec::new();
-        let mut names = std::collections::HashSet::new();
-        for _ in 0..tensor_count {
-            let name = reader.string()?;
-            if !names.insert(name.clone()) {
-                return Err(invalid("duplicate tensor name"));
-            }
-            let rank = reader.integer(4)?;
-            if !(1..=3).contains(&rank) {
-                return Err(invalid(
-                    "only vectors, matrices, and expert stacks are supported",
-                ));
-            }
-            let mut dims = Vec::new();
-            let mut elements = 1usize;
-            for _ in 0..rank {
-                let dim = reader.count()?;
-                if dim == 0 {
-                    return Err(invalid("zero tensor dimension"));
-                }
-                elements = elements
-                    .checked_mul(dim)
-                    .ok_or_else(|| invalid("tensor size overflow"))?;
-                dims.push(dim);
-            }
-            let kind = reader.integer(4)? as u32;
-            let offset = reader.count()?;
-            let (block, size, label) = layout(kind)?;
-            if dims[0] % block != 0 || offset % alignment != 0 {
-                return Err(invalid("unaligned tensor or quantization block"));
-            }
-            if qtip_symbol_bits(kind).is_some()
-                && (expand || dims.len() != 2 || dims[1] % 256 != 0 || !qtip3_allowed(&name))
-            {
-                return Err(invalid(format!(
-                    "{name}: QTIP needs a 256-aligned projection matrix and packed weights"
-                )));
-            }
-            let length = (elements / block)
-                .checked_mul(size)
-                .ok_or_else(|| invalid("tensor size overflow"))?;
-            entries.push((name, dims, elements, kind, offset, length, label));
-        }
-        let start = reader
-            .position
-            .checked_add(alignment - 1)
-            .ok_or_else(|| invalid("alignment overflow"))?
-            & !(alignment - 1);
-        let mut ranges = Vec::new();
-        let mut parameters = 0u64;
-        for (_, _, elements, _, offset, length, _) in &entries {
-            let begin = start
-                .checked_add(*offset)
-                .ok_or_else(|| invalid("tensor offset overflow"))?;
-            let end = begin
-                .checked_add(*length)
-                .ok_or_else(|| invalid("tensor end overflow"))?;
-            if end > bytes.len() {
-                return Err(invalid("tensor extends beyond file"));
-            }
-            ranges.push((begin, end));
-            parameters = parameters
-                .checked_add(*elements as u64)
-                .ok_or_else(|| invalid("parameter count overflow"))?;
-        }
-        ranges.sort_unstable();
-        if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-            return Err(invalid("overlapping tensor data"));
-        }
-        let mut tensors = HashMap::new();
-        let mut tensor_types = Vec::new();
-        let mut data_locations = HashMap::new();
-        for (name, dims, elements, kind, offset, length, label) in entries {
-            data_locations.insert(name.clone(), (start + offset, kind));
+        let mut reader = Reader::new(bytes);
+        let dir = parse_directory(&mut reader, bytes.len(), expand)?;
+        let mut tensors = HashMap::with_capacity(dir.entries.len());
+        let mut tensor_types = Vec::with_capacity(dir.entries.len());
+        let mut data_locations = HashMap::with_capacity(dir.entries.len());
+        for entry in dir.entries {
+            let ParsedTensorEntry {
+                name,
+                dims,
+                elements,
+                kind,
+                offset,
+                length,
+                label,
+            } = entry;
+            data_locations.insert(name.clone(), (dir.start + offset, kind));
             let (block, size, _) = layout(kind)?;
-            let input = &bytes[start + offset..start + offset + length];
+            let input = &bytes[dir.start + offset..dir.start + offset + length];
             let storage = if expand || kind == 0 || dims.len() == 1 {
                 let mut values = vec![0.0; elements];
                 for (input, output) in input.chunks_exact(size).zip(values.chunks_exact_mut(block))
@@ -853,11 +1113,11 @@ impl Gguf {
         tensor_types.sort();
         tensor_types.dedup();
         Ok(Self {
-            metadata,
+            metadata: dir.metadata,
             tensors,
             tensor_types,
             file_bytes: bytes.len() as u64,
-            parameters,
+            parameters: dir.parameters,
             data_locations,
         })
     }
@@ -1101,16 +1361,10 @@ mod tests {
             let mut bytes = element.to_le_bytes().to_vec();
             bytes.extend_from_slice(&3u64.to_le_bytes());
             bytes.extend_from_slice(&[0; 5]);
-            let mut reader = Reader {
-                bytes: &bytes,
-                position: 0,
-            };
+            let mut reader = Reader::new(&bytes);
             assert!(reader.value(9, 0, false).is_err());
         }
-        let mut reader = Reader {
-            bytes: &[2],
-            position: 0,
-        };
+        let mut reader = Reader::new(&[2]);
         assert!(reader.value(7, 0, false).is_err());
     }
 
@@ -1288,5 +1542,113 @@ mod tests {
         ] {
             assert!(Gguf::parse(&bytes, false).is_err());
         }
+    }
+
+    #[test]
+    fn streaming_open_and_deferred_preserve_bytes_capacities_and_validation() {
+        let mut raw = b"GGUF".to_vec();
+        raw.extend(3u32.to_le_bytes());
+        raw.extend(2u64.to_le_bytes()); // 2 tensors
+        raw.extend(0u64.to_le_bytes()); // 0 metadata
+
+        // Tensor 0: 1D F32 norm [32] at offset 0 (128 bytes)
+        let name0 = "output_norm.weight";
+        raw.extend((name0.len() as u64).to_le_bytes());
+        raw.extend(name0.as_bytes());
+        raw.extend(1u32.to_le_bytes());
+        raw.extend(32u64.to_le_bytes());
+        raw.extend(0u32.to_le_bytes());
+        raw.extend(0u64.to_le_bytes());
+
+        // Tensor 1: 2D Q8_0 [32, 4] at offset 128 (4 * 34 = 136 bytes)
+        let name1 = "blk.0.attn_qkv.weight";
+        raw.extend((name1.len() as u64).to_le_bytes());
+        raw.extend(name1.as_bytes());
+        raw.extend(2u32.to_le_bytes());
+        raw.extend(32u64.to_le_bytes());
+        raw.extend(4u64.to_le_bytes());
+        raw.extend(8u32.to_le_bytes());
+        raw.extend(128u64.to_le_bytes());
+
+        let aligned_start = (raw.len() + 31) & !31;
+        raw.resize(aligned_start, 0);
+        for i in 0..32u32 {
+            raw.extend(((i as f32) * 0.25 + 1.0).to_le_bytes());
+        }
+        let q8_start = raw.len();
+        for r in 0..4u8 {
+            let mut block = [0u8; 34];
+            block[..2].copy_from_slice(&f16::from_f32(0.5 * f32::from(r + 1)).to_bits().to_le_bytes());
+            for (j, b) in block[2..].iter_mut().enumerate() {
+                *b = ((j as i8) - 8 + (r as i8)) as u8;
+            }
+            raw.extend_from_slice(&block);
+        }
+
+        let path = std::env::temp_dir().join(format!("li-stream-gguf-{}.gguf", std::process::id()));
+        fs::write(&path, &raw).unwrap();
+
+        let ref_packed = Gguf::parse(&raw, false).unwrap();
+        let stream_packed = Gguf::open(&path, false).unwrap();
+        assert_eq!(ref_packed.parameters, stream_packed.parameters);
+        assert_eq!(ref_packed.file_bytes, stream_packed.file_bytes);
+        assert_eq!(ref_packed.data_locations, stream_packed.data_locations);
+        for name in [name0, name1] {
+            assert_eq!(
+                ref_packed.tensors[name].allocated_bytes(),
+                stream_packed.tensors[name].allocated_bytes()
+            );
+        }
+        match (&ref_packed.tensors[name1].storage, &stream_packed.tensors[name1].storage) {
+            (Storage::Packed { bytes: a, .. }, Storage::Packed { bytes: b, .. }) => {
+                assert_eq!(a, b);
+                assert_eq!(a.capacity(), b.capacity());
+            }
+            _ => panic!("expected packed Q8_0"),
+        }
+
+        let ref_expanded = Gguf::parse(&raw, true).unwrap();
+        let stream_expanded = Gguf::open(&path, true).unwrap();
+        for name in [name0, name1] {
+            assert_eq!(
+                ref_expanded.tensors[name].allocated_bytes(),
+                stream_expanded.tensors[name].allocated_bytes()
+            );
+            assert_eq!(
+                ref_expanded.tensors[name].floats(),
+                stream_expanded.tensors[name].floats()
+            );
+        }
+
+        let mut deferred = Gguf::open_deferred(&path).unwrap();
+        assert_eq!(
+            deferred.tensors[name1].allocated_bytes(),
+            ref_packed.tensors[name1].allocated_bytes()
+        );
+        let qkv = deferred.tensor(name1, &[32, 4]).unwrap();
+        let (head, tail) = qkv.split_rows(1).unwrap();
+        assert_eq!(head.allocated_bytes(), 34);
+        assert_eq!(tail.allocated_bytes(), 3 * 34);
+
+        // Corrupt Q8_0 scale with NaN -> must fail identically.
+        let mut nan_raw = raw.clone();
+        nan_raw[q8_start..q8_start + 2].copy_from_slice(&f16::NAN.to_bits().to_le_bytes());
+        fs::write(&path, &nan_raw).unwrap();
+        assert_eq!(
+            Gguf::parse(&nan_raw, false).err().unwrap().to_string(),
+            Gguf::open(&path, false).err().unwrap().to_string()
+        );
+        assert_eq!(
+            Gguf::parse(&nan_raw, true).err().unwrap().to_string(),
+            Gguf::open(&path, true).err().unwrap().to_string()
+        );
+
+        // Truncate payload by 1 byte -> must fail identically.
+        fs::write(&path, &raw[..raw.len() - 1]).unwrap();
+        assert_eq!(
+            Gguf::parse(&raw[..raw.len() - 1], false).err().unwrap().to_string(),
+            Gguf::open(&path, false).err().unwrap().to_string()
+        );
+        let _ = fs::remove_file(&path);
     }
 }

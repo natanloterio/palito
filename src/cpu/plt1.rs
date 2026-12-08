@@ -131,6 +131,44 @@ pub struct Plt1CpuRuntime {
     pub state_bits: u32,
 }
 
+fn read_u32_slice_le(file: &mut File, dst: &mut [u32]) -> Result<()> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: u32 has size 4, no invalid bit patterns, and `dst` is uniquely borrowed.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len() * 4) };
+        file.read_exact(bytes)?;
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let mut raw = vec![0u8; dst.len() * 4];
+        file.read_exact(&mut raw)?;
+        for (out, chunk) in dst.iter_mut().zip(raw.chunks_exact(4)) {
+            *out = u32::from_le_bytes(chunk.try_into().unwrap());
+        }
+    }
+    Ok(())
+}
+
+fn read_f32_slice_le(file: &mut File, dst: &mut [f32]) -> Result<()> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: f32 has size 4, no invalid bit patterns, and `dst` is uniquely borrowed.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len() * 4) };
+        file.read_exact(bytes)?;
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let mut raw = vec![0u8; dst.len() * 4];
+        file.read_exact(&mut raw)?;
+        for (out, chunk) in dst.iter_mut().zip(raw.chunks_exact(4)) {
+            *out = f32::from_le_bytes(chunk.try_into().unwrap());
+        }
+    }
+    Ok(())
+}
+
 impl Plt1CpuRuntime {
     pub fn open(path: &Path) -> Result<Self> {
         let mut file = File::open(path)?;
@@ -140,13 +178,18 @@ impl Plt1CpuRuntime {
             let Some(desc) = index.tensors.iter().find(|t| t.name == name) else {
                 return Ok(None);
             };
+            if desc.data_size % 4 != 0 {
+                return Err(Error::Invalid(format!(
+                    "PLT1 CPU: F32 tensor {name} data_size {} is not a multiple of 4",
+                    desc.data_size
+                )));
+            }
+            let n = (desc.data_size / 4) as usize;
+            let mut vals = Vec::new();
+            vals.reserve_exact(n);
+            vals.resize(n, 0.0f32);
             file.seek(SeekFrom::Start(desc.data_offset))?;
-            let mut raw = vec![0u8; desc.data_size as usize];
-            file.read_exact(&mut raw)?;
-            let vals: Vec<f32> = raw
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
+            read_f32_slice_le(file, &mut vals)?;
             Ok(Some(vals))
         };
 
@@ -204,38 +247,61 @@ impl Plt1CpuRuntime {
                     "PLT1 CPU: tensor {name} shape {rows}x{cols} requires multiple of {CHUNK} for FWHT-256"
                 )));
             }
+            if desc.data_size % 4 != 0 {
+                return Err(Error::Invalid(format!(
+                    "PLT1 CPU: tensor {name} data_size {} is not a multiple of 4",
+                    desc.data_size
+                )));
+            }
 
+            let n_words = (desc.data_size / 4) as usize;
+            let mut tiles = Vec::new();
+            tiles.reserve_exact(n_words);
+            tiles.resize(n_words, 0u32);
             file.seek(SeekFrom::Start(desc.data_offset))?;
-            let mut raw = vec![0u8; desc.data_size as usize];
-            file.read_exact(&mut raw)?;
-            let tiles: Vec<u32> = raw
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
+            read_u32_slice_le(file, &mut tiles)?;
 
-            let lut_entries = 1usize << desc.lut_bits;
             file.seek(SeekFrom::Start(desc.lut_offset))?;
-            let mut lut_raw = vec![0u8; lut_entries * 4];
-            file.read_exact(&mut lut_raw)?;
-            let lut_words: Vec<u32> = lut_raw
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
+            let mut lut_words = [0u32; 32];
+            read_u32_slice_le(file, &mut lut_words)?;
             let lut = lut_words_to_hyb_lut(&lut_words)?;
             let lut_f32 = lut.lut_f32;
 
             let signs_name = format!("{name}.signs");
-            let (row_signs, col_signs) = match read_f32_tensor(file, &signs_name)? {
-                Some(s) if s.len() == rows + cols => (s[..rows].to_vec(), s[rows..].to_vec()),
-                Some(s) => {
-                    return Err(Error::Invalid(format!(
-                        "PLT1 CPU: {signs_name} length {} != {}",
-                        s.len(),
-                        rows + cols
-                    )));
-                }
-                None => (vec![1.0f32; rows], vec![1.0f32; cols]),
-            };
+            let (row_signs, col_signs) =
+                if let Some(s_desc) = index.tensors.iter().find(|t| t.name == signs_name) {
+                    if s_desc.data_size % 4 != 0 {
+                        return Err(Error::Invalid(format!(
+                            "PLT1 CPU: {signs_name} data_size {} is not a multiple of 4",
+                            s_desc.data_size
+                        )));
+                    }
+                    let total_len = (s_desc.data_size / 4) as usize;
+                    if total_len != rows + cols {
+                        return Err(Error::Invalid(format!(
+                            "PLT1 CPU: {signs_name} length {total_len} != {}",
+                            rows + cols
+                        )));
+                    }
+                    let mut rs = Vec::new();
+                    rs.reserve_exact(rows);
+                    rs.resize(rows, 0.0f32);
+                    let mut cs = Vec::new();
+                    cs.reserve_exact(cols);
+                    cs.resize(cols, 0.0f32);
+                    file.seek(SeekFrom::Start(s_desc.data_offset))?;
+                    read_f32_slice_le(file, &mut rs)?;
+                    read_f32_slice_le(file, &mut cs)?;
+                    (rs, cs)
+                } else {
+                    let mut rs = Vec::new();
+                    rs.reserve_exact(rows);
+                    rs.resize(rows, 1.0f32);
+                    let mut cs = Vec::new();
+                    cs.reserve_exact(cols);
+                    cs.resize(cols, 1.0f32);
+                    (rs, cs)
+                };
             let scales = read_f32_tensor(file, &format!("{name}.scales"))?;
 
             Ok(Plt1CpuTensor {

@@ -1343,6 +1343,7 @@ impl CudaBackend {
             "combine_batch",
             "attention_fused",
             "attention_warp128",
+            "attention_warp128_decode",
             "prefill_matmul_tiled",
             "group_experts_tiled",
             "grouped_matmul_tiled",
@@ -1399,6 +1400,10 @@ impl CudaBackend {
                 "attention_split_group_shared_graph",
                 "attention_combine_group_shared",
                 "attention_combine_group_shared_graph",
+                "attention_tree_prefix_shared",
+                "attention_tree_prefix_shared_graph",
+                "attention_tree_combine",
+                "attention_tree_combine_graph",
                 "attention_combine_wide",
                 "attention_combine_wide_decode",
                 "attention_combine_chunks_decode",
@@ -1450,6 +1455,8 @@ impl CudaBackend {
                             ("attention_prefill_mma_fast_g4d128", "attention_prefill_mma_fast_g4d128_f16"),
                             ("attention_decode_mma", "attention_decode_mma_f16"),
                             ("attention_decode_mma_decode", "attention_decode_mma_decode_f16"),
+                            ("attention_tree_prefix_mma", "attention_tree_prefix_mma_f16"),
+                            ("attention_tree_prefix_mma_graph", "attention_tree_prefix_mma_graph_f16"),
                             ("attention_combine_rows", "attention_combine_rows"),
                             ("attention_combine_rows_decode", "attention_combine_rows_decode"),
                         ] {
@@ -1466,6 +1473,8 @@ impl CudaBackend {
                             ("attention_prefill_mma_fast_g4d128", "attention_prefill_mma_fast_g4d128_q8"),
                             ("attention_decode_mma", "attention_decode_mma_q8"),
                             ("attention_decode_mma_decode", "attention_decode_mma_decode_q8"),
+                            ("attention_tree_prefix_mma", "attention_tree_prefix_mma_q8"),
+                            ("attention_tree_prefix_mma_graph", "attention_tree_prefix_mma_graph_q8"),
                             ("attention_combine_rows", "attention_combine_rows"),
                             ("attention_combine_rows_decode", "attention_combine_rows_decode"),
                         ] {
@@ -1561,6 +1570,7 @@ impl CudaBackend {
                 "greedy_finish",
                 "greedy_batch_argmax",
                 "eagle3_argmax_d2t",
+                "eagle3_argmax_d2t_step",
             ] {
                 functions.insert(name, module.load_function(name).map_err(failure)?);
             }
@@ -3284,6 +3294,11 @@ impl Backend for CudaBackend {
         }
         let restored = prefix.restore(prompt);
         self.state.position = restored;
+        if self.eagle3.is_some() && restored > 0 {
+            self.prompt_history.clear();
+            self.prompt_history.extend_from_slice(&prompt[..restored]);
+            self.eagle3_pending_start = restored;
+        }
         Ok(restored)
     }
     fn store_prefix(&mut self, prompt: &[i32]) -> Result<()> {
@@ -3405,6 +3420,18 @@ impl CudaBackend {
         Ok(())
     }
 
+    pub(super) fn ensure_tree_attention_partials(&mut self) -> Result<()> {
+        let s = &self.weights.spec;
+        if let Some(partials) = &mut self.work.attention_partials {
+            let need = 16 * s.heads * (ATTENTION_ROW_CHUNKS as usize) * (s.dim + 2);
+            if partials.len() < need {
+                *partials = self.stream.alloc_zeros(need).map_err(failure)?;
+                self.verify_graphs.clear();
+            }
+        }
+        Ok(())
+    }
+
     /// `rewind_to(position + accepted)` so the next step starts cleanly right
     /// after the accepted prefix.
     pub fn verify_chain_greedy(&mut self, tokens: &[i32], position: u32) -> Result<Vec<i32>> {
@@ -3425,6 +3452,7 @@ impl CudaBackend {
         if let Some(decode) = &mut self.decode {
             decode.sampled = None;
         }
+        self.ensure_tree_attention_partials()?;
         let n = tokens.len();
         let vocab = self.weights.spec.info.vocab_tokens as usize;
         if self
@@ -3526,6 +3554,23 @@ impl CudaBackend {
         if let Some(decode) = &mut self.decode {
             decode.sampled = None;
         }
+        self.ensure_tree_attention_partials()?;
+        let vocab = self.weights.spec.info.vocab_tokens as usize;
+        if self
+            .work
+            .batch_logits
+            .as_ref()
+            .is_none_or(|b| b.len() < 16 * vocab)
+        {
+            self.work.batch_logits = Some(
+                self.stream
+                    .alloc_zeros(16 * vocab)
+                    .map_err(failure)?,
+            );
+        }
+        if self.work.batch_tokens.is_none() {
+            self.work.batch_tokens = Some(self.stream.alloc_zeros(16).map_err(failure)?);
+        }
         let tree_pos_host: Vec<i32> = tree
             .depths
             .iter()
@@ -3550,9 +3595,22 @@ impl CudaBackend {
         self.work.tree_mask = Some(d_tree_mask);
         res?;
 
+        if self.decode.is_some() && self.functions.contains_key("greedy_batch_argmax") {
+            self.verify_chain_tail(n)?;
+            let mut out = vec![0i32; n];
+            self.stream
+                .memcpy_dtoh(
+                    &self.work.batch_tokens.as_ref().unwrap().slice(0..n),
+                    &mut out,
+                )
+                .map_err(failure)?;
+            self.stream.synchronize().map_err(failure)?;
+            self.state.finish(n);
+            return Ok(out);
+        }
+
         let n_i32 = n as i32;
         let width_i32 = self.weights.spec.width as i32;
-        let vocab = self.weights.spec.info.vocab_tokens as usize;
 
         transformer_norm!(
             self,
@@ -3564,18 +3622,6 @@ impl CudaBackend {
             self.weights.spec.epsilon
         );
 
-        if self
-            .work
-            .batch_logits
-            .as_ref()
-            .is_none_or(|b| b.len() < 16 * vocab)
-        {
-            self.work.batch_logits = Some(
-                self.stream
-                    .alloc_zeros(16 * vocab)
-                    .map_err(failure)?,
-            );
-        }
         let t = self
             .weights
             .output
@@ -3615,30 +3661,18 @@ impl CudaBackend {
         }
 
         let mut out = Vec::with_capacity(n);
-        if self.decode.is_some() {
-            for chunk_start in (0..n).step_by(8) {
-                let chunk_len = (n - chunk_start).min(8);
-                for slot in 0..chunk_len {
-                    let tok_idx = chunk_start + slot;
-                    self.prepare_decode(0, position as usize + tok_idx, slot as i32)?;
-                    self.device_sample_batch_slot(tok_idx * vocab)?;
-                }
-                out.extend(self.read_decode_tokens(chunk_len)?);
-            }
-        } else {
-            for tok_idx in 0..n {
-                let logits_slice = self
-                    .work
-                    .batch_logits
-                    .as_ref()
-                    .unwrap()
-                    .slice(tok_idx * vocab..(tok_idx + 1) * vocab);
-                self.stream
-                    .memcpy_dtoh(&logits_slice, &mut self.logits)
-                    .map_err(failure)?;
-                self.stream.synchronize().map_err(failure)?;
-                out.push(greedy(&self.logits)?);
-            }
+        for tok_idx in 0..n {
+            let logits_slice = self
+                .work
+                .batch_logits
+                .as_ref()
+                .unwrap()
+                .slice(tok_idx * vocab..(tok_idx + 1) * vocab);
+            self.stream
+                .memcpy_dtoh(&logits_slice, &mut self.logits)
+                .map_err(failure)?;
+            self.stream.synchronize().map_err(failure)?;
+            out.push(greedy(&self.logits)?);
         }
         self.state.finish(n);
         Ok(out)
@@ -3832,6 +3866,24 @@ impl CudaBackend {
         }
         let use_decode_graph = self.decode.as_ref().is_some_and(|d| d.has_graph());
         let eagle3_active = self.auto_eagle3_active(position as usize + tokens.len());
+        // Flush any pending tapped hidden states from the previous evaluation before
+        // `step` / `replay_decode` / `batched_prefill` overwrites `eagle3.tap_hidden[0]`.
+        if eagle3_active
+            && !tokens.is_empty()
+            && position as usize == self.prompt_history.len()
+            && self.eagle3_pending_start < position as usize
+        {
+            let pending_start = self.eagle3_pending_start;
+            let pending_len = position as usize - pending_start;
+            let mut flush_toks = Vec::with_capacity(pending_len);
+            if pending_len > 1 {
+                flush_toks.extend_from_slice(&self.prompt_history[pending_start + 1..]);
+            }
+            flush_toks.push(tokens[0]);
+            self.eagle3_ingest_tapped_opt(&flush_toks, pending_start, false)?;
+            self.eagle3_pending_start = position as usize;
+        }
+        let width = self.weights.spec.width;
         for (index, chunk) in tokens.chunks(capacity).enumerate() {
             let offset = index * capacity;
             let output_logits = offset + chunk.len() == tokens.len();
@@ -3842,12 +3894,33 @@ impl CudaBackend {
             } else {
                 self.step(chunk[0], position as usize + offset, output_logits, false)?;
             }
-            // For non-final prefill chunks, ingest tapped hidden states into EAGLE-3 KV cache now.
             if eagle3_active && !output_logits {
                 let next_toks = &tokens[offset + 1..offset + 1 + chunk.len()];
                 self.eagle3_ingest_tapped_opt(next_toks, position as usize + offset, false)?;
+                self.eagle3_pending_start = position as usize + offset + chunk.len();
             } else if eagle3_active {
-                self.eagle3_pending_start = position as usize + offset;
+                if chunk.len() > 1 {
+                    // Ingest all `chunk.len() - 1` prompt tokens whose next token is already
+                    // known during prefill, leaving only the single final token pending.
+                    self.eagle3_ingest_tapped_opt(
+                        &chunk[1..],
+                        position as usize + offset,
+                        false,
+                    )?;
+                    let last_idx = chunk.len() - 1;
+                    if let Some(eagle) = &mut self.eagle3 {
+                        for slot in 0..3 {
+                            let (mut left, right) =
+                                eagle.tap_hidden[slot].split_at_mut(last_idx * width);
+                            let src = right.slice(0..width);
+                            let mut dst = left.slice_mut(0..width);
+                            self.stream.memcpy_dtod(&src, &mut dst).map_err(failure)?;
+                        }
+                    }
+                    self.eagle3_pending_start = position as usize + offset + last_idx;
+                } else {
+                    self.eagle3_pending_start = position as usize + offset;
+                }
             }
         }
         if host_logits {

@@ -838,7 +838,8 @@ impl CudaBackend {
             ] {
                 if let (Some(norm), true) = (
                     norm,
-                    matmul == CudaMatmul::Int8Fast
+                    tree.is_none()
+                        && matmul == CudaMatmul::Int8Fast
                         && !(olmo2 || olmoe)
                         && position_embedding.is_none()
                         && embedding_norm.is_none()
@@ -968,8 +969,11 @@ impl CudaBackend {
             }
             // Future KV rows are already written; each query can only see its prefix.
             #[cfg(feature = "qtip-research")]
-            let plt1_split_group_attn = self.plt1_hyb.is_some()
-                && tokens.len() <= 16
+            let plt1_active = self.plt1_hyb.is_some();
+            #[cfg(not(feature = "qtip-research"))]
+            let plt1_active = false;
+            let can_shared_tree_attn = tokens.len() <= 16
+                && self.matmul.f32_tiled()
                 && self.work.attention_partials.is_some()
                 && embedding_norm.is_none()
                 && gemma_attention.is_none()
@@ -977,183 +981,87 @@ impl CudaBackend {
                 && dim % 4 == 0
                 && kv_heads > 0
                 && heads % kv_heads == 0
-                && (2..=8).contains(&(heads / kv_heads));
-            #[cfg(not(feature = "qtip-research"))]
-            let plt1_split_group_attn = false;
-            if plt1_split_group_attn {
+                && (1..=8).contains(&(heads / kv_heads));
+            if can_shared_tree_attn && (tree.is_some() || plt1_active) {
                 let splits = attention_splits(s) as i32;
-                let chunks = splits.min(attention_chunks(s) as i32);
+                let row_chunks = splits.min(ATTENTION_ROW_CHUNKS);
                 let group = (heads / kv_heads) as u32;
-                let need = tokens.len() * s.heads * chunks as usize * (s.dim + 2);
+                let need = 16 * s.heads * (row_chunks as usize) * (s.dim + 2);
                 let partials = self.work.attention_partials.as_mut().unwrap();
-                if partials.len() < need {
+                if !device_pos && partials.len() < need {
                     *partials = self.stream.alloc_zeros(need).map_err(failure)?;
                 }
                 let tree_mask_ptr: u64 =
                     tree.map_or(0u64, |(_, m)| m.device_ptr(&self.stream).0);
-                // Use shared-KV tile kernel (8x less KV HBM reads) at long context (>= 512)
-                // or under int8-fast; keep per-token attention_split_group_batch at short
-                // context in f32-tiled for bit-exact B=1 vs B=2..16 parity.
-                let use_shared_kv = tree.is_none()
-                    && (self.kv_format.is_sub_f32() || position >= 512);
-                if use_shared_kv {
-                    let tok_tiles = (n as u32).div_ceil(8);
+                let total_rows = (n as u32) * group;
+                let use_mma_prefix = self.matmul == CudaMatmul::Int8Fast
+                    && self.kv_format.is_sub_f32()
+                    && dim == 128
+                    && self.functions.contains_key("attention_tree_prefix_mma");
+                if device_pos || pos > 0 {
+                    let (prefix_name, grid_z) = match (use_mma_prefix, device_pos) {
+                        (true, true) => ("attention_tree_prefix_mma_graph", total_rows.div_ceil(64)),
+                        (true, false) => ("attention_tree_prefix_mma", total_rows.div_ceil(64)),
+                        (false, true) => {
+                            ("attention_tree_prefix_shared_graph", total_rows.div_ceil(16))
+                        }
+                        (false, false) => ("attention_tree_prefix_shared", total_rows.div_ceil(16)),
+                    };
+                    let prefix_fn = self.functions[prefix_name].clone();
+                    let mut b = self.stream.launch_builder(&prefix_fn);
+                    b.arg(&self.work.q)
+                        .arg(&self.keys[index])
+                        .arg(&self.values[index])
+                        .arg(&mut *partials)
+                        .arg(&dim)
+                        .arg(&heads)
+                        .arg(&kv_heads)
+                        .arg(&n);
                     if device_pos {
-                        let control = &self.verify_control;
-                        let split_fn =
-                            self.functions["attention_split_group_shared_graph"].clone();
-                        let mut b = self.stream.launch_builder(&split_fn);
-                        b.arg(&self.work.q)
-                            .arg(&self.keys[index])
-                            .arg(&self.values[index])
-                            .arg(&mut *partials)
-                            .arg(&dim)
-                            .arg(&heads)
-                            .arg(&kv_heads)
-                            .arg(&n)
-                            .arg(control);
-                        unsafe {
-                            b.launch(LaunchConfig {
-                                grid_dim: (kv_heads as u32, chunks as u32, tok_tiles),
-                                block_dim: (32 * group, 1, 1),
-                                shared_mem_bytes: 0,
-                            })
-                        }
-                        .map_err(failure)?;
-                        let comb_fn =
-                            self.functions["attention_combine_group_shared_graph"].clone();
-                        let mut b2 = self.stream.launch_builder(&comb_fn);
-                        b2.arg(&*partials)
-                            .arg(&mut self.work.attended)
-                            .arg(&dim)
-                            .arg(&heads)
-                            .arg(&chunks)
-                            .arg(&n)
-                            .arg(control);
-                        unsafe {
-                            b2.launch(LaunchConfig {
-                                grid_dim: (heads as u32, 1, n as u32),
-                                block_dim: (256, 1, 1),
-                                shared_mem_bytes: 0,
-                            })
-                        }
-                        .map_err(failure)?;
+                        b.arg(&self.verify_control);
                     } else {
-                        let split_fn = self.functions["attention_split_group_shared"].clone();
-                        let mut b = self.stream.launch_builder(&split_fn);
-                        b.arg(&self.work.q)
-                            .arg(&self.keys[index])
-                            .arg(&self.values[index])
-                            .arg(&mut *partials)
-                            .arg(&dim)
-                            .arg(&heads)
-                            .arg(&kv_heads)
-                            .arg(&n)
-                            .arg(&pos);
-                        unsafe {
-                            b.launch(LaunchConfig {
-                                grid_dim: (kv_heads as u32, chunks as u32, tok_tiles),
-                                block_dim: (32 * group, 1, 1),
-                                shared_mem_bytes: 0,
-                            })
-                        }
-                        .map_err(failure)?;
-                        let comb_fn = self.functions["attention_combine_group_shared"].clone();
-                        let mut b2 = self.stream.launch_builder(&comb_fn);
-                        b2.arg(&*partials)
-                            .arg(&mut self.work.attended)
-                            .arg(&dim)
-                            .arg(&heads)
-                            .arg(&chunks)
-                            .arg(&n)
-                            .arg(&pos);
-                        unsafe {
-                            b2.launch(LaunchConfig {
-                                grid_dim: (heads as u32, 1, n as u32),
-                                block_dim: (256, 1, 1),
-                                shared_mem_bytes: 0,
-                            })
-                        }
-                        .map_err(failure)?;
+                        b.arg(&pos);
                     }
-                } else if device_pos {
-                    let control = &self.verify_control;
-                    let split_fn = self.functions["attention_split_group_batch_graph"].clone();
-                    let mut b = self.stream.launch_builder(&split_fn);
-                    b.arg(&self.work.q)
-                        .arg(&self.keys[index])
-                        .arg(&self.values[index])
-                        .arg(&mut *partials)
-                        .arg(&dim)
-                        .arg(&heads)
-                        .arg(&kv_heads)
-                        .arg(control)
-                        .arg(&tree_mask_ptr);
                     unsafe {
                         b.launch(LaunchConfig {
-                            grid_dim: (kv_heads as u32, chunks as u32, n as u32),
-                            block_dim: (32 * group, 1, 1),
-                            shared_mem_bytes: 0,
-                        })
-                    }
-                    .map_err(failure)?;
-                    let comb_fn = self.functions["attention_combine_group_batch_graph"].clone();
-                    let mut b2 = self.stream.launch_builder(&comb_fn);
-                    b2.arg(&*partials)
-                        .arg(&mut self.work.attended)
-                        .arg(&dim)
-                        .arg(&heads)
-                        .arg(&chunks)
-                        .arg(control)
-                        .arg(&tree_mask_ptr);
-                    unsafe {
-                        b2.launch(LaunchConfig {
-                            grid_dim: (heads as u32, 1, n as u32),
-                            block_dim: (256, 1, 1),
-                            shared_mem_bytes: 0,
-                        })
-                    }
-                    .map_err(failure)?;
-                } else {
-                    let split_fn = self.functions["attention_split_group_batch"].clone();
-                    let mut b = self.stream.launch_builder(&split_fn);
-                    b.arg(&self.work.q)
-                        .arg(&self.keys[index])
-                        .arg(&self.values[index])
-                        .arg(&mut *partials)
-                        .arg(&dim)
-                        .arg(&heads)
-                        .arg(&kv_heads)
-                        .arg(&pos)
-                        .arg(&tree_mask_ptr);
-                    unsafe {
-                        b.launch(LaunchConfig {
-                            grid_dim: (kv_heads as u32, chunks as u32, n as u32),
-                            block_dim: (32 * group, 1, 1),
-                            shared_mem_bytes: 0,
-                        })
-                    }
-                    .map_err(failure)?;
-                    let comb_fn = self.functions["attention_combine_group_batch"].clone();
-                    let mut b2 = self.stream.launch_builder(&comb_fn);
-                    b2.arg(&*partials)
-                        .arg(&mut self.work.attended)
-                        .arg(&dim)
-                        .arg(&heads)
-                        .arg(&chunks)
-                        .arg(&pos)
-                        .arg(&tree_mask_ptr);
-                    unsafe {
-                        b2.launch(LaunchConfig {
-                            grid_dim: (heads as u32, 1, n as u32),
-                            block_dim: (256, 1, 1),
+                            grid_dim: (kv_heads as u32, row_chunks as u32, grid_z),
+                            block_dim: (128, 1, 1),
                             shared_mem_bytes: 0,
                         })
                     }
                     .map_err(failure)?;
                 }
+                let comb_name = if device_pos {
+                    "attention_tree_combine_graph"
+                } else {
+                    "attention_tree_combine"
+                };
+                let comb_fn = self.functions[comb_name].clone();
+                let mut b2 = self.stream.launch_builder(&comb_fn);
+                b2.arg(&self.work.q)
+                    .arg(&self.keys[index])
+                    .arg(&self.values[index])
+                    .arg(&*partials)
+                    .arg(&mut self.work.attended)
+                    .arg(&dim)
+                    .arg(&heads)
+                    .arg(&kv_heads)
+                    .arg(&row_chunks);
+                if device_pos {
+                    b2.arg(&self.verify_control);
+                } else {
+                    b2.arg(&pos);
+                }
+                b2.arg(&n).arg(&tree_mask_ptr);
+                unsafe {
+                    b2.launch(LaunchConfig {
+                        grid_dim: (heads as u32, n as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
             } else if let Some((_, tree_mask)) = tree {
-                let smem = ((position + tokens.len()) * std::mem::size_of::<f32>()) as u32;
                 let func = self.functions["attention_tree"].clone();
                 let mut b = self.stream.launch_builder(&func);
                 b.arg(&self.work.q)
@@ -1170,7 +1078,7 @@ impl CudaBackend {
                     b.launch(LaunchConfig {
                         grid_dim: (heads as u32, n as u32, 1),
                         block_dim: (256, 1, 1),
-                        shared_mem_bytes: smem,
+                        shared_mem_bytes: 0,
                     })
                 }
                 .map_err(failure)?;

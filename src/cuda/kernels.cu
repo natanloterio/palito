@@ -984,15 +984,41 @@ extern "C" __global__ void eagle3_norm_cat(const float *emb, const float *g,
     const float *x = (which == 0 ? emb : g) + (u64)tok * width;
     const float *w = (const float *)(which == 0 ? w_emb : w_g);
     float *y = inp_cat + (u64)tok * (2 * width) + (u64)which * width;
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int nwarps = (int)blockDim.x >> 5;
+    if ((width & 3) == 0) {
+        int n4 = width >> 2;
+        const float4 *x4 = (const float4 *)x;
+        const float4 *w4 = (const float4 *)w;
+        float4 *y4 = (float4 *)y;
+        float sum = 0.0f;
+        for (int i = tid; i < n4; i += blockDim.x) {
+            float4 xv = __ldg(x4 + i);
+            sum += xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+        }
+        sum = warp_sum(sum);
+        if (lane == 0) partial[warp] = sum;
+        __syncthreads();
+        float total = (lane < nwarps) ? partial[lane] : 0.0f;
+        total = warp_sum(total);
+        float inverse = rsqrtf(total / (float)width + epsilon);
+        for (int i = tid; i < n4; i += blockDim.x) {
+            float4 xv = __ldg(x4 + i);
+            float4 wv = __ldg(w4 + i);
+            y4[i] = make_float4(xv.x * inverse * wv.x, xv.y * inverse * wv.y,
+                                xv.z * inverse * wv.z, xv.w * inverse * wv.w);
+        }
+        return;
+    }
     float sum = 0.0f;
-    for (int i = threadIdx.x; i < width; i += blockDim.x) sum += x[i] * x[i];
+    for (int i = tid; i < width; i += blockDim.x) sum += x[i] * x[i];
     sum = warp_sum(sum);
-    if ((threadIdx.x & 31) == 0) partial[threadIdx.x / 32] = sum;
+    if (lane == 0) partial[warp] = sum;
     __syncthreads();
     float total = 0.0f;
-    for (int i = 0; i < (int)blockDim.x / 32; i++) total += partial[i];
+    for (int i = 0; i < nwarps; i++) total += partial[i];
     float inverse = rsqrtf(total / (float)width + epsilon);
-    for (int i = threadIdx.x; i < width; i += blockDim.x) y[i] = x[i] * inverse * w[i];
+    for (int i = tid; i < width; i += blockDim.x) y[i] = x[i] * inverse * w[i];
 }
 
 // Fused residual add + unit-variance RMSNorm for PLT1 folded-RMSNorm layers:
@@ -1152,7 +1178,8 @@ extern "C" __global__ void matvec_packed_qkv_rows(
     float sum = 0.0f;
     if (row < total) {
         u64 offset = (u64)local * width;
-        sum = kind == 12 ? packed_row_part<12>(w, x, offset, width, lane, part, warps)
+        sum = kind == 8  ? q8_0_row_part(w, x, offset, width, lane, part, warps)
+            : kind == 12 ? packed_row_part<12>(w, x, offset, width, lane, part, warps)
             : kind == 13 ? q5k_wide_row_part(w, x, offset, width, lane, part, warps)
                          : packed_row_part<14>(w, x, offset, width, lane, part, warps);
     }
@@ -1165,7 +1192,7 @@ extern "C" __global__ void matvec_packed_qkv_rows(
     if (lane == 0 && row < total) y[local] = sum;
 }
 
-// Fused gate/up projections plus SwiGLU for packed Q4_K/Q5_K/Q6_K dense or MoE
+// Fused gate/up projections plus SwiGLU for packed Q8_0/Q4_K/Q5_K/Q6_K dense or MoE
 // weights with block-aligned rows. Same grid as matvec_packed_rows; reads x once
 // per row pair and drops the separate swiglu launch. y = silu(gate . x) * (up . x).
 extern "C" __global__ void matvec_packed_gate_up_rows(
@@ -1179,10 +1206,12 @@ extern "C" __global__ void matvec_packed_gate_up_rows(
     if (row < rows) {
         int expert = moe ? ids[selected] : 0;
         u64 offset = ((u64)expert * rows + row) * width;
-        g = gate_kind == 12 ? packed_row_part<12>(gate, x, offset, width, lane, part, warps)
+        g = gate_kind == 8  ? q8_0_row_part(gate, x, offset, width, lane, part, warps)
+          : gate_kind == 12 ? packed_row_part<12>(gate, x, offset, width, lane, part, warps)
           : gate_kind == 13 ? q5k_wide_row_part(gate, x, offset, width, lane, part, warps)
                             : packed_row_part<14>(gate, x, offset, width, lane, part, warps);
-        u = up_kind == 12 ? packed_row_part<12>(up, x, offset, width, lane, part, warps)
+        u = up_kind == 8  ? q8_0_row_part(up, x, offset, width, lane, part, warps)
+          : up_kind == 12 ? packed_row_part<12>(up, x, offset, width, lane, part, warps)
           : up_kind == 13 ? q5k_wide_row_part(up, x, offset, width, lane, part, warps)
                           : packed_row_part<14>(up, x, offset, width, lane, part, warps);
     }

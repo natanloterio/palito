@@ -169,11 +169,24 @@ extern "C" __global__ void attention_warp128(const float *q, const float *keys,
     attention_warp128_impl(q, keys, values, output, heads, kv_heads, count);
 }
 
+extern "C" __global__ void attention_warp128_decode(const float *q, const float *keys,
+                                                    const float *values, float *output,
+                                                    int heads, int kv_heads, const int *control) {
+    attention_warp128_impl(q, keys, values, output, heads, kv_heads, control[1] + 1);
+}
+
 #ifdef CUDA_KV_F16
 extern "C" __global__ void attention_warp128_f16(const float *q, const kv_f16 *keys,
                                                  const kv_f16 *values, float *output,
                                                  int heads, int kv_heads, int count) {
     attention_warp128_impl(q, keys, values, output, heads, kv_heads, count);
+}
+
+extern "C" __global__ void attention_warp128_decode_f16(const float *q, const kv_f16 *keys,
+                                                        const kv_f16 *values, float *output,
+                                                        int heads, int kv_heads,
+                                                        const int *control) {
+    attention_warp128_impl(q, keys, values, output, heads, kv_heads, control[1] + 1);
 }
 #endif
 
@@ -183,19 +196,29 @@ extern "C" __global__ void attention_warp128_q8(const float *q, const kv_q8 *key
                                                 int heads, int kv_heads, int count) {
     attention_warp128_impl(q, keys, values, output, heads, kv_heads, count);
 }
+
+extern "C" __global__ void attention_warp128_decode_q8(const float *q, const kv_q8 *keys,
+                                                       const kv_q8 *values, float *output,
+                                                       int heads, int kv_heads,
+                                                       const int *control) {
+    attention_warp128_impl(q, keys, values, output, heads, kv_heads, control[1] + 1);
+}
 #endif
 
-// Vectorized tree-masked causal attention for speculative tree verification (tree_len <= 64).
-// Uses warp-parallel 8-way dot products matching attention_fused_impl (4x-6x faster than scalar).
-// Grid: (heads, tree_len, 1), Block: 256 threads (8 warps).
+// Zero-dynamic-SMEM 8-warp parallel online-softmax tree-masked causal attention
+// (tree_len <= 64, dim <= 256, arbitrary prefix_len 0..65535+).
+// Eliminates O(total_kv) dynamic shared memory (which overflowed 48 KB past 12k tokens)
+// and eliminates the serial O(total_kv) value reduction loop.
+// Grid: (heads, tree_len, 1), Block: 256 threads (8 warps), shared_mem_bytes = 0.
 template<typename KV>
 __device__ __forceinline__ void attention_tree_impl(const float *q, const KV *keys,
                                                     const KV *values, float *output,
                                                     int dim, int heads, int kv_heads,
                                                     int prefix_len, int tree_len,
                                                     const unsigned long long *tree_mask) {
-    extern __shared__ float scores[];
-    __shared__ float maxima[256];
+    __shared__ float warp_m[8];
+    __shared__ float warp_l[8];
+    __shared__ float warp_o[8][256];
     int head = blockIdx.x, token = blockIdx.y, thread = threadIdx.x;
     int lane = thread & 31, warp = thread >> 5;
     int kv_head = head / (heads / kv_heads);
@@ -203,26 +226,27 @@ __device__ __forceinline__ void attention_tree_impl(const float *q, const KV *ke
     unsigned long long mask = tree_mask[token];
     const float *query = q + ((u64)token * heads + head) * dim;
     float inv_sqrt_d = rsqrtf((float)dim);
+    const float neg_inf = -__int_as_float(0x7f800000);
 
     float qreg[8] = {};
+    float oreg[8] = {};
     #pragma unroll
     for (int p = 0; p < 8; p++) {
         int i = lane + p * 32;
         if (i < dim) qreg[p] = query[i];
     }
 
+    float m_w = neg_inf;
+    float l_w = 0.0f;
     for (int time = warp; time < total_kv; time += 8) {
         bool visible = (time < prefix_len) || (((mask >> (time - prefix_len)) & 1ULL) != 0ULL);
-        if (!visible) {
-            if (lane == 0) scores[time] = -1.0e30f;
-            continue;
-        }
-        u64 key_base = ((u64)time * kv_heads + kv_head) * dim;
+        if (!visible) continue;
+        u64 kv_base = ((u64)time * kv_heads + kv_head) * dim;
         float parts[8] = {};
         #pragma unroll
         for (int p = 0; p < 8; p++) {
             int i = lane + p * 32;
-            if (i < dim) parts[p] = qreg[p] * kv_load(keys, key_base + i);
+            if (i < dim) parts[p] = qreg[p] * kv_load(keys, kv_base + i);
         }
         parts[0] += parts[4];
         parts[1] += parts[5];
@@ -231,43 +255,52 @@ __device__ __forceinline__ void attention_tree_impl(const float *q, const KV *ke
         parts[0] += parts[2];
         parts[1] += parts[3];
         float sum = parts[0] + parts[1];
+        #pragma unroll
         for (int stride = 16; stride > 0; stride >>= 1)
-            sum += __shfl_down_sync(0xffffffffu, sum, stride);
-        if (lane == 0) scores[time] = sum * inv_sqrt_d;
-    }
-    __syncthreads();
-
-    float maximum = -1.0e30f;
-    for (int time = thread; time < total_kv; time += 256) {
-        if (scores[time] > maximum) maximum = scores[time];
-    }
-    maxima[thread] = maximum;
-    __syncthreads();
-    for (int stride = 128; stride > 0; stride >>= 1) {
-        if (thread < stride && maxima[thread + stride] > maxima[thread])
-            maxima[thread] = maxima[thread + stride];
-        __syncthreads();
-    }
-    maximum = maxima[0];
-
-    float total = 0.0f;
-    for (int time = thread; time < total_kv; time += 256) {
-        bool visible = (time < prefix_len) || (((mask >> (time - prefix_len)) & 1ULL) != 0ULL);
-        float w = visible ? expf(scores[time] - maximum) : 0.0f;
-        scores[time] = w;
-        total += w;
-    }
-    total = sum_block(total);
-    float inv_total = 1.0f / total;
-    for (int i = thread; i < dim; i += 256) {
-        float value = 0.0f;
-        for (int time = 0; time < total_kv; time++) {
-            float w = scores[time];
-            if (w != 0.0f) {
-                value += w * kv_load(values, ((u64)time * kv_heads + kv_head) * dim + i);
+            sum += __shfl_xor_sync(0xffffffffu, sum, stride);
+        sum *= inv_sqrt_d;
+        float m_new = fmaxf(m_w, sum);
+        float alpha = expf(m_w - m_new);
+        float prob = expf(sum - m_new);
+        l_w = l_w * alpha + prob;
+        m_w = m_new;
+        #pragma unroll
+        for (int p = 0; p < 8; p++) {
+            int i = lane + p * 32;
+            if (i < dim) {
+                oreg[p] = fmaf(oreg[p], alpha, prob * kv_load(values, kv_base + i));
             }
         }
-        output[((u64)token * heads + head) * dim + i] = value * inv_total;
+    }
+
+    if (lane == 0) {
+        warp_m[warp] = m_w;
+        warp_l[warp] = l_w;
+    }
+    #pragma unroll
+    for (int p = 0; p < 8; p++) {
+        int i = lane + p * 32;
+        if (i < dim) warp_o[warp][i] = oreg[p];
+    }
+    __syncthreads();
+
+    float m_global = warp_m[0];
+    #pragma unroll
+    for (int w = 1; w < 8; w++) m_global = fmaxf(m_global, warp_m[w]);
+
+    float w_scale[8];
+    float denom = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; w++) {
+        w_scale[w] = (warp_l[w] > 0.0f) ? expf(warp_m[w] - m_global) : 0.0f;
+        denom += w_scale[w] * warp_l[w];
+    }
+    float inv_denom = 1.0f / denom;
+    if (thread < dim) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; w++) acc += w_scale[w] * warp_o[w][thread];
+        output[((u64)token * heads + head) * dim + thread] = acc * inv_denom;
     }
 }
 
@@ -1648,11 +1681,9 @@ extern "C" __global__ void attention_combine_group_shared_graph(
     float *out_tok = output + (u64)tok * heads * dim;
     attention_combine_wide_impl(p_tok, out_tok, dim, chunks, count, ATTENTION_GROUP_GRANULE, chunk);
 }
-#endif
 
-#if defined(CUDA_PACKED_DECODE) && (defined(CUDA_KV_F16) || defined(CUDA_KV_Q8))
-// Keys per pipeline stage of attention_decode_mma (attention_mma.cu); its warp
-// chunks are multiples of it.
+// Keys per pipeline stage of attention_decode_mma / attention_tree_prefix; split
+// chunks are multiples of ATTENTION_ROW_BATCH (32).
 #define ATTENTION_ROW_BATCH 32
 
 __device__ __forceinline__ int attention_row_chunk(int count, int chunks) {
@@ -1661,6 +1692,365 @@ __device__ __forceinline__ int attention_row_chunk(int count, int chunks) {
                (per + ATTENTION_ROW_BATCH - 1) / ATTENTION_ROW_BATCH * ATTENTION_ROW_BATCH);
 }
 
+// Stage 1 (SIMT SMEM-tiled fallback for F32 KV and dim != 128, dim % 4 == 0, dim <= 128):
+// Streams [0 .. prefix_len) K and V ONCE per (kv_head, split) tile into bank-conflict-free
+// shared memory and evaluates up to 16 (tok, head_in_group) query rows per CTA (4 warps x 4 rows).
+// Grid: (kv_heads, chunks, ceil(tree_len * group / 16)), Block: 128 threads, 0 dynamic SMEM.
+template<typename KV>
+__device__ __forceinline__ void attention_tree_prefix_shared_impl(
+    const float *q, const KV *keys, const KV *values, float *partial, int dim,
+    int heads, int kv_heads, int tree_len, int prefix_len) {
+    if (prefix_len <= 0) return;
+    constexpr int TILE_STRIDE = 132;
+    __shared__ __align__(16) float smem_kv[ATTENTION_ROW_BATCH * TILE_STRIDE];
+    __shared__ __align__(16) float smem_q[16][TILE_STRIDE];
+    __shared__ float smem_p[16][ATTENTION_ROW_BATCH];
+
+    int kv_head = blockIdx.x, group = heads / kv_heads;
+    int total_rows = tree_len * group;
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int chunks = gridDim.y, index = blockIdx.y;
+    int chunk = attention_row_chunk(prefix_len, chunks);
+    int begin = index * chunk, end = min(prefix_len, begin + chunk);
+    if (begin >= end) return;
+
+    int cta_row_base = (int)blockIdx.z * 16;
+    int warp_row_base = warp * 4;
+    int dim4 = dim >> 2;
+    for (int i = tid; i < 16 * dim4; i += 128) {
+        int r_local = i / dim4, c = i % dim4;
+        int r = cta_row_base + r_local;
+        float4 qv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (r < total_rows) {
+            int tok = r / group, head = kv_head * group + (r % group);
+            qv = *(const float4 *)(q + ((u64)tok * heads + head) * dim + 4 * c);
+        }
+        *(float4 *)&smem_q[r_local][4 * c] = qv;
+    }
+
+    const float neg_inf = -__int_as_float(0x7f800000);
+    float maximum[4] = {neg_inf, neg_inf, neg_inf, neg_inf};
+    float total[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float4 acc[4];
+    #pragma unroll
+    for (int u = 0; u < 4; u++) acc[u] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float inv_sqrt_d = rsqrtf((float)dim);
+    bool active_dim = (4 * lane < dim);
+
+    for (int base = begin; base < end; base += ATTENTION_ROW_BATCH) {
+        int n = min(ATTENTION_ROW_BATCH, end - base);
+        __syncthreads();
+        for (int i = tid; i < ATTENTION_ROW_BATCH * dim4; i += 128) {
+            int key = i / dim4, c = i % dim4;
+            float4 kv = (key < n)
+                ? kv_load4(keys, ((u64)(base + key) * kv_heads + kv_head) * dim + 4 * c)
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            *(float4 *)&smem_kv[key * TILE_STRIDE + 4 * c] = kv;
+        }
+        __syncthreads();
+
+        if (cta_row_base + warp_row_base < total_rows) {
+            float score[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int d = 0; d < dim; d += 4) {
+                float4 k = *(const float4 *)&smem_kv[lane * TILE_STRIDE + d];
+                #pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    if (cta_row_base + warp_row_base + u < total_rows) {
+                        float4 x = *(const float4 *)&smem_q[warp_row_base + u][d];
+                        score[u] += x.x * k.x + x.y * k.y + x.z * k.z + x.w * k.w;
+                    }
+                }
+            }
+            bool valid_key = (lane < n);
+            #pragma unroll
+            for (int u = 0; u < 4; u++) {
+                if (cta_row_base + warp_row_base + u < total_rows) {
+                    float s = valid_key ? (score[u] * inv_sqrt_d) : neg_inf;
+                    float step = s;
+                    #pragma unroll
+                    for (int offset = 16; offset > 0; offset >>= 1)
+                        step = fmaxf(step, __shfl_xor_sync(0xffffffffu, step, offset));
+                    float updated = fmaxf(maximum[u], step);
+                    float rescale = expf(maximum[u] - updated);
+                    float p = valid_key ? expf(s - updated) : 0.0f;
+                    total[u] = total[u] * rescale + warp_sum(p);
+                    maximum[u] = updated;
+                    acc[u].x *= rescale;
+                    acc[u].y *= rescale;
+                    acc[u].z *= rescale;
+                    acc[u].w *= rescale;
+                    smem_p[warp_row_base + u][lane] = p;
+                }
+            }
+        }
+        __syncthreads();
+        for (int i = tid; i < ATTENTION_ROW_BATCH * dim4; i += 128) {
+            int key = i / dim4, c = i % dim4;
+            float4 vv = (key < n)
+                ? kv_load4(values, ((u64)(base + key) * kv_heads + kv_head) * dim + 4 * c)
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            *(float4 *)&smem_kv[key * TILE_STRIDE + 4 * c] = vv;
+        }
+        __syncthreads();
+
+        if (cta_row_base + warp_row_base < total_rows && active_dim) {
+            for (int j = 0; j < n; j++) {
+                float4 v = *(const float4 *)&smem_kv[j * TILE_STRIDE + 4 * lane];
+                #pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    if (cta_row_base + warp_row_base + u < total_rows) {
+                        float p = smem_p[warp_row_base + u][j];
+                        acc[u].x = fmaf(p, v.x, acc[u].x);
+                        acc[u].y = fmaf(p, v.y, acc[u].y);
+                        acc[u].z = fmaf(p, v.z, acc[u].z);
+                        acc[u].w = fmaf(p, v.w, acc[u].w);
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int u = 0; u < 4; u++) {
+        int r = cta_row_base + warp_row_base + u;
+        if (r < total_rows) {
+            int tok = r / group, head = kv_head * group + (r % group);
+            float *out = partial + (((u64)tok * heads + head) * chunks + index) * (dim + 2);
+            if (active_dim) {
+                out[4 * lane] = acc[u].x;
+                out[4 * lane + 1] = acc[u].y;
+                out[4 * lane + 2] = acc[u].z;
+                out[4 * lane + 3] = acc[u].w;
+            }
+            if (lane == 0) {
+                out[dim] = maximum[u];
+                out[dim + 1] = total[u];
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+attention_tree_prefix_shared(const float *q, const float *keys, const float *values,
+                             float *partial, int dim, int heads, int kv_heads, int tree_len,
+                             int prefix_len) {
+    attention_tree_prefix_shared_impl(q, keys, values, partial, dim, heads, kv_heads, tree_len,
+                                      prefix_len);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+attention_tree_prefix_shared_graph(const float *q, const float *keys, const float *values,
+                                   float *partial, int dim, int heads, int kv_heads,
+                                   int tree_len, const int *control) {
+    attention_tree_prefix_shared_impl(q, keys, values, partial, dim, heads, kv_heads, tree_len,
+                                      control[1]);
+}
+
+#ifdef CUDA_KV_F16
+extern "C" __global__ void __launch_bounds__(128)
+attention_tree_prefix_shared_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
+                                 float *partial, int dim, int heads, int kv_heads, int tree_len,
+                                 int prefix_len) {
+    attention_tree_prefix_shared_impl(q, keys, values, partial, dim, heads, kv_heads, tree_len,
+                                      prefix_len);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+attention_tree_prefix_shared_graph_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
+                                       float *partial, int dim, int heads, int kv_heads,
+                                       int tree_len, const int *control) {
+    attention_tree_prefix_shared_impl(q, keys, values, partial, dim, heads, kv_heads, tree_len,
+                                      control[1]);
+}
+#endif
+
+#ifdef CUDA_KV_Q8
+extern "C" __global__ void __launch_bounds__(128)
+attention_tree_prefix_shared_q8(const float *q, const kv_q8 *keys, const kv_q8 *values,
+                                float *partial, int dim, int heads, int kv_heads, int tree_len,
+                                int prefix_len) {
+    attention_tree_prefix_shared_impl(q, keys, values, partial, dim, heads, kv_heads, tree_len,
+                                      prefix_len);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+attention_tree_prefix_shared_graph_q8(const float *q, const kv_q8 *keys, const kv_q8 *values,
+                                      float *partial, int dim, int heads, int kv_heads,
+                                      int tree_len, const int *control) {
+    attention_tree_prefix_shared_impl(q, keys, values, partial, dim, heads, kv_heads, tree_len,
+                                      control[1]);
+}
+#endif
+
+// Stage 2: Exact online-softmax reduction of Stage 1 shared-prefix splits (0 .. prefix_len)
+// combined with the <= 64 masked tree/chain suffix keys [prefix_len .. prefix_len + tree_len).
+// When tree_mask == nullptr, uses causal chain mask (j <= tok).
+// Grid: (heads, tree_len, 1), Block: 256 threads (8 warps), dim % 4 == 0 && dim <= 128, 0 dynamic SMEM.
+template<typename KV>
+__device__ __forceinline__ void attention_tree_combine_impl(
+    const float *q, const KV *keys, const KV *values, const float *partial, float *output,
+    int dim, int heads, int kv_heads, int chunks, int prefix_len, int tree_len,
+    const unsigned long long *tree_mask) {
+    __shared__ float split_weights[256];
+    __shared__ float suffix_scores[64];
+    __shared__ float suffix_weights[64];
+    __shared__ __align__(16) float reduce[8][ATTENTION_KV_DIM];
+    __shared__ float denominator;
+
+    int head = blockIdx.x, tok = blockIdx.y;
+    int kv_head = head / (heads / kv_heads);
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int chunk = (prefix_len > 0) ? attention_row_chunk(prefix_len, chunks) : ATTENTION_ROW_BATCH;
+    int active = (prefix_len > 0) ? ((prefix_len + chunk - 1) / chunk) : 0;
+
+    unsigned long long mask = (tree_mask != nullptr) ? tree_mask[tok] : 0ULL;
+    bool active_dim = (4 * lane < dim);
+    const float *q_tok = q + ((u64)tok * heads + head) * dim;
+    float4 qv = active_dim ? *(const float4 *)(q_tok + 4 * lane)
+                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float inv_sqrt_d = rsqrtf((float)dim);
+    const float neg_inf = -__int_as_float(0x7f800000);
+
+    for (int j = warp; j < tree_len; j += 8) {
+        bool vis = (tree_mask != nullptr) ? (((mask >> j) & 1ULL) != 0ULL) : (j <= tok);
+        float s = neg_inf;
+        if (vis) {
+            float4 kv = active_dim
+                ? kv_load4(keys, ((u64)(prefix_len + j) * kv_heads + kv_head) * dim + 4 * lane)
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            s = warp_sum(qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w) * inv_sqrt_d;
+        }
+        if (lane == 0) suffix_scores[j] = s;
+    }
+    __syncthreads();
+
+    const float *p_base = partial + (((u64)tok * heads + head) * chunks) * (dim + 2);
+    if (warp == 0) {
+        float maximum = neg_inf;
+        for (int s = lane; s < active; s += 32) {
+            float smax = p_base[(u64)s * (dim + 2) + dim];
+            maximum = fmaxf(maximum, smax);
+        }
+        for (int j = lane; j < tree_len; j += 32) {
+            maximum = fmaxf(maximum, suffix_scores[j]);
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, offset));
+
+        float total = 0.0f;
+        for (int s = lane; s < active; s += 32) {
+            const float *stats = p_base + (u64)s * (dim + 2) + dim;
+            float w = (stats[1] > 0.0f && isfinite(stats[0])) ? expf(stats[0] - maximum) : 0.0f;
+            split_weights[s] = w;
+            total += w * stats[1];
+        }
+        for (int j = lane; j < tree_len; j += 32) {
+            float sc = suffix_scores[j];
+            float w = isfinite(sc) ? expf(sc - maximum) : 0.0f;
+            suffix_weights[j] = w;
+            total += w;
+        }
+        total = warp_sum(total);
+        if (lane == 0) denominator = total;
+    }
+    __syncthreads();
+
+    if (active_dim) {
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int s = warp; s < active; s += 8) {
+            float w = split_weights[s];
+            if (w != 0.0f) {
+                const float *sp = p_base + (u64)s * (dim + 2) + 4 * lane;
+                float2 a = *(const float2 *)sp, b = *(const float2 *)(sp + 2);
+                acc.x = fmaf(w, a.x, acc.x);
+                acc.y = fmaf(w, a.y, acc.y);
+                acc.z = fmaf(w, b.x, acc.z);
+                acc.w = fmaf(w, b.y, acc.w);
+            }
+        }
+        for (int j = warp; j < tree_len; j += 8) {
+            float w = suffix_weights[j];
+            if (w != 0.0f) {
+                float4 vv = kv_load4(values, ((u64)(prefix_len + j) * kv_heads + kv_head) * dim
+                                                 + 4 * lane);
+                acc.x = fmaf(w, vv.x, acc.x);
+                acc.y = fmaf(w, vv.y, acc.y);
+                acc.z = fmaf(w, vv.z, acc.z);
+                acc.w = fmaf(w, vv.w, acc.w);
+            }
+        }
+        *(float4 *)&reduce[warp][4 * lane] = acc;
+    }
+    __syncthreads();
+    if (threadIdx.x < dim) {
+        float val = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; w++) val += reduce[w][threadIdx.x];
+        output[((u64)tok * heads + head) * dim + threadIdx.x] = val / denominator;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+attention_tree_combine(const float *q, const float *keys, const float *values,
+                       const float *partial, float *output, int dim, int heads, int kv_heads,
+                       int chunks, int prefix_len, int tree_len,
+                       const unsigned long long *tree_mask) {
+    attention_tree_combine_impl(q, keys, values, partial, output, dim, heads, kv_heads, chunks,
+                                prefix_len, tree_len, tree_mask);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+attention_tree_combine_graph(const float *q, const float *keys, const float *values,
+                             const float *partial, float *output, int dim, int heads, int kv_heads,
+                             int chunks, const int *control, int tree_len,
+                             const unsigned long long *tree_mask) {
+    attention_tree_combine_impl(q, keys, values, partial, output, dim, heads, kv_heads, chunks,
+                                control[1], tree_len, tree_mask);
+}
+
+#ifdef CUDA_KV_F16
+extern "C" __global__ void __launch_bounds__(256)
+attention_tree_combine_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
+                           const float *partial, float *output, int dim, int heads, int kv_heads,
+                           int chunks, int prefix_len, int tree_len,
+                           const unsigned long long *tree_mask) {
+    attention_tree_combine_impl(q, keys, values, partial, output, dim, heads, kv_heads, chunks,
+                                prefix_len, tree_len, tree_mask);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+attention_tree_combine_graph_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
+                                 const float *partial, float *output, int dim, int heads,
+                                 int kv_heads, int chunks, const int *control, int tree_len,
+                                 const unsigned long long *tree_mask) {
+    attention_tree_combine_impl(q, keys, values, partial, output, dim, heads, kv_heads, chunks,
+                                control[1], tree_len, tree_mask);
+}
+#endif
+
+#ifdef CUDA_KV_Q8
+extern "C" __global__ void __launch_bounds__(256)
+attention_tree_combine_q8(const float *q, const kv_q8 *keys, const kv_q8 *values,
+                          const float *partial, float *output, int dim, int heads, int kv_heads,
+                          int chunks, int prefix_len, int tree_len,
+                          const unsigned long long *tree_mask) {
+    attention_tree_combine_impl(q, keys, values, partial, output, dim, heads, kv_heads, chunks,
+                                prefix_len, tree_len, tree_mask);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+attention_tree_combine_graph_q8(const float *q, const kv_q8 *keys, const kv_q8 *values,
+                                const float *partial, float *output, int dim, int heads,
+                                int kv_heads, int chunks, const int *control, int tree_len,
+                                const unsigned long long *tree_mask) {
+    attention_tree_combine_impl(q, keys, values, partial, output, dim, heads, kv_heads, chunks,
+                                control[1], tree_len, tree_mask);
+}
+#endif
+#endif
+
+#if defined(CUDA_PACKED_DECODE) && (defined(CUDA_KV_F16) || defined(CUDA_KV_Q8))
 __device__ __forceinline__ void kv_copy_async(void *shared, const void *global) {
     unsigned int address = (unsigned int)__cvta_generic_to_shared(shared);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(address), "l"(global));

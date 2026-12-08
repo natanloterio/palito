@@ -23,6 +23,13 @@ pub struct ToolTokens {
     pub eog: Vec<i32>,
     /// Per token: its text is only whitespace.
     pub whitespace: Vec<bool>,
+    /// Per token: its text starts with `{` after any whitespace.
+    pub opens_brace: Vec<bool>,
+}
+
+/// Whether `text` starts with `{` once leading whitespace is skipped.
+pub fn starts_with_brace(text: &[u8]) -> bool {
+    text.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +61,10 @@ pub struct ToolGate {
     started: bool,
     /// Only whitespace so far, so `<think>` can still open the reasoning.
     leading: bool,
+    /// Only whitespace since the reply (or the answer after `</think>`)
+    /// began. A bare `{` here is a call written without `<tool_call>`:
+    /// it would stream as text, so in auto mode it is masked.
+    answer_start: bool,
     /// Whitespace tokens since the last other token.
     gap: u8,
     masked: Vec<f32>,
@@ -78,6 +89,7 @@ impl ToolGate {
             role: TokenRole::Text,
             started: false,
             leading: !prompt_opens_reasoning,
+            answer_start: !prompt_opens_reasoning,
             gap: 0,
             masked: Vec::new(),
         }
@@ -105,6 +117,19 @@ impl ToolGate {
             .unwrap_or(false)
     }
 
+    fn opens_brace(&self, token: i32) -> bool {
+        usize::try_from(token)
+            .ok()
+            .and_then(|index| self.tokens.opens_brace.get(index))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Auto mode at the start of the answer: a call must use `<tool_call>`.
+    fn guards_bare_call(&self) -> bool {
+        self.mode == ToolMode::Auto && self.phase == GatePhase::Free && self.answer_start
+    }
+
     fn gap_allows(&self, token: i32) -> bool {
         self.gap < MAX_GAP_TOKENS && self.is_space(token)
     }
@@ -123,7 +148,7 @@ impl ToolGate {
                     || self.gap_allows(token)
                     || (self.leading && Some(token) == tokens.think_open)
             }
-            GatePhase::Free => true,
+            GatePhase::Free => !(self.guards_bare_call() && self.opens_brace(token)),
             GatePhase::AfterCall => {
                 self.gap_allows(token)
                     || tokens.eog.contains(&token)
@@ -139,7 +164,8 @@ impl ToolGate {
         pick: &mut dyn FnMut(&[f32]) -> Result<i32>,
     ) -> Result<i32> {
         let free = self.mode == ToolMode::Auto
-            && matches!(self.phase, GatePhase::Free | GatePhase::Reasoning);
+            && matches!(self.phase, GatePhase::Free | GatePhase::Reasoning)
+            && !self.guards_bare_call();
         if free {
             return pick(logits);
         }
@@ -167,6 +193,7 @@ impl ToolGate {
             GatePhase::Reasoning => {
                 if Some(token) == self.tokens.think_close {
                     self.phase = GatePhase::Free;
+                    self.answer_start = true;
                 }
             }
             GatePhase::Free | GatePhase::AfterCall => {
@@ -179,6 +206,7 @@ impl ToolGate {
                     self.phase = GatePhase::Reasoning;
                 }
                 self.leading = self.leading && self.is_space(token);
+                self.answer_start = self.answer_start && self.is_space(token);
             }
             GatePhase::Call => {}
         }
@@ -289,6 +317,7 @@ mod tests {
         let whitespace = (0..VOCAB)
             .map(|id| bytes(id).is_some_and(|b| b.iter().all(u8::is_ascii_whitespace)))
             .collect();
+        let opens_brace = (0..VOCAB).map(|id| bytes(id).is_some_and(starts_with_brace)).collect();
         ToolTokens {
             call_open: CALL_OPEN,
             call_close: CALL_CLOSE,
@@ -296,6 +325,7 @@ mod tests {
             think_close: Some(THINK_CLOSE),
             eog: vec![EOG],
             whitespace,
+            opens_brace,
         }
     }
 
@@ -468,6 +498,63 @@ mod tests {
         assert_eq!(gate.phase(), GatePhase::Call);
         assert_eq!(feed(&mut gate, CALL_CLOSE), CALL_CLOSE);
         assert_eq!(gate.phase(), GatePhase::AfterCall);
+    }
+
+    const BRACE: i32 = b'{' as i32;
+
+    #[test]
+    fn auto_masks_a_bare_brace_at_the_start_of_the_reply() {
+        let mut gate = gate(ToolMode::Auto, true);
+        let first = allowed(&gate);
+        assert!(!first.contains(&BRACE));
+        assert!(first.contains(&CALL_OPEN) && first.contains(&WORD) && first.contains(&EOG));
+        feed(&mut gate, NEWLINE);
+        assert!(!allowed(&gate).contains(&BRACE));
+    }
+
+    #[test]
+    fn a_brace_after_text_is_plain_text() {
+        let mut gate = gate(ToolMode::Auto, true);
+        feed(&mut gate, WORD);
+        assert!(allowed(&gate).contains(&BRACE));
+        feed(&mut gate, NEWLINE);
+        assert!(allowed(&gate).contains(&BRACE));
+    }
+
+    #[test]
+    fn the_answer_after_reasoning_cannot_open_with_a_bare_brace() {
+        let mut gate = build(ToolMode::Auto, true, true);
+        assert!(allowed(&gate).contains(&BRACE));
+        feed(&mut gate, BRACE);
+        feed(&mut gate, THINK_CLOSE);
+        feed(&mut gate, NEWLINE);
+        assert!(!allowed(&gate).contains(&BRACE));
+        assert!(allowed(&gate).contains(&CALL_OPEN));
+    }
+
+    #[test]
+    fn forbidden_mode_lets_the_reply_open_with_a_brace() {
+        assert!(allowed(&gate(ToolMode::Forbidden, true)).contains(&BRACE));
+    }
+
+    #[test]
+    fn a_likely_bare_brace_gives_way_to_the_call_token() {
+        let mut gate = gate(ToolMode::Auto, true);
+        let mut logits = [0.0; VOCAB];
+        logits[BRACE as usize] = 10.0;
+        logits[CALL_OPEN as usize] = 9.0;
+        let token = gate.sample(&logits, &mut |masked| Ok(best_allowed(masked).unwrap())).unwrap();
+        assert_eq!(token, CALL_OPEN);
+        assert_eq!(gate.phase(), GatePhase::Call);
+    }
+
+    #[test]
+    fn brace_detection_skips_leading_whitespace() {
+        assert!(starts_with_brace(b"{\""));
+        assert!(starts_with_brace(b" \n{"));
+        assert!(!starts_with_brace(b"x{"));
+        assert!(!starts_with_brace(b"  "));
+        assert!(!starts_with_brace(b""));
     }
 
     #[test]

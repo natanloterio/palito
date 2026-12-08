@@ -8,6 +8,7 @@ use crate::{
     Error, Result,
     plt1::{Codec, Plt1Index, SectionKind, TensorDesc, flags, tensor_flags},
 };
+#[cfg(test)]
 use half::f16;
 use rayon::prelude::*;
 use std::{
@@ -19,8 +20,10 @@ use std::{
 const TILE: usize = 16;
 const CHUNK: usize = 256;
 const HYB_PAIRS_PER_TILE: usize = (TILE * TILE) / 2; // 128 pairs = 256 weights
+#[cfg(test)]
 const HYB_HASH_MULT: u32 = 0x9E37_79B1;
-const TOKEN_TILE: usize = 8;
+const TOKEN_TILE: usize = 64;
+const STACK_PREP_MAX_FLOATS: usize = 16_384;
 
 #[inline(always)]
 pub(crate) const fn hyb_tile_words(pair_bits: u8) -> usize {
@@ -33,81 +36,20 @@ pub(crate) fn fwht256_inplace(chunk: &mut [f32]) {
     super::plt1_simd::fwht256_inplace(chunk.try_into().expect("FWHT-256 expects 256 elements"));
 }
 
-/// Converts a 32-entry `f16x2` (`Q=5`) HYB LUT into `[f32; 64]` at load time.
-pub(crate) fn lut_words_to_f32(words: &[u32]) -> Result<[f32; 64]> {
-    if words.len() != 32 {
-        return Err(Error::Invalid(format!(
+/// Converts a 32-entry `f16x2` (`Q=5`) HYB LUT into `HybQ5Lut` at load time.
+pub(crate) fn lut_words_to_hyb_lut(words: &[u32]) -> Result<super::plt1_simd::HybQ5Lut> {
+    let arr: &[u32; 32] = words.try_into().map_err(|_| {
+        Error::Invalid(format!(
             "PLT1 CPU HYB Q=5 requires 32-entry LUT, got {}",
             words.len()
-        )));
-    }
-    let mut out = [0.0f32; 64];
-    for (i, &w) in words.iter().enumerate() {
-        out[2 * i] = f16::from_bits((w & 0xFFFF) as u16).to_f32();
-        out[2 * i + 1] = f16::from_bits((w >> 16) as u16).to_f32();
-    }
-    Ok(out)
+        ))
+    })?;
+    Ok(super::plt1_simd::HybQ5Lut::from_f16x2_words(arr))
 }
 
-/// Decodes one `state_bits`-bit trellis state into `(w0, w1)` bit-identically
-/// to `hyb_decode_pair_lut` (`Q=5`) in `src/qtip/hyb_matvec.cu`.
-#[inline(always)]
-fn decode_pair_q5(lut_f32: &[f32; 64], state: u32) -> (f32, f32) {
-    let h = state.wrapping_mul(HYB_HASH_MULT);
-    let idx = ((h >> 5) & 31) as usize;
-    let w0 = f32::from_bits(lut_f32[2 * idx].to_bits() ^ ((h & 0x8000) << 16));
-    let w1 = f32::from_bits(lut_f32[2 * idx + 1].to_bits() ^ (h & 0x8000_0000));
-    (w0, w1)
-}
-
-/// Extracts the 4 trellis states for MMA `lane` (`0..32`) from a circular `16x16` tile.
-#[inline(always)]
-fn extract_lane_states(tile: &[u32], lane: usize, pair_bits: u8, state_mask: u32) -> [u32; 4] {
-    match pair_bits {
-        4 => {
-            // 16 words per tile, 16 bits per lane -> 2 words cover all 4 states.
-            let bit = lane * 16;
-            let w0 = (bit >> 5) & 15;
-            let w1 = (w0 + 1) & 15;
-            let shift = bit & 31;
-            let bits0 = ((u64::from(tile[w0]) | (u64::from(tile[w1]) << 32)) >> shift) as u32;
-            [
-                bits0 & state_mask,
-                (bits0 >> 4) & state_mask,
-                (bits0 >> 8) & state_mask,
-                (bits0 >> 12) & state_mask,
-            ]
-        }
-        6 => {
-            // 24 words per tile, 24 bits per lane -> 3 words cover all 4 states.
-            let bit = lane * 24;
-            let w0 = (bit >> 5) % 24;
-            let w1 = if w0 + 1 < 24 { w0 + 1 } else { 0 };
-            let w2 = if w1 + 1 < 24 { w1 + 1 } else { 0 };
-            let shift = bit & 31;
-            let bits0 = ((u64::from(tile[w0]) | (u64::from(tile[w1]) << 32)) >> shift) as u32;
-            let bits1 = ((u64::from(tile[w1]) | (u64::from(tile[w2]) << 32)) >> shift) as u32;
-            [
-                bits0 & state_mask,
-                (bits0 >> 6) & state_mask,
-                (bits0 >> 12) & state_mask,
-                ((bits0 >> 18) | (bits1 << 14)) & state_mask,
-            ]
-        }
-        _ => {
-            let wpt = tile.len();
-            let mut out = [0u32; 4];
-            for (p, dst) in out.iter_mut().enumerate() {
-                let bit = (lane * 4 + p) * pair_bits as usize;
-                let w0 = (bit >> 5) % wpt;
-                let w1 = (w0 + 1) % wpt;
-                let shift = bit & 31;
-                let combined = u64::from(tile[w0]) | (u64::from(tile[w1]) << 32);
-                *dst = ((combined >> shift) as u32) & state_mask;
-            }
-            out
-        }
-    }
+#[cfg(test)]
+pub(crate) fn lut_words_to_f32(words: &[u32]) -> Result<[f32; 64]> {
+    Ok(lut_words_to_hyb_lut(words)?.lut_f32)
 }
 
 /// Folds `ffn_norm * R_1` into an F32 MoE router weight matrix `[n_experts, width]`
@@ -140,6 +82,7 @@ pub struct Plt1CpuTensor {
     pub desc: TensorDesc,
     pub tiles: Vec<u32>,
     pub lut_f32: [f32; 64],
+    pub lut: super::plt1_simd::HybQ5Lut,
     pub row_signs: Vec<f32>,
     pub col_signs: Vec<f32>,
     /// Per-expert scales `[n_experts]` for 3D MoE tensors; `None` for dense 2D tensors.
@@ -278,7 +221,8 @@ impl Plt1CpuRuntime {
                 .chunks_exact(4)
                 .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
                 .collect();
-            let lut_f32 = lut_words_to_f32(&lut_words)?;
+            let lut = lut_words_to_hyb_lut(&lut_words)?;
+            let lut_f32 = lut.lut_f32;
 
             let signs_name = format!("{name}.signs");
             let (row_signs, col_signs) = match read_f32_tensor(file, &signs_name)? {
@@ -298,6 +242,7 @@ impl Plt1CpuRuntime {
                 desc,
                 tiles,
                 lut_f32,
+                lut,
                 row_signs,
                 col_signs,
                 scales,
@@ -374,9 +319,9 @@ impl Plt1CpuRuntime {
     /// Dense HYB Q=5 matvec (`tokens == 1`) or matmul (`tokens > 1`).
     /// `x` has shape `[tokens, cols]`, `y` has shape `[tokens, rows]`.
     pub fn matmul(&self, tensor: &Plt1CpuTensor, x: &[f32], tokens: usize, y: &mut [f32]) {
-        matmul_tiles(
+        matmul_tiles_lut(
             &tensor.tiles,
-            &tensor.lut_f32,
+            &tensor.lut,
             &tensor.row_signs,
             &tensor.col_signs,
             tensor.desc.rows as usize,
@@ -390,6 +335,145 @@ impl Plt1CpuRuntime {
             tokens,
             y,
         );
+    }
+
+    /// Fused `Q + K + V` projections sharing `x` inside a single Rayon scope.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_qkv(
+        &self,
+        q: &Plt1CpuTensor,
+        k: &Plt1CpuTensor,
+        v: &Plt1CpuTensor,
+        x: &[f32],
+        tokens: usize,
+        y_q: &mut [f32],
+        y_k: &mut [f32],
+        y_v: &mut [f32],
+    ) {
+        if tokens == 0 {
+            return;
+        }
+        let cols = q.desc.cols as usize;
+        if q.skip_in && k.skip_in && v.skip_in && k.desc.cols as usize == cols && v.desc.cols as usize == cols {
+            let x_in = &x[..tokens * cols];
+            let sb = self.state_bits;
+            rayon::join(
+                || {
+                    matmul_tiles_prepped(
+                        &q.tiles,
+                        &q.lut,
+                        &q.row_signs,
+                        q.desc.rows as usize,
+                        cols,
+                        q.desc.pair_bits,
+                        sb,
+                        q.desc.scale,
+                        q.skip_out,
+                        x_in,
+                        tokens,
+                        y_q,
+                    );
+                },
+                || {
+                    rayon::join(
+                        || {
+                            matmul_tiles_prepped(
+                                &k.tiles,
+                                &k.lut,
+                                &k.row_signs,
+                                k.desc.rows as usize,
+                                cols,
+                                k.desc.pair_bits,
+                                sb,
+                                k.desc.scale,
+                                k.skip_out,
+                                x_in,
+                                tokens,
+                                y_k,
+                            );
+                        },
+                        || {
+                            matmul_tiles_prepped(
+                                &v.tiles,
+                                &v.lut,
+                                &v.row_signs,
+                                v.desc.rows as usize,
+                                cols,
+                                v.desc.pair_bits,
+                                sb,
+                                v.desc.scale,
+                                v.skip_out,
+                                x_in,
+                                tokens,
+                                y_v,
+                            );
+                        },
+                    );
+                },
+            );
+        } else {
+            self.matmul(q, x, tokens, y_q);
+            self.matmul(k, x, tokens, y_k);
+            self.matmul(v, x, tokens, y_v);
+        }
+    }
+
+    /// Fused dense `gate + up` projections sharing `x` inside a single Rayon scope.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_gate_up(
+        &self,
+        gate: &Plt1CpuTensor,
+        up: &Plt1CpuTensor,
+        x: &[f32],
+        tokens: usize,
+        y_gate: &mut [f32],
+        y_up: &mut [f32],
+    ) {
+        if tokens == 0 {
+            return;
+        }
+        let cols = gate.desc.cols as usize;
+        if gate.skip_in && up.skip_in && up.desc.cols as usize == cols {
+            let x_in = &x[..tokens * cols];
+            let sb = self.state_bits;
+            rayon::join(
+                || {
+                    matmul_tiles_prepped(
+                        &gate.tiles,
+                        &gate.lut,
+                        &gate.row_signs,
+                        gate.desc.rows as usize,
+                        cols,
+                        gate.desc.pair_bits,
+                        sb,
+                        gate.desc.scale,
+                        gate.skip_out,
+                        x_in,
+                        tokens,
+                        y_gate,
+                    );
+                },
+                || {
+                    matmul_tiles_prepped(
+                        &up.tiles,
+                        &up.lut,
+                        &up.row_signs,
+                        up.desc.rows as usize,
+                        cols,
+                        up.desc.pair_bits,
+                        sb,
+                        up.desc.scale,
+                        up.skip_out,
+                        x_in,
+                        tokens,
+                        y_up,
+                    );
+                },
+            );
+        } else {
+            self.matmul(gate, x, tokens, y_gate);
+            self.matmul(up, x, tokens, y_up);
+        }
     }
 
     /// 3D MoE HYB Q=5 matvec/matmul for one `expert` slice.
@@ -411,9 +495,9 @@ impl Plt1CpuRuntime {
             .scales
             .as_ref()
             .map_or(tensor.desc.scale, |s| s[expert]);
-        matmul_tiles(
+        matmul_tiles_lut(
             expert_tiles,
-            &tensor.lut_f32,
+            &tensor.lut,
             &tensor.row_signs,
             &tensor.col_signs,
             rows,
@@ -428,17 +512,95 @@ impl Plt1CpuRuntime {
             y,
         );
     }
+
+    /// Fused 3D MoE `gate + up` projections for one `expert` slice inside a single Rayon scope.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_moe_gate_up(
+        &self,
+        gate: &Plt1CpuTensor,
+        up: &Plt1CpuTensor,
+        expert: usize,
+        x: &[f32],
+        tokens: usize,
+        y_gate: &mut [f32],
+        y_up: &mut [f32],
+    ) {
+        if tokens == 0 {
+            return;
+        }
+        let cols = gate.desc.cols as usize;
+        if gate.skip_in && up.skip_in && up.desc.cols as usize == cols {
+            let g_rows = gate.desc.rows as usize;
+            let u_rows = up.desc.rows as usize;
+            let g_stride = (g_rows / TILE) * (cols / TILE) * hyb_tile_words(gate.desc.pair_bits);
+            let u_stride = (u_rows / TILE) * (cols / TILE) * hyb_tile_words(up.desc.pair_bits);
+            let g_tiles = &gate.tiles[expert * g_stride..(expert + 1) * g_stride];
+            let u_tiles = &up.tiles[expert * u_stride..(expert + 1) * u_stride];
+            let g_scale = gate.scales.as_ref().map_or(gate.desc.scale, |s| s[expert]);
+            let u_scale = up.scales.as_ref().map_or(up.desc.scale, |s| s[expert]);
+            let x_in = &x[..tokens * cols];
+            let sb = self.state_bits;
+            rayon::join(
+                || {
+                    matmul_tiles_prepped(
+                        g_tiles,
+                        &gate.lut,
+                        &gate.row_signs,
+                        g_rows,
+                        cols,
+                        gate.desc.pair_bits,
+                        sb,
+                        g_scale,
+                        gate.skip_out,
+                        x_in,
+                        tokens,
+                        y_gate,
+                    );
+                },
+                || {
+                    matmul_tiles_prepped(
+                        u_tiles,
+                        &up.lut,
+                        &up.row_signs,
+                        u_rows,
+                        cols,
+                        up.desc.pair_bits,
+                        sb,
+                        u_scale,
+                        up.skip_out,
+                        x_in,
+                        tokens,
+                        y_up,
+                    );
+                },
+            );
+        } else {
+            self.matmul_moe_expert(gate, expert, x, tokens, y_gate);
+            self.matmul_moe_expert(up, expert, x, tokens, y_up);
+        }
+    }
 }
 
 pub(crate) fn r1_enter_with_signs(x: &mut [f32], r1_signs: &[f32], cols: usize, tokens: usize) {
     debug_assert_eq!(cols % CHUNK, 0);
     debug_assert_eq!(r1_signs.len(), cols);
-    for tok in x[..tokens * cols].chunks_exact_mut(cols) {
-        for (chunk, signs) in tok.chunks_exact_mut(CHUNK).zip(r1_signs.chunks_exact(CHUNK)) {
-            super::plt1_simd::hyb_r1_enter_chunk(
-                chunk.try_into().unwrap(),
-                signs.try_into().unwrap(),
-            );
+    if tokens >= 4 {
+        x[..tokens * cols].par_chunks_exact_mut(cols).for_each(|tok| {
+            for (chunk, signs) in tok.chunks_exact_mut(CHUNK).zip(r1_signs.chunks_exact(CHUNK)) {
+                super::plt1_simd::hyb_r1_enter_chunk(
+                    chunk.try_into().unwrap(),
+                    signs.try_into().unwrap(),
+                );
+            }
+        });
+    } else {
+        for tok in x[..tokens * cols].chunks_exact_mut(cols) {
+            for (chunk, signs) in tok.chunks_exact_mut(CHUNK).zip(r1_signs.chunks_exact(CHUNK)) {
+                super::plt1_simd::hyb_r1_enter_chunk(
+                    chunk.try_into().unwrap(),
+                    signs.try_into().unwrap(),
+                );
+            }
         }
     }
 }
@@ -446,16 +608,28 @@ pub(crate) fn r1_enter_with_signs(x: &mut [f32], r1_signs: &[f32], cols: usize, 
 pub(crate) fn r1_exit_with_signs(x: &mut [f32], r1_signs: &[f32], cols: usize, tokens: usize) {
     debug_assert_eq!(cols % CHUNK, 0);
     debug_assert_eq!(r1_signs.len(), cols);
-    for tok in x[..tokens * cols].chunks_exact_mut(cols) {
-        for (chunk, signs) in tok.chunks_exact_mut(CHUNK).zip(r1_signs.chunks_exact(CHUNK)) {
-            super::plt1_simd::hyb_r1_exit_chunk(
-                chunk.try_into().unwrap(),
-                signs.try_into().unwrap(),
-            );
+    if tokens >= 4 {
+        x[..tokens * cols].par_chunks_exact_mut(cols).for_each(|tok| {
+            for (chunk, signs) in tok.chunks_exact_mut(CHUNK).zip(r1_signs.chunks_exact(CHUNK)) {
+                super::plt1_simd::hyb_r1_exit_chunk(
+                    chunk.try_into().unwrap(),
+                    signs.try_into().unwrap(),
+                );
+            }
+        });
+    } else {
+        for tok in x[..tokens * cols].chunks_exact_mut(cols) {
+            for (chunk, signs) in tok.chunks_exact_mut(CHUNK).zip(r1_signs.chunks_exact(CHUNK)) {
+                super::plt1_simd::hyb_r1_exit_chunk(
+                    chunk.try_into().unwrap(),
+                    signs.try_into().unwrap(),
+                );
+            }
         }
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn matmul_tiles(
     tiles: &[u32],
@@ -473,190 +647,250 @@ fn matmul_tiles(
     tokens: usize,
     y: &mut [f32],
 ) {
+    let lut = super::plt1_simd::HybQ5Lut::from_f32(lut_f32);
+    matmul_tiles_lut(
+        tiles, &lut, row_signs, col_signs, rows, cols, pair_bits, state_bits, scale, skip_in,
+        skip_out, x, tokens, y,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matmul_tiles_lut(
+    tiles: &[u32],
+    lut: &super::plt1_simd::HybQ5Lut,
+    row_signs: &[f32],
+    col_signs: &[f32],
+    rows: usize,
+    cols: usize,
+    pair_bits: u8,
+    state_bits: u32,
+    scale: f32,
+    skip_in: bool,
+    skip_out: bool,
+    x: &[f32],
+    tokens: usize,
+    y: &mut [f32],
+) {
     if tokens == 0 {
         return;
     }
-    let state_mask = (1u32 << state_bits) - 1;
-    let wpt = hyb_tile_words(pair_bits);
-    let col_tiles = cols / TILE;
-    let block_rows = if skip_out { TILE } else { CHUNK };
-    let groups_per_block = block_rows / TILE;
-
-    // Input preprocessing: apply col_signs + unnormalized FWHT-256 when !skip_in.
-    let x_prep_buf: Vec<f32>;
-    let x_in: &[f32] = if skip_in {
-        &x[..tokens * cols]
-    } else {
-        x_prep_buf = prepare_input(x, col_signs, cols, tokens);
-        &x_prep_buf
-    };
-
-    if tokens == 1 {
-        y[..rows]
-            .par_chunks_exact_mut(block_rows)
-            .enumerate()
-            .for_each(|(rb, out_chunk)| {
-                let row0 = rb * block_rows;
-                let group0 = rb * groups_per_block;
-                for g in 0..groups_per_block {
-                    let group = group0 + g;
-                    let group_tiles = &tiles[group * col_tiles * wpt..(group + 1) * col_tiles * wpt];
-                    let mut acc = [0.0f32; TILE];
-                    for k in 0..col_tiles {
-                        let tile = &group_tiles[k * wpt..(k + 1) * wpt];
-                        let xv: &[f32; TILE] = x_in[k * TILE..(k + 1) * TILE].try_into().unwrap();
-                        super::plt1_simd::hyb_q5_tile_dot_mma(
-                            tile,
-                            lut_f32,
-                            xv,
-                            &mut acc,
-                            state_bits,
-                            u32::from(pair_bits),
-                        );
-                    }
-                    out_chunk[g * TILE..(g + 1) * TILE].copy_from_slice(&acc);
-                }
-                if !skip_out {
-                    fwht256_inplace(out_chunk);
-                    let rs = &row_signs[row0..row0 + CHUNK];
-                    for (v, &s) in out_chunk.iter_mut().zip(rs) {
-                        *v *= s * scale;
-                    }
-                } else {
-                    for v in out_chunk.iter_mut() {
-                        *v *= scale;
-                    }
-                }
-            });
+    if skip_in {
+        matmul_tiles_prepped(
+            tiles,
+            lut,
+            row_signs,
+            rows,
+            cols,
+            pair_bits,
+            state_bits,
+            scale,
+            skip_out,
+            &x[..tokens * cols],
+            tokens,
+            y,
+        );
         return;
     }
 
-    // Multi-token path: process tokens in tiles of up to TOKEN_TILE (8) so each
-    // weight tile is decoded ONCE and reused across all tokens in the tile.
-    let num_row_blocks = rows / block_rows;
+    if tokens == 1 && cols <= STACK_PREP_MAX_FLOATS {
+        let mut x_stack = [0.0f32; STACK_PREP_MAX_FLOATS];
+        prepare_input_into(&mut x_stack[..cols], &x[..cols], col_signs, cols, 1);
+        matmul_tiles_prepped(
+            tiles,
+            lut,
+            row_signs,
+            rows,
+            cols,
+            pair_bits,
+            state_bits,
+            scale,
+            skip_out,
+            &x_stack[..cols],
+            1,
+            y,
+        );
+    } else {
+        let mut x_prep = vec![0.0f32; tokens * cols];
+        prepare_input_into(&mut x_prep, &x[..tokens * cols], col_signs, cols, tokens);
+        matmul_tiles_prepped(
+            tiles,
+            lut,
+            row_signs,
+            rows,
+            cols,
+            pair_bits,
+            state_bits,
+            scale,
+            skip_out,
+            &x_prep,
+            tokens,
+            y,
+        );
+    }
+}
+
+/// Wrapper allowing parallel tasks to write strictly disjoint `[g * TILE .. (g + 1) * TILE]`
+/// column ranges across token rows `[0..n_tok]` without allocating a staging `Vec<f32>`.
+#[derive(Clone, Copy)]
+struct DisjointTokenRowsPtr(*mut f32);
+// SAFETY: Each parallel `group` task accesses exclusively `(t * rows + group * TILE + r)`
+// for `r in 0..TILE`, which is pairwise disjoint across distinct `group` indices.
+unsafe impl Send for DisjointTokenRowsPtr {}
+unsafe impl Sync for DisjointTokenRowsPtr {}
+
+#[allow(clippy::too_many_arguments)]
+fn matmul_tiles_prepped(
+    tiles: &[u32],
+    lut: &super::plt1_simd::HybQ5Lut,
+    row_signs: &[f32],
+    rows: usize,
+    cols: usize,
+    pair_bits: u8,
+    state_bits: u32,
+    scale: f32,
+    skip_out: bool,
+    x_in: &[f32],
+    tokens: usize,
+    y: &mut [f32],
+) {
+    let wpt = hyb_tile_words(pair_bits);
+    let col_tiles = cols / TILE;
+    let pair_bits_u32 = u32::from(pair_bits);
+
+    if tokens == 1 {
+        let group_scale = if skip_out { scale } else { 1.0 };
+        y[..rows]
+            .par_chunks_exact_mut(TILE)
+            .enumerate()
+            .for_each(|(group, out_group)| {
+                let group_tiles = &tiles[group * col_tiles * wpt..(group + 1) * col_tiles * wpt];
+                let out_arr: &mut [f32; TILE] = out_group.try_into().unwrap();
+                super::plt1_simd::hyb_q5_row_group_dot_with_lut(
+                    group_tiles,
+                    lut,
+                    x_in,
+                    out_arr,
+                    col_tiles,
+                    state_bits,
+                    pair_bits_u32,
+                    group_scale,
+                );
+            });
+
+        if !skip_out {
+            for (chunk, rs) in y[..rows]
+                .chunks_exact_mut(CHUNK)
+                .zip(row_signs[..rows].chunks_exact(CHUNK))
+            {
+                super::plt1_simd::hyb_rht_out_chunk_inplace(
+                    chunk.try_into().unwrap(),
+                    rs.try_into().unwrap(),
+                    scale,
+                );
+            }
+        }
+        return;
+    }
+
+    // Multi-token path: tile across up to TOKEN_TILE (64) tokens so each 16x16 weight
+    // tile is decoded ONCE in AVX2+F16C and reused across all tokens in L1D.
+    let num_groups = rows / TILE;
+    assert!(y.len() >= tokens * rows);
     let mut t0 = 0usize;
     while t0 < tokens {
         let n_tok = (tokens - t0).min(TOKEN_TILE);
-        let mut block_outs = vec![0.0f32; num_row_blocks * n_tok * block_rows];
-        block_outs
-            .par_chunks_exact_mut(n_tok * block_rows)
-            .enumerate()
-            .for_each(|(rb, out_blk)| {
-                let row0 = rb * block_rows;
-                let group0 = rb * groups_per_block;
-                let mut acc = [[0.0f32; TILE]; TOKEN_TILE];
-                for g in 0..groups_per_block {
-                    let group = group0 + g;
-                    let group_tiles = &tiles[group * col_tiles * wpt..(group + 1) * col_tiles * wpt];
-                    for a in &mut acc[..n_tok] {
-                        *a = [0.0f32; TILE];
+        let y_slice = &mut y[t0 * rows..(t0 + n_tok) * rows];
+        let y_ptr = DisjointTokenRowsPtr(y_slice.as_mut_ptr());
+
+        (0..num_groups).into_par_iter().for_each(|group| {
+            let group_tiles = &tiles[group * col_tiles * wpt..(group + 1) * col_tiles * wpt];
+            let mut acc = [[0.0f32; TILE]; TOKEN_TILE];
+            super::plt1_simd::hyb_q5_row_group_ntok_with_lut(
+                group_tiles,
+                lut,
+                x_in,
+                t0,
+                n_tok,
+                cols,
+                col_tiles,
+                state_bits,
+                pair_bits_u32,
+                &mut acc[..n_tok],
+            );
+            let col0 = group * TILE;
+            let base_ptr = y_ptr;
+            if skip_out {
+                for (t, acc_t) in acc[..n_tok].iter().enumerate() {
+                    for (r, &v) in acc_t.iter().enumerate() {
+                        // SAFETY: `(t * rows + col0 + r)` is in `0..n_tok * rows` and disjoint per `group`.
+                        unsafe {
+                            *base_ptr.0.add(t * rows + col0 + r) = v * scale;
+                        }
                     }
-                    for k in 0..col_tiles {
-                        let tile = &group_tiles[k * wpt..(k + 1) * wpt];
-                        let col_off = k * TILE;
-                        accumulate_tile_ntok(
-                            tile,
-                            lut_f32,
-                            pair_bits,
-                            state_mask,
-                            x_in,
-                            t0,
-                            n_tok,
-                            cols,
-                            col_off,
-                            &mut acc,
+                }
+            } else {
+                for (t, acc_t) in acc[..n_tok].iter().enumerate() {
+                    // SAFETY: `[t * rows + col0 .. + TILE]` is in `0..n_tok * rows` and disjoint per `group`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            acc_t.as_ptr(),
+                            base_ptr.0.add(t * rows + col0),
+                            TILE,
                         );
                     }
-                    for t in 0..n_tok {
-                        let dst = t * block_rows + g * TILE;
-                        out_blk[dst..dst + TILE].copy_from_slice(&acc[t]);
-                    }
                 }
-                for t in 0..n_tok {
-                    let dst = &mut out_blk[t * block_rows..(t + 1) * block_rows];
-                    if !skip_out {
-                        fwht256_inplace(dst);
-                        let rs = &row_signs[row0..row0 + CHUNK];
-                        for (v, &s) in dst.iter_mut().zip(rs) {
-                            *v *= s * scale;
-                        }
-                    } else {
-                        for v in dst.iter_mut() {
-                            *v *= scale;
-                        }
-                    }
+            }
+        });
+
+        if !skip_out {
+            y_slice.par_chunks_exact_mut(rows).for_each(|tok_y| {
+                for (chunk, rs) in tok_y
+                    .chunks_exact_mut(CHUNK)
+                    .zip(row_signs[..rows].chunks_exact(CHUNK))
+                {
+                    super::plt1_simd::hyb_rht_out_chunk_inplace(
+                        chunk.try_into().unwrap(),
+                        rs.try_into().unwrap(),
+                        scale,
+                    );
                 }
             });
-
-        for (rb, out_blk) in block_outs.chunks_exact(n_tok * block_rows).enumerate() {
-            let row0 = rb * block_rows;
-            for t in 0..n_tok {
-                let src = &out_blk[t * block_rows..(t + 1) * block_rows];
-                let dst = &mut y[(t0 + t) * rows + row0..(t0 + t) * rows + row0 + block_rows];
-                dst.copy_from_slice(src);
-            }
         }
+
         t0 += n_tok;
     }
 }
 
-fn prepare_input(x: &[f32], col_signs: &[f32], cols: usize, tokens: usize) -> Vec<f32> {
-    let mut out = x[..tokens * cols].to_vec();
+fn prepare_input_into(dst: &mut [f32], x: &[f32], col_signs: &[f32], cols: usize, tokens: usize) {
     if tokens == 1 {
-        for (chunk, signs) in out.chunks_exact_mut(CHUNK).zip(col_signs.chunks_exact(CHUNK)) {
-            for (v, &s) in chunk.iter_mut().zip(signs) {
-                *v *= s;
-            }
-            fwht256_inplace(chunk);
+        for ((d_chunk, s_chunk), signs) in dst[..cols]
+            .chunks_exact_mut(CHUNK)
+            .zip(x[..cols].chunks_exact(CHUNK))
+            .zip(col_signs[..cols].chunks_exact(CHUNK))
+        {
+            super::plt1_simd::hyb_rht_in_chunk(
+                d_chunk.try_into().unwrap(),
+                s_chunk.try_into().unwrap(),
+                signs.try_into().unwrap(),
+            );
         }
     } else {
-        out.par_chunks_exact_mut(cols).for_each(|tok| {
-            for (chunk, signs) in tok.chunks_exact_mut(CHUNK).zip(col_signs.chunks_exact(CHUNK)) {
-                for (v, &s) in chunk.iter_mut().zip(signs) {
-                    *v *= s;
+        dst[..tokens * cols]
+            .par_chunks_exact_mut(cols)
+            .zip(x[..tokens * cols].par_chunks_exact(cols))
+            .for_each(|(d_tok, s_tok)| {
+                for ((d_chunk, s_chunk), signs) in d_tok
+                    .chunks_exact_mut(CHUNK)
+                    .zip(s_tok.chunks_exact(CHUNK))
+                    .zip(col_signs[..cols].chunks_exact(CHUNK))
+                {
+                    super::plt1_simd::hyb_rht_in_chunk(
+                        d_chunk.try_into().unwrap(),
+                        s_chunk.try_into().unwrap(),
+                        signs.try_into().unwrap(),
+                    );
                 }
-                fwht256_inplace(chunk);
-            }
-        });
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn accumulate_tile_ntok(
-    tile: &[u32],
-    lut_f32: &[f32; 64],
-    pair_bits: u8,
-    state_mask: u32,
-    x_in: &[f32],
-    t0: usize,
-    n_tok: usize,
-    cols: usize,
-    col_off: usize,
-    acc: &mut [[f32; TILE]; TOKEN_TILE],
-) {
-    for lane in 0..32usize {
-        let group_id = lane >> 2;
-        let tid = lane & 3;
-        let c0 = col_off + 2 * tid;
-        let c1 = c0 + 8;
-
-        let states = extract_lane_states(tile, lane, pair_bits, state_mask);
-        let (a0, a1) = decode_pair_q5(lut_f32, states[0]);
-        let (b0, b1) = decode_pair_q5(lut_f32, states[1]);
-        let (c0w, c1w) = decode_pair_q5(lut_f32, states[2]);
-        let (d0, d1) = decode_pair_q5(lut_f32, states[3]);
-
-        for t in 0..n_tok {
-            let base = (t0 + t) * cols;
-            let x0 = x_in[base + c0];
-            let x1 = x_in[base + c0 + 1];
-            let x2 = x_in[base + c1];
-            let x3 = x_in[base + c1 + 1];
-            acc[t][group_id] += a0 * x0 + a1 * x1 + c0w * x2 + c1w * x3;
-            acc[t][group_id + 8] += b0 * x0 + b1 * x1 + d0 * x2 + d1 * x3;
-        }
+            });
     }
 }
 
@@ -885,7 +1119,7 @@ mod tests {
         let col_signs: Vec<f32> = (0..cols).map(|i| if i % 4 == 0 { -1.0 } else { 1.0 }).collect();
         let scale = 0.04 / 16.0;
 
-        for tokens in [1usize, 4, 9] {
+        for tokens in [1usize, 4, 9, 64, 67] {
             let x: Vec<f32> = (0..tokens * cols)
                 .map(|i| ((i as f32) * 0.11).sin() * 0.8)
                 .collect();
@@ -934,7 +1168,8 @@ mod tests {
         let pair_bits = 4u8;
         let state_bits = 12u32;
         let lut_words = make_test_lut();
-        let lut_f32 = lut_words_to_f32(&lut_words).unwrap();
+        let lut = lut_words_to_hyb_lut(&lut_words).unwrap();
+        let lut_f32 = lut.lut_f32;
         let wpt = hyb_tile_words(pair_bits);
         let expert_stride = (rows / TILE) * (cols / TILE) * wpt;
         let tiles = pseudo_words(n_experts * expert_stride, 0xCAFE_BABE);
@@ -959,6 +1194,7 @@ mod tests {
             },
             tiles: tiles.clone(),
             lut_f32,
+            lut,
             row_signs: row_signs.clone(),
             col_signs: col_signs.clone(),
             scales: Some(scales.clone()),
@@ -1011,7 +1247,117 @@ mod tests {
                 tokens,
             );
             let diff = max_abs_diff(&y, &expected);
-            assert!(diff < 1e-4, "MoE expert {expert}: diff {diff}");
+            assert!(diff < 1e-5, "MoE expert {expert}: diff {diff}");
+        }
+
+        let mut yg = vec![0.0f32; rows];
+        let mut yu = vec![0.0f32; rows];
+        let mut yg_ref = vec![0.0f32; rows];
+        let mut yu_ref = vec![0.0f32; rows];
+        rt.matmul_moe_expert(&tensor, 1, &x[..cols], 1, &mut yg_ref);
+        rt.matmul_moe_expert(&tensor, 2, &x[..cols], 1, &mut yu_ref);
+        // Also test matmul_moe_gate_up on same expert
+        rt.matmul_moe_gate_up(&tensor, &tensor, 2, &x[..cols], 1, &mut yg, &mut yu);
+        assert_eq!(yg, yu_ref);
+        assert_eq!(yu, yu_ref);
+    }
+
+    #[test]
+    fn fused_qkv_and_gate_up_match_separate_matmuls_bit_for_bit() {
+        let cols = 256usize;
+        let pair_bits = 6u8;
+        let state_bits = 10u32;
+        let lut_words = make_test_lut();
+        let lut = lut_words_to_hyb_lut(&lut_words).unwrap();
+        let lut_f32 = lut.lut_f32;
+        let wpt = hyb_tile_words(pair_bits);
+
+        let mk_tensor = |name: &str, rows: usize, seed: u32, skip_in: bool, skip_out: bool| {
+            let tiles = pseudo_words((rows / TILE) * (cols / TILE) * wpt, seed);
+            let row_signs: Vec<f32> = (0..rows).map(|i| if i % 3 == 0 { -1.0 } else { 1.0 }).collect();
+            let col_signs: Vec<f32> = (0..cols).map(|i| if i % 5 == 0 { -1.0 } else { 1.0 }).collect();
+            let mut flags = tensor_flags::MMA_SWIZZLED;
+            if skip_in {
+                flags |= tensor_flags::SKIP_IN_RHT;
+            }
+            if skip_out {
+                flags |= tensor_flags::SKIP_OUT_RHT;
+            }
+            Plt1CpuTensor {
+                desc: TensorDesc {
+                    name: name.into(),
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    codec: Codec::QtipHybQ5,
+                    flags,
+                    pair_bits,
+                    lut_bits: 5,
+                    scale: 0.03125,
+                    teal_thresholds: [0.0; 4],
+                    data_offset: 0,
+                    data_size: (tiles.len() * 4) as u64,
+                    lut_offset: 0,
+                },
+                tiles,
+                lut_f32,
+                lut: lut.clone(),
+                row_signs,
+                col_signs,
+                scales: None,
+                skip_in,
+                skip_out,
+            }
+        };
+
+        let q = mk_tensor("q", 512, 0x1111, true, false);
+        let k = mk_tensor("k", 256, 0x2222, true, false);
+        let v = mk_tensor("v", 256, 0x3333, true, false);
+        let rt = Plt1CpuRuntime {
+            index: Plt1Index {
+                header: crate::plt1::Plt1Header {
+                    version: crate::plt1::PLT1_VERSION,
+                    target_sm: 120,
+                    flags: 0,
+                    num_sections: 0,
+                    section_dir_offset: 64,
+                    n_layers: 0,
+                    d_model: cols as u32,
+                    d_ff: 512,
+                    vocab_size: 0,
+                },
+                sections: Vec::new(),
+                tensors: Vec::new(),
+            },
+            layers: Vec::new(),
+            r1_signs: None,
+            folded_rmsnorm: true,
+            state_bits,
+        };
+
+        for tokens in [1usize, 7, 65] {
+            let x: Vec<f32> = (0..tokens * cols)
+                .map(|i| ((i as f32) * 0.17).cos() * 0.9)
+                .collect();
+            let mut yq_ref = vec![0.0f32; tokens * 512];
+            let mut yk_ref = vec![0.0f32; tokens * 256];
+            let mut yv_ref = vec![0.0f32; tokens * 256];
+            rt.matmul(&q, &x, tokens, &mut yq_ref);
+            rt.matmul(&k, &x, tokens, &mut yk_ref);
+            rt.matmul(&v, &x, tokens, &mut yv_ref);
+
+            let mut yq = vec![0.0f32; tokens * 512];
+            let mut yk = vec![0.0f32; tokens * 256];
+            let mut yv = vec![0.0f32; tokens * 256];
+            rt.matmul_qkv(&q, &k, &v, &x, tokens, &mut yq, &mut yk, &mut yv);
+            assert_eq!(yq, yq_ref);
+            assert_eq!(yk, yk_ref);
+            assert_eq!(yv, yv_ref);
+
+            let mut yg = vec![0.0f32; tokens * 512];
+            let mut yu = vec![0.0f32; tokens * 256];
+            rt.matmul_gate_up(&q, &k, &x, tokens, &mut yg, &mut yu);
+            assert_eq!(yg, yq_ref);
+            assert_eq!(yu, yk_ref);
         }
     }
 }

@@ -6,7 +6,7 @@ use super::{PROMPT_TURN_TOKENS, SOLO_BURST_TOKENS, SlotBackend};
 use crate::{
     Error, GenerationMode, Result,
     engine::{ReplyOutput, RunStats, SlotReply},
-    grammar::LogitConstraint,
+    grammar::{LogitConstraint, MAX_FF_BATCH},
     sampling::Sampler,
 };
 use std::{sync::Arc, time::Instant};
@@ -118,7 +118,12 @@ impl SlotRun {
         // Blocks aligned to position 0, so a restored prefix evaluates the same blocks.
         let end = ((next / turn + 1) * turn).min(self.prompt.len());
         let last = end == self.prompt.len();
-        if last && !self.token_only() {
+        let forced_first = if last && !self.token_only() {
+            self.forced_next()?
+        } else {
+            None
+        };
+        if last && !self.token_only() && forced_first.is_none() {
             backend.evaluate(&self.prompt[next..end], next as u32)?;
         } else {
             backend.evaluate_for_sampling(&self.prompt[next..end], next as u32)?;
@@ -130,6 +135,9 @@ impl SlotRun {
         backend.store_prefix(&self.prompt)?;
         let first = if self.token_only() {
             backend.sample_greedy()?
+        } else if let Some(token) = forced_first {
+            self.sampler.accept(token);
+            token
         } else {
             self.draw(backend)?
         };
@@ -155,12 +163,41 @@ impl SlotRun {
         if self.token_only() {
             backend.evaluate_for_sampling(&[self.last], position)?;
             self.sample_burst(backend, alone)?;
-        } else {
-            backend.evaluate(&[self.last], position)?;
-            let token = self.draw(backend)?;
-            self.deliver(token)?;
+            return self.after_tokens();
         }
+        let batch_cap = MAX_FF_BATCH.min(backend.info().batch_tokens as usize).max(1);
+        let mut pending = Vec::with_capacity(batch_cap + 1);
+        pending.push(self.last);
+        while !self.cancelled
+            && self.generated < self.budget
+            && !self.eog.contains(&self.last)
+            && pending.len() <= batch_cap
+        {
+            let Some(token) = self.forced_next()? else {
+                break;
+            };
+            self.sampler.accept(token);
+            self.deliver(token)?;
+            pending.push(token);
+        }
+        if self.cancelled || self.generated >= self.budget || self.eog.contains(&self.last) {
+            return self.after_tokens();
+        }
+        if pending.len() > batch_cap {
+            backend.evaluate_for_sampling(&pending[..batch_cap], position)?;
+            return self.after_tokens();
+        }
+        backend.evaluate(&pending, position)?;
+        let token = self.draw(backend)?;
+        self.deliver(token)?;
         self.after_tokens()
+    }
+
+    fn forced_next(&mut self) -> Result<Option<i32>> {
+        match &mut self.constraint {
+            Some(constraint) => constraint.forced_next(),
+            None => Ok(None),
+        }
     }
 
     fn sample_burst(&mut self, backend: &mut dyn SlotBackend, alone: bool) -> Result<()> {

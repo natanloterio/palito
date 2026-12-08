@@ -64,6 +64,14 @@ impl LogitConstraint for RoleGate {
         self.role.set(self.gate.last_role());
         Ok(token)
     }
+
+    fn forced_next(&mut self) -> Result<Option<i32>> {
+        let token = self.gate.forced_next()?;
+        if token.is_some() {
+            self.role.set(self.gate.last_role());
+        }
+        Ok(token)
+    }
 }
 
 /// A validated request with tools.

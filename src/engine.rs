@@ -159,6 +159,8 @@ pub struct Completion {
     /// any stop sequence.
     pub text: String,
     pub finish_reason: FinishReason,
+    /// Matched stop sequence when `finish_reason` ended on a stop string.
+    pub stop_sequence: Option<String>,
     pub prompt_tokens: usize,
     /// Prompt tokens whose evaluation was reused from the previous request.
     pub cached_tokens: usize,
@@ -175,7 +177,7 @@ pub struct Engine<B: Backend + ?Sized = dyn Backend> {
     /// End-of-generation token IDs.
     eog: Arc<[i32]>,
     /// None when the model has no chat template (only `complete` works).
-    template: Option<ChatTemplate>,
+    template: Option<Arc<ChatTemplate>>,
     profile: &'static str,
     notices: Vec<String>,
     /// Built on the first JSON-constrained request.
@@ -221,8 +223,14 @@ impl<B: Backend + ?Sized> Engine<B> {
     ) -> Result<Self> {
         let tokenizer_adds_bos = !backend.tokenize("")?.is_empty();
         let template = match chat_template {
-            Some(source) => Some(ChatTemplate::from_model(path, Some(source), tokenizer_adds_bos)?),
-            None => ChatTemplate::from_model(path, None, tokenizer_adds_bos).ok(),
+            Some(source) => Some(Arc::new(ChatTemplate::from_model(
+                path,
+                Some(source),
+                tokenizer_adds_bos,
+            )?)),
+            None => ChatTemplate::from_model(path, None, tokenizer_adds_bos)
+                .ok()
+                .map(Arc::new),
         };
         let executor = Executor::new(backend, config)?;
         executor.detokenize(&[])?;
@@ -270,6 +278,14 @@ impl<B: Backend + ?Sized> Engine<B> {
         self.template.is_some()
     }
 
+    pub fn shared_tokenizer(&self) -> Arc<Tokenizer> {
+        self.tokenizer.clone()
+    }
+
+    pub fn shared_chat_template(&self) -> Option<Arc<ChatTemplate>> {
+        self.template.clone()
+    }
+
     pub fn tokenize(&self, text: &str) -> Result<Vec<i32>> {
         self.executor.tokenize(text)
     }
@@ -311,10 +327,9 @@ impl<B: Backend + ?Sized> Engine<B> {
         if self.json_decoder.is_none() {
             let vocab = self.executor.info().vocab_tokens as usize;
             let executor = &self.executor;
-            let tokenizer = &self.tokenizer;
-            let decoder = JsonDecoder::new(
+            let decoder = JsonDecoder::with_tokenizer(
                 vocab,
-                |id| tokenizer.token_bytes(id),
+                self.tokenizer.clone(),
                 |id| executor.is_eog(id),
             )?;
             self.json_decoder = Some(decoder);

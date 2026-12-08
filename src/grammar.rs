@@ -12,14 +12,21 @@
 //! strings) but each run is at most `MAX_WHITESPACE` characters, so a model
 //! cannot loop on blank lines forever.
 
-use crate::{Error, Result};
+use crate::{Error, Result, tokenizer::Tokenizer};
 use llguidance::{
     JsonCompileOptions, Matcher, ParserFactory,
     api::TopLevelGrammar,
     toktrie::{ApproximateTokEnv, SimpleVob, TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv},
 };
 use serde_json::{Value, json};
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, OnceLock},
+};
+
+/// Maximum consecutive deterministic grammar tokens spliced into one
+/// backend evaluation pass (matches CUDA PLT1's `hyb_small_k_multi` k <= 16).
+pub const MAX_FF_BATCH: usize = 16;
 
 /// Score given to tokens the grammar forbids: finite, so the sampler's
 /// nonfinite-logit check still guards real logits, and `exp` of it is 0.
@@ -134,6 +141,31 @@ impl JsonDecoder {
         bytes: impl Fn(usize) -> Option<&'a [u8]>,
         is_eog: impl Fn(i32) -> bool,
     ) -> Result<Self> {
+        Self::build(vocab_tokens, bytes, is_eog, None)
+    }
+
+    /// Builds a grammar decoder backed by `tokenizer`'s canonical BPE /
+    /// SentencePiece encoding so multi-token deterministic runs can be spliced.
+    pub fn with_tokenizer(
+        vocab_tokens: usize,
+        tokenizer: Arc<Tokenizer>,
+        is_eog: impl Fn(i32) -> bool,
+    ) -> Result<Self> {
+        let tok_ref = tokenizer.clone();
+        Self::build(
+            vocab_tokens,
+            |id| tok_ref.token_bytes(id),
+            is_eog,
+            Some(tokenizer),
+        )
+    }
+
+    fn build<'a>(
+        vocab_tokens: usize,
+        bytes: impl Fn(usize) -> Option<&'a [u8]>,
+        is_eog: impl Fn(i32) -> bool,
+        tokenizer: Option<Arc<Tokenizer>>,
+    ) -> Result<Self> {
         let vocab_size = u32::try_from(vocab_tokens)
             .map_err(|_| invalid("vocabulary too large for grammar masks"))?;
         let eog: Arc<[u32]> = (0..vocab_size).filter(|&id| is_eog(id as i32)).collect();
@@ -146,7 +178,7 @@ impl JsonDecoder {
             .map(|id| word(bytes(id), id, eog.contains(&(id as u32))))
             .collect();
         let trie = TokTrie::from(&TokRxInfo::new(vocab_size, eos), &words);
-        let env: TokEnv = Arc::new(TrieEnv(trie));
+        let env: TokEnv = Arc::new(TrieEnv { trie, tokenizer });
         let mut factory = ParserFactory::new_simple(&env)
             .map_err(|error| Error::Backend(format!("grammar vocabulary: {error}")))?;
         factory.quiet();
@@ -159,6 +191,8 @@ impl JsonDecoder {
             eog: self.eog.clone(),
             mask: SimpleVob::new(),
             masked: Vec::new(),
+            cached_mask: None,
+            ff_queue: VecDeque::new(),
         })
     }
 
@@ -177,6 +211,8 @@ impl JsonDecoder {
             eog: self.eog.clone(),
             mask: SimpleVob::new(),
             masked: Vec::new(),
+            cached_mask: None,
+            ff_queue: VecDeque::new(),
         })
     }
 }
@@ -193,19 +229,44 @@ fn word(bytes: Option<&[u8]>, id: usize, eog: bool) -> Vec<u8> {
     bytes.map(<[u8]>::to_vec).unwrap_or_default()
 }
 
-struct TrieEnv(TokTrie);
+struct TrieEnv {
+    trie: TokTrie,
+    tokenizer: Option<Arc<Tokenizer>>,
+}
 
 impl TokenizerEnv for TrieEnv {
     fn tok_trie(&self) -> &TokTrie {
-        &self.0
+        &self.trie
     }
 
     fn tokenize_bytes(&self, bytes: &[u8]) -> Vec<TokenId> {
-        self.0.greedy_tokenize(bytes)
+        let Some(tokenizer) = &self.tokenizer else {
+            return self.trie.greedy_tokenize(bytes);
+        };
+        let vocab = self.trie.vocab_size() as u32;
+        let tokens = self.trie.tokenize_with_greedy_fallback(bytes, |text| {
+            let mut ids = Vec::new();
+            if tokenizer.encode_fragment(text, &mut ids).is_ok() {
+                ids.into_iter()
+                    .filter_map(|id| u32::try_from(id).ok().filter(|&t| t < vocab))
+                    .collect()
+            } else {
+                self.trie.greedy_tokenize(text.as_bytes())
+            }
+        });
+        if tokens
+            .iter()
+            .all(|&t| !self.trie.is_special_token(t) && self.trie.token_len(t) > 0)
+            && self.trie.decode_raw(&tokens) == bytes
+        {
+            tokens
+        } else {
+            self.trie.greedy_tokenize(bytes)
+        }
     }
 
     fn tokenize_is_canonical(&self) -> bool {
-        false
+        self.tokenizer.is_some()
     }
 }
 
@@ -218,6 +279,12 @@ pub trait LogitConstraint {
         logits: &[f32],
         pick: &mut dyn FnMut(&[f32]) -> Result<i32>,
     ) -> Result<i32>;
+
+    /// When the grammar forces a single deterministic next token regardless of
+    /// model logits, consumes and returns it without needing host logits.
+    fn forced_next(&mut self) -> Result<Option<i32>> {
+        Ok(None)
+    }
 }
 
 impl LogitConstraint for Constraint {
@@ -228,6 +295,10 @@ impl LogitConstraint for Constraint {
     ) -> Result<i32> {
         Constraint::sample(self, logits, |masked| pick(masked))
     }
+
+    fn forced_next(&mut self) -> Result<Option<i32>> {
+        Constraint::forced_next(self)
+    }
 }
 
 /// One request's grammar state.
@@ -237,6 +308,8 @@ pub struct Constraint {
     /// Tokens allowed at the current step.
     mask: SimpleVob,
     masked: Vec<f32>,
+    cached_mask: Option<SimpleVob>,
+    ff_queue: VecDeque<u32>,
 }
 
 impl Constraint {
@@ -247,7 +320,95 @@ impl Constraint {
             eog: self.eog.clone(),
             mask: SimpleVob::new(),
             masked: Vec::new(),
+            cached_mask: None,
+            ff_queue: VecDeque::new(),
         }
+    }
+
+    /// Consumes and returns the next deterministic non-EOG token when the
+    /// grammar allows no other continuation.
+    pub fn forced_next(&mut self) -> Result<Option<i32>> {
+        if let Some(error) = self.matcher.get_error() {
+            return Err(Error::Backend(format!("grammar mask: {error}")));
+        }
+        if self.matcher.is_stopped() {
+            return Ok(None);
+        }
+        if let Some(token) = self.pop_ff_token()? {
+            return Ok(Some(token));
+        }
+        let vob = match self.cached_mask.take() {
+            Some(vob) => vob,
+            None => self.raw_mask()?,
+        };
+        if vob.num_set() == 1
+            && let Some(only) = vob.first_bit_set()
+        {
+            let token = only as u32;
+            if !self.eog.contains(&token) {
+                self.accept_inner(token as i32)?;
+                return Ok(Some(token as i32));
+            }
+        }
+        self.cached_mask = Some(vob);
+        Ok(None)
+    }
+
+    /// Like `forced_next` inside a tool call: also splices `close` once the
+    /// call grammar is stopped and only `close` can end the call.
+    pub(crate) fn forced_call_next(&mut self, close: Option<i32>) -> Result<Option<(i32, bool)>> {
+        if let Some(error) = self.matcher.get_error() {
+            return Err(Error::Backend(format!("grammar mask: {error}")));
+        }
+        if self.matcher.is_stopped() {
+            self.cached_mask = None;
+            self.ff_queue.clear();
+            return Ok(close.map(|c| (c, true)));
+        }
+        if let Some(token) = self.pop_ff_token()? {
+            return Ok(Some((token, false)));
+        }
+        let vob = match self.cached_mask.take() {
+            Some(vob) => vob,
+            None => self.raw_mask()?,
+        };
+        let complete = self.is_complete();
+        if let (true, Some(close_id)) = (complete, close) {
+            let eog_count = self.eog.iter().filter(|&&t| vob.is_allowed(t)).count();
+            if vob.num_set().saturating_sub(eog_count) == 0 {
+                return Ok(Some((close_id, true)));
+            }
+            self.cached_mask = Some(vob);
+            return Ok(None);
+        }
+        if !complete
+            && vob.num_set() == 1
+            && let Some(only) = vob.first_bit_set()
+        {
+            let token = only as u32;
+            if !self.eog.contains(&token) {
+                self.accept_inner(token as i32)?;
+                return Ok(Some((token as i32, false)));
+            }
+        }
+        self.cached_mask = Some(vob);
+        Ok(None)
+    }
+
+    fn pop_ff_token(&mut self) -> Result<Option<i32>> {
+        if self.ff_queue.is_empty() {
+            let ff = self.matcher.compute_ff_tokens();
+            if let Some(error) = self.matcher.get_error() {
+                return Err(Error::Backend(format!("grammar mask: {error}")));
+            }
+            self.ff_queue
+                .extend(ff.into_iter().filter(|t| !self.eog.contains(t)));
+        }
+        let Some(token) = self.ff_queue.pop_front() else {
+            return Ok(None);
+        };
+        self.accept_inner(token as i32)?;
+        Ok(Some(token as i32))
     }
 
     /// Draws the next token with `pick` over `logits` restricted to the grammar,
@@ -329,16 +490,25 @@ impl Constraint {
         }
     }
 
-    fn mask_logits(&mut self, logits: &[f32]) -> Result<()> {
-        self.mask = self
+    fn raw_mask(&mut self) -> Result<SimpleVob> {
+        let mut vob = self
             .matcher
             .compute_mask_or_eos()
             .map_err(|error| Error::Backend(format!("grammar mask: {error}")))?;
-        if self.mask.is_allowed(self.eog[0]) {
+        if vob.is_allowed(self.eog[0]) {
             for &token in self.eog.iter() {
-                self.mask.allow_token(token);
+                vob.allow_token(token);
             }
         }
+        Ok(vob)
+    }
+
+    fn mask_logits(&mut self, logits: &[f32]) -> Result<()> {
+        self.ff_queue.clear();
+        self.mask = match self.cached_mask.take() {
+            Some(vob) => vob,
+            None => self.raw_mask()?,
+        };
         self.masked.clear();
         self.masked.resize(logits.len(), MASKED_LOGIT);
         let mut any = false;
@@ -373,6 +543,12 @@ impl Constraint {
     }
 
     fn accept(&mut self, token: i32) -> Result<()> {
+        self.ff_queue.clear();
+        self.accept_inner(token)
+    }
+
+    fn accept_inner(&mut self, token: i32) -> Result<()> {
+        self.cached_mask = None;
         let token = token as u32;
         if self.eog.contains(&token) {
             return Ok(());

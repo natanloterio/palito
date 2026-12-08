@@ -31,8 +31,12 @@ struct Args {
     prefill: bool,
     /// CUDA matrix profile (f32, f32-tiled, ...).
     #[cfg(feature = "cuda")]
-    #[arg(long, default_value = "f32")]
-    cuda_matmul: palito::cuda::CudaMatmul,
+    #[arg(long)]
+    cuda_matmul: Option<palito::cuda::CudaMatmul>,
+    /// CUDA KV cache precision (auto, f16, q8_0, f32).
+    #[cfg(feature = "cuda")]
+    #[arg(long, visible_alias = "ctk", value_enum, env = "PALITO_KV_CACHE", default_value = "auto")]
+    kv_cache: palito::cuda::KvCacheType,
 }
 
 fn open(args: &Args) -> Result<Box<dyn Backend>> {
@@ -46,14 +50,23 @@ fn open(args: &Args) -> Result<Box<dyn Backend>> {
         return Ok(Box::new(palito::reference::ReferenceBackend::open(&args.model, &config)?));
     }
     #[cfg(feature = "cuda")]
-    return palito::cuda::open_backend(
-        &args.model,
-        &config,
-        palito::cuda::CudaOptions {
-            matmul: args.cuda_matmul,
-            ..Default::default()
-        },
-    );
+    {
+        let is_plt1 = palito::plt1::is_plt1_file(&args.model);
+        let matmul = args.cuda_matmul.unwrap_or(if is_plt1 {
+            palito::cuda::CudaMatmul::Int8Fast
+        } else {
+            palito::cuda::CudaMatmul::F32
+        });
+        return palito::cuda::open_backend(
+            &args.model,
+            &config,
+            palito::cuda::CudaOptions {
+                matmul,
+                kv_cache: args.kv_cache,
+                ..Default::default()
+            },
+        );
+    }
     #[cfg(not(feature = "cuda"))]
     Err(Error::Invalid("built without CUDA; pass --cpu".into()))
 }

@@ -3,7 +3,7 @@
 //! graph. The active slot's state lives in the backend's own fields, so the
 //! numerical code does not know slots exist.
 
-use super::{CudaBackend, CudaMatmul, State, decode, failure, invalid, kv, prefix};
+use super::{CudaBackend, State, decode, failure, invalid, kv, prefix};
 use crate::{Result, slots::SlotBackend};
 use cudarc::driver::CudaStream;
 use std::{mem::swap, sync::Arc};
@@ -25,7 +25,7 @@ pub(super) struct SlotShape {
     pub layers: usize,
     pub kv_elements: usize,
     pub vocabulary: usize,
-    pub matmul: CudaMatmul,
+    pub kv_format: kv::KvFormat,
     pub decode_graph: bool,
     pub prefix_cache: bool,
 }
@@ -46,7 +46,7 @@ pub(super) fn park_slots(
 fn new_slot(stream: &Arc<CudaStream>, shape: &SlotShape) -> Result<ParkedSlot> {
     let buffers = || {
         (0..shape.layers)
-            .map(|_| kv::KvBuffer::zeros(stream, shape.kv_elements, shape.matmul))
+            .map(|_| kv::KvBuffer::zeros(stream, shape.kv_elements, shape.kv_format))
             .collect::<Result<Vec<_>>>()
     };
     Ok(ParkedSlot {

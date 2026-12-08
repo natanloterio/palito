@@ -64,6 +64,9 @@ pub struct EngineOptions {
     /// None: try int8-fast, then f32-tiled, then f32. Some: only this profile.
     #[cfg(feature = "cuda")]
     pub cuda_matmul: Option<crate::cuda::CudaMatmul>,
+    /// CUDA KV cache precision (`Auto`, `F16`, `Q8_0`, `F32`).
+    #[cfg(feature = "cuda")]
+    pub kv_cache: crate::cuda::KvCacheType,
     /// None: on for the tiled profiles, dropped if it cannot be captured.
     #[cfg(feature = "cuda")]
     pub decode_graph: Option<bool>,
@@ -93,6 +96,8 @@ impl Default for EngineOptions {
             kernel_cache_dir: None,
             #[cfg(feature = "cuda")]
             cuda_matmul: None,
+            #[cfg(feature = "cuda")]
+            kv_cache: crate::cuda::KvCacheType::Auto,
             #[cfg(feature = "cuda")]
             decode_graph: None,
             chat_template: None,

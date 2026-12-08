@@ -146,6 +146,7 @@ fn open_cuda_profiles<B: Backend + ?Sized>(
                 .clone()
                 .or_else(default_kernel_cache),
             matmul,
+            kv_cache: options.kv_cache,
             decode_graph: graph,
             fit_context: fit,
             prefix_cache: options.prefix_cache,

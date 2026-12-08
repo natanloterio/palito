@@ -91,9 +91,15 @@ pub(in crate::cuda) fn open(
     options: CudaOptions,
 ) -> Result<Box<dyn Backend>> {
     config.validate()?;
-    if options.matmul != CudaMatmul::F32 || options.decode_graph {
+    if options.matmul != CudaMatmul::F32
+        || options.decode_graph
+        || !matches!(
+            options.kv_cache,
+            crate::cuda::KvCacheType::Auto | crate::cuda::KvCacheType::F32
+        )
+    {
         return Err(invalid(
-            "Qwen3.5 CUDA requires f32 matmul without a decode graph",
+            "Qwen3.5 CUDA requires f32 matmul and f32 KV cache without a decode graph",
         ));
     }
     if !cfg!(target_os = "linux") || config.context_tokens > 65535 {

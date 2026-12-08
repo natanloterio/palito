@@ -121,6 +121,16 @@ pub(crate) struct RuntimeArgs {
                      about 1 off F32 and generated text can differ."
     )]
     cuda_matmul: Option<palito::cuda::CudaMatmul>,
+    /// CUDA KV cache precision: auto, f16, q8_0 (alias q8), or f32 [default: auto].
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        visible_alias = "ctk",
+        value_enum,
+        env = "PALITO_KV_CACHE",
+        help_heading = "CUDA"
+    )]
+    kv_cache: Option<palito::cuda::KvCacheType>,
     /// Captured decode with token-only greedy output (f32: context <= 1024). On by
     /// default for chat with f32-tiled, int8-prefill and int8-fast.
     #[cfg(feature = "cuda")]
@@ -188,6 +198,10 @@ impl RuntimeArgs {
                     || self
                         .cuda_matmul
                         .is_some_and(|m| m != palito::cuda::CudaMatmul::F32)
+                    || (self
+                        .kv_cache
+                        .is_some_and(|k| k != palito::cuda::KvCacheType::Auto)
+                        && std::env::var_os("PALITO_KV_CACHE").is_none())
                     || self.cuda_decode_graph
                     || self.no_cuda_decode_graph
                     || self.no_prefix_cache)
@@ -282,6 +296,7 @@ impl RuntimeArgs {
         } else {
             palito::cuda::CudaMatmul::default()
         });
+        options.kv_cache = self.kv_cache.unwrap_or_default();
         options.decode_graph = self.cuda_decode_graph || (is_plt1 && !self.no_cuda_decode_graph);
         options.fit_context = self.model_context;
         options
@@ -319,6 +334,7 @@ impl RuntimeArgs {
             gpu_memory_limit_bytes: self.gpu_memory_limit_bytes,
             kernel_cache_dir: self.cuda_kernel_cache.clone(),
             cuda_matmul: self.cuda_matmul,
+            kv_cache: self.kv_cache.unwrap_or_default(),
             decode_graph: if self.cuda_decode_graph {
                 Some(true)
             } else if self.no_cuda_decode_graph {
@@ -406,7 +422,11 @@ impl RuntimeArgs {
         self.prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK)
     }
 
-    pub(crate) fn execution(&self, info: &palito::backend::ModelInfo) -> serde_json::Value {
+    pub(crate) fn execution(
+        &self,
+        info: &palito::backend::ModelInfo,
+        backend_kv_precision: Option<&str>,
+    ) -> serde_json::Value {
         if info.backend == "rust-cpu-transformer-reference" {
             return json!({"backend": "cpu-reference", "prefill": "sequential token steps"});
         }
@@ -416,11 +436,18 @@ impl RuntimeArgs {
         match backend {
             LocalBackend::Cuda => {
                 let options = self.cuda_options();
-                let kv_precision = if options.matmul == palito::cuda::CudaMatmul::Int8Fast {
-                    "f16"
-                } else {
-                    "f32"
-                };
+                let kv_precision = backend_kv_precision.unwrap_or(match options.kv_cache {
+                    palito::cuda::KvCacheType::F32 => "f32",
+                    palito::cuda::KvCacheType::F16 => "f16",
+                    palito::cuda::KvCacheType::Q8_0 => "q8_0",
+                    palito::cuda::KvCacheType::Auto => {
+                        if options.matmul == palito::cuda::CudaMatmul::Int8Fast {
+                            "f16"
+                        } else {
+                            "f32"
+                        }
+                    }
+                });
                 return json!({
                     "backend": "cuda", "options": options,
                     "expert_residency": "all weights GPU-resident",

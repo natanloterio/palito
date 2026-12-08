@@ -5,7 +5,8 @@
 //! `greedy_partials`/`greedy_finish` kernels — zero extra CUDA compilation needed.
 
 use super::{
-    CudaBackend, DeviceTensor, attention_chunks, attention_splits, failure, invalid, matvec_grid,
+    CudaBackend, DeviceTensor, attention_chunks, attention_splits, failure, invalid, kv,
+    matvec_grid,
 };
 
 fn vector(n: i32) -> (u32, u32, u32) {
@@ -47,8 +48,8 @@ pub(super) struct Eagle3State {
     post_attention_layernorm: CudaSlice<u8>,
     norm: CudaSlice<u8>,
     // 1-layer EAGLE-3 KV cache
-    keys: CudaSlice<f32>,
-    values: CudaSlice<f32>,
+    keys: kv::KvBuffer,
+    values: kv::KvBuffer,
     // Scratch buffers
     fc_in: CudaSlice<f32>,
     g: CudaSlice<f32>,
@@ -194,8 +195,8 @@ impl CudaBackend {
             hidden_norm,
             post_attention_layernorm,
             norm,
-            keys: alloc(context * kv_width)?,
-            values: alloc(context * kv_width)?,
+            keys: kv::KvBuffer::zeros(&self.stream, context * kv_width, self.kv_format)?,
+            values: kv::KvBuffer::zeros(&self.stream, context * kv_width, self.kv_format)?,
             fc_in: alloc(8 * 3 * width)?,
             g: alloc(8 * width)?,
             g_save0: alloc(width)?,
@@ -373,7 +374,12 @@ impl CudaBackend {
             let theta = e.rope_theta;
             let null_factors = 0u64;
             let mag = 1.0f32;
-            let total_pairs = ((qw / 2 + kw / 2) as u32).div_ceil(256);
+            let k_threads = if self.kv_format == kv::KvFormat::Q8 {
+                kw as u32
+            } else {
+                (kw / 2) as u32
+            };
+            let total_pairs = (((qw / 2) as u32).div_ceil(32) * 32 + k_threads).div_ceil(256);
             let fused_rk = self.functions["rotary_factored_cache_kv_batch"].clone();
             {
                 let mut b = self.stream.launch_builder(&fused_rk);
@@ -1145,7 +1151,12 @@ impl CudaBackend {
             let theta = e.rope_theta;
             let null_factors = 0u64;
             let mag = 1.0f32;
-            let total_pairs = ((qw / 2 + kw / 2) as u32).div_ceil(256);
+            let k_threads = if self.kv_format == kv::KvFormat::Q8 {
+                kw as u32
+            } else {
+                (kw / 2) as u32
+            };
+            let total_pairs = (((qw / 2) as u32).div_ceil(32) * 32 + k_threads).div_ceil(256);
             let fused_rk = self.functions["rotary_factored_cache_kv_batch"].clone();
             {
                 let mut b = self.stream.launch_builder(&fused_rk);

@@ -685,7 +685,7 @@ impl CudaBackend {
                 && position_embedding.is_none()
                 && embedding_norm.is_none()
                 && s.rotary_dim == s.dim
-                && self.weights.rope_factors.is_some();
+                && (self.weights.rope_factors.is_some() || self.kv_format == kv::KvFormat::Q8);
             let fused_qwen_head_rope_kv = tree.is_none()
                 && self.diagnostic.is_none()
                 && !olmo2
@@ -699,13 +699,59 @@ impl CudaBackend {
                 && self.weights.rope_factors.is_none()
                 && self.functions.contains_key("qkv_head_norm_rope_cache_batch");
             if fused_rope_kv {
-                let factors = self.weights.rope_factors.as_ref().unwrap();
-                let total_pairs = ((qw / 2 + kw / 2) as u32).div_ceil(256);
+                let k_threads = if self.kv_format == kv::KvFormat::Q8 {
+                    kw as u32
+                } else {
+                    (kw / 2) as u32
+                };
+                let total_pairs = (((qw / 2) as u32).div_ceil(32) * 32 + k_threads).div_ceil(256);
+                let null_factors = 0u64;
+                let unit_mag = 1.0f32;
                 if device_pos {
                     let control = &self.verify_control;
+                    if let Some(factors) = &self.weights.rope_factors {
+                        launch!(
+                            self,
+                            "rotary_factored_cache_kv_batch_graph",
+                            (total_pairs, n as u32, 1),
+                            &mut self.work.q,
+                            &qw,
+                            &mut self.work.k,
+                            &self.work.v,
+                            &mut self.keys[index],
+                            &mut self.values[index],
+                            &kw,
+                            &dim,
+                            control,
+                            &rope_base,
+                            &neox,
+                            &factors.bytes,
+                            &s.rope_attn_factor
+                        );
+                    } else {
+                        launch!(
+                            self,
+                            "rotary_factored_cache_kv_batch_graph",
+                            (total_pairs, n as u32, 1),
+                            &mut self.work.q,
+                            &qw,
+                            &mut self.work.k,
+                            &self.work.v,
+                            &mut self.keys[index],
+                            &mut self.values[index],
+                            &kw,
+                            &dim,
+                            control,
+                            &rope_base,
+                            &neox,
+                            &null_factors,
+                            &unit_mag
+                        );
+                    }
+                } else if let Some(factors) = &self.weights.rope_factors {
                     launch!(
                         self,
-                        "rotary_factored_cache_kv_batch_graph",
+                        "rotary_factored_cache_kv_batch",
                         (total_pairs, n as u32, 1),
                         &mut self.work.q,
                         &qw,
@@ -715,7 +761,7 @@ impl CudaBackend {
                         &mut self.values[index],
                         &kw,
                         &dim,
-                        control,
+                        &pos,
                         &rope_base,
                         &neox,
                         &factors.bytes,
@@ -737,8 +783,8 @@ impl CudaBackend {
                         &pos,
                         &rope_base,
                         &neox,
-                        &factors.bytes,
-                        &s.rope_attn_factor
+                        &null_factors,
+                        &unit_mag
                     );
                 }
             } else if fused_qwen_head_rope_kv {
@@ -949,7 +995,7 @@ impl CudaBackend {
                 // or under int8-fast; keep per-token attention_split_group_batch at short
                 // context in f32-tiled for bit-exact B=1 vs B=2..16 parity.
                 let use_shared_kv = tree.is_none()
-                    && (self.matmul.kv_f16() || position >= 512);
+                    && (self.kv_format.is_sub_f32() || position >= 512);
                 if use_shared_kv {
                     let tok_tiles = (n as u32).div_ceil(8);
                     if device_pos {
@@ -1167,7 +1213,10 @@ impl CudaBackend {
                 );
             } else if let (Some(halves), true) = (
                 self.work.attention_half.as_mut(),
-                self.matmul == CudaMatmul::Int8Prefill && dim == 128 && heads == 8 * kv_heads,
+                self.matmul == CudaMatmul::Int8Prefill
+                    && self.kv_format == kv::KvFormat::F32
+                    && dim == 128
+                    && heads == 8 * kv_heads,
             ) {
                 // int8-prefill: split K/V into FP16 hi/lo planes once per layer, then
                 // FP16 tensor-core attention, 16 tokens x 8 heads per block.
@@ -1205,23 +1254,27 @@ impl CudaBackend {
                 && heads % kv_heads == 0
                 && heads / kv_heads <= 8
             {
+                let mma_fast = self.matmul == CudaMatmul::Int8Fast && self.kv_format.is_sub_f32();
                 if dim == 128 {
-                    let (name, grid_y, threads) = if self.matmul.kv_f16() && heads == 8 * kv_heads {
-                        // int8-fast: single FP16 attention straight from the FP16 K/V
+                    let (name, grid_y, threads) = if mma_fast && heads == 8 * kv_heads {
+                        // int8-fast: single FP16 attention straight from the FP16 / Q8_0 K/V
                         // cache, 16 tokens x 8 heads per block; 8 tokens while that leaves
                         // fewer than ATTENTION_FAST_BLOCKS blocks.
                         if kv_heads as u32 * (n as u32).div_ceil(16) >= ATTENTION_FAST_BLOCKS {
-                            ("attention_prefill_mma_fast_f16", (n as u32).div_ceil(16), 256)
+                            ("attention_prefill_mma_fast", (n as u32).div_ceil(16), 256)
                         } else {
-                            ("attention_prefill_mma_fast4_f16", (n as u32).div_ceil(8), 128)
+                            ("attention_prefill_mma_fast4", (n as u32).div_ceil(8), 128)
                         }
-                    } else if self.matmul.kv_f16() && heads == 4 * kv_heads {
+                    } else if mma_fast && heads == 4 * kv_heads {
                         // GQA group 4, head_dim 128 (Llama 3.1 8B, Qwen 3 8B): 32 tokens/block on FP16 tensor cores.
-                        ("attention_prefill_mma_fast_g4d128_f16", (n as u32).div_ceil(32), 256)
-                    } else if self.matmul.kv_f16() && heads == kv_heads {
+                        ("attention_prefill_mma_fast_g4d128", (n as u32).div_ceil(32), 256)
+                    } else if mma_fast && heads == kv_heads {
                         // MHA (heads == kv_heads): 64 tokens per block on FP16 tensor cores.
-                        ("attention_prefill_mma_fast_mha_f16", (n as u32).div_ceil(64), 128)
-                    } else if self.matmul.tensor_prefill() && heads == 8 * kv_heads {
+                        ("attention_prefill_mma_fast_mha", (n as u32).div_ceil(64), 128)
+                    } else if self.matmul.tensor_prefill()
+                        && self.kv_format == kv::KvFormat::F32
+                        && heads == 8 * kv_heads
+                    {
                         ("attention_prefill_mma", (n as u32).div_ceil(8), 128)
                     } else {
                         ("attention_prefill_flash4", (n as u32).div_ceil(4), 512)
@@ -1239,11 +1292,11 @@ impl CudaBackend {
                         &n,
                         &count
                     );
-                } else if self.matmul.kv_f16() && dim == 64 && heads == 4 * kv_heads {
+                } else if mma_fast && dim == 64 && heads == 4 * kv_heads {
                     // int8-fast GQA group 4, head_dim 64: 16 tokens x 4 heads per block.
                     launch!(
                         self,
-                        "attention_prefill_mma_fast_g4d64_f16",
+                        "attention_prefill_mma_fast_g4d64",
                         (kv_heads as u32, (n as u32).div_ceil(16), 1); 128,
                         &self.work.q,
                         &self.keys[index],
@@ -1254,10 +1307,10 @@ impl CudaBackend {
                         &n,
                         &count
                     );
-                } else if self.matmul.kv_f16() && dim == 96 && heads == kv_heads {
+                } else if mma_fast && dim == 96 && heads == kv_heads {
                     launch!(
                         self,
-                        "attention_prefill_mma_fast_mha96_f16",
+                        "attention_prefill_mma_fast_mha96",
                         (kv_heads as u32, (n as u32).div_ceil(64), 1); 128,
                         &self.work.q,
                         &self.keys[index],

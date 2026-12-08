@@ -432,6 +432,7 @@ fn execute() -> Result<()> {
             let start = Instant::now();
             let backend = model.open()?;
             let load_ns = start.elapsed().as_nanos();
+            let kv_precision = backend.kv_precision();
             let input = model.input(backend.as_ref())?;
             let mut executor = Executor::new(backend, config.clone())?;
             for _ in 0..warmups {
@@ -450,7 +451,7 @@ fn execute() -> Result<()> {
                 serde_json::to_string(&json!({
                     "schema_version": 1, "runner": "rust-independent",
                     "load_ns": load_ns, "model": executor.info(), "config": config,
-                    "execution": model.execution(executor.info()),
+                    "execution": model.execution(executor.info(), kv_precision),
                     "memory": executor.memory_usage(),
                     "expanded_weight_bytes": model.f32_weights.then_some(executor.info().parameters * 4),
                     "prompt_tokens": input.len(), "prompt_token_ids": input, "samples": samples,

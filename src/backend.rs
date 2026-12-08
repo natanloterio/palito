@@ -104,6 +104,9 @@ pub trait Backend {
     fn speculation_stats(&self) -> Option<SpeculationStats> {
         None
     }
+    fn kv_precision(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 impl<B: Backend + ?Sized> Backend for Box<B> {
@@ -156,6 +159,9 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
     }
     fn speculation_stats(&self) -> Option<SpeculationStats> {
         (**self).speculation_stats()
+    }
+    fn kv_precision(&self) -> Option<&'static str> {
+        (**self).kv_precision()
     }
 }
 

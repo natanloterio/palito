@@ -214,14 +214,40 @@ pub(crate) fn rotary_with_factors(
     factors: Option<&[f32]>,
     magnitude: f32,
 ) {
+    if vector.is_empty() || head_dim == 0 {
+        return;
+    }
+    let pairs = head_dim / 2;
+    if vector.len() > head_dim && pairs <= 256 {
+        let mut table = [(0.0f32, 0.0f32); 256];
+        for (pair, slot) in table[..pairs].iter_mut().enumerate() {
+            let angle = position as f32 * base.powf(-((2 * pair) as f32) / head_dim as f32);
+            let angle = factors.map_or(angle, |factors| angle / factors[pair]);
+            let (sin, cos) = angle.sin_cos();
+            *slot = (sin * magnitude, cos * magnitude);
+        }
+        for head in vector.chunks_exact_mut(head_dim) {
+            for (pair, &(sin, cos)) in table[..pairs].iter().enumerate() {
+                let (a, b) = if neox {
+                    (pair, pair + pairs)
+                } else {
+                    (2 * pair, 2 * pair + 1)
+                };
+                let (x, y) = (head[a], head[b]);
+                head[a] = x * cos - y * sin;
+                head[b] = x * sin + y * cos;
+            }
+        }
+        return;
+    }
     for head in vector.chunks_exact_mut(head_dim) {
-        for pair in 0..head_dim / 2 {
+        for pair in 0..pairs {
             let angle = position as f32 * base.powf(-((2 * pair) as f32) / head_dim as f32);
             let angle = factors.map_or(angle, |factors| angle / factors[pair]);
             let (sin, cos) = angle.sin_cos();
             let (sin, cos) = (sin * magnitude, cos * magnitude);
             let (a, b) = if neox {
-                (pair, pair + head_dim / 2)
+                (pair, pair + pairs)
             } else {
                 (2 * pair, 2 * pair + 1)
             };
@@ -329,8 +355,8 @@ pub(crate) fn attend_with_divisor(
     }
 }
 
-/// Whether the fast packed CPU path can run this model. Other layouts (MoE,
-/// affine FFN, recurrent/hybrid) use the reference backend.
+/// Whether the fast packed CPU path can run this model. Other layouts (affine
+/// FFN, recurrent/hybrid) use the reference backend.
 pub fn has_fast_path(path: &Path) -> Result<bool> {
     if crate::plt1::is_plt1_file(path) {
         return Ok(true);
@@ -340,12 +366,16 @@ pub fn has_fast_path(path: &Path) -> Result<bool> {
         Some(crate::gguf::Value::Text(arch)) => arch.as_str(),
         _ => return Ok(false),
     };
+    let has_experts = metadata.contains_key(&format!("{arch}.expert_count"));
     let dense_gated = matches!(
         arch,
         "llama" | "qwen2" | "qwen3" | "phi3" | "olmo2" | "gemma2" | "gemma3"
-    );
-    let has_experts = metadata.contains_key(&format!("{arch}.expert_count"));
-    Ok(dense_gated && !has_experts)
+    ) && !has_experts;
+    let moe_gated = matches!(arch, "qwen3moe" | "olmoe")
+        && has_experts
+        && !metadata.contains_key(&format!("{arch}.expert_shared_count"))
+        && !metadata.contains_key("olmoe.expert_weights_scale");
+    Ok(dense_gated || moe_gated)
 }
 
 impl CpuBackend {
@@ -384,8 +414,7 @@ impl CpuBackend {
         } else {
             None
         };
-        if (!is_plt1 && weights.spec.experts > 0)
-            || weights.position_embedding.is_some()
+        if weights.position_embedding.is_some()
             || weights.embedding_norm.is_some()
             || weights.output_norm_bias.is_some()
             || weights.spec.rotary_dim != weights.spec.dim
@@ -646,10 +675,14 @@ impl CpuBackend {
                 &w.state[..count * width]
             } else {
                 let attn_norm = layer.attention_norm.as_ref().unwrap();
-                w.normalized[..count * width]
-                    .par_chunks_mut(width)
-                    .zip(w.state[..count * width].par_chunks(width))
-                    .for_each(|(output, input)| norm(input, attn_norm, self.epsilon, output));
+                if count == 1 {
+                    norm(&w.state[..width], attn_norm, self.epsilon, &mut w.normalized[..width]);
+                } else {
+                    w.normalized[..count * width]
+                        .par_chunks_mut(width)
+                        .zip(w.state[..count * width].par_chunks(width))
+                        .for_each(|(output, input)| norm(input, attn_norm, self.epsilon, output));
+                }
                 &w.normalized[..count * width]
             };
             if let Some(plt1) = plt1 {
@@ -665,23 +698,15 @@ impl CpuBackend {
                     &mut w.value[..count * kv_width],
                 );
             } else {
-                layer.query.multiply(
+                Tensor::multiply_qkv(
+                    &layer.query,
+                    &layer.key,
+                    &layer.value,
                     attn_input,
                     count,
                     &mut w.query[..count * q_width],
-                    &mut w.columns,
-                );
-                layer.key.multiply(
-                    attn_input,
-                    count,
                     &mut w.key[..count * kv_width],
-                    &mut w.columns,
-                );
-                layer.value.multiply(
-                    attn_input,
-                    count,
                     &mut w.value[..count * kv_width],
-                    &mut w.columns,
                 );
             }
             if let Some([qb, kb, vb]) = &layer.qkv_bias {
@@ -706,78 +731,186 @@ impl CpuBackend {
                     }
                 }
             }
-            for time in 0..count {
-                let position = self.position + time;
-                let query = &mut w.query[time * q_width..(time + 1) * q_width];
-                let key = &mut w.key[time * kv_width..(time + 1) * kv_width];
-                if let Some(qn) = &layer.q_norm {
-                    let nw = if olmo2 { q_width } else { self.head_dim };
-                    let mut tmp = vec![0.0; nw];
-                    for chunk in query.chunks_exact_mut(nw) {
-                        norm(chunk, qn, self.epsilon, &mut tmp);
-                        chunk.copy_from_slice(&tmp);
+            let head_dim = self.head_dim;
+            let epsilon = self.epsilon;
+            let neox = self.neox;
+            let rope_attn_factor = self.rope_attn_factor;
+            let base_pos = self.position;
+            let q_norm_ref = layer.q_norm.as_ref();
+            let k_norm_ref = layer.k_norm.as_ref();
+            if count >= 4 {
+                w.query[..count * q_width]
+                    .par_chunks_mut(q_width)
+                    .zip(w.key[..count * kv_width].par_chunks_mut(kv_width))
+                    .enumerate()
+                    .for_each(|(time, (query, key))| {
+                        let position = base_pos + time;
+                        if let Some(qn) = q_norm_ref {
+                            let nw = if olmo2 || olmoe { q_width } else { head_dim };
+                            let mut tmp = vec![0.0; nw];
+                            for chunk in query.chunks_exact_mut(nw) {
+                                norm(chunk, qn, epsilon, &mut tmp);
+                                chunk.copy_from_slice(&tmp);
+                            }
+                        }
+                        if let Some(kn) = k_norm_ref {
+                            let nw = if olmo2 || olmoe { kv_width } else { head_dim };
+                            let mut tmp = vec![0.0; nw];
+                            for chunk in key.chunks_exact_mut(nw) {
+                                norm(chunk, kn, epsilon, &mut tmp);
+                                chunk.copy_from_slice(&tmp);
+                            }
+                        }
+                        rotary_with_factors(
+                            key,
+                            head_dim,
+                            position,
+                            rope_base,
+                            neox,
+                            factors,
+                            rope_attn_factor,
+                        );
+                        rotary_with_factors(
+                            query,
+                            head_dim,
+                            position,
+                            rope_base,
+                            neox,
+                            factors,
+                            rope_attn_factor,
+                        );
+                    });
+                layer.keys[base_pos * kv_width..(base_pos + count) * kv_width]
+                    .copy_from_slice(&w.key[..count * kv_width]);
+                layer.values[base_pos * kv_width..(base_pos + count) * kv_width]
+                    .copy_from_slice(&w.value[..count * kv_width]);
+            } else {
+                for time in 0..count {
+                    let position = base_pos + time;
+                    let query = &mut w.query[time * q_width..(time + 1) * q_width];
+                    let key = &mut w.key[time * kv_width..(time + 1) * kv_width];
+                    if let Some(qn) = q_norm_ref {
+                        let nw = if olmo2 || olmoe { q_width } else { head_dim };
+                        let mut tmp = vec![0.0; nw];
+                        for chunk in query.chunks_exact_mut(nw) {
+                            norm(chunk, qn, epsilon, &mut tmp);
+                            chunk.copy_from_slice(&tmp);
+                        }
                     }
-                }
-                if let Some(kn) = &layer.k_norm {
-                    let nw = if olmo2 { kv_width } else { self.head_dim };
-                    let mut tmp = vec![0.0; nw];
-                    for chunk in key.chunks_exact_mut(nw) {
-                        norm(chunk, kn, self.epsilon, &mut tmp);
-                        chunk.copy_from_slice(&tmp);
+                    if let Some(kn) = k_norm_ref {
+                        let nw = if olmo2 || olmoe { kv_width } else { head_dim };
+                        let mut tmp = vec![0.0; nw];
+                        for chunk in key.chunks_exact_mut(nw) {
+                            norm(chunk, kn, epsilon, &mut tmp);
+                            chunk.copy_from_slice(&tmp);
+                        }
                     }
+                    rotary_with_factors(
+                        key,
+                        head_dim,
+                        position,
+                        rope_base,
+                        neox,
+                        factors,
+                        rope_attn_factor,
+                    );
+                    rotary_with_factors(
+                        query,
+                        head_dim,
+                        position,
+                        rope_base,
+                        neox,
+                        factors,
+                        rope_attn_factor,
+                    );
+                    layer.keys[position * kv_width..(position + 1) * kv_width].copy_from_slice(key);
+                    layer.values[position * kv_width..(position + 1) * kv_width]
+                        .copy_from_slice(&w.value[time * kv_width..(time + 1) * kv_width]);
                 }
-                rotary_with_factors(
-                    key,
-                    self.head_dim,
-                    position,
-                    rope_base,
-                    self.neox,
-                    factors,
-                    self.rope_attn_factor,
-                );
-                rotary_with_factors(
-                    query,
-                    self.head_dim,
-                    position,
-                    rope_base,
-                    self.neox,
-                    factors,
-                    self.rope_attn_factor,
-                );
-                layer.keys[position * kv_width..(position + 1) * kv_width].copy_from_slice(key);
-                layer.values[position * kv_width..(position + 1) * kv_width]
-                    .copy_from_slice(&w.value[time * kv_width..(time + 1) * kv_width]);
             }
-            for time in 0..count {
-                let total = self.position + time + 1;
-                let (start, divisor, softcap) = if let Some((window, _, scale, softcap)) = gemma_attn
-                {
-                    let start = if window > 0 && total > window {
-                        total - window
-                    } else {
-                        0
-                    };
-                    for v in &mut w.query[time * q_width..(time + 1) * q_width] {
+            if count > 1 {
+                if let Some((_, _, scale, _)) = gemma_attn {
+                    for v in &mut w.query[..count * q_width] {
                         *v *= scale;
                     }
-                    (start, 1.0, softcap)
-                } else {
-                    (0, (self.head_dim as f32).sqrt(), 0.0)
-                };
-                attend_with_divisor(
-                    &w.query[time * q_width..(time + 1) * q_width],
-                    &layer.keys[start * kv_width..],
-                    &layer.values[start * kv_width..],
-                    self.heads,
-                    self.kv_heads,
-                    self.head_dim,
-                    total - start,
-                    divisor,
-                    softcap,
-                    0.0,
-                    &mut w.attention[time * q_width..(time + 1) * q_width],
-                    &mut w.scores,
-                );
+                }
+                let heads = self.heads;
+                let kv_heads = self.kv_heads;
+                let keys_ref = &layer.keys;
+                let values_ref = &layer.values;
+                w.attention[..count * q_width]
+                    .par_chunks_mut(q_width)
+                    .zip(w.query[..count * q_width].par_chunks(q_width))
+                    .enumerate()
+                    .for_each(|(time, (attn_out, q_tok))| {
+                        let total = base_pos + time + 1;
+                        let (start, divisor, softcap) =
+                            if let Some((window, _, _, softcap)) = gemma_attn {
+                                let start = if window > 0 && total > window {
+                                    total - window
+                                } else {
+                                    0
+                                };
+                                (start, 1.0, softcap)
+                            } else {
+                                (0, (head_dim as f32).sqrt(), 0.0)
+                            };
+                        let span = total - start;
+                        let mut stack_scores = [0.0f32; 2048];
+                        let mut heap_scores;
+                        let scores_buf: &mut [f32] = if span <= stack_scores.len() {
+                            &mut stack_scores[..span]
+                        } else {
+                            heap_scores = vec![0.0f32; span];
+                            &mut heap_scores
+                        };
+                        attend_with_divisor(
+                            q_tok,
+                            &keys_ref[start * kv_width..],
+                            &values_ref[start * kv_width..],
+                            heads,
+                            kv_heads,
+                            head_dim,
+                            span,
+                            divisor,
+                            softcap,
+                            0.0,
+                            attn_out,
+                            scores_buf,
+                        );
+                    });
+            } else {
+                for time in 0..count {
+                    let total = base_pos + time + 1;
+                    let (start, divisor, softcap) =
+                        if let Some((window, _, scale, softcap)) = gemma_attn {
+                            let start = if window > 0 && total > window {
+                                total - window
+                            } else {
+                                0
+                            };
+                            for v in &mut w.query[time * q_width..(time + 1) * q_width] {
+                                *v *= scale;
+                            }
+                            (start, 1.0, softcap)
+                        } else {
+                            (0, (head_dim as f32).sqrt(), 0.0)
+                        };
+                    attend_with_divisor(
+                        &w.query[time * q_width..(time + 1) * q_width],
+                        &layer.keys[start * kv_width..],
+                        &layer.values[start * kv_width..],
+                        self.heads,
+                        self.kv_heads,
+                        head_dim,
+                        total - start,
+                        divisor,
+                        softcap,
+                        0.0,
+                        &mut w.attention[time * q_width..(time + 1) * q_width],
+                        &mut w.scores,
+                    );
+                }
             }
             if let Some(plt1) = plt1 {
                 let pl = &plt1.layers[layer_idx];
@@ -788,27 +921,44 @@ impl CpuBackend {
                     &mut w.projected[..count * width],
                 );
             } else {
-                layer.attention_output.multiply(
+                layer.attention_output.multiply_direct(
                     &w.attention[..count * q_width],
                     count,
                     &mut w.projected[..count * width],
-                    &mut w.columns,
                 );
             }
             if let Some([post_attn, _]) = &layer.post_norms {
-                w.normalized[..count * width]
-                    .par_chunks_mut(width)
-                    .zip(w.projected[..count * width].par_chunks(width))
-                    .for_each(|(output, input)| norm(input, post_attn, self.epsilon, output));
+                if count == 1 {
+                    norm(
+                        &w.projected[..width],
+                        post_attn,
+                        self.epsilon,
+                        &mut w.normalized[..width],
+                    );
+                } else {
+                    w.normalized[..count * width]
+                        .par_chunks_mut(width)
+                        .zip(w.projected[..count * width].par_chunks(width))
+                        .for_each(|(output, input)| norm(input, post_attn, self.epsilon, output));
+                }
                 for (x, update) in w.state.iter_mut().zip(&w.normalized).take(count * width) {
                     *x += update;
                 }
             } else if olmo2 {
                 let post_attn = layer.attention_norm.as_ref().unwrap();
-                w.normalized[..count * width]
-                    .par_chunks_mut(width)
-                    .zip(w.projected[..count * width].par_chunks(width))
-                    .for_each(|(output, input)| norm(input, post_attn, self.epsilon, output));
+                if count == 1 {
+                    norm(
+                        &w.projected[..width],
+                        post_attn,
+                        self.epsilon,
+                        &mut w.normalized[..width],
+                    );
+                } else {
+                    w.normalized[..count * width]
+                        .par_chunks_mut(width)
+                        .zip(w.projected[..count * width].par_chunks(width))
+                        .for_each(|(output, input)| norm(input, post_attn, self.epsilon, output));
+                }
                 for (x, update) in w.state.iter_mut().zip(&w.normalized).take(count * width) {
                     *x += update;
                 }
@@ -822,10 +972,14 @@ impl CpuBackend {
                 &w.state[..count * width]
             } else {
                 let ffn_norm = layer.ffn_norm.as_ref().unwrap();
-                w.normalized[..count * width]
-                    .par_chunks_mut(width)
-                    .zip(w.state[..count * width].par_chunks(width))
-                    .for_each(|(output, input)| norm(input, ffn_norm, self.epsilon, output));
+                if count == 1 {
+                    norm(&w.state[..width], ffn_norm, self.epsilon, &mut w.normalized[..width]);
+                } else {
+                    w.normalized[..count * width]
+                        .par_chunks_mut(width)
+                        .zip(w.state[..count * width].par_chunks(width))
+                        .for_each(|(output, input)| norm(input, ffn_norm, self.epsilon, output));
+                }
                 &w.normalized[..count * width]
             };
             if let Some(plt1) = plt1 {
@@ -926,52 +1080,177 @@ impl CpuBackend {
                         &mut w.projected[..count * width],
                     );
                 }
+            } else if let Some(router) = &layer.router {
+                for t in 0..count {
+                    let x_tok = &ffn_input[t * width..(t + 1) * width];
+                    router.multiply_direct(x_tok, 1, &mut w.routed[..self.experts]);
+                    let selected = if olmoe {
+                        route_softmax(&w.routed[..self.experts], self.used, false)?
+                    } else {
+                        route(&w.routed[..self.experts], self.used)?
+                    };
+                    let out_tok = &mut w.projected[t * width..(t + 1) * width];
+                    out_tok.fill(0.0);
+                    let k_sel = selected.len();
+                    if w.gate.len() >= k_sel * hidden
+                        && w.up.len() >= k_sel * hidden
+                        && w.columns.len() >= k_sel * width
+                    {
+                        Tensor::multiply_experts_gate_up(
+                            &layer.gate,
+                            &layer.up,
+                            &selected,
+                            x_tok,
+                            &mut w.gate[..k_sel * hidden],
+                            &mut w.up[..k_sel * hidden],
+                        );
+                        if self.gemma.is_some() {
+                            for (g, u) in w.gate[..k_sel * hidden]
+                                .iter_mut()
+                                .zip(&w.up[..k_sel * hidden])
+                            {
+                                let gelu = 0.5
+                                    * *g
+                                    * (1.0 + (0.797_884_6 * *g * (1.0 + 0.044715 * *g * *g)).tanh());
+                                *g = gelu * u;
+                            }
+                        } else {
+                            for (g, u) in w.gate[..k_sel * hidden]
+                                .iter_mut()
+                                .zip(&w.up[..k_sel * hidden])
+                            {
+                                *g = *g / (1.0 + (-*g).exp()) * u;
+                            }
+                        }
+                        Tensor::multiply_experts_down(
+                            &layer.down,
+                            &selected,
+                            &w.gate[..k_sel * hidden],
+                            &mut w.columns[..k_sel * width],
+                        );
+                        for (slot, &(_, probability)) in selected.iter().enumerate() {
+                            for (dst, &val) in out_tok
+                                .iter_mut()
+                                .zip(&w.columns[slot * width..(slot + 1) * width])
+                            {
+                                *dst += probability * val;
+                            }
+                        }
+                    } else {
+                        for (expert, probability) in selected {
+                            rayon::join(
+                                || layer.gate.multiply_expert(expert, x_tok, &mut w.gate[..hidden]),
+                                || layer.up.multiply_expert(expert, x_tok, &mut w.up[..hidden]),
+                            );
+                            if self.gemma.is_some() {
+                                for (g, u) in w.gate.iter_mut().zip(&w.up).take(hidden) {
+                                    let gelu = 0.5
+                                        * *g
+                                        * (1.0
+                                            + (0.797_884_6 * *g * (1.0 + 0.044715 * *g * *g))
+                                                .tanh());
+                                    *g = gelu * u;
+                                }
+                            } else {
+                                for (g, u) in w.gate.iter_mut().zip(&w.up).take(hidden) {
+                                    *g = *g / (1.0 + (-*g).exp()) * u;
+                                }
+                            }
+                            layer.down.multiply_expert(
+                                expert,
+                                &w.gate[..hidden],
+                                &mut w.moe_expert[..width],
+                            );
+                            for (dst, &val) in out_tok.iter_mut().zip(&w.moe_expert[..width]) {
+                                *dst += probability * val;
+                            }
+                        }
+                    }
+                }
             } else {
-                layer.gate.multiply(
+                Tensor::multiply_pair(
+                    &layer.gate,
+                    &layer.up,
                     ffn_input,
                     count,
                     &mut w.gate[..count * hidden],
-                    &mut w.columns,
-                );
-                layer.up.multiply(
-                    ffn_input,
-                    count,
                     &mut w.up[..count * hidden],
-                    &mut w.columns,
                 );
                 if self.gemma.is_some() {
-                    for (g, u) in w.gate.iter_mut().zip(&w.up).take(count * hidden) {
-                        let gelu = 0.5
-                            * *g
-                            * (1.0 + (0.797_884_6 * *g * (1.0 + 0.044715 * *g * *g)).tanh());
-                        *g = gelu * u;
+                    if count >= 4 {
+                        w.gate[..count * hidden]
+                            .par_chunks_mut(4096)
+                            .zip(w.up[..count * hidden].par_chunks(4096))
+                            .for_each(|(gc, uc)| {
+                                for (g, &u) in gc.iter_mut().zip(uc) {
+                                    let gelu = 0.5
+                                        * *g
+                                        * (1.0
+                                            + (0.797_884_6 * *g * (1.0 + 0.044715 * *g * *g))
+                                                .tanh());
+                                    *g = gelu * u;
+                                }
+                            });
+                    } else {
+                        for (g, u) in w.gate.iter_mut().zip(&w.up).take(count * hidden) {
+                            let gelu = 0.5
+                                * *g
+                                * (1.0 + (0.797_884_6 * *g * (1.0 + 0.044715 * *g * *g)).tanh());
+                            *g = gelu * u;
+                        }
                     }
+                } else if count >= 4 {
+                    w.gate[..count * hidden]
+                        .par_chunks_mut(4096)
+                        .zip(w.up[..count * hidden].par_chunks(4096))
+                        .for_each(|(gc, uc)| {
+                            for (g, &u) in gc.iter_mut().zip(uc) {
+                                *g = *g / (1.0 + (-*g).exp()) * u;
+                            }
+                        });
                 } else {
                     for (g, u) in w.gate.iter_mut().zip(&w.up).take(count * hidden) {
                         *g = *g / (1.0 + (-*g).exp()) * u;
                     }
                 }
-                layer.down.multiply(
+                layer.down.multiply_direct(
                     &w.gate[..count * hidden],
                     count,
                     &mut w.projected[..count * width],
-                    &mut w.columns,
                 );
             }
             if let Some([_, post_ffn]) = &layer.post_norms {
-                w.normalized[..count * width]
-                    .par_chunks_mut(width)
-                    .zip(w.projected[..count * width].par_chunks(width))
-                    .for_each(|(output, input)| norm(input, post_ffn, self.epsilon, output));
+                if count == 1 {
+                    norm(
+                        &w.projected[..width],
+                        post_ffn,
+                        self.epsilon,
+                        &mut w.normalized[..width],
+                    );
+                } else {
+                    w.normalized[..count * width]
+                        .par_chunks_mut(width)
+                        .zip(w.projected[..count * width].par_chunks(width))
+                        .for_each(|(output, input)| norm(input, post_ffn, self.epsilon, output));
+                }
                 for (x, update) in w.state.iter_mut().zip(&w.normalized).take(count * width) {
                     *x += update;
                 }
             } else if olmo2 {
                 let post_ffn = layer.ffn_norm.as_ref().unwrap();
-                w.normalized[..count * width]
-                    .par_chunks_mut(width)
-                    .zip(w.projected[..count * width].par_chunks(width))
-                    .for_each(|(output, input)| norm(input, post_ffn, self.epsilon, output));
+                if count == 1 {
+                    norm(
+                        &w.projected[..width],
+                        post_ffn,
+                        self.epsilon,
+                        &mut w.normalized[..width],
+                    );
+                } else {
+                    w.normalized[..count * width]
+                        .par_chunks_mut(width)
+                        .zip(w.projected[..count * width].par_chunks(width))
+                        .for_each(|(output, input)| norm(input, post_ffn, self.epsilon, output));
+                }
                 for (x, update) in w.state.iter_mut().zip(&w.normalized).take(count * width) {
                     *x += update;
                 }

@@ -8,18 +8,24 @@ use crate::{
     transformer::{BLOOM_ALIBI_MAX, Weights, route, route_softmax},
 };
 mod mamba;
+pub(crate) mod gemma4;
 pub(crate) mod hypersphere_resolvent;
+pub(crate) mod lfm3;
 pub(crate) mod qwen35;
 pub(crate) mod state;
+use gemma4::Gemma4;
 use hypersphere_resolvent::HypersphereResolvent;
+use lfm3::Lfm3;
 use mamba::Mamba;
 use qwen35::Qwen35;
 use state::{State, greedy};
 
 enum Model {
     Dense(Weights<Tensor>),
+    Gemma4(Gemma4),
     Hybrid(Qwen35),
     HypersphereResolvent(HypersphereResolvent),
+    Lfm3(Lfm3),
     Mamba(Mamba),
 }
 
@@ -27,8 +33,10 @@ impl Model {
     fn info(&self) -> &ModelInfo {
         match self {
             Self::Dense(model) => &model.spec.info,
+            Self::Gemma4(model) => &model.info,
             Self::Hybrid(model) => &model.info,
             Self::HypersphereResolvent(model) => &model.info,
+            Self::Lfm3(model) => &model.info,
             Self::Mamba(model) => &model.info,
         }
     }
@@ -36,8 +44,10 @@ impl Model {
     fn tokenizer(&self) -> &Result<crate::tokenizer::Tokenizer> {
         match self {
             Self::Dense(model) => &model.spec.tokenizer,
+            Self::Gemma4(model) => &model.tokenizer,
             Self::Hybrid(model) => &model.tokenizer,
             Self::HypersphereResolvent(model) => &model.tokenizer,
+            Self::Lfm3(model) => &model.tokenizer,
             Self::Mamba(model) => &model.tokenizer,
         }
     }
@@ -120,10 +130,12 @@ impl ReferenceBackend {
     pub fn open(path: &Path, config: &Config) -> Result<Self> {
         let gguf = Gguf::open(path, false)?;
         let model = match gguf.text("general.architecture")? {
+            "gemma4" | "gemma-embedding2" => Model::Gemma4(Gemma4::load(gguf, config, true)?),
             "qwen35" => Model::Hybrid(Qwen35::load(gguf, config, true)?),
             "hypersphere_resolvent" => {
                 Model::HypersphereResolvent(HypersphereResolvent::load(gguf, config, true)?)
             }
+            "lfm3" => Model::Lfm3(Lfm3::load(gguf, config, true)?),
             "mamba" => Model::Mamba(Mamba::load(gguf, config)?),
             _ => Model::Dense(Weights::from_gguf(gguf, config)?),
         };
@@ -132,7 +144,11 @@ impl ReferenceBackend {
                 weights.spec.kv_heads * weights.spec.dim,
                 weights.layers.len(),
             ),
-            Model::Hybrid(_) | Model::HypersphereResolvent(_) | Model::Mamba(_) => (0, 0),
+            Model::Gemma4(_)
+            | Model::Hybrid(_)
+            | Model::HypersphereResolvent(_)
+            | Model::Lfm3(_)
+            | Model::Mamba(_) => (0, 0),
         };
         let elements = width
             .checked_mul(config.context_tokens as usize)
@@ -183,6 +199,20 @@ impl ReferenceBackend {
     ) -> Result<()> {
         let model = match &mut self.model {
             Model::Dense(model) => model,
+            Model::Gemma4(model) => {
+                if let Some(out) = hidden_out {
+                    model.evaluate_hidden_last(&[token], position, out)?;
+                    if out.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::Backend("nonfinite reference hidden state".into()));
+                    }
+                } else {
+                    model.evaluate_batch(&[token], position, &mut self.logits)?;
+                    if self.logits.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::Backend("nonfinite reference logits".into()));
+                    }
+                }
+                return Ok(());
+            }
             Model::Hybrid(model) => {
                 if let Some(out) = hidden_out {
                     model.step_hidden(token, position, out);
@@ -205,6 +235,20 @@ impl ReferenceBackend {
                     }
                 } else {
                     model.step(token, position, &mut self.logits);
+                    if self.logits.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::Backend("nonfinite reference logits".into()));
+                    }
+                }
+                return Ok(());
+            }
+            Model::Lfm3(model) => {
+                if let Some(out) = hidden_out {
+                    model.evaluate_hidden_batch(&[token], position, out);
+                    if out.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::Backend("nonfinite reference hidden state".into()));
+                    }
+                } else {
+                    model.evaluate_batch(&[token], position, &mut self.logits);
                     if self.logits.iter().any(|x| !x.is_finite()) {
                         return Err(Error::Backend("nonfinite reference logits".into()));
                     }
@@ -563,8 +607,10 @@ impl Backend for ReferenceBackend {
     fn reset(&mut self) -> Result<()> {
         self.state = State::default();
         match &mut self.model {
+            Model::Gemma4(model) => model.reset(),
             Model::Hybrid(model) => model.reset(),
             Model::HypersphereResolvent(model) => model.reset(),
+            Model::Lfm3(model) => model.reset(),
             Model::Mamba(model) => model.reset(),
             Model::Dense(_) => {}
         }
@@ -573,14 +619,35 @@ impl Backend for ReferenceBackend {
     fn evaluate(&mut self, tokens: &[i32], position: u32) -> Result<()> {
         self.state.begin(tokens, position, self.model.info())?;
         let pool = Arc::clone(&self.pool);
-        if let Model::Hybrid(model) = &mut self.model {
-            let logits = &mut self.logits;
-            pool.install(|| model.evaluate_batch(tokens, position as usize, logits));
-            if self.logits.iter().any(|x| !x.is_finite()) {
-                return Err(Error::Backend("nonfinite reference logits".into()));
+        match &mut self.model {
+            Model::Gemma4(model) => {
+                let logits = &mut self.logits;
+                pool.install(|| model.evaluate_batch(tokens, position as usize, logits))?;
+                if self.logits.iter().any(|x| !x.is_finite()) {
+                    return Err(Error::Backend("nonfinite reference logits".into()));
+                }
+                self.state.finish(tokens.len());
+                return Ok(());
             }
-            self.state.finish(tokens.len());
-            return Ok(());
+            Model::Hybrid(model) => {
+                let logits = &mut self.logits;
+                pool.install(|| model.evaluate_batch(tokens, position as usize, logits));
+                if self.logits.iter().any(|x| !x.is_finite()) {
+                    return Err(Error::Backend("nonfinite reference logits".into()));
+                }
+                self.state.finish(tokens.len());
+                return Ok(());
+            }
+            Model::Lfm3(model) => {
+                let logits = &mut self.logits;
+                pool.install(|| model.evaluate_batch(tokens, position as usize, logits));
+                if self.logits.iter().any(|x| !x.is_finite()) {
+                    return Err(Error::Backend("nonfinite reference logits".into()));
+                }
+                self.state.finish(tokens.len());
+                return Ok(());
+            }
+            Model::Dense(_) | Model::HypersphereResolvent(_) | Model::Mamba(_) => {}
         }
         pool.install(|| -> Result<()> {
             for (i, &token) in tokens.iter().enumerate() {
@@ -600,8 +667,10 @@ impl Backend for ReferenceBackend {
     fn is_eog(&self, token: i32) -> bool {
         match &self.model {
             Model::Dense(model) => model.spec.eog.contains(&token),
+            Model::Gemma4(model) => model.eog.contains(&token),
             Model::Hybrid(model) => model.eog.contains(&token),
             Model::HypersphereResolvent(model) => model.eog.contains(&token),
+            Model::Lfm3(model) => model.eog.contains(&token),
             Model::Mamba(model) => model.eos == token,
         }
     }
@@ -618,11 +687,32 @@ impl Backend for ReferenceBackend {
             ));
         }
         self.reset()?;
+        let pool = Arc::clone(&self.pool);
+        match &mut self.model {
+            Model::Gemma4(model) => {
+                let out = pool.install(|| model.embed_sequence(tokens))?;
+                if out.iter().any(|x| !x.is_finite()) {
+                    self.state.failed = true;
+                    return Err(Error::Backend("nonfinite reference embedding".into()));
+                }
+                return Ok(out);
+            }
+            Model::Lfm3(model) => {
+                let out = pool.install(|| model.embed_sequence(tokens));
+                if out.iter().any(|x| !x.is_finite()) {
+                    self.state.failed = true;
+                    return Err(Error::Backend("nonfinite reference embedding".into()));
+                }
+                return Ok(out);
+            }
+            _ => {}
+        }
         let width = match &self.model {
             Model::Dense(m) => m.spec.width,
             Model::Hybrid(m) => m.width,
             Model::HypersphereResolvent(m) => m.params.width,
             Model::Mamba(m) => m.width(),
+            Model::Gemma4(_) | Model::Lfm3(_) => unreachable!(),
         };
         let mut out = vec![0.0f32; width];
         let last_idx = tokens.len() - 1;

@@ -93,6 +93,7 @@ const DEFAULT_CHATML_TEMPLATE: &str = "{% for message in messages %}{{'<|im_star
 const DEFAULT_GRANITE_TEMPLATE: &str = "{% for message in messages %}{{'<|start_of_role|>' + message['role'] + '<|end_of_role|>' + message['content'] + '<|end_of_text|>\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|start_of_role|>assistant<|end_of_role|>' }}{% endif %}";
 const DEFAULT_LLAMA3_TEMPLATE: &str = "{{ bos_token }}{% for message in messages %}{{'<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] + '<|eot_id|>'}}{% endfor %}{% if add_generation_prompt %}{{ '<|start_header_id|>assistant<|end_header_id|>\n\n' }}{% endif %}";
 const DEFAULT_GEMMA_TEMPLATE: &str = "{{ bos_token }}{% for message in messages %}{% set role = 'model' if message['role'] == 'assistant' else message['role'] %}{{'<start_of_turn>' + role + '\n' + message['content'] + '<end_of_turn>\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<start_of_turn>model\n' }}{% endif %}";
+const DEFAULT_GEMMA4_TEMPLATE: &str = "{{ bos_token }}{% for message in messages %}{% set role = 'model' if message['role'] == 'assistant' else message['role'] %}{{'<|turn>' + role + '\n' + message['content'] + '<turn|>\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|turn>model\n' }}{% endif %}";
 
 pub struct ChatTemplate {
     env: Environment<'static>,
@@ -101,6 +102,25 @@ pub struct ChatTemplate {
     eos_token: String,
     enable_thinking: bool,
     supports_system: bool,
+}
+
+fn strip_hf_generation_tags(source: &str) -> String {
+    let mut out = source.to_owned();
+    for (pat, rep) in [
+        ("{%- generation -%}", "{%- if true -%}"),
+        ("{%- generation %}", "{%- if true %}"),
+        ("{% generation -%}", "{% if true -%}"),
+        ("{% generation %}", "{% if true %}"),
+        ("{%- endgeneration -%}", "{%- endif -%}"),
+        ("{%- endgeneration %}", "{%- endif %}"),
+        ("{% endgeneration -%}", "{% endif -%}"),
+        ("{% endgeneration %}", "{% endif %}"),
+    ] {
+        if out.contains(pat) {
+            out = out.replace(pat, rep);
+        }
+    }
+    out
 }
 
 impl ChatTemplate {
@@ -121,7 +141,8 @@ impl ChatTemplate {
         env.add_function("strftime_now", |format: String| {
             strftime(&format, unix_days_now())
         });
-        env.add_template_owned(TEMPLATE_NAME, source.to_owned())
+        let normalized_source = strip_hf_generation_tags(source);
+        env.add_template_owned(TEMPLATE_NAME, normalized_source)
             .map_err(template_error)?;
         let supports_system = probe_system_role(&env);
         Ok(Self {
@@ -449,6 +470,9 @@ fn fallback_chat_template(metadata: &HashMap<String, Value>) -> Option<&'static 
     ) {
         return Some(DEFAULT_LLAMA3_TEMPLATE);
     }
+    if has_special_tokens(metadata, &["<|turn>", "<turn|>"]) {
+        return Some(DEFAULT_GEMMA4_TEMPLATE);
+    }
     if has_special_tokens(metadata, &["<start_of_turn>", "<end_of_turn>"]) {
         return Some(DEFAULT_GEMMA_TEMPLATE);
     }
@@ -456,12 +480,21 @@ fn fallback_chat_template(metadata: &HashMap<String, Value>) -> Option<&'static 
         Some(Value::Text(arch))
             if matches!(
                 arch.as_str(),
-                "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp"
+                "qwen2"
+                    | "qwen3"
+                    | "qwen3moe"
+                    | "qwen35"
+                    | "qwen35moe"
+                    | "qwen4exp"
+                    | "lfm2"
+                    | "lfm2moe"
+                    | "lfm3"
             ) =>
         {
             Some(DEFAULT_CHATML_TEMPLATE)
         }
         Some(Value::Text(arch)) if arch == "granite" => Some(DEFAULT_GRANITE_TEMPLATE),
+        Some(Value::Text(arch)) if arch == "gemma4" => Some(DEFAULT_GEMMA4_TEMPLATE),
         _ => None,
     }
 }

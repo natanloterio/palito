@@ -209,6 +209,20 @@ impl<'a> Reader<'a> {
                         (0..count).map(|_| self.string()).collect::<Result<_>>()?,
                     )));
                 }
+                if element == 0 || element == 1 {
+                    let values = self.take(count)?;
+                    return Ok(Some(Value::Integers(
+                        values.iter().map(|&v| u64::from(v)).collect(),
+                    )));
+                }
+                if element == 2 || element == 3 {
+                    if count > (self.bytes.len() - self.position) / 2 {
+                        return Err(invalid("truncated integer array"));
+                    }
+                    return Ok(Some(Value::Integers(
+                        (0..count).map(|_| self.integer(2)).collect::<Result<_>>()?,
+                    )));
+                }
                 if element == 4 || element == 5 {
                     if count > (self.bytes.len() - self.position) / 4 {
                         return Err(invalid("truncated integer array"));
@@ -217,9 +231,17 @@ impl<'a> Reader<'a> {
                         (0..count).map(|_| self.integer(4)).collect::<Result<_>>()?,
                     )));
                 }
+                if element == 10 || element == 11 {
+                    if count > (self.bytes.len() - self.position) / 8 {
+                        return Err(invalid("truncated integer array"));
+                    }
+                    return Ok(Some(Value::Integers(
+                        (0..count).map(|_| self.integer(8)).collect::<Result<_>>()?,
+                    )));
+                }
                 if element == 6 && keep_float_array {
                     if count > (self.bytes.len() - self.position) / 4 {
-                        return Err(invalid("truncated tokenizer scores"));
+                        return Err(invalid("truncated float array"));
                     }
                     return Ok(Some(Value::Floats(
                         (0..count)
@@ -264,7 +286,11 @@ impl<'a> Reader<'a> {
                 return Err(invalid("duplicate metadata key"));
             }
             let kind = self.integer(4)?;
-            if let Some(value) = self.value(kind, 0, key == "tokenizer.ggml.scores")? {
+            if let Some(value) = self.value(
+                kind,
+                0,
+                key == "tokenizer.ggml.scores" || !key.starts_with("tokenizer."),
+            )? {
                 metadata.insert(key, value);
             } else if key == "gemma3.attention.sliding_window_pattern" {
                 return Err(invalid("unsupported Gemma 3 window pattern array"));

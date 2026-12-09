@@ -67,6 +67,9 @@ pub struct EngineOptions {
     /// CUDA KV cache precision (`Auto`, `F16`, `Q8_0`, `F32`).
     #[cfg(feature = "cuda")]
     pub kv_cache: crate::cuda::KvCacheType,
+    /// Optional Quest 64-token page-sparse KV token budget (`>= 256`, default: `None` = dense).
+    #[cfg(feature = "cuda")]
+    pub sparse_kv_tokens: Option<u32>,
     /// None: on for the tiled profiles, dropped if it cannot be captured.
     #[cfg(feature = "cuda")]
     pub decode_graph: Option<bool>,
@@ -98,6 +101,8 @@ impl Default for EngineOptions {
             cuda_matmul: None,
             #[cfg(feature = "cuda")]
             kv_cache: crate::cuda::KvCacheType::Auto,
+            #[cfg(feature = "cuda")]
+            sparse_kv_tokens: None,
             #[cfg(feature = "cuda")]
             decode_graph: None,
             chat_template: None,

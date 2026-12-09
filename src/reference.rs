@@ -164,14 +164,43 @@ impl ReferenceBackend {
     }
 
     fn step(&mut self, token: i32, position: usize) -> Result<()> {
+        self.step_with_hidden(token, position, None)
+    }
+
+    fn step_with_hidden(
+        &mut self,
+        token: i32,
+        position: usize,
+        hidden_out: Option<&mut [f32]>,
+    ) -> Result<()> {
         let model = match &mut self.model {
             Model::Dense(model) => model,
             Model::Hybrid(model) => {
-                model.step(token, position, &mut self.logits);
+                if let Some(out) = hidden_out {
+                    model.step_hidden(token, position, out);
+                    if out.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::Backend("nonfinite reference hidden state".into()));
+                    }
+                } else {
+                    model.step(token, position, &mut self.logits);
+                    if self.logits.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::Backend("nonfinite reference logits".into()));
+                    }
+                }
                 return Ok(());
             }
             Model::Mamba(model) => {
-                model.step(token, &mut self.logits);
+                if let Some(out) = hidden_out {
+                    model.step_hidden(token, out);
+                    if out.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::Backend("nonfinite reference hidden state".into()));
+                    }
+                } else {
+                    model.step(token, &mut self.logits);
+                    if self.logits.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::Backend("nonfinite reference logits".into()));
+                    }
+                }
                 return Ok(());
             }
         };
@@ -449,6 +478,13 @@ impl ReferenceBackend {
             s.epsilon,
             &mut normalized,
         );
+        if let Some(out) = hidden_out {
+            if normalized.iter().any(|x| !x.is_finite()) {
+                return Err(Error::Backend("nonfinite reference hidden state".into()));
+            }
+            out.copy_from_slice(&normalized);
+            return Ok(());
+        }
         model
             .output
             .as_ref()
@@ -523,5 +559,45 @@ impl Backend for ReferenceBackend {
             Model::Hybrid(model) => model.eog.contains(&token),
             Model::Mamba(model) => model.eos == token,
         }
+    }
+    fn embed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        let info = self.model.info();
+        if tokens.is_empty()
+            || tokens.len() > info.context_tokens as usize
+            || tokens
+                .iter()
+                .any(|&t| t < 0 || t as u32 >= info.vocab_tokens)
+        {
+            return Err(Error::Invalid(
+                "empty tokens, invalid token ID, or input exceeds context".into(),
+            ));
+        }
+        self.reset()?;
+        let width = match &self.model {
+            Model::Dense(m) => m.spec.width,
+            Model::Hybrid(m) => m.width,
+            Model::Mamba(m) => m.width(),
+        };
+        let mut out = vec![0.0f32; width];
+        let last_idx = tokens.len() - 1;
+        let pool = Arc::clone(&self.pool);
+        let res = pool.install(|| -> Result<()> {
+            for (i, &token) in tokens.iter().enumerate() {
+                if i == last_idx {
+                    self.step_with_hidden(token, i, Some(&mut out))?;
+                } else {
+                    let mut tmp = vec![0.0f32; width];
+                    self.step_with_hidden(token, i, Some(&mut tmp))?;
+                }
+            }
+            Ok(())
+        });
+        if let Err(err) = res {
+            self.state.failed = true;
+            return Err(err);
+        }
+        crate::backend::l2_normalize(&mut out);
+        self.reset()?;
+        Ok(out)
     }
 }

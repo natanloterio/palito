@@ -7,8 +7,10 @@
 //! when full).
 
 mod anthropic;
+mod embeddings;
 mod openai;
 mod reasoning;
+mod responses;
 mod sampling;
 mod slot_worker;
 mod stream;
@@ -268,6 +270,8 @@ async fn serve(state: AppState, listener: std::net::TcpListener) -> palito::Resu
     let v1 = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
+        .route("/v1/responses", post(openai_responses))
+        .route("/v1/embeddings", post(openai_embeddings))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/v1/models", get(models))
@@ -460,6 +464,126 @@ async fn completions(State(state): State<AppState>, body: Bytes) -> Response {
         split_reasoning: false,
     };
     respond(state, reply, Prompt::Text(prompt), options).await
+}
+
+async fn openai_embeddings(State(state): State<AppState>, body: Bytes) -> Response {
+    let request: embeddings::EmbeddingsRequest = match parse(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let prepared = match request.prepare(&state.model, &state.report) {
+        Ok(prepared) => prepared,
+        Err(message) => return invalid(&message),
+    };
+    let rx = match state.worker.submit_embed(prepared.inputs.clone()) {
+        Ok(rx) => rx,
+        Err(SubmitError::Busy) => {
+            let mut response = failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server busy: too many queued requests",
+                "server_error",
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+            return response;
+        }
+        Err(SubmitError::Stopped) => {
+            return failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "engine stopped",
+                "server_error",
+            );
+        }
+    };
+    let started = Instant::now();
+    let result = match rx.await {
+        Ok(res) => res,
+        Err(_) => Err("engine stopped".into()),
+    };
+    match result {
+        Ok(vectors) => match embeddings::build_response(&prepared, vectors) {
+            Ok(json_body) => {
+                eprintln!(
+                    "embeddings: {} item(s), {} prompt tokens in {:.1} ms",
+                    prepared.inputs.len(),
+                    prepared.prompt_tokens,
+                    started.elapsed().as_secs_f64() * 1e3
+                );
+                Json(json_body).into_response()
+            }
+            Err(message) => invalid(&message),
+        },
+        Err(message) => invalid(&message),
+    }
+}
+
+async fn openai_responses(State(state): State<AppState>, body: Bytes) -> Response {
+    let request: responses::ResponsesRequest = match parse(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let prepared = match request.prepare(&state.model, &state.report, &state.sampling) {
+        Ok(prepared) => prepared,
+        Err(message) => return invalid(&message),
+    };
+    let split_reasoning = prepared.options.enable_thinking;
+    let mut events = match state
+        .worker
+        .submit(prepared.prompt, prepared.options, split_reasoning)
+    {
+        Ok(events) => events,
+        Err(SubmitError::Busy) => {
+            let mut response = failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server busy: too many queued requests",
+                "server_error",
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+            return response;
+        }
+        Err(SubmitError::Stopped) => {
+            return failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "engine stopped",
+                "server_error",
+            );
+        }
+    };
+    let id = responses::prefixed_id("resp");
+    if prepared.stream {
+        return responses::sse(id, prepared.model, events);
+    }
+    let created_at = openai::unix_seconds();
+    let reply = loop {
+        match events.recv().await {
+            Some(Event::Done(result)) => break result,
+            Some(_) => continue,
+            None => break Err("engine stopped".into()),
+        }
+    };
+    match reply {
+        Ok(reply) => {
+            eprintln!(
+                "response: {} prompt + {} generated tokens, first token {:.0} ms, {:.1} tok/s, {:?}",
+                reply.completion.prompt_tokens,
+                reply.completion.generated_tokens,
+                reply.completion.ttft_ns as f64 / 1e6,
+                reply.completion.tokens_per_second,
+                reply.completion.finish_reason
+            );
+            Json(responses::final_response(
+                &id,
+                created_at,
+                &prepared.model,
+                &reply,
+            ))
+            .into_response()
+        }
+        Err(message) => invalid(&message),
+    }
 }
 
 async fn anthropic_count_tokens(State(state): State<AppState>, body: Bytes) -> Response {

@@ -6,7 +6,8 @@ use super::{
     openai,
     reasoning::ReasoningSplitter,
     worker::{
-        Event, Job, Prompt, ReplyCall, build_reply, flush_text, opens_reasoning, send_text,
+        EmbedJob, Event, Job, Prompt, ReplyCall, WorkerItem, build_reply, flush_text,
+        opens_reasoning, send_text,
     },
 };
 use palito::{
@@ -31,7 +32,7 @@ struct JobEvents {
     ids: Vec<String>,
 }
 
-struct ServerTask {
+struct GenerateTask {
     run: SlotRun,
     shared: Rc<RefCell<JobEvents>>,
     events: UnboundedSender<Event>,
@@ -39,7 +40,7 @@ struct ServerTask {
     permit: Option<OwnedSemaphorePermit>,
 }
 
-impl ServerTask {
+impl GenerateTask {
     fn flush(&self) {
         let mut shared = self.shared.borrow_mut();
         let JobEvents { events, splitter, .. } = &mut *shared;
@@ -47,50 +48,105 @@ impl ServerTask {
     }
 }
 
+struct EmbedTask {
+    inputs: Vec<Vec<i32>>,
+    index: usize,
+    vectors: Vec<Vec<f32>>,
+    reply: tokio::sync::oneshot::Sender<std::result::Result<Vec<Vec<f32>>, String>>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+enum ServerTask {
+    Generate(GenerateTask),
+    Embed(EmbedTask),
+}
+
 impl SlotTask for ServerTask {
     fn prompt(&self) -> &[i32] {
-        self.run.prompt()
+        match self {
+            Self::Generate(task) => task.run.prompt(),
+            Self::Embed(_) => &[],
+        }
     }
 
     fn abandoned(&self) -> bool {
-        self.events.is_closed()
+        match self {
+            Self::Generate(task) => task.events.is_closed(),
+            Self::Embed(task) => task.reply.is_closed(),
+        }
     }
 
     fn advance(&mut self, backend: &mut dyn SlotBackend, alone: bool) -> Result<Advance> {
-        self.run.advance(backend, alone)
+        match self {
+            Self::Generate(task) => task.run.advance(backend, alone),
+            Self::Embed(task) => {
+                let burst = if alone { 4 } else { 1 };
+                for _ in 0..burst {
+                    if task.index >= task.inputs.len() {
+                        break;
+                    }
+                    let vec = backend.embed(&task.inputs[task.index])?;
+                    task.vectors.push(vec);
+                    task.index += 1;
+                }
+                if task.index >= task.inputs.len() {
+                    Ok(Advance::Finished)
+                } else {
+                    Ok(Advance::Working)
+                }
+            }
+        }
     }
 
     fn complete(self) {
-        let Self { run, shared, events, opened, permit } = self;
-        // The reply's last text reaches the splitter here, so it is flushed after.
-        let reply = run.into_reply();
-        let ids = {
-            let mut state = shared.borrow_mut();
-            let JobEvents { events, splitter, ids } = &mut *state;
-            flush_text(events, splitter);
-            std::mem::take(ids)
-        };
-        let reply = reply.map_err(|error| error.to_string()).map(|reply| match reply {
-            SlotReply::Text(completion) => build_reply(completion, opened, Vec::new()),
-            SlotReply::Tools(done) => {
-                let calls = done.calls.into_iter().zip(ids).map(|(call, id)| ReplyCall {
-                    id,
-                    name: call.name,
-                    arguments: call.arguments,
-                    complete: call.complete,
+        match self {
+            Self::Generate(task) => {
+                let GenerateTask { run, shared, events, opened, permit } = task;
+                // The reply's last text reaches the splitter here, so it is flushed after.
+                let reply = run.into_reply();
+                let ids = {
+                    let mut state = shared.borrow_mut();
+                    let JobEvents { events, splitter, ids } = &mut *state;
+                    flush_text(events, splitter);
+                    std::mem::take(ids)
+                };
+                let reply = reply.map_err(|error| error.to_string()).map(|reply| match reply {
+                    SlotReply::Text(completion) => build_reply(completion, opened, Vec::new()),
+                    SlotReply::Tools(done) => {
+                        let calls = done.calls.into_iter().zip(ids).map(|(call, id)| ReplyCall {
+                            id,
+                            name: call.name,
+                            arguments: call.arguments,
+                            complete: call.complete,
+                        });
+                        build_reply(done.completion, opened, calls.collect())
+                    }
                 });
-                build_reply(done.completion, opened, calls.collect())
+                drop(permit);
+                let _ = events.send(Event::Done(reply));
             }
-        });
-        drop(permit);
-        let _ = events.send(Event::Done(reply));
+            Self::Embed(task) => {
+                let EmbedTask { vectors, reply, permit, .. } = task;
+                drop(permit);
+                let _ = reply.send(Ok(vectors));
+            }
+        }
     }
 
     fn fail(self, error: String) {
-        self.flush();
-        let Self { events, permit, .. } = self;
-        drop(permit);
-        let _ = events.send(Event::Done(Err(error)));
+        match self {
+            Self::Generate(task) => {
+                task.flush();
+                let GenerateTask { events, permit, .. } = task;
+                drop(permit);
+                let _ = events.send(Event::Done(Err(error)));
+            }
+            Self::Embed(task) => {
+                let EmbedTask { reply, permit, .. } = task;
+                drop(permit);
+                let _ = reply.send(Err(error));
+            }
+        }
     }
 }
 
@@ -125,7 +181,20 @@ fn tool_callback(shared: &Rc<RefCell<JobEvents>>) -> Box<dyn FnMut(ToolEvent) ->
 }
 
 /// Builds the request's run. A request error is answered here, without a slot.
-fn prepare(engine: &mut SlotEngine, job: Job) -> Option<ServerTask> {
+fn prepare(engine: &mut SlotEngine, item: WorkerItem) -> Option<ServerTask> {
+    let job = match item {
+        WorkerItem::Generate(job) => job,
+        WorkerItem::Embed(EmbedJob { inputs, reply, permit }) => {
+            let cap = inputs.len();
+            return Some(ServerTask::Embed(EmbedTask {
+                inputs,
+                index: 0,
+                vectors: Vec::with_capacity(cap),
+                reply,
+                permit,
+            }));
+        }
+    };
     let Job { prompt, options, split_reasoning, events, permit } = job;
     let opened = match (&prompt, split_reasoning) {
         (Prompt::Chat(messages), true) => Some(opens_reasoning(engine, messages, &options)),
@@ -149,7 +218,7 @@ fn prepare(engine: &mut SlotEngine, job: Job) -> Option<ServerTask> {
         Prompt::Text(text) => engine.prepare_complete(text, &options, text_callback(&shared)),
     };
     match run {
-        Ok(run) => Some(ServerTask { run, shared, events, opened, permit }),
+        Ok(run) => Some(ServerTask::Generate(GenerateTask { run, shared, events, opened, permit })),
         Err(error) => {
             drop(permit);
             let _ = events.send(Event::Done(Err(error.to_string())));
@@ -159,39 +228,43 @@ fn prepare(engine: &mut SlotEngine, job: Job) -> Option<ServerTask> {
 }
 
 enum Next {
-    Job(Box<Job>),
+    Job(Box<WorkerItem>),
     Empty,
     Closed,
 }
 
 /// The next waiting request whose client is still there.
-fn next_job(inbox: &Receiver<Job>, block: bool) -> Next {
+fn next_job(inbox: &Receiver<WorkerItem>, block: bool) -> Next {
     loop {
-        let job = if block {
+        let item = if block {
             match inbox.recv() {
-                Ok(job) => job,
+                Ok(item) => item,
                 Err(_) => return Next::Closed,
             }
         } else {
             match inbox.try_recv() {
-                Ok(job) => job,
+                Ok(item) => item,
                 Err(TryRecvError::Empty) => return Next::Empty,
                 Err(TryRecvError::Disconnected) => return Next::Closed,
             }
         };
-        if !job.events.is_closed() {
-            return Next::Job(Box::new(job));
+        let closed = match &item {
+            WorkerItem::Generate(job) => job.events.is_closed(),
+            WorkerItem::Embed(job) => job.reply.is_closed(),
+        };
+        if !closed {
+            return Next::Job(Box::new(item));
         }
     }
 }
 
-pub(super) fn serve_slots(mut engine: SlotEngine, inbox: Receiver<Job>) {
+pub(super) fn serve_slots(mut engine: SlotEngine, inbox: Receiver<WorkerItem>) {
     let mut scheduler = Scheduler::new(engine.slots());
     loop {
         while scheduler.has_free_slot() {
             match next_job(&inbox, scheduler.is_idle()) {
-                Next::Job(job) => {
-                    if let Some(task) = prepare(&mut engine, *job) {
+                Next::Job(item) => {
+                    if let Some(task) = prepare(&mut engine, *item) {
                         scheduler.admit(engine.backend_mut(), task);
                     }
                 }
@@ -202,9 +275,17 @@ pub(super) fn serve_slots(mut engine: SlotEngine, inbox: Receiver<Job>) {
         }
         if scheduler.round(engine.backend_mut()) == Round::DeviceLost {
             scheduler.fail_all(DEVICE_LOST);
-            for job in inbox {
-                drop(job.permit);
-                let _ = job.events.send(Event::Done(Err(DEVICE_LOST.into())));
+            for item in inbox {
+                match item {
+                    WorkerItem::Generate(job) => {
+                        drop(job.permit);
+                        let _ = job.events.send(Event::Done(Err(DEVICE_LOST.into())));
+                    }
+                    WorkerItem::Embed(job) => {
+                        drop(job.permit);
+                        let _ = job.reply.send(Err(DEVICE_LOST.into()));
+                    }
+                }
             }
             return;
         }
@@ -218,7 +299,7 @@ mod tests {
     use std::sync::mpsc::sync_channel;
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-    fn job(text: &str) -> (Job, UnboundedReceiver<Event>) {
+    fn job(text: &str) -> (WorkerItem, UnboundedReceiver<Event>) {
         let (events, receiver) = unbounded_channel();
         let job = Job {
             prompt: Prompt::Text(text.into()),
@@ -227,7 +308,7 @@ mod tests {
             events,
             permit: None,
         };
-        (job, receiver)
+        (WorkerItem::Generate(job), receiver)
     }
 
     #[test]
@@ -239,8 +320,9 @@ mod tests {
         sender.send(gone).ok().unwrap();
         sender.send(live).ok().unwrap();
         match next_job(&inbox, false) {
-            Next::Job(job) => {
-                assert!(matches!(&job.prompt, Prompt::Text(text) if text == "live"));
+            Next::Job(item) => {
+                assert!(matches!(&*item, WorkerItem::Generate(job)
+                    if matches!(&job.prompt, Prompt::Text(text) if text == "live")));
             }
             _ => panic!("expected the live request"),
         }

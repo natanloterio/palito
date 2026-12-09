@@ -1146,6 +1146,13 @@ fn matvec_grid(
     ((rows * warps).div_ceil(8), selections, 1)
 }
 
+/// Returns true when CUDA libraries and `device` can be initialized.
+pub fn is_available(device: usize) -> bool {
+    cfg!(target_os = "linux")
+        && nvrtc::ensure_libraries().is_ok()
+        && CudaContext::new(device).is_ok()
+}
+
 /// Open the native CUDA backend for the model's architecture.
 pub fn open_backend(
     path: &Path,
@@ -2154,8 +2161,8 @@ impl CudaBackend {
         #[cfg(feature = "qtip-research")]
         if is_plt1 {
             backend.load_plt1_projections(path)?;
-            let disable_eagle3 =
-                std::env::var("PALITO_NO_EAGLE3").is_ok_and(|v| !v.is_empty() && v != "0");
+            let disable_eagle3 = options.slots > 1
+                || std::env::var("PALITO_NO_EAGLE3").is_ok_and(|v| !v.is_empty() && v != "0");
             if !disable_eagle3 {
                 let mut f = std::fs::File::open(path)?;
                 let idx = crate::plt1::Plt1Index::read_from(&mut f)?;
@@ -3674,7 +3681,7 @@ struct DeviceReservation {
     reservation: u64,
 }
 
-fn plt1_extra_bytes(path: &Path, spec: &Spec, kv_format: kv::KvFormat) -> u64 {
+fn plt1_extra_bytes(path: &Path, spec: &Spec, kv_format: kv::KvFormat, slots: u32) -> u64 {
     if !crate::plt1::is_plt1_file(path) {
         return 0;
     }
@@ -3684,7 +3691,8 @@ fn plt1_extra_bytes(path: &Path, spec: &Spec, kv_format: kv::KvFormat) -> u64 {
     let Ok(idx) = crate::plt1::Plt1Index::read_from(&mut f) else {
         return 0;
     };
-    let disable_eagle3 = std::env::var("PALITO_NO_EAGLE3").is_ok_and(|v| !v.is_empty() && v != "0");
+    let disable_eagle3 = slots > 1
+        || std::env::var("PALITO_NO_EAGLE3").is_ok_and(|v| !v.is_empty() && v != "0");
     let has_eagle3 = !disable_eagle3
         && idx
             .sections
@@ -3721,7 +3729,7 @@ fn device_reservation(
     let s = &weights.spec;
     let weight_bytes = weights
         .bytes()
-        .checked_add(plt1_extra_bytes(path, s, kv_format))
+        .checked_add(plt1_extra_bytes(path, s, kv_format, options.slots))
         .ok_or_else(|| invalid("weight byte overflow"))?;
     let kv_elements = (s.kv_heads as u64)
         .checked_mul(s.dim as u64)
@@ -3975,6 +3983,82 @@ impl Backend for CudaBackend {
     }
     fn kv_precision(&self) -> Option<&'static str> {
         Some(self.kv_format.name())
+    }
+    fn embed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        let info = &self.weights.spec.info;
+        if tokens.is_empty()
+            || tokens.len() > info.context_tokens as usize
+            || tokens
+                .iter()
+                .any(|&t| t < 0 || t as u32 >= info.vocab_tokens)
+        {
+            return Err(invalid(
+                "empty tokens, invalid token ID, or input exceeds context",
+            ));
+        }
+        self.reset()?;
+        if let Some(prefix) = &mut self.prefix {
+            prefix.overwrite(0);
+        }
+        let mut capacity = prefill_capacity(&self.weights.spec);
+        #[cfg(feature = "qtip-research")]
+        if self.plt1_hyb.is_some() {
+            let plt1_cap = if self.weights.spec.experts > 0 || self.matmul.tensor_prefill() {
+                2048
+            } else {
+                1024
+            };
+            capacity = capacity.min(plt1_cap);
+        }
+        let mut last_chunk_len = 1usize;
+        let eval_res = (|| -> Result<()> {
+            for (index, chunk) in tokens.chunks(capacity).enumerate() {
+                let offset = index * capacity;
+                if chunk.len() > 1 {
+                    self.batched_prefill(chunk, offset, false)?;
+                } else {
+                    self.step(chunk[0], offset, false, false)?;
+                }
+                self.ensure_quest_bounds(offset + chunk.len())?;
+                last_chunk_len = chunk.len();
+            }
+            let width = self.weights.spec.width;
+            let last_offset = (last_chunk_len - 1) * width;
+            let w = width as i32;
+            let eps = self.weights.spec.epsilon;
+            let input = self.work.x.slice(last_offset..last_offset + width);
+            transformer_norm!(
+                self,
+                &input,
+                self.weights.output_norm.as_ref(),
+                self.weights.output_norm_bias.as_ref(),
+                1,
+                w,
+                eps
+            );
+            Ok(())
+        })();
+        if let Err(err) = eval_res {
+            self.state.failed = true;
+            return Err(err);
+        }
+        let width = self.weights.spec.width;
+        let mut out = vec![0.0f32; width];
+        self.stream
+            .memcpy_dtoh(&self.work.normalized.slice(0..width), &mut out)
+            .map_err(failure)?;
+        let mut status = [0i32];
+        self.stream
+            .memcpy_dtoh(&self.work.status, &mut status[..])
+            .map_err(failure)?;
+        self.stream.synchronize().map_err(failure)?;
+        if status[0] != 0 || out.iter().any(|x| !x.is_finite()) {
+            self.state.failed = true;
+            return Err(failure("nonfinite hidden state during embedding"));
+        }
+        self.reset()?;
+        crate::backend::l2_normalize(&mut out);
+        Ok(out)
     }
     fn restore_prefix(&mut self, prompt: &[i32]) -> Result<usize> {
         let Some(prefix) = &mut self.prefix else {

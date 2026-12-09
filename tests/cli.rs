@@ -230,7 +230,32 @@ fn short_help_hides_validation_flags_and_shows_examples() {
 
 #[test]
 fn help_fits_80_columns() {
-    for command in ["chat", "serve", "generate", "bench", "convert"] {
+    for args in [
+        &["--help"][..],
+        &["-h"][..],
+        &["run", "--help"][..],
+        &["run", "-h"][..],
+        &["serve", "--help"][..],
+        &["serve", "-h"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_palito"))
+            .args(args)
+            .env("COLUMNS", "80")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let help = String::from_utf8_lossy(&output.stdout);
+        for (idx, line) in help.lines().enumerate() {
+            let width = line.chars().count();
+            assert!(
+                width <= 80,
+                "palito {} line {} is {width} cols (>80): {line:?}",
+                args.join(" "),
+                idx + 1
+            );
+        }
+    }
+    for command in ["chat", "generate", "bench", "convert"] {
         let output = Command::new(env!("CARGO_BIN_EXE_palito"))
             .args([command, "--help"])
             .env("COLUMNS", "80")
@@ -358,3 +383,71 @@ fn generate_json_schema_splices_forced_tokens_and_validates() {
         "expected jump-forward splicing (forced={forced}, passes={passes}, steps={steps})"
     );
 }
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "full CPU model inference; run with --release"
+)]
+fn run_subcommand_executes_one_shot_and_piped_repl() {
+    if !std::path::Path::new(SMOL_MODEL).exists() {
+        return;
+    }
+    // Empty whitespace prompt is rejected cleanly.
+    let bad = palito(&["run", SMOL_MODEL, "--backend", "cpu", "   "], None);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(stderr(&bad).contains("prompt must not be empty"));
+
+    // One-shot streamed reply:
+    let streamed = palito(
+        &[
+            "run",
+            SMOL_MODEL,
+            "--backend",
+            "cpu",
+            "--context",
+            "256",
+            "--tokens",
+            "8",
+            "--temperature",
+            "0",
+            "Say hello",
+        ],
+        None,
+    );
+    assert!(streamed.status.success(), "{}", stderr(&streamed));
+    let text1 = String::from_utf8_lossy(&streamed.stdout).trim().to_owned();
+    assert!(!text1.is_empty());
+
+    // Multi-word trailing prompt + --no-stream matches greedy streamed text:
+    let unstreamed = palito(
+        &[
+            "run",
+            SMOL_MODEL,
+            "--backend",
+            "cpu",
+            "--context",
+            "256",
+            "--tokens",
+            "8",
+            "--temperature",
+            "0",
+            "--no-stream",
+            "Say",
+            "hello",
+        ],
+        None,
+    );
+    assert!(unstreamed.status.success(), "{}", stderr(&unstreamed));
+    let text2 = String::from_utf8_lossy(&unstreamed.stdout).trim().to_owned();
+    assert_eq!(text1, text2);
+
+    // No trailing prompt opens REPL mode (handles /help and /exit on stdin):
+    let repl = palito(
+        &["run", SMOL_MODEL, "--backend", "cpu", "--context", "256"],
+        Some("/help\n/exit\n"),
+    );
+    assert!(repl.status.success(), "{}", stderr(&repl));
+    assert!(stderr(&repl).contains("/reset"));
+}
+

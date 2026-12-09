@@ -273,6 +273,17 @@ impl<B: Backend + ?Sized> Engine<B> {
         self.profile
     }
 
+    /// Concrete KV cache storage precision when exposed by the backend.
+    pub fn kv_precision(&self) -> Option<&'static str> {
+        self.executor.kv_precision()
+    }
+
+    /// Evaluates `tokens` and returns the L2-normalized post-`output_norm`
+    /// last-token hidden vector.
+    pub fn embed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        self.executor.embed(tokens)
+    }
+
     /// What `open` changed from the request: profile fallbacks, a context
     /// shrunk to fit device memory.
     pub fn notices(&self) -> &[String] {

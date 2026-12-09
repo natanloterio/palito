@@ -41,6 +41,12 @@ enum Command {
         #[command(flatten)]
         args: RemoteArgs,
     },
+    /// Run a model interactively or answer a prompt (pulls if needed).
+    #[command(after_help = RUN_EXAMPLES)]
+    Run {
+        #[command(flatten)]
+        args: chat_repl::RunArgs,
+    },
     /// Interactive multi-turn chat using the model's chat template (supports .palito & GGUF).
     #[command(after_help = CHAT_EXAMPLES)]
     Chat {
@@ -334,6 +340,7 @@ fn execute() -> Result<()> {
         }
         #[cfg(feature = "ktransformers")]
         Command::Remote { args } => remote(args)?,
+        Command::Run { args } => chat_repl::run_cmd(args)?,
         Command::Chat { args } => chat_repl::run(args)?,
         Command::Serve { args } => server::run(args)?,
         Command::Convert { args } => convert::run(args)?,

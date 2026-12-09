@@ -632,6 +632,10 @@ impl CpuBackend {
     }
 
     fn forward(&mut self, tokens: &[i32], verify: bool) -> Result<()> {
+        self.forward_inner(tokens, verify, true)
+    }
+
+    fn forward_inner(&mut self, tokens: &[i32], verify: bool, compute_logits: bool) -> Result<()> {
         let width = self.width;
         let q_width = self.heads * self.head_dim;
         let kv_width = self.kv_heads * self.head_dim;
@@ -1274,8 +1278,19 @@ impl CpuBackend {
             }
             &w.normalized[start..count * width]
         } else {
-            &w.state[start..count * width]
+            w.normalized[start..count * width].copy_from_slice(&w.state[start..count * width]);
+            &w.normalized[start..count * width]
         };
+        if !compute_logits {
+            if final_input.iter().any(|value| !value.is_finite()) {
+                return Err(Error::Backend(
+                    "Rust CPU: non-finite hidden state; reset required".into(),
+                ));
+            }
+            self.position += count;
+            self.history.extend_from_slice(tokens);
+            return Ok(());
+        }
         let output = self.output.as_ref().unwrap_or(&self.embedding);
         if verify {
             output.multiply_columns(
@@ -1523,6 +1538,43 @@ impl Backend for CpuBackend {
     }
     fn is_eog(&self, token: i32) -> bool {
         self.eog.contains(&token)
+    }
+    fn embed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        if tokens.is_empty()
+            || tokens.len() > self.info.context_tokens as usize
+            || tokens
+                .iter()
+                .any(|&token| token < 0 || token as u32 >= self.info.vocab_tokens)
+        {
+            return Err(invalid(
+                "empty tokens, invalid token ID, or input exceeds context",
+            ));
+        }
+        self.reset()?;
+        let chunk_size = if self.options.sequential_prefill {
+            1
+        } else {
+            (self.info.batch_tokens as usize).max(1)
+        };
+        let pool = Arc::clone(&self.pool);
+        let mut last_chunk_len = 1usize;
+        let run = pool.install(|| -> Result<()> {
+            for chunk in tokens.chunks(chunk_size) {
+                self.forward_inner(chunk, false, false)?;
+                last_chunk_len = chunk.len();
+            }
+            Ok(())
+        });
+        if let Err(err) = run {
+            self.logits_valid = false;
+            self.failed = true;
+            return Err(err);
+        }
+        let start = (last_chunk_len - 1) * self.width;
+        let mut out = self.workspace.normalized[start..start + self.width].to_vec();
+        crate::backend::l2_normalize(&mut out);
+        self.reset()?;
+        Ok(out)
     }
     fn memory_usage(&self) -> Option<MemoryUsage> {
         let mut memory = self.memory.clone();

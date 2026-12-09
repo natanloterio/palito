@@ -33,9 +33,15 @@ struct Args {
     #[cfg(feature = "cuda")]
     #[arg(long)]
     cuda_matmul: Option<palito::cuda::CudaMatmul>,
-    /// CUDA KV cache precision (auto, f16, q8_0, f32).
+    /// CUDA KV cache precision (auto, f16, q8_0, q4_0, f32).
     #[cfg(feature = "cuda")]
-    #[arg(long, visible_alias = "ctk", value_enum, env = "PALITO_KV_CACHE", default_value = "auto")]
+    #[arg(
+        long,
+        visible_alias = "ctk",
+        value_enum,
+        env = "PALITO_KV_CACHE",
+        default_value = "auto"
+    )]
     kv_cache: palito::cuda::KvCacheType,
 }
 
@@ -47,7 +53,10 @@ fn open(args: &Args) -> Result<Box<dyn Backend>> {
         threads: args.threads,
     };
     if args.cpu {
-        return Ok(Box::new(palito::reference::ReferenceBackend::open(&args.model, &config)?));
+        return Ok(Box::new(palito::reference::ReferenceBackend::open(
+            &args.model,
+            &config,
+        )?));
     }
     #[cfg(feature = "cuda")]
     {
@@ -90,7 +99,11 @@ fn main() -> Result<()> {
     }
     let context = args.context as usize;
     let available = tokens.len() / context;
-    let chunks = if args.chunks == 0 { available } else { args.chunks.min(available) };
+    let chunks = if args.chunks == 0 {
+        available
+    } else {
+        args.chunks.min(available)
+    };
     if chunks == 0 {
         return Err(Error::Invalid("text is shorter than one chunk".into()));
     }
@@ -129,6 +142,9 @@ fn main() -> Result<()> {
             started.elapsed().as_secs_f64()
         );
     }
-    println!("perplexity {:.4} over {count} tokens", (total / count as f64).exp());
+    println!(
+        "perplexity {:.4} over {count} tokens",
+        (total / count as f64).exp()
+    );
     Ok(())
 }

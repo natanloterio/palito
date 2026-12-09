@@ -1,16 +1,16 @@
+use crate::cuda::{
+    Backend, CompileOptions, CudaContext, CudaFunction, CudaMatmul, CudaOptions, CudaSlice,
+    CudaStream, DeviceTensor, HashMap, KvCacheType, LaunchConfig, PushKernelArg, cache, failure,
+    matvec_grid, result, sys,
+};
 use crate::reference::qwen35::*;
+use crate::reference::state::{State, greedy};
 use crate::{
     Config, GenerationMode, Result,
     backend::{MemoryUsage, ModelInfo},
     gguf::{Gguf, Tensor},
     tokenizer::Tokenizer,
     transformer::invalid,
-};
-use crate::reference::state::{State, greedy};
-use crate::cuda::{
-    Backend, CompileOptions, CudaContext, CudaFunction, CudaMatmul, CudaOptions, CudaSlice,
-    CudaStream, DeviceTensor, HashMap, KvCacheType, LaunchConfig, PushKernelArg, cache, failure,
-    matvec_grid, result, sys,
 };
 use cudarc::driver::{CudaGraph, PinnedHostSlice};
 use std::{path::Path, sync::Arc};
@@ -123,12 +123,7 @@ fn workspace_floats(width: usize, hidden: usize, vocab: usize, capacity: usize) 
         4
     };
     capacity
-        * (3 * width
-            + 2 * hidden
-            + CHANNELS
-            + 3 * INNER
-            + 2 * KV_HEADS * HEAD_DIM
-            + 2 * GROUPS)
+        * (3 * width + 2 * hidden + CHANNELS + 3 * INNER + 2 * KV_HEADS * HEAD_DIM + 2 * GROUPS)
         + HEADS * ATTN_SPLIT_CHUNKS * (HEAD_DIM + 2)
         + wy_elems
         + vocab
@@ -151,12 +146,21 @@ pub(in crate::cuda) fn open(
     }
     if !matches!(
         options.kv_cache,
-        KvCacheType::Auto | KvCacheType::F32 | KvCacheType::F16 | KvCacheType::Q8_0
+        KvCacheType::Auto
+            | KvCacheType::F32
+            | KvCacheType::F16
+            | KvCacheType::Q8_0
+            | KvCacheType::Q4_0
     ) {
         return Err(invalid("unsupported Qwen3.5 KV cache precision"));
     }
-    if !cfg!(target_os = "linux") || options.memory_limit_bytes == 0 || config.context_tokens > 65535 {
-        return Err(invalid("Qwen3.5 CUDA requires Linux, positive device budget, and context <= 65535"));
+    if !cfg!(target_os = "linux")
+        || options.memory_limit_bytes == 0
+        || config.context_tokens > 65535
+    {
+        return Err(invalid(
+            "Qwen3.5 CUDA requires Linux, positive device budget, and context <= 65535",
+        ));
     }
     let gguf = Gguf::open_deferred(path)?;
     let weight_bytes: u64 = gguf.tensors.values().map(Tensor::allocated_bytes).sum();
@@ -166,7 +170,9 @@ pub(in crate::cuda) fn open(
     let cuda = CudaContext::new(options.device).map_err(failure)?;
     let (free_bytes, _) = result::mem_get_info().map_err(failure)?;
     let free_u64 = free_bytes as u64;
-    let headroom_budget = free_u64.saturating_sub(2u64 << 30).min(options.memory_limit_bytes);
+    let headroom_budget = free_u64
+        .saturating_sub(2u64 << 30)
+        .min(options.memory_limit_bytes);
     let hard_budget = free_u64.min(options.memory_limit_bytes);
 
     let history_elems = CHANNELS * (KERNEL - 1);
@@ -347,10 +353,26 @@ pub(in crate::cuda) fn open(
         alpha: alloc(capacity * GROUPS)?,
         beta: alloc(capacity * GROUPS)?,
         attn_partials: alloc(HEADS * ATTN_SPLIT_CHUNKS * (HEAD_DIM + 2))?,
-        wy_u: alloc(if wy_active { GROUPS * wy_chunks * WY_CHUNK * STATE_DIM } else { 1 })?,
-        wy_w: alloc(if wy_active { GROUPS * wy_chunks * WY_CHUNK * STATE_DIM } else { 1 })?,
-        wy_a: alloc(if wy_active { GROUPS * wy_chunks * WY_CHUNK * WY_CHUNK } else { 1 })?,
-        wy_g: alloc(if wy_active { GROUPS * wy_chunks * WY_CHUNK } else { 1 })?,
+        wy_u: alloc(if wy_active {
+            GROUPS * wy_chunks * WY_CHUNK * STATE_DIM
+        } else {
+            1
+        })?,
+        wy_w: alloc(if wy_active {
+            GROUPS * wy_chunks * WY_CHUNK * STATE_DIM
+        } else {
+            1
+        })?,
+        wy_a: alloc(if wy_active {
+            GROUPS * wy_chunks * WY_CHUNK * WY_CHUNK
+        } else {
+            1
+        })?,
+        wy_g: alloc(if wy_active {
+            GROUPS * wy_chunks * WY_CHUNK
+        } else {
+            1
+        })?,
         logits: alloc(vocab)?,
         ids: stream.alloc_zeros(capacity).map_err(failure)?,
         argmax_scores: alloc(ARGMAX_BLOCKS)?,
@@ -363,8 +385,8 @@ pub(in crate::cuda) fn open(
 
     let kv_allocated_bytes = (6 * 2 * kv * 4) as u64 + delta_state_bytes;
     let logits_allocated_bytes = (vocab * 4) as u64;
-    let workspace_allocated_bytes = required
-        .saturating_sub(weight_bytes + kv_allocated_bytes + logits_allocated_bytes);
+    let workspace_allocated_bytes =
+        required.saturating_sub(weight_bytes + kv_allocated_bytes + logits_allocated_bytes);
     let memory = MemoryUsage {
         allocation_domain: "cuda",
         weights_allocated_bytes: weight_bytes,
@@ -629,7 +651,13 @@ impl Hybrid {
                         launch!(
                             self,
                             "matvec_packed_qkv_rows",
-                            matvec_grid(self.matmul, qg.kind, qg.rows + k.rows + v.rows, 1, qg.width),
+                            matvec_grid(
+                                self.matmul,
+                                qg.kind,
+                                qg.rows + k.rows + v.rows,
+                                1,
+                                qg.width
+                            ),
                             &qg.bytes,
                             &qg.kind,
                             &qg.rows,
@@ -1322,7 +1350,10 @@ impl Backend for Hybrid {
         self.sampled_token = None;
         if tokens.len() == 1 && self.decode_graph.is_some() {
             self.stream
-                .memcpy_htod(&[tokens[0], position as i32, 0], &mut self.work.decode_control)
+                .memcpy_htod(
+                    &[tokens[0], position as i32, 0],
+                    &mut self.work.decode_control,
+                )
                 .map_err(failure)?;
             self.decode_graph
                 .as_ref()
@@ -1356,16 +1387,14 @@ impl Backend for Hybrid {
             return Err(invalid("sample maximum must be positive"));
         }
         let first = self.sample_greedy()?;
-        if self.decode_graph.is_none()
-            || mode == GenerationMode::UntilEog
-            || maximum == 1
-        {
+        if self.decode_graph.is_none() || mode == GenerationMode::UntilEog || maximum == 1 {
             return Ok(vec![first]);
         }
         // In FixedLength mode with a captured CUDA Graph, pipeline up to 8 graph
         // replays per host synchronization (zero CPU launch/sync gap between tokens,
         // and zero risk of advancing recurrent DeltaNet state past EOG!).
-        let max_steps = maximum.min((self.info.context_tokens as usize).saturating_sub(self.state.position) + 1);
+        let max_steps = maximum
+            .min((self.info.context_tokens as usize).saturating_sub(self.state.position) + 1);
         if max_steps <= 1 {
             return Ok(vec![first]);
         }
@@ -1394,13 +1423,17 @@ impl Backend for Hybrid {
             self.stream.synchronize().map_err(failure)?;
             if host[10] != 0 {
                 self.state.failed = true;
-                return Err(failure("nonfinite Qwen3.5 logits during decode graph batch"));
+                return Err(failure(
+                    "nonfinite Qwen3.5 logits during decode graph batch",
+                ));
             }
             for s in 0..batch {
                 let id = host[2 + s];
                 if id < 0 || (id as u32) >= self.info.vocab_tokens {
                     self.state.failed = true;
-                    return Err(failure("invalid Qwen3.5 token ID during decode graph batch"));
+                    return Err(failure(
+                        "invalid Qwen3.5 token ID during decode graph batch",
+                    ));
                 }
                 out.push(id);
             }
@@ -1415,4 +1448,3 @@ impl Backend for Hybrid {
         self.eog.contains(&token)
     }
 }
-

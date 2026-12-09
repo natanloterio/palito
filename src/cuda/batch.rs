@@ -42,10 +42,7 @@ fn reference_dense_shape(
 /// Register-blocked packed GEMM (gemm.cu): tiled profile, K-quant rows, enough
 /// tokens to fill 64-token tiles.
 fn packed_gemm_shape(matmul: CudaMatmul, tensor: &DeviceTensor, tokens: i32) -> bool {
-    matmul.f32_tiled()
-        && tokens >= 64
-        && matches!(tensor.kind, 12 | 14)
-        && tensor.width % 256 == 0
+    matmul.f32_tiled() && tokens >= 64 && matches!(tensor.kind, 12 | 14) && tensor.width % 256 == 0
 }
 
 /// FP16 tensor-core GEMM (gemm_f16.cu) for F16 weights in the relaxed tensor-core
@@ -356,9 +353,7 @@ impl CudaBackend {
             | CudaMatmul::ResidualInt8Research
             | CudaMatmul::ResidualMma3Research
             | CudaMatmul::Int8Prefill
-            | CudaMatmul::Int8Fast => {
-                ("prefill_matmul", "grouped_matmul_tiled", 1, 4, 32)
-            }
+            | CudaMatmul::Int8Fast => ("prefill_matmul", "grouped_matmul_tiled", 1, 4, 32),
             CudaMatmul::Tf32x3Tiled => ("prefill_matmul", "grouped_matmul_tf32x3_tiled", 1, 4, 128),
         };
         let matmul = self.matmul;
@@ -561,11 +556,7 @@ impl CudaBackend {
                     // Safety: we only borrow `layers[index]` fields inside a dedicated helper below.
                     let (q_ptr, k_ptr, v_ptr) = {
                         let pl = &plt1.layers[index];
-                        (
-                            &pl.q as *const _,
-                            &pl.k as *const _,
-                            &pl.v as *const _,
-                        )
+                        (&pl.q as *const _, &pl.k as *const _, &pl.v as *const _)
                     };
                     // `run_dense_prefill_multi` only mutates prefill scratch, never `layers`.
                     let use_imma = self.matmul.tensor_prefill();
@@ -614,69 +605,69 @@ impl CudaBackend {
                     tokens.len(),
                 )?;
             } else {
-            for (component, (tensor, output, stage)) in [
-                (&l.q, &mut self.work.q, "Qproj"),
-                (&l.k, &mut self.work.k, "Kproj"),
-                (&l.v, &mut self.work.v, "Vproj"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let (projection, row_tile, token_tile) = dense_projection(tensor);
-                if residual_projection(matmul, tensor, n) {
-                    project_residual!(
-                        self,
-                        tensor,
-                        &self.work.normalized,
-                        &mut *output,
-                        n,
-                        false,
-                        0i32,
-                        used,
-                        group_slots,
-                        Some(&mut self.work.down)
-                    );
-                } else {
-                    qtip_or!(self, tensor, &self.work.normalized, &mut *output, n, {
-                        launch!(
+                for (component, (tensor, output, stage)) in [
+                    (&l.q, &mut self.work.q, "Qproj"),
+                    (&l.k, &mut self.work.k, "Kproj"),
+                    (&l.v, &mut self.work.v, "Vproj"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let (projection, row_tile, token_tile) = dense_projection(tensor);
+                    if residual_projection(matmul, tensor, n) {
+                        project_residual!(
                             self,
-                            projection,
-                            (
-                                (tensor.rows as u32).div_ceil(row_tile),
-                                (n as u32).div_ceil(token_tile),
-                                1
-                            ),
-                            &tensor.bytes,
-                            &tensor.kind,
+                            tensor,
                             &self.work.normalized,
                             &mut *output,
-                            &tensor.width,
-                            &tensor.rows,
-                            &n
+                            n,
+                            false,
+                            0i32,
+                            used,
+                            group_slots,
+                            Some(&mut self.work.down)
                         );
-                    });
+                    } else {
+                        qtip_or!(self, tensor, &self.work.normalized, &mut *output, n, {
+                            launch!(
+                                self,
+                                projection,
+                                (
+                                    (tensor.rows as u32).div_ceil(row_tile),
+                                    (n as u32).div_ceil(token_tile),
+                                    1
+                                ),
+                                &tensor.bytes,
+                                &tensor.kind,
+                                &self.work.normalized,
+                                &mut *output,
+                                &tensor.width,
+                                &tensor.rows,
+                                &n
+                            );
+                        });
+                    }
+                    if let Some(biases) = &l.qkv_bias {
+                        let bias = &biases[component];
+                        launch!(
+                            self,
+                            "add_row_bias",
+                            ((bias.width as u32).div_ceil(256), n as u32, 1),
+                            &mut *output,
+                            &bias.bytes,
+                            &bias.width
+                        );
+                    }
+                    if let Some(capture) = &mut self.diagnostic {
+                        capture.projection(
+                            &self.stream,
+                            (index, position, tokens.len()),
+                            stage,
+                            output,
+                            tensor.rows as usize,
+                        )?;
+                    }
                 }
-                if let Some(biases) = &l.qkv_bias {
-                    let bias = &biases[component];
-                    launch!(
-                        self,
-                        "add_row_bias",
-                        ((bias.width as u32).div_ceil(256), n as u32, 1),
-                        &mut *output,
-                        &bias.bytes,
-                        &bias.width
-                    );
-                }
-                if let Some(capture) = &mut self.diagnostic {
-                    capture.projection(
-                        &self.stream,
-                        (index, position, tokens.len()),
-                        stage,
-                        output,
-                        tensor.rows as usize,
-                    )?;
-                }
-            }
             }
             let fused_rope_kv = tree.is_none()
                 && self.diagnostic.is_none()
@@ -696,9 +687,11 @@ impl CudaBackend {
                 && s.rotary_dim == s.dim
                 && dim == 128
                 && self.weights.rope_factors.is_none()
-                && self.functions.contains_key("qkv_head_norm_rope_cache_batch");
+                && self
+                    .functions
+                    .contains_key("qkv_head_norm_rope_cache_batch");
             if fused_rope_kv {
-                let k_threads = if self.kv_format == kv::KvFormat::Q8 {
+                let k_threads = if self.kv_format.is_block_quantized() {
                     kw as u32
                 } else {
                     (kw / 2) as u32
@@ -831,133 +824,149 @@ impl CudaBackend {
                     );
                 }
             } else {
-            for (norm, values, size) in [
-                (&l.q_norm, &mut self.work.q, qw),
-                (&l.k_norm, &mut self.work.k, kw),
-            ] {
-                if let (Some(norm), true) = (
-                    norm,
-                    tree.is_none()
-                        && matmul == CudaMatmul::Int8Fast
-                        && !(olmo2 || olmoe)
-                        && position_embedding.is_none()
-                        && embedding_norm.is_none()
-                        && s.rotary_dim == s.dim
-                        && self.weights.rope_factors.is_none()
-                        && dim % 64 == 0
-                        && dim <= 2048,
-                ) {
-                    launch!(
-                        self,
-                        "head_norm_rotary",
-                        ((size / dim * n) as u32, 1, 1); (dim / 2) as u32,
-                        &mut *values,
-                        &norm.bytes,
-                        &dim,
-                        &s.epsilon,
-                        &size,
-                        &pos,
-                        &rope_base,
-                        &neox
-                    );
-                    continue;
-                }
-                if let Some(norm) = norm {
-                    let norm_width = if olmo2 || olmoe { size } else { dim };
-                    launch!(
-                        self,
-                        "head_norm",
-                        ((size / norm_width * n) as u32, 1, 1),
-                        &mut *values,
-                        &norm.bytes,
-                        &norm_width,
-                        &s.epsilon
-                    );
-                }
-                if position_embedding.is_some() || embedding_norm.is_some() {
-                    continue;
-                }
-                let grid = (((size / 2) as u32).div_ceil(256), n as u32, 1);
-                if let Some((tree_pos, _)) = tree {
-                    if let Some(factors) = &self.weights.rope_factors {
-                        launch!(self, "rotary_factored_tree", grid;
-                            256, values, &size, &dim, tree_pos, &rope_base, &neox, &factors.bytes, &s.rope_attn_factor);
-                    } else {
+                for (norm, values, size) in [
+                    (&l.q_norm, &mut self.work.q, qw),
+                    (&l.k_norm, &mut self.work.k, kw),
+                ] {
+                    if let (Some(norm), true) = (
+                        norm,
+                        tree.is_none()
+                            && matmul == CudaMatmul::Int8Fast
+                            && !(olmo2 || olmoe)
+                            && position_embedding.is_none()
+                            && embedding_norm.is_none()
+                            && s.rotary_dim == s.dim
+                            && self.weights.rope_factors.is_none()
+                            && dim % 64 == 0
+                            && dim <= 2048,
+                    ) {
                         launch!(
-                            self, "rotary_tree", grid, values, &size, &dim, tree_pos, &rope_base, &neox
+                            self,
+                            "head_norm_rotary",
+                            ((size / dim * n) as u32, 1, 1); (dim / 2) as u32,
+                            &mut *values,
+                            &norm.bytes,
+                            &dim,
+                            &s.epsilon,
+                            &size,
+                            &pos,
+                            &rope_base,
+                            &neox
+                        );
+                        continue;
+                    }
+                    if let Some(norm) = norm {
+                        let norm_width = if olmo2 || olmoe { size } else { dim };
+                        launch!(
+                            self,
+                            "head_norm",
+                            ((size / norm_width * n) as u32, 1, 1),
+                            &mut *values,
+                            &norm.bytes,
+                            &norm_width,
+                            &s.epsilon
                         );
                     }
-                } else if s.rotary_dim != s.dim {
-                    let rotary_dim = s.rotary_dim as i32;
-                    launch!(self, "rotary_partial_neox", grid;
+                    if position_embedding.is_some() || embedding_norm.is_some() {
+                        continue;
+                    }
+                    let grid = (((size / 2) as u32).div_ceil(256), n as u32, 1);
+                    if let Some((tree_pos, _)) = tree {
+                        if let Some(factors) = &self.weights.rope_factors {
+                            launch!(self, "rotary_factored_tree", grid;
+                            256, values, &size, &dim, tree_pos, &rope_base, &neox, &factors.bytes, &s.rope_attn_factor);
+                        } else {
+                            launch!(
+                                self,
+                                "rotary_tree",
+                                grid,
+                                values,
+                                &size,
+                                &dim,
+                                tree_pos,
+                                &rope_base,
+                                &neox
+                            );
+                        }
+                    } else if s.rotary_dim != s.dim {
+                        let rotary_dim = s.rotary_dim as i32;
+                        launch!(self, "rotary_partial_neox", grid;
                         256, values, &size, &dim, &pos, &rope_base, &rotary_dim);
-                } else if let Some(factors) = &self.weights.rope_factors {
-                    launch!(self, "rotary_factored", grid;
+                    } else if let Some(factors) = &self.weights.rope_factors {
+                        launch!(self, "rotary_factored", grid;
                         256, values, &size, &dim, &pos, &rope_base, &neox, &factors.bytes, &s.rope_attn_factor);
-                } else if device_pos {
+                    } else if device_pos {
+                        let control = &self.verify_control;
+                        launch!(
+                            self,
+                            "rotary_decode",
+                            grid,
+                            values,
+                            &size,
+                            &dim,
+                            control,
+                            &rope_base,
+                            &neox
+                        );
+                    } else {
+                        launch!(
+                            self, "rotary", grid, values, &size, &dim, &pos, &rope_base, &neox
+                        );
+                    }
+                }
+                capture_projection!(
+                    self,
+                    index,
+                    position,
+                    tokens.len(),
+                    "Qcur",
+                    &self.work.q,
+                    qw as usize
+                );
+                capture_projection!(
+                    self,
+                    index,
+                    position,
+                    tokens.len(),
+                    "Kcur",
+                    &self.work.k,
+                    kw as usize
+                );
+                capture_projection!(
+                    self,
+                    index,
+                    position,
+                    tokens.len(),
+                    "Vcur",
+                    &self.work.v,
+                    kw as usize
+                );
+                if device_pos {
                     let control = &self.verify_control;
                     launch!(
-                        self, "rotary_decode", grid, values, &size, &dim, control, &rope_base, &neox
+                        self,
+                        "cache_kv_decode",
+                        ((kw as u32).div_ceil(256), n as u32, 1),
+                        &self.work.k,
+                        &self.work.v,
+                        &mut self.keys[index],
+                        &mut self.values[index],
+                        &kw,
+                        control
                     );
                 } else {
                     launch!(
-                        self, "rotary", grid, values, &size, &dim, &pos, &rope_base, &neox
+                        self,
+                        "cache_kv",
+                        ((kw as u32).div_ceil(256), n as u32, 1),
+                        &self.work.k,
+                        &self.work.v,
+                        &mut self.keys[index],
+                        &mut self.values[index],
+                        &kw,
+                        &pos
                     );
                 }
-            }
-            capture_projection!(
-                self,
-                index,
-                position,
-                tokens.len(),
-                "Qcur",
-                &self.work.q,
-                qw as usize
-            );
-            capture_projection!(
-                self,
-                index,
-                position,
-                tokens.len(),
-                "Kcur",
-                &self.work.k,
-                kw as usize
-            );
-            capture_projection!(
-                self,
-                index,
-                position,
-                tokens.len(),
-                "Vcur",
-                &self.work.v,
-                kw as usize
-            );
-            if device_pos {
-                let control = &self.verify_control;
-                launch!(
-                    self,
-                    "cache_kv_decode",
-                    ((kw as u32).div_ceil(256), n as u32, 1),
-                    &self.work.k,
-                    &self.work.v,
-                    &mut self.keys[index],
-                    &mut self.values[index],
-                    &kw,
-                    control
-                );
-            } else {
-                launch!(
-                    self,
-                    "cache_kv",
-                    ((kw as u32).div_ceil(256), n as u32, 1),
-                    &self.work.k,
-                    &self.work.v,
-                    &mut self.keys[index],
-                    &mut self.values[index],
-                    &kw,
-                    &pos
-                );
-            }
             }
             // Score rows exist per prefill token only without flash attention
             // (flash_prefill_attention sizes the workspace).
@@ -990,8 +999,7 @@ impl CudaBackend {
                 if !device_pos && partials.len() < need {
                     *partials = self.stream.alloc_zeros(need).map_err(failure)?;
                 }
-                let tree_mask_ptr: u64 =
-                    tree.map_or(0u64, |(_, m)| m.device_ptr(&self.stream).0);
+                let tree_mask_ptr: u64 = tree.map_or(0u64, |(_, m)| m.device_ptr(&self.stream).0);
                 let total_rows = (n as u32) * group;
                 let use_mma_prefix = self.matmul == CudaMatmul::Int8Fast
                     && self.kv_format.is_sub_f32()
@@ -1148,9 +1156,7 @@ impl CudaBackend {
                             (true, true) => {
                                 ("attention_tree_prefix_mma_graph", total_rows.div_ceil(64))
                             }
-                            (true, false) => {
-                                ("attention_tree_prefix_mma", total_rows.div_ceil(64))
-                            }
+                            (true, false) => ("attention_tree_prefix_mma", total_rows.div_ceil(64)),
                             (false, true) => (
                                 "attention_tree_prefix_shared_graph",
                                 total_rows.div_ceil(16),
@@ -1323,10 +1329,18 @@ impl CudaBackend {
                         ("attention_prefill_mma_fast4", (n as u32).div_ceil(8), 128)
                     } else if mma_fast && heads == 4 * kv_heads {
                         // GQA group 4, head_dim 128 (Llama 3.1 8B, Qwen 3 8B): 16 tokens/block, 3 CTAs/SM.
-                        ("attention_prefill_mma_fast4_g4d128", (n as u32).div_ceil(16), 128)
+                        (
+                            "attention_prefill_mma_fast4_g4d128",
+                            (n as u32).div_ceil(16),
+                            128,
+                        )
                     } else if mma_fast && heads == kv_heads {
                         // MHA (heads == kv_heads): 64 tokens per block on FP16 tensor cores.
-                        ("attention_prefill_mma_fast_mha", (n as u32).div_ceil(64), 128)
+                        (
+                            "attention_prefill_mma_fast_mha",
+                            (n as u32).div_ceil(64),
+                            128,
+                        )
                     } else if self.matmul.tensor_prefill()
                         && self.kv_format == kv::KvFormat::F32
                         && heads == 8 * kv_heads
@@ -1547,10 +1561,7 @@ impl CudaBackend {
                 );
             }
             #[cfg(feature = "qtip-research")]
-            let plt1_fused_norm = self
-                .plt1_hyb
-                .as_ref()
-                .is_some_and(|p| p.folded_rmsnorm)
+            let plt1_fused_norm = self.plt1_hyb.as_ref().is_some_and(|p| p.folded_rmsnorm)
                 && self.functions.contains_key("residual_unit_norm")
                 && !olmo2
                 && affine.is_none()
@@ -1575,45 +1586,45 @@ impl CudaBackend {
                     &s.epsilon
                 );
             } else {
-            if let Some([post_attn, _]) = &l.post_norms {
-                gemma_post_norm!(self, projected, post_attn, n, w, s.epsilon);
-            } else if !s.parallel_residual {
-                launch!(
+                if let Some([post_attn, _]) = &l.post_norms {
+                    gemma_post_norm!(self, projected, post_attn, n, w, s.epsilon);
+                } else if !s.parallel_residual {
+                    launch!(
+                        self,
+                        "residual",
+                        vector(total_width),
+                        &mut self.work.x,
+                        &self.work.projected,
+                        &total_width
+                    );
+                }
+                capture_projection!(
                     self,
-                    "residual",
-                    vector(total_width),
-                    &mut self.work.x,
-                    &self.work.projected,
-                    &total_width
-                );
-            }
-            capture_projection!(
-                self,
-                index,
-                position,
-                tokens.len(),
-                "ffn_inp",
-                &self.work.x,
-                s.width
-            );
-            if olmo2 {
-                self.stream
-                    .memcpy_dtod(
-                        &self.work.x.slice(..total_width as usize),
-                        &mut self.work.normalized.slice_mut(..total_width as usize),
-                    )
-                    .map_err(failure)?;
-            } else {
-                transformer_norm!(
-                    self,
+                    index,
+                    position,
+                    tokens.len(),
+                    "ffn_inp",
                     &self.work.x,
-                    l.ffn_norm.as_ref(),
-                    affine.map(|b| &b.ffn_norm),
-                    n,
-                    w,
-                    s.epsilon
+                    s.width
                 );
-            }
+                if olmo2 {
+                    self.stream
+                        .memcpy_dtod(
+                            &self.work.x.slice(..total_width as usize),
+                            &mut self.work.normalized.slice_mut(..total_width as usize),
+                        )
+                        .map_err(failure)?;
+                } else {
+                    transformer_norm!(
+                        self,
+                        &self.work.x,
+                        l.ffn_norm.as_ref(),
+                        affine.map(|b| &b.ffn_norm),
+                        n,
+                        w,
+                        s.epsilon
+                    );
+                }
             }
             capture_projection!(
                 self,
@@ -1645,19 +1656,36 @@ impl CudaBackend {
                 // below ~64 tokens. Other kinds: one warp (16 rows) per block.
                 let tiled = t.kind == 0 && t.width % 32 == 0;
                 let wide = (t.rows as u32).div_ceil(64) * (n as u32).div_ceil(16);
-                let (name, grid, threads) = if self.matmul == CudaMatmul::Int8Fast && n >= 64 && tiled {
-                    // Few 64x16 tiles leave SMs idle: 32x8 tiles with a deeper pipeline
-                    // (same per-output K order, so identical results; 0.5k 33 -> 21 us).
-                    if wide >= ROUTER_WIDE_BLOCKS {
-                        ("router_tf32_tiled", ((t.rows as u32).div_ceil(64), (n as u32).div_ceil(16), 1), 256)
+                let (name, grid, threads) =
+                    if self.matmul == CudaMatmul::Int8Fast && n >= 64 && tiled {
+                        // Few 64x16 tiles leave SMs idle: 32x8 tiles with a deeper pipeline
+                        // (same per-output K order, so identical results; 0.5k 33 -> 21 us).
+                        if wide >= ROUTER_WIDE_BLOCKS {
+                            (
+                                "router_tf32_tiled",
+                                ((t.rows as u32).div_ceil(64), (n as u32).div_ceil(16), 1),
+                                256,
+                            )
+                        } else {
+                            (
+                                "router_tf32_small",
+                                ((t.rows as u32).div_ceil(32), (n as u32).div_ceil(8), 1),
+                                64,
+                            )
+                        }
+                    } else if self.matmul == CudaMatmul::Int8Fast && n >= 1024 {
+                        (
+                            "prefill_matmul_tf32",
+                            ((t.rows as u32).div_ceil(16), (n as u32).div_ceil(8), 1),
+                            32,
+                        )
                     } else {
-                        ("router_tf32_small", ((t.rows as u32).div_ceil(32), (n as u32).div_ceil(8), 1), 64)
-                    }
-                } else if self.matmul == CudaMatmul::Int8Fast && n >= 1024 {
-                    ("prefill_matmul_tf32", ((t.rows as u32).div_ceil(16), (n as u32).div_ceil(8), 1), 32)
-                } else {
-                    ("prefill_matmul", (t.rows as u32, (n as u32).div_ceil(4), 1), 256)
-                };
+                        (
+                            "prefill_matmul",
+                            (t.rows as u32, (n as u32).div_ceil(4), 1),
+                            256,
+                        )
+                    };
                 #[cfg(feature = "qtip-research")]
                 let plt1_exact_router = self.plt1_hyb.is_some() && tokens.len() <= 16;
                 #[cfg(not(feature = "qtip-research"))]
@@ -1796,11 +1824,10 @@ impl CudaBackend {
                         && integer_groups
                         && matmul == CudaMatmul::ResidualMma3Research
                     {
-                        let counts = self
-                            .work
-                            .group_counts
-                            .as_mut()
-                            .ok_or_else(|| failure("parallel expert count workspace missing"))?;
+                        let counts =
+                            self.work.group_counts.as_mut().ok_or_else(|| {
+                                failure("parallel expert count workspace missing")
+                            })?;
                         let assignments = assignments as i32;
                         launch!(self, "group_parallel_count32", (experts as u32, 1, 1);32,
                             &self.work.ids, &mut *counts, &assignments);
@@ -1871,10 +1898,7 @@ impl CudaBackend {
                         )?;
                     } else {
                         plt1.run_multi(
-                            &[
-                                (&pl.gate, &mut self.work.gate),
-                                (&pl.up, &mut self.work.up),
-                            ],
+                            &[(&pl.gate, &mut self.work.gate), (&pl.up, &mut self.work.up)],
                             &self.work.normalized,
                             None,
                             nt,
@@ -1936,10 +1960,7 @@ impl CudaBackend {
                     let use_imma = self.matmul.tensor_prefill();
                     unsafe {
                         plt1.run_dense_prefill_multi(
-                            &[
-                                (&*g_ptr, &mut self.work.gate),
-                                (&*u_ptr, &mut self.work.up),
-                            ],
+                            &[(&*g_ptr, &mut self.work.gate), (&*u_ptr, &mut self.work.up)],
                             &self.work.normalized,
                             None,
                             nt,
@@ -1991,22 +2012,152 @@ impl CudaBackend {
                     )?;
                 }
             } else {
-            for (t, out) in [(gate, &mut self.work.gate), (&l.up, &mut self.work.up)] {
-                if integer_groups || (s.experts == 0 && residual_projection(matmul, t, n)) {
+                for (t, out) in [(gate, &mut self.work.gate), (&l.up, &mut self.work.up)] {
+                    if integer_groups || (s.experts == 0 && residual_projection(matmul, t, n)) {
+                        project_residual!(
+                            self,
+                            t,
+                            &self.work.normalized,
+                            &mut *out,
+                            n,
+                            integer_groups,
+                            0i32,
+                            used,
+                            group_slots,
+                            if integer_groups {
+                                None
+                            } else {
+                                Some(&mut self.work.down)
+                            }
+                        );
+                    } else if let Some(groups) = &self.work.groups {
+                        launch!(
+                            self,
+                            grouped_projection,
+                            ((t.rows as u32).div_ceil(group_row_tile), group_slots, 1); group_threads,
+                            &t.bytes,
+                            &t.kind,
+                            &self.work.normalized,
+                            out,
+                            &t.width,
+                            &t.rows,
+                            groups,
+                            &used,
+                            &0i32
+                        );
+                    } else {
+                        let (projection, row_tile, token_tile) = dense_projection(t);
+                        qtip_or!(self, t, &self.work.normalized, &mut *out, n, {
+                            launch!(
+                                self,
+                                projection,
+                                (
+                                    (t.rows as u32).div_ceil(row_tile),
+                                    (n as u32).div_ceil(token_tile),
+                                    1
+                                ),
+                                &t.bytes,
+                                &t.kind,
+                                &self.work.normalized,
+                                out,
+                                &t.width,
+                                &t.rows,
+                                &n
+                            );
+                        });
+                    }
+                }
+                capture_projection!(
+                    self,
+                    index,
+                    position,
+                    tokens.len(),
+                    "ffn_gate",
+                    &self.work.gate,
+                    s.hidden * s.used
+                );
+                capture_projection!(
+                    self,
+                    index,
+                    position,
+                    tokens.len(),
+                    "ffn_up",
+                    &self.work.up,
+                    s.hidden * s.used
+                );
+                let t = &l.down;
+                let quantized_down =
+                    integer_groups || (s.experts == 0 && residual_projection(matmul, t, n));
+                // int8-fast: SwiGLU writes the q8 down-projection input directly.
+                let fused_down = quantized_down
+                    && matmul == CudaMatmul::Int8Fast
+                    && gemma.is_none()
+                    && self.diagnostic.is_none()
+                    && activated % 32 == 0;
+                if fused_down {
+                    let work = self
+                        .work
+                        .residual_mma3
+                        .as_mut()
+                        .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
+                    work.format = ResidualFormat::Single;
+                    launch!(
+                        self,
+                        "swiglu_quantize32_q8",
+                        vector(activated),
+                        &self.work.gate,
+                        &self.work.up,
+                        &mut work.values,
+                        &mut work.scales,
+                        &mut work.sums,
+                        &activated,
+                        &mut self.work.status
+                    );
+                } else {
+                    launch!(
+                        self,
+                        if gemma.is_some() {
+                            "gemma_geglu"
+                        } else {
+                            "swiglu"
+                        },
+                        vector(activated),
+                        &mut self.work.gate,
+                        &self.work.up,
+                        &activated
+                    );
+                    capture_projection!(
+                        self,
+                        index,
+                        position,
+                        tokens.len(),
+                        "ffn_down_inp",
+                        &self.work.gate,
+                        s.hidden * s.used
+                    );
+                }
+                if quantized_down {
+                    if !fused_down {
+                        prepare_residual!(
+                            self,
+                            &self.work.gate,
+                            n * t.width * if integer_groups { used } else { 1 }
+                        );
+                    }
                     project_residual!(
                         self,
                         t,
-                        &self.work.normalized,
-                        &mut *out,
+                        &self.work.gate,
+                        &mut self.work.down,
                         n,
                         integer_groups,
-                        0i32,
+                        1i32,
                         used,
                         group_slots,
                         if integer_groups {
                             None
                         } else {
-                            Some(&mut self.work.down)
+                            Some(&mut self.work.projected)
                         }
                     );
                 } else if let Some(groups) = &self.work.groups {
@@ -2016,17 +2167,17 @@ impl CudaBackend {
                         ((t.rows as u32).div_ceil(group_row_tile), group_slots, 1); group_threads,
                         &t.bytes,
                         &t.kind,
-                        &self.work.normalized,
-                        out,
+                        &self.work.gate,
+                        &mut self.work.down,
                         &t.width,
                         &t.rows,
                         groups,
                         &used,
-                        &0i32
+                        &1i32
                     );
                 } else {
                     let (projection, row_tile, token_tile) = dense_projection(t);
-                    qtip_or!(self, t, &self.work.normalized, &mut *out, n, {
+                    qtip_or!(self, t, &self.work.gate, &mut self.work.down, n, {
                         launch!(
                             self,
                             projection,
@@ -2037,143 +2188,14 @@ impl CudaBackend {
                             ),
                             &t.bytes,
                             &t.kind,
-                            &self.work.normalized,
-                            out,
+                            &self.work.gate,
+                            &mut self.work.down,
                             &t.width,
                             &t.rows,
                             &n
                         );
                     });
                 }
-            }
-            capture_projection!(
-                self,
-                index,
-                position,
-                tokens.len(),
-                "ffn_gate",
-                &self.work.gate,
-                s.hidden * s.used
-            );
-            capture_projection!(
-                self,
-                index,
-                position,
-                tokens.len(),
-                "ffn_up",
-                &self.work.up,
-                s.hidden * s.used
-            );
-            let t = &l.down;
-            let quantized_down = integer_groups || (s.experts == 0 && residual_projection(matmul, t, n));
-            // int8-fast: SwiGLU writes the q8 down-projection input directly.
-            let fused_down = quantized_down
-                && matmul == CudaMatmul::Int8Fast
-                && gemma.is_none()
-                && self.diagnostic.is_none()
-                && activated % 32 == 0;
-            if fused_down {
-                let work = self
-                    .work
-                    .residual_mma3
-                    .as_mut()
-                    .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
-                work.format = ResidualFormat::Single;
-                launch!(
-                    self,
-                    "swiglu_quantize32_q8",
-                    vector(activated),
-                    &self.work.gate,
-                    &self.work.up,
-                    &mut work.values,
-                    &mut work.scales,
-                    &mut work.sums,
-                    &activated,
-                    &mut self.work.status
-                );
-            } else {
-            launch!(
-                self,
-                if gemma.is_some() {
-                    "gemma_geglu"
-                } else {
-                    "swiglu"
-                },
-                vector(activated),
-                &mut self.work.gate,
-                &self.work.up,
-                &activated
-            );
-            capture_projection!(
-                self,
-                index,
-                position,
-                tokens.len(),
-                "ffn_down_inp",
-                &self.work.gate,
-                s.hidden * s.used
-            );
-            }
-            if quantized_down {
-                if !fused_down {
-                    prepare_residual!(
-                        self,
-                        &self.work.gate,
-                        n * t.width * if integer_groups { used } else { 1 }
-                    );
-                }
-                project_residual!(
-                    self,
-                    t,
-                    &self.work.gate,
-                    &mut self.work.down,
-                    n,
-                    integer_groups,
-                    1i32,
-                    used,
-                    group_slots,
-                    if integer_groups {
-                        None
-                    } else {
-                        Some(&mut self.work.projected)
-                    }
-                );
-            } else if let Some(groups) = &self.work.groups {
-                launch!(
-                    self,
-                    grouped_projection,
-                    ((t.rows as u32).div_ceil(group_row_tile), group_slots, 1); group_threads,
-                    &t.bytes,
-                    &t.kind,
-                    &self.work.gate,
-                    &mut self.work.down,
-                    &t.width,
-                    &t.rows,
-                    groups,
-                    &used,
-                    &1i32
-                );
-            } else {
-                let (projection, row_tile, token_tile) = dense_projection(t);
-                qtip_or!(self, t, &self.work.gate, &mut self.work.down, n, {
-                    launch!(
-                        self,
-                        projection,
-                        (
-                            (t.rows as u32).div_ceil(row_tile),
-                            (n as u32).div_ceil(token_tile),
-                            1
-                        ),
-                        &t.bytes,
-                        &t.kind,
-                        &self.work.gate,
-                        &mut self.work.down,
-                        &t.width,
-                        &t.rows,
-                        &n
-                    );
-                });
-            }
             }
 
             capture_projection!(
@@ -2346,4 +2368,3 @@ fn wave_splits(width: i32, rows: i32, tokens: i32, blocks: u32, scratch_floats: 
     }
     best.1
 }
-

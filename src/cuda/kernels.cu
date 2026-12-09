@@ -12,6 +12,47 @@ struct __align__(4) kv_q8 {
 };
 static_assert(sizeof(kv_q8) == 36, "kv_q8 must be 36 bytes (9 x u32)");
 
+struct __align__(4) kv_q4 {
+    unsigned int header; // two 16-bit halfwords: bits 4..15 = 12-bit f16 d_sub, bits 0..3 = 4-bit zero-point z_sub
+    unsigned int qs[4];  // 32 x 4-bit unsigned codes (qs[w] holds 8*w .. 8*w+7 in interleaved even/odd nibbles)
+};
+static_assert(sizeof(kv_q4) == 20, "kv_q4 must be 20 bytes (5 x u32)");
+
+// Normalized symmetric orthogonal 32-point Walsh-Hadamard transform W = H_32 / sqrt(32)
+// (W = W^T, W^2 = I_32). Spreads channel-wise RoPE outliers uniformly across all 32 lanes.
+__device__ __forceinline__ float fwht32_unit(float x) {
+    const int lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int span = 1; span < 32; span <<= 1) {
+        float other = __shfl_xor_sync(0xffffffffu, x, span);
+        x = (lane & span) ? (other - x) : (x + other);
+    }
+    return x * 0.17677669529663689f;
+}
+
+// Same W = H_32 / sqrt(32) when each lane holds 4 contiguous elements [4*lane .. 4*lane+3].
+__device__ __forceinline__ float4 fwht32_float4(float4 v) {
+    const int sub = threadIdx.x & 7;
+    float x0 = v.x + v.y, x1 = v.x - v.y;
+    float x2 = v.z + v.w, x3 = v.z - v.w;
+    float y0 = x0 + x2, y1 = x1 + x3;
+    float y2 = x0 - x2, y3 = x1 - x3;
+    #pragma unroll
+    for (int span = 1; span < 8; span <<= 1) {
+        float o0 = __shfl_xor_sync(0xffffffffu, y0, span);
+        float o1 = __shfl_xor_sync(0xffffffffu, y1, span);
+        float o2 = __shfl_xor_sync(0xffffffffu, y2, span);
+        float o3 = __shfl_xor_sync(0xffffffffu, y3, span);
+        bool neg = (sub & span) != 0;
+        y0 = neg ? (o0 - y0) : (y0 + o0);
+        y1 = neg ? (o1 - y1) : (y1 + o1);
+        y2 = neg ? (o2 - y2) : (y2 + o2);
+        y3 = neg ? (o3 - y3) : (y3 + o3);
+    }
+    constexpr float S = 0.17677669529663689f;
+    return make_float4(y0 * S, y1 * S, y2 * S, y3 * S);
+}
+
 __device__ __forceinline__ float kv_f16_to_f32(unsigned short bits) {
     float value;
     asm("cvt.f32.f16 %0, %1;" : "=f"(value) : "h"(bits));
@@ -38,6 +79,20 @@ __device__ __forceinline__ float kv_load(const kv_q8 *p, u64 i) {
     float d = kv_f16_to_f32((unsigned short)(hdr & 0xffffu));
     int q = (int)(signed char)((packed >> (8 * (elem & 3))) & 0xffu);
     return d * (float)q;
+}
+
+__device__ __forceinline__ float kv_load(const kv_q4 *p, u64 i) {
+    u64 blk = i >> 5;
+    int elem = (int)(i & 31);
+    unsigned int hdr = __ldg(&p[blk].header);
+    unsigned int packed = __ldg(&p[blk].qs[elem >> 3]);
+    unsigned int hw = (elem < 16) ? (hdr & 0xffffu) : (hdr >> 16);
+    float d = kv_f16_to_f32((unsigned short)(hw & 0xffe0u));
+    float z = 0.5f * (float)(hw & 0x1fu);
+    int k = elem & 7;
+    int shift = ((k & 1) << 4) | ((k & 6) << 1);
+    int q = (int)((packed >> shift) & 0xfu);
+    return d * ((float)q - z);
 }
 
 __device__ __forceinline__ float2 kv_unpack2(unsigned int packed) {
@@ -68,6 +123,22 @@ __device__ __forceinline__ float4 kv_load4(const kv_q8 *p, u64 i) {
     float q1 = (float)(int)(signed char)((packed >> 8) & 0xffu);
     float q2 = (float)(int)(signed char)((packed >> 16) & 0xffu);
     float q3 = (float)(int)(signed char)(packed >> 24);
+    return make_float4(d * q0, d * q1, d * q2, d * q3);
+}
+
+__device__ __forceinline__ float4 kv_load4(const kv_q4 *p, u64 i) {
+    u64 blk = i >> 5;
+    int elem = (int)(i & 31);
+    unsigned int hdr = __ldg(&p[blk].header);
+    unsigned int packed = __ldg(&p[blk].qs[elem >> 3]);
+    unsigned int hw = (elem < 16) ? (hdr & 0xffffu) : (hdr >> 16);
+    float d = kv_f16_to_f32((unsigned short)(hw & 0xffe0u));
+    float z = 0.5f * (float)(hw & 0x1fu);
+    unsigned int sub = (elem & 4) ? (packed >> 8) : packed;
+    float q0 = (float)(sub & 0xfu) - z;
+    float q1 = (float)((sub >> 16) & 0xfu) - z;
+    float q2 = (float)((sub >> 4) & 0xfu) - z;
+    float q3 = (float)((sub >> 20) & 0xfu) - z;
     return make_float4(d * q0, d * q1, d * q2, d * q3);
 }
 
@@ -104,6 +175,60 @@ __device__ __forceinline__ void kv_store_q8_warp(kv_q8 *dst, u64 blk, float val,
     }
     if (lane == 0) {
         dst[blk].header = (unsigned int)h_scale;
+    }
+}
+
+__device__ __forceinline__ unsigned short kv_f32_to_f16_hi11(float x) {
+    unsigned int h = (unsigned int)kv_f32_to_f16(x);
+    unsigned int rem = h & 0x1fu;
+    if (rem > 16u || (rem == 16u && ((h & 0x20u) != 0u))) h += 0x20u;
+    h &= 0xffe0u;
+    if (h >= 0x7c00u) h = 0x7be0u;
+    return (unsigned short)h;
+}
+
+// Cooperative warp Walsh-Hadamard rotation + 16-element asymmetric 4-bit quantization:
+// each 16-bit halfword of `header` packs an 11-bit IEEE-754 f16 scale `d_sub` (bits 5..15)
+// and a 5-bit half-step zero-point `z_sub = 0.5 * z_5b` in `[0.0, 15.5]` (bits 0..4,
+// exact superset of symmetric mid-riser `7.5` at `z_5b=15` and integer `8.0` at `z_5b=16`).
+__device__ __forceinline__ void kv_store_q4_warp(kv_q4 *dst, u64 blk, float val, int lane) {
+    if (__any_sync(0xffffffffu, !isfinite(val))) {
+        if ((lane & 7) == 0) dst[blk].qs[lane >> 3] = 0x11111111u;
+        if (lane == 0) dst[blk].header = 0x7fe07fe0u;
+        return;
+    }
+    val = fwht32_unit(val);
+    float mn = val, mx = val;
+    #pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        mn = fminf(mn, __shfl_xor_sync(0xffffffffu, mn, offset));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, offset));
+    }
+    float d_raw = fmaxf((mx - mn) * (0.99f / 15.0f),
+                        fmaxf(-mn * (0.99f / 15.5f), mx * (0.99f / 15.0f)));
+    unsigned short hc = kv_f32_to_f16_hi11(d_raw);
+    float dc = kv_f16_to_f32(hc);
+    float inv_dc;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(inv_dc) : "f"(dc));
+    if (!(dc > 0.0f)) inv_dc = 0.0f;
+    int zn = __float2int_rn((-2.0f * mn) * inv_dc);
+    zn = zn < 0 ? 0 : (zn > 31 ? 31 : zn);
+    float zv = 0.5f * (float)zn;
+    int q = __float2int_rn(fmaf(val, inv_dc, zv));
+    q = q < 0 ? 0 : (q > 15 ? 15 : q);
+    unsigned short h_word = (dc > 0.0f) ? (hc | (unsigned short)zn) : 0u;
+    if (!(dc > 0.0f)) q = 0;
+    unsigned int nib = (unsigned int)q;
+    unsigned int odd = __shfl_down_sync(0xffffffffu, nib, 1);
+    unsigned int pair = (nib & 0xfu) | ((odd & 0xfu) << 16);
+    pair |= __shfl_down_sync(0xffffffffu, pair, 2) << 4;
+    pair |= __shfl_down_sync(0xffffffffu, pair, 4) << 8;
+    if ((lane & 7) == 0) {
+        dst[blk].qs[lane >> 3] = pair;
+    }
+    unsigned int h_hi = __shfl_down_sync(0xffffffffu, (unsigned int)h_word, 16);
+    if (lane == 0) {
+        dst[blk].header = ((unsigned int)h_word) | (h_hi << 16);
     }
 }
 
@@ -1721,6 +1846,92 @@ extern "C" __global__ void rotary_factored_cache_kv_batch_graph_q8(
 }
 #endif
 
+#ifdef CUDA_KV_Q4
+__device__ __forceinline__ void rotary_factored_cache_kv_q4_impl(
+    float *q, int q_size, const float *k, const float *v, kv_q4 *keys, kv_q4 *values, int k_size,
+    int dim, int position, float base, int neox, const float *factors, float magnitude) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int q_pairs = q_size / 2;
+    if (tid < q_pairs) {
+        int pair = tid % (dim / 2), head = tid / (dim / 2);
+        int a = head * dim + (neox ? pair : 2 * pair);
+        int b = neox ? a + dim / 2 : a + 1;
+        float angle = (float)position * powf(base, -(float)(2 * pair) / (float)dim);
+        if (factors) angle /= factors[pair];
+        float sine = sinf(angle) * magnitude, cosine = cosf(angle) * magnitude;
+        float u = q[a], w = q[b];
+        q[a] = u * cosine - w * sine;
+        q[b] = u * sine + w * cosine;
+    }
+    int q_warps = (q_pairs + 31) >> 5;
+    int total_warps = (gridDim.x * blockDim.x) >> 5;
+    int global_warp = tid >> 5;
+    int lane = threadIdx.x & 31;
+    int k_blocks = k_size >> 5;
+    u64 base_kv_blk = ((u64)position * (u64)k_size) >> 5;
+    int half = dim >> 1;
+    int start_b, step_b;
+    if (total_warps >= q_warps + k_blocks) {
+        start_b = global_warp - q_warps;
+        step_b = k_blocks + 1;
+        if (start_b < 0) return;
+    } else {
+        start_b = total_warps - 1 - global_warp;
+        step_b = total_warps;
+    }
+    for (int b_idx = start_b; b_idx < k_blocks; b_idx += step_b) {
+        int out_idx = (b_idx << 5) + lane;
+        int head = out_idx / dim;
+        int in_head = out_idx - head * dim;
+        int pair, a, b;
+        bool is_second;
+        if (neox) {
+            is_second = in_head >= half;
+            pair = is_second ? (in_head - half) : in_head;
+            a = head * dim + pair;
+            b = a + half;
+        } else {
+            is_second = (in_head & 1) != 0;
+            pair = in_head >> 1;
+            a = head * dim + 2 * pair;
+            b = a + 1;
+        }
+        float angle = (float)position * powf(base, -(float)(2 * pair) / (float)dim);
+        if (factors) angle /= factors[pair];
+        float sine = sinf(angle) * magnitude, cosine = cosf(angle) * magnitude;
+        float u = __ldg(&k[a]), w = __ldg(&k[b]);
+        float rk = is_second ? (u * sine + w * cosine) : (u * cosine - w * sine);
+        kv_store_q4_warp(keys, base_kv_blk + b_idx, rk, lane);
+        kv_store_q4_warp(values, base_kv_blk + b_idx, __ldg(&v[out_idx]), lane);
+    }
+}
+
+extern "C" __global__ void rotary_factored_cache_kv_decode_q4(
+    float *q, int q_size, float *k, const float *v, kv_q4 *keys, kv_q4 *values, int k_size,
+    int dim, const int *control, float base, int neox, const float *factors, float magnitude) {
+    rotary_factored_cache_kv_q4_impl(q, q_size, k, v, keys, values, k_size, dim, control[1], base,
+                                     neox, factors, magnitude);
+}
+
+extern "C" __global__ void rotary_factored_cache_kv_batch_q4(
+    float *q, int q_size, float *k, const float *v, kv_q4 *keys, kv_q4 *values, int k_size,
+    int dim, int position, float base, int neox, const float *factors, float magnitude) {
+    int tok = blockIdx.y;
+    rotary_factored_cache_kv_q4_impl(q + (u64)tok * q_size, q_size, k + (u64)tok * k_size,
+                                     v + (u64)tok * k_size, keys, values, k_size, dim,
+                                     position + tok, base, neox, factors, magnitude);
+}
+
+extern "C" __global__ void rotary_factored_cache_kv_batch_graph_q4(
+    float *q, int q_size, float *k, const float *v, kv_q4 *keys, kv_q4 *values, int k_size,
+    int dim, const int *control, float base, int neox, const float *factors, float magnitude) {
+    int tok = blockIdx.y;
+    rotary_factored_cache_kv_q4_impl(q + (u64)tok * q_size, q_size, k + (u64)tok * k_size,
+                                     v + (u64)tok * k_size, keys, values, k_size, dim,
+                                     control[1] + tok, base, neox, factors, magnitude);
+}
+#endif
+
 // Multi-SM float4-vectorized PLT1 QKV split-K reduction + factored RoPE + KV cache store (dim == 128).
 // Grid: (heads + kv_heads, 1, 1), Block: 128. Every Q/K/V head reduces its 128 floats via
 // 32-lane coalesced float4 loads across 36-40 SMs in parallel with 0-bit difference.
@@ -1879,6 +2090,92 @@ extern "C" __global__ void __launch_bounds__(128) rotary_splitk_factored_cache_k
 }
 #endif
 
+#ifdef CUDA_KV_Q4
+extern "C" __global__ void __launch_bounds__(256) rotary_splitk_factored_cache_kv_decode_q4(
+    const float *partials, int splits, float *q, int q_size, kv_q4 *keys, kv_q4 *values,
+    int k_size, int dim, const int *control, float base, int neox, const float *factors,
+    float magnitude) {
+    __shared__ float smem_qk[128];
+    __shared__ float smem_rk[128];
+    __shared__ float smem_v[128];
+    __shared__ float smem_sin[64];
+    __shared__ float smem_cos[64];
+    const int position = control[1];
+    const int heads = q_size >> 7;
+    const int kv_heads = k_size >> 7;
+    const int b = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const u64 stride4 = (u64)(q_size + 2 * k_size) >> 2;
+    const float4 *p4 = reinterpret_cast<const float4 *>(partials);
+
+    if (b < heads) {
+        if (tid < 32) {
+            reinterpret_cast<float4 *>(smem_qk)[tid] =
+                splitk_sum_float4(p4 + (u64)b * 32 + tid, stride4, splits);
+        } else if (tid >= 64 && tid < 128) {
+            int r = tid - 64;
+            float angle = (float)position * powf(base, -(float)(2 * r) / 128.0f);
+            if (factors) angle /= factors[r];
+            smem_sin[r] = sinf(angle) * magnitude;
+            smem_cos[r] = cosf(angle) * magnitude;
+        }
+        __syncthreads();
+        if (tid < 64) {
+            int a = neox ? tid : 2 * tid;
+            int b_idx = neox ? a + 64 : a + 1;
+            float sine = smem_sin[tid], cosine = smem_cos[tid];
+            float u = smem_qk[a], w = smem_qk[b_idx];
+            float *qh = q + (u64)b * 128;
+            qh[a] = u * cosine - w * sine;
+            qh[b_idx] = u * sine + w * cosine;
+        }
+    } else {
+        int kh = b - heads;
+        if (kh >= kv_heads) return;
+        if (tid < 32) {
+            reinterpret_cast<float4 *>(smem_qk)[tid] =
+                splitk_sum_float4(p4 + (u64)(heads + kh) * 32 + tid, stride4, splits);
+        } else if (tid < 64) {
+            int lane = tid - 32;
+            reinterpret_cast<float4 *>(smem_v)[lane] =
+                splitk_sum_float4(p4 + (u64)(heads + kv_heads + kh) * 32 + lane, stride4, splits);
+        } else if (tid < 128) {
+            // Warps 2..3 precompute RoPE sin/cos while warps 0..1 fetch split-K partials!
+            int r = tid - 64;
+            float angle = (float)position * powf(base, -(float)(2 * r) / 128.0f);
+            if (factors) angle /= factors[r];
+            smem_sin[r] = sinf(angle) * magnitude;
+            smem_cos[r] = cosf(angle) * magnitude;
+        }
+        __syncthreads();
+        u64 kv_base_blk = (((u64)position * kv_heads + kh) * 128) >> 5;
+        int lane = tid & 31;
+        if (tid >= 128) {
+            // Warps 4..7 quantize & store V concurrently while warps 0..3 apply RoPE & quantize K!
+            int vidx = tid - 128;
+            kv_store_q4_warp(values, kv_base_blk + (vidx >> 5), smem_v[vidx], lane);
+            return;
+        }
+        if (tid < 64) {
+            int a = neox ? tid : 2 * tid;
+            int b_idx = neox ? a + 64 : a + 1;
+            float sine = smem_sin[tid], cosine = smem_cos[tid];
+            float u = smem_qk[a], w = smem_qk[b_idx];
+            smem_rk[a] = u * cosine - w * sine;
+            smem_rk[b_idx] = u * sine + w * cosine;
+        }
+        if (blockDim.x > 128) {
+            asm volatile("bar.sync 1, 128;\n" ::);
+            kv_store_q4_warp(keys, kv_base_blk + (tid >> 5), smem_rk[tid], lane);
+        } else {
+            __syncthreads();
+            kv_store_q4_warp(keys, kv_base_blk + (tid >> 5), smem_rk[tid], lane);
+            kv_store_q4_warp(values, kv_base_blk + (tid >> 5), smem_v[tid], lane);
+        }
+    }
+}
+#endif
+
 #ifdef CUDA_PACKED_DECODE
 // Fused full-vector Q/K RMSNorm + RoPE + KV cache store for OLMoE decode (grid=2, block=1024).
 // Block 0 handles Q; block 1 handles K and stores K and V into the KV cache.
@@ -2001,6 +2298,63 @@ extern "C" __global__ void olmoe_qk_norm_rope_cache_decode_q8(
     }
 }
 #endif
+
+#ifdef CUDA_KV_Q4
+extern "C" __global__ void olmoe_qk_norm_rope_cache_decode_q4(
+    float *q, const u8 *qn, int q_size, float *k, const u8 *kn, const float *v, kv_q4 *keys,
+    kv_q4 *values, int k_size, int dim, const int *control, float base, int neox, float epsilon) {
+    __shared__ float partial[32];
+    __shared__ float shared_vec[4096];
+    int position = control[1];
+    bool is_q = blockIdx.x == 0;
+    float *vec = is_q ? q : k;
+    const float *nw = (const float *)(is_q ? qn : kn);
+    int size = is_q ? q_size : k_size;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < size; i += blockDim.x) {
+        float val = vec[i];
+        shared_vec[i] = val;
+        sum += val * val;
+    }
+    sum = warp_sum(sum);
+    if ((threadIdx.x & 31) == 0) partial[threadIdx.x / 32] = sum;
+    __syncthreads();
+    float total = 0.0f;
+    for (int i = 0; i < (int)blockDim.x / 32; i++) total += partial[i];
+    float inverse = 1.0f / sqrtf(total / (float)size + epsilon);
+    for (int i = threadIdx.x; i < size; i += blockDim.x)
+        shared_vec[i] = shared_vec[i] * inverse * nw[i];
+    __syncthreads();
+    int pairs = size / 2;
+    for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
+        int pair = p % (dim / 2), head = p / (dim / 2);
+        int a = head * dim + (neox ? pair : 2 * pair);
+        int b = neox ? a + dim / 2 : a + 1;
+        float angle = (float)position * powf(base, -(float)(2 * pair) / (float)dim);
+        float sine = sinf(angle), cosine = cosf(angle);
+        float u = shared_vec[a], w = shared_vec[b];
+        float ra = u * cosine - w * sine;
+        float rb = u * sine + w * cosine;
+        vec[a] = ra;
+        vec[b] = rb;
+        if (!is_q) {
+            shared_vec[a] = ra;
+            shared_vec[b] = rb;
+        }
+    }
+    if (!is_q) {
+        __syncthreads();
+        int lane = threadIdx.x & 31;
+        u64 kv_base = (u64)position * (u64)k_size;
+        for (int base_i = (int)(threadIdx.x & ~31); base_i < k_size; base_i += blockDim.x) {
+            int i = base_i + lane;
+            u64 blk = (kv_base + (u64)base_i) >> 5;
+            kv_store_q4_warp(keys, blk, shared_vec[i], lane);
+            kv_store_q4_warp(values, blk, v[i], lane);
+        }
+    }
+}
+#endif
 #endif
 
 template<typename KV>
@@ -2069,6 +2423,35 @@ extern "C" __global__ void cache_kv_decode_q8(const float *k, const float *v,
 }
 #endif
 
+#ifdef CUDA_KV_Q4
+__device__ __forceinline__ void cache_kv_q4_impl(const float *k, const float *v,
+                                                 kv_q4 *keys, kv_q4 *values,
+                                                 int width, int position) {
+    k += (u64)blockIdx.y * width;
+    v += (u64)blockIdx.y * width;
+    position += blockIdx.y;
+    int lane = threadIdx.x & 31;
+    int base_i = blockIdx.x * blockDim.x + (int)(threadIdx.x & ~31);
+    if (base_i < width) {
+        int i = base_i + lane;
+        u64 blk = ((u64)position * (u64)width + (u64)base_i) >> 5;
+        kv_store_q4_warp(keys, blk, k[i], lane);
+        kv_store_q4_warp(values, blk, v[i], lane);
+    }
+}
+
+extern "C" __global__ void cache_kv_q4(const float *k, const float *v, kv_q4 *keys,
+                                       kv_q4 *values, int width, int position) {
+    cache_kv_q4_impl(k, v, keys, values, width, position);
+}
+
+extern "C" __global__ void cache_kv_decode_q4(const float *k, const float *v,
+                                              kv_q4 *keys, kv_q4 *values, int width,
+                                              const int *control) {
+    cache_kv_q4_impl(k, v, keys, values, width, control[1]);
+}
+#endif
+
 template<bool Gemma, bool Alibi = false, typename KV = float>
 __device__ __forceinline__ void attention_scores_impl(const float *q, const KV *keys,
     float *scores, int dim, int heads, int kv_heads, int context, int count, int window, float scale,
@@ -2080,9 +2463,11 @@ __device__ __forceinline__ void attention_scores_impl(const float *q, const KV *
     scores += (u64)blockIdx.z * heads * context;
     int kv_head = head / (heads / kv_heads);
     float sum = 0.0f;
-    for (int i = threadIdx.x; i < dim; i += blockDim.x)
-        sum += (Gemma ? q[(u64)head * dim + i] * scale : q[(u64)head * dim + i])
-             * kv_load(keys, ((u64)time * kv_heads + kv_head) * dim + i);
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        float qi = Gemma ? q[(u64)head * dim + i] * scale : q[(u64)head * dim + i];
+        if constexpr (sizeof(KV) == sizeof(kv_q4)) qi = fwht32_unit(qi);
+        sum += qi * kv_load(keys, ((u64)time * kv_heads + kv_head) * dim + i);
+    }
     sum = sum_block(sum);
     if (threadIdx.x == 0) {
         float score = Gemma ? sum : sum / sqrtf((float)dim);
@@ -2126,9 +2511,11 @@ __device__ __forceinline__ void gemma_attention_scores_decode_impl(const float *
     int kv_head = head / (heads / kv_heads);
     for (int time = start + blockIdx.y; time < count; time += gridDim.y) {
         float sum = 0.0f;
-        for (int i = threadIdx.x; i < dim; i += blockDim.x)
-            sum += (q[(u64)head * dim + i] * scale)
-                 * kv_load(keys, ((u64)time * kv_heads + kv_head) * dim + i);
+        for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+            float qi = q[(u64)head * dim + i] * scale;
+            if constexpr (sizeof(KV) == sizeof(kv_q4)) qi = fwht32_unit(qi);
+            sum += qi * kv_load(keys, ((u64)time * kv_heads + kv_head) * dim + i);
+        }
         sum = sum_block(sum);
         if (threadIdx.x == 0) {
             float score = sum;
@@ -2178,6 +2565,7 @@ __device__ __forceinline__ void attention_values_impl(float *scores, const KV *v
         float value = 0.0f;
         for (int t = start; t < count; t++)
             value += s[t] / total * kv_load(values, ((u64)t * kv_heads + kv_head) * dim + i);
+        if constexpr (sizeof(KV) == sizeof(kv_q4)) value = fwht32_unit(value);
         output[(u64)head * dim + i] = value;
     }
 }
@@ -2280,6 +2668,50 @@ extern "C" __global__ void gemma_attention_scores_decode_q8(const float *q, cons
 }
 
 extern "C" __global__ void gemma_attention_values_decode_q8(float *scores, const kv_q8 *values,
+    float *output, int dim, int heads, int kv_heads, int context, const int *control, int window) {
+    attention_values_impl<true>(scores, values, output, dim, heads, kv_heads, context,
+                                control[1] + 1, window);
+}
+#endif
+
+#ifdef CUDA_KV_Q4
+extern "C" __global__ void attention_scores_q4(const float *q, const kv_q4 *keys,
+    float *scores, int dim, int heads, int kv_heads, int context, int count) {
+    attention_scores_impl<false, false>(q, keys, scores, dim, heads, kv_heads, context, count, 0,
+                                        1.0f, 0.0f);
+}
+
+extern "C" __global__ void alibi_attention_scores_q4(const float *q, const kv_q4 *keys,
+    float *scores, int dim, int heads, int kv_heads, int context, int count, float max_bias) {
+    attention_scores_impl<false, true>(q, keys, scores, dim, heads, kv_heads, context, count, 0,
+                                       max_bias, 0.0f);
+}
+
+extern "C" __global__ void attention_values_q4(float *scores, const kv_q4 *values,
+    float *output, int dim, int heads, int kv_heads, int context, int count) {
+    attention_values_impl<false>(scores, values, output, dim, heads, kv_heads, context, count, 0);
+}
+
+extern "C" __global__ void gemma_attention_scores_q4(const float *q, const kv_q4 *keys,
+    float *scores, int dim, int heads, int kv_heads, int context, int count, int window,
+    float scale, float softcap) {
+    attention_scores_impl<true>(q, keys, scores, dim, heads, kv_heads, context, count, window,
+                                scale, softcap);
+}
+
+extern "C" __global__ void gemma_attention_values_q4(float *scores, const kv_q4 *values,
+    float *output, int dim, int heads, int kv_heads, int context, int count, int window) {
+    attention_values_impl<true>(scores, values, output, dim, heads, kv_heads, context, count, window);
+}
+
+extern "C" __global__ void gemma_attention_scores_decode_q4(const float *q, const kv_q4 *keys,
+    float *scores, int dim, int heads, int kv_heads, int context, const int *control, int window,
+    float scale, float softcap) {
+    gemma_attention_scores_decode_impl(q, keys, scores, dim, heads, kv_heads, context, control,
+                                       window, scale, softcap);
+}
+
+extern "C" __global__ void gemma_attention_values_decode_q4(float *scores, const kv_q4 *values,
     float *output, int dim, int heads, int kv_heads, int context, const int *control, int window) {
     attention_values_impl<true>(scores, values, output, dim, heads, kv_heads, context,
                                 control[1] + 1, window);
@@ -2729,6 +3161,101 @@ extern "C" __global__ void qkv_head_norm_rope_cache_batch_graph_q8(
 }
 #endif
 
+#ifdef CUDA_KV_Q4
+__device__ __forceinline__ void qkv_head_norm_rope_cache_q4_impl(
+    float *q, const u8 *q_norm, int heads,
+    float *k, const u8 *k_norm, const float *v,
+    kv_q4 *keys, kv_q4 *values, int kv_heads,
+    float epsilon, int position, float base, int neox) {
+    __shared__ float normed[128];
+    __shared__ float rotated_k[128];
+    int b = blockIdx.x, tid = threadIdx.x;
+    bool is_q = b < heads;
+    int head = is_q ? b : b - heads;
+    if (!is_q && head >= kv_heads) return;
+    float *vec = (is_q ? q : k) + (u64)head * 128;
+    const float *nw = (const float *)(is_q ? q_norm : k_norm);
+    float val = tid < 128 ? vec[tid] : 0.0f;
+    float sq = tid < 128 ? val * val : 0.0f;
+    float inverse = 1.0f / sqrtf(sum_block(sq) / 128.0f + epsilon);
+    if (tid < 128) normed[tid] = val * (inverse * nw[tid]);
+    __syncthreads();
+    if (tid < 64) {
+        int pair = tid;
+        int a = neox ? pair : 2 * pair;
+        int b_idx = neox ? a + 64 : a + 1;
+        float angle = (float)position * powf(base, -(float)(2 * pair) / 128.0f);
+        float sine = sinf(angle), cosine = cosf(angle);
+        float u = normed[a], w_val = normed[b_idx];
+        float ra = u * cosine - w_val * sine;
+        float rb = u * sine + w_val * cosine;
+        vec[a] = ra;
+        vec[b_idx] = rb;
+        if (!is_q) {
+            rotated_k[a] = ra;
+            rotated_k[b_idx] = rb;
+        }
+    }
+    if (!is_q) {
+        __syncthreads();
+        int lane = tid & 31;
+        u64 kv_base_blk = (((u64)position * kv_heads + head) * 128) >> 5;
+        if (tid < 128) {
+            int warp = tid >> 5;
+            kv_store_q4_warp(keys, kv_base_blk + warp, rotated_k[tid], lane);
+        } else {
+            int i = tid - 128;
+            int vwarp = i >> 5;
+            kv_store_q4_warp(values, kv_base_blk + vwarp, v[(u64)head * 128 + i], lane);
+        }
+    }
+}
+
+extern "C" __global__ void qkv_head_norm_rope_cache_q4(
+    float *q, const u8 *q_norm, int heads,
+    float *k, const u8 *k_norm, const float *v,
+    kv_q4 *keys, kv_q4 *values, int kv_heads,
+    float epsilon, int position, float base, int neox) {
+    qkv_head_norm_rope_cache_q4_impl(
+        q, q_norm, heads, k, k_norm, v, keys, values, kv_heads, epsilon, position, base, neox);
+}
+
+extern "C" __global__ void qkv_head_norm_rope_cache_decode_q4(
+    float *q, const u8 *q_norm, int heads,
+    float *k, const u8 *k_norm, const float *v,
+    kv_q4 *keys, kv_q4 *values, int kv_heads,
+    float epsilon, const int *control, float base, int neox) {
+    qkv_head_norm_rope_cache_q4_impl(
+        q, q_norm, heads, k, k_norm, v, keys, values, kv_heads, epsilon, control[1], base, neox);
+}
+
+extern "C" __global__ void qkv_head_norm_rope_cache_batch_q4(
+    float *q, const u8 *q_norm, int heads,
+    float *k, const u8 *k_norm, const float *v,
+    kv_q4 *keys, kv_q4 *values, int kv_heads,
+    float epsilon, int position, float base, int neox) {
+    int tok = blockIdx.y;
+    qkv_head_norm_rope_cache_q4_impl(
+        q + (u64)tok * heads * 128, q_norm, heads,
+        k + (u64)tok * kv_heads * 128, k_norm,
+        v + (u64)tok * kv_heads * 128,
+        keys, values, kv_heads, epsilon, position + tok, base, neox);
+}
+
+extern "C" __global__ void qkv_head_norm_rope_cache_batch_graph_q4(
+    float *q, const u8 *q_norm, int heads,
+    float *k, const u8 *k_norm, const float *v,
+    kv_q4 *keys, kv_q4 *values, int kv_heads,
+    float epsilon, const int *control, float base, int neox) {
+    int tok = blockIdx.y;
+    qkv_head_norm_rope_cache_q4_impl(
+        q + (u64)tok * heads * 128, q_norm, heads,
+        k + (u64)tok * kv_heads * 128, k_norm,
+        v + (u64)tok * kv_heads * 128,
+        keys, values, kv_heads, epsilon, control[1] + tok, base, neox);
+}
+#endif
+
 // Multi-SM float4-vectorized PLT1 QKV split-K reduction + per-head Q/K RMSNorm + RoPE + KV store.
 // Grid = (heads + kv_heads, 1, 1), Block = 256. Warp 0/1 coalesce 16-byte float4 loads across
 // all 36-40 SMs in parallel while preserving exact s = 0..splits FP32 addition & sum_block order.
@@ -2867,6 +3394,71 @@ extern "C" __global__ void __launch_bounds__(256) qkv_splitk_head_norm_rope_cach
             int i = tid - 128;
             int vwarp = i >> 5;
             kv_store_q8_warp(values, kv_base_blk + vwarp, v_head[i], lane);
+        }
+    }
+}
+#endif
+
+#ifdef CUDA_KV_Q4
+extern "C" __global__ void __launch_bounds__(256) qkv_splitk_head_norm_rope_cache_decode_q4(
+    const float *partials, int splits, float *q, const u8 *q_norm, int heads,
+    kv_q4 *keys, kv_q4 *values, const u8 *k_norm, int kv_heads,
+    float epsilon, const int *control, float base, int neox) {
+    __shared__ float raw_qk[128];
+    __shared__ float normed[128];
+    __shared__ float rotated_k[128];
+    __shared__ float v_head[128];
+    int position = control[1];
+    int b = blockIdx.x, tid = threadIdx.x;
+    bool is_q = b < heads;
+    int head = is_q ? b : b - heads;
+    if (!is_q && head >= kv_heads) return;
+    u64 stride4 = (u64)(heads + 2 * kv_heads) * 32;
+    const float4 *p4 = reinterpret_cast<const float4 *>(partials);
+    if (tid < 32) {
+        int qk_base4 = (is_q ? head : (heads + head)) * 32 + tid;
+        reinterpret_cast<float4 *>(raw_qk)[tid] = splitk_sum_float4(p4 + qk_base4, stride4, splits);
+    } else if (!is_q && tid < 64) {
+        int lane = tid - 32;
+        int v_base4 = (heads + kv_heads + head) * 32 + lane;
+        reinterpret_cast<float4 *>(v_head)[lane] = splitk_sum_float4(p4 + v_base4, stride4, splits);
+    }
+    __syncthreads();
+    const float *nw = (const float *)(is_q ? q_norm : k_norm);
+    float val = tid < 128 ? raw_qk[tid] : 0.0f;
+    float sq = tid < 128 ? val * val : 0.0f;
+    float inverse = 1.0f / sqrtf(sum_block(sq) / 128.0f + epsilon);
+    if (tid < 128) normed[tid] = val * (inverse * nw[tid]);
+    __syncthreads();
+    if (tid < 64) {
+        int pair = tid;
+        int a = neox ? pair : 2 * pair;
+        int b_idx = neox ? a + 64 : a + 1;
+        float angle = (float)position * powf(base, -(float)(2 * pair) / 128.0f);
+        float sine = sinf(angle), cosine = cosf(angle);
+        float u = normed[a], w_val = normed[b_idx];
+        float ra = u * cosine - w_val * sine;
+        float rb = u * sine + w_val * cosine;
+        if (is_q) {
+            float *qvec = q + (u64)head * 128;
+            qvec[a] = ra;
+            qvec[b_idx] = rb;
+        } else {
+            rotated_k[a] = ra;
+            rotated_k[b_idx] = rb;
+        }
+    }
+    if (!is_q) {
+        __syncthreads();
+        int lane = tid & 31;
+        u64 kv_base_blk = (((u64)position * kv_heads + head) * 128) >> 5;
+        if (tid < 128) {
+            int warp = tid >> 5;
+            kv_store_q4_warp(keys, kv_base_blk + warp, rotated_k[tid], lane);
+        } else {
+            int i = tid - 128;
+            int vwarp = i >> 5;
+            kv_store_q4_warp(values, kv_base_blk + vwarp, v_head[i], lane);
         }
     }
 }

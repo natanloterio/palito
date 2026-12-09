@@ -100,7 +100,10 @@ fn stream_bytes_to_device(
         let chunk = (total - uploaded).min(EAGLE3_STAGING_BYTES);
         file.read_exact(&mut staging[..chunk])?;
         stream
-            .memcpy_htod(&staging[..chunk], &mut dev.slice_mut(uploaded..uploaded + chunk))
+            .memcpy_htod(
+                &staging[..chunk],
+                &mut dev.slice_mut(uploaded..uploaded + chunk),
+            )
             .map_err(failure)?;
         uploaded += chunk;
     }
@@ -438,7 +441,7 @@ impl CudaBackend {
             let theta = e.rope_theta;
             let null_factors = 0u64;
             let mag = 1.0f32;
-            let k_threads = if self.kv_format == kv::KvFormat::Q8 {
+            let k_threads = if self.kv_format.is_block_quantized() {
                 kw as u32
             } else {
                 (kw / 2) as u32
@@ -511,7 +514,10 @@ impl CudaBackend {
                 if use_mma {
                     let row_chunks = splits.min(ATTENTION_ROW_CHUNKS);
                     let (split_name, comb_name) = if graph_long_ctx.is_some() {
-                        ("attention_decode_mma_decode", "attention_combine_rows_decode")
+                        (
+                            "attention_decode_mma_decode",
+                            "attention_combine_rows_decode",
+                        )
                     } else {
                         ("attention_decode_mma", "attention_combine_rows")
                     };
@@ -559,7 +565,10 @@ impl CudaBackend {
                 } else {
                     let chunks = splits.min(attention_chunks(&self.weights.spec) as i32);
                     let (split_name, comb_name) = if graph_long_ctx.is_some() {
-                        ("attention_split_group_decode", "attention_combine_group_decode")
+                        (
+                            "attention_split_group_decode",
+                            "attention_combine_group_decode",
+                        )
                     } else {
                         ("attention_split_group", "attention_combine_group")
                     };
@@ -587,10 +596,7 @@ impl CudaBackend {
                     .map_err(failure)?;
                     let comb_fn = self.functions[comb_name].clone();
                     let mut b2 = self.stream.launch_builder(&comb_fn);
-                    b2.arg(&*partials)
-                        .arg(&mut e.attn)
-                        .arg(&dim)
-                        .arg(&chunks);
+                    b2.arg(&*partials).arg(&mut e.attn).arg(&dim).arg(&chunks);
                     if graph_long_ctx.is_some() {
                         b2.arg(&e.control);
                     } else {
@@ -906,13 +912,7 @@ impl CudaBackend {
             .arg(&zero);
         unsafe {
             lb.launch(cudarc::driver::LaunchConfig {
-                grid_dim: matvec_grid(
-                    matmul,
-                    e.lm_head.kind,
-                    e.lm_head.rows,
-                    1,
-                    e.lm_head.width,
-                ),
+                grid_dim: matvec_grid(matmul, e.lm_head.kind, e.lm_head.rows, 1, e.lm_head.width),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             })
@@ -1400,7 +1400,7 @@ impl CudaBackend {
             let theta = e.rope_theta;
             let null_factors = 0u64;
             let mag = 1.0f32;
-            let k_threads = if self.kv_format == kv::KvFormat::Q8 {
+            let k_threads = if self.kv_format.is_block_quantized() {
                 kw as u32
             } else {
                 (kw / 2) as u32
@@ -1768,11 +1768,7 @@ impl CudaBackend {
                         .arg(&n_i);
                     unsafe {
                         b.launch(cudarc::driver::LaunchConfig {
-                            grid_dim: (
-                                (proj.rows as u32).div_ceil(64),
-                                (n as u32).div_ceil(64),
-                                1,
-                            ),
+                            grid_dim: ((proj.rows as u32).div_ceil(64), (n as u32).div_ceil(64), 1),
                             block_dim: (256, 1, 1),
                             shared_mem_bytes: 0,
                         })
@@ -1871,7 +1867,7 @@ impl CudaBackend {
             let theta = e.rope_theta;
             let null_factors = 0u64;
             let mag = 1.0f32;
-            let k_threads = if self.kv_format == kv::KvFormat::Q8 {
+            let k_threads = if self.kv_format.is_block_quantized() {
                 kw as u32
             } else {
                 (kw / 2) as u32
@@ -1904,15 +1900,25 @@ impl CudaBackend {
             let (attn_name, grid_y, threads) = if dim == 128
                 && mma_fast
                 && heads == 4 * kv_heads
-                && self.functions.contains_key("attention_prefill_mma_fast4_g4d128")
+                && self
+                    .functions
+                    .contains_key("attention_prefill_mma_fast4_g4d128")
             {
-                ("attention_prefill_mma_fast4_g4d128", (n as u32).div_ceil(16), 128u32)
+                (
+                    "attention_prefill_mma_fast4_g4d128",
+                    (n as u32).div_ceil(16),
+                    128u32,
+                )
             } else if dim == 128
                 && mma_fast
                 && heads == 8 * kv_heads
                 && self.functions.contains_key("attention_prefill_mma_fast4")
             {
-                ("attention_prefill_mma_fast4", (n as u32).div_ceil(8), 128u32)
+                (
+                    "attention_prefill_mma_fast4",
+                    (n as u32).div_ceil(8),
+                    128u32,
+                )
             } else {
                 ("attention_prefill_flash4", (n as u32).div_ceil(4), 512u32)
             };
@@ -2071,10 +2077,7 @@ impl CudaBackend {
             }
         }
 
-        let is_q4k = self
-            .eagle3
-            .as_ref()
-            .is_some_and(|e| e.fc.kind == 12);
+        let is_q4k = self.eagle3.as_ref().is_some_and(|e| e.fc.kind == 12);
 
         if is_q4k {
             let max_prefill_chunk = {
@@ -2083,7 +2086,11 @@ impl CudaBackend {
                 let qw = e.q_proj.rows as usize;
                 let kw = e.k_proj.rows as usize;
                 let inter = e.gate_proj.rows as usize;
-                let group = if s.kv_heads > 0 { s.heads / s.kv_heads } else { 0 };
+                let group = if s.kv_heads > 0 {
+                    s.heads / s.kv_heads
+                } else {
+                    0
+                };
                 let can_gemm = self.matmul.f32_tiled()
                     && self.functions.contains_key("gemm_packed_dense")
                     && self.functions.contains_key("attention_prefill_flash4")
@@ -2161,9 +2168,12 @@ impl CudaBackend {
                     {
                         let e = self.eagle3.as_mut().unwrap();
                         let concat_fn = self.functions["eagle3_concat3"].clone();
-                        let t0 = e.tap_hidden[0].slice(offset * width..(offset + chunk_len) * width);
-                        let t1 = e.tap_hidden[1].slice(offset * width..(offset + chunk_len) * width);
-                        let t2 = e.tap_hidden[2].slice(offset * width..(offset + chunk_len) * width);
+                        let t0 =
+                            e.tap_hidden[0].slice(offset * width..(offset + chunk_len) * width);
+                        let t1 =
+                            e.tap_hidden[1].slice(offset * width..(offset + chunk_len) * width);
+                        let t2 =
+                            e.tap_hidden[2].slice(offset * width..(offset + chunk_len) * width);
                         let width_i = width as i32;
                         let mut cb = self.stream.launch_builder(&concat_fn);
                         cb.arg(&t0)
@@ -2303,10 +2313,18 @@ impl CudaBackend {
             let long_ctx = (start_pos + count) >= 512;
             let can_graph = self.matmul.f32_tiled()
                 && self.functions.contains_key("eagle3_argmax_d2t_step")
-                && self.functions.contains_key("rotary_factored_cache_kv_batch_graph");
+                && self
+                    .functions
+                    .contains_key("rotary_factored_cache_kv_batch_graph");
             if can_graph {
                 let key = (count, long_ctx);
-                if !self.eagle3.as_ref().unwrap().draft_graphs.contains_key(&key) {
+                if !self
+                    .eagle3
+                    .as_ref()
+                    .unwrap()
+                    .draft_graphs
+                    .contains_key(&key)
+                {
                     self.capture_eagle3_draft_graph(count, long_ctx)?;
                 }
                 let e = self.eagle3.as_mut().unwrap();

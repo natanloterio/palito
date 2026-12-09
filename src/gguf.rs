@@ -28,7 +28,7 @@ pub(crate) struct Tensor {
 pub(crate) enum Storage {
     F32(Vec<f32>),
     Packed { kind: u32, bytes: Vec<u8> },
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "vulkan")), allow(dead_code))]
     DeferredPacked {
         file: std::sync::Arc<std::sync::Mutex<fs::File>>,
         kind: u32,
@@ -812,9 +812,9 @@ impl Gguf {
     }
 
     /// Opens a GGUF or `.palito` `BaseGguf` keeping 2D/3D packed matrices as
-    /// zero-RAM `Storage::DeferredPacked` file slices so `CudaBackend` can stream
+    /// zero-RAM `Storage::DeferredPacked` file slices so GPU backends can stream
     /// them directly to VRAM through a bounded L3-resident staging buffer.
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", feature = "vulkan")), allow(dead_code))]
     pub fn open_deferred(path: &Path) -> Result<Self> {
         Self::open_inner(path, false, true)
     }

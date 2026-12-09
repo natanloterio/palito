@@ -69,15 +69,16 @@ impl SectionKind {
     }
 }
 
-/// Refuses a `.palito` file on a backend without PLT1 kernels (Vulkan, Metal).
+/// Refuses a `.palito` file on a backend without PLT1 kernels (Metal).
 /// Opening it there would run only the bundle's GGUF skeleton and produce
 /// garbage, so this runs before any GPU work.
+#[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
 pub fn reject_on_backend(path: &std::path::Path, backend: &str) -> Result<()> {
     if !is_plt1_file(path) {
         return Ok(());
     }
     Err(Error::Invalid(format!(
-        "{backend} cannot run .palito models yet (their GPU kernels are CUDA-only)\n  \
+        "{backend} cannot run .palito models yet (their GPU kernels are CUDA/Vulkan-only)\n  \
          hint: use --backend cpu for this model, or a GGUF model with --backend {}",
         backend.to_ascii_lowercase()
     )))

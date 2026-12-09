@@ -1,8 +1,172 @@
 use super::*;
-use cudarc::driver::{CudaGraph, PinnedHostSlice};
+use cudarc::driver::PinnedHostSlice;
+use std::ffi::CStr;
+
+pub(super) struct CapturedGraph {
+    cu_graph: sys::CUgraph,
+    cu_graph_exec: sys::CUgraphExec,
+    stream: Arc<CudaStream>,
+    pub node_count: usize,
+    pub pdl_edge_count: usize,
+}
+
+unsafe impl Send for CapturedGraph {}
+
+impl Drop for CapturedGraph {
+    fn drop(&mut self) {
+        let ctx = self.stream.context();
+        let cu_graph_exec = std::mem::replace(&mut self.cu_graph_exec, std::ptr::null_mut());
+        if !cu_graph_exec.is_null() {
+            ctx.record_err(unsafe { result::graph::exec_destroy(cu_graph_exec) });
+        }
+        let cu_graph = std::mem::replace(&mut self.cu_graph, std::ptr::null_mut());
+        if !cu_graph.is_null() {
+            ctx.record_err(unsafe { result::graph::destroy(cu_graph) });
+        }
+    }
+}
+
+impl CapturedGraph {
+    pub fn launch(&self) -> std::result::Result<(), cudarc::driver::DriverError> {
+        self.stream.context().bind_to_thread()?;
+        unsafe { result::graph::launch(self.cu_graph_exec, self.stream.cu_stream()) }
+    }
+}
+
+fn is_pdl_secondary_kernel(name: &str) -> bool {
+    matches!(
+        name,
+        "hyb_r1_enter_norm256"
+            | "hyb_b1_multi"
+            | "hyb_b1_multi_swiglu"
+            | "hyb_b1_prepacked"
+            | "hyb_moe_b1"
+            | "hyb_moe_b1_prepacked"
+            | "hyb_splitk_swiglu_prep_b1"
+            | "hyb_splitk_combine_r1_exit_norm"
+            | "splitk_residual_unit_norm"
+            | "splitk_combine_unit_norm"
+            | "rotary_splitk_factored_cache_kv_decode"
+            | "rotary_splitk_factored_cache_kv_decode_f16"
+            | "rotary_splitk_factored_cache_kv_decode_q8"
+            | "qkv_splitk_head_norm_rope_cache_decode"
+            | "qkv_splitk_head_norm_rope_cache_decode_f16"
+            | "qkv_splitk_head_norm_rope_cache_decode_q8"
+    )
+}
+
+unsafe fn inspect_and_upgrade_pdl(raw_graph: sys::CUgraph, enable_pdl: bool) -> (usize, usize) {
+    let mut num_nodes: usize = 0;
+    if unsafe { sys::cuGraphGetNodes(raw_graph, std::ptr::null_mut(), &mut num_nodes) }
+        != sys::CUresult::CUDA_SUCCESS
+    {
+        return (0, 0);
+    }
+    if !enable_pdl || num_nodes == 0 {
+        return (num_nodes, 0);
+    }
+    let mut num_edges: usize = 0;
+    if unsafe {
+        sys::cuGraphGetEdges_v2(
+            raw_graph,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut num_edges,
+        )
+    } != sys::CUresult::CUDA_SUCCESS
+        || num_edges == 0
+    {
+        return (num_nodes, 0);
+    }
+    let mut from = vec![std::ptr::null_mut(); num_edges];
+    let mut to = vec![std::ptr::null_mut(); num_edges];
+    let mut edge_data = vec![
+        sys::CUgraphEdgeData {
+            from_port: 0,
+            to_port: 0,
+            type_: 0,
+            reserved: [0; 5],
+        };
+        num_edges
+    ];
+    if unsafe {
+        sys::cuGraphGetEdges_v2(
+            raw_graph,
+            from.as_mut_ptr(),
+            to.as_mut_ptr(),
+            edge_data.as_mut_ptr(),
+            &mut num_edges,
+        )
+    } != sys::CUresult::CUDA_SUCCESS
+    {
+        return (num_nodes, 0);
+    }
+    let is_kernel_node = |node: sys::CUgraphNode| -> Option<sys::CUfunction> {
+        let mut ntype = sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
+        if unsafe { sys::cuGraphNodeGetType(node, &mut ntype) } != sys::CUresult::CUDA_SUCCESS
+            || ntype != sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL
+        {
+            return None;
+        }
+        let mut params: sys::CUDA_KERNEL_NODE_PARAMS = unsafe { std::mem::zeroed() };
+        if unsafe { sys::cuGraphKernelNodeGetParams_v2(node, &mut params) }
+            != sys::CUresult::CUDA_SUCCESS
+        {
+            return None;
+        }
+        Some(params.func)
+    };
+    let mut pdl_edges = 0usize;
+    for i in 0..num_edges {
+        if edge_data[i].type_ != 0 {
+            continue;
+        }
+        let Some(_u_fn) = is_kernel_node(from[i]) else {
+            continue;
+        };
+        let Some(v_fn) = is_kernel_node(to[i]) else {
+            continue;
+        };
+        let mut cname: *const std::ffi::c_char = std::ptr::null();
+        if unsafe { sys::cuFuncGetName(&mut cname, v_fn) } != sys::CUresult::CUDA_SUCCESS
+            || cname.is_null()
+        {
+            continue;
+        }
+        let Ok(v_name) = unsafe { CStr::from_ptr(cname) }.to_str() else {
+            continue;
+        };
+        if !is_pdl_secondary_kernel(v_name) {
+            continue;
+        }
+        if unsafe {
+            sys::cuGraphRemoveDependencies_v2(raw_graph, &from[i], &to[i], &edge_data[i], 1)
+        } == sys::CUresult::CUDA_SUCCESS
+        {
+            let pdl_edge = sys::CUgraphEdgeData {
+                from_port: 1, // CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC
+                to_port: 0,
+                type_: 1, // CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC
+                reserved: [0; 5],
+            };
+            if unsafe {
+                sys::cuGraphAddDependencies_v2(raw_graph, &from[i], &to[i], &pdl_edge, 1)
+            } == sys::CUresult::CUDA_SUCCESS
+            {
+                pdl_edges += 1;
+            } else {
+                let _ = unsafe {
+                    sys::cuGraphAddDependencies_v2(raw_graph, &from[i], &to[i], &edge_data[i], 1)
+                };
+            }
+        }
+    }
+    (num_nodes, pdl_edges)
+}
 
 pub(super) struct DecodeState {
-    graph: Option<CudaGraph>,
+    graph: Option<CapturedGraph>,
     pub control: CudaSlice<i32>,
     pub(super) scores: CudaSlice<f32>,
     pub(super) ids: CudaSlice<i32>,
@@ -51,6 +215,9 @@ impl Drop for CudaBackend {
     fn drop(&mut self) {
         // Graphs refer to raw addresses; finish replay and destroy graphs before buffers.
         self.stream.context().record_err(self.stream.synchronize());
+        if let Some(d) = &mut self.decode {
+            d.graph = None;
+        }
         self.verify_graphs.clear();
         if let Some(eagle) = &mut self.eagle3 {
             eagle.draft_graphs.clear();
@@ -85,6 +252,12 @@ impl CudaBackend {
 }
 
 impl CudaBackend {
+    /// Returns `(node_count, pdl_edge_count)` of the captured single-token decode graph, if any.
+    pub fn decode_graph_stats(&self) -> Option<(usize, usize)> {
+        let g = self.decode.as_ref()?.graph.as_ref()?;
+        Some((g.node_count, g.pdl_edge_count))
+    }
+
     pub(super) fn capture_decode_graph(&mut self) -> Result<()> {
         self.stream.synchronize().map_err(failure)?;
         self.stream
@@ -94,17 +267,49 @@ impl CudaBackend {
             .step(0, 0, true, true)
             .and_then(|()| self.device_sample());
         // End capture even if submission failed, so teardown never retains capture state.
-        let captured = self.stream.end_capture(
-            sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
-        );
-        submitted?;
-        let graph = captured
-            .map_err(failure)?
-            .ok_or_else(|| failure("decode graph capture was empty"))?;
+        self.stream.context().bind_to_thread().map_err(failure)?;
+        let raw_captured = unsafe { result::stream::end_capture(self.stream.cu_stream()) };
+        if let Err(err) = submitted {
+            if let Ok(g) = raw_captured
+                && !g.is_null()
+            {
+                let _ = unsafe { result::graph::destroy(g) };
+            }
+            return Err(err);
+        }
+        let cu_graph = raw_captured.map_err(failure)?;
+        if cu_graph.is_null() {
+            return Err(failure("decode graph capture was empty"));
+        }
+        let enable_pdl = self.compute_cap.0 >= 9
+            && std::env::var("PALITO_PDL").is_ok_and(|v| !v.is_empty() && v != "0");
+        let (node_count, pdl_edge_count) =
+            unsafe { inspect_and_upgrade_pdl(cu_graph, enable_pdl) };
+        let cu_graph_exec = match unsafe {
+            result::graph::instantiate(
+                cu_graph,
+                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            )
+        } {
+            Ok(exec) => exec,
+            Err(e) => {
+                let _ = unsafe { result::graph::destroy(cu_graph) };
+                return Err(failure(e));
+            }
+        };
+        if std::env::var("PALITO_GRAPH_STATS").is_ok_and(|v| !v.is_empty() && v != "0") {
+            eprintln!("[palito-graph] nodes={node_count} pdl_edges={pdl_edge_count}");
+        }
         self.decode
             .as_mut()
             .ok_or_else(|| failure("decode state missing"))?
-            .graph = Some(graph);
+            .graph = Some(CapturedGraph {
+            cu_graph,
+            cu_graph_exec,
+            stream: self.stream.clone(),
+            node_count,
+            pdl_edge_count,
+        });
         Ok(())
     }
 }

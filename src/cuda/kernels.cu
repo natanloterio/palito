@@ -1721,6 +1721,164 @@ extern "C" __global__ void rotary_factored_cache_kv_batch_graph_q8(
 }
 #endif
 
+// Multi-SM float4-vectorized PLT1 QKV split-K reduction + factored RoPE + KV cache store (dim == 128).
+// Grid: (heads + kv_heads, 1, 1), Block: 128. Every Q/K/V head reduces its 128 floats via
+// 32-lane coalesced float4 loads across 36-40 SMs in parallel with 0-bit difference.
+__device__ __forceinline__ float4 splitk_sum_float4(const float4 *base4, u64 stride4, int splits) {
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int s = 0; s < splits; s++) {
+        float4 v = __ldg(base4 + (u64)s * stride4);
+        acc.x += v.x;
+        acc.y += v.y;
+        acc.z += v.z;
+        acc.w += v.w;
+    }
+    return acc;
+}
+
+template<typename KV>
+__device__ __forceinline__ void rotary_splitk_factored_cache_kv_impl(
+    const float *partials, int splits, float *q, int q_size, KV *keys, KV *values, int k_size,
+    int dim, int position, float base, int neox, const float *factors, float magnitude) {
+    __shared__ float smem_qk[128];
+    __shared__ float smem_v[128];
+    const int heads = q_size >> 7;
+    const int kv_heads = k_size >> 7;
+    const int b = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const u64 stride4 = (u64)(q_size + 2 * k_size) >> 2;
+    const float4 *p4 = reinterpret_cast<const float4 *>(partials);
+
+    if (b < heads) {
+        if (tid < 32) {
+            reinterpret_cast<float4 *>(smem_qk)[tid] =
+                splitk_sum_float4(p4 + (u64)b * 32 + tid, stride4, splits);
+        }
+        __syncthreads();
+        if (tid < 64) {
+            int a = neox ? tid : 2 * tid;
+            int b_idx = neox ? a + 64 : a + 1;
+            float angle = (float)position * powf(base, -(float)(2 * tid) / 128.0f);
+            if (factors) angle /= factors[tid];
+            float sine = sinf(angle) * magnitude, cosine = cosf(angle) * magnitude;
+            float u = smem_qk[a], w = smem_qk[b_idx];
+            float *qh = q + (u64)b * 128;
+            qh[a] = u * cosine - w * sine;
+            qh[b_idx] = u * sine + w * cosine;
+        }
+    } else {
+        int kh = b - heads;
+        if (kh >= kv_heads) return;
+        if (tid < 32) {
+            reinterpret_cast<float4 *>(smem_qk)[tid] =
+                splitk_sum_float4(p4 + (u64)(heads + kh) * 32 + tid, stride4, splits);
+        } else if (tid < 64) {
+            int lane = tid - 32;
+            reinterpret_cast<float4 *>(smem_v)[lane] =
+                splitk_sum_float4(p4 + (u64)(heads + kv_heads + kh) * 32 + lane, stride4, splits);
+        }
+        __syncthreads();
+        if (tid < 64) {
+            int a = neox ? tid : 2 * tid;
+            int b_idx = neox ? a + 64 : a + 1;
+            float angle = (float)position * powf(base, -(float)(2 * tid) / 128.0f);
+            if (factors) angle /= factors[tid];
+            float sine = sinf(angle) * magnitude, cosine = cosf(angle) * magnitude;
+            float u = smem_qk[a], w = smem_qk[b_idx];
+            float ra = u * cosine - w * sine;
+            float rb = u * sine + w * cosine;
+            u64 base_kv = ((u64)position * kv_heads + kh) * 128;
+            kv_store(keys, base_kv + a, ra);
+            kv_store(keys, base_kv + b_idx, rb);
+            kv_store(values, base_kv + a, smem_v[a]);
+            kv_store(values, base_kv + b_idx, smem_v[b_idx]);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) rotary_splitk_factored_cache_kv_decode(
+    const float *partials, int splits, float *q, int q_size, float *keys, float *values,
+    int k_size, int dim, const int *control, float base, int neox, const float *factors,
+    float magnitude) {
+    rotary_splitk_factored_cache_kv_impl(partials, splits, q, q_size, keys, values, k_size, dim,
+                                         control[1], base, neox, factors, magnitude);
+}
+
+#ifdef CUDA_KV_F16
+extern "C" __global__ void __launch_bounds__(128) rotary_splitk_factored_cache_kv_decode_f16(
+    const float *partials, int splits, float *q, int q_size, kv_f16 *keys, kv_f16 *values,
+    int k_size, int dim, const int *control, float base, int neox, const float *factors,
+    float magnitude) {
+    rotary_splitk_factored_cache_kv_impl(partials, splits, q, q_size, keys, values, k_size, dim,
+                                         control[1], base, neox, factors, magnitude);
+}
+#endif
+
+#ifdef CUDA_KV_Q8
+extern "C" __global__ void __launch_bounds__(128) rotary_splitk_factored_cache_kv_decode_q8(
+    const float *partials, int splits, float *q, int q_size, kv_q8 *keys, kv_q8 *values,
+    int k_size, int dim, const int *control, float base, int neox, const float *factors,
+    float magnitude) {
+    __shared__ float smem_qk[128];
+    __shared__ float smem_rk[128];
+    __shared__ float smem_v[128];
+    const int position = control[1];
+    const int heads = q_size >> 7;
+    const int kv_heads = k_size >> 7;
+    const int b = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const u64 stride4 = (u64)(q_size + 2 * k_size) >> 2;
+    const float4 *p4 = reinterpret_cast<const float4 *>(partials);
+
+    if (b < heads) {
+        if (tid < 32) {
+            reinterpret_cast<float4 *>(smem_qk)[tid] =
+                splitk_sum_float4(p4 + (u64)b * 32 + tid, stride4, splits);
+        }
+        __syncthreads();
+        if (tid < 64) {
+            int a = neox ? tid : 2 * tid;
+            int b_idx = neox ? a + 64 : a + 1;
+            float angle = (float)position * powf(base, -(float)(2 * tid) / 128.0f);
+            if (factors) angle /= factors[tid];
+            float sine = sinf(angle) * magnitude, cosine = cosf(angle) * magnitude;
+            float u = smem_qk[a], w = smem_qk[b_idx];
+            float *qh = q + (u64)b * 128;
+            qh[a] = u * cosine - w * sine;
+            qh[b_idx] = u * sine + w * cosine;
+        }
+    } else {
+        int kh = b - heads;
+        if (kh >= kv_heads) return;
+        if (tid < 32) {
+            reinterpret_cast<float4 *>(smem_qk)[tid] =
+                splitk_sum_float4(p4 + (u64)(heads + kh) * 32 + tid, stride4, splits);
+        } else if (tid < 64) {
+            int lane = tid - 32;
+            reinterpret_cast<float4 *>(smem_v)[lane] =
+                splitk_sum_float4(p4 + (u64)(heads + kv_heads + kh) * 32 + lane, stride4, splits);
+        }
+        __syncthreads();
+        if (tid < 64) {
+            int a = neox ? tid : 2 * tid;
+            int b_idx = neox ? a + 64 : a + 1;
+            float angle = (float)position * powf(base, -(float)(2 * tid) / 128.0f);
+            if (factors) angle /= factors[tid];
+            float sine = sinf(angle) * magnitude, cosine = cosf(angle) * magnitude;
+            float u = smem_qk[a], w = smem_qk[b_idx];
+            smem_rk[a] = u * cosine - w * sine;
+            smem_rk[b_idx] = u * sine + w * cosine;
+        }
+        __syncthreads();
+        int lane = tid & 31;
+        int warp = tid >> 5;
+        u64 kv_base_blk = (((u64)position * kv_heads + kh) * 128) >> 5;
+        kv_store_q8_warp(keys, kv_base_blk + warp, smem_rk[tid], lane);
+        kv_store_q8_warp(values, kv_base_blk + warp, smem_v[tid], lane);
+    }
+}
+#endif
+
 #ifdef CUDA_PACKED_DECODE
 // Fused full-vector Q/K RMSNorm + RoPE + KV cache store for OLMoE decode (grid=2, block=1024).
 // Block 0 handles Q; block 1 handles K and stores K and V into the KV cache.
@@ -2568,6 +2726,149 @@ extern "C" __global__ void qkv_head_norm_rope_cache_batch_graph_q8(
         k + (u64)tok * kv_heads * 128, k_norm,
         v + (u64)tok * kv_heads * 128,
         keys, values, kv_heads, epsilon, control[1] + tok, base, neox);
+}
+#endif
+
+// Multi-SM float4-vectorized PLT1 QKV split-K reduction + per-head Q/K RMSNorm + RoPE + KV store.
+// Grid = (heads + kv_heads, 1, 1), Block = 256. Warp 0/1 coalesce 16-byte float4 loads across
+// all 36-40 SMs in parallel while preserving exact s = 0..splits FP32 addition & sum_block order.
+template<typename KV>
+__device__ __forceinline__ void qkv_splitk_head_norm_rope_cache_impl(
+    const float *partials, int splits, float *q, const u8 *q_norm, int heads,
+    KV *keys, KV *values, const u8 *k_norm, int kv_heads,
+    float epsilon, int position, float base, int neox) {
+    __shared__ float raw_qk[128];
+    __shared__ float normed[128];
+    __shared__ float v_head[128];
+    int b = blockIdx.x, tid = threadIdx.x;
+    bool is_q = b < heads;
+    int head = is_q ? b : b - heads;
+    if (!is_q && head >= kv_heads) return;
+    u64 stride4 = (u64)(heads + 2 * kv_heads) * 32;
+    const float4 *p4 = reinterpret_cast<const float4 *>(partials);
+    if (tid < 32) {
+        int qk_base4 = (is_q ? head : (heads + head)) * 32 + tid;
+        reinterpret_cast<float4 *>(raw_qk)[tid] = splitk_sum_float4(p4 + qk_base4, stride4, splits);
+    } else if (!is_q && tid < 64) {
+        int lane = tid - 32;
+        int v_base4 = (heads + kv_heads + head) * 32 + lane;
+        reinterpret_cast<float4 *>(v_head)[lane] = splitk_sum_float4(p4 + v_base4, stride4, splits);
+    }
+    __syncthreads();
+    const float *nw = (const float *)(is_q ? q_norm : k_norm);
+    float val = tid < 128 ? raw_qk[tid] : 0.0f;
+    float sq = tid < 128 ? val * val : 0.0f;
+    float inverse = 1.0f / sqrtf(sum_block(sq) / 128.0f + epsilon);
+    if (tid < 128) normed[tid] = val * (inverse * nw[tid]);
+    __syncthreads();
+    if (tid < 64) {
+        int pair = tid;
+        int a = neox ? pair : 2 * pair;
+        int b_idx = neox ? a + 64 : a + 1;
+        float angle = (float)position * powf(base, -(float)(2 * pair) / 128.0f);
+        float sine = sinf(angle), cosine = cosf(angle);
+        float u = normed[a], w_val = normed[b_idx];
+        float ra = u * cosine - w_val * sine;
+        float rb = u * sine + w_val * cosine;
+        if (is_q) {
+            float *qvec = q + (u64)head * 128;
+            qvec[a] = ra;
+            qvec[b_idx] = rb;
+        } else {
+            u64 kv_base = ((u64)position * kv_heads + head) * 128;
+            kv_store(keys, kv_base + a, ra);
+            kv_store(keys, kv_base + b_idx, rb);
+        }
+    }
+    if (!is_q && tid >= 128) {
+        int i = tid - 128;
+        u64 kv_base = ((u64)position * kv_heads + head) * 128;
+        kv_store(values, kv_base + i, v_head[i]);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) qkv_splitk_head_norm_rope_cache_decode(
+    const float *partials, int splits, float *q, const u8 *q_norm, int heads,
+    float *keys, float *values, const u8 *k_norm, int kv_heads,
+    float epsilon, const int *control, float base, int neox) {
+    qkv_splitk_head_norm_rope_cache_impl(
+        partials, splits, q, q_norm, heads, keys, values, k_norm, kv_heads, epsilon,
+        control[1], base, neox);
+}
+
+#ifdef CUDA_KV_F16
+extern "C" __global__ void __launch_bounds__(256) qkv_splitk_head_norm_rope_cache_decode_f16(
+    const float *partials, int splits, float *q, const u8 *q_norm, int heads,
+    kv_f16 *keys, kv_f16 *values, const u8 *k_norm, int kv_heads,
+    float epsilon, const int *control, float base, int neox) {
+    qkv_splitk_head_norm_rope_cache_impl(
+        partials, splits, q, q_norm, heads, keys, values, k_norm, kv_heads, epsilon,
+        control[1], base, neox);
+}
+#endif
+
+#ifdef CUDA_KV_Q8
+extern "C" __global__ void __launch_bounds__(256) qkv_splitk_head_norm_rope_cache_decode_q8(
+    const float *partials, int splits, float *q, const u8 *q_norm, int heads,
+    kv_q8 *keys, kv_q8 *values, const u8 *k_norm, int kv_heads,
+    float epsilon, const int *control, float base, int neox) {
+    __shared__ float raw_qk[128];
+    __shared__ float normed[128];
+    __shared__ float rotated_k[128];
+    __shared__ float v_head[128];
+    int position = control[1];
+    int b = blockIdx.x, tid = threadIdx.x;
+    bool is_q = b < heads;
+    int head = is_q ? b : b - heads;
+    if (!is_q && head >= kv_heads) return;
+    u64 stride4 = (u64)(heads + 2 * kv_heads) * 32;
+    const float4 *p4 = reinterpret_cast<const float4 *>(partials);
+    if (tid < 32) {
+        int qk_base4 = (is_q ? head : (heads + head)) * 32 + tid;
+        reinterpret_cast<float4 *>(raw_qk)[tid] = splitk_sum_float4(p4 + qk_base4, stride4, splits);
+    } else if (!is_q && tid < 64) {
+        int lane = tid - 32;
+        int v_base4 = (heads + kv_heads + head) * 32 + lane;
+        reinterpret_cast<float4 *>(v_head)[lane] = splitk_sum_float4(p4 + v_base4, stride4, splits);
+    }
+    __syncthreads();
+    const float *nw = (const float *)(is_q ? q_norm : k_norm);
+    float val = tid < 128 ? raw_qk[tid] : 0.0f;
+    float sq = tid < 128 ? val * val : 0.0f;
+    float inverse = 1.0f / sqrtf(sum_block(sq) / 128.0f + epsilon);
+    if (tid < 128) normed[tid] = val * (inverse * nw[tid]);
+    __syncthreads();
+    if (tid < 64) {
+        int pair = tid;
+        int a = neox ? pair : 2 * pair;
+        int b_idx = neox ? a + 64 : a + 1;
+        float angle = (float)position * powf(base, -(float)(2 * pair) / 128.0f);
+        float sine = sinf(angle), cosine = cosf(angle);
+        float u = normed[a], w_val = normed[b_idx];
+        float ra = u * cosine - w_val * sine;
+        float rb = u * sine + w_val * cosine;
+        if (is_q) {
+            float *qvec = q + (u64)head * 128;
+            qvec[a] = ra;
+            qvec[b_idx] = rb;
+        } else {
+            rotated_k[a] = ra;
+            rotated_k[b_idx] = rb;
+        }
+    }
+    if (!is_q) {
+        __syncthreads();
+        int lane = tid & 31;
+        u64 kv_base_blk = (((u64)position * kv_heads + head) * 128) >> 5;
+        if (tid < 128) {
+            int warp = tid >> 5;
+            kv_store_q8_warp(keys, kv_base_blk + warp, rotated_k[tid], lane);
+        } else {
+            int i = tid - 128;
+            int vwarp = i >> 5;
+            kv_store_q8_warp(values, kv_base_blk + vwarp, v_head[i], lane);
+        }
+    }
 }
 #endif
 #endif

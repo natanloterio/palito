@@ -131,6 +131,15 @@ pub(crate) struct RuntimeArgs {
         help_heading = "CUDA"
     )]
     kv_cache: Option<palito::cuda::KvCacheType>,
+    /// Sparse KV page budget in tokens (>= 256, e.g. 2048) [default: dense].
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        value_name = "TOKENS",
+        env = "PALITO_SPARSE_KV",
+        help_heading = "CUDA"
+    )]
+    sparse_kv: Option<u32>,
     /// Captured decode with token-only greedy output (f32: context <= 1024). On by
     /// default for chat with f32-tiled, int8-prefill and int8-fast.
     #[cfg(feature = "cuda")]
@@ -202,6 +211,8 @@ impl RuntimeArgs {
                         .kv_cache
                         .is_some_and(|k| k != palito::cuda::KvCacheType::Auto)
                         && std::env::var_os("PALITO_KV_CACHE").is_none())
+                    || (self.sparse_kv.is_some()
+                        && std::env::var_os("PALITO_SPARSE_KV").is_none())
                     || self.cuda_decode_graph
                     || self.no_cuda_decode_graph
                     || self.no_prefix_cache)
@@ -293,10 +304,13 @@ impl RuntimeArgs {
         let is_plt1 = palito::plt1::is_plt1_file(&self.model);
         options.matmul = self.cuda_matmul.unwrap_or(if is_plt1 {
             palito::cuda::CudaMatmul::Int8Fast
+        } else if self.sparse_kv.is_some() {
+            palito::cuda::CudaMatmul::F32Tiled
         } else {
             palito::cuda::CudaMatmul::default()
         });
         options.kv_cache = self.kv_cache.unwrap_or_default();
+        options.sparse_kv_tokens = self.sparse_kv;
         options.decode_graph = self.cuda_decode_graph || (is_plt1 && !self.no_cuda_decode_graph);
         options.fit_context = self.model_context;
         options
@@ -335,6 +349,7 @@ impl RuntimeArgs {
             kernel_cache_dir: self.cuda_kernel_cache.clone(),
             cuda_matmul: self.cuda_matmul,
             kv_cache: self.kv_cache.unwrap_or_default(),
+            sparse_kv_tokens: self.sparse_kv,
             decode_graph: if self.cuda_decode_graph {
                 Some(true)
             } else if self.no_cuda_decode_graph {

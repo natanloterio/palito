@@ -106,6 +106,43 @@ pub(super) const F16_KERNELS: &[(&str, &str)] = &[
         "attention_prefill_flash4_dim",
         "attention_prefill_flash4_dim_f16",
     ),
+    ("quest_build_page_bounds", "quest_build_page_bounds_f16"),
+    (
+        "quest_update_page_on_boundary",
+        "quest_update_page_on_boundary_f16",
+    ),
+    (
+        "quest_update_and_select_pages_decode",
+        "quest_update_and_select_pages_decode_f16",
+    ),
+    (
+        "quest_score_and_update_decode",
+        "quest_score_and_update_decode_f16",
+    ),
+    (
+        "attention_split_group_sparse",
+        "attention_split_group_sparse_f16",
+    ),
+    (
+        "attention_split_group_sparse_decode",
+        "attention_split_group_sparse_decode_f16",
+    ),
+    (
+        "attention_tree_prefix_shared_sparse",
+        "attention_tree_prefix_shared_sparse_f16",
+    ),
+    (
+        "attention_tree_prefix_shared_sparse_graph",
+        "attention_tree_prefix_shared_sparse_graph_f16",
+    ),
+    (
+        "attention_tree_combine_sparse",
+        "attention_tree_combine_sparse_f16",
+    ),
+    (
+        "attention_tree_combine_sparse_graph",
+        "attention_tree_combine_sparse_graph_f16",
+    ),
 ];
 
 pub(super) const Q8_KERNELS: &[(&str, &str)] = &[
@@ -208,6 +245,43 @@ pub(super) const Q8_KERNELS: &[(&str, &str)] = &[
     (
         "attention_prefill_flash4_dim",
         "attention_prefill_flash4_dim_q8",
+    ),
+    ("quest_build_page_bounds", "quest_build_page_bounds_q8"),
+    (
+        "quest_update_page_on_boundary",
+        "quest_update_page_on_boundary_q8",
+    ),
+    (
+        "quest_update_and_select_pages_decode",
+        "quest_update_and_select_pages_decode_q8",
+    ),
+    (
+        "quest_score_and_update_decode",
+        "quest_score_and_update_decode_q8",
+    ),
+    (
+        "attention_split_group_sparse",
+        "attention_split_group_sparse_q8",
+    ),
+    (
+        "attention_split_group_sparse_decode",
+        "attention_split_group_sparse_decode_q8",
+    ),
+    (
+        "attention_tree_prefix_shared_sparse",
+        "attention_tree_prefix_shared_sparse_q8",
+    ),
+    (
+        "attention_tree_prefix_shared_sparse_graph",
+        "attention_tree_prefix_shared_sparse_graph_q8",
+    ),
+    (
+        "attention_tree_combine_sparse",
+        "attention_tree_combine_sparse_q8",
+    ),
+    (
+        "attention_tree_combine_sparse_graph",
+        "attention_tree_combine_sparse_graph_q8",
     ),
 ];
 
@@ -1730,5 +1804,705 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn quest_sparse_attention_bitwise_short_and_needle_recall_f16_q8_graph() {
+        use cudarc::driver::{CudaContext, LaunchConfig, sys};
+        use cudarc::nvrtc::{CompileOptions, compile_ptx_with_opts};
+
+        if super::super::nvrtc::ensure_libraries().is_err() {
+            return;
+        }
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        let major = ctx
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .unwrap();
+        let minor = ctx
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .unwrap();
+        if major < 8 {
+            return;
+        }
+
+        let source = format!(
+            "#define CUDA_PACKED_DECODE 1\n\
+             #define CUDA_REGISTER_PREFILL 1\n\
+             #define CUDA_NATIVE_HALF 1\n\
+             #define CUDA_KV_F16 1\n\
+             #define CUDA_KV_Q8 1\n\
+             {}\n{}\n{}\n{}",
+            include_str!("kernels.cu"),
+            include_str!("prefill.cu"),
+            include_str!("attention.cu"),
+            include_str!("attention_mma.cu"),
+        );
+        let ptx = compile_ptx_with_opts(
+            &source,
+            CompileOptions {
+                fmad: Some(false),
+                options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+                ..Default::default()
+            },
+        )
+        .expect("NVRTC compile of Quest sparse attention kernels");
+        let module = ctx.load_module(ptx).unwrap();
+        unsafe {
+            ctx.disable_event_tracking();
+        }
+        let stream = ctx.new_stream().unwrap();
+
+        let heads = 16i32;
+        let kv_heads = 4i32;
+        let dim = 128i32;
+        let qw = (heads * dim) as usize;
+        let kw = (kv_heads * dim) as usize;
+        let max_count = 8192usize;
+        let max_pages = max_count / 64;
+        let budget_tokens = 2048i32;
+        let budget_pages = (budget_tokens / 64) as usize;
+        let row_chunks = 64i32;
+
+        // Deterministic background haystack + strong planted needles at pages [0, 17, 63, 127].
+        let mut q_host: Vec<f32> = (0..qw)
+            .map(|i| (((i.wrapping_mul(1597334677)) >> 16) as i16 as f32) * (1.0 / 32768.0))
+            .collect();
+        for h in 0..(heads as usize) {
+            let d = dim as usize;
+            let norm: f32 = q_host[h * d..(h + 1) * d]
+                .iter()
+                .map(|x| x * x)
+                .sum::<f32>()
+                .sqrt();
+            for x in &mut q_host[h * d..(h + 1) * d] {
+                *x = *x / norm * (d as f32).sqrt();
+            }
+        }
+        let mut k_host: Vec<f32> = (0..max_count * kw)
+            .map(|i| (((i.wrapping_mul(2654435761)) >> 16) as i16 as f32) * (1.0 / 32768.0) * 0.35)
+            .collect();
+        let mut v_host: Vec<f32> = (0..max_count * kw)
+            .map(|i| (((i.wrapping_mul(2246822519)) >> 16) as i16 as f32) * (1.0 / 32768.0) * 0.25)
+            .collect();
+
+        let needle_pages = [0usize, 17, 63, 127];
+        for kvh in 0..(kv_heads as usize) {
+            for (g_off, &page) in needle_pages.iter().enumerate() {
+                let h = kvh * 4 + g_off;
+                let pos = page * 64 + 13 + g_off * 7;
+                let d = dim as usize;
+                for c in 0..d {
+                    k_host[(pos * (kv_heads as usize) + kvh) * d + c] = q_host[h * d + c] * 2.1;
+                    v_host[(pos * (kv_heads as usize) + kvh) * d + c] =
+                        ((h * 31 + c * 7 + 1) as f32).sin() * 2.5;
+                }
+            }
+        }
+
+        let d_q = stream.clone_htod(&q_host).unwrap();
+        let d_k_f32 = stream.clone_htod(&k_host).unwrap();
+        let d_v_f32 = stream.clone_htod(&v_host).unwrap();
+        let mut keys_f16 = KvBuffer::zeros(&stream, max_count * kw, KvFormat::F16).unwrap();
+        let mut vals_f16 = KvBuffer::zeros(&stream, max_count * kw, KvFormat::F16).unwrap();
+        let mut keys_q8 = KvBuffer::zeros(&stream, max_count * kw, KvFormat::Q8).unwrap();
+        let mut vals_q8 = KvBuffer::zeros(&stream, max_count * kw, KvFormat::Q8).unwrap();
+
+        let cache_f16 = module.load_function("cache_kv_f16").unwrap();
+        let cache_q8 = module.load_function("cache_kv_q8").unwrap();
+        let kw_i = kw as i32;
+        let zero_i = 0i32;
+        unsafe {
+            stream
+                .launch_builder(&cache_f16)
+                .arg(&d_k_f32)
+                .arg(&d_v_f32)
+                .arg(&mut keys_f16)
+                .arg(&mut vals_f16)
+                .arg(&kw_i)
+                .arg(&zero_i)
+                .launch(LaunchConfig {
+                    grid_dim: ((kw as u32).div_ceil(256), max_count as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+            stream
+                .launch_builder(&cache_q8)
+                .arg(&d_k_f32)
+                .arg(&d_v_f32)
+                .arg(&mut keys_q8)
+                .arg(&mut vals_q8)
+                .arg(&kw_i)
+                .arg(&zero_i)
+                .launch(LaunchConfig {
+                    grid_dim: ((kw as u32).div_ceil(256), max_count as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+        }
+
+        let fn_build_f16 = module.load_function("quest_build_page_bounds_f16").unwrap();
+        let fn_build_q8 = module.load_function("quest_build_page_bounds_q8").unwrap();
+        let fn_upd_f16 = module
+            .load_function("quest_update_page_on_boundary_f16")
+            .unwrap();
+        let fn_upd_q8 = module
+            .load_function("quest_update_page_on_boundary_q8")
+            .unwrap();
+        let fn_sel = module.load_function("quest_select_pages").unwrap();
+        let _fn_sel_dec = module.load_function("quest_select_pages_decode").unwrap();
+        let fn_dense_f16 = module.load_function("attention_decode_mma_f16").unwrap();
+        let fn_dense_q8 = module.load_function("attention_decode_mma_q8").unwrap();
+        let fn_sp_f16 = module
+            .load_function("attention_decode_mma_sparse_f16")
+            .unwrap();
+        let fn_sp_dec_f16 = module
+            .load_function("attention_decode_mma_sparse_decode_f16")
+            .unwrap();
+        let fn_sp_q8 = module
+            .load_function("attention_decode_mma_sparse_q8")
+            .unwrap();
+        let fn_sp_dec_q8 = module
+            .load_function("attention_decode_mma_sparse_decode_q8")
+            .unwrap();
+        let fn_comb = module.load_function("attention_combine_rows").unwrap();
+        let fn_comb_sp = module
+            .load_function("attention_combine_rows_sparse")
+            .unwrap();
+        let fn_comb_sp_dec = module
+            .load_function("attention_combine_rows_sparse_decode")
+            .unwrap();
+
+        let bounds_len = max_pages * (kv_heads as usize) * 2 * (dim as usize);
+        let mut bounds_f16 = stream.alloc_zeros::<u16>(bounds_len).unwrap();
+        let mut bounds_q8 = stream.alloc_zeros::<u16>(bounds_len).unwrap();
+        // Build pages [0 .. 126) via batch kernel, and build page 126 via boundary kernel!
+        let init_pages = 126i32;
+        unsafe {
+            stream
+                .launch_builder(&fn_build_f16)
+                .arg(&keys_f16)
+                .arg(&mut bounds_f16)
+                .arg(&dim)
+                .arg(&kv_heads)
+                .arg(&zero_i)
+                .arg(&init_pages)
+                .launch(LaunchConfig {
+                    grid_dim: (kv_heads as u32, init_pages as u32, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+            stream
+                .launch_builder(&fn_build_q8)
+                .arg(&keys_q8)
+                .arg(&mut bounds_q8)
+                .arg(&dim)
+                .arg(&kv_heads)
+                .arg(&zero_i)
+                .arg(&init_pages)
+                .launch(LaunchConfig {
+                    grid_dim: (kv_heads as u32, init_pages as u32, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+        }
+        // Trigger boundary update at pos = 127 * 64 - 1 = 8127 (completes page 126).
+        let boundary_ctrl = stream.clone_htod(&[0i32, 127 * 64 - 1, 0i32]).unwrap();
+        unsafe {
+            stream
+                .launch_builder(&fn_upd_f16)
+                .arg(&keys_f16)
+                .arg(&mut bounds_f16)
+                .arg(&dim)
+                .arg(&kv_heads)
+                .arg(&boundary_ctrl)
+                .launch(LaunchConfig {
+                    grid_dim: (kv_heads as u32, 1, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+            stream
+                .launch_builder(&fn_upd_q8)
+                .arg(&keys_q8)
+                .arg(&mut bounds_q8)
+                .arg(&dim)
+                .arg(&kv_heads)
+                .arg(&boundary_ctrl)
+                .launch(LaunchConfig {
+                    grid_dim: (kv_heads as u32, 1, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+        }
+
+        let mut partials = stream
+            .alloc_zeros::<f32>((heads as usize) * (row_chunks as usize) * (dim as usize + 2))
+            .unwrap();
+        let mut sel_pages = stream
+            .alloc_zeros::<i32>((kv_heads as usize) * budget_pages)
+            .unwrap();
+
+        // (a) Verify BIT-FOR-BIT identical output to dense attention for count <= budget_tokens!
+        for count in [1i32, 63, 64, 65, 513, 2048] {
+            let mut dense_f16 = stream.alloc_zeros::<f32>(qw).unwrap();
+            let mut sparse_f16 = stream.alloc_zeros::<f32>(qw).unwrap();
+            let mut dense_q8 = stream.alloc_zeros::<f32>(qw).unwrap();
+            let mut sparse_q8 = stream.alloc_zeros::<f32>(qw).unwrap();
+            let one_i = 1i32;
+            unsafe {
+                // Dense F16
+                stream
+                    .launch_builder(&fn_dense_f16)
+                    .arg(&d_q)
+                    .arg(&keys_f16)
+                    .arg(&vals_f16)
+                    .arg(&mut partials)
+                    .arg(&dim)
+                    .arg(&heads)
+                    .arg(&kv_heads)
+                    .arg(&count)
+                    .launch(LaunchConfig {
+                        grid_dim: (kv_heads as u32, row_chunks as u32, 1),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .unwrap();
+                stream
+                    .launch_builder(&fn_comb)
+                    .arg(&partials)
+                    .arg(&mut dense_f16)
+                    .arg(&dim)
+                    .arg(&row_chunks)
+                    .arg(&count)
+                    .launch(LaunchConfig {
+                        grid_dim: (heads as u32, 1, 1),
+                        block_dim: (1024, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .unwrap();
+                // Sparse F16
+                stream
+                    .launch_builder(&fn_sel)
+                    .arg(&d_q)
+                    .arg(&bounds_f16)
+                    .arg(&mut sel_pages)
+                    .arg(&dim)
+                    .arg(&heads)
+                    .arg(&kv_heads)
+                    .arg(&one_i)
+                    .arg(&count)
+                    .arg(&budget_tokens)
+                    .launch(LaunchConfig {
+                        grid_dim: (kv_heads as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .unwrap();
+                stream
+                    .launch_builder(&fn_sp_f16)
+                    .arg(&d_q)
+                    .arg(&keys_f16)
+                    .arg(&vals_f16)
+                    .arg(&mut partials)
+                    .arg(&sel_pages)
+                    .arg(&dim)
+                    .arg(&heads)
+                    .arg(&kv_heads)
+                    .arg(&count)
+                    .arg(&budget_tokens)
+                    .launch(LaunchConfig {
+                        grid_dim: (kv_heads as u32, row_chunks as u32, 1),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .unwrap();
+                stream
+                    .launch_builder(&fn_comb_sp)
+                    .arg(&partials)
+                    .arg(&mut sparse_f16)
+                    .arg(&dim)
+                    .arg(&row_chunks)
+                    .arg(&count)
+                    .arg(&budget_tokens)
+                    .launch(LaunchConfig {
+                        grid_dim: (heads as u32, 1, 1),
+                        block_dim: (1024, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .unwrap();
+
+                // Dense Q8_0 vs Sparse Q8_0
+                stream
+                    .launch_builder(&fn_dense_q8)
+                    .arg(&d_q)
+                    .arg(&keys_q8)
+                    .arg(&vals_q8)
+                    .arg(&mut partials)
+                    .arg(&dim)
+                    .arg(&heads)
+                    .arg(&kv_heads)
+                    .arg(&count)
+                    .launch(LaunchConfig {
+                        grid_dim: (kv_heads as u32, row_chunks as u32, 1),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .unwrap();
+                stream
+                    .launch_builder(&fn_comb)
+                    .arg(&partials)
+                    .arg(&mut dense_q8)
+                    .arg(&dim)
+                    .arg(&row_chunks)
+                    .arg(&count)
+                    .launch(LaunchConfig {
+                        grid_dim: (heads as u32, 1, 1),
+                        block_dim: (1024, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .unwrap();
+                stream
+                    .launch_builder(&fn_sel)
+                    .arg(&d_q)
+                    .arg(&bounds_q8)
+                    .arg(&mut sel_pages)
+                    .arg(&dim)
+                    .arg(&heads)
+                    .arg(&kv_heads)
+                    .arg(&one_i)
+                    .arg(&count)
+                    .arg(&budget_tokens)
+                    .launch(LaunchConfig {
+                        grid_dim: (kv_heads as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .unwrap();
+                stream
+                    .launch_builder(&fn_sp_q8)
+                    .arg(&d_q)
+                    .arg(&keys_q8)
+                    .arg(&vals_q8)
+                    .arg(&mut partials)
+                    .arg(&sel_pages)
+                    .arg(&dim)
+                    .arg(&heads)
+                    .arg(&kv_heads)
+                    .arg(&count)
+                    .arg(&budget_tokens)
+                    .launch(LaunchConfig {
+                        grid_dim: (kv_heads as u32, row_chunks as u32, 1),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .unwrap();
+                stream
+                    .launch_builder(&fn_comb_sp)
+                    .arg(&partials)
+                    .arg(&mut sparse_q8)
+                    .arg(&dim)
+                    .arg(&row_chunks)
+                    .arg(&count)
+                    .arg(&budget_tokens)
+                    .launch(LaunchConfig {
+                        grid_dim: (heads as u32, 1, 1),
+                        block_dim: (1024, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .unwrap();
+            }
+            let h_df16 = stream.clone_dtoh(&dense_f16).unwrap();
+            let h_sf16 = stream.clone_dtoh(&sparse_f16).unwrap();
+            let h_dq8 = stream.clone_dtoh(&dense_q8).unwrap();
+            let h_sq8 = stream.clone_dtoh(&sparse_q8).unwrap();
+            for i in 0..qw {
+                assert_eq!(
+                    h_df16[i].to_bits(),
+                    h_sf16[i].to_bits(),
+                    "F16 bitwise mismatch at count={count} idx={i}: {} vs {}",
+                    h_df16[i],
+                    h_sf16[i]
+                );
+                assert_eq!(
+                    h_dq8[i].to_bits(),
+                    h_sq8[i].to_bits(),
+                    "Q8 bitwise mismatch at count={count} idx={i}: {} vs {}",
+                    h_dq8[i],
+                    h_sq8[i]
+                );
+            }
+        }
+
+        // (b) At count = 8192 (pos = 8191), capture & replay CUDA Graph for F16 and Q8_0
+        //     and verify 100% needle page selection [0, 17, 63, 127] + cosine >= 0.9999!
+        let count_long = 8192i32;
+        let mut dense_long_f16 = stream.alloc_zeros::<f32>(qw).unwrap();
+        let mut dense_long_q8 = stream.alloc_zeros::<f32>(qw).unwrap();
+        let mut graph_out_f16 = stream.alloc_zeros::<f32>(qw).unwrap();
+        let mut graph_out_q8 = stream.alloc_zeros::<f32>(qw).unwrap();
+        let mut sel_pages_q8 = stream
+            .alloc_zeros::<i32>((kv_heads as usize) * budget_pages)
+            .unwrap();
+        let mut d_ctrl = stream.clone_htod(&[0i32, 0i32, 0i32]).unwrap();
+
+        unsafe {
+            stream
+                .launch_builder(&fn_dense_f16)
+                .arg(&d_q)
+                .arg(&keys_f16)
+                .arg(&vals_f16)
+                .arg(&mut partials)
+                .arg(&dim)
+                .arg(&heads)
+                .arg(&kv_heads)
+                .arg(&count_long)
+                .launch(LaunchConfig {
+                    grid_dim: (kv_heads as u32, row_chunks as u32, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+            stream
+                .launch_builder(&fn_comb)
+                .arg(&partials)
+                .arg(&mut dense_long_f16)
+                .arg(&dim)
+                .arg(&row_chunks)
+                .arg(&count_long)
+                .launch(LaunchConfig {
+                    grid_dim: (heads as u32, 1, 1),
+                    block_dim: (1024, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+
+            stream
+                .launch_builder(&fn_dense_q8)
+                .arg(&d_q)
+                .arg(&keys_q8)
+                .arg(&vals_q8)
+                .arg(&mut partials)
+                .arg(&dim)
+                .arg(&heads)
+                .arg(&kv_heads)
+                .arg(&count_long)
+                .launch(LaunchConfig {
+                    grid_dim: (kv_heads as u32, row_chunks as u32, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+            stream
+                .launch_builder(&fn_comb)
+                .arg(&partials)
+                .arg(&mut dense_long_q8)
+                .arg(&dim)
+                .arg(&row_chunks)
+                .arg(&count_long)
+                .launch(LaunchConfig {
+                    grid_dim: (heads as u32, 1, 1),
+                    block_dim: (1024, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        let fn_score_dec_f16 = module
+            .load_function("quest_score_and_update_decode_f16")
+            .unwrap();
+        let fn_score_dec_q8 = module
+            .load_function("quest_score_and_update_decode_q8")
+            .unwrap();
+        let fn_topk_dec = module.load_function("quest_topk_pages_decode").unwrap();
+        let mut page_scores_f16 = stream.alloc_zeros::<f32>((kv_heads as usize) * 1024).unwrap();
+        let mut page_scores_q8 = stream.alloc_zeros::<f32>((kv_heads as usize) * 1024).unwrap();
+
+        // Capture full 128-CTA Quest decode pipeline (`quest_score_and_update_decode` +
+        // `quest_topk_pages_decode` + `attention_decode_mma_sparse_decode` + `combine`)
+        // inside a CUDA Graph, then update control[1] = 8191 and replay!
+        stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .unwrap();
+        unsafe {
+            stream
+                .launch_builder(&fn_score_dec_f16)
+                .arg(&d_q)
+                .arg(&keys_f16)
+                .arg(&mut bounds_f16)
+                .arg(&mut page_scores_f16)
+                .arg(&dim)
+                .arg(&heads)
+                .arg(&kv_heads)
+                .arg(&d_ctrl)
+                .arg(&budget_tokens)
+                .launch(LaunchConfig {
+                    grid_dim: (kv_heads as u32, 16, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+            stream
+                .launch_builder(&fn_topk_dec)
+                .arg(&page_scores_f16)
+                .arg(&mut sel_pages)
+                .arg(&kv_heads)
+                .arg(&d_ctrl)
+                .arg(&budget_tokens)
+                .launch(LaunchConfig {
+                    grid_dim: (kv_heads as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+            stream
+                .launch_builder(&fn_sp_dec_f16)
+                .arg(&d_q)
+                .arg(&keys_f16)
+                .arg(&vals_f16)
+                .arg(&mut partials)
+                .arg(&sel_pages)
+                .arg(&dim)
+                .arg(&heads)
+                .arg(&kv_heads)
+                .arg(&d_ctrl)
+                .arg(&budget_tokens)
+                .launch(LaunchConfig {
+                    grid_dim: (kv_heads as u32, row_chunks as u32, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+            stream
+                .launch_builder(&fn_comb_sp_dec)
+                .arg(&partials)
+                .arg(&mut graph_out_f16)
+                .arg(&dim)
+                .arg(&row_chunks)
+                .arg(&d_ctrl)
+                .arg(&budget_tokens)
+                .launch(LaunchConfig {
+                    grid_dim: (heads as u32, 1, 1),
+                    block_dim: (1024, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+
+            stream
+                .launch_builder(&fn_score_dec_q8)
+                .arg(&d_q)
+                .arg(&keys_q8)
+                .arg(&mut bounds_q8)
+                .arg(&mut page_scores_q8)
+                .arg(&dim)
+                .arg(&heads)
+                .arg(&kv_heads)
+                .arg(&d_ctrl)
+                .arg(&budget_tokens)
+                .launch(LaunchConfig {
+                    grid_dim: (kv_heads as u32, 16, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+            stream
+                .launch_builder(&fn_topk_dec)
+                .arg(&page_scores_q8)
+                .arg(&mut sel_pages_q8)
+                .arg(&kv_heads)
+                .arg(&d_ctrl)
+                .arg(&budget_tokens)
+                .launch(LaunchConfig {
+                    grid_dim: (kv_heads as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+            stream
+                .launch_builder(&fn_sp_dec_q8)
+                .arg(&d_q)
+                .arg(&keys_q8)
+                .arg(&vals_q8)
+                .arg(&mut partials)
+                .arg(&sel_pages_q8)
+                .arg(&dim)
+                .arg(&heads)
+                .arg(&kv_heads)
+                .arg(&d_ctrl)
+                .arg(&budget_tokens)
+                .launch(LaunchConfig {
+                    grid_dim: (kv_heads as u32, row_chunks as u32, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+            stream
+                .launch_builder(&fn_comb_sp_dec)
+                .arg(&partials)
+                .arg(&mut graph_out_q8)
+                .arg(&dim)
+                .arg(&row_chunks)
+                .arg(&d_ctrl)
+                .arg(&budget_tokens)
+                .launch(LaunchConfig {
+                    grid_dim: (heads as u32, 1, 1),
+                    block_dim: (1024, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .unwrap();
+        }
+        let graph = stream
+            .end_capture(sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
+            .unwrap()
+            .unwrap();
+
+        stream
+            .memcpy_htod(&[0i32, count_long - 1, 0i32], &mut d_ctrl)
+            .unwrap();
+        graph.launch().unwrap();
+        stream.synchronize().unwrap();
+
+        let h_sel_f16 = stream.clone_dtoh(&sel_pages).unwrap();
+        let h_sel_q8 = stream.clone_dtoh(&sel_pages_q8).unwrap();
+        for (fmt, h_sel) in [("F16", &h_sel_f16), ("Q8_0", &h_sel_q8)] {
+            for kvh in 0..(kv_heads as usize) {
+                let pages = &h_sel[kvh * budget_pages..(kvh + 1) * budget_pages];
+                for w in pages.windows(2) {
+                    assert!(
+                        w[0] < w[1],
+                        "{fmt} kvh={kvh}: selected pages must be strictly increasing without duplicates: {pages:?}"
+                    );
+                }
+                assert_eq!(pages[budget_pages - 1], 127);
+                for &np in &needle_pages {
+                    assert!(
+                        pages.contains(&(np as i32)),
+                        "{fmt} kvh={kvh}: missed planted needle page {np} in {pages:?}"
+                    );
+                }
+            }
+        }
+
+        let h_dense_f16 = stream.clone_dtoh(&dense_long_f16).unwrap();
+        let h_graph_f16 = stream.clone_dtoh(&graph_out_f16).unwrap();
+        let h_dense_q8 = stream.clone_dtoh(&dense_long_q8).unwrap();
+        let h_graph_q8 = stream.clone_dtoh(&graph_out_q8).unwrap();
+        let (cos_f16, err_f16) = cosine_and_max_abs(&h_dense_f16, &h_graph_f16);
+        let (cos_q8, err_q8) = cosine_and_max_abs(&h_dense_q8, &h_graph_q8);
+        assert!(
+            cos_f16 >= 0.9999,
+            "Quest F16 CUDA-Graph decode cosine={cos_f16} max_abs={err_f16}"
+        );
+        assert!(
+            cos_q8 >= 0.9999,
+            "Quest Q8_0 CUDA-Graph decode cosine={cos_q8} max_abs={err_q8}"
+        );
     }
 }

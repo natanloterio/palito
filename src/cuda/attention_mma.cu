@@ -628,16 +628,22 @@ attention_prefill_mma_fast_mha96_f16(const float *q, const kv_f16 *keys, const k
 // attention_combine_rows.
 __device__ __forceinline__ void attention_decode_mma_impl(
     const float *q, const kv_f16 *keys, const kv_f16 *values, float *partial, int heads,
-    int kv_heads, int count) {
+    int kv_heads, int count, const int *selected_pages = nullptr, int budget_tokens = 0) {
 #if __CUDA_ARCH__ >= 800
     constexpr int B = ATTENTION_ROW_BATCH;
     __shared__ __align__(16) unsigned short ks[2][B * FA_K_STRIDE];
     __shared__ __align__(16) unsigned short vs[2][B * FA_K_STRIDE];
     int kv_head = blockIdx.x, group = heads / kv_heads, lane = threadIdx.x;
     int g = lane / 4, t = lane % 4;
-    int chunks = gridDim.y, index = blockIdx.y, chunk = attention_row_chunk(count, chunks);
-    int begin = index * chunk, end = min(count, begin + chunk);
+    int eff_count = (selected_pages != nullptr)
+        ? quest_effective_count(count, budget_tokens)
+        : count;
+    int chunks = gridDim.y, index = blockIdx.y, chunk = attention_row_chunk(eff_count, chunks);
+    int begin = index * chunk, end = min(eff_count, begin + chunk);
     if (begin >= end) return;
+    const int *head_pages = (selected_pages != nullptr)
+        ? (selected_pages + (u64)kv_head * (budget_tokens >> 6))
+        : nullptr;
     // Scores in log2 units: Q is pre-scaled by log2(e) / sqrt(dim).
     const float qscale = 1.4426950408889634f * rsqrtf((float)FA_DIM);
     bool row = g < group;
@@ -659,13 +665,16 @@ __device__ __forceinline__ void attention_decode_mma_impl(
     const kv_f16 *key_base = keys + (u64)kv_head * FA_DIM, *value_base = values + (u64)kv_head * FA_DIM;
     auto issue = [&](int buffer, int first) {
         int n = min(B, end - first);
+        int phys_first = (head_pages != nullptr)
+            ? (head_pages[first >> 6] * 64 + (first & 32))
+            : first;
         #pragma unroll
         for (int i = lane; i < B * FA_DIM / 8; i += 32) {
             int key = i / (FA_DIM / 8), c = i % (FA_DIM / 8);
             unsigned short *k = &ks[buffer][key * FA_K_STRIDE + 8 * c];
             unsigned short *v = &vs[buffer][key * FA_K_STRIDE + 8 * c];
             if (key < n) {
-                u64 at = (u64)(first + key) * stride + 8 * c;
+                u64 at = (u64)(phys_first + key) * stride + 8 * c;
                 kv_copy_async(k, key_base + at);
                 kv_copy_async(v, value_base + at);
             } else {
@@ -767,6 +776,23 @@ attention_decode_mma_decode_f16(const float *q, const kv_f16 *keys, const kv_f16
     attention_decode_mma_impl(q, keys, values, partial, heads, kv_heads, control[1] + 1);
 }
 
+extern "C" __global__ void __launch_bounds__(32)
+attention_decode_mma_sparse_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
+                                float *partial, const int *selected_pages, int dim, int heads,
+                                int kv_heads, int count, int budget_tokens) {
+    attention_decode_mma_impl(q, keys, values, partial, heads, kv_heads, count, selected_pages,
+                              budget_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(32)
+attention_decode_mma_sparse_decode_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
+                                       float *partial, const int *selected_pages, int dim,
+                                       int heads, int kv_heads, const int *control,
+                                       int budget_tokens) {
+    attention_decode_mma_impl(q, keys, values, partial, heads, kv_heads, control[1] + 1,
+                              selected_pages, budget_tokens);
+}
+
 // Shared-Prefix Split-KV Tensor-Core FlashAttention (Stage 1) over FP16 KV cache (sm_80+):
 // Grid = (kv_heads, chunks, ceil(tree_len * group / 64)), Block = 128 (4 warps = 64 query rows).
 // Streams [0 .. prefix_len) K and V ONCE per (kv_head, split) via double-buffered cp.async
@@ -774,7 +800,8 @@ attention_decode_mma_decode_f16(const float *q, const kv_f16 *keys, const kv_f16
 // at 100% m16n8k16 Tensor-Core row utilization before Stage 2 (attention_tree_combine).
 __device__ __forceinline__ void attention_tree_prefix_mma_f16_impl(
     const float *q, const kv_f16 *keys, const kv_f16 *values, float *partial, int heads,
-    int kv_heads, int tree_len, int prefix_len) {
+    int kv_heads, int tree_len, int prefix_len, const int *selected_pages = nullptr,
+    int budget_tokens = 0) {
 #if __CUDA_ARCH__ >= 800
     if (prefix_len <= 0) return;
     constexpr int WARPS = 4, THREADS = 32 * WARPS, B = ATTENTION_ROW_BATCH;
@@ -784,9 +811,15 @@ __device__ __forceinline__ void attention_tree_prefix_mma_f16_impl(
     int total_rows = tree_len * group;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int g = lane >> 2, t = lane & 3;
-    int chunks = gridDim.y, index = blockIdx.y, chunk = attention_row_chunk(prefix_len, chunks);
-    int begin = index * chunk, end = min(prefix_len, begin + chunk);
+    int eff_prefix = (selected_pages != nullptr)
+        ? quest_effective_count(prefix_len, budget_tokens)
+        : prefix_len;
+    int chunks = gridDim.y, index = blockIdx.y, chunk = attention_row_chunk(eff_prefix, chunks);
+    int begin = index * chunk, end = min(eff_prefix, begin + chunk);
     if (begin >= end) return;
+    const int *head_pages = (selected_pages != nullptr)
+        ? (selected_pages + (u64)kv_head * (budget_tokens >> 6))
+        : nullptr;
 
     int row_base = ((int)blockIdx.z * WARPS + warp) * 16;
     int r0 = row_base + g, r1 = row_base + 8 + g;
@@ -823,13 +856,16 @@ __device__ __forceinline__ void attention_tree_prefix_mma_f16_impl(
 
     auto issue = [&](int buffer, int first) {
         int n = min(B, end - first);
+        int phys_first = (head_pages != nullptr)
+            ? (head_pages[first >> 6] * 64 + (first & 32))
+            : first;
         #pragma unroll
         for (int i = tid; i < B * FA_DIM / 8; i += THREADS) {
             int key = i / (FA_DIM / 8), c = i % (FA_DIM / 8);
             unsigned short *k = &ks[buffer][key * FA_K_STRIDE + 8 * c];
             unsigned short *v = &vs[buffer][key * FA_K_STRIDE + 8 * c];
             if (key < n) {
-                u64 at = (u64)(first + key) * stride + 8 * c;
+                u64 at = (u64)(phys_first + key) * stride + 8 * c;
                 kv_copy_async(k, key_base + at);
                 kv_copy_async(v, value_base + at);
             } else {
@@ -961,6 +997,25 @@ attention_tree_prefix_mma_graph_f16(const float *q, const kv_f16 *keys, const kv
                                     const int *control) {
     attention_tree_prefix_mma_f16_impl(q, keys, values, partial, heads, kv_heads, tree_len,
                                        control[1]);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+attention_tree_prefix_mma_sparse_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
+                                     float *partial, const int *selected_pages, int dim, int heads,
+                                     int kv_heads, int tree_len, int prefix_len,
+                                     int budget_tokens) {
+    attention_tree_prefix_mma_f16_impl(q, keys, values, partial, heads, kv_heads, tree_len,
+                                       prefix_len, selected_pages, budget_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+attention_tree_prefix_mma_sparse_graph_f16(const float *q, const kv_f16 *keys,
+                                           const kv_f16 *values, float *partial,
+                                           const int *selected_pages, int dim, int heads,
+                                           int kv_heads, int tree_len, const int *control,
+                                           int budget_tokens) {
+    attention_tree_prefix_mma_f16_impl(q, keys, values, partial, heads, kv_heads, tree_len,
+                                       control[1], selected_pages, budget_tokens);
 }
 #endif
 
@@ -1233,16 +1288,22 @@ attention_prefill_mma_fast_mha96_q8(const float *q, const kv_q8 *keys, const kv_
 // block occupancy while cutting GDDR7 KV traffic by 43.75% (1.125 vs 2.0 bytes/elem).
 __device__ __forceinline__ void attention_decode_mma_q8_impl(
     const float *q, const kv_q8 *keys, const kv_q8 *values, float *partial, int heads,
-    int kv_heads, int count) {
+    int kv_heads, int count, const int *selected_pages = nullptr, int budget_tokens = 0) {
 #if __CUDA_ARCH__ >= 800
     constexpr int B = ATTENTION_ROW_BATCH;
     __shared__ __align__(16) unsigned short ks[B * FA_K_STRIDE];
     __shared__ __align__(16) unsigned short vs[B * FA_K_STRIDE];
     int kv_head = blockIdx.x, group = heads / kv_heads, lane = threadIdx.x;
     int g = lane / 4, t = lane % 4;
-    int chunks = gridDim.y, index = blockIdx.y, chunk = attention_row_chunk(count, chunks);
-    int begin = index * chunk, end = min(count, begin + chunk);
+    int eff_count = (selected_pages != nullptr)
+        ? quest_effective_count(count, budget_tokens)
+        : count;
+    int chunks = gridDim.y, index = blockIdx.y, chunk = attention_row_chunk(eff_count, chunks);
+    int begin = index * chunk, end = min(eff_count, begin + chunk);
     if (begin >= end) return;
+    const int *head_pages = (selected_pages != nullptr)
+        ? (selected_pages + (u64)kv_head * (budget_tokens >> 6))
+        : nullptr;
     const float qscale = 1.4426950408889634f * rsqrtf((float)FA_DIM);
     bool row = g < group;
     const float *query = q + (u64)(kv_head * group + (row ? g : 0)) * FA_DIM;
@@ -1263,8 +1324,11 @@ __device__ __forceinline__ void attention_decode_mma_q8_impl(
     int key_off = lane >> 4;
     int col8 = (lane & 15) << 3;
 
-    for (int base = begin; base < end; base += B) {
-        int n = min(B, end - base);
+    for (int v_base = begin; v_base < end; v_base += B) {
+        int n = min(B, end - v_base);
+        int base = (head_pages != nullptr)
+            ? (head_pages[v_base >> 6] * 64 + (v_base & 32))
+            : v_base;
         {
             kv_q8_raw8 kr[B / 2], vr[B / 2];
             if (n == B) {
@@ -1378,13 +1442,31 @@ attention_decode_mma_decode_q8(const float *q, const kv_q8 *keys, const kv_q8 *v
     attention_decode_mma_q8_impl(q, keys, values, partial, heads, kv_heads, control[1] + 1);
 }
 
+extern "C" __global__ void __launch_bounds__(32)
+attention_decode_mma_sparse_q8(const float *q, const kv_q8 *keys, const kv_q8 *values,
+                               float *partial, const int *selected_pages, int dim, int heads,
+                               int kv_heads, int count, int budget_tokens) {
+    attention_decode_mma_q8_impl(q, keys, values, partial, heads, kv_heads, count, selected_pages,
+                                 budget_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(32)
+attention_decode_mma_sparse_decode_q8(const float *q, const kv_q8 *keys, const kv_q8 *values,
+                                      float *partial, const int *selected_pages, int dim,
+                                      int heads, int kv_heads, const int *control,
+                                      int budget_tokens) {
+    attention_decode_mma_q8_impl(q, keys, values, partial, heads, kv_heads, control[1] + 1,
+                                 selected_pages, budget_tokens);
+}
+
 // Shared-Prefix Split-KV Tensor-Core FlashAttention (Stage 1) over Q8_0 KV cache (sm_80+):
 // Grid = (kv_heads, chunks, ceil(tree_len * group / 64)), Block = 128 (4 warps = 64 query rows).
 // Cooperatively prefetches & unpacks Q8_0 K and V ONCE per (kv_head, split) (17 KB static SMEM,
 // only 4 kv_q8_raw8 structs per thread) and evaluates ALL R = tree_len * group query rows on Tensor Cores.
 __device__ __forceinline__ void attention_tree_prefix_mma_q8_impl(
     const float *q, const kv_q8 *keys, const kv_q8 *values, float *partial, int heads,
-    int kv_heads, int tree_len, int prefix_len) {
+    int kv_heads, int tree_len, int prefix_len, const int *selected_pages = nullptr,
+    int budget_tokens = 0) {
 #if __CUDA_ARCH__ >= 800
     if (prefix_len <= 0) return;
     constexpr int WARPS = 4, THREADS = 32 * WARPS, B = ATTENTION_ROW_BATCH;
@@ -1396,9 +1478,15 @@ __device__ __forceinline__ void attention_tree_prefix_mma_q8_impl(
     int total_rows = tree_len * group;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int g = lane >> 2, t = lane & 3;
-    int chunks = gridDim.y, index = blockIdx.y, chunk = attention_row_chunk(prefix_len, chunks);
-    int begin = index * chunk, end = min(prefix_len, begin + chunk);
+    int eff_prefix = (selected_pages != nullptr)
+        ? quest_effective_count(prefix_len, budget_tokens)
+        : prefix_len;
+    int chunks = gridDim.y, index = blockIdx.y, chunk = attention_row_chunk(eff_prefix, chunks);
+    int begin = index * chunk, end = min(eff_prefix, begin + chunk);
     if (begin >= end) return;
+    const int *head_pages = (selected_pages != nullptr)
+        ? (selected_pages + (u64)kv_head * (budget_tokens >> 6))
+        : nullptr;
 
     int row_base = ((int)blockIdx.z * WARPS + warp) * 16;
     int r0 = row_base + g, r1 = row_base + 8 + g;
@@ -1431,8 +1519,11 @@ __device__ __forceinline__ void attention_tree_prefix_mma_q8_impl(
     float maximum[2] = {FA_NEG_INF, FA_NEG_INF}, total[2] = {0.0f, 0.0f};
     const kv_q8_raw8 zero_raw = {0u, 0u, 0u};
 
-    for (int base = begin; base < end; base += B) {
-        int n = min(B, end - base);
+    for (int v_base = begin; v_base < end; v_base += B) {
+        int n = min(B, end - v_base);
+        int base = (head_pages != nullptr)
+            ? (head_pages[v_base >> 6] * 64 + (v_base & 32))
+            : v_base;
         {
             kv_q8_raw8 kr[PIECES], vr[PIECES];
             #pragma unroll
@@ -1567,5 +1658,24 @@ attention_tree_prefix_mma_graph_q8(const float *q, const kv_q8 *keys, const kv_q
                                    const int *control) {
     attention_tree_prefix_mma_q8_impl(q, keys, values, partial, heads, kv_heads, tree_len,
                                       control[1]);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+attention_tree_prefix_mma_sparse_q8(const float *q, const kv_q8 *keys, const kv_q8 *values,
+                                    float *partial, const int *selected_pages, int dim, int heads,
+                                    int kv_heads, int tree_len, int prefix_len,
+                                    int budget_tokens) {
+    attention_tree_prefix_mma_q8_impl(q, keys, values, partial, heads, kv_heads, tree_len,
+                                      prefix_len, selected_pages, budget_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+attention_tree_prefix_mma_sparse_graph_q8(const float *q, const kv_q8 *keys,
+                                          const kv_q8 *values, float *partial,
+                                          const int *selected_pages, int dim, int heads,
+                                          int kv_heads, int tree_len, const int *control,
+                                          int budget_tokens) {
+    attention_tree_prefix_mma_q8_impl(q, keys, values, partial, heads, kv_heads, tree_len,
+                                      control[1], selected_pages, budget_tokens);
 }
 #endif

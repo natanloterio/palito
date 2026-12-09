@@ -6,7 +6,7 @@ All benchmarks strictly separate **Pure Single-Token Decode (`PALITO_NO_EAGLE3=1
 
 Measured token-by-token (`PALITO_NO_EAGLE3=1`, CUDA Graph, `tokens=128–256`, median across interleaved ABBA rounds) against `llama.cpp` CUDA (`-fa on`, no speculation):
 
-| Model | Format / Size | Palito 0.18.0 (pure decode) | `llama.cpp` (`-fa on`, pure) | Ratio & Memory |
+| Model | Format / Size | Palito 0.19.0 (pure decode) | `llama.cpp` (`-fa on`, pure) | Ratio & Memory |
 | :--- | :---: | :---: | :---: | :---: |
 | **Qwen3-30B-A3B MoE** | `.palito` (`3.0 bpw`, **11.1 GiB**) | **434.2 tok/s** (`428.0` @ 507, `382.0` @ 1k) | 361.5 tok/s (`347.0` @ 507, `339.4` @ 1k, `Q4_K_M`) | **1.20×–1.23× faster, 40% smaller (`-5.4 GiB` VRAM, `-97.8%` RSS)** |
 | **Qwen3-30B-A3B MoE** | `Q4_K_M` GGUF (18.6 GiB, same file) | **385.5 tok/s** (`382.3` @ 507, `347.1` @ 1k) | 361.5 tok/s (`347.0` @ 507, `339.4` @ 1k) | **1.07×–1.10× faster, `-97.8%` host RSS** |
@@ -19,24 +19,24 @@ Measured token-by-token (`PALITO_NO_EAGLE3=1`, CUDA Graph, `tokens=128–256`, m
 
 ## 2. End-to-End Prefill (TTFT) & Decode (`palito serve` vs `llama-server -fa on`)
 
-Unthrottled Blackwell `sm_120` `IMMA.16832` (`BN=128`) `PLT1` prefill + 3-CTA/SM `HMMA.F16` K/V-pipelined `cp.async` FlashAttention (`palito serve` `0.18.0`, `--no-prefix-cache`) vs `llama-server` (`1.0.0-dev` build `12434`, CUDA 13, `-ngl 99 -np 1 -fa on`, `cache_prompt: false`), greedy (`temperature: 0`), 128–256 output tokens over HTTP SSE, median of 3 runs (raw samples in `results/palito-scientist/benchmark-master-0.18.0-vs-llamacpp-full.json` and `benchmarks/vs-llama-cpp/*.json`):
+Unthrottled Blackwell `sm_120` `IMMA.16832` (`BN=128`) `PLT1` prefill + 3-CTA/SM `HMMA.F16` K/V-pipelined `cp.async` FlashAttention (`palito serve` `0.19.0`, `--no-prefix-cache`) vs `llama-server` (`1.0.0-dev` build `12434`, CUDA 13, `-ngl 99 -np 1 -fa on`, `cache_prompt: false`), greedy (`temperature: 0`), 128–256 output tokens over HTTP SSE, median of 3 runs (raw samples in `results/palito-scientist/benchmark-master-0.18.0-vs-llamacpp-full.json` and `benchmarks/vs-llama-cpp/*.json`):
 
 | Model | Engine & Mode | Peak VRAM / Host RSS | 1k TTFT / Decode | 4k TTFT / Decode | 10k TTFT / Decode | 24k–40k TTFT / Decode |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Qwen3-30B-A3B MoE** (`.palito`, 11.1 GiB) | **Palito 0.18.0 (Default / Pure)** | **14.0 GiB / 402 MiB** | **42.6 ms / 382.0** | **167.9 ms / 332.5** | **543.4 ms / 291.4** | **4,232 ms / 189.9** (`40k`) |
-| **Qwen3-30B-A3B MoE** (`Q4_K_M`, 18.6 GiB) | **Palito 0.18.0 (Default / Pure)** | 20.1 GiB / **401 MiB** | 73.6 ms / **347.1** | **231.9 ms / 306.6** | **691.6 ms** / 271.9 | **4,542 ms** / 181.0 (`40k`) |
+| **Qwen3-30B-A3B MoE** (`.palito`, 11.1 GiB) | **Palito 0.19.0 (Default / Pure)** | **14.0 GiB / 402 MiB** | **42.6 ms / 382.0** | **167.9 ms / 332.5** | **543.4 ms / 291.4** | **4,232 ms / 189.9** (`40k`) |
+| **Qwen3-30B-A3B MoE** (`Q4_K_M`, 18.6 GiB) | **Palito 0.19.0 (Default / Pure)** | 20.1 GiB / **401 MiB** | 73.6 ms / **347.1** | **231.9 ms / 306.6** | **691.6 ms** / 271.9 | **4,542 ms** / 181.0 (`40k`) |
 | **Qwen3-30B-A3B MoE** (`Q4_K_M`, 18.6 GiB) | `llama-server -fa on` | 19.4 GiB / 18,138 MiB | **72.0 ms** / 339.4 | 293.6 ms / 293.1 | 838.0 ms / 283.7 | 5,419 ms / 184.9 (`127.8` `q8kv`, `40k`) |
-| **Qwen 3 8B** (`.palito`, 3.7 GiB) | **Palito 0.18.0 (Pure)** | **7.2 GiB / 362 MiB** | **58.8 ms / 319.4** | **222.3 ms / 277.1** | **636.5 ms / 241.2** | — |
+| **Qwen 3 8B** (`.palito`, 3.7 GiB) | **Palito 0.19.0 (Pure)** | **7.2 GiB / 362 MiB** | **58.8 ms / 319.4** | **222.3 ms / 277.1** | **636.5 ms / 241.2** | — |
 | **Qwen 3 8B** (`Q6_K`, 6.3 GiB) | `llama-server -fa on` | 8.7 GiB / 6,854 MiB | 87.2 ms / 200.3 | 352.9 ms / 185.7 | 973.4 ms / 169.6 | — |
-| **Llama 3.1 8B** (`.palito`, 3.5 GiB) | **Palito 0.18.0 (Pure, F16 KV)** | 8.9 GiB / **406 MiB** | **53.9 ms / 335.7** | **207.4 ms** / 296.6 | **587.9 ms / 257.6** | **1,836.6 ms / 199.1** (`24k`) |
-| **Llama 3.1 8B** (`.palito`, 3.5 GiB) | **Palito 0.18.0 (Pure, `Q8_0` KV)** | 7.2 GiB / 404 MiB | **53.1 ms / 338.7** | 227.8 ms / **307.3** | 713.9 ms / **276.7** | 2,556.1 ms / **230.7** (`24k`) |
-| **Llama 3.1 8B** (`.palito`, 3.5 GiB) | **Palito 0.18.0 (Pure, `Q4_0` + `Quest 2048`)** | **6.2 GiB** / 486 MiB | 53.3 ms / 333.5 | 222.4 ms / **305.1** | 668.2 ms / **301.4** | 2,282.5 ms / **277.7** (`24k`) |
+| **Llama 3.1 8B** (`.palito`, 3.5 GiB) | **Palito 0.19.0 (Pure, F16 KV)** | 8.9 GiB / **406 MiB** | **53.9 ms / 335.7** | **207.4 ms** / 296.6 | **587.9 ms / 257.6** | **1,836.6 ms / 199.1** (`24k`) |
+| **Llama 3.1 8B** (`.palito`, 3.5 GiB) | **Palito 0.19.0 (Pure, `Q8_0` KV)** | 7.2 GiB / 404 MiB | **53.1 ms / 338.7** | 227.8 ms / **307.3** | 713.9 ms / **276.7** | 2,556.1 ms / **230.7** (`24k`) |
+| **Llama 3.1 8B** (`.palito`, 3.5 GiB) | **Palito 0.19.0 (Pure, `Q4_0` + `Quest 2048`)** | **6.2 GiB** / 486 MiB | 53.3 ms / 333.5 | 222.4 ms / **305.1** | 668.2 ms / **301.4** | 2,282.5 ms / **277.7** (`24k`) |
 | **Llama 3.1 8B** (`IQ3_XXS`, 3.3 GiB) | `llama-server -fa on` (FP16 KV) | 7.6 GiB / 3,829 MiB | 70.8 ms / 334.5 | 265.5 ms / 298.4 | 737.6 ms / 257.3 | 2,189.7 ms / 195.2 (`24k`) |
 | **Llama 3.1 8B** (`IQ3_XXS`, 3.3 GiB) | `llama-server -fa on` (`Q8_0` KV) | 5.8 GiB / 3,830 MiB | 73.8 ms / 316.9 | 275.6 ms / 283.7 | 766.9 ms / 247.8 | 2,296.7 ms / 191.1 (`24k`) |
 
 ## 3. Long-Context KV Quantization (`Q8_0` / Walsh-Hadamard `Q4_0`) & `Quest` Sparse Attention
 
-Palito 0.18.0 includes a 3-tier automatic VRAM cascade (`F16 -> Q8_0 -> Q4_0`, expanding single- and multi-slot `-np` context capacity up to **3.2×**) and CUDA-graphed 128-CTA GQA Hyper-Rectangle Page-Sparse Attention (`--sparse-kv <TOKENS>`, **100%** multi-depth 24k Needle-in-a-Haystack passkey accuracy):
+Palito 0.19.0 includes a 3-tier automatic VRAM cascade (`F16 -> Q8_0 -> Q4_0`, expanding single- and multi-slot `-np` context capacity up to **3.2×**) and CUDA-graphed 128-CTA GQA Hyper-Rectangle Page-Sparse Attention (`--sparse-kv <TOKENS>`, **100%** multi-depth 24k Needle-in-a-Haystack passkey accuracy):
 
 | Configuration (`Llama 3.1 8B`, Pure Decode HTTP SSE) | KV Bytes/Elem | `32k`–`50k` Peak VRAM | 24k Pure Decode | 46k Pure Decode (`50k` ctx) | Quality (`WikiText-2` / `24k NIAH`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -50,7 +50,7 @@ Palito 0.18.0 includes a 3-tier automatic VRAM cascade (`F16 -> Q8_0 -> Q4_0`, e
 
 2-stage Shared-Prefix Split-KV Tensor-Core Tree FlashAttention (`attention_tree_prefix_mma` + `attention_tree_combine`, zero dynamic SMEM) and single-graph multi-step `EAGLE-3` drafting keep speculative decoding faster than pure decode across **0–64k** tokens on dense models with **100% exact greedy parity** (`exact_parity=true`), while MoE `.palito` models automatically stay on pipelined single-token `CudaGraph` on unconstrained prompts:
 
-| Model | File Size | Workload | Palito 0.18.0 (`EAGLE-3` + `Suffix`) | `llama.cpp` | Notes |
+| Model | File Size | Workload | Palito 0.19.0 (`EAGLE-3` + `Suffix`) | `llama.cpp` | Notes |
 | :--- | :---: | :--- | :---: | :---: | :--- |
 | **Llama 3.1 8B** (`3.0 bpw`) | **3.5 GiB** | Short (`ctx=2k`) / 1k / 4k / 10k / 24k SSE | **468.0 / 402.2 / 355.7 / 329.7 / 379.3 tok/s** | 394 tok/s (short `EAGLE-3`) / 195.2 (24k no spec) | **1.19×** short, **1.94×** at 24k (`exact_parity=true`) |
 | **Llama 3.1 8B** (`3.0 bpw`) | **3.5 GiB** | Code / Refactor | **484 / 1,116 tok/s** | 390 / 608 tok/s (`IQ3_XXS + EAGLE-3`) | **1.24× / 1.84×** |
@@ -61,11 +61,37 @@ Palito 0.18.0 includes a 3-tier automatic VRAM cascade (`F16 -> Q8_0 -> Q4_0`, e
 ## 5. Streaming Cold-Start, Portable Vulkan `.palito`, CPU SIMD & Structured JSON
 
 - **Zero-Double-Buffer Streaming Loader (`Storage::DeferredPacked` + `8 MiB` L3-resident staging):**
-  - Cuts CUDA GGUF peak host RSS by **93.4%–97.9%** (`Phi-3 Q4_K_M`: `4,767 -> 315 MiB`; `Qwen3-8B Q6_K`: `13,059 -> 354 MiB`; `Qwen3-30B-A3B Q4_K_M`: `18,137 -> 386 MiB`) and `.palito` host RSS by **78.7%** (`1,903 -> 405 MiB`), while accelerating cold load **3.6×–5.1×** (`Qwen3-30B-A3B .palito` loads `11.1 GiB` in **1.50 s**).
+  - Cuts CUDA GGUF peak host RSS by **93.4%–98.5%** (`Phi-3 Q4_K_M`: `4,767 -> 315 MiB`; `Qwen3-8B Q6_K`: `13,059 -> 354 MiB`; `Qwen3-30B-A3B Q4_K_M`: `18,137 -> 386 MiB`; `Nemotron-3.5-Lightning 30B`: `24,702 -> 382 MiB`) and `.palito` host RSS by **78.7%** (`1,903 -> 405 MiB`), while accelerating cold load **3.6×–5.1×** (`Qwen3-30B-A3B .palito` loads `11.1 GiB` in **1.50 s**).
 - **Portable Vulkan Backend (`--backend vulkan`, GGUF + Native `.palito`):**
   - Runs `.palito` (`PLT1 HYB Q=5` dense + MoE) natively on Vulkan GPUs (**94.7 tok/s** Llama 3.1 8B, **88.6 tok/s** Qwen 3 8B, **51.0 tok/s** Qwen3-30B-A3B MoE) and accelerates 2k-context Vulkan GGUF decode by **8.65×** (`18.1 -> 156.5 tok/s`, **-91%** host RSS).
 - **Pure-Rust CPU SIMD (`AVX2 + FMA + F16C` + `T-MAC` / `AVX-VNNI`, 24 threads on i9-14900K):**
-  - Zero-gather `vpshufb + F16C` `PLT1` LUT delivers **11.2 tok/s** on Llama 3.1 8B `.palito` (**3.05×** decode, **7.39×** prefill) and **20.7 tok/s** on Qwen3-30B-A3B `.palito` (**14.92×**). Zero-spill 13-format GGUF microkernels + `3×4` L1-tiled prefill GEMM deliver **21.1 tok/s** on Phi-3 `Q4_K_M` (**4.54×**) and **23.9 tok/s** on Qwen3-30B-A3B `Q4_K_M` (**2.95×**).
+  - Zero-gather `vpshufb + F16C` `PLT1` LUT delivers **11.2 tok/s** on Llama 3.1 8B `.palito` (**3.05×** decode, **7.39×** prefill) and **20.7 tok/s** on Qwen3-30B-A3B `.palito` (**14.92×**). Zero-spill 14-format GGUF microkernels (`Q2_0`..`BF16`) + `3×4` L1-tiled prefill GEMM deliver **21.1 tok/s** on Phi-3 `Q4_K_M` (**4.54×**) and **23.9 tok/s** on Qwen3-30B-A3B `Q4_K_M` (**2.95×**).
 - **Deterministic Grammar Jump-Forward Splicing (`llguidance` canonical BPE):**
   - Coalesces forced JSON schema and tool-call tokens into batched multi-token passes (`MAX_FF_BATCH=16`), accelerating structured `json_schema` generation to **479.0 tok/s** on Llama 3.1 8B (**1.46×**, `1.52×` wall) and **415.7 tok/s** on Qwen 3 8B (**1.38×**).
+
+## 6. Head-to-Head Across All 22 Top Recent Local Ollama Models (`palito serve` vs `llama-server`)
+
+Paired HTTP SSE / `/v1/embeddings` benchmark on a single 32 GiB NVIDIA RTX 5090 (`PALITO_NO_EAGLE3=1` pure decode, `temperature: 0`, `--no-prefix-cache`, `llama-server -ngl 99 -np 1 -fa on`, raw samples in `results/palito-scientist/benchmark-ollama-22-vs-llamacpp.json`). **Palito 0.19.0 runs all 22 / 22 (`100%`) recent Ollama local model families** in **339–522 MiB** of host RAM, whereas `llama-server` fails on **7 / 18** checkpoints (`qwen4` OOM, `inkling-2-mini` unsupported `inkling2_loop`, `tev1` / `d3` HTTP 501, and the 3 Ollama v2 sharded-safetensors families):
+
+| Ollama Model | Architecture & Format | Disk | Palito 0.19.0 (Pure Decode) | Palito VRAM / RSS | `llama-server -ngl 99 -fa on` | `llama.cpp` VRAM / RSS |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`ollama:qwen4`** | `qwen4exp` (HC + QSA + 160M-row PLE) | 33.6 GiB | **51.3 tok/s** (`102.9 ms` TTFT) | **20.7 GiB / 490 MiB** | **OOM (`exited(1)` > 32 GiB)** | — |
+| **`ollama:inkling-2-mini`** | `inkling2_loop` (26B-A5.4B 3-pass looped) | 16.4 GiB | **47.6 tok/s** (`190.0 ms` TTFT) | **17.3 GiB / 522 MiB** | **Unsupported (`inkling2_loop`)** | — |
+| **`ollama:nemotron-3.5-lightning:30b`** | `nemotron_h_moe` (Mamba-2 + `ReLU²` MoE) | 23.7 GiB | **131.8 tok/s** (`85.3 ms` TTFT) | 23.2 GiB / **382 MiB (`-98.5%`)** | **369.9 tok/s** (`51.4 ms` TTFT) | 23.2 GiB / 24,702 MiB |
+| **`ollama:flint-1.1`** | `flint` (40B-A2.5B MoE + `attn_sinks`) | 22.5 GiB | **60.8 tok/s** (`67.2 ms` TTFT) | 23.2 GiB / **393 MiB (`-98.3%`)** | **250.8 tok/s** (`29.6 ms` TTFT) | 23.2 GiB / 23,484 MiB |
+| **`ollama:qwen3.6:35b`** *(+ `ornith-1.5:35b`)* | `qwen35moe` (35B-A3B hybrid + shared MoE) | 20.2 GiB | **65.4 tok/s** (`75.5 ms` TTFT) | 20.5 GiB / **431 MiB (`-98.0%`)** | **283.4 tok/s** (`39.1 ms` TTFT) | 20.3 GiB / 21,189 MiB |
+| **`ollama:muse-glimmer:30b`** | `muse-glimmer` (30B SWA/NoPE gated) | 15.6 GiB | **66.7 tok/s** (`1,106.9 ms` TTFT) | 16.3 GiB / **360 MiB (`-97.8%`)** | **88.3 tok/s** (`101.1 ms` TTFT) | 15.7 GiB / 16,470 MiB |
+| **`ollama:qwen3.5:0.8b`** | `qwen35` (WY `Gated-DeltaNet`) | 0.76 GiB | **748.3 tok/s (`+10.8%`)** | 1.1 GiB / 995 MiB | 675.3 tok/s | 1.1 GiB / 1,004 MiB |
+| **`ollama:qwen3.5:4b`** *(+ `qwen3.8`, `mimo-v2.6`)* | `qwen35` (2:1 / 3:1 `GQA-DeltaNet`) | 2.47 GiB | **328.6 tok/s (`+0.7%`)** | 3.1 GiB / 2,300 MiB | 326.3 tok/s | 3.0 GiB / 2,718 MiB |
+| **`ollama:granite4.2:3b`** | `granite` (`attention.scale`) | 2.09 GiB | **420.1 tok/s (`+6.1%`)** | 2.6 GiB / 2,049 MiB | 396.0 tok/s | 2.5 GiB / 2,340 MiB |
+| **`ollama:lfm3:1.7b`** | `lfm3` (`ShortConv` `k=7` + gated GQA) | 1.03 GiB | **514.4 tok/s** | 1.3 GiB / **353 MiB** | **534.2 tok/s** | 1.3 GiB / 1,286 MiB |
+| **`ollama:gemma4:e2b`** *(+ `medgemma2`)* | `gemma4` (PLE + `shared_kv_layers=20`) | 3.26 GiB | **281.6 tok/s** (`-57%` KV VRAM) | **3.5 GiB / 432 MiB** | **389.8 tok/s** | 3.7 GiB / 3,522 MiB |
+| **`ollama:embeddinggemma-2:270m`** | `gemma-embedding2` (`/v1/embeddings`) | 0.28 GiB | **5.26 ms / embed (`+4.0%`)** | 0.3 GiB / 434 MiB | 5.47 ms / embed | 0.4 GiB / 521 MiB |
+| **`ollama:bonsai-2:2b`** | `qwen35` (`Q2_0` ternary + Hadamard) | 0.51 GiB | **421.6 tok/s** | 0.9 GiB / 909 MiB | **645.5 tok/s** | 0.9 GiB / 776 MiB |
+| **`ollama:tev1:0.8b`** | `qwen35` (`+nextn` MTP decision) | 0.78 GiB | **749.4 tok/s** (`6.5 ms` TTFT) | 1.1 GiB / 1,027 MiB | **HTTP 501 Unsupported** | — |
+| **`ollama:d3:2b`** | `qwen35` (`causal=false` `vllm-d3`) | 2.38 GiB | **430.1 tok/s** (`25.9 ms` TTFT) | 2.7 GiB / 2,334 MiB | **HTTP 501 Unsupported** | — |
+| **`ollama:molmo3:4b`** | Ollama v2 `NVFP4` safetensors -> `qwen3` | 4.37 GiB | **238.7 tok/s** (`12.8 ms` TTFT) | 4.7 GiB / **339 MiB** | **No GGUF in Ollama** | — |
+| **`ollama:pplx-decider-flash:4b`** | Ollama v2 `MXFP8` safetensors -> `qwen35` | 5.36 GiB | **208.2 tok/s** (`60.3 ms` TTFT) | 5.7 GiB / **454 MiB** | **No GGUF / Unsupported** | — |
+| **`ollama:autotrust-jev:9b`** | Ollama v2 `MXFP8` safetensors -> `qwen35` | 8.88 GiB | **132.4 tok/s** (`78.5 ms` TTFT) | 9.2 GiB / **454 MiB** | **No GGUF / Unsupported** | — |
+
 

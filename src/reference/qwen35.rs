@@ -351,7 +351,9 @@ pub(crate) struct Qwen35 {
     pub eog: Vec<i32>,
     pub(crate) params: Qwen35Params,
     pub(crate) width: usize,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) epsilon: f32,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) base: f32,
     pub(crate) hadamard: Option<HadamardSpec>,
     pub(crate) embedding: Tensor,

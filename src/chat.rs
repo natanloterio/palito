@@ -94,6 +94,8 @@ const DEFAULT_GRANITE_TEMPLATE: &str = "{% for message in messages %}{{'<|start_
 const DEFAULT_LLAMA3_TEMPLATE: &str = "{{ bos_token }}{% for message in messages %}{{'<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] + '<|eot_id|>'}}{% endfor %}{% if add_generation_prompt %}{{ '<|start_header_id|>assistant<|end_header_id|>\n\n' }}{% endif %}";
 const DEFAULT_GEMMA_TEMPLATE: &str = "{{ bos_token }}{% for message in messages %}{% set role = 'model' if message['role'] == 'assistant' else message['role'] %}{{'<start_of_turn>' + role + '\n' + message['content'] + '<end_of_turn>\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<start_of_turn>model\n' }}{% endif %}";
 const DEFAULT_GEMMA4_TEMPLATE: &str = "{{ bos_token }}{% for message in messages %}{% set role = 'model' if message['role'] == 'assistant' else message['role'] %}{{'<|turn>' + role + '\n' + message['content'] + '<turn|>\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|turn>model\n' }}{% endif %}";
+const DEFAULT_MUSE_GLIMMER_TEMPLATE: &str = "{{ bos_token }}{% for message in messages %}{% if message['role'] == 'assistant' %}{{ '<|start|>assistant to=user<|message|>' + message['content'] + '<|eot|>' }}{% else %}{{ '<|start|>' + message['role'] + '<|message|>' + message['content'] + '<|eot|>' }}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|start|>assistant' }}{% endif %}";
+const DEFAULT_FLINT_TEMPLATE: &str = "{% for message in messages %}{% if message['role'] == 'system' %}{{ '<|system|>' + message['content'] }}{% elif message['role'] == 'developer' %}{{ '<|developer|>' + message['content'] }}{% elif message['role'] == 'user' %}{{ '<|user|>' + message['content'] }}{% elif message['role'] == 'assistant' %}{{ '<|assistant|>\n' + message['content'] }}{% elif message['role'] == 'tool' %}{{ '<|observation|><tool_response>' + message['content'] + '</tool_response>' }}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|assistant|>\n' }}{% endif %}";
 
 pub struct ChatTemplate {
     env: Environment<'static>,
@@ -473,6 +475,12 @@ fn fallback_chat_template(metadata: &HashMap<String, Value>) -> Option<&'static 
     if has_special_tokens(metadata, &["<|turn>", "<turn|>"]) {
         return Some(DEFAULT_GEMMA4_TEMPLATE);
     }
+    if has_special_tokens(metadata, &["<|start|>", "<|message|>", "<|eot|>"]) {
+        return Some(DEFAULT_MUSE_GLIMMER_TEMPLATE);
+    }
+    if has_special_tokens(metadata, &["<|system|>", "<|user|>", "<|assistant|>"]) {
+        return Some(DEFAULT_FLINT_TEMPLATE);
+    }
     if has_special_tokens(metadata, &["<start_of_turn>", "<end_of_turn>"]) {
         return Some(DEFAULT_GEMMA_TEMPLATE);
     }
@@ -486,6 +494,7 @@ fn fallback_chat_template(metadata: &HashMap<String, Value>) -> Option<&'static 
                     | "qwen35"
                     | "qwen35moe"
                     | "qwen4exp"
+                    | "ricursive"
                     | "lfm2"
                     | "lfm2moe"
                     | "lfm3"
@@ -495,6 +504,8 @@ fn fallback_chat_template(metadata: &HashMap<String, Value>) -> Option<&'static 
         }
         Some(Value::Text(arch)) if arch == "granite" => Some(DEFAULT_GRANITE_TEMPLATE),
         Some(Value::Text(arch)) if arch == "gemma4" => Some(DEFAULT_GEMMA4_TEMPLATE),
+        Some(Value::Text(arch)) if arch == "muse-glimmer" => Some(DEFAULT_MUSE_GLIMMER_TEMPLATE),
+        Some(Value::Text(arch)) if arch == "flint" => Some(DEFAULT_FLINT_TEMPLATE),
         _ => None,
     }
 }

@@ -18,8 +18,10 @@ use rayon::prelude::*;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Wave3Params {
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub arch: String,
     pub layers: usize,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub vocab: usize,
     pub width: usize,
     pub heads: usize,

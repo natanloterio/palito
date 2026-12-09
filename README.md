@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/natanloterio/palito/master/install.
 irm https://raw.githubusercontent.com/natanloterio/palito/master/install.ps1 | iex
 ```
 
-The installer picks the bundle for your system from the [latest release](https://github.com/natanloterio/palito/releases/latest), checks its sha256 and puts `palito` on your `PATH` (if it cannot do that for the current terminal, its last line says what to run). `PALITO_VERSION=0.18.0` installs a given version; running it again upgrades.
+The installer picks the bundle for your system from the [latest release](https://github.com/natanloterio/palito/releases/latest), checks its sha256 and puts `palito` on your `PATH` (if it cannot do that for the current terminal, its last line says what to run). `PALITO_VERSION=0.19.0` installs a given version; running it again upgrades.
 
 | System | GPU | Notes |
 |---|---|---|
@@ -51,6 +51,14 @@ palito chat --model qwen3-8b
 ```
 
 `palito list --available` shows curated models (`qwen3-8b` / `qwen3` and `llama-3.1-8b` / `llama3.1`), `palito list` the ones you have, and `palito rm <model>` deletes one (`palito rm --yes <model>` skips confirmation in scripts). Models are stored in `~/.local/share/palito/models` (set `PALITO_MODELS` to use another disk); downloads resume where they stopped and are checked against their sha256. Gated repos use the token from `hf auth login` (or `HF_TOKEN`). The Llama model is Built with Llama and comes with the Llama 3.1 Community License.
+
+Or pull and run directly from the **Ollama** library (`ollama:<model>[:<tag>]`, supporting both GGUF v3 blobs and streaming conversion of Ollama v2 `NVFP4` / `MXFP8` / `BF16` sharded safetensors):
+
+```sh
+palito run ollama:qwen3.5:4b "Explain Rust ownership in two sentences."
+palito run ollama:gemma4:e2b
+palito pull ollama:molmo3:4b
+```
 
 Or any GGUF model on Hugging Face, by repo and quantization (the same form as llama.cpp `-hf` and Ollama's `hf.co/`):
 
@@ -119,7 +127,7 @@ Qwen 3 8B fits in 3.7 GiB and Qwen3-30B-A3B in 11.1 GiB (down from 18.6 GiB as `
 Pure decode on an RTX 5090 (`PALITO_NO_EAGLE3=1`), against `llama.cpp` CUDA (`-fa on`):
 
 <p align="center">
-  <img src="docs/charts/decode-vs-llama-cpp.svg" alt="Pure decode speed on RTX 5090: Qwen3-30B-A3B MoE 434 vs 362 tok/s, OLMoE-1B-7B Q4_K_M 1,017 vs 964, Qwen3.5-0.8B Hybrid 1,045 vs 695, Qwen 3 8B 319 vs 200, Llama 3.1 8B 369 vs 347 (Palito 0.18.0 vs llama.cpp)" width="720">
+  <img src="docs/charts/decode-vs-llama-cpp.svg" alt="Pure decode speed on RTX 5090: Qwen3-30B-A3B MoE 434 vs 362 tok/s, OLMoE-1B-7B Q4_K_M 1,017 vs 964, Qwen3.5-0.8B Hybrid 1,045 vs 695, Qwen 3 8B 319 vs 200, Llama 3.1 8B 369 vs 347 (Palito 0.19.0 vs llama.cpp)" width="720">
 </p>
 
 Long-context pure decode at 24k–48k tokens with Walsh-Hadamard `Q4_0` KV cache (`-68.75%` KV VRAM, automatic `F16 -> Q8_0 -> Q4_0` VRAM cascade) and `Quest` GQA Hyper-Rectangle Sparse Attention (`--sparse-kv 2048`):
@@ -134,11 +142,21 @@ End-to-end time to first token (`palito serve` vs `llama-server -fa on`, no prom
   <img src="docs/charts/prefill-ttft-vs-llama-cpp.svg" alt="Time to first token on RTX 5090: Qwen3-30B-A3B .palito 43/168/543 ms vs llama.cpp Q4_K_M 72/294/838 ms at 1k/4k/10k tokens; Llama 3.1 8B .palito 54/207/588 ms vs llama.cpp IQ3_XXS 71/266/738 ms" width="720">
 </p>
 
+Across all **22** top recent local model families on Ollama (`palito serve` `0.19.0` vs `llama-server -ngl 99 -fa on` on a single 32 GiB RTX 5090), Palito runs **22 / 22 (`100%`)** with **339–522 MiB** of host RAM (**-97.8% to -98.5%** RSS on 30B–40B models) — including **36.1 GB `ollama:qwen4`** in **20.7 GiB VRAM** at **51.3 tok/s** via on-demand `pread` 160M-row N-gram PLE gather (where `llama-server` OOMs), **`ollama:inkling-2-mini`** (**47.6 tok/s**, unsupported in `llama-server`), and Ollama's v2 `NVFP4` / `MXFP8` sharded-safetensor models (`molmo3`, `pplx-decider-flash`, `autotrust-jev`):
+
+<p align="center">
+  <img src="docs/charts/ollama-recent-vs-llama-cpp.svg" alt="Ollama recent local models on RTX 5090: Palito 0.19.0 runs 22/22 families including qwen3.5:0.8b (748 vs 675 tok/s), granite4.2:3b (420 vs 396 tok/s), qwen3.5:4b (329 vs 326 tok/s), qwen4 36GB in 20.7 GiB VRAM (51 tok/s vs llama.cpp OOM), inkling-2-mini (48 tok/s vs unsupported), and molmo3:4b NVFP4 (239 tok/s)" width="720">
+</p>
+
 With lossless speculative decoding (`EAGLE-3` + `SuffixDecoding`, `exact_parity=true`), Llama 3.1 8B reaches **468 tok/s** on general prompts (**402 / 356 / 330 / 379 tok/s** at **1k / 4k / 10k / 24k** context — **1.94×** vs `llama.cpp` at 24k — and **1,116 tok/s** on code refactoring) and Qwen 3 8B reaches **463 / 393 / 323 tok/s** at **1k / 4k / 10k** context (**1.90×–2.31×** vs `llama.cpp` `Q6_K`, and **787 tok/s** on refactoring). Full tables and methodology: [performance](docs/performance.md) and [reproducible benchmarks](benchmarks/vs-llama-cpp/README.md).
 
 ## Supported models
 
-Llama 3 / 3.1 / 3.2, Qwen 2.5 / 3 / 3.5 (dense, MoE and WY `Gated-DeltaNet` hybrid), `HYPERSPHERE-RESOLVENT` (O(1) spectral-guarded recurrent + absorbed `MLA`), Gemma 2 / 3, Mistral, SmolLM2, Phi-3, StarCoder2, OLMo / OLMo 2 / OLMoE, Mamba, and more. See the [tested models](docs/technical-reference.md).
+- **Qwen:** Qwen 2 / 2.5 / 2.5-Coder, Qwen 3 (dense, `30B-A3B` MoE, `Qwen3-Embedding`), Qwen 3.5 / 3.6 / 3.8 (`GQA-DeltaNet` dense & `35B-A3B` shared-expert MoE), and **Qwen 4** (`qwen4exp`: 4-stream Hyper-Connections + Query-Sparse Lightning Indexer + lazy 160M-row N-gram PLE)
+- **Google Gemma:** Gemma 2, Gemma 3, **Gemma 4** (`e2b`–`26b`, PLE + `shared_kv_layers` KV aliasing + parallel Dense/MoE), **MedGemma 2**, and **EmbeddingGemma 2** (`/v1/embeddings`)
+- **Meta, NVIDIA, IBM & Liquid AI:** Llama 3 / 3.1 / 3.2, **Muse-Glimmer** (`30B`), **NVIDIA Nemotron 3.5 Lightning** (`nemotron_h_moe` Mamba-2 + `ReLU²` MoE), **IBM Granite 4.2**, and **Liquid AI LFM3** (`ShortConv` + gated GQA)
+- **Frontier Agentic, Ternary & Sharded-Safetensor Models:** **Inkling-2-Mini** (`inkling2_loop` 3-pass looped MoE), **Flint 1.1** (`40B-A2.5B` MoE + learned attention sinks), **Ripple** (`ricursive`), **Bonsai 2** (`Q2_0` + Walsh-Hadamard), **Ornith 1.5**, **MiMo v2.6**, **Molmo 3** (`NVFP4`), **pplx-decider-flash** (`MXFP8`), **AutoTrust-JEV** (`MXFP8`), **d3**, **tev1**
+- **Additional GGUF & Native Architectures:** `HYPERSPHERE-RESOLVENT` (O(1) spectral-guarded recurrent + absorbed `MLA`), Mistral, SmolLM2, Phi-3 (4K & 128K LongRoPE), StarCoder2, OLMo / OLMo 2 / OLMoE, GPT-2, Pythia, BLOOM, and Mamba. See the [compatibility matrix](docs/technical-reference.md).
 
 ## Documentation
 

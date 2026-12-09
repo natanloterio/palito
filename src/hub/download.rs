@@ -41,6 +41,15 @@ pub(crate) fn offline() -> bool {
         .any(|name| std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
+fn ollama_endpoint() -> String {
+    std::env::var("PALITO_OLLAMA_REGISTRY")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| super::DEFAULT_OLLAMA_REGISTRY.into())
+        .trim_end_matches('/')
+        .to_owned()
+}
+
 fn endpoint() -> String {
     std::env::var("HF_ENDPOINT")
         .ok()
@@ -209,6 +218,81 @@ impl Hub {
             .unwrap_or_default())
     }
 
+    /// Resolves an Ollama OCI manifest (`ollama:<model>:<tag>`) to its GGUF model blob.
+    pub(crate) fn ollama_model(&self, model: &str, tag: &str) -> Result<Remote> {
+        let base = ollama_endpoint();
+        let ns_model = if model.contains('/') {
+            model.to_owned()
+        } else {
+            format!("library/{model}")
+        };
+        let url = format!("{base}/v2/{ns_model}/manifests/{tag}");
+        let response = self
+            .client
+            .get(&url)
+            .header(
+                header::ACCEPT,
+                "application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/json",
+            )
+            .send()
+            .map_err(|e| network_error(&e))?;
+        let status = response.status();
+        if !status.is_success() {
+            let page = format!("https://ollama.com/{}", if model.contains('/') { model.to_owned() } else { format!("library/{model}") });
+            return Err(match status {
+                StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED => fail(
+                    exit::NOT_FOUND,
+                    format!(
+                        "ollama:{model}:{tag} not found on Ollama registry\n  hint: check available tags at {page}"
+                    ),
+                ),
+                StatusCode::FORBIDDEN => fail(
+                    exit::AUTH,
+                    format!("access denied to ollama:{model}:{tag} at {url}"),
+                ),
+                _ => Error::Invalid(format!(
+                    "Ollama registry answered HTTP {status} for ollama:{model}:{tag}"
+                )),
+            });
+        }
+        let body: serde_json::Value = response.json().map_err(|e| network_error(&e))?;
+        let layers = body["layers"]
+            .as_array()
+            .ok_or_else(|| Error::Invalid(format!("invalid Ollama manifest for ollama:{model}:{tag}")))?;
+        let Some(layer) = layers.iter().find(|l| {
+            l["mediaType"].as_str() == Some("application/vnd.ollama.image.model")
+        }) else {
+            let has_safetensors = layers.iter().any(|l| {
+                l["mediaType"].as_str() == Some("application/vnd.ollama.image.tensor")
+            });
+            let detail = if has_safetensors {
+                "distributed as sharded safetensors (no GGUF model blob published)"
+            } else {
+                "manifest contains no application/vnd.ollama.image.model GGUF layer"
+            };
+            return Err(fail(
+                exit::NOT_FOUND,
+                format!("ollama:{model}:{tag} cannot be pulled as GGUF: {detail}"),
+            ));
+        };
+        let digest = layer["digest"]
+            .as_str()
+            .ok_or_else(|| Error::Invalid(format!("missing layer digest for ollama:{model}:{tag}")))?;
+        let sha256 = digest
+            .strip_prefix("sha256:")
+            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|h| h.to_ascii_lowercase())
+            .ok_or_else(|| Error::Invalid(format!("invalid sha256 digest '{digest}' for ollama:{model}:{tag}")))?;
+        let size = layer["size"].as_u64();
+        let blob_url = format!("{base}/v2/{ns_model}/blobs/sha256:{sha256}");
+        Ok(Remote {
+            url: blob_url,
+            commit: Some(sha256.clone()),
+            size,
+            sha256: Some(sha256),
+        })
+    }
+
     pub(crate) fn head(&self, repo: &str, revision: &str, file: &str) -> Result<Remote> {
         let url = format!("{}/{repo}/resolve/{revision}/{file}", self.endpoint);
         let response = self.send(|t| self.authorized(self.no_redirect.head(&url), t))?;
@@ -315,19 +399,34 @@ impl Hub {
             return Ok(());
         }
         let start = *have;
-        let response = self
-            .send(|t| {
+        let use_hf_auth = host_of(&remote.url) == host_of(&self.endpoint);
+        let response = if use_hf_auth {
+            self.send(|t| {
                 let request = self.authorized(self.client.get(&remote.url), t);
-                if start > 0 { request.header(header::RANGE, format!("bytes={start}-")) } else { request }
+                if start > 0 {
+                    request.header(header::RANGE, format!("bytes={start}-"))
+                } else {
+                    request
+                }
             })
-            .map_err(Fetch::Retry)?;
+        } else {
+            let request = self.client.get(&remote.url);
+            let request = if start > 0 {
+                request.header(header::RANGE, format!("bytes={start}-"))
+            } else {
+                request
+            };
+            request.send().map_err(|e| network_error(&e))
+        }
+        .map_err(Fetch::Retry)?;
         let status = response.status();
         if status.is_server_error() {
             return Err(Fetch::Retry(Error::Invalid(format!("HTTP {status}"))));
         }
         if !status.is_success() {
             return Err(Fetch::Fatal(Error::Invalid(format!(
-                "Hugging Face answered HTTP {status} while downloading"
+                "{} answered HTTP {status} while downloading",
+                host_of(&remote.url)
             ))));
         }
         let mut out = OpenOptions::new().create(true).append(true).open(part).map_err(io_fatal)?;

@@ -3,12 +3,12 @@ use crate::cuda::{
     CudaStream, DeviceTensor, HashMap, KvCacheType, LaunchConfig, PushKernelArg, cache, failure,
     matvec_grid, result, sys,
 };
-use crate::reference::qwen35::*;
+use crate::reference::qwen35::{Attention, HadamardSpec, Qwen35, Qwen35Params};
 use crate::reference::state::{State, greedy};
 use crate::{
     Config, GenerationMode, Result,
     backend::{MemoryUsage, ModelInfo},
-    gguf::{Gguf, Tensor},
+    gguf::Gguf,
     tokenizer::Tokenizer,
     transformer::invalid,
 };
@@ -27,6 +27,10 @@ enum DeviceAttention {
         q_norm: DeviceTensor,
         k_norm: DeviceTensor,
         output: DeviceTensor,
+        qg_rot: bool,
+        k_rot: bool,
+        v_rot: bool,
+        output_rot: bool,
         keys: CudaSlice<f32>,
         values: CudaSlice<f32>,
     },
@@ -40,6 +44,11 @@ enum DeviceAttention {
         conv: DeviceTensor,
         norm: DeviceTensor,
         output: DeviceTensor,
+        qkv_rot: bool,
+        z_rot: bool,
+        alpha_rot: bool,
+        beta_rot: bool,
+        output_rot: bool,
         history: CudaSlice<f32>,
         state: CudaSlice<f32>,
     },
@@ -52,6 +61,44 @@ struct DeviceLayer {
     gate: DeviceTensor,
     up: DeviceTensor,
     down: DeviceTensor,
+    gate_rot: bool,
+    up_rot: bool,
+    down_rot: bool,
+}
+
+struct DeviceHadamard {
+    block_size: i32,
+    signs: HashMap<usize, CudaSlice<u8>>,
+    dummy_signs: CudaSlice<u8>,
+    gdn_v_grouped: bool,
+    embd_inv: bool,
+    output_rot: bool,
+}
+
+impl DeviceHadamard {
+    fn upload(spec: HadamardSpec, stream: &Arc<CudaStream>) -> Result<Self> {
+        let mut signs = HashMap::new();
+        for (w, vals) in spec.signs {
+            let bytes: Vec<u8> = vals.into_iter().flat_map(f32::to_le_bytes).collect();
+            signs.insert(w, stream.clone_htod(&bytes).map_err(failure)?);
+        }
+        let dummy_signs = stream.alloc_zeros::<u8>(4).map_err(failure)?;
+        Ok(Self {
+            block_size: spec.block_size as i32,
+            signs,
+            dummy_signs,
+            gdn_v_grouped: spec.gdn_v_grouped,
+            embd_inv: spec.embd_inv,
+            output_rot: spec.output_rot,
+        })
+    }
+
+    fn signs_arg(&self, width: usize) -> (&CudaSlice<u8>, i32) {
+        match self.signs.get(&width) {
+            Some(buf) => (buf, 1),
+            None => (&self.dummy_signs, 0),
+        }
+    }
 }
 
 struct Hybrid {
@@ -62,10 +109,14 @@ struct Hybrid {
     memory: MemoryUsage,
     tokenizer: Result<Tokenizer>,
     eog: Vec<i32>,
+    params: Qwen35Params,
+    num_dense_layers: usize,
     epsilon: f32,
     base: f32,
+    hadamard: Option<DeviceHadamard>,
     embedding: DeviceTensor,
     output_norm: DeviceTensor,
+    output: Option<DeviceTensor>,
     layers: Vec<DeviceLayer>,
     work: Work,
     pinned_out: PinnedHostSlice<i32>,
@@ -86,6 +137,7 @@ impl Drop for Hybrid {
 struct Work {
     x: CudaSlice<f32>,
     normalized: CudaSlice<f32>,
+    hadamard: CudaSlice<f32>,
     projected: CudaSlice<f32>,
     gate: CudaSlice<f32>,
     up: CudaSlice<f32>,
@@ -111,20 +163,46 @@ struct Work {
     decode_control: CudaSlice<i32>,
 }
 
-fn workspace_floats(width: usize, hidden: usize, vocab: usize, capacity: usize) -> usize {
-    let wy_chunks = if capacity >= 32 {
+fn workspace_floats(
+    p: &Qwen35Params,
+    vocab: usize,
+    capacity: usize,
+    has_hadamard: bool,
+) -> usize {
+    let wy_active = capacity >= 32 && p.state_dim == 128;
+    let wy_chunks = if wy_active {
         capacity.div_ceil(WY_CHUNK)
     } else {
         1
     };
-    let wy_elems = if capacity >= 32 {
-        GROUPS * wy_chunks * (2 * WY_CHUNK * STATE_DIM + WY_CHUNK * WY_CHUNK + WY_CHUNK)
+    let wy_elems = if wy_active {
+        p.v_heads * wy_chunks * (2 * WY_CHUNK * p.state_dim + WY_CHUNK * WY_CHUNK + WY_CHUNK)
     } else {
         4
     };
+    let d_attn = p.heads * p.head_dim;
+    let max_attn_inner = d_attn.max(p.inner);
+    let qkv_cap = p.channels.max(2 * d_attn);
+    let hdmd_elems = if has_hadamard {
+        capacity * p.width.max(p.hidden).max(max_attn_inner)
+    } else {
+        1
+    };
+    let max_splits = 65536usize.div_ceil(16).max(ATTN_SPLIT_CHUNKS);
+    let partials_splits = if p.head_dim <= 256 && 256 % p.head_dim == 0 {
+        ATTN_SPLIT_CHUNKS
+    } else {
+        max_splits
+    };
     capacity
-        * (3 * width + 2 * hidden + CHANNELS + 3 * INNER + 2 * KV_HEADS * HEAD_DIM + 2 * GROUPS)
-        + HEADS * ATTN_SPLIT_CHUNKS * (HEAD_DIM + 2)
+        * (3 * p.width
+            + 2 * p.hidden
+            + qkv_cap
+            + 3 * max_attn_inner
+            + 2 * p.kv_heads * p.head_dim
+            + 2 * p.v_heads)
+        + hdmd_elems
+        + p.heads * partials_splits * (p.head_dim + 2)
         + wy_elems
         + vocab
         + ARGMAX_BLOCKS
@@ -163,8 +241,12 @@ pub(in crate::cuda) fn open(
         ));
     }
     let gguf = Gguf::open_deferred(path)?;
-    let weight_bytes: u64 = gguf.tensors.values().map(Tensor::allocated_bytes).sum();
     let mut model = Qwen35::load(gguf, config, false)?;
+    let p = model.params;
+    if p.head_dim > 256 {
+        return Err(invalid("Qwen3.5 CUDA requires attention head_dim <= 256"));
+    }
+    let weight_bytes = model.allocated_weight_bytes();
 
     crate::cuda::nvrtc::ensure_libraries().map_err(failure)?;
     let cuda = CudaContext::new(options.device).map_err(failure)?;
@@ -175,10 +257,18 @@ pub(in crate::cuda) fn open(
         .min(options.memory_limit_bytes);
     let hard_budget = free_u64.min(options.memory_limit_bytes);
 
-    let history_elems = CHANNELS * (KERNEL - 1);
-    let state_elems = GROUPS * STATE_DIM * STATE_DIM;
-    let delta_state_bytes = (18 * (history_elems + state_elems) * 4) as u64;
+    let num_dense_layers = model
+        .layers
+        .iter()
+        .filter(|l| matches!(l.attention, Attention::Dense(_)))
+        .count();
+    let num_delta_layers = model.layers.len() - num_dense_layers;
+
+    let history_elems = p.channels * (p.kernel - 1);
+    let state_elems = p.v_heads * p.state_dim * p.state_dim;
+    let delta_state_bytes = (num_delta_layers * (history_elems + state_elems) * 4) as u64;
     let vocab = model.info.vocab_tokens as usize;
+    let has_hadamard = model.hadamard.is_some();
 
     let mut context = config.context_tokens as usize;
     let calc_required = |ctx: usize| -> (usize, u64) {
@@ -187,8 +277,8 @@ pub(in crate::cuda) fn open(
             .min(config.batch_tokens)
             .min(ctx as u32)
             .clamp(1, 2048) as usize;
-        let kv_bytes = (6 * 2 * KV_HEADS * HEAD_DIM * ctx * 4) as u64;
-        let ws_floats = workspace_floats(model.width, model.hidden, vocab, cap);
+        let kv_bytes = (num_dense_layers * 2 * p.kv_heads * p.head_dim * ctx * 4) as u64;
+        let ws_floats = workspace_floats(&p, vocab, cap, has_hadamard);
         let ws_ints = cap + ARGMAX_BLOCKS + 16;
         let total = weight_bytes + kv_bytes + delta_state_bytes + 4 * (ws_floats + ws_ints) as u64;
         (cap, total)
@@ -241,36 +331,41 @@ pub(in crate::cuda) fn open(
         "embedding_decode",
         "prefill_embedding",
         "prefill_matmul",
-        "prefill_matmul_ref2x16",
-        "qwen35_projection_fixed",
         "qwen35_gemm_packed",
         "matvec",
         "matvec_packed_rows",
         "matvec_packed_qkv_rows",
         "matvec_packed_gate_up_rows",
         "qwen35_packed_delta_proj",
-        "qwen35_alpha_beta_prefill",
+        "qwen35_alpha_beta_prefill_gqa",
         "normalize",
         "residual",
         "qwen35_residual_norm",
         "swiglu",
         "attention_fused",
+        "attention_split",
+        "attention_split_decode",
+        "attention_combine",
+        "attention_combine_decode",
         "attention_split_gqa",
         "attention_split_gqa_decode",
         "attention_combine_chunks",
         "attention_combine_chunks_decode",
-        "qwen35_attention_flash256",
-        "qwen35_dense_prep",
-        "qwen35_dense_prep_decode",
-        "qwen35_conv_l2",
-        "qwen35_delta_gates_mode",
-        "qwen35_delta_batch",
-        "qwen35_delta_panel",
-        "qwen35_delta_step_fast",
-        "qwen35_delta_wy_prep",
-        "qwen35_delta_wy_sweep",
-        "qwen35_delta_norm_gate",
-        "qwen35_gate",
+        "qwen35_attention_flash_gqa",
+        "qwen35_dense_prep_gqa",
+        "qwen35_dense_prep_gqa_decode",
+        "qwen35_conv_l2_gqa",
+        "qwen35_conv_general",
+        "qwen35_l2_general",
+        "qwen35_delta_gates_gqa",
+        "qwen35_delta_general",
+        "qwen35_delta_panel_gqa",
+        "qwen35_delta_step_fast_gqa",
+        "qwen35_delta_wy_prep_gqa",
+        "qwen35_delta_wy_sweep_gqa",
+        "qwen35_delta_norm_gate_gqa",
+        "qwen35_gate_gqa",
+        "qwen35_hadamard",
         "qwen35_argmax_stage1",
         "qwen35_argmax_stage2",
     ] {
@@ -289,7 +384,7 @@ pub(in crate::cuda) fn open(
     let mut upload_staging = Vec::new();
     let mut upload =
         |tensor| DeviceTensor::upload_with_staging(tensor, &stream, &mut upload_staging);
-    let kv = KV_HEADS * HEAD_DIM * context;
+    let kv = p.kv_heads * p.head_dim * context;
     let mut layers = Vec::with_capacity(model.layers.len());
     for layer in model.layers {
         let attention = match layer.attention {
@@ -300,6 +395,10 @@ pub(in crate::cuda) fn open(
                 q_norm: upload(t.q_norm)?,
                 k_norm: upload(t.k_norm)?,
                 output: upload(t.output)?,
+                qg_rot: t.qg_rot,
+                k_rot: t.k_rot,
+                v_rot: t.v_rot,
+                output_rot: t.output_rot,
                 keys: alloc(kv)?,
                 values: alloc(kv)?,
             },
@@ -317,6 +416,11 @@ pub(in crate::cuda) fn open(
                     conv: upload(t.conv)?,
                     norm: upload(t.norm)?,
                     output: upload(t.output)?,
+                    qkv_rot: t.qkv_rot,
+                    z_rot: t.z_rot,
+                    alpha_rot: t.alpha_rot,
+                    beta_rot: t.beta_rot,
+                    output_rot: t.output_rot,
                     history: alloc(history_elems)?,
                     state: alloc(state_elems)?,
                 }
@@ -329,47 +433,63 @@ pub(in crate::cuda) fn open(
             gate: upload(layer.gate)?,
             up: upload(layer.up)?,
             down: upload(layer.down)?,
+            gate_rot: layer.gate_rot,
+            up_rot: layer.up_rot,
+            down_rot: layer.down_rot,
         });
     }
 
-    let wy_chunks = if capacity >= 32 {
+    let wy_active = capacity >= 32 && p.state_dim == 128;
+    let wy_chunks = if wy_active {
         capacity.div_ceil(WY_CHUNK)
     } else {
         1
     };
-    let wy_active = capacity >= 32;
+    let d_attn = p.heads * p.head_dim;
+    let max_attn_inner = d_attn.max(p.inner);
+    let qkv_cap = p.channels.max(2 * d_attn);
+    let partials_splits = if p.head_dim <= 256 && 256 % p.head_dim == 0 {
+        ATTN_SPLIT_CHUNKS
+    } else {
+        context.div_ceil(16).max(ATTN_SPLIT_CHUNKS)
+    };
     let work = Work {
-        x: alloc(capacity * model.width)?,
-        normalized: alloc(capacity * model.width)?,
-        projected: alloc(capacity * model.width)?,
-        gate: alloc(capacity * model.hidden)?,
-        up: alloc(capacity * model.hidden)?,
-        qkv: alloc(capacity * CHANNELS)?,
-        q: alloc(capacity * INNER)?,
-        k: alloc(capacity * KV_HEADS * HEAD_DIM)?,
-        v: alloc(capacity * KV_HEADS * HEAD_DIM)?,
-        attention_gate: alloc(capacity * INNER)?,
-        attended: alloc(capacity * INNER)?,
-        alpha: alloc(capacity * GROUPS)?,
-        beta: alloc(capacity * GROUPS)?,
-        attn_partials: alloc(HEADS * ATTN_SPLIT_CHUNKS * (HEAD_DIM + 2))?,
+        x: alloc(capacity * p.width)?,
+        normalized: alloc(capacity * p.width)?,
+        hadamard: alloc(if has_hadamard {
+            capacity * p.width.max(p.hidden).max(max_attn_inner)
+        } else {
+            1
+        })?,
+        projected: alloc(capacity * p.width)?,
+        gate: alloc(capacity * p.hidden)?,
+        up: alloc(capacity * p.hidden)?,
+        qkv: alloc(capacity * qkv_cap)?,
+        q: alloc(capacity * max_attn_inner)?,
+        k: alloc(capacity * p.kv_heads * p.head_dim)?,
+        v: alloc(capacity * p.kv_heads * p.head_dim)?,
+        attention_gate: alloc(capacity * max_attn_inner)?,
+        attended: alloc(capacity * max_attn_inner)?,
+        alpha: alloc(capacity * p.v_heads)?,
+        beta: alloc(capacity * p.v_heads)?,
+        attn_partials: alloc(p.heads * partials_splits * (p.head_dim + 2))?,
         wy_u: alloc(if wy_active {
-            GROUPS * wy_chunks * WY_CHUNK * STATE_DIM
+            p.v_heads * wy_chunks * WY_CHUNK * p.state_dim
         } else {
             1
         })?,
         wy_w: alloc(if wy_active {
-            GROUPS * wy_chunks * WY_CHUNK * STATE_DIM
+            p.v_heads * wy_chunks * WY_CHUNK * p.state_dim
         } else {
             1
         })?,
         wy_a: alloc(if wy_active {
-            GROUPS * wy_chunks * WY_CHUNK * WY_CHUNK
+            p.v_heads * wy_chunks * WY_CHUNK * WY_CHUNK
         } else {
             1
         })?,
         wy_g: alloc(if wy_active {
-            GROUPS * wy_chunks * WY_CHUNK
+            p.v_heads * wy_chunks * WY_CHUNK
         } else {
             1
         })?,
@@ -383,7 +503,7 @@ pub(in crate::cuda) fn open(
     };
     let pinned_out = unsafe { cuda.alloc_pinned::<i32>(12) }.map_err(failure)?;
 
-    let kv_allocated_bytes = (6 * 2 * kv * 4) as u64 + delta_state_bytes;
+    let kv_allocated_bytes = (num_dense_layers * 2 * kv * 4) as u64 + delta_state_bytes;
     let logits_allocated_bytes = (vocab * 4) as u64;
     let workspace_allocated_bytes =
         required.saturating_sub(weight_bytes + kv_allocated_bytes + logits_allocated_bytes);
@@ -403,12 +523,19 @@ pub(in crate::cuda) fn open(
 
     let embedding = upload(model.embedding)?;
     let output_norm = upload(model.output_norm)?;
+    let output = model.output.map(&mut upload).transpose()?;
     drop(upload_staging);
+    let hadamard = model
+        .hadamard
+        .map(|h| DeviceHadamard::upload(h, &stream))
+        .transpose()?;
     let fast_profile = options.matmul.f32_tiled();
     let mut hybrid = Hybrid {
         decode_graph: None,
         embedding,
         output_norm,
+        output,
+        hadamard,
         stream,
         functions,
         layers,
@@ -425,6 +552,8 @@ pub(in crate::cuda) fn open(
         memory,
         tokenizer: model.tokenizer,
         eog: model.eog,
+        params: p,
+        num_dense_layers,
         epsilon: model.epsilon,
         base: model.base,
         logits: vec![0.0; vocab],
@@ -441,6 +570,32 @@ pub(in crate::cuda) fn open(
         hybrid.reset()?;
     }
     Ok(Box::new(hybrid))
+}
+
+macro_rules! hadamard_fwd {
+    ($model:ident, $src:ident, $width:expr, $tokens:expr, $perm:expr) => {{
+        let hdmd = $model.hadamard.as_ref().expect("hadamard active");
+        let w_u: usize = $width;
+        let w_i = w_u as i32;
+        let (signs_buf, has_signs) = hdmd.signs_arg(w_u);
+        let (perm_hd, perm_nk, perm_rep): (i32, i32, i32) = $perm;
+        let inv = 0i32;
+        launch!(
+            $model,
+            "qwen35_hadamard",
+            ((w_u as u32) / (hdmd.block_size as u32), $tokens as u32, 1),
+            &$model.work.$src,
+            &mut $model.work.hadamard,
+            signs_buf,
+            &w_i,
+            &has_signs,
+            &hdmd.block_size,
+            &inv,
+            &perm_hd,
+            &perm_nk,
+            &perm_rep
+        );
+    }};
 }
 
 macro_rules! project_vec {
@@ -484,7 +639,11 @@ macro_rules! project_vec {
 macro_rules! project_batch {
     ($model:ident, $t:expr, $x:ident, $y:ident, $n:ident) => {{
         let t = $t;
-        if $n >= 32 && t.width % 256 == 0 && matches!(t.kind, 12 | 13 | 14) {
+        let can_gemm = $n >= 32
+            && ((t.width % 256 == 0 && matches!(t.kind, 12 | 13 | 14))
+                || (t.kind == 8 && t.width % 32 == 0)
+                || (t.kind == 42 && t.width % 64 == 0));
+        if can_gemm {
             launch!(
                 $model,
                 "qwen35_gemm_packed",
@@ -579,20 +738,71 @@ impl Hybrid {
         Ok(id)
     }
 
-    /// Single-token forward pass through all 24 hybrid layers + output_norm + LM head.
+    /// Single-token forward pass through all hybrid layers + output_norm + LM head.
     /// Supports both eager execution (`device_state == false`) and CUDA Graph capture (`true`).
     fn step_one(&mut self, token: i32, pos: i32, device_state: bool) -> Result<()> {
         let vector = |n: i32| ((n as u32).div_ceil(256), 1, 1);
-        let w = self.embedding.width;
-        let inner = INNER as i32;
-        let heads = HEADS as i32;
-        let kv_heads = KV_HEADS as i32;
-        let dim = HEAD_DIM as i32;
+        let p = self.params;
+        let w = p.width as i32;
+        let heads = p.heads as i32;
+        let kv_heads = p.kv_heads as i32;
+        let dim = p.head_dim as i32;
+        let rotary_dim = p.rotary_dim as i32;
+        let d_attn = (p.heads * p.head_dim) as i32;
+        let k_heads = p.k_heads as i32;
+        let v_heads = p.v_heads as i32;
+        let state_dim = p.state_dim as i32;
+        let channels = p.channels as i32;
+        let kernel = p.kernel as i32;
         let context = self.info.context_tokens as i32;
         let chunks = ((context as usize).div_ceil(16)).clamp(1, ATTN_SPLIT_CHUNKS) as i32;
         let one = 1i32;
+        let embd_inv = self.hadamard.as_ref().is_some_and(|h| h.embd_inv);
 
-        if device_state {
+        if embd_inv {
+            if device_state {
+                launch!(
+                    self,
+                    "embedding_decode",
+                    vector(w),
+                    &self.embedding.bytes,
+                    &self.embedding.kind,
+                    &mut self.work.hadamard,
+                    &w,
+                    &self.work.decode_control
+                );
+            } else {
+                launch!(
+                    self,
+                    "embedding",
+                    vector(w),
+                    &self.embedding.bytes,
+                    &self.embedding.kind,
+                    &mut self.work.hadamard,
+                    &w,
+                    &token
+                );
+            }
+            let hdmd = self.hadamard.as_ref().unwrap();
+            let (signs_buf, has_signs) = hdmd.signs_arg(p.width);
+            let inv = 1i32;
+            let zero = 0i32;
+            launch!(
+                self,
+                "qwen35_hadamard",
+                ((p.width as u32) / (hdmd.block_size as u32), 1, 1),
+                &self.work.hadamard,
+                &mut self.work.x,
+                signs_buf,
+                &w,
+                &has_signs,
+                &hdmd.block_size,
+                &inv,
+                &zero,
+                &zero,
+                &zero
+            );
+        } else if device_state {
             launch!(
                 self,
                 "embedding_decode",
@@ -627,8 +837,37 @@ impl Hybrid {
             &self.epsilon
         );
 
+        let gdn_grouped = self.hadamard.as_ref().is_some_and(|h| h.gdn_v_grouped);
         let n_layers = self.layers.len();
         for idx in 0..n_layers {
+            let (
+                any_dense_rot,
+                any_delta_rot,
+                ssm_out_rot,
+            ) = match &self.layers[idx].attention {
+                DeviceAttention::Dense {
+                    qg_rot,
+                    k_rot,
+                    v_rot,
+                    ..
+                } => (*qg_rot || *k_rot || *v_rot, false, false),
+                DeviceAttention::Delta {
+                    qkv_rot,
+                    z_rot,
+                    alpha_rot,
+                    beta_rot,
+                    output_rot,
+                    ..
+                } => (
+                    false,
+                    *qkv_rot || *z_rot || *alpha_rot || *beta_rot,
+                    *output_rot,
+                ),
+            };
+            if any_dense_rot || any_delta_rot {
+                hadamard_fwd!(self, normalized, p.width, 1, (0, 0, 0));
+            }
+
             match &mut self.layers[idx].attention {
                 DeviceAttention::Dense {
                     qg,
@@ -637,17 +876,33 @@ impl Hybrid {
                     q_norm,
                     k_norm,
                     output,
+                    qg_rot,
+                    k_rot,
+                    v_rot,
+                    output_rot,
                     keys,
                     values,
                 } => {
+                    let qg_rot = *qg_rot;
+                    let k_rot = *k_rot;
+                    let v_rot = *v_rot;
+                    let output_rot = *output_rot;
+
                     if self.fast_profile
+                        && qg_rot == k_rot
+                        && k_rot == v_rot
                         && qg.width == k.width
                         && k.width == v.width
                         && qg.width % 256 == 0
-                        && matches!(qg.kind, 12 | 13 | 14)
-                        && matches!(k.kind, 12 | 13 | 14)
-                        && matches!(v.kind, 12 | 13 | 14)
+                        && matches!(qg.kind, 8 | 12 | 13 | 14 | 42)
+                        && matches!(k.kind, 8 | 12 | 13 | 14 | 42)
+                        && matches!(v.kind, 8 | 12 | 13 | 14 | 42)
                     {
+                        let x_in = if qg_rot {
+                            &self.work.hadamard
+                        } else {
+                            &self.work.normalized
+                        };
                         launch!(
                             self,
                             "matvec_packed_qkv_rows",
@@ -670,20 +925,33 @@ impl Hybrid {
                             &v.kind,
                             &v.rows,
                             &mut self.work.v,
-                            &self.work.normalized,
+                            x_in,
                             &qg.width
                         );
                     } else {
-                        project_vec!(self, qg, normalized, qkv);
-                        project_vec!(self, k, normalized, k);
-                        project_vec!(self, v, normalized, v);
+                        if qg_rot {
+                            project_vec!(self, qg, hadamard, qkv);
+                        } else {
+                            project_vec!(self, qg, normalized, qkv);
+                        }
+                        if k_rot {
+                            project_vec!(self, k, hadamard, k);
+                        } else {
+                            project_vec!(self, k, normalized, k);
+                        }
+                        if v_rot {
+                            project_vec!(self, v, hadamard, v);
+                        } else {
+                            project_vec!(self, v, normalized, v);
+                        }
                     }
 
+                    let prep_items = (p.heads + p.kv_heads) as u32;
                     if device_state {
                         launch!(
                             self,
-                            "qwen35_dense_prep_decode",
-                            (10, 1, 1),
+                            "qwen35_dense_prep_gqa_decode",
+                            (prep_items, 1, 1),
                             &self.work.qkv,
                             &self.work.k,
                             &self.work.v,
@@ -694,14 +962,18 @@ impl Hybrid {
                             &mut *keys,
                             &mut *values,
                             &self.work.decode_control,
+                            &heads,
+                            &kv_heads,
+                            &dim,
+                            &rotary_dim,
                             &self.epsilon,
                             &self.base
                         );
                     } else {
                         launch!(
                             self,
-                            "qwen35_dense_prep",
-                            (10, 1, 1),
+                            "qwen35_dense_prep_gqa",
+                            (prep_items, 1, 1),
                             &self.work.qkv,
                             &self.work.k,
                             &self.work.v,
@@ -712,17 +984,22 @@ impl Hybrid {
                             &mut *keys,
                             &mut *values,
                             &pos,
+                            &heads,
+                            &kv_heads,
+                            &dim,
+                            &rotary_dim,
                             &self.epsilon,
                             &self.base
                         );
                     }
 
+                    let gqa_split_ok = p.head_dim <= 256 && 256 % p.head_dim == 0;
                     if !self.fast_profile && !device_state && pos + 1 <= 1024 {
                         let count = pos + 1;
                         launch!(
                             self,
                             "attention_fused",
-                            (HEADS as u32, 1, 1),
+                            (heads as u32, 1, 1),
                             &self.work.q,
                             &*keys,
                             &*values,
@@ -732,11 +1009,11 @@ impl Hybrid {
                             &kv_heads,
                             &count
                         );
-                    } else if device_state {
+                    } else if gqa_split_ok && device_state {
                         launch!(
                             self,
                             "attention_split_gqa_decode",
-                            (HEADS as u32, chunks as u32, 1),
+                            (heads as u32, chunks as u32, 1),
                             &self.work.q,
                             &*keys,
                             &*values,
@@ -749,19 +1026,19 @@ impl Hybrid {
                         launch!(
                             self,
                             "attention_combine_chunks_decode",
-                            (HEADS as u32, 1, 1),
+                            (heads as u32, 1, 1),
                             &self.work.attn_partials,
                             &mut self.work.attended,
                             &dim,
                             &chunks,
                             &self.work.decode_control
                         );
-                    } else {
+                    } else if gqa_split_ok {
                         let count = pos + 1;
                         launch!(
                             self,
                             "attention_split_gqa",
-                            (HEADS as u32, chunks as u32, 1),
+                            (heads as u32, chunks as u32, 1),
                             &self.work.q,
                             &*keys,
                             &*values,
@@ -774,24 +1051,86 @@ impl Hybrid {
                         launch!(
                             self,
                             "attention_combine_chunks",
-                            (HEADS as u32, 1, 1),
+                            (heads as u32, 1, 1),
                             &self.work.attn_partials,
                             &mut self.work.attended,
                             &dim,
                             &chunks,
                             &count
                         );
+                    } else if device_state {
+                        let splits = (context as usize).div_ceil(16) as i32;
+                        launch!(
+                            self,
+                            "attention_split_decode",
+                            (heads as u32, splits as u32, 1),
+                            &self.work.q,
+                            &*keys,
+                            &*values,
+                            &mut self.work.attn_partials,
+                            &dim,
+                            &heads,
+                            &kv_heads,
+                            &self.work.decode_control
+                        );
+                        launch!(
+                            self,
+                            "attention_combine_decode",
+                            (heads as u32, 1, 1),
+                            &self.work.attn_partials,
+                            &mut self.work.attended,
+                            &dim,
+                            &splits,
+                            &self.work.decode_control
+                        );
+                    } else {
+                        let count = pos + 1;
+                        let splits = (context as usize).div_ceil(16) as i32;
+                        launch!(
+                            self,
+                            "attention_split",
+                            (heads as u32, splits as u32, 1),
+                            &self.work.q,
+                            &*keys,
+                            &*values,
+                            &mut self.work.attn_partials,
+                            &dim,
+                            &heads,
+                            &kv_heads,
+                            &count
+                        );
+                        launch!(
+                            self,
+                            "attention_combine",
+                            (heads as u32, 1, 1),
+                            &self.work.attn_partials,
+                            &mut self.work.attended,
+                            &dim,
+                            &splits,
+                            &count
+                        );
                     }
 
                     launch!(
                         self,
-                        "qwen35_gate",
-                        (vector(inner).0, 1, 1),
+                        "qwen35_gate_gqa",
+                        (vector(d_attn).0, 1, 1),
                         &mut self.work.attended,
                         &self.work.attention_gate,
+                        &d_attn,
                         &0i32
                     );
-                    project_vec!(self, output, attended, projected);
+                    if output_rot {
+                        drop((keys, values));
+                        hadamard_fwd!(self, attended, p.heads * p.head_dim, 1, (0, 0, 0));
+                        let out_t = match &self.layers[idx].attention {
+                            DeviceAttention::Dense { output, .. } => output,
+                            _ => unreachable!(),
+                        };
+                        project_vec!(self, out_t, hadamard, projected);
+                    } else {
+                        project_vec!(self, output, attended, projected);
+                    }
                 }
                 DeviceAttention::Delta {
                     qkv,
@@ -803,11 +1142,25 @@ impl Hybrid {
                     conv,
                     norm,
                     output,
+                    qkv_rot,
+                    z_rot,
+                    alpha_rot,
+                    beta_rot,
                     history,
                     state,
+                    ..
                 } => {
+                    let qkv_rot = *qkv_rot;
+                    let z_rot = *z_rot;
+                    let alpha_rot = *alpha_rot;
+                    let beta_rot = *beta_rot;
+
                     if self.fast_profile
+                        && !any_delta_rot
                         && w == 1024
+                        && p.channels == 6144
+                        && p.inner == 2048
+                        && p.v_heads == 16
                         && qkv.kind == 13
                         && z.kind == 12
                         && alpha.kind == 8
@@ -831,66 +1184,154 @@ impl Hybrid {
                             &w
                         );
                     } else {
-                        project_vec!(self, qkv, normalized, qkv);
-                        project_vec!(self, z, normalized, attention_gate);
-                        project_vec!(self, alpha, normalized, alpha);
-                        project_vec!(self, beta, normalized, beta);
+                        if qkv_rot {
+                            project_vec!(self, qkv, hadamard, qkv);
+                        } else {
+                            project_vec!(self, qkv, normalized, qkv);
+                        }
+                        if z_rot {
+                            project_vec!(self, z, hadamard, attention_gate);
+                        } else {
+                            project_vec!(self, z, normalized, attention_gate);
+                        }
+                        if alpha_rot {
+                            project_vec!(self, alpha, hadamard, alpha);
+                        } else {
+                            project_vec!(self, alpha, normalized, alpha);
+                        }
+                        if beta_rot {
+                            project_vec!(self, beta, hadamard, beta);
+                        } else {
+                            project_vec!(self, beta, normalized, beta);
+                        }
+                        let gate_threads = p.v_heads.min(256) as u32;
                         launch!(
                             self,
-                            "qwen35_delta_gates_mode",
-                            (1, 1, 1); GROUPS as u32,
+                            "qwen35_delta_gates_gqa",
+                            (1, 1, 1); gate_threads,
                             &mut self.work.alpha,
                             &mut self.work.beta,
                             &dt.bytes,
                             &decay.bytes,
+                            &v_heads,
                             &0i32
                         );
                     }
-                    launch!(
-                        self,
-                        "qwen35_conv_l2",
-                        (48, 1, 1); STATE_DIM as u32,
-                        &mut self.work.qkv,
-                        history,
-                        &conv.bytes,
-                        &one,
-                        &self.epsilon
-                    );
-                    if self.fast_profile {
+
+                    if p.state_dim == 128 && p.kernel == 4 {
+                        let total_heads = (2 * p.k_heads + p.v_heads) as u32;
                         launch!(
                             self,
-                            "qwen35_delta_step_fast",
-                            (GROUPS as u32, (STATE_DIM / 16) as u32, 1); 128,
-                            &self.work.qkv,
-                            &self.work.alpha,
-                            &self.work.beta,
-                            state,
-                            &mut self.work.attended
+                            "qwen35_conv_l2_gqa",
+                            (total_heads, 1, 1); 128,
+                            &mut self.work.qkv,
+                            history,
+                            &conv.bytes,
+                            &k_heads,
+                            &channels,
+                            &one,
+                            &self.epsilon
                         );
                     } else {
                         launch!(
                             self,
-                            "qwen35_delta_panel",
-                            (GROUPS as u32, (STATE_DIM / 32) as u32, 1); 32,
+                            "qwen35_conv_general",
+                            (vector(channels).0, 1, 1),
+                            &mut self.work.qkv,
+                            history,
+                            &conv.bytes,
+                            &channels,
+                            &kernel,
+                            &one
+                        );
+                        let l2_threads = p.state_dim.min(256) as u32;
+                        launch!(
+                            self,
+                            "qwen35_l2_general",
+                            ((2 * p.k_heads) as u32, 1, 1); l2_threads,
+                            &mut self.work.qkv,
+                            &channels,
+                            &state_dim,
+                            &self.epsilon
+                        );
+                    }
+
+                    if p.state_dim == 128 && self.fast_profile {
+                        launch!(
+                            self,
+                            "qwen35_delta_step_fast_gqa",
+                            (p.v_heads as u32, 8, 1); 128,
                             &self.work.qkv,
                             &self.work.alpha,
                             &self.work.beta,
                             state,
                             &mut self.work.attended,
+                            &k_heads
+                        );
+                    } else if p.state_dim == 128 {
+                        launch!(
+                            self,
+                            "qwen35_delta_panel_gqa",
+                            (p.v_heads as u32, 4, 1); 32,
+                            &self.work.qkv,
+                            &self.work.alpha,
+                            &self.work.beta,
+                            state,
+                            &mut self.work.attended,
+                            &k_heads,
+                            &v_heads,
+                            &one
+                        );
+                    } else {
+                        launch!(
+                            self,
+                            "qwen35_delta_general",
+                            (p.v_heads as u32, p.state_dim.div_ceil(32) as u32, 1); 32,
+                            &self.work.qkv,
+                            &self.work.alpha,
+                            &self.work.beta,
+                            state,
+                            &mut self.work.attended,
+                            &k_heads,
+                            &v_heads,
+                            &state_dim,
                             &one
                         );
                     }
+
+                    let norm_threads = p.state_dim.min(256) as u32;
                     launch!(
                         self,
-                        "qwen35_delta_norm_gate",
-                        (GROUPS as u32, 1, 1); STATE_DIM as u32,
+                        "qwen35_delta_norm_gate_gqa",
+                        (p.v_heads as u32, 1, 1); norm_threads,
                         &mut self.work.attended,
                         &norm.bytes,
                         &self.work.attention_gate,
+                        &state_dim,
                         &self.epsilon
                     );
-                    project_vec!(self, output, attended, projected);
+                    if !ssm_out_rot {
+                        project_vec!(self, output, attended, projected);
+                    }
                 }
+            }
+
+            if ssm_out_rot {
+                let perm = if gdn_grouped && p.v_heads > p.k_heads {
+                    (
+                        p.state_dim as i32,
+                        p.k_heads as i32,
+                        (p.v_heads / p.k_heads) as i32,
+                    )
+                } else {
+                    (0, 0, 0)
+                };
+                hadamard_fwd!(self, attended, p.inner, 1, perm);
+                let out_t = match &self.layers[idx].attention {
+                    DeviceAttention::Delta { output, .. } => output,
+                    _ => unreachable!(),
+                };
+                project_vec!(self, out_t, hadamard, projected);
             }
 
             launch!(
@@ -905,15 +1346,27 @@ impl Hybrid {
                 &self.epsilon
             );
 
+            let gate_rot = self.layers[idx].gate_rot;
+            let up_rot = self.layers[idx].up_rot;
+            let down_rot = self.layers[idx].down_rot;
+            if gate_rot || up_rot {
+                hadamard_fwd!(self, normalized, p.width, 1, (0, 0, 0));
+            }
             let gate_t = &self.layers[idx].gate;
             let up_t = &self.layers[idx].up;
             if self.fast_profile
+                && gate_rot == up_rot
                 && gate_t.width == up_t.width
                 && gate_t.rows == up_t.rows
                 && gate_t.width % 256 == 0
-                && matches!(gate_t.kind, 12 | 13 | 14)
-                && matches!(up_t.kind, 12 | 13 | 14)
+                && matches!(gate_t.kind, 8 | 12 | 13 | 14 | 42)
+                && matches!(up_t.kind, 8 | 12 | 13 | 14 | 42)
             {
+                let x_in = if gate_rot {
+                    &self.work.hadamard
+                } else {
+                    &self.work.normalized
+                };
                 launch!(
                     self,
                     "matvec_packed_gate_up_rows",
@@ -922,7 +1375,7 @@ impl Hybrid {
                     &gate_t.kind,
                     &up_t.bytes,
                     &up_t.kind,
-                    &self.work.normalized,
+                    x_in,
                     &mut self.work.gate,
                     &gate_t.width,
                     &gate_t.rows,
@@ -930,8 +1383,16 @@ impl Hybrid {
                     &0i32
                 );
             } else {
-                project_vec!(self, gate_t, normalized, gate);
-                project_vec!(self, up_t, normalized, up);
+                if gate_rot {
+                    project_vec!(self, gate_t, hadamard, gate);
+                } else {
+                    project_vec!(self, gate_t, normalized, gate);
+                }
+                if up_rot {
+                    project_vec!(self, up_t, hadamard, up);
+                } else {
+                    project_vec!(self, up_t, normalized, up);
+                }
                 let hidden_elements = gate_t.rows;
                 launch!(
                     self,
@@ -943,8 +1404,14 @@ impl Hybrid {
                 );
             }
 
-            let down_t = &self.layers[idx].down;
-            project_vec!(self, down_t, gate, projected);
+            if down_rot {
+                hadamard_fwd!(self, gate, p.hidden, 1, (0, 0, 0));
+                let down_t = &self.layers[idx].down;
+                project_vec!(self, down_t, hadamard, projected);
+            } else {
+                let down_t = &self.layers[idx].down;
+                project_vec!(self, down_t, gate, projected);
+            }
 
             let next_norm_bytes = if idx + 1 < n_layers {
                 &self.layers[idx + 1].input_norm.bytes
@@ -964,35 +1431,86 @@ impl Hybrid {
             );
         }
 
-        project_vec!(self, &self.embedding, normalized, logits);
+        let out_rot = self.hadamard.as_ref().is_some_and(|h| h.output_rot);
+        if out_rot {
+            hadamard_fwd!(self, normalized, p.width, 1, (0, 0, 0));
+            let head = self.output.as_ref().unwrap_or(&self.embedding);
+            project_vec!(self, head, hadamard, logits);
+        } else {
+            let head = self.output.as_ref().unwrap_or(&self.embedding);
+            project_vec!(self, head, normalized, logits);
+        }
         Ok(())
     }
 
     /// Multi-token prefill chunk (`tokens.len() >= 2`) using WY Chunkwise-Parallel Gated-DeltaNet
-    /// (`C = 64`), parallel FlashAttention (`dim = 256`), and register-blocked packed GEMM.
+    /// (`C = 64`), parallel FlashAttention, and register-blocked packed GEMM.
     fn prefill_chunk(&mut self, tokens: &[i32], pos: i32) -> Result<()> {
         let vector = |n: i32| ((n as u32).div_ceil(256), 1, 1);
-        let w = self.embedding.width;
-        let inner = INNER as i32;
-        let heads = HEADS as i32;
-        let kv_heads = KV_HEADS as i32;
-        let dim = HEAD_DIM as i32;
-        let n = tokens.len() as i32;
-        let use_wy = n >= 32;
+        let p = self.params;
+        let w = p.width as i32;
+        let heads = p.heads as i32;
+        let kv_heads = p.kv_heads as i32;
+        let dim = p.head_dim as i32;
+        let rotary_dim = p.rotary_dim as i32;
+        let d_attn = (p.heads * p.head_dim) as i32;
+        let k_heads = p.k_heads as i32;
+        let v_heads = p.v_heads as i32;
+        let state_dim = p.state_dim as i32;
+        let channels = p.channels as i32;
+        let kernel = p.kernel as i32;
+        let causal_i = i32::from(p.causal);
+        let n_u = tokens.len();
+        let n = n_u as i32;
+        let use_wy = n_u >= 32 && p.state_dim == 128;
+        let embd_inv = self.hadamard.as_ref().is_some_and(|h| h.embd_inv);
+        let gdn_grouped = self.hadamard.as_ref().is_some_and(|h| h.gdn_v_grouped);
 
         self.stream
-            .memcpy_htod(tokens, &mut self.work.ids.slice_mut(..tokens.len()))
+            .memcpy_htod(tokens, &mut self.work.ids.slice_mut(..n_u))
             .map_err(failure)?;
-        launch!(
-            self,
-            "prefill_embedding",
-            ((w as u32).div_ceil(256), n as u32, 1),
-            &self.embedding.bytes,
-            &self.embedding.kind,
-            &self.work.ids,
-            &mut self.work.x,
-            &w
-        );
+        if embd_inv {
+            launch!(
+                self,
+                "prefill_embedding",
+                ((w as u32).div_ceil(256), n as u32, 1),
+                &self.embedding.bytes,
+                &self.embedding.kind,
+                &self.work.ids,
+                &mut self.work.hadamard,
+                &w
+            );
+            let hdmd = self.hadamard.as_ref().unwrap();
+            let (signs_buf, has_signs) = hdmd.signs_arg(p.width);
+            let inv = 1i32;
+            let zero = 0i32;
+            launch!(
+                self,
+                "qwen35_hadamard",
+                ((p.width as u32) / (hdmd.block_size as u32), n as u32, 1),
+                &self.work.hadamard,
+                &mut self.work.x,
+                signs_buf,
+                &w,
+                &has_signs,
+                &hdmd.block_size,
+                &inv,
+                &zero,
+                &zero,
+                &zero
+            );
+        } else {
+            launch!(
+                self,
+                "prefill_embedding",
+                ((w as u32).div_ceil(256), n as u32, 1),
+                &self.embedding.bytes,
+                &self.embedding.kind,
+                &self.work.ids,
+                &mut self.work.x,
+                &w
+            );
+        }
         launch!(
             self,
             "normalize",
@@ -1006,6 +1524,30 @@ impl Hybrid {
 
         let n_layers = self.layers.len();
         for idx in 0..n_layers {
+            let (any_dense_rot, any_delta_rot, ssm_out_rot) = match &self.layers[idx].attention {
+                DeviceAttention::Dense {
+                    qg_rot,
+                    k_rot,
+                    v_rot,
+                    ..
+                } => (*qg_rot || *k_rot || *v_rot, false, false),
+                DeviceAttention::Delta {
+                    qkv_rot,
+                    z_rot,
+                    alpha_rot,
+                    beta_rot,
+                    output_rot,
+                    ..
+                } => (
+                    false,
+                    *qkv_rot || *z_rot || *alpha_rot || *beta_rot,
+                    *output_rot,
+                ),
+            };
+            if any_dense_rot || any_delta_rot {
+                hadamard_fwd!(self, normalized, p.width, n_u, (0, 0, 0));
+            }
+
             match &mut self.layers[idx].attention {
                 DeviceAttention::Dense {
                     qg,
@@ -1014,16 +1556,37 @@ impl Hybrid {
                     q_norm,
                     k_norm,
                     output,
+                    qg_rot,
+                    k_rot,
+                    v_rot,
+                    output_rot,
                     keys,
                     values,
                 } => {
-                    project_batch!(self, qg, normalized, qkv, n);
-                    project_batch!(self, k, normalized, k, n);
-                    project_batch!(self, v, normalized, v, n);
+                    let qg_rot = *qg_rot;
+                    let k_rot = *k_rot;
+                    let v_rot = *v_rot;
+                    let output_rot = *output_rot;
+                    if qg_rot {
+                        project_batch!(self, qg, hadamard, qkv, n);
+                    } else {
+                        project_batch!(self, qg, normalized, qkv, n);
+                    }
+                    if k_rot {
+                        project_batch!(self, k, hadamard, k, n);
+                    } else {
+                        project_batch!(self, k, normalized, k, n);
+                    }
+                    if v_rot {
+                        project_batch!(self, v, hadamard, v, n);
+                    } else {
+                        project_batch!(self, v, normalized, v, n);
+                    }
+                    let prep_items = (p.heads + p.kv_heads) as u32;
                     launch!(
                         self,
-                        "qwen35_dense_prep",
-                        (10, n as u32, 1),
+                        "qwen35_dense_prep_gqa",
+                        (prep_items, n as u32, 1),
                         &self.work.qkv,
                         &self.work.k,
                         &self.work.v,
@@ -1034,15 +1597,19 @@ impl Hybrid {
                         &mut *keys,
                         &mut *values,
                         &pos,
+                        &heads,
+                        &kv_heads,
+                        &dim,
+                        &rotary_dim,
                         &self.epsilon,
                         &self.base
                     );
                     let first_count = pos + 1;
-                    if !self.fast_profile && pos + n <= 1024 && n < 32 {
+                    if !self.fast_profile && p.causal && pos + n <= 1024 && n < 32 {
                         launch!(
                             self,
                             "attention_fused",
-                            (HEADS as u32, n as u32, 1),
+                            (heads as u32, n as u32, 1),
                             &self.work.q,
                             &*keys,
                             &*values,
@@ -1055,25 +1622,40 @@ impl Hybrid {
                     } else {
                         launch!(
                             self,
-                            "qwen35_attention_flash256",
-                            (KV_HEADS as u32, (n as u32).div_ceil(2), 1),
+                            "qwen35_attention_flash_gqa",
+                            (heads as u32, (n as u32).div_ceil(8), 1),
                             &self.work.q,
                             &*keys,
                             &*values,
                             &mut self.work.attended,
+                            &heads,
+                            &kv_heads,
+                            &dim,
                             &n,
-                            &first_count
+                            &first_count,
+                            &causal_i
                         );
                     }
                     launch!(
                         self,
-                        "qwen35_gate",
-                        (vector(inner).0, n as u32, 1),
+                        "qwen35_gate_gqa",
+                        (vector(d_attn).0, n as u32, 1),
                         &mut self.work.attended,
                         &self.work.attention_gate,
+                        &d_attn,
                         &0i32
                     );
-                    project_batch!(self, output, attended, projected, n);
+                    if output_rot {
+                        drop((keys, values));
+                        hadamard_fwd!(self, attended, p.heads * p.head_dim, n_u, (0, 0, 0));
+                        let out_t = match &self.layers[idx].attention {
+                            DeviceAttention::Dense { output, .. } => output,
+                            _ => unreachable!(),
+                        };
+                        project_batch!(self, out_t, hadamard, projected, n);
+                    } else {
+                        project_batch!(self, output, attended, projected, n);
+                    }
                 }
                 DeviceAttention::Delta {
                     qkv,
@@ -1085,17 +1667,40 @@ impl Hybrid {
                     conv,
                     norm,
                     output,
+                    qkv_rot,
+                    z_rot,
+                    alpha_rot,
+                    beta_rot,
                     history,
                     state,
+                    ..
                 } => {
-                    project_batch!(self, qkv, normalized, qkv, n);
-                    project_batch!(self, z, normalized, attention_gate, n);
+                    let qkv_rot = *qkv_rot;
+                    let z_rot = *z_rot;
+                    let alpha_rot = *alpha_rot;
+                    let beta_rot = *beta_rot;
+                    if qkv_rot {
+                        project_batch!(self, qkv, hadamard, qkv, n);
+                    } else {
+                        project_batch!(self, qkv, normalized, qkv, n);
+                    }
+                    if z_rot {
+                        project_batch!(self, z, hadamard, attention_gate, n);
+                    } else {
+                        project_batch!(self, z, normalized, attention_gate, n);
+                    }
                     let log_mode = i32::from(use_wy);
-                    if (use_wy || self.fast_profile) && alpha.kind == 8 && beta.kind == 8 {
+                    if (use_wy || self.fast_profile)
+                        && !alpha_rot
+                        && !beta_rot
+                        && p.width % 32 == 0
+                        && alpha.kind == 8
+                        && beta.kind == 8
+                    {
                         launch!(
                             self,
-                            "qwen35_alpha_beta_prefill",
-                            (4, (n as u32).div_ceil(8), 1),
+                            "qwen35_alpha_beta_prefill_gqa",
+                            (((2 * p.v_heads) as u32).div_ceil(8), (n as u32).div_ceil(8), 1),
                             &alpha.bytes,
                             &beta.bytes,
                             &dt.bytes,
@@ -1104,39 +1709,79 @@ impl Hybrid {
                             &mut self.work.alpha,
                             &mut self.work.beta,
                             &w,
+                            &v_heads,
                             &n,
                             &log_mode
                         );
                     } else {
-                        project_batch!(self, alpha, normalized, alpha, n);
-                        project_batch!(self, beta, normalized, beta, n);
+                        if alpha_rot {
+                            project_batch!(self, alpha, hadamard, alpha, n);
+                        } else {
+                            project_batch!(self, alpha, normalized, alpha, n);
+                        }
+                        if beta_rot {
+                            project_batch!(self, beta, hadamard, beta, n);
+                        } else {
+                            project_batch!(self, beta, normalized, beta, n);
+                        }
+                        let gate_threads = p.v_heads.min(256) as u32;
                         launch!(
                             self,
-                            "qwen35_delta_gates_mode",
-                            (n as u32, 1, 1); GROUPS as u32,
+                            "qwen35_delta_gates_gqa",
+                            (n as u32, 1, 1); gate_threads,
                             &mut self.work.alpha,
                             &mut self.work.beta,
                             &dt.bytes,
                             &decay.bytes,
+                            &v_heads,
                             &log_mode
                         );
                     }
-                    launch!(
-                        self,
-                        "qwen35_conv_l2",
-                        (48, 1, 1); STATE_DIM as u32,
-                        &mut self.work.qkv,
-                        history,
-                        &conv.bytes,
-                        &n,
-                        &self.epsilon
-                    );
-                    if use_wy {
-                        let num_chunks = (n as usize).div_ceil(WY_CHUNK) as i32;
+
+                    if p.state_dim == 128 && p.kernel == 4 {
+                        let total_heads = (2 * p.k_heads + p.v_heads) as u32;
                         launch!(
                             self,
-                            "qwen35_delta_wy_prep",
-                            (GROUPS as u32, num_chunks as u32, 1),
+                            "qwen35_conv_l2_gqa",
+                            (total_heads, 1, 1); 128,
+                            &mut self.work.qkv,
+                            history,
+                            &conv.bytes,
+                            &k_heads,
+                            &channels,
+                            &n,
+                            &self.epsilon
+                        );
+                    } else {
+                        launch!(
+                            self,
+                            "qwen35_conv_general",
+                            (vector(channels).0, 1, 1),
+                            &mut self.work.qkv,
+                            history,
+                            &conv.bytes,
+                            &channels,
+                            &kernel,
+                            &n
+                        );
+                        let l2_threads = p.state_dim.min(256) as u32;
+                        launch!(
+                            self,
+                            "qwen35_l2_general",
+                            ((2 * p.k_heads) as u32, n as u32, 1); l2_threads,
+                            &mut self.work.qkv,
+                            &channels,
+                            &state_dim,
+                            &self.epsilon
+                        );
+                    }
+
+                    if use_wy {
+                        let num_chunks = n_u.div_ceil(WY_CHUNK) as i32;
+                        launch!(
+                            self,
+                            "qwen35_delta_wy_prep_gqa",
+                            (p.v_heads as u32, num_chunks as u32, 1),
                             &self.work.qkv,
                             &self.work.alpha,
                             &self.work.beta,
@@ -1144,13 +1789,15 @@ impl Hybrid {
                             &mut self.work.wy_w,
                             &mut self.work.wy_a,
                             &mut self.work.wy_g,
+                            &k_heads,
+                            &v_heads,
                             &n,
                             &num_chunks
                         );
                         launch!(
                             self,
-                            "qwen35_delta_wy_sweep",
-                            (GROUPS as u32, (STATE_DIM / 16) as u32, 1); 128,
+                            "qwen35_delta_wy_sweep_gqa",
+                            (p.v_heads as u32, 8, 1); 128,
                             &self.work.qkv,
                             &self.work.wy_u,
                             &self.work.wy_w,
@@ -1158,45 +1805,74 @@ impl Hybrid {
                             &self.work.wy_g,
                             state,
                             &mut self.work.attended,
+                            &k_heads,
+                            &v_heads,
                             &n,
                             &num_chunks
                         );
-                    } else if n >= 16 {
+                    } else if p.state_dim == 128 && n >= 16 {
                         launch!(
                             self,
-                            "qwen35_delta_panel",
-                            (GROUPS as u32, (STATE_DIM / 32) as u32, 1); 32,
+                            "qwen35_delta_panel_gqa",
+                            (p.v_heads as u32, 4, 1); 32,
                             &self.work.qkv,
                             &self.work.alpha,
                             &self.work.beta,
                             state,
                             &mut self.work.attended,
+                            &k_heads,
+                            &v_heads,
                             &n
                         );
                     } else {
                         launch!(
                             self,
-                            "qwen35_delta_batch",
-                            (GROUPS as u32, (STATE_DIM / 32) as u32, 1); 32,
+                            "qwen35_delta_general",
+                            (p.v_heads as u32, p.state_dim.div_ceil(32) as u32, 1); 32,
                             &self.work.qkv,
                             &self.work.alpha,
                             &self.work.beta,
                             state,
                             &mut self.work.attended,
+                            &k_heads,
+                            &v_heads,
+                            &state_dim,
                             &n
                         );
                     }
+                    let norm_threads = p.state_dim.min(256) as u32;
                     launch!(
                         self,
-                        "qwen35_delta_norm_gate",
-                        (GROUPS as u32 * n as u32, 1, 1); STATE_DIM as u32,
+                        "qwen35_delta_norm_gate_gqa",
+                        ((p.v_heads * n_u) as u32, 1, 1); norm_threads,
                         &mut self.work.attended,
                         &norm.bytes,
                         &self.work.attention_gate,
+                        &state_dim,
                         &self.epsilon
                     );
-                    project_batch!(self, output, attended, projected, n);
+                    if !ssm_out_rot {
+                        project_batch!(self, output, attended, projected, n);
+                    }
                 }
+            }
+
+            if ssm_out_rot {
+                let perm = if gdn_grouped && p.v_heads > p.k_heads {
+                    (
+                        p.state_dim as i32,
+                        p.k_heads as i32,
+                        (p.v_heads / p.k_heads) as i32,
+                    )
+                } else {
+                    (0, 0, 0)
+                };
+                hadamard_fwd!(self, attended, p.inner, n_u, perm);
+                let out_t = match &self.layers[idx].attention {
+                    DeviceAttention::Delta { output, .. } => output,
+                    _ => unreachable!(),
+                };
+                project_batch!(self, out_t, hadamard, projected, n);
             }
 
             launch!(
@@ -1211,10 +1887,24 @@ impl Hybrid {
                 &self.epsilon
             );
 
+            let gate_rot = self.layers[idx].gate_rot;
+            let up_rot = self.layers[idx].up_rot;
+            let down_rot = self.layers[idx].down_rot;
+            if gate_rot || up_rot {
+                hadamard_fwd!(self, normalized, p.width, n_u, (0, 0, 0));
+            }
             let gate_t = &self.layers[idx].gate;
             let up_t = &self.layers[idx].up;
-            project_batch!(self, gate_t, normalized, gate, n);
-            project_batch!(self, up_t, normalized, up, n);
+            if gate_rot {
+                project_batch!(self, gate_t, hadamard, gate, n);
+            } else {
+                project_batch!(self, gate_t, normalized, gate, n);
+            }
+            if up_rot {
+                project_batch!(self, up_t, hadamard, up, n);
+            } else {
+                project_batch!(self, up_t, normalized, up, n);
+            }
             let hidden_elements = n * gate_t.rows;
             launch!(
                 self,
@@ -1224,8 +1914,14 @@ impl Hybrid {
                 &self.work.up,
                 &hidden_elements
             );
-            let down_t = &self.layers[idx].down;
-            project_batch!(self, down_t, gate, projected, n);
+            if down_rot {
+                hadamard_fwd!(self, gate, p.hidden, n_u, (0, 0, 0));
+                let down_t = &self.layers[idx].down;
+                project_batch!(self, down_t, hadamard, projected, n);
+            } else {
+                let down_t = &self.layers[idx].down;
+                project_batch!(self, down_t, gate, projected, n);
+            }
 
             if idx + 1 < n_layers {
                 launch!(
@@ -1270,7 +1966,7 @@ impl Hybrid {
             offset = end;
         }
         if last_chunk_len > 1 {
-            let w = self.embedding.width;
+            let w = self.params.width as i32;
             let last = last_chunk_len - 1;
             let row = self
                 .work
@@ -1286,7 +1982,16 @@ impl Hybrid {
                 &w,
                 &self.epsilon
             );
-            project_vec!(self, &self.embedding, normalized, logits);
+            let out_rot = self.hadamard.as_ref().is_some_and(|h| h.output_rot);
+            if out_rot {
+                let width_u = self.params.width;
+                hadamard_fwd!(self, normalized, width_u, 1, (0, 0, 0));
+                let head = self.output.as_ref().unwrap_or(&self.embedding);
+                project_vec!(self, head, hadamard, logits);
+            } else {
+                let head = self.output.as_ref().unwrap_or(&self.embedding);
+                project_vec!(self, head, normalized, logits);
+            }
         }
         Ok(())
     }
@@ -1298,7 +2003,12 @@ impl Backend for Hybrid {
     }
     fn memory_usage(&self) -> Option<MemoryUsage> {
         let mut mem = self.memory.clone();
-        let dense_live = (6 * 2 * KV_HEADS * HEAD_DIM * self.state.position * 4) as u64;
+        let dense_live = (self.num_dense_layers
+            * 2
+            * self.params.kv_heads
+            * self.params.head_dim
+            * self.state.position
+            * 4) as u64;
         mem.kv_live_bytes = self.memory.kv_live_bytes + dense_live;
         Some(mem)
     }

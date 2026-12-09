@@ -66,6 +66,11 @@ impl Manifest {
                         *f == self.file || (!super::select::is_model_file(f) && super::select::matches_tag(&self.file, f))
                     })
             }
+            ModelRef::Ollama { model, tag } => {
+                let want_file = super::ollama_filename(model, tag);
+                self.file == want_file
+                    || (self.repo == format!("ollama:{model}") && self.file == want_file)
+            }
         }
     }
 }
@@ -111,7 +116,12 @@ impl Store {
     }
 
     /// Folder of one repo; `repo` was validated by `ModelRef`/`Registry`.
+    /// Ollama blobs (`repo` starting with `"ollama:"`) live directly in `self.root`
+    /// as `ollama--<sanitized>.gguf`.
     pub(crate) fn repo_dir(&self, repo: &str) -> PathBuf {
+        if repo.starts_with("ollama:") {
+            return self.root.clone();
+        }
         repo.split('/').fold(self.root.clone(), |dir, part| dir.join(part))
     }
 
@@ -122,6 +132,16 @@ impl Store {
     /// Every complete download, sorted by name.
     pub(crate) fn installed(&self) -> Vec<Installed> {
         let mut found = Vec::new();
+        if let Ok(entries) = fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && let Some(installed) = load(&path)
+                {
+                    found.push(installed);
+                }
+            }
+        }
         for user in read_dirs(&self.root) {
             for repo in read_dirs(&user) {
                 let Ok(entries) = fs::read_dir(&repo) else { continue };
@@ -168,11 +188,13 @@ impl Store {
                 Err(error) => return Err(error.into()),
             }
         }
-        let others = self.installed().iter().any(|i| i.manifest.repo == manifest.repo);
-        if !others {
-            fs::remove_dir_all(&dir)?;
-            if let Some(user) = dir.parent() {
-                let _ = fs::remove_dir(user); // only succeeds when empty
+        if !manifest.repo.starts_with("ollama:") {
+            let others = self.installed().iter().any(|i| i.manifest.repo == manifest.repo);
+            if !others {
+                fs::remove_dir_all(&dir)?;
+                if let Some(user) = dir.parent() {
+                    let _ = fs::remove_dir(user); // only succeeds when empty
+                }
             }
         }
         Ok(size)

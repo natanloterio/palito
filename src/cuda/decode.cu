@@ -37,6 +37,7 @@ extern "C" __global__ void matvec_decode(const u8 *w, int kind, const float *x, 
         case 8: sum = decode_row<8>(w, x, offset, width); break;
         case 12: sum = decode_row<12>(w, x, offset, width); break;
         case 14: sum = decode_row<14>(w, x, offset, width); break;
+        case 42: sum = decode_row<42>(w, x, offset, width); break;
         default: sum = __int_as_float(0x7fffffff); break;
     }
     if (threadIdx.x % 32 == 0) y[(u64)selected * rows + row] = sum;

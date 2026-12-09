@@ -53,39 +53,35 @@ def chart(title, legend, groups, vmax, ticks):
 
 
 decode = chart(
-    "Decode speed on RTX 5090 (tokens/s, higher is better)",
-    [("Palito", ORANGE), ("llama.cpp CUDA", GRAY)],
-    [("Qwen3-30B-A3B MoE", ".palito 11.1 GiB vs Q4_K_M 18.6 GiB", [(412, ORANGE, "412"), (340, GRAY, "340")], "+21%"),
-     ("Llama 3.1 8B", ".palito 3.5 GiB vs IQ3_XXS", [(347, ORANGE, "347"), (341, GRAY, "341")], "+2%"),
+    "Pure decode speed on RTX 5090 (tokens/s, higher is better, no speculation)",
+    [("Palito 0.18", ORANGE), ("llama.cpp CUDA", GRAY)],
+    [("Qwen3-30B-A3B MoE", ".palito 11.1 GiB vs Q4_K_M 18.6 GiB", [(434, ORANGE, "434"), (340, GRAY, "340")], "+28%"),
+     ("Qwen3.5-0.8B Hybrid", "same Q4_K_M GGUF (WY Gated-DeltaNet)", [(971, ORANGE, "971"), (684, GRAY, "684")], "+42%"),
+     ("Llama 3.1 8B", ".palito 3.5 GiB vs IQ3_XXS", [(369, ORANGE, "369"), (341, GRAY, "341")], "+8%"),
      ("Llama 3.2 1B", "3.0 bpw 0.9 GiB vs IQ3_XXS", [(1361, ORANGE, "1,361"), (1053, GRAY, "1,053")], "+29%")],
     1400, [0, 350, 700, 1050, 1400])
 
-rows = []
-for model, p1, p2, f32, f16 in [
-    ("Qwen3-30B-A3B MoE", "9.3k", "22.9k", (246.7, 141.0), (328.9, 242.3)),
-    ("Llama 3.1 8B", "9.0k", "22.2k", (220.8, 135.5), (253.9, 207.8)),
-    ("Qwen 3 8B", "9.3k", "22.9k", (200.2, 120.0), (241.5, 190.3))]:
-    for i, prompt in enumerate((p1, p2)):
-        gain = round((f16[i] / f32[i] - 1) * 100)
-        rows.append((model if i == 0 else "", f"{prompt}-token prompt",
-                     [(f16[i], ORANGE, f"{f16[i]:.1f}"), (f32[i], GRAY, f"{f32[i]:.1f}")], f"+{gain}%"))
 longctx = chart(
-    "Long-context decode, .palito 3.0 bpw (tokens/s)",
-    [("FP16 KV cache (int8-fast)", ORANGE), ("F32 KV cache (f32-tiled)", GRAY)],
-    rows, 350, [0, 100, 200, 300])
+    "Long-context Llama 3.1 8B pure decode at 24k–48k tokens (tokens/s, higher is better)",
+    [("Palito Q4_0 / Quest Sparse KV", ORANGE), ("Dense FP16 / llama.cpp", GRAY)],
+    [("24k context (SSE)", "Palito Q4_0 + Quest 2048 vs llama.cpp -fa on", [(279.1, ORANGE, "279.1"), (197.0, GRAY, "197.0")], "+42%"),
+     ("32k context", "Palito Quest 2048 vs Dense FP16 KV", [(280.1, ORANGE, "280.1"), (186.0, GRAY, "186.0")], "+51%"),
+     ("48k context (dense)", "Hadamard Q4_0 KV (-4.3 GiB) vs FP16 KV", [(205.2, ORANGE, "205.2"), (143.1, GRAY, "143.1")], "+43%"),
+     ("48k context (sparse)", "Quest 2048 + Q8_0 KV vs Dense FP16 KV", [(244.1, ORANGE, "244.1"), (152.5, GRAY, "152.5")], "+60%")],
+    320, [0, 80, 160, 240, 320])
 
 ttft_rows = []
 for model, sub, pairs in [
     ("Qwen3-30B-A3B MoE", ".palito 11.1 GiB vs llama.cpp Q4_K_M",
-     [("1k", 46.8, 67.6), ("4k", 197.1, 272.5), ("10k", 614.6, 751.5)]),
+     [("1k", 41.2, 70.6), ("4k", 167.4, 289.0), ("10k", 531.0, 820.6)]),
     ("Qwen3-30B-A3B GGUF", "same Q4_K_M 18.6 GiB file",
-     [("1k", 65.5, 67.6), ("4k", 222.6, 272.5), ("10k", 681.8, 751.5)]),
+     [("1k", 71.8, 70.6), ("4k", 228.0, 289.0), ("10k", 677.6, 820.6)]),
     ("Llama 3.1 8B", ".palito 3.5 GiB vs llama.cpp IQ3_XXS",
-     [("1k", 85.4, 64.2), ("4k", 328.7, 247.5), ("10k", 888.4, 668.4)]),
+     [("1k", 51.7, 70.1), ("4k", 209.0, 263.3), ("10k", 583.5, 730.8)]),
 ]:
     for i, (prompt, p_ms, l_ms) in enumerate(pairs):
         ratio = l_ms / p_ms
-        note = f"{ratio:.2f}×" if ratio >= 1.0 else f"{ratio:.2f}×"
+        note = f"{ratio:.2f}×"
         ttft_rows.append((
             model if i == 0 else "",
             f"{prompt} prompt" + (f" · {sub}" if i == 0 else ""),
@@ -94,8 +90,8 @@ for model, sub, pairs in [
         ))
 ttft = chart(
     "Time to first token on RTX 5090 — palito serve vs llama-server -fa on (ms, lower is better)",
-    [("Palito (default int8-fast)", ORANGE), ("llama.cpp CUDA (-fa on)", GRAY)],
-    ttft_rows, 950, [0, 250, 500, 750])
+    [("Palito 0.18 (IMMA128 + HMMA.F16 FA)", ORANGE), ("llama.cpp CUDA (-fa on)", GRAY)],
+    ttft_rows, 900, [0, 225, 450, 675, 900])
 
 out = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent / "docs" / "charts"
 out.mkdir(parents=True, exist_ok=True)

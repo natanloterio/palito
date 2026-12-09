@@ -136,10 +136,10 @@ other_gpu_readme() {
     cat <<README
 Any GGUF file, on the GPU:
   $1 chat --model $2 --backend $gpu
-  $1 serve --model $2 --backend $gpu     # OpenAI API on http://127.0.0.1:8080/v1
+  $1 serve --model $2 --backend $gpu     # OpenAI & Anthropic APIs on http://127.0.0.1:8080/v1
 
-.palito models run on the CPU here (their GPU kernels are CUDA-only for now);
-GGUF models run on the CPU unless --backend $gpu is given (or PALITO_BACKEND=$gpu).
+.palito models run on Vulkan (--backend vulkan) or the CPU; on macOS Metal they run on the CPU;
+GGUF models run on the GPU by default on macOS Metal, or with --backend $gpu (or PALITO_BACKEND=$gpu).
 Models are stored in $3 (set PALITO_MODELS to use another disk).
 
 README

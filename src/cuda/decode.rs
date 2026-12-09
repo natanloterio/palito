@@ -49,9 +49,11 @@ fn is_pdl_secondary_kernel(name: &str) -> bool {
             | "rotary_splitk_factored_cache_kv_decode"
             | "rotary_splitk_factored_cache_kv_decode_f16"
             | "rotary_splitk_factored_cache_kv_decode_q8"
+            | "rotary_splitk_factored_cache_kv_decode_q4"
             | "qkv_splitk_head_norm_rope_cache_decode"
             | "qkv_splitk_head_norm_rope_cache_decode_f16"
             | "qkv_splitk_head_norm_rope_cache_decode_q8"
+            | "qkv_splitk_head_norm_rope_cache_decode_q4"
     )
 }
 
@@ -150,9 +152,8 @@ unsafe fn inspect_and_upgrade_pdl(raw_graph: sys::CUgraph, enable_pdl: bool) -> 
                 type_: 1, // CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC
                 reserved: [0; 5],
             };
-            if unsafe {
-                sys::cuGraphAddDependencies_v2(raw_graph, &from[i], &to[i], &pdl_edge, 1)
-            } == sys::CUresult::CUDA_SUCCESS
+            if unsafe { sys::cuGraphAddDependencies_v2(raw_graph, &from[i], &to[i], &pdl_edge, 1) }
+                == sys::CUresult::CUDA_SUCCESS
             {
                 pdl_edges += 1;
             } else {
@@ -237,8 +238,7 @@ impl CudaBackend {
         if self.eagle3.is_none() {
             return false;
         }
-        let force = std::env::var("PALITO_FORCE_EAGLE3")
-            .is_ok_and(|v| !v.is_empty() && v != "0");
+        let force = std::env::var("PALITO_FORCE_EAGLE3").is_ok_and(|v| !v.is_empty() && v != "0");
         if force {
             return true;
         }
@@ -283,8 +283,7 @@ impl CudaBackend {
         }
         let enable_pdl = self.compute_cap.0 >= 9
             && std::env::var("PALITO_PDL").is_ok_and(|v| !v.is_empty() && v != "0");
-        let (node_count, pdl_edge_count) =
-            unsafe { inspect_and_upgrade_pdl(cu_graph, enable_pdl) };
+        let (node_count, pdl_edge_count) = unsafe { inspect_and_upgrade_pdl(cu_graph, enable_pdl) };
         let cu_graph_exec = match unsafe {
             result::graph::instantiate(
                 cu_graph,
@@ -407,8 +406,8 @@ impl CudaBackend {
         if self.decode.is_none() || (until_eog && self.is_eog(first)) {
             return Ok(vec![first]);
         }
-        let count = maximum
-            .min(self.weights.spec.info.context_tokens as usize - self.state.position + 1);
+        let count =
+            maximum.min(self.weights.spec.info.context_tokens as usize - self.state.position + 1);
         if count == 1 {
             return Ok(vec![first]);
         }
@@ -419,7 +418,12 @@ impl CudaBackend {
             return self.sample_eagle3_hybrid_tokens(first, count, until_eog, sink);
         }
         // Uncaptured PLT1 without EAGLE-3: step token-by-token.
-        if self.decode.as_ref().and_then(|d| d.graph.as_ref()).is_none() {
+        if self
+            .decode
+            .as_ref()
+            .and_then(|d| d.graph.as_ref())
+            .is_none()
+        {
             let mut tokens = vec![first];
             let mut cur = first;
             while tokens.len() < count {

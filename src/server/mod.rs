@@ -14,6 +14,7 @@ mod slot_worker;
 mod stream;
 mod worker;
 
+use crate::chat_repl::SamplingArgs;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -23,7 +24,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use crate::chat_repl::SamplingArgs;
 use clap::{Args, ValueEnum, ValueHint};
 use openai::{ChatRequest, CompletionRequest, Usage, error_body};
 use palito::{
@@ -77,7 +77,13 @@ pub(crate) struct ServeArgs {
     #[arg(long, default_value_t = 4, value_name = "N", help_heading = "Backend")]
     threads: u32,
     /// GPU index to run on.
-    #[arg(long, alias = "cuda-device", default_value_t = 0, value_name = "INDEX", help_heading = "Backend")]
+    #[arg(
+        long,
+        alias = "cuda-device",
+        default_value_t = 0,
+        value_name = "INDEX",
+        help_heading = "Backend"
+    )]
     gpu_device: usize,
     /// Device-buffer limit (e.g. 20GiB); excludes driver/JIT overhead.
     #[arg(long, alias = "gpu-memory-limit", value_name = "SIZE",
@@ -87,7 +93,7 @@ pub(crate) struct ServeArgs {
     #[arg(long, env = "PALITO_CUDA_KERNEL_CACHE", value_name = "DIR",
         value_hint = ValueHint::DirPath, help_heading = "Backend", hide_short_help = true)]
     cuda_kernel_cache: Option<PathBuf>,
-    /// CUDA KV cache precision: auto, f16, q8_0 (alias q8), or f32 [default: auto].
+    /// CUDA KV cache precision: auto, f16, q8_0, q4_0, or f32 [default: auto].
     #[cfg(feature = "cuda")]
     #[arg(
         long,
@@ -199,10 +205,19 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
     crate::banner::print();
     if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
         let size = std::fs::metadata(&args.model).map_or(0, |m| m.len());
-        eprintln!("Loading {} ({})...", args.model.display(), crate::cli_ui::human_size(size));
+        eprintln!(
+            "Loading {} ({})...",
+            args.model.display(),
+            crate::cli_ui::human_size(size)
+        );
     }
     let start = Instant::now();
-    let (worker, report) = Worker::start(args.model.clone(), options, args.queue.max(1), args.parallel)?;
+    let (worker, report) = Worker::start(
+        args.model.clone(),
+        options,
+        args.queue.max(1),
+        args.parallel,
+    )?;
     eprintln!(
         "Loaded {model} in {:.1}s ({}, {} slot(s), context {} tokens per slot).",
         start.elapsed().as_secs_f64(),
@@ -298,7 +313,11 @@ async fn require_key(State(state): State<AppState>, request: Request, next: Next
             "authentication_error",
         )
     } else {
-        failure(StatusCode::UNAUTHORIZED, "invalid or missing API key", "authentication_error")
+        failure(
+            StatusCode::UNAUTHORIZED,
+            "invalid or missing API key",
+            "authentication_error",
+        )
     }
 }
 
@@ -345,7 +364,9 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         Ok((
             messages,
             tools,
-            request.sampling.resolve(&state.sampling, state.report.vocab_tokens)?,
+            request
+                .sampling
+                .resolve(&state.sampling, state.report.vocab_tokens)?,
             request.stop()?,
             json_schema,
         ))
@@ -368,7 +389,10 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
     let reply = Respond {
         kind: Kind::Chat,
         stream: request.stream,
-        include_usage: request.stream_options.as_ref().is_some_and(|o| o.include_usage),
+        include_usage: request
+            .stream_options
+            .as_ref()
+            .is_some_and(|o| o.include_usage),
         split_reasoning: request.split_reasoning(),
     };
     respond(state, reply, prompt, options).await
@@ -404,7 +428,9 @@ async fn completions(State(state): State<AppState>, body: Bytes) -> Response {
     let parsed = request.check_supported().and_then(|()| {
         Ok((
             request.prompt()?,
-            request.sampling.resolve(&state.sampling, state.report.vocab_tokens)?,
+            request
+                .sampling
+                .resolve(&state.sampling, state.report.vocab_tokens)?,
             request.stop()?,
             request.json_schema()?,
         ))
@@ -414,7 +440,11 @@ async fn completions(State(state): State<AppState>, body: Bytes) -> Response {
         Err(message) => return invalid(&message),
     };
     let options = GenerationOptions {
-        max_tokens: Some(request.max_tokens.unwrap_or(openai::COMPLETION_DEFAULT_MAX_TOKENS)),
+        max_tokens: Some(
+            request
+                .max_tokens
+                .unwrap_or(openai::COMPLETION_DEFAULT_MAX_TOKENS),
+        ),
         enable_thinking: true,
         sampling,
         stop,
@@ -423,7 +453,10 @@ async fn completions(State(state): State<AppState>, body: Bytes) -> Response {
     let reply = Respond {
         kind: Kind::Text,
         stream: request.stream,
-        include_usage: request.stream_options.as_ref().is_some_and(|o| o.include_usage),
+        include_usage: request
+            .stream_options
+            .as_ref()
+            .is_some_and(|o| o.include_usage),
         split_reasoning: false,
     };
     respond(state, reply, Prompt::Text(prompt), options).await
@@ -531,7 +564,11 @@ async fn respond(
             return response;
         }
         Err(SubmitError::Stopped) => {
-            return failure(StatusCode::INTERNAL_SERVER_ERROR, "engine stopped", "server_error");
+            return failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "engine stopped",
+                "server_error",
+            );
         }
     };
     let id = openai::response_id(kind.id_prefix());

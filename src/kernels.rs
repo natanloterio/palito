@@ -1831,8 +1831,56 @@ impl Tensor {
                     decode(*kind, input, output);
                 }
             }
-            Storage::DeferredPacked { .. } => {
-                unreachable!("deferred GGUF storage is only used for streaming CUDA upload")
+            Storage::DeferredPacked {
+                file,
+                kind,
+                offset,
+                length,
+                ..
+            } => {
+                let (block, size, _) = layout(*kind).expect("validated tensor type");
+                let row_bytes = width / block * size;
+                let byte_off = index
+                    .checked_mul(row_bytes)
+                    .expect("row offset overflow");
+                assert!(byte_off + row_bytes <= *length, "deferred row out of bounds");
+                let mut stack_buf = [0u8; 512];
+                let mut heap_buf = Vec::new();
+                let raw = if row_bytes <= stack_buf.len() {
+                    &mut stack_buf[..row_bytes]
+                } else {
+                    heap_buf.resize(row_bytes, 0u8);
+                    heap_buf.as_mut_slice()
+                };
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt;
+                    let guard = file.lock().expect("deferred GGUF file lock");
+                    guard
+                        .read_exact_at(raw, *offset + byte_off as u64)
+                        .expect("failed to pread deferred GGUF row");
+                }
+                #[cfg(not(unix))]
+                {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let mut guard = file.lock().expect("deferred GGUF file lock");
+                    guard
+                        .seek(SeekFrom::Start(*offset + byte_off as u64))
+                        .expect("failed to seek deferred GGUF row");
+                    guard
+                        .read_exact(raw)
+                        .expect("failed to read deferred GGUF row");
+                }
+                for (input, out_block) in raw
+                    .chunks_exact(size)
+                    .zip(output.chunks_exact_mut(block))
+                {
+                    if !crate::gguf::finite_packed(*kind, input) {
+                        out_block.fill(f32::NAN);
+                    } else {
+                        decode(*kind, input, out_block);
+                    }
+                }
             }
         }
     }

@@ -19,6 +19,10 @@ pub(super) const F16_KERNELS: &[(&str, &str)] = &[
         "rotary_factored_cache_kv_decode_f16",
     ),
     (
+        "rotary_splitk_factored_cache_kv_decode",
+        "rotary_splitk_factored_cache_kv_decode_f16",
+    ),
+    (
         "rotary_factored_cache_kv_batch",
         "rotary_factored_cache_kv_batch_f16",
     ),
@@ -34,6 +38,10 @@ pub(super) const F16_KERNELS: &[(&str, &str)] = &[
     (
         "qkv_head_norm_rope_cache_decode",
         "qkv_head_norm_rope_cache_decode_f16",
+    ),
+    (
+        "qkv_splitk_head_norm_rope_cache_decode",
+        "qkv_splitk_head_norm_rope_cache_decode_f16",
     ),
     (
         "qkv_head_norm_rope_cache_batch",
@@ -153,6 +161,10 @@ pub(super) const Q8_KERNELS: &[(&str, &str)] = &[
         "rotary_factored_cache_kv_decode_q8",
     ),
     (
+        "rotary_splitk_factored_cache_kv_decode",
+        "rotary_splitk_factored_cache_kv_decode_q8",
+    ),
+    (
         "rotary_factored_cache_kv_batch",
         "rotary_factored_cache_kv_batch_q8",
     ),
@@ -168,6 +180,10 @@ pub(super) const Q8_KERNELS: &[(&str, &str)] = &[
     (
         "qkv_head_norm_rope_cache_decode",
         "qkv_head_norm_rope_cache_decode_q8",
+    ),
+    (
+        "qkv_splitk_head_norm_rope_cache_decode",
+        "qkv_splitk_head_norm_rope_cache_decode_q8",
     ),
     (
         "qkv_head_norm_rope_cache_batch",

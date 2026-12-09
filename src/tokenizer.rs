@@ -270,7 +270,7 @@ impl Tokenizer {
             }),
             bytes,
             merges,
-            normalize_nfc: pre == "qwen2",
+            normalize_nfc: pre == "qwen2" || flag("tokenizer.ggml.normalizer.nfc")?,
             pre_filters,
             pieces: Regex::new(if pre == "bloom" {
                 r" ?[^(\s|.,!?…。，、।۔،)]+"

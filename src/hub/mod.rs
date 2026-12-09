@@ -11,6 +11,8 @@ mod download;
 #[cfg(feature = "hub")]
 mod progress;
 pub(crate) mod registry;
+#[cfg(feature = "hub")]
+mod safetensors;
 pub(crate) mod select;
 pub(crate) mod store;
 

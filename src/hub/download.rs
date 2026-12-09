@@ -27,9 +27,9 @@ use std::{
     time::Duration,
 };
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const REGISTRY_TIMEOUT: Duration = Duration::from_secs(3);
-const RETRIES: u32 = 3;
+const RETRIES: u32 = 5;
 const CHUNK: usize = 1 << 20;
 /// Free space kept on top of the download itself.
 const DISK_MARGIN: u64 = 512 << 20;
@@ -124,10 +124,18 @@ fn user_agent() -> String {
 pub(crate) struct Hub {
     endpoint: String,
     token: Option<String>,
+    cdn_override: Option<(String, Vec<std::net::SocketAddr>)>,
     /// Follows redirects (downloads).
     client: Client,
     /// Stops at the first response (HEAD metadata lives on the redirect).
     no_redirect: Client,
+}
+
+/// A resolved Ollama tag: either a single GGUF model blob or a v2 sharded
+/// safetensors manifest (`application/vnd.ollama.image.tensor`).
+pub(crate) enum OllamaResolved {
+    Gguf(Remote),
+    Safetensors(Box<super::safetensors::OllamaSafetensorsManifest>),
 }
 
 /// A file on Hugging Face, from a HEAD on its resolve URL.
@@ -140,23 +148,125 @@ pub(crate) struct Remote {
     pub(crate) sha256: Option<String>,
 }
 
+fn has_usable_global_ipv6() -> bool {
+    let Ok(sock) = std::net::UdpSocket::bind("[::]:0") else {
+        return false;
+    };
+    if sock.connect("[2606:4700:4700::1111]:80").is_err() {
+        return false;
+    }
+    match sock.local_addr() {
+        Ok(std::net::SocketAddr::V6(addr)) => (addr.ip().segments()[0] & 0xe000) == 0x2000,
+        _ => false,
+    }
+}
+
 impl Hub {
     pub(crate) fn new() -> Result<Self> {
         ensure_online()?;
+        let ep = endpoint();
+        let force_v4 = !host_of(&ep).starts_with('[') && !has_usable_global_ipv6();
         let build = |policy| {
-            Client::builder()
+            let mut b = Client::builder()
                 .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(None)
                 .redirect(policy)
-                .user_agent(user_agent())
-                .build()
-                .map_err(|e| network_error(&e))
+                .user_agent(user_agent());
+            if force_v4 {
+                b = b.local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+            }
+            b.build().map_err(|e| network_error(&e))
         };
         Ok(Self {
-            endpoint: endpoint(),
+            endpoint: ep,
             token: token(),
+            cdn_override: None,
             client: build(Policy::limited(10))?,
             no_redirect: build(Policy::none())?,
+        })
+    }
+
+    /// Probes the redirect CDN host of `sample_blob_url`. If all system-DNS IPv4
+    /// addresses for `*.r2.cloudflarestorage.com` time out (ISP anycast blackhole),
+    /// pins healthy Cloudflare R2 edge IPs while keeping full TLS SNI/cert & sha256 verification.
+    pub(crate) fn with_probed_cdn(&self, sample_blob_url: &str) -> Result<Self> {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+        if !sample_blob_url.starts_with("https://") {
+            return self.build_worker_with_override(self.cdn_override.clone());
+        }
+        let mut cdn_override = self.cdn_override.clone();
+        if cdn_override.is_none()
+            && let Ok(resp) = self.no_redirect.get(sample_blob_url).send()
+            && resp.status().is_redirection()
+            && let Some(loc) = resp.headers().get(header::LOCATION).and_then(|v| v.to_str().ok())
+        {
+            let cdn_host = host_of(loc);
+            if cdn_host.ends_with(".r2.cloudflarestorage.com") {
+                let sys_ok = (cdn_host, 443u16)
+                    .to_socket_addrs()
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .filter(|a| a.is_ipv4())
+                    .any(|addr| {
+                        TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).is_ok()
+                    });
+                if !sys_ok {
+                    let candidates = [
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(162, 159, 140, 98)), 443),
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(162, 159, 141, 50)), 443),
+                    ];
+                    let healthy: Vec<SocketAddr> = candidates
+                        .into_iter()
+                        .filter(|addr| {
+                            TcpStream::connect_timeout(addr, Duration::from_millis(1500)).is_ok()
+                        })
+                        .collect();
+                    if !healthy.is_empty() {
+                        cdn_override = Some((cdn_host.to_owned(), healthy));
+                    }
+                }
+            }
+        }
+        self.build_worker_with_override(cdn_override)
+    }
+
+    /// Creates a dedicated HTTP client with its own async I/O reactor for one
+    /// parallel shard-download worker so large streaming transfers never block
+    /// sibling workers' TLS handshakes.
+    pub(crate) fn new_shard_worker(&self) -> Result<Self> {
+        self.build_worker_with_override(self.cdn_override.clone())
+    }
+
+    fn build_worker_with_override(
+        &self,
+        cdn_override: Option<(String, Vec<std::net::SocketAddr>)>,
+    ) -> Result<Self> {
+        let force_v4 = !host_of(&self.endpoint).starts_with('[') && !has_usable_global_ipv6();
+        let mut cb = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(None)
+            .redirect(Policy::limited(10))
+            .user_agent(user_agent());
+        let mut nb = Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .redirect(Policy::none())
+            .user_agent(user_agent());
+        if force_v4 {
+            let v4 = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+            cb = cb.local_address(v4);
+            nb = nb.local_address(v4);
+        }
+        if let Some((ref host, ref addrs)) = cdn_override {
+            cb = cb.resolve_to_addrs(host, addrs);
+            nb = nb.resolve_to_addrs(host, addrs);
+        }
+        Ok(Self {
+            endpoint: self.endpoint.clone(),
+            token: self.token.clone(),
+            cdn_override,
+            client: cb.build().map_err(|e| network_error(&e))?,
+            no_redirect: nb.build().map_err(|e| network_error(&e))?,
         })
     }
 
@@ -218,8 +328,9 @@ impl Hub {
             .unwrap_or_default())
     }
 
-    /// Resolves an Ollama OCI manifest (`ollama:<model>:<tag>`) to its GGUF model blob.
-    pub(crate) fn ollama_model(&self, model: &str, tag: &str) -> Result<Remote> {
+    /// Resolves an Ollama OCI manifest (`ollama:<model>:<tag>`) to either its GGUF model blob
+    /// or its v2 sharded safetensors plan.
+    pub(crate) fn ollama_resolve(&self, model: &str, tag: &str) -> Result<OllamaResolved> {
         let base = ollama_endpoint();
         let ns_model = if model.contains('/') {
             model.to_owned()
@@ -259,38 +370,243 @@ impl Hub {
         let layers = body["layers"]
             .as_array()
             .ok_or_else(|| Error::Invalid(format!("invalid Ollama manifest for ollama:{model}:{tag}")))?;
-        let Some(layer) = layers.iter().find(|l| {
+        if let Some(layer) = layers.iter().find(|l| {
             l["mediaType"].as_str() == Some("application/vnd.ollama.image.model")
-        }) else {
-            let has_safetensors = layers.iter().any(|l| {
-                l["mediaType"].as_str() == Some("application/vnd.ollama.image.tensor")
-            });
-            let detail = if has_safetensors {
-                "distributed as sharded safetensors (no GGUF model blob published)"
-            } else {
-                "manifest contains no application/vnd.ollama.image.model GGUF layer"
-            };
+        }) {
+            let digest = layer["digest"]
+                .as_str()
+                .ok_or_else(|| Error::Invalid(format!("missing layer digest for ollama:{model}:{tag}")))?;
+            let sha256 = digest
+                .strip_prefix("sha256:")
+                .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|h| h.to_ascii_lowercase())
+                .ok_or_else(|| Error::Invalid(format!("invalid sha256 digest '{digest}' for ollama:{model}:{tag}")))?;
+            let size = layer["size"].as_u64();
+            let blob_url = format!("{base}/v2/{ns_model}/blobs/sha256:{sha256}");
+            return Ok(OllamaResolved::Gguf(Remote {
+                url: blob_url,
+                commit: Some(sha256.clone()),
+                size,
+                sha256: Some(sha256),
+            }));
+        }
+
+        let has_safetensors = layers.iter().any(|l| {
+            l["mediaType"].as_str() == Some("application/vnd.ollama.image.tensor")
+        });
+        if has_safetensors {
+            let blobs_base = format!("{base}/v2/{ns_model}/blobs");
+            let mf = super::safetensors::OllamaSafetensorsManifest::from_manifest_json(
+                blobs_base, &body, model, tag,
+            )?;
+            return Ok(OllamaResolved::Safetensors(Box::new(mf)));
+        }
+
+        Err(fail(
+            exit::NOT_FOUND,
+            format!(
+                "ollama:{model}:{tag} cannot be pulled as GGUF: manifest contains no application/vnd.ollama.image.model GGUF layer"
+            ),
+        ))
+    }
+
+    pub(crate) fn open_blob_stream(&self, url: &str, what: &str) -> Result<Response> {
+        let response = self.client.get(url).send().map_err(|e| network_error(&e))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(Error::Invalid(format!(
+                "{} answered HTTP {status} while fetching {what}",
+                host_of(url)
+            )));
+        }
+        Ok(response)
+    }
+
+    pub(crate) fn fetch_verified_blob_into(
+        &self,
+        url: &str,
+        expected_sha: &str,
+        expected_size: Option<u64>,
+        what: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let mut attempt = 0u32;
+        loop {
+            out.clear();
+            if let Some(sz) = expected_size {
+                let want_cap = sz as usize;
+                if out.capacity() < want_cap {
+                    out.reserve(want_cap - out.capacity());
+                }
+            }
+            let res = (|| -> std::result::Result<(), Fetch> {
+                let mut response = self
+                    .client
+                    .get(url)
+                    .send()
+                    .map_err(|e| Fetch::Retry(network_error(&e)))?;
+                let status = response.status();
+                if status.is_server_error() {
+                    return Err(Fetch::Retry(Error::Invalid(format!("HTTP {status}"))));
+                }
+                if !status.is_success() {
+                    return Err(Fetch::Fatal(Error::Invalid(format!(
+                        "{} answered HTTP {status} while fetching {what}",
+                        host_of(url)
+                    ))));
+                }
+                response
+                    .read_to_end(out)
+                    .map_err(|e| Fetch::Retry(Error::Invalid(format!("connection lost ({e})"))))?;
+                if let Some(sz) = expected_size
+                    && (out.len() as u64) < sz
+                {
+                    return Err(Fetch::Retry(Error::Invalid(
+                        "connection closed early".into(),
+                    )));
+                }
+                Ok(())
+            })();
+
+            match res {
+                Ok(()) => break,
+                Err(Fetch::Fatal(e)) => return Err(e),
+                Err(Fetch::Retry(e)) if attempt >= RETRIES => {
+                    return Err(Error::Invalid(format!(
+                        "download of {what} failed after {RETRIES} retries: {e}"
+                    )));
+                }
+                Err(Fetch::Retry(_)) => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_secs(1 << (attempt - 1)));
+                }
+            }
+        }
+        let digest = hex(&Sha256::digest(&*out));
+        if !digest.eq_ignore_ascii_case(expected_sha) {
+            out.clear();
             return Err(fail(
-                exit::NOT_FOUND,
-                format!("ollama:{model}:{tag} cannot be pulled as GGUF: {detail}"),
+                exit::CHECKSUM,
+                format!(
+                    "checksum mismatch for {what}\n  expected sha256 {expected_sha}\n  got      sha256 {digest}"
+                ),
             ));
-        };
-        let digest = layer["digest"]
-            .as_str()
-            .ok_or_else(|| Error::Invalid(format!("missing layer digest for ollama:{model}:{tag}")))?;
-        let sha256 = digest
-            .strip_prefix("sha256:")
-            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(|h| h.to_ascii_lowercase())
-            .ok_or_else(|| Error::Invalid(format!("invalid sha256 digest '{digest}' for ollama:{model}:{tag}")))?;
-        let size = layer["size"].as_u64();
-        let blob_url = format!("{base}/v2/{ns_model}/blobs/sha256:{sha256}");
-        Ok(Remote {
-            url: blob_url,
-            commit: Some(sha256.clone()),
-            size,
-            sha256: Some(sha256),
-        })
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fetch_verified_blob_bytes(
+        &self,
+        url: &str,
+        expected_sha: &str,
+        expected_size: Option<u64>,
+        what: &str,
+    ) -> Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        self.fetch_verified_blob_into(url, expected_sha, expected_size, what, &mut buf)?;
+        Ok(buf)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fetch_verified_blob_to_file(
+        &self,
+        url: &str,
+        expected_sha: &str,
+        expected_size: Option<u64>,
+        what: &str,
+        path: &Path,
+        downloaded_bytes: &std::sync::atomic::AtomicU64,
+        progress_mtx: &std::sync::Mutex<&mut Progress>,
+    ) -> Result<File> {
+        use std::sync::atomic::Ordering;
+        let mut attempt = 0u32;
+        loop {
+            let mut written_this_try = 0u64;
+            let res = (|| -> std::result::Result<(File, String), Fetch> {
+                let mut response = self
+                    .client
+                    .get(url)
+                    .send()
+                    .map_err(|e| Fetch::Retry(network_error(&e)))?;
+                let status = response.status();
+                if status.is_server_error() {
+                    return Err(Fetch::Retry(Error::Invalid(format!("HTTP {status}"))));
+                }
+                if !status.is_success() {
+                    return Err(Fetch::Fatal(Error::Invalid(format!(
+                        "{} answered HTTP {status} while fetching {what}",
+                        host_of(url)
+                    ))));
+                }
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .read(true)
+                    .truncate(true)
+                    .open(path)
+                    .map_err(io_fatal)?;
+                let mut hasher = Sha256::new();
+                let mut buf = vec![0u8; CHUNK];
+                loop {
+                    let n = match response.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) => {
+                            return Err(Fetch::Retry(Error::Invalid(format!(
+                                "connection lost ({e})"
+                            ))));
+                        }
+                    };
+                    file.write_all(&buf[..n]).map_err(io_fatal)?;
+                    hasher.update(&buf[..n]);
+                    written_this_try += n as u64;
+                    let cur = downloaded_bytes.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+                    if let Ok(mut p) = progress_mtx.try_lock() {
+                        p.set(cur);
+                    }
+                }
+                if let Some(sz) = expected_size
+                    && written_this_try < sz
+                {
+                    return Err(Fetch::Retry(Error::Invalid(
+                        "connection closed early".into(),
+                    )));
+                }
+                Ok((file, hex(&hasher.finalize())))
+            })();
+
+            match res {
+                Ok((file, digest)) => {
+                    if !digest.eq_ignore_ascii_case(expected_sha) {
+                        let _ = fs::remove_file(path);
+                        return Err(fail(
+                            exit::CHECKSUM,
+                            format!(
+                                "checksum mismatch for {what}\n  expected sha256 {expected_sha}\n  got      sha256 {digest}"
+                            ),
+                        ));
+                    }
+                    return Ok(file);
+                }
+                Err(Fetch::Fatal(e)) => {
+                    downloaded_bytes.fetch_sub(written_this_try, Ordering::Relaxed);
+                    let _ = fs::remove_file(path);
+                    return Err(e);
+                }
+                Err(Fetch::Retry(e)) if attempt >= RETRIES => {
+                    downloaded_bytes.fetch_sub(written_this_try, Ordering::Relaxed);
+                    let _ = fs::remove_file(path);
+                    return Err(Error::Invalid(format!(
+                        "download of {what} failed after {RETRIES} retries: {e}"
+                    )));
+                }
+                Err(Fetch::Retry(_)) => {
+                    downloaded_bytes.fetch_sub(written_this_try, Ordering::Relaxed);
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_secs(1 << (attempt - 1)));
+                }
+            }
+        }
     }
 
     pub(crate) fn head(&self, repo: &str, revision: &str, file: &str) -> Result<Remote> {
@@ -494,7 +810,7 @@ pub(crate) fn space_needed(remaining: u64) -> u64 {
     remaining + DISK_MARGIN
 }
 
-fn check_space(dir: &Path, remaining: u64) -> Result<()> {
+pub(super) fn check_space(dir: &Path, remaining: u64) -> Result<()> {
     let Ok(free) = fs4::available_space(dir) else { return Ok(()) };
     if free >= space_needed(remaining) {
         return Ok(());
@@ -512,10 +828,10 @@ fn check_space(dir: &Path, remaining: u64) -> Result<()> {
 }
 
 /// One download per file at a time; a lock left by a dead process is taken over.
-struct Lock(PathBuf);
+pub(super) struct Lock(PathBuf);
 
 impl Lock {
-    fn acquire(path: &Path, file: &str) -> Result<Self> {
+    pub(super) fn acquire(path: &Path, file: &str) -> Result<Self> {
         for _ in 0..2 {
             match OpenOptions::new().write(true).create_new(true).open(path) {
                 Ok(mut handle) => {

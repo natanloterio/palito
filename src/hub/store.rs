@@ -180,6 +180,7 @@ impl Store {
         for path in [
             installed.path.clone(),
             dir.join(partial_name(&manifest.file)),
+            dir.join(format!("{}.done", partial_name(&manifest.file))),
             dir.join(lock_name(&manifest.file)),
         ] {
             match fs::remove_file(&path) {

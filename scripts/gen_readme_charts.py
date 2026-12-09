@@ -54,30 +54,31 @@ def chart(title, legend, groups, vmax, ticks):
 
 decode = chart(
     "Pure decode speed on RTX 5090 (tokens/s, higher is better, no speculation)",
-    [("Palito 0.18", ORANGE), ("llama.cpp CUDA", GRAY)],
-    [("Qwen3-30B-A3B MoE", ".palito 11.1 GiB vs Q4_K_M 18.6 GiB", [(434, ORANGE, "434"), (340, GRAY, "340")], "+28%"),
-     ("Qwen3.5-0.8B Hybrid", "same Q4_K_M GGUF (WY Gated-DeltaNet)", [(971, ORANGE, "971"), (684, GRAY, "684")], "+42%"),
-     ("Llama 3.1 8B", ".palito 3.5 GiB vs IQ3_XXS", [(369, ORANGE, "369"), (341, GRAY, "341")], "+8%"),
-     ("Llama 3.2 1B", "3.0 bpw 0.9 GiB vs IQ3_XXS", [(1361, ORANGE, "1,361"), (1053, GRAY, "1,053")], "+29%")],
-    1400, [0, 350, 700, 1050, 1400])
+    [("Palito 0.18.0", ORANGE), ("llama.cpp CUDA (-fa on)", GRAY)],
+    [("Qwen3-30B-A3B MoE", ".palito 11.1 GiB vs Q4_K_M 18.6 GiB", [(434.2, ORANGE, "434"), (361.5, GRAY, "362")], "+20%"),
+     ("OLMoE-1B-7B MoE", "same Q4_K_M GGUF (4.2 GiB)", [(1016.7, ORANGE, "1,017"), (963.5, GRAY, "964")], "+6%"),
+     ("Qwen3.5-0.8B Hybrid", "same Q4_K_M GGUF (WY Gated-DeltaNet)", [(1045.0, ORANGE, "1,045"), (695.1, GRAY, "695")], "+50%"),
+     ("Qwen 3 8B", ".palito 3.7 GiB vs Q6_K 6.3 GiB (1k SSE)", [(319.4, ORANGE, "319"), (200.3, GRAY, "200")], "+59%"),
+     ("Llama 3.1 8B", ".palito 3.5 GiB vs IQ3_XXS", [(369.5, ORANGE, "369"), (346.9, GRAY, "347")], "+7%")],
+    1150, [0, 250, 500, 750, 1000, 1150])
 
 longctx = chart(
-    "Long-context Llama 3.1 8B pure decode at 24k–48k tokens (tokens/s, higher is better)",
-    [("Palito Q4_0 / Quest Sparse KV", ORANGE), ("Dense FP16 / llama.cpp", GRAY)],
-    [("24k context (SSE)", "Palito Q4_0 + Quest 2048 vs llama.cpp -fa on", [(279.1, ORANGE, "279.1"), (197.0, GRAY, "197.0")], "+42%"),
-     ("32k context", "Palito Quest 2048 vs Dense FP16 KV", [(280.1, ORANGE, "280.1"), (186.0, GRAY, "186.0")], "+51%"),
-     ("48k context (dense)", "Hadamard Q4_0 KV (-4.3 GiB) vs FP16 KV", [(205.2, ORANGE, "205.2"), (143.1, GRAY, "143.1")], "+43%"),
-     ("48k context (sparse)", "Quest 2048 + Q8_0 KV vs Dense FP16 KV", [(244.1, ORANGE, "244.1"), (152.5, GRAY, "152.5")], "+60%")],
+    "Long-context pure decode at 24k–46k tokens vs llama.cpp (tokens/s, higher is better)",
+    [("Palito 0.18.0 (Q4_0 / Quest Sparse KV)", ORANGE), ("llama.cpp CUDA (-fa on)", GRAY)],
+    [("Llama 3.1 8B @ 24k", "Palito Q4_0 + Quest 2048 vs llama.cpp FP16", [(277.7, ORANGE, "277.7"), (195.2, GRAY, "195.2")], "+42%"),
+     ("Llama 3.1 8B @ 46k (dense)", "Hadamard Q4_0 KV (-2.9 GiB) vs llama.cpp FP16", [(202.9, ORANGE, "202.9"), (141.4, GRAY, "141.4")], "+43%"),
+     ("Llama 3.1 8B @ 46k (sparse)", "Quest 2048 + Q8_0 KV vs llama.cpp FP16", [(237.1, ORANGE, "237.1"), (141.4, GRAY, "141.4")], "+68%"),
+     ("Qwen3-30B-A3B @ 40k", ".palito (auto KV) vs llama.cpp fa-on-q8kv", [(189.9, ORANGE, "189.9"), (127.8, GRAY, "127.8")], "+49%")],
     320, [0, 80, 160, 240, 320])
 
 ttft_rows = []
 for model, sub, pairs in [
     ("Qwen3-30B-A3B MoE", ".palito 11.1 GiB vs llama.cpp Q4_K_M",
-     [("1k", 41.2, 70.6), ("4k", 167.4, 289.0), ("10k", 531.0, 820.6)]),
+     [("1k", 42.6, 72.0), ("4k", 167.9, 293.6), ("10k", 543.4, 838.0)]),
     ("Qwen3-30B-A3B GGUF", "same Q4_K_M 18.6 GiB file",
-     [("1k", 71.8, 70.6), ("4k", 228.0, 289.0), ("10k", 677.6, 820.6)]),
+     [("1k", 73.6, 72.0), ("4k", 231.9, 293.6), ("10k", 691.6, 838.0)]),
     ("Llama 3.1 8B", ".palito 3.5 GiB vs llama.cpp IQ3_XXS",
-     [("1k", 51.7, 70.1), ("4k", 209.0, 263.3), ("10k", 583.5, 730.8)]),
+     [("1k", 53.9, 70.8), ("4k", 207.4, 265.5), ("10k", 587.9, 737.6)]),
 ]:
     for i, (prompt, p_ms, l_ms) in enumerate(pairs):
         ratio = l_ms / p_ms

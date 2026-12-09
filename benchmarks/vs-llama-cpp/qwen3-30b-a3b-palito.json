@@ -1,0 +1,93 @@
+{
+  "metadata": {
+    "palito_version": "palito 0.18.0",
+    "model": "qwen3-30b-a3b.palito",
+    "context": 40960,
+    "tokens": 256,
+    "runs": 3
+  },
+  "results": {
+    "Palito .palito": {
+      "500": [
+        {
+          "generated": 256,
+          "ttft_ms": 25.37,
+          "decode_tps": 428.17,
+          "prompt_tokens": 507
+        },
+        {
+          "generated": 256,
+          "ttft_ms": 25.22,
+          "decode_tps": 427.67,
+          "prompt_tokens": 507
+        },
+        {
+          "generated": 256,
+          "ttft_ms": 25.29,
+          "decode_tps": 428.04,
+          "prompt_tokens": 507
+        }
+      ],
+      "2900": [
+        {
+          "generated": 256,
+          "ttft_ms": 123.37,
+          "decode_tps": 349.34,
+          "prompt_tokens": 2907
+        },
+        {
+          "generated": 256,
+          "ttft_ms": 123.41,
+          "decode_tps": 349.37,
+          "prompt_tokens": 2907
+        },
+        {
+          "generated": 256,
+          "ttft_ms": 123.58,
+          "decode_tps": 349.38,
+          "prompt_tokens": 2907
+        }
+      ],
+      "10000": [
+        {
+          "generated": 256,
+          "ttft_ms": 530.42,
+          "decode_tps": 292.3,
+          "prompt_tokens": 10003
+        },
+        {
+          "generated": 256,
+          "ttft_ms": 536.91,
+          "decode_tps": 292.23,
+          "prompt_tokens": 10003
+        },
+        {
+          "generated": 256,
+          "ttft_ms": 539.8,
+          "decode_tps": 292.06,
+          "prompt_tokens": 10003
+        }
+      ],
+      "40000": [
+        {
+          "generated": 256,
+          "ttft_ms": 4222.97,
+          "decode_tps": 189.91,
+          "prompt_tokens": 40001
+        },
+        {
+          "generated": 256,
+          "ttft_ms": 4232.13,
+          "decode_tps": 189.92,
+          "prompt_tokens": 40001
+        },
+        {
+          "generated": 256,
+          "ttft_ms": 4238.55,
+          "decode_tps": 189.87,
+          "prompt_tokens": 40001
+        }
+      ]
+    }
+  }
+}

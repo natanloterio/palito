@@ -26,9 +26,9 @@ The installer picks the bundle for your system from the [latest release](https:/
 |---|---|---|
 | Linux x86_64 | NVIDIA (CUDA) | CUDA 13 runtime compiler bundled; only the NVIDIA driver is needed. Without a GPU it runs on the CPU. |
 | macOS Apple Silicon | Metal | GGUF models on the GPU by default (`--backend metal`). |
-| Windows / Linux x86_64 | Vulkan (AMD, Intel, NVIDIA) | Both `.palito` (`PLT1`) and GGUF models on the GPU with `--backend vulkan`. |
+| Windows x86_64 | Vulkan (AMD, Intel, NVIDIA) | Both `.palito` (`PLT1`) and GGUF models on the GPU (`--backend vulkan`). |
 
-`.palito` models run on CUDA, Vulkan or the CPU (`vpshufb + F16C` / `T-MAC` SIMD). Other platforms and GPUs: `cargo install palito --features vulkan`, see [building from source](docs/building.md). The bundles are also on the [releases page](https://github.com/natanloterio/palito/releases).
+`.palito` models run on CUDA, Vulkan or the CPU (`vpshufb + F16C` / `T-MAC` SIMD). On Linux with AMD or Intel GPUs (or any other Vulkan platform), install from source with `cargo install palito --features vulkan` — see [building from source](docs/building.md). The bundles are also on the [releases page](https://github.com/natanloterio/palito/releases).
 
 ### Libraries
 
@@ -50,7 +50,7 @@ palito pull qwen3-8b
 palito chat --model qwen3-8b
 ```
 
-`palito list --available` shows curated models (`qwen3-8b` / `qwen3` and `llama-3.1-8b` / `llama3.1`), `palito list` the ones you have, and `palito rm` deletes one. Models are stored in `~/.local/share/palito/models` (set `PALITO_MODELS` to use another disk); downloads resume where they stopped and are checked against their sha256. Gated repos use the token from `hf auth login` (or `HF_TOKEN`). The Llama model is Built with Llama and comes with the Llama 3.1 Community License.
+`palito list --available` shows curated models (`qwen3-8b` / `qwen3` and `llama-3.1-8b` / `llama3.1`), `palito list` the ones you have, and `palito rm <model>` deletes one (`palito rm --yes <model>` skips confirmation in scripts). Models are stored in `~/.local/share/palito/models` (set `PALITO_MODELS` to use another disk); downloads resume where they stopped and are checked against their sha256. Gated repos use the token from `hf auth login` (or `HF_TOKEN`). The Llama model is Built with Llama and comes with the Llama 3.1 Community License.
 
 Or any GGUF model on Hugging Face, by repo and quantization (the same form as llama.cpp `-hf` and Ollama's `hf.co/`):
 
@@ -116,25 +116,25 @@ Qwen 3 8B fits in 3.7 GiB and Qwen3-30B-A3B in 11.1 GiB (down from 18.6 GiB as `
 
 ## Performance
 
-Pure decode on an RTX 5090 (`PALITO_NO_EAGLE3=1`), against `llama.cpp` CUDA:
+Pure decode on an RTX 5090 (`PALITO_NO_EAGLE3=1`), against `llama.cpp` CUDA (`-fa on`):
 
 <p align="center">
-  <img src="docs/charts/decode-vs-llama-cpp.svg" alt="Pure decode speed on RTX 5090: Qwen3-30B-A3B MoE 434 vs 340 tok/s, Qwen3.5-0.8B Hybrid 971 vs 684, Llama 3.1 8B 369 vs 341, Llama 3.2 1B 1,361 vs 1,053 (Palito vs llama.cpp)" width="720">
+  <img src="docs/charts/decode-vs-llama-cpp.svg" alt="Pure decode speed on RTX 5090: Qwen3-30B-A3B MoE 434 vs 362 tok/s, OLMoE-1B-7B Q4_K_M 1,017 vs 964, Qwen3.5-0.8B Hybrid 1,045 vs 695, Qwen 3 8B 319 vs 200, Llama 3.1 8B 369 vs 347 (Palito 0.18.0 vs llama.cpp)" width="720">
 </p>
 
 Long-context pure decode at 24k–48k tokens with Walsh-Hadamard `Q4_0` KV cache (`-68.75%` KV VRAM, automatic `F16 -> Q8_0 -> Q4_0` VRAM cascade) and `Quest` GQA Hyper-Rectangle Sparse Attention (`--sparse-kv 2048`):
 
 <p align="center">
-  <img src="docs/charts/long-context-decode.svg" alt="Long-context Llama 3.1 8B pure decode: 279.1 vs 197.0 tok/s (+42%) vs llama.cpp at 24k, 280.1 vs 186.0 (+51%) at 32k, 205.2 vs 143.1 (+43%) with Q4_0 KV at 48k, and 244.1 vs 152.5 (+60%) with Quest sparse KV at 48k" width="720">
+  <img src="docs/charts/long-context-decode.svg" alt="Long-context Llama 3.1 8B pure decode: 277.7 vs 195.2 tok/s (+42%) vs llama.cpp at 24k, 202.9 vs 141.4 (+43%) with Q4_0 KV at 46k, 237.1 vs 141.4 (+68%) with Quest sparse KV at 46k, and Qwen3-30B-A3B 189.9 vs 127.8 (+49% vs q8kv) at 40k" width="720">
 </p>
 
 End-to-end time to first token (`palito serve` vs `llama-server -fa on`, no prompt cache):
 
 <p align="center">
-  <img src="docs/charts/prefill-ttft-vs-llama-cpp.svg" alt="Time to first token on RTX 5090: Qwen3-30B-A3B .palito 41/167/531 ms vs llama.cpp Q4_K_M 71/289/821 ms at 1k/4k/10k tokens; Llama 3.1 8B .palito 52/209/583 ms vs llama.cpp IQ3_XXS 70/263/731 ms" width="720">
+  <img src="docs/charts/prefill-ttft-vs-llama-cpp.svg" alt="Time to first token on RTX 5090: Qwen3-30B-A3B .palito 43/168/543 ms vs llama.cpp Q4_K_M 72/294/838 ms at 1k/4k/10k tokens; Llama 3.1 8B .palito 54/207/588 ms vs llama.cpp IQ3_XXS 71/266/738 ms" width="720">
 </p>
 
-With lossless speculative decoding (`EAGLE-3` + `SuffixDecoding`, `exact_parity=true`), Llama 3.1 8B reaches **455 tok/s** on general prompts (**382 tok/s** at **24k** context and **1,116 tok/s** on code refactoring) and Qwen 3 8B reaches **370 tok/s** on general prompts (**787 tok/s** on refactoring). Full tables and methodology: [performance](docs/performance.md) and [reproducible benchmarks](benchmarks/vs-llama-cpp/README.md).
+With lossless speculative decoding (`EAGLE-3` + `SuffixDecoding`, `exact_parity=true`), Llama 3.1 8B reaches **468 tok/s** on general prompts (**402 / 356 / 330 / 379 tok/s** at **1k / 4k / 10k / 24k** context — **1.94×** vs `llama.cpp` at 24k — and **1,116 tok/s** on code refactoring) and Qwen 3 8B reaches **463 / 393 / 323 tok/s** at **1k / 4k / 10k** context (**1.90×–2.31×** vs `llama.cpp` `Q6_K`, and **787 tok/s** on refactoring). Full tables and methodology: [performance](docs/performance.md) and [reproducible benchmarks](benchmarks/vs-llama-cpp/README.md).
 
 ## Supported models
 

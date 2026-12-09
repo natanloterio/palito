@@ -1,9 +1,9 @@
 {
   "metadata": {
-    "date_utc": "2026-11-23T18:12:57Z",
+    "date_utc": "2026-12-09T11:55:14Z",
     "gpu": "NVIDIA GeForce RTX 5090, 615.71.09, 32607 MiB",
-    "palito_version": "palito 0.9.0",
-    "palito_git_sha": "676b3d7",
+    "palito_version": "palito 0.18.0 (backends: cpu, cuda; features: qtip-research)",
+    "palito_git_sha": "2dd15eb",
     "llama_cpp_version": "version: 1.0.0-dev (build 12434, commit 6b01a4767)",
     "model": "olmoe-1b-7b-0924-instruct-q4_k_m.gguf",
     "model_bytes": 4213512672,
@@ -29,40 +29,40 @@
       "500": [
         {
           "generated": 256,
-          "ttft_ms": 14.48,
-          "decode_tps": 983.29,
+          "ttft_ms": 15.77,
+          "decode_tps": 981.61,
           "prompt_tokens": 512
         },
         {
           "generated": 256,
-          "ttft_ms": 13.93,
-          "decode_tps": 992.0,
+          "ttft_ms": 15.18,
+          "decode_tps": 980.7,
           "prompt_tokens": 512
         },
         {
           "generated": 256,
-          "ttft_ms": 13.85,
-          "decode_tps": 990.7,
+          "ttft_ms": 15.46,
+          "decode_tps": 981.31,
           "prompt_tokens": 512
         }
       ],
       "2900": [
         {
           "generated": 256,
-          "ttft_ms": 53.9,
-          "decode_tps": 823.95,
+          "ttft_ms": 59.18,
+          "decode_tps": 828.71,
           "prompt_tokens": 2912
         },
         {
           "generated": 256,
-          "ttft_ms": 55.88,
-          "decode_tps": 819.28,
+          "ttft_ms": 59.38,
+          "decode_tps": 828.56,
           "prompt_tokens": 2912
         },
         {
           "generated": 256,
-          "ttft_ms": 55.82,
-          "decode_tps": 819.3,
+          "ttft_ms": 59.27,
+          "decode_tps": 828.59,
           "prompt_tokens": 2912
         }
       ]
@@ -71,40 +71,40 @@
       "500": [
         {
           "generated": 256,
-          "ttft_ms": 14.34,
-          "decode_tps": 908.8,
+          "ttft_ms": 14.21,
+          "decode_tps": 922.13,
           "prompt_tokens": 512
         },
         {
           "generated": 256,
-          "ttft_ms": 14.37,
-          "decode_tps": 909.01,
+          "ttft_ms": 14.26,
+          "decode_tps": 921.83,
           "prompt_tokens": 512
         },
         {
           "generated": 256,
-          "ttft_ms": 14.29,
-          "decode_tps": 895.9,
+          "ttft_ms": 14.03,
+          "decode_tps": 922.27,
           "prompt_tokens": 512
         }
       ],
       "2900": [
         {
           "generated": 256,
-          "ttft_ms": 72.23,
-          "decode_tps": 769.25,
+          "ttft_ms": 72.44,
+          "decode_tps": 779.81,
           "prompt_tokens": 2912
         },
         {
           "generated": 256,
-          "ttft_ms": 71.02,
-          "decode_tps": 769.9,
+          "ttft_ms": 73.31,
+          "decode_tps": 778.76,
           "prompt_tokens": 2912
         },
         {
           "generated": 256,
-          "ttft_ms": 72.61,
-          "decode_tps": 768.61,
+          "ttft_ms": 73.53,
+          "decode_tps": 778.57,
           "prompt_tokens": 2912
         }
       ]

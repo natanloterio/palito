@@ -25,7 +25,15 @@ pub fn validate(stops: &[String]) -> Result<()> {
 
 /// Index of the earliest stop sequence in `text`.
 pub fn find(text: &str, stops: &[String]) -> Option<usize> {
-    stops.iter().filter_map(|stop| text.find(stop.as_str())).min()
+    find_match(text, stops).map(|(index, _)| index)
+}
+
+/// Index and matched text of the earliest stop sequence in `text`.
+pub fn find_match<'a>(text: &str, stops: &'a [String]) -> Option<(usize, &'a str)> {
+    stops
+        .iter()
+        .filter_map(|stop| text.find(stop.as_str()).map(|index| (index, stop.as_str())))
+        .min_by_key(|&(index, _)| index)
 }
 
 pub struct StopFilter {
@@ -33,6 +41,7 @@ pub struct StopFilter {
     /// Text received but not yet released.
     held: String,
     stopped: bool,
+    matched: Option<String>,
 }
 
 impl StopFilter {
@@ -41,11 +50,16 @@ impl StopFilter {
             stops: stops.to_vec(),
             held: String::new(),
             stopped: false,
+            matched: None,
         }
     }
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    pub fn matched_stop(&self) -> Option<&str> {
+        self.matched.as_deref()
     }
 
     /// Adds generated text; returns the text that is safe to release. After a
@@ -55,8 +69,9 @@ impl StopFilter {
             return String::new();
         }
         self.held.push_str(piece);
-        if let Some(index) = find(&self.held, &self.stops) {
+        if let Some((index, matched)) = find_match(&self.held, &self.stops) {
             self.stopped = true;
+            self.matched = Some(matched.to_owned());
             self.held.truncate(index);
             return std::mem::take(&mut self.held);
         }

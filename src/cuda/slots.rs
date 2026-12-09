@@ -3,9 +3,9 @@
 //! graph. The active slot's state lives in the backend's own fields, so the
 //! numerical code does not know slots exist.
 
-use super::{CudaBackend, CudaMatmul, State, decode, failure, invalid, kv, prefix};
+use super::{CudaBackend, State, decode, failure, invalid, kv, prefix};
 use crate::{Result, slots::SlotBackend};
-use cudarc::driver::CudaStream;
+use cudarc::driver::{CudaSlice, CudaStream};
 use std::{mem::swap, sync::Arc};
 
 /// The state of a slot that is not active.
@@ -14,6 +14,8 @@ pub(super) struct ParkedSlot {
     decode: Option<decode::DecodeState>,
     keys: Vec<kv::KvBuffer>,
     values: Vec<kv::KvBuffer>,
+    k_bounds: Vec<CudaSlice<u16>>,
+    quest_built_pages: usize,
     logits: Vec<f32>,
     state: State,
     prefix: Option<prefix::PrefixCache>,
@@ -24,8 +26,9 @@ pub(super) struct SlotShape {
     pub slots: usize,
     pub layers: usize,
     pub kv_elements: usize,
+    pub k_bounds_elements: usize,
     pub vocabulary: usize,
-    pub matmul: CudaMatmul,
+    pub kv_format: kv::KvFormat,
     pub decode_graph: bool,
     pub prefix_cache: bool,
 }
@@ -46,8 +49,15 @@ pub(super) fn park_slots(
 fn new_slot(stream: &Arc<CudaStream>, shape: &SlotShape) -> Result<ParkedSlot> {
     let buffers = || {
         (0..shape.layers)
-            .map(|_| kv::KvBuffer::zeros(stream, shape.kv_elements, shape.matmul))
+            .map(|_| kv::KvBuffer::zeros(stream, shape.kv_elements, shape.kv_format))
             .collect::<Result<Vec<_>>>()
+    };
+    let k_bounds = if shape.k_bounds_elements > 0 {
+        (0..shape.layers)
+            .map(|_| stream.alloc_zeros::<u16>(shape.k_bounds_elements).map_err(failure))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
     };
     Ok(ParkedSlot {
         decode: shape
@@ -56,6 +66,8 @@ fn new_slot(stream: &Arc<CudaStream>, shape: &SlotShape) -> Result<ParkedSlot> {
             .transpose()?,
         keys: buffers()?,
         values: buffers()?,
+        k_bounds,
+        quest_built_pages: 0,
         logits: vec![0.0; shape.vocabulary],
         state: State::default(),
         prefix: shape.prefix_cache.then(prefix::PrefixCache::default),
@@ -92,6 +104,8 @@ impl CudaBackend {
         swap(&mut self.decode, &mut next.decode);
         swap(&mut self.keys, &mut next.keys);
         swap(&mut self.values, &mut next.values);
+        swap(&mut self.k_bounds, &mut next.k_bounds);
+        swap(&mut self.quest_built_pages, &mut next.quest_built_pages);
         swap(&mut self.logits, &mut next.logits);
         swap(&mut self.state, &mut next.state);
         swap(&mut self.prefix, &mut next.prefix);

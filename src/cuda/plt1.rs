@@ -35,10 +35,43 @@ pub struct Plt1GpuTensor {
     pub desc: TensorDesc,
     pub tiles: CudaSlice<u32>,
     pub lut: CudaSlice<u32>,
+    /// Precomputed 32-entry signed `i8x4` LUT (`[+q0, -q0, +q1, -q1]` per `u32` word)
+    /// for zero-branch `PRMT` decode into `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`.
+    pub lut_i8: CudaSlice<u32>,
+    /// `desc.scale * lut_i8_scale` for dense 2D tensors.
+    pub i8_scale: f32,
     /// `[row_signs (rows), col_signs (cols)]` as F32.
     pub signs: CudaSlice<f32>,
     /// Per-expert scales `[n_experts]` for 3D MoE tensors; `None` for dense 2D tensors.
     pub scales: Option<CudaSlice<f32>>,
+    /// Per-expert `scales[e] * lut_i8_scale` for 3D MoE tensors on the INT8 IMMA prefill path.
+    pub scales_i8: Option<CudaSlice<f32>>,
+}
+
+/// Packs a 32-entry `f16x2` HYB codebook into exact two's-complement `[+q0, -q0, +q1, -q1]`
+/// bytes (`q0, q1 in [-127, 127]`) and returns `(lut_i8_words, lut_i8_scale)`.
+pub fn pack_lut_i8(lut_words: &[u32]) -> (Vec<u32>, f32) {
+    let mut max_abs = 0.0f32;
+    let mut pairs = Vec::with_capacity(lut_words.len());
+    for &w in lut_words {
+        let v0 = half::f16::from_bits((w & 0xFFFF) as u16).to_f32();
+        let v1 = half::f16::from_bits((w >> 16) as u16).to_f32();
+        max_abs = max_abs.max(v0.abs()).max(v1.abs());
+        pairs.push((v0, v1));
+    }
+    let lut_i8_scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+    let inv = if max_abs > 0.0 { 127.0 / max_abs } else { 0.0 };
+    let mut out = Vec::with_capacity(lut_words.len());
+    for (v0, v1) in pairs {
+        let q0 = (v0 * inv).round().clamp(-127.0, 127.0) as i8;
+        let q1 = (v1 * inv).round().clamp(-127.0, 127.0) as i8;
+        let p0 = u32::from(q0 as u8);
+        let n0 = u32::from((-q0) as u8);
+        let p1 = u32::from(q1 as u8);
+        let n1 = u32::from((-q1) as u8);
+        out.push(p0 | (n0 << 8) | (p1 << 16) | (n1 << 24));
+    }
+    (out, lut_i8_scale)
 }
 
 pub struct Plt1Layer {
@@ -57,12 +90,14 @@ const MOE_MAX_ASSIGNS: usize = 256;
 struct Plt1KernelSet {
     b1_plain: CudaFunction,
     b1_swiglu: CudaFunction,
+    b1_prepacked: CudaFunction,
     k8_plain: CudaFunction,
     k8_swiglu: CudaFunction,
     k16_plain: CudaFunction,
     k16_swiglu: CudaFunction,
     moe_b1_plain: CudaFunction,
     moe_b1_swiglu: CudaFunction,
+    moe_b1_prepacked: CudaFunction,
     moe_plain: CudaFunction,
     moe_swiglu: CudaFunction,
     prep_input: CudaFunction,
@@ -71,6 +106,13 @@ struct Plt1KernelSet {
     prefill_mma64: CudaFunction,
     moe_prefill_gate_up: CudaFunction,
     moe_prefill_down: CudaFunction,
+    prep_input_i8: CudaFunction,
+    prep_input_i8_swiglu: CudaFunction,
+    prefill_imma32: CudaFunction,
+    prefill_imma64: CudaFunction,
+    prefill_imma128: CudaFunction,
+    moe_prefill_imma_gate_up: CudaFunction,
+    moe_prefill_imma_down: CudaFunction,
 }
 
 pub struct Plt1HybRuntime {
@@ -79,14 +121,19 @@ pub struct Plt1HybRuntime {
     pub r1_signs: Option<CudaSlice<f32>>,
     pub folded_rmsnorm: bool,
     stream: Arc<CudaStream>,
+    sm_count: usize,
     r1_enter_fn: CudaFunction,
     r1_exit_fn: CudaFunction,
+    splitk_swiglu_prep_b1_fn: CudaFunction,
     moe_group_fn: CudaFunction,
     splitk_reduce_fn: CudaFunction,
     /// Scratch buffer for deterministic split-K reduction (`[splits, tokens_or_assigns, total_rows]`).
     splitk_scratch: CudaSlice<f32>,
-    /// Reusable FP16 rotated-input scratch for large-M (`tokens > 16`) prefill projections.
+    /// Reusable FP16 rotated-input scratch for large-M (`tokens > 16`) exact/f32-tiled prefill.
     prefill_xr_f16: CudaSlice<u16>,
+    /// Reusable INT8 rotated-input + per-64-col scale scratch for `int8-prefill` / `int8-fast`.
+    prefill_xr_i8: CudaSlice<i8>,
+    prefill_xr_scales: CudaSlice<f32>,
     moe_group_experts: CudaSlice<i32>,
     moe_group_offsets: CudaSlice<i32>,
     moe_group_assigns: CudaSlice<i32>,
@@ -97,6 +144,47 @@ pub struct Plt1HybRuntime {
     /// `(pair_bits, skip_in, skip_out)` -> compiled HYB Q=5 kernels.
     kernels: HashMap<(u8, bool, bool), Plt1KernelSet>,
 }
+
+fn read_u32_slice_le(file: &mut File, dst: &mut [u32]) -> Result<()> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: u32 has size 4, no invalid bit patterns, and `dst` is uniquely borrowed.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len() * 4) };
+        file.read_exact(bytes)?;
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let mut raw = vec![0u8; dst.len() * 4];
+        file.read_exact(&mut raw)?;
+        for (out, chunk) in dst.iter_mut().zip(raw.chunks_exact(4)) {
+            *out = u32::from_le_bytes(chunk.try_into().unwrap());
+        }
+    }
+    Ok(())
+}
+
+fn read_f32_slice_le(file: &mut File, dst: &mut [f32]) -> Result<()> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: f32 has size 4, no invalid bit patterns, and `dst` is uniquely borrowed.
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len() * 4) };
+        file.read_exact(bytes)?;
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let mut raw = vec![0u8; dst.len() * 4];
+        file.read_exact(&mut raw)?;
+        for (out, chunk) in dst.iter_mut().zip(raw.chunks_exact(4)) {
+            *out = f32::from_le_bytes(chunk.try_into().unwrap());
+        }
+    }
+    Ok(())
+}
+
+/// Bounded 8 MiB (`2M * u32`) L3-resident staging buffer reused across all PLT1 HYB uploads.
+const PLT1_STAGING_WORDS: usize = 2 << 20;
 
 impl Plt1HybRuntime {
     pub fn open(
@@ -109,21 +197,42 @@ impl Plt1HybRuntime {
         let mut file = File::open(path)?;
         let index = Plt1Index::read_from(&mut file)?;
 
-        let read_f32_tensor = |file: &mut File, name: &str| -> Result<Option<CudaSlice<f32>>> {
+        let max_hyb_words = index
+            .tensors
+            .iter()
+            .filter(|t| t.codec == Codec::QtipHybQ5)
+            .map(|t| (t.data_size as usize) / 4)
+            .max()
+            .unwrap_or(0);
+        let mut staging = vec![0u32; max_hyb_words.min(PLT1_STAGING_WORDS)];
+        let mut f32_staging: Vec<f32> = Vec::new();
+
+        let read_f32_into = |file: &mut File,
+                             name: &str,
+                             buf: &mut Vec<f32>|
+         -> Result<Option<usize>> {
             let Some(desc) = index.tensors.iter().find(|t| t.name == name) else {
                 return Ok(None);
             };
+            if desc.data_size % 4 != 0 {
+                return Err(Error::Invalid(format!(
+                    "PLT1 F32 tensor {name} data_size {} is not a multiple of 4",
+                    desc.data_size
+                )));
+            }
+            let n = (desc.data_size / 4) as usize;
+            if buf.len() < n {
+                buf.resize(n, 0.0f32);
+            }
             file.seek(SeekFrom::Start(desc.data_offset))?;
-            let mut raw = vec![0u8; desc.data_size as usize];
-            file.read_exact(&mut raw)?;
-            let vals: Vec<f32> = raw
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            Ok(Some(stream.clone_htod(&vals).map_err(cuda_err)?))
+            read_f32_slice_le(file, &mut buf[..n])?;
+            Ok(Some(n))
         };
 
-        let r1_signs = read_f32_tensor(&mut file, "plt1.r1_signs")?;
+        let r1_signs = match read_f32_into(&mut file, "plt1.r1_signs", &mut f32_staging)? {
+            Some(n) => Some(stream.clone_htod(&f32_staging[..n]).map_err(cuda_err)?),
+            None => None,
+        };
         let folded_rmsnorm = (index.header.flags & flags::FOLDED_RMSNORM) != 0;
         let state_bits: u32 = index
             .header
@@ -151,33 +260,71 @@ impl Plt1HybRuntime {
                 .find(|t| t.name == name && t.codec == Codec::QtipHybQ5)
                 .ok_or_else(|| Error::Invalid(format!("missing PLT1 HYB Q=5 tensor {name}")))?
                 .clone();
+            if desc.data_size % 4 != 0 {
+                return Err(Error::Invalid(format!(
+                    "PLT1 HYB tensor {name} data_size {} is not a multiple of 4",
+                    desc.data_size
+                )));
+            }
+            let n_words = (desc.data_size / 4) as usize;
             file.seek(SeekFrom::Start(desc.data_offset))?;
-            let mut raw = vec![0u8; desc.data_size as usize];
-            file.read_exact(&mut raw)?;
-            let words: Vec<u32> = raw
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            let tiles = stream.clone_htod(&words).map_err(cuda_err)?;
+            let mut tiles = unsafe { stream.alloc::<u32>(n_words) }.map_err(cuda_err)?;
+            let mut uploaded = 0usize;
+            while uploaded < n_words {
+                let chunk = (n_words - uploaded).min(staging.len());
+                read_u32_slice_le(file, &mut staging[..chunk])?;
+                stream
+                    .memcpy_htod(
+                        &staging[..chunk],
+                        &mut tiles.slice_mut(uploaded..uploaded + chunk),
+                    )
+                    .map_err(cuda_err)?;
+                uploaded += chunk;
+            }
 
             let lut_entries = 1usize << desc.lut_bits;
             file.seek(SeekFrom::Start(desc.lut_offset))?;
-            let mut lut_raw = vec![0u8; lut_entries * 4];
-            file.read_exact(&mut lut_raw)?;
-            let lut_words: Vec<u32> = lut_raw
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            let lut = stream.clone_htod(&lut_words).map_err(cuda_err)?;
+            let mut lut_stack = [0u32; 64];
+            let mut lut_heap = Vec::new();
+            let lut_words: &[u32] = if lut_entries <= lut_stack.len() {
+                read_u32_slice_le(file, &mut lut_stack[..lut_entries])?;
+                &lut_stack[..lut_entries]
+            } else {
+                lut_heap.resize(lut_entries, 0u32);
+                read_u32_slice_le(file, &mut lut_heap)?;
+                &lut_heap
+            };
+            let (lut_i8_words, lut_i8_scale) = pack_lut_i8(lut_words);
+            let lut = stream.clone_htod(lut_words).map_err(cuda_err)?;
+            let lut_i8 = stream.clone_htod(&lut_i8_words).map_err(cuda_err)?;
+            let i8_scale = desc.scale * lut_i8_scale;
 
             let signs_name = format!("{name}.signs");
-            let signs = match read_f32_tensor(file, &signs_name)? {
-                Some(s) => s,
-                None => stream
-                    .clone_htod(&vec![1.0f32; (desc.rows + desc.cols) as usize])
-                    .map_err(cuda_err)?,
+            let signs = match read_f32_into(file, &signs_name, &mut f32_staging)? {
+                Some(n) => stream.clone_htod(&f32_staging[..n]).map_err(cuda_err)?,
+                None => {
+                    let total_signs = (desc.rows + desc.cols) as usize;
+                    if f32_staging.len() < total_signs {
+                        f32_staging.resize(total_signs, 1.0f32);
+                    }
+                    f32_staging[..total_signs].fill(1.0f32);
+                    stream
+                        .clone_htod(&f32_staging[..total_signs])
+                        .map_err(cuda_err)?
+                }
             };
-            let scales = read_f32_tensor(file, &format!("{name}.scales"))?;
+            let (scales, scales_i8) =
+                match read_f32_into(file, &format!("{name}.scales"), &mut f32_staging)? {
+                    Some(n) => {
+                        let d_scales = stream.clone_htod(&f32_staging[..n]).map_err(cuda_err)?;
+                        for v in &mut f32_staging[..n] {
+                            *v *= lut_i8_scale;
+                        }
+                        let d_scales_i8 = stream.clone_htod(&f32_staging[..n]).map_err(cuda_err)?;
+                        (Some(d_scales), Some(d_scales_i8))
+                    }
+                    None => (None, None),
+                };
 
             let skip_in = (desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
             let skip_out = (desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
@@ -189,8 +336,11 @@ impl Plt1HybRuntime {
                 desc,
                 tiles,
                 lut,
+                lut_i8,
+                i8_scale,
                 signs,
                 scales,
+                scales_i8,
             })
         };
 
@@ -226,9 +376,47 @@ impl Plt1HybRuntime {
             });
         }
 
+        drop(load_hyb);
+        drop(staging);
+        drop(f32_staging);
+
+        let sm_count = ctx
+            .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+            .map(|n| (n as usize).max(1))
+            .unwrap_or(170);
         let arch_flag = format!("--gpu-architecture=compute_{}{}", compute_cap.0, compute_cap.1);
         let mut kernels = HashMap::new();
         let mut r1_fns = None;
+        struct SharedR1Kernels {
+            r1_enter: CudaFunction,
+            r1_exit: CudaFunction,
+            splitk_swiglu_prep_b1: CudaFunction,
+            moe_group: CudaFunction,
+            splitk_reduce: CudaFunction,
+        }
+        struct ExtraKernels {
+            b1_plain: CudaFunction,
+            b1_swiglu: CudaFunction,
+            b1_prepacked: CudaFunction,
+            moe_b1_plain: CudaFunction,
+            moe_b1_swiglu: CudaFunction,
+            moe_b1_prepacked: CudaFunction,
+            moe_plain: CudaFunction,
+            moe_swiglu: CudaFunction,
+            prep_input: CudaFunction,
+            prep_input_swiglu: CudaFunction,
+            prefill_mma32: CudaFunction,
+            prefill_mma64: CudaFunction,
+            moe_prefill_gate_up: CudaFunction,
+            moe_prefill_down: CudaFunction,
+            prep_input_i8: CudaFunction,
+            prep_input_i8_swiglu: CudaFunction,
+            prefill_imma32: CudaFunction,
+            prefill_imma64: CudaFunction,
+            prefill_imma128: CudaFunction,
+            moe_prefill_imma_gate_up: CudaFunction,
+            moe_prefill_imma_down: CudaFunction,
+        }
         for (pair_bits, skip_in, skip_out) in kernel_keys {
             let compile_max_k = |max_k: u32,
                                  want_r1: bool,
@@ -236,21 +424,8 @@ impl Plt1HybRuntime {
              -> Result<(
                 CudaFunction,
                 CudaFunction,
-                Option<(CudaFunction, CudaFunction, CudaFunction, CudaFunction)>,
-                Option<(
-                    CudaFunction,
-                    CudaFunction,
-                    CudaFunction,
-                    CudaFunction,
-                    CudaFunction,
-                    CudaFunction,
-                    CudaFunction,
-                    CudaFunction,
-                    CudaFunction,
-                    CudaFunction,
-                    CudaFunction,
-                    CudaFunction,
-                )>,
+                Option<SharedR1Kernels>,
+                Option<ExtraKernels>,
             )> {
                 let src = format!(
                     "#define HYB_L {state_bits}\n#define HYB_B {pair_bits}\n#define HYB_Q 5\n#define HYB_UNROLL 4\n\
@@ -270,52 +445,82 @@ impl Plt1HybRuntime {
                 )?;
                 let module = ctx.load_module(ptx).map_err(cuda_err)?;
                 let r1 = if want_r1 {
-                    Some((
-                        module.load_function("hyb_r1_enter").map_err(cuda_err)?,
-                        module.load_function("hyb_r1_exit").map_err(cuda_err)?,
-                        module
+                    Some(SharedR1Kernels {
+                        r1_enter: module.load_function("hyb_r1_enter").map_err(cuda_err)?,
+                        r1_exit: module.load_function("hyb_r1_exit").map_err(cuda_err)?,
+                        splitk_swiglu_prep_b1: module
+                            .load_function("hyb_splitk_swiglu_prep_b1")
+                            .map_err(cuda_err)?,
+                        moe_group: module
                             .load_function("hyb_moe_group_assignments")
                             .map_err(cuda_err)?,
-                        module
+                        splitk_reduce: module
                             .load_function("hyb_splitk_reduce_multi")
                             .map_err(cuda_err)?,
-                    ))
+                    })
                 } else {
                     None
                 };
                 let extra = if want_extra {
-                    Some((
-                        module.load_function("hyb_b1_multi").map_err(cuda_err)?,
-                        module
+                    Some(ExtraKernels {
+                        b1_plain: module.load_function("hyb_b1_multi").map_err(cuda_err)?,
+                        b1_swiglu: module
                             .load_function("hyb_b1_multi_swiglu")
                             .map_err(cuda_err)?,
-                        module.load_function("hyb_moe_b1").map_err(cuda_err)?,
-                        module
+                        b1_prepacked: module
+                            .load_function("hyb_b1_prepacked")
+                            .map_err(cuda_err)?,
+                        moe_b1_plain: module.load_function("hyb_moe_b1").map_err(cuda_err)?,
+                        moe_b1_swiglu: module
                             .load_function("hyb_moe_b1_swiglu")
                             .map_err(cuda_err)?,
-                        module.load_function("hyb_moe_small_k").map_err(cuda_err)?,
-                        module
+                        moe_b1_prepacked: module
+                            .load_function("hyb_moe_b1_prepacked")
+                            .map_err(cuda_err)?,
+                        moe_plain: module.load_function("hyb_moe_small_k").map_err(cuda_err)?,
+                        moe_swiglu: module
                             .load_function("hyb_moe_small_k_swiglu")
                             .map_err(cuda_err)?,
-                        module
+                        prep_input: module
                             .load_function("hyb_prep_input_f16")
                             .map_err(cuda_err)?,
-                        module
+                        prep_input_swiglu: module
                             .load_function("hyb_prep_input_f16_swiglu")
                             .map_err(cuda_err)?,
-                        module
+                        prefill_mma32: module
                             .load_function("hyb_matmul_mma32_multi")
                             .map_err(cuda_err)?,
-                        module
+                        prefill_mma64: module
                             .load_function("hyb_matmul_mma64_multi")
                             .map_err(cuda_err)?,
-                        module
+                        moe_prefill_gate_up: module
                             .load_function("hyb_moe_mma32_gate_up")
                             .map_err(cuda_err)?,
-                        module
+                        moe_prefill_down: module
                             .load_function("hyb_moe_mma32_down")
                             .map_err(cuda_err)?,
-                    ))
+                        prep_input_i8: module
+                            .load_function("hyb_prep_input_i8")
+                            .map_err(cuda_err)?,
+                        prep_input_i8_swiglu: module
+                            .load_function("hyb_prep_input_i8_swiglu")
+                            .map_err(cuda_err)?,
+                        prefill_imma32: module
+                            .load_function("hyb_matmul_imma32_multi")
+                            .map_err(cuda_err)?,
+                        prefill_imma64: module
+                            .load_function("hyb_matmul_imma64_multi")
+                            .map_err(cuda_err)?,
+                        prefill_imma128: module
+                            .load_function("hyb_matmul_imma128_multi")
+                            .map_err(cuda_err)?,
+                        moe_prefill_imma_gate_up: module
+                            .load_function("hyb_moe_imma32_gate_up")
+                            .map_err(cuda_err)?,
+                        moe_prefill_imma_down: module
+                            .load_function("hyb_moe_imma32_down")
+                            .map_err(cuda_err)?,
+                    })
                 } else {
                     None
                 };
@@ -332,45 +537,46 @@ impl Plt1HybRuntime {
             if r1_fns.is_none() {
                 r1_fns = r1;
             }
-            let (
-                b1_plain,
-                b1_swiglu,
-                moe_b1_plain,
-                moe_b1_swiglu,
-                moe_plain,
-                moe_swiglu,
-                prep_input,
-                prep_input_swiglu,
-                prefill_mma32,
-                prefill_mma64,
-                moe_prefill_gate_up,
-                moe_prefill_down,
-            ) = extra.unwrap();
+            let extra = extra.unwrap();
             let (k16_plain, k16_swiglu, _, _) = compile_max_k(16, false, false)?;
             kernels.insert(
                 (pair_bits, skip_in, skip_out),
                 Plt1KernelSet {
-                    b1_plain,
-                    b1_swiglu,
+                    b1_plain: extra.b1_plain,
+                    b1_swiglu: extra.b1_swiglu,
+                    b1_prepacked: extra.b1_prepacked,
                     k8_plain,
                     k8_swiglu,
                     k16_plain,
                     k16_swiglu,
-                    moe_b1_plain,
-                    moe_b1_swiglu,
-                    moe_plain,
-                    moe_swiglu,
-                    prep_input,
-                    prep_input_swiglu,
-                    prefill_mma32,
-                    prefill_mma64,
-                    moe_prefill_gate_up,
-                    moe_prefill_down,
+                    moe_b1_plain: extra.moe_b1_plain,
+                    moe_b1_swiglu: extra.moe_b1_swiglu,
+                    moe_b1_prepacked: extra.moe_b1_prepacked,
+                    moe_plain: extra.moe_plain,
+                    moe_swiglu: extra.moe_swiglu,
+                    prep_input: extra.prep_input,
+                    prep_input_swiglu: extra.prep_input_swiglu,
+                    prefill_mma32: extra.prefill_mma32,
+                    prefill_mma64: extra.prefill_mma64,
+                    moe_prefill_gate_up: extra.moe_prefill_gate_up,
+                    moe_prefill_down: extra.moe_prefill_down,
+                    prep_input_i8: extra.prep_input_i8,
+                    prep_input_i8_swiglu: extra.prep_input_i8_swiglu,
+                    prefill_imma32: extra.prefill_imma32,
+                    prefill_imma64: extra.prefill_imma64,
+                    prefill_imma128: extra.prefill_imma128,
+                    moe_prefill_imma_gate_up: extra.moe_prefill_imma_gate_up,
+                    moe_prefill_imma_down: extra.moe_prefill_imma_down,
                 },
             );
         }
-        let (r1_enter_fn, r1_exit_fn, moe_group_fn, splitk_reduce_fn) =
+        let shared_r1 =
             r1_fns.ok_or_else(|| Error::Invalid("PLT1 file contained no HYB layers".into()))?;
+        let r1_enter_fn = shared_r1.r1_enter;
+        let r1_exit_fn = shared_r1.r1_exit;
+        let splitk_swiglu_prep_b1_fn = shared_r1.splitk_swiglu_prep_b1;
+        let moe_group_fn = shared_r1.moe_group;
+        let splitk_reduce_fn = shared_r1.splitk_reduce;
         let compute_splits = |denom: usize, total_chunks: usize| -> usize {
             let s = (510usize / denom.max(1)).clamp(1, total_chunks);
             let cps = total_chunks.div_ceil(s);
@@ -424,6 +630,8 @@ impl Plt1HybRuntime {
             .alloc_zeros::<f32>(max_scratch_elems)
             .map_err(cuda_err)?;
         let prefill_xr_f16 = stream.alloc_zeros::<u16>(1).map_err(cuda_err)?;
+        let prefill_xr_i8 = stream.alloc_zeros::<i8>(1).map_err(cuda_err)?;
+        let prefill_xr_scales = stream.alloc_zeros::<f32>(1).map_err(cuda_err)?;
         let moe_group_experts = stream.alloc_zeros::<i32>(MOE_MAX_ASSIGNS).map_err(cuda_err)?;
         let moe_group_offsets = stream
             .alloc_zeros::<i32>(MOE_MAX_ASSIGNS + 1)
@@ -437,12 +645,16 @@ impl Plt1HybRuntime {
             r1_signs,
             folded_rmsnorm,
             stream,
+            sm_count,
             r1_enter_fn,
             r1_exit_fn,
+            splitk_swiglu_prep_b1_fn,
             moe_group_fn,
             splitk_reduce_fn,
             splitk_scratch,
             prefill_xr_f16,
+            prefill_xr_i8,
+            prefill_xr_scales,
             moe_group_experts,
             moe_group_offsets,
             moe_group_assigns,
@@ -652,6 +864,488 @@ impl Plt1HybRuntime {
                 tokens,
                 splits,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Runs dense B=1 `Gate + Up` + `SwiGLU + Down RHT + f16x2` + `Down` + `splitk_reduce`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_dense_mlp_b1(
+        &self,
+        gate: &Plt1GpuTensor,
+        up: &Plt1GpuTensor,
+        down: &Plt1GpuTensor,
+        x: &CudaSlice<f32>,
+        xr_or_gate: &mut CudaSlice<f32>,
+        y_up: &mut CudaSlice<f32>,
+        y_down: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        let gu_skip_in = (gate.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
+        let gu_skip_out = (gate.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
+        let gu_kset = &self.kernels[&(gate.desc.pair_bits, gu_skip_in, gu_skip_out)];
+        let r0 = gate.desc.rows as usize;
+        let r1 = up.desc.rows as usize;
+        let gu_cols = gate.desc.cols as usize;
+        let rb0 = (r0 / 256) as i32;
+        let rb1 = (r1 / 256) as i32;
+        let gu_total_rb = r0 / 256 + r1 / 256;
+        let gu_total_chunks = gu_cols / 256;
+        let gu_splits = (510usize / gu_total_rb).clamp(1, gu_total_chunks);
+        let gu_cps = gu_total_chunks.div_ceil(gu_splits);
+        let gu_splits = gu_total_chunks.div_ceil(gu_cps);
+        if gu_splits <= 1 {
+            self.run_multi(&[(gate, xr_or_gate), (up, y_up)], x, None, 1, &[], false)?;
+            return self.run_multi(&[(down, y_down)], xr_or_gate, Some(y_up), 1, &[], false);
+        }
+
+        let t0 = gate.tiles.device_ptr(&self.stream).0;
+        let t1 = up.tiles.device_ptr(&self.stream).0;
+        let l0 = gate.lut.device_ptr(&self.stream).0;
+        let l1 = up.lut.device_ptr(&self.stream).0;
+        let s0_ptr = gate.signs.device_ptr(&self.stream).0;
+        let s1_ptr = up.signs.device_ptr(&self.stream).0;
+        let c0_ptr = s0_ptr + (r0 * std::mem::size_of::<f32>()) as u64;
+        let c1_ptr = s1_ptr + (r1 * std::mem::size_of::<f32>()) as u64;
+        let y0 = xr_or_gate.device_ptr(&self.stream).0;
+        let y1 = y_up.device_ptr(&self.stream).0;
+        let zero_u64 = 0u64;
+        let zero_f = 0.0f32;
+        let zero_i = 0i32;
+        let r0_i = r0 as i32;
+        let r1_i = r1 as i32;
+        let x_ptr = x.device_ptr(&self.stream).0;
+        let gu_cols_i = gu_cols as i32;
+        let gu_cps_i = gu_cps as i32;
+        let partials_ptr = self.splitk_scratch.device_ptr(&self.stream).0;
+        {
+            let mut b = self.stream.launch_builder(&gu_kset.b1_plain);
+            b.arg(&t0)
+                .arg(&t1)
+                .arg(&zero_u64)
+                .arg(&l0)
+                .arg(&l1)
+                .arg(&zero_u64)
+                .arg(&c0_ptr)
+                .arg(&c1_ptr)
+                .arg(&zero_u64)
+                .arg(&s0_ptr)
+                .arg(&s1_ptr)
+                .arg(&zero_u64)
+                .arg(&y0)
+                .arg(&y1)
+                .arg(&zero_u64)
+                .arg(&gate.desc.scale)
+                .arg(&up.desc.scale)
+                .arg(&zero_f)
+                .arg(&r0_i)
+                .arg(&r1_i)
+                .arg(&zero_i)
+                .arg(&rb0)
+                .arg(&rb1)
+                .arg(&x_ptr)
+                .arg(&zero_u64)
+                .arg(&gu_cols_i)
+                .arg(&gu_cps_i)
+                .arg(&partials_ptr);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (gu_total_rb as u32, gu_splits as u32, 1),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+
+        let d_rows = down.desc.rows as usize;
+        let d_cols = down.desc.cols as usize;
+        let d_skip_in = (down.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
+        let d_skip_out = (down.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
+        let d_col_signs =
+            down.signs.device_ptr(&self.stream).0 + (d_rows * std::mem::size_of::<f32>()) as u64;
+        let d_cols_i = d_cols as i32;
+        let one_i = 1i32;
+        let gu_splits_i = gu_splits as i32;
+        let d_skip_in_i = i32::from(d_skip_in);
+        {
+            let mut pb = self.stream.launch_builder(&self.splitk_swiglu_prep_b1_fn);
+            pb.arg(&partials_ptr)
+                .arg(&d_col_signs)
+                .arg(&y0)
+                .arg(&d_cols_i)
+                .arg(&one_i)
+                .arg(&gu_splits_i)
+                .arg(&d_skip_in_i);
+            unsafe {
+                pb.launch(LaunchConfig {
+                    grid_dim: ((d_cols / 256) as u32, 1, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+
+        let d_kset = &self.kernels[&(down.desc.pair_bits, d_skip_in, d_skip_out)];
+        let d_total_rb = d_rows / 256;
+        let d_total_chunks = d_cols / 256;
+        let d_splits = (510usize / d_total_rb).clamp(1, d_total_chunks);
+        let d_cps = d_total_chunks.div_ceil(d_splits);
+        let d_splits = d_total_chunks.div_ceil(d_cps);
+        let dt0 = down.tiles.device_ptr(&self.stream).0;
+        let dl0 = down.lut.device_ptr(&self.stream).0;
+        let dr0 = down.signs.device_ptr(&self.stream).0;
+        let dy0 = y_down.device_ptr(&self.stream).0;
+        let d_rows_i = d_rows as i32;
+        let d_cps_i = d_cps as i32;
+        let d_partials_ptr = if d_splits > 1 { partials_ptr } else { 0u64 };
+        {
+            let mut db = self.stream.launch_builder(&d_kset.b1_prepacked);
+            db.arg(&dt0)
+                .arg(&dl0)
+                .arg(&dr0)
+                .arg(&dy0)
+                .arg(&down.desc.scale)
+                .arg(&d_rows_i)
+                .arg(&y0)
+                .arg(&d_cols_i)
+                .arg(&d_cps_i)
+                .arg(&d_partials_ptr);
+            unsafe {
+                db.launch(LaunchConfig {
+                    grid_dim: (d_total_rb as u32, d_splits as u32, 1),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+        if d_splits > 1 {
+            self.launch_splitk_reduce(d_partials_ptr, dy0, 0, 0, d_rows_i, 0, 0, 1, d_splits)?;
+        }
+        Ok(())
+    }
+
+    /// Launches B=1 QKV projection (`hyb_b1_multi`) and returns `Some((partials_ptr, splits))`
+    /// without launching `hyb_splitk_reduce_multi` when `splits > 1`, so the caller can fuse
+    /// the split-K reduction into `rotary_splitk_factored_cache_kv_decode` / `qkv_splitk_head_norm_rope_cache_decode`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_qkv_b1_partials(
+        &self,
+        q: &Plt1GpuTensor,
+        k: &Plt1GpuTensor,
+        v: &Plt1GpuTensor,
+        yq: &mut CudaSlice<f32>,
+        yk: &mut CudaSlice<f32>,
+        yv: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+    ) -> Result<Option<(u64, i32)>> {
+        let skip_in = (q.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
+        let skip_out = (q.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
+        let kset = &self.kernels[&(q.desc.pair_bits, skip_in, skip_out)];
+
+        let cols = q.desc.cols as usize;
+        let mut tiles = [0u64; 3];
+        let mut luts = [0u64; 3];
+        let mut col_signs = [0u64; 3];
+        let mut row_signs = [0u64; 3];
+        let ys = [
+            yq.device_ptr(&self.stream).0,
+            yk.device_ptr(&self.stream).0,
+            yv.device_ptr(&self.stream).0,
+        ];
+        let mut scales = [0.0f32; 3];
+        let mut rows_arr = [0i32; 3];
+        let mut rbs = [0usize; 3];
+        let mut total_rb = 0usize;
+
+        for (i, t) in [q, k, v].iter().enumerate() {
+            let r = t.desc.rows as usize;
+            tiles[i] = t.tiles.device_ptr(&self.stream).0;
+            luts[i] = t.lut.device_ptr(&self.stream).0;
+            let s_ptr = t.signs.device_ptr(&self.stream).0;
+            row_signs[i] = s_ptr;
+            col_signs[i] = s_ptr + (r * std::mem::size_of::<f32>()) as u64;
+            scales[i] = t.desc.scale;
+            rows_arr[i] = r as i32;
+            rbs[i] = r / 256;
+            total_rb += rbs[i];
+        }
+
+        let rb0 = rbs[0] as i32;
+        let rb1 = rbs[1] as i32;
+        let total_chunks = cols / 256;
+        let splits = (510usize / total_rb).clamp(1, total_chunks);
+        let cps = total_chunks.div_ceil(splits);
+        let splits = total_chunks.div_ceil(cps);
+
+        let x_ptr = x.device_ptr(&self.stream).0;
+        let x_up_ptr = 0u64;
+        let partials_ptr = if splits > 1 {
+            self.splitk_scratch.device_ptr(&self.stream).0
+        } else {
+            0u64
+        };
+        let (cols_i, cps_i) = (cols as i32, cps as i32);
+        let mut b = self.stream.launch_builder(&kset.b1_plain);
+        for g in [&tiles, &luts, &col_signs, &row_signs, &ys] {
+            b.arg(&g[0]).arg(&g[1]).arg(&g[2]);
+        }
+        b.arg(&scales[0]).arg(&scales[1]).arg(&scales[2]);
+        b.arg(&rows_arr[0]).arg(&rows_arr[1]).arg(&rows_arr[2]);
+        b.arg(&rb0).arg(&rb1).arg(&x_ptr).arg(&x_up_ptr);
+        b.arg(&cols_i).arg(&cps_i).arg(&partials_ptr);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (total_rb as u32, splits as u32, 1),
+                block_dim: (512, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(cuda_err)?;
+        if splits > 1 {
+            Ok(Some((partials_ptr, splits as i32)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    ///Device pointer to `o`'s column sign vector (`signs[rows..rows+cols]`) and `SKIP_IN_RHT` flag.
+    pub fn o_col_signs_ptr_and_skip(&self, o: &Plt1GpuTensor) -> (u64, i32) {
+        let r = o.desc.rows as usize;
+        let ptr = o.signs.device_ptr(&self.stream).0 + (r * std::mem::size_of::<f32>()) as u64;
+        let skip = i32::from((o.desc.flags & tensor_flags::SKIP_IN_RHT) != 0);
+        (ptr, skip)
+    }
+
+    /// Runs B=1 `O` projection using prepacked `f16x2` rotated input produced by
+    /// `attention_combine_rows_o_prep_decode` (`0` redundant FWHT across `O` row-blocks!).
+    pub fn run_o_b1_prepacked(
+        &self,
+        o: &Plt1GpuTensor,
+        y_out: &mut CudaSlice<f32>,
+        xr_h2: &CudaSlice<f32>,
+    ) -> Result<()> {
+        let skip_in = (o.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
+        let skip_out = (o.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
+        let kset = &self.kernels[&(o.desc.pair_bits, skip_in, skip_out)];
+        let rows = o.desc.rows as usize;
+        let cols = o.desc.cols as usize;
+        let total_rb = rows / 256;
+        let total_chunks = cols / 256;
+        let splits = (510usize / total_rb).clamp(1, total_chunks);
+        let cps = total_chunks.div_ceil(splits);
+        let splits = total_chunks.div_ceil(cps);
+
+        let t0 = o.tiles.device_ptr(&self.stream).0;
+        let l0 = o.lut.device_ptr(&self.stream).0;
+        let r0 = o.signs.device_ptr(&self.stream).0;
+        let dy0 = y_out.device_ptr(&self.stream).0;
+        let xr_ptr = xr_h2.device_ptr(&self.stream).0;
+        let partials_ptr = if splits > 1 {
+            self.splitk_scratch.device_ptr(&self.stream).0
+        } else {
+            0u64
+        };
+        let (rows_i, cols_i, cps_i) = (rows as i32, cols as i32, cps as i32);
+        {
+            let mut db = self.stream.launch_builder(&kset.b1_prepacked);
+            db.arg(&t0)
+                .arg(&l0)
+                .arg(&r0)
+                .arg(&dy0)
+                .arg(&o.desc.scale)
+                .arg(&rows_i)
+                .arg(&xr_ptr)
+                .arg(&cols_i)
+                .arg(&cps_i)
+                .arg(&partials_ptr);
+            unsafe {
+                db.launch(LaunchConfig {
+                    grid_dim: (total_rb as u32, splits as u32, 1),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+        if splits > 1 {
+            self.launch_splitk_reduce(partials_ptr, dy0, 0, 0, rows_i, 0, 0, 1, splits)?;
+        }
+        Ok(())
+    }
+
+    /// Runs MoE B=1 `Gate + Up` + `SwiGLU + Down RHT + f16x2` + `MoE Down` (3 CTAs/SM) + `splitk_reduce`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_moe_mlp_b1(
+        &self,
+        gate: &Plt1GpuTensor,
+        up: &Plt1GpuTensor,
+        down: &Plt1GpuTensor,
+        x: &CudaSlice<f32>,
+        ids: &CudaSlice<i32>,
+        xr_or_gate: &mut CudaSlice<f32>,
+        y_up: &mut CudaSlice<f32>,
+        y_down: &mut CudaSlice<f32>,
+        used: usize,
+    ) -> Result<()> {
+        let gu_skip_in = (gate.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
+        let gu_skip_out = (gate.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
+        let gu_kset = &self.kernels[&(gate.desc.pair_bits, gu_skip_in, gu_skip_out)];
+        let r0 = gate.desc.rows as usize;
+        let r1 = up.desc.rows as usize;
+        let gu_cols = gate.desc.cols as usize;
+        let rb0 = (r0 / 256) as i32;
+        let gu_total_rb = r0 / 256 + r1 / 256;
+        let gu_total_chunks = gu_cols / 256;
+        let gu_splits = (510usize / (gu_total_rb * used).max(1)).clamp(1, gu_total_chunks);
+        let gu_cps = gu_total_chunks.div_ceil(gu_splits);
+        let gu_splits = gu_total_chunks.div_ceil(gu_cps);
+        if gu_splits <= 1 {
+            self.run_moe_gate_up(gate, up, x, ids, xr_or_gate, y_up, 1, used)?;
+            return self.run_moe_down(down, xr_or_gate, y_up, ids, y_down, 1, used);
+        }
+
+        let ids_ptr = ids.device_ptr(&self.stream).0;
+        let y0 = xr_or_gate.device_ptr(&self.stream).0;
+        let y1 = y_up.device_ptr(&self.stream).0;
+        let partials_ptr = self.splitk_scratch.device_ptr(&self.stream).0;
+        let t0 = gate.tiles.device_ptr(&self.stream).0;
+        let t1 = up.tiles.device_ptr(&self.stream).0;
+        let l0 = gate.lut.device_ptr(&self.stream).0;
+        let l1 = up.lut.device_ptr(&self.stream).0;
+        let sc0 = gate
+            .scales
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("MoE gate missing .scales".into()))?
+            .device_ptr(&self.stream)
+            .0;
+        let sc1 = up
+            .scales
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("MoE up missing .scales".into()))?
+            .device_ptr(&self.stream)
+            .0;
+        let s0 = gate.signs.device_ptr(&self.stream).0;
+        let s1 = up.signs.device_ptr(&self.stream).0;
+        let c0 = s0 + (r0 * std::mem::size_of::<f32>()) as u64;
+        let c1 = s1 + (r1 * std::mem::size_of::<f32>()) as u64;
+        let x_ptr = x.device_ptr(&self.stream).0;
+        let (rows0_i, rows1_i, gu_cols_i, used_i, gu_cps_i, gu_splits_i) = (
+            r0 as i32,
+            r1 as i32,
+            gu_cols as i32,
+            used as i32,
+            gu_cps as i32,
+            gu_splits as i32,
+        );
+        {
+            let mut b = self.stream.launch_builder(&gu_kset.moe_b1_plain);
+            b.arg(&t0)
+                .arg(&t1)
+                .arg(&l0)
+                .arg(&l1)
+                .arg(&sc0)
+                .arg(&sc1)
+                .arg(&c0)
+                .arg(&c1)
+                .arg(&s0)
+                .arg(&s1)
+                .arg(&y0)
+                .arg(&y1)
+                .arg(&rows0_i)
+                .arg(&rows1_i)
+                .arg(&rb0)
+                .arg(&x_ptr)
+                .arg(&ids_ptr)
+                .arg(&gu_cols_i)
+                .arg(&used_i)
+                .arg(&gu_cps_i)
+                .arg(&gu_splits_i)
+                .arg(&partials_ptr);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (gu_total_rb as u32, used as u32, gu_splits as u32),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+
+        let d_rows = down.desc.rows as usize;
+        let d_cols = down.desc.cols as usize;
+        let d_skip_in = (down.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
+        let d_skip_out = (down.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
+        let d_col_signs =
+            down.signs.device_ptr(&self.stream).0 + (d_rows * std::mem::size_of::<f32>()) as u64;
+        let d_cols_i = d_cols as i32;
+        let d_skip_in_i = i32::from(d_skip_in);
+        {
+            let mut pb = self.stream.launch_builder(&self.splitk_swiglu_prep_b1_fn);
+            pb.arg(&partials_ptr)
+                .arg(&d_col_signs)
+                .arg(&y0)
+                .arg(&d_cols_i)
+                .arg(&used_i)
+                .arg(&gu_splits_i)
+                .arg(&d_skip_in_i);
+            unsafe {
+                pb.launch(LaunchConfig {
+                    grid_dim: ((d_cols / 256) as u32, used as u32, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+
+        let d_kset = &self.kernels[&(down.desc.pair_bits, d_skip_in, d_skip_out)];
+        let d_total_rb = d_rows / 256;
+        let d_total_chunks = d_cols / 256;
+        let d_splits = (510usize / (d_total_rb * used).max(1)).clamp(1, d_total_chunks);
+        let d_cps = d_total_chunks.div_ceil(d_splits);
+        let d_splits = d_total_chunks.div_ceil(d_cps);
+        let dt0 = down.tiles.device_ptr(&self.stream).0;
+        let dl0 = down.lut.device_ptr(&self.stream).0;
+        let dsc0 = down
+            .scales
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("MoE down missing .scales".into()))?
+            .device_ptr(&self.stream)
+            .0;
+        let dr0 = down.signs.device_ptr(&self.stream).0;
+        let dy0 = y_down.device_ptr(&self.stream).0;
+        let d_rows_i = d_rows as i32;
+        let d_cps_i = d_cps as i32;
+        let d_splits_i = d_splits as i32;
+        let d_partials_ptr = if d_splits > 1 { partials_ptr } else { 0u64 };
+        {
+            let mut db = self.stream.launch_builder(&d_kset.moe_b1_prepacked);
+            db.arg(&dt0)
+                .arg(&dl0)
+                .arg(&dsc0)
+                .arg(&dr0)
+                .arg(&dy0)
+                .arg(&d_rows_i)
+                .arg(&y0)
+                .arg(&ids_ptr)
+                .arg(&d_cols_i)
+                .arg(&used_i)
+                .arg(&d_cps_i)
+                .arg(&d_splits_i)
+                .arg(&d_partials_ptr);
+            unsafe {
+                db.launch(LaunchConfig {
+                    grid_dim: (d_total_rb as u32, used as u32, d_splits as u32),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+        if d_splits > 1 {
+            self.launch_splitk_reduce(d_partials_ptr, dy0, 0, 0, d_rows_i, 0, 0, used, d_splits)?;
         }
         Ok(())
     }
@@ -965,22 +1659,41 @@ impl Plt1HybRuntime {
         Ok(self.prefill_xr_f16.device_ptr(&self.stream).0)
     }
 
-    /// Runs 1..=3 HYB Q=5 dense projections for large-M prefill (`tokens > 16`)
-    /// using direct in-register HYB LUT decode into `mma.m16n8k16` with fused
-    /// output FWHT (zero partial_output scratch, zero weight SMEM).
+    fn ensure_prefill_xr_i8(&mut self, elements: usize, scale_elements: usize) -> Result<(u64, u64)> {
+        if self.prefill_xr_i8.len() < elements {
+            self.prefill_xr_i8 = self
+                .stream
+                .alloc_zeros::<i8>(elements)
+                .map_err(cuda_err)?;
+        }
+        if self.prefill_xr_scales.len() < scale_elements {
+            self.prefill_xr_scales = self
+                .stream
+                .alloc_zeros::<f32>(scale_elements)
+                .map_err(cuda_err)?;
+        }
+        Ok((
+            self.prefill_xr_i8.device_ptr(&self.stream).0,
+            self.prefill_xr_scales.device_ptr(&self.stream).0,
+        ))
+    }
+
+    /// Runs 1..=3 HYB Q=5 dense projections for large-M prefill (`tokens > 16`).
+    /// Uses unthrottled `mma.m16n8k32.s32.s8.s8.s32` (`BN = 32 / 64 / 128`) when `use_imma`
+    /// is enabled (`int8-prefill` / `int8-fast`), or exact FP16 `mma.m16n8k16` otherwise.
     pub fn run_dense_prefill_multi(
         &mut self,
         matrices: &[(&Plt1GpuTensor, &mut CudaSlice<f32>)],
         x: &CudaSlice<f32>,
         x_up: Option<&CudaSlice<f32>>,
         tokens: usize,
+        use_imma: bool,
     ) -> Result<()> {
         let first = matrices[0].0;
         let cols = first.desc.cols as usize;
         let skip_in = (first.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
         let skip_out = (first.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
-        let xr_ptr = self.ensure_prefill_xr(tokens * cols)?;
-        let kset = &self.kernels[&(first.desc.pair_bits, skip_in, skip_out)];
+        let sm_count = self.sm_count;
 
         let mut tiles = [0u64; 3];
         let mut luts = [0u64; 3];
@@ -994,10 +1707,14 @@ impl Plt1HybRuntime {
         for (i, (t, y)) in matrices.iter().enumerate() {
             let r = t.desc.rows as usize;
             tiles[i] = t.tiles.device_ptr(&self.stream).0;
-            luts[i] = t.lut.device_ptr(&self.stream).0;
+            luts[i] = if use_imma {
+                t.lut_i8.device_ptr(&self.stream).0
+            } else {
+                t.lut.device_ptr(&self.stream).0
+            };
             row_signs[i] = t.signs.device_ptr(&self.stream).0;
             ys[i] = y.device_ptr(&self.stream).0;
-            scales[i] = t.desc.scale;
+            scales[i] = if use_imma { t.i8_scale } else { t.desc.scale };
             rows_arr[i] = r as i32;
             rbs[i] = r / 256;
             total_rb += rbs[i];
@@ -1007,9 +1724,86 @@ impl Plt1HybRuntime {
         let x_ptr = x.device_ptr(&self.stream).0;
         let cols_i = cols as i32;
         let tokens_i = tokens as i32;
+        let rb0 = rbs[0] as i32;
+        let rb1 = if matrices.len() >= 2 {
+            rbs[1] as i32
+        } else {
+            total_rb as i32
+        };
+        let prep_grid_x = (cols / 256).div_ceil(8) as u32;
+
+        if use_imma {
+            let (xr_ptr, xr_sc_ptr) = self.ensure_prefill_xr_i8(tokens * cols, tokens * (cols / 64))?;
+            let kset = &self.kernels[&(first.desc.pair_bits, skip_in, skip_out)];
+
+            if let Some(u) = x_up {
+                let u_ptr = u.device_ptr(&self.stream).0;
+                let mut bp = self.stream.launch_builder(&kset.prep_input_i8_swiglu);
+                bp.arg(&x_ptr)
+                    .arg(&u_ptr)
+                    .arg(&col_signs0)
+                    .arg(&xr_ptr)
+                    .arg(&xr_sc_ptr)
+                    .arg(&cols_i);
+                unsafe {
+                    bp.launch(LaunchConfig {
+                        grid_dim: (prep_grid_x, tokens as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(cuda_err)?;
+            } else {
+                let mut bp = self.stream.launch_builder(&kset.prep_input_i8);
+                bp.arg(&x_ptr)
+                    .arg(&col_signs0)
+                    .arg(&xr_ptr)
+                    .arg(&xr_sc_ptr)
+                    .arg(&cols_i);
+                unsafe {
+                    bp.launch(LaunchConfig {
+                        grid_dim: (prep_grid_x, tokens as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(cuda_err)?;
+            }
+
+            let (bn, func) = if tokens < 64 || total_rb * tokens.div_ceil(32) <= sm_count {
+                (32usize, &kset.prefill_imma32)
+            } else if tokens < 128 || total_rb * tokens.div_ceil(64) <= sm_count {
+                (64usize, &kset.prefill_imma64)
+            } else {
+                (128usize, &kset.prefill_imma128)
+            };
+            let mut b = self.stream.launch_builder(func);
+            for g in [&tiles, &luts, &row_signs, &ys] {
+                b.arg(&g[0]).arg(&g[1]).arg(&g[2]);
+            }
+            b.arg(&scales[0]).arg(&scales[1]).arg(&scales[2]);
+            b.arg(&rows_arr[0]).arg(&rows_arr[1]).arg(&rows_arr[2]);
+            b.arg(&rb0)
+                .arg(&rb1)
+                .arg(&xr_ptr)
+                .arg(&xr_sc_ptr)
+                .arg(&cols_i)
+                .arg(&tokens_i);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (total_rb as u32, tokens.div_ceil(bn) as u32, 1),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+            return Ok(());
+        }
+
+        let xr_ptr = self.ensure_prefill_xr(tokens * cols)?;
+        let kset = &self.kernels[&(first.desc.pair_bits, skip_in, skip_out)];
 
         // 1. Prepare FP16 rotated input once for the fused projection group.
-        let prep_grid_x = (cols / 256).div_ceil(8) as u32;
         if let Some(u) = x_up {
             let u_ptr = u.device_ptr(&self.stream).0;
             let mut bp = self.stream.launch_builder(&kset.prep_input_swiglu);
@@ -1044,12 +1838,6 @@ impl Plt1HybRuntime {
             (32usize, &kset.prefill_mma32)
         } else {
             (64usize, &kset.prefill_mma64)
-        };
-        let rb0 = rbs[0] as i32;
-        let rb1 = if matrices.len() >= 2 {
-            rbs[1] as i32
-        } else {
-            total_rb as i32
         };
         let mut b = self.stream.launch_builder(func);
         for g in [&tiles, &luts, &row_signs, &ys] {
@@ -1087,6 +1875,7 @@ impl Plt1HybRuntime {
         y_down: &mut CudaSlice<f32>,
         tokens: usize,
         used: usize,
+        use_imma: bool,
     ) -> Result<()> {
         let total_assigns = tokens * used;
         let (gu_cols, d_cols, gu_key, d_key) = {
@@ -1106,6 +1895,160 @@ impl Plt1HybRuntime {
                 ),
             )
         };
+
+        if use_imma {
+            let xr_needed = (tokens * gu_cols).max(total_assigns * d_cols);
+            let sc_needed = (tokens * (gu_cols / 64)).max(total_assigns * (d_cols / 64));
+            let (xr_ptr, xr_sc_ptr) = self.ensure_prefill_xr_i8(xr_needed, sc_needed)?;
+
+            let pl = &self.layers[layer_idx];
+            let gu_kset = &self.kernels[&gu_key];
+            let d_kset = &self.kernels[&d_key];
+
+            let x_ptr = x_norm.device_ptr(&self.stream).0;
+            let g_r0 = pl.gate.desc.rows as usize;
+            let u_r1 = pl.up.desc.rows as usize;
+            let g_rs = pl.gate.signs.device_ptr(&self.stream).0;
+            let u_rs = pl.up.signs.device_ptr(&self.stream).0;
+            let g_cs = g_rs + (g_r0 * std::mem::size_of::<f32>()) as u64;
+            let gu_cols_i = gu_cols as i32;
+            {
+                let mut bp = self.stream.launch_builder(&gu_kset.prep_input_i8);
+                bp.arg(&x_ptr)
+                    .arg(&g_cs)
+                    .arg(&xr_ptr)
+                    .arg(&xr_sc_ptr)
+                    .arg(&gu_cols_i);
+                unsafe {
+                    bp.launch(LaunchConfig {
+                        grid_dim: ((gu_cols / 256).div_ceil(8) as u32, tokens as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(cuda_err)?;
+            }
+
+            let t0 = pl.gate.tiles.device_ptr(&self.stream).0;
+            let t1 = pl.up.tiles.device_ptr(&self.stream).0;
+            let l0 = pl.gate.lut_i8.device_ptr(&self.stream).0;
+            let l1 = pl.up.lut_i8.device_ptr(&self.stream).0;
+            let sc0 = pl
+                .gate
+                .scales_i8
+                .as_ref()
+                .ok_or_else(|| Error::Invalid("MoE gate missing .scales".into()))?
+                .device_ptr(&self.stream)
+                .0;
+            let sc1 = pl
+                .up
+                .scales_i8
+                .as_ref()
+                .ok_or_else(|| Error::Invalid("MoE up missing .scales".into()))?
+                .device_ptr(&self.stream)
+                .0;
+            let yg_ptr = y_gate.device_ptr(&self.stream).0;
+            let yu_ptr = y_up.device_ptr(&self.stream).0;
+            let groups_ptr = groups.device_ptr(&self.stream).0;
+            let (r0_i, r1_i, rb0_i, used_i) = (
+                g_r0 as i32,
+                u_r1 as i32,
+                (g_r0 / 256) as i32,
+                used as i32,
+            );
+            let gu_total_rb = (g_r0 + u_r1) / 256;
+            {
+                let mut b = self.stream.launch_builder(&gu_kset.moe_prefill_imma_gate_up);
+                b.arg(&t0)
+                    .arg(&t1)
+                    .arg(&l0)
+                    .arg(&l1)
+                    .arg(&sc0)
+                    .arg(&sc1)
+                    .arg(&g_rs)
+                    .arg(&u_rs)
+                    .arg(&yg_ptr)
+                    .arg(&yu_ptr)
+                    .arg(&r0_i)
+                    .arg(&r1_i)
+                    .arg(&rb0_i)
+                    .arg(&xr_ptr)
+                    .arg(&xr_sc_ptr)
+                    .arg(&groups_ptr)
+                    .arg(&gu_cols_i)
+                    .arg(&used_i);
+                unsafe {
+                    b.launch(LaunchConfig {
+                        grid_dim: (gu_total_rb as u32, group_slots, 1),
+                        block_dim: (512, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(cuda_err)?;
+            }
+
+            let d_r0 = pl.down.desc.rows as usize;
+            let d_rs = pl.down.signs.device_ptr(&self.stream).0;
+            let d_cs = d_rs + (d_r0 * std::mem::size_of::<f32>()) as u64;
+            let d_cols_i = d_cols as i32;
+            {
+                let mut bp = self.stream.launch_builder(&d_kset.prep_input_i8_swiglu);
+                bp.arg(&yg_ptr)
+                    .arg(&yu_ptr)
+                    .arg(&d_cs)
+                    .arg(&xr_ptr)
+                    .arg(&xr_sc_ptr)
+                    .arg(&d_cols_i);
+                unsafe {
+                    bp.launch(LaunchConfig {
+                        grid_dim: (
+                            (d_cols / 256).div_ceil(8) as u32,
+                            total_assigns as u32,
+                            1,
+                        ),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(cuda_err)?;
+            }
+
+            let dt0 = pl.down.tiles.device_ptr(&self.stream).0;
+            let dl0 = pl.down.lut_i8.device_ptr(&self.stream).0;
+            let dsc0 = pl
+                .down
+                .scales_i8
+                .as_ref()
+                .ok_or_else(|| Error::Invalid("MoE down missing .scales".into()))?
+                .device_ptr(&self.stream)
+                .0;
+            let yd_ptr = y_down.device_ptr(&self.stream).0;
+            let d_r0_i = d_r0 as i32;
+            {
+                let mut b = self.stream.launch_builder(&d_kset.moe_prefill_imma_down);
+                b.arg(&dt0)
+                    .arg(&dl0)
+                    .arg(&dsc0)
+                    .arg(&d_rs)
+                    .arg(&yd_ptr)
+                    .arg(&d_r0_i)
+                    .arg(&xr_ptr)
+                    .arg(&xr_sc_ptr)
+                    .arg(&groups_ptr)
+                    .arg(&d_cols_i)
+                    .arg(&used_i);
+                unsafe {
+                    b.launch(LaunchConfig {
+                        grid_dim: ((d_r0 / 256) as u32, group_slots, 1),
+                        block_dim: (512, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(cuda_err)?;
+            }
+            return Ok(());
+        }
+
         let xr_needed = (tokens * gu_cols).max(total_assigns * d_cols);
         let xr_ptr = self.ensure_prefill_xr(xr_needed)?;
 
@@ -2481,5 +3424,541 @@ mod tests {
                 "[MoE HYB Q=5] {label}: groups={ng_host}, splits=(gu:{splits_gu}, d:{splits_d}) -> {us_per_layer:.2} us/layer, 48-layer={ms_48_layers:.3} ms"
             );
         }
+    }
+
+    #[test]
+    fn hyb_imma_prefill_matches_hmma_across_b4_b6_and_rht_modes() {
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.default_stream();
+        let cb = HybCodebook::gaussian_for_q(5);
+        let (lut_i8_words, lut_i8_scale) = pack_lut_i8(&cb.lut_f16x2);
+        let d_lut_f16 = stream.clone_htod(&cb.lut_f16x2).unwrap();
+        let d_lut_i8 = stream.clone_htod(&lut_i8_words).unwrap();
+
+        let (rows, cols) = (512usize, 512usize);
+        let rht = Incoherence::with_block(rows, cols, 20261208, Some(256)).unwrap();
+        let d_cs = stream.clone_htod(rht.col_signs()).unwrap();
+        let d_rs = stream.clone_htod(rht.row_signs()).unwrap();
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i * 7919 % 1000) as f32 - 500.0) / 500.0)
+            .collect();
+        let w_rot = rht.forward(&w);
+        let sigma = (w_rot.iter().map(|v| v * v).sum::<f32>() / w_rot.len() as f32).sqrt();
+
+        for &pair_bits in &[4u32, 6u32] {
+            let state_bits = if pair_bits == 6 { 12u32 } else { 12u32 };
+            let q = HybQuantizer::new(state_bits, pair_bits, cb.clone()).unwrap();
+            let mut tiles_u32 = Vec::new();
+            for g in 0..(rows / 16) {
+                for k in 0..(cols / 16) {
+                    let mut tile = [0.0f32; 256];
+                    for r in 0..16 {
+                        for c in 0..16 {
+                            tile[r * 16 + c] = w_rot[(g * 16 + r) * cols + k * 16 + c];
+                        }
+                    }
+                    let swz = swizzle_tile_to_mma(&tile);
+                    let norm: Vec<f32> = swz.iter().map(|&v| v / sigma).collect();
+                    tiles_u32.extend_from_slice(&q.quantize_normalized(&norm).unwrap());
+                }
+            }
+            let d_tiles = stream.clone_htod(&tiles_u32).unwrap();
+
+            for &(skip_in, skip_out, swiglu) in &[
+                (true, false, false),
+                (false, true, false),
+                (false, true, true),
+                (false, false, false),
+                (true, true, false),
+            ] {
+                let src = format!(
+                    "#define HYB_L {state_bits}\n#define HYB_B {pair_bits}\n#define HYB_Q 5\n\
+                     #define HYB_UNROLL 4\n#define HYB_SKIP_IN_RHT {}\n#define HYB_SKIP_OUT_RHT {}\n\
+                     #define HYB_MAX_K 8\n#define HYB_VEC_K 8\n{}",
+                    usize::from(skip_in),
+                    usize::from(skip_out),
+                    include_str!("../qtip/hyb_matvec.cu")
+                );
+                let ptx = compile_ptx_with_opts(
+                    src,
+                    CompileOptions {
+                        arch: Some("compute_120"),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let module = ctx.load_module(ptx).unwrap();
+                let prep_f16 = module.load_function("hyb_prep_input_f16").unwrap();
+                let prep_f16_sw = module.load_function("hyb_prep_input_f16_swiglu").unwrap();
+                let mma32 = module.load_function("hyb_matmul_mma32_multi").unwrap();
+                let mma64 = module.load_function("hyb_matmul_mma64_multi").unwrap();
+                let prep_i8 = module.load_function("hyb_prep_input_i8").unwrap();
+                let prep_i8_sw = module.load_function("hyb_prep_input_i8_swiglu").unwrap();
+                let imma32 = module.load_function("hyb_matmul_imma32_multi").unwrap();
+                let imma64 = module.load_function("hyb_matmul_imma64_multi").unwrap();
+                let imma128 = module.load_function("hyb_matmul_imma128_multi").unwrap();
+
+                for &tokens in &[32usize, 64, 128, 300] {
+                    let x: Vec<f32> = (0..tokens * cols)
+                        .map(|i| ((i * 41 % 251) as f32 - 125.0) / 100.0)
+                        .collect();
+                    let x_up: Vec<f32> = (0..tokens * cols)
+                        .map(|i| ((i * 67 % 251) as f32 - 125.0) / 100.0)
+                        .collect();
+                    let d_x = stream.clone_htod(&x).unwrap();
+                    let d_xu = stream.clone_htod(&x_up).unwrap();
+                    let d_xr_f16 = stream.alloc_zeros::<u16>(tokens * cols).unwrap();
+                    let d_xr_i8 = stream.alloc_zeros::<i8>(tokens * cols).unwrap();
+                    let d_xr_sc = stream.alloc_zeros::<f32>(tokens * (cols / 64)).unwrap();
+                    let d_y_hmma = stream.alloc_zeros::<f32>(tokens * rows).unwrap();
+
+                    let (t_ptr, lf_ptr, li_ptr) = (
+                        d_tiles.device_ptr(&stream).0,
+                        d_lut_f16.device_ptr(&stream).0,
+                        d_lut_i8.device_ptr(&stream).0,
+                    );
+                    let (cs_ptr, rs_ptr) = (d_cs.device_ptr(&stream).0, d_rs.device_ptr(&stream).0);
+                    let (x_ptr, xu_ptr) = (d_x.device_ptr(&stream).0, d_xu.device_ptr(&stream).0);
+                    let (xrf_ptr, xri_ptr, xrs_ptr) = (
+                        d_xr_f16.device_ptr(&stream).0,
+                        d_xr_i8.device_ptr(&stream).0,
+                        d_xr_sc.device_ptr(&stream).0,
+                    );
+                    let yh_ptr = d_y_hmma.device_ptr(&stream).0;
+                    let scale = sigma / 16.0;
+                    let scale_i8 = scale * lut_i8_scale;
+                    let (rows_i, cols_i, tokens_i, rb0) =
+                        (rows as i32, cols as i32, tokens as i32, (rows / 256) as i32);
+                    let prep_gx = (cols / 256).div_ceil(8) as u32;
+
+                    unsafe {
+                        if swiglu {
+                            let mut bp = stream.launch_builder(&prep_f16_sw);
+                            bp.arg(&x_ptr).arg(&xu_ptr).arg(&cs_ptr).arg(&xrf_ptr).arg(&cols_i);
+                            bp.launch(LaunchConfig {
+                                grid_dim: (prep_gx, tokens as u32, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                            .unwrap();
+                        } else {
+                            let mut bp = stream.launch_builder(&prep_f16);
+                            bp.arg(&x_ptr).arg(&cs_ptr).arg(&xrf_ptr).arg(&cols_i);
+                            bp.launch(LaunchConfig {
+                                grid_dim: (prep_gx, tokens as u32, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                            .unwrap();
+                        }
+                        let (bn_h, fn_h) = if tokens < 128 {
+                            (32usize, &mma32)
+                        } else {
+                            (64usize, &mma64)
+                        };
+                        let mut bm = stream.launch_builder(fn_h);
+                        bm.arg(&t_ptr).arg(&t_ptr).arg(&t_ptr);
+                        bm.arg(&lf_ptr).arg(&lf_ptr).arg(&lf_ptr);
+                        bm.arg(&rs_ptr).arg(&rs_ptr).arg(&rs_ptr);
+                        bm.arg(&yh_ptr).arg(&yh_ptr).arg(&yh_ptr);
+                        bm.arg(&scale).arg(&scale).arg(&scale);
+                        bm.arg(&rows_i).arg(&rows_i).arg(&rows_i);
+                        bm.arg(&rb0).arg(&rb0).arg(&xrf_ptr).arg(&cols_i).arg(&tokens_i);
+                        bm.launch(LaunchConfig {
+                            grid_dim: ((rows / 256) as u32, tokens.div_ceil(bn_h) as u32, 1),
+                            block_dim: (512, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                        .unwrap();
+
+                        if swiglu {
+                            let mut bp = stream.launch_builder(&prep_i8_sw);
+                            bp.arg(&x_ptr)
+                                .arg(&xu_ptr)
+                                .arg(&cs_ptr)
+                                .arg(&xri_ptr)
+                                .arg(&xrs_ptr)
+                                .arg(&cols_i);
+                            bp.launch(LaunchConfig {
+                                grid_dim: (prep_gx, tokens as u32, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                            .unwrap();
+                        } else {
+                            let mut bp = stream.launch_builder(&prep_i8);
+                            bp.arg(&x_ptr)
+                                .arg(&cs_ptr)
+                                .arg(&xri_ptr)
+                                .arg(&xrs_ptr)
+                                .arg(&cols_i);
+                            bp.launch(LaunchConfig {
+                                grid_dim: (prep_gx, tokens as u32, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                            .unwrap();
+                        }
+                    }
+                    let y_hmma = stream.clone_dtoh(&d_y_hmma).unwrap();
+
+                    // Check all applicable BN variants (32, 64, 128) on the same input.
+                    for &(bn_i, fn_i) in &[(32usize, &imma32), (64, &imma64), (128, &imma128)] {
+                        let d_y_imma = stream.clone_htod(&vec![-777.0f32; tokens * rows]).unwrap();
+                        let yi_ptr = d_y_imma.device_ptr(&stream).0;
+                        unsafe {
+                            let mut bi = stream.launch_builder(fn_i);
+                            bi.arg(&t_ptr).arg(&t_ptr).arg(&t_ptr);
+                            bi.arg(&li_ptr).arg(&li_ptr).arg(&li_ptr);
+                            bi.arg(&rs_ptr).arg(&rs_ptr).arg(&rs_ptr);
+                            bi.arg(&yi_ptr).arg(&yi_ptr).arg(&yi_ptr);
+                            bi.arg(&scale_i8).arg(&scale_i8).arg(&scale_i8);
+                            bi.arg(&rows_i).arg(&rows_i).arg(&rows_i);
+                            bi.arg(&rb0)
+                                .arg(&rb0)
+                                .arg(&xri_ptr)
+                                .arg(&xrs_ptr)
+                                .arg(&cols_i)
+                                .arg(&tokens_i);
+                            bi.launch(LaunchConfig {
+                                grid_dim: ((rows / 256) as u32, tokens.div_ceil(bn_i) as u32, 1),
+                                block_dim: (512, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                            .unwrap();
+                        }
+                        let y_imma = stream.clone_dtoh(&d_y_imma).unwrap();
+                        let mut dot = 0.0f64;
+                        let mut na = 0.0f64;
+                        let mut nb = 0.0f64;
+                        let mut max_err = 0.0f32;
+                        let mut max_ref = 1e-6f32;
+                        for (&a, &b) in y_hmma.iter().zip(&y_imma) {
+                            dot += (a as f64) * (b as f64);
+                            na += (a as f64) * (a as f64);
+                            nb += (b as f64) * (b as f64);
+                            max_err = max_err.max((a - b).abs());
+                            max_ref = max_ref.max(a.abs());
+                        }
+                        let cos = dot / (na.sqrt() * nb.sqrt());
+                        let rel = max_err / max_ref;
+                        assert!(
+                            cos >= 0.9995 && rel < 0.03,
+                            "IMMA vs HMMA mismatch (B={pair_bits}, skip_in={skip_in}, skip_out={skip_out}, swiglu={swiglu}, tokens={tokens}, BN={bn_i}): cos={cos:.6}, rel={rel:.4e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hyb_moe_imma32_prefill_matches_hmma32() {
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.default_stream();
+        let (n_experts, used, tokens, d_model, d_ff) = (6usize, 2usize, 40usize, 512usize, 256usize);
+        let total_assigns = tokens * used;
+        let cb = HybCodebook::gaussian_for_q(5);
+        let (lut_i8_words, lut_i8_scale) = pack_lut_i8(&cb.lut_f16x2);
+        let q = HybQuantizer::new(12, 6, cb.clone()).unwrap();
+
+        let quant_moe = |rows: usize, cols: usize, seed: u64| {
+            let rht = Incoherence::with_block(rows, cols, seed, Some(256)).unwrap();
+            let mut all_tiles = Vec::new();
+            let mut sc = Vec::new();
+            let mut sc_i8 = Vec::new();
+            for e in 0..n_experts {
+                let w: Vec<f32> = (0..rows * cols)
+                    .map(|i| (((i * 7919 + e * 99991) % 1000) as f32 - 500.0) / 500.0)
+                    .collect();
+                let w_rot = rht.forward(&w);
+                let sigma = (w_rot.iter().map(|v| v * v).sum::<f32>() / w_rot.len() as f32).sqrt();
+                for g in 0..(rows / 16) {
+                    for k in 0..(cols / 16) {
+                        let mut tile = [0.0f32; 256];
+                        for r in 0..16 {
+                            for c in 0..16 {
+                                tile[r * 16 + c] = w_rot[(g * 16 + r) * cols + k * 16 + c];
+                            }
+                        }
+                        let swz = swizzle_tile_to_mma(&tile);
+                        let norm: Vec<f32> = swz.iter().map(|&v| v / sigma).collect();
+                        all_tiles.extend_from_slice(&q.quantize_normalized(&norm).unwrap());
+                    }
+                }
+                let s = sigma / 16.0;
+                sc.push(s);
+                sc_i8.push(s * lut_i8_scale);
+            }
+            (rht, all_tiles, sc, sc_i8)
+        };
+
+        let (rht_g, tg, sc_g, sci_g) = quant_moe(d_ff, d_model, 101);
+        let (rht_u, tu, sc_u, sci_u) = quant_moe(d_ff, d_model, 202);
+        let (rht_d, td, sc_d, sci_d) = quant_moe(d_model, d_ff, 303);
+
+        let compile = |skip_in: usize, skip_out: usize| {
+            let src = format!(
+                "#define HYB_L 12\n#define HYB_B 6\n#define HYB_Q 5\n#define HYB_UNROLL 4\n\
+                 #define HYB_SKIP_IN_RHT {skip_in}\n#define HYB_SKIP_OUT_RHT {skip_out}\n\
+                 #define HYB_MAX_K 8\n#define HYB_VEC_K 8\n{}",
+                include_str!("../qtip/hyb_matvec.cu")
+            );
+            let ptx = compile_ptx_with_opts(
+                src,
+                CompileOptions {
+                    arch: Some("compute_120"),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            ctx.load_module(ptx).unwrap()
+        };
+        let mod_gu = compile(1, 0);
+        let mod_d = compile(0, 1);
+
+        // Build TILE_N=32 descriptors: 3 slots covering 80 assignments across 6 experts.
+        let mut groups = Vec::new();
+        let mut cur_a = 0i32;
+        for &(exp, cnt) in &[(0i32, 32usize), (2, 27), (5, 21)] {
+            groups.push(exp);
+            for s in 0..32 {
+                if s < cnt {
+                    groups.push(cur_a);
+                    cur_a += 1;
+                } else {
+                    groups.push(-1);
+                }
+            }
+        }
+        assert_eq!(cur_a as usize, total_assigns);
+        let slots = 3u32;
+
+        let x: Vec<f32> = (0..tokens * d_model)
+            .map(|i| ((i * 37 % 211) as f32 - 105.0) / 100.0)
+            .collect();
+        let d_x = stream.clone_htod(&x).unwrap();
+        let d_groups = stream.clone_htod(&groups).unwrap();
+        let d_lf = stream.clone_htod(&cb.lut_f16x2).unwrap();
+        let d_li = stream.clone_htod(&lut_i8_words).unwrap();
+        let d_tg = stream.clone_htod(&tg).unwrap();
+        let d_tu = stream.clone_htod(&tu).unwrap();
+        let d_td = stream.clone_htod(&td).unwrap();
+        let d_sg = stream.clone_htod(&sc_g).unwrap();
+        let d_su = stream.clone_htod(&sc_u).unwrap();
+        let d_sd = stream.clone_htod(&sc_d).unwrap();
+        let d_sig = stream.clone_htod(&sci_g).unwrap();
+        let d_siu = stream.clone_htod(&sci_u).unwrap();
+        let d_sid = stream.clone_htod(&sci_d).unwrap();
+        let d_rg = stream.clone_htod(rht_g.row_signs()).unwrap();
+        let d_ru = stream.clone_htod(rht_u.row_signs()).unwrap();
+        let d_csg = stream.clone_htod(rht_g.col_signs()).unwrap();
+        let d_rd = stream.clone_htod(rht_d.row_signs()).unwrap();
+        let d_csd = stream.clone_htod(rht_d.col_signs()).unwrap();
+
+        let xr_elems = (tokens * d_model).max(total_assigns * d_ff);
+        let d_xrf = stream.alloc_zeros::<u16>(xr_elems).unwrap();
+        let d_xri = stream.alloc_zeros::<i8>(xr_elems).unwrap();
+        let d_xrs = stream.alloc_zeros::<f32>(xr_elems / 64).unwrap();
+
+        let d_yg_h = stream.alloc_zeros::<f32>(total_assigns * d_ff).unwrap();
+        let d_yu_h = stream.alloc_zeros::<f32>(total_assigns * d_ff).unwrap();
+        let d_yd_h = stream.alloc_zeros::<f32>(total_assigns * d_model).unwrap();
+        let d_yg_i = stream.alloc_zeros::<f32>(total_assigns * d_ff).unwrap();
+        let d_yu_i = stream.alloc_zeros::<f32>(total_assigns * d_ff).unwrap();
+        let d_yd_i = stream.alloc_zeros::<f32>(total_assigns * d_model).unwrap();
+
+        let (dm_i, dff_i, rb0_i, used_i) =
+            (d_model as i32, d_ff as i32, (d_ff / 256) as i32, used as i32);
+        unsafe {
+            // HMMA reference
+            let pf = mod_gu.load_function("hyb_prep_input_f16").unwrap();
+            let guf = mod_gu.load_function("hyb_moe_mma32_gate_up").unwrap();
+            let pfs = mod_d.load_function("hyb_prep_input_f16_swiglu").unwrap();
+            let df = mod_d.load_function("hyb_moe_mma32_down").unwrap();
+
+            let (xp, csg, xrf, gp) = (
+                d_x.device_ptr(&stream).0,
+                d_csg.device_ptr(&stream).0,
+                d_xrf.device_ptr(&stream).0,
+                d_groups.device_ptr(&stream).0,
+            );
+            let mut bp = stream.launch_builder(&pf);
+            bp.arg(&xp).arg(&csg).arg(&xrf).arg(&dm_i);
+            bp.launch(LaunchConfig {
+                grid_dim: (1, tokens as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+            .unwrap();
+
+            let (tgp, tup, lfp, sgp, sup, rgp, rup, ygh, yuh) = (
+                d_tg.device_ptr(&stream).0,
+                d_tu.device_ptr(&stream).0,
+                d_lf.device_ptr(&stream).0,
+                d_sg.device_ptr(&stream).0,
+                d_su.device_ptr(&stream).0,
+                d_rg.device_ptr(&stream).0,
+                d_ru.device_ptr(&stream).0,
+                d_yg_h.device_ptr(&stream).0,
+                d_yu_h.device_ptr(&stream).0,
+            );
+            let mut bgu = stream.launch_builder(&guf);
+            bgu.arg(&tgp)
+                .arg(&tup)
+                .arg(&lfp)
+                .arg(&lfp)
+                .arg(&sgp)
+                .arg(&sup)
+                .arg(&rgp)
+                .arg(&rup)
+                .arg(&ygh)
+                .arg(&yuh)
+                .arg(&dff_i)
+                .arg(&dff_i)
+                .arg(&rb0_i)
+                .arg(&xrf)
+                .arg(&gp)
+                .arg(&dm_i)
+                .arg(&used_i);
+            bgu.launch(LaunchConfig {
+                grid_dim: ((2 * d_ff / 256) as u32, slots, 1),
+                block_dim: (512, 1, 1),
+                shared_mem_bytes: 0,
+            })
+            .unwrap();
+
+            let csd = d_csd.device_ptr(&stream).0;
+            let mut bps = stream.launch_builder(&pfs);
+            bps.arg(&ygh).arg(&yuh).arg(&csd).arg(&xrf).arg(&dff_i);
+            bps.launch(LaunchConfig {
+                grid_dim: (1, total_assigns as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+            .unwrap();
+
+            let (tdp, sdp, rdp, ydh) = (
+                d_td.device_ptr(&stream).0,
+                d_sd.device_ptr(&stream).0,
+                d_rd.device_ptr(&stream).0,
+                d_yd_h.device_ptr(&stream).0,
+            );
+            let mut bd = stream.launch_builder(&df);
+            bd.arg(&tdp)
+                .arg(&lfp)
+                .arg(&sdp)
+                .arg(&rdp)
+                .arg(&ydh)
+                .arg(&dm_i)
+                .arg(&xrf)
+                .arg(&gp)
+                .arg(&dff_i)
+                .arg(&used_i);
+            bd.launch(LaunchConfig {
+                grid_dim: ((d_model / 256) as u32, slots, 1),
+                block_dim: (512, 1, 1),
+                shared_mem_bytes: 0,
+            })
+            .unwrap();
+
+            // IMMA candidate
+            let pi = mod_gu.load_function("hyb_prep_input_i8").unwrap();
+            let gui = mod_gu.load_function("hyb_moe_imma32_gate_up").unwrap();
+            let pis = mod_d.load_function("hyb_prep_input_i8_swiglu").unwrap();
+            let di = mod_d.load_function("hyb_moe_imma32_down").unwrap();
+            let (xri, xrs, lip, sigp, siup, sidp, ygi, yui, ydi) = (
+                d_xri.device_ptr(&stream).0,
+                d_xrs.device_ptr(&stream).0,
+                d_li.device_ptr(&stream).0,
+                d_sig.device_ptr(&stream).0,
+                d_siu.device_ptr(&stream).0,
+                d_sid.device_ptr(&stream).0,
+                d_yg_i.device_ptr(&stream).0,
+                d_yu_i.device_ptr(&stream).0,
+                d_yd_i.device_ptr(&stream).0,
+            );
+
+            let mut bp = stream.launch_builder(&pi);
+            bp.arg(&xp).arg(&csg).arg(&xri).arg(&xrs).arg(&dm_i);
+            bp.launch(LaunchConfig {
+                grid_dim: (1, tokens as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+            .unwrap();
+
+            let mut bgu = stream.launch_builder(&gui);
+            bgu.arg(&tgp)
+                .arg(&tup)
+                .arg(&lip)
+                .arg(&lip)
+                .arg(&sigp)
+                .arg(&siup)
+                .arg(&rgp)
+                .arg(&rup)
+                .arg(&ygi)
+                .arg(&yui)
+                .arg(&dff_i)
+                .arg(&dff_i)
+                .arg(&rb0_i)
+                .arg(&xri)
+                .arg(&xrs)
+                .arg(&gp)
+                .arg(&dm_i)
+                .arg(&used_i);
+            bgu.launch(LaunchConfig {
+                grid_dim: ((2 * d_ff / 256) as u32, slots, 1),
+                block_dim: (512, 1, 1),
+                shared_mem_bytes: 0,
+            })
+            .unwrap();
+
+            let mut bps = stream.launch_builder(&pis);
+            bps.arg(&ygi)
+                .arg(&yui)
+                .arg(&csd)
+                .arg(&xri)
+                .arg(&xrs)
+                .arg(&dff_i);
+            bps.launch(LaunchConfig {
+                grid_dim: (1, total_assigns as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+            .unwrap();
+
+            let mut bd = stream.launch_builder(&di);
+            bd.arg(&tdp)
+                .arg(&lip)
+                .arg(&sidp)
+                .arg(&rdp)
+                .arg(&ydi)
+                .arg(&dm_i)
+                .arg(&xri)
+                .arg(&xrs)
+                .arg(&gp)
+                .arg(&dff_i)
+                .arg(&used_i);
+            bd.launch(LaunchConfig {
+                grid_dim: ((d_model / 256) as u32, slots, 1),
+                block_dim: (512, 1, 1),
+                shared_mem_bytes: 0,
+            })
+            .unwrap();
+        }
+
+        let yd_h = stream.clone_dtoh(&d_yd_h).unwrap();
+        let yd_i = stream.clone_dtoh(&d_yd_i).unwrap();
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&a, &b) in yd_h.iter().zip(&yd_i) {
+            dot += (a as f64) * (b as f64);
+            na += (a as f64) * (a as f64);
+            nb += (b as f64) * (b as f64);
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt());
+        assert!(cos >= 0.9995, "MoE IMMA32 vs HMMA32 cos={cos:.6}");
     }
 }

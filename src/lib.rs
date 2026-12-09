@@ -105,9 +105,17 @@ pub struct Sample {
     pub ttft_ns: u64,
     pub decode_ns: u64,
     pub decode_steps: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_passes: Option<usize>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub forced_tokens: usize,
     pub generated_tokens: Vec<i32>,
     pub cached_prompt_tokens: usize,
     pub speculation: Option<backend::SpeculationStats>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 pub struct Executor<B: Backend> {
@@ -140,6 +148,24 @@ impl<B: Backend> Executor<B> {
 
     pub fn memory_usage(&self) -> Option<backend::MemoryUsage> {
         self.backend.memory_usage()
+    }
+
+    pub fn kv_precision(&self) -> Option<&'static str> {
+        self.backend.kv_precision()
+    }
+
+    pub fn embed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        if tokens.is_empty()
+            || tokens.len() > self.config.context_tokens as usize
+            || tokens
+                .iter()
+                .any(|&t| t < 0 || t as u32 >= self.info().vocab_tokens)
+        {
+            return Err(Error::Invalid(
+                "empty tokens, invalid token ID, or input exceeds context".into(),
+            ));
+        }
+        self.backend.embed(tokens)
     }
 
     pub fn tokenize(&self, text: &str) -> Result<Vec<i32>> {
@@ -212,6 +238,8 @@ impl<B: Backend> Executor<B> {
                 nanos(decode_start)
             },
             decode_steps,
+            decode_passes: None,
+            forced_tokens: 0,
             generated_tokens,
             cached_prompt_tokens,
             speculation: self.backend.speculation_stats(),
@@ -246,21 +274,69 @@ impl<B: Backend> Executor<B> {
         self.check_request(prompt, max_tokens)?;
         let start = Instant::now();
         sampler.check_vocabulary(self.info().vocab_tokens)?;
-        let cached_prompt_tokens = self.prefill(prompt, true)?;
-        let prefill_ns = nanos(start);
         sampler.begin(prompt);
-        let first = self.draw(sampler, constraint.as_deref_mut())?;
+        let forced_first = match constraint.as_deref_mut() {
+            Some(c) => c.forced_next()?,
+            None => None,
+        };
+        let cached_prompt_tokens = self.prefill(prompt, forced_first.is_none())?;
+        let prefill_ns = nanos(start);
+        let mut forced_tokens = 0usize;
+        let first = match forced_first {
+            Some(tok) => {
+                sampler.accept(tok);
+                forced_tokens += 1;
+                tok
+            }
+            None => self.draw(sampler, constraint.as_deref_mut())?,
+        };
         let ttft_ns = nanos(start);
         on_token(first)?;
         let mut generated_tokens = vec![first];
         let decode_start = Instant::now();
+        let batch_cap = grammar::MAX_FF_BATCH
+            .min(self.config.batch_tokens as usize)
+            .max(1);
+        let mut pending = Vec::with_capacity(batch_cap + 1);
+        let mut decode_passes = 0usize;
         while generated_tokens.len() < max_tokens as usize {
             let last = *generated_tokens.last().expect("first token exists");
             if mode == GenerationMode::UntilEog && self.backend.is_eog(last) {
                 break;
             }
             let position = (prompt.len() + generated_tokens.len() - 1) as u32;
-            self.backend.evaluate(&[last], position)?;
+            pending.clear();
+            pending.push(last);
+            while generated_tokens.len() < max_tokens as usize && pending.len() <= batch_cap {
+                let next = match constraint.as_deref_mut() {
+                    Some(c) => c.forced_next()?,
+                    None => None,
+                };
+                let Some(tok) = next else { break };
+                sampler.accept(tok);
+                on_token(tok)?;
+                generated_tokens.push(tok);
+                forced_tokens += 1;
+                if mode == GenerationMode::UntilEog && self.backend.is_eog(tok) {
+                    break;
+                }
+                pending.push(tok);
+            }
+            if generated_tokens.len() >= max_tokens as usize {
+                break;
+            }
+            let tail = *generated_tokens.last().expect("generated non-empty");
+            if mode == GenerationMode::UntilEog && self.backend.is_eog(tail) {
+                break;
+            }
+            if pending.len() > batch_cap {
+                self.backend
+                    .evaluate_for_sampling(&pending[..batch_cap], position)?;
+                decode_passes += 1;
+                continue;
+            }
+            self.backend.evaluate(&pending, position)?;
+            decode_passes += 1;
             let token = self.draw(sampler, constraint.as_deref_mut())?;
             on_token(token)?;
             generated_tokens.push(token);
@@ -271,6 +347,8 @@ impl<B: Backend> Executor<B> {
             ttft_ns,
             decode_ns: if decode_steps == 0 { 0 } else { nanos(decode_start) },
             decode_steps,
+            decode_passes: (forced_tokens > 0).then_some(decode_passes),
+            forced_tokens,
             generated_tokens,
             cached_prompt_tokens,
             speculation: self.backend.speculation_stats(),
@@ -532,5 +610,169 @@ mod tests {
         let mut smaller = Fake::new();
         smaller.info.context_tokens = 4;
         assert!(Executor::new(smaller, config()).is_err());
+    }
+
+    struct ForcedScript {
+        script: std::collections::VecDeque<Option<i32>>,
+        fallback: i32,
+    }
+
+    impl grammar::LogitConstraint for ForcedScript {
+        fn sample(
+            &mut self,
+            logits: &[f32],
+            pick: &mut dyn FnMut(&[f32]) -> Result<i32>,
+        ) -> Result<i32> {
+            let mut masked = vec![grammar::MASKED_LOGIT; logits.len()];
+            masked[self.fallback as usize] = logits[self.fallback as usize];
+            pick(&masked)
+        }
+
+        fn forced_next(&mut self) -> Result<Option<i32>> {
+            Ok(self.script.pop_front().flatten())
+        }
+    }
+
+    impl Fake {
+        fn with_logits(context_tokens: u32, batch_tokens: u32) -> Self {
+            let mut f = Self::new();
+            f.info.context_tokens = context_tokens;
+            f.info.batch_tokens = batch_tokens;
+            f
+        }
+    }
+
+    struct FakeWithLogits {
+        inner: Fake,
+        logits: Vec<f32>,
+    }
+
+    impl FakeWithLogits {
+        fn new(context_tokens: u32, batch_tokens: u32) -> Self {
+            let inner = Fake::with_logits(context_tokens, batch_tokens);
+            let vocab = inner.info.vocab_tokens as usize;
+            Self {
+                inner,
+                logits: vec![1.0; vocab],
+            }
+        }
+    }
+
+    impl Backend for FakeWithLogits {
+        fn info(&self) -> &ModelInfo {
+            self.inner.info()
+        }
+        fn logits(&self) -> Result<&[f32]> {
+            Ok(&self.logits)
+        }
+        fn tokenize(&self, text: &str) -> Result<Vec<i32>> {
+            self.inner.tokenize(text)
+        }
+        fn detokenize(&self, tokens: &[i32]) -> Result<String> {
+            self.inner.detokenize(tokens)
+        }
+        fn reset(&mut self) -> Result<()> {
+            self.inner.reset()
+        }
+        fn evaluate(&mut self, tokens: &[i32], position: u32) -> Result<()> {
+            self.inner.evaluate(tokens, position)
+        }
+        fn sample_greedy(&mut self) -> Result<i32> {
+            self.inner.sample_greedy()
+        }
+        fn is_eog(&self, token: i32) -> bool {
+            self.inner.is_eog(token)
+        }
+    }
+
+    #[test]
+    fn constrained_jump_forward_batches_tokens_and_honors_budget_and_cancel() {
+        let cfg = Config {
+            context_tokens: 16,
+            batch_tokens: 3,
+            prefill_chunk: 3,
+            threads: 1,
+        };
+        let mut executor = Executor::new(FakeWithLogits::new(16, 3), cfg.clone()).unwrap();
+        let mut sampler = sampling::Sampler::new(sampling::Sampling {
+            repeat_penalty: 1.5,
+            repeat_last_n: 16,
+            ..sampling::Sampling::GREEDY
+        })
+        .unwrap();
+        // Unforced first draw -> 9, then 4 forced tokens [2, 3, 4, 6], then unforced draw -> 9, then EOG 5.
+        let mut script = ForcedScript {
+            script: [None, Some(2), Some(3), Some(4), Some(6), None, Some(5)].into(),
+            fallback: 9,
+        };
+        let mut streamed = Vec::new();
+        let sample = executor
+            .generate_constrained(
+                &[1, 2],
+                10,
+                GenerationMode::UntilEog,
+                &mut sampler,
+                Some(&mut script),
+                |tok| {
+                    streamed.push(tok);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(sample.generated_tokens, vec![9, 2, 3, 4, 6, 9, 5]);
+        assert_eq!(streamed, sample.generated_tokens);
+        assert_eq!(sample.forced_tokens, 5);
+        // 6 decode steps coalesced into just 2 post-prefill evaluate passes ([9,2,3] and [4,6])!
+        assert_eq!(sample.decode_steps, 6);
+        assert_eq!(sample.decode_passes, Some(2));
+        assert_eq!(
+            executor.backend.inner.calls,
+            vec![(vec![1, 2], 0), (vec![9, 2, 3], 2), (vec![4, 6], 5)]
+        );
+
+        // Respects max_tokens mid-splice without extra evaluate calls.
+        let mut executor2 = Executor::new(FakeWithLogits::new(16, 3), cfg.clone()).unwrap();
+        let mut script2 = ForcedScript {
+            script: [Some(2), Some(3), Some(4), Some(6), Some(7)].into(),
+            fallback: 9,
+        };
+        let capped = executor2
+            .generate_constrained(
+                &[1, 2],
+                3,
+                GenerationMode::UntilEog,
+                &mut sampler,
+                Some(&mut script2),
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(capped.generated_tokens, vec![2, 3, 4]);
+        assert_eq!(capped.decode_passes, Some(0));
+
+        // Respects cancellation mid-splice immediately.
+        let mut executor3 = Executor::new(FakeWithLogits::new(16, 3), cfg).unwrap();
+        let mut script3 = ForcedScript {
+            script: [Some(2), Some(3), Some(4), Some(6)].into(),
+            fallback: 9,
+        };
+        let mut seen = Vec::new();
+        let err = executor3.generate_constrained(
+            &[1, 2],
+            8,
+            GenerationMode::UntilEog,
+            &mut sampler,
+            Some(&mut script3),
+            |tok| {
+                seen.push(tok);
+                if seen.len() == 2 {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(matches!(err, Err(Error::Cancelled)));
+        assert_eq!(seen, vec![2, 3]);
+        assert_eq!(executor3.backend.inner.calls.len(), 1); // Only prefill ran!
     }
 }

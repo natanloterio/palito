@@ -156,13 +156,27 @@ impl Weights<Tensor> {
     #[cfg_attr(
         any(
             feature = "qtip-research",
-            not(any(feature = "cuda", feature = "vulkan", all(feature = "metal", target_os = "macos")))
+            not(any(feature = "cuda", all(feature = "metal", target_os = "macos")))
         ),
         allow(dead_code)
     )]
     pub fn open(path: &Path, config: &Config) -> Result<Self> {
         config.validate()?;
         Self::from_gguf_inner(Gguf::open(path, false)?, config, crate::plt1::is_plt1_file(path))
+    }
+
+    #[cfg(any(feature = "cuda", feature = "vulkan"))]
+    #[cfg_attr(
+        all(feature = "cuda", feature = "qtip-research", not(feature = "vulkan")),
+        allow(dead_code)
+    )]
+    pub(crate) fn open_deferred(path: &Path, config: &Config) -> Result<Self> {
+        config.validate()?;
+        Self::from_gguf_inner(
+            Gguf::open_deferred(path)?,
+            config,
+            crate::plt1::is_plt1_file(path),
+        )
     }
 
     /// Rejects QTIP3 tensors: only the CUDA backend executes them (open_qtip3).
@@ -189,10 +203,24 @@ impl Weights<Tensor> {
 
     /// Like `open`, but accepts QTIP3 projections (research, Llama only) and PLT1 bundles.
     #[cfg(feature = "qtip-research")]
+    #[cfg_attr(feature = "cuda", allow(dead_code))]
     pub(crate) fn open_qtip3(path: &Path, config: &Config) -> Result<Self> {
         config.validate()?;
         let is_plt1 = crate::plt1::is_plt1_file(path);
         let model = Gguf::open(path, false)?;
+        if model.has_qtip3() && model.text("general.architecture")? != "llama" {
+            return Err(invalid(
+                "QTIP3 tensors are supported for the llama architecture only",
+            ));
+        }
+        Self::from_gguf_any(model, config, is_plt1)
+    }
+
+    #[cfg(all(feature = "cuda", feature = "qtip-research"))]
+    pub(crate) fn open_qtip3_deferred(path: &Path, config: &Config) -> Result<Self> {
+        config.validate()?;
+        let is_plt1 = crate::plt1::is_plt1_file(path);
+        let model = Gguf::open_deferred(path)?;
         if model.has_qtip3() && model.text("general.architecture")? != "llama" {
             return Err(invalid(
                 "QTIP3 tensors are supported for the llama architecture only",
@@ -811,7 +839,7 @@ impl Weights<Tensor> {
         })
     }
 
-    #[cfg_attr(not(any(feature = "cuda", feature = "vulkan", all(feature = "metal", target_os = "macos"))), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", all(feature = "metal", target_os = "macos"))), allow(dead_code))]
     pub fn bytes(&self) -> u64 {
         let mut bytes = self.embedding.allocated_bytes()
             + self

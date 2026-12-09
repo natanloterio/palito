@@ -93,16 +93,29 @@ fn vulkan_engine_runs_modern_architectures() {
     let _ = GenerationMode::FixedLength;
 }
 
-/// `.palito` (PLT1) weights have only CUDA and CPU kernels: Vulkan must refuse
-/// them before touching the GPU instead of running the bundle's GGUF skeleton
-/// and printing garbage.
+/// Corrupt `.palito` (PLT1) headers must be rejected cleanly before GPU
+/// execution instead of producing undefined output.
 #[test]
-fn vulkan_refuses_palito_models() {
+fn vulkan_rejects_corrupt_palito_bundle() {
     let path = std::env::temp_dir().join(format!("palito-vk-plt1-{}.palito", std::process::id()));
     std::fs::write(&path, b"PALITO1\0not a real bundle").unwrap();
     let result = VulkanBackend::open(&path, &config(), VulkanOptions::default());
     let _ = std::fs::remove_file(&path);
-    let Err(error) = result else { panic!("Vulkan opened a .palito model") };
-    let text = error.to_string();
-    assert!(text.contains(".palito") && text.contains("--backend cpu"), "{text}");
+    assert!(result.is_err(), "Vulkan accepted a corrupt .palito bundle");
+}
+
+#[test]
+#[ignore = "requires a Vulkan GPU and models/compat-llama31-8b/llama-3.1-8b.palito"]
+fn vulkan_runs_palito_bundle_matching_cpu() {
+    let model = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("models/compat-llama31-8b/llama-3.1-8b.palito");
+    let cfg = config();
+    let mut cpu = CpuBackend::open_with_options(&model, &cfg, CpuOptions::default()).unwrap();
+    let mut vk = VulkanBackend::open(&model, &cfg, VulkanOptions::default()).unwrap();
+    assert!(vk.info().tensor_types.iter().any(|t| t == "HYB_Q5"));
+
+    let prompt = vk.tokenize("The capital of France is").unwrap();
+    cpu.evaluate(&prompt, 0).unwrap();
+    vk.evaluate(&prompt, 0).unwrap();
+    assert_eq!(vk.sample_greedy().unwrap(), cpu.sample_greedy().unwrap());
 }

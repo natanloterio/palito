@@ -760,16 +760,25 @@ fn gpu_batched_attention_falls_back_above_fused_context_limit() {
 #[ignore = "requires CUDA 13 NVRTC/driver; run serially in release mode"]
 fn gpu_dense_prefill_numerical_failure_is_sticky_until_reset() {
     let fixture = Fixture::from_bytes("dense-overflow", &tiny_weights(0, true, true));
-    let mut gpu = CudaBackend::open(&fixture.0, &config(), CudaOptions::default()).unwrap();
-    gpu.evaluate(&[1, 1], 0).unwrap();
-    assert!(gpu.logits().unwrap().iter().all(|&x| x == 0.0));
-    gpu.reset().unwrap();
-    assert!(gpu.evaluate(&[0, 1], 0).is_err());
-    assert!(gpu.logits().is_err());
-    assert!(gpu.evaluate(&[1, 1], 0).is_err());
-    gpu.reset().unwrap();
-    gpu.evaluate(&[1, 1], 0).unwrap();
-    assert!(gpu.logits().unwrap().iter().all(|&x| x == 0.0));
+    for options in [
+        CudaOptions::default(),
+        CudaOptions {
+            matmul: CudaMatmul::Int8Fast,
+            kv_cache: palito::cuda::KvCacheType::Q4_0,
+            ..CudaOptions::default()
+        },
+    ] {
+        let mut gpu = CudaBackend::open(&fixture.0, &config(), options).unwrap();
+        gpu.evaluate(&[1, 1], 0).unwrap();
+        assert!(gpu.logits().unwrap().iter().all(|&x| x == 0.0));
+        gpu.reset().unwrap();
+        assert!(gpu.evaluate(&[0, 1], 0).is_err());
+        assert!(gpu.logits().is_err());
+        assert!(gpu.evaluate(&[1, 1], 0).is_err());
+        gpu.reset().unwrap();
+        gpu.evaluate(&[1, 1], 0).unwrap();
+        assert!(gpu.logits().unwrap().iter().all(|&x| x == 0.0));
+    }
 }
 
 #[test]
@@ -797,12 +806,26 @@ fn gpu_fit_context_shrinks_to_the_largest_admitted_step() {
     let context = fitted.info().context_tokens;
     assert!(context < 4096 && context % 256 == 0, "fitted {context}");
     assert!(fitted.memory_usage().unwrap().numerical_reservation_bytes <= budget);
-    let next = Config { context_tokens: context + 256, ..config.clone() };
-    let strict = CudaOptions { fit_context: false, ..options.clone() };
+    let next = Config {
+        context_tokens: context + 256,
+        ..config.clone()
+    };
+    let strict = CudaOptions {
+        fit_context: false,
+        ..options.clone()
+    };
     assert!(CudaBackend::open(&fixture.0, &next, strict).is_err());
     // Without fitting the same budget refuses the full context.
     assert!(
-        CudaBackend::open(&fixture.0, &config, CudaOptions { fit_context: false, ..options }).is_err()
+        CudaBackend::open(
+            &fixture.0,
+            &config,
+            CudaOptions {
+                fit_context: false,
+                ..options
+            }
+        )
+        .is_err()
     );
 }
 
@@ -825,13 +848,20 @@ fn relaxed_prefill_profiles_match_f32_tiled_on_dense_projection_types() {
     // Deterministic ids spread over a Llama 3 vocabulary, 300 tokens in one chunk.
     let tokens: Vec<i32> = (0..300).map(|i| (i * 7919 + 13) % 30000 + 100).collect();
     let logits = |path: &str, matmul: CudaMatmul| {
-        let options = CudaOptions { matmul, ..CudaOptions::default() };
+        let options = CudaOptions {
+            matmul,
+            ..CudaOptions::default()
+        };
         let mut gpu = CudaBackend::open(path.as_ref(), &config, options).unwrap();
         gpu.evaluate(&tokens, 0).unwrap();
         gpu.logits().unwrap().to_vec()
     };
     let argmax = |v: &[f32]| {
-        v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0
     };
     for path in models.split(':').filter(|p| !p.is_empty()) {
         let expected = logits(path, CudaMatmul::F32Tiled);
@@ -849,9 +879,16 @@ fn relaxed_prefill_profiles_match_f32_tiled_on_dense_projection_types() {
             }
             let cosine = dot / (aa.sqrt() * bb.sqrt());
             println!("{path} {matmul:?}: cosine {cosine:.7} max_abs {max_abs:.4}");
-            assert_eq!(argmax(&actual), argmax(&expected), "{path} {matmul:?} argmax");
+            assert_eq!(
+                argmax(&actual),
+                argmax(&expected),
+                "{path} {matmul:?} argmax"
+            );
             assert!(cosine >= min_cosine, "{path} {matmul:?} cosine {cosine}");
-            assert!(max_abs <= max_abs_bound, "{path} {matmul:?} max_abs {max_abs}");
+            assert!(
+                max_abs <= max_abs_bound,
+                "{path} {matmul:?} max_abs {max_abs}"
+            );
         }
     }
 }

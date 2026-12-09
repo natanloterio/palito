@@ -64,10 +64,20 @@ pub(crate) struct RuntimeArgs {
     #[arg(long, default_value_t = 4, value_name = "N", help_heading = "Backend")]
     threads: u32,
     /// Prefill batch capacity [default: 128; chat on CUDA: 4096, capped by --context].
-    #[arg(long, value_name = "N", help_heading = "Advanced", hide_short_help = true)]
+    #[arg(
+        long,
+        value_name = "N",
+        help_heading = "Advanced",
+        hide_short_help = true
+    )]
     batch: Option<u32>,
     /// Tokens per prefill call [default: 64; chat on CUDA: 4096, capped by --context and --batch].
-    #[arg(long, value_name = "N", help_heading = "Advanced", hide_short_help = true)]
+    #[arg(
+        long,
+        value_name = "N",
+        help_heading = "Advanced",
+        hide_short_help = true
+    )]
     prefill_chunk: Option<u32>,
     /// Expand weights for differential validation rather than retaining packed GGUF blocks.
     #[arg(long, help_heading = "Validation", hide_short_help = true)]
@@ -87,11 +97,23 @@ pub(crate) struct RuntimeArgs {
         value_parser = cli_ui::parse_size, help_heading = "Advanced", hide_short_help = true)]
     prefix_cache_bytes: u64,
     /// Opt-in n-gram draft verification; zero disables speculation.
-    #[arg(long, default_value_t = 0, value_name = "N", help_heading = "Advanced", hide_short_help = true)]
+    #[arg(
+        long,
+        default_value_t = 0,
+        value_name = "N",
+        help_heading = "Advanced",
+        hide_short_help = true
+    )]
     speculative_window: u32,
     /// GPU index to run on [default: 0].
     #[cfg(feature = "cuda")]
-    #[arg(long, alias = "cuda-device", requires = "backend", value_name = "INDEX", help_heading = "CUDA")]
+    #[arg(
+        long,
+        alias = "cuda-device",
+        requires = "backend",
+        value_name = "INDEX",
+        help_heading = "CUDA"
+    )]
     gpu_device: Option<usize>,
     /// Device-buffer limit (e.g. 20GiB); excludes driver/JIT overhead and host model loading.
     #[cfg(feature = "cuda")]
@@ -121,6 +143,25 @@ pub(crate) struct RuntimeArgs {
                      about 1 off F32 and generated text can differ."
     )]
     cuda_matmul: Option<palito::cuda::CudaMatmul>,
+    /// CUDA KV cache precision: auto, f16, q8_0, q4_0, or f32 [default: auto].
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        visible_alias = "ctk",
+        value_enum,
+        env = "PALITO_KV_CACHE",
+        help_heading = "CUDA"
+    )]
+    kv_cache: Option<palito::cuda::KvCacheType>,
+    /// Sparse KV page budget in tokens (>= 256, e.g. 2048) [default: dense].
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        value_name = "TOKENS",
+        env = "PALITO_SPARSE_KV",
+        help_heading = "CUDA"
+    )]
+    sparse_kv: Option<u32>,
     /// Captured decode with token-only greedy output (f32: context <= 1024). On by
     /// default for chat with f32-tiled, int8-prefill and int8-fast.
     #[cfg(feature = "cuda")]
@@ -128,7 +169,12 @@ pub(crate) struct RuntimeArgs {
     cuda_decode_graph: bool,
     /// Disable the decode graph chat enables by default.
     #[cfg(feature = "cuda")]
-    #[arg(long, conflicts_with = "cuda_decode_graph", help_heading = "CUDA", hide_short_help = true)]
+    #[arg(
+        long,
+        conflicts_with = "cuda_decode_graph",
+        help_heading = "CUDA",
+        hide_short_help = true
+    )]
     no_cuda_decode_graph: bool,
     /// Re-evaluate the whole conversation every turn instead of reusing the
     /// previous prompt's KV cache (chat with --backend cuda).
@@ -188,6 +234,11 @@ impl RuntimeArgs {
                     || self
                         .cuda_matmul
                         .is_some_and(|m| m != palito::cuda::CudaMatmul::F32)
+                    || (self
+                        .kv_cache
+                        .is_some_and(|k| k != palito::cuda::KvCacheType::Auto)
+                        && std::env::var_os("PALITO_KV_CACHE").is_none())
+                    || (self.sparse_kv.is_some() && std::env::var_os("PALITO_SPARSE_KV").is_none())
                     || self.cuda_decode_graph
                     || self.no_cuda_decode_graph
                     || self.no_prefix_cache)
@@ -206,12 +257,10 @@ impl RuntimeArgs {
                     );
                 }
                 LocalBackend::Reference => {
-                    return Ok(Box::new(
-                        palito::reference::ReferenceBackend::open(
-                            &self.model,
-                            &self.config(),
-                        )?,
-                    ));
+                    return Ok(Box::new(palito::reference::ReferenceBackend::open(
+                        &self.model,
+                        &self.config(),
+                    )?));
                 }
                 #[cfg(feature = "vulkan")]
                 LocalBackend::Vulkan => {}
@@ -279,15 +328,23 @@ impl RuntimeArgs {
         let is_plt1 = palito::plt1::is_plt1_file(&self.model);
         options.matmul = self.cuda_matmul.unwrap_or(if is_plt1 {
             palito::cuda::CudaMatmul::Int8Fast
+        } else if self.sparse_kv.is_some() {
+            palito::cuda::CudaMatmul::F32Tiled
         } else {
             palito::cuda::CudaMatmul::default()
         });
+        options.kv_cache = self.kv_cache.unwrap_or_default();
+        options.sparse_kv_tokens = self.sparse_kv;
         options.decode_graph = self.cuda_decode_graph || (is_plt1 && !self.no_cuda_decode_graph);
         options.fit_context = self.model_context;
         options
     }
 
-    #[cfg(any(feature = "cuda", feature = "vulkan", all(feature = "metal", target_os = "macos")))]
+    #[cfg(any(
+        feature = "cuda",
+        feature = "vulkan",
+        all(feature = "metal", target_os = "macos")
+    ))]
     fn check_cpu_policy(&self) -> Result<()> {
         if self.resolved_backend() != LocalBackend::Cpu
             && (self.f32_weights
@@ -319,6 +376,8 @@ impl RuntimeArgs {
             gpu_memory_limit_bytes: self.gpu_memory_limit_bytes,
             kernel_cache_dir: self.cuda_kernel_cache.clone(),
             cuda_matmul: self.cuda_matmul,
+            kv_cache: self.kv_cache.unwrap_or_default(),
+            sparse_kv_tokens: self.sparse_kv,
             decode_graph: if self.cuda_decode_graph {
                 Some(true)
             } else if self.no_cuda_decode_graph {
@@ -406,7 +465,12 @@ impl RuntimeArgs {
         self.prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK)
     }
 
-    pub(crate) fn execution(&self, info: &palito::backend::ModelInfo) -> serde_json::Value {
+    pub(crate) fn execution(
+        &self,
+        info: &palito::backend::ModelInfo,
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+        backend_kv_precision: Option<&str>,
+    ) -> serde_json::Value {
         if info.backend == "rust-cpu-transformer-reference" {
             return json!({"backend": "cpu-reference", "prefill": "sequential token steps"});
         }
@@ -416,11 +480,19 @@ impl RuntimeArgs {
         match backend {
             LocalBackend::Cuda => {
                 let options = self.cuda_options();
-                let kv_precision = if options.matmul == palito::cuda::CudaMatmul::Int8Fast {
-                    "f16"
-                } else {
-                    "f32"
-                };
+                let kv_precision = backend_kv_precision.unwrap_or(match options.kv_cache {
+                    palito::cuda::KvCacheType::F32 => "f32",
+                    palito::cuda::KvCacheType::F16 => "f16",
+                    palito::cuda::KvCacheType::Q8_0 => "q8_0",
+                    palito::cuda::KvCacheType::Q4_0 => "q4_0",
+                    palito::cuda::KvCacheType::Auto => {
+                        if options.matmul == palito::cuda::CudaMatmul::Int8Fast {
+                            "f16"
+                        } else {
+                            "f32"
+                        }
+                    }
+                });
                 return json!({
                     "backend": "cuda", "options": options,
                     "expert_residency": "all weights GPU-resident",
@@ -469,4 +541,3 @@ impl RuntimeArgs {
         }
     }
 }
-

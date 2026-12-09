@@ -64,6 +64,12 @@ pub struct EngineOptions {
     /// None: try int8-fast, then f32-tiled, then f32. Some: only this profile.
     #[cfg(feature = "cuda")]
     pub cuda_matmul: Option<crate::cuda::CudaMatmul>,
+    /// CUDA KV cache precision (`Auto`, `F16`, `Q8_0`, `F32`).
+    #[cfg(feature = "cuda")]
+    pub kv_cache: crate::cuda::KvCacheType,
+    /// Optional Quest 64-token page-sparse KV token budget (`>= 256`, default: `None` = dense).
+    #[cfg(feature = "cuda")]
+    pub sparse_kv_tokens: Option<u32>,
     /// None: on for the tiled profiles, dropped if it cannot be captured.
     #[cfg(feature = "cuda")]
     pub decode_graph: Option<bool>,
@@ -93,6 +99,10 @@ impl Default for EngineOptions {
             kernel_cache_dir: None,
             #[cfg(feature = "cuda")]
             cuda_matmul: None,
+            #[cfg(feature = "cuda")]
+            kv_cache: crate::cuda::KvCacheType::Auto,
+            #[cfg(feature = "cuda")]
+            sparse_kv_tokens: None,
             #[cfg(feature = "cuda")]
             decode_graph: None,
             chat_template: None,
@@ -154,6 +164,8 @@ pub struct Completion {
     /// any stop sequence.
     pub text: String,
     pub finish_reason: FinishReason,
+    /// Matched stop sequence when `finish_reason` ended on a stop string.
+    pub stop_sequence: Option<String>,
     pub prompt_tokens: usize,
     /// Prompt tokens whose evaluation was reused from the previous request.
     pub cached_tokens: usize,
@@ -170,13 +182,13 @@ pub struct Engine<B: Backend + ?Sized = dyn Backend> {
     /// End-of-generation token IDs.
     eog: Arc<[i32]>,
     /// None when the model has no chat template (only `complete` works).
-    template: Option<ChatTemplate>,
+    template: Option<Arc<ChatTemplate>>,
     profile: &'static str,
     notices: Vec<String>,
     /// Built on the first JSON-constrained request.
     json_decoder: Option<JsonDecoder>,
     /// Built on the first request with tools.
-    tool_tokens: Option<crate::tools::ToolTokens>,
+    tool_vocab: Option<tools::ToolVocab>,
 }
 
 impl Engine {
@@ -216,8 +228,14 @@ impl<B: Backend + ?Sized> Engine<B> {
     ) -> Result<Self> {
         let tokenizer_adds_bos = !backend.tokenize("")?.is_empty();
         let template = match chat_template {
-            Some(source) => Some(ChatTemplate::from_model(path, Some(source), tokenizer_adds_bos)?),
-            None => ChatTemplate::from_model(path, None, tokenizer_adds_bos).ok(),
+            Some(source) => Some(Arc::new(ChatTemplate::from_model(
+                path,
+                Some(source),
+                tokenizer_adds_bos,
+            )?)),
+            None => ChatTemplate::from_model(path, None, tokenizer_adds_bos)
+                .ok()
+                .map(Arc::new),
         };
         let executor = Executor::new(backend, config)?;
         executor.detokenize(&[])?;
@@ -231,7 +249,7 @@ impl<B: Backend + ?Sized> Engine<B> {
             profile,
             notices: Vec::new(),
             json_decoder: None,
-            tool_tokens: None,
+            tool_vocab: None,
         })
     }
 
@@ -255,6 +273,17 @@ impl<B: Backend + ?Sized> Engine<B> {
         self.profile
     }
 
+    /// Concrete KV cache storage precision when exposed by the backend.
+    pub fn kv_precision(&self) -> Option<&'static str> {
+        self.executor.kv_precision()
+    }
+
+    /// Evaluates `tokens` and returns the L2-normalized post-`output_norm`
+    /// last-token hidden vector.
+    pub fn embed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        self.executor.embed(tokens)
+    }
+
     /// What `open` changed from the request: profile fallbacks, a context
     /// shrunk to fit device memory.
     pub fn notices(&self) -> &[String] {
@@ -263,6 +292,14 @@ impl<B: Backend + ?Sized> Engine<B> {
 
     pub fn has_chat_template(&self) -> bool {
         self.template.is_some()
+    }
+
+    pub fn shared_tokenizer(&self) -> Arc<Tokenizer> {
+        self.tokenizer.clone()
+    }
+
+    pub fn shared_chat_template(&self) -> Option<Arc<ChatTemplate>> {
+        self.template.clone()
     }
 
     pub fn tokenize(&self, text: &str) -> Result<Vec<i32>> {
@@ -306,10 +343,9 @@ impl<B: Backend + ?Sized> Engine<B> {
         if self.json_decoder.is_none() {
             let vocab = self.executor.info().vocab_tokens as usize;
             let executor = &self.executor;
-            let tokenizer = &self.tokenizer;
-            let decoder = JsonDecoder::new(
+            let decoder = JsonDecoder::with_tokenizer(
                 vocab,
-                |id| tokenizer.token_bytes(id),
+                self.tokenizer.clone(),
                 |id| executor.is_eog(id),
             )?;
             self.json_decoder = Some(decoder);

@@ -1,19 +1,23 @@
-//! `palito serve`: an OpenAI-compatible HTTP server.
+//! `palito serve`: an OpenAI- and Anthropic-compatible HTTP server.
 //!
-//! Routes: POST /v1/chat/completions, POST /v1/completions (both with
-//! `"stream": true` as server-sent events), GET /v1/models and GET /health.
+//! Routes: POST /v1/chat/completions, POST /v1/completions, POST /v1/messages,
+//! POST /v1/messages/count_tokens, GET /v1/models and GET /health.
 //! The model is opened once on a worker thread. It serves `--parallel` requests
 //! at a time, taking turns on the device; others wait in a bounded queue (503
 //! when full).
 
+mod anthropic;
 mod audit;
+mod embeddings;
 mod openai;
 mod reasoning;
+mod responses;
 mod sampling;
 mod slot_worker;
 mod stream;
 mod worker;
 
+use crate::chat_repl::SamplingArgs;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -23,7 +27,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use crate::chat_repl::SamplingArgs;
 use clap::{Args, ValueEnum, ValueHint};
 use openai::{ChatRequest, CompletionRequest, Usage, error_body};
 use palito::{
@@ -77,7 +80,13 @@ pub(crate) struct ServeArgs {
     #[arg(long, default_value_t = 4, value_name = "N", help_heading = "Backend")]
     threads: u32,
     /// GPU index to run on.
-    #[arg(long, alias = "cuda-device", default_value_t = 0, value_name = "INDEX", help_heading = "Backend")]
+    #[arg(
+        long,
+        alias = "cuda-device",
+        default_value_t = 0,
+        value_name = "INDEX",
+        help_heading = "Backend"
+    )]
     gpu_device: usize,
     /// Device-buffer limit (e.g. 20GiB); excludes driver/JIT overhead.
     #[arg(long, alias = "gpu-memory-limit", value_name = "SIZE",
@@ -87,7 +96,26 @@ pub(crate) struct ServeArgs {
     #[arg(long, env = "PALITO_CUDA_KERNEL_CACHE", value_name = "DIR",
         value_hint = ValueHint::DirPath, help_heading = "Backend", hide_short_help = true)]
     cuda_kernel_cache: Option<PathBuf>,
-    /// Require `Authorization: Bearer <key>` on /v1 routes.
+    /// CUDA KV cache precision: auto, f16, q8_0, q4_0, or f32 [default: auto].
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        visible_alias = "ctk",
+        value_enum,
+        env = "PALITO_KV_CACHE",
+        help_heading = "Backend"
+    )]
+    kv_cache: Option<palito::cuda::KvCacheType>,
+    /// Sparse KV page budget in tokens (>= 256, e.g. 2048) [default: dense].
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        value_name = "TOKENS",
+        env = "PALITO_SPARSE_KV",
+        help_heading = "Backend"
+    )]
+    sparse_kv: Option<u32>,
+    /// Require `Authorization: Bearer <key>` or `x-api-key: <key>` on /v1 routes.
     #[arg(long, env = "PALITO_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
     /// Re-evaluate every prompt in full instead of reusing the previous
@@ -145,6 +173,10 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
         gpu_device: args.gpu_device,
         gpu_memory_limit_bytes: args.gpu_memory_limit_bytes,
         kernel_cache_dir: args.cuda_kernel_cache.clone(),
+        #[cfg(feature = "cuda")]
+        kv_cache: args.kv_cache.unwrap_or_default(),
+        #[cfg(feature = "cuda")]
+        sparse_kv_tokens: args.sparse_kv,
         prefix_cache: !args.no_prefix_cache,
         ..EngineOptions::default()
     };
@@ -180,10 +212,19 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
     crate::banner::print();
     if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
         let size = std::fs::metadata(&args.model).map_or(0, |m| m.len());
-        eprintln!("Loading {} ({})...", args.model.display(), crate::cli_ui::human_size(size));
+        eprintln!(
+            "Loading {} ({})...",
+            args.model.display(),
+            crate::cli_ui::human_size(size)
+        );
     }
     let start = Instant::now();
-    let (worker, report) = Worker::start(args.model.clone(), options, args.queue.max(1), args.parallel)?;
+    let (worker, report) = Worker::start(
+        args.model.clone(),
+        options,
+        args.queue.max(1),
+        args.parallel,
+    )?;
     eprintln!(
         "Loaded {model} in {:.1}s ({}, {} slot(s), context {} tokens per slot).",
         start.elapsed().as_secs_f64(),
@@ -243,6 +284,10 @@ async fn serve(state: AppState, listener: std::net::TcpListener) -> palito::Resu
     let v1 = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
+        .route("/v1/responses", post(openai_responses))
+        .route("/v1/embeddings", post(openai_embeddings))
+        .route("/v1/messages", post(anthropic_messages))
+        .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/v1/models", get(models))
         .route_layer(middleware::from_fn_with_state(state.clone(), audit::middleware))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_key));
@@ -253,7 +298,7 @@ async fn serve(state: AppState, listener: std::net::TcpListener) -> palito::Resu
         .with_state(state);
     let listener = tokio::net::TcpListener::from_std(listener)?;
     let address = listener.local_addr()?;
-    eprintln!("Serving the OpenAI API at http://{address}/v1 (Ctrl-C stops).");
+    eprintln!("Serving OpenAI & Anthropic APIs at http://{address}/v1 (Ctrl-C stops).");
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -266,15 +311,32 @@ async fn require_key(State(state): State<AppState>, request: Request, next: Next
     let Some(key) = &state.api_key else {
         return next.run(request).await;
     };
-    let given = request
+    let is_anthropic = request.uri().path().starts_with("/v1/messages");
+    let bearer = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    if given.is_some_and(|given| same_secret(given.as_bytes(), key.as_bytes())) {
+    let x_api_key = request
+        .headers()
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok());
+    let valid = bearer.is_some_and(|given| same_secret(given.as_bytes(), key.as_bytes()))
+        || x_api_key.is_some_and(|given| same_secret(given.as_bytes(), key.as_bytes()));
+    if valid {
         next.run(request).await
+    } else if is_anthropic {
+        anthropic::error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid or missing API key",
+            "authentication_error",
+        )
     } else {
-        failure(StatusCode::UNAUTHORIZED, "invalid or missing API key", "authentication_error")
+        failure(
+            StatusCode::UNAUTHORIZED,
+            "invalid or missing API key",
+            "authentication_error",
+        )
     }
 }
 
@@ -321,7 +383,9 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         Ok((
             messages,
             tools,
-            request.sampling.resolve(&state.sampling, state.report.vocab_tokens)?,
+            request
+                .sampling
+                .resolve(&state.sampling, state.report.vocab_tokens)?,
             request.stop()?,
             json_schema,
         ))
@@ -344,7 +408,10 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
     let reply = Respond {
         kind: Kind::Chat,
         stream: request.stream,
-        include_usage: request.stream_options.as_ref().is_some_and(|o| o.include_usage),
+        include_usage: request
+            .stream_options
+            .as_ref()
+            .is_some_and(|o| o.include_usage),
         split_reasoning: request.split_reasoning(),
     };
     respond(state, reply, prompt, options).await
@@ -380,7 +447,9 @@ async fn completions(State(state): State<AppState>, body: Bytes) -> Response {
     let parsed = request.check_supported().and_then(|()| {
         Ok((
             request.prompt()?,
-            request.sampling.resolve(&state.sampling, state.report.vocab_tokens)?,
+            request
+                .sampling
+                .resolve(&state.sampling, state.report.vocab_tokens)?,
             request.stop()?,
             request.json_schema()?,
         ))
@@ -390,7 +459,11 @@ async fn completions(State(state): State<AppState>, body: Bytes) -> Response {
         Err(message) => return invalid(&message),
     };
     let options = GenerationOptions {
-        max_tokens: Some(request.max_tokens.unwrap_or(openai::COMPLETION_DEFAULT_MAX_TOKENS)),
+        max_tokens: Some(
+            request
+                .max_tokens
+                .unwrap_or(openai::COMPLETION_DEFAULT_MAX_TOKENS),
+        ),
         enable_thinking: true,
         sampling,
         stop,
@@ -399,10 +472,201 @@ async fn completions(State(state): State<AppState>, body: Bytes) -> Response {
     let reply = Respond {
         kind: Kind::Text,
         stream: request.stream,
-        include_usage: request.stream_options.as_ref().is_some_and(|o| o.include_usage),
+        include_usage: request
+            .stream_options
+            .as_ref()
+            .is_some_and(|o| o.include_usage),
         split_reasoning: false,
     };
     respond(state, reply, Prompt::Text(prompt), options).await
+}
+
+async fn openai_embeddings(State(state): State<AppState>, body: Bytes) -> Response {
+    let request: embeddings::EmbeddingsRequest = match parse(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let prepared = match request.prepare(&state.model, &state.report) {
+        Ok(prepared) => prepared,
+        Err(message) => return invalid(&message),
+    };
+    let rx = match state.worker.submit_embed(prepared.inputs.clone()) {
+        Ok(rx) => rx,
+        Err(SubmitError::Busy) => {
+            let mut response = failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server busy: too many queued requests",
+                "server_error",
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+            return response;
+        }
+        Err(SubmitError::Stopped) => {
+            return failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "engine stopped",
+                "server_error",
+            );
+        }
+    };
+    let started = Instant::now();
+    let result = match rx.await {
+        Ok(res) => res,
+        Err(_) => Err("engine stopped".into()),
+    };
+    match result {
+        Ok(vectors) => match embeddings::build_response(&prepared, vectors) {
+            Ok(json_body) => {
+                eprintln!(
+                    "embeddings: {} item(s), {} prompt tokens in {:.1} ms",
+                    prepared.inputs.len(),
+                    prepared.prompt_tokens,
+                    started.elapsed().as_secs_f64() * 1e3
+                );
+                Json(json_body).into_response()
+            }
+            Err(message) => invalid(&message),
+        },
+        Err(message) => invalid(&message),
+    }
+}
+
+async fn openai_responses(State(state): State<AppState>, body: Bytes) -> Response {
+    let request: responses::ResponsesRequest = match parse(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let prepared = match request.prepare(&state.model, &state.report, &state.sampling) {
+        Ok(prepared) => prepared,
+        Err(message) => return invalid(&message),
+    };
+    let split_reasoning = prepared.options.enable_thinking;
+    let mut events = match state
+        .worker
+        .submit(prepared.prompt, prepared.options, split_reasoning)
+    {
+        Ok(events) => events,
+        Err(SubmitError::Busy) => {
+            let mut response = failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server busy: too many queued requests",
+                "server_error",
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+            return response;
+        }
+        Err(SubmitError::Stopped) => {
+            return failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "engine stopped",
+                "server_error",
+            );
+        }
+    };
+    let id = responses::prefixed_id("resp");
+    if prepared.stream {
+        return responses::sse(id, prepared.model, events);
+    }
+    let created_at = openai::unix_seconds();
+    let reply = loop {
+        match events.recv().await {
+            Some(Event::Done(result)) => break result,
+            Some(_) => continue,
+            None => break Err("engine stopped".into()),
+        }
+    };
+    match reply {
+        Ok(reply) => {
+            eprintln!(
+                "response: {} prompt + {} generated tokens, first token {:.0} ms, {:.1} tok/s, {:?}",
+                reply.completion.prompt_tokens,
+                reply.completion.generated_tokens,
+                reply.completion.ttft_ns as f64 / 1e6,
+                reply.completion.tokens_per_second,
+                reply.completion.finish_reason
+            );
+            Json(responses::final_response(
+                &id,
+                created_at,
+                &prepared.model,
+                &reply,
+            ))
+            .into_response()
+        }
+        Err(message) => invalid(&message),
+    }
+}
+
+async fn anthropic_count_tokens(State(state): State<AppState>, body: Bytes) -> Response {
+    let request: anthropic::CountTokensRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(error) => return anthropic::invalid_request(&format!("invalid JSON body: {error}")),
+    };
+    match request.count(&state.report) {
+        Ok(input_tokens) => Json(json!({"input_tokens": input_tokens})).into_response(),
+        Err(message) => anthropic::invalid_request(&message),
+    }
+}
+
+async fn anthropic_messages(State(state): State<AppState>, body: Bytes) -> Response {
+    let request: anthropic::MessagesRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(error) => return anthropic::invalid_request(&format!("invalid JSON body: {error}")),
+    };
+    let prepared = match request.prepare(&state.model, &state.report, &state.sampling) {
+        Ok(prepared) => prepared,
+        Err(message) => return anthropic::invalid_request(&message),
+    };
+    let mut events = match state.worker.submit(prepared.prompt, prepared.options, true) {
+        Ok(events) => events,
+        Err(SubmitError::Busy) => {
+            let mut response = anthropic::error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server busy: too many queued requests",
+                "overloaded_error",
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+            return response;
+        }
+        Err(SubmitError::Stopped) => {
+            return anthropic::error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "engine stopped",
+                "api_error",
+            );
+        }
+    };
+    let id = anthropic::anthropic_id("msg");
+    if prepared.stream {
+        return anthropic::sse(id, prepared.model, prepared.input_tokens, events);
+    }
+    let reply = loop {
+        match events.recv().await {
+            Some(Event::Done(result)) => break result,
+            Some(_) => continue,
+            None => break Err("engine stopped".into()),
+        }
+    };
+    match reply {
+        Ok(reply) => {
+            eprintln!(
+                "anthropic.message: {} prompt + {} generated tokens, first token {:.0} ms, {:.1} tok/s, {:?}",
+                reply.completion.prompt_tokens,
+                reply.completion.generated_tokens,
+                reply.completion.ttft_ns as f64 / 1e6,
+                reply.completion.tokens_per_second,
+                reply.completion.finish_reason
+            );
+            Json(anthropic::final_message(&id, &prepared.model, &reply)).into_response()
+        }
+        Err(message) => anthropic::invalid_request(&message),
+    }
 }
 
 /// How to answer a request.
@@ -439,7 +703,11 @@ async fn respond(
             return response;
         }
         Err(SubmitError::Stopped) => {
-            return failure(StatusCode::INTERNAL_SERVER_ERROR, "engine stopped", "server_error");
+            return failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "engine stopped",
+                "server_error",
+            );
         }
     };
     let id = openai::response_id(kind.id_prefix());
@@ -496,7 +764,11 @@ fn final_body(kind: Kind, id: &str, model: &str, reply: &Reply) -> Value {
         "created": openai::unix_seconds(),
         "model": model,
         "choices": [choice],
-        "usage": Usage::new(completion.prompt_tokens, completion.generated_tokens),
+        "usage": Usage::new(
+            completion.prompt_tokens,
+            completion.generated_tokens,
+            completion.cached_tokens,
+        ),
         "timings": timings(completion),
     })
 }
@@ -555,6 +827,7 @@ mod tests {
             completion: Completion {
                 text: content.to_owned(),
                 finish_reason: FinishReason::Stop,
+                stop_sequence: None,
                 prompt_tokens: 1,
                 cached_tokens: 0,
                 generated_tokens: 1,

@@ -2,12 +2,18 @@
 
 pub(crate) const ROOT_EXAMPLES: &str = "\
 Examples:
-  palito pull     qwen3-8b
-  palito chat     --model qwen3-8b
+  palito run      qwen3-8b
+  palito run      llama3.1 'Explain Rust ownership in two sentences'
   palito serve    --model qwen3-8b --port 8080
+  palito pull     qwen3-8b
   palito list     --available
-  palito generate --model model.gguf --prompt 'Once upon a time' --stream
   palito convert  -i qwen3-8b-Q8_0.gguf -o qwen3-8b.palito";
+
+pub(crate) const RUN_EXAMPLES: &str = "\
+Examples:
+  palito run qwen3-8b
+  palito run llama3.1 'Write a haiku about GPUs'
+  palito run models/SmolLM2-135M-Instruct-Q4_K_M.gguf 'Say hello'";
 
 pub(crate) const CHAT_EXAMPLES: &str = "\
 Examples:
@@ -19,6 +25,7 @@ pub(crate) const SERVE_EXAMPLES: &str = "\
 Examples:
   palito serve --model qwen3-8b --pull
   palito serve --model models/qwen3-8b.palito --host 0.0.0.0 --api-key \"$KEY\" -np 4
+  ANTHROPIC_BASE_URL=http://127.0.0.1:8080 claude
   curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \\
     -d '{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}'";
 

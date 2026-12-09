@@ -27,6 +27,13 @@ impl Formatter for Spaced {
     }
 }
 
+/// Formats `value` with Python/Jinja `json.dumps` spacing (`", "` and `": "`).
+pub(super) fn spaced_json(value: &impl Serialize) -> String {
+    let mut bytes = Vec::new();
+    let _ = value.serialize(&mut Serializer::with_formatter(&mut bytes, Spaced));
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
 /// Calls with options (`indent`) keep minijinja's implementation.
 pub(super) fn tojson(value: &Value, indent: Option<Value>, args: Kwargs) -> Result<Value, Error> {
     if indent.is_some() || args.args().next().is_some() {

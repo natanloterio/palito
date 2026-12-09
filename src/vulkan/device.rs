@@ -45,6 +45,74 @@ impl Drop for Buffer {
     }
 }
 
+/// Persistently mapped `HOST_VISIBLE | HOST_COHERENT` transfer buffer.
+/// Eliminates per-token `vkMapMemory`/`vkUnmapMemory` syscalls and bounds
+/// streaming upload host staging to a single reusable buffer.
+pub(super) struct MappedBuffer {
+    pub(super) buf: Buffer,
+    ptr: *mut u8,
+}
+
+unsafe impl Send for MappedBuffer {}
+unsafe impl Sync for MappedBuffer {}
+
+impl Drop for MappedBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            self.buf.inner.device.unmap_memory(self.buf.memory);
+        }
+    }
+}
+
+impl MappedBuffer {
+    #[inline]
+    pub(super) fn write_bytes(&mut self, dst_off: usize, src: &[u8]) {
+        if src.is_empty() {
+            return;
+        }
+        assert!(dst_off + src.len() <= self.buf.size as usize);
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(dst_off), src.len());
+        }
+    }
+
+    #[inline]
+    pub(super) fn write_i32(&mut self, src: &[i32]) {
+        if src.is_empty() {
+            return;
+        }
+        let bytes = src.len() * 4;
+        assert!(bytes <= self.buf.size as usize);
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), self.ptr, bytes);
+        }
+    }
+
+    #[inline]
+    pub(super) fn read_i32(&self, dst: &mut [i32]) {
+        if dst.is_empty() {
+            return;
+        }
+        let bytes = dst.len() * 4;
+        assert!(bytes <= self.buf.size as usize);
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.ptr, dst.as_mut_ptr().cast::<u8>(), bytes);
+        }
+    }
+
+    #[inline]
+    pub(super) fn read_f32(&self, dst: &mut [f32]) {
+        if dst.is_empty() {
+            return;
+        }
+        let bytes = dst.len() * 4;
+        assert!(bytes <= self.buf.size as usize);
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.ptr, dst.as_mut_ptr().cast::<u8>(), bytes);
+        }
+    }
+}
+
 pub(super) struct VkContext {
     pub(super) inner: Arc<VkInner>,
     pub(super) fence: vk::Fence,
@@ -240,100 +308,121 @@ impl VkContext {
         })
     }
 
-    pub(super) fn alloc_zeros(&self, size: u64) -> Result<Buffer> {
-        let buf = Self::alloc_buffer_inner(
+    /// Allocates a device-local storage buffer with 16 zeroed tail-padding bytes so
+    /// unaligned `u32` reads near the end of packed blocks remain strictly in-bounds.
+    /// `buf.size` reflects the logical 4-byte-aligned payload size for accounting.
+    fn alloc_device_padded(&self, logical_bytes: u64) -> Result<(Buffer, u64)> {
+        let logical = logical_bytes.max(4).div_ceil(4) * 4;
+        let phys = logical + 16;
+        let mut buf = Self::alloc_buffer_inner(
             &self.inner,
-            size,
+            phys,
             vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::TRANSFER_DST
                 | vk::BufferUsageFlags::TRANSFER_SRC,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
         )?;
+        buf.size = logical;
+        Ok((buf, phys))
+    }
+
+    pub(super) fn alloc_zeros(&self, size: u64) -> Result<Buffer> {
+        let (buf, phys) = self.alloc_device_padded(size)?;
         self.submit_one_shot(|device, cmd| unsafe {
-            device.cmd_fill_buffer(cmd, buf.handle, 0, buf.size, 0);
+            device.cmd_fill_buffer(cmd, buf.handle, 0, phys, 0);
         })?;
         Ok(buf)
     }
 
-    pub(super) fn upload_bytes(&self, data: &[u8]) -> Result<Buffer> {
-        let size = (data.len() as u64).max(4).div_ceil(4) * 4;
-        let staging = Self::alloc_buffer_inner(
-            &self.inner,
-            size,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )?;
-        unsafe {
-            let ptr = self
-                .inner
-                .device
-                .map_memory(staging.memory, 0, size, vk::MemoryMapFlags::empty())
-                .map_err(|e| failure(format!("vkMapMemory failed: {e}")))?
-                as *mut u8;
-            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
-            if (data.len() as u64) < size {
-                std::ptr::write_bytes(ptr.add(data.len()), 0, (size as usize) - data.len());
-            }
-            self.inner.device.unmap_memory(staging.memory);
-        }
-        let dst = Self::alloc_buffer_inner(
-            &self.inner,
-            size,
-            vk::BufferUsageFlags::STORAGE_BUFFER
-                | vk::BufferUsageFlags::TRANSFER_DST
-                | vk::BufferUsageFlags::TRANSFER_SRC,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        )?;
-        self.submit_one_shot(|device, cmd| unsafe {
-            let region = [vk::BufferCopy::default().size(size)];
-            device.cmd_copy_buffer(cmd, staging.handle, dst.handle, &region);
-        })?;
-        Ok(dst)
-    }
-
-    pub(super) fn alloc_host_visible(&self, size: u64) -> Result<Buffer> {
-        Self::alloc_buffer_inner(
+    pub(super) fn alloc_mapped(&self, size: u64) -> Result<MappedBuffer> {
+        let size = size.max(4).div_ceil(4) * 4;
+        let buf = Self::alloc_buffer_inner(
             &self.inner,
             size,
             vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        )
+        )?;
+        let ptr = unsafe {
+            self.inner
+                .device
+                .map_memory(buf.memory, 0, buf.size, vk::MemoryMapFlags::empty())
+                .map_err(|e| failure(format!("vkMapMemory failed: {e}")))?
+                as *mut u8
+        };
+        unsafe {
+            std::ptr::write_bytes(ptr, 0, buf.size as usize);
+        }
+        Ok(MappedBuffer { buf, ptr })
     }
 
-    pub(super) fn write_mapped_i32(&self, staging: &Buffer, src: &[i32]) -> Result<()> {
-        let bytes = (src.len() * 4) as u64;
-        if bytes == 0 {
-            return Ok(());
+    /// Streams `data` into a new `DEVICE_LOCAL` buffer using a bounded `staging` buffer.
+    pub(super) fn upload_bytes_streaming(
+        &self,
+        staging: &mut MappedBuffer,
+        data: &[u8],
+    ) -> Result<Buffer> {
+        let (dst, phys) = self.alloc_device_padded(data.len() as u64)?;
+        let tail_start = (data.len() as u64) & !3u64;
+        self.submit_one_shot(|device, cmd| unsafe {
+            device.cmd_fill_buffer(cmd, dst.handle, tail_start, phys - tail_start, 0);
+        })?;
+        let chunk_cap = staging.buf.size as usize;
+        let mut copied = 0usize;
+        while copied < data.len() {
+            let chunk = (data.len() - copied).min(chunk_cap);
+            staging.write_bytes(0, &data[copied..copied + chunk]);
+            self.submit_one_shot(|device, cmd| unsafe {
+                let region = [vk::BufferCopy::default()
+                    .src_offset(0)
+                    .dst_offset(copied as u64)
+                    .size(chunk as u64)];
+                device.cmd_copy_buffer(cmd, staging.buf.handle, dst.handle, &region);
+            })?;
+            copied += chunk;
         }
-        unsafe {
-            let ptr = self
-                .inner
-                .device
-                .map_memory(staging.memory, 0, bytes, vk::MemoryMapFlags::empty())
-                .map_err(|e| failure(format!("vkMapMemory failed: {e}")))?
-                as *mut i32;
-            std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len());
-            self.inner.device.unmap_memory(staging.memory);
-        }
-        Ok(())
+        Ok(dst)
     }
 
-    pub(super) fn read_mapped_f32(&self, staging: &Buffer, dst: &mut [f32]) -> Result<()> {
-        let bytes = (dst.len() * 4) as u64;
-        if bytes == 0 {
-            return Ok(());
+    /// Streams `length` bytes produced chunk-by-chunk into a new `DEVICE_LOCAL` buffer
+    /// without allocating full-tensor host memory.
+    pub(super) fn upload_chunks_streaming(
+        &self,
+        staging: &mut MappedBuffer,
+        host_scratch: &mut [u8],
+        length: usize,
+        chunk_granularity: usize,
+        mut fill_chunk: impl FnMut(&mut [u8]) -> Result<()>,
+    ) -> Result<Buffer> {
+        let (dst, phys) = self.alloc_device_padded(length as u64)?;
+        let tail_start = (length as u64) & !3u64;
+        self.submit_one_shot(|device, cmd| unsafe {
+            device.cmd_fill_buffer(cmd, dst.handle, tail_start, phys - tail_start, 0);
+        })?;
+        let max_cap = host_scratch.len().min(staging.buf.size as usize);
+        let gran = chunk_granularity.max(1);
+        let step = ((max_cap / gran).max(1)) * gran;
+        let mut copied = 0usize;
+        while copied < length {
+            let chunk = (length - copied).min(step);
+            let slice = &mut host_scratch[..chunk];
+            fill_chunk(slice)?;
+            staging.write_bytes(0, slice);
+            self.submit_one_shot(|device, cmd| unsafe {
+                let region = [vk::BufferCopy::default()
+                    .src_offset(0)
+                    .dst_offset(copied as u64)
+                    .size(chunk as u64)];
+                device.cmd_copy_buffer(cmd, staging.buf.handle, dst.handle, &region);
+            })?;
+            copied += chunk;
         }
-        unsafe {
-            let ptr = self
-                .inner
-                .device
-                .map_memory(staging.memory, 0, bytes, vk::MemoryMapFlags::empty())
-                .map_err(|e| failure(format!("vkMapMemory failed: {e}")))?
-                as *const f32;
-            std::ptr::copy_nonoverlapping(ptr, dst.as_mut_ptr(), dst.len());
-            self.inner.device.unmap_memory(staging.memory);
-        }
-        Ok(())
+        Ok(dst)
+    }
+
+    #[cfg(test)]
+    pub(super) fn upload_bytes(&self, data: &[u8]) -> Result<Buffer> {
+        let mut staging = self.alloc_mapped((data.len() as u64).clamp(4096, 8 << 20))?;
+        self.upload_bytes_streaming(&mut staging, data)
     }
 
     pub(super) fn submit_one_shot(

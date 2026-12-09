@@ -27,6 +27,7 @@ pub(crate) struct Qwen35Params {
     pub epsilon: f32,
     pub base: f32,
     pub causal: bool,
+    pub readout_marker_token_id: Option<i32>,
     pub n_expert: usize,
     pub n_expert_used: usize,
     pub n_ff_exp: usize,
@@ -540,6 +541,15 @@ impl Qwen35 {
             }
             _ => return Err(invalid(format!("invalid {arch} vocabulary"))),
         };
+        let readout_marker_token_id = match opt_integer("decision.readout_marker_token_id")? {
+            Some(id) if id < vocab => Some(id as i32),
+            Some(_) => {
+                return Err(invalid(format!(
+                    "{arch} decision.readout_marker_token_id exceeds vocabulary"
+                )));
+            }
+            None => None,
+        };
         let eos = gguf.integer("tokenizer.ggml.eos_token_id")?;
         if eos >= vocab {
             return Err(invalid(format!("{arch} EOS exceeds vocabulary")));
@@ -827,6 +837,7 @@ impl Qwen35 {
             epsilon,
             base,
             causal,
+            readout_marker_token_id,
             n_expert,
             n_expert_used,
             n_ff_exp,
@@ -1169,7 +1180,11 @@ impl Qwen35 {
                 *xv += yv;
             }
         }
-        let last_row = &x[(n - 1) * p.width..n * p.width];
+        let readout_idx = p
+            .readout_marker_token_id
+            .and_then(|marker| tokens.iter().rposition(|&t| t == marker))
+            .unwrap_or(n - 1);
+        let last_row = &x[readout_idx * p.width..(readout_idx + 1) * p.width];
         norm(last_row, &self.output_norm, p.epsilon, last_hidden);
     }
 }

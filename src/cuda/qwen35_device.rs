@@ -190,6 +190,7 @@ struct Work {
     moe_downs: CudaSlice<f32>,
     shexp_gate: CudaSlice<f32>,
     shexp_out: CudaSlice<f32>,
+    readout_saved: CudaSlice<f32>,
     dummy_f32: CudaSlice<f32>,
     logits: CudaSlice<f32>,
     ids: CudaSlice<i32>,
@@ -609,6 +610,11 @@ pub(in crate::cuda) fn open(
         })?,
         shexp_gate: alloc(if has_moe { capacity } else { 1 })?,
         shexp_out: alloc(if has_moe { capacity * p.width } else { 1 })?,
+        readout_saved: alloc(if p.readout_marker_token_id.is_some() {
+            p.width
+        } else {
+            1
+        })?,
         dummy_f32: alloc(1)?,
         logits: alloc(vocab)?,
         ids: stream.alloc_zeros(capacity).map_err(failure)?,
@@ -2529,8 +2535,16 @@ impl Hybrid {
     }
 
     fn run_chunks_to_logits(&mut self, tokens: &[i32], position: u32) -> Result<()> {
+        let target_idx = self
+            .params
+            .readout_marker_token_id
+            .and_then(|marker| tokens.iter().rposition(|&t| t == marker))
+            .unwrap_or(tokens.len() - 1);
+        let w = self.params.width as i32;
+        let w_u = self.params.width;
         let mut offset = 0usize;
         let mut last_chunk_len = 0usize;
+        let mut saved_earlier_readout = false;
         while offset < tokens.len() {
             let end = (offset + self.capacity).min(tokens.len());
             let chunk = &tokens[offset..end];
@@ -2540,16 +2554,49 @@ impl Hybrid {
             } else {
                 self.prefill_chunk(chunk, chunk_pos)?;
             }
+            if (offset..end).contains(&target_idx) && end < tokens.len() {
+                let local = target_idx - offset;
+                if chunk.len() == 1 {
+                    let src = self.work.normalized.slice(..w_u);
+                    self.stream
+                        .memcpy_dtod(&src, &mut self.work.readout_saved)
+                        .map_err(failure)?;
+                } else {
+                    let row = self.work.x.slice(local * w_u..(local + 1) * w_u);
+                    launch!(
+                        self,
+                        "normalize",
+                        (1, 1, 1),
+                        &row,
+                        &self.output_norm.bytes,
+                        &mut self.work.readout_saved,
+                        &w,
+                        &self.epsilon
+                    );
+                }
+                saved_earlier_readout = true;
+            }
             last_chunk_len = chunk.len();
             offset = end;
         }
-        if last_chunk_len > 1 {
-            let w = self.params.width as i32;
-            let last = last_chunk_len - 1;
-            let row = self
-                .work
-                .x
-                .slice(last * w as usize..(last + 1) * w as usize);
+        if saved_earlier_readout {
+            let dst = &mut self.work.normalized.slice_mut(..w_u);
+            self.stream
+                .memcpy_dtod(&self.work.readout_saved, dst)
+                .map_err(failure)?;
+            let out_rot = self.hadamard.as_ref().is_some_and(|h| h.output_rot);
+            if out_rot {
+                hadamard_fwd!(self, normalized, w_u, 1, (0, 0, 0));
+                let head = self.output.as_ref().unwrap_or(&self.embedding);
+                project_vec!(self, head, hadamard, logits);
+            } else {
+                let head = self.output.as_ref().unwrap_or(&self.embedding);
+                project_vec!(self, head, normalized, logits);
+            }
+        } else if last_chunk_len > 1 {
+            let last_chunk_start = tokens.len() - last_chunk_len;
+            let last = target_idx - last_chunk_start;
+            let row = self.work.x.slice(last * w_u..(last + 1) * w_u);
             launch!(
                 self,
                 "normalize",
@@ -2562,8 +2609,7 @@ impl Hybrid {
             );
             let out_rot = self.hadamard.as_ref().is_some_and(|h| h.output_rot);
             if out_rot {
-                let width_u = self.params.width;
-                hadamard_fwd!(self, normalized, width_u, 1, (0, 0, 0));
+                hadamard_fwd!(self, normalized, w_u, 1, (0, 0, 0));
                 let head = self.output.as_ref().unwrap_or(&self.embedding);
                 project_vec!(self, head, hadamard, logits);
             } else {
@@ -2747,8 +2793,16 @@ impl Backend for Hybrid {
             ));
         }
         self.reset()?;
+        let target_idx = self
+            .params
+            .readout_marker_token_id
+            .and_then(|marker| tokens.iter().rposition(|&t| t == marker))
+            .unwrap_or(tokens.len() - 1);
+        let w = self.embedding.width;
+        let w_u = w as usize;
         let mut offset = 0usize;
         let mut last_chunk_len = 0usize;
+        let mut saved_earlier = false;
         while offset < tokens.len() {
             let end = (offset + self.capacity).min(tokens.len());
             let chunk = &tokens[offset..end];
@@ -2758,31 +2812,56 @@ impl Backend for Hybrid {
             } else {
                 self.prefill_chunk(chunk, chunk_pos)?;
             }
+            if (offset..end).contains(&target_idx) && end < tokens.len() {
+                let local = target_idx - offset;
+                if chunk.len() == 1 {
+                    let src = self.work.normalized.slice(..w_u);
+                    self.stream
+                        .memcpy_dtod(&src, &mut self.work.readout_saved)
+                        .map_err(failure)?;
+                } else {
+                    let row = self.work.x.slice(local * w_u..(local + 1) * w_u);
+                    launch!(
+                        self,
+                        "normalize",
+                        (1, 1, 1),
+                        &row,
+                        &self.output_norm.bytes,
+                        &mut self.work.readout_saved,
+                        &w,
+                        &self.epsilon
+                    );
+                }
+                saved_earlier = true;
+            }
             last_chunk_len = chunk.len();
             offset = end;
         }
-        let w = self.embedding.width;
-        if last_chunk_len > 1 {
-            let last = last_chunk_len - 1;
-            let row = self
-                .work
-                .x
-                .slice(last * w as usize..(last + 1) * w as usize);
-            launch!(
-                self,
-                "normalize",
-                (1, 1, 1),
-                &row,
-                &self.output_norm.bytes,
-                &mut self.work.normalized,
-                &w,
-                &self.epsilon
-            );
+        let mut out = vec![0.0f32; w_u];
+        if saved_earlier {
+            self.stream
+                .memcpy_dtoh(&self.work.readout_saved, &mut out)
+                .map_err(failure)?;
+        } else {
+            if last_chunk_len > 1 {
+                let last_chunk_start = tokens.len() - last_chunk_len;
+                let last = target_idx - last_chunk_start;
+                let row = self.work.x.slice(last * w_u..(last + 1) * w_u);
+                launch!(
+                    self,
+                    "normalize",
+                    (1, 1, 1),
+                    &row,
+                    &self.output_norm.bytes,
+                    &mut self.work.normalized,
+                    &w,
+                    &self.epsilon
+                );
+            }
+            self.stream
+                .memcpy_dtoh(&self.work.normalized.slice(..w_u), &mut out)
+                .map_err(failure)?;
         }
-        let mut out = vec![0.0f32; w as usize];
-        self.stream
-            .memcpy_dtoh(&self.work.normalized.slice(..w as usize), &mut out)
-            .map_err(failure)?;
         self.stream.synchronize().map_err(failure)?;
         if out.iter().any(|x| !x.is_finite()) {
             self.state.failed = true;

@@ -163,45 +163,96 @@ fn pull_model(model: &ModelRef, options: &PullOptions) -> Result<(Installed, Sta
         }
         let repo = format!("ollama:{ollama_name}");
         let file = super::ollama_filename(ollama_name, tag);
-        let remote = hub.ollama_model(ollama_name, tag)?;
-        let expected_sha = remote.sha256.clone();
+        let resolved = hub.ollama_resolve(ollama_name, tag)?;
         let existing = store.find(model).into_iter().next();
-        if let Some(installed) = existing.as_ref().filter(|_| !options.force) {
-            let current = installed.manifest.sha256.as_deref();
-            let same_version = expected_sha.as_deref().is_none_or(|w| current == Some(w));
-            let intact = !options.verify || {
-                if !options.quiet {
-                    eprintln!("Checking {}...", installed.path.display());
-                }
-                current.is_some_and(|c| {
-                    super::download::sha256_file(&installed.path).is_ok_and(|h| h == c)
-                })
-            };
-            if same_version && intact {
-                return Ok((installed.clone(), Status::UpToDate));
-            }
-            if !intact && !options.quiet {
-                cli_ui::warn(&format!(
-                    "{} does not match its checksum; downloading it again",
-                    installed.manifest.file
-                ));
-            }
-        }
-        let commit = remote.commit.clone().unwrap_or_else(|| tag.clone());
         let display_name = format!("ollama:{ollama_name}:{tag}");
-        if !options.quiet {
-            eprintln!(
-                "Pulling {display_name} from Ollama registry (digest {})",
-                short_hash(&commit)
-            );
-        }
         let dir = store.repo_dir(&repo);
-        let mut progress = Progress::new(&file, options.quiet);
-        let digest =
-            hub.download(&remote, &dir, &file, expected_sha.as_deref(), &mut progress)?;
-        if !options.quiet {
-            eprintln!("  sha256 {} ok", short_hash(&digest));
-        }
+
+        let (revision, digest) = match resolved {
+            super::download::OllamaResolved::Gguf(remote) => {
+                let expected_sha = remote.sha256.clone();
+                if let Some(installed) = existing.as_ref().filter(|_| !options.force) {
+                    let current = installed.manifest.sha256.as_deref();
+                    let same_version = expected_sha.as_deref().is_none_or(|w| current == Some(w));
+                    let intact = !options.verify || {
+                        if !options.quiet {
+                            eprintln!("Checking {}...", installed.path.display());
+                        }
+                        current.is_some_and(|c| {
+                            super::download::sha256_file(&installed.path).is_ok_and(|h| h == c)
+                        })
+                    };
+                    if same_version && intact {
+                        return Ok((installed.clone(), Status::UpToDate));
+                    }
+                    if !intact && !options.quiet {
+                        cli_ui::warn(&format!(
+                            "{} does not match its checksum; downloading it again",
+                            installed.manifest.file
+                        ));
+                    }
+                }
+                let commit = remote.commit.clone().unwrap_or_else(|| tag.clone());
+                if !options.quiet {
+                    eprintln!(
+                        "Pulling {display_name} from Ollama registry (digest {})",
+                        short_hash(&commit)
+                    );
+                }
+                let hub = hub.with_probed_cdn(&remote.url)?;
+                let mut progress = Progress::new(&file, options.quiet);
+                let digest =
+                    hub.download(&remote, &dir, &file, expected_sha.as_deref(), &mut progress)?;
+                if !options.quiet {
+                    eprintln!("  sha256 {} ok", short_hash(&digest));
+                }
+                (digest.clone(), digest)
+            }
+            super::download::OllamaResolved::Safetensors(st_manifest) => {
+                let want_rev = st_manifest.manifest_digest.clone();
+                if let Some(installed) = existing.as_ref().filter(|_| !options.force) {
+                    let current = installed.manifest.sha256.as_deref();
+                    let same_version =
+                        installed.manifest.revision == want_rev && current.is_some();
+                    let intact = !options.verify || {
+                        if !options.quiet {
+                            eprintln!("Checking {}...", installed.path.display());
+                        }
+                        current.is_some_and(|c| {
+                            super::download::sha256_file(&installed.path).is_ok_and(|h| h == c)
+                        })
+                    };
+                    if same_version && intact {
+                        return Ok((installed.clone(), Status::UpToDate));
+                    }
+                    if !intact && !options.quiet {
+                        cli_ui::warn(&format!(
+                            "{} does not match its checksum; assembling it again",
+                            installed.manifest.file
+                        ));
+                    }
+                }
+                if !options.quiet {
+                    eprintln!(
+                        "Pulling {display_name} from Ollama registry (v2 sharded safetensors, rev {})",
+                        short_hash(&want_rev)
+                    );
+                }
+                let digest = super::safetensors::assemble_ollama_safetensors(
+                    &hub,
+                    &st_manifest,
+                    &dir,
+                    &file,
+                    &display_name,
+                    options.quiet,
+                )?;
+                if !options.quiet {
+                    eprintln!("  assembled GGUF sha256 {} ok", short_hash(&digest));
+                }
+                (want_rev, digest)
+            }
+        };
+
         let aliases = if tag == "latest" {
             vec![format!("ollama:{ollama_name}")]
         } else {
@@ -212,7 +263,7 @@ fn pull_model(model: &ModelRef, options: &PullOptions) -> Result<(Installed, Sta
             name: display_name,
             aliases,
             repo,
-            revision: digest.clone(),
+            revision,
             file,
             size: std::fs::metadata(&path).map_or(0, |m| m.len()),
             sha256: Some(digest),

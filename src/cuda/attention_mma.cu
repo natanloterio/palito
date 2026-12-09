@@ -128,6 +128,13 @@ __device__ __forceinline__ void fa_stage(const kv_f16 *keys, const kv_f16 *value
 template<typename KV> struct fa_kv_rows { static const bool value = false; };
 template<> struct fa_kv_rows<kv_f16> { static const bool value = true; };
 
+// Four 8x8 FP16 tiles, row-major: lane L addresses row (L & 7) | ((L >> 1) & 8), col ((L >> 3) & 1) * 8.
+__device__ __forceinline__ void fa_ldmatrix_x4(unsigned int r[4], const unsigned short *row) {
+    unsigned int address = (unsigned int)__cvta_generic_to_shared(row);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(address));
+}
+
 // Four 8x8 FP16 tiles, transposed: lane L addresses row L of tile L / 8.
 __device__ __forceinline__ void fa_ldmatrix_x4_trans(unsigned int r[4], const unsigned short *row) {
     unsigned int address = (unsigned int)__cvta_generic_to_shared(row);
@@ -151,7 +158,8 @@ __device__ __forceinline__ void attention_prefill_mma_impl(
     __shared__ __align__(16) unsigned short vt[FA_DIM * FA_V_STRIDE];
     int kv_head = blockIdx.x, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     int group = lane / 4, thread = lane % 4;
-    int first = blockIdx.y * 2 * Warps;
+    int q_tile = (Split || SplitV) ? (int)blockIdx.y : (int)(gridDim.y - 1 - blockIdx.y);
+    int first = q_tile * 2 * Warps;
     int token0 = first + 2 * warp, token1 = token0 + 1;
     // Rows of tokens past the chunk compute on one valid key and are not stored.
     int limit0 = token0 < tokens ? count + token0 : 1;
@@ -273,8 +281,10 @@ __device__ __forceinline__ void attention_prefill_mma_impl(
             #pragma unroll
             for (int e = 0; e < 4; e++) {
                 p[e] = fa_pack(pv[e][0], pv[e][1]);
-                float2 h = fa_unpack(p[e]);
-                pl[e] = fa_pack(pv[e][0] - h.x, pv[e][1] - h.y);
+                if (SplitV) {
+                    float2 h = fa_unpack(p[e]);
+                    pl[e] = fa_pack(pv[e][0] - h.x, pv[e][1] - h.y);
+                }
             }
             if (fa_kv_rows<KV>::value) {
                 // B fragments of keys 16k.. for dims 8j.. and 8(j + 1)..: the same
@@ -381,31 +391,32 @@ attention_prefill_mma_half(const float *q, const unsigned short *halves, float *
 }
 
 #ifdef CUDA_KV_F16
-// Keys per pipeline stage of attention_prefill_mma_fast_f16.
-#define FA_FAST_KEYS 32
+// Keys per pipeline stage of attention_prefill_mma_fast_f16 (64 keys x (DIM + 8) FP16:
+// ks + vs fit in 34.8 KB static SMEM at 2 CTAs/SM with zero dynamic SMEM, while K and V
+// ping-pong via cp.async so global K loads overlap P*V and global V loads overlap Q*K^T).
+#define FA_FAST_KEYS 64
 
-// int8-fast causal prefill attention: single FP16 Q/K/V and P (FP32 accumulation
-// and softmax), as llama.cpp's FP16 flash attention, over the FP16 K/V cache.
-// Layout and row mapping as attention_prefill_mma_impl (8 warps, 16 tokens per
-// block, GROUP == 8, dim == 128). K/V tiles of FA_FAST_KEYS keys stream from the
-// cache into shared memory with cp.async, double buffered, so the next tile loads
-// while this one is computed. Blocks run last-token-first: the longest causal
-// spans start first and the short ones fill the tail.
+// int8-fast causal prefill attention: unthrottled FP16-accumulate tensor cores
+// (mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16, 2x issue rate on sm_120 GB202)
+// for both S = Q K^T and O_tile = P_tile V_tile, flushed into FP32 softmax and FP32 O
+// accumulators once per 64-key tile. Blocks run last-token-first so the longest causal
+// spans start in wave 0 and tiny 1-tile blocks fill the tail.
 template<int WARPS, int GROUP = 8, int DIM = FA_DIM>
 __device__ __forceinline__ void attention_prefill_fast_impl(
     const float *q, const kv_f16 *keys, const kv_f16 *values, float *output, int heads,
     int kv_heads, int tokens, int count) {
 #if __CUDA_ARCH__ >= 800
     constexpr int THREADS = 32 * WARPS, K = FA_FAST_KEYS;
-    constexpr int K_STRIDE = DIM + 8;
+    constexpr bool SWIZZLE128 = (DIM == 128);
+    constexpr int K_STRIDE = SWIZZLE128 ? DIM : (DIM + 8);
     // MMA row r (0..15) -> token r / GROUP of the warp, head r % GROUP.
     static_assert(GROUP == 1 || GROUP == 2 || GROUP == 4 || GROUP == 8, "GROUP must divide 8");
     constexpr int TOKENS_PER_WARP = 16 / GROUP;
     constexpr int BLOCK_TOKENS = TOKENS_PER_WARP * WARPS;
     constexpr int PIECES = K * DIM / 8 / THREADS;
     static_assert(PIECES * THREADS == K * DIM / 8, "THREADS must divide the tile");
-    __shared__ __align__(16) unsigned short ks[2][K * K_STRIDE];
-    __shared__ __align__(16) unsigned short vs[2][K * K_STRIDE];
+    __shared__ __align__(16) unsigned short ks[K * K_STRIDE];
+    __shared__ __align__(16) unsigned short vs[K * K_STRIDE];
     int kv_head = blockIdx.x, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     int group = lane / 4, thread = lane % 4;
     int first = (gridDim.y - 1 - blockIdx.y) * BLOCK_TOKENS;
@@ -414,36 +425,44 @@ __device__ __forceinline__ void attention_prefill_fast_impl(
     // Rows of tokens past the chunk compute on one valid key and are not stored.
     int limit0 = token0 < tokens ? count + token0 : 1;
     int limit1 = token1 < tokens ? count + token1 : 1;
+    int min_limit = min(limit0, limit1);
     int warp_last = min(tokens - 1, first + TOKENS_PER_WARP * (warp + 1) - 1);
     int warp_limit = first + TOKENS_PER_WARP * warp < tokens ? count + warp_last : 1;
     int span = count + min(tokens - 1, first + BLOCK_TOKENS - 1);
-    u64 stride = (u64)kv_heads * DIM;
-    const kv_f16 *key_base = keys + (u64)kv_head * DIM, *value_base = values + (u64)kv_head * DIM;
+    if (span <= 0) return;
     // Keys past the span are zero-filled (masked scores, finite V).
-    auto issue = [&](int buffer, int base) {
-        int n = min(K, span - base);
-        #pragma unroll
-        for (int s = 0; s < PIECES; s++) {
-            int i = tid + s * THREADS, key = i / (DIM / 8), c = i % (DIM / 8);
-            unsigned short *k = &ks[buffer][key * K_STRIDE + 8 * c];
-            unsigned short *v = &vs[buffer][key * K_STRIDE + 8 * c];
-            if (key < n) {
-                u64 at = (u64)(base + key) * stride + 8 * c;
-                kv_copy_async(k, key_base + at);
-                kv_copy_async(v, value_base + at);
-            } else {
-                *(uint4 *)k = make_uint4(0u, 0u, 0u, 0u);
-                *(uint4 *)v = make_uint4(0u, 0u, 0u, 0u);
+    auto issue_plane = [&](unsigned short *plane, const kv_f16 *src, int base) {
+        if (base + K <= span) {
+            #pragma unroll 1
+            for (int s = 0; s < PIECES; s++) {
+                int i = tid + s * THREADS, key = i / (DIM / 8), c = i % (DIM / 8);
+                int c_dst = SWIZZLE128 ? (c ^ (key & 7)) : c;
+                u64 at = ((u64)(base + key) * kv_heads + kv_head) * DIM + 8 * c;
+                kv_copy_async(&plane[key * K_STRIDE + 8 * c_dst], src + at);
+            }
+        } else {
+            int n = span - base;
+            #pragma unroll 1
+            for (int s = 0; s < PIECES; s++) {
+                int i = tid + s * THREADS, key = i / (DIM / 8), c = i % (DIM / 8);
+                int c_dst = SWIZZLE128 ? (c ^ (key & 7)) : c;
+                unsigned short *dst = &plane[key * K_STRIDE + 8 * c_dst];
+                if (key < n) {
+                    u64 at = ((u64)(base + key) * kv_heads + kv_head) * DIM + 8 * c;
+                    kv_copy_async(dst, src + at);
+                } else {
+                    *(uint4 *)dst = make_uint4(0u, 0u, 0u, 0u);
+                }
             }
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
-    issue(0, 0);
+    issue_plane(ks, keys, 0);
     // Scores are kept in log2 units: Q is pre-scaled by log2(e) / sqrt(dim).
     const float qscale = 1.4426950408889634f * rsqrtf((float)DIM);
     unsigned int qf[DIM / 16][4];
-    int head = kv_head * GROUP + group % GROUP;
     {
+        int head = kv_head * GROUP + group % GROUP;
         const float *q0 = q + ((u64)min(token0, tokens - 1) * heads + head) * DIM;
         const float *q1 = q + ((u64)min(token1, tokens - 1) * heads + head) * DIM;
         #pragma unroll
@@ -462,37 +481,67 @@ __device__ __forceinline__ void attention_prefill_fast_impl(
     for (int j = 0; j < DIM / 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
     // Index 0: row `group` (token0); index 1: row `group + 8` (token1).
     float maximum[2] = {FA_NEG_INF, FA_NEG_INF}, total[2] = {0.0f, 0.0f};
-    int buffer = 0;
-    for (int base = 0; base < span; base += K, buffer ^= 1) {
-        if (base + K < span) {
-            issue(buffer ^ 1, base + K);
-            asm volatile("cp.async.wait_group 1;\n" ::);
-        } else {
-            asm volatile("cp.async.wait_group 0;\n" ::);
-        }
+    const int k_row_base = ((lane >> 4) << 3) | (lane & 7);
+    const int k_col_bit = (lane >> 3) & 1;
+    const int lane_swz = lane & 7;
+    const int v_row_base = lane & 15;
+    const int v_col_bit = lane >> 4;
+    for (int base = 0; base < span; base += K) {
+        asm volatile("cp.async.wait_group 0;\n" ::);
         __syncthreads();
+        issue_plane(vs, values, base);
+        // Reuse sh[K/16][4] in-place for both S scores and packed P fragments (-16 regs!).
+        unsigned int sh[K / 16][4];
+        float tile_alpha[2] = {0.0f, 0.0f};
         if (base < warp_limit) {
-            float s[K / 8][4];
+            constexpr int HALF_STEPS = (DIM / 16 >= 2) ? (DIM / 16 / 2) : 1;
+            float sf[K / 16][8] = {};
             #pragma unroll
-            for (int j = 0; j < K / 8; j++) {
-                s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
-                const unsigned int *row =
-                    (const unsigned int *)&ks[buffer][(8 * j + group) * K_STRIDE];
+            for (int h_step = 0; h_step < DIM / 16; h_step += HALF_STEPS) {
+                unsigned int th[K / 16][4] = {};
                 #pragma unroll
-                for (int k = 0; k < DIM / 16; k++)
-                    fa_mma(s[j], qf[k], row[8 * k + thread], row[8 * k + 4 + thread]);
-            }
-            float step[2] = {FA_NEG_INF, FA_NEG_INF};
-            #pragma unroll
-            for (int j = 0; j < K / 8; j++) {
+                for (int u = 0; u < HALF_STEPS; u++) {
+                    int ku = h_step + u;
+                    int c_k = SWIZZLE128 ? ((2 * ku + k_col_bit) ^ lane_swz) : (2 * ku + k_col_bit);
+                    const unsigned short *kp = &ks[k_row_base * K_STRIDE + 8 * c_k];
+                    #pragma unroll
+                    for (int m = 0; m < K / 16; m++) {
+                        unsigned int b[4];
+                        fa_ldmatrix_x4(b, kp + 16 * m * K_STRIDE);
+                        fa_mma_h(&th[m][0], qf[ku], b[0], b[1]);
+                        fa_mma_h(&th[m][2], qf[ku], b[2], b[3]);
+                    }
+                }
                 #pragma unroll
-                for (int e = 0; e < 4; e++) {
-                    int key = base + 8 * j + 2 * thread + e % 2;
-                    if (key >= (e < 2 ? limit0 : limit1)) s[j][e] = FA_NEG_INF;
-                    step[e / 2] = fmaxf(step[e / 2], s[j][e]);
+                for (int m = 0; m < K / 16; m++) {
+                    float2 t0 = fa_unpack(th[m][0]), b0 = fa_unpack(th[m][1]);
+                    float2 t1 = fa_unpack(th[m][2]), b1 = fa_unpack(th[m][3]);
+                    sf[m][0] += t0.x; sf[m][1] += t0.y; sf[m][2] += b0.x; sf[m][3] += b0.y;
+                    sf[m][4] += t1.x; sf[m][5] += t1.y; sf[m][6] += b1.x; sf[m][7] += b1.y;
                 }
             }
-            float rescale[2];
+            float step[2] = {FA_NEG_INF, FA_NEG_INF};
+            if (base + K <= min_limit) {
+                #pragma unroll
+                for (int m = 0; m < K / 16; m++) {
+                    step[0] = fmaxf(step[0], fmaxf(fmaxf(sf[m][0], sf[m][1]), fmaxf(sf[m][4], sf[m][5])));
+                    step[1] = fmaxf(step[1], fmaxf(fmaxf(sf[m][2], sf[m][3]), fmaxf(sf[m][6], sf[m][7])));
+                }
+            } else {
+                #pragma unroll
+                for (int m = 0; m < K / 16; m++) {
+                    int ka = base + 16 * m + 2 * thread, kb = ka + 8;
+                    if (ka < limit0) step[0] = fmaxf(step[0], sf[m][0]);
+                    if (ka + 1 < limit0) step[0] = fmaxf(step[0], sf[m][1]);
+                    if (kb < limit0) step[0] = fmaxf(step[0], sf[m][4]);
+                    if (kb + 1 < limit0) step[0] = fmaxf(step[0], sf[m][5]);
+                    if (ka < limit1) step[1] = fmaxf(step[1], sf[m][2]);
+                    if (ka + 1 < limit1) step[1] = fmaxf(step[1], sf[m][3]);
+                    if (kb < limit1) step[1] = fmaxf(step[1], sf[m][6]);
+                    if (kb + 1 < limit1) step[1] = fmaxf(step[1], sf[m][7]);
+                }
+            }
+            float rescale[2], local_bias[2];
             #pragma unroll
             for (int r = 0; r < 2; r++) {
                 step[r] = fmaxf(step[r], __shfl_xor_sync(0xffffffff, step[r], 1));
@@ -502,6 +551,9 @@ __device__ __forceinline__ void attention_prefill_fast_impl(
                 rescale[r] = exp2f(maximum[r] - updated);
                 maximum[r] = updated;
                 total[r] *= rescale[r];
+                float safe_step = (step[r] == FA_NEG_INF) ? updated : (step[r] + 1.0f);
+                local_bias[r] = safe_step;
+                tile_alpha[r] = (step[r] == FA_NEG_INF) ? 0.0f : exp2f(safe_step - updated);
             }
             #pragma unroll
             for (int j = 0; j < DIM / 8; j++) {
@@ -510,55 +562,79 @@ __device__ __forceinline__ void attention_prefill_fast_impl(
                 o[j][2] *= rescale[1];
                 o[j][3] *= rescale[1];
             }
-            #pragma unroll
-            for (int j = 0; j < K / 8; j++) {
+            float tile_sum0 = 0.0f, tile_sum1 = 0.0f;
+            if (base + K <= min_limit) {
                 #pragma unroll
-                for (int e = 0; e < 4; e++) {
-                    s[j][e] = exp2f(s[j][e] - maximum[e / 2]);
-                    total[e / 2] += s[j][e];
+                for (int m = 0; m < K / 16; m++) {
+                    float p00 = exp2f(sf[m][0] - local_bias[0]), p01 = exp2f(sf[m][1] - local_bias[0]);
+                    float p10 = exp2f(sf[m][2] - local_bias[1]), p11 = exp2f(sf[m][3] - local_bias[1]);
+                    float p20 = exp2f(sf[m][4] - local_bias[0]), p21 = exp2f(sf[m][5] - local_bias[0]);
+                    float p30 = exp2f(sf[m][6] - local_bias[1]), p31 = exp2f(sf[m][7] - local_bias[1]);
+                    tile_sum0 += (p00 + p01) + (p20 + p21);
+                    tile_sum1 += (p10 + p11) + (p30 + p31);
+                    sh[m][0] = fa_pack(p00, p01);
+                    sh[m][1] = fa_pack(p10, p11);
+                    sh[m][2] = fa_pack(p20, p21);
+                    sh[m][3] = fa_pack(p30, p31);
+                }
+            } else {
+                #pragma unroll
+                for (int m = 0; m < K / 16; m++) {
+                    int ka = base + 16 * m + 2 * thread, kb = ka + 8;
+                    float p00 = ka < limit0 ? exp2f(sf[m][0] - local_bias[0]) : 0.0f;
+                    float p01 = ka + 1 < limit0 ? exp2f(sf[m][1] - local_bias[0]) : 0.0f;
+                    float p10 = ka < limit1 ? exp2f(sf[m][2] - local_bias[1]) : 0.0f;
+                    float p11 = ka + 1 < limit1 ? exp2f(sf[m][3] - local_bias[1]) : 0.0f;
+                    float p20 = kb < limit0 ? exp2f(sf[m][4] - local_bias[0]) : 0.0f;
+                    float p21 = kb + 1 < limit0 ? exp2f(sf[m][5] - local_bias[0]) : 0.0f;
+                    float p30 = kb < limit1 ? exp2f(sf[m][6] - local_bias[1]) : 0.0f;
+                    float p31 = kb + 1 < limit1 ? exp2f(sf[m][7] - local_bias[1]) : 0.0f;
+                    tile_sum0 += (p00 + p01) + (p20 + p21);
+                    tile_sum1 += (p10 + p11) + (p30 + p31);
+                    sh[m][0] = fa_pack(p00, p01);
+                    sh[m][1] = fa_pack(p10, p11);
+                    sh[m][2] = fa_pack(p20, p21);
+                    sh[m][3] = fa_pack(p30, p31);
                 }
             }
-            // O += P V: each tile's K-key product accumulates in FP16 (at most K
-            // weights <= 1, so no overflow; its rounding is that of FP16 P) at the
-            // FP16-accumulate tensor rate, then adds into the F32 accumulators.
-            unsigned int p[K / 16][4];
-            #pragma unroll
-            for (int k = 0; k < K / 16; k++) {
-                p[k][0] = fa_pack(s[2 * k][0], s[2 * k][1]);
-                p[k][1] = fa_pack(s[2 * k][2], s[2 * k][3]);
-                p[k][2] = fa_pack(s[2 * k + 1][0], s[2 * k + 1][1]);
-                p[k][3] = fa_pack(s[2 * k + 1][2], s[2 * k + 1][3]);
-            }
-            const unsigned short *row =
-                &vs[buffer][(lane % 16) * K_STRIDE + 8 * (lane / 16)];
+            total[0] = fmaf(tile_alpha[0], tile_sum0, total[0]);
+            total[1] = fmaf(tile_alpha[1], tile_sum1, total[1]);
+        }
+        asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+        if (base + K < span) {
+            issue_plane(ks, keys, base + K);
+        }
+        if (base < warp_limit) {
             #pragma unroll
             for (int j = 0; j < DIM / 8; j += 2) {
+                int c_v = SWIZZLE128 ? ((j + v_col_bit) ^ lane_swz) : (j + v_col_bit);
+                const unsigned short *vp = &vs[v_row_base * K_STRIDE + 8 * c_v];
                 unsigned int h[2][2] = {{0u, 0u}, {0u, 0u}};
                 #pragma unroll
-                for (int k = 0; k < K / 16; k++) {
+                for (int m = 0; m < K / 16; m++) {
                     unsigned int b[4];
-                    fa_ldmatrix_x4_trans(b, row + 16 * k * K_STRIDE + 8 * j);
-                    fa_mma_h(h[0], p[k], b[0], b[1]);
-                    fa_mma_h(h[1], p[k], b[2], b[3]);
+                    fa_ldmatrix_x4_trans(b, vp + 16 * m * K_STRIDE);
+                    fa_mma_h(h[0], sh[m], b[0], b[1]);
+                    fa_mma_h(h[1], sh[m], b[2], b[3]);
                 }
                 #pragma unroll
                 for (int u = 0; u < 2; u++) {
                     float2 top = fa_unpack(h[u][0]), bottom = fa_unpack(h[u][1]);
-                    o[j + u][0] += top.x;
-                    o[j + u][1] += top.y;
-                    o[j + u][2] += bottom.x;
-                    o[j + u][3] += bottom.y;
+                    o[j + u][0] = fmaf(tile_alpha[0], top.x, o[j + u][0]);
+                    o[j + u][1] = fmaf(tile_alpha[0], top.y, o[j + u][1]);
+                    o[j + u][2] = fmaf(tile_alpha[1], bottom.x, o[j + u][2]);
+                    o[j + u][3] = fmaf(tile_alpha[1], bottom.y, o[j + u][3]);
                 }
             }
         }
-        // The next iteration refills the other buffer; this one after it.
-        __syncthreads();
     }
     #pragma unroll
     for (int r = 0; r < 2; r++) {
         total[r] += __shfl_xor_sync(0xffffffff, total[r], 1);
         total[r] += __shfl_xor_sync(0xffffffff, total[r], 2);
     }
+    int head = kv_head * GROUP + group % GROUP;
     #pragma unroll
     for (int r = 0; r < 2; r++) {
         int token = r ? token1 : token0;
@@ -578,15 +654,15 @@ attention_prefill_mma_fast_f16(const float *q, const kv_f16 *keys, const kv_f16 
     attention_prefill_fast_impl<8, 8, 128>(q, keys, values, output, heads, kv_heads, tokens, count);
 }
 
-// 4 warps (8 tokens) per block: twice the blocks for short chunks.
-extern "C" __global__ void __launch_bounds__(128)
+// 4 warps (8 tokens) per block: 32 KB swizzled SMEM => 3 CTAs/SM (12 warps/SM) on sm_120.
+extern "C" __global__ void __launch_bounds__(128, 3)
 attention_prefill_mma_fast4_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
                                 float *output, int heads, int kv_heads, int tokens, int count) {
     attention_prefill_fast_impl<4, 8, 128>(q, keys, values, output, heads, kv_heads, tokens, count);
 }
 
-// MHA (heads == kv_heads): 4 warps x 16 tokens = 64 tokens per block on tensor cores.
-extern "C" __global__ void __launch_bounds__(128)
+// MHA (heads == kv_heads): 4 warps x 16 tokens = 64 tokens per block, 3 CTAs/SM on sm_120.
+extern "C" __global__ void __launch_bounds__(128, 3)
 attention_prefill_mma_fast_mha_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
                                    float *output, int heads, int kv_heads, int tokens, int count) {
     attention_prefill_fast_impl<4, 1, 128>(q, keys, values, output, heads, kv_heads, tokens, count);
@@ -598,6 +674,14 @@ attention_prefill_mma_fast_g4d128_f16(const float *q, const kv_f16 *keys, const 
                                       float *output, int heads, int kv_heads, int tokens,
                                       int count) {
     attention_prefill_fast_impl<8, 4, 128>(q, keys, values, output, heads, kv_heads, tokens, count);
+}
+
+// GQA group 4 with head_dim == 128, 4 warps x 4 tokens = 16 tokens/block: 32 KB SMEM => 3 CTAs/SM (12 warps/SM).
+extern "C" __global__ void __launch_bounds__(128, 3)
+attention_prefill_mma_fast4_g4d128_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
+                                       float *output, int heads, int kv_heads, int tokens,
+                                       int count) {
+    attention_prefill_fast_impl<4, 4, 128>(q, keys, values, output, heads, kv_heads, tokens, count);
 }
 
 // GQA group 4 with head_dim == 64 (e.g. Llama 3.2 1B): 4 warps x 4 tokens.
@@ -1020,7 +1104,7 @@ attention_tree_prefix_mma_sparse_graph_f16(const float *q, const kv_f16 *keys,
 #endif
 
 #ifdef CUDA_KV_Q8
-#define FA_FAST_KEYS_Q8 32
+#define FA_FAST_KEYS_Q8 64
 
 #if __CUDA_ARCH__ >= 800
 struct kv_q8_raw8 {
@@ -1087,7 +1171,8 @@ __device__ __forceinline__ void attention_prefill_fast_q8_impl(
     int kv_heads, int tokens, int count) {
 #if __CUDA_ARCH__ >= 800
     constexpr int THREADS = 32 * WARPS, K = FA_FAST_KEYS_Q8;
-    constexpr int K_STRIDE = DIM + 8;
+    constexpr bool SWIZZLE128 = (DIM == 128);
+    constexpr int K_STRIDE = SWIZZLE128 ? DIM : (DIM + 8);
     static_assert(GROUP == 1 || GROUP == 2 || GROUP == 4 || GROUP == 8, "GROUP must divide 8");
     static_assert(DIM % 32 == 0, "Q8_0 KV cache requires DIM % 32 == 0");
     constexpr int TOKENS_PER_WARP = 16 / GROUP;
@@ -1103,13 +1188,15 @@ __device__ __forceinline__ void attention_prefill_fast_q8_impl(
     int token1 = token0 + 8 / GROUP;
     int limit0 = token0 < tokens ? count + token0 : 1;
     int limit1 = token1 < tokens ? count + token1 : 1;
+    int min_limit = min(limit0, limit1);
     int warp_last = min(tokens - 1, first + TOKENS_PER_WARP * (warp + 1) - 1);
     int warp_limit = first + TOKENS_PER_WARP * warp < tokens ? count + warp_last : 1;
     int span = count + min(tokens - 1, first + BLOCK_TOKENS - 1);
+    if (span <= 0) return;
     const float qscale = 1.4426950408889634f * rsqrtf((float)DIM);
     unsigned int qf[DIM / 16][4];
-    int head = kv_head * GROUP + group % GROUP;
     {
+        int head = kv_head * GROUP + group % GROUP;
         const float *q0 = q + ((u64)min(token0, tokens - 1) * heads + head) * DIM;
         const float *q1 = q + ((u64)min(token1, tokens - 1) * heads + head) * DIM;
         #pragma unroll
@@ -1127,51 +1214,102 @@ __device__ __forceinline__ void attention_prefill_fast_q8_impl(
     #pragma unroll
     for (int j = 0; j < DIM / 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
     float maximum[2] = {FA_NEG_INF, FA_NEG_INF}, total[2] = {0.0f, 0.0f};
-    const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
-    for (int base = 0; base < span; base += K) {
-        int n = min(K, span - base);
-        uint4 k_reg[PIECES], v_reg[PIECES];
-        #pragma unroll
-        for (int s = 0; s < PIECES; s++) {
-            int i = tid + s * THREADS, key = i / (DIM / 8), c = i % (DIM / 8);
-            if (key < n) {
+    const kv_q8_raw8 zero_raw = {0u, 0u, 0u};
+    auto prefetch_plane = [&](kv_q8_raw8 (&reg)[PIECES], const kv_q8 *src, int base) {
+        if (base + K <= span) {
+            #pragma unroll
+            for (int s = 0; s < PIECES; s++) {
+                int i = tid + s * THREADS, key = i / (DIM / 8), c = i % (DIM / 8);
                 u64 elem_idx = ((u64)(base + key) * kv_heads + kv_head) * DIM + 8 * c;
-                k_reg[s] = kv_load8_f16x2(keys, elem_idx);
-                v_reg[s] = kv_load8_f16x2(values, elem_idx);
-            } else {
-                k_reg[s] = zero;
-                v_reg[s] = zero;
+                reg[s] = kv_prefetch8_q8(src, elem_idx);
             }
-        }
-        #pragma unroll
-        for (int s = 0; s < PIECES; s++) {
-            int i = tid + s * THREADS, key = i / (DIM / 8), c = i % (DIM / 8);
-            *(uint4 *)&ks[key * K_STRIDE + 8 * c] = k_reg[s];
-            *(uint4 *)&vs[key * K_STRIDE + 8 * c] = v_reg[s];
-        }
-        __syncthreads();
-        if (base < warp_limit) {
-            float s[K / 8][4];
+        } else {
+            int n = span - base;
             #pragma unroll
-            for (int j = 0; j < K / 8; j++) {
-                s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
-                const unsigned int *row =
-                    (const unsigned int *)&ks[(8 * j + group) * K_STRIDE];
-                #pragma unroll
-                for (int k = 0; k < DIM / 16; k++)
-                    fa_mma(s[j], qf[k], row[8 * k + thread], row[8 * k + 4 + thread]);
-            }
-            float step[2] = {FA_NEG_INF, FA_NEG_INF};
-            #pragma unroll
-            for (int j = 0; j < K / 8; j++) {
-                #pragma unroll
-                for (int e = 0; e < 4; e++) {
-                    int key = base + 8 * j + 2 * thread + e % 2;
-                    if (key >= (e < 2 ? limit0 : limit1)) s[j][e] = FA_NEG_INF;
-                    step[e / 2] = fmaxf(step[e / 2], s[j][e]);
+            for (int s = 0; s < PIECES; s++) {
+                int i = tid + s * THREADS, key = i / (DIM / 8), c = i % (DIM / 8);
+                if (key < n) {
+                    u64 elem_idx = ((u64)(base + key) * kv_heads + kv_head) * DIM + 8 * c;
+                    reg[s] = kv_prefetch8_q8(src, elem_idx);
+                } else {
+                    reg[s] = zero_raw;
                 }
             }
-            float rescale[2];
+        }
+    };
+    auto unpack_plane = [&](unsigned short *plane, const kv_q8_raw8 (&reg)[PIECES]) {
+        #pragma unroll
+        for (int s = 0; s < PIECES; s++) {
+            int i = tid + s * THREADS, key = i / (DIM / 8), c = i % (DIM / 8);
+            int c_dst = SWIZZLE128 ? (c ^ (key & 7)) : c;
+            *(uint4 *)&plane[key * K_STRIDE + 8 * c_dst] = kv_unpack8_f16x2(reg[s]);
+        }
+    };
+    {
+        kv_q8_raw8 kr0[PIECES];
+        prefetch_plane(kr0, keys, 0);
+        unpack_plane(ks, kr0);
+    }
+    const int k_row_base = ((lane >> 4) << 3) | (lane & 7);
+    const int k_col_bit = (lane >> 3) & 1;
+    const int lane_swz = lane & 7;
+    const int v_row_base = lane & 15;
+    const int v_col_bit = lane >> 4;
+    for (int base = 0; base < span; base += K) {
+        __syncthreads();
+        kv_q8_raw8 vr[PIECES];
+        prefetch_plane(vr, values, base);
+        unsigned int sh[K / 16][4];
+        float tile_alpha[2] = {0.0f, 0.0f};
+        if (base < warp_limit) {
+            constexpr int HALF_STEPS = (DIM / 16 >= 2) ? (DIM / 16 / 2) : 1;
+            float sf[K / 16][8] = {};
+            #pragma unroll
+            for (int h_step = 0; h_step < DIM / 16; h_step += HALF_STEPS) {
+                unsigned int th[K / 16][4] = {};
+                #pragma unroll
+                for (int u = 0; u < HALF_STEPS; u++) {
+                    int ku = h_step + u;
+                    int c_k = SWIZZLE128 ? ((2 * ku + k_col_bit) ^ lane_swz) : (2 * ku + k_col_bit);
+                    const unsigned short *kp = &ks[k_row_base * K_STRIDE + 8 * c_k];
+                    #pragma unroll
+                    for (int m = 0; m < K / 16; m++) {
+                        unsigned int b[4];
+                        fa_ldmatrix_x4(b, kp + 16 * m * K_STRIDE);
+                        fa_mma_h(&th[m][0], qf[ku], b[0], b[1]);
+                        fa_mma_h(&th[m][2], qf[ku], b[2], b[3]);
+                    }
+                }
+                #pragma unroll
+                for (int m = 0; m < K / 16; m++) {
+                    float2 t0 = fa_unpack(th[m][0]), b0 = fa_unpack(th[m][1]);
+                    float2 t1 = fa_unpack(th[m][2]), b1 = fa_unpack(th[m][3]);
+                    sf[m][0] += t0.x; sf[m][1] += t0.y; sf[m][2] += b0.x; sf[m][3] += b0.y;
+                    sf[m][4] += t1.x; sf[m][5] += t1.y; sf[m][6] += b1.x; sf[m][7] += b1.y;
+                }
+            }
+            float step[2] = {FA_NEG_INF, FA_NEG_INF};
+            if (base + K <= min_limit) {
+                #pragma unroll
+                for (int m = 0; m < K / 16; m++) {
+                    step[0] = fmaxf(step[0], fmaxf(fmaxf(sf[m][0], sf[m][1]), fmaxf(sf[m][4], sf[m][5])));
+                    step[1] = fmaxf(step[1], fmaxf(fmaxf(sf[m][2], sf[m][3]), fmaxf(sf[m][6], sf[m][7])));
+                }
+            } else {
+                #pragma unroll
+                for (int m = 0; m < K / 16; m++) {
+                    int ka = base + 16 * m + 2 * thread, kb = ka + 8;
+                    if (ka < limit0) step[0] = fmaxf(step[0], sf[m][0]);
+                    if (ka + 1 < limit0) step[0] = fmaxf(step[0], sf[m][1]);
+                    if (kb < limit0) step[0] = fmaxf(step[0], sf[m][4]);
+                    if (kb + 1 < limit0) step[0] = fmaxf(step[0], sf[m][5]);
+                    if (ka < limit1) step[1] = fmaxf(step[1], sf[m][2]);
+                    if (ka + 1 < limit1) step[1] = fmaxf(step[1], sf[m][3]);
+                    if (kb < limit1) step[1] = fmaxf(step[1], sf[m][6]);
+                    if (kb + 1 < limit1) step[1] = fmaxf(step[1], sf[m][7]);
+                }
+            }
+            float rescale[2], local_bias[2];
             #pragma unroll
             for (int r = 0; r < 2; r++) {
                 step[r] = fmaxf(step[r], __shfl_xor_sync(0xffffffff, step[r], 1));
@@ -1180,6 +1318,9 @@ __device__ __forceinline__ void attention_prefill_fast_q8_impl(
                 rescale[r] = exp2f(maximum[r] - updated);
                 maximum[r] = updated;
                 total[r] *= rescale[r];
+                float safe_step = (step[r] == FA_NEG_INF) ? updated : (step[r] + 1.0f);
+                local_bias[r] = safe_step;
+                tile_alpha[r] = (step[r] == FA_NEG_INF) ? 0.0f : exp2f(safe_step - updated);
             }
             #pragma unroll
             for (int j = 0; j < DIM / 8; j++) {
@@ -1188,51 +1329,83 @@ __device__ __forceinline__ void attention_prefill_fast_q8_impl(
                 o[j][2] *= rescale[1];
                 o[j][3] *= rescale[1];
             }
-            #pragma unroll
-            for (int j = 0; j < K / 8; j++) {
+            float tile_sum0 = 0.0f, tile_sum1 = 0.0f;
+            if (base + K <= min_limit) {
                 #pragma unroll
-                for (int e = 0; e < 4; e++) {
-                    s[j][e] = exp2f(s[j][e] - maximum[e / 2]);
-                    total[e / 2] += s[j][e];
+                for (int m = 0; m < K / 16; m++) {
+                    float p00 = exp2f(sf[m][0] - local_bias[0]), p01 = exp2f(sf[m][1] - local_bias[0]);
+                    float p10 = exp2f(sf[m][2] - local_bias[1]), p11 = exp2f(sf[m][3] - local_bias[1]);
+                    float p20 = exp2f(sf[m][4] - local_bias[0]), p21 = exp2f(sf[m][5] - local_bias[0]);
+                    float p30 = exp2f(sf[m][6] - local_bias[1]), p31 = exp2f(sf[m][7] - local_bias[1]);
+                    tile_sum0 += (p00 + p01) + (p20 + p21);
+                    tile_sum1 += (p10 + p11) + (p30 + p31);
+                    sh[m][0] = fa_pack(p00, p01);
+                    sh[m][1] = fa_pack(p10, p11);
+                    sh[m][2] = fa_pack(p20, p21);
+                    sh[m][3] = fa_pack(p30, p31);
+                }
+            } else {
+                #pragma unroll
+                for (int m = 0; m < K / 16; m++) {
+                    int ka = base + 16 * m + 2 * thread, kb = ka + 8;
+                    float p00 = ka < limit0 ? exp2f(sf[m][0] - local_bias[0]) : 0.0f;
+                    float p01 = ka + 1 < limit0 ? exp2f(sf[m][1] - local_bias[0]) : 0.0f;
+                    float p10 = ka < limit1 ? exp2f(sf[m][2] - local_bias[1]) : 0.0f;
+                    float p11 = ka + 1 < limit1 ? exp2f(sf[m][3] - local_bias[1]) : 0.0f;
+                    float p20 = kb < limit0 ? exp2f(sf[m][4] - local_bias[0]) : 0.0f;
+                    float p21 = kb + 1 < limit0 ? exp2f(sf[m][5] - local_bias[0]) : 0.0f;
+                    float p30 = kb < limit1 ? exp2f(sf[m][6] - local_bias[1]) : 0.0f;
+                    float p31 = kb + 1 < limit1 ? exp2f(sf[m][7] - local_bias[1]) : 0.0f;
+                    tile_sum0 += (p00 + p01) + (p20 + p21);
+                    tile_sum1 += (p10 + p11) + (p30 + p31);
+                    sh[m][0] = fa_pack(p00, p01);
+                    sh[m][1] = fa_pack(p10, p11);
+                    sh[m][2] = fa_pack(p20, p21);
+                    sh[m][3] = fa_pack(p30, p31);
                 }
             }
-            unsigned int p[K / 16][4];
-            #pragma unroll
-            for (int k = 0; k < K / 16; k++) {
-                p[k][0] = fa_pack(s[2 * k][0], s[2 * k][1]);
-                p[k][1] = fa_pack(s[2 * k][2], s[2 * k][3]);
-                p[k][2] = fa_pack(s[2 * k + 1][0], s[2 * k + 1][1]);
-                p[k][3] = fa_pack(s[2 * k + 1][2], s[2 * k + 1][3]);
-            }
-            const unsigned short *row =
-                &vs[(lane % 16) * K_STRIDE + 8 * (lane / 16)];
+            total[0] = fmaf(tile_alpha[0], tile_sum0, total[0]);
+            total[1] = fmaf(tile_alpha[1], tile_sum1, total[1]);
+        }
+        unpack_plane(vs, vr);
+        __syncthreads();
+        kv_q8_raw8 kr_next[PIECES];
+        if (base + K < span) {
+            prefetch_plane(kr_next, keys, base + K);
+        }
+        if (base < warp_limit) {
             #pragma unroll
             for (int j = 0; j < DIM / 8; j += 2) {
+                int c_v = SWIZZLE128 ? ((j + v_col_bit) ^ lane_swz) : (j + v_col_bit);
+                const unsigned short *vp = &vs[v_row_base * K_STRIDE + 8 * c_v];
                 unsigned int h[2][2] = {{0u, 0u}, {0u, 0u}};
                 #pragma unroll
-                for (int k = 0; k < K / 16; k++) {
+                for (int m = 0; m < K / 16; m++) {
                     unsigned int b[4];
-                    fa_ldmatrix_x4_trans(b, row + 16 * k * K_STRIDE + 8 * j);
-                    fa_mma_h(h[0], p[k], b[0], b[1]);
-                    fa_mma_h(h[1], p[k], b[2], b[3]);
+                    fa_ldmatrix_x4_trans(b, vp + 16 * m * K_STRIDE);
+                    fa_mma_h(h[0], sh[m], b[0], b[1]);
+                    fa_mma_h(h[1], sh[m], b[2], b[3]);
                 }
                 #pragma unroll
                 for (int u = 0; u < 2; u++) {
                     float2 top = fa_unpack(h[u][0]), bottom = fa_unpack(h[u][1]);
-                    o[j + u][0] += top.x;
-                    o[j + u][1] += top.y;
-                    o[j + u][2] += bottom.x;
-                    o[j + u][3] += bottom.y;
+                    o[j + u][0] = fmaf(tile_alpha[0], top.x, o[j + u][0]);
+                    o[j + u][1] = fmaf(tile_alpha[0], top.y, o[j + u][1]);
+                    o[j + u][2] = fmaf(tile_alpha[1], bottom.x, o[j + u][2]);
+                    o[j + u][3] = fmaf(tile_alpha[1], bottom.y, o[j + u][3]);
                 }
             }
         }
-        __syncthreads();
+        if (base + K < span) {
+            unpack_plane(ks, kr_next);
+        }
     }
     #pragma unroll
     for (int r = 0; r < 2; r++) {
         total[r] += __shfl_xor_sync(0xffffffff, total[r], 1);
         total[r] += __shfl_xor_sync(0xffffffff, total[r], 2);
     }
+    int head = kv_head * GROUP + group % GROUP;
     #pragma unroll
     for (int r = 0; r < 2; r++) {
         int token = r ? token1 : token0;
@@ -1252,13 +1425,13 @@ attention_prefill_mma_fast_q8(const float *q, const kv_q8 *keys, const kv_q8 *va
     attention_prefill_fast_q8_impl<8, 8, 128>(q, keys, values, output, heads, kv_heads, tokens, count);
 }
 
-extern "C" __global__ void __launch_bounds__(128)
+extern "C" __global__ void __launch_bounds__(128, 3)
 attention_prefill_mma_fast4_q8(const float *q, const kv_q8 *keys, const kv_q8 *values,
                                float *output, int heads, int kv_heads, int tokens, int count) {
     attention_prefill_fast_q8_impl<4, 8, 128>(q, keys, values, output, heads, kv_heads, tokens, count);
 }
 
-extern "C" __global__ void __launch_bounds__(128)
+extern "C" __global__ void __launch_bounds__(128, 3)
 attention_prefill_mma_fast_mha_q8(const float *q, const kv_q8 *keys, const kv_q8 *values,
                                   float *output, int heads, int kv_heads, int tokens, int count) {
     attention_prefill_fast_q8_impl<4, 1, 128>(q, keys, values, output, heads, kv_heads, tokens, count);
@@ -1269,6 +1442,13 @@ attention_prefill_mma_fast_g4d128_q8(const float *q, const kv_q8 *keys, const kv
                                      float *output, int heads, int kv_heads, int tokens,
                                      int count) {
     attention_prefill_fast_q8_impl<8, 4, 128>(q, keys, values, output, heads, kv_heads, tokens, count);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3)
+attention_prefill_mma_fast4_g4d128_q8(const float *q, const kv_q8 *keys, const kv_q8 *values,
+                                      float *output, int heads, int kv_heads, int tokens,
+                                      int count) {
+    attention_prefill_fast_q8_impl<4, 4, 128>(q, keys, values, output, heads, kv_heads, tokens, count);
 }
 
 extern "C" __global__ void __launch_bounds__(128)

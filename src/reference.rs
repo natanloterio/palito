@@ -13,12 +13,14 @@ pub(crate) mod hypersphere_resolvent;
 pub(crate) mod lfm3;
 pub(crate) mod qwen35;
 pub(crate) mod state;
+pub(crate) mod wave3;
 use gemma4::Gemma4;
 use hypersphere_resolvent::HypersphereResolvent;
 use lfm3::Lfm3;
 use mamba::Mamba;
 use qwen35::Qwen35;
 use state::{State, greedy};
+use wave3::Wave3;
 
 enum Model {
     Dense(Weights<Tensor>),
@@ -27,6 +29,7 @@ enum Model {
     HypersphereResolvent(HypersphereResolvent),
     Lfm3(Lfm3),
     Mamba(Mamba),
+    Wave3(Wave3),
 }
 
 impl Model {
@@ -38,6 +41,7 @@ impl Model {
             Self::HypersphereResolvent(model) => &model.info,
             Self::Lfm3(model) => &model.info,
             Self::Mamba(model) => &model.info,
+            Self::Wave3(model) => &model.info,
         }
     }
 
@@ -49,6 +53,7 @@ impl Model {
             Self::HypersphereResolvent(model) => &model.tokenizer,
             Self::Lfm3(model) => &model.tokenizer,
             Self::Mamba(model) => &model.tokenizer,
+            Self::Wave3(model) => &model.tokenizer,
         }
     }
 }
@@ -131,7 +136,10 @@ impl ReferenceBackend {
         let gguf = Gguf::open(path, false)?;
         let model = match gguf.text("general.architecture")? {
             "gemma4" | "gemma-embedding2" => Model::Gemma4(Gemma4::load(gguf, config, true)?),
-            "qwen35" => Model::Hybrid(Qwen35::load(gguf, config, true)?),
+            "qwen35" | "qwen35moe" => Model::Hybrid(Qwen35::load(gguf, config, true)?),
+            "muse-glimmer" | "ricursive" | "flint" => {
+                Model::Wave3(Wave3::load(gguf, config, true)?)
+            }
             "hypersphere_resolvent" => {
                 Model::HypersphereResolvent(HypersphereResolvent::load(gguf, config, true)?)
             }
@@ -148,7 +156,8 @@ impl ReferenceBackend {
             | Model::Hybrid(_)
             | Model::HypersphereResolvent(_)
             | Model::Lfm3(_)
-            | Model::Mamba(_) => (0, 0),
+            | Model::Mamba(_)
+            | Model::Wave3(_) => (0, 0),
         };
         let elements = width
             .checked_mul(config.context_tokens as usize)
@@ -263,6 +272,20 @@ impl ReferenceBackend {
                     }
                 } else {
                     model.step(token, &mut self.logits);
+                    if self.logits.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::Backend("nonfinite reference logits".into()));
+                    }
+                }
+                return Ok(());
+            }
+            Model::Wave3(model) => {
+                if let Some(out) = hidden_out {
+                    model.evaluate_hidden_last(&[token], position, out)?;
+                    if out.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::Backend("nonfinite reference hidden state".into()));
+                    }
+                } else {
+                    model.evaluate_batch(&[token], position, &mut self.logits)?;
                     if self.logits.iter().any(|x| !x.is_finite()) {
                         return Err(Error::Backend("nonfinite reference logits".into()));
                     }
@@ -612,6 +635,7 @@ impl Backend for ReferenceBackend {
             Model::HypersphereResolvent(model) => model.reset(),
             Model::Lfm3(model) => model.reset(),
             Model::Mamba(model) => model.reset(),
+            Model::Wave3(model) => model.reset(),
             Model::Dense(_) => {}
         }
         Ok(())
@@ -647,6 +671,15 @@ impl Backend for ReferenceBackend {
                 self.state.finish(tokens.len());
                 return Ok(());
             }
+            Model::Wave3(model) => {
+                let logits = &mut self.logits;
+                pool.install(|| model.evaluate_batch(tokens, position as usize, logits))?;
+                if self.logits.iter().any(|x| !x.is_finite()) {
+                    return Err(Error::Backend("nonfinite reference logits".into()));
+                }
+                self.state.finish(tokens.len());
+                return Ok(());
+            }
             Model::Dense(_) | Model::HypersphereResolvent(_) | Model::Mamba(_) => {}
         }
         pool.install(|| -> Result<()> {
@@ -672,6 +705,7 @@ impl Backend for ReferenceBackend {
             Model::HypersphereResolvent(model) => model.eog.contains(&token),
             Model::Lfm3(model) => model.eog.contains(&token),
             Model::Mamba(model) => model.eos == token,
+            Model::Wave3(model) => model.eog.contains(&token),
         }
     }
     fn embed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
@@ -705,6 +739,16 @@ impl Backend for ReferenceBackend {
                 }
                 return Ok(out);
             }
+            Model::Wave3(model) => {
+                let mut out = vec![0.0f32; model.params.width];
+                pool.install(|| model.evaluate_hidden_last(tokens, 0, &mut out))?;
+                if out.iter().any(|x| !x.is_finite()) {
+                    self.state.failed = true;
+                    return Err(Error::Backend("nonfinite reference embedding".into()));
+                }
+                crate::backend::l2_normalize(&mut out);
+                return Ok(out);
+            }
             _ => {}
         }
         let width = match &self.model {
@@ -712,7 +756,7 @@ impl Backend for ReferenceBackend {
             Model::Hybrid(m) => m.width,
             Model::HypersphereResolvent(m) => m.params.width,
             Model::Mamba(m) => m.width(),
-            Model::Gemma4(_) | Model::Lfm3(_) => unreachable!(),
+            Model::Gemma4(_) | Model::Lfm3(_) | Model::Wave3(_) => unreachable!(),
         };
         let mut out = vec![0.0f32; width];
         let last_idx = tokens.len() - 1;

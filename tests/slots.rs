@@ -265,3 +265,99 @@ fn stepped_chat_matches_engine_chat_for_short_prompts() {
     assert_eq!(completion.finish_reason, expected.finish_reason);
     assert_eq!(completion.generated_tokens, expected.generated_tokens);
 }
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "GPU slot planner test; run with --release")]
+fn auto_kv_cascade_keeps_3x_context_per_slot_under_tight_vram_limit() {
+    let path = model();
+    if !path.exists() {
+        return;
+    }
+    // Probe baseline weights + workspace reservation at minimum 256-token slot context in F16:
+    let probe = SlotEngine::open_slots(
+        &path,
+        &EngineOptions {
+            context_tokens: Some(1024), // 256 per slot across 4 slots
+            kv_cache: palito::cuda::KvCacheType::F16,
+            ..EngineOptions::default()
+        },
+        4,
+    )
+    .unwrap();
+    assert_eq!(probe.kv_precision(), Some("f16"));
+    drop(probe);
+
+    // Measure 1024 per slot in F16 so we can set a tight GPU memory limit that fits ~1024
+    // tokens/slot in F16 (2.0 B/elem) and ~3200+ tokens/slot in Q4_0 (0.625 B/elem):
+    let base_f16 = open_slot_backend(
+        &path,
+        &Config {
+            context_tokens: 1024,
+            batch_tokens: 512,
+            prefill_chunk: 512,
+            threads: 4,
+        },
+        CudaOptions {
+            matmul: CudaMatmul::Int8Fast,
+            kv_cache: palito::cuda::KvCacheType::F16,
+            decode_graph: true,
+            slots: 4,
+            ..CudaOptions::default()
+        },
+    )
+    .unwrap();
+    let tight_limit = base_f16.memory_usage().unwrap().numerical_reservation_bytes + (8 << 20);
+    drop(base_f16);
+
+    let f16_slots = SlotEngine::open_slots(
+        &path,
+        &EngineOptions {
+            context_tokens: None,
+            gpu_memory_limit_bytes: Some(tight_limit),
+            kv_cache: palito::cuda::KvCacheType::F16,
+            ..EngineOptions::default()
+        },
+        4,
+    )
+    .unwrap();
+    let f16_ctx = f16_slots.context_tokens();
+    assert_eq!(f16_slots.kv_precision(), Some("f16"));
+    drop(f16_slots);
+
+    // Under Auto, open_cuda_slots cascades F16 -> Q8_0 -> Q4_0 across all 4 slots!
+    let auto_slots = SlotEngine::open_slots(
+        &path,
+        &EngineOptions {
+            context_tokens: None,
+            gpu_memory_limit_bytes: Some(tight_limit),
+            kv_cache: palito::cuda::KvCacheType::Auto,
+            ..EngineOptions::default()
+        },
+        4,
+    )
+    .unwrap();
+    let auto_ctx = auto_slots.context_tokens();
+    assert_eq!(auto_slots.kv_precision(), Some("q4_0"));
+    assert!(
+        auto_ctx >= f16_ctx * 3,
+        "expected >=3x context per slot via F16->Q8_0->Q4_0 cascade, got auto={auto_ctx} vs f16={f16_ctx}"
+    );
+    drop(auto_slots);
+
+    // Also verify the intermediate Q8_0 step when explicit 4 x 1536 = 6144 total tokens
+    // exceeds F16 under `tight_limit` while fitting in Q8_0:
+    let q8_slots = SlotEngine::open_slots(
+        &path,
+        &EngineOptions {
+            context_tokens: Some(6144), // 1536 per slot
+            gpu_memory_limit_bytes: Some(tight_limit),
+            kv_cache: palito::cuda::KvCacheType::Auto,
+            ..EngineOptions::default()
+        },
+        4,
+    )
+    .unwrap();
+    assert_eq!(q8_slots.kv_precision(), Some("q8_0"));
+    assert_eq!(q8_slots.context_tokens(), 1536);
+}
+

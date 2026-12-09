@@ -149,17 +149,29 @@ impl Mamba {
         }
     }
 
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
     pub fn step(&mut self, token: i32, logits: &mut [f32]) {
-        let mut residual = vec![0.0; self.width];
         let mut normalized = vec![0.0; self.width];
+        self.step_hidden(token, &mut normalized);
+        self.output
+            .as_ref()
+            .unwrap_or(&self.embedding)
+            .multiply_columns(&normalized, 1, logits);
+    }
+
+    pub fn step_hidden(&mut self, token: i32, normalized: &mut [f32]) {
+        let mut residual = vec![0.0; self.width];
         let mut projected = vec![0.0; self.width];
         let mut xz = vec![0.0; 2 * self.inner];
         let mut params = vec![0.0; self.rank + 2 * self.state_dim];
         let mut dt = vec![0.0; self.inner];
         self.embedding.row(token as usize, &mut residual);
         for layer in &mut self.layers {
-            norm(&residual, &layer.norm, self.epsilon, &mut normalized);
-            layer.input.multiply_columns(&normalized, 1, &mut xz);
+            norm(&residual, &layer.norm, self.epsilon, normalized);
+            layer.input.multiply_columns(normalized, 1, &mut xz);
             let (x, z) = xz.split_at_mut(self.inner);
             for (i, (x, history)) in x
                 .iter_mut()
@@ -201,11 +213,7 @@ impl Mamba {
                 *r += p;
             }
         }
-        norm(&residual, &self.output_norm, self.epsilon, &mut normalized);
-        self.output
-            .as_ref()
-            .unwrap_or(&self.embedding)
-            .multiply_columns(&normalized, 1, logits);
+        norm(&residual, &self.output_norm, self.epsilon, normalized);
     }
 }
 

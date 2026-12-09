@@ -52,6 +52,81 @@ pub(crate) struct ChatArgs {
     json_schema: Option<String>,
 }
 
+#[derive(Args)]
+pub(crate) struct RunArgs {
+    /// Model file (.palito/.gguf) or name/repo (auto-pulled if missing).
+    #[arg(value_name = "MODEL", value_hint = ValueHint::FilePath)]
+    pub(crate) model: PathBuf,
+    /// Optional one-shot prompt; omit for interactive multi-turn chat.
+    #[arg(value_name = "PROMPT")]
+    pub(crate) prompt: Vec<String>,
+    /// Execution backend [default: cuda when available, else cpu].
+    #[arg(long, value_enum, env = "PALITO_BACKEND", help_heading = "Backend")]
+    backend: Option<crate::runtime_args::LocalBackend>,
+    /// Context tokens [default: model's trained context, fitted to memory].
+    #[arg(long, value_name = "N")]
+    context: Option<u32>,
+    /// Maximum generated tokens [default: until end of turn].
+    #[arg(long, value_name = "N")]
+    tokens: Option<u32>,
+    /// CPU threads for host-side work.
+    #[arg(long, default_value_t = 4, value_name = "N", help_heading = "Backend")]
+    threads: u32,
+    /// GPU index to run on.
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        alias = "cuda-device",
+        default_value_t = 0,
+        value_name = "INDEX",
+        help_heading = "Backend"
+    )]
+    gpu_device: usize,
+    /// Device-buffer limit (e.g. 20GiB); excludes driver/JIT overhead.
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        alias = "gpu-memory-limit",
+        value_name = "SIZE",
+        value_parser = cli_ui::parse_size,
+        help_heading = "Backend"
+    )]
+    gpu_memory_limit_bytes: Option<u64>,
+    /// CUDA KV cache precision: auto, f16, q8_0, q4_0, or f32 [default: auto].
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        visible_alias = "ctk",
+        value_enum,
+        env = "PALITO_KV_CACHE",
+        help_heading = "Backend"
+    )]
+    kv_cache: Option<palito::cuda::KvCacheType>,
+    /// System message placed before the conversation.
+    #[arg(long, allow_hyphen_values = true, value_name = "TEXT")]
+    system: Option<String>,
+    /// Jinja template replacing the GGUF tokenizer.chat_template.
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
+    chat_template_file: Option<PathBuf>,
+    /// Disable reasoning for templates that support it (Qwen3).
+    #[arg(long)]
+    no_thinking: bool,
+    /// Print per-reply timing to stderr.
+    #[arg(long)]
+    stats: bool,
+    /// Print the reply only once complete instead of token by token.
+    #[arg(long)]
+    no_stream: bool,
+    #[command(flatten)]
+    sampling: SamplingArgs,
+    /// End the reply at this text (not printed); repeat for several.
+    #[arg(long, allow_hyphen_values = true, value_name = "TEXT")]
+    stop: Vec<String>,
+    /// Constrain reply to JSON matching this JSON Schema (inline or file).
+    #[arg(long, value_name = "SCHEMA")]
+    json_schema: Option<String>,
+}
+
 /// Sampling flags shared by `chat` and `serve`. The four main ones are unset
 /// unless given: `chat` then uses the model's recommended values, `serve` greedy.
 #[derive(Args, Clone)]
@@ -215,6 +290,205 @@ pub(crate) fn run(mut args: ChatArgs) -> Result<()> {
         );
     }
     let mut session = Session::open(&mut args, json_schema)?;
+    run_repl(&mut session, start, interactive, args.no_stream, args.stats)
+}
+
+pub(crate) fn run_cmd(mut args: RunArgs) -> Result<()> {
+    args.sampling.sampling(&Sampling::GREEDY).validate()?;
+    palito::stop::validate(&args.stop)?;
+    let json_schema = args
+        .json_schema
+        .as_deref()
+        .map(cli_ui::read_json_schema)
+        .transpose()?;
+    let one_shot_prompt = if args.prompt.is_empty() {
+        None
+    } else {
+        let joined = args.prompt.join(" ");
+        if joined.trim().is_empty() {
+            return Err(palito::Error::Invalid("prompt must not be empty".into()));
+        }
+        Some(joined)
+    };
+    let template = match &args.chat_template_file {
+        Some(path) => Some(cli_ui::read_text(path)?),
+        None => None,
+    };
+    crate::hub::commands::resolve_model(&mut args.model, true)?;
+    cli_ui::check_model(&args.model)?;
+
+    let start = Instant::now();
+    let mut engine = open_run_engine(&args, template)?;
+    if let Some(prompt_text) = one_shot_prompt {
+        for notice in engine.notices() {
+            eprintln!("({notice})");
+        }
+        let enable_thinking = !args.no_thinking && json_schema.is_none();
+        let recommended = Sampling::recommended(engine.architecture(), enable_thinking);
+        let options = GenerationOptions {
+            max_tokens: args.tokens,
+            enable_thinking: !args.no_thinking,
+            sampling: args.sampling.sampling(&recommended),
+            stop: args.stop,
+            json_schema,
+        };
+        let stream = !args.no_stream;
+        let completion = if engine.has_chat_template() {
+            let mut messages: Vec<Message> = args.system.iter().map(Message::system).collect();
+            messages.push(Message::user(&prompt_text));
+            if stream {
+                let mut stdout = std::io::stdout().lock();
+                let mut failed = None;
+                let res = engine.chat(&messages, &options, |piece| {
+                    match stdout.write_all(piece.as_bytes()).and_then(|()| stdout.flush()) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            failed = Some(e);
+                            false
+                        }
+                    }
+                });
+                writeln!(stdout)?;
+                stdout.flush()?;
+                if let Some(e) = failed {
+                    return Err(e.into());
+                }
+                res?
+            } else {
+                let c = engine.chat(&messages, &options, |_| true)?;
+                println!("{}", c.text);
+                c
+            }
+        } else if stream {
+            let mut stdout = std::io::stdout().lock();
+            let mut failed = None;
+            let res = engine.complete(&prompt_text, &options, |piece| {
+                match stdout.write_all(piece.as_bytes()).and_then(|()| stdout.flush()) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        failed = Some(e);
+                        false
+                    }
+                }
+            });
+            writeln!(stdout)?;
+            stdout.flush()?;
+            if let Some(e) = failed {
+                return Err(e.into());
+            }
+            res?
+        } else {
+            let c = engine.complete(&prompt_text, &options, |_| true)?;
+            println!("{}", c.text);
+            c
+        };
+        if args.stats {
+            print_stats(&completion);
+        }
+        return Ok(());
+    }
+
+    let interactive = std::io::stdin().is_terminal();
+    let mut session = Session::from_engine(
+        engine,
+        args.tokens,
+        args.system.as_deref(),
+        args.no_thinking,
+        &args.sampling,
+        args.stop,
+        json_schema,
+    )?;
+    run_repl(&mut session, start, interactive, args.no_stream, args.stats)
+}
+
+fn open_run_engine(args: &RunArgs, template: Option<String>) -> Result<Engine> {
+    use crate::runtime_args::LocalBackend;
+    use palito::engine::{Device, EngineOptions};
+
+    #[cfg(feature = "cuda")]
+    let (gpu_device, gpu_memory_limit_bytes) = (args.gpu_device, args.gpu_memory_limit_bytes);
+    #[cfg(not(feature = "cuda"))]
+    let (gpu_device, gpu_memory_limit_bytes) = (0usize, None);
+
+    let make_opts = |device: Device| EngineOptions {
+        device,
+        context_tokens: args.context,
+        threads: args.threads,
+        gpu_device,
+        gpu_memory_limit_bytes,
+        #[cfg(feature = "cuda")]
+        kv_cache: args.kv_cache.unwrap_or_default(),
+        chat_template: template.clone(),
+        ..EngineOptions::default()
+    };
+
+    if let Some(explicit) = args.backend {
+        return match explicit {
+            LocalBackend::Cpu => Engine::open(&args.model, &make_opts(Device::Cpu)),
+            #[cfg(feature = "cuda")]
+            LocalBackend::Cuda => Engine::open(&args.model, &make_opts(Device::Cuda)),
+            #[cfg(feature = "vulkan")]
+            LocalBackend::Vulkan => Engine::open(&args.model, &make_opts(Device::Vulkan)),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            LocalBackend::Metal => Engine::open(&args.model, &make_opts(Device::Metal)),
+            #[cfg(feature = "cuda")]
+            LocalBackend::Reference => {
+                let trained = palito::model_context_tokens(&args.model)?;
+                let context = args.context.unwrap_or(trained);
+                let config = palito::Config {
+                    context_tokens: context,
+                    batch_tokens: 128.min(context),
+                    prefill_chunk: 64.min(context),
+                    threads: args.threads,
+                };
+                let backend = Box::new(palito::reference::ReferenceBackend::open(
+                    &args.model,
+                    &config,
+                )?);
+                Engine::from_backend(
+                    &args.model,
+                    backend,
+                    config,
+                    "cpu-reference",
+                    template.as_deref(),
+                )
+            }
+        };
+    }
+
+    #[cfg(feature = "cuda")]
+    if palito::cuda::is_available(gpu_device) {
+        match Engine::open(&args.model, &make_opts(Device::Cuda)) {
+            Ok(engine) => return Ok(engine),
+            Err(err @ palito::Error::Io(_)) => return Err(err),
+            Err(err) => {
+                eprintln!(
+                    "(CUDA unavailable: {}; falling back to CPU)",
+                    cli_ui::message(&err)
+                );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    if !palito::plt1::is_plt1_file(&args.model) {
+        match Engine::open(&args.model, &make_opts(Device::Metal)) {
+            Ok(engine) => return Ok(engine),
+            Err(err @ palito::Error::Io(_)) => return Err(err),
+            Err(_) => {}
+        }
+    }
+
+    Engine::open(&args.model, &make_opts(Device::Cpu))
+}
+
+fn run_repl(
+    session: &mut Session,
+    start: Instant,
+    interactive: bool,
+    no_stream: bool,
+    stats: bool,
+) -> Result<()> {
     if interactive {
         install_interrupt_handler();
         let limit = match session.options.max_tokens {
@@ -257,13 +531,13 @@ pub(crate) fn run(mut args: ChatArgs) -> Result<()> {
                 Some(name) => eprintln!("unknown command '{command}' (did you mean {name}?); type /help"),
                 None => eprintln!("unknown command '{command}'; type /help, or //text to send it to the model"),
             },
-            Input::Text(text) => match session.reply(text, !args.no_stream) {
+            Input::Text(text) => match session.reply(text, !no_stream) {
                 Ok(None) => {}
                 Ok(Some(completion)) => {
-                    if args.no_stream {
+                    if no_stream {
                         println!("{}", completion.text);
                     }
-                    if args.stats {
+                    if stats {
                         print_stats(&completion);
                     }
                 }
@@ -300,6 +574,26 @@ impl Session {
                 template.as_deref(),
             )?
         };
+        Self::from_engine(
+            engine,
+            runtime.chat_tokens(),
+            args.system.as_deref(),
+            args.no_thinking,
+            &args.sampling,
+            args.stop.clone(),
+            json_schema,
+        )
+    }
+
+    fn from_engine(
+        engine: Engine,
+        max_tokens: Option<u32>,
+        system: Option<&str>,
+        no_thinking: bool,
+        sampling_args: &SamplingArgs,
+        stop: Vec<String>,
+        json_schema: Option<palito::grammar::JsonSchema>,
+    ) -> Result<Self> {
         for notice in engine.notices() {
             eprintln!("({notice})");
         }
@@ -309,18 +603,17 @@ impl Session {
             ));
         }
         let context = engine.context_tokens();
-        let max_tokens = runtime.chat_tokens();
-        let initial: Vec<_> = args.system.iter().map(Message::system).collect();
-        let enable_thinking = !args.no_thinking && json_schema.is_none();
+        let initial: Vec<_> = system.into_iter().map(Message::system).collect();
+        let enable_thinking = !no_thinking && json_schema.is_none();
         let recommended = Sampling::recommended(engine.architecture(), enable_thinking);
-        let sampling = args.sampling.sampling(&recommended);
+        let sampling = sampling_args.sampling(&recommended);
         Ok(Self {
             engine,
             options: GenerationOptions {
                 max_tokens,
-                enable_thinking: !args.no_thinking,
+                enable_thinking: !no_thinking,
                 sampling,
-                stop: args.stop.clone(),
+                stop,
                 json_schema,
             },
             history: initial.clone(),

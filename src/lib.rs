@@ -148,6 +148,24 @@ impl<B: Backend> Executor<B> {
         self.backend.memory_usage()
     }
 
+    pub fn kv_precision(&self) -> Option<&'static str> {
+        self.backend.kv_precision()
+    }
+
+    pub fn embed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        if tokens.is_empty()
+            || tokens.len() > self.config.context_tokens as usize
+            || tokens
+                .iter()
+                .any(|&t| t < 0 || t as u32 >= self.info().vocab_tokens)
+        {
+            return Err(Error::Invalid(
+                "empty tokens, invalid token ID, or input exceeds context".into(),
+            ));
+        }
+        self.backend.embed(tokens)
+    }
+
     pub fn tokenize(&self, text: &str) -> Result<Vec<i32>> {
         self.backend.tokenize(text)
     }

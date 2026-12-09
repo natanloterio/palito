@@ -260,26 +260,31 @@ impl Qwen35 {
     }
 
     pub fn step(&mut self, token: i32, pos: usize, logits: &mut [f32]) {
-        let mut x = vec![0.0; self.width];
         let mut normalized = vec![0.0; self.width];
+        self.step_hidden(token, pos, &mut normalized);
+        self.embedding.multiply_columns(&normalized, 1, logits);
+    }
+
+    pub fn step_hidden(&mut self, token: i32, pos: usize, normalized: &mut [f32]) {
+        let mut x = vec![0.0; self.width];
         let mut projected = vec![0.0; self.width];
         let mut gate = vec![0.0; self.hidden];
         let mut up = vec![0.0; self.hidden];
         self.embedding.row(token as usize, &mut x);
         for layer in &mut self.layers {
-            norm(&x, &layer.input_norm, self.epsilon, &mut normalized);
+            norm(&x, &layer.input_norm, self.epsilon, normalized);
             match &mut layer.attention {
                 Attention::Dense(attn) => {
-                    attn.step(&normalized, pos, self.epsilon, self.base, &mut projected)
+                    attn.step(normalized, pos, self.epsilon, self.base, &mut projected)
                 }
-                Attention::Delta(attn) => attn.step(&normalized, self.epsilon, &mut projected),
+                Attention::Delta(attn) => attn.step(normalized, self.epsilon, &mut projected),
             }
             for (x, y) in x.iter_mut().zip(&projected) {
                 *x += y;
             }
-            norm(&x, &layer.ffn_norm, self.epsilon, &mut normalized);
-            layer.gate.multiply_columns(&normalized, 1, &mut gate);
-            layer.up.multiply_columns(&normalized, 1, &mut up);
+            norm(&x, &layer.ffn_norm, self.epsilon, normalized);
+            layer.gate.multiply_columns(normalized, 1, &mut gate);
+            layer.up.multiply_columns(normalized, 1, &mut up);
             for (g, u) in gate.iter_mut().zip(&up) {
                 *g = silu(*g) * u;
             }
@@ -288,8 +293,7 @@ impl Qwen35 {
                 *x += y;
             }
         }
-        norm(&x, &self.output_norm, self.epsilon, &mut normalized);
-        self.embedding.multiply_columns(&normalized, 1, logits);
+        norm(&x, &self.output_norm, self.epsilon, normalized);
     }
 }
 

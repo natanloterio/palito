@@ -1106,3 +1106,389 @@ fn plt1_8b_models_serve_anthropic_sse_tool_roundtrip_and_count_tokens() {
         assert!(sse2.iter().any(|(ev, d)| ev == "message_delta" && d["delta"]["stop_reason"] == "end_turn"));
     }
 }
+
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let dot: f64 = a.iter().zip(b).map(|(&x, &y)| (x as f64) * (y as f64)).sum();
+    let na: f64 = a.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+    let nb: f64 = b.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+    dot / (na * nb)
+}
+
+fn decode_b64_f32_le(s: &str) -> Vec<f32> {
+    let val = |b: u8| -> u8 {
+        match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => panic!("unexpected base64 char {b}"),
+        }
+    };
+    let mut raw = Vec::new();
+    for chunk in s.as_bytes().chunks_exact(4) {
+        let (c0, c1) = (val(chunk[0]), val(chunk[1]));
+        raw.push((c0 << 2) | (c1 >> 4));
+        if chunk[2] != b'=' {
+            let c2 = val(chunk[2]);
+            raw.push((c1 << 4) | (c2 >> 2));
+            if chunk[3] != b'=' {
+                let c3 = val(chunk[3]);
+                raw.push((c2 << 6) | c3);
+            }
+        }
+    }
+    raw.chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "full CPU model inference; run with --release")]
+fn embeddings_and_responses_endpoints_work_end_to_end_on_cpu() {
+    if !std::path::Path::new(SMOL_MODEL).exists() {
+        return;
+    }
+    let server = start(18105, &["--api-key", "resp-secret"]);
+    let bearer = [("Authorization", "Bearer resp-secret")];
+    let xkey = [("x-api-key", "resp-secret")];
+
+    // 1. Auth guards /v1/embeddings and /v1/responses; Bearer and x-api-key both work.
+    assert_eq!(
+        request_headers(&server, "POST", "/v1/embeddings", Some(json!({"input": "hi"})), &[]).0,
+        401
+    );
+    assert_eq!(
+        request_headers(&server, "POST", "/v1/responses", Some(json!({"input": "hi"})), &[]).0,
+        401
+    );
+
+    // 2. /v1/embeddings error validation:
+    for bad in [
+        json!({"input": ""}),
+        json!({"input": []}),
+        json!({"input": ["ok", ""]}),
+        json!({"input": "hello", "dimensions": 0}),
+        json!({"input": "hello", "dimensions": 99999}),
+        json!({"input": "hello", "encoding_format": "hex"}),
+    ] {
+        let (st, err_body) = request_headers(&server, "POST", "/v1/embeddings", Some(bad.clone()), &bearer);
+        assert_eq!(st, 400, "{bad}: {err_body}");
+        let parsed_err: Value = serde_json::from_str(&err_body).unwrap();
+        assert_eq!(parsed_err["error"]["type"], "invalid_request_error");
+    }
+
+    // 3. /v1/embeddings batch strings + semantic cosine ranking + L2 norm == 1.0:
+    let emb_req = json!({
+        "model": "smol-embed",
+        "input": [
+            "The cat slept on the warm rug",
+            "A kitten napped on a cozy mat",
+            "SQL database B-tree page split algorithm"
+        ]
+    });
+    let (st, emb_body) = request_headers(&server, "POST", "/v1/embeddings", Some(emb_req), &xkey);
+    assert_eq!(st, 200, "{emb_body}");
+    let emb_json: Value = serde_json::from_str(&emb_body).unwrap();
+    assert_eq!(emb_json["object"], "list");
+    assert_eq!(emb_json["model"], "smol-embed");
+    let vecs: Vec<Vec<f32>> = emb_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            item["embedding"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap() as f32)
+                .collect()
+        })
+        .collect();
+    assert_eq!(vecs.len(), 3);
+    for v in &vecs {
+        let norm: f64 = v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5, "norm={norm}");
+    }
+    let sim_related = cosine(&vecs[0], &vecs[1]);
+    let sim_unrelated = cosine(&vecs[0], &vecs[2]);
+    assert!(
+        sim_related > sim_unrelated,
+        "expected semantic cosine(cat, kitten)={sim_related:.4} > cosine(cat, btree)={sim_unrelated:.4}"
+    );
+
+    // 4. Base64 roundtrip + Matryoshka dimensions + token-array batch:
+    let (st, b64_body) = request_headers(
+        &server,
+        "POST",
+        "/v1/embeddings",
+        Some(json!({"input": "The cat slept on the warm rug", "encoding_format": "base64"})),
+        &bearer,
+    );
+    assert_eq!(st, 200, "{b64_body}");
+    let b64_json: Value = serde_json::from_str(&b64_body).unwrap();
+    let decoded = decode_b64_f32_le(b64_json["data"][0]["embedding"].as_str().unwrap());
+    assert_eq!(decoded.len(), vecs[0].len());
+    for (a, b) in decoded.iter().zip(&vecs[0]) {
+        assert!((a - b).abs() < 1e-6, "{a} != {b}");
+    }
+
+    let (st, mat_body) = request_headers(
+        &server,
+        "POST",
+        "/v1/embeddings",
+        Some(json!({"input": [[1, 2, 3], [4, 5]], "dimensions": 64})),
+        &bearer,
+    );
+    assert_eq!(st, 200, "{mat_body}");
+    let mat_json: Value = serde_json::from_str(&mat_body).unwrap();
+    assert_eq!(mat_json["usage"]["prompt_tokens"], 5);
+    assert_eq!(mat_json["usage"]["total_tokens"], 5);
+    let trunc: Vec<f32> = mat_json["data"][0]["embedding"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap() as f32)
+        .collect();
+    assert_eq!(trunc.len(), 64);
+    let trunc_norm: f64 = trunc.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+    assert!((trunc_norm - 1.0).abs() < 1e-5, "trunc_norm={trunc_norm}");
+
+    // 5. /v1/responses sync + SSE parity + developer role + instructions:
+    let resp_req = json!({
+        "model": "gpt-4.1-mini",
+        "instructions": "Be concise.",
+        "input": [
+            {"role": "developer", "content": "Reply in English."},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Say hi."}]}
+        ],
+        "max_output_tokens": 12
+    });
+    let (st, resp_body) = request_headers(&server, "POST", "/v1/responses", Some(resp_req.clone()), &bearer);
+    assert_eq!(st, 200, "{resp_body}");
+    let resp_json: Value = serde_json::from_str(&resp_body).unwrap();
+    assert!(resp_json["id"].as_str().unwrap().starts_with("resp_"));
+    assert_eq!(resp_json["object"], "response");
+    let sync_text = resp_json["output_text"].as_str().unwrap().to_owned();
+    assert!(!sync_text.is_empty());
+    assert!(resp_json["usage"]["input_tokens"].as_u64().unwrap() > 5);
+
+    let mut resp_sse_req = resp_req;
+    resp_sse_req["stream"] = json!(true);
+    let (st, raw_sse) = request_headers(&server, "POST", "/v1/responses", Some(resp_sse_req), &xkey);
+    assert_eq!(st, 200);
+    let sse = parse_anthropic_sse(&raw_sse);
+    let names: Vec<&str> = sse.iter().map(|(e, _)| e.as_str()).collect();
+    assert_eq!(names.first().copied(), Some("response.created"));
+    assert_eq!(names.get(1).copied(), Some("response.in_progress"));
+    assert!(names.contains(&"response.output_item.added"));
+    assert!(names.contains(&"response.output_text.delta"));
+    assert!(names.contains(&"response.output_text.done"));
+    assert!(names.contains(&"response.output_item.done"));
+    assert_eq!(names.last().copied(), Some("response.completed"));
+    let delta_text: String = sse
+        .iter()
+        .filter(|(ev, _)| ev == "response.output_text.delta")
+        .filter_map(|(_, d)| d["delta"].as_str())
+        .collect();
+    assert_eq!(delta_text.trim(), sync_text.trim());
+
+    // 6. /v1/responses text.format json_schema:
+    let schema = json!({
+        "type": "object",
+        "properties": {"ok": {"const": true}, "tag": {"enum": ["alpha", "beta"]}},
+        "required": ["ok", "tag"],
+        "additionalProperties": false
+    });
+    let schema_req = json!({
+        "input": "Emit status JSON.",
+        "max_output_tokens": 64,
+        "text": {"format": {"type": "json_schema", "name": "status_obj", "schema": schema}}
+    });
+    let (st, schema_body) = request_headers(&server, "POST", "/v1/responses", Some(schema_req), &bearer);
+    assert_eq!(st, 200, "{schema_body}");
+    let schema_resp: Value = serde_json::from_str(&schema_body).unwrap();
+    let parsed_out: Value = serde_json::from_str(schema_resp["output_text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed_out["ok"], true);
+    assert!(parsed_out["tag"] == "alpha" || parsed_out["tag"] == "beta");
+
+    // 7. /v1/responses 2-turn flat function_call (sync + SSE) -> function_call_output roundtrip:
+    let flat_tool = json!({
+        "type": "function",
+        "name": "get_weather",
+        "description": "Get weather for a city",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "maxLength": 20},
+                "unit": {"enum": ["celsius", "fahrenheit"]}
+            },
+            "required": ["city", "unit"],
+            "additionalProperties": false
+        },
+        "strict": true
+    });
+    let turn1_req = json!({
+        "input": "What is the weather in Tokyo in celsius?",
+        "tools": [flat_tool],
+        "tool_choice": {"type": "function", "name": "get_weather"},
+        "max_output_tokens": 80,
+        "stream": true
+    });
+    let (st, raw_fc_sse) = request_headers(&server, "POST", "/v1/responses", Some(turn1_req), &bearer);
+    assert_eq!(st, 200, "{raw_fc_sse}");
+    let fc_sse = parse_anthropic_sse(&raw_fc_sse);
+    assert!(fc_sse.iter().any(|(ev, _)| ev == "response.function_call_arguments.delta"));
+    assert!(fc_sse.iter().any(|(ev, _)| ev == "response.function_call_arguments.done"));
+    let completed = &fc_sse.last().unwrap().1["response"];
+    let fc_item = completed["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "function_call")
+        .expect("function_call item");
+    assert!(fc_item["id"].as_str().unwrap().starts_with("fc_"));
+    let call_id = fc_item["call_id"].as_str().unwrap();
+    assert!(call_id.starts_with("call_"));
+    assert_eq!(fc_item["name"], "get_weather");
+    let fc_args: Value = serde_json::from_str(fc_item["arguments"].as_str().unwrap()).unwrap();
+    assert!(fc_args["city"].is_string() && fc_args["unit"].is_string());
+
+    let turn2_req = json!({
+        "instructions": "Answer concisely.",
+        "input": [
+            {"role": "user", "content": "What is the weather in Tokyo in celsius?"},
+            fc_item,
+            {"type": "function_call_output", "call_id": call_id, "output": {"temperature": 18, "unit": "celsius"}}
+        ],
+        "tools": [flat_tool],
+        "tool_choice": "none",
+        "max_output_tokens": 32
+    });
+    let (st, turn2_body) = request_headers(&server, "POST", "/v1/responses", Some(turn2_req), &bearer);
+    assert_eq!(st, 200, "{turn2_body}");
+    let turn2_resp: Value = serde_json::from_str(&turn2_body).unwrap();
+    let final_answer = turn2_resp["output_text"].as_str().unwrap();
+    assert!(!final_answer.is_empty() && !final_answer.contains("<tool_call>"), "{final_answer}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[cfg_attr(debug_assertions, ignore = "GPU server test; run with --release")]
+fn cuda_parallel_slots_serve_embeddings_and_responses() {
+    let qwen = concat!(env!("CARGO_MANIFEST_DIR"), "/models/compat-qwen3/Qwen3-0.6B-Q4_K_M.gguf");
+    if !std::path::Path::new(qwen).exists() {
+        return;
+    }
+    // Verify CpuBackend::embed vs CudaBackend::embed parity first:
+    {
+        use palito::backend::Backend;
+        let cfg = palito::Config {
+            context_tokens: 128,
+            batch_tokens: 64,
+            prefill_chunk: 64,
+            threads: 4,
+        };
+        let path = std::path::Path::new(qwen);
+        let mut cpu = palito::cpu::CpuBackend::open(path, &cfg).unwrap();
+        let mut gpu = palito::cuda::open_backend(
+            path,
+            &cfg,
+            palito::cuda::CudaOptions {
+                matmul: palito::cuda::CudaMatmul::Int8Fast,
+                decode_graph: true,
+                ..palito::cuda::CudaOptions::default()
+            },
+        )
+        .unwrap();
+        let toks = cpu.tokenize("The cat slept on the warm rug").unwrap();
+        let v_cpu = cpu.embed(&toks).unwrap();
+        let v_gpu = gpu.embed(&toks).unwrap();
+        let parity = cosine(&v_cpu, &v_gpu);
+        assert!(parity > 0.999, "CPU vs CUDA embed cosine={parity}");
+    }
+
+    let server = launch(
+        18486,
+        &["--backend", "cuda", "--context", "4096", "--model", qwen],
+        &["--parallel", "2"],
+    );
+    let (st, emb_body) = request(
+        &server,
+        "POST",
+        "/v1/embeddings",
+        Some(json!({
+            "input": [
+                "The cat slept on the warm rug",
+                "A kitten napped on a cozy mat",
+                "SQL database B-tree page split algorithm"
+            ]
+        })),
+        None,
+    );
+    assert_eq!(st, 200, "{emb_body}");
+    let emb_json: Value = serde_json::from_str(&emb_body).unwrap();
+    let v0: Vec<f32> = emb_json["data"][0]["embedding"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap() as f32)
+        .collect();
+    let v1: Vec<f32> = emb_json["data"][1]["embedding"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap() as f32)
+        .collect();
+    let v2: Vec<f32> = emb_json["data"][2]["embedding"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap() as f32)
+        .collect();
+    assert!(cosine(&v0, &v1) > cosine(&v0, &v2));
+
+    // /v1/responses with Qwen3 thinking SSE (response.reasoning_summary_text.delta):
+    let (st, raw_sse) = request(
+        &server,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "input": "Reply with OK.",
+            "max_output_tokens": 128,
+            "stream": true
+        })),
+        None,
+    );
+    assert_eq!(st, 200);
+    let sse = parse_anthropic_sse(&raw_sse);
+    assert!(
+        sse.iter().any(|(ev, _)| ev == "response.reasoning_summary_text.delta"),
+        "expected reasoning summary delta on Qwen3"
+    );
+    assert_eq!(sse.last().map(|(ev, _)| ev.as_str()), Some("response.completed"));
+
+    // /v1/responses with reasoning.effort == "none" disables thinking:
+    let (st, no_think_body) = request(
+        &server,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "input": "Reply with OK.",
+            "reasoning": {"effort": "none"},
+            "max_output_tokens": 16
+        })),
+        None,
+    );
+    assert_eq!(st, 200, "{no_think_body}");
+    let no_think: Value = serde_json::from_str(&no_think_body).unwrap();
+    assert!(
+        !no_think["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["type"] == "reasoning")
+    );
+}
+

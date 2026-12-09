@@ -1447,4 +1447,61 @@ impl Backend for Hybrid {
     fn is_eog(&self, token: i32) -> bool {
         self.eog.contains(&token)
     }
+    fn embed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        if tokens.is_empty()
+            || tokens.len() > self.info.context_tokens as usize
+            || tokens
+                .iter()
+                .any(|&t| t < 0 || t as u32 >= self.info.vocab_tokens)
+        {
+            return Err(invalid(
+                "empty tokens, invalid token ID, or input exceeds context",
+            ));
+        }
+        self.reset()?;
+        let mut offset = 0usize;
+        let mut last_chunk_len = 0usize;
+        while offset < tokens.len() {
+            let end = (offset + self.capacity).min(tokens.len());
+            let chunk = &tokens[offset..end];
+            let chunk_pos = offset as i32;
+            if chunk.len() == 1 {
+                self.step_one(chunk[0], chunk_pos, false)?;
+            } else {
+                self.prefill_chunk(chunk, chunk_pos)?;
+            }
+            last_chunk_len = chunk.len();
+            offset = end;
+        }
+        let w = self.embedding.width;
+        if last_chunk_len > 1 {
+            let last = last_chunk_len - 1;
+            let row = self
+                .work
+                .x
+                .slice(last * w as usize..(last + 1) * w as usize);
+            launch!(
+                self,
+                "normalize",
+                (1, 1, 1),
+                &row,
+                &self.output_norm.bytes,
+                &mut self.work.normalized,
+                &w,
+                &self.epsilon
+            );
+        }
+        let mut out = vec![0.0f32; w as usize];
+        self.stream
+            .memcpy_dtoh(&self.work.normalized.slice(..w as usize), &mut out)
+            .map_err(failure)?;
+        self.stream.synchronize().map_err(failure)?;
+        if out.iter().any(|x| !x.is_finite()) {
+            self.state.failed = true;
+            return Err(failure("nonfinite Qwen3.5 hidden state during embedding"));
+        }
+        self.reset()?;
+        crate::backend::l2_normalize(&mut out);
+        Ok(out)
+    }
 }

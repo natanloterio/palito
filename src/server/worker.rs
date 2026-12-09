@@ -73,6 +73,17 @@ pub(super) struct Job {
     pub(super) permit: Option<OwnedSemaphorePermit>,
 }
 
+pub(super) struct EmbedJob {
+    pub(super) inputs: Vec<Vec<i32>>,
+    pub(super) reply: tokio::sync::oneshot::Sender<Result<Vec<Vec<f32>>, String>>,
+    pub(super) permit: Option<OwnedSemaphorePermit>,
+}
+
+pub(super) enum WorkerItem {
+    Generate(Job),
+    Embed(EmbedJob),
+}
+
 /// What the worker reports once the model is open.
 #[derive(Clone)]
 pub struct ModelReport {
@@ -90,7 +101,7 @@ pub struct ModelReport {
 
 #[derive(Clone)]
 pub struct Worker {
-    jobs: SyncSender<Job>,
+    jobs: SyncSender<WorkerItem>,
     /// Caps active + queued requests at `slots + queue` when `--parallel > 1`.
     permits: Option<Arc<Semaphore>>,
 }
@@ -116,7 +127,7 @@ impl Worker {
         } else {
             (queue, None)
         };
-        let (jobs, inbox) = sync_channel::<Job>(capacity);
+        let (jobs, inbox) = sync_channel::<WorkerItem>(capacity);
         let (ready, opened) = sync_channel(1);
         thread::Builder::new()
             .name("palito-engine".into())
@@ -140,8 +151,11 @@ impl Worker {
                     }
                 };
                 let _ = ready.send(Ok(report(&engine, 1)));
-                for job in inbox {
-                    run(&mut engine, job);
+                for item in inbox {
+                    match item {
+                        WorkerItem::Generate(job) => run(&mut engine, job),
+                        WorkerItem::Embed(job) => run_embed(&mut engine, job),
+                    }
                 }
             })?;
         let report = opened
@@ -172,8 +186,32 @@ impl Worker {
             events,
             permit,
         };
-        match self.jobs.try_send(job) {
+        match self.jobs.try_send(WorkerItem::Generate(job)) {
             Ok(()) => Ok(receiver),
+            Err(TrySendError::Full(_)) => Err(SubmitError::Busy),
+            Err(TrySendError::Disconnected(_)) => Err(SubmitError::Stopped),
+        }
+    }
+
+    pub fn submit_embed(
+        &self,
+        inputs: Vec<Vec<i32>>,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<Vec<Vec<f32>>, String>>, SubmitError> {
+        let permit = match &self.permits {
+            Some(permits) => match permits.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => return Err(SubmitError::Busy),
+            },
+            None => None,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let job = EmbedJob {
+            inputs,
+            reply: tx,
+            permit,
+        };
+        match self.jobs.try_send(WorkerItem::Embed(job)) {
+            Ok(()) => Ok(rx),
             Err(TrySendError::Full(_)) => Err(SubmitError::Busy),
             Err(TrySendError::Disconnected(_)) => Err(SubmitError::Stopped),
         }
@@ -229,6 +267,26 @@ fn run(engine: &mut Engine, job: Job) {
         .map_err(|e| e.to_string())
         .map(|completion| build_reply(completion, opened, Vec::new()));
     let _ = job.events.send(Event::Done(reply));
+}
+
+fn run_embed(engine: &mut Engine, job: EmbedJob) {
+    if job.reply.is_closed() {
+        return;
+    }
+    let mut vectors = Vec::with_capacity(job.inputs.len());
+    for tokens in &job.inputs {
+        if job.reply.is_closed() {
+            return;
+        }
+        match engine.embed(tokens) {
+            Ok(vec) => vectors.push(vec),
+            Err(error) => {
+                let _ = job.reply.send(Err(error.to_string()));
+                return;
+            }
+        }
+    }
+    let _ = job.reply.send(Ok(vectors));
 }
 
 fn run_tools(engine: &mut Engine, job: &Job, messages: &[Message], spec: &ToolSpec) {

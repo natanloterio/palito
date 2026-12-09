@@ -68,9 +68,15 @@ fn open_cuda_slots(
     slots: u32,
 ) -> Result<Opened<dyn SlotBackend>> {
     const CONTEXT_MAX: u32 = 65535;
+    if slots == 0 || slots > crate::slots::MAX_SLOTS {
+        return Err(Error::Invalid(format!(
+            "--parallel must be between 1 and {}",
+            crate::slots::MAX_SLOTS
+        )));
+    }
     let (context, fit) = match options.context_tokens {
         Some(total) => (slot_context(total, slots)?, false),
-        None => (slot_context(trained, slots)?.min(CONTEXT_MAX), true),
+        None => (trained.min(CONTEXT_MAX), true),
     };
     open_cuda_profiles(path, options, context, fit, slots, crate::cuda::open_slot_backend)
 }

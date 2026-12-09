@@ -14,7 +14,9 @@ use crate::{Error, Result};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 pub const PLT1_MAGIC: [u8; 8] = *b"PALITO1\0";
+pub const PLT2_MAGIC: [u8; 8] = *b"PALITO2\0";
 pub const PLT1_VERSION: u32 = 1;
+pub const PLT2_VERSION: u32 = 2;
 pub const HEADER_ALIGN: usize = 4096;
 pub const PAYLOAD_ALIGN: usize = 128;
 
@@ -34,9 +36,17 @@ pub mod flags {
     pub const HAS_SUFFIX_TRIE: u32 = 1 << 5;
     /// Weight tiles are pre-swizzled offline for `mma.sync.aligned.m16n8k16`.
     pub const MMA_M16N8K16_SWIZZLED: u32 = 1 << 6;
+    /// File bundles a PLT2 typed `LayerGraphIr` section.
+    pub const HAS_LAYER_GRAPH_IR: u32 = 1 << 7;
+    /// File bundles a deterministic token-ID `EngramTable` lookup section.
+    pub const HAS_ENGRAM_TABLE: u32 = 1 << 8;
+    /// File bundles a shared-KV `FastMtpHead` self-drafting section.
+    pub const HAS_FAST_MTP: u32 = 1 << 9;
+    /// SwiGLU `W_gate`, `W_up`, and `W_down` apply lossless offline channel sorting `P`.
+    pub const CHANNEL_SORTED_WDOWN: u32 = 1 << 10;
 }
 
-/// Typed section kinds in the PLT1 Section Directory.
+/// Typed section kinds in the PLT1/PLT2 Section Directory.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SectionKind {
@@ -50,6 +60,14 @@ pub enum SectionKind {
     StaticSuffixTrie = 8,
     /// Embedded skeleton GGUF (metadata, tokenizer, embeddings, LM head, norms).
     BaseGguf = 9,
+    /// PLT2 typed per-layer operator graph (`LayerGraphIr`).
+    LayerGraphIr = 10,
+    /// PLT2 deterministic N-gram conditional lookup memory (`EngramTableDesc` + rows).
+    EngramTable = 11,
+    /// PLT2 lightweight shared-KV Multi-Token Prediction head (`FastMtpHeadDesc`).
+    FastMtpHead = 12,
+    /// PLT2 lossless offline channel permutations (`perm_k[]`) for `Block-TEAL`.
+    ChannelPermutations = 13,
 }
 
 impl SectionKind {
@@ -64,7 +82,11 @@ impl SectionKind {
             7 => Ok(Self::Eagle3SpecHead),
             8 => Ok(Self::StaticSuffixTrie),
             9 => Ok(Self::BaseGguf),
-            _ => Err(Error::Invalid(format!("unknown PLT1 section kind {v}"))),
+            10 => Ok(Self::LayerGraphIr),
+            11 => Ok(Self::EngramTable),
+            12 => Ok(Self::FastMtpHead),
+            13 => Ok(Self::ChannelPermutations),
+            _ => Err(Error::Invalid(format!("unknown PLT1/PLT2 section kind {v}"))),
         }
     }
 }
@@ -83,13 +105,22 @@ pub fn reject_on_backend(path: &std::path::Path, backend: &str) -> Result<()> {
     )))
 }
 
-/// Returns true if `path` starts with the `PALITO1\0` magic header.
+/// Returns true if `path` starts with the `PALITO1\0` or `PALITO2\0` magic header.
 pub fn is_plt1_file(path: &std::path::Path) -> bool {
     let Ok(mut f) = std::fs::File::open(path) else {
         return false;
     };
     let mut magic = [0u8; 8];
-    f.read_exact(&mut magic).is_ok() && magic == PLT1_MAGIC
+    f.read_exact(&mut magic).is_ok() && (magic == PLT1_MAGIC || magic == PLT2_MAGIC)
+}
+
+/// Returns true if `path` specifically uses the `PALITO2\0` (`PLT2`) container magic.
+pub fn is_plt2_file(path: &std::path::Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && magic == PLT2_MAGIC
 }
 
 /// Returns `(offset, size)` of the embedded `BaseGguf` section in a `.palito` file.
@@ -104,9 +135,9 @@ pub fn base_gguf_range(path: &std::path::Path) -> Result<(u64, u64)> {
     Ok((sec.offset, sec.size))
 }
 
-/// Weight encoding codecs supported by PLT1.
+/// Weight encoding codecs supported by PLT1 and PLT2.
 #[repr(u16)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Codec {
     F16 = 0,
     Q8_0 = 1,
@@ -116,14 +147,20 @@ pub enum Codec {
     QtipHybQ5 = 10,
     /// QTIP HYB (`L=16, V=2`) with bank-replicated SMEM LUT (`Q=6..9`).
     QtipHybSmem = 11,
-    /// Blackwell SM_120 native NVFP4 (E2M1 + UE4M3 block-16 scales in `128x4` layout).
+    /// Blackwell SM_120a native NVFP4 (E2M1 + UE4M3 block-16 scales).
     NvFp4Blk16 = 20,
-    /// Blackwell SM_120 native MXFP4 (E2M1 + UE8M0 block-32 scales).
+    /// Blackwell SM_120a native MXFP4 (E2M1 + UE8M0 block-32 scales).
     MxFp4Blk32 = 21,
+    /// Folded 10-bit-mantissa FP16 MoE router (`0.000%` Top-8 routing flip rate).
+    RouterFp16 = 22,
+    /// Two-stage LM head (3-bit coarse scan + exact Top-256 FP16 re-score).
+    LmHeadTwoStage = 23,
+    /// T-MAC bit-plane LUT representation for AVX2 (`vpshufb`) / NEON (`tbl`) CPUs.
+    TmacBitPlane = 24,
 }
 
 impl Codec {
-    fn from_u16(v: u16) -> Result<Self> {
+    pub fn from_u16(v: u16) -> Result<Self> {
         match v {
             0 => Ok(Self::F16),
             1 => Ok(Self::Q8_0),
@@ -133,7 +170,10 @@ impl Codec {
             11 => Ok(Self::QtipHybSmem),
             20 => Ok(Self::NvFp4Blk16),
             21 => Ok(Self::MxFp4Blk32),
-            _ => Err(Error::Invalid(format!("unknown PLT1 codec {v}"))),
+            22 => Ok(Self::RouterFp16),
+            23 => Ok(Self::LmHeadTwoStage),
+            24 => Ok(Self::TmacBitPlane),
+            _ => Err(Error::Invalid(format!("unknown PLT1/PLT2 codec {v}"))),
         }
     }
 }
@@ -144,6 +184,8 @@ pub mod tensor_flags {
     pub const SKIP_OUT_RHT: u16 = 1 << 1;
     pub const MMA_SWIZZLED: u16 = 1 << 2;
     pub const COL_MAJOR_SPARSE: u16 = 1 << 3;
+    /// Columns are sorted in descending activation-magnitude order (`W_down P`) for `Block-TEAL`.
+    pub const CHANNEL_SORTED_K: u16 = 1 << 4;
 }
 
 /// Fixed 64-byte file header (padded to 4 KiB on disk).
@@ -316,17 +358,24 @@ impl Plt1Writer {
         }
 
         // 3. Rewind and write Header (64 bytes) + Section Directory (at offset 64).
-        self.header.version = PLT1_VERSION;
+        if self.header.version != PLT2_VERSION {
+            self.header.version = PLT1_VERSION;
+        }
         self.header.num_sections = entries.len() as u32;
         self.header.section_dir_offset = 64;
 
         let dir_bytes_len = entries.len() * 24;
         if 64 + dir_bytes_len > HEADER_ALIGN {
-            return Err(Error::Invalid("too many PLT1 sections for 4 KiB header".into()));
+            return Err(Error::Invalid("too many PLT1/PLT2 sections for 4 KiB header".into()));
         }
 
+        let magic = if self.header.version == PLT2_VERSION {
+            &PLT2_MAGIC
+        } else {
+            &PLT1_MAGIC
+        };
         out.seek(SeekFrom::Start(0))?;
-        out.write_all(&PLT1_MAGIC)?;
+        out.write_all(magic)?;
         out.write_all(&self.header.version.to_le_bytes())?;
         out.write_all(&self.header.target_sm.to_le_bytes())?;
         out.write_all(&self.header.flags.to_le_bytes())?;
@@ -362,8 +411,10 @@ impl Plt1Index {
         r.seek(SeekFrom::Start(0))?;
         let mut hdr = [0u8; 64];
         r.read_exact(&mut hdr)?;
-        if hdr[0..8] != PLT1_MAGIC {
-            return Err(Error::Invalid("not a PLT1 (.palito) file".into()));
+        let is_v1 = hdr[0..8] == PLT1_MAGIC;
+        let is_v2 = hdr[0..8] == PLT2_MAGIC;
+        if !is_v1 && !is_v2 {
+            return Err(Error::Invalid("not a PLT1/PLT2 (.palito) file".into()));
         }
         let u32_at = |off: usize| u32::from_le_bytes(hdr[off..off + 4].try_into().unwrap());
         let u64_at = |off: usize| u64::from_le_bytes(hdr[off..off + 8].try_into().unwrap());
@@ -379,9 +430,9 @@ impl Plt1Index {
             d_ff: u32_at(40),
             vocab_size: u32_at(44),
         };
-        if header.version != PLT1_VERSION {
+        if (is_v1 && header.version != PLT1_VERSION) || (is_v2 && header.version != PLT2_VERSION) {
             return Err(Error::Invalid(format!(
-                "unsupported PLT1 version {}",
+                "unsupported PLT container version {}",
                 header.version
             )));
         }

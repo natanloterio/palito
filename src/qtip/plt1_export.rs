@@ -741,13 +741,20 @@ pub fn pack_palito_bundle(
         Ok(buf)
     };
 
-    if let Some(meta) = layers_idx
-        .sections
-        .iter()
-        .find(|s| s.kind == SectionKind::MetadataJson)
-    {
-        let data = read_slice(&mut layers_file, meta.offset, meta.size)?;
-        writer.add_section(SectionKind::MetadataJson, meta.flags, data);
+    for sec in &layers_idx.sections {
+        if matches!(
+            sec.kind,
+            SectionKind::MetadataJson
+                | SectionKind::LayerGraphIr
+                | SectionKind::EngramTable
+                | SectionKind::FastMtpHead
+                | SectionKind::ChannelPermutations
+                | SectionKind::VocabFreqMap
+                | SectionKind::StaticSuffixTrie
+        ) {
+            let data = read_slice(&mut layers_file, sec.offset, sec.size)?;
+            writer.add_section(sec.kind, sec.flags, data);
+        }
     }
 
     for desc in &layers_idx.tensors {
@@ -806,4 +813,525 @@ pub fn pack_palito_bundle(
         eagle3_tensors,
         total_bytes,
     })
+}
+
+/// Converts a GGUF model into a `PALITO2\0` (`PLT2`) layers container using
+/// Blackwell-native `Codec::NvFp4Blk16` (`E2M1 + UE4M3` block-16), `Codec::RouterFp16`
+/// (10-bit mantissa folded MoE routers), `Codec::LmHeadTwoStage` (coarse + Top-256 FP16),
+/// lossless offline SwiGLU channel-magnitude sorting `P` (`Block-TEAL` ready), and
+/// `SectionKind::LayerGraphIr`.
+pub fn export_gguf_to_plt2_nvfp4(
+    input: &Path,
+    output: &Path,
+    fold_residual_rht: bool,
+    max_layers: Option<usize>,
+    mut progress: impl FnMut(&TensorReport, usize, usize),
+) -> Result<(Vec<TensorReport>, Plt1Index)> {
+    use crate::{
+        nvfp4::{
+            LmHeadTwoStageHost, NvFp4MoeTensorHost, NvFp4TensorHost, RouterFp16Host,
+            fold_rmsnorm_and_r1_into_rows,
+        },
+        plt1::PLT2_VERSION,
+        plt2::{
+            ChannelPermutationSet, FfnKind, LayerChannelPerm, LayerDescriptor, LayerGraphIr,
+            MemoryTier, Plt2Sections, SeqMixerKind, apply_swiglu_channel_perm,
+            compute_swiglu_channel_perm,
+        },
+    };
+
+    let model = Gguf::open(input, false)?;
+    let mut names: Vec<String> = model
+        .tensors
+        .keys()
+        .filter(|n| {
+            is_quantized_proj(n)
+                && max_layers.is_none_or(|max| layer_index(n).is_some_and(|i| i < max))
+        })
+        .cloned()
+        .collect();
+    names.sort();
+    if names.is_empty() {
+        return Err(Error::Invalid(
+            "no projections selected for PLT2 NVFP4 export".into(),
+        ));
+    }
+
+    let d_model = model
+        .tensors
+        .get("blk.0.attn_q.weight")
+        .map_or(0, |t| t.dims[0] as u32);
+    let q_rows = model
+        .tensors
+        .get("blk.0.attn_q.weight")
+        .map_or(0, |t| t.dims[1] as u32);
+    let k_rows = model
+        .tensors
+        .get("blk.0.attn_k.weight")
+        .map_or(0, |t| t.dims[1] as u32);
+    let d_ff = model
+        .tensors
+        .get("blk.0.ffn_gate.weight")
+        .or_else(|| model.tensors.get("blk.0.ffn_gate_exps.weight"))
+        .map_or(0, |t| t.dims[1] as u32);
+    let vocab_size = model
+        .tensors
+        .get("token_embd.weight")
+        .map_or(0, |t| t.dims[1] as u32);
+    let n_layers = names
+        .iter()
+        .filter_map(|n| layer_index(n))
+        .max()
+        .map_or(0, |m| (m + 1) as u32);
+
+    let can_fold_rht = fold_residual_rht && (d_model as usize).is_multiple_of(RHT_BLOCK);
+    let mut hdr_flags = Plt2Sections::default_v2_flags(false, false, true);
+    if can_fold_rht {
+        hdr_flags |= flags::FOLDED_RMSNORM | flags::FOLDED_RESIDUAL_RHT;
+    }
+
+    let header = Plt1Header {
+        version: PLT2_VERSION,
+        target_sm: 1200,
+        flags: hdr_flags,
+        num_sections: 0,
+        section_dir_offset: 0,
+        n_layers,
+        d_model,
+        d_ff,
+        vocab_size,
+    };
+    let mut writer = Plt1Writer::new(header);
+    let meta_json = format!(
+        "{{\"source\":\"{}\",\"container\":\"plt2\",\"codec\":\"nvfp4-blk16\",\"folded_rht\":{}}}",
+        input.file_name().and_then(|s| s.to_str()).unwrap_or("unknown"),
+        can_fold_rht
+    );
+    writer.add_section(SectionKind::MetadataJson, 0, meta_json.into_bytes());
+
+    let r1_signs: Vec<f32> = if can_fold_rht {
+        let signs = Incoherence::with_block(
+            d_model as usize,
+            d_model as usize,
+            0x5041_4C49_544F_3032 ^ 0x5231_5349_474E_5331,
+            Some(RHT_BLOCK),
+        )?
+        .col_signs()
+        .to_vec();
+        let r1_bytes: Vec<u8> = signs.iter().flat_map(|v| v.to_le_bytes()).collect();
+        writer.add_tensor(
+            TensorDesc {
+                name: "plt1.r1_signs".into(),
+                rows: 1,
+                cols: d_model,
+                codec: Codec::F16,
+                flags: 0,
+                pair_bits: 0,
+                lut_bits: 0,
+                scale: 1.0,
+                teal_thresholds: [0.0; 4],
+                data_offset: 0,
+                data_size: 0,
+                lut_offset: 0,
+            },
+            r1_bytes,
+            None,
+        );
+        signs
+    } else {
+        vec![1.0f32; d_model as usize]
+    };
+
+    let arch = model.text("general.architecture").unwrap_or("llama");
+    let n_q_heads = model
+        .integer(&format!("{arch}.attention.head_count"))
+        .ok()
+        .map(|v| v as u32)
+        .unwrap_or_else(|| (q_rows / 128u32.min(k_rows.max(1))).max(1));
+    let head_dim = model
+        .integer(&format!("{arch}.attention.key_length"))
+        .ok()
+        .map(|v| v as u32)
+        .unwrap_or_else(|| (q_rows / n_q_heads.max(1)).max(1));
+    let n_kv_heads = model
+        .integer(&format!("{arch}.attention.head_count_kv"))
+        .ok()
+        .map(|v| v as u32)
+        .unwrap_or_else(|| (k_rows / head_dim.max(1)).max(1));
+    let rotary_dim = model
+        .integer(&format!("{arch}.rope.dimension_count"))
+        .ok()
+        .map(|v| v as u32)
+        .unwrap_or(head_dim);
+    let rope_neox = matches!(
+        arch,
+        "qwen2"
+            | "qwen3"
+            | "qwen3moe"
+            | "qwen35"
+            | "phi2"
+            | "phi3"
+            | "gemma"
+            | "gemma2"
+            | "gemma3"
+            | "starcoder2"
+            | "gptneox"
+            | "olmo2"
+            | "olmoe"
+    ) || model.tensors.contains_key("blk.0.attn_q_norm.weight");
+    let arch_family = format!(
+        "plt2-nvfp4-{arch}-{}",
+        if rope_neox { "neox" } else { "norm" }
+    );
+    let mut layer_descs = Vec::with_capacity(n_layers as usize);
+    let mut channel_perms = Vec::new();
+    let mut reports = Vec::new();
+    let total_steps = names.len();
+    let mut step = 0usize;
+
+    let read_norm = |norm_name: &str, len: usize| -> Option<Vec<f32>> {
+        let t = model.tensors.get(norm_name)?;
+        let mut g = vec![0.0f32; len];
+        t.row(0, &mut g);
+        Some(g)
+    };
+
+    for l in 0..n_layers as usize {
+        // 1. Attention Q, K, V, O projections.
+        let attn_gamma = if can_fold_rht {
+            read_norm(&format!("blk.{l}.attn_norm.weight"), d_model as usize)
+        } else {
+            None
+        };
+        for suffix in ["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"] {
+            let tname = format!("blk.{l}.{suffix}");
+            let Some(tensor) = model.tensors.get(&tname) else {
+                continue;
+            };
+            let (mut w, rows, cols) = matrix(tensor);
+            let mut tflags = 0u16;
+            if can_fold_rht && suffix != "attn_output.weight" && cols == d_model as usize {
+                fold_rmsnorm_and_r1_into_rows(&mut w, cols, attn_gamma.as_deref(), Some(&r1_signs))?;
+                tflags |= tensor_flags::SKIP_IN_RHT;
+            }
+            let q = NvFp4TensorHost::quantize(&w, rows, cols)?;
+            let deq = q.dequantize();
+            step += 1;
+            let rep = TensorReport {
+                name: tname.clone(),
+                relative_error: distortion(&w, &deq).relative,
+                proxy_error: None,
+            };
+            progress(&rep, step.min(total_steps), total_steps);
+            reports.push(rep);
+            writer.add_tensor(
+                TensorDesc {
+                    name: tname,
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    codec: Codec::NvFp4Blk16,
+                    flags: tflags,
+                    pair_bits: 4,
+                    lut_bits: 0,
+                    scale: q.global_scale,
+                    teal_thresholds: [0.0; 4],
+                    data_offset: 0,
+                    data_size: 0,
+                    lut_offset: 0,
+                },
+                q.to_bytes(),
+                None,
+            );
+        }
+
+        // 2. Dense SwiGLU vs Sparse MoE FFN (+ RouterFp16 + Channel Sorting P).
+        let ffn_gamma = if can_fold_rht {
+            read_norm(&format!("blk.{l}.ffn_norm.weight"), d_model as usize)
+        } else {
+            None
+        };
+        let gate_exp_name = format!("blk.{l}.ffn_gate_exps.weight");
+        let ffn_kind = if let Some(gate_t) = model.tensors.get(&gate_exp_name) {
+            let up_name = format!("blk.{l}.ffn_up_exps.weight");
+            let down_name = format!("blk.{l}.ffn_down_exps.weight");
+            let up_t = model
+                .tensors
+                .get(&up_name)
+                .ok_or_else(|| Error::Invalid(format!("missing {up_name}")))?;
+            let down_t = model
+                .tensors
+                .get(&down_name)
+                .ok_or_else(|| Error::Invalid(format!("missing {down_name}")))?;
+            let cols_gu = gate_t.dims[0];
+            let rows_gu = gate_t.dims[1];
+            let n_experts = gate_t.dims[2];
+            let cols_d = down_t.dims[0];
+            let rows_d = down_t.dims[1];
+
+            let extract_3d = |t: &crate::gguf::Tensor, n_e: usize, r: usize, c: usize| -> Vec<f32> {
+                let mut out = vec![0.0f32; n_e * r * c];
+                for er in 0..(n_e * r) {
+                    t.row(er, &mut out[er * c..(er + 1) * c]);
+                }
+                out
+            };
+            let mut wg_all = extract_3d(gate_t, n_experts, rows_gu, cols_gu);
+            let mut wu_all = extract_3d(up_t, n_experts, rows_gu, cols_gu);
+            let mut wd_all = extract_3d(down_t, n_experts, rows_d, cols_d);
+
+            // Apply lossless per-expert SwiGLU channel-magnitude sorting P, and fold R_1 on Gate/Up.
+            for e in 0..n_experts {
+                let wg = &mut wg_all[e * rows_gu * cols_gu..(e + 1) * rows_gu * cols_gu];
+                let wu = &mut wu_all[e * rows_gu * cols_gu..(e + 1) * rows_gu * cols_gu];
+                let wd = &mut wd_all[e * rows_d * cols_d..(e + 1) * rows_d * cols_d];
+                if cols_gu == rows_d && rows_gu == cols_d && rows_gu <= u16::MAX as usize + 1 {
+                    let perm = compute_swiglu_channel_perm(wg, wu, wd, cols_gu, rows_gu)?;
+                    apply_swiglu_channel_perm(wg, wu, wd, cols_gu, rows_gu, &perm)?;
+                    if e == 0 {
+                        channel_perms.push(LayerChannelPerm {
+                            layer_idx: l as u32,
+                            perm,
+                        });
+                    }
+                }
+                if can_fold_rht && cols_gu == d_model as usize {
+                    fold_rmsnorm_and_r1_into_rows(wg, cols_gu, ffn_gamma.as_deref(), Some(&r1_signs))?;
+                    fold_rmsnorm_and_r1_into_rows(wu, cols_gu, ffn_gamma.as_deref(), Some(&r1_signs))?;
+                }
+            }
+
+            for (mname, buf, r, c, sorted_k) in [
+                (gate_exp_name, &wg_all, rows_gu, cols_gu, false),
+                (up_name, &wu_all, rows_gu, cols_gu, false),
+                (down_name, &wd_all, rows_d, cols_d, true),
+            ] {
+                let q = NvFp4MoeTensorHost::quantize(buf, n_experts, r, c)?;
+                step += 1;
+                let rep = TensorReport {
+                    name: mname.clone(),
+                    relative_error: 0.0,
+                    proxy_error: None,
+                };
+                progress(&rep, step.min(total_steps), total_steps);
+                reports.push(rep);
+                let mut tflags = tensor_flags::SKIP_IN_RHT | tensor_flags::SKIP_OUT_RHT;
+                if sorted_k {
+                    tflags |= tensor_flags::CHANNEL_SORTED_K;
+                }
+                writer.add_tensor(
+                    TensorDesc {
+                        name: mname,
+                        rows: (n_experts * r) as u32,
+                        cols: c as u32,
+                        codec: Codec::NvFp4Blk16,
+                        flags: tflags,
+                        pair_bits: 4,
+                        lut_bits: 0,
+                        scale: 1.0,
+                        teal_thresholds: [0.0; 4],
+                        data_offset: 0,
+                        data_size: 0,
+                        lut_offset: 0,
+                    },
+                    q.to_bytes(),
+                    None,
+                );
+            }
+
+            // Encode folded 10-bit-mantissa FP16 router (`Codec::RouterFp16`).
+            let router_name = format!("blk.{l}.ffn_gate_inp.weight");
+            if let Some(rt) = model.tensors.get(&router_name) {
+                let (rw, r_rows, r_cols) = matrix(rt);
+                let router_fp16 = if can_fold_rht && r_cols == d_model as usize {
+                    RouterFp16Host::encode_folded(&rw, r_rows, r_cols, ffn_gamma.as_deref(), Some(&r1_signs))?
+                } else {
+                    RouterFp16Host::quantize(&rw, r_rows, r_cols)?
+                };
+                writer.add_tensor(
+                    TensorDesc {
+                        name: router_name,
+                        rows: r_rows as u32,
+                        cols: r_cols as u32,
+                        codec: Codec::RouterFp16,
+                        flags: tensor_flags::SKIP_IN_RHT,
+                        pair_bits: 16,
+                        lut_bits: 0,
+                        scale: 1.0,
+                        teal_thresholds: [0.0; 4],
+                        data_offset: 0,
+                        data_size: 0,
+                        lut_offset: 0,
+                    },
+                    router_fp16.to_bytes(),
+                    None,
+                );
+            }
+
+            FfnKind::SparseMoe {
+                n_experts: n_experts as u32,
+                top_k: 8u32.min(n_experts as u32),
+                expert_inter_dim: rows_gu as u32,
+            }
+        } else {
+            let gate_name = format!("blk.{l}.ffn_gate.weight");
+            let up_name = format!("blk.{l}.ffn_up.weight");
+            let down_name = format!("blk.{l}.ffn_down.weight");
+            let (mut wg, rows_gu, cols_gu) = matrix(
+                model
+                    .tensors
+                    .get(&gate_name)
+                    .ok_or_else(|| Error::Invalid(format!("missing {gate_name}")))?,
+            );
+            let (mut wu, _, _) = matrix(
+                model
+                    .tensors
+                    .get(&up_name)
+                    .ok_or_else(|| Error::Invalid(format!("missing {up_name}")))?,
+            );
+            let (mut wd, rows_d, cols_d) = matrix(
+                model
+                    .tensors
+                    .get(&down_name)
+                    .ok_or_else(|| Error::Invalid(format!("missing {down_name}")))?,
+            );
+            if cols_gu == rows_d && rows_gu == cols_d && rows_gu <= u16::MAX as usize + 1 {
+                let perm = compute_swiglu_channel_perm(&wg, &wu, &wd, cols_gu, rows_gu)?;
+                apply_swiglu_channel_perm(&mut wg, &mut wu, &mut wd, cols_gu, rows_gu, &perm)?;
+                channel_perms.push(LayerChannelPerm {
+                    layer_idx: l as u32,
+                    perm,
+                });
+            }
+            if can_fold_rht && cols_gu == d_model as usize {
+                fold_rmsnorm_and_r1_into_rows(&mut wg, cols_gu, ffn_gamma.as_deref(), Some(&r1_signs))?;
+                fold_rmsnorm_and_r1_into_rows(&mut wu, cols_gu, ffn_gamma.as_deref(), Some(&r1_signs))?;
+            }
+            for (dname, buf, r, c, sorted_k) in [
+                (gate_name, &wg, rows_gu, cols_gu, false),
+                (up_name, &wu, rows_gu, cols_gu, false),
+                (down_name, &wd, rows_d, cols_d, true),
+            ] {
+                let q = NvFp4TensorHost::quantize(buf, r, c)?;
+                let deq = q.dequantize();
+                step += 1;
+                let rep = TensorReport {
+                    name: dname.clone(),
+                    relative_error: distortion(buf, &deq).relative,
+                    proxy_error: None,
+                };
+                progress(&rep, step.min(total_steps), total_steps);
+                reports.push(rep);
+                let mut tflags = tensor_flags::SKIP_IN_RHT | tensor_flags::SKIP_OUT_RHT;
+                if sorted_k {
+                    tflags |= tensor_flags::CHANNEL_SORTED_K;
+                }
+                writer.add_tensor(
+                    TensorDesc {
+                        name: dname,
+                        rows: r as u32,
+                        cols: c as u32,
+                        codec: Codec::NvFp4Blk16,
+                        flags: tflags,
+                        pair_bits: 4,
+                        lut_bits: 0,
+                        scale: q.global_scale,
+                        teal_thresholds: [0.0; 4],
+                        data_offset: 0,
+                        data_size: 0,
+                        lut_offset: 0,
+                    },
+                    q.to_bytes(),
+                    None,
+                );
+            }
+            FfnKind::DenseSwiGlu {
+                intermediate_dim: rows_gu as u32,
+            }
+        };
+
+        layer_descs.push(LayerDescriptor {
+            layer_idx: l as u32,
+            seq_mixer: SeqMixerKind::GqaSoftmax {
+                n_q_heads,
+                n_kv_heads,
+                head_dim,
+                rotary_dim,
+                qk_norm: model.tensors.contains_key(&format!("blk.{l}.attn_q_norm.weight")),
+            },
+            ffn: ffn_kind,
+            kv_policy: crate::plt2::KvQuantPolicy::PagedK4V4TokHadamard,
+            memory_tier: MemoryTier::Gddr7Pinned,
+            attn_codec: Codec::NvFp4Blk16,
+            ffn_codec: Codec::NvFp4Blk16,
+            block_teal_k16: true,
+        });
+    }
+
+    // 3. Two-Stage LM Head (`Codec::LmHeadTwoStage`), supporting both untied `output.weight`
+    // and tied `token_embd.weight`.
+    let lm_source = model
+        .tensors
+        .get("output.weight")
+        .or_else(|| model.tensors.get("token_embd.weight"));
+    if let Some(lm_t) = lm_source {
+        let (lw, v_rows, v_cols) = matrix(lm_t);
+        let out_gamma = if can_fold_rht {
+            read_norm("output_norm.weight", d_model as usize)
+        } else {
+            None
+        };
+        let lm_two = if can_fold_rht && v_cols == d_model as usize {
+            LmHeadTwoStageHost::encode_folded(&lw, v_rows, v_cols, out_gamma.as_deref(), Some(&r1_signs))?
+        } else {
+            LmHeadTwoStageHost::quantize(&lw, v_rows, v_cols)?
+        };
+        writer.add_tensor(
+            TensorDesc {
+                name: "output.weight".into(),
+                rows: v_rows as u32,
+                cols: v_cols as u32,
+                codec: Codec::LmHeadTwoStage,
+                flags: tensor_flags::SKIP_IN_RHT,
+                pair_bits: 4,
+                lut_bits: 0,
+                scale: 1.0,
+                teal_thresholds: [0.0; 4],
+                data_offset: 0,
+                data_size: 0,
+                lut_offset: 0,
+            },
+            lm_two.to_bytes(),
+            None,
+        );
+    }
+
+    Plt2Sections::write_layer_graph(
+        &mut writer,
+        &LayerGraphIr {
+            arch_family,
+            state_checkpoint_stride: 0,
+            layers: layer_descs,
+        },
+    )?;
+    if !channel_perms.is_empty() {
+        Plt2Sections::write_channel_perms(
+            &mut writer,
+            &ChannelPermutationSet {
+                block_k: 16,
+                layers: channel_perms,
+            },
+        )?;
+    }
+
+    let partial = output.with_extension("palito2.partial");
+    {
+        let file = File::create(&partial)?;
+        let mut bw = BufWriter::new(file);
+        writer.write_to(&mut bw)?;
+    }
+    std::fs::rename(&partial, output)?;
+
+    let mut verify_file = File::open(output)?;
+    let index = Plt1Index::read_from(&mut verify_file)?;
+    Ok((reports, index))
 }

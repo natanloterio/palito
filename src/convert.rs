@@ -27,9 +27,12 @@ pub(crate) struct ConvertArgs {
     /// Skip Hessian calibration and use damped identity `H = I` (faster, lower quality).
     #[arg(long)]
     pub(crate) no_hessians: bool,
-    /// Bits per weight preset: `3` (3.0 bpw, L=10 B=6 Q=5, recommended) or `2` (2.0 bpw, L=12 B=4 Q=5).
+    /// Bits per weight preset for HYB: `3` (3.0 bpw, L=10 B=6 Q=5, recommended) or `2` (2.0 bpw, L=12 B=4 Q=5).
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(2..=3))]
     pub(crate) bits: u32,
+    /// Target container/weight codec: `hyb` (PLT1 QtipHybQ5) or `nvfp4` (PLT2 Blackwell NVFP4 + RouterFp16 + LmHeadTwoStage + Channel-Sort).
+    #[arg(long, default_value = "hyb", value_parser = ["hyb", "nvfp4"])]
+    pub(crate) codec: String,
     /// Calibration chunks to run when collecting Hessians (default: 64 with --calibration-text, 8 with built-in corpus).
     #[arg(long)]
     pub(crate) chunks: Option<usize>,
@@ -162,7 +165,9 @@ pub(crate) fn run(_args: ConvertArgs) -> Result<()> {
 pub(crate) fn run(args: ConvertArgs) -> Result<()> {
     use palito::qtip::{
         hessian::Hessians,
-        plt1_export::{Plt1ExportOptions, export_gguf_to_plt1, pack_palito_bundle},
+        plt1_export::{
+            Plt1ExportOptions, export_gguf_to_plt1, export_gguf_to_plt2_nvfp4, pack_palito_bundle,
+        },
     };
     use std::time::Instant;
 
@@ -191,9 +196,15 @@ pub(crate) fn run(args: ConvertArgs) -> Result<()> {
         _ => (10u32, 6u32),
     };
 
-    // Step 1/3: Calibration Hessians.
-    let hessians = if args.no_hessians {
-        eprintln!("[1/3] Skipping Hessian calibration (--no-hessians: using identity H = I)");
+    let is_nvfp4 = args.codec == "nvfp4";
+
+    // Step 1/3: Calibration Hessians (not needed for direct NVFP4 + R_1 Hadamard).
+    let hessians = if is_nvfp4 || args.no_hessians {
+        if is_nvfp4 {
+            eprintln!("[1/3] PLT2 NVFP4 mode: using offline R_1 Hadamard + channel-sorted SwiGLU (zero Hessian pass)");
+        } else {
+            eprintln!("[1/3] Skipping Hessian calibration (--no-hessians: using identity H = I)");
+        }
         Hessians::empty()
     } else if let Some(dir) = &args.hessians {
         eprintln!("[1/3] Loading pre-computed Hessians from {}", dir.display());
@@ -242,39 +253,58 @@ pub(crate) fn run(args: ConvertArgs) -> Result<()> {
         }
     };
 
-    // Step 2/3: Quantize layers into PLT1 HYB Q=5.
+    // Step 2/3: Quantize layers into PLT1 HYB Q=5 or PLT2 NVFP4.
     let layers_tmp = args.output.with_extension("layers.palito.tmp");
     cleanup.temp(layers_tmp.clone());
-    let opts = Plt1ExportOptions {
-        state_bits,
-        pair_bits,
-        lut_bits: 5,
-        fold_residual_rht: !args.no_fold_rht,
-        max_layers: args.max_layers,
-        ..Default::default()
-    };
-    eprintln!(
-        "[2/3] Quantizing {} -> PLT1 HYB Q=5 ({}.0 bpw, L={state_bits}, B={pair_bits})...",
-        args.input.display(),
-        args.bits
-    );
     let t_quant = Instant::now();
-    let (reports, index) = export_gguf_to_plt1(
-        &args.input,
-        &layers_tmp,
-        &hessians,
-        &opts,
-        |report, done, total| {
-            let proxy = report
-                .proxy_error
-                .map(|p| format!(" proxy={p:.5}"))
-                .unwrap_or_default();
-            eprintln!(
-                "  [{done:3}/{total:3}] {:32} rel={:.4}{proxy}",
-                report.name, report.relative_error
-            );
-        },
-    )?;
+    let (reports, index) = if is_nvfp4 {
+        eprintln!(
+            "[2/3] Quantizing {} -> PLT2 NVFP4 (4.5 bpw + RouterFp16 + LmHeadTwoStage + Channel-Sorted SwiGLU)...",
+            args.input.display()
+        );
+        export_gguf_to_plt2_nvfp4(
+            &args.input,
+            &layers_tmp,
+            false,
+            args.max_layers,
+            |report, done, total| {
+                eprintln!(
+                    "  [{done:3}/{total:3}] {:32} rel={:.4}",
+                    report.name, report.relative_error
+                );
+            },
+        )?
+    } else {
+        let opts = Plt1ExportOptions {
+            state_bits,
+            pair_bits,
+            lut_bits: 5,
+            fold_residual_rht: !args.no_fold_rht,
+            max_layers: args.max_layers,
+            ..Default::default()
+        };
+        eprintln!(
+            "[2/3] Quantizing {} -> PLT1 HYB Q=5 ({}.0 bpw, L={state_bits}, B={pair_bits})...",
+            args.input.display(),
+            args.bits
+        );
+        export_gguf_to_plt1(
+            &args.input,
+            &layers_tmp,
+            &hessians,
+            &opts,
+            |report, done, total| {
+                let proxy = report
+                    .proxy_error
+                    .map(|p| format!(" proxy={p:.5}"))
+                    .unwrap_or_default();
+                eprintln!(
+                    "  [{done:3}/{total:3}] {:32} rel={:.4}{proxy}",
+                    report.name, report.relative_error
+                );
+            },
+        )?
+    };
     let mean_rel = reports.iter().map(|r| r.relative_error).sum::<f64>()
         / reports.len().max(1) as f64;
     eprintln!(

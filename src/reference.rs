@@ -14,6 +14,7 @@ pub(crate) mod lfm3;
 pub(crate) mod qwen35;
 pub(crate) mod state;
 pub(crate) mod wave3;
+pub(crate) mod wave4;
 use gemma4::Gemma4;
 use hypersphere_resolvent::HypersphereResolvent;
 use lfm3::Lfm3;
@@ -21,6 +22,7 @@ use mamba::Mamba;
 use qwen35::Qwen35;
 use state::{State, greedy};
 use wave3::Wave3;
+use wave4::Wave4;
 
 enum Model {
     Dense(Weights<Tensor>),
@@ -30,6 +32,7 @@ enum Model {
     Lfm3(Lfm3),
     Mamba(Mamba),
     Wave3(Wave3),
+    Wave4(Wave4),
 }
 
 impl Model {
@@ -42,6 +45,7 @@ impl Model {
             Self::Lfm3(model) => &model.info,
             Self::Mamba(model) => &model.info,
             Self::Wave3(model) => &model.info,
+            Self::Wave4(model) => model.info(),
         }
     }
 
@@ -54,6 +58,7 @@ impl Model {
             Self::Lfm3(model) => &model.tokenizer,
             Self::Mamba(model) => &model.tokenizer,
             Self::Wave3(model) => &model.tokenizer,
+            Self::Wave4(model) => model.tokenizer(),
         }
     }
 }
@@ -133,12 +138,25 @@ pub struct ReferenceBackend {
 
 impl ReferenceBackend {
     pub fn open(path: &Path, config: &Config) -> Result<Self> {
-        let gguf = Gguf::open(path, false)?;
+        let is_qwen4exp = Gguf::read_metadata(path).ok().is_some_and(|m| {
+            matches!(
+                m.get("general.architecture"),
+                Some(crate::gguf::Value::Text(arch)) if arch == "qwen4exp"
+            )
+        });
+        let gguf = if is_qwen4exp {
+            Gguf::open_lazy_ple(path)?
+        } else {
+            Gguf::open(path, false)?
+        };
         let model = match gguf.text("general.architecture")? {
             "gemma4" | "gemma-embedding2" => Model::Gemma4(Gemma4::load(gguf, config, true)?),
             "qwen35" | "qwen35moe" => Model::Hybrid(Qwen35::load(gguf, config, true)?),
             "muse-glimmer" | "ricursive" | "flint" => {
                 Model::Wave3(Wave3::load(gguf, config, true)?)
+            }
+            "nemotron_h" | "nemotron_h_moe" | "inkling2" | "inkling2_loop" | "qwen4exp" => {
+                Model::Wave4(Wave4::load(gguf, config, true)?)
             }
             "hypersphere_resolvent" => {
                 Model::HypersphereResolvent(HypersphereResolvent::load(gguf, config, true)?)
@@ -157,7 +175,8 @@ impl ReferenceBackend {
             | Model::HypersphereResolvent(_)
             | Model::Lfm3(_)
             | Model::Mamba(_)
-            | Model::Wave3(_) => (0, 0),
+            | Model::Wave3(_)
+            | Model::Wave4(_) => (0, 0),
         };
         let elements = width
             .checked_mul(config.context_tokens as usize)
@@ -279,6 +298,20 @@ impl ReferenceBackend {
                 return Ok(());
             }
             Model::Wave3(model) => {
+                if let Some(out) = hidden_out {
+                    model.evaluate_hidden_last(&[token], position, out)?;
+                    if out.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::Backend("nonfinite reference hidden state".into()));
+                    }
+                } else {
+                    model.evaluate_batch(&[token], position, &mut self.logits)?;
+                    if self.logits.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::Backend("nonfinite reference logits".into()));
+                    }
+                }
+                return Ok(());
+            }
+            Model::Wave4(model) => {
                 if let Some(out) = hidden_out {
                     model.evaluate_hidden_last(&[token], position, out)?;
                     if out.iter().any(|x| !x.is_finite()) {
@@ -636,6 +669,7 @@ impl Backend for ReferenceBackend {
             Model::Lfm3(model) => model.reset(),
             Model::Mamba(model) => model.reset(),
             Model::Wave3(model) => model.reset(),
+            Model::Wave4(model) => model.reset(),
             Model::Dense(_) => {}
         }
         Ok(())
@@ -680,6 +714,15 @@ impl Backend for ReferenceBackend {
                 self.state.finish(tokens.len());
                 return Ok(());
             }
+            Model::Wave4(model) => {
+                let logits = &mut self.logits;
+                pool.install(|| model.evaluate_batch(tokens, position as usize, logits))?;
+                if self.logits.iter().any(|x| !x.is_finite()) {
+                    return Err(Error::Backend("nonfinite reference logits".into()));
+                }
+                self.state.finish(tokens.len());
+                return Ok(());
+            }
             Model::Dense(_) | Model::HypersphereResolvent(_) | Model::Mamba(_) => {}
         }
         pool.install(|| -> Result<()> {
@@ -706,6 +749,7 @@ impl Backend for ReferenceBackend {
             Model::Lfm3(model) => model.eog.contains(&token),
             Model::Mamba(model) => model.eos == token,
             Model::Wave3(model) => model.eog.contains(&token),
+            Model::Wave4(model) => model.eog().contains(&token),
         }
     }
     fn embed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
@@ -749,6 +793,14 @@ impl Backend for ReferenceBackend {
                 crate::backend::l2_normalize(&mut out);
                 return Ok(out);
             }
+            Model::Wave4(model) => {
+                let out = pool.install(|| model.embed_sequence(tokens))?;
+                if out.iter().any(|x| !x.is_finite()) {
+                    self.state.failed = true;
+                    return Err(Error::Backend("nonfinite reference embedding".into()));
+                }
+                return Ok(out);
+            }
             _ => {}
         }
         let width = match &self.model {
@@ -756,7 +808,9 @@ impl Backend for ReferenceBackend {
             Model::Hybrid(m) => m.width,
             Model::HypersphereResolvent(m) => m.params.width,
             Model::Mamba(m) => m.width(),
-            Model::Gemma4(_) | Model::Lfm3(_) | Model::Wave3(_) => unreachable!(),
+            Model::Gemma4(_) | Model::Lfm3(_) | Model::Wave3(_) | Model::Wave4(_) => {
+                unreachable!()
+            }
         };
         let mut out = vec![0.0f32; width];
         let last_idx = tokens.len() - 1;

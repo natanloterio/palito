@@ -172,6 +172,10 @@ pub struct CpuBackend {
     epsilon: f32,
     rope_base: f32,
     rope_attn_factor: f32,
+    attention_scale: Option<f32>,
+    embedding_scale: f32,
+    residual_scale: f32,
+    logit_scale: f32,
     neox: bool,
     eog: Vec<i32>,
     position: usize,
@@ -371,7 +375,7 @@ pub fn has_fast_path(path: &Path) -> Result<bool> {
     let has_experts = metadata.contains_key(&format!("{arch}.expert_count"));
     let dense_gated = matches!(
         arch,
-        "llama" | "qwen2" | "qwen3" | "phi3" | "olmo2" | "gemma2" | "gemma3"
+        "llama" | "qwen2" | "qwen3" | "phi3" | "olmo2" | "gemma2" | "gemma3" | "granite"
     ) && !has_experts;
     let moe_gated = matches!(arch, "qwen3moe" | "olmoe")
         && has_experts
@@ -530,6 +534,10 @@ impl CpuBackend {
         let epsilon = weights.spec.epsilon;
         let rope_base = weights.spec.rope_base;
         let rope_attn_factor = weights.spec.rope_attn_factor;
+        let attention_scale = weights.spec.attention_scale;
+        let embedding_scale = weights.spec.embedding_scale;
+        let residual_scale = weights.spec.residual_scale;
+        let logit_scale = weights.spec.logit_scale;
         let neox = weights.spec.neox;
         let eog = weights.spec.eog;
         let tokenizer = weights.spec.tokenizer;
@@ -602,6 +610,10 @@ impl CpuBackend {
             epsilon,
             rope_base,
             rope_attn_factor,
+            attention_scale,
+            embedding_scale,
+            residual_scale,
+            logit_scale,
             neox,
             eog,
             position: 0,
@@ -655,6 +667,10 @@ impl CpuBackend {
                 let scale = (width as f32).sqrt();
                 for v in output {
                     *v *= scale;
+                }
+            } else if self.embedding_scale != 1.0 {
+                for v in output {
+                    *v *= self.embedding_scale;
                 }
             }
         }
@@ -842,6 +858,9 @@ impl CpuBackend {
                 }
                 let heads = self.heads;
                 let kv_heads = self.kv_heads;
+                let default_divisor = self
+                    .attention_scale
+                    .map_or_else(|| (head_dim as f32).sqrt(), f32::recip);
                 let keys_ref = &layer.keys;
                 let values_ref = &layer.values;
                 w.attention[..count * q_width]
@@ -859,7 +878,7 @@ impl CpuBackend {
                                 };
                                 (start, 1.0, softcap)
                             } else {
-                                (0, (head_dim as f32).sqrt(), 0.0)
+                                (0, default_divisor, 0.0)
                             };
                         let span = total - start;
                         let mut stack_scores = [0.0f32; 2048];
@@ -900,7 +919,10 @@ impl CpuBackend {
                             }
                             (start, 1.0, softcap)
                         } else {
-                            (0, (head_dim as f32).sqrt(), 0.0)
+                            let divisor = self
+                                .attention_scale
+                                .map_or_else(|| (head_dim as f32).sqrt(), f32::recip);
+                            (0, divisor, 0.0)
                         };
                     attend_with_divisor(
                         &w.query[time * q_width..(time + 1) * q_width],
@@ -970,7 +992,7 @@ impl CpuBackend {
                 }
             } else {
                 for (x, update) in w.state.iter_mut().zip(&w.projected).take(count * width) {
-                    *x += update;
+                    *x += *update * self.residual_scale;
                 }
             }
 
@@ -1262,7 +1284,7 @@ impl CpuBackend {
                 }
             } else {
                 for (x, update) in w.state.iter_mut().zip(&w.projected).take(count * width) {
-                    *x += update;
+                    *x += *update * self.residual_scale;
                 }
             }
         }
@@ -1300,6 +1322,12 @@ impl CpuBackend {
                 count,
                 &mut w.verification[..count * self.logits.len()],
             );
+            if self.logit_scale != 1.0 {
+                let inv = self.logit_scale.recip();
+                for v in &mut w.verification[..count * self.logits.len()] {
+                    *v *= inv;
+                }
+            }
             if let Some(cap) = self.gemma.as_ref().map(|g| g.final_softcap).filter(|&c| c > 0.0) {
                 for v in &mut w.verification[..count * self.logits.len()] {
                     *v = cap * (*v / cap).tanh();
@@ -1310,6 +1338,12 @@ impl CpuBackend {
             }
         } else {
             output.multiply(final_input, 1, &mut self.logits, &mut w.columns);
+            if self.logit_scale != 1.0 {
+                let inv = self.logit_scale.recip();
+                for v in &mut self.logits {
+                    *v *= inv;
+                }
+            }
             if let Some(cap) = self.gemma.as_ref().map(|g| g.final_softcap).filter(|&c| c > 0.0) {
                 for v in &mut self.logits {
                     *v = cap * (*v / cap).tanh();

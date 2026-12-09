@@ -26,6 +26,10 @@ pub(crate) struct Spec {
     pub epsilon: f32,
     pub rope_base: f32,
     pub rope_attn_factor: f32,
+    pub attention_scale: Option<f32>,
+    pub embedding_scale: f32,
+    pub residual_scale: f32,
+    pub logit_scale: f32,
     pub neox: bool,
     pub eog: Vec<i32>,
     pub tokenizer: Result<Tokenizer>,
@@ -237,9 +241,10 @@ impl Weights<Tensor> {
             "qwen3moe" => (true, true),
             "olmoe" => (false, true),
             "gemma2" | "gemma3" | "phi3" | "qwen2" | "starcoder2" | "gpt2" | "bloom"
-            | "gptneox" | "olmo" | "olmo2" => (false, false),
+            | "gptneox" | "olmo" | "olmo2" | "granite" => (false, false),
             _ => return Err(invalid(format!("unsupported architecture {arch}"))),
         };
+        let granite = arch == "granite";
         let gemma2 = arch == "gemma2";
         let gemma3 = arch == "gemma3";
         let gemma = gemma2 || gemma3;
@@ -262,6 +267,50 @@ impl Weights<Tensor> {
         if olmo && model.metadata.contains_key("olmo.attention.clamp_kqv") {
             return Err(invalid("olmo attention clamp is not supported"));
         }
+        if granite {
+            for unsupported in [
+                "granite.deepstack_mapping",
+                "granite.expert_shared_feed_forward_length",
+            ] {
+                if model.metadata.contains_key(unsupported) {
+                    return Err(invalid(format!("unsupported {unsupported}")));
+                }
+            }
+            if matches!(
+                model.metadata.get("granite.rope.scaling.finetuned"),
+                Some(Value::Bool(false))
+            ) {
+                return Err(invalid("granite NoPE (rope.scaling.finetuned=false) is not supported"));
+            }
+        }
+        let opt_pos_float = |key: &str| -> Result<Option<f32>> {
+            match model.metadata.get(key) {
+                None => Ok(None),
+                Some(Value::Float(v)) if *v == 0.0 => Ok(None),
+                Some(Value::Float(v)) if v.is_finite() && *v > 0.0 => Ok(Some(*v)),
+                _ => Err(invalid(format!("invalid {key}"))),
+            }
+        };
+        let attention_scale = if granite {
+            opt_pos_float("granite.attention.scale")?
+        } else {
+            None
+        };
+        let embedding_scale = if granite {
+            opt_pos_float("granite.embedding_scale")?.unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        let residual_scale = if granite {
+            opt_pos_float("granite.residual_scale")?.unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        let logit_scale = if granite {
+            opt_pos_float("granite.logit_scale")?.unwrap_or(1.0)
+        } else {
+            1.0
+        };
         let affine_ffn = starcoder2 || gpt2 || bloom || gptneox;
         let parallel_residual = if gptneox {
             match model.metadata.get("gptneox.use_parallel_residual") {
@@ -341,7 +390,7 @@ impl Weights<Tensor> {
         } else {
             model.float(&rope_key)?
         };
-        if phi || qwen2 || affine_ffn || olmo || olmo2 || olmoe {
+        if phi || qwen2 || affine_ffn || olmo || olmo2 || olmoe || granite {
             for suffix in ["attention.key_length", "attention.value_length"] {
                 if model.metadata.contains_key(&format!("{arch}.{suffix}"))
                     && integer(suffix)? != dim
@@ -573,6 +622,22 @@ impl Weights<Tensor> {
                     {
                         eog.push(id as i32);
                     }
+                }
+            }
+        }
+        if granite
+            && let Some(Value::Strings(tokens)) = model.metadata.get("tokenizer.ggml.tokens")
+            && let Some(Value::Integers(types)) = model.metadata.get("tokenizer.ggml.token_type")
+        {
+            for (id, (text, kind)) in tokens.iter().zip(types).take(vocab).enumerate() {
+                if *kind == 3
+                    && matches!(
+                        text.as_str(),
+                        "<|end_of_text|>" | "<end_of_utterance>" | "<|im_end|>"
+                    )
+                    && !eog.contains(&(id as i32))
+                {
+                    eog.push(id as i32);
                 }
             }
         }
@@ -816,6 +881,10 @@ impl Weights<Tensor> {
                 epsilon,
                 rope_base,
                 rope_attn_factor,
+                attention_scale,
+                embedding_scale,
+                residual_scale,
+                logit_scale,
                 neox: head_norm
                     || phi
                     || qwen2

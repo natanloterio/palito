@@ -219,7 +219,7 @@ pub struct VulkanBackend {
 fn is_supported_gguf_kind(kind: u32) -> bool {
     matches!(
         kind,
-        0 | 1 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 20 | 30
+        0 | 1 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 20 | 30 | 42
     )
 }
 
@@ -933,6 +933,17 @@ impl VulkanBackend {
                     (w.div_ceil(256), 1, 1),
                     true,
                 );
+            } else if s.embedding_scale != 1.0 {
+                exec(
+                    "scale_vec",
+                    [dummy, dummy, dummy, &self.work.x, dummy, dummy],
+                    PushParams {
+                        p: [w, 0, 0, 0, 0, 0, 0, 0],
+                        f: [s.embedding_scale, 0.0, 0.0, 0.0],
+                    },
+                    (w.div_ceil(256), 1, 1),
+                    true,
+                );
             }
             if let Some(r1) = self.plt1.as_ref().and_then(|p| p.r1_signs.as_ref()) {
                 let chunks = w / 256;
@@ -1136,7 +1147,11 @@ impl VulkanBackend {
                 // Causal GQA/MHA Attention (8-warp online softmax + Split-KV at long context)
                 let (window, scale, softcap) = match gemma_attn {
                     Some((win, _, sc)) => (win as u32, sc, gemma.unwrap().attention_softcap),
-                    None => (0u32, (s.dim as f32).sqrt().recip(), 0.0f32),
+                    None => (
+                        0u32,
+                        s.attention_scale.unwrap_or_else(|| (s.dim as f32).sqrt().recip()),
+                        0.0f32,
+                    ),
                 };
                 let count = position + 1;
                 let start = if window > 0 && count > window { count - window } else { 0 };
@@ -1247,7 +1262,7 @@ impl VulkanBackend {
                 }
 
                 // Post-attention residual + FFN input norm (fused when standard pre-norm!)
-                let ffn_in = if l.post_norms.is_none() && !olmo2 {
+                let ffn_in = if l.post_norms.is_none() && !olmo2 && s.residual_scale == 1.0 {
                     if let Some(ffn_norm) = &l.ffn_norm {
                         exec(
                             "residual_rmsnorm",
@@ -1296,6 +1311,23 @@ impl VulkanBackend {
                         exec(
                             "residual",
                             [dummy, &self.work.normalized, dummy, &self.work.x, dummy, dummy],
+                            PushParams { p: [w, 0, 0, 0, 0, 0, 0, 0], f: [0.0; 4] },
+                            (w.div_ceil(256), 1, 1),
+                            true,
+                        );
+                    } else {
+                        if s.residual_scale != 1.0 {
+                            exec(
+                                "scale_vec",
+                                [dummy, dummy, dummy, &self.work.projected, dummy, dummy],
+                                PushParams { p: [w, 0, 0, 0, 0, 0, 0, 0], f: [s.residual_scale, 0.0, 0.0, 0.0] },
+                                (w.div_ceil(256), 1, 1),
+                                true,
+                            );
+                        }
+                        exec(
+                            "residual",
+                            [dummy, &self.work.projected, dummy, &self.work.x, dummy, dummy],
                             PushParams { p: [w, 0, 0, 0, 0, 0, 0, 0], f: [0.0; 4] },
                             (w.div_ceil(256), 1, 1),
                             true,
@@ -1532,11 +1564,20 @@ impl VulkanBackend {
                 }
 
                 // Combine experts / post-FFN residual (+ fused next-layer attention RMSNorm!)
-                let next_attn_norm = if index + 1 < n_layers && !olmo2 {
+                let next_attn_norm = if index + 1 < n_layers && !olmo2 && s.residual_scale == 1.0 {
                     self.weights.layers[index + 1].norm.as_ref().map(|t| &t.buf)
                 } else {
                     None
                 };
+                if !moe && l.post_norms.is_none() && !olmo2 && s.residual_scale != 1.0 {
+                    exec(
+                        "scale_vec",
+                        [dummy, dummy, dummy, &self.work.down, dummy, dummy],
+                        PushParams { p: [w, 0, 0, 0, 0, 0, 0, 0], f: [s.residual_scale, 0.0, 0.0, 0.0] },
+                        (w.div_ceil(256), 1, 1),
+                        true,
+                    );
+                }
                 if moe {
                     if let Some(next_norm) = next_attn_norm {
                         exec(
@@ -1667,6 +1708,18 @@ impl VulkanBackend {
                         (head.rows.div_ceil(8), 1, 1),
                         true,
                     );
+                    if s.logit_scale != 1.0 {
+                        exec(
+                            "scale_vec",
+                            [dummy, dummy, dummy, &self.work.logits, dummy, dummy],
+                            PushParams {
+                                p: [vocab, 0, 0, 0, 0, 0, 0, 0],
+                                f: [s.logit_scale.recip(), 0.0, 0.0, 0.0],
+                            },
+                            (vocab.div_ceil(256), 1, 1),
+                            true,
+                        );
+                    }
                     if let Some(gemma) = gemma
                         && gemma.final_softcap > 0.0
                     {
@@ -1866,6 +1919,17 @@ impl VulkanBackend {
                     PushParams {
                         p: [nw, 0, 0, 0, 0, 0, 0, 0],
                         f: [(s.width as f32).sqrt(), 0.0, 0.0, 0.0],
+                    },
+                    (nw.div_ceil(256), 1, 1),
+                    true,
+                );
+            } else if s.embedding_scale != 1.0 {
+                exec(
+                    "scale_vec",
+                    [dummy, dummy, dummy, &self.work.x, dummy, dummy],
+                    PushParams {
+                        p: [nw, 0, 0, 0, 0, 0, 0, 0],
+                        f: [s.embedding_scale, 0.0, 0.0, 0.0],
                     },
                     (nw.div_ceil(256), 1, 1),
                     true,
@@ -2072,7 +2136,11 @@ impl VulkanBackend {
 
                 let (window, scale, softcap) = match gemma_attn {
                     Some((win, _, sc)) => (win as u32, sc, gemma.unwrap().attention_softcap),
-                    None => (0u32, (s.dim as f32).sqrt().recip(), 0.0f32),
+                    None => (
+                        0u32,
+                        s.attention_scale.unwrap_or_else(|| (s.dim as f32).sqrt().recip()),
+                        0.0f32,
+                    ),
                 };
                 exec(
                     "attention_batch",
@@ -2151,7 +2219,7 @@ impl VulkanBackend {
                 }
 
                 // Post-attention residual + FFN input norm
-                let ffn_in = if l.post_norms.is_none() && !olmo2 {
+                let ffn_in = if l.post_norms.is_none() && !olmo2 && s.residual_scale == 1.0 {
                     if let Some(ffn_norm) = &l.ffn_norm {
                         exec(
                             "residual_rmsnorm_batch",
@@ -2243,6 +2311,29 @@ impl VulkanBackend {
                             (nw.div_ceil(256), 1, 1),
                             true,
                         );
+                    } else {
+                        if s.residual_scale != 1.0 {
+                            exec(
+                                "scale_vec",
+                                [dummy, dummy, dummy, &self.work.projected, dummy, dummy],
+                                PushParams {
+                                    p: [nw, 0, 0, 0, 0, 0, 0, 0],
+                                    f: [s.residual_scale, 0.0, 0.0, 0.0],
+                                },
+                                (nw.div_ceil(256), 1, 1),
+                                true,
+                            );
+                        }
+                        exec(
+                            "residual",
+                            [dummy, &self.work.projected, dummy, &self.work.x, dummy, dummy],
+                            PushParams {
+                                p: [nw, 0, 0, 0, 0, 0, 0, 0],
+                                f: [0.0; 4],
+                            },
+                            (nw.div_ceil(256), 1, 1),
+                            true,
+                        );
                     }
                     if olmo2 {
                         &self.work.x
@@ -2270,7 +2361,7 @@ impl VulkanBackend {
                     }
                 };
 
-                let next_attn_norm = if index + 1 < n_layers && !olmo2 {
+                let next_attn_norm = if index + 1 < n_layers && !olmo2 && s.residual_scale == 1.0 {
                     self.weights.layers[index + 1].norm.as_ref().map(|t| &t.buf)
                 } else {
                     None
@@ -2988,6 +3079,18 @@ impl VulkanBackend {
                         );
                         attn_normed = true;
                     } else {
+                        if s.residual_scale != 1.0 {
+                            exec(
+                                "scale_vec",
+                                [dummy, dummy, dummy, &self.work.down, dummy, dummy],
+                                PushParams {
+                                    p: [nw, 0, 0, 0, 0, 0, 0, 0],
+                                    f: [s.residual_scale, 0.0, 0.0, 0.0],
+                                },
+                                (nw.div_ceil(256), 1, 1),
+                                true,
+                            );
+                        }
                         exec(
                             "residual",
                             [dummy, &self.work.down, dummy, &self.work.x, dummy, dummy],
@@ -3090,6 +3193,18 @@ impl VulkanBackend {
                         (head.rows.div_ceil(8), 1, 1),
                         true,
                     );
+                    if s.logit_scale != 1.0 {
+                        exec(
+                            "scale_vec",
+                            [dummy, dummy, dummy, &self.work.logits, dummy, dummy],
+                            PushParams {
+                                p: [vocab, 0, 0, 0, 0, 0, 0, 0],
+                                f: [s.logit_scale.recip(), 0.0, 0.0, 0.0],
+                            },
+                            (vocab.div_ceil(256), 1, 1),
+                            true,
+                        );
+                    }
                     if let Some(gemma) = gemma
                         && gemma.final_softcap > 0.0
                     {

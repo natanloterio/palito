@@ -605,6 +605,60 @@ mod simd_x86 {
         }
     }
 
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn unpack_q2_0_64(ptr: *const u8) -> (__m256i, __m256i) {
+        unsafe {
+            let raw = _mm_loadu_si128(ptr.cast());
+            let mask = _mm_set1_epi8(0x03);
+            let v0 = _mm_and_si128(raw, mask);
+            let v1 = _mm_and_si128(_mm_srli_epi16::<2>(raw), mask);
+            let v2 = _mm_and_si128(_mm_srli_epi16::<4>(raw), mask);
+            let v3 = _mm_and_si128(_mm_srli_epi16::<6>(raw), mask);
+
+            let p01_lo = _mm_unpacklo_epi8(v0, v1);
+            let p23_lo = _mm_unpacklo_epi8(v2, v3);
+            let q_0_15 = _mm_unpacklo_epi16(p01_lo, p23_lo);
+            let q_16_31 = _mm_unpackhi_epi16(p01_lo, p23_lo);
+
+            let p01_hi = _mm_unpackhi_epi8(v0, v1);
+            let p23_hi = _mm_unpackhi_epi8(v2, v3);
+            let q_32_47 = _mm_unpacklo_epi16(p01_hi, p23_hi);
+            let q_48_63 = _mm_unpackhi_epi16(p01_hi, p23_hi);
+
+            let bias1 = _mm256_set1_epi8(1);
+            (
+                _mm256_sub_epi8(_mm256_setr_m128i(q_0_15, q_16_31), bias1),
+                _mm256_sub_epi8(_mm256_setr_m128i(q_32_47, q_48_63), bias1),
+            )
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn dot_row_q2_0_avx2<const T: usize>(
+        bytes: &[u8],
+        x_ptrs: [*const f32; T],
+        width: usize,
+    ) -> [f32; T] {
+        unsafe {
+            let mut acc = [_mm256_setzero_ps(); T];
+            let blocks = width / 64;
+            let bp = bytes.as_ptr();
+            for b in 0..blocks {
+                let p = bp.add(b * 18);
+                let d = _mm256_set1_ps(load_f16(p));
+                let (q_lo, q_hi) = unpack_q2_0_64(p.add(2));
+                accum_32_i8::<T>(q_lo, d, &x_ptrs, b * 64, &mut acc);
+                accum_32_i8::<T>(q_hi, d, &x_ptrs, b * 64 + 32, &mut acc);
+            }
+            let mut out = [0.0f32; T];
+            for t in 0..T {
+                out[t] = hsum256_ps(acc[t]);
+            }
+            out
+        }
+    }
+
     #[target_feature(enable = "avx2,fma,f16c")]
     unsafe fn dot_row_iq4_nl_avx2<const T: usize>(
         bytes: &[u8],
@@ -1167,6 +1221,7 @@ mod simd_x86 {
                 14 => dot_row_q6_k_avx2::<T>(bytes, x_ptrs, width),
                 20 => dot_row_iq4_nl_avx2::<T>(bytes, x_ptrs, width),
                 30 => dot_row_bf16_avx2::<T>(bytes, x_ptrs, width),
+                42 => dot_row_q2_0_avx2::<T>(bytes, x_ptrs, width),
                 _ => return None,
             })
         }
@@ -1368,6 +1423,15 @@ mod simd_x86 {
                         let d = _mm256_set1_ps(load_f16(p));
                         let q = _mm256_shuffle_epi8(lut, unpack_nibbles_32(p.add(2)));
                         store_32_scaled_i8(q, d, dp.add(b * 32));
+                    }
+                }
+                42 => {
+                    for b in 0..kc / 64 {
+                        let p = bp.add(b * 18);
+                        let d = _mm256_set1_ps(load_f16(p));
+                        let (q_lo, q_hi) = unpack_q2_0_64(p.add(2));
+                        store_32_scaled_i8(q_lo, d, dp.add(b * 64));
+                        store_32_scaled_i8(q_hi, d, dp.add(b * 64 + 32));
                     }
                 }
                 12 => {
@@ -2410,7 +2474,7 @@ mod tests {
 
     #[test]
     fn packed_matmul_matches_expansion_across_formats_batches_and_rows() {
-        for kind in [1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 30] {
+        for kind in [1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 30, 42] {
             let (block, size, _) = layout(kind).unwrap();
             let blocks_per_row = if block == 1 { 67 } else { 2 };
             let width = block * blocks_per_row;

@@ -90,6 +90,9 @@ impl ToolFormat {
 }
 
 const DEFAULT_CHATML_TEMPLATE: &str = "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}";
+const DEFAULT_GRANITE_TEMPLATE: &str = "{% for message in messages %}{{'<|start_of_role|>' + message['role'] + '<|end_of_role|>' + message['content'] + '<|end_of_text|>\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|start_of_role|>assistant<|end_of_role|>' }}{% endif %}";
+const DEFAULT_LLAMA3_TEMPLATE: &str = "{{ bos_token }}{% for message in messages %}{{'<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] + '<|eot_id|>'}}{% endfor %}{% if add_generation_prompt %}{{ '<|start_header_id|>assistant<|end_header_id|>\n\n' }}{% endif %}";
+const DEFAULT_GEMMA_TEMPLATE: &str = "{{ bos_token }}{% for message in messages %}{% set role = 'model' if message['role'] == 'assistant' else message['role'] %}{{'<start_of_turn>' + role + '\n' + message['content'] + '<end_of_turn>\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<start_of_turn>model\n' }}{% endif %}";
 
 pub struct ChatTemplate {
     env: Environment<'static>,
@@ -154,12 +157,15 @@ impl ChatTemplate {
         let metadata = Gguf::read_metadata(path)?;
         let source = match (override_source, metadata.get(TEMPLATE_KEY)) {
             (Some(source), _) => source.to_owned(),
-            (None, Some(Value::Text(source))) => source.clone(),
-            (None, _) if has_chatml_special_tokens(&metadata) => DEFAULT_CHATML_TEMPLATE.to_owned(),
+            (None, Some(Value::Text(source))) if !source.trim().is_empty() => source.clone(),
             (None, _) => {
-                return Err(Error::Invalid(format!(
-                    "model has no {TEMPLATE_KEY}; supply --chat-template-file"
-                )));
+                if let Some(fallback) = fallback_chat_template(&metadata) {
+                    fallback.to_owned()
+                } else {
+                    return Err(Error::Invalid(format!(
+                        "model has no {TEMPLATE_KEY}; supply --chat-template-file"
+                    )));
+                }
             }
         };
         let bos = special_token(&metadata, "tokenizer.ggml.bos_token_id")?;
@@ -412,22 +418,52 @@ fn special_token<'a>(metadata: &'a HashMap<String, Value>, key: &str) -> Result<
     }
 }
 
-fn has_chatml_special_tokens(metadata: &HashMap<String, Value>) -> bool {
+fn has_special_tokens(metadata: &HashMap<String, Value>, required: &[&str]) -> bool {
     let (Some(Value::Strings(tokens)), Some(Value::Integers(types))) = (
         metadata.get("tokenizer.ggml.tokens"),
         metadata.get("tokenizer.ggml.token_type"),
     ) else {
         return false;
     };
-    let mut has_start = false;
-    let mut has_end = false;
-    for (token, &kind) in tokens.iter().zip(types) {
-        if matches!(kind, 3 | 4) {
-            has_start |= token == "<|im_start|>";
-            has_end |= token == "<|im_end|>";
-        }
+    required.iter().all(|&want| {
+        tokens
+            .iter()
+            .zip(types)
+            .any(|(tok, &kind)| matches!(kind, 3 | 4) && tok == want)
+    })
+}
+
+fn fallback_chat_template(metadata: &HashMap<String, Value>) -> Option<&'static str> {
+    if has_special_tokens(metadata, &["<|im_start|>", "<|im_end|>"]) {
+        return Some(DEFAULT_CHATML_TEMPLATE);
     }
-    has_start && has_end
+    if has_special_tokens(
+        metadata,
+        &["<|start_of_role|>", "<|end_of_role|>", "<|end_of_text|>"],
+    ) {
+        return Some(DEFAULT_GRANITE_TEMPLATE);
+    }
+    if has_special_tokens(
+        metadata,
+        &["<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"],
+    ) {
+        return Some(DEFAULT_LLAMA3_TEMPLATE);
+    }
+    if has_special_tokens(metadata, &["<start_of_turn>", "<end_of_turn>"]) {
+        return Some(DEFAULT_GEMMA_TEMPLATE);
+    }
+    match metadata.get("general.architecture") {
+        Some(Value::Text(arch))
+            if matches!(
+                arch.as_str(),
+                "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "qwen4exp"
+            ) =>
+        {
+            Some(DEFAULT_CHATML_TEMPLATE)
+        }
+        Some(Value::Text(arch)) if arch == "granite" => Some(DEFAULT_GRANITE_TEMPLATE),
+        _ => None,
+    }
 }
 
 fn probe_system_role(env: &Environment<'_>) -> bool {

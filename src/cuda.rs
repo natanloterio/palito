@@ -1048,7 +1048,9 @@ mod prefix;
 #[cfg(feature = "qtip-research")]
 mod qtip;
 pub use crate::reference;
+mod gemma4_device;
 mod hypersphere_resolvent_device;
+mod lfm3_device;
 mod qwen35_device;
 #[cfg(test)]
 mod residual;
@@ -1170,6 +1172,14 @@ pub fn open_backend(
     }
     let metadata = crate::gguf::Gguf::read_metadata(path)?;
     match metadata.get("general.architecture") {
+        Some(crate::gguf::Value::Text(arch))
+            if matches!(arch.as_str(), "gemma4" | "gemma-embedding2") =>
+        {
+            return gemma4_device::open(path, config, options);
+        }
+        Some(crate::gguf::Value::Text(arch)) if arch == "lfm3" => {
+            return lfm3_device::open(path, config, options);
+        }
         Some(crate::gguf::Value::Text(arch)) if arch == "qwen35" => {
             if options.sparse_kv_tokens.is_some() {
                 return Err(invalid(
@@ -1187,7 +1197,8 @@ pub fn open_backend(
 }
 
 /// A backend holding `options.slots` sequences. The Qwen3.5 reference backend
-/// has one sequence and is refused; `hypersphere_resolvent` supports multi-slot.
+/// has one sequence and is refused; `gemma4`, `lfm3`, and `hypersphere_resolvent`
+/// support multi-slot.
 pub fn open_slot_backend(
     path: &Path,
     config: &Config,
@@ -1198,6 +1209,14 @@ pub fn open_slot_backend(
     }
     let metadata = crate::gguf::Gguf::read_metadata(path)?;
     match metadata.get("general.architecture") {
+        Some(crate::gguf::Value::Text(arch))
+            if matches!(arch.as_str(), "gemma4" | "gemma-embedding2") =>
+        {
+            return gemma4_device::open_slots(path, config, options);
+        }
+        Some(crate::gguf::Value::Text(arch)) if arch == "lfm3" => {
+            return lfm3_device::open_slots(path, config, options);
+        }
         Some(crate::gguf::Value::Text(arch)) if arch == "qwen35" => {
             return Err(invalid(
                 "--parallel above 1 is not supported for this model",

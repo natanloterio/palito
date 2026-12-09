@@ -1,4 +1,5 @@
 //! Offline tokenization using a GGUF's embedded vocabulary.
+mod gemma4;
 mod sentencepiece;
 
 use crate::{
@@ -13,6 +14,7 @@ use std::{
 };
 use unicode_normalization::UnicodeNormalization;
 
+use gemma4::Gemma4Bpe;
 use sentencepiece::SentencePiece;
 
 pub(crate) fn phi3_stop_piece(text: &str) -> bool {
@@ -49,6 +51,7 @@ pub struct Tokenizer {
 
 enum Segmenter {
     ByteBpe(Box<ByteBpe>),
+    Gemma4Bpe(Box<Gemma4Bpe>),
     SentencePiece(Box<SentencePiece>),
 }
 
@@ -77,9 +80,10 @@ impl Tokenizer {
             _ => Err(invalid(format!("invalid boolean {key}"))),
         };
         let model = text("tokenizer.ggml.model")?;
-        // Older SentencePiece conversions predate the pre-tokenizer key.
+        // Older SentencePiece conversions and Gemma 4 raw-UTF8 BPE omit the pre-tokenizer key.
         let pre = match (model, metadata.contains_key("tokenizer.ggml.pre")) {
             ("llama", false) => "default",
+            ("gemma4", false) => "gemma4",
             _ => text("tokenizer.ggml.pre")?,
         };
         let spm = model == "llama" && pre == "default";
@@ -89,13 +93,16 @@ impl Tokenizer {
             && matches!(metadata.get("general.architecture"), Some(Value::Text(arch)) if arch == "phi3");
         let gemma = spm
             && matches!(metadata.get("general.architecture"), Some(Value::Text(arch)) if matches!(arch.as_str(), "gemma2" | "gemma3"));
+        let gemma4_bpe = (model == "gemma4" && matches!(pre, "gemma4" | "granite-embed-multi-311m"))
+            || (model == "gpt2" && pre == "gemma4");
         let llama3 =
             model == "gpt2" && matches!(pre, "llama-bpe" | "llama3" | "llama-v3" | "lfm2");
         let split_digits = matches!(pre, "smollm" | "starcoder");
-        let default_add_bos = llama3 || matches!(pre, "pixtral" | "tekken");
+        let default_add_bos = gemma4_bpe || llama3 || matches!(pre, "pixtral" | "tekken");
         let default_ignore_merges =
             llama3 || matches!(pre, "qwen4" | "inkling2" | "pixtral" | "tekken");
         if !gemma
+            && !gemma4_bpe
             && !phi
             && !llama_spm
             && !llama3
@@ -120,13 +127,13 @@ impl Tokenizer {
                     )))
         {
             return Err(invalid(
-                "supported tokenizers: gpt2/{gpt-2,granite-docling,bloom,mpt,olmo,dbrx,smollm,starcoder,qwen2,qwen35,qwen4,llama-bpe,lfm2,llama4,inkling2,pixtral,flint}, and Llama/Gemma 3/Phi-3 SentencePiece",
+                "supported tokenizers: gemma4, gpt2/{gpt-2,granite-docling,bloom,mpt,olmo,dbrx,smollm,starcoder,qwen2,qwen35,qwen4,llama-bpe,lfm2,llama4,inkling2,pixtral,flint}, and Llama/Gemma 3/Phi-3 SentencePiece",
             ));
         }
         for (key, supported) in [
             ("tokenizer.ggml.remove_extra_whitespaces", false),
-            ("tokenizer.ggml.add_space_prefix", phi || llama_spm),
-            ("tokenizer.ggml.ignore_merges", model == "gpt2"),
+            ("tokenizer.ggml.add_space_prefix", phi || llama_spm || gemma4_bpe),
+            ("tokenizer.ggml.ignore_merges", model == "gpt2" && !gemma4_bpe),
         ] {
             if flag(key)? && !supported {
                 return Err(invalid(format!("unsupported option {key}")));
@@ -169,6 +176,9 @@ impl Tokenizer {
         let unused = types.iter().map(|kind| *kind == 5).collect();
         if gemma || phi || llama_spm {
             return SentencePiece::from_metadata(metadata, tokens, types, bos, eos, unused);
+        }
+        if gemma4_bpe {
+            return Gemma4Bpe::from_metadata(metadata, tokens, types, bos, eos, unused);
         }
         let mut vocab = HashMap::new();
         for (index, token) in tokens.iter().enumerate() {
@@ -394,9 +404,13 @@ impl ByteBpe {
 }
 
 impl Tokenizer {
-    fn ordinary(&self, text: &str, output: &mut Vec<i32>) -> Result<()> {
+    fn ordinary(&self, text: &str, is_first_fragment: bool, output: &mut Vec<i32>) -> Result<()> {
         match &self.segmenter {
             Segmenter::ByteBpe(bpe) => bpe.ordinary(text, output),
+            Segmenter::Gemma4Bpe(bpe) => {
+                bpe.encode(text, is_first_fragment, output);
+                Ok(())
+            }
             Segmenter::SentencePiece(spm) => {
                 if !text.is_empty() {
                     spm.encode(text, output);
@@ -411,6 +425,10 @@ impl Tokenizer {
     pub(crate) fn encode_fragment(&self, text: &str, output: &mut Vec<i32>) -> Result<()> {
         match &self.segmenter {
             Segmenter::ByteBpe(bpe) => bpe.ordinary(text, output),
+            Segmenter::Gemma4Bpe(bpe) => {
+                bpe.encode_fragment(text, output);
+                Ok(())
+            }
             Segmenter::SentencePiece(spm) => {
                 if !text.is_empty() {
                     spm.encode_fragment(text, output);
@@ -425,6 +443,7 @@ impl Tokenizer {
     pub fn tokenize(&self, text: &str) -> Result<Vec<i32>> {
         let mut output: Vec<_> = self.bos.into_iter().collect();
         let mut remaining = text;
+        let mut first_fragment = true;
         while !remaining.is_empty() {
             let next = self
                 .special
@@ -437,7 +456,10 @@ impl Tokenizer {
                 .min();
             match next {
                 Some((start, Reverse(length), id)) => {
-                    self.ordinary(&remaining[..start], &mut output)?;
+                    if start > 0 {
+                        self.ordinary(&remaining[..start], first_fragment, &mut output)?;
+                    }
+                    first_fragment = false;
                     output.push(id);
                     let piece = &remaining[start..start + length];
                     remaining = &remaining[start + length..];
@@ -446,7 +468,7 @@ impl Tokenizer {
                     }
                 }
                 None => {
-                    self.ordinary(remaining, &mut output)?;
+                    self.ordinary(remaining, first_fragment, &mut output)?;
                     break;
                 }
             }

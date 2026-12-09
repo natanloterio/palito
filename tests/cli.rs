@@ -16,6 +16,7 @@ fn palito(args: &[&str], stdin: Option<&str>) -> Output {
         .env_remove("PALITO_MODEL")
         .env_remove("PALITO_BACKEND")
         .env_remove("PALITO_API_KEY")
+        .env_remove("PALITO_SPARSE_KV")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -181,6 +182,27 @@ fn version_lists_backends() {
     let output = palito(&["--version"], None);
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("backends: cpu"), "{text}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn sparse_kv_validates_backend_and_budget() {
+    let cpu_err = palito(
+        &[
+            "generate",
+            "--backend",
+            "cpu",
+            "--model",
+            SMOL_MODEL,
+            "--prompt",
+            "hi",
+            "--sparse-kv",
+            "2048",
+        ],
+        None,
+    );
+    assert_eq!(cpu_err.status.code(), Some(1));
+    assert!(stderr(&cpu_err).contains("CUDA options require --backend cuda"));
 }
 
 #[test]

@@ -284,6 +284,9 @@ impl CudaBackend {
         // Only the kept steps count as live context; replays issued past an
         // end-of-generation token leave no usable next-token state.
         self.state.finish(tokens.len() - 1);
+        if !self.k_bounds.is_empty() {
+            self.quest_built_pages = self.state.position / 64;
+        }
         let decode = self.decode.as_mut().unwrap();
         if launched > tokens.len() {
             self.state.valid = false;

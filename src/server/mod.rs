@@ -97,6 +97,15 @@ pub(crate) struct ServeArgs {
         help_heading = "Backend"
     )]
     kv_cache: Option<palito::cuda::KvCacheType>,
+    /// Sparse KV page budget in tokens (>= 256, e.g. 2048) [default: dense].
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        value_name = "TOKENS",
+        env = "PALITO_SPARSE_KV",
+        help_heading = "Backend"
+    )]
+    sparse_kv: Option<u32>,
     /// Require `Authorization: Bearer <key>` or `x-api-key: <key>` on /v1 routes.
     #[arg(long, env = "PALITO_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
@@ -153,6 +162,8 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
         kernel_cache_dir: args.cuda_kernel_cache.clone(),
         #[cfg(feature = "cuda")]
         kv_cache: args.kv_cache.unwrap_or_default(),
+        #[cfg(feature = "cuda")]
+        sparse_kv_tokens: args.sparse_kv,
         prefix_cache: !args.no_prefix_cache,
         ..EngineOptions::default()
     };

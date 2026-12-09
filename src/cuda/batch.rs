@@ -998,69 +998,223 @@ impl CudaBackend {
                     && self.kv_format.is_sub_f32()
                     && dim == 128
                     && self.functions.contains_key("attention_tree_prefix_mma");
-                if device_pos || pos > 0 {
-                    let (prefix_name, grid_z) = match (use_mma_prefix, device_pos) {
-                        (true, true) => ("attention_tree_prefix_mma_graph", total_rows.div_ceil(64)),
-                        (true, false) => ("attention_tree_prefix_mma", total_rows.div_ceil(64)),
-                        (false, true) => {
-                            ("attention_tree_prefix_shared_graph", total_rows.div_ceil(16))
+                let sparse_budget = self.sparse_kv_tokens.filter(|_| {
+                    !self.k_bounds.is_empty()
+                        && self.work.quest_pages.is_some()
+                        && self.work.quest_scores.is_some()
+                });
+                if let Some(budget_u32) = sparse_budget {
+                    let budget_i32 = budget_u32 as i32;
+                    if device_pos || pos > 0 {
+                        {
+                            let quest_scores = self.work.quest_scores.as_mut().unwrap();
+                            if device_pos {
+                                launch!(
+                                    self,
+                                    "quest_score_pages_tree_graph",
+                                    (kv_heads as u32, super::QUEST_SCORE_SPLITS, 1); 256,
+                                    &self.work.q,
+                                    &self.k_bounds[index],
+                                    quest_scores,
+                                    &dim,
+                                    &heads,
+                                    &kv_heads,
+                                    &n,
+                                    &self.verify_control,
+                                    &budget_i32
+                                );
+                            } else {
+                                launch!(
+                                    self,
+                                    "quest_score_pages",
+                                    (kv_heads as u32, super::QUEST_SCORE_SPLITS, 1); 256,
+                                    &self.work.q,
+                                    &self.k_bounds[index],
+                                    quest_scores,
+                                    &dim,
+                                    &heads,
+                                    &kv_heads,
+                                    &n,
+                                    &pos,
+                                    &budget_i32
+                                );
+                            }
                         }
-                        (false, false) => ("attention_tree_prefix_shared", total_rows.div_ceil(16)),
+                        {
+                            let quest_scores = self.work.quest_scores.as_ref().unwrap();
+                            let quest_pages = self.work.quest_pages.as_mut().unwrap();
+                            if device_pos {
+                                launch!(
+                                    self,
+                                    "quest_topk_pages_tree_graph",
+                                    (kv_heads as u32, 1, 1); 256,
+                                    quest_scores,
+                                    quest_pages,
+                                    &kv_heads,
+                                    &self.verify_control,
+                                    &budget_i32
+                                );
+                            } else {
+                                launch!(
+                                    self,
+                                    "quest_topk_pages",
+                                    (kv_heads as u32, 1, 1); 256,
+                                    quest_scores,
+                                    quest_pages,
+                                    &kv_heads,
+                                    &pos,
+                                    &budget_i32
+                                );
+                            }
+                        }
+                        let partials = self.work.attention_partials.as_mut().unwrap();
+                        let quest_pages = self.work.quest_pages.as_ref().unwrap();
+                        let (prefix_name, grid_z) = match (use_mma_prefix, device_pos) {
+                            (true, true) => (
+                                "attention_tree_prefix_mma_sparse_graph",
+                                total_rows.div_ceil(64),
+                            ),
+                            (true, false) => {
+                                ("attention_tree_prefix_mma_sparse", total_rows.div_ceil(64))
+                            }
+                            (false, true) => (
+                                "attention_tree_prefix_shared_sparse_graph",
+                                total_rows.div_ceil(16),
+                            ),
+                            (false, false) => (
+                                "attention_tree_prefix_shared_sparse",
+                                total_rows.div_ceil(16),
+                            ),
+                        };
+                        let prefix_fn = self.functions[prefix_name].clone();
+                        let mut b = self.stream.launch_builder(&prefix_fn);
+                        b.arg(&self.work.q)
+                            .arg(&self.keys[index])
+                            .arg(&self.values[index])
+                            .arg(&mut *partials)
+                            .arg(quest_pages)
+                            .arg(&dim)
+                            .arg(&heads)
+                            .arg(&kv_heads)
+                            .arg(&n);
+                        if device_pos {
+                            b.arg(&self.verify_control);
+                        } else {
+                            b.arg(&pos);
+                        }
+                        b.arg(&budget_i32);
+                        unsafe {
+                            b.launch(LaunchConfig {
+                                grid_dim: (kv_heads as u32, row_chunks as u32, grid_z),
+                                block_dim: (128, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                        }
+                        .map_err(failure)?;
+                    }
+                    let partials = self.work.attention_partials.as_ref().unwrap();
+                    let comb_name = if device_pos {
+                        "attention_tree_combine_sparse_graph"
+                    } else {
+                        "attention_tree_combine_sparse"
                     };
-                    let prefix_fn = self.functions[prefix_name].clone();
-                    let mut b = self.stream.launch_builder(&prefix_fn);
-                    b.arg(&self.work.q)
+                    let comb_fn = self.functions[comb_name].clone();
+                    let mut b2 = self.stream.launch_builder(&comb_fn);
+                    b2.arg(&self.work.q)
                         .arg(&self.keys[index])
                         .arg(&self.values[index])
-                        .arg(&mut *partials)
+                        .arg(partials)
+                        .arg(&mut self.work.attended)
                         .arg(&dim)
                         .arg(&heads)
                         .arg(&kv_heads)
-                        .arg(&n);
+                        .arg(&row_chunks);
                     if device_pos {
-                        b.arg(&self.verify_control);
+                        b2.arg(&self.verify_control);
                     } else {
-                        b.arg(&pos);
+                        b2.arg(&pos);
                     }
+                    b2.arg(&n).arg(&tree_mask_ptr).arg(&budget_i32);
                     unsafe {
-                        b.launch(LaunchConfig {
-                            grid_dim: (kv_heads as u32, row_chunks as u32, grid_z),
-                            block_dim: (128, 1, 1),
+                        b2.launch(LaunchConfig {
+                            grid_dim: (heads as u32, n as u32, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map_err(failure)?;
+                } else {
+                    if device_pos || pos > 0 {
+                        let (prefix_name, grid_z) = match (use_mma_prefix, device_pos) {
+                            (true, true) => {
+                                ("attention_tree_prefix_mma_graph", total_rows.div_ceil(64))
+                            }
+                            (true, false) => {
+                                ("attention_tree_prefix_mma", total_rows.div_ceil(64))
+                            }
+                            (false, true) => (
+                                "attention_tree_prefix_shared_graph",
+                                total_rows.div_ceil(16),
+                            ),
+                            (false, false) => {
+                                ("attention_tree_prefix_shared", total_rows.div_ceil(16))
+                            }
+                        };
+                        let prefix_fn = self.functions[prefix_name].clone();
+                        let mut b = self.stream.launch_builder(&prefix_fn);
+                        b.arg(&self.work.q)
+                            .arg(&self.keys[index])
+                            .arg(&self.values[index])
+                            .arg(&mut *partials)
+                            .arg(&dim)
+                            .arg(&heads)
+                            .arg(&kv_heads)
+                            .arg(&n);
+                        if device_pos {
+                            b.arg(&self.verify_control);
+                        } else {
+                            b.arg(&pos);
+                        }
+                        unsafe {
+                            b.launch(LaunchConfig {
+                                grid_dim: (kv_heads as u32, row_chunks as u32, grid_z),
+                                block_dim: (128, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                        }
+                        .map_err(failure)?;
+                    }
+                    let comb_name = if device_pos {
+                        "attention_tree_combine_graph"
+                    } else {
+                        "attention_tree_combine"
+                    };
+                    let comb_fn = self.functions[comb_name].clone();
+                    let mut b2 = self.stream.launch_builder(&comb_fn);
+                    b2.arg(&self.work.q)
+                        .arg(&self.keys[index])
+                        .arg(&self.values[index])
+                        .arg(&*partials)
+                        .arg(&mut self.work.attended)
+                        .arg(&dim)
+                        .arg(&heads)
+                        .arg(&kv_heads)
+                        .arg(&row_chunks);
+                    if device_pos {
+                        b2.arg(&self.verify_control);
+                    } else {
+                        b2.arg(&pos);
+                    }
+                    b2.arg(&n).arg(&tree_mask_ptr);
+                    unsafe {
+                        b2.launch(LaunchConfig {
+                            grid_dim: (heads as u32, n as u32, 1),
+                            block_dim: (256, 1, 1),
                             shared_mem_bytes: 0,
                         })
                     }
                     .map_err(failure)?;
                 }
-                let comb_name = if device_pos {
-                    "attention_tree_combine_graph"
-                } else {
-                    "attention_tree_combine"
-                };
-                let comb_fn = self.functions[comb_name].clone();
-                let mut b2 = self.stream.launch_builder(&comb_fn);
-                b2.arg(&self.work.q)
-                    .arg(&self.keys[index])
-                    .arg(&self.values[index])
-                    .arg(&*partials)
-                    .arg(&mut self.work.attended)
-                    .arg(&dim)
-                    .arg(&heads)
-                    .arg(&kv_heads)
-                    .arg(&row_chunks);
-                if device_pos {
-                    b2.arg(&self.verify_control);
-                } else {
-                    b2.arg(&pos);
-                }
-                b2.arg(&n).arg(&tree_mask_ptr);
-                unsafe {
-                    b2.launch(LaunchConfig {
-                        grid_dim: (heads as u32, n as u32, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })
-                }
-                .map_err(failure)?;
             } else if let Some((_, tree_mask)) = tree {
                 let func = self.functions["attention_tree"].clone();
                 let mut b = self.stream.launch_builder(&func);

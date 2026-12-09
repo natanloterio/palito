@@ -27,6 +27,11 @@ pub(crate) struct Qwen35Params {
     pub epsilon: f32,
     pub base: f32,
     pub causal: bool,
+    pub n_expert: usize,
+    pub n_expert_used: usize,
+    pub n_ff_exp: usize,
+    pub n_ff_shexp: usize,
+    pub expert_weights_scale: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -301,16 +306,42 @@ pub(crate) enum Attention {
     Delta(Delta),
 }
 
+pub(crate) enum Qwen35MoeExperts {
+    FusedGateUp(Tensor),
+    Split { gate: Tensor, up: Tensor },
+}
+
+pub(crate) struct Qwen35SharedExpert {
+    pub(crate) gate_inp: Tensor,
+    pub(crate) gate: Tensor,
+    pub(crate) up: Tensor,
+    pub(crate) down: Tensor,
+}
+
+pub(crate) struct Qwen35MoeFfn {
+    pub(crate) router: Tensor,
+    pub(crate) experts: Qwen35MoeExperts,
+    pub(crate) down_exps: Tensor,
+    pub(crate) shared: Option<Qwen35SharedExpert>,
+}
+
+pub(crate) enum LayerFfn {
+    Dense {
+        gate: Tensor,
+        up: Tensor,
+        down: Tensor,
+        gate_rot: bool,
+        up_rot: bool,
+        down_rot: bool,
+    },
+    Moe(Qwen35MoeFfn),
+}
+
 pub(crate) struct Layer {
     pub(crate) attention: Attention,
     pub(crate) input_norm: Tensor,
     pub(crate) ffn_norm: Tensor,
-    pub(crate) gate: Tensor,
-    pub(crate) up: Tensor,
-    pub(crate) down: Tensor,
-    pub(crate) gate_rot: bool,
-    pub(crate) up_rot: bool,
-    pub(crate) down_rot: bool,
+    pub(crate) ffn: LayerFfn,
 }
 
 pub(crate) struct Qwen35 {
@@ -330,9 +361,14 @@ pub(crate) struct Qwen35 {
 
 impl Qwen35 {
     pub fn load(mut gguf: Gguf, config: &Config, host_state: bool) -> Result<Self> {
-        let integer = |key: &str| gguf.integer(&format!("qwen35.{key}"));
+        let arch = gguf.text("general.architecture")?.to_owned();
+        if !matches!(arch.as_str(), "qwen35" | "qwen35moe") {
+            return Err(invalid(format!("expected qwen35/qwen35moe, got {arch}")));
+        }
+        let is_moe = arch == "qwen35moe";
+        let integer = |key: &str| gguf.integer(&format!("{arch}.{key}"));
         let opt_integer = |key: &str| -> Result<Option<usize>> {
-            let full = format!("qwen35.{key}");
+            let full = format!("{arch}.{key}");
             if gguf.metadata.contains_key(&full) {
                 gguf.integer(&full).map(Some)
             } else {
@@ -347,30 +383,35 @@ impl Qwen35 {
             "rope.scaling.attn_factor",
             "rope.scale_linear",
         ] {
-            if gguf.metadata.contains_key(&format!("qwen35.{key}")) {
-                return Err(invalid(format!("unsupported qwen35.{key}")));
+            if gguf.metadata.contains_key(&format!("{arch}.{key}")) {
+                return Err(invalid(format!("unsupported {arch}.{key}")));
             }
         }
-        let causal = match gguf.metadata.get("qwen35.attention.causal") {
+        let causal = match gguf.metadata.get(&format!("{arch}.attention.causal")) {
             None | Some(Value::Bool(true)) => true,
             Some(Value::Bool(false)) => false,
-            _ => return Err(invalid("invalid qwen35.attention.causal")),
+            _ => return Err(invalid(format!("invalid {arch}.attention.causal"))),
         };
         let raw_blocks = integer("block_count")?;
         let nextn = opt_integer("nextn_predict_layers")?.unwrap_or(0);
         if raw_blocks == 0 || nextn >= raw_blocks {
-            return Err(invalid("invalid qwen35 block_count or nextn_predict_layers"));
+            return Err(invalid(format!(
+                "invalid {arch} block_count or nextn_predict_layers"
+            )));
         }
         let count = raw_blocks - nextn;
-        let is_recurrent: Vec<bool> = match gguf.metadata.get("qwen35.attention.recurrent_layers") {
+        let is_recurrent: Vec<bool> = match gguf
+            .metadata
+            .get(&format!("{arch}.attention.recurrent_layers"))
+        {
             Some(Value::Bools(vec)) if vec.len() == raw_blocks || vec.len() == count => {
                 vec[..count].to_vec()
             }
-            Some(_) => return Err(invalid("invalid qwen35.attention.recurrent_layers")),
+            Some(_) => return Err(invalid(format!("invalid {arch}.attention.recurrent_layers"))),
             None => {
                 let interval = opt_integer("full_attention_interval")?.unwrap_or(4);
                 if interval == 0 {
-                    return Err(invalid("invalid qwen35.full_attention_interval"));
+                    return Err(invalid(format!("invalid {arch}.full_attention_interval")));
                 }
                 (0..count).map(|i| (i + 1) % interval != 0).collect()
             }
@@ -378,10 +419,59 @@ impl Qwen35 {
 
         let context = config.context_tokens as usize;
         if context == 0 || context > integer("context_length")? {
-            return Err(invalid("invalid qwen35 context"));
+            return Err(invalid(format!("invalid {arch} context")));
         }
         let width = integer("embedding_length")?;
-        let hidden = integer("feed_forward_length")?;
+        let (hidden, n_expert, n_expert_used, n_ff_exp, n_ff_shexp, expert_weights_scale) =
+            if is_moe {
+                let n_expert = integer("expert_count")?;
+                let n_expert_used = integer("expert_used_count")?;
+                if n_expert == 0 || n_expert_used == 0 || n_expert_used > n_expert {
+                    return Err(invalid("invalid qwen35moe expert_count or expert_used_count"));
+                }
+                let n_ff_opt = opt_integer("feed_forward_length")?.unwrap_or(0);
+                let exp_ff_key = format!("{arch}.expert_feed_forward_length");
+                let n_ff_exp = match gguf.metadata.get(&exp_ff_key) {
+                    Some(Value::Integer(v)) => usize::try_from(*v)
+                        .map_err(|_| invalid("qwen35moe expert_feed_forward_length overflow"))?,
+                    Some(Value::Integers(vals)) if !vals.is_empty() => {
+                        let first = vals[0] as usize;
+                        if vals[..vals.len().min(count)].iter().any(|&v| v as usize != first) {
+                            return Err(invalid(
+                                "non-uniform qwen35moe expert_feed_forward_length is unsupported",
+                            ));
+                        }
+                        first
+                    }
+                    None => n_ff_opt / n_expert_used,
+                    _ => return Err(invalid("invalid qwen35moe.expert_feed_forward_length")),
+                };
+                if n_ff_exp == 0 {
+                    return Err(invalid("qwen35moe expert_feed_forward_length must be > 0"));
+                }
+                let n_ff_shexp = opt_integer("expert_shared_feed_forward_length")?.unwrap_or(n_ff_opt);
+                let expert_weights_scale =
+                    match gguf.metadata.get(&format!("{arch}.expert_weights_scale")) {
+                        None => 1.0,
+                        Some(Value::Float(v)) if *v == 0.0 => 1.0,
+                        Some(Value::Float(v)) if v.is_finite() && *v > 0.0 => *v,
+                        _ => return Err(invalid("invalid qwen35moe.expert_weights_scale")),
+                    };
+                (
+                    n_ff_shexp.max(n_ff_exp),
+                    n_expert,
+                    n_expert_used,
+                    n_ff_exp,
+                    n_ff_shexp,
+                    expert_weights_scale,
+                )
+            } else {
+                let hidden = integer("feed_forward_length")?;
+                if hidden == 0 {
+                    return Err(invalid("qwen35 feed_forward_length must be > 0"));
+                }
+                (hidden, 0, 0, 0, 0, 1.0)
+            };
         let heads = integer("attention.head_count")?;
         let kv_heads = integer("attention.head_count_kv")?;
         let head_dim = integer("attention.key_length")?;
@@ -399,17 +489,19 @@ impl Qwen35 {
             || rotary_dim > head_dim
             || rotary_dim % 2 != 0
         {
-            return Err(invalid("invalid qwen35 dimensions or rotary layout"));
+            return Err(invalid(format!("invalid {arch} dimensions or rotary layout")));
         }
-        match gguf.metadata.get("qwen35.rope.dimension_sections") {
+        match gguf.metadata.get(&format!("{arch}.rope.dimension_sections")) {
             None => {}
             Some(Value::Integers(values)) if !values.is_empty() && values.len() <= 4 => {
                 let total_pairs: usize = values.iter().map(|&v| v as usize).sum();
                 if 2 * total_pairs != rotary_dim {
-                    return Err(invalid("qwen35.rope.dimension_sections mismatch with rope.dimension_count"));
+                    return Err(invalid(format!(
+                        "{arch}.rope.dimension_sections mismatch with rope.dimension_count"
+                    )));
                 }
             }
-            _ => return Err(invalid("invalid qwen35.rope.dimension_sections")),
+            _ => return Err(invalid(format!("invalid {arch}.rope.dimension_sections"))),
         }
 
         let any_recurrent = is_recurrent.iter().any(|&b| b);
@@ -426,7 +518,7 @@ impl Qwen35 {
                 || v_heads % k_heads != 0
                 || inner != v_heads.saturating_mul(state_dim)
             {
-                return Err(invalid("invalid qwen35 Gated-DeltaNet SSM dimensions"));
+                return Err(invalid(format!("invalid {arch} Gated-DeltaNet SSM dimensions")));
             }
             (kernel, state_dim, k_heads, v_heads, inner)
         } else {
@@ -435,10 +527,10 @@ impl Qwen35 {
         let d_qk = k_heads * state_dim;
         let channels = 2 * d_qk + inner;
 
-        let epsilon = gguf.float("qwen35.attention.layer_norm_rms_epsilon")?;
-        let base = gguf.float("qwen35.rope.freq_base")?;
+        let epsilon = gguf.float(&format!("{arch}.attention.layer_norm_rms_epsilon"))?;
+        let base = gguf.float(&format!("{arch}.rope.freq_base"))?;
         if !epsilon.is_finite() || epsilon <= 0.0 || !base.is_finite() || base <= 0.0 {
-            return Err(invalid("invalid qwen35 epsilon or rotary base"));
+            return Err(invalid(format!("invalid {arch} epsilon or rotary base")));
         }
         let vocab = match gguf.metadata.get("tokenizer.ggml.tokens") {
             Some(Value::Strings(tokens))
@@ -446,13 +538,26 @@ impl Qwen35 {
             {
                 tokens.len()
             }
-            _ => return Err(invalid("invalid qwen35 vocabulary")),
+            _ => return Err(invalid(format!("invalid {arch} vocabulary"))),
         };
         let eos = gguf.integer("tokenizer.ggml.eos_token_id")?;
         if eos >= vocab {
-            return Err(invalid("qwen35 EOS exceeds vocabulary"));
+            return Err(invalid(format!("{arch} EOS exceeds vocabulary")));
         }
         let mut eog = vec![eos as i32];
+        if let Some(Value::Integers(extra_eos)) = gguf.metadata.get("tokenizer.ggml.eos_token_ids") {
+            for &id in extra_eos {
+                if (id as usize) < vocab && !eog.contains(&(id as i32)) {
+                    eog.push(id as i32);
+                }
+            }
+        }
+        if let Some(Value::Integer(eot)) = gguf.metadata.get("tokenizer.ggml.eot_token_id")
+            && (*eot as usize) < vocab
+            && !eog.contains(&(*eot as i32))
+        {
+            eog.push(*eot as i32);
+        }
         if let (Some(Value::Strings(tokens)), Some(Value::Integers(types))) = (
             gguf.metadata.get("tokenizer.ggml.tokens"),
             gguf.metadata.get("tokenizer.ggml.token_type"),
@@ -475,6 +580,9 @@ impl Qwen35 {
         }
 
         let mut hadamard_parsed = HadamardSpec::from_gguf(&gguf)?;
+        if is_moe && hadamard_parsed.is_some() {
+            return Err(invalid("prism.hadamard is not supported on qwen35moe"));
+        }
         let tokenizer = Tokenizer::from_metadata(&gguf.metadata);
         let embedding = gguf.tensor("token_embd.weight", &[width, vocab])?;
         let output_norm = gguf.tensor("output_norm.weight", &[width])?;
@@ -579,22 +687,90 @@ impl Qwen35 {
                     ],
                 })
             };
-            let g_name = format!("blk.{i}.ffn_gate.weight");
-            let u_name = format!("blk.{i}.ffn_up.weight");
-            let d_name = format!("blk.{i}.ffn_down.weight");
-            let gate_rot = take_rot(&g_name, width)?;
-            let up_rot = take_rot(&u_name, width)?;
-            let down_rot = take_rot(&d_name, hidden)?;
+            let ffn = if is_moe {
+                let router = gguf.tensor(&format!("blk.{i}.ffn_gate_inp.weight"), &[width, n_expert])?;
+                let fused_name = format!("blk.{i}.ffn_gate_up_exps.weight");
+                let experts = if gguf.tensors.contains_key(&fused_name) {
+                    Qwen35MoeExperts::FusedGateUp(gguf.tensor(
+                        &fused_name,
+                        &[width, 2 * n_ff_exp, n_expert],
+                    )?)
+                } else {
+                    Qwen35MoeExperts::Split {
+                        gate: gguf.tensor(
+                            &format!("blk.{i}.ffn_gate_exps.weight"),
+                            &[width, n_ff_exp, n_expert],
+                        )?,
+                        up: gguf.tensor(
+                            &format!("blk.{i}.ffn_up_exps.weight"),
+                            &[width, n_ff_exp, n_expert],
+                        )?,
+                    }
+                };
+                let down_exps = gguf.tensor(
+                    &format!("blk.{i}.ffn_down_exps.weight"),
+                    &[n_ff_exp, width, n_expert],
+                )?;
+                let up_shexp_name = format!("blk.{i}.ffn_up_shexp.weight");
+                let shared = if gguf.tensors.contains_key(&up_shexp_name) {
+                    if n_ff_shexp == 0 {
+                        return Err(invalid("qwen35moe shared expert present with zero n_ff_shexp"));
+                    }
+                    let gate_inp_name = format!("blk.{i}.ffn_gate_inp_shexp.weight");
+                    let mut gate_inp = gguf
+                        .tensors
+                        .remove(&gate_inp_name)
+                        .ok_or_else(|| invalid(format!("missing tensor {gate_inp_name}")))?;
+                    if gate_inp.dims == [width] {
+                        gate_inp.dims = vec![width, 1];
+                    } else if gate_inp.dims != [width, 1] {
+                        return Err(invalid(format!(
+                            "{gate_inp_name}: expected [{width}] or [{width}, 1], got {:?}",
+                            gate_inp.dims
+                        )));
+                    }
+                    Some(Qwen35SharedExpert {
+                        gate_inp,
+                        gate: gguf.tensor(
+                            &format!("blk.{i}.ffn_gate_shexp.weight"),
+                            &[width, n_ff_shexp],
+                        )?,
+                        up: gguf.tensor(&up_shexp_name, &[width, n_ff_shexp])?,
+                        down: gguf.tensor(
+                            &format!("blk.{i}.ffn_down_shexp.weight"),
+                            &[n_ff_shexp, width],
+                        )?,
+                    })
+                } else {
+                    None
+                };
+                LayerFfn::Moe(Qwen35MoeFfn {
+                    router,
+                    experts,
+                    down_exps,
+                    shared,
+                })
+            } else {
+                let g_name = format!("blk.{i}.ffn_gate.weight");
+                let u_name = format!("blk.{i}.ffn_up.weight");
+                let d_name = format!("blk.{i}.ffn_down.weight");
+                let gate_rot = take_rot(&g_name, width)?;
+                let up_rot = take_rot(&u_name, width)?;
+                let down_rot = take_rot(&d_name, hidden)?;
+                LayerFfn::Dense {
+                    gate: gguf.tensor(&g_name, &[width, hidden])?,
+                    up: gguf.tensor(&u_name, &[width, hidden])?,
+                    down: gguf.tensor(&d_name, &[hidden, width])?,
+                    gate_rot,
+                    up_rot,
+                    down_rot,
+                }
+            };
             layers.push(Layer {
                 attention,
                 input_norm: gguf.tensor(&format!("blk.{i}.attn_norm.weight"), &[width])?,
                 ffn_norm: gguf.tensor(&format!("blk.{i}.post_attention_norm.weight"), &[width])?,
-                gate: gguf.tensor(&g_name, &[width, hidden])?,
-                up: gguf.tensor(&u_name, &[width, hidden])?,
-                down: gguf.tensor(&d_name, &[hidden, width])?,
-                gate_rot,
-                up_rot,
-                down_rot,
+                ffn,
             });
         }
         if nextn > 0 {
@@ -632,7 +808,7 @@ impl Qwen35 {
             return Err(invalid("unmatched prism.hadamard.weight_names remain"));
         }
         if !gguf.tensors.is_empty() {
-            return Err(invalid("unsupported tensors remain in qwen35 text model"));
+            return Err(invalid(format!("unsupported tensors remain in {arch} text model")));
         }
         let params = Qwen35Params {
             width,
@@ -651,12 +827,17 @@ impl Qwen35 {
             epsilon,
             base,
             causal,
+            n_expert,
+            n_expert_used,
+            n_ff_exp,
+            n_ff_shexp,
+            expert_weights_scale,
         };
         Ok(Self {
             info: ModelInfo {
                 backend: "rust-cpu-transformer-reference".into(),
                 revision: env!("CARGO_PKG_VERSION").into(),
-                architecture: "qwen35".into(),
+                architecture: arch,
                 tensor_types: gguf.tensor_types,
                 weight_bytes: gguf.file_bytes,
                 parameters: gguf.parameters,
@@ -688,11 +869,27 @@ impl Qwen35 {
             + self.output_norm.allocated_bytes()
             + self.output.as_ref().map_or(0, Tensor::allocated_bytes);
         for l in &self.layers {
-            total += l.input_norm.allocated_bytes()
-                + l.ffn_norm.allocated_bytes()
-                + l.gate.allocated_bytes()
-                + l.up.allocated_bytes()
-                + l.down.allocated_bytes();
+            total += l.input_norm.allocated_bytes() + l.ffn_norm.allocated_bytes();
+            match &l.ffn {
+                LayerFfn::Dense { gate, up, down, .. } => {
+                    total += gate.allocated_bytes() + up.allocated_bytes() + down.allocated_bytes();
+                }
+                LayerFfn::Moe(m) => {
+                    total += m.router.allocated_bytes() + m.down_exps.allocated_bytes();
+                    match &m.experts {
+                        Qwen35MoeExperts::FusedGateUp(gu) => total += gu.allocated_bytes(),
+                        Qwen35MoeExperts::Split { gate, up } => {
+                            total += gate.allocated_bytes() + up.allocated_bytes();
+                        }
+                    }
+                    if let Some(sh) = &m.shared {
+                        total += sh.gate_inp.allocated_bytes()
+                            + sh.gate.allocated_bytes()
+                            + sh.up.allocated_bytes()
+                            + sh.down.allocated_bytes();
+                    }
+                }
+            }
             match &l.attention {
                 Attention::Dense(d) => {
                     total += d.qg.allocated_bytes()
@@ -798,41 +995,175 @@ impl Qwen35 {
                 *xv += yv;
             }
             norm_rows(&x, &layer.ffn_norm, p.width, p.epsilon, &mut normalized);
-            if let Some(hdmd) = hdmd_ref
-                && (layer.gate_rot || layer.up_rot)
-            {
-                hdmd.transform_input(&normalized, &mut rot_buf[..n * p.width], p.width, None);
-                let g_in = if layer.gate_rot {
-                    &rot_buf[..n * p.width]
-                } else {
-                    &normalized[..]
-                };
-                let u_in = if layer.up_rot {
-                    &rot_buf[..n * p.width]
-                } else {
-                    &normalized[..]
-                };
-                if layer.gate_rot == layer.up_rot {
-                    Tensor::multiply_pair(&layer.gate, &layer.up, g_in, n, &mut gate, &mut up);
-                } else {
-                    layer.gate.multiply_direct(g_in, n, &mut gate);
-                    layer.up.multiply_direct(u_in, n, &mut up);
+            match &layer.ffn {
+                LayerFfn::Dense {
+                    gate: gate_t,
+                    up: up_t,
+                    down: down_t,
+                    gate_rot,
+                    up_rot,
+                    down_rot,
+                } => {
+                    if let Some(hdmd) = hdmd_ref
+                        && (*gate_rot || *up_rot)
+                    {
+                        hdmd.transform_input(&normalized, &mut rot_buf[..n * p.width], p.width, None);
+                        let g_in = if *gate_rot {
+                            &rot_buf[..n * p.width]
+                        } else {
+                            &normalized[..]
+                        };
+                        let u_in = if *up_rot {
+                            &rot_buf[..n * p.width]
+                        } else {
+                            &normalized[..]
+                        };
+                        if gate_rot == up_rot {
+                            Tensor::multiply_pair(gate_t, up_t, g_in, n, &mut gate, &mut up);
+                        } else {
+                            gate_t.multiply_direct(g_in, n, &mut gate);
+                            up_t.multiply_direct(u_in, n, &mut up);
+                        }
+                    } else {
+                        Tensor::multiply_pair(gate_t, up_t, &normalized, n, &mut gate, &mut up);
+                    }
+                    for (g, &u) in gate.iter_mut().zip(&up) {
+                        *g = silu(*g) * u;
+                    }
+                    if let Some(hdmd) = hdmd_ref
+                        && *down_rot
+                    {
+                        hdmd.transform_input(&gate, &mut rot_buf[..n * p.hidden], p.hidden, None);
+                        down_t.multiply_direct(&rot_buf[..n * p.hidden], n, &mut projected);
+                    } else {
+                        down_t.multiply_direct(&gate, n, &mut projected);
+                    }
                 }
-            } else {
-                Tensor::multiply_pair(&layer.gate, &layer.up, &normalized, n, &mut gate, &mut up);
-            }
-            for (g, &u) in gate.iter_mut().zip(&up) {
-                *g = silu(*g) * u;
-            }
-            if let Some(hdmd) = hdmd_ref
-                && layer.down_rot
-            {
-                hdmd.transform_input(&gate, &mut rot_buf[..n * p.hidden], p.hidden, None);
-                layer
-                    .down
-                    .multiply_direct(&rot_buf[..n * p.hidden], n, &mut projected);
-            } else {
-                layer.down.multiply_direct(&gate, n, &mut projected);
+                LayerFfn::Moe(moe) => {
+                    let n_exp = p.n_expert;
+                    let k_used = p.n_expert_used;
+                    let n_ff_exp = p.n_ff_exp;
+                    let mut router_logits = vec![0.0f32; n * n_exp];
+                    moe.router.multiply_direct(&normalized, n, &mut router_logits);
+                    projected.fill(0.0);
+
+                    let mut probs = vec![0.0f32; n_exp];
+                    let mut ids: Vec<usize> = (0..n_exp).collect();
+                    let mut selected = Vec::with_capacity(k_used);
+                    let mut acts = vec![0.0f32; k_used * n_ff_exp];
+                    let mut ups = vec![0.0f32; k_used * n_ff_exp];
+                    let mut downs = vec![0.0f32; k_used * p.width];
+
+                    for t in 0..n {
+                        let tok_in = &normalized[t * p.width..(t + 1) * p.width];
+                        let row_logits = &router_logits[t * n_exp..(t + 1) * n_exp];
+                        let max_l = row_logits
+                            .iter()
+                            .copied()
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        let mut sum_all = 0.0f32;
+                        for (pr, &lv) in probs.iter_mut().zip(row_logits) {
+                            let e = (lv - max_l).exp();
+                            *pr = e;
+                            sum_all += e;
+                        }
+                        let inv_all = sum_all.recip();
+                        for pr in &mut probs {
+                            *pr *= inv_all;
+                        }
+
+                        for (idx, val) in ids.iter_mut().enumerate() {
+                            *val = idx;
+                        }
+                        ids.sort_unstable_by(|&a, &b| {
+                            probs[b]
+                                .partial_cmp(&probs[a])
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then(a.cmp(&b))
+                        });
+                        selected.clear();
+                        let mut sum_sel = 0.0f32;
+                        for &eid in &ids[..k_used] {
+                            sum_sel += probs[eid];
+                        }
+                        let norm_scale =
+                            p.expert_weights_scale / sum_sel.max(6.103_515_625e-5_f32);
+                        for &eid in &ids[..k_used] {
+                            selected.push((eid, probs[eid] * norm_scale));
+                        }
+
+                        match &moe.experts {
+                            Qwen35MoeExperts::FusedGateUp(gu) => {
+                                let mut gu_buf = vec![0.0f32; 2 * n_ff_exp];
+                                for (slot, &(eid, _)) in selected.iter().enumerate() {
+                                    gu.multiply_expert(eid, tok_in, &mut gu_buf);
+                                    let (g_part, u_part) = gu_buf.split_at(n_ff_exp);
+                                    let dst_act = &mut acts[slot * n_ff_exp..(slot + 1) * n_ff_exp];
+                                    for ((a, &g), &u) in dst_act.iter_mut().zip(g_part).zip(u_part) {
+                                        *a = silu(g) * u;
+                                    }
+                                }
+                            }
+                            Qwen35MoeExperts::Split { gate: ge, up: ue } => {
+                                Tensor::multiply_experts_gate_up(
+                                    ge,
+                                    ue,
+                                    &selected,
+                                    tok_in,
+                                    &mut acts,
+                                    &mut ups,
+                                );
+                                for (g, &u) in acts.iter_mut().zip(&ups) {
+                                    *g = silu(*g) * u;
+                                }
+                            }
+                        }
+
+                        Tensor::multiply_experts_down(
+                            &moe.down_exps,
+                            &selected,
+                            &acts,
+                            &mut downs,
+                        );
+                        let dst = &mut projected[t * p.width..(t + 1) * p.width];
+                        for (slot, &(_, w_prob)) in selected.iter().enumerate() {
+                            for (acc, &dv) in
+                                dst.iter_mut().zip(&downs[slot * p.width..(slot + 1) * p.width])
+                            {
+                                *acc += w_prob * dv;
+                            }
+                        }
+                    }
+
+                    if let Some(sh) = &moe.shared {
+                        let sh_len = n * p.n_ff_shexp;
+                        Tensor::multiply_pair(
+                            &sh.gate,
+                            &sh.up,
+                            &normalized,
+                            n,
+                            &mut gate[..sh_len],
+                            &mut up[..sh_len],
+                        );
+                        for (g, &u) in gate[..sh_len].iter_mut().zip(&up[..sh_len]) {
+                            *g = silu(*g) * u;
+                        }
+                        let mut sh_out = vec![0.0f32; n * p.width];
+                        sh.down.multiply_direct(&gate[..sh_len], n, &mut sh_out);
+                        let mut sh_gate_logits = vec![0.0f32; n];
+                        sh.gate_inp
+                            .multiply_direct(&normalized, n, &mut sh_gate_logits);
+                        for t in 0..n {
+                            let sg = sigmoid(sh_gate_logits[t]);
+                            for (dst, &sv) in projected[t * p.width..(t + 1) * p.width]
+                                .iter_mut()
+                                .zip(&sh_out[t * p.width..(t + 1) * p.width])
+                            {
+                                *dst += sg * sv;
+                            }
+                        }
+                    }
+                }
             }
             for (xv, &yv) in x.iter_mut().zip(&projected) {
                 *xv += yv;

@@ -77,7 +77,10 @@ impl CudaMatmul {
 
     /// Prefill through residual INT8 activations and integer MMA.
     fn integer_mma(self) -> bool {
-        matches!(self, Self::ResidualMma3Research | Self::Int8Prefill | Self::Int8Fast)
+        matches!(
+            self,
+            Self::ResidualMma3Research | Self::Int8Prefill | Self::Int8Fast
+        )
     }
 
     /// Production tensor-core prefill (mmq.cu projections, attention_mma.cu).
@@ -121,8 +124,8 @@ impl CudaMatmul {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum KvCacheType {
-    /// Automatic: F32 on strict profiles; F16 on `int8-fast`, upgrading to `q8_0`
-    /// when `F16` would have to shrink context to fit device memory.
+    /// Automatic: F32 on strict profiles; F16 on `int8-fast`, cascading `F16 -> Q8_0 -> Q4_0`
+    /// when a tighter KV format avoids shrinking context to fit device memory.
     #[default]
     Auto,
     /// FP16 (`2` bytes/element).
@@ -131,6 +134,10 @@ pub enum KvCacheType {
     #[serde(rename = "q8_0")]
     #[value(name = "q8_0", alias = "q8")]
     Q8_0,
+    /// Walsh-Hadamard 4-bit Q4_0 (`20` bytes per `32` elements = `0.625` bytes/element, `-68.75%` vs FP16).
+    #[serde(rename = "q4_0")]
+    #[value(name = "q4_0", alias = "q4")]
+    Q4_0,
     /// Uncompressed FP32 (`4` bytes/element).
     F32,
 }
@@ -144,7 +151,7 @@ pub struct CudaOptions {
     /// Opt-in private directory for persistent, checksummed NVRTC output.
     pub kernel_cache_dir: Option<PathBuf>,
     pub matmul: CudaMatmul,
-    /// KV cache storage precision (`Auto`, `F16`, `Q8_0`, `F32`).
+    /// KV cache storage precision (`Auto`, `F16`, `Q8_0`, `Q4_0`, `F32`).
     pub kv_cache: KvCacheType,
     /// Optional Quest 64-token page-sparse KV token budget (`>= 256`, rounded up to a
     /// multiple of 64; `None` = 100% dense attention).
@@ -341,9 +348,7 @@ fn normalize_sparse_kv_tokens(budget: Option<u32>) -> Result<Option<u32>> {
         None => Ok(None),
         Some(n) => {
             if !(256..=65536).contains(&n) {
-                return Err(invalid(
-                    "--sparse-kv must be between 256 and 65536 tokens",
-                ));
+                return Err(invalid("--sparse-kv must be between 256 and 65536 tokens"));
             }
             Ok(Some(n.div_ceil(QUEST_PAGE_TOKENS) * QUEST_PAGE_TOKENS))
         }
@@ -385,14 +390,7 @@ fn residual_workspace_elements(spec: &Spec, matmul: CudaMatmul) -> Result<usize>
     largest
         .checked_add(31)
         .map(|n| n / 32 * 32)
-        .filter(|&n| {
-            n <= i32::MAX as usize
-                / if matmul.integer_mma() {
-                    3
-                } else {
-                    1
-                }
-        })
+        .filter(|&n| n <= i32::MAX as usize / if matmul.integer_mma() { 3 } else { 1 })
         .ok_or_else(|| invalid("residual INT8 workspace exceeds CUDA indexing"))
 }
 
@@ -424,7 +422,10 @@ fn flash_prefill_attention(spec: &Spec, matmul: CudaMatmul) -> bool {
         && spec.kv_heads > 0
         && spec.heads % spec.kv_heads == 0
         && spec.heads / spec.kv_heads <= 8
-        && !matches!(spec.info.architecture.as_str(), "bloom" | "gemma2" | "gemma3")
+        && !matches!(
+            spec.info.architecture.as_str(),
+            "bloom" | "gemma2" | "gemma3"
+        )
 }
 
 fn fused_attention_supported(spec: &Spec) -> bool {
@@ -453,7 +454,9 @@ fn attention_chunks(spec: &Spec) -> usize {
     } else {
         128
     };
-    (spec.info.context_tokens as usize).div_ceil(128).max(min_chunks)
+    (spec.info.context_tokens as usize)
+        .div_ceil(128)
+        .max(min_chunks)
 }
 
 /// Warp chunks of `attention_decode_mma` (FP16 KV): at most the 16-key split count
@@ -634,7 +637,8 @@ impl Workspace {
         kv_format: kv::KvFormat,
         sparse_kv_tokens: Option<u32>,
     ) -> Result<Self> {
-        let [w, _, qw, kw, _, _, _, gates, _, down, scores, router] = workspace_sizes(spec, matmul)?;
+        let [w, _, qw, kw, _, _, _, gates, _, down, scores, router] =
+            workspace_sizes(spec, matmul)?;
         let alloc = |n| stream.alloc_zeros::<f32>(n).map_err(failure);
         Ok(Self {
             x: alloc(w)?,
@@ -1018,21 +1022,21 @@ macro_rules! affine_ffn {
 #[cfg(test)]
 mod arithmetic;
 mod batch;
-mod eagle3;
-#[cfg(feature = "qtip-research")]
-pub mod plt1;
 mod cache;
 mod decode;
+mod eagle3;
 #[cfg(test)]
 mod grouped_bench;
 mod kv;
-pub(crate) mod nvrtc;
 #[cfg(test)]
 mod model_quality;
 #[cfg(test)]
 mod model_replay;
+pub(crate) mod nvrtc;
 #[cfg(test)]
 mod packed_decode;
+#[cfg(feature = "qtip-research")]
+pub mod plt1;
 #[cfg(test)]
 mod prefill;
 mod prefix;
@@ -1152,7 +1156,9 @@ pub fn open_backend(
     if matches!(metadata.get("general.architecture"), Some(crate::gguf::Value::Text(arch)) if arch == "qwen35")
     {
         if options.sparse_kv_tokens.is_some() {
-            return Err(invalid("--sparse-kv is not supported for hybrid qwen35 models"));
+            return Err(invalid(
+                "--sparse-kv is not supported for hybrid qwen35 models",
+            ));
         }
         return qwen35_device::open(path, config, options);
     }
@@ -1169,7 +1175,9 @@ pub fn open_slot_backend(
     let metadata = crate::gguf::Gguf::read_metadata(path)?;
     if matches!(metadata.get("general.architecture"), Some(crate::gguf::Value::Text(arch)) if arch == "qwen35")
     {
-        return Err(invalid("--parallel above 1 is not supported for this model"));
+        return Err(invalid(
+            "--parallel above 1 is not supported for this model",
+        ));
     }
     Ok(Box::new(CudaBackend::open(path, config, options)?))
 }
@@ -1363,19 +1371,25 @@ impl CudaBackend {
                 include_str!("cuda/residual.cu"),
                 include_str!("cuda/residual_tile.cu")
             ),
-            CudaMatmul::ResidualMma3Research | CudaMatmul::Int8Prefill | CudaMatmul::Int8Fast => format!(
-                // Expert C3 MMQ, Qwen3-30B 2.9k prompt: NVRTC 12.8 PTX is fastest with
-                // 2 blocks/SM (348 ms TTFT; 1 block 374 ms), NVRTC 13.3 spills 3.7x
-                // more at 128 registers (420 ms) and is fastest with 1 block (352 ms).
-                "#define MMQ_C3_GROUPED_BLOCKS {}\n{source}\n{}\n{}\n{}\n{}\n{}\n{}",
-                if cache::nvrtc_version()?.0 >= 13 { 1 } else { 2 },
-                include_str!("cuda/residual.cu"),
-                include_str!("cuda/residual_precise.cu"),
-                include_str!("cuda/residual_mma.cu"),
-                include_str!("cuda/mmq.cu"),
-                include_str!("cuda/attention_mma.cu"),
-                include_str!("cuda/gemm_f16.cu")
-            ),
+            CudaMatmul::ResidualMma3Research | CudaMatmul::Int8Prefill | CudaMatmul::Int8Fast => {
+                format!(
+                    // Expert C3 MMQ, Qwen3-30B 2.9k prompt: NVRTC 12.8 PTX is fastest with
+                    // 2 blocks/SM (348 ms TTFT; 1 block 374 ms), NVRTC 13.3 spills 3.7x
+                    // more at 128 registers (420 ms) and is fastest with 1 block (352 ms).
+                    "#define MMQ_C3_GROUPED_BLOCKS {}\n{source}\n{}\n{}\n{}\n{}\n{}\n{}",
+                    if cache::nvrtc_version()?.0 >= 13 {
+                        1
+                    } else {
+                        2
+                    },
+                    include_str!("cuda/residual.cu"),
+                    include_str!("cuda/residual_precise.cu"),
+                    include_str!("cuda/residual_mma.cu"),
+                    include_str!("cuda/mmq.cu"),
+                    include_str!("cuda/attention_mma.cu"),
+                    include_str!("cuda/gemm_f16.cu")
+                )
+            }
             _ => source,
         };
         let source = if cfg!(feature = "cuda-parallel-grouping-research")
@@ -1401,6 +1415,7 @@ impl CudaBackend {
         let source = match kv_format {
             kv::KvFormat::F16 => format!("#define CUDA_KV_F16 1\n{source}"),
             kv::KvFormat::Q8 => format!("#define CUDA_KV_Q8 1\n{source}"),
+            kv::KvFormat::Q4 => format!("#define CUDA_KV_Q4 1\n{source}"),
             kv::KvFormat::F32 => source,
         };
         let source = if cfg!(feature = "cuda-mma3-wide-rows-research")
@@ -1613,52 +1628,231 @@ impl CudaBackend {
                 match kv_format {
                     kv::KvFormat::F16 => {
                         for (base, entry) in [
-                            ("attention_prefill_mma_fast", "attention_prefill_mma_fast_f16"),
-                            ("attention_prefill_mma_fast4", "attention_prefill_mma_fast4_f16"),
-                            ("attention_prefill_mma_fast_mha", "attention_prefill_mma_fast_mha_f16"),
-                            ("attention_prefill_mma_fast_mha96", "attention_prefill_mma_fast_mha96_f16"),
-                            ("attention_prefill_mma_fast_g4d64", "attention_prefill_mma_fast_g4d64_f16"),
-                            ("attention_prefill_mma_fast_g4d128", "attention_prefill_mma_fast_g4d128_f16"),
-                            ("attention_prefill_mma_fast4_g4d128", "attention_prefill_mma_fast4_g4d128_f16"),
+                            (
+                                "attention_prefill_mma_fast",
+                                "attention_prefill_mma_fast_f16",
+                            ),
+                            (
+                                "attention_prefill_mma_fast4",
+                                "attention_prefill_mma_fast4_f16",
+                            ),
+                            (
+                                "attention_prefill_mma_fast_mha",
+                                "attention_prefill_mma_fast_mha_f16",
+                            ),
+                            (
+                                "attention_prefill_mma_fast_mha96",
+                                "attention_prefill_mma_fast_mha96_f16",
+                            ),
+                            (
+                                "attention_prefill_mma_fast_g4d64",
+                                "attention_prefill_mma_fast_g4d64_f16",
+                            ),
+                            (
+                                "attention_prefill_mma_fast_g4d128",
+                                "attention_prefill_mma_fast_g4d128_f16",
+                            ),
+                            (
+                                "attention_prefill_mma_fast4_g4d128",
+                                "attention_prefill_mma_fast4_g4d128_f16",
+                            ),
                             ("attention_decode_mma", "attention_decode_mma_f16"),
-                            ("attention_decode_mma_decode", "attention_decode_mma_decode_f16"),
-                            ("attention_decode_mma_sparse", "attention_decode_mma_sparse_f16"),
-                            ("attention_decode_mma_sparse_decode", "attention_decode_mma_sparse_decode_f16"),
+                            (
+                                "attention_decode_mma_decode",
+                                "attention_decode_mma_decode_f16",
+                            ),
+                            (
+                                "attention_decode_mma_sparse",
+                                "attention_decode_mma_sparse_f16",
+                            ),
+                            (
+                                "attention_decode_mma_sparse_decode",
+                                "attention_decode_mma_sparse_decode_f16",
+                            ),
                             ("attention_tree_prefix_mma", "attention_tree_prefix_mma_f16"),
-                            ("attention_tree_prefix_mma_graph", "attention_tree_prefix_mma_graph_f16"),
-                            ("attention_tree_prefix_mma_sparse", "attention_tree_prefix_mma_sparse_f16"),
-                            ("attention_tree_prefix_mma_sparse_graph", "attention_tree_prefix_mma_sparse_graph_f16"),
+                            (
+                                "attention_tree_prefix_mma_graph",
+                                "attention_tree_prefix_mma_graph_f16",
+                            ),
+                            (
+                                "attention_tree_prefix_mma_sparse",
+                                "attention_tree_prefix_mma_sparse_f16",
+                            ),
+                            (
+                                "attention_tree_prefix_mma_sparse_graph",
+                                "attention_tree_prefix_mma_sparse_graph_f16",
+                            ),
                             ("attention_combine_rows", "attention_combine_rows"),
-                            ("attention_combine_rows_decode", "attention_combine_rows_decode"),
-                            ("attention_combine_rows_o_prep_decode", "attention_combine_rows_o_prep_decode"),
-                            ("attention_combine_rows_sparse", "attention_combine_rows_sparse"),
-                            ("attention_combine_rows_sparse_decode", "attention_combine_rows_sparse_decode"),
+                            (
+                                "attention_combine_rows_decode",
+                                "attention_combine_rows_decode",
+                            ),
+                            (
+                                "attention_combine_rows_o_prep_decode",
+                                "attention_combine_rows_o_prep_decode",
+                            ),
+                            (
+                                "attention_combine_rows_sparse",
+                                "attention_combine_rows_sparse",
+                            ),
+                            (
+                                "attention_combine_rows_sparse_decode",
+                                "attention_combine_rows_sparse_decode",
+                            ),
                         ] {
                             functions.insert(base, module.load_function(entry).map_err(failure)?);
                         }
                     }
                     kv::KvFormat::Q8 => {
                         for (base, entry) in [
-                            ("attention_prefill_mma_fast", "attention_prefill_mma_fast_q8"),
-                            ("attention_prefill_mma_fast4", "attention_prefill_mma_fast4_q8"),
-                            ("attention_prefill_mma_fast_mha", "attention_prefill_mma_fast_mha_q8"),
-                            ("attention_prefill_mma_fast_mha96", "attention_prefill_mma_fast_mha96_q8"),
-                            ("attention_prefill_mma_fast_g4d64", "attention_prefill_mma_fast_g4d64_q8"),
-                            ("attention_prefill_mma_fast_g4d128", "attention_prefill_mma_fast_g4d128_q8"),
-                            ("attention_prefill_mma_fast4_g4d128", "attention_prefill_mma_fast4_g4d128_q8"),
+                            (
+                                "attention_prefill_mma_fast",
+                                "attention_prefill_mma_fast_q8",
+                            ),
+                            (
+                                "attention_prefill_mma_fast4",
+                                "attention_prefill_mma_fast4_q8",
+                            ),
+                            (
+                                "attention_prefill_mma_fast_mha",
+                                "attention_prefill_mma_fast_mha_q8",
+                            ),
+                            (
+                                "attention_prefill_mma_fast_mha96",
+                                "attention_prefill_mma_fast_mha96_q8",
+                            ),
+                            (
+                                "attention_prefill_mma_fast_g4d64",
+                                "attention_prefill_mma_fast_g4d64_q8",
+                            ),
+                            (
+                                "attention_prefill_mma_fast_g4d128",
+                                "attention_prefill_mma_fast_g4d128_q8",
+                            ),
+                            (
+                                "attention_prefill_mma_fast4_g4d128",
+                                "attention_prefill_mma_fast4_g4d128_q8",
+                            ),
                             ("attention_decode_mma", "attention_decode_mma_q8"),
-                            ("attention_decode_mma_decode", "attention_decode_mma_decode_q8"),
-                            ("attention_decode_mma_sparse", "attention_decode_mma_sparse_q8"),
-                            ("attention_decode_mma_sparse_decode", "attention_decode_mma_sparse_decode_q8"),
+                            (
+                                "attention_decode_mma_decode",
+                                "attention_decode_mma_decode_q8",
+                            ),
+                            (
+                                "attention_decode_mma_sparse",
+                                "attention_decode_mma_sparse_q8",
+                            ),
+                            (
+                                "attention_decode_mma_sparse_decode",
+                                "attention_decode_mma_sparse_decode_q8",
+                            ),
                             ("attention_tree_prefix_mma", "attention_tree_prefix_mma_q8"),
-                            ("attention_tree_prefix_mma_graph", "attention_tree_prefix_mma_graph_q8"),
-                            ("attention_tree_prefix_mma_sparse", "attention_tree_prefix_mma_sparse_q8"),
-                            ("attention_tree_prefix_mma_sparse_graph", "attention_tree_prefix_mma_sparse_graph_q8"),
+                            (
+                                "attention_tree_prefix_mma_graph",
+                                "attention_tree_prefix_mma_graph_q8",
+                            ),
+                            (
+                                "attention_tree_prefix_mma_sparse",
+                                "attention_tree_prefix_mma_sparse_q8",
+                            ),
+                            (
+                                "attention_tree_prefix_mma_sparse_graph",
+                                "attention_tree_prefix_mma_sparse_graph_q8",
+                            ),
                             ("attention_combine_rows", "attention_combine_rows"),
-                            ("attention_combine_rows_decode", "attention_combine_rows_decode"),
-                            ("attention_combine_rows_o_prep_decode", "attention_combine_rows_o_prep_decode"),
-                            ("attention_combine_rows_sparse", "attention_combine_rows_sparse"),
-                            ("attention_combine_rows_sparse_decode", "attention_combine_rows_sparse_decode"),
+                            (
+                                "attention_combine_rows_decode",
+                                "attention_combine_rows_decode",
+                            ),
+                            (
+                                "attention_combine_rows_o_prep_decode",
+                                "attention_combine_rows_o_prep_decode",
+                            ),
+                            (
+                                "attention_combine_rows_sparse",
+                                "attention_combine_rows_sparse",
+                            ),
+                            (
+                                "attention_combine_rows_sparse_decode",
+                                "attention_combine_rows_sparse_decode",
+                            ),
+                        ] {
+                            functions.insert(base, module.load_function(entry).map_err(failure)?);
+                        }
+                    }
+                    kv::KvFormat::Q4 => {
+                        for (base, entry) in [
+                            (
+                                "attention_prefill_mma_fast",
+                                "attention_prefill_mma_fast_q4",
+                            ),
+                            (
+                                "attention_prefill_mma_fast4",
+                                "attention_prefill_mma_fast4_q4",
+                            ),
+                            (
+                                "attention_prefill_mma_fast_mha",
+                                "attention_prefill_mma_fast_mha_q4",
+                            ),
+                            (
+                                "attention_prefill_mma_fast_mha96",
+                                "attention_prefill_mma_fast_mha96_q4",
+                            ),
+                            (
+                                "attention_prefill_mma_fast_g4d64",
+                                "attention_prefill_mma_fast_g4d64_q4",
+                            ),
+                            (
+                                "attention_prefill_mma_fast_g4d128",
+                                "attention_prefill_mma_fast_g4d128_q4",
+                            ),
+                            (
+                                "attention_prefill_mma_fast4_g4d128",
+                                "attention_prefill_mma_fast4_g4d128_q4",
+                            ),
+                            ("attention_decode_mma", "attention_decode_mma_q4"),
+                            (
+                                "attention_decode_mma_decode",
+                                "attention_decode_mma_decode_q4",
+                            ),
+                            (
+                                "attention_decode_mma_sparse",
+                                "attention_decode_mma_sparse_q4",
+                            ),
+                            (
+                                "attention_decode_mma_sparse_decode",
+                                "attention_decode_mma_sparse_decode_q4",
+                            ),
+                            ("attention_tree_prefix_mma", "attention_tree_prefix_mma_q4"),
+                            (
+                                "attention_tree_prefix_mma_graph",
+                                "attention_tree_prefix_mma_graph_q4",
+                            ),
+                            (
+                                "attention_tree_prefix_mma_sparse",
+                                "attention_tree_prefix_mma_sparse_q4",
+                            ),
+                            (
+                                "attention_tree_prefix_mma_sparse_graph",
+                                "attention_tree_prefix_mma_sparse_graph_q4",
+                            ),
+                            ("attention_combine_rows", "attention_combine_rows_q4"),
+                            (
+                                "attention_combine_rows_decode",
+                                "attention_combine_rows_decode_q4",
+                            ),
+                            (
+                                "attention_combine_rows_o_prep_decode",
+                                "attention_combine_rows_o_prep_decode_q4",
+                            ),
+                            (
+                                "attention_combine_rows_sparse",
+                                "attention_combine_rows_sparse_q4",
+                            ),
+                            (
+                                "attention_combine_rows_sparse_decode",
+                                "attention_combine_rows_sparse_decode_q4",
+                            ),
                         ] {
                             functions.insert(base, module.load_function(entry).map_err(failure)?);
                         }
@@ -1666,7 +1860,9 @@ impl CudaBackend {
                     kv::KvFormat::F32 => {
                         functions.insert(
                             "attention_prefill_mma",
-                            module.load_function("attention_prefill_mma").map_err(failure)?,
+                            module
+                                .load_function("attention_prefill_mma")
+                                .map_err(failure)?,
                         );
                     }
                 }
@@ -1761,11 +1957,19 @@ impl CudaBackend {
         let kv_overrides: &[(&str, &str)] = match kv_format {
             kv::KvFormat::F16 => kv::F16_KERNELS,
             kv::KvFormat::Q8 => kv::Q8_KERNELS,
+            kv::KvFormat::Q4 => kv::Q4_KERNELS,
             kv::KvFormat::F32 => &[],
         };
         for &(name, entry) in kv_overrides {
             if functions.contains_key(name) {
                 functions.insert(name, module.load_function(entry).map_err(failure)?);
+            }
+        }
+        if kv_format == kv::KvFormat::Q4 {
+            for &(name, entry) in kv::Q4_QUEST_KERNELS {
+                if functions.contains_key(name) {
+                    functions.insert(name, module.load_function(entry).map_err(failure)?);
+                }
             }
         }
         let s = &weights.spec;
@@ -1837,10 +2041,22 @@ impl CudaBackend {
         let mut values = Vec::new();
         let mut k_bounds = Vec::new();
         for _ in &weights.layers {
-            keys.push(kv::KvBuffer::zeros(&stream, kv_elements as usize, kv_format)?);
-            values.push(kv::KvBuffer::zeros(&stream, kv_elements as usize, kv_format)?);
+            keys.push(kv::KvBuffer::zeros(
+                &stream,
+                kv_elements as usize,
+                kv_format,
+            )?);
+            values.push(kv::KvBuffer::zeros(
+                &stream,
+                kv_elements as usize,
+                kv_format,
+            )?);
             if k_bounds_elements > 0 {
-                k_bounds.push(stream.alloc_zeros::<u16>(k_bounds_elements).map_err(failure)?);
+                k_bounds.push(
+                    stream
+                        .alloc_zeros::<u16>(k_bounds_elements)
+                        .map_err(failure)?,
+                );
             }
         }
         let logits = vec![0.0; s.info.vocab_tokens as usize];
@@ -1938,8 +2154,8 @@ impl CudaBackend {
         #[cfg(feature = "qtip-research")]
         if is_plt1 {
             backend.load_plt1_projections(path)?;
-            let disable_eagle3 = std::env::var("PALITO_NO_EAGLE3")
-                .is_ok_and(|v| !v.is_empty() && v != "0");
+            let disable_eagle3 =
+                std::env::var("PALITO_NO_EAGLE3").is_ok_and(|v| !v.is_empty() && v != "0");
             if !disable_eagle3 {
                 let mut f = std::fs::File::open(path)?;
                 let idx = crate::plt1::Plt1Index::read_from(&mut f)?;
@@ -2177,7 +2393,13 @@ impl CudaBackend {
                 launch!(
                     self,
                     "matvec_packed_qkv_rows",
-                    matvec_grid(self.matmul, l.q.kind, l.q.rows + l.k.rows + l.v.rows, 1, l.q.width),
+                    matvec_grid(
+                        self.matmul,
+                        l.q.kind,
+                        l.q.rows + l.k.rows + l.v.rows,
+                        1,
+                        l.q.width
+                    ),
                     &l.q.bytes,
                     &l.q.kind,
                     &l.q.rows,
@@ -2244,6 +2466,11 @@ impl CudaBackend {
                     .ok_or_else(|| failure("decode control missing"))?
                     .control;
                 let total_qkv_heads = (heads + kv_heads) as u32;
+                let r_threads = if self.kv_format == kv::KvFormat::Q4 {
+                    256u32
+                } else {
+                    128u32
+                };
                 if l.q_norm.is_some() && l.k_norm.is_some() {
                     let qn = l.q_norm.as_ref().unwrap();
                     let kn = l.k_norm.as_ref().unwrap();
@@ -2269,7 +2496,7 @@ impl CudaBackend {
                     launch!(
                         self,
                         "rotary_splitk_factored_cache_kv_decode",
-                        (total_qkv_heads, 1, 1); 128,
+                        (total_qkv_heads, 1, 1); r_threads,
                         &partials_ptr,
                         &splits_i,
                         &mut self.work.q,
@@ -2290,7 +2517,7 @@ impl CudaBackend {
                     launch!(
                         self,
                         "rotary_splitk_factored_cache_kv_decode",
-                        (total_qkv_heads, 1, 1); 128,
+                        (total_qkv_heads, 1, 1); r_threads,
                         &partials_ptr,
                         &splits_i,
                         &mut self.work.q,
@@ -2385,7 +2612,7 @@ impl CudaBackend {
                     .as_ref()
                     .ok_or_else(|| failure("decode control missing"))?
                     .control;
-                let k_threads = if self.kv_format == kv::KvFormat::Q8 {
+                let k_threads = if self.kv_format.is_block_quantized() {
                     kw as u32
                 } else {
                     (kw / 2) as u32
@@ -2558,16 +2785,7 @@ impl CudaBackend {
                     );
                 } else {
                     gemma_attention!(
-                        self,
-                        index,
-                        heads,
-                        kv_heads,
-                        dim,
-                        context,
-                        count,
-                        1,
-                        window,
-                        scale,
+                        self, index, heads, kv_heads, dim, context, count, 1, window, scale,
                         softcap
                     );
                 }
@@ -2584,7 +2802,8 @@ impl CudaBackend {
                 // head through the head-group pass. Otherwise fixed 16-key splits.
                 let chunks = splits.min(attention_chunks(s) as i32);
                 let decode = control.is_some();
-                let pick = |device: &'static str, host: &'static str| if decode { device } else { host };
+                let pick =
+                    |device: &'static str, host: &'static str| if decode { device } else { host };
                 let group = (heads / kv_heads) as u32;
                 let vector = dim <= 128 && dim % 4 == 0 && chunks <= 1024;
                 let mut threads = 256;
@@ -2664,7 +2883,7 @@ impl CudaBackend {
                         }
                     }
                     let quest_pages = self.work.quest_pages.as_ref().unwrap();
-                    let sparse_row_chunks = if self.kv_format == kv::KvFormat::Q8 {
+                    let sparse_row_chunks = if self.kv_format.is_block_quantized() {
                         ((budget_u32 / 32) as i32).clamp(1, row_chunks)
                     } else {
                         ((budget_u32 / 64) as i32).clamp(1, row_chunks)
@@ -2753,7 +2972,10 @@ impl CudaBackend {
                     } else if dim <= 256 && 256 % dim == 0 {
                         (
                             pick("attention_split_gqa_decode", "attention_split_gqa"),
-                            pick("attention_combine_chunks_decode", "attention_combine_chunks"),
+                            pick(
+                                "attention_combine_chunks_decode",
+                                "attention_combine_chunks",
+                            ),
                             (heads as u32, chunks as u32, 1),
                             chunks,
                         )
@@ -2780,17 +3002,14 @@ impl CudaBackend {
                     match control {
                         Some(control) => {
                             #[cfg(feature = "qtip-research")]
-                            let o_prep_info = if rows
-                                && row_chunks >= 1
-                                && dim == 128
-                                && heads % 2 == 0
-                            {
-                                self.plt1_hyb.as_ref().map(|plt1| {
-                                    plt1.o_col_signs_ptr_and_skip(&plt1.layers[index].o)
-                                })
-                            } else {
-                                None
-                            };
+                            let o_prep_info =
+                                if rows && row_chunks >= 1 && dim == 128 && heads % 2 == 0 {
+                                    self.plt1_hyb.as_ref().map(|plt1| {
+                                        plt1.o_col_signs_ptr_and_skip(&plt1.layers[index].o)
+                                    })
+                                } else {
+                                    None
+                                };
                             #[cfg(feature = "qtip-research")]
                             if let Some((o_col_signs_ptr, o_skip_in)) = o_prep_info {
                                 launch!(
@@ -2952,10 +3171,7 @@ impl CudaBackend {
             #[cfg(not(feature = "qtip-research"))]
             let plt1_active = false;
             #[cfg(feature = "qtip-research")]
-            let plt1_fused_norm = self
-                .plt1_hyb
-                .as_ref()
-                .is_some_and(|p| p.folded_rmsnorm)
+            let plt1_fused_norm = self.plt1_hyb.as_ref().is_some_and(|p| p.folded_rmsnorm)
                 && self.functions.contains_key("residual_unit_norm")
                 && !olmo2
                 && affine.is_none()
@@ -3263,7 +3479,15 @@ impl CudaBackend {
                         false
                     );
                 } else {
-                    qtip_multi!(self, [t], [&mut self.work.down], &self.work.gate, Some(up), [], false);
+                    qtip_multi!(
+                        self,
+                        [t],
+                        [&mut self.work.down],
+                        &self.work.gate,
+                        Some(up),
+                        [],
+                        false
+                    );
                 }
             } else if t.is_qtip() && moe == 0 {
                 qtip_matvec!(self, t, &self.work.gate, &mut self.work.down);
@@ -3460,8 +3684,7 @@ fn plt1_extra_bytes(path: &Path, spec: &Spec, kv_format: kv::KvFormat) -> u64 {
     let Ok(idx) = crate::plt1::Plt1Index::read_from(&mut f) else {
         return 0;
     };
-    let disable_eagle3 = std::env::var("PALITO_NO_EAGLE3")
-        .is_ok_and(|v| !v.is_empty() && v != "0");
+    let disable_eagle3 = std::env::var("PALITO_NO_EAGLE3").is_ok_and(|v| !v.is_empty() && v != "0");
     let has_eagle3 = !disable_eagle3
         && idx
             .sections
@@ -3552,7 +3775,9 @@ fn device_reservation(
         .ok_or_else(|| invalid("workspace byte overflow"))?;
     let workspace_bytes = workspace_bytes
         .checked_add(residual_workspace_bytes(s, options.matmul)?)
-        .and_then(|n| n.checked_add(attention_half_elements(s, options.matmul, kv_format) as u64 * 2))
+        .and_then(|n| {
+            n.checked_add(attention_half_elements(s, options.matmul, kv_format) as u64 * 2)
+        })
         .ok_or_else(|| invalid("workspace byte overflow"))?;
     let logits_bytes = u64::from(s.info.vocab_tokens) * 4;
     let reservation = weight_bytes
@@ -3582,8 +3807,9 @@ const FIT_CONTEXT_STEP: u32 = 256;
 
 /// Resolves `KvCacheType` to a concrete `KvFormat` and optionally fits `context_tokens`
 /// to the available VRAM budget. Under `Auto` + `Int8Fast`, keeps `F16` when the target
-/// context fits in VRAM, and automatically upgrades to `Q8_0` (`-43.75%` KV bytes) when
-/// `F16` would otherwise have to shrink context or fail admission.
+/// context fits in VRAM, upgrades to `Q8_0` (`-43.75%` KV bytes, `1.78x` context) when
+/// `F16` would shrink context, and cascades to `Q4_0` (`-68.75%` KV bytes, `3.20x` context)
+/// when `Q8_0` still cannot fit the requested/trained context without shrinking.
 fn resolve_kv_and_fit_context(
     path: &Path,
     weights: &mut Weights<Tensor>,
@@ -3591,12 +3817,17 @@ fn resolve_kv_and_fit_context(
     free: u64,
 ) -> Result<kv::KvFormat> {
     let dim = weights.spec.dim;
-    let can_q8 = dim > 0 && dim.is_multiple_of(32);
+    let can_block_kv = dim > 0 && dim.is_multiple_of(32);
     let mut kv_format = options.kv_cache.resolve(options.matmul, dim);
-    if options.kv_cache == KvCacheType::Auto && kv_format == kv::KvFormat::F16 && can_q8 {
+    if options.kv_cache == KvCacheType::Auto && kv_format == kv::KvFormat::F16 && can_block_kv {
         let f16_res = device_reservation(path, weights, options, kv::KvFormat::F16)?.reservation;
         if admit(f16_res, options.memory_limit_bytes, free).is_err() {
-            kv_format = kv::KvFormat::Q8;
+            let q8_res = device_reservation(path, weights, options, kv::KvFormat::Q8)?.reservation;
+            if admit(q8_res, options.memory_limit_bytes, free).is_ok() {
+                kv_format = kv::KvFormat::Q8;
+            } else {
+                kv_format = kv::KvFormat::Q4;
+            }
         }
     }
     if options.fit_context {
@@ -3637,7 +3868,11 @@ fn fit_context(
             high = middle - 1;
         }
     }
-    let context = if low == 0 { requested } else { low * FIT_CONTEXT_STEP };
+    let context = if low == 0 {
+        requested
+    } else {
+        low * FIT_CONTEXT_STEP
+    };
     weights.spec.info.context_tokens = context;
     weights.spec.info.batch_tokens = batch.min(context);
     Ok(())
@@ -3768,7 +4003,7 @@ impl Backend for CudaBackend {
 }
 
 impl CudaBackend {
-    /// Returns the resolved on-device KV cache precision (`"f32"`, `"f16"`, or `"q8_0"`).
+    /// Returns the resolved on-device KV cache precision (`"f32"`, `"f16"`, `"q8_0"`, or `"q4_0"`).
     pub fn kv_cache_format(&self) -> &'static str {
         self.kv_format.name()
     }
@@ -3952,11 +4187,7 @@ impl CudaBackend {
             .as_ref()
             .is_none_or(|b| b.len() < 16 * vocab)
         {
-            self.work.batch_logits = Some(
-                self.stream
-                    .alloc_zeros(16 * vocab)
-                    .map_err(failure)?,
-            );
+            self.work.batch_logits = Some(self.stream.alloc_zeros(16 * vocab).map_err(failure)?);
         }
         if self.work.batch_tokens.is_none() {
             self.work.batch_tokens = Some(self.stream.alloc_zeros(16).map_err(failure)?);
@@ -4030,7 +4261,9 @@ impl CudaBackend {
     ) -> Result<Vec<i32>> {
         let n = tree.len();
         if n == 0 || n > 16 {
-            return Err(invalid("verify_tree_greedy requires between 1 and 16 nodes"));
+            return Err(invalid(
+                "verify_tree_greedy requires between 1 and 16 nodes",
+            ));
         }
         let tokens_i32: Vec<i32> = tree.tokens.iter().map(|&t| t as i32).collect();
         if n == 1 {
@@ -4055,11 +4288,7 @@ impl CudaBackend {
             .as_ref()
             .is_none_or(|b| b.len() < 16 * vocab)
         {
-            self.work.batch_logits = Some(
-                self.stream
-                    .alloc_zeros(16 * vocab)
-                    .map_err(failure)?,
-            );
+            self.work.batch_logits = Some(self.stream.alloc_zeros(16 * vocab).map_err(failure)?);
         }
         if self.work.batch_tokens.is_none() {
             self.work.batch_tokens = Some(self.stream.alloc_zeros(16).map_err(failure)?);
@@ -4083,7 +4312,8 @@ impl CudaBackend {
             .memcpy_htod(&tree_mask_host, &mut d_tree_mask.slice_mut(0..n))
             .map_err(failure)?;
 
-        let res = self.batched_prefill_tree(&tokens_i32, position as usize, &d_tree_pos, &d_tree_mask);
+        let res =
+            self.batched_prefill_tree(&tokens_i32, position as usize, &d_tree_pos, &d_tree_mask);
         self.work.tree_pos = Some(d_tree_pos);
         self.work.tree_mask = Some(d_tree_mask);
         res?;
@@ -4402,11 +4632,7 @@ impl CudaBackend {
                 if chunk.len() > 1 {
                     // Ingest all `chunk.len() - 1` prompt tokens whose next token is already
                     // known during prefill, leaving only the single final token pending.
-                    self.eagle3_ingest_tapped_opt(
-                        &chunk[1..],
-                        position as usize + offset,
-                        false,
-                    )?;
+                    self.eagle3_ingest_tapped_opt(&chunk[1..], position as usize + offset, false)?;
                     let last_idx = chunk.len() - 1;
                     if let Some(eagle) = &mut self.eagle3 {
                         for slot in 0..3 {
@@ -4541,7 +4767,10 @@ mod tests {
         }
         spec.experts = 0;
         spec.used = 0;
-        assert_eq!(group_workspace_elements(&spec, CudaMatmul::Int8Fast).unwrap(), 0);
+        assert_eq!(
+            group_workspace_elements(&spec, CudaMatmul::Int8Fast).unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -4854,7 +5083,8 @@ mod tests {
                 };
                 log_alpha_host[t * HEADS + h] = la;
                 alpha_host[t * HEADS + h] = la.exp();
-                beta_host[t * HEADS + h] = 0.15f32 + 0.75f32 * (((t * 31 + h * 11) % 19) as f32 / 19.0);
+                beta_host[t * HEADS + h] =
+                    0.15f32 + 0.75f32 * (((t * 31 + h * 11) % 19) as f32 / 19.0);
             }
         }
 
@@ -4864,9 +5094,15 @@ mod tests {
         let d_beta = stream.clone_htod(&beta_host).unwrap();
 
         let max_chunks = 9usize;
-        let mut d_wy_u = stream.alloc_zeros::<f32>(HEADS * max_chunks * 64 * DIM).unwrap();
-        let mut d_wy_w = stream.alloc_zeros::<f32>(HEADS * max_chunks * 64 * DIM).unwrap();
-        let mut d_wy_a = stream.alloc_zeros::<f32>(HEADS * max_chunks * 64 * 64).unwrap();
+        let mut d_wy_u = stream
+            .alloc_zeros::<f32>(HEADS * max_chunks * 64 * DIM)
+            .unwrap();
+        let mut d_wy_w = stream
+            .alloc_zeros::<f32>(HEADS * max_chunks * 64 * DIM)
+            .unwrap();
+        let mut d_wy_a = stream
+            .alloc_zeros::<f32>(HEADS * max_chunks * 64 * 64)
+            .unwrap();
         let mut d_wy_g = stream.alloc_zeros::<f32>(HEADS * max_chunks * 64).unwrap();
 
         for &prefill_n in &[1usize, 17, 64, 192, 512] {
@@ -4878,7 +5114,11 @@ mod tests {
             let n_i32 = prefill_n as i32;
             let one_i32 = 1i32;
             {
-                let seq_fn = if prefill_n >= 16 { &fn_panel } else { &fn_batch };
+                let seq_fn = if prefill_n >= 16 {
+                    &fn_panel
+                } else {
+                    &fn_batch
+                };
                 let mut b = stream.launch_builder(seq_fn);
                 b.arg(&d_qkv)
                     .arg(&d_alpha)
@@ -5057,9 +5297,15 @@ mod tests {
         let mut d_out = stream.alloc_zeros::<f32>(max_t * INNER).unwrap();
 
         let max_chunks = max_t / 64;
-        let mut d_wy_u = stream.alloc_zeros::<f32>(HEADS * max_chunks * 64 * DIM).unwrap();
-        let mut d_wy_w = stream.alloc_zeros::<f32>(HEADS * max_chunks * 64 * DIM).unwrap();
-        let mut d_wy_a = stream.alloc_zeros::<f32>(HEADS * max_chunks * 64 * 64).unwrap();
+        let mut d_wy_u = stream
+            .alloc_zeros::<f32>(HEADS * max_chunks * 64 * DIM)
+            .unwrap();
+        let mut d_wy_w = stream
+            .alloc_zeros::<f32>(HEADS * max_chunks * 64 * DIM)
+            .unwrap();
+        let mut d_wy_a = stream
+            .alloc_zeros::<f32>(HEADS * max_chunks * 64 * 64)
+            .unwrap();
         let mut d_wy_g = stream.alloc_zeros::<f32>(HEADS * max_chunks * 64).unwrap();
 
         for &toks in &[512usize, 2048, 4096] {
@@ -5069,16 +5315,40 @@ mod tests {
 
             for _ in 0..3 {
                 let mut b = stream.launch_builder(&fn_panel);
-                b.arg(&d_qkv).arg(&d_alpha).arg(&d_beta).arg(&mut d_state).arg(&mut d_out).arg(&n_i32);
-                unsafe { b.launch(LaunchConfig { grid_dim: (16, 4, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+                b.arg(&d_qkv)
+                    .arg(&d_alpha)
+                    .arg(&d_beta)
+                    .arg(&mut d_state)
+                    .arg(&mut d_out)
+                    .arg(&n_i32);
+                unsafe {
+                    b.launch(LaunchConfig {
+                        grid_dim: (16, 4, 1),
+                        block_dim: (32, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
             }
             stream.synchronize().unwrap();
             let t0 = std::time::Instant::now();
             for _ in 0..iters {
                 for _layer in 0..18 {
                     let mut b = stream.launch_builder(&fn_panel);
-                    b.arg(&d_qkv).arg(&d_alpha).arg(&d_beta).arg(&mut d_state).arg(&mut d_out).arg(&n_i32);
-                    unsafe { b.launch(LaunchConfig { grid_dim: (16, 4, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+                    b.arg(&d_qkv)
+                        .arg(&d_alpha)
+                        .arg(&d_beta)
+                        .arg(&mut d_state)
+                        .arg(&mut d_out)
+                        .arg(&n_i32);
+                    unsafe {
+                        b.launch(LaunchConfig {
+                            grid_dim: (16, 4, 1),
+                            block_dim: (32, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .unwrap();
                 }
             }
             stream.synchronize().unwrap();
@@ -5086,22 +5356,82 @@ mod tests {
 
             for _ in 0..3 {
                 let mut bp = stream.launch_builder(&fn_wy_prep);
-                bp.arg(&d_qkv).arg(&d_log_alpha).arg(&d_beta).arg(&mut d_wy_u).arg(&mut d_wy_w).arg(&mut d_wy_a).arg(&mut d_wy_g).arg(&n_i32).arg(&num_chunks);
-                unsafe { bp.launch(LaunchConfig { grid_dim: (16, num_chunks as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+                bp.arg(&d_qkv)
+                    .arg(&d_log_alpha)
+                    .arg(&d_beta)
+                    .arg(&mut d_wy_u)
+                    .arg(&mut d_wy_w)
+                    .arg(&mut d_wy_a)
+                    .arg(&mut d_wy_g)
+                    .arg(&n_i32)
+                    .arg(&num_chunks);
+                unsafe {
+                    bp.launch(LaunchConfig {
+                        grid_dim: (16, num_chunks as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
                 let mut bs = stream.launch_builder(&fn_wy_sweep);
-                bs.arg(&d_qkv).arg(&d_wy_u).arg(&d_wy_w).arg(&d_wy_a).arg(&d_wy_g).arg(&mut d_state).arg(&mut d_out).arg(&n_i32).arg(&num_chunks);
-                unsafe { bs.launch(LaunchConfig { grid_dim: (16, 8, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+                bs.arg(&d_qkv)
+                    .arg(&d_wy_u)
+                    .arg(&d_wy_w)
+                    .arg(&d_wy_a)
+                    .arg(&d_wy_g)
+                    .arg(&mut d_state)
+                    .arg(&mut d_out)
+                    .arg(&n_i32)
+                    .arg(&num_chunks);
+                unsafe {
+                    bs.launch(LaunchConfig {
+                        grid_dim: (16, 8, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
             }
             stream.synchronize().unwrap();
             let t1 = std::time::Instant::now();
             for _ in 0..iters {
                 for _layer in 0..18 {
                     let mut bp = stream.launch_builder(&fn_wy_prep);
-                    bp.arg(&d_qkv).arg(&d_log_alpha).arg(&d_beta).arg(&mut d_wy_u).arg(&mut d_wy_w).arg(&mut d_wy_a).arg(&mut d_wy_g).arg(&n_i32).arg(&num_chunks);
-                    unsafe { bp.launch(LaunchConfig { grid_dim: (16, num_chunks as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+                    bp.arg(&d_qkv)
+                        .arg(&d_log_alpha)
+                        .arg(&d_beta)
+                        .arg(&mut d_wy_u)
+                        .arg(&mut d_wy_w)
+                        .arg(&mut d_wy_a)
+                        .arg(&mut d_wy_g)
+                        .arg(&n_i32)
+                        .arg(&num_chunks);
+                    unsafe {
+                        bp.launch(LaunchConfig {
+                            grid_dim: (16, num_chunks as u32, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .unwrap();
                     let mut bs = stream.launch_builder(&fn_wy_sweep);
-                    bs.arg(&d_qkv).arg(&d_wy_u).arg(&d_wy_w).arg(&d_wy_a).arg(&d_wy_g).arg(&mut d_state).arg(&mut d_out).arg(&n_i32).arg(&num_chunks);
-                    unsafe { bs.launch(LaunchConfig { grid_dim: (16, 8, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.unwrap();
+                    bs.arg(&d_qkv)
+                        .arg(&d_wy_u)
+                        .arg(&d_wy_w)
+                        .arg(&d_wy_a)
+                        .arg(&d_wy_g)
+                        .arg(&mut d_state)
+                        .arg(&mut d_out)
+                        .arg(&n_i32)
+                        .arg(&num_chunks);
+                    unsafe {
+                        bs.launch(LaunchConfig {
+                            grid_dim: (16, 8, 1),
+                            block_dim: (128, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .unwrap();
                 }
             }
             stream.synchronize().unwrap();
@@ -5132,9 +5462,18 @@ mod tests {
         assert_eq!(matvec_warps_per_row(12, 3, 1, 8192), 8);
         assert_eq!(matvec_warps_per_row(12, 3, 1, 256), 1);
         assert_eq!(matvec_grid(CudaMatmul::F32, 12, 512, 1, 2048), (512, 1, 1));
-        assert_eq!(matvec_grid(CudaMatmul::F32Tiled, 14, 512, 1, 2048), (512, 1, 1));
-        assert_eq!(matvec_grid(CudaMatmul::F32Tiled, 12, 512, 1, 2048), (128, 1, 1));
-        assert_eq!(matvec_grid(CudaMatmul::F32Tiled, 14, 2048, 8, 768), (256, 8, 1));
+        assert_eq!(
+            matvec_grid(CudaMatmul::F32Tiled, 14, 512, 1, 2048),
+            (512, 1, 1)
+        );
+        assert_eq!(
+            matvec_grid(CudaMatmul::F32Tiled, 12, 512, 1, 2048),
+            (128, 1, 1)
+        );
+        assert_eq!(
+            matvec_grid(CudaMatmul::F32Tiled, 14, 2048, 8, 768),
+            (256, 8, 1)
+        );
         assert_eq!(matvec_grid(CudaMatmul::F32Tiled, 14, 3, 1, 256), (1, 1, 1));
     }
 
@@ -5163,7 +5502,10 @@ mod tests {
         }
         let harness = Harness {
             stream: context.default_stream(),
-            functions: HashMap::from([("matvec", module.load_function("matvec_packed_rows").unwrap())]),
+            functions: HashMap::from([(
+                "matvec",
+                module.load_function("matvec_packed_rows").unwrap(),
+            )]),
         };
         let small = [0u32, 1, 6, 8, 12, 14].into_iter().flat_map(|kind| {
             let block = layout(kind).unwrap().0;
@@ -5218,7 +5560,10 @@ mod tests {
             let ids = harness.stream.clone_htod(&[2i32, 0]).unwrap();
             for (batched, expected) in expected.iter().enumerate() {
                 let batched = batched as i32;
-                let mut out = harness.stream.clone_htod(&vec![12345.0f32; rows * 2]).unwrap();
+                let mut out = harness
+                    .stream
+                    .clone_htod(&vec![12345.0f32; rows * 2])
+                    .unwrap();
                 launch!(
                     harness,
                     "matvec",

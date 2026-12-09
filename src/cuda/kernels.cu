@@ -300,6 +300,12 @@ __device__ __forceinline__ float weight(const u8 *data, int kind, u64 index) {
         int i = index % 32, code = (p[2 + i % 16] >> (4 * (i / 16))) & 15;
         return half_value(p) * (float)codebook[code];
     }
+    if (kind == 42) {
+        const u8 *p = data + (index / 64) * 18;
+        int i = index % 64;
+        int q = ((p[2 + (i >> 2)] >> (2 * (i & 3))) & 3) - 1;
+        return half_value(p) * (float)q;
+    }
     int block = (kind == 6 || kind == 8) ? 32 : 256;
     int size = kind == 6 ? 22 : kind == 8 ? 34 : kind == 12 ? 144 : kind == 13 ? 176 : 210;
     const u8 *p = data + (index / block) * size;
@@ -470,6 +476,7 @@ extern "C" __global__ void matvec(const u8 *w, int kind, const float *x, float *
         case 14: sum = matrix_row<14>(w, input, offset, width); break;
         case 20: sum = matrix_row<20>(w, input, offset, width); break;
         case 30: sum = matrix_row<30>(w, input, offset, width); break;
+        case 42: sum = matrix_row<42>(w, input, offset, width); break;
         default: sum = __int_as_float(0x7fffffff); break;
     }
     if (threadIdx.x == 0) y[(u64)selected * rows + row] = sum;
@@ -954,6 +961,30 @@ __device__ __forceinline__ int matvec_warps_per_row(int kind, int rows, int sele
     return warps;
 }
 
+// Q2_0 row part: 16 lanes per 64-element block (4 values/lane), so one warp
+// processes 2 blocks (128 elements) per step with 16-byte aligned float4 loads on x.
+__device__ __forceinline__ float q2_0_row_part(const u8 *w, const float *x, u64 offset,
+                                               int width, int lane, int part, int warps) {
+    int num_blocks = width >> 6;
+    const u8 *row_ptr = w + (offset >> 6) * 18;
+    int sub = lane >> 4;
+    int byte_idx = lane & 15;
+    int elem = byte_idx << 2;
+    float acc = 0.0f;
+    for (int b = part * 2 + sub; b < num_blocks; b += warps * 2) {
+        const u8 *p = row_ptr + (u64)b * 18;
+        float d = half_value(p);
+        unsigned int qs = p[2 + byte_idx];
+        float4 xv = *(const float4 *)(x + (b << 6) + elem);
+        float q0 = (float)((int)(qs & 3u) - 1);
+        float q1 = (float)((int)((qs >> 2) & 3u) - 1);
+        float q2 = (float)((int)((qs >> 4) & 3u) - 1);
+        float q3 = (float)((int)((qs >> 6) & 3u) - 1);
+        acc += d * (q0 * xv.x + q1 * xv.y + q2 * xv.z + q3 * xv.w);
+    }
+    return warp_sum(acc);
+}
+
 // Q8_0 row part: 8 lanes per 32-element block (4 values/lane), so one warp
 // processes 4 blocks (128 elements) per step with float4 loads on x.
 __device__ __forceinline__ float q8_0_row_part(const u8 *w, const float *x, u64 offset,
@@ -1038,6 +1069,8 @@ extern "C" __global__ void matvec_packed_rows(const u8 *w, int kind, const float
             sum = q6k_wide_row_part(w, input, offset, width, lane, part, warps);
         } else if (kind == 8 && width % 32 == 0) {
             sum = q8_0_row_part(w, input, offset, width, lane, part, warps);
+        } else if (kind == 42 && width % 64 == 0) {
+            sum = q2_0_row_part(w, input, offset, width, lane, part, warps);
         } else if (kind == 1 && width % 256 == 0) {
             sum = f16_wide_row_part(w, input, offset, width, lane, part, warps);
         } else if (kind == 0 && width % 128 == 0) {
@@ -1047,11 +1080,19 @@ extern "C" __global__ void matvec_packed_rows(const u8 *w, int kind, const float
 #define SCALAR_ROW(K) warp_scalar_row<K>(w, input, offset, width, lane, part, warps)
                 case 0: sum = SCALAR_ROW(0); break;
                 case 1: sum = SCALAR_ROW(1); break;
+                case 2: sum = SCALAR_ROW(2); break;
+                case 3: sum = SCALAR_ROW(3); break;
                 case 6: sum = SCALAR_ROW(6); break;
+                case 7: sum = SCALAR_ROW(7); break;
                 case 8: sum = SCALAR_ROW(8); break;
+                case 10: sum = SCALAR_ROW(10); break;
+                case 11: sum = SCALAR_ROW(11); break;
                 case 12: sum = SCALAR_ROW(12); break;
                 case 13: sum = SCALAR_ROW(13); break;
                 case 14: sum = SCALAR_ROW(14); break;
+                case 20: sum = SCALAR_ROW(20); break;
+                case 30: sum = SCALAR_ROW(30); break;
+                case 42: sum = SCALAR_ROW(42); break;
 #undef SCALAR_ROW
                 default: sum = __int_as_float(0x7fffffff); break;
             }
@@ -1304,6 +1345,7 @@ extern "C" __global__ void matvec_packed_qkv_rows(
     if (row < total) {
         u64 offset = (u64)local * width;
         sum = kind == 8  ? q8_0_row_part(w, x, offset, width, lane, part, warps)
+            : kind == 42 ? q2_0_row_part(w, x, offset, width, lane, part, warps)
             : kind == 12 ? packed_row_part<12>(w, x, offset, width, lane, part, warps)
             : kind == 13 ? q5k_wide_row_part(w, x, offset, width, lane, part, warps)
                          : packed_row_part<14>(w, x, offset, width, lane, part, warps);
@@ -1332,10 +1374,12 @@ extern "C" __global__ void matvec_packed_gate_up_rows(
         int expert = moe ? ids[selected] : 0;
         u64 offset = ((u64)expert * rows + row) * width;
         g = gate_kind == 8  ? q8_0_row_part(gate, x, offset, width, lane, part, warps)
+          : gate_kind == 42 ? q2_0_row_part(gate, x, offset, width, lane, part, warps)
           : gate_kind == 12 ? packed_row_part<12>(gate, x, offset, width, lane, part, warps)
           : gate_kind == 13 ? q5k_wide_row_part(gate, x, offset, width, lane, part, warps)
                             : packed_row_part<14>(gate, x, offset, width, lane, part, warps);
         u = up_kind == 8  ? q8_0_row_part(up, x, offset, width, lane, part, warps)
+          : up_kind == 42 ? q2_0_row_part(up, x, offset, width, lane, part, warps)
           : up_kind == 12 ? packed_row_part<12>(up, x, offset, width, lane, part, warps)
           : up_kind == 13 ? q5k_wide_row_part(up, x, offset, width, lane, part, warps)
                           : packed_row_part<14>(up, x, offset, width, lane, part, warps);

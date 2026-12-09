@@ -115,6 +115,7 @@ fn registry_entry(model: &ModelRef, registry: &Registry) -> Option<Entry> {
             .iter()
             .find(|e| e.repo == *repo && file.as_ref().is_none_or(|f| *f == e.file))
             .cloned(),
+        ModelRef::Ollama { .. } => None,
     }
 }
 
@@ -153,6 +154,77 @@ fn pull_model(model: &ModelRef, options: &PullOptions) -> Result<(Installed, Sta
         )));
     }
     let hub = Hub::new()?;
+    if let ModelRef::Ollama { model: ollama_name, tag } = model {
+        if options.revision.is_some() {
+            return Err(Error::Invalid(
+                "--revision is only supported for Hugging Face repositories; specify the tag in ollama:<model>:<tag>"
+                    .into(),
+            ));
+        }
+        let repo = format!("ollama:{ollama_name}");
+        let file = super::ollama_filename(ollama_name, tag);
+        let remote = hub.ollama_model(ollama_name, tag)?;
+        let expected_sha = remote.sha256.clone();
+        let existing = store.find(model).into_iter().next();
+        if let Some(installed) = existing.as_ref().filter(|_| !options.force) {
+            let current = installed.manifest.sha256.as_deref();
+            let same_version = expected_sha.as_deref().is_none_or(|w| current == Some(w));
+            let intact = !options.verify || {
+                if !options.quiet {
+                    eprintln!("Checking {}...", installed.path.display());
+                }
+                current.is_some_and(|c| {
+                    super::download::sha256_file(&installed.path).is_ok_and(|h| h == c)
+                })
+            };
+            if same_version && intact {
+                return Ok((installed.clone(), Status::UpToDate));
+            }
+            if !intact && !options.quiet {
+                cli_ui::warn(&format!(
+                    "{} does not match its checksum; downloading it again",
+                    installed.manifest.file
+                ));
+            }
+        }
+        let commit = remote.commit.clone().unwrap_or_else(|| tag.clone());
+        let display_name = format!("ollama:{ollama_name}:{tag}");
+        if !options.quiet {
+            eprintln!(
+                "Pulling {display_name} from Ollama registry (digest {})",
+                short_hash(&commit)
+            );
+        }
+        let dir = store.repo_dir(&repo);
+        let mut progress = Progress::new(&file, options.quiet);
+        let digest =
+            hub.download(&remote, &dir, &file, expected_sha.as_deref(), &mut progress)?;
+        if !options.quiet {
+            eprintln!("  sha256 {} ok", short_hash(&digest));
+        }
+        let aliases = if tag == "latest" {
+            vec![format!("ollama:{ollama_name}")]
+        } else {
+            Vec::new()
+        };
+        let path = dir.join(&file);
+        let manifest = Manifest {
+            name: display_name,
+            aliases,
+            repo,
+            revision: digest.clone(),
+            file,
+            size: std::fs::metadata(&path).map_or(0, |m| m.len()),
+            sha256: Some(digest),
+            license: String::new(),
+            notice: None,
+            pulled_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        };
+        store.write_manifest(&manifest)?;
+        return Ok((Installed { manifest, path }, Status::Downloaded));
+    }
     // Repos outside the registry: pick the file and read its metadata.
     let (repo, revision, file) = match (&entry, model) {
         (Some(e), _) => (e.repo.clone(), e.revision.clone(), e.file.clone()),
@@ -169,7 +241,9 @@ fn pull_model(model: &ModelRef, options: &PullOptions) -> Result<(Installed, Sta
             };
             (repo.clone(), revision, file)
         }
-        (None, ModelRef::Name(_)) => unreachable!("names without an entry returned above"),
+        (None, ModelRef::Name(_) | ModelRef::Ollama { .. }) => {
+            unreachable!("names and ollama refs returned above")
+        }
     };
     let existing = store
         .find(&ModelRef::Repo { repo: repo.clone(), file: Some(file.clone()) })

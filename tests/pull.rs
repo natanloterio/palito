@@ -121,6 +121,31 @@ fn serve(registry_sha: String) -> Server {
                 }
                 "/api/models/u/r/revision/main" => send(&mut stream, "200 OK", vec![],
                     br#"{"siblings":[{"rfilename":"README.md"},{"rfilename":"m.palito"}]}"#),
+                "/v2/library/bonsai-2/manifests/2b" => {
+                    let mf = format!(
+                        r#"{{"schemaVersion":2,"layers":[{{"mediaType":"application/vnd.ollama.image.projector","digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111","size":10}},{{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:{sha}","size":{BODY_LEN}}}]}}"#
+                    );
+                    send(&mut stream, "200 OK", vec![("Content-Type".into(), "application/json".into())], mf.as_bytes());
+                }
+                "/v2/ns/custom/manifests/latest" => {
+                    let mf = format!(
+                        r#"{{"schemaVersion":2,"layers":[{{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:{sha}","size":{BODY_LEN}}}]}}"#
+                    );
+                    send(&mut stream, "200 OK", vec![("Content-Type".into(), "application/json".into())], mf.as_bytes());
+                }
+                "/v2/library/molmo3/manifests/4b" => {
+                    let mf = r#"{"schemaVersion":2,"layers":[{"mediaType":"application/vnd.ollama.image.tensor","digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","size":100}]}"#;
+                    send(&mut stream, "200 OK", vec![("Content-Type".into(), "application/json".into())], mf.as_bytes());
+                }
+                p if p.starts_with("/v2/") && p.contains("/blobs/sha256:") => {
+                    seen.lock().unwrap().push(range.clone().unwrap_or_default());
+                    match range.and_then(|r| r.strip_prefix("bytes=").and_then(|r| r.trim_end_matches('-').parse::<usize>().ok())) {
+                        Some(start) => send(&mut stream, "206 Partial Content", vec![
+                            ("Content-Range".into(), format!("bytes {start}-{}/{BODY_LEN}", BODY_LEN - 1)),
+                        ], &data[start..]),
+                        None => send(&mut stream, "200 OK", vec![], &data),
+                    }
+                }
                 "/registry.json" => send(&mut stream, "200 OK", vec![], registry.as_bytes()),
                 _ => send(&mut stream, "404 Not Found", vec![], b"not found"),
             }
@@ -155,6 +180,7 @@ impl Env {
             .env("PALITO_MODELS", &self.models)
             .env("XDG_CACHE_HOME", &self.cache)
             .env("HF_ENDPOINT", &self.server.base)
+            .env("PALITO_OLLAMA_REGISTRY", &self.server.base)
             .env("PALITO_REGISTRY_URL", format!("{}/registry.json", self.server.base))
             .env("HF_TOKEN", token)
             .env_remove("PALITO_OFFLINE")
@@ -300,3 +326,40 @@ fn quantization_tags_pick_gguf_files_like_llama_cpp() {
     assert_eq!(missing.status.code(), Some(3), "{}", text(&missing.stderr));
     assert!(text(&missing.stderr).contains("palito pull u/g:Q4_K_M"), "{}", text(&missing.stderr));
 }
+
+#[test]
+fn ollama_pull_resumes_verifies_sha256_resolves_and_rejects_safetensors() {
+    let env = Env::new("ollama", None);
+    fs::create_dir_all(&env.models).unwrap();
+    let expected_file = env.models.join("ollama--bonsai-2--2b.gguf");
+    fs::write(env.models.join(".ollama--bonsai-2--2b.gguf.part"), &body()[..120_000]).unwrap();
+
+    let out = env.run(&["pull", "ollama:bonsai-2:2b"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout).trim(), expected_file.display().to_string());
+    assert_eq!(fs::read(&expected_file).unwrap(), body());
+    assert_eq!(env.server.ranges.lock().unwrap().as_slice(), ["bytes=120000-"]);
+
+    let again = env.run(&["pull", "ollama:bonsai-2:2b"]);
+    assert!(again.status.success());
+    assert!(text(&again.stderr).contains("is up to date"));
+
+    // Namespace + default :latest tag.
+    let ns_file = env.models.join("ollama--ns--custom--latest.gguf");
+    let out_ns = env.run(&["pull", "ollama:ns/custom"]);
+    assert!(out_ns.status.success(), "{}", text(&out_ns.stderr));
+    assert_eq!(text(&out_ns.stdout).trim(), ns_file.display().to_string());
+
+    // Listed and removable without deleting $PALITO_MODELS root.
+    let list_json: serde_json::Value = serde_json::from_slice(&env.run(&["list", "--json"]).stdout).unwrap();
+    assert_eq!(list_json.as_array().unwrap().len(), 2);
+    let rm_out = env.run(&["rm", "ollama:ns/custom", "--yes"]);
+    assert!(rm_out.status.success(), "{}", text(&rm_out.stderr));
+    assert!(!ns_file.exists() && expected_file.exists());
+
+    // Sharded safetensors model without GGUF layer exits 3 with clear explanation.
+    let bad = env.run(&["pull", "ollama:molmo3:4b"]);
+    assert_eq!(bad.status.code(), Some(3), "{}", text(&bad.stderr));
+    assert!(text(&bad.stderr).contains("sharded safetensors"), "{}", text(&bad.stderr));
+}
+

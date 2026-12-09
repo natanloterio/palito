@@ -440,6 +440,15 @@ impl CudaBackend {
                 &total_width,
                 &scale
             );
+        } else if s.embedding_scale != 1.0 {
+            launch!(
+                self,
+                "gemma_embedding_scale",
+                vector(total_width),
+                &mut self.work.x,
+                &total_width,
+                &s.embedding_scale
+            );
         }
         #[cfg(feature = "qtip-research")]
         if let Some(plt1) = &self.plt1_hyb {
@@ -967,6 +976,18 @@ impl CudaBackend {
                         &pos
                     );
                 }
+            }
+            if let Some(attn_scale) = s.attention_scale {
+                let q_scale = attn_scale * (s.dim as f32).sqrt();
+                let q_total = qw * n;
+                launch!(
+                    self,
+                    "gemma_embedding_scale",
+                    vector(q_total),
+                    &mut self.work.q,
+                    &q_total,
+                    &q_scale
+                );
             }
             // Score rows exist per prefill token only without flash attention
             // (flash_prefill_attention sizes the workspace).
@@ -1562,6 +1583,7 @@ impl CudaBackend {
             }
             #[cfg(feature = "qtip-research")]
             let plt1_fused_norm = self.plt1_hyb.as_ref().is_some_and(|p| p.folded_rmsnorm)
+                && s.residual_scale == 1.0
                 && self.functions.contains_key("residual_unit_norm")
                 && !olmo2
                 && affine.is_none()
@@ -1589,6 +1611,16 @@ impl CudaBackend {
                 if let Some([post_attn, _]) = &l.post_norms {
                     gemma_post_norm!(self, projected, post_attn, n, w, s.epsilon);
                 } else if !s.parallel_residual {
+                    if s.residual_scale != 1.0 {
+                        launch!(
+                            self,
+                            "gemma_embedding_scale",
+                            vector(total_width),
+                            &mut self.work.projected,
+                            &total_width,
+                            &s.residual_scale
+                        );
+                    }
                     launch!(
                         self,
                         "residual",
@@ -2240,6 +2272,17 @@ impl CudaBackend {
             } else if let Some([_, post_ffn]) = &l.post_norms {
                 gemma_post_norm!(self, down, post_ffn, n, w, s.epsilon);
             } else {
+                if s.residual_scale != 1.0 {
+                    let down_elems = n * w * used;
+                    launch!(
+                        self,
+                        "gemma_embedding_scale",
+                        vector(down_elems),
+                        &mut self.work.down,
+                        &down_elems,
+                        &s.residual_scale
+                    );
+                }
                 launch!(
                     self,
                     "combine_batch",

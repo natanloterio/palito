@@ -345,6 +345,7 @@ pub(crate) fn layout(kind: u32) -> Result<(usize, usize, &'static str)> {
         14 => Ok((256, 210, "Q6_K")),
         20 => Ok((32, 18, "IQ4_NL")),
         30 => Ok((1, 2, "BF16")),
+        42 => Ok((64, 18, "Q2_0")),
         _ => Err(invalid(format!("unsupported tensor type {kind}"))),
     }
 }
@@ -502,6 +503,13 @@ pub(crate) fn decode(kind: u32, bytes: &[u8], output: &mut [f32]) {
             for (i, value) in output.iter_mut().enumerate() {
                 let code = (bytes[2 + i % 16] >> (4 * (i / 16))) & 15;
                 *value = scale * f32::from(CODEBOOK[usize::from(code)]);
+            }
+        }
+        42 => {
+            let scale = half(bytes, 0);
+            for (i, value) in output.iter_mut().enumerate() {
+                let quant = (bytes[2 + i / 4] >> (2 * (i % 4))) & 3;
+                *value = scale * (i32::from(quant) - 1) as f32;
             }
         }
         _ => unreachable!("tensor type checked before decoding"),
@@ -1332,7 +1340,7 @@ mod tests {
 
     #[test]
     fn packed_validation_rejects_nonfinite_scales_and_accepts_extreme_finite_products() {
-        for kind in [1, 6, 8, 12, 13, 14] {
+        for kind in [1, 6, 8, 12, 13, 14, 42] {
             let (block, size, _) = layout(kind).unwrap();
             let mut bytes = vec![255; size];
             let offset = if kind == 14 { 208 } else { 0 };
@@ -1399,6 +1407,24 @@ mod tests {
         assert_eq!((output[0], output[32], output[128]), (1.0, 2.0, 3.5));
         block[82..84].copy_from_slice(&f16::INFINITY.to_bits().to_le_bytes());
         assert!(!finite_packed(10, &block));
+    }
+
+    #[test]
+    fn decodes_q2_0_scale_and_2bit_codes() {
+        assert_eq!(layout(42).unwrap(), (64, 18, "Q2_0"));
+        let mut block = [0u8; 18];
+        block[0..2].copy_from_slice(&f16::from_f32(0.5).to_bits().to_le_bytes());
+        // Byte 0: codes (0, 1, 2, 3) -> (-1, 0, +1, +2) * 0.5
+        block[2] = 0b11_10_01_00;
+        // Byte 15 (elements 60..63): codes (3, 2, 1, 0) -> (+2, +1, 0, -1) * 0.5
+        block[17] = 0b00_01_10_11;
+        assert!(finite_packed(42, &block));
+        let mut output = [0.0f32; 64];
+        decode(42, &block, &mut output);
+        assert_eq!(&output[0..4], &[-0.5, 0.0, 0.5, 1.0]);
+        assert_eq!(&output[60..64], &[1.0, 0.5, 0.0, -0.5]);
+        // Remaining bytes are 0 -> code 0 -> -1 * 0.5 = -0.5
+        assert!(output[4..60].iter().all(|&v| v == -0.5));
     }
 
     #[test]

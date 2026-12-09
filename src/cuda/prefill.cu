@@ -72,6 +72,7 @@ extern "C" __global__ void prefill_matmul(const u8 *w, int kind, const float *x,
         case 14: prompt_tile_workspace<14>(w, x, y, width, rows, tokens, partial); break;
         case 20: prompt_tile_workspace<20>(w, x, y, width, rows, tokens, partial); break;
         case 30: prompt_tile_workspace<30>(w, x, y, width, rows, tokens, partial); break;
+        case 42: prompt_tile_workspace<42>(w, x, y, width, rows, tokens, partial); break;
     }
 }
 
@@ -93,6 +94,7 @@ extern "C" __global__ void prefill_matmul_8(const u8 *w, int kind, const float *
         case 14: prompt_tile_workspace<14, false, 8>(w, x, y, width, rows, tokens, partial); break;
         case 20: prompt_tile_workspace<20, false, 8>(w, x, y, width, rows, tokens, partial); break;
         case 30: prompt_tile_workspace<30, false, 8>(w, x, y, width, rows, tokens, partial); break;
+        case 42: prompt_tile_workspace<42, false, 8>(w, x, y, width, rows, tokens, partial); break;
     }
 }
 

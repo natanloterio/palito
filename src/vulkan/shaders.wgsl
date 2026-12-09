@@ -211,6 +211,14 @@ fn decode_weight(kind: u32, elem: u32) -> f32 {
         let code = (read_u8(base + 2u + (i & 15u)) >> (4u * (i >> 4u))) & 15u;
         return d * iq4_nl_lookup(code);
     }
+    if (kind == 42u) {
+        // Q2_0: 18 bytes per 64 elements (2B f16 scale + 16B 2-bit codes in {0,1,2,3} -> {-1,0,+1,+2}).
+        let base = (elem >> 6u) * 18u;
+        let i = elem & 63u;
+        let d = half_to_f32(read_u16_even(base));
+        let q = i32((read_u8(base + 2u + (i >> 2u)) >> (2u * (i & 3u))) & 3u) - 1;
+        return d * f32(q);
+    }
     // Q6_K (kind == 14): 210 bytes per 256 elements.
     let blk = elem >> 8u;
     let i = elem & 255u;

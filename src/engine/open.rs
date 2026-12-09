@@ -125,7 +125,15 @@ fn open_cuda_profiles<B: Backend + ?Sized>(
     open_backend: impl Fn(&Path, &Config, crate::cuda::CudaOptions) -> Result<Box<B>>,
 ) -> Result<Opened<B>> {
     use crate::cuda::{CudaMatmul, CudaOptions};
-    let attempts = if options.cuda_matmul.is_none() && crate::plt1::is_plt1_file(path) {
+    let is_hr = matches!(
+        crate::gguf::Gguf::read_metadata(path)
+            .ok()
+            .and_then(|mut m| m.remove("general.architecture")),
+        Some(crate::gguf::Value::Text(arch)) if arch == "hypersphere_resolvent"
+    );
+    let attempts = if options.cuda_matmul.is_none() && is_hr {
+        vec![(CudaMatmul::F32, false)]
+    } else if options.cuda_matmul.is_none() && crate::plt1::is_plt1_file(path) {
         vec![
             (CudaMatmul::Int8Fast, true),
             (CudaMatmul::F32Tiled, true),

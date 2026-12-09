@@ -8,8 +8,10 @@ use crate::{
     transformer::{BLOOM_ALIBI_MAX, Weights, route, route_softmax},
 };
 mod mamba;
+pub(crate) mod hypersphere_resolvent;
 pub(crate) mod qwen35;
 pub(crate) mod state;
+use hypersphere_resolvent::HypersphereResolvent;
 use mamba::Mamba;
 use qwen35::Qwen35;
 use state::{State, greedy};
@@ -17,6 +19,7 @@ use state::{State, greedy};
 enum Model {
     Dense(Weights<Tensor>),
     Hybrid(Qwen35),
+    HypersphereResolvent(HypersphereResolvent),
     Mamba(Mamba),
 }
 
@@ -25,6 +28,7 @@ impl Model {
         match self {
             Self::Dense(model) => &model.spec.info,
             Self::Hybrid(model) => &model.info,
+            Self::HypersphereResolvent(model) => &model.info,
             Self::Mamba(model) => &model.info,
         }
     }
@@ -33,6 +37,7 @@ impl Model {
         match self {
             Self::Dense(model) => &model.spec.tokenizer,
             Self::Hybrid(model) => &model.tokenizer,
+            Self::HypersphereResolvent(model) => &model.tokenizer,
             Self::Mamba(model) => &model.tokenizer,
         }
     }
@@ -116,6 +121,9 @@ impl ReferenceBackend {
         let gguf = Gguf::open(path, false)?;
         let model = match gguf.text("general.architecture")? {
             "qwen35" => Model::Hybrid(Qwen35::load(gguf, config, true)?),
+            "hypersphere_resolvent" => {
+                Model::HypersphereResolvent(HypersphereResolvent::load(gguf, config, true)?)
+            }
             "mamba" => Model::Mamba(Mamba::load(gguf, config)?),
             _ => Model::Dense(Weights::from_gguf(gguf, config)?),
         };
@@ -124,7 +132,7 @@ impl ReferenceBackend {
                 weights.spec.kv_heads * weights.spec.dim,
                 weights.layers.len(),
             ),
-            Model::Hybrid(_) | Model::Mamba(_) => (0, 0),
+            Model::Hybrid(_) | Model::HypersphereResolvent(_) | Model::Mamba(_) => (0, 0),
         };
         let elements = width
             .checked_mul(config.context_tokens as usize)
@@ -167,6 +175,10 @@ impl ReferenceBackend {
         let model = match &mut self.model {
             Model::Dense(model) => model,
             Model::Hybrid(model) => {
+                model.step(token, position, &mut self.logits);
+                return Ok(());
+            }
+            Model::HypersphereResolvent(model) => {
                 model.step(token, position, &mut self.logits);
                 return Ok(());
             }
@@ -464,6 +476,7 @@ impl Backend for ReferenceBackend {
         self.state = State::default();
         match &mut self.model {
             Model::Hybrid(model) => model.reset(),
+            Model::HypersphereResolvent(model) => model.reset(),
             Model::Mamba(model) => model.reset(),
             Model::Dense(_) => {}
         }
@@ -491,6 +504,7 @@ impl Backend for ReferenceBackend {
         match &self.model {
             Model::Dense(model) => model.spec.eog.contains(&token),
             Model::Hybrid(model) => model.eog.contains(&token),
+            Model::HypersphereResolvent(model) => model.eog.contains(&token),
             Model::Mamba(model) => model.eos == token,
         }
     }

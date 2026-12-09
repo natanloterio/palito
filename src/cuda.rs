@@ -896,6 +896,7 @@ mod prefix;
 #[cfg(feature = "qtip-research")]
 mod qtip;
 pub use crate::reference;
+mod hypersphere_resolvent_device;
 mod qwen35_device;
 #[cfg(test)]
 mod residual;
@@ -1002,24 +1003,34 @@ pub fn open_backend(
     options: CudaOptions,
 ) -> Result<Box<dyn Backend>> {
     let metadata = crate::gguf::Gguf::read_metadata(path)?;
-    if matches!(metadata.get("general.architecture"), Some(crate::gguf::Value::Text(arch)) if arch == "qwen35")
-    {
-        return qwen35_device::open(path, config, options);
+    match metadata.get("general.architecture") {
+        Some(crate::gguf::Value::Text(arch)) if arch == "qwen35" => {
+            return qwen35_device::open(path, config, options);
+        }
+        Some(crate::gguf::Value::Text(arch)) if arch == "hypersphere_resolvent" => {
+            return hypersphere_resolvent_device::open(path, config, options);
+        }
+        _ => {}
     }
     Ok(Box::new(CudaBackend::open(path, config, options)?))
 }
 
 /// A backend holding `options.slots` sequences. The Qwen3.5 reference backend
-/// has one sequence and is refused.
+/// has one sequence and is refused; `hypersphere_resolvent` supports multi-slot.
 pub fn open_slot_backend(
     path: &Path,
     config: &Config,
     options: CudaOptions,
 ) -> Result<Box<dyn crate::slots::SlotBackend>> {
     let metadata = crate::gguf::Gguf::read_metadata(path)?;
-    if matches!(metadata.get("general.architecture"), Some(crate::gguf::Value::Text(arch)) if arch == "qwen35")
-    {
-        return Err(invalid("--parallel above 1 is not supported for this model"));
+    match metadata.get("general.architecture") {
+        Some(crate::gguf::Value::Text(arch)) if arch == "qwen35" => {
+            return Err(invalid("--parallel above 1 is not supported for this model"));
+        }
+        Some(crate::gguf::Value::Text(arch)) if arch == "hypersphere_resolvent" => {
+            return hypersphere_resolvent_device::open_slots(path, config, options);
+        }
+        _ => {}
     }
     Ok(Box::new(CudaBackend::open(path, config, options)?))
 }

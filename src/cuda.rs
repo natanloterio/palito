@@ -146,6 +146,9 @@ pub struct CudaOptions {
     pub matmul: CudaMatmul,
     /// KV cache storage precision (`Auto`, `F16`, `Q8_0`, `F32`).
     pub kv_cache: KvCacheType,
+    /// Optional Quest 64-token page-sparse KV token budget (`>= 256`, rounded up to a
+    /// multiple of 64; `None` = 100% dense attention).
+    pub sparse_kv_tokens: Option<u32>,
     /// Opt-in bounded decode graph and token-only greedy generation.
     pub decode_graph: bool,
     /// Shrink the requested context to the largest one whose device buffers fit
@@ -167,6 +170,7 @@ impl Default for CudaOptions {
             kernel_cache_dir: None,
             matmul: CudaMatmul::F32,
             kv_cache: KvCacheType::Auto,
+            sparse_kv_tokens: None,
             decode_graph: false,
             fit_context: false,
             prefix_cache: false,
@@ -323,6 +327,27 @@ struct Workspace {
     attention_partials: Option<CudaSlice<f32>>,
     /// FP16 hi/lo K/V planes for attention_prefill_mma_half (int8-prefill).
     attention_half: Option<CudaSlice<u16>>,
+    /// Selected 64-token page indices `[kv_heads][budget_pages]` for Quest sparse attention.
+    quest_pages: Option<CudaSlice<i32>>,
+    /// Per-page GQA upper-bound scores `[kv_heads][1024]` for multi-CTA Quest scoring.
+    quest_scores: Option<CudaSlice<f32>>,
+}
+
+const QUEST_PAGE_TOKENS: u32 = 64;
+const QUEST_SCORE_SPLITS: u32 = 16;
+
+fn normalize_sparse_kv_tokens(budget: Option<u32>) -> Result<Option<u32>> {
+    match budget {
+        None => Ok(None),
+        Some(n) => {
+            if !(256..=65536).contains(&n) {
+                return Err(invalid(
+                    "--sparse-kv must be between 256 and 65536 tokens",
+                ));
+            }
+            Ok(Some(n.div_ceil(QUEST_PAGE_TOKENS) * QUEST_PAGE_TOKENS))
+        }
+    }
 }
 
 struct ResidualWorkspace {
@@ -607,6 +632,7 @@ impl Workspace {
         stream: &Arc<CudaStream>,
         matmul: CudaMatmul,
         kv_format: kv::KvFormat,
+        sparse_kv_tokens: Option<u32>,
     ) -> Result<Self> {
         let [w, _, qw, kw, _, _, _, gates, _, down, scores, router] = workspace_sizes(spec, matmul)?;
         let alloc = |n| stream.alloc_zeros::<f32>(n).map_err(failure);
@@ -692,6 +718,19 @@ impl Workspace {
             attention_half: match attention_half_elements(spec, matmul, kv_format) {
                 0 => None,
                 n => Some(stream.alloc_zeros(n).map_err(failure)?),
+            },
+            quest_pages: match sparse_kv_tokens {
+                Some(budget) if spec.kv_heads > 0 => {
+                    let elems = (spec.kv_heads * (budget as usize / 64)).max(1);
+                    Some(stream.alloc_zeros(elems).map_err(failure)?)
+                }
+                _ => None,
+            },
+            quest_scores: match sparse_kv_tokens {
+                Some(_) if spec.kv_heads > 0 => {
+                    Some(stream.alloc_zeros(spec.kv_heads * 1024).map_err(failure)?)
+                }
+                _ => None,
             },
         })
     }
@@ -1023,6 +1062,9 @@ pub struct CudaBackend {
     work: Workspace,
     keys: Vec<kv::KvBuffer>,
     values: Vec<kv::KvBuffer>,
+    sparse_kv_tokens: Option<u32>,
+    k_bounds: Vec<CudaSlice<u16>>,
+    quest_built_pages: usize,
     logits: Vec<f32>,
     state: State,
     memory: MemoryUsage,
@@ -1109,6 +1151,9 @@ pub fn open_backend(
     let metadata = crate::gguf::Gguf::read_metadata(path)?;
     if matches!(metadata.get("general.architecture"), Some(crate::gguf::Value::Text(arch)) if arch == "qwen35")
     {
+        if options.sparse_kv_tokens.is_some() {
+            return Err(invalid("--sparse-kv is not supported for hybrid qwen35 models"));
+        }
         return qwen35_device::open(path, config, options);
     }
     Ok(Box::new(CudaBackend::open(path, config, options)?))
@@ -1130,8 +1175,10 @@ pub fn open_slot_backend(
 }
 
 impl CudaBackend {
-    pub fn open(path: &Path, config: &Config, options: CudaOptions) -> Result<Self> {
+    pub fn open(path: &Path, config: &Config, mut options: CudaOptions) -> Result<Self> {
         config.validate()?;
+        let sparse_kv_tokens = normalize_sparse_kv_tokens(options.sparse_kv_tokens)?;
+        options.sparse_kv_tokens = sparse_kv_tokens;
         if options.slots == 0 || options.slots > crate::slots::MAX_SLOTS {
             return Err(invalid(format!(
                 "slots must be between 1 and {}",
@@ -1238,6 +1285,26 @@ impl CudaBackend {
                 .is_none_or(|n| n > i32::MAX as usize)
         {
             return Err(invalid("expert batch exceeds CUDA indexing"));
+        }
+        if sparse_kv_tokens.is_some() {
+            if !options.matmul.f32_tiled() {
+                return Err(invalid(
+                    "--sparse-kv requires --cuda-matmul f32-tiled, int8-prefill, or int8-fast",
+                ));
+            }
+            if weights.gemma.is_some()
+                || weights.embedding_norm.is_some()
+                || s.dim == 0
+                || s.dim > 128
+                || !s.dim.is_multiple_of(4)
+                || s.kv_heads == 0
+                || !s.heads.is_multiple_of(s.kv_heads)
+                || !(1..=8).contains(&(s.heads / s.kv_heads))
+            {
+                return Err(invalid(
+                    "--sparse-kv requires standard GQA/MHA attention with head_dim <= 128 and group <= 8",
+                ));
+            }
         }
         let (free, _) = result::mem_get_info().map_err(failure)?;
         let free_u64 = free as u64;
@@ -1482,6 +1549,26 @@ impl CudaBackend {
                 "attention_tree_prefix_shared_graph",
                 "attention_tree_combine",
                 "attention_tree_combine_graph",
+                "quest_build_page_bounds",
+                "quest_update_page_on_boundary",
+                "quest_update_and_select_pages_decode",
+                "quest_score_pages",
+                "quest_score_pages_tree_graph",
+                "quest_score_and_update_decode",
+                "quest_topk_pages",
+                "quest_topk_pages_decode",
+                "quest_topk_pages_tree_graph",
+                "quest_select_pages",
+                "quest_select_pages_decode",
+                "quest_select_pages_tree_graph",
+                "attention_split_group_sparse",
+                "attention_split_group_sparse_decode",
+                "attention_combine_group_sparse",
+                "attention_combine_group_sparse_decode",
+                "attention_tree_prefix_shared_sparse",
+                "attention_tree_prefix_shared_sparse_graph",
+                "attention_tree_combine_sparse",
+                "attention_tree_combine_sparse_graph",
                 "attention_combine_wide",
                 "attention_combine_wide_decode",
                 "attention_combine_chunks_decode",
@@ -1533,10 +1620,16 @@ impl CudaBackend {
                             ("attention_prefill_mma_fast_g4d128", "attention_prefill_mma_fast_g4d128_f16"),
                             ("attention_decode_mma", "attention_decode_mma_f16"),
                             ("attention_decode_mma_decode", "attention_decode_mma_decode_f16"),
+                            ("attention_decode_mma_sparse", "attention_decode_mma_sparse_f16"),
+                            ("attention_decode_mma_sparse_decode", "attention_decode_mma_sparse_decode_f16"),
                             ("attention_tree_prefix_mma", "attention_tree_prefix_mma_f16"),
                             ("attention_tree_prefix_mma_graph", "attention_tree_prefix_mma_graph_f16"),
+                            ("attention_tree_prefix_mma_sparse", "attention_tree_prefix_mma_sparse_f16"),
+                            ("attention_tree_prefix_mma_sparse_graph", "attention_tree_prefix_mma_sparse_graph_f16"),
                             ("attention_combine_rows", "attention_combine_rows"),
                             ("attention_combine_rows_decode", "attention_combine_rows_decode"),
+                            ("attention_combine_rows_sparse", "attention_combine_rows_sparse"),
+                            ("attention_combine_rows_sparse_decode", "attention_combine_rows_sparse_decode"),
                         ] {
                             functions.insert(base, module.load_function(entry).map_err(failure)?);
                         }
@@ -1551,10 +1644,16 @@ impl CudaBackend {
                             ("attention_prefill_mma_fast_g4d128", "attention_prefill_mma_fast_g4d128_q8"),
                             ("attention_decode_mma", "attention_decode_mma_q8"),
                             ("attention_decode_mma_decode", "attention_decode_mma_decode_q8"),
+                            ("attention_decode_mma_sparse", "attention_decode_mma_sparse_q8"),
+                            ("attention_decode_mma_sparse_decode", "attention_decode_mma_sparse_decode_q8"),
                             ("attention_tree_prefix_mma", "attention_tree_prefix_mma_q8"),
                             ("attention_tree_prefix_mma_graph", "attention_tree_prefix_mma_graph_q8"),
+                            ("attention_tree_prefix_mma_sparse", "attention_tree_prefix_mma_sparse_q8"),
+                            ("attention_tree_prefix_mma_sparse_graph", "attention_tree_prefix_mma_sparse_graph_q8"),
                             ("attention_combine_rows", "attention_combine_rows"),
                             ("attention_combine_rows_decode", "attention_combine_rows_decode"),
+                            ("attention_combine_rows_sparse", "attention_combine_rows_sparse"),
+                            ("attention_combine_rows_sparse_decode", "attention_combine_rows_sparse_decode"),
                         ] {
                             functions.insert(base, module.load_function(entry).map_err(failure)?);
                         }
@@ -1721,12 +1820,22 @@ impl CudaBackend {
         } else {
             None
         };
-        let work = Workspace::new(s, &stream, options.matmul, kv_format)?;
+        let work = Workspace::new(s, &stream, options.matmul, kv_format, sparse_kv_tokens)?;
+        let max_pages = s.info.context_tokens.div_ceil(QUEST_PAGE_TOKENS) as usize;
+        let k_bounds_elements = if sparse_kv_tokens.is_some() {
+            max_pages * s.kv_heads * 2 * s.dim
+        } else {
+            0
+        };
         let mut keys = Vec::new();
         let mut values = Vec::new();
+        let mut k_bounds = Vec::new();
         for _ in &weights.layers {
             keys.push(kv::KvBuffer::zeros(&stream, kv_elements as usize, kv_format)?);
             values.push(kv::KvBuffer::zeros(&stream, kv_elements as usize, kv_format)?);
+            if k_bounds_elements > 0 {
+                k_bounds.push(stream.alloc_zeros::<u16>(k_bounds_elements).map_err(failure)?);
+            }
         }
         let logits = vec![0.0; s.info.vocab_tokens as usize];
         let parked = slots::park_slots(
@@ -1735,6 +1844,7 @@ impl CudaBackend {
                 slots: options.slots as usize,
                 layers: weights.layers.len(),
                 kv_elements: kv_elements as usize,
+                k_bounds_elements,
                 vocabulary: s.info.vocab_tokens as usize,
                 kv_format,
                 decode_graph: options.decode_graph,
@@ -1762,6 +1872,9 @@ impl CudaBackend {
             work,
             keys,
             values,
+            sparse_kv_tokens,
+            k_bounds,
+            quest_built_pages: 0,
             logits,
             state: State::default(),
             memory,
@@ -2284,6 +2397,21 @@ impl CudaBackend {
                     []
                 );
             }
+            if !self.k_bounds.is_empty() && !device_state && ((pos + 1) & 63) == 0 {
+                let page_idx = pos >> 6;
+                let one_page = 1i32;
+                launch!(
+                    self,
+                    "quest_build_page_bounds",
+                    (kv_heads as u32, 1, 1); 128,
+                    &self.keys[index],
+                    &mut self.k_bounds[index],
+                    &dim,
+                    &kv_heads,
+                    &page_idx,
+                    &one_page
+                );
+            }
             if embedding_norm.is_some() {
                 alibi_attention!(self, index, heads, kv_heads, dim, context, count, 1);
             } else if let Some((window, _, scale)) = gemma_attention {
@@ -2363,70 +2491,199 @@ impl CudaBackend {
                     && dim == 128
                     && (2..=8).contains(&group);
                 let row_chunks = splits.min(ATTENTION_ROW_CHUNKS);
-                let (split, combine, grid, blocks) = if rows && row_chunks >= 1 {
-                    // FP16 / Q8_0 cache: one warp per key range, the group's heads as MMA rows,
-                    // so each K/V row is read once per step (attention_decode_mma).
-                    threads = 32;
-                    combine_threads = 1024;
-                    (
-                        pick("attention_decode_mma_decode", "attention_decode_mma"),
-                        pick("attention_combine_rows_decode", "attention_combine_rows"),
-                        (kv_heads as u32, row_chunks as u32, 1),
-                        row_chunks,
-                    )
-                } else if vector && (2..=8).contains(&group) {
-                    // Grouped-query attention: one block per KV head and chunk, one warp
-                    // per query head, so the group shares each key/value row through L1.
-                    threads = 32 * group;
-                    (
-                        pick("attention_split_group_decode", "attention_split_group"),
-                        pick("attention_combine_group_decode", "attention_combine_group"),
-                        (kv_heads as u32, chunks as u32, 1),
-                        chunks,
-                    )
-                } else if vector {
-                    (
-                        pick("attention_split_head_decode", "attention_split_head"),
-                        pick("attention_combine_wide_decode", "attention_combine_wide"),
-                        (heads as u32, chunks as u32, 1),
-                        chunks,
-                    )
-                } else if dim <= 256 && 256 % dim == 0 {
-                    (
-                        pick("attention_split_gqa_decode", "attention_split_gqa"),
-                        pick("attention_combine_chunks_decode", "attention_combine_chunks"),
-                        (heads as u32, chunks as u32, 1),
-                        chunks,
-                    )
+                let sparse_budget = self.sparse_kv_tokens.filter(|_| {
+                    !self.k_bounds.is_empty()
+                        && self.work.quest_pages.is_some()
+                        && self.work.quest_scores.is_some()
+                });
+                if let Some(budget_u32) = sparse_budget {
+                    let budget_i32 = budget_u32 as i32;
+                    {
+                        let quest_scores = self.work.quest_scores.as_mut().unwrap();
+                        match control {
+                            Some(control) => launch!(
+                                self,
+                                "quest_score_and_update_decode",
+                                (kv_heads as u32, QUEST_SCORE_SPLITS, 1); 256,
+                                &self.work.q,
+                                &self.keys[index],
+                                &mut self.k_bounds[index],
+                                quest_scores,
+                                &dim,
+                                &heads,
+                                &kv_heads,
+                                control,
+                                &budget_i32
+                            ),
+                            None => {
+                                let one_tok = 1i32;
+                                launch!(
+                                    self,
+                                    "quest_score_pages",
+                                    (kv_heads as u32, QUEST_SCORE_SPLITS, 1); 256,
+                                    &self.work.q,
+                                    &self.k_bounds[index],
+                                    quest_scores,
+                                    &dim,
+                                    &heads,
+                                    &kv_heads,
+                                    &one_tok,
+                                    &count,
+                                    &budget_i32
+                                );
+                            }
+                        }
+                    }
+                    {
+                        let quest_scores = self.work.quest_scores.as_ref().unwrap();
+                        let quest_pages = self.work.quest_pages.as_mut().unwrap();
+                        match control {
+                            Some(control) => launch!(
+                                self,
+                                "quest_topk_pages_decode",
+                                (kv_heads as u32, 1, 1); 256,
+                                quest_scores,
+                                quest_pages,
+                                &kv_heads,
+                                control,
+                                &budget_i32
+                            ),
+                            None => launch!(
+                                self,
+                                "quest_topk_pages",
+                                (kv_heads as u32, 1, 1); 256,
+                                quest_scores,
+                                quest_pages,
+                                &kv_heads,
+                                &count,
+                                &budget_i32
+                            ),
+                        }
+                    }
+                    let quest_pages = self.work.quest_pages.as_ref().unwrap();
+                    let sparse_row_chunks = if self.kv_format == kv::KvFormat::Q8 {
+                        ((budget_u32 / 32) as i32).clamp(1, row_chunks)
+                    } else {
+                        ((budget_u32 / 64) as i32).clamp(1, row_chunks)
+                    };
+                    let (split, combine, grid, blocks) = if rows && sparse_row_chunks >= 1 {
+                        threads = 32;
+                        combine_threads = 1024;
+                        (
+                            pick(
+                                "attention_decode_mma_sparse_decode",
+                                "attention_decode_mma_sparse",
+                            ),
+                            pick(
+                                "attention_combine_rows_sparse_decode",
+                                "attention_combine_rows_sparse",
+                            ),
+                            (kv_heads as u32, sparse_row_chunks as u32, 1),
+                            sparse_row_chunks,
+                        )
+                    } else {
+                        threads = 32 * group;
+                        (
+                            pick(
+                                "attention_split_group_sparse_decode",
+                                "attention_split_group_sparse",
+                            ),
+                            pick(
+                                "attention_combine_group_sparse_decode",
+                                "attention_combine_group_sparse",
+                            ),
+                            (kv_heads as u32, chunks as u32, 1),
+                            chunks,
+                        )
+                    };
+                    match control {
+                        Some(control) => launch!(
+                            self, split, grid; threads, &self.work.q, &self.keys[index],
+                            &self.values[index], &mut *partials, quest_pages, &dim, &heads,
+                            &kv_heads, control, &budget_i32
+                        ),
+                        None => launch!(
+                            self, split, grid; threads, &self.work.q, &self.keys[index],
+                            &self.values[index], &mut *partials, quest_pages, &dim, &heads,
+                            &kv_heads, &count, &budget_i32
+                        ),
+                    }
+                    match control {
+                        Some(control) => launch!(
+                            self, combine, (heads as u32, 1, 1); combine_threads, &*partials,
+                            &mut self.work.attended, &dim, &blocks, control, &budget_i32
+                        ),
+                        None => launch!(
+                            self, combine, (heads as u32, 1, 1); combine_threads, &*partials,
+                            &mut self.work.attended, &dim, &blocks, &count, &budget_i32
+                        ),
+                    }
                 } else {
-                    (
-                        pick("attention_split_decode", "attention_split"),
-                        pick("attention_combine_decode", "attention_combine"),
-                        (heads as u32, splits as u32, 1),
-                        splits,
-                    )
-                };
-                // Both split kernels take (q, keys, values, partial, dim, heads, kv_heads,
-                // count | control); both combines take (partial, out, dim, blocks, ...).
-                match control {
-                    Some(control) => launch!(
-                        self, split, grid; threads, &self.work.q, &self.keys[index],
-                        &self.values[index], &mut *partials, &dim, &heads, &kv_heads, control
-                    ),
-                    None => launch!(
-                        self, split, grid; threads, &self.work.q, &self.keys[index],
-                        &self.values[index], &mut *partials, &dim, &heads, &kv_heads, &count
-                    ),
-                }
-                match control {
-                    Some(control) => launch!(
-                        self, combine, (heads as u32, 1, 1); combine_threads, &*partials,
-                        &mut self.work.attended, &dim, &blocks, control
-                    ),
-                    None => launch!(
-                        self, combine, (heads as u32, 1, 1); combine_threads, &*partials,
-                        &mut self.work.attended, &dim, &blocks, &count
-                    ),
+                    let (split, combine, grid, blocks) = if rows && row_chunks >= 1 {
+                        // FP16 / Q8_0 cache: one warp per key range, the group's heads as MMA rows,
+                        // so each K/V row is read once per step (attention_decode_mma).
+                        threads = 32;
+                        combine_threads = 1024;
+                        (
+                            pick("attention_decode_mma_decode", "attention_decode_mma"),
+                            pick("attention_combine_rows_decode", "attention_combine_rows"),
+                            (kv_heads as u32, row_chunks as u32, 1),
+                            row_chunks,
+                        )
+                    } else if vector && (2..=8).contains(&group) {
+                        // Grouped-query attention: one block per KV head and chunk, one warp
+                        // per query head, so the group shares each key/value row through L1.
+                        threads = 32 * group;
+                        (
+                            pick("attention_split_group_decode", "attention_split_group"),
+                            pick("attention_combine_group_decode", "attention_combine_group"),
+                            (kv_heads as u32, chunks as u32, 1),
+                            chunks,
+                        )
+                    } else if vector {
+                        (
+                            pick("attention_split_head_decode", "attention_split_head"),
+                            pick("attention_combine_wide_decode", "attention_combine_wide"),
+                            (heads as u32, chunks as u32, 1),
+                            chunks,
+                        )
+                    } else if dim <= 256 && 256 % dim == 0 {
+                        (
+                            pick("attention_split_gqa_decode", "attention_split_gqa"),
+                            pick("attention_combine_chunks_decode", "attention_combine_chunks"),
+                            (heads as u32, chunks as u32, 1),
+                            chunks,
+                        )
+                    } else {
+                        (
+                            pick("attention_split_decode", "attention_split"),
+                            pick("attention_combine_decode", "attention_combine"),
+                            (heads as u32, splits as u32, 1),
+                            splits,
+                        )
+                    };
+                    // Both split kernels take (q, keys, values, partial, dim, heads, kv_heads,
+                    // count | control); both combines take (partial, out, dim, blocks, ...).
+                    match control {
+                        Some(control) => launch!(
+                            self, split, grid; threads, &self.work.q, &self.keys[index],
+                            &self.values[index], &mut *partials, &dim, &heads, &kv_heads, control
+                        ),
+                        None => launch!(
+                            self, split, grid; threads, &self.work.q, &self.keys[index],
+                            &self.values[index], &mut *partials, &dim, &heads, &kv_heads, &count
+                        ),
+                    }
+                    match control {
+                        Some(control) => launch!(
+                            self, combine, (heads as u32, 1, 1); combine_threads, &*partials,
+                            &mut self.work.attended, &dim, &blocks, control
+                        ),
+                        None => launch!(
+                            self, combine, (heads as u32, 1, 1); combine_threads, &*partials,
+                            &mut self.work.attended, &dim, &blocks, &count
+                        ),
+                    }
                 }
             } else if device_state {
                 let control = &self
@@ -3154,19 +3411,39 @@ fn device_reservation(
     let per_kv_buf_bytes = kv_format
         .bytes_for_elements(kv_elements)
         .ok_or_else(|| invalid("KV byte overflow"))?;
+    let quest_bounds_bytes = if options.sparse_kv_tokens.is_some() {
+        let max_pages = u64::from(s.info.context_tokens.div_ceil(QUEST_PAGE_TOKENS));
+        max_pages
+            .checked_mul(s.kv_heads as u64)
+            .and_then(|n| n.checked_mul(s.dim as u64))
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_mul(weights.layers.len() as u64))
+            .and_then(|n| n.checked_mul(u64::from(options.slots)))
+            .ok_or_else(|| invalid("Quest KV bounds byte overflow"))?
+    } else {
+        0
+    };
     let kv_bytes = per_kv_buf_bytes
         .checked_mul(weights.layers.len() as u64)
         .and_then(|n| n.checked_mul(2))
         .and_then(|n| n.checked_mul(u64::from(options.slots)))
+        .and_then(|n| n.checked_add(quest_bounds_bytes))
         .ok_or_else(|| invalid("KV byte overflow"))?;
     let routing = routing_elements(s)? as u64;
     let groups = group_workspace_elements(s, options.matmul)? as u64;
+    let quest_pages_elems = match normalize_sparse_kv_tokens(options.sparse_kv_tokens)? {
+        Some(budget) if s.kv_heads > 0 => {
+            (s.kv_heads as u64) * (u64::from(budget / QUEST_PAGE_TOKENS) + 1024)
+        }
+        _ => 0,
+    };
     let workspace_bytes = workspace_sizes(s, options.matmul)?
         .into_iter()
         .try_fold(0u64, |sum, n| sum.checked_add(n as u64))
         .and_then(|n| n.checked_add(routing * 2 + groups + 1))
         .and_then(|n| n.checked_add(parallel_group_count_elements(s, options.matmul) as u64))
         .and_then(|n| n.checked_add(attention_partial_elements(s, options.matmul) as u64))
+        .and_then(|n| n.checked_add(quest_pages_elems))
         .and_then(|n| {
             n.checked_add(if prefill_capacity(s) > 1 {
                 prefill_capacity(s) as u64
@@ -3318,6 +3595,7 @@ impl Backend for CudaBackend {
         if let Some(decode) = &mut self.decode {
             decode.sampled = None;
         }
+        self.quest_built_pages = 0;
         self.prompt_history.clear();
         self.eagle3_pending_start = 0;
         Ok(())
@@ -3375,6 +3653,8 @@ impl Backend for CudaBackend {
         }
         let restored = prefix.restore(prompt);
         self.state.position = restored;
+        self.quest_built_pages = 0;
+        self.ensure_quest_bounds(restored)?;
         if self.eagle3.is_some() && restored > 0 {
             self.prompt_history.clear();
             self.prompt_history.extend_from_slice(&prompt[..restored]);
@@ -3513,6 +3793,37 @@ impl CudaBackend {
         Ok(())
     }
 
+    /// Ensures Quest 64-token page `[k_min, k_max]` bounds are built up to
+    /// `completed_tokens / 64` across all layers.
+    pub(super) fn ensure_quest_bounds(&mut self, completed_tokens: usize) -> Result<()> {
+        if self.k_bounds.is_empty() {
+            return Ok(());
+        }
+        let target_pages = completed_tokens / 64;
+        if target_pages <= self.quest_built_pages {
+            return Ok(());
+        }
+        let start_page = self.quest_built_pages as i32;
+        let num_pages = (target_pages - self.quest_built_pages) as i32;
+        let dim = self.weights.spec.dim as i32;
+        let kv_heads = self.weights.spec.kv_heads as i32;
+        for layer in 0..self.keys.len() {
+            launch!(
+                self,
+                "quest_build_page_bounds",
+                (kv_heads as u32, num_pages as u32, 1); 128,
+                &self.keys[layer],
+                &mut self.k_bounds[layer],
+                &dim,
+                &kv_heads,
+                &start_page,
+                &num_pages
+            );
+        }
+        self.quest_built_pages = target_pages;
+        Ok(())
+    }
+
     /// `rewind_to(position + accepted)` so the next step starts cleanly right
     /// after the accepted prefix.
     pub fn verify_chain_greedy(&mut self, tokens: &[i32], position: u32) -> Result<Vec<i32>> {
@@ -3525,6 +3836,8 @@ impl CudaBackend {
             self.evaluate_for_sampling(tokens, position)?;
             return Ok(vec![self.sample_greedy()?]);
         }
+        self.quest_built_pages = self.quest_built_pages.min((position as usize) / 64);
+        self.ensure_quest_bounds(position as usize)?;
         self.state
             .begin(tokens, position, &self.weights.spec.info)?;
         if let Some(prefix) = &mut self.prefix {
@@ -3627,6 +3940,8 @@ impl CudaBackend {
             self.evaluate_for_sampling(&tokens_i32, position)?;
             return Ok(vec![self.sample_greedy()?]);
         }
+        self.quest_built_pages = self.quest_built_pages.min((position as usize) / 64);
+        self.ensure_quest_bounds(position as usize)?;
         self.state
             .begin(&tokens_i32, position, &self.weights.spec.info)?;
         if let Some(prefix) = &mut self.prefix {
@@ -3790,6 +4105,8 @@ impl CudaBackend {
             }
         }
         self.state.position = base + path_nodes.len();
+        self.quest_built_pages = self.quest_built_pages.min(base / 64);
+        self.ensure_quest_bounds(self.state.position)?;
         Ok(())
     }
 
@@ -3920,12 +4237,16 @@ impl CudaBackend {
             return Err(invalid("rewind_to cannot advance past current position"));
         }
         self.state.position = pos;
+        self.quest_built_pages = self.quest_built_pages.min(pos / 64);
+        self.ensure_quest_bounds(pos)?;
         Ok(())
     }
 
     fn evaluate_inner(&mut self, tokens: &[i32], position: u32, host_logits: bool) -> Result<()> {
         self.state
             .begin(tokens, position, &self.weights.spec.info)?;
+        self.quest_built_pages = self.quest_built_pages.min((position as usize) / 64);
+        self.ensure_quest_bounds(position as usize)?;
         if let Some(prefix) = &mut self.prefix {
             prefix.overwrite(position as usize);
         }
@@ -3975,6 +4296,7 @@ impl CudaBackend {
             } else {
                 self.step(chunk[0], position as usize + offset, output_logits, false)?;
             }
+            self.ensure_quest_bounds(position as usize + offset + chunk.len())?;
             if eagle3_active && !output_logits {
                 let next_toks = &tokens[offset + 1..offset + 1 + chunk.len()];
                 self.eagle3_ingest_tapped_opt(next_toks, position as usize + offset, false)?;

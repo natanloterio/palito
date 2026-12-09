@@ -905,27 +905,41 @@ extern "C" __global__ void attention_split_head_decode_q8(const float *q, const 
 template<typename KV>
 __device__ __forceinline__ void attention_split_group_impl(
     const float *q, const KV *keys, const KV *values, float *partial, int dim,
-    int heads, int kv_heads, int count) {
+    int heads, int kv_heads, int count, const int *selected_pages = nullptr,
+    int budget_tokens = 0) {
     int kv_head = blockIdx.x, group = heads / kv_heads;
     int lane = threadIdx.x % 32, head = kv_head * group + threadIdx.x / 32;
-    int chunks = gridDim.y, chunk = attention_chunk(count, chunks, ATTENTION_GROUP_GRANULE);
-    int begin = blockIdx.y * chunk, end = min(count, begin + chunk);
+    int eff_count = (selected_pages != nullptr && count > budget_tokens)
+        ? ((((budget_tokens >> 6) - 1) << 6) + (((count - 1) & 63) + 1))
+        : count;
+    int chunks = gridDim.y, chunk = attention_chunk(eff_count, chunks, ATTENTION_GROUP_GRANULE);
+    int begin = blockIdx.y * chunk, end = min(eff_count, begin + chunk);
     if (begin >= end) return;
     bool active = 4 * lane < dim;
     float4 query = active ? *(const float4 *)(q + (u64)head * dim + 4 * lane)
                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float scale = sqrtf((float)dim), maximum = -__int_as_float(0x7f800000), total = 0.0f;
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const int *head_pages = (selected_pages != nullptr)
+        ? (selected_pages + (u64)kv_head * (budget_tokens >> 6))
+        : nullptr;
     for (int base = begin; base < end; base += 32) {
         int n = min(32, end - base);
         float mine = -__int_as_float(0x7f800000);
         for (int u = 0; u < n; u += 4) {
             float4 k[4];
             #pragma unroll
-            for (int j = 0; j < 4; j++)
-                k[j] = active && u + j < n
-                    ? kv_load4(keys, ((u64)(base + u + j) * kv_heads + kv_head) * dim + 4 * lane)
-                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int j = 0; j < 4; j++) {
+                if (active && u + j < n) {
+                    int v_idx = base + u + j;
+                    int p_idx = (head_pages != nullptr)
+                        ? (head_pages[v_idx >> 6] * 64 + (v_idx & 63))
+                        : v_idx;
+                    k[j] = kv_load4(keys, ((u64)p_idx * kv_heads + kv_head) * dim + 4 * lane);
+                } else {
+                    k[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+            }
             #pragma unroll
             for (int j = 0; j < 4; j++) {
                 float sum = warp_sum(query.x * k[j].x + query.y * k[j].y + query.z * k[j].z
@@ -948,10 +962,17 @@ __device__ __forceinline__ void attention_split_group_impl(
         for (int u = 0; u < n; u += 4) {
             float4 v[4];
             #pragma unroll
-            for (int j = 0; j < 4; j++)
-                v[j] = active && u + j < n
-                    ? kv_load4(values, ((u64)(base + u + j) * kv_heads + kv_head) * dim + 4 * lane)
-                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int j = 0; j < 4; j++) {
+                if (active && u + j < n) {
+                    int v_idx = base + u + j;
+                    int p_idx = (head_pages != nullptr)
+                        ? (head_pages[v_idx >> 6] * 64 + (v_idx & 63))
+                        : v_idx;
+                    v[j] = kv_load4(values, ((u64)p_idx * kv_heads + kv_head) * dim + 4 * lane);
+                } else {
+                    v[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+            }
             #pragma unroll
             for (int j = 0; j < 4; j++) {
                 float pj = __shfl_sync(0xffffffff, p, u + j);
@@ -1685,12 +1706,780 @@ extern "C" __global__ void attention_combine_group_shared_graph(
 // Keys per pipeline stage of attention_decode_mma / attention_tree_prefix; split
 // chunks are multiples of ATTENTION_ROW_BATCH (32).
 #define ATTENTION_ROW_BATCH 32
+#define QUEST_PAGE_SIZE 64
 
 __device__ __forceinline__ int attention_row_chunk(int count, int chunks) {
     int per = (count + chunks - 1) / chunks;
     return max(ATTENTION_ROW_BATCH,
                (per + ATTENTION_ROW_BATCH - 1) / ATTENTION_ROW_BATCH * ATTENTION_ROW_BATCH);
 }
+
+// Effective virtual KV count when Quest 64-token page-sparse selection is active:
+// - When count <= budget_tokens, all ceil(count / 64) pages are selected -> eff_count == count.
+// - When count > budget_tokens, (budget_pages - 1) full 64-token pages + the active tail page
+//   (which has ((count - 1) & 63) + 1 valid tokens) are selected.
+__device__ __forceinline__ int quest_effective_count(int count, int budget_tokens) {
+    if (count <= budget_tokens) return count;
+    int budget_pages = budget_tokens >> 6;
+    int tail = ((count - 1) & 63) + 1;
+    return ((budget_pages - 1) << 6) + tail;
+}
+
+// Outward-directed IEEE-754 f16 rounding for mathematically sound hyper-rectangle bounds
+// [k_min_f16 <= k_min_f32 <= K_{t,i} <= k_max_f32 <= k_max_f16]. Exact no-op on f16 KV.
+__device__ __forceinline__ unsigned short quest_f32_to_f16_down(float v) {
+    unsigned short h = kv_f32_to_f16(v);
+    if (kv_f16_to_f32(h) > v) {
+        if (h == 0x0000u || h == 0x8000u) {
+            h = 0x8001u;
+        } else if ((h & 0x8000u) == 0u) {
+            h -= 1u;
+        } else {
+            h += 1u;
+        }
+    }
+    return h;
+}
+
+__device__ __forceinline__ unsigned short quest_f32_to_f16_up(float v) {
+    unsigned short h = kv_f32_to_f16(v);
+    if (kv_f16_to_f32(h) < v) {
+        if (h == 0x0000u || h == 0x8000u) {
+            h = 0x0001u;
+        } else if ((h & 0x8000u) == 0u) {
+            h += 1u;
+        } else {
+            h -= 1u;
+        }
+    }
+    return h;
+}
+
+// Builds coordinate-wise [k_min, k_max] in f16 for one completed 64-token page `page`
+// and KV head `kv_head`: k_bounds layout is [page][kv_head][2][dim] (`2 * dim` u16s).
+// Block = 128 (4 warps x 16 keys) or 256 (8 warps x 8 keys), dim % 4 == 0 && dim <= 128.
+template<int WARPS = 4, typename KV>
+__device__ __forceinline__ void quest_build_page_one_impl(
+    const KV *keys, unsigned short *k_bounds, int dim, int kv_heads, int page, int kv_head) {
+    constexpr int KEYS_PER_WARP = 64 / WARPS;
+    __shared__ __align__(16) float s_min[WARPS][128];
+    __shared__ __align__(16) float s_max[WARPS][128];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    int dim4 = dim >> 2;
+    if (warp < WARPS && lane < dim4) {
+        const float pos_inf = __int_as_float(0x7f800000);
+        const float neg_inf = -pos_inf;
+        float4 vmin = make_float4(pos_inf, pos_inf, pos_inf, pos_inf);
+        float4 vmax = make_float4(neg_inf, neg_inf, neg_inf, neg_inf);
+        int base_tok = (page << 6) + warp * KEYS_PER_WARP;
+        #pragma unroll
+        for (int r = 0; r < KEYS_PER_WARP; r++) {
+            float4 kv = kv_load4(keys, ((u64)(base_tok + r) * kv_heads + kv_head) * dim + 4 * lane);
+            vmin.x = fminf(vmin.x, kv.x);
+            vmin.y = fminf(vmin.y, kv.y);
+            vmin.z = fminf(vmin.z, kv.z);
+            vmin.w = fminf(vmin.w, kv.w);
+            vmax.x = fmaxf(vmax.x, kv.x);
+            vmax.y = fmaxf(vmax.y, kv.y);
+            vmax.z = fmaxf(vmax.z, kv.z);
+            vmax.w = fmaxf(vmax.w, kv.w);
+        }
+        *(float4 *)&s_min[warp][4 * lane] = vmin;
+        *(float4 *)&s_max[warp][4 * lane] = vmax;
+    }
+    __syncthreads();
+    if (tid < dim) {
+        float mn = s_min[0][tid], mx = s_max[0][tid];
+        #pragma unroll
+        for (int w = 1; w < WARPS; w++) {
+            mn = fminf(mn, s_min[w][tid]);
+            mx = fmaxf(mx, s_max[w][tid]);
+        }
+        u64 out_off = ((u64)page * kv_heads + kv_head) * (2 * dim);
+        k_bounds[out_off + tid] = quest_f32_to_f16_down(mn);
+        k_bounds[out_off + dim + tid] = quest_f32_to_f16_up(mx);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+quest_build_page_bounds(const float *keys, unsigned short *k_bounds, int dim, int kv_heads,
+                        int start_page, int num_pages) {
+    if ((int)blockIdx.y < num_pages)
+        quest_build_page_one_impl(keys, k_bounds, dim, kv_heads, start_page + (int)blockIdx.y,
+                                  (int)blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+quest_update_page_on_boundary(const float *keys, unsigned short *k_bounds, int dim, int kv_heads,
+                              const int *control) {
+    int pos = control[1];
+    if (((pos + 1) & 63) != 0) return;
+    quest_build_page_one_impl(keys, k_bounds, dim, kv_heads, pos >> 6, (int)blockIdx.x);
+}
+
+#ifdef CUDA_KV_F16
+extern "C" __global__ void __launch_bounds__(128)
+quest_build_page_bounds_f16(const kv_f16 *keys, unsigned short *k_bounds, int dim, int kv_heads,
+                            int start_page, int num_pages) {
+    if ((int)blockIdx.y < num_pages)
+        quest_build_page_one_impl(keys, k_bounds, dim, kv_heads, start_page + (int)blockIdx.y,
+                                  (int)blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+quest_update_page_on_boundary_f16(const kv_f16 *keys, unsigned short *k_bounds, int dim,
+                                  int kv_heads, const int *control) {
+    int pos = control[1];
+    if (((pos + 1) & 63) != 0) return;
+    quest_build_page_one_impl(keys, k_bounds, dim, kv_heads, pos >> 6, (int)blockIdx.x);
+}
+#endif
+
+#ifdef CUDA_KV_Q8
+extern "C" __global__ void __launch_bounds__(128)
+quest_build_page_bounds_q8(const kv_q8 *keys, unsigned short *k_bounds, int dim, int kv_heads,
+                           int start_page, int num_pages) {
+    if ((int)blockIdx.y < num_pages)
+        quest_build_page_one_impl(keys, k_bounds, dim, kv_heads, start_page + (int)blockIdx.y,
+                                  (int)blockIdx.x);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+quest_update_page_on_boundary_q8(const kv_q8 *keys, unsigned short *k_bounds, int dim,
+                                 int kv_heads, const int *control) {
+    int pos = control[1];
+    if (((pos + 1) & 63) != 0) return;
+    quest_build_page_one_impl(keys, k_bounds, dim, kv_heads, pos >> 6, (int)blockIdx.x);
+}
+#endif
+
+// GQA-Unified Hyper-Rectangle Support-Function Page Selector (CUDA-Graph compatible, 0 dynamic SMEM).
+// Grid = (kv_heads, 1, 1), Block = 256.
+// - When total_pages <= budget_pages (count <= budget_tokens): selects [0 .. total_pages) for 100%
+//   bitwise equivalence with dense attention.
+// - When total_pages > budget_pages: pins sink page 0 + last `local_pages` (min(8, max(2, budget_pages/4)),
+//   always covering any partial tail page) and selects Top-K_mid middle completed pages by
+//   max_{g in 0..group} sum_i max(q * k_min, q * k_max) (or bilinear box bound for tree_len > 1),
+//   sorted in ascending physical page order so `selected_pages[budget_pages - 1] == total_pages - 1`.
+__device__ __forceinline__ void quest_select_pages_impl(
+    const float *q, const unsigned short *k_bounds, int *selected_pages, int dim, int heads,
+    int kv_heads, int tree_len, int count, int budget_tokens) {
+    if (count <= 0) return;
+    int kv_head = blockIdx.x, group = heads / kv_heads, tid = threadIdx.x;
+    int total_pages = (count + 63) >> 6;
+    int budget_pages = budget_tokens >> 6;
+    int *out_pages = selected_pages + (u64)kv_head * budget_pages;
+
+    if (total_pages <= budget_pages) {
+        for (int p = tid; p < total_pages; p += 256)
+            out_pages[p] = p;
+        return;
+    }
+
+    __shared__ __align__(16) float q_min_s[8][128];
+    __shared__ __align__(16) float q_max_s[8][128];
+    __shared__ __align__(16) float s_val[1024];
+    __shared__ unsigned int sel_mask[32];
+
+    if (tid < 32) sel_mask[tid] = 0u;
+    int q_elems = group * dim;
+    for (int i = tid; i < q_elems; i += 256) {
+        int g = i / dim, d = i % dim;
+        int head = kv_head * group + g;
+        if (tree_len <= 1) {
+            float v = q[(u64)head * dim + d];
+            q_min_s[g][d] = v;
+            q_max_s[g][d] = v;
+        } else {
+            float vlo = q[(u64)head * dim + d], vhi = vlo;
+            for (int tok = 1; tok < tree_len; tok++) {
+                float v = q[((u64)tok * heads + head) * dim + d];
+                vlo = fminf(vlo, v);
+                vhi = fmaxf(vhi, v);
+            }
+            q_min_s[g][d] = vlo;
+            q_max_s[g][d] = vhi;
+        }
+    }
+    __syncthreads();
+
+    int local_pages = min(8, max(2, budget_pages >> 2));
+    int mid_end = min(total_pages - local_pages, 1024);
+    int mid_count = mid_end - 1;
+    int k_mid = budget_pages - 1 - local_pages;
+    const float neg_inf = -__int_as_float(0x7f800000);
+
+    // 16 half-warp workers (16 lanes each). Specialize dim == 128 & tree_len <= 1 with
+    // register-resident queries and single-instruction uint4 (8 x f16) loads with #pragma unroll
+    // so acc[8] never spills to local memory.
+    int warp = tid >> 5, half_in_warp = (tid >> 4) & 1, sub_lane = tid & 15;
+    unsigned int half_mask = half_in_warp ? 0xffff0000u : 0x0000ffffu;
+    if (dim == 128 && tree_len <= 1) {
+        int d8 = 8 * sub_lane;
+        float4 q_lo[8], q_hi[8];
+        #pragma unroll
+        for (int g = 0; g < 8; g++) {
+            if (g < group) {
+                q_lo[g] = *(const float4 *)&q_min_s[g][d8];
+                q_hi[g] = *(const float4 *)&q_min_s[g][d8 + 4];
+            } else {
+                q_lo[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                q_hi[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+        for (int b_base = 1 + (warp << 1); b_base < mid_end; b_base += 16) {
+            int b = b_base + half_in_warp;
+            if (b < mid_end) {
+                const unsigned short *b_ptr = k_bounds + ((u64)b * kv_heads + kv_head) * 256;
+                uint4 mn4 = __ldg((const uint4 *)(b_ptr + d8));
+                uint4 mx4 = __ldg((const uint4 *)(b_ptr + 128 + d8));
+                float2 mn01 = kv_unpack2(mn4.x), mn23 = kv_unpack2(mn4.y);
+                float2 mn45 = kv_unpack2(mn4.z), mn67 = kv_unpack2(mn4.w);
+                float2 mx01 = kv_unpack2(mx4.x), mx23 = kv_unpack2(mx4.y);
+                float2 mx45 = kv_unpack2(mx4.z), mx67 = kv_unpack2(mx4.w);
+                float best = neg_inf;
+                #pragma unroll
+                for (int g = 0; g < 8; g++) {
+                    if (g < group) {
+                        float s = fmaxf(q_lo[g].x * mn01.x, q_lo[g].x * mx01.x)
+                                + fmaxf(q_lo[g].y * mn01.y, q_lo[g].y * mx01.y)
+                                + fmaxf(q_lo[g].z * mn23.x, q_lo[g].z * mx23.x)
+                                + fmaxf(q_lo[g].w * mn23.y, q_lo[g].w * mx23.y)
+                                + fmaxf(q_hi[g].x * mn45.x, q_hi[g].x * mx45.x)
+                                + fmaxf(q_hi[g].y * mn45.y, q_hi[g].y * mx45.y)
+                                + fmaxf(q_hi[g].z * mn67.x, q_hi[g].z * mx67.x)
+                                + fmaxf(q_hi[g].w * mn67.y, q_hi[g].w * mx67.y);
+                        #pragma unroll
+                        for (int offset = 8; offset > 0; offset >>= 1)
+                            s += __shfl_xor_sync(half_mask, s, offset);
+                        best = fmaxf(best, s);
+                    }
+                }
+                if (sub_lane == 0)
+                    s_val[b - 1] = isfinite(best) ? best : neg_inf;
+            }
+        }
+    } else {
+        for (int b_base = 1 + (warp << 1); b_base < mid_end; b_base += 16) {
+            int b = b_base + half_in_warp;
+            if (b < mid_end) {
+                const unsigned short *b_ptr = k_bounds + ((u64)b * kv_heads + kv_head) * (2 * dim);
+                const unsigned short *b_min = b_ptr;
+                const unsigned short *b_max = b_ptr + dim;
+                float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                for (int d = 4 * sub_lane; d < dim; d += 64) {
+                    uint2 mn_bits = __ldg((const uint2 *)(b_min + d));
+                    uint2 mx_bits = __ldg((const uint2 *)(b_max + d));
+                    float2 mn01 = kv_unpack2(mn_bits.x), mn23 = kv_unpack2(mn_bits.y);
+                    float2 mx01 = kv_unpack2(mx_bits.x), mx23 = kv_unpack2(mx_bits.y);
+                    #pragma unroll
+                    for (int g = 0; g < 8; g++) {
+                        if (g < group) {
+                            float4 qlo = *(const float4 *)&q_min_s[g][d];
+                            float4 qhi = *(const float4 *)&q_max_s[g][d];
+                            acc[g] += fmaxf(fmaxf(qlo.x * mn01.x, qlo.x * mx01.x),
+                                            fmaxf(qhi.x * mn01.x, qhi.x * mx01.x))
+                                    + fmaxf(fmaxf(qlo.y * mn01.y, qlo.y * mx01.y),
+                                            fmaxf(qhi.y * mn01.y, qhi.y * mx01.y))
+                                    + fmaxf(fmaxf(qlo.z * mn23.x, qlo.z * mx23.x),
+                                            fmaxf(qhi.z * mn23.x, qhi.z * mx23.x))
+                                    + fmaxf(fmaxf(qlo.w * mn23.y, qlo.w * mx23.y),
+                                            fmaxf(qhi.w * mn23.y, qhi.w * mx23.y));
+                        }
+                    }
+                }
+                float best = neg_inf;
+                #pragma unroll
+                for (int g = 0; g < 8; g++) {
+                    if (g < group) {
+                        float s = acc[g];
+                        #pragma unroll
+                        for (int offset = 8; offset > 0; offset >>= 1)
+                            s += __shfl_xor_sync(half_mask, s, offset);
+                        best = fmaxf(best, s);
+                    }
+                }
+                if (sub_lane == 0)
+                    s_val[b - 1] = isfinite(best) ? best : neg_inf;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Exact early-exit parallel rank selection + 1024-bit bitmask ascending compaction (2 barriers!).
+    for (int i = tid; i < mid_count; i += 256) {
+        float my_val = s_val[i];
+        int rank = 0;
+        int j = 0;
+        for (; j + 3 < mid_count; j += 4) {
+            float4 v4 = *(const float4 *)&s_val[j];
+            rank += (int)((v4.x > my_val) || (v4.x == my_val && (j + 0) > i));
+            rank += (int)((v4.y > my_val) || (v4.y == my_val && (j + 1) > i));
+            rank += (int)((v4.z > my_val) || (v4.z == my_val && (j + 2) > i));
+            rank += (int)((v4.w > my_val) || (v4.w == my_val && (j + 3) > i));
+            if (rank >= k_mid) break;
+        }
+        if (rank < k_mid) {
+            for (; j < mid_count; j++) {
+                float vj = s_val[j];
+                if ((vj > my_val) || (vj == my_val && j > i)) {
+                    rank++;
+                    if (rank >= k_mid) break;
+                }
+            }
+        }
+        if (rank < k_mid)
+            atomicOr(&sel_mask[i >> 5], 1u << (i & 31));
+    }
+    __syncthreads();
+
+    if (tid == 0) out_pages[0] = 0;
+    if (tid < 32) {
+        unsigned int word = sel_mask[tid];
+        int cnt = __popc(word);
+        int prefix = cnt;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            int n = __shfl_up_sync(0xffffffffu, prefix, off);
+            if (tid >= off) prefix += n;
+        }
+        int out_pos = 1 + (prefix - cnt);
+        while (word != 0u) {
+            int bit = __ffs(word) - 1;
+            out_pages[out_pos++] = 1 + (tid << 5) + bit;
+            word &= word - 1u;
+        }
+    }
+    int local_start = total_pages - local_pages;
+    for (int l = tid; l < local_pages; l += 256)
+        out_pages[1 + k_mid + l] = local_start + l;
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+quest_select_pages(const float *q, const unsigned short *k_bounds, int *selected_pages, int dim,
+                   int heads, int kv_heads, int tree_len, int count, int budget_tokens) {
+    quest_select_pages_impl(q, k_bounds, selected_pages, dim, heads, kv_heads, tree_len, count,
+                            budget_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+quest_select_pages_decode(const float *q, const unsigned short *k_bounds, int *selected_pages,
+                          int dim, int heads, int kv_heads, const int *control,
+                          int budget_tokens) {
+    quest_select_pages_impl(q, k_bounds, selected_pages, dim, heads, kv_heads, 1, control[1] + 1,
+                            budget_tokens);
+}
+
+// Fused boundary-update + GQA page selection for CUDA-Graphed single-token decode:
+// eliminates 32 separate boundary-check kernel launches per decode token!
+extern "C" __global__ void __launch_bounds__(256)
+quest_update_and_select_pages_decode(const float *q, const float *keys, unsigned short *k_bounds,
+                                     int *selected_pages, int dim, int heads, int kv_heads,
+                                     const int *control, int budget_tokens) {
+    int pos = control[1];
+    if (((pos + 1) & 63) == 0) {
+        quest_build_page_one_impl<8>(keys, k_bounds, dim, kv_heads, pos >> 6, (int)blockIdx.x);
+        __syncthreads();
+    }
+    quest_select_pages_impl(q, k_bounds, selected_pages, dim, heads, kv_heads, 1, pos + 1,
+                            budget_tokens);
+}
+
+#ifdef CUDA_KV_F16
+extern "C" __global__ void __launch_bounds__(256)
+quest_update_and_select_pages_decode_f16(const float *q, const kv_f16 *keys,
+                                         unsigned short *k_bounds, int *selected_pages, int dim,
+                                         int heads, int kv_heads, const int *control,
+                                         int budget_tokens) {
+    int pos = control[1];
+    if (((pos + 1) & 63) == 0) {
+        quest_build_page_one_impl<8>(keys, k_bounds, dim, kv_heads, pos >> 6, (int)blockIdx.x);
+        __syncthreads();
+    }
+    quest_select_pages_impl(q, k_bounds, selected_pages, dim, heads, kv_heads, 1, pos + 1,
+                            budget_tokens);
+}
+#endif
+
+#ifdef CUDA_KV_Q8
+extern "C" __global__ void __launch_bounds__(256)
+quest_update_and_select_pages_decode_q8(const float *q, const kv_q8 *keys,
+                                        unsigned short *k_bounds, int *selected_pages, int dim,
+                                        int heads, int kv_heads, const int *control,
+                                        int budget_tokens) {
+    int pos = control[1];
+    if (((pos + 1) & 63) == 0) {
+        quest_build_page_one_impl<8>(keys, k_bounds, dim, kv_heads, pos >> 6, (int)blockIdx.x);
+        __syncthreads();
+    }
+    quest_select_pages_impl(q, k_bounds, selected_pages, dim, heads, kv_heads, 1, pos + 1,
+                            budget_tokens);
+}
+#endif
+
+extern "C" __global__ void __launch_bounds__(256)
+quest_select_pages_tree_graph(const float *q, const unsigned short *k_bounds, int *selected_pages,
+                              int dim, int heads, int kv_heads, int tree_len, const int *control,
+                              int budget_tokens) {
+    quest_select_pages_impl(q, k_bounds, selected_pages, dim, heads, kv_heads, tree_len,
+                            control[1], budget_tokens);
+}
+
+// Multi-CTA Page Scorer (`grid = (kv_heads, splits=16, 1), block = 256` => 128 CTAs across all SMs!):
+// Eliminates single-SM GDDR7 latency bottleneck when `k_bounds` exceeds L2 cache at 32k-64k context.
+__device__ __forceinline__ void quest_score_pages_impl(
+    const float *q, const unsigned short *k_bounds, float *page_scores, int dim, int heads,
+    int kv_heads, int tree_len, int count, int budget_tokens) {
+    if (count <= 0) return;
+    int total_pages = (count + 63) >> 6;
+    int budget_pages = budget_tokens >> 6;
+    if (total_pages <= budget_pages) return;
+
+    int local_pages = min(8, max(2, budget_pages >> 2));
+    int mid_end = min(total_pages - local_pages, 1024);
+    int mid_count = mid_end - 1;
+    int split_idx = (int)blockIdx.y, num_splits = (int)gridDim.y;
+    int per_split = (mid_count + num_splits - 1) / num_splits;
+    int b_start = 1 + split_idx * per_split;
+    int b_stop = min(mid_end, b_start + per_split);
+    if (b_start >= b_stop) return;
+
+    int kv_head = (int)blockIdx.x, group = heads / kv_heads, tid = (int)threadIdx.x;
+    __shared__ __align__(16) float q_min_s[8][128];
+    __shared__ __align__(16) float q_max_s[8][128];
+
+    int q_elems = group * dim;
+    for (int i = tid; i < q_elems; i += 256) {
+        int g = i / dim, d = i % dim;
+        int head = kv_head * group + g;
+        if (tree_len <= 1) {
+            float v = q[(u64)head * dim + d];
+            q_min_s[g][d] = v;
+            q_max_s[g][d] = v;
+        } else {
+            float vlo = q[(u64)head * dim + d], vhi = vlo;
+            for (int tok = 1; tok < tree_len; tok++) {
+                float v = q[((u64)tok * heads + head) * dim + d];
+                vlo = fminf(vlo, v);
+                vhi = fmaxf(vhi, v);
+            }
+            q_min_s[g][d] = vlo;
+            q_max_s[g][d] = vhi;
+        }
+    }
+    __syncthreads();
+
+    const float neg_inf = -__int_as_float(0x7f800000);
+    float *head_scores = page_scores + (u64)kv_head * 1024;
+    int warp = tid >> 5, half_in_warp = (tid >> 4) & 1, sub_lane = tid & 15;
+    unsigned int half_mask = half_in_warp ? 0xffff0000u : 0x0000ffffu;
+
+    if (dim == 128 && tree_len <= 1) {
+        int d8 = 8 * sub_lane;
+        float4 q_lo[8], q_hi[8];
+        #pragma unroll
+        for (int g = 0; g < 8; g++) {
+            if (g < group) {
+                q_lo[g] = *(const float4 *)&q_min_s[g][d8];
+                q_hi[g] = *(const float4 *)&q_min_s[g][d8 + 4];
+            } else {
+                q_lo[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                q_hi[g] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+        for (int b_base = b_start + (warp << 1); b_base < b_stop; b_base += 16) {
+            int b = b_base + half_in_warp;
+            if (b < b_stop) {
+                const unsigned short *b_ptr = k_bounds + ((u64)b * kv_heads + kv_head) * 256;
+                uint4 mn4 = __ldg((const uint4 *)(b_ptr + d8));
+                uint4 mx4 = __ldg((const uint4 *)(b_ptr + 128 + d8));
+                float2 mn01 = kv_unpack2(mn4.x), mn23 = kv_unpack2(mn4.y);
+                float2 mn45 = kv_unpack2(mn4.z), mn67 = kv_unpack2(mn4.w);
+                float2 mx01 = kv_unpack2(mx4.x), mx23 = kv_unpack2(mx4.y);
+                float2 mx45 = kv_unpack2(mx4.z), mx67 = kv_unpack2(mx4.w);
+                float best = neg_inf;
+                #pragma unroll
+                for (int g = 0; g < 8; g++) {
+                    if (g < group) {
+                        float s = fmaxf(q_lo[g].x * mn01.x, q_lo[g].x * mx01.x)
+                                + fmaxf(q_lo[g].y * mn01.y, q_lo[g].y * mx01.y)
+                                + fmaxf(q_lo[g].z * mn23.x, q_lo[g].z * mx23.x)
+                                + fmaxf(q_lo[g].w * mn23.y, q_lo[g].w * mx23.y)
+                                + fmaxf(q_hi[g].x * mn45.x, q_hi[g].x * mx45.x)
+                                + fmaxf(q_hi[g].y * mn45.y, q_hi[g].y * mx45.y)
+                                + fmaxf(q_hi[g].z * mn67.x, q_hi[g].z * mx67.x)
+                                + fmaxf(q_hi[g].w * mn67.y, q_hi[g].w * mx67.y);
+                        #pragma unroll
+                        for (int offset = 8; offset > 0; offset >>= 1)
+                            s += __shfl_xor_sync(half_mask, s, offset);
+                        best = fmaxf(best, s);
+                    }
+                }
+                if (sub_lane == 0)
+                    head_scores[b - 1] = isfinite(best) ? best : neg_inf;
+            }
+        }
+    } else {
+        for (int b_base = b_start + (warp << 1); b_base < b_stop; b_base += 16) {
+            int b = b_base + half_in_warp;
+            if (b < b_stop) {
+                const unsigned short *b_ptr = k_bounds + ((u64)b * kv_heads + kv_head) * (2 * dim);
+                const unsigned short *b_min = b_ptr;
+                const unsigned short *b_max = b_ptr + dim;
+                float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                for (int d = 4 * sub_lane; d < dim; d += 64) {
+                    uint2 mn_bits = __ldg((const uint2 *)(b_min + d));
+                    uint2 mx_bits = __ldg((const uint2 *)(b_max + d));
+                    float2 mn01 = kv_unpack2(mn_bits.x), mn23 = kv_unpack2(mn_bits.y);
+                    float2 mx01 = kv_unpack2(mx_bits.x), mx23 = kv_unpack2(mx_bits.y);
+                    #pragma unroll
+                    for (int g = 0; g < 8; g++) {
+                        if (g < group) {
+                            float4 qlo = *(const float4 *)&q_min_s[g][d];
+                            float4 qhi = *(const float4 *)&q_max_s[g][d];
+                            acc[g] += fmaxf(fmaxf(qlo.x * mn01.x, qlo.x * mx01.x),
+                                            fmaxf(qhi.x * mn01.x, qhi.x * mx01.x))
+                                    + fmaxf(fmaxf(qlo.y * mn01.y, qlo.y * mx01.y),
+                                            fmaxf(qhi.y * mn01.y, qhi.y * mx01.y))
+                                    + fmaxf(fmaxf(qlo.z * mn23.x, qlo.z * mx23.x),
+                                            fmaxf(qhi.z * mn23.x, qhi.z * mx23.x))
+                                    + fmaxf(fmaxf(qlo.w * mn23.y, qlo.w * mx23.y),
+                                            fmaxf(qhi.w * mn23.y, qhi.w * mx23.y));
+                        }
+                    }
+                }
+                float best = neg_inf;
+                #pragma unroll
+                for (int g = 0; g < 8; g++) {
+                    if (g < group) {
+                        float s = acc[g];
+                        #pragma unroll
+                        for (int offset = 8; offset > 0; offset >>= 1)
+                            s += __shfl_xor_sync(half_mask, s, offset);
+                        best = fmaxf(best, s);
+                    }
+                }
+                if (sub_lane == 0)
+                    head_scores[b - 1] = isfinite(best) ? best : neg_inf;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void quest_topk_pages_impl(
+    const float *page_scores, int *selected_pages, int kv_heads, int count, int budget_tokens) {
+    if (count <= 0) return;
+    int kv_head = (int)blockIdx.x, tid = (int)threadIdx.x;
+    int total_pages = (count + 63) >> 6;
+    int budget_pages = budget_tokens >> 6;
+    int *out_pages = selected_pages + (u64)kv_head * budget_pages;
+
+    if (total_pages <= budget_pages) {
+        for (int p = tid; p < total_pages; p += 256)
+            out_pages[p] = p;
+        return;
+    }
+
+    int local_pages = min(8, max(2, budget_pages >> 2));
+    int mid_end = min(total_pages - local_pages, 1024);
+    int mid_count = mid_end - 1;
+    int k_mid = budget_pages - 1 - local_pages;
+
+    __shared__ __align__(16) float s_val[1024];
+    __shared__ unsigned int sel_mask[32];
+    if (tid < 32) sel_mask[tid] = 0u;
+    const float *head_scores = page_scores + (u64)kv_head * 1024;
+    for (int i = tid; i < mid_count; i += 256)
+        s_val[i] = head_scores[i];
+    __syncthreads();
+
+    for (int i = tid; i < mid_count; i += 256) {
+        float my_val = s_val[i];
+        int rank = 0;
+        int j = 0;
+        for (; j + 3 < mid_count; j += 4) {
+            float4 v4 = *(const float4 *)&s_val[j];
+            rank += (int)((v4.x > my_val) || (v4.x == my_val && (j + 0) > i));
+            rank += (int)((v4.y > my_val) || (v4.y == my_val && (j + 1) > i));
+            rank += (int)((v4.z > my_val) || (v4.z == my_val && (j + 2) > i));
+            rank += (int)((v4.w > my_val) || (v4.w == my_val && (j + 3) > i));
+            if (rank >= k_mid) break;
+        }
+        if (rank < k_mid) {
+            for (; j < mid_count; j++) {
+                float vj = s_val[j];
+                if ((vj > my_val) || (vj == my_val && j > i)) {
+                    rank++;
+                    if (rank >= k_mid) break;
+                }
+            }
+        }
+        if (rank < k_mid)
+            atomicOr(&sel_mask[i >> 5], 1u << (i & 31));
+    }
+    __syncthreads();
+
+    if (tid == 0) out_pages[0] = 0;
+    if (tid < 32) {
+        unsigned int word = sel_mask[tid];
+        int cnt = __popc(word);
+        int prefix = cnt;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            int n = __shfl_up_sync(0xffffffffu, prefix, off);
+            if (tid >= off) prefix += n;
+        }
+        int out_pos = 1 + (prefix - cnt);
+        while (word != 0u) {
+            int bit = __ffs(word) - 1;
+            out_pages[out_pos++] = 1 + (tid << 5) + bit;
+            word &= word - 1u;
+        }
+    }
+    int local_start = total_pages - local_pages;
+    for (int l = tid; l < local_pages; l += 256)
+        out_pages[1 + k_mid + l] = local_start + l;
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+quest_score_pages(const float *q, const unsigned short *k_bounds, float *page_scores, int dim,
+                  int heads, int kv_heads, int tree_len, int count, int budget_tokens) {
+    quest_score_pages_impl(q, k_bounds, page_scores, dim, heads, kv_heads, tree_len, count,
+                           budget_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+quest_score_pages_tree_graph(const float *q, const unsigned short *k_bounds, float *page_scores,
+                             int dim, int heads, int kv_heads, int tree_len, const int *control,
+                             int budget_tokens) {
+    quest_score_pages_impl(q, k_bounds, page_scores, dim, heads, kv_heads, tree_len, control[1],
+                           budget_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+quest_score_and_update_decode(const float *q, const float *keys, unsigned short *k_bounds,
+                              float *page_scores, int dim, int heads, int kv_heads,
+                              const int *control, int budget_tokens) {
+    int pos = control[1];
+    if (blockIdx.y == 0 && ((pos + 1) & 63) == 0) {
+        quest_build_page_one_impl<8>(keys, k_bounds, dim, kv_heads, pos >> 6, (int)blockIdx.x);
+        __syncthreads();
+    }
+    quest_score_pages_impl(q, k_bounds, page_scores, dim, heads, kv_heads, 1, pos + 1,
+                           budget_tokens);
+}
+
+#ifdef CUDA_KV_F16
+extern "C" __global__ void __launch_bounds__(256)
+quest_score_and_update_decode_f16(const float *q, const kv_f16 *keys, unsigned short *k_bounds,
+                                  float *page_scores, int dim, int heads, int kv_heads,
+                                  const int *control, int budget_tokens) {
+    int pos = control[1];
+    if (blockIdx.y == 0 && ((pos + 1) & 63) == 0) {
+        quest_build_page_one_impl<8>(keys, k_bounds, dim, kv_heads, pos >> 6, (int)blockIdx.x);
+        __syncthreads();
+    }
+    quest_score_pages_impl(q, k_bounds, page_scores, dim, heads, kv_heads, 1, pos + 1,
+                           budget_tokens);
+}
+#endif
+
+#ifdef CUDA_KV_Q8
+extern "C" __global__ void __launch_bounds__(256)
+quest_score_and_update_decode_q8(const float *q, const kv_q8 *keys, unsigned short *k_bounds,
+                                 float *page_scores, int dim, int heads, int kv_heads,
+                                 const int *control, int budget_tokens) {
+    int pos = control[1];
+    if (blockIdx.y == 0 && ((pos + 1) & 63) == 0) {
+        quest_build_page_one_impl<8>(keys, k_bounds, dim, kv_heads, pos >> 6, (int)blockIdx.x);
+        __syncthreads();
+    }
+    quest_score_pages_impl(q, k_bounds, page_scores, dim, heads, kv_heads, 1, pos + 1,
+                           budget_tokens);
+}
+#endif
+
+extern "C" __global__ void __launch_bounds__(256)
+quest_topk_pages(const float *page_scores, int *selected_pages, int kv_heads, int count,
+                 int budget_tokens) {
+    quest_topk_pages_impl(page_scores, selected_pages, kv_heads, count, budget_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+quest_topk_pages_decode(const float *page_scores, int *selected_pages, int kv_heads,
+                        const int *control, int budget_tokens) {
+    quest_topk_pages_impl(page_scores, selected_pages, kv_heads, control[1] + 1, budget_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+quest_topk_pages_tree_graph(const float *page_scores, int *selected_pages, int kv_heads,
+                            const int *control, int budget_tokens) {
+    quest_topk_pages_impl(page_scores, selected_pages, kv_heads, control[1], budget_tokens);
+}
+
+extern "C" __global__ void attention_split_group_sparse(
+    const float *q, const float *keys, const float *values, float *partial,
+    const int *selected_pages, int dim, int heads, int kv_heads, int count, int budget_tokens) {
+    attention_split_group_impl(q, keys, values, partial, dim, heads, kv_heads, count,
+                               selected_pages, budget_tokens);
+}
+
+extern "C" __global__ void attention_split_group_sparse_decode(
+    const float *q, const float *keys, const float *values, float *partial,
+    const int *selected_pages, int dim, int heads, int kv_heads, const int *control,
+    int budget_tokens) {
+    attention_split_group_impl(q, keys, values, partial, dim, heads, kv_heads, control[1] + 1,
+                               selected_pages, budget_tokens);
+}
+
+extern "C" __global__ void attention_combine_group_sparse(
+    const float *partial, float *output, int dim, int chunks, int count, int budget_tokens) {
+    attention_combine_wide_impl(partial, output, dim, chunks,
+                                quest_effective_count(count, budget_tokens),
+                                ATTENTION_GROUP_GRANULE);
+}
+
+extern "C" __global__ void attention_combine_group_sparse_decode(
+    const float *partial, float *output, int dim, int chunks, const int *control,
+    int budget_tokens) {
+    attention_combine_wide_impl(partial, output, dim, chunks,
+                                quest_effective_count(control[1] + 1, budget_tokens),
+                                ATTENTION_GROUP_GRANULE);
+}
+
+#ifdef CUDA_KV_F16
+extern "C" __global__ void attention_split_group_sparse_f16(
+    const float *q, const kv_f16 *keys, const kv_f16 *values, float *partial,
+    const int *selected_pages, int dim, int heads, int kv_heads, int count, int budget_tokens) {
+    attention_split_group_impl(q, keys, values, partial, dim, heads, kv_heads, count,
+                               selected_pages, budget_tokens);
+}
+
+extern "C" __global__ void attention_split_group_sparse_decode_f16(
+    const float *q, const kv_f16 *keys, const kv_f16 *values, float *partial,
+    const int *selected_pages, int dim, int heads, int kv_heads, const int *control,
+    int budget_tokens) {
+    attention_split_group_impl(q, keys, values, partial, dim, heads, kv_heads, control[1] + 1,
+                               selected_pages, budget_tokens);
+}
+#endif
+
+#ifdef CUDA_KV_Q8
+extern "C" __global__ void attention_split_group_sparse_q8(
+    const float *q, const kv_q8 *keys, const kv_q8 *values, float *partial,
+    const int *selected_pages, int dim, int heads, int kv_heads, int count, int budget_tokens) {
+    attention_split_group_impl(q, keys, values, partial, dim, heads, kv_heads, count,
+                               selected_pages, budget_tokens);
+}
+
+extern "C" __global__ void attention_split_group_sparse_decode_q8(
+    const float *q, const kv_q8 *keys, const kv_q8 *values, float *partial,
+    const int *selected_pages, int dim, int heads, int kv_heads, const int *control,
+    int budget_tokens) {
+    attention_split_group_impl(q, keys, values, partial, dim, heads, kv_heads, control[1] + 1,
+                               selected_pages, budget_tokens);
+}
+#endif
 
 // Stage 1 (SIMT SMEM-tiled fallback for F32 KV and dim != 128, dim % 4 == 0, dim <= 128):
 // Streams [0 .. prefix_len) K and V ONCE per (kv_head, split) tile into bank-conflict-free
@@ -1699,7 +2488,8 @@ __device__ __forceinline__ int attention_row_chunk(int count, int chunks) {
 template<typename KV>
 __device__ __forceinline__ void attention_tree_prefix_shared_impl(
     const float *q, const KV *keys, const KV *values, float *partial, int dim,
-    int heads, int kv_heads, int tree_len, int prefix_len) {
+    int heads, int kv_heads, int tree_len, int prefix_len,
+    const int *selected_pages = nullptr, int budget_tokens = 0) {
     if (prefix_len <= 0) return;
     constexpr int TILE_STRIDE = 132;
     __shared__ __align__(16) float smem_kv[ATTENTION_ROW_BATCH * TILE_STRIDE];
@@ -1710,9 +2500,15 @@ __device__ __forceinline__ void attention_tree_prefix_shared_impl(
     int total_rows = tree_len * group;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int chunks = gridDim.y, index = blockIdx.y;
-    int chunk = attention_row_chunk(prefix_len, chunks);
-    int begin = index * chunk, end = min(prefix_len, begin + chunk);
+    int eff_prefix = (selected_pages != nullptr)
+        ? quest_effective_count(prefix_len, budget_tokens)
+        : prefix_len;
+    int chunk = attention_row_chunk(eff_prefix, chunks);
+    int begin = index * chunk, end = min(eff_prefix, begin + chunk);
     if (begin >= end) return;
+    const int *head_pages = (selected_pages != nullptr)
+        ? (selected_pages + (u64)kv_head * (budget_tokens >> 6))
+        : nullptr;
 
     int cta_row_base = (int)blockIdx.z * 16;
     int warp_row_base = warp * 4;
@@ -1737,8 +2533,11 @@ __device__ __forceinline__ void attention_tree_prefix_shared_impl(
     float inv_sqrt_d = rsqrtf((float)dim);
     bool active_dim = (4 * lane < dim);
 
-    for (int base = begin; base < end; base += ATTENTION_ROW_BATCH) {
-        int n = min(ATTENTION_ROW_BATCH, end - base);
+    for (int v_base = begin; v_base < end; v_base += ATTENTION_ROW_BATCH) {
+        int n = min(ATTENTION_ROW_BATCH, end - v_base);
+        int base = (head_pages != nullptr)
+            ? (head_pages[v_base >> 6] * 64 + (v_base & 32))
+            : v_base;
         __syncthreads();
         for (int i = tid; i < ATTENTION_ROW_BATCH * dim4; i += 128) {
             int key = i / dim4, c = i % dim4;
@@ -1882,6 +2681,66 @@ attention_tree_prefix_shared_graph_q8(const float *q, const kv_q8 *keys, const k
 }
 #endif
 
+extern "C" __global__ void __launch_bounds__(128)
+attention_tree_prefix_shared_sparse(const float *q, const float *keys, const float *values,
+                                    float *partial, const int *selected_pages, int dim, int heads,
+                                    int kv_heads, int tree_len, int prefix_len,
+                                    int budget_tokens) {
+    attention_tree_prefix_shared_impl(q, keys, values, partial, dim, heads, kv_heads, tree_len,
+                                      prefix_len, selected_pages, budget_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+attention_tree_prefix_shared_sparse_graph(const float *q, const float *keys, const float *values,
+                                          float *partial, const int *selected_pages, int dim,
+                                          int heads, int kv_heads, int tree_len,
+                                          const int *control, int budget_tokens) {
+    attention_tree_prefix_shared_impl(q, keys, values, partial, dim, heads, kv_heads, tree_len,
+                                      control[1], selected_pages, budget_tokens);
+}
+
+#ifdef CUDA_KV_F16
+extern "C" __global__ void __launch_bounds__(128)
+attention_tree_prefix_shared_sparse_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
+                                        float *partial, const int *selected_pages, int dim,
+                                        int heads, int kv_heads, int tree_len, int prefix_len,
+                                        int budget_tokens) {
+    attention_tree_prefix_shared_impl(q, keys, values, partial, dim, heads, kv_heads, tree_len,
+                                      prefix_len, selected_pages, budget_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+attention_tree_prefix_shared_sparse_graph_f16(const float *q, const kv_f16 *keys,
+                                              const kv_f16 *values, float *partial,
+                                              const int *selected_pages, int dim, int heads,
+                                              int kv_heads, int tree_len, const int *control,
+                                              int budget_tokens) {
+    attention_tree_prefix_shared_impl(q, keys, values, partial, dim, heads, kv_heads, tree_len,
+                                      control[1], selected_pages, budget_tokens);
+}
+#endif
+
+#ifdef CUDA_KV_Q8
+extern "C" __global__ void __launch_bounds__(128)
+attention_tree_prefix_shared_sparse_q8(const float *q, const kv_q8 *keys, const kv_q8 *values,
+                                       float *partial, const int *selected_pages, int dim,
+                                       int heads, int kv_heads, int tree_len, int prefix_len,
+                                       int budget_tokens) {
+    attention_tree_prefix_shared_impl(q, keys, values, partial, dim, heads, kv_heads, tree_len,
+                                      prefix_len, selected_pages, budget_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+attention_tree_prefix_shared_sparse_graph_q8(const float *q, const kv_q8 *keys,
+                                             const kv_q8 *values, float *partial,
+                                             const int *selected_pages, int dim, int heads,
+                                             int kv_heads, int tree_len, const int *control,
+                                             int budget_tokens) {
+    attention_tree_prefix_shared_impl(q, keys, values, partial, dim, heads, kv_heads, tree_len,
+                                      control[1], selected_pages, budget_tokens);
+}
+#endif
+
 // Stage 2: Exact online-softmax reduction of Stage 1 shared-prefix splits (0 .. prefix_len)
 // combined with the <= 64 masked tree/chain suffix keys [prefix_len .. prefix_len + tree_len).
 // When tree_mask == nullptr, uses causal chain mask (j <= tok).
@@ -1890,7 +2749,7 @@ template<typename KV>
 __device__ __forceinline__ void attention_tree_combine_impl(
     const float *q, const KV *keys, const KV *values, const float *partial, float *output,
     int dim, int heads, int kv_heads, int chunks, int prefix_len, int tree_len,
-    const unsigned long long *tree_mask) {
+    const unsigned long long *tree_mask, int budget_tokens = 0) {
     __shared__ float split_weights[256];
     __shared__ float suffix_scores[64];
     __shared__ float suffix_weights[64];
@@ -1900,8 +2759,11 @@ __device__ __forceinline__ void attention_tree_combine_impl(
     int head = blockIdx.x, tok = blockIdx.y;
     int kv_head = head / (heads / kv_heads);
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    int chunk = (prefix_len > 0) ? attention_row_chunk(prefix_len, chunks) : ATTENTION_ROW_BATCH;
-    int active = (prefix_len > 0) ? ((prefix_len + chunk - 1) / chunk) : 0;
+    int eff_prefix = (budget_tokens > 0)
+        ? quest_effective_count(prefix_len, budget_tokens)
+        : prefix_len;
+    int chunk = (eff_prefix > 0) ? attention_row_chunk(eff_prefix, chunks) : ATTENTION_ROW_BATCH;
+    int active = (eff_prefix > 0) ? ((eff_prefix + chunk - 1) / chunk) : 0;
 
     unsigned long long mask = (tree_mask != nullptr) ? tree_mask[tok] : 0ULL;
     bool active_dim = (4 * lane < dim);
@@ -2048,6 +2910,64 @@ attention_tree_combine_graph_q8(const float *q, const kv_q8 *keys, const kv_q8 *
                                 control[1], tree_len, tree_mask);
 }
 #endif
+
+extern "C" __global__ void __launch_bounds__(256)
+attention_tree_combine_sparse(const float *q, const float *keys, const float *values,
+                              const float *partial, float *output, int dim, int heads,
+                              int kv_heads, int chunks, int prefix_len, int tree_len,
+                              const unsigned long long *tree_mask, int budget_tokens) {
+    attention_tree_combine_impl(q, keys, values, partial, output, dim, heads, kv_heads, chunks,
+                                prefix_len, tree_len, tree_mask, budget_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+attention_tree_combine_sparse_graph(const float *q, const float *keys, const float *values,
+                                    const float *partial, float *output, int dim, int heads,
+                                    int kv_heads, int chunks, const int *control, int tree_len,
+                                    const unsigned long long *tree_mask, int budget_tokens) {
+    attention_tree_combine_impl(q, keys, values, partial, output, dim, heads, kv_heads, chunks,
+                                control[1], tree_len, tree_mask, budget_tokens);
+}
+
+#ifdef CUDA_KV_F16
+extern "C" __global__ void __launch_bounds__(256)
+attention_tree_combine_sparse_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
+                                  const float *partial, float *output, int dim, int heads,
+                                  int kv_heads, int chunks, int prefix_len, int tree_len,
+                                  const unsigned long long *tree_mask, int budget_tokens) {
+    attention_tree_combine_impl(q, keys, values, partial, output, dim, heads, kv_heads, chunks,
+                                prefix_len, tree_len, tree_mask, budget_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+attention_tree_combine_sparse_graph_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
+                                        const float *partial, float *output, int dim, int heads,
+                                        int kv_heads, int chunks, const int *control, int tree_len,
+                                        const unsigned long long *tree_mask, int budget_tokens) {
+    attention_tree_combine_impl(q, keys, values, partial, output, dim, heads, kv_heads, chunks,
+                                control[1], tree_len, tree_mask, budget_tokens);
+}
+#endif
+
+#ifdef CUDA_KV_Q8
+extern "C" __global__ void __launch_bounds__(256)
+attention_tree_combine_sparse_q8(const float *q, const kv_q8 *keys, const kv_q8 *values,
+                                 const float *partial, float *output, int dim, int heads,
+                                 int kv_heads, int chunks, int prefix_len, int tree_len,
+                                 const unsigned long long *tree_mask, int budget_tokens) {
+    attention_tree_combine_impl(q, keys, values, partial, output, dim, heads, kv_heads, chunks,
+                                prefix_len, tree_len, tree_mask, budget_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+attention_tree_combine_sparse_graph_q8(const float *q, const kv_q8 *keys, const kv_q8 *values,
+                                       const float *partial, float *output, int dim, int heads,
+                                       int kv_heads, int chunks, const int *control, int tree_len,
+                                       const unsigned long long *tree_mask, int budget_tokens) {
+    attention_tree_combine_impl(q, keys, values, partial, output, dim, heads, kv_heads, chunks,
+                                control[1], tree_len, tree_mask, budget_tokens);
+}
+#endif
 #endif
 
 #if defined(CUDA_PACKED_DECODE) && (defined(CUDA_KV_F16) || defined(CUDA_KV_Q8))
@@ -2114,5 +3034,19 @@ extern "C" __global__ void __launch_bounds__(1024)
 attention_combine_rows_decode(const float *partial, float *output, int dim, int chunks,
                               const int *control) {
     attention_combine_rows_impl(partial, output, chunks, control[1] + 1);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+attention_combine_rows_sparse(const float *partial, float *output, int dim, int chunks, int count,
+                              int budget_tokens) {
+    attention_combine_rows_impl(partial, output, chunks,
+                                quest_effective_count(count, budget_tokens));
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+attention_combine_rows_sparse_decode(const float *partial, float *output, int dim, int chunks,
+                                     const int *control, int budget_tokens) {
+    attention_combine_rows_impl(partial, output, chunks,
+                                quest_effective_count(control[1] + 1, budget_tokens));
 }
 #endif

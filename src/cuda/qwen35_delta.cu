@@ -2023,4 +2023,90 @@ extern "C" __global__ void qwen35_delta_step(const float *qkv, const float *deca
             }
         }
     }
+
+    // Qwen3.5 MoE softmax router: computes full softmax over `n_expert`, deterministic top-k
+    // (ties broken toward smaller expert ID), normalizes selected weights by max(sum, 6.103515625e-5),
+    // and multiplies by `w_scale`.
+    // Grid: (tokens, 1, 1), Block: 32
+    extern "C" __global__ void __launch_bounds__(32)
+    qwen35_moe_router_topk_softmax(const float *logits, int *selected_ids, float *selected_weights,
+                                   int n_expert, int k_used, float w_scale) {
+        if (threadIdx.x != 0) return;
+        const float *row = logits + (u64)blockIdx.x * n_expert;
+        int *out_ids = selected_ids + (u64)blockIdx.x * k_used;
+        float *out_w = selected_weights + (u64)blockIdx.x * k_used;
+
+        float max_l = -1e38f;
+        for (int e = 0; e < n_expert; ++e) {
+            if (row[e] > max_l) max_l = row[e];
+        }
+        float sum_all = 0.0f;
+        for (int e = 0; e < n_expert; ++e) {
+            sum_all += expf(row[e] - max_l);
+        }
+        float inv_all = 1.0f / sum_all;
+
+        float sum_sel = 0.0f;
+        for (int k = 0; k < k_used; ++k) {
+            int best_id = -1;
+            float best_p = -1.0f;
+            for (int e = 0; e < n_expert; ++e) {
+                bool seen = false;
+                for (int prev = 0; prev < k; ++prev) {
+                    if (out_ids[prev] == e) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (seen) continue;
+                float p = expf(row[e] - max_l) * inv_all;
+                if (best_id < 0 || p > best_p) {
+                    best_p = p;
+                    best_id = e;
+                }
+            }
+            out_ids[k] = best_id;
+            out_w[k] = best_p;
+            sum_sel += best_p;
+        }
+
+        float norm_scale = w_scale / fmaxf(sum_sel, 6.103515625e-5f);
+        for (int k = 0; k < k_used; ++k) {
+            out_w[k] *= norm_scale;
+        }
+    }
+
+    // Fused gate_up SwiGLU for `FusedGateUp` [2 * n_ff_exp] per expert slot.
+    // Grid: ((n_ff_exp + 255) / 256, k_used, 1), Block: 256
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_fused_swiglu(const float *gate_up, float *acts, int n_ff_exp, int k_used) {
+        int i = blockIdx.x * 256 + threadIdx.x;
+        int slot = blockIdx.y;
+        if (i < n_ff_exp && slot < k_used) {
+            const float *src = gate_up + (u64)slot * (2 * n_ff_exp);
+            float g = src[i];
+            float u = src[n_ff_exp + i];
+            acts[(u64)slot * n_ff_exp + i] = (g / (1.0f + expf(-g))) * u;
+        }
+    }
+
+    // Combines `k_used` routed expert outputs `[k_used, width]` with optional sigmoid-gated
+    // shared expert output `[width]` into `out[width]`.
+    // Grid: ((width + 255) / 256, 1, 1), Block: 256
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_moe_combine_shexp(const float *downs, const float *selected_weights,
+                             const float *shexp_out, const float *shexp_gate_logit,
+                             int has_shexp, float *out, int width, int k_used) {
+        int d = blockIdx.x * 256 + threadIdx.x;
+        if (d >= width) return;
+        float acc = 0.0f;
+        for (int slot = 0; slot < k_used; ++slot) {
+            acc += selected_weights[slot] * downs[(u64)slot * width + d];
+        }
+        if (has_shexp) {
+            float sg = 1.0f / (1.0f + expf(-shexp_gate_logit[0]));
+            acc += sg * shexp_out[d];
+        }
+        out[d] = acc;
+    }
 #endif

@@ -1052,6 +1052,7 @@ mod gemma4_device;
 mod hypersphere_resolvent_device;
 mod lfm3_device;
 mod qwen35_device;
+mod wave3_device;
 #[cfg(test)]
 mod residual;
 #[cfg(test)]
@@ -1180,10 +1181,17 @@ pub fn open_backend(
         Some(crate::gguf::Value::Text(arch)) if arch == "lfm3" => {
             return lfm3_device::open(path, config, options);
         }
-        Some(crate::gguf::Value::Text(arch)) if arch == "qwen35" => {
+        Some(crate::gguf::Value::Text(arch))
+            if matches!(arch.as_str(), "muse-glimmer" | "ricursive" | "flint") =>
+        {
+            return wave3_device::open(path, config, options);
+        }
+        Some(crate::gguf::Value::Text(arch))
+            if matches!(arch.as_str(), "qwen35" | "qwen35moe") =>
+        {
             if options.sparse_kv_tokens.is_some() {
                 return Err(invalid(
-                    "--sparse-kv is not supported for hybrid qwen35 models",
+                    "--sparse-kv is not supported for hybrid qwen35/qwen35moe models",
                 ));
             }
             return qwen35_device::open(path, config, options);
@@ -1217,7 +1225,14 @@ pub fn open_slot_backend(
         Some(crate::gguf::Value::Text(arch)) if arch == "lfm3" => {
             return lfm3_device::open_slots(path, config, options);
         }
-        Some(crate::gguf::Value::Text(arch)) if arch == "qwen35" => {
+        Some(crate::gguf::Value::Text(arch))
+            if matches!(arch.as_str(), "muse-glimmer" | "ricursive" | "flint") =>
+        {
+            return wave3_device::open_slots(path, config, options);
+        }
+        Some(crate::gguf::Value::Text(arch))
+            if matches!(arch.as_str(), "qwen35" | "qwen35moe") =>
+        {
             return Err(invalid(
                 "--parallel above 1 is not supported for this model",
             ));

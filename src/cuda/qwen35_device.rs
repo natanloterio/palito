@@ -3,7 +3,9 @@ use crate::cuda::{
     CudaStream, DeviceTensor, HashMap, KvCacheType, LaunchConfig, PushKernelArg, cache, failure,
     matvec_grid, result, sys,
 };
-use crate::reference::qwen35::{Attention, HadamardSpec, Qwen35, Qwen35Params};
+use crate::reference::qwen35::{
+    Attention, HadamardSpec, LayerFfn, Qwen35, Qwen35MoeExperts, Qwen35Params,
+};
 use crate::reference::state::{State, greedy};
 use crate::{
     Config, GenerationMode, Result,
@@ -54,16 +56,42 @@ enum DeviceAttention {
     },
 }
 
+enum DeviceMoeExperts {
+    FusedGateUp(DeviceTensor),
+    Split { gate: DeviceTensor, up: DeviceTensor },
+}
+
+struct DeviceSharedExpert {
+    gate_inp: DeviceTensor,
+    gate: DeviceTensor,
+    up: DeviceTensor,
+    down: DeviceTensor,
+}
+
+struct DeviceMoe {
+    router: DeviceTensor,
+    experts: DeviceMoeExperts,
+    down_exps: DeviceTensor,
+    shared: Option<DeviceSharedExpert>,
+}
+
+enum DeviceFfn {
+    Dense {
+        gate: DeviceTensor,
+        up: DeviceTensor,
+        down: DeviceTensor,
+        gate_rot: bool,
+        up_rot: bool,
+        down_rot: bool,
+    },
+    Moe(DeviceMoe),
+}
+
 struct DeviceLayer {
     attention: DeviceAttention,
     input_norm: DeviceTensor,
     ffn_norm: DeviceTensor,
-    gate: DeviceTensor,
-    up: DeviceTensor,
-    down: DeviceTensor,
-    gate_rot: bool,
-    up_rot: bool,
-    down_rot: bool,
+    ffn: DeviceFfn,
 }
 
 struct DeviceHadamard {
@@ -154,6 +182,15 @@ struct Work {
     wy_w: CudaSlice<f32>,
     wy_a: CudaSlice<f32>,
     wy_g: CudaSlice<f32>,
+    router_logits: CudaSlice<f32>,
+    selected_ids: CudaSlice<i32>,
+    selected_weights: CudaSlice<f32>,
+    moe_gate_up: CudaSlice<f32>,
+    moe_acts: CudaSlice<f32>,
+    moe_downs: CudaSlice<f32>,
+    shexp_gate: CudaSlice<f32>,
+    shexp_out: CudaSlice<f32>,
+    dummy_f32: CudaSlice<f32>,
     logits: CudaSlice<f32>,
     ids: CudaSlice<i32>,
     argmax_scores: CudaSlice<f32>,
@@ -188,6 +225,12 @@ fn workspace_floats(
     } else {
         1
     };
+    let moe_elems = if p.n_expert > 0 {
+        capacity * (p.n_expert + 2 * p.n_expert_used + 1 + p.width)
+            + p.n_expert_used * (3 * p.n_ff_exp + p.width)
+    } else {
+        8
+    };
     let max_splits = 65536usize.div_ceil(16).max(ATTN_SPLIT_CHUNKS);
     let partials_splits = if p.head_dim <= 256 && 256 % p.head_dim == 0 {
         ATTN_SPLIT_CHUNKS
@@ -202,6 +245,7 @@ fn workspace_floats(
             + 2 * p.kv_heads * p.head_dim
             + 2 * p.v_heads)
         + hdmd_elems
+        + moe_elems
         + p.heads * partials_splits * (p.head_dim + 2)
         + wy_elems
         + vocab
@@ -366,6 +410,9 @@ pub(in crate::cuda) fn open(
         "qwen35_delta_norm_gate_gqa",
         "qwen35_gate_gqa",
         "qwen35_hadamard",
+        "qwen35_moe_router_topk_softmax",
+        "qwen35_fused_swiglu",
+        "qwen35_moe_combine_shexp",
         "qwen35_argmax_stage1",
         "qwen35_argmax_stage2",
     ] {
@@ -426,16 +473,54 @@ pub(in crate::cuda) fn open(
                 }
             }
         };
+        let ffn = match layer.ffn {
+            LayerFfn::Dense {
+                gate,
+                up,
+                down,
+                gate_rot,
+                up_rot,
+                down_rot,
+            } => DeviceFfn::Dense {
+                gate: upload(gate)?,
+                up: upload(up)?,
+                down: upload(down)?,
+                gate_rot,
+                up_rot,
+                down_rot,
+            },
+            LayerFfn::Moe(m) => {
+                let experts = match m.experts {
+                    Qwen35MoeExperts::FusedGateUp(gu) => {
+                        DeviceMoeExperts::FusedGateUp(upload(gu)?)
+                    }
+                    Qwen35MoeExperts::Split { gate, up } => DeviceMoeExperts::Split {
+                        gate: upload(gate)?,
+                        up: upload(up)?,
+                    },
+                };
+                let shared = match m.shared {
+                    Some(sh) => Some(DeviceSharedExpert {
+                        gate_inp: upload(sh.gate_inp)?,
+                        gate: upload(sh.gate)?,
+                        up: upload(sh.up)?,
+                        down: upload(sh.down)?,
+                    }),
+                    None => None,
+                };
+                DeviceFfn::Moe(DeviceMoe {
+                    router: upload(m.router)?,
+                    experts,
+                    down_exps: upload(m.down_exps)?,
+                    shared,
+                })
+            }
+        };
         layers.push(DeviceLayer {
             attention,
             input_norm: upload(layer.input_norm)?,
             ffn_norm: upload(layer.ffn_norm)?,
-            gate: upload(layer.gate)?,
-            up: upload(layer.up)?,
-            down: upload(layer.down)?,
-            gate_rot: layer.gate_rot,
-            up_rot: layer.up_rot,
-            down_rot: layer.down_rot,
+            ffn,
         });
     }
 
@@ -453,6 +538,7 @@ pub(in crate::cuda) fn open(
     } else {
         context.div_ceil(16).max(ATTN_SPLIT_CHUNKS)
     };
+    let has_moe = p.n_expert > 0;
     let work = Work {
         x: alloc(capacity * p.width)?,
         normalized: alloc(capacity * p.width)?,
@@ -493,6 +579,37 @@ pub(in crate::cuda) fn open(
         } else {
             1
         })?,
+        router_logits: alloc(if has_moe { capacity * p.n_expert } else { 1 })?,
+        selected_ids: stream
+            .alloc_zeros(if has_moe {
+                capacity * p.n_expert_used
+            } else {
+                1
+            })
+            .map_err(failure)?,
+        selected_weights: alloc(if has_moe {
+            capacity * p.n_expert_used
+        } else {
+            1
+        })?,
+        moe_gate_up: alloc(if has_moe {
+            p.n_expert_used * 2 * p.n_ff_exp
+        } else {
+            1
+        })?,
+        moe_acts: alloc(if has_moe {
+            p.n_expert_used * p.n_ff_exp
+        } else {
+            1
+        })?,
+        moe_downs: alloc(if has_moe {
+            p.n_expert_used * p.width
+        } else {
+            1
+        })?,
+        shexp_gate: alloc(if has_moe { capacity } else { 1 })?,
+        shexp_out: alloc(if has_moe { capacity * p.width } else { 1 })?,
+        dummy_f32: alloc(1)?,
         logits: alloc(vocab)?,
         ids: stream.alloc_zeros(capacity).map_err(failure)?,
         argmax_scores: alloc(ARGMAX_BLOCKS)?,
@@ -1346,71 +1463,306 @@ impl Hybrid {
                 &self.epsilon
             );
 
-            let gate_rot = self.layers[idx].gate_rot;
-            let up_rot = self.layers[idx].up_rot;
-            let down_rot = self.layers[idx].down_rot;
-            if gate_rot || up_rot {
-                hadamard_fwd!(self, normalized, p.width, 1, (0, 0, 0));
-            }
-            let gate_t = &self.layers[idx].gate;
-            let up_t = &self.layers[idx].up;
-            if self.fast_profile
-                && gate_rot == up_rot
-                && gate_t.width == up_t.width
-                && gate_t.rows == up_t.rows
-                && gate_t.width % 256 == 0
-                && matches!(gate_t.kind, 8 | 12 | 13 | 14 | 42)
-                && matches!(up_t.kind, 8 | 12 | 13 | 14 | 42)
-            {
-                let x_in = if gate_rot {
-                    &self.work.hadamard
-                } else {
-                    &self.work.normalized
-                };
-                launch!(
-                    self,
-                    "matvec_packed_gate_up_rows",
-                    matvec_grid(self.matmul, gate_t.kind, gate_t.rows, 1, gate_t.width),
-                    &gate_t.bytes,
-                    &gate_t.kind,
-                    &up_t.bytes,
-                    &up_t.kind,
-                    x_in,
-                    &mut self.work.gate,
-                    &gate_t.width,
-                    &gate_t.rows,
-                    &self.work.ids,
-                    &0i32
-                );
-            } else {
-                if gate_rot {
-                    project_vec!(self, gate_t, hadamard, gate);
-                } else {
-                    project_vec!(self, gate_t, normalized, gate);
-                }
-                if up_rot {
-                    project_vec!(self, up_t, hadamard, up);
-                } else {
-                    project_vec!(self, up_t, normalized, up);
-                }
-                let hidden_elements = gate_t.rows;
-                launch!(
-                    self,
-                    "swiglu",
-                    vector(hidden_elements),
-                    &mut self.work.gate,
-                    &self.work.up,
-                    &hidden_elements
-                );
-            }
+            match &self.layers[idx].ffn {
+                DeviceFfn::Dense {
+                    gate: gate_t,
+                    up: up_t,
+                    down: down_t,
+                    gate_rot,
+                    up_rot,
+                    down_rot,
+                } => {
+                    let gate_rot = *gate_rot;
+                    let up_rot = *up_rot;
+                    let down_rot = *down_rot;
+                    if gate_rot || up_rot {
+                        hadamard_fwd!(self, normalized, p.width, 1, (0, 0, 0));
+                    }
+                    if self.fast_profile
+                        && gate_rot == up_rot
+                        && gate_t.width == up_t.width
+                        && gate_t.rows == up_t.rows
+                        && gate_t.width % 256 == 0
+                        && matches!(gate_t.kind, 8 | 12 | 13 | 14 | 42)
+                        && matches!(up_t.kind, 8 | 12 | 13 | 14 | 42)
+                    {
+                        let x_in = if gate_rot {
+                            &self.work.hadamard
+                        } else {
+                            &self.work.normalized
+                        };
+                        launch!(
+                            self,
+                            "matvec_packed_gate_up_rows",
+                            matvec_grid(self.matmul, gate_t.kind, gate_t.rows, 1, gate_t.width),
+                            &gate_t.bytes,
+                            &gate_t.kind,
+                            &up_t.bytes,
+                            &up_t.kind,
+                            x_in,
+                            &mut self.work.gate,
+                            &gate_t.width,
+                            &gate_t.rows,
+                            &self.work.ids,
+                            &0i32
+                        );
+                    } else {
+                        if gate_rot {
+                            project_vec!(self, gate_t, hadamard, gate);
+                        } else {
+                            project_vec!(self, gate_t, normalized, gate);
+                        }
+                        if up_rot {
+                            project_vec!(self, up_t, hadamard, up);
+                        } else {
+                            project_vec!(self, up_t, normalized, up);
+                        }
+                        let hidden_elements = gate_t.rows;
+                        launch!(
+                            self,
+                            "swiglu",
+                            vector(hidden_elements),
+                            &mut self.work.gate,
+                            &self.work.up,
+                            &hidden_elements
+                        );
+                    }
 
-            if down_rot {
-                hadamard_fwd!(self, gate, p.hidden, 1, (0, 0, 0));
-                let down_t = &self.layers[idx].down;
-                project_vec!(self, down_t, hadamard, projected);
-            } else {
-                let down_t = &self.layers[idx].down;
-                project_vec!(self, down_t, gate, projected);
+                    if down_rot {
+                        hadamard_fwd!(self, gate, p.hidden, 1, (0, 0, 0));
+                        project_vec!(self, down_t, hadamard, projected);
+                    } else {
+                        project_vec!(self, down_t, gate, projected);
+                    }
+                }
+                DeviceFfn::Moe(moe) => {
+                    let n_exp_i = p.n_expert as i32;
+                    let k_used = p.n_expert_used;
+                    let k_used_i = k_used as i32;
+                    let n_ff_exp_i = p.n_ff_exp as i32;
+                    let w_scale = p.expert_weights_scale;
+                    let moe_kernel = if self.fast_profile {
+                        "matvec_packed_rows"
+                    } else {
+                        "matvec"
+                    };
+
+                    project_vec!(self, &moe.router, normalized, router_logits);
+                    launch!(
+                        self,
+                        "qwen35_moe_router_topk_softmax",
+                        (1, 1, 1); 32,
+                        &self.work.router_logits,
+                        &mut self.work.selected_ids,
+                        &mut self.work.selected_weights,
+                        &n_exp_i,
+                        &k_used_i,
+                        &w_scale
+                    );
+
+                    match &moe.experts {
+                        DeviceMoeExperts::FusedGateUp(gu) => {
+                            launch!(
+                                self,
+                                moe_kernel,
+                                matvec_grid(self.matmul, gu.kind, gu.rows, k_used as u32, gu.width),
+                                &gu.bytes,
+                                &gu.kind,
+                                &self.work.normalized,
+                                &mut self.work.moe_gate_up,
+                                &gu.width,
+                                &gu.rows,
+                                &self.work.selected_ids,
+                                &1i32,
+                                &0i32
+                            );
+                            launch!(
+                                self,
+                                "qwen35_fused_swiglu",
+                                (vector(n_ff_exp_i).0, k_used as u32, 1),
+                                &self.work.moe_gate_up,
+                                &mut self.work.moe_acts,
+                                &n_ff_exp_i,
+                                &k_used_i
+                            );
+                        }
+                        DeviceMoeExperts::Split { gate, up } => {
+                            if self.fast_profile
+                                && gate.kind == up.kind
+                                && gate.width == up.width
+                                && gate.rows == up.rows
+                                && gate.width % 256 == 0
+                                && matches!(gate.kind, 8 | 12 | 13 | 14 | 42)
+                            {
+                                launch!(
+                                    self,
+                                    "matvec_packed_gate_up_rows",
+                                    matvec_grid(
+                                        self.matmul,
+                                        gate.kind,
+                                        gate.rows,
+                                        k_used as u32,
+                                        gate.width
+                                    ),
+                                    &gate.bytes,
+                                    &gate.kind,
+                                    &up.bytes,
+                                    &up.kind,
+                                    &self.work.normalized,
+                                    &mut self.work.moe_acts,
+                                    &gate.width,
+                                    &gate.rows,
+                                    &self.work.selected_ids,
+                                    &1i32
+                                );
+                            } else {
+                                launch!(
+                                    self,
+                                    moe_kernel,
+                                    matvec_grid(
+                                        self.matmul,
+                                        gate.kind,
+                                        gate.rows,
+                                        k_used as u32,
+                                        gate.width
+                                    ),
+                                    &gate.bytes,
+                                    &gate.kind,
+                                    &self.work.normalized,
+                                    &mut self.work.moe_acts,
+                                    &gate.width,
+                                    &gate.rows,
+                                    &self.work.selected_ids,
+                                    &1i32,
+                                    &0i32
+                                );
+                                launch!(
+                                    self,
+                                    moe_kernel,
+                                    matvec_grid(
+                                        self.matmul,
+                                        up.kind,
+                                        up.rows,
+                                        k_used as u32,
+                                        up.width
+                                    ),
+                                    &up.bytes,
+                                    &up.kind,
+                                    &self.work.normalized,
+                                    &mut self.work.moe_gate_up,
+                                    &up.width,
+                                    &up.rows,
+                                    &self.work.selected_ids,
+                                    &1i32,
+                                    &0i32
+                                );
+                                let total_exp = k_used_i * n_ff_exp_i;
+                                launch!(
+                                    self,
+                                    "swiglu",
+                                    vector(total_exp),
+                                    &mut self.work.moe_acts,
+                                    &self.work.moe_gate_up,
+                                    &total_exp
+                                );
+                            }
+                        }
+                    }
+
+                    launch!(
+                        self,
+                        moe_kernel,
+                        matvec_grid(
+                            self.matmul,
+                            moe.down_exps.kind,
+                            moe.down_exps.rows,
+                            k_used as u32,
+                            moe.down_exps.width
+                        ),
+                        &moe.down_exps.bytes,
+                        &moe.down_exps.kind,
+                        &self.work.moe_acts,
+                        &mut self.work.moe_downs,
+                        &moe.down_exps.width,
+                        &moe.down_exps.rows,
+                        &self.work.selected_ids,
+                        &1i32,
+                        &1i32
+                    );
+
+                    if let Some(sh) = &moe.shared {
+                        if self.fast_profile
+                            && sh.gate.kind == sh.up.kind
+                            && sh.gate.width == sh.up.width
+                            && sh.gate.rows == sh.up.rows
+                            && sh.gate.width % 256 == 0
+                            && matches!(sh.gate.kind, 8 | 12 | 13 | 14 | 42)
+                        {
+                            launch!(
+                                self,
+                                "matvec_packed_gate_up_rows",
+                                matvec_grid(
+                                    self.matmul,
+                                    sh.gate.kind,
+                                    sh.gate.rows,
+                                    1,
+                                    sh.gate.width
+                                ),
+                                &sh.gate.bytes,
+                                &sh.gate.kind,
+                                &sh.up.bytes,
+                                &sh.up.kind,
+                                &self.work.normalized,
+                                &mut self.work.gate,
+                                &sh.gate.width,
+                                &sh.gate.rows,
+                                &self.work.ids,
+                                &0i32
+                            );
+                        } else {
+                            project_vec!(self, &sh.gate, normalized, gate);
+                            project_vec!(self, &sh.up, normalized, up);
+                            let sh_rows = sh.gate.rows;
+                            launch!(
+                                self,
+                                "swiglu",
+                                vector(sh_rows),
+                                &mut self.work.gate,
+                                &self.work.up,
+                                &sh_rows
+                            );
+                        }
+                        project_vec!(self, &sh.down, gate, shexp_out);
+                        project_vec!(self, &sh.gate_inp, normalized, shexp_gate);
+                        launch!(
+                            self,
+                            "qwen35_moe_combine_shexp",
+                            vector(w),
+                            &self.work.moe_downs,
+                            &self.work.selected_weights,
+                            &self.work.shexp_out,
+                            &self.work.shexp_gate,
+                            &1i32,
+                            &mut self.work.projected,
+                            &w,
+                            &k_used_i
+                        );
+                    } else {
+                        launch!(
+                            self,
+                            "qwen35_moe_combine_shexp",
+                            vector(w),
+                            &self.work.moe_downs,
+                            &self.work.selected_weights,
+                            &self.work.dummy_f32,
+                            &self.work.dummy_f32,
+                            &0i32,
+                            &mut self.work.projected,
+                            &w,
+                            &k_used_i
+                        );
+                    }
+                }
             }
 
             let next_norm_bytes = if idx + 1 < n_layers {
@@ -1887,40 +2239,266 @@ impl Hybrid {
                 &self.epsilon
             );
 
-            let gate_rot = self.layers[idx].gate_rot;
-            let up_rot = self.layers[idx].up_rot;
-            let down_rot = self.layers[idx].down_rot;
-            if gate_rot || up_rot {
-                hadamard_fwd!(self, normalized, p.width, n_u, (0, 0, 0));
-            }
-            let gate_t = &self.layers[idx].gate;
-            let up_t = &self.layers[idx].up;
-            if gate_rot {
-                project_batch!(self, gate_t, hadamard, gate, n);
-            } else {
-                project_batch!(self, gate_t, normalized, gate, n);
-            }
-            if up_rot {
-                project_batch!(self, up_t, hadamard, up, n);
-            } else {
-                project_batch!(self, up_t, normalized, up, n);
-            }
-            let hidden_elements = n * gate_t.rows;
-            launch!(
-                self,
-                "swiglu",
-                vector(hidden_elements),
-                &mut self.work.gate,
-                &self.work.up,
-                &hidden_elements
-            );
-            if down_rot {
-                hadamard_fwd!(self, gate, p.hidden, n_u, (0, 0, 0));
-                let down_t = &self.layers[idx].down;
-                project_batch!(self, down_t, hadamard, projected, n);
-            } else {
-                let down_t = &self.layers[idx].down;
-                project_batch!(self, down_t, gate, projected, n);
+            match &self.layers[idx].ffn {
+                DeviceFfn::Dense {
+                    gate: gate_t,
+                    up: up_t,
+                    down: down_t,
+                    gate_rot,
+                    up_rot,
+                    down_rot,
+                } => {
+                    let gate_rot = *gate_rot;
+                    let up_rot = *up_rot;
+                    let down_rot = *down_rot;
+                    if gate_rot || up_rot {
+                        hadamard_fwd!(self, normalized, p.width, n_u, (0, 0, 0));
+                    }
+                    if gate_rot {
+                        project_batch!(self, gate_t, hadamard, gate, n);
+                    } else {
+                        project_batch!(self, gate_t, normalized, gate, n);
+                    }
+                    if up_rot {
+                        project_batch!(self, up_t, hadamard, up, n);
+                    } else {
+                        project_batch!(self, up_t, normalized, up, n);
+                    }
+                    let hidden_elements = n * gate_t.rows;
+                    launch!(
+                        self,
+                        "swiglu",
+                        vector(hidden_elements),
+                        &mut self.work.gate,
+                        &self.work.up,
+                        &hidden_elements
+                    );
+                    if down_rot {
+                        hadamard_fwd!(self, gate, p.hidden, n_u, (0, 0, 0));
+                        project_batch!(self, down_t, hadamard, projected, n);
+                    } else {
+                        project_batch!(self, down_t, gate, projected, n);
+                    }
+                }
+                DeviceFfn::Moe(moe) => {
+                    let n_exp_i = p.n_expert as i32;
+                    let k_used = p.n_expert_used;
+                    let k_used_i = k_used as i32;
+                    let n_ff_exp_i = p.n_ff_exp as i32;
+                    let w_scale = p.expert_weights_scale;
+                    let moe_kernel = if self.fast_profile {
+                        "matvec_packed_rows"
+                    } else {
+                        "matvec"
+                    };
+
+                    project_batch!(self, &moe.router, normalized, router_logits, n);
+                    launch!(
+                        self,
+                        "qwen35_moe_router_topk_softmax",
+                        (n as u32, 1, 1); 32,
+                        &self.work.router_logits,
+                        &mut self.work.selected_ids,
+                        &mut self.work.selected_weights,
+                        &n_exp_i,
+                        &k_used_i,
+                        &w_scale
+                    );
+
+                    if let Some(sh) = &moe.shared {
+                        project_batch!(self, &sh.gate, normalized, gate, n);
+                        project_batch!(self, &sh.up, normalized, up, n);
+                        let sh_elems = n * sh.gate.rows;
+                        launch!(
+                            self,
+                            "swiglu",
+                            vector(sh_elems),
+                            &mut self.work.gate,
+                            &self.work.up,
+                            &sh_elems
+                        );
+                        project_batch!(self, &sh.down, gate, shexp_out, n);
+                        project_batch!(self, &sh.gate_inp, normalized, shexp_gate, n);
+                    }
+
+                    for t in 0..n_u {
+                        let in_t = self.work.normalized.slice(t * p.width..(t + 1) * p.width);
+                        let ids_t = self.work.selected_ids.slice(t * k_used..(t + 1) * k_used);
+                        let w_t = self
+                            .work
+                            .selected_weights
+                            .slice(t * k_used..(t + 1) * k_used);
+
+                        match &moe.experts {
+                            DeviceMoeExperts::FusedGateUp(gu) => {
+                                launch!(
+                                    self,
+                                    moe_kernel,
+                                    matvec_grid(
+                                        self.matmul,
+                                        gu.kind,
+                                        gu.rows,
+                                        k_used as u32,
+                                        gu.width
+                                    ),
+                                    &gu.bytes,
+                                    &gu.kind,
+                                    &in_t,
+                                    &mut self.work.moe_gate_up,
+                                    &gu.width,
+                                    &gu.rows,
+                                    &ids_t,
+                                    &1i32,
+                                    &0i32
+                                );
+                                launch!(
+                                    self,
+                                    "qwen35_fused_swiglu",
+                                    (vector(n_ff_exp_i).0, k_used as u32, 1),
+                                    &self.work.moe_gate_up,
+                                    &mut self.work.moe_acts,
+                                    &n_ff_exp_i,
+                                    &k_used_i
+                                );
+                            }
+                            DeviceMoeExperts::Split { gate, up } => {
+                                if self.fast_profile
+                                    && gate.kind == up.kind
+                                    && gate.width == up.width
+                                    && gate.rows == up.rows
+                                    && gate.width % 256 == 0
+                                    && matches!(gate.kind, 8 | 12 | 13 | 14 | 42)
+                                {
+                                    launch!(
+                                        self,
+                                        "matvec_packed_gate_up_rows",
+                                        matvec_grid(
+                                            self.matmul,
+                                            gate.kind,
+                                            gate.rows,
+                                            k_used as u32,
+                                            gate.width
+                                        ),
+                                        &gate.bytes,
+                                        &gate.kind,
+                                        &up.bytes,
+                                        &up.kind,
+                                        &in_t,
+                                        &mut self.work.moe_acts,
+                                        &gate.width,
+                                        &gate.rows,
+                                        &ids_t,
+                                        &1i32
+                                    );
+                                } else {
+                                    launch!(
+                                        self,
+                                        moe_kernel,
+                                        matvec_grid(
+                                            self.matmul,
+                                            gate.kind,
+                                            gate.rows,
+                                            k_used as u32,
+                                            gate.width
+                                        ),
+                                        &gate.bytes,
+                                        &gate.kind,
+                                        &in_t,
+                                        &mut self.work.moe_acts,
+                                        &gate.width,
+                                        &gate.rows,
+                                        &ids_t,
+                                        &1i32,
+                                        &0i32
+                                    );
+                                    launch!(
+                                        self,
+                                        moe_kernel,
+                                        matvec_grid(
+                                            self.matmul,
+                                            up.kind,
+                                            up.rows,
+                                            k_used as u32,
+                                            up.width
+                                        ),
+                                        &up.bytes,
+                                        &up.kind,
+                                        &in_t,
+                                        &mut self.work.moe_gate_up,
+                                        &up.width,
+                                        &up.rows,
+                                        &ids_t,
+                                        &1i32,
+                                        &0i32
+                                    );
+                                    let total_exp = k_used_i * n_ff_exp_i;
+                                    launch!(
+                                        self,
+                                        "swiglu",
+                                        vector(total_exp),
+                                        &mut self.work.moe_acts,
+                                        &self.work.moe_gate_up,
+                                        &total_exp
+                                    );
+                                }
+                            }
+                        }
+
+                        launch!(
+                            self,
+                            moe_kernel,
+                            matvec_grid(
+                                self.matmul,
+                                moe.down_exps.kind,
+                                moe.down_exps.rows,
+                                k_used as u32,
+                                moe.down_exps.width
+                            ),
+                            &moe.down_exps.bytes,
+                            &moe.down_exps.kind,
+                            &self.work.moe_acts,
+                            &mut self.work.moe_downs,
+                            &moe.down_exps.width,
+                            &moe.down_exps.rows,
+                            &ids_t,
+                            &1i32,
+                            &1i32
+                        );
+
+                        let mut out_t = self.work.projected.slice_mut(t * p.width..(t + 1) * p.width);
+                        if moe.shared.is_some() {
+                            let sh_out_t = self.work.shexp_out.slice(t * p.width..(t + 1) * p.width);
+                            let sh_g_t = self.work.shexp_gate.slice(t..t + 1);
+                            launch!(
+                                self,
+                                "qwen35_moe_combine_shexp",
+                                vector(w),
+                                &self.work.moe_downs,
+                                &w_t,
+                                &sh_out_t,
+                                &sh_g_t,
+                                &1i32,
+                                &mut out_t,
+                                &w,
+                                &k_used_i
+                            );
+                        } else {
+                            launch!(
+                                self,
+                                "qwen35_moe_combine_shexp",
+                                vector(w),
+                                &self.work.moe_downs,
+                                &w_t,
+                                &self.work.dummy_f32,
+                                &self.work.dummy_f32,
+                                &0i32,
+                                &mut out_t,
+                                &w,
+                                &k_used_i
+                            );
+                        }
+                    }
+                }
             }
 
             if idx + 1 < n_layers {

@@ -74,7 +74,9 @@ impl Sampling {
         let (temperature, top_p, top_k, min_p) = match architecture {
             "qwen3" | "qwen3moe" if thinking => (0.6, 0.95, 20, 0.0),
             "qwen3" | "qwen3moe" => (0.7, 0.8, 20, 0.0),
-            "qwen35" | "qwen35moe" | "flint" => (1.0, 0.95, 20, 0.0),
+            "qwen35" | "qwen35moe" | "qwen4exp" | "flint" => (1.0, 0.95, 20, 0.0),
+            "nemotron_h" | "nemotron_h_moe" => (1.0, 0.95, 0, 0.0),
+            "inkling2" | "inkling2_loop" => (1.0, 1.0, 50, 0.0),
             "gemma4" => (1.0, 0.95, 64, 0.0),
             "lfm3" => (0.1, 1.0, 50, 0.0),
             "llama" => (0.6, 0.9, 0, 0.0),

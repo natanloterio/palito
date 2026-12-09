@@ -1053,6 +1053,7 @@ mod hypersphere_resolvent_device;
 mod lfm3_device;
 mod qwen35_device;
 mod wave3_device;
+mod wave4_device;
 #[cfg(test)]
 mod residual;
 #[cfg(test)]
@@ -1187,6 +1188,18 @@ pub fn open_backend(
             return wave3_device::open(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch))
+            if matches!(
+                arch.as_str(),
+                "nemotron_h"
+                    | "nemotron_h_moe"
+                    | "inkling2"
+                    | "inkling2_loop"
+                    | "qwen4exp"
+            ) =>
+        {
+            return wave4_device::open(path, config, options);
+        }
+        Some(crate::gguf::Value::Text(arch))
             if matches!(arch.as_str(), "qwen35" | "qwen35moe") =>
         {
             if options.sparse_kv_tokens.is_some() {
@@ -1229,6 +1242,18 @@ pub fn open_slot_backend(
             if matches!(arch.as_str(), "muse-glimmer" | "ricursive" | "flint") =>
         {
             return wave3_device::open_slots(path, config, options);
+        }
+        Some(crate::gguf::Value::Text(arch))
+            if matches!(
+                arch.as_str(),
+                "nemotron_h"
+                    | "nemotron_h_moe"
+                    | "inkling2"
+                    | "inkling2_loop"
+                    | "qwen4exp"
+            ) =>
+        {
+            return wave4_device::open_slots(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch))
             if matches!(arch.as_str(), "qwen35" | "qwen35moe") =>

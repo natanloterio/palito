@@ -96,6 +96,7 @@ const DEFAULT_GEMMA_TEMPLATE: &str = "{{ bos_token }}{% for message in messages 
 const DEFAULT_GEMMA4_TEMPLATE: &str = "{{ bos_token }}{% for message in messages %}{% set role = 'model' if message['role'] == 'assistant' else message['role'] %}{{'<|turn>' + role + '\n' + message['content'] + '<turn|>\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|turn>model\n' }}{% endif %}";
 const DEFAULT_MUSE_GLIMMER_TEMPLATE: &str = "{{ bos_token }}{% for message in messages %}{% if message['role'] == 'assistant' %}{{ '<|start|>assistant to=user<|message|>' + message['content'] + '<|eot|>' }}{% else %}{{ '<|start|>' + message['role'] + '<|message|>' + message['content'] + '<|eot|>' }}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|start|>assistant' }}{% endif %}";
 const DEFAULT_FLINT_TEMPLATE: &str = "{% for message in messages %}{% if message['role'] == 'system' %}{{ '<|system|>' + message['content'] }}{% elif message['role'] == 'developer' %}{{ '<|developer|>' + message['content'] }}{% elif message['role'] == 'user' %}{{ '<|user|>' + message['content'] }}{% elif message['role'] == 'assistant' %}{{ '<|assistant|>\n' + message['content'] }}{% elif message['role'] == 'tool' %}{{ '<|observation|><tool_response>' + message['content'] + '</tool_response>' }}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|assistant|>\n' }}{% endif %}";
+const DEFAULT_INKLING2_TEMPLATE: &str = "{% for message in messages %}{% if message['role'] == 'system' %}{{ '<|message_system|><|content_text|>' + message['content'] + '<|end_message|>' }}{% elif message['role'] == 'user' %}{{ '<|message_user|><|content_text|>' + message['content'] + '<|end_message|>' }}{% elif message['role'] == 'assistant' %}{{ '<|message_model|><|content_text|>' + message['content'] + '<|end_message|><|content_model_end_sampling|>' }}{% elif message['role'] == 'tool' %}{{ '<|message_tool|><|content_text|>' + message['content'] + '<|end_message|>' }}{% endif %}{% endfor %}";
 
 pub struct ChatTemplate {
     env: Environment<'static>,
@@ -222,17 +223,7 @@ impl ChatTemplate {
                 );
             }
         }
-        let has_extra = messages.iter().any(|m| {
-            m.tool_calls.is_some() || m.tool_call_id.is_some() || m.reasoning_content.is_some()
-        });
-        let template_messages = if has_extra {
-            TemplateValue::from(Serde(messages))
-        } else {
-            TemplateValue::from_iter(messages.iter().map(|m| context! {
-                role => &m.role,
-                content => &m.content,
-            }))
-        };
+        let template_messages = TemplateValue::from(Serde(messages));
         self.env
             .get_template(TEMPLATE_NAME)
             .and_then(|template| {
@@ -481,6 +472,12 @@ fn fallback_chat_template(metadata: &HashMap<String, Value>) -> Option<&'static 
     if has_special_tokens(metadata, &["<|system|>", "<|user|>", "<|assistant|>"]) {
         return Some(DEFAULT_FLINT_TEMPLATE);
     }
+    if has_special_tokens(
+        metadata,
+        &["<|message_user|>", "<|content_text|>", "<|end_message|>"],
+    ) {
+        return Some(DEFAULT_INKLING2_TEMPLATE);
+    }
     if has_special_tokens(metadata, &["<start_of_turn>", "<end_of_turn>"]) {
         return Some(DEFAULT_GEMMA_TEMPLATE);
     }
@@ -494,6 +491,8 @@ fn fallback_chat_template(metadata: &HashMap<String, Value>) -> Option<&'static 
                     | "qwen35"
                     | "qwen35moe"
                     | "qwen4exp"
+                    | "nemotron_h"
+                    | "nemotron_h_moe"
                     | "ricursive"
                     | "lfm2"
                     | "lfm2moe"
@@ -506,6 +505,9 @@ fn fallback_chat_template(metadata: &HashMap<String, Value>) -> Option<&'static 
         Some(Value::Text(arch)) if arch == "gemma4" => Some(DEFAULT_GEMMA4_TEMPLATE),
         Some(Value::Text(arch)) if arch == "muse-glimmer" => Some(DEFAULT_MUSE_GLIMMER_TEMPLATE),
         Some(Value::Text(arch)) if arch == "flint" => Some(DEFAULT_FLINT_TEMPLATE),
+        Some(Value::Text(arch)) if matches!(arch.as_str(), "inkling2" | "inkling2_loop") => {
+            Some(DEFAULT_INKLING2_TEMPLATE)
+        }
         _ => None,
     }
 }
@@ -515,10 +517,8 @@ fn probe_system_role(env: &Environment<'_>) -> bool {
     let Ok(template) = env.get_template(TEMPLATE_NAME) else {
         return false;
     };
-    let messages = TemplateValue::from_iter([
-        context! { role => "system", content => SYS_PROBE },
-        context! { role => "user", content => "u" },
-    ]);
+    let probe_msgs = [Message::system(SYS_PROBE), Message::user("u")];
+    let messages = TemplateValue::from(Serde(&probe_msgs[..]));
     template
         .render(context! {
             messages => messages,

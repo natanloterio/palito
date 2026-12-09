@@ -131,8 +131,16 @@ impl SentencePiece {
     }
 
     pub(super) fn encode(&self, text: &str, output: &mut Vec<i32>) {
+        self.encode_inner(text, self.add_space_prefix, output);
+    }
+
+    pub(super) fn encode_fragment(&self, text: &str, output: &mut Vec<i32>) {
+        self.encode_inner(text, false, output);
+    }
+
+    fn encode_inner(&self, text: &str, add_space_prefix: bool, output: &mut Vec<i32>) {
         let escaped = text.replace(' ', "\u{2581}");
-        let text = if self.add_space_prefix {
+        let text = if add_space_prefix {
             format!("\u{2581}{escaped}")
         } else {
             escaped

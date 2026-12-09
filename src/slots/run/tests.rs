@@ -155,6 +155,7 @@ impl ReplyOutput for RecordOutput {
         Ok(SlotReply::Text(Completion {
             text: String::new(),
             finish_reason: FinishReason::Stop,
+            stop_sequence: None,
             prompt_tokens: 0,
             cached_tokens: stats.map_or(0, |stats| stats.cached_tokens),
             generated_tokens: self.record.tokens.borrow().len(),
@@ -305,4 +306,51 @@ fn stepped_path_matches_the_executor() {
         drive(&mut FakeSlots::new(), &mut run, alone);
         assert_eq!(*record.tokens.borrow(), sampled.generated_tokens);
     }
+}
+
+struct ForcedSlotConstraint {
+    queue: std::collections::VecDeque<Option<i32>>,
+}
+
+impl LogitConstraint for ForcedSlotConstraint {
+    fn sample(
+        &mut self,
+        logits: &[f32],
+        pick: &mut dyn FnMut(&[f32]) -> Result<i32>,
+    ) -> Result<i32> {
+        pick(logits)
+    }
+
+    fn forced_next(&mut self) -> Result<Option<i32>> {
+        Ok(self.queue.pop_front().flatten())
+    }
+}
+
+#[test]
+fn slot_run_splices_forced_constraint_tokens_in_batched_turns() {
+    let record = Record::default();
+    let output = RecordOutput {
+        record: record.clone(),
+        cancel_at: None,
+    };
+    let constraint = ForcedSlotConstraint {
+        queue: [None, Some(4), Some(5), Some(6), None, Some(EOG)].into(),
+    };
+    let eog: Arc<[i32]> = Arc::from([EOG]);
+    let mut run = SlotRun::new(
+        prompt_of(4),
+        10,
+        Sampler::new(Sampling::GREEDY).unwrap(),
+        Some(Box::new(constraint)),
+        Box::new(output),
+        eog,
+    );
+    let mut fake = FakeSlots::new();
+    drive(&mut fake, &mut run, true);
+    let tokens = record.tokens.borrow().clone();
+    assert_eq!(tokens.len(), 6);
+    assert_eq!(&tokens[1..4], &[4, 5, 6]);
+    assert_eq!(*tokens.last().unwrap(), EOG);
+    // Prompt (4 tokens at 0) + batched forced turn ([first, 4, 5, 6] at 4): only 2 evaluations total!
+    assert_eq!(fake.evaluated, vec![(4, 0), (4, 4)]);
 }

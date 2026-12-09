@@ -42,10 +42,7 @@ fn reference_dense_shape(
 /// Register-blocked packed GEMM (gemm.cu): tiled profile, K-quant rows, enough
 /// tokens to fill 64-token tiles.
 fn packed_gemm_shape(matmul: CudaMatmul, tensor: &DeviceTensor, tokens: i32) -> bool {
-    matmul.f32_tiled()
-        && tokens >= 64
-        && matches!(tensor.kind, 12 | 14)
-        && tensor.width % 256 == 0
+    matmul.f32_tiled() && tokens >= 64 && matches!(tensor.kind, 12 | 14) && tensor.width % 256 == 0
 }
 
 /// FP16 tensor-core GEMM (gemm_f16.cu) for F16 weights in the relaxed tensor-core
@@ -356,9 +353,7 @@ impl CudaBackend {
             | CudaMatmul::ResidualInt8Research
             | CudaMatmul::ResidualMma3Research
             | CudaMatmul::Int8Prefill
-            | CudaMatmul::Int8Fast => {
-                ("prefill_matmul", "grouped_matmul_tiled", 1, 4, 32)
-            }
+            | CudaMatmul::Int8Fast => ("prefill_matmul", "grouped_matmul_tiled", 1, 4, 32),
             CudaMatmul::Tf32x3Tiled => ("prefill_matmul", "grouped_matmul_tf32x3_tiled", 1, 4, 128),
         };
         let matmul = self.matmul;
@@ -561,13 +556,10 @@ impl CudaBackend {
                     // Safety: we only borrow `layers[index]` fields inside a dedicated helper below.
                     let (q_ptr, k_ptr, v_ptr) = {
                         let pl = &plt1.layers[index];
-                        (
-                            &pl.q as *const _,
-                            &pl.k as *const _,
-                            &pl.v as *const _,
-                        )
+                        (&pl.q as *const _, &pl.k as *const _, &pl.v as *const _)
                     };
-                    // `run_dense_prefill_multi` only mutates `prefill_xr_f16`, never `layers`.
+                    // `run_dense_prefill_multi` only mutates prefill scratch, never `layers`.
+                    let use_imma = self.matmul.tensor_prefill();
                     unsafe {
                         plt1.run_dense_prefill_multi(
                             &[
@@ -578,6 +570,7 @@ impl CudaBackend {
                             &self.work.normalized,
                             None,
                             nt,
+                            use_imma,
                         )?;
                     }
                 }
@@ -612,69 +605,69 @@ impl CudaBackend {
                     tokens.len(),
                 )?;
             } else {
-            for (component, (tensor, output, stage)) in [
-                (&l.q, &mut self.work.q, "Qproj"),
-                (&l.k, &mut self.work.k, "Kproj"),
-                (&l.v, &mut self.work.v, "Vproj"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let (projection, row_tile, token_tile) = dense_projection(tensor);
-                if residual_projection(matmul, tensor, n) {
-                    project_residual!(
-                        self,
-                        tensor,
-                        &self.work.normalized,
-                        &mut *output,
-                        n,
-                        false,
-                        0i32,
-                        used,
-                        group_slots,
-                        Some(&mut self.work.down)
-                    );
-                } else {
-                    qtip_or!(self, tensor, &self.work.normalized, &mut *output, n, {
-                        launch!(
+                for (component, (tensor, output, stage)) in [
+                    (&l.q, &mut self.work.q, "Qproj"),
+                    (&l.k, &mut self.work.k, "Kproj"),
+                    (&l.v, &mut self.work.v, "Vproj"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let (projection, row_tile, token_tile) = dense_projection(tensor);
+                    if residual_projection(matmul, tensor, n) {
+                        project_residual!(
                             self,
-                            projection,
-                            (
-                                (tensor.rows as u32).div_ceil(row_tile),
-                                (n as u32).div_ceil(token_tile),
-                                1
-                            ),
-                            &tensor.bytes,
-                            &tensor.kind,
+                            tensor,
                             &self.work.normalized,
                             &mut *output,
-                            &tensor.width,
-                            &tensor.rows,
-                            &n
+                            n,
+                            false,
+                            0i32,
+                            used,
+                            group_slots,
+                            Some(&mut self.work.down)
                         );
-                    });
+                    } else {
+                        qtip_or!(self, tensor, &self.work.normalized, &mut *output, n, {
+                            launch!(
+                                self,
+                                projection,
+                                (
+                                    (tensor.rows as u32).div_ceil(row_tile),
+                                    (n as u32).div_ceil(token_tile),
+                                    1
+                                ),
+                                &tensor.bytes,
+                                &tensor.kind,
+                                &self.work.normalized,
+                                &mut *output,
+                                &tensor.width,
+                                &tensor.rows,
+                                &n
+                            );
+                        });
+                    }
+                    if let Some(biases) = &l.qkv_bias {
+                        let bias = &biases[component];
+                        launch!(
+                            self,
+                            "add_row_bias",
+                            ((bias.width as u32).div_ceil(256), n as u32, 1),
+                            &mut *output,
+                            &bias.bytes,
+                            &bias.width
+                        );
+                    }
+                    if let Some(capture) = &mut self.diagnostic {
+                        capture.projection(
+                            &self.stream,
+                            (index, position, tokens.len()),
+                            stage,
+                            output,
+                            tensor.rows as usize,
+                        )?;
+                    }
                 }
-                if let Some(biases) = &l.qkv_bias {
-                    let bias = &biases[component];
-                    launch!(
-                        self,
-                        "add_row_bias",
-                        ((bias.width as u32).div_ceil(256), n as u32, 1),
-                        &mut *output,
-                        &bias.bytes,
-                        &bias.width
-                    );
-                }
-                if let Some(capture) = &mut self.diagnostic {
-                    capture.projection(
-                        &self.stream,
-                        (index, position, tokens.len()),
-                        stage,
-                        output,
-                        tensor.rows as usize,
-                    )?;
-                }
-            }
             }
             let fused_rope_kv = tree.is_none()
                 && self.diagnostic.is_none()
@@ -682,8 +675,7 @@ impl CudaBackend {
                 && l.k_norm.is_none()
                 && position_embedding.is_none()
                 && embedding_norm.is_none()
-                && s.rotary_dim == s.dim
-                && self.weights.rope_factors.is_some();
+                && s.rotary_dim == s.dim;
             let fused_qwen_head_rope_kv = tree.is_none()
                 && self.diagnostic.is_none()
                 && !olmo2
@@ -695,15 +687,63 @@ impl CudaBackend {
                 && s.rotary_dim == s.dim
                 && dim == 128
                 && self.weights.rope_factors.is_none()
-                && self.functions.contains_key("qkv_head_norm_rope_cache_batch");
+                && self
+                    .functions
+                    .contains_key("qkv_head_norm_rope_cache_batch");
             if fused_rope_kv {
-                let factors = self.weights.rope_factors.as_ref().unwrap();
-                let total_pairs = ((qw / 2 + kw / 2) as u32).div_ceil(256);
+                let k_threads = if self.kv_format.is_block_quantized() {
+                    kw as u32
+                } else {
+                    (kw / 2) as u32
+                };
+                let total_pairs = (((qw / 2) as u32).div_ceil(32) * 32 + k_threads).div_ceil(256);
+                let null_factors = 0u64;
+                let unit_mag = 1.0f32;
                 if device_pos {
                     let control = &self.verify_control;
+                    if let Some(factors) = &self.weights.rope_factors {
+                        launch!(
+                            self,
+                            "rotary_factored_cache_kv_batch_graph",
+                            (total_pairs, n as u32, 1),
+                            &mut self.work.q,
+                            &qw,
+                            &mut self.work.k,
+                            &self.work.v,
+                            &mut self.keys[index],
+                            &mut self.values[index],
+                            &kw,
+                            &dim,
+                            control,
+                            &rope_base,
+                            &neox,
+                            &factors.bytes,
+                            &s.rope_attn_factor
+                        );
+                    } else {
+                        launch!(
+                            self,
+                            "rotary_factored_cache_kv_batch_graph",
+                            (total_pairs, n as u32, 1),
+                            &mut self.work.q,
+                            &qw,
+                            &mut self.work.k,
+                            &self.work.v,
+                            &mut self.keys[index],
+                            &mut self.values[index],
+                            &kw,
+                            &dim,
+                            control,
+                            &rope_base,
+                            &neox,
+                            &null_factors,
+                            &unit_mag
+                        );
+                    }
+                } else if let Some(factors) = &self.weights.rope_factors {
                     launch!(
                         self,
-                        "rotary_factored_cache_kv_batch_graph",
+                        "rotary_factored_cache_kv_batch",
                         (total_pairs, n as u32, 1),
                         &mut self.work.q,
                         &qw,
@@ -713,7 +753,7 @@ impl CudaBackend {
                         &mut self.values[index],
                         &kw,
                         &dim,
-                        control,
+                        &pos,
                         &rope_base,
                         &neox,
                         &factors.bytes,
@@ -735,8 +775,8 @@ impl CudaBackend {
                         &pos,
                         &rope_base,
                         &neox,
-                        &factors.bytes,
-                        &s.rope_attn_factor
+                        &null_factors,
+                        &unit_mag
                     );
                 }
             } else if fused_qwen_head_rope_kv {
@@ -784,132 +824,149 @@ impl CudaBackend {
                     );
                 }
             } else {
-            for (norm, values, size) in [
-                (&l.q_norm, &mut self.work.q, qw),
-                (&l.k_norm, &mut self.work.k, kw),
-            ] {
-                if let (Some(norm), true) = (
-                    norm,
-                    matmul == CudaMatmul::Int8Fast
-                        && !(olmo2 || olmoe)
-                        && position_embedding.is_none()
-                        && embedding_norm.is_none()
-                        && s.rotary_dim == s.dim
-                        && self.weights.rope_factors.is_none()
-                        && dim % 64 == 0
-                        && dim <= 2048,
-                ) {
-                    launch!(
-                        self,
-                        "head_norm_rotary",
-                        ((size / dim * n) as u32, 1, 1); (dim / 2) as u32,
-                        &mut *values,
-                        &norm.bytes,
-                        &dim,
-                        &s.epsilon,
-                        &size,
-                        &pos,
-                        &rope_base,
-                        &neox
-                    );
-                    continue;
-                }
-                if let Some(norm) = norm {
-                    let norm_width = if olmo2 || olmoe { size } else { dim };
-                    launch!(
-                        self,
-                        "head_norm",
-                        ((size / norm_width * n) as u32, 1, 1),
-                        &mut *values,
-                        &norm.bytes,
-                        &norm_width,
-                        &s.epsilon
-                    );
-                }
-                if position_embedding.is_some() || embedding_norm.is_some() {
-                    continue;
-                }
-                let grid = (((size / 2) as u32).div_ceil(256), n as u32, 1);
-                if let Some((tree_pos, _)) = tree {
-                    if let Some(factors) = &self.weights.rope_factors {
-                        launch!(self, "rotary_factored_tree", grid;
-                            256, values, &size, &dim, tree_pos, &rope_base, &neox, &factors.bytes, &s.rope_attn_factor);
-                    } else {
+                for (norm, values, size) in [
+                    (&l.q_norm, &mut self.work.q, qw),
+                    (&l.k_norm, &mut self.work.k, kw),
+                ] {
+                    if let (Some(norm), true) = (
+                        norm,
+                        tree.is_none()
+                            && matmul == CudaMatmul::Int8Fast
+                            && !(olmo2 || olmoe)
+                            && position_embedding.is_none()
+                            && embedding_norm.is_none()
+                            && s.rotary_dim == s.dim
+                            && self.weights.rope_factors.is_none()
+                            && dim % 64 == 0
+                            && dim <= 2048,
+                    ) {
                         launch!(
-                            self, "rotary_tree", grid, values, &size, &dim, tree_pos, &rope_base, &neox
+                            self,
+                            "head_norm_rotary",
+                            ((size / dim * n) as u32, 1, 1); (dim / 2) as u32,
+                            &mut *values,
+                            &norm.bytes,
+                            &dim,
+                            &s.epsilon,
+                            &size,
+                            &pos,
+                            &rope_base,
+                            &neox
+                        );
+                        continue;
+                    }
+                    if let Some(norm) = norm {
+                        let norm_width = if olmo2 || olmoe { size } else { dim };
+                        launch!(
+                            self,
+                            "head_norm",
+                            ((size / norm_width * n) as u32, 1, 1),
+                            &mut *values,
+                            &norm.bytes,
+                            &norm_width,
+                            &s.epsilon
                         );
                     }
-                } else if s.rotary_dim != s.dim {
-                    let rotary_dim = s.rotary_dim as i32;
-                    launch!(self, "rotary_partial_neox", grid;
+                    if position_embedding.is_some() || embedding_norm.is_some() {
+                        continue;
+                    }
+                    let grid = (((size / 2) as u32).div_ceil(256), n as u32, 1);
+                    if let Some((tree_pos, _)) = tree {
+                        if let Some(factors) = &self.weights.rope_factors {
+                            launch!(self, "rotary_factored_tree", grid;
+                            256, values, &size, &dim, tree_pos, &rope_base, &neox, &factors.bytes, &s.rope_attn_factor);
+                        } else {
+                            launch!(
+                                self,
+                                "rotary_tree",
+                                grid,
+                                values,
+                                &size,
+                                &dim,
+                                tree_pos,
+                                &rope_base,
+                                &neox
+                            );
+                        }
+                    } else if s.rotary_dim != s.dim {
+                        let rotary_dim = s.rotary_dim as i32;
+                        launch!(self, "rotary_partial_neox", grid;
                         256, values, &size, &dim, &pos, &rope_base, &rotary_dim);
-                } else if let Some(factors) = &self.weights.rope_factors {
-                    launch!(self, "rotary_factored", grid;
+                    } else if let Some(factors) = &self.weights.rope_factors {
+                        launch!(self, "rotary_factored", grid;
                         256, values, &size, &dim, &pos, &rope_base, &neox, &factors.bytes, &s.rope_attn_factor);
-                } else if device_pos {
+                    } else if device_pos {
+                        let control = &self.verify_control;
+                        launch!(
+                            self,
+                            "rotary_decode",
+                            grid,
+                            values,
+                            &size,
+                            &dim,
+                            control,
+                            &rope_base,
+                            &neox
+                        );
+                    } else {
+                        launch!(
+                            self, "rotary", grid, values, &size, &dim, &pos, &rope_base, &neox
+                        );
+                    }
+                }
+                capture_projection!(
+                    self,
+                    index,
+                    position,
+                    tokens.len(),
+                    "Qcur",
+                    &self.work.q,
+                    qw as usize
+                );
+                capture_projection!(
+                    self,
+                    index,
+                    position,
+                    tokens.len(),
+                    "Kcur",
+                    &self.work.k,
+                    kw as usize
+                );
+                capture_projection!(
+                    self,
+                    index,
+                    position,
+                    tokens.len(),
+                    "Vcur",
+                    &self.work.v,
+                    kw as usize
+                );
+                if device_pos {
                     let control = &self.verify_control;
                     launch!(
-                        self, "rotary_decode", grid, values, &size, &dim, control, &rope_base, &neox
+                        self,
+                        "cache_kv_decode",
+                        ((kw as u32).div_ceil(256), n as u32, 1),
+                        &self.work.k,
+                        &self.work.v,
+                        &mut self.keys[index],
+                        &mut self.values[index],
+                        &kw,
+                        control
                     );
                 } else {
                     launch!(
-                        self, "rotary", grid, values, &size, &dim, &pos, &rope_base, &neox
+                        self,
+                        "cache_kv",
+                        ((kw as u32).div_ceil(256), n as u32, 1),
+                        &self.work.k,
+                        &self.work.v,
+                        &mut self.keys[index],
+                        &mut self.values[index],
+                        &kw,
+                        &pos
                     );
                 }
-            }
-            capture_projection!(
-                self,
-                index,
-                position,
-                tokens.len(),
-                "Qcur",
-                &self.work.q,
-                qw as usize
-            );
-            capture_projection!(
-                self,
-                index,
-                position,
-                tokens.len(),
-                "Kcur",
-                &self.work.k,
-                kw as usize
-            );
-            capture_projection!(
-                self,
-                index,
-                position,
-                tokens.len(),
-                "Vcur",
-                &self.work.v,
-                kw as usize
-            );
-            if device_pos {
-                let control = &self.verify_control;
-                launch!(
-                    self,
-                    "cache_kv_decode",
-                    ((kw as u32).div_ceil(256), n as u32, 1),
-                    &self.work.k,
-                    &self.work.v,
-                    &mut self.keys[index],
-                    &mut self.values[index],
-                    &kw,
-                    control
-                );
-            } else {
-                launch!(
-                    self,
-                    "cache_kv",
-                    ((kw as u32).div_ceil(256), n as u32, 1),
-                    &self.work.k,
-                    &self.work.v,
-                    &mut self.keys[index],
-                    &mut self.values[index],
-                    &kw,
-                    &pos
-                );
-            }
             }
             // Score rows exist per prefill token only without flash attention
             // (flash_prefill_attention sizes the workspace).
@@ -920,8 +977,11 @@ impl CudaBackend {
             }
             // Future KV rows are already written; each query can only see its prefix.
             #[cfg(feature = "qtip-research")]
-            let plt1_split_group_attn = self.plt1_hyb.is_some()
-                && tokens.len() <= 16
+            let plt1_active = self.plt1_hyb.is_some();
+            #[cfg(not(feature = "qtip-research"))]
+            let plt1_active = false;
+            let can_shared_tree_attn = tokens.len() <= 16
+                && self.matmul.f32_tiled()
                 && self.work.attention_partials.is_some()
                 && embedding_norm.is_none()
                 && gemma_attention.is_none()
@@ -929,175 +989,231 @@ impl CudaBackend {
                 && dim % 4 == 0
                 && kv_heads > 0
                 && heads % kv_heads == 0
-                && (2..=8).contains(&(heads / kv_heads));
-            #[cfg(not(feature = "qtip-research"))]
-            let plt1_split_group_attn = false;
-            if plt1_split_group_attn {
+                && (1..=8).contains(&(heads / kv_heads));
+            if can_shared_tree_attn && (tree.is_some() || plt1_active) {
                 let splits = attention_splits(s) as i32;
-                let chunks = splits.min(attention_chunks(s) as i32);
+                let row_chunks = splits.min(ATTENTION_ROW_CHUNKS);
                 let group = (heads / kv_heads) as u32;
-                let need = tokens.len() * s.heads * chunks as usize * (s.dim + 2);
+                let need = 16 * s.heads * (row_chunks as usize) * (s.dim + 2);
                 let partials = self.work.attention_partials.as_mut().unwrap();
-                if partials.len() < need {
+                if !device_pos && partials.len() < need {
                     *partials = self.stream.alloc_zeros(need).map_err(failure)?;
                 }
-                let tree_mask_ptr: u64 =
-                    tree.map_or(0u64, |(_, m)| m.device_ptr(&self.stream).0);
-                // Use shared-KV tile kernel (8x less KV HBM reads) at long context (>= 512)
-                // or under int8-fast; keep per-token attention_split_group_batch at short
-                // context in f32-tiled for bit-exact B=1 vs B=2..16 parity.
-                let use_shared_kv = tree.is_none()
-                    && (self.matmul.kv_f16() || position >= 512);
-                if use_shared_kv {
-                    let tok_tiles = (n as u32).div_ceil(8);
-                    if device_pos {
-                        let control = &self.verify_control;
-                        let split_fn =
-                            self.functions["attention_split_group_shared_graph"].clone();
-                        let mut b = self.stream.launch_builder(&split_fn);
+                let tree_mask_ptr: u64 = tree.map_or(0u64, |(_, m)| m.device_ptr(&self.stream).0);
+                let total_rows = (n as u32) * group;
+                let use_mma_prefix = self.matmul == CudaMatmul::Int8Fast
+                    && self.kv_format.is_sub_f32()
+                    && dim == 128
+                    && self.functions.contains_key("attention_tree_prefix_mma");
+                let sparse_budget = self.sparse_kv_tokens.filter(|_| {
+                    !self.k_bounds.is_empty()
+                        && self.work.quest_pages.is_some()
+                        && self.work.quest_scores.is_some()
+                });
+                if let Some(budget_u32) = sparse_budget {
+                    let budget_i32 = budget_u32 as i32;
+                    if device_pos || pos > 0 {
+                        {
+                            let quest_scores = self.work.quest_scores.as_mut().unwrap();
+                            if device_pos {
+                                launch!(
+                                    self,
+                                    "quest_score_pages_tree_graph",
+                                    (kv_heads as u32, super::QUEST_SCORE_SPLITS, 1); 256,
+                                    &self.work.q,
+                                    &self.k_bounds[index],
+                                    quest_scores,
+                                    &dim,
+                                    &heads,
+                                    &kv_heads,
+                                    &n,
+                                    &self.verify_control,
+                                    &budget_i32
+                                );
+                            } else {
+                                launch!(
+                                    self,
+                                    "quest_score_pages",
+                                    (kv_heads as u32, super::QUEST_SCORE_SPLITS, 1); 256,
+                                    &self.work.q,
+                                    &self.k_bounds[index],
+                                    quest_scores,
+                                    &dim,
+                                    &heads,
+                                    &kv_heads,
+                                    &n,
+                                    &pos,
+                                    &budget_i32
+                                );
+                            }
+                        }
+                        {
+                            let quest_scores = self.work.quest_scores.as_ref().unwrap();
+                            let quest_pages = self.work.quest_pages.as_mut().unwrap();
+                            if device_pos {
+                                launch!(
+                                    self,
+                                    "quest_topk_pages_tree_graph",
+                                    (kv_heads as u32, 1, 1); 256,
+                                    quest_scores,
+                                    quest_pages,
+                                    &kv_heads,
+                                    &self.verify_control,
+                                    &budget_i32
+                                );
+                            } else {
+                                launch!(
+                                    self,
+                                    "quest_topk_pages",
+                                    (kv_heads as u32, 1, 1); 256,
+                                    quest_scores,
+                                    quest_pages,
+                                    &kv_heads,
+                                    &pos,
+                                    &budget_i32
+                                );
+                            }
+                        }
+                        let partials = self.work.attention_partials.as_mut().unwrap();
+                        let quest_pages = self.work.quest_pages.as_ref().unwrap();
+                        let (prefix_name, grid_z) = match (use_mma_prefix, device_pos) {
+                            (true, true) => (
+                                "attention_tree_prefix_mma_sparse_graph",
+                                total_rows.div_ceil(64),
+                            ),
+                            (true, false) => {
+                                ("attention_tree_prefix_mma_sparse", total_rows.div_ceil(64))
+                            }
+                            (false, true) => (
+                                "attention_tree_prefix_shared_sparse_graph",
+                                total_rows.div_ceil(16),
+                            ),
+                            (false, false) => (
+                                "attention_tree_prefix_shared_sparse",
+                                total_rows.div_ceil(16),
+                            ),
+                        };
+                        let prefix_fn = self.functions[prefix_name].clone();
+                        let mut b = self.stream.launch_builder(&prefix_fn);
                         b.arg(&self.work.q)
                             .arg(&self.keys[index])
                             .arg(&self.values[index])
                             .arg(&mut *partials)
+                            .arg(quest_pages)
                             .arg(&dim)
                             .arg(&heads)
                             .arg(&kv_heads)
-                            .arg(&n)
-                            .arg(control);
+                            .arg(&n);
+                        if device_pos {
+                            b.arg(&self.verify_control);
+                        } else {
+                            b.arg(&pos);
+                        }
+                        b.arg(&budget_i32);
                         unsafe {
                             b.launch(LaunchConfig {
-                                grid_dim: (kv_heads as u32, chunks as u32, tok_tiles),
-                                block_dim: (32 * group, 1, 1),
-                                shared_mem_bytes: 0,
-                            })
-                        }
-                        .map_err(failure)?;
-                        let comb_fn =
-                            self.functions["attention_combine_group_shared_graph"].clone();
-                        let mut b2 = self.stream.launch_builder(&comb_fn);
-                        b2.arg(&*partials)
-                            .arg(&mut self.work.attended)
-                            .arg(&dim)
-                            .arg(&heads)
-                            .arg(&chunks)
-                            .arg(&n)
-                            .arg(control);
-                        unsafe {
-                            b2.launch(LaunchConfig {
-                                grid_dim: (heads as u32, 1, n as u32),
-                                block_dim: (256, 1, 1),
-                                shared_mem_bytes: 0,
-                            })
-                        }
-                        .map_err(failure)?;
-                    } else {
-                        let split_fn = self.functions["attention_split_group_shared"].clone();
-                        let mut b = self.stream.launch_builder(&split_fn);
-                        b.arg(&self.work.q)
-                            .arg(&self.keys[index])
-                            .arg(&self.values[index])
-                            .arg(&mut *partials)
-                            .arg(&dim)
-                            .arg(&heads)
-                            .arg(&kv_heads)
-                            .arg(&n)
-                            .arg(&pos);
-                        unsafe {
-                            b.launch(LaunchConfig {
-                                grid_dim: (kv_heads as u32, chunks as u32, tok_tiles),
-                                block_dim: (32 * group, 1, 1),
-                                shared_mem_bytes: 0,
-                            })
-                        }
-                        .map_err(failure)?;
-                        let comb_fn = self.functions["attention_combine_group_shared"].clone();
-                        let mut b2 = self.stream.launch_builder(&comb_fn);
-                        b2.arg(&*partials)
-                            .arg(&mut self.work.attended)
-                            .arg(&dim)
-                            .arg(&heads)
-                            .arg(&chunks)
-                            .arg(&n)
-                            .arg(&pos);
-                        unsafe {
-                            b2.launch(LaunchConfig {
-                                grid_dim: (heads as u32, 1, n as u32),
-                                block_dim: (256, 1, 1),
+                                grid_dim: (kv_heads as u32, row_chunks as u32, grid_z),
+                                block_dim: (128, 1, 1),
                                 shared_mem_bytes: 0,
                             })
                         }
                         .map_err(failure)?;
                     }
-                } else if device_pos {
-                    let control = &self.verify_control;
-                    let split_fn = self.functions["attention_split_group_batch_graph"].clone();
-                    let mut b = self.stream.launch_builder(&split_fn);
-                    b.arg(&self.work.q)
+                    let partials = self.work.attention_partials.as_ref().unwrap();
+                    let comb_name = if device_pos {
+                        "attention_tree_combine_sparse_graph"
+                    } else {
+                        "attention_tree_combine_sparse"
+                    };
+                    let comb_fn = self.functions[comb_name].clone();
+                    let mut b2 = self.stream.launch_builder(&comb_fn);
+                    b2.arg(&self.work.q)
                         .arg(&self.keys[index])
                         .arg(&self.values[index])
-                        .arg(&mut *partials)
-                        .arg(&dim)
-                        .arg(&heads)
-                        .arg(&kv_heads)
-                        .arg(control)
-                        .arg(&tree_mask_ptr);
-                    unsafe {
-                        b.launch(LaunchConfig {
-                            grid_dim: (kv_heads as u32, chunks as u32, n as u32),
-                            block_dim: (32 * group, 1, 1),
-                            shared_mem_bytes: 0,
-                        })
-                    }
-                    .map_err(failure)?;
-                    let comb_fn = self.functions["attention_combine_group_batch_graph"].clone();
-                    let mut b2 = self.stream.launch_builder(&comb_fn);
-                    b2.arg(&*partials)
+                        .arg(partials)
                         .arg(&mut self.work.attended)
                         .arg(&dim)
                         .arg(&heads)
-                        .arg(&chunks)
-                        .arg(control)
-                        .arg(&tree_mask_ptr);
+                        .arg(&kv_heads)
+                        .arg(&row_chunks);
+                    if device_pos {
+                        b2.arg(&self.verify_control);
+                    } else {
+                        b2.arg(&pos);
+                    }
+                    b2.arg(&n).arg(&tree_mask_ptr).arg(&budget_i32);
                     unsafe {
                         b2.launch(LaunchConfig {
-                            grid_dim: (heads as u32, 1, n as u32),
+                            grid_dim: (heads as u32, n as u32, 1),
                             block_dim: (256, 1, 1),
                             shared_mem_bytes: 0,
                         })
                     }
                     .map_err(failure)?;
                 } else {
-                    let split_fn = self.functions["attention_split_group_batch"].clone();
-                    let mut b = self.stream.launch_builder(&split_fn);
-                    b.arg(&self.work.q)
+                    if device_pos || pos > 0 {
+                        let (prefix_name, grid_z) = match (use_mma_prefix, device_pos) {
+                            (true, true) => {
+                                ("attention_tree_prefix_mma_graph", total_rows.div_ceil(64))
+                            }
+                            (true, false) => ("attention_tree_prefix_mma", total_rows.div_ceil(64)),
+                            (false, true) => (
+                                "attention_tree_prefix_shared_graph",
+                                total_rows.div_ceil(16),
+                            ),
+                            (false, false) => {
+                                ("attention_tree_prefix_shared", total_rows.div_ceil(16))
+                            }
+                        };
+                        let prefix_fn = self.functions[prefix_name].clone();
+                        let mut b = self.stream.launch_builder(&prefix_fn);
+                        b.arg(&self.work.q)
+                            .arg(&self.keys[index])
+                            .arg(&self.values[index])
+                            .arg(&mut *partials)
+                            .arg(&dim)
+                            .arg(&heads)
+                            .arg(&kv_heads)
+                            .arg(&n);
+                        if device_pos {
+                            b.arg(&self.verify_control);
+                        } else {
+                            b.arg(&pos);
+                        }
+                        unsafe {
+                            b.launch(LaunchConfig {
+                                grid_dim: (kv_heads as u32, row_chunks as u32, grid_z),
+                                block_dim: (128, 1, 1),
+                                shared_mem_bytes: 0,
+                            })
+                        }
+                        .map_err(failure)?;
+                    }
+                    let comb_name = if device_pos {
+                        "attention_tree_combine_graph"
+                    } else {
+                        "attention_tree_combine"
+                    };
+                    let comb_fn = self.functions[comb_name].clone();
+                    let mut b2 = self.stream.launch_builder(&comb_fn);
+                    b2.arg(&self.work.q)
                         .arg(&self.keys[index])
                         .arg(&self.values[index])
-                        .arg(&mut *partials)
-                        .arg(&dim)
-                        .arg(&heads)
-                        .arg(&kv_heads)
-                        .arg(&pos)
-                        .arg(&tree_mask_ptr);
-                    unsafe {
-                        b.launch(LaunchConfig {
-                            grid_dim: (kv_heads as u32, chunks as u32, n as u32),
-                            block_dim: (32 * group, 1, 1),
-                            shared_mem_bytes: 0,
-                        })
-                    }
-                    .map_err(failure)?;
-                    let comb_fn = self.functions["attention_combine_group_batch"].clone();
-                    let mut b2 = self.stream.launch_builder(&comb_fn);
-                    b2.arg(&*partials)
+                        .arg(&*partials)
                         .arg(&mut self.work.attended)
                         .arg(&dim)
                         .arg(&heads)
-                        .arg(&chunks)
-                        .arg(&pos)
-                        .arg(&tree_mask_ptr);
+                        .arg(&kv_heads)
+                        .arg(&row_chunks);
+                    if device_pos {
+                        b2.arg(&self.verify_control);
+                    } else {
+                        b2.arg(&pos);
+                    }
+                    b2.arg(&n).arg(&tree_mask_ptr);
                     unsafe {
                         b2.launch(LaunchConfig {
-                            grid_dim: (heads as u32, 1, n as u32),
+                            grid_dim: (heads as u32, n as u32, 1),
                             block_dim: (256, 1, 1),
                             shared_mem_bytes: 0,
                         })
@@ -1105,7 +1221,6 @@ impl CudaBackend {
                     .map_err(failure)?;
                 }
             } else if let Some((_, tree_mask)) = tree {
-                let smem = ((position + tokens.len()) * std::mem::size_of::<f32>()) as u32;
                 let func = self.functions["attention_tree"].clone();
                 let mut b = self.stream.launch_builder(&func);
                 b.arg(&self.work.q)
@@ -1122,7 +1237,7 @@ impl CudaBackend {
                     b.launch(LaunchConfig {
                         grid_dim: (heads as u32, n as u32, 1),
                         block_dim: (256, 1, 1),
-                        shared_mem_bytes: smem,
+                        shared_mem_bytes: 0,
                     })
                 }
                 .map_err(failure)?;
@@ -1165,7 +1280,10 @@ impl CudaBackend {
                 );
             } else if let (Some(halves), true) = (
                 self.work.attention_half.as_mut(),
-                self.matmul == CudaMatmul::Int8Prefill && dim == 128 && heads == 8 * kv_heads,
+                self.matmul == CudaMatmul::Int8Prefill
+                    && self.kv_format == kv::KvFormat::F32
+                    && dim == 128
+                    && heads == 8 * kv_heads,
             ) {
                 // int8-prefill: split K/V into FP16 hi/lo planes once per layer, then
                 // FP16 tensor-core attention, 16 tokens x 8 heads per block.
@@ -1203,23 +1321,30 @@ impl CudaBackend {
                 && heads % kv_heads == 0
                 && heads / kv_heads <= 8
             {
+                let mma_fast = self.matmul == CudaMatmul::Int8Fast && self.kv_format.is_sub_f32();
                 if dim == 128 {
-                    let (name, grid_y, threads) = if self.matmul.kv_f16() && heads == 8 * kv_heads {
-                        // int8-fast: single FP16 attention straight from the FP16 K/V
-                        // cache, 16 tokens x 8 heads per block; 8 tokens while that leaves
-                        // fewer than ATTENTION_FAST_BLOCKS blocks.
-                        if kv_heads as u32 * (n as u32).div_ceil(16) >= ATTENTION_FAST_BLOCKS {
-                            ("attention_prefill_mma_fast_f16", (n as u32).div_ceil(16), 256)
-                        } else {
-                            ("attention_prefill_mma_fast4_f16", (n as u32).div_ceil(8), 128)
-                        }
-                    } else if self.matmul.kv_f16() && heads == 4 * kv_heads {
-                        // GQA group 4, head_dim 128 (Llama 3.1 8B, Qwen 3 8B): 32 tokens/block on FP16 tensor cores.
-                        ("attention_prefill_mma_fast_g4d128_f16", (n as u32).div_ceil(32), 256)
-                    } else if self.matmul.kv_f16() && heads == kv_heads {
+                    let (name, grid_y, threads) = if mma_fast && heads == 8 * kv_heads {
+                        // int8-fast: 4 warps (8 tokens/block), 32 KB swizzled SMEM => 3 CTAs/SM
+                        // (12 warps/SM) on sm_120, eliminating wave stragglers on 4-KV-head MoE.
+                        ("attention_prefill_mma_fast4", (n as u32).div_ceil(8), 128)
+                    } else if mma_fast && heads == 4 * kv_heads {
+                        // GQA group 4, head_dim 128 (Llama 3.1 8B, Qwen 3 8B): 16 tokens/block, 3 CTAs/SM.
+                        (
+                            "attention_prefill_mma_fast4_g4d128",
+                            (n as u32).div_ceil(16),
+                            128,
+                        )
+                    } else if mma_fast && heads == kv_heads {
                         // MHA (heads == kv_heads): 64 tokens per block on FP16 tensor cores.
-                        ("attention_prefill_mma_fast_mha_f16", (n as u32).div_ceil(64), 128)
-                    } else if self.matmul.tensor_prefill() && heads == 8 * kv_heads {
+                        (
+                            "attention_prefill_mma_fast_mha",
+                            (n as u32).div_ceil(64),
+                            128,
+                        )
+                    } else if self.matmul.tensor_prefill()
+                        && self.kv_format == kv::KvFormat::F32
+                        && heads == 8 * kv_heads
+                    {
                         ("attention_prefill_mma", (n as u32).div_ceil(8), 128)
                     } else {
                         ("attention_prefill_flash4", (n as u32).div_ceil(4), 512)
@@ -1237,11 +1362,11 @@ impl CudaBackend {
                         &n,
                         &count
                     );
-                } else if self.matmul.kv_f16() && dim == 64 && heads == 4 * kv_heads {
+                } else if mma_fast && dim == 64 && heads == 4 * kv_heads {
                     // int8-fast GQA group 4, head_dim 64: 16 tokens x 4 heads per block.
                     launch!(
                         self,
-                        "attention_prefill_mma_fast_g4d64_f16",
+                        "attention_prefill_mma_fast_g4d64",
                         (kv_heads as u32, (n as u32).div_ceil(16), 1); 128,
                         &self.work.q,
                         &self.keys[index],
@@ -1252,10 +1377,10 @@ impl CudaBackend {
                         &n,
                         &count
                     );
-                } else if self.matmul.kv_f16() && dim == 96 && heads == kv_heads {
+                } else if mma_fast && dim == 96 && heads == kv_heads {
                     launch!(
                         self,
-                        "attention_prefill_mma_fast_mha96_f16",
+                        "attention_prefill_mma_fast_mha96",
                         (kv_heads as u32, (n as u32).div_ceil(64), 1); 128,
                         &self.work.q,
                         &self.keys[index],
@@ -1364,12 +1489,14 @@ impl CudaBackend {
                     }
                 } else {
                     let o_ptr = &plt1.layers[index].o as *const _;
+                    let use_imma = self.matmul.tensor_prefill();
                     unsafe {
                         plt1.run_dense_prefill_multi(
                             &[(&*o_ptr, &mut self.work.projected)],
                             &self.work.attended,
                             None,
                             nt,
+                            use_imma,
                         )?;
                     }
                 }
@@ -1434,10 +1561,7 @@ impl CudaBackend {
                 );
             }
             #[cfg(feature = "qtip-research")]
-            let plt1_fused_norm = self
-                .plt1_hyb
-                .as_ref()
-                .is_some_and(|p| p.folded_rmsnorm)
+            let plt1_fused_norm = self.plt1_hyb.as_ref().is_some_and(|p| p.folded_rmsnorm)
                 && self.functions.contains_key("residual_unit_norm")
                 && !olmo2
                 && affine.is_none()
@@ -1462,45 +1586,45 @@ impl CudaBackend {
                     &s.epsilon
                 );
             } else {
-            if let Some([post_attn, _]) = &l.post_norms {
-                gemma_post_norm!(self, projected, post_attn, n, w, s.epsilon);
-            } else if !s.parallel_residual {
-                launch!(
+                if let Some([post_attn, _]) = &l.post_norms {
+                    gemma_post_norm!(self, projected, post_attn, n, w, s.epsilon);
+                } else if !s.parallel_residual {
+                    launch!(
+                        self,
+                        "residual",
+                        vector(total_width),
+                        &mut self.work.x,
+                        &self.work.projected,
+                        &total_width
+                    );
+                }
+                capture_projection!(
                     self,
-                    "residual",
-                    vector(total_width),
-                    &mut self.work.x,
-                    &self.work.projected,
-                    &total_width
-                );
-            }
-            capture_projection!(
-                self,
-                index,
-                position,
-                tokens.len(),
-                "ffn_inp",
-                &self.work.x,
-                s.width
-            );
-            if olmo2 {
-                self.stream
-                    .memcpy_dtod(
-                        &self.work.x.slice(..total_width as usize),
-                        &mut self.work.normalized.slice_mut(..total_width as usize),
-                    )
-                    .map_err(failure)?;
-            } else {
-                transformer_norm!(
-                    self,
+                    index,
+                    position,
+                    tokens.len(),
+                    "ffn_inp",
                     &self.work.x,
-                    l.ffn_norm.as_ref(),
-                    affine.map(|b| &b.ffn_norm),
-                    n,
-                    w,
-                    s.epsilon
+                    s.width
                 );
-            }
+                if olmo2 {
+                    self.stream
+                        .memcpy_dtod(
+                            &self.work.x.slice(..total_width as usize),
+                            &mut self.work.normalized.slice_mut(..total_width as usize),
+                        )
+                        .map_err(failure)?;
+                } else {
+                    transformer_norm!(
+                        self,
+                        &self.work.x,
+                        l.ffn_norm.as_ref(),
+                        affine.map(|b| &b.ffn_norm),
+                        n,
+                        w,
+                        s.epsilon
+                    );
+                }
             }
             capture_projection!(
                 self,
@@ -1532,19 +1656,36 @@ impl CudaBackend {
                 // below ~64 tokens. Other kinds: one warp (16 rows) per block.
                 let tiled = t.kind == 0 && t.width % 32 == 0;
                 let wide = (t.rows as u32).div_ceil(64) * (n as u32).div_ceil(16);
-                let (name, grid, threads) = if self.matmul == CudaMatmul::Int8Fast && n >= 64 && tiled {
-                    // Few 64x16 tiles leave SMs idle: 32x8 tiles with a deeper pipeline
-                    // (same per-output K order, so identical results; 0.5k 33 -> 21 us).
-                    if wide >= ROUTER_WIDE_BLOCKS {
-                        ("router_tf32_tiled", ((t.rows as u32).div_ceil(64), (n as u32).div_ceil(16), 1), 256)
+                let (name, grid, threads) =
+                    if self.matmul == CudaMatmul::Int8Fast && n >= 64 && tiled {
+                        // Few 64x16 tiles leave SMs idle: 32x8 tiles with a deeper pipeline
+                        // (same per-output K order, so identical results; 0.5k 33 -> 21 us).
+                        if wide >= ROUTER_WIDE_BLOCKS {
+                            (
+                                "router_tf32_tiled",
+                                ((t.rows as u32).div_ceil(64), (n as u32).div_ceil(16), 1),
+                                256,
+                            )
+                        } else {
+                            (
+                                "router_tf32_small",
+                                ((t.rows as u32).div_ceil(32), (n as u32).div_ceil(8), 1),
+                                64,
+                            )
+                        }
+                    } else if self.matmul == CudaMatmul::Int8Fast && n >= 1024 {
+                        (
+                            "prefill_matmul_tf32",
+                            ((t.rows as u32).div_ceil(16), (n as u32).div_ceil(8), 1),
+                            32,
+                        )
                     } else {
-                        ("router_tf32_small", ((t.rows as u32).div_ceil(32), (n as u32).div_ceil(8), 1), 64)
-                    }
-                } else if self.matmul == CudaMatmul::Int8Fast && n >= 1024 {
-                    ("prefill_matmul_tf32", ((t.rows as u32).div_ceil(16), (n as u32).div_ceil(8), 1), 32)
-                } else {
-                    ("prefill_matmul", (t.rows as u32, (n as u32).div_ceil(4), 1), 256)
-                };
+                        (
+                            "prefill_matmul",
+                            (t.rows as u32, (n as u32).div_ceil(4), 1),
+                            256,
+                        )
+                    };
                 #[cfg(feature = "qtip-research")]
                 let plt1_exact_router = self.plt1_hyb.is_some() && tokens.len() <= 16;
                 #[cfg(not(feature = "qtip-research"))]
@@ -1683,11 +1824,10 @@ impl CudaBackend {
                         && integer_groups
                         && matmul == CudaMatmul::ResidualMma3Research
                     {
-                        let counts = self
-                            .work
-                            .group_counts
-                            .as_mut()
-                            .ok_or_else(|| failure("parallel expert count workspace missing"))?;
+                        let counts =
+                            self.work.group_counts.as_mut().ok_or_else(|| {
+                                failure("parallel expert count workspace missing")
+                            })?;
                         let assignments = assignments as i32;
                         launch!(self, "group_parallel_count32", (experts as u32, 1, 1);32,
                             &self.work.ids, &mut *counts, &assignments);
@@ -1758,10 +1898,7 @@ impl CudaBackend {
                         )?;
                     } else {
                         plt1.run_multi(
-                            &[
-                                (&pl.gate, &mut self.work.gate),
-                                (&pl.up, &mut self.work.up),
-                            ],
+                            &[(&pl.gate, &mut self.work.gate), (&pl.up, &mut self.work.up)],
                             &self.work.normalized,
                             None,
                             nt,
@@ -1798,6 +1935,7 @@ impl CudaBackend {
                         .groups
                         .as_ref()
                         .ok_or_else(|| failure("expert group workspace missing"))?;
+                    let use_imma = self.matmul.tensor_prefill();
                     plt1.run_moe_prefill(
                         index,
                         &self.work.normalized,
@@ -1808,6 +1946,7 @@ impl CudaBackend {
                         &mut self.work.down,
                         nt,
                         s.used,
+                        use_imma,
                     )?;
                 } else {
                     let (g_ptr, u_ptr, d_ptr) = {
@@ -1818,21 +1957,21 @@ impl CudaBackend {
                             &pl.down as *const _,
                         )
                     };
+                    let use_imma = self.matmul.tensor_prefill();
                     unsafe {
                         plt1.run_dense_prefill_multi(
-                            &[
-                                (&*g_ptr, &mut self.work.gate),
-                                (&*u_ptr, &mut self.work.up),
-                            ],
+                            &[(&*g_ptr, &mut self.work.gate), (&*u_ptr, &mut self.work.up)],
                             &self.work.normalized,
                             None,
                             nt,
+                            use_imma,
                         )?;
                         plt1.run_dense_prefill_multi(
                             &[(&*d_ptr, &mut self.work.down)],
                             &self.work.gate,
                             Some(&self.work.up),
                             nt,
+                            use_imma,
                         )?;
                     }
                 }
@@ -1873,22 +2012,152 @@ impl CudaBackend {
                     )?;
                 }
             } else {
-            for (t, out) in [(gate, &mut self.work.gate), (&l.up, &mut self.work.up)] {
-                if integer_groups || (s.experts == 0 && residual_projection(matmul, t, n)) {
+                for (t, out) in [(gate, &mut self.work.gate), (&l.up, &mut self.work.up)] {
+                    if integer_groups || (s.experts == 0 && residual_projection(matmul, t, n)) {
+                        project_residual!(
+                            self,
+                            t,
+                            &self.work.normalized,
+                            &mut *out,
+                            n,
+                            integer_groups,
+                            0i32,
+                            used,
+                            group_slots,
+                            if integer_groups {
+                                None
+                            } else {
+                                Some(&mut self.work.down)
+                            }
+                        );
+                    } else if let Some(groups) = &self.work.groups {
+                        launch!(
+                            self,
+                            grouped_projection,
+                            ((t.rows as u32).div_ceil(group_row_tile), group_slots, 1); group_threads,
+                            &t.bytes,
+                            &t.kind,
+                            &self.work.normalized,
+                            out,
+                            &t.width,
+                            &t.rows,
+                            groups,
+                            &used,
+                            &0i32
+                        );
+                    } else {
+                        let (projection, row_tile, token_tile) = dense_projection(t);
+                        qtip_or!(self, t, &self.work.normalized, &mut *out, n, {
+                            launch!(
+                                self,
+                                projection,
+                                (
+                                    (t.rows as u32).div_ceil(row_tile),
+                                    (n as u32).div_ceil(token_tile),
+                                    1
+                                ),
+                                &t.bytes,
+                                &t.kind,
+                                &self.work.normalized,
+                                out,
+                                &t.width,
+                                &t.rows,
+                                &n
+                            );
+                        });
+                    }
+                }
+                capture_projection!(
+                    self,
+                    index,
+                    position,
+                    tokens.len(),
+                    "ffn_gate",
+                    &self.work.gate,
+                    s.hidden * s.used
+                );
+                capture_projection!(
+                    self,
+                    index,
+                    position,
+                    tokens.len(),
+                    "ffn_up",
+                    &self.work.up,
+                    s.hidden * s.used
+                );
+                let t = &l.down;
+                let quantized_down =
+                    integer_groups || (s.experts == 0 && residual_projection(matmul, t, n));
+                // int8-fast: SwiGLU writes the q8 down-projection input directly.
+                let fused_down = quantized_down
+                    && matmul == CudaMatmul::Int8Fast
+                    && gemma.is_none()
+                    && self.diagnostic.is_none()
+                    && activated % 32 == 0;
+                if fused_down {
+                    let work = self
+                        .work
+                        .residual_mma3
+                        .as_mut()
+                        .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
+                    work.format = ResidualFormat::Single;
+                    launch!(
+                        self,
+                        "swiglu_quantize32_q8",
+                        vector(activated),
+                        &self.work.gate,
+                        &self.work.up,
+                        &mut work.values,
+                        &mut work.scales,
+                        &mut work.sums,
+                        &activated,
+                        &mut self.work.status
+                    );
+                } else {
+                    launch!(
+                        self,
+                        if gemma.is_some() {
+                            "gemma_geglu"
+                        } else {
+                            "swiglu"
+                        },
+                        vector(activated),
+                        &mut self.work.gate,
+                        &self.work.up,
+                        &activated
+                    );
+                    capture_projection!(
+                        self,
+                        index,
+                        position,
+                        tokens.len(),
+                        "ffn_down_inp",
+                        &self.work.gate,
+                        s.hidden * s.used
+                    );
+                }
+                if quantized_down {
+                    if !fused_down {
+                        prepare_residual!(
+                            self,
+                            &self.work.gate,
+                            n * t.width * if integer_groups { used } else { 1 }
+                        );
+                    }
                     project_residual!(
                         self,
                         t,
-                        &self.work.normalized,
-                        &mut *out,
+                        &self.work.gate,
+                        &mut self.work.down,
                         n,
                         integer_groups,
-                        0i32,
+                        1i32,
                         used,
                         group_slots,
                         if integer_groups {
                             None
                         } else {
-                            Some(&mut self.work.down)
+                            Some(&mut self.work.projected)
                         }
                     );
                 } else if let Some(groups) = &self.work.groups {
@@ -1898,17 +2167,17 @@ impl CudaBackend {
                         ((t.rows as u32).div_ceil(group_row_tile), group_slots, 1); group_threads,
                         &t.bytes,
                         &t.kind,
-                        &self.work.normalized,
-                        out,
+                        &self.work.gate,
+                        &mut self.work.down,
                         &t.width,
                         &t.rows,
                         groups,
                         &used,
-                        &0i32
+                        &1i32
                     );
                 } else {
                     let (projection, row_tile, token_tile) = dense_projection(t);
-                    qtip_or!(self, t, &self.work.normalized, &mut *out, n, {
+                    qtip_or!(self, t, &self.work.gate, &mut self.work.down, n, {
                         launch!(
                             self,
                             projection,
@@ -1919,143 +2188,14 @@ impl CudaBackend {
                             ),
                             &t.bytes,
                             &t.kind,
-                            &self.work.normalized,
-                            out,
+                            &self.work.gate,
+                            &mut self.work.down,
                             &t.width,
                             &t.rows,
                             &n
                         );
                     });
                 }
-            }
-            capture_projection!(
-                self,
-                index,
-                position,
-                tokens.len(),
-                "ffn_gate",
-                &self.work.gate,
-                s.hidden * s.used
-            );
-            capture_projection!(
-                self,
-                index,
-                position,
-                tokens.len(),
-                "ffn_up",
-                &self.work.up,
-                s.hidden * s.used
-            );
-            let t = &l.down;
-            let quantized_down = integer_groups || (s.experts == 0 && residual_projection(matmul, t, n));
-            // int8-fast: SwiGLU writes the q8 down-projection input directly.
-            let fused_down = quantized_down
-                && matmul == CudaMatmul::Int8Fast
-                && gemma.is_none()
-                && self.diagnostic.is_none()
-                && activated % 32 == 0;
-            if fused_down {
-                let work = self
-                    .work
-                    .residual_mma3
-                    .as_mut()
-                    .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
-                work.format = ResidualFormat::Single;
-                launch!(
-                    self,
-                    "swiglu_quantize32_q8",
-                    vector(activated),
-                    &self.work.gate,
-                    &self.work.up,
-                    &mut work.values,
-                    &mut work.scales,
-                    &mut work.sums,
-                    &activated,
-                    &mut self.work.status
-                );
-            } else {
-            launch!(
-                self,
-                if gemma.is_some() {
-                    "gemma_geglu"
-                } else {
-                    "swiglu"
-                },
-                vector(activated),
-                &mut self.work.gate,
-                &self.work.up,
-                &activated
-            );
-            capture_projection!(
-                self,
-                index,
-                position,
-                tokens.len(),
-                "ffn_down_inp",
-                &self.work.gate,
-                s.hidden * s.used
-            );
-            }
-            if quantized_down {
-                if !fused_down {
-                    prepare_residual!(
-                        self,
-                        &self.work.gate,
-                        n * t.width * if integer_groups { used } else { 1 }
-                    );
-                }
-                project_residual!(
-                    self,
-                    t,
-                    &self.work.gate,
-                    &mut self.work.down,
-                    n,
-                    integer_groups,
-                    1i32,
-                    used,
-                    group_slots,
-                    if integer_groups {
-                        None
-                    } else {
-                        Some(&mut self.work.projected)
-                    }
-                );
-            } else if let Some(groups) = &self.work.groups {
-                launch!(
-                    self,
-                    grouped_projection,
-                    ((t.rows as u32).div_ceil(group_row_tile), group_slots, 1); group_threads,
-                    &t.bytes,
-                    &t.kind,
-                    &self.work.gate,
-                    &mut self.work.down,
-                    &t.width,
-                    &t.rows,
-                    groups,
-                    &used,
-                    &1i32
-                );
-            } else {
-                let (projection, row_tile, token_tile) = dense_projection(t);
-                qtip_or!(self, t, &self.work.gate, &mut self.work.down, n, {
-                    launch!(
-                        self,
-                        projection,
-                        (
-                            (t.rows as u32).div_ceil(row_tile),
-                            (n as u32).div_ceil(token_tile),
-                            1
-                        ),
-                        &t.bytes,
-                        &t.kind,
-                        &self.work.gate,
-                        &mut self.work.down,
-                        &t.width,
-                        &t.rows,
-                        &n
-                    );
-                });
-            }
             }
 
             capture_projection!(
@@ -2182,10 +2322,6 @@ const MIX_LARGE: usize = 96;
 /// int8-fast router: 64x16-tile blocks below which router_tf32_small is used.
 const ROUTER_WIDE_BLOCKS: u32 = 512;
 
-/// int8-fast prefill attention: 16-token blocks below which 8-token blocks are used
-/// (two waves of 170 SMs).
-const ATTENTION_FAST_BLOCKS: u32 = 340;
-
 /// Mixed expert tiles once experts average MIX_MIN_AVERAGE assignments; below,
 /// 32-tiles (128-wide Q4_K K steps). Qwen3-30B TTFT, 32-tiles / mixed: 0.5k 37 / 44,
 /// 1k 63 / 65, 1.5k 87 / 88, 2.9k 169 / 158 ms. GROUP_FAST_EXPERTS bounds
@@ -2232,4 +2368,3 @@ fn wave_splits(width: i32, rows: i32, tokens: i32, blocks: u32, scratch_floats: 
     }
     best.1
 }
-

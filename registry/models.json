@@ -3,7 +3,7 @@
   "models": [
     {
       "name": "qwen3-8b",
-      "aliases": [],
+      "aliases": ["qwen3"],
       "description": "Qwen3 8B, Q4_K_M GGUF (official)",
       "repo": "Qwen/Qwen3-8B-GGUF",
       "revision": "7c41481f57cb95916b40956ab2f0b139b296d974",
@@ -17,7 +17,7 @@
     },
     {
       "name": "llama-3.1-8b",
-      "aliases": ["llama3.1-8b"],
+      "aliases": ["llama3.1-8b", "llama3.1", "llama3"],
       "description": "Llama 3.1 8B Instruct, PLT1 3.0 bpw + EAGLE-3",
       "repo": "loterio/Llama-3.1-8B-Instruct-palito",
       "revision": "3637f9a68e281ca26798bc78f420d2ab3b54c516",

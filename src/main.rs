@@ -41,13 +41,19 @@ enum Command {
         #[command(flatten)]
         args: RemoteArgs,
     },
+    /// Run a model interactively or answer a prompt (pulls if needed).
+    #[command(after_help = RUN_EXAMPLES)]
+    Run {
+        #[command(flatten)]
+        args: chat_repl::RunArgs,
+    },
     /// Interactive multi-turn chat using the model's chat template (supports .palito & GGUF).
     #[command(after_help = CHAT_EXAMPLES)]
     Chat {
         #[command(flatten)]
         args: chat_repl::ChatArgs,
     },
-    /// OpenAI-compatible HTTP server (/v1/chat/completions, /v1/completions, streaming).
+    /// OpenAI- and Anthropic-compatible HTTP server (/v1/chat/completions, /v1/messages).
     #[command(after_help = SERVE_EXAMPLES)]
     Serve {
         #[command(flatten)]
@@ -83,6 +89,9 @@ enum Command {
     Generate {
         #[command(flatten)]
         model: ModelArgs,
+        /// Constrain output to JSON matching this JSON Schema (inline JSON or file).
+        #[arg(long, value_name = "SCHEMA", help_heading = "Output")]
+        json_schema: Option<String>,
         /// Print the completion as plain text token by token.
         #[arg(long, conflicts_with = "json", help_heading = "Output")]
         stream: bool,
@@ -331,6 +340,7 @@ fn execute() -> Result<()> {
         }
         #[cfg(feature = "ktransformers")]
         Command::Remote { args } => remote(args)?,
+        Command::Run { args } => chat_repl::run_cmd(args)?,
         Command::Chat { args } => chat_repl::run(args)?,
         Command::Serve { args } => server::run(args)?,
         Command::Convert { args } => convert::run(args)?,
@@ -370,36 +380,71 @@ fn execute() -> Result<()> {
         }
         Command::Generate {
             mut model,
+            json_schema,
             stream: true,
             ..
         } => {
+            let schema = json_schema
+                .as_deref()
+                .map(cli_ui::read_json_schema)
+                .transpose()?;
             model.check_model()?;
             let config = model.config();
             let backend = model.open()?;
             let input = model.input(backend.as_ref())?;
-            let tokenizer = Tokenizer::open(&model.model)?;
-            let detokenize = |tokens: &[i32]| tokenizer.detokenize(tokens);
+            let tokenizer = std::sync::Arc::new(Tokenizer::open(&model.model)?);
             let mut executor = Executor::new(backend, config)?;
             executor.detokenize(&[])?;
             let mut text = palito::stream::TextStream::new();
             let mut stdout = std::io::stdout().lock();
-            let result = executor.generate_streaming(
-                &input,
-                model.tokens(),
-                GenerationMode::UntilEog,
-                |token| {
-                    stdout.write_all(text.push(token, detokenize)?.as_bytes())?;
-                    Ok(stdout.flush()?)
-                },
-            );
+            let tok_ref = tokenizer.clone();
+            let detokenize = |tokens: &[i32]| tok_ref.detokenize(tokens);
+            let result = match schema {
+                None => executor.generate_streaming(
+                    &input,
+                    model.tokens(),
+                    GenerationMode::UntilEog,
+                    |token| {
+                        stdout.write_all(text.push(token, detokenize)?.as_bytes())?;
+                        Ok(stdout.flush()?)
+                    },
+                ),
+                Some(schema) => {
+                    let vocab = executor.info().vocab_tokens as usize;
+                    let decoder = palito::grammar::JsonDecoder::with_tokenizer(
+                        vocab,
+                        tokenizer.clone(),
+                        |id| executor.is_eog(id),
+                    )?;
+                    let mut constraint = decoder.constraint(&schema)?;
+                    let mut sampler =
+                        palito::sampling::Sampler::new(palito::sampling::Sampling::GREEDY)?;
+                    executor.generate_constrained(
+                        &input,
+                        model.tokens(),
+                        GenerationMode::UntilEog,
+                        &mut sampler,
+                        Some(&mut constraint),
+                        |token| {
+                            stdout.write_all(text.push(token, detokenize)?.as_bytes())?;
+                            Ok(stdout.flush()?)
+                        },
+                    )
+                }
+            };
             writeln!(stdout, "{}", text.finish(detokenize)?)?;
             result?;
         }
         Command::Generate {
             mut model,
+            json_schema,
             stream: false,
             ..
         } => {
+            let schema = json_schema
+                .as_deref()
+                .map(cli_ui::read_json_schema)
+                .transpose()?;
             model.check_model()?;
             let config = model.config();
             let start = Instant::now();
@@ -409,7 +454,29 @@ fn execute() -> Result<()> {
             let mut executor = Executor::new(backend, config)?;
             // Check text support before any numerical execution, including ID inputs.
             executor.detokenize(&[])?;
-            let sample = executor.generate(&input, model.tokens(), GenerationMode::UntilEog)?;
+            let sample = match schema {
+                None => executor.generate(&input, model.tokens(), GenerationMode::UntilEog)?,
+                Some(schema) => {
+                    let tokenizer = std::sync::Arc::new(Tokenizer::open(&model.model)?);
+                    let vocab = executor.info().vocab_tokens as usize;
+                    let decoder = palito::grammar::JsonDecoder::with_tokenizer(
+                        vocab,
+                        tokenizer,
+                        |id| executor.is_eog(id),
+                    )?;
+                    let mut constraint = decoder.constraint(&schema)?;
+                    let mut sampler =
+                        palito::sampling::Sampler::new(palito::sampling::Sampling::GREEDY)?;
+                    executor.generate_constrained(
+                        &input,
+                        model.tokens(),
+                        GenerationMode::UntilEog,
+                        &mut sampler,
+                        Some(&mut constraint),
+                        |_| Ok(()),
+                    )?
+                }
+            };
             println!(
                 "{}",
                 serde_json::to_string(&json!({
@@ -432,6 +499,7 @@ fn execute() -> Result<()> {
             let start = Instant::now();
             let backend = model.open()?;
             let load_ns = start.elapsed().as_nanos();
+            let kv_precision = backend.kv_precision();
             let input = model.input(backend.as_ref())?;
             let mut executor = Executor::new(backend, config.clone())?;
             for _ in 0..warmups {
@@ -450,7 +518,7 @@ fn execute() -> Result<()> {
                 serde_json::to_string(&json!({
                     "schema_version": 1, "runner": "rust-independent",
                     "load_ns": load_ns, "model": executor.info(), "config": config,
-                    "execution": model.execution(executor.info()),
+                    "execution": model.execution(executor.info(), kv_precision),
                     "memory": executor.memory_usage(),
                     "expanded_weight_bytes": model.f32_weights.then_some(executor.info().parameters * 4),
                     "prompt_tokens": input.len(), "prompt_token_ids": input, "samples": samples,

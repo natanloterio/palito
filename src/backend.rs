@@ -43,6 +43,19 @@ pub struct SpeculationStats {
     pub verification_batches: u64,
 }
 
+pub fn l2_normalize(values: &mut [f32]) {
+    let norm = values
+        .iter()
+        .map(|&x| (x as f64) * (x as f64))
+        .sum::<f64>()
+        .sqrt();
+    if norm > 0.0 {
+        for x in values {
+            *x = (*x as f64 / norm) as f32;
+        }
+    }
+}
+
 /// A single-owner token-step backend. No native types escape this boundary.
 ///
 /// Adapters must preserve token IDs and explicit positions, return errors instead
@@ -104,6 +117,14 @@ pub trait Backend {
     fn speculation_stats(&self) -> Option<SpeculationStats> {
         None
     }
+    fn kv_precision(&self) -> Option<&'static str> {
+        None
+    }
+    fn embed(&mut self, _tokens: &[i32]) -> Result<Vec<f32>> {
+        Err(crate::Error::Backend(
+            "backend does not expose embeddings".into(),
+        ))
+    }
 }
 
 impl<B: Backend + ?Sized> Backend for Box<B> {
@@ -156,6 +177,12 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
     }
     fn speculation_stats(&self) -> Option<SpeculationStats> {
         (**self).speculation_stats()
+    }
+    fn kv_precision(&self) -> Option<&'static str> {
+        (**self).kv_precision()
+    }
+    fn embed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        (**self).embed(tokens)
     }
 }
 

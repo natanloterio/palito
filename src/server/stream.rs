@@ -141,7 +141,11 @@ pub fn sse(
                     super::log(chunks.kind, &completion);
                     let mut out = vec![chunks.chunk(None, false, Some(finish))];
                     if include_usage {
-                        let usage = Usage::new(completion.prompt_tokens, completion.generated_tokens);
+                        let usage = Usage::new(
+                            completion.prompt_tokens,
+                            completion.generated_tokens,
+                            completion.cached_tokens,
+                        );
                         let mut last = chunks.envelope(json!([]));
                         last["usage"] = json!(usage);
                         out.push(last);

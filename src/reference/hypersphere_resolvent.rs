@@ -532,6 +532,16 @@ impl HypersphereResolvent {
     }
 
     pub fn step(&mut self, token: i32, pos: usize, logits: &mut [f32]) {
+        let mut x_in = vec![0.0f32; self.params.width];
+        self.step_hidden(token, pos, &mut x_in);
+        if let Some(out_w) = &self.output {
+            out_w.multiply_columns(&x_in, 1, logits);
+        } else {
+            self.embedding.multiply_columns(&x_in, 1, logits);
+        }
+    }
+
+    pub fn step_hidden(&mut self, token: i32, pos: usize, hidden_out: &mut [f32]) {
         let p = &self.params;
         assert_eq!(self.layers.len(), p.layers);
         let w = p.width;
@@ -601,12 +611,7 @@ impl HypersphereResolvent {
             }
         }
 
-        norm(&h_cur, &self.output_norm, p.epsilon, &mut x_in);
-        if let Some(out_w) = &self.output {
-            out_w.multiply_columns(&x_in, 1, logits);
-        } else {
-            self.embedding.multiply_columns(&x_in, 1, logits);
-        }
+        norm(&h_cur, &self.output_norm, p.epsilon, hidden_out);
     }
 }
 

@@ -94,8 +94,9 @@ jobs:
           "$bin" generate --backend cpu --model "$model" --prompt "The capital of France is" --tokens 8 > cpu.json
           grep -q '"text":" Paris' cpu.json || { cat cpu.json; exit 1; }
           echo "MODEL=$model" >> "$GITHUB_ENV"
-      # The GPU backend must produce the CPU's tokens (greedy) and refuse .palito
-      # models. Hosted Windows runners have no Vulkan device: reported, not failed.
+      # The GPU backend must produce the CPU's tokens (greedy). Metal refuses
+      # .palito models; Vulkan runs valid .palito bundles and rejects corrupt ones.
+      # Hosted Windows runners have no Vulkan device: reported, not failed.
       - name: GPU smoke test (${{ matrix.features }})
         env:
           PALITO_MODELS: ${{ runner.temp }}/models
@@ -120,7 +121,11 @@ jobs:
           fi
           printf 'PALITO1\0not a real bundle' > fake.palito
           if "$bin" generate --backend ${{ matrix.features }} --model fake.palito --prompt hi 2> refuse.err; then exit 1; fi
-          grep -q 'cannot run .palito models' refuse.err || { cat refuse.err; exit 1; }
+          if [ "${{ matrix.features }}" = metal ]; then
+            grep -q 'cannot run .palito models' refuse.err || { cat refuse.err; exit 1; }
+          else
+            grep -qi 'plt1\|palito\|eof\|header' refuse.err || { cat refuse.err; exit 1; }
+          fi
       - name: Metal backend tests
         if: runner.os == 'macOS'
         run: |

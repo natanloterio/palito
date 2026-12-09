@@ -28,7 +28,7 @@ pub(crate) struct Tensor {
 pub(crate) enum Storage {
     F32(Vec<f32>),
     Packed { kind: u32, bytes: Vec<u8> },
-    #[cfg_attr(not(any(feature = "cuda", feature = "vulkan")), allow(dead_code))]
+    #[allow(dead_code)]
     DeferredPacked {
         file: std::sync::Arc<std::sync::Mutex<fs::File>>,
         kind: u32,
@@ -843,7 +843,13 @@ impl Gguf {
     }
 
     pub fn open(path: &Path, expand: bool) -> Result<Self> {
-        Self::open_inner(path, expand, false)
+        Self::open_inner(path, expand, false, false)
+    }
+
+    /// Opens a GGUF keeping `per_layer_token_embd.weight` as `Storage::DeferredPacked`
+    /// for O(1) `pread` row gathers while loading regular trunk tensors into host memory.
+    pub fn open_lazy_ple(path: &Path) -> Result<Self> {
+        Self::open_inner(path, false, false, true)
     }
 
     /// Opens a GGUF or `.palito` `BaseGguf` keeping 2D/3D packed matrices as
@@ -851,10 +857,15 @@ impl Gguf {
     /// them directly to VRAM through a bounded L3-resident staging buffer.
     #[cfg_attr(not(any(feature = "cuda", feature = "vulkan")), allow(dead_code))]
     pub fn open_deferred(path: &Path) -> Result<Self> {
-        Self::open_inner(path, false, true)
+        Self::open_inner(path, false, true, true)
     }
 
-    fn open_inner(path: &Path, expand: bool, mut defer_packed: bool) -> Result<Self> {
+    fn open_inner(
+        path: &Path,
+        expand: bool,
+        mut defer_packed: bool,
+        defer_ple: bool,
+    ) -> Result<Self> {
         use std::io::{Read, Seek, SeekFrom};
         let total_file_bytes = fs::metadata(path)?.len();
         let (base_offset, section_len_u64) = if crate::plt1::is_plt1_file(path) {
@@ -887,7 +898,7 @@ impl Gguf {
         }
 
         let mut file = fs::File::open(path)?;
-        let shared_file = if defer_packed {
+        let shared_file = if defer_packed || defer_ple {
             Some(std::sync::Arc::new(std::sync::Mutex::new(fs::File::open(
                 path,
             )?)))
@@ -966,7 +977,10 @@ impl Gguf {
                     return Err(invalid(format!("non-finite weights in {name}")));
                 }
                 Storage::F32(values)
-            } else if let Some(shared) = &shared_file {
+            } else if let Some(shared) = shared_file
+                .as_ref()
+                .filter(|_| defer_packed || (defer_ple && name == "per_layer_token_embd.weight"))
+            {
                 Storage::DeferredPacked {
                     file: std::sync::Arc::clone(shared),
                     kind,

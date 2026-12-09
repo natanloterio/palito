@@ -82,12 +82,17 @@ fn open_cuda_slots(
 }
 
 fn open_cpu(path: &Path, options: &EngineOptions, trained: u32) -> Result<Opened> {
+    let non_causal = crate::gguf::Gguf::read_metadata(path)
+        .ok()
+        .is_some_and(|m| matches!(m.get("qwen35.attention.causal"), Some(crate::gguf::Value::Bool(false))));
     let context = options.context_tokens.unwrap_or(trained);
-    let batch = options.batch_tokens.unwrap_or(CPU_BATCH_TOKENS.min(context));
+    let default_batch = if non_causal { 4096 } else { CPU_BATCH_TOKENS };
+    let default_chunk = if non_causal { 4096 } else { CPU_PREFILL_CHUNK };
+    let batch = options.batch_tokens.unwrap_or(default_batch.min(context));
     let config = Config {
         context_tokens: context,
         batch_tokens: batch,
-        prefill_chunk: options.prefill_chunk.unwrap_or(CPU_PREFILL_CHUNK.min(batch)),
+        prefill_chunk: options.prefill_chunk.unwrap_or(default_chunk.min(batch)),
         threads: options.threads,
     };
     let backend: Box<dyn Backend> = if crate::cpu::has_fast_path(path)? {

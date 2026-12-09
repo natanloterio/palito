@@ -57,7 +57,7 @@ struct ByteBpe {
     bytes: [i32; 256],
     merges: HashMap<(i32, i32), (usize, i32)>,
     normalize_nfc: bool,
-    digits: Option<Regex>,
+    pre_filters: Vec<Regex>,
     pieces: Regex,
 }
 
@@ -89,8 +89,12 @@ impl Tokenizer {
             && matches!(metadata.get("general.architecture"), Some(Value::Text(arch)) if arch == "phi3");
         let gemma = spm
             && matches!(metadata.get("general.architecture"), Some(Value::Text(arch)) if matches!(arch.as_str(), "gemma2" | "gemma3"));
-        let llama3 = model == "gpt2" && matches!(pre, "llama-bpe" | "llama3" | "llama-v3");
+        let llama3 =
+            model == "gpt2" && matches!(pre, "llama-bpe" | "llama3" | "llama-v3" | "lfm2");
         let split_digits = matches!(pre, "smollm" | "starcoder");
+        let default_add_bos = llama3 || matches!(pre, "pixtral" | "tekken");
+        let default_ignore_merges =
+            llama3 || matches!(pre, "qwen4" | "inkling2" | "pixtral" | "tekken");
         if !gemma
             && !phi
             && !llama_spm
@@ -99,22 +103,36 @@ impl Tokenizer {
                 || (!split_digits
                     && !matches!(
                         pre,
-                        "qwen2" | "qwen35" | "gpt-2" | "bloom" | "mpt" | "olmo" | "dbrx"
+                        "qwen2"
+                            | "qwen35"
+                            | "qwen4"
+                            | "gpt-2"
+                            | "granite-docling"
+                            | "llama4"
+                            | "inkling2"
+                            | "pixtral"
+                            | "tekken"
+                            | "flint"
+                            | "bloom"
+                            | "mpt"
+                            | "olmo"
+                            | "dbrx"
                     )))
         {
             return Err(invalid(
-                "supported tokenizers: gpt2/gpt-2, gpt2/bloom, gpt2/mpt, gpt2/olmo, gpt2/dbrx, gpt2/smollm, gpt2/starcoder, gpt2/qwen2, gpt2/qwen35, gpt2/llama-bpe, and Llama/Gemma 3/Phi-3 SentencePiece",
+                "supported tokenizers: gpt2/{gpt-2,granite-docling,bloom,mpt,olmo,dbrx,smollm,starcoder,qwen2,qwen35,qwen4,llama-bpe,lfm2,llama4,inkling2,pixtral,flint}, and Llama/Gemma 3/Phi-3 SentencePiece",
             ));
         }
         for (key, supported) in [
             ("tokenizer.ggml.remove_extra_whitespaces", false),
             ("tokenizer.ggml.add_space_prefix", phi || llama_spm),
-            ("tokenizer.ggml.ignore_merges", llama3),
+            ("tokenizer.ggml.ignore_merges", model == "gpt2"),
         ] {
             if flag(key)? && !supported {
                 return Err(invalid(format!("unsupported option {key}")));
             }
         }
+        let use_whole_pieces = default_ignore_merges || flag("tokenizer.ggml.ignore_merges")?;
         let tokens = match metadata.get("tokenizer.ggml.tokens") {
             Some(Value::Strings(values)) if !values.is_empty() => values,
             _ => return Err(invalid("missing vocabulary")),
@@ -133,10 +151,12 @@ impl Tokenizer {
             }
         };
         let bos = match metadata.get("tokenizer.ggml.add_bos_token") {
-            None if llama3 || phi || llama_spm => match metadata.get("tokenizer.ggml.bos_token_id") {
-                Some(Value::Integer(id)) if *id < tokens.len() as u64 => Some(*id as i32),
-                _ => return Err(invalid("missing or invalid tokenizer.ggml.bos_token_id")),
-            },
+            None if default_add_bos || phi || llama_spm => {
+                match metadata.get("tokenizer.ggml.bos_token_id") {
+                    Some(Value::Integer(id)) if *id < tokens.len() as u64 => Some(*id as i32),
+                    _ => return Err(invalid("missing or invalid tokenizer.ggml.bos_token_id")),
+                }
+            }
             _ => added(
                 "tokenizer.ggml.add_bos_token",
                 "tokenizer.ggml.bos_token_id",
@@ -221,8 +241,18 @@ impl Tokenizer {
                 return Err(invalid("duplicate BPE merge"));
             }
         }
+        let pre_filters = if split_digits {
+            vec![Regex::new(r"\p{N}").map_err(invalid)?]
+        } else if pre == "flint" {
+            vec![
+                Regex::new(r"\p{N}{1,3}").map_err(invalid)?,
+                Regex::new(r"[一-龥぀-ゟ゠-ヿ]+").map_err(invalid)?,
+            ]
+        } else {
+            Vec::new()
+        };
         let segmenter = Segmenter::ByteBpe(Box::new(ByteBpe {
-            whole_pieces: llama3.then(|| {
+            whole_pieces: use_whole_pieces.then(|| {
                 tokens.iter().zip(types).enumerate()
                     .filter(|(_, (_, kind))| **kind == 1)
                     .map(|(id, (token, _))| (token.clone(), id as i32))
@@ -231,16 +261,23 @@ impl Tokenizer {
             bytes,
             merges,
             normalize_nfc: pre == "qwen2",
-            digits: split_digits.then(|| Regex::new(r"\p{N}").map_err(invalid)).transpose()?,
+            pre_filters,
             pieces: Regex::new(if pre == "bloom" {
                 r" ?[^(\s|.,!?…。，、।۔،)]+"
-            } else if pre == "qwen35" {
+            } else if matches!(pre, "qwen35" | "qwen4") {
                 r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
             } else if pre == "qwen2" {
                 r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
             } else if llama3 || pre == "dbrx" {
                 r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+            } else if matches!(pre, "llama4" | "inkling2") {
+                r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+            } else if matches!(pre, "pixtral" | "tekken") {
+                r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+            } else if pre == "flint" {
+                r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
             } else {
+                // Covers gpt-2, granite-docling, mpt, olmo, smollm, starcoder
                 r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)"
             })
             .map_err(invalid)?,
@@ -325,32 +362,34 @@ impl ByteBpe {
         Ok(())
     }
 
-    fn ordinary(&self, text: &str, output: &mut Vec<i32>) -> Result<()> {
-        let normalized = self.normalize_nfc.then(|| text.nfc().collect::<String>());
-        let text = normalized.as_deref().unwrap_or(text);
-        let split_words = |text: &str, output: &mut Vec<i32>| -> Result<()> {
+    fn split_stage(&self, stage: usize, text: &str, output: &mut Vec<i32>) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if let Some(filter) = self.pre_filters.get(stage) {
             let mut cursor = 0;
-            for matched in self.pieces.find_iter(text) {
+            for matched in filter.find_iter(text) {
                 let matched = matched.map_err(invalid)?;
-                self.bpe(&text[cursor..matched.start()], output)?;
+                self.split_stage(stage + 1, &text[cursor..matched.start()], output)?;
                 self.bpe(matched.as_str(), output)?;
                 cursor = matched.end();
             }
-            self.bpe(&text[cursor..], output)?;
-            Ok(())
-        };
-        // SmolLM isolates each Unicode digit before applying GPT-2 word splitting.
-        let mut cursor = 0;
-        let Some(digits) = &self.digits else {
-            return split_words(text, output);
-        };
-        for digit in digits.find_iter(text) {
-            let digit = digit.map_err(invalid)?;
-            split_words(&text[cursor..digit.start()], output)?;
-            self.bpe(digit.as_str(), output)?;
-            cursor = digit.end();
+            return self.split_stage(stage + 1, &text[cursor..], output);
         }
-        split_words(&text[cursor..], output)
+        let mut cursor = 0;
+        for matched in self.pieces.find_iter(text) {
+            let matched = matched.map_err(invalid)?;
+            self.bpe(&text[cursor..matched.start()], output)?;
+            self.bpe(matched.as_str(), output)?;
+            cursor = matched.end();
+        }
+        self.bpe(&text[cursor..], output)
+    }
+
+    fn ordinary(&self, text: &str, output: &mut Vec<i32>) -> Result<()> {
+        let normalized = self.normalize_nfc.then(|| text.nfc().collect::<String>());
+        let text = normalized.as_deref().unwrap_or(text);
+        self.split_stage(0, text, output)
     }
 }
 
@@ -637,6 +676,45 @@ mod tests {
             let mut metadata = metadata(&[]);
             metadata.insert(key.into(), value);
             assert!(Tokenizer::from_metadata(&metadata).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn wave_pre_tokenizers_match_upstream_splitting_and_ignore_merges_rules() {
+        for pre in [
+            "granite-docling",
+            "lfm2",
+            "llama4",
+            "qwen4",
+            "pixtral",
+            "inkling2",
+            "flint",
+        ] {
+            let mut md = metadata(&[("1", "2"), ("12", "3"), ("123", "4"), ("a", "b")]);
+            md.insert("tokenizer.ggml.pre".into(), Value::Text(pre.into()));
+            md.insert("tokenizer.ggml.bos_token_id".into(), Value::Integer(256));
+            if !matches!(pre, "lfm2" | "pixtral") {
+                md.insert("tokenizer.ggml.add_bos_token".into(), Value::Bool(false));
+            }
+            let tok = Tokenizer::from_metadata(&md).expect(pre);
+            let sample = "Hello's WORLD 12345 中文テスト\n  next!";
+            let ids = tok.tokenize(sample).expect(pre);
+            assert_eq!(tok.detokenize(&ids).expect(pre), sample, "roundtrip {pre}");
+
+            // Digit grouping checks:
+            // qwen4 & pixtral isolate single digits ("1234" -> 4 tokens + optional BOS);
+            // lfm2, llama4, inkling2, flint group 1..=3 digits ("1234" -> "123" + "4" = 2 tokens + optional BOS);
+            // granite-docling merges full digit runs ("1234" -> 1 token).
+            let mut md_no_bos = md;
+            md_no_bos.insert("tokenizer.ggml.add_bos_token".into(), Value::Bool(false));
+            let tok_nb = Tokenizer::from_metadata(&md_no_bos).expect(pre);
+            let d_ids = tok_nb.tokenize("1234").expect(pre);
+            match pre {
+                "granite-docling" => assert_eq!(d_ids.len(), 1, "{pre}"),
+                "qwen4" | "pixtral" => assert_eq!(d_ids.len(), 4, "{pre}"),
+                "lfm2" | "llama4" | "inkling2" | "flint" => assert_eq!(d_ids.len(), 2, "{pre}"),
+                _ => unreachable!(),
+            }
         }
     }
 }

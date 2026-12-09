@@ -2272,6 +2272,15 @@ impl CudaBackend {
                 &w,
                 &scale
             );
+        } else if s.embedding_scale != 1.0 {
+            launch!(
+                self,
+                "gemma_embedding_scale",
+                vector(w),
+                &mut self.work.x,
+                &w,
+                &s.embedding_scale
+            );
         }
         #[cfg(feature = "qtip-research")]
         if let Some(plt1) = &self.plt1_hyb {
@@ -2754,6 +2763,17 @@ impl CudaBackend {
                     []
                 );
             }
+            if let Some(attn_scale) = s.attention_scale {
+                let q_scale = attn_scale * (s.dim as f32).sqrt();
+                launch!(
+                    self,
+                    "gemma_embedding_scale",
+                    vector(qw),
+                    &mut self.work.q,
+                    &qw,
+                    &q_scale
+                );
+            }
             if !self.k_bounds.is_empty() && !device_state && ((pos + 1) & 63) == 0 {
                 let page_idx = pos >> 6;
                 let one_page = 1i32;
@@ -3213,8 +3233,10 @@ impl CudaBackend {
             } else {
                 256
             };
-            let fused_norm =
-                !plt1_active && self.matmul.f32_tiled() && s.width <= FUSED_NORM_MAX_WIDTH;
+            let fused_norm = !plt1_active
+                && s.residual_scale == 1.0
+                && self.matmul.f32_tiled()
+                && s.width <= FUSED_NORM_MAX_WIDTH;
             let fused_ffn_norm = if plt1_fused_norm {
                 launch!(
                     self,
@@ -3256,6 +3278,16 @@ impl CudaBackend {
             } else if let Some([post_attn, _]) = &l.post_norms {
                 gemma_post_norm!(self, projected, post_attn, 1, w, s.epsilon);
             } else if !s.parallel_residual {
+                if s.residual_scale != 1.0 {
+                    launch!(
+                        self,
+                        "gemma_embedding_scale",
+                        vector(w),
+                        &mut self.work.projected,
+                        &w,
+                        &s.residual_scale
+                    );
+                }
                 launch!(
                     self,
                     "residual",
@@ -3595,6 +3627,17 @@ impl CudaBackend {
                 );
                 attention_normalized = true;
             } else {
+                if s.residual_scale != 1.0 {
+                    let down_elems = w * used;
+                    launch!(
+                        self,
+                        "gemma_embedding_scale",
+                        vector(down_elems),
+                        &mut self.work.down,
+                        &down_elems,
+                        &s.residual_scale
+                    );
+                }
                 launch!(
                     self,
                     "combine",
@@ -3658,6 +3701,17 @@ impl CudaBackend {
             &0i32,
             &0i32
         );
+        if s.logit_scale != 1.0 {
+            let inv = s.logit_scale.recip();
+            launch!(
+                self,
+                "gemma_embedding_scale",
+                ((t.rows as u32).div_ceil(256), 1, 1),
+                &mut self.work.logits,
+                &t.rows,
+                &inv
+            );
+        }
         if let Some(gemma) = &self.weights.gemma
             && gemma.final_softcap > 0.0
         {
@@ -4854,6 +4908,10 @@ mod tests {
             epsilon: 1e-6,
             rope_base: 1_000_000.0,
             rope_attn_factor: 1.0,
+            attention_scale: None,
+            embedding_scale: 1.0,
+            residual_scale: 1.0,
+            logit_scale: 1.0,
             neox: true,
             eog: vec![],
             tokenizer: Err(invalid("tokenizer unused by workspace sizing")),
@@ -4909,6 +4967,10 @@ mod tests {
             epsilon: 1e-6,
             rope_base: 1_000_000.0,
             rope_attn_factor: 1.0,
+            attention_scale: None,
+            embedding_scale: 1.0,
+            residual_scale: 1.0,
+            logit_scale: 1.0,
             neox: true,
             eog: vec![],
             tokenizer: Err(invalid("tokenizer unused by workspace sizing")),

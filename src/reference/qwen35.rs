@@ -6,6 +6,261 @@ use crate::{
     tokenizer::Tokenizer,
     transformer::invalid,
 };
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Qwen35Params {
+    pub width: usize,
+    pub hidden: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub rotary_dim: usize,
+    pub k_heads: usize,
+    pub v_heads: usize,
+    pub state_dim: usize,
+    pub inner: usize,
+    pub d_qk: usize,
+    pub channels: usize,
+    pub kernel: usize,
+    pub epsilon: f32,
+    pub base: f32,
+    pub causal: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HadamardSpec {
+    pub block_size: usize,
+    pub signs: HashMap<usize, Vec<f32>>,
+    pub gdn_v_grouped: bool,
+    pub embd_inv: bool,
+    pub output_rot: bool,
+}
+
+impl HadamardSpec {
+    fn from_gguf(gguf: &Gguf) -> Result<Option<(Self, HashSet<String>)>> {
+        if !gguf.metadata.contains_key("prism.hadamard.version")
+            && !gguf.metadata.contains_key("prism.hadamard.tied_output")
+        {
+            return Ok(None);
+        }
+        let version = gguf.integer("prism.hadamard.version")?;
+        if version != 1 && version != 2 {
+            return Err(invalid(format!(
+                "unsupported prism.hadamard.version {version}"
+            )));
+        }
+        let tied_output = match gguf.metadata.get("prism.hadamard.tied_output") {
+            Some(Value::Bool(v)) => *v,
+            None => false,
+            _ => return Err(invalid("invalid prism.hadamard.tied_output")),
+        };
+        if (version == 2) != tied_output {
+            return Err(invalid(
+                "prism.hadamard version 2 requires tied_output=true; version 1 forbids it",
+            ));
+        }
+        if tied_output && gguf.tensors.contains_key("output.weight") {
+            return Err(invalid(
+                "prism.hadamard.tied_output requires output.weight to be absent",
+            ));
+        }
+        let block_size = gguf.integer("prism.hadamard.block_size")?;
+        if block_size == 0 || !block_size.is_power_of_two() || block_size > 4096 {
+            return Err(invalid(format!(
+                "invalid prism.hadamard.block_size {block_size}"
+            )));
+        }
+        if gguf.text("prism.hadamard.transform")? != "normalized-sylvester-walsh-hadamard" {
+            return Err(invalid("unsupported prism.hadamard.transform"));
+        }
+        if gguf.text("prism.hadamard.axis")? != "input-last-dimension" {
+            return Err(invalid("unsupported prism.hadamard.axis"));
+        }
+        let sign_mode = gguf.text("prism.hadamard.sign_mode")?;
+        let mut signs = HashMap::new();
+        match sign_mode {
+            "identity" => {}
+            "explicit" => {
+                let Some(Value::Integers(widths)) =
+                    gguf.metadata.get("prism.hadamard.sign_widths")
+                else {
+                    return Err(invalid("missing prism.hadamard.sign_widths"));
+                };
+                let Some(Value::Integers(values)) =
+                    gguf.metadata.get("prism.hadamard.sign_values")
+                else {
+                    return Err(invalid("missing prism.hadamard.sign_values"));
+                };
+                if widths.is_empty() {
+                    return Err(invalid("empty prism.hadamard.sign_widths"));
+                }
+                let mut offset = 0usize;
+                for &w_raw in widths {
+                    let w = w_raw as u32 as i32;
+                    if w <= 0 {
+                        return Err(invalid("non-positive prism.hadamard sign width"));
+                    }
+                    let w = w as usize;
+                    if w % block_size != 0 || offset + w > values.len() {
+                        return Err(invalid("invalid prism.hadamard sign width or slice"));
+                    }
+                    let mut vec = Vec::with_capacity(w);
+                    for &v_raw in &values[offset..offset + w] {
+                        let s = v_raw as u32 as i32;
+                        if s != 1 && s != -1 {
+                            return Err(invalid("prism.hadamard sign values must be +/-1"));
+                        }
+                        vec.push(s as f32);
+                    }
+                    if signs.insert(w, vec).is_some() {
+                        return Err(invalid("duplicate prism.hadamard sign width"));
+                    }
+                    offset += w;
+                }
+                if offset != values.len() {
+                    return Err(invalid("prism.hadamard.sign_values length mismatch"));
+                }
+            }
+            _ => return Err(invalid("unsupported prism.hadamard.sign_mode")),
+        }
+        let gdn_v_grouped = match gguf.metadata.get("prism.hadamard.gdn_v_grouped") {
+            Some(Value::Bool(v)) => *v,
+            None => false,
+            _ => return Err(invalid("invalid prism.hadamard.gdn_v_grouped")),
+        };
+        let Some(Value::Strings(weight_list)) = gguf.metadata.get("prism.hadamard.weight_names")
+        else {
+            return Err(invalid("missing prism.hadamard.weight_names"));
+        };
+        if weight_list.is_empty() {
+            return Err(invalid("prism.hadamard.weight_names is empty"));
+        }
+        let mut weight_names = HashSet::with_capacity(weight_list.len());
+        for name in weight_list {
+            if !weight_names.insert(name.clone()) {
+                return Err(invalid(format!("duplicate prism.hadamard weight {name}")));
+            }
+        }
+        let mut embd_inv = false;
+        if let Some(val) = gguf.metadata.get("prism.hadamard.inverse_weight_names") {
+            let Value::Strings(inv_names) = val else {
+                return Err(invalid("invalid prism.hadamard.inverse_weight_names"));
+            };
+            for name in inv_names {
+                if name != "token_embd.weight" {
+                    return Err(invalid(format!(
+                        "unsupported prism.hadamard inverse weight {name}"
+                    )));
+                }
+                embd_inv = true;
+            }
+        }
+        if tied_output && !embd_inv {
+            return Err(invalid(
+                "prism.hadamard.tied_output requires token_embd.weight in inverse_weight_names",
+            ));
+        }
+        let output_rot = tied_output || weight_names.contains("output.weight");
+        Ok(Some((
+            Self {
+                block_size,
+                signs,
+                gdn_v_grouped,
+                embd_inv,
+                output_rot,
+            },
+            weight_names,
+        )))
+    }
+
+    fn validate_width(&self, width: usize, name: &str) -> Result<()> {
+        if width % self.block_size != 0 {
+            return Err(invalid(format!(
+                "prism.hadamard block_size {} does not divide width {width} of {name}",
+                self.block_size
+            )));
+        }
+        if !self.signs.is_empty() && !self.signs.contains_key(&width) {
+            return Err(invalid(format!(
+                "prism.hadamard missing sign vector of width {width} for {name}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn apply_embd_inverse(&self, data: &mut [f32], width: usize) {
+        if !self.embd_inv {
+            return;
+        }
+        let signs = self.signs.get(&width).map(Vec::as_slice);
+        for row in data.chunks_exact_mut(width) {
+            fwht_blocks_in_place(row, self.block_size);
+            if let Some(s) = signs {
+                for (v, &sg) in row.iter_mut().zip(s) {
+                    *v *= sg;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn transform_input(
+        &self,
+        src: &[f32],
+        dst: &mut [f32],
+        width: usize,
+        gdn_perm: Option<(usize, usize, usize)>,
+    ) {
+        let signs = self.signs.get(&width).map(Vec::as_slice);
+        for (s_row, d_row) in src.chunks_exact(width).zip(dst.chunks_exact_mut(width)) {
+            if let Some((hd, nk, rep)) = gdn_perm
+                && rep > 1
+            {
+                for r in 0..rep {
+                    for k in 0..nk {
+                        let s_off = (r * nk + k) * hd;
+                        let d_off = (k * rep + r) * hd;
+                        d_row[d_off..d_off + hd].copy_from_slice(&s_row[s_off..s_off + hd]);
+                    }
+                }
+            } else {
+                d_row.copy_from_slice(s_row);
+            }
+            if let Some(s) = signs {
+                for (v, &sg) in d_row.iter_mut().zip(s) {
+                    *v *= sg;
+                }
+            }
+            fwht_blocks_in_place(d_row, self.block_size);
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn fwht_blocks_in_place(row: &mut [f32], block_size: usize) {
+    let scale = (block_size as f32).sqrt().recip();
+    for block in row.chunks_exact_mut(block_size) {
+        let mut len = 1usize;
+        while len < block_size {
+            for start in (0..block_size).step_by(2 * len) {
+                let (left, right) = block[start..start + 2 * len].split_at_mut(len);
+                for (a, b) in left.iter_mut().zip(right.iter_mut()) {
+                    let u = *a;
+                    let v = *b;
+                    *a = u + v;
+                    *b = u - v;
+                }
+            }
+            len <<= 1;
+        }
+        for v in block.iter_mut() {
+            *v *= scale;
+        }
+    }
+}
 
 pub(crate) struct Dense {
     pub(crate) qg: Tensor,
@@ -14,6 +269,10 @@ pub(crate) struct Dense {
     pub(crate) q_norm: Tensor,
     pub(crate) k_norm: Tensor,
     pub(crate) output: Tensor,
+    pub(crate) qg_rot: bool,
+    pub(crate) k_rot: bool,
+    pub(crate) v_rot: bool,
+    pub(crate) output_rot: bool,
     pub(crate) keys: Vec<f32>,
     pub(crate) values: Vec<f32>,
 }
@@ -28,6 +287,11 @@ pub(crate) struct Delta {
     pub(crate) conv: Tensor,
     pub(crate) norm: Tensor,
     pub(crate) output: Tensor,
+    pub(crate) qkv_rot: bool,
+    pub(crate) z_rot: bool,
+    pub(crate) beta_rot: bool,
+    pub(crate) alpha_rot: bool,
+    pub(crate) output_rot: bool,
     pub(crate) history: Vec<f32>,
     pub(crate) state: Vec<f32>,
 }
@@ -44,85 +308,133 @@ pub(crate) struct Layer {
     pub(crate) gate: Tensor,
     pub(crate) up: Tensor,
     pub(crate) down: Tensor,
+    pub(crate) gate_rot: bool,
+    pub(crate) up_rot: bool,
+    pub(crate) down_rot: bool,
 }
 
 pub(crate) struct Qwen35 {
     pub info: ModelInfo,
     pub tokenizer: Result<Tokenizer>,
     pub eog: Vec<i32>,
+    pub(crate) params: Qwen35Params,
     pub(crate) width: usize,
-    pub(crate) hidden: usize,
     pub(crate) epsilon: f32,
     pub(crate) base: f32,
+    pub(crate) hadamard: Option<HadamardSpec>,
     pub(crate) embedding: Tensor,
     pub(crate) output_norm: Tensor,
+    pub(crate) output: Option<Tensor>,
     pub(crate) layers: Vec<Layer>,
 }
 
-// Only the measured 0.8B text layout is admitted. Other schedules and
-// multimodal position streams require separate validation.
-pub(crate) const HEADS: usize = 8;
-pub(crate) const KV_HEADS: usize = 2;
-pub(crate) const HEAD_DIM: usize = 256;
-pub(crate) const ROTARY: usize = 64;
-pub(crate) const GROUPS: usize = 16;
-pub(crate) const STATE_DIM: usize = 128;
-pub(crate) const INNER: usize = GROUPS * STATE_DIM;
-pub(crate) const CHANNELS: usize = 3 * INNER;
-pub(crate) const KERNEL: usize = 4;
-
 impl Qwen35 {
     pub fn load(mut gguf: Gguf, config: &Config, host_state: bool) -> Result<Self> {
-        let integer = |key| gguf.integer(&format!("qwen35.{key}"));
-        for (key, expected) in [
-            ("block_count", 24),
-            ("embedding_length", 1024),
-            ("feed_forward_length", 3584),
-            ("full_attention_interval", 4),
-            ("attention.head_count", HEADS),
-            ("attention.head_count_kv", KV_HEADS),
-            ("attention.key_length", HEAD_DIM),
-            ("attention.value_length", HEAD_DIM),
-            ("rope.dimension_count", ROTARY),
-            ("ssm.conv_kernel", KERNEL),
-            ("ssm.state_size", STATE_DIM),
-            ("ssm.group_count", GROUPS),
-            ("ssm.time_step_rank", GROUPS),
-            ("ssm.inner_size", INNER),
-        ] {
-            if integer(key)? != expected {
-                return Err(invalid(format!("unsupported qwen35 {key}")));
+        let integer = |key: &str| gguf.integer(&format!("qwen35.{key}"));
+        let opt_integer = |key: &str| -> Result<Option<usize>> {
+            let full = format!("qwen35.{key}");
+            if gguf.metadata.contains_key(&full) {
+                gguf.integer(&full).map(Some)
+            } else {
+                Ok(None)
             }
-        }
-        if !matches!(
-            gguf.metadata.get("qwen35.rope.dimension_sections"),
-            Some(Value::Integers(values)) if values == &[11, 11, 10, 0]
-        ) || !matches!(
-            gguf.metadata.get("qwen35.attention.causal"),
-            None | Some(Value::Bool(true))
-        ) || [
-            "attention.recurrent_layers",
+        };
+        for key in [
             "attention.sliding_window",
             "attention.scale",
             "rope.scaling.type",
             "rope.scaling.factor",
             "rope.scaling.attn_factor",
             "rope.scale_linear",
-        ]
-        .iter()
-        .any(|key| gguf.metadata.contains_key(&format!("qwen35.{key}")))
-        {
-            return Err(invalid(
-                "unsupported qwen35 schedule or attention/rotary settings",
-            ));
+        ] {
+            if gguf.metadata.contains_key(&format!("qwen35.{key}")) {
+                return Err(invalid(format!("unsupported qwen35.{key}")));
+            }
         }
+        let causal = match gguf.metadata.get("qwen35.attention.causal") {
+            None | Some(Value::Bool(true)) => true,
+            Some(Value::Bool(false)) => false,
+            _ => return Err(invalid("invalid qwen35.attention.causal")),
+        };
+        let raw_blocks = integer("block_count")?;
+        let nextn = opt_integer("nextn_predict_layers")?.unwrap_or(0);
+        if raw_blocks == 0 || nextn >= raw_blocks {
+            return Err(invalid("invalid qwen35 block_count or nextn_predict_layers"));
+        }
+        let count = raw_blocks - nextn;
+        let is_recurrent: Vec<bool> = match gguf.metadata.get("qwen35.attention.recurrent_layers") {
+            Some(Value::Bools(vec)) if vec.len() == raw_blocks || vec.len() == count => {
+                vec[..count].to_vec()
+            }
+            Some(_) => return Err(invalid("invalid qwen35.attention.recurrent_layers")),
+            None => {
+                let interval = opt_integer("full_attention_interval")?.unwrap_or(4);
+                if interval == 0 {
+                    return Err(invalid("invalid qwen35.full_attention_interval"));
+                }
+                (0..count).map(|i| (i + 1) % interval != 0).collect()
+            }
+        };
+
         let context = config.context_tokens as usize;
         if context == 0 || context > integer("context_length")? {
             return Err(invalid("invalid qwen35 context"));
         }
         let width = integer("embedding_length")?;
         let hidden = integer("feed_forward_length")?;
-        let count = integer("block_count")?;
+        let heads = integer("attention.head_count")?;
+        let kv_heads = integer("attention.head_count_kv")?;
+        let head_dim = integer("attention.key_length")?;
+        let val_dim = integer("attention.value_length")?;
+        let rotary_dim = integer("rope.dimension_count")?;
+        if width == 0
+            || hidden == 0
+            || heads == 0
+            || kv_heads == 0
+            || heads % kv_heads != 0
+            || head_dim == 0
+            || head_dim != val_dim
+            || head_dim % 2 != 0
+            || rotary_dim == 0
+            || rotary_dim > head_dim
+            || rotary_dim % 2 != 0
+        {
+            return Err(invalid("invalid qwen35 dimensions or rotary layout"));
+        }
+        match gguf.metadata.get("qwen35.rope.dimension_sections") {
+            None => {}
+            Some(Value::Integers(values)) if !values.is_empty() && values.len() <= 4 => {
+                let total_pairs: usize = values.iter().map(|&v| v as usize).sum();
+                if 2 * total_pairs != rotary_dim {
+                    return Err(invalid("qwen35.rope.dimension_sections mismatch with rope.dimension_count"));
+                }
+            }
+            _ => return Err(invalid("invalid qwen35.rope.dimension_sections")),
+        }
+
+        let any_recurrent = is_recurrent.iter().any(|&b| b);
+        let (kernel, state_dim, k_heads, v_heads, inner) = if any_recurrent {
+            let kernel = integer("ssm.conv_kernel")?;
+            let state_dim = integer("ssm.state_size")?;
+            let k_heads = integer("ssm.group_count")?;
+            let v_heads = integer("ssm.time_step_rank")?;
+            let inner = integer("ssm.inner_size")?;
+            if kernel < 2
+                || state_dim == 0
+                || k_heads == 0
+                || v_heads < k_heads
+                || v_heads % k_heads != 0
+                || inner != v_heads.saturating_mul(state_dim)
+            {
+                return Err(invalid("invalid qwen35 Gated-DeltaNet SSM dimensions"));
+            }
+            (kernel, state_dim, k_heads, v_heads, inner)
+        } else {
+            (4, 128, 16, 16, 2048)
+        };
+        let d_qk = k_heads * state_dim;
+        let channels = 2 * d_qk + inner;
+
         let epsilon = gguf.float("qwen35.attention.layer_norm_rms_epsilon")?;
         let base = gguf.float("qwen35.rope.freq_base")?;
         if !epsilon.is_finite() || epsilon <= 0.0 || !base.is_finite() || base <= 0.0 {
@@ -161,41 +473,98 @@ impl Qwen35 {
                 }
             }
         }
+
+        let mut hadamard_parsed = HadamardSpec::from_gguf(&gguf)?;
         let tokenizer = Tokenizer::from_metadata(&gguf.metadata);
         let embedding = gguf.tensor("token_embd.weight", &[width, vocab])?;
         let output_norm = gguf.tensor("output_norm.weight", &[width])?;
+        let output = if gguf.tensors.contains_key("output.weight") {
+            Some(gguf.tensor("output.weight", &[width, vocab])?)
+        } else {
+            None
+        };
+        if let Some((ref hdmd, ref mut wn)) = hadamard_parsed {
+            if hdmd.embd_inv {
+                hdmd.validate_width(width, "token_embd.weight")?;
+            }
+            if hdmd.output_rot {
+                hdmd.validate_width(width, "output.weight")?;
+                wn.remove("output.weight");
+            }
+        }
+
         let cache_len = context
-            .checked_mul(KV_HEADS * HEAD_DIM)
+            .checked_mul(kv_heads * head_dim)
             .ok_or_else(|| invalid("qwen35 KV capacity overflow"))?;
+        let d_attn = heads * head_dim;
+        let mut take_rot = |full_name: &str, in_width: usize| -> Result<bool> {
+            let Some((ref hdmd, ref mut wn)) = hadamard_parsed else {
+                return Ok(false);
+            };
+            if wn.remove(full_name) {
+                hdmd.validate_width(in_width, full_name)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        };
+
         let mut layers = Vec::with_capacity(count);
-        for i in 0..count {
-            let mut tensor = |name, shape: &[usize]| gguf.tensor(&format!("blk.{i}.{name}"), shape);
-            let attention = if (i + 1) % 4 == 0 {
+        for (i, &recr) in is_recurrent.iter().enumerate() {
+            let attention = if !recr {
+                let qg_name = format!("blk.{i}.attn_q.weight");
+                let k_name = format!("blk.{i}.attn_k.weight");
+                let v_name = format!("blk.{i}.attn_v.weight");
+                let o_name = format!("blk.{i}.attn_output.weight");
+                let qg_rot = take_rot(&qg_name, width)?;
+                let k_rot = take_rot(&k_name, width)?;
+                let v_rot = take_rot(&v_name, width)?;
+                let output_rot = take_rot(&o_name, d_attn)?;
                 Attention::Dense(Dense {
-                    qg: tensor("attn_q.weight", &[width, 2 * HEADS * HEAD_DIM])?,
-                    k: tensor("attn_k.weight", &[width, KV_HEADS * HEAD_DIM])?,
-                    v: tensor("attn_v.weight", &[width, KV_HEADS * HEAD_DIM])?,
-                    q_norm: tensor("attn_q_norm.weight", &[HEAD_DIM])?,
-                    k_norm: tensor("attn_k_norm.weight", &[HEAD_DIM])?,
-                    output: tensor("attn_output.weight", &[HEADS * HEAD_DIM, width])?,
+                    qg: gguf.tensor(&qg_name, &[width, 2 * d_attn])?,
+                    k: gguf.tensor(&k_name, &[width, kv_heads * head_dim])?,
+                    v: gguf.tensor(&v_name, &[width, kv_heads * head_dim])?,
+                    q_norm: gguf.tensor(&format!("blk.{i}.attn_q_norm.weight"), &[head_dim])?,
+                    k_norm: gguf.tensor(&format!("blk.{i}.attn_k_norm.weight"), &[head_dim])?,
+                    output: gguf.tensor(&o_name, &[d_attn, width])?,
+                    qg_rot,
+                    k_rot,
+                    v_rot,
+                    output_rot,
                     keys: vec![0.0; if host_state { cache_len } else { 0 }],
                     values: vec![0.0; if host_state { cache_len } else { 0 }],
                 })
             } else {
+                let qkv_name = format!("blk.{i}.attn_qkv.weight");
+                let z_name = format!("blk.{i}.attn_gate.weight");
+                let beta_name = format!("blk.{i}.ssm_beta.weight");
+                let alpha_name = format!("blk.{i}.ssm_alpha.weight");
+                let out_name = format!("blk.{i}.ssm_out.weight");
+                let qkv_rot = take_rot(&qkv_name, width)?;
+                let z_rot = take_rot(&z_name, width)?;
+                let beta_rot = take_rot(&beta_name, width)?;
+                let alpha_rot = take_rot(&alpha_name, width)?;
+                let output_rot = take_rot(&out_name, inner)?;
                 Attention::Delta(Delta {
-                    qkv: tensor("attn_qkv.weight", &[width, CHANNELS])?,
-                    z: tensor("attn_gate.weight", &[width, INNER])?,
-                    beta: tensor("ssm_beta.weight", &[width, GROUPS])?,
-                    alpha: tensor("ssm_alpha.weight", &[width, GROUPS])?,
-                    dt: tensor("ssm_dt.bias", &[GROUPS])?,
-                    decay: tensor("ssm_a", &[GROUPS])?,
-                    conv: tensor("ssm_conv1d.weight", &[KERNEL, CHANNELS])?,
-                    norm: tensor("ssm_norm.weight", &[STATE_DIM])?,
-                    output: tensor("ssm_out.weight", &[INNER, width])?,
+                    qkv: gguf.tensor(&qkv_name, &[width, channels])?,
+                    z: gguf.tensor(&z_name, &[width, inner])?,
+                    beta: gguf.tensor(&beta_name, &[width, v_heads])?,
+                    alpha: gguf.tensor(&alpha_name, &[width, v_heads])?,
+                    dt: gguf.tensor(&format!("blk.{i}.ssm_dt.bias"), &[v_heads])?,
+                    decay: gguf.tensor(&format!("blk.{i}.ssm_a"), &[v_heads])?,
+                    conv: gguf
+                        .tensor(&format!("blk.{i}.ssm_conv1d.weight"), &[kernel, channels])?,
+                    norm: gguf.tensor(&format!("blk.{i}.ssm_norm.weight"), &[state_dim])?,
+                    output: gguf.tensor(&out_name, &[inner, width])?,
+                    qkv_rot,
+                    z_rot,
+                    beta_rot,
+                    alpha_rot,
+                    output_rot,
                     history: vec![
                         0.0;
                         if host_state {
-                            CHANNELS * (KERNEL - 1)
+                            channels * (kernel - 1)
                         } else {
                             0
                         }
@@ -203,25 +572,86 @@ impl Qwen35 {
                     state: vec![
                         0.0;
                         if host_state {
-                            GROUPS * STATE_DIM * STATE_DIM
+                            v_heads * state_dim * state_dim
                         } else {
                             0
                         }
                     ],
                 })
             };
+            let g_name = format!("blk.{i}.ffn_gate.weight");
+            let u_name = format!("blk.{i}.ffn_up.weight");
+            let d_name = format!("blk.{i}.ffn_down.weight");
+            let gate_rot = take_rot(&g_name, width)?;
+            let up_rot = take_rot(&u_name, width)?;
+            let down_rot = take_rot(&d_name, hidden)?;
             layers.push(Layer {
                 attention,
-                input_norm: tensor("attn_norm.weight", &[width])?,
-                ffn_norm: tensor("post_attention_norm.weight", &[width])?,
-                gate: tensor("ffn_gate.weight", &[width, hidden])?,
-                up: tensor("ffn_up.weight", &[width, hidden])?,
-                down: tensor("ffn_down.weight", &[hidden, width])?,
+                input_norm: gguf.tensor(&format!("blk.{i}.attn_norm.weight"), &[width])?,
+                ffn_norm: gguf.tensor(&format!("blk.{i}.post_attention_norm.weight"), &[width])?,
+                gate: gguf.tensor(&g_name, &[width, hidden])?,
+                up: gguf.tensor(&u_name, &[width, hidden])?,
+                down: gguf.tensor(&d_name, &[hidden, width])?,
+                gate_rot,
+                up_rot,
+                down_rot,
             });
+        }
+        if nextn > 0 {
+            gguf.tensors.remove("d2t");
+            gguf.tensors.retain(|name, _| {
+                let Some(rest) = name.strip_prefix("blk.") else {
+                    return true;
+                };
+                let Some((idx_str, _)) = rest.split_once('.') else {
+                    return true;
+                };
+                let Ok(idx) = idx_str.parse::<usize>() else {
+                    return true;
+                };
+                !(count..raw_blocks).contains(&idx)
+            });
+            if let Some((_, ref mut wn)) = hadamard_parsed {
+                wn.retain(|name| {
+                    let Some(rest) = name.strip_prefix("blk.") else {
+                        return true;
+                    };
+                    let Some((idx_str, _)) = rest.split_once('.') else {
+                        return true;
+                    };
+                    let Ok(idx) = idx_str.parse::<usize>() else {
+                        return true;
+                    };
+                    !(count..raw_blocks).contains(&idx)
+                });
+            }
+        }
+        if let Some((_, ref wn)) = hadamard_parsed
+            && !wn.is_empty()
+        {
+            return Err(invalid("unmatched prism.hadamard.weight_names remain"));
         }
         if !gguf.tensors.is_empty() {
             return Err(invalid("unsupported tensors remain in qwen35 text model"));
         }
+        let params = Qwen35Params {
+            width,
+            hidden,
+            heads,
+            kv_heads,
+            head_dim,
+            rotary_dim,
+            k_heads,
+            v_heads,
+            state_dim,
+            inner,
+            d_qk,
+            channels,
+            kernel,
+            epsilon,
+            base,
+            causal,
+        };
         Ok(Self {
             info: ModelInfo {
                 backend: "rust-cpu-transformer-reference".into(),
@@ -240,14 +670,52 @@ impl Qwen35 {
             },
             tokenizer,
             eog,
+            params,
             width,
-            hidden,
             epsilon,
             base,
+            hadamard: hadamard_parsed.map(|(h, _)| h),
             embedding,
             output_norm,
+            output,
             layers,
         })
+    }
+
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn allocated_weight_bytes(&self) -> u64 {
+        let mut total = self.embedding.allocated_bytes()
+            + self.output_norm.allocated_bytes()
+            + self.output.as_ref().map_or(0, Tensor::allocated_bytes);
+        for l in &self.layers {
+            total += l.input_norm.allocated_bytes()
+                + l.ffn_norm.allocated_bytes()
+                + l.gate.allocated_bytes()
+                + l.up.allocated_bytes()
+                + l.down.allocated_bytes();
+            match &l.attention {
+                Attention::Dense(d) => {
+                    total += d.qg.allocated_bytes()
+                        + d.k.allocated_bytes()
+                        + d.v.allocated_bytes()
+                        + d.q_norm.allocated_bytes()
+                        + d.k_norm.allocated_bytes()
+                        + d.output.allocated_bytes();
+                }
+                Attention::Delta(d) => {
+                    total += d.qkv.allocated_bytes()
+                        + d.z.allocated_bytes()
+                        + d.beta.allocated_bytes()
+                        + d.alpha.allocated_bytes()
+                        + d.dt.allocated_bytes()
+                        + d.decay.allocated_bytes()
+                        + d.conv.allocated_bytes()
+                        + d.norm.allocated_bytes()
+                        + d.output.allocated_bytes();
+                }
+            }
+        }
+        total
     }
 
     pub fn reset(&mut self) {
@@ -260,40 +728,129 @@ impl Qwen35 {
     }
 
     pub fn step(&mut self, token: i32, pos: usize, logits: &mut [f32]) {
-        let mut normalized = vec![0.0; self.width];
-        self.step_hidden(token, pos, &mut normalized);
-        self.embedding.multiply_columns(&normalized, 1, logits);
+        self.evaluate_batch(&[token], pos, logits);
     }
 
     pub fn step_hidden(&mut self, token: i32, pos: usize, normalized: &mut [f32]) {
-        let mut x = vec![0.0; self.width];
-        let mut projected = vec![0.0; self.width];
-        let mut gate = vec![0.0; self.hidden];
-        let mut up = vec![0.0; self.hidden];
-        self.embedding.row(token as usize, &mut x);
+        self.evaluate_hidden_batch(&[token], pos, normalized);
+    }
+
+    pub fn evaluate_batch(&mut self, tokens: &[i32], pos: usize, logits: &mut [f32]) {
+        let mut last_hidden = vec![0.0; self.width];
+        self.evaluate_hidden_batch(tokens, pos, &mut last_hidden);
+        let head = self.output.as_ref().unwrap_or(&self.embedding);
+        if let Some(ref hdmd) = self.hadamard
+            && hdmd.output_rot
+        {
+            let mut rot = vec![0.0; self.width];
+            hdmd.transform_input(&last_hidden, &mut rot, self.width, None);
+            head.multiply_direct(&rot, 1, logits);
+        } else {
+            head.multiply_direct(&last_hidden, 1, logits);
+        }
+    }
+
+    pub fn evaluate_hidden_batch(&mut self, tokens: &[i32], pos: usize, last_hidden: &mut [f32]) {
+        let p = self.params;
+        let n = tokens.len();
+        let mut x = vec![0.0; n * p.width];
+        let mut normalized = vec![0.0; n * p.width];
+        let mut rot_buf = vec![
+            0.0;
+            if self.hadamard.is_some() {
+                n * p.width.max(p.hidden).max(p.inner).max(p.heads * p.head_dim)
+            } else {
+                0
+            }
+        ];
+        let mut projected = vec![0.0; n * p.width];
+        let mut gate = vec![0.0; n * p.hidden];
+        let mut up = vec![0.0; n * p.hidden];
+
+        for (t, &tok) in tokens.iter().enumerate() {
+            self.embedding
+                .row(tok as usize, &mut x[t * p.width..(t + 1) * p.width]);
+        }
+        if let Some(ref hdmd) = self.hadamard {
+            hdmd.apply_embd_inverse(&mut x, p.width);
+        }
+
+        let hdmd_ref = self.hadamard.as_ref();
         for layer in &mut self.layers {
-            norm(&x, &layer.input_norm, self.epsilon, normalized);
+            norm_rows(&x, &layer.input_norm, p.width, p.epsilon, &mut normalized);
             match &mut layer.attention {
                 Attention::Dense(attn) => {
-                    attn.step(normalized, pos, self.epsilon, self.base, &mut projected)
+                    attn.eval_batch(
+                        &normalized,
+                        n,
+                        pos,
+                        &p,
+                        hdmd_ref,
+                        &mut rot_buf,
+                        &mut projected,
+                    );
                 }
-                Attention::Delta(attn) => attn.step(normalized, self.epsilon, &mut projected),
+                Attention::Delta(attn) => {
+                    attn.eval_batch(&normalized, n, &p, hdmd_ref, &mut rot_buf, &mut projected);
+                }
             }
-            for (x, y) in x.iter_mut().zip(&projected) {
-                *x += y;
+            for (xv, &yv) in x.iter_mut().zip(&projected) {
+                *xv += yv;
             }
-            norm(&x, &layer.ffn_norm, self.epsilon, normalized);
-            layer.gate.multiply_columns(normalized, 1, &mut gate);
-            layer.up.multiply_columns(normalized, 1, &mut up);
-            for (g, u) in gate.iter_mut().zip(&up) {
+            norm_rows(&x, &layer.ffn_norm, p.width, p.epsilon, &mut normalized);
+            if let Some(hdmd) = hdmd_ref
+                && (layer.gate_rot || layer.up_rot)
+            {
+                hdmd.transform_input(&normalized, &mut rot_buf[..n * p.width], p.width, None);
+                let g_in = if layer.gate_rot {
+                    &rot_buf[..n * p.width]
+                } else {
+                    &normalized[..]
+                };
+                let u_in = if layer.up_rot {
+                    &rot_buf[..n * p.width]
+                } else {
+                    &normalized[..]
+                };
+                if layer.gate_rot == layer.up_rot {
+                    Tensor::multiply_pair(&layer.gate, &layer.up, g_in, n, &mut gate, &mut up);
+                } else {
+                    layer.gate.multiply_direct(g_in, n, &mut gate);
+                    layer.up.multiply_direct(u_in, n, &mut up);
+                }
+            } else {
+                Tensor::multiply_pair(&layer.gate, &layer.up, &normalized, n, &mut gate, &mut up);
+            }
+            for (g, &u) in gate.iter_mut().zip(&up) {
                 *g = silu(*g) * u;
             }
-            layer.down.multiply_columns(&gate, 1, &mut projected);
-            for (x, y) in x.iter_mut().zip(&projected) {
-                *x += y;
+            if let Some(hdmd) = hdmd_ref
+                && layer.down_rot
+            {
+                hdmd.transform_input(&gate, &mut rot_buf[..n * p.hidden], p.hidden, None);
+                layer
+                    .down
+                    .multiply_direct(&rot_buf[..n * p.hidden], n, &mut projected);
+            } else {
+                layer.down.multiply_direct(&gate, n, &mut projected);
+            }
+            for (xv, &yv) in x.iter_mut().zip(&projected) {
+                *xv += yv;
             }
         }
-        norm(&x, &self.output_norm, self.epsilon, normalized);
+        let last_row = &x[(n - 1) * p.width..n * p.width];
+        norm(last_row, &self.output_norm, p.epsilon, last_hidden);
+    }
+}
+
+fn norm_rows(input: &[f32], weights: &Tensor, width: usize, epsilon: f32, output: &mut [f32]) {
+    if input.len() == width {
+        norm(input, weights, epsilon, output);
+    } else {
+        output
+            .par_chunks_exact_mut(width)
+            .zip(input.par_chunks_exact(width))
+            .for_each(|(out, inp)| norm(inp, weights, epsilon, out));
     }
 }
 
@@ -306,112 +863,289 @@ fn silu(x: f32) -> f32 {
 }
 
 impl Dense {
-    fn step(&mut self, input: &[f32], pos: usize, epsilon: f32, base: f32, output: &mut [f32]) {
-        let mut qg = vec![0.0; 2 * HEADS * HEAD_DIM];
-        let mut q = vec![0.0; HEADS * HEAD_DIM];
-        let mut k = vec![0.0; KV_HEADS * HEAD_DIM];
-        let mut scratch = vec![0.0; k.len()];
-        self.qg.multiply_columns(input, 1, &mut qg);
-        self.k.multiply_columns(input, 1, &mut scratch);
-        for (dst, src) in q
-            .chunks_exact_mut(HEAD_DIM)
-            .zip(qg.chunks_exact(2 * HEAD_DIM))
+    #[allow(clippy::too_many_arguments)]
+    fn eval_batch(
+        &mut self,
+        input: &[f32],
+        n: usize,
+        pos: usize,
+        p: &Qwen35Params,
+        hdmd: Option<&HadamardSpec>,
+        rot_buf: &mut [f32],
+        output: &mut [f32],
+    ) {
+        let d_attn = p.heads * p.head_dim;
+        let kv_width = p.kv_heads * p.head_dim;
+        let mut qg = vec![0.0; n * 2 * d_attn];
+        let mut q = vec![0.0; n * d_attn];
+        let mut k_raw = vec![0.0; n * kv_width];
+        let mut v_raw = vec![0.0; n * kv_width];
+
+        if let Some(h) = hdmd
+            && (self.qg_rot || self.k_rot || self.v_rot)
         {
-            norm(&src[..HEAD_DIM], &self.q_norm, epsilon, dst);
-            // Text supplies the same position on all used MRoPE axes.
-            rotary(&mut dst[..ROTARY], ROTARY, pos, base, true);
+            h.transform_input(input, &mut rot_buf[..n * p.width], p.width, None);
+            let qg_in = if self.qg_rot {
+                &rot_buf[..n * p.width]
+            } else {
+                input
+            };
+            let k_in = if self.k_rot {
+                &rot_buf[..n * p.width]
+            } else {
+                input
+            };
+            let v_in = if self.v_rot {
+                &rot_buf[..n * p.width]
+            } else {
+                input
+            };
+            if self.qg_rot && self.k_rot && self.v_rot {
+                Tensor::multiply_qkv(
+                    &self.qg, &self.k, &self.v, qg_in, n, &mut qg, &mut k_raw, &mut v_raw,
+                );
+            } else {
+                self.qg.multiply_direct(qg_in, n, &mut qg);
+                self.k.multiply_direct(k_in, n, &mut k_raw);
+                self.v.multiply_direct(v_in, n, &mut v_raw);
+            }
+        } else {
+            Tensor::multiply_qkv(
+                &self.qg, &self.k, &self.v, input, n, &mut qg, &mut k_raw, &mut v_raw,
+            );
         }
-        for (dst, src) in k
-            .chunks_exact_mut(HEAD_DIM)
-            .zip(scratch.chunks_exact(HEAD_DIM))
-        {
-            norm(src, &self.k_norm, epsilon, dst);
-            rotary(&mut dst[..ROTARY], ROTARY, pos, base, true);
+
+        let mut k_normed = vec![0.0; kv_width];
+        for t in 0..n {
+            let cur_pos = pos + t;
+            let qg_tok = &qg[t * 2 * d_attn..(t + 1) * 2 * d_attn];
+            let q_tok = &mut q[t * d_attn..(t + 1) * d_attn];
+            for (dst, src) in q_tok
+                .chunks_exact_mut(p.head_dim)
+                .zip(qg_tok.chunks_exact(2 * p.head_dim))
+            {
+                norm(&src[..p.head_dim], &self.q_norm, p.epsilon, dst);
+                rotary(&mut dst[..p.rotary_dim], p.rotary_dim, cur_pos, p.base, true);
+            }
+            let k_src = &k_raw[t * kv_width..(t + 1) * kv_width];
+            for (dst, src) in k_normed
+                .chunks_exact_mut(p.head_dim)
+                .zip(k_src.chunks_exact(p.head_dim))
+            {
+                norm(src, &self.k_norm, p.epsilon, dst);
+                rotary(&mut dst[..p.rotary_dim], p.rotary_dim, cur_pos, p.base, true);
+            }
+            self.keys[cur_pos * kv_width..(cur_pos + 1) * kv_width].copy_from_slice(&k_normed);
+            self.values[cur_pos * kv_width..(cur_pos + 1) * kv_width]
+                .copy_from_slice(&v_raw[t * kv_width..(t + 1) * kv_width]);
         }
-        let width = KV_HEADS * HEAD_DIM;
-        self.keys[pos * width..(pos + 1) * width].copy_from_slice(&k);
-        self.v
-            .multiply_columns(input, 1, &mut self.values[pos * width..(pos + 1) * width]);
-        let mut attended = vec![0.0; q.len()];
-        attend_with_divisor(
-            &q,
-            &self.keys,
-            &self.values,
-            HEADS,
-            KV_HEADS,
-            HEAD_DIM,
-            pos + 1,
-            (HEAD_DIM as f32).sqrt(),
-            0.0,
-            0.0,
-            &mut attended,
-            &mut vec![0.0; pos + 1],
-        );
-        for (dst, src) in attended
-            .chunks_exact_mut(HEAD_DIM)
-            .zip(qg.chunks_exact(2 * HEAD_DIM))
+
+        let mut attended = vec![0.0; n * d_attn];
+        let divisor = (p.head_dim as f32).sqrt();
+        if n > 1 {
+            let keys_ref = &self.keys;
+            let values_ref = &self.values;
+            attended
+                .par_chunks_exact_mut(d_attn)
+                .zip(q.par_chunks_exact(d_attn))
+                .enumerate()
+                .for_each(|(t, (att_tok, q_tok))| {
+                    let count = if p.causal { pos + t + 1 } else { pos + n };
+                    let mut scores = vec![0.0; count];
+                    attend_with_divisor(
+                        q_tok,
+                        keys_ref,
+                        values_ref,
+                        p.heads,
+                        p.kv_heads,
+                        p.head_dim,
+                        count,
+                        divisor,
+                        0.0,
+                        0.0,
+                        att_tok,
+                        &mut scores,
+                    );
+                });
+        } else {
+            let count = pos + 1;
+            let mut scores = vec![0.0; count];
+            attend_with_divisor(
+                &q,
+                &self.keys,
+                &self.values,
+                p.heads,
+                p.kv_heads,
+                p.head_dim,
+                count,
+                divisor,
+                0.0,
+                0.0,
+                &mut attended,
+                &mut scores,
+            );
+        }
+
+        for (att_tok, qg_tok) in attended
+            .chunks_exact_mut(d_attn)
+            .zip(qg.chunks_exact(2 * d_attn))
         {
-            for (x, g) in dst.iter_mut().zip(&src[HEAD_DIM..]) {
-                *x *= sigmoid(*g);
+            for (dst, src) in att_tok
+                .chunks_exact_mut(p.head_dim)
+                .zip(qg_tok.chunks_exact(2 * p.head_dim))
+            {
+                for (x, g) in dst.iter_mut().zip(&src[p.head_dim..]) {
+                    *x *= sigmoid(*g);
+                }
             }
         }
-        self.output.multiply_columns(&attended, 1, output);
+
+        if let Some(h) = hdmd
+            && self.output_rot
+        {
+            h.transform_input(&attended, &mut rot_buf[..n * d_attn], d_attn, None);
+            self.output
+                .multiply_direct(&rot_buf[..n * d_attn], n, output);
+        } else {
+            self.output.multiply_direct(&attended, n, output);
+        }
     }
 }
 
 impl Delta {
-    fn step(&mut self, input: &[f32], epsilon: f32, output: &mut [f32]) {
-        let mut qkv = vec![0.0; CHANNELS];
-        let mut z = vec![0.0; INNER];
-        let mut alpha = [0.0; GROUPS];
-        let mut beta = [0.0; GROUPS];
-        self.qkv.multiply_columns(input, 1, &mut qkv);
-        self.z.multiply_columns(input, 1, &mut z);
-        self.alpha.multiply_columns(input, 1, &mut alpha);
-        self.beta.multiply_columns(input, 1, &mut beta);
-        for ((x, history), filter) in qkv
-            .iter_mut()
-            .zip(self.history.chunks_exact_mut(KERNEL - 1))
-            .zip(self.conv.floats().chunks_exact(KERNEL))
+    fn eval_batch(
+        &mut self,
+        input: &[f32],
+        n: usize,
+        p: &Qwen35Params,
+        hdmd: Option<&HadamardSpec>,
+        rot_buf: &mut [f32],
+        output: &mut [f32],
+    ) {
+        let mut qkv_all = vec![0.0; n * p.channels];
+        let mut z_all = vec![0.0; n * p.inner];
+        let mut alpha_all = vec![0.0; n * p.v_heads];
+        let mut beta_all = vec![0.0; n * p.v_heads];
+
+        if let Some(h) = hdmd
+            && (self.qkv_rot || self.z_rot || self.alpha_rot || self.beta_rot)
         {
-            let sum = dot(history, &filter[..KERNEL - 1]) + *x * filter[KERNEL - 1];
-            history.rotate_left(1);
-            history[KERNEL - 2] = *x;
-            *x = silu(sum);
+            h.transform_input(input, &mut rot_buf[..n * p.width], p.width, None);
+            let qkv_in = if self.qkv_rot {
+                &rot_buf[..n * p.width]
+            } else {
+                input
+            };
+            let z_in = if self.z_rot {
+                &rot_buf[..n * p.width]
+            } else {
+                input
+            };
+            let a_in = if self.alpha_rot {
+                &rot_buf[..n * p.width]
+            } else {
+                input
+            };
+            let b_in = if self.beta_rot {
+                &rot_buf[..n * p.width]
+            } else {
+                input
+            };
+            if self.qkv_rot == self.z_rot {
+                Tensor::multiply_pair(&self.qkv, &self.z, qkv_in, n, &mut qkv_all, &mut z_all);
+            } else {
+                self.qkv.multiply_direct(qkv_in, n, &mut qkv_all);
+                self.z.multiply_direct(z_in, n, &mut z_all);
+            }
+            if self.alpha_rot == self.beta_rot {
+                Tensor::multiply_pair(&self.alpha, &self.beta, a_in, n, &mut alpha_all, &mut beta_all);
+            } else {
+                self.alpha.multiply_direct(a_in, n, &mut alpha_all);
+                self.beta.multiply_direct(b_in, n, &mut beta_all);
+            }
+        } else {
+            Tensor::multiply_pair(&self.qkv, &self.z, input, n, &mut qkv_all, &mut z_all);
+            Tensor::multiply_pair(
+                &self.alpha,
+                &self.beta,
+                input,
+                n,
+                &mut alpha_all,
+                &mut beta_all,
+            );
         }
-        for head in qkv[..2 * INNER].chunks_exact_mut(STATE_DIM) {
-            let scale = (dot(head, head) + epsilon).sqrt().recip();
-            head.iter_mut().for_each(|x| *x *= scale);
-        }
-        let mut out = vec![0.0; INNER];
-        let mut mixed = [0.0; STATE_DIM];
-        for (h, state) in self
-            .state
-            .chunks_exact_mut(STATE_DIM * STATE_DIM)
-            .enumerate()
-        {
-            let range = h * STATE_DIM..(h + 1) * STATE_DIM;
-            let q = &qkv[range.clone()];
-            let k = &qkv[INNER..][range.clone()];
-            let v = &qkv[2 * INNER..][range.clone()];
-            let a = alpha[h] + self.dt.floats()[h];
-            let softplus = if a > 20.0 { a } else { a.exp().ln_1p() };
-            let decay = (softplus * self.decay.floats()[h]).exp();
-            let beta = sigmoid(beta[h]);
-            for (j, row) in state.chunks_exact_mut(STATE_DIM).enumerate() {
-                row.iter_mut().for_each(|x| *x *= decay);
-                let delta = (v[j] - dot(row, k)) * beta;
-                for (x, k) in row.iter_mut().zip(k) {
-                    *x += delta * k;
+
+        let conv_w = self.conv.floats();
+        let dt_b = self.dt.floats();
+        let decay_a = self.decay.floats();
+        let inv_sqrt_s = (p.state_dim as f32).sqrt().recip();
+        let mut out_all = vec![0.0; n * p.inner];
+        let mut mixed = vec![0.0; p.state_dim];
+
+        for t in 0..n {
+            let qkv = &mut qkv_all[t * p.channels..(t + 1) * p.channels];
+            let z = &z_all[t * p.inner..(t + 1) * p.inner];
+            let alpha = &alpha_all[t * p.v_heads..(t + 1) * p.v_heads];
+            let beta = &beta_all[t * p.v_heads..(t + 1) * p.v_heads];
+            let out = &mut out_all[t * p.inner..(t + 1) * p.inner];
+
+            for ((x, history), filter) in qkv
+                .iter_mut()
+                .zip(self.history.chunks_exact_mut(p.kernel - 1))
+                .zip(conv_w.chunks_exact(p.kernel))
+            {
+                let sum = dot(history, &filter[..p.kernel - 1]) + *x * filter[p.kernel - 1];
+                history.rotate_left(1);
+                history[p.kernel - 2] = *x;
+                *x = silu(sum);
+            }
+            for head in qkv[..2 * p.d_qk].chunks_exact_mut(p.state_dim) {
+                let scale = (dot(head, head) + p.epsilon).sqrt().recip();
+                head.iter_mut().for_each(|x| *x *= scale);
+            }
+
+            for (h, state) in self
+                .state
+                .chunks_exact_mut(p.state_dim * p.state_dim)
+                .enumerate()
+            {
+                let kh = h % p.k_heads;
+                let qk_range = kh * p.state_dim..(kh + 1) * p.state_dim;
+                let v_range = h * p.state_dim..(h + 1) * p.state_dim;
+                let q = &qkv[qk_range.clone()];
+                let k = &qkv[p.d_qk..][qk_range];
+                let v = &qkv[2 * p.d_qk..][v_range.clone()];
+                let a = alpha[h] + dt_b[h];
+                let softplus = if a > 20.0 { a } else { a.exp().ln_1p() };
+                let decay = (softplus * decay_a[h]).exp();
+                let beta_h = sigmoid(beta[h]);
+                for (j, row) in state.chunks_exact_mut(p.state_dim).enumerate() {
+                    row.iter_mut().for_each(|x| *x *= decay);
+                    let delta = (v[j] - dot(row, k)) * beta_h;
+                    for (x, &kv) in row.iter_mut().zip(k) {
+                        *x += delta * kv;
+                    }
+                    mixed[j] = dot(row, q) * inv_sqrt_s;
                 }
-                mixed[j] = dot(row, q) / (STATE_DIM as f32).sqrt();
-            }
-            norm(&mixed, &self.norm, epsilon, &mut out[range.clone()]);
-            for (x, z) in out[range.clone()].iter_mut().zip(&z[range]) {
-                *x *= silu(*z);
+                norm(&mixed, &self.norm, p.epsilon, &mut out[v_range.clone()]);
+                for (x, &zv) in out[v_range].iter_mut().zip(&z[h * p.state_dim..(h + 1) * p.state_dim]) {
+                    *x *= silu(zv);
+                }
             }
         }
-        self.output.multiply_columns(&out, 1, output);
+
+        if let Some(h) = hdmd
+            && self.output_rot
+        {
+            let gdn_perm = h
+                .gdn_v_grouped
+                .then_some((p.state_dim, p.k_heads, p.v_heads / p.k_heads));
+            h.transform_input(&out_all, &mut rot_buf[..n * p.inner], p.inner, gdn_perm);
+            self.output
+                .multiply_direct(&rot_buf[..n * p.inner], n, output);
+        } else {
+            self.output.multiply_direct(&out_all, n, output);
+        }
     }
 }
 

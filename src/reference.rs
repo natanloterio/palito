@@ -264,6 +264,10 @@ impl ReferenceBackend {
             for value in &mut x {
                 *value *= scale;
             }
+        } else if s.embedding_scale != 1.0 {
+            for value in &mut x {
+                *value *= s.embedding_scale;
+            }
         }
         for (index, l) in model.layers.iter().enumerate() {
             let gemma_attention = model.gemma.as_ref().map(|g| g.attention(s, index));
@@ -327,7 +331,9 @@ impl ReferenceBackend {
             record(&mut self.trace, position, index, "Vcur", &v)?;
             self.keys[index][position * kw..(position + 1) * kw].copy_from_slice(&k);
             self.values[index][position * kw..(position + 1) * kw].copy_from_slice(&v);
-            let mut divisor = (s.dim as f32).sqrt();
+            let mut divisor = s
+                .attention_scale
+                .map_or_else(|| (s.dim as f32).sqrt(), f32::recip);
             if let Some((_, _, scale)) = gemma_attention {
                 for value in &mut q {
                     *value *= scale;
@@ -362,7 +368,7 @@ impl ReferenceBackend {
             };
             if !s.parallel_residual {
                 for (x, y) in x.iter_mut().zip(attention_output) {
-                    *x += y;
+                    *x += *y * s.residual_scale;
                 }
             }
             record(&mut self.trace, position, index, "ffn_inp", &x)?;
@@ -488,7 +494,7 @@ impl ReferenceBackend {
                 &combined
             };
             for (x, y) in x.iter_mut().zip(output) {
-                *x += y;
+                *x += *y * s.residual_scale;
             }
             record(&mut self.trace, position, index, "ffn_moe_out", &combined)?;
             record(&mut self.trace, position, index, "l_out", &x)?;
@@ -512,6 +518,12 @@ impl ReferenceBackend {
             .as_ref()
             .unwrap_or(&model.embedding)
             .multiply_columns(&normalized, 1, &mut self.logits);
+        if s.logit_scale != 1.0 {
+            let inv = s.logit_scale.recip();
+            for logit in &mut self.logits {
+                *logit *= inv;
+            }
+        }
         if self.logits.iter().any(|x| !x.is_finite()) {
             return Err(Error::Backend("nonfinite reference logits".into()));
         }
@@ -561,6 +573,15 @@ impl Backend for ReferenceBackend {
     fn evaluate(&mut self, tokens: &[i32], position: u32) -> Result<()> {
         self.state.begin(tokens, position, self.model.info())?;
         let pool = Arc::clone(&self.pool);
+        if let Model::Hybrid(model) = &mut self.model {
+            let logits = &mut self.logits;
+            pool.install(|| model.evaluate_batch(tokens, position as usize, logits));
+            if self.logits.iter().any(|x| !x.is_finite()) {
+                return Err(Error::Backend("nonfinite reference logits".into()));
+            }
+            self.state.finish(tokens.len());
+            return Ok(());
+        }
         pool.install(|| -> Result<()> {
             for (i, &token) in tokens.iter().enumerate() {
                 self.step(token, position as usize + i)?;
@@ -606,17 +627,26 @@ impl Backend for ReferenceBackend {
         let mut out = vec![0.0f32; width];
         let last_idx = tokens.len() - 1;
         let pool = Arc::clone(&self.pool);
-        let res = pool.install(|| -> Result<()> {
-            for (i, &token) in tokens.iter().enumerate() {
-                if i == last_idx {
-                    self.step_with_hidden(token, i, Some(&mut out))?;
-                } else {
-                    let mut tmp = vec![0.0f32; width];
-                    self.step_with_hidden(token, i, Some(&mut tmp))?;
-                }
+        let res = if let Model::Hybrid(model) = &mut self.model {
+            pool.install(|| model.evaluate_hidden_batch(tokens, 0, &mut out));
+            if out.iter().any(|x| !x.is_finite()) {
+                Err(Error::Backend("nonfinite reference hidden state".into()))
+            } else {
+                Ok(())
             }
-            Ok(())
-        });
+        } else {
+            pool.install(|| -> Result<()> {
+                for (i, &token) in tokens.iter().enumerate() {
+                    if i == last_idx {
+                        self.step_with_hidden(token, i, Some(&mut out))?;
+                    } else {
+                        let mut tmp = vec![0.0f32; width];
+                        self.step_with_hidden(token, i, Some(&mut tmp))?;
+                    }
+                }
+                Ok(())
+            })
+        };
         if let Err(err) = res {
             self.state.failed = true;
             return Err(err);

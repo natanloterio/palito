@@ -28,6 +28,9 @@ pub(crate) mod exit {
 /// Default Hugging Face endpoint; `HF_ENDPOINT` overrides it.
 pub(crate) const DEFAULT_ENDPOINT: &str = "https://huggingface.co";
 
+/// Default Ollama registry endpoint; `PALITO_OLLAMA_REGISTRY` overrides it.
+pub(crate) const DEFAULT_OLLAMA_REGISTRY: &str = "https://registry.ollama.ai";
+
 /// What the user typed after `pull`, `rm` or `--model`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ModelRef {
@@ -35,6 +38,14 @@ pub(crate) enum ModelRef {
     Name(String),
     /// `user/repo`, optionally with `:file`.
     Repo { repo: String, file: Option<String> },
+    /// `ollama:<model>` or `ollama:<model>:<tag>`, e.g. `ollama:bonsai-2:2b`.
+    Ollama { model: String, tag: String },
+}
+
+/// File name inside `$PALITO_MODELS` for an Ollama GGUF download.
+pub(crate) fn ollama_filename(model: &str, tag: &str) -> String {
+    let sanitized = model.replace('/', "--");
+    format!("ollama--{sanitized}--{tag}.gguf")
 }
 
 impl fmt::Display for ModelRef {
@@ -43,6 +54,7 @@ impl fmt::Display for ModelRef {
             Self::Name(name) => f.write_str(name),
             Self::Repo { repo, file: None } => f.write_str(repo),
             Self::Repo { repo, file: Some(file) } => write!(f, "{repo}:{file}"),
+            Self::Ollama { model, tag } => write!(f, "ollama:{model}:{tag}"),
         }
     }
 }
@@ -59,13 +71,30 @@ pub(crate) fn valid_segment(text: &str) -> bool {
 
 fn invalid(text: &str) -> Error {
     Error::Invalid(format!(
-        "'{text}' is not a model name or Hugging Face repo\n  \
-         hint: use a name from 'palito list --available', user/repo or user/repo:file.palito"
+        "'{text}' is not a model name, Hugging Face repo, or Ollama reference\n  \
+         hint: use a name from 'palito list --available', user/repo, user/repo:file.palito, or ollama:model[:tag]"
     ))
 }
 
 impl ModelRef {
     pub(crate) fn parse(text: &str) -> palito::Result<Self> {
+        if let Some(rest) = text.strip_prefix("ollama:") {
+            let (model, tag) = match rest.split_once(':') {
+                Some((m, t)) => (m, t),
+                None => (rest, "latest"),
+            };
+            let parts: Vec<&str> = model.split('/').collect();
+            if (parts.len() == 1 || parts.len() == 2)
+                && parts.iter().all(|p| valid_segment(p))
+                && valid_segment(tag)
+            {
+                return Ok(Self::Ollama {
+                    model: model.to_owned(),
+                    tag: tag.to_owned(),
+                });
+            }
+            return Err(invalid(text));
+        }
         // Ollama's hf.co/user/repo and pasted Hugging Face URLs.
         let stripped = ["https://huggingface.co/", "http://huggingface.co/", "huggingface.co/", "hf.co/"]
             .iter()
@@ -74,7 +103,7 @@ impl ModelRef {
         if let Some(rest) = stripped {
             return match Self::parse(rest)? {
                 repo @ Self::Repo { .. } => Ok(repo),
-                Self::Name(_) => Err(invalid(text)),
+                Self::Name(_) | Self::Ollama { .. } => Err(invalid(text)),
             };
         }
         let (repo, file) = match text.split_once(':') {
@@ -137,8 +166,17 @@ mod tests {
 
     #[test]
     fn displays_like_input() {
-        for text in ["qwen3-8b", "a/b", "a/b:c.palito"] {
+        for text in ["qwen3-8b", "a/b", "a/b:c.palito", "ollama:bonsai-2:2b", "ollama:ns/m:q4_K_M"] {
             assert_eq!(ModelRef::parse(text).unwrap().to_string(), text);
+        }
+        assert_eq!(
+            ModelRef::parse("ollama:bonsai-2").unwrap(),
+            ModelRef::Ollama { model: "bonsai-2".into(), tag: "latest".into() }
+        );
+        assert_eq!(ollama_filename("bonsai-2", "2b"), "ollama--bonsai-2--2b.gguf");
+        assert_eq!(ollama_filename("ns/model", "latest"), "ollama--ns--model--latest.gguf");
+        for bad in ["ollama:", "ollama:a:", "ollama::tag", "ollama:a:b:c", "ollama:../x:2b", "ollama:a/b/c:2b"] {
+            assert!(ModelRef::parse(bad).is_err(), "{bad} should be rejected");
         }
     }
 }

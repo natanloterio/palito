@@ -1574,6 +1574,7 @@ impl CudaBackend {
                 "attention_combine_chunks_decode",
                 "qkv_head_norm_rope_cache",
                 "qkv_head_norm_rope_cache_decode",
+                "qkv_splitk_head_norm_rope_cache_decode",
                 "qkv_head_norm_rope_cache_batch",
                 "qkv_head_norm_rope_cache_batch_graph",
                 "matvec_packed_qkv_rows",
@@ -1618,6 +1619,7 @@ impl CudaBackend {
                             ("attention_prefill_mma_fast_mha96", "attention_prefill_mma_fast_mha96_f16"),
                             ("attention_prefill_mma_fast_g4d64", "attention_prefill_mma_fast_g4d64_f16"),
                             ("attention_prefill_mma_fast_g4d128", "attention_prefill_mma_fast_g4d128_f16"),
+                            ("attention_prefill_mma_fast4_g4d128", "attention_prefill_mma_fast4_g4d128_f16"),
                             ("attention_decode_mma", "attention_decode_mma_f16"),
                             ("attention_decode_mma_decode", "attention_decode_mma_decode_f16"),
                             ("attention_decode_mma_sparse", "attention_decode_mma_sparse_f16"),
@@ -1628,6 +1630,7 @@ impl CudaBackend {
                             ("attention_tree_prefix_mma_sparse_graph", "attention_tree_prefix_mma_sparse_graph_f16"),
                             ("attention_combine_rows", "attention_combine_rows"),
                             ("attention_combine_rows_decode", "attention_combine_rows_decode"),
+                            ("attention_combine_rows_o_prep_decode", "attention_combine_rows_o_prep_decode"),
                             ("attention_combine_rows_sparse", "attention_combine_rows_sparse"),
                             ("attention_combine_rows_sparse_decode", "attention_combine_rows_sparse_decode"),
                         ] {
@@ -1642,6 +1645,7 @@ impl CudaBackend {
                             ("attention_prefill_mma_fast_mha96", "attention_prefill_mma_fast_mha96_q8"),
                             ("attention_prefill_mma_fast_g4d64", "attention_prefill_mma_fast_g4d64_q8"),
                             ("attention_prefill_mma_fast_g4d128", "attention_prefill_mma_fast_g4d128_q8"),
+                            ("attention_prefill_mma_fast4_g4d128", "attention_prefill_mma_fast4_g4d128_q8"),
                             ("attention_decode_mma", "attention_decode_mma_q8"),
                             ("attention_decode_mma_decode", "attention_decode_mma_decode_q8"),
                             ("attention_decode_mma_sparse", "attention_decode_mma_sparse_q8"),
@@ -1652,6 +1656,7 @@ impl CudaBackend {
                             ("attention_tree_prefix_mma_sparse_graph", "attention_tree_prefix_mma_sparse_graph_q8"),
                             ("attention_combine_rows", "attention_combine_rows"),
                             ("attention_combine_rows_decode", "attention_combine_rows_decode"),
+                            ("attention_combine_rows_o_prep_decode", "attention_combine_rows_o_prep_decode"),
                             ("attention_combine_rows_sparse", "attention_combine_rows_sparse"),
                             ("attention_combine_rows_sparse_decode", "attention_combine_rows_sparse_decode"),
                         ] {
@@ -1739,6 +1744,7 @@ impl CudaBackend {
                 "rotary_decode",
                 "rotary_factored_decode",
                 "rotary_factored_cache_kv_decode",
+                "rotary_splitk_factored_cache_kv_decode",
                 "cache_kv_decode",
                 "attention_fused_decode",
                 "gemma_attention_scores_decode",
@@ -2061,22 +2067,58 @@ impl CudaBackend {
                     s.epsilon
                 );
             }
+            let fused_qk_chain = self.matmul.f32_tiled()
+                && !olmo2
+                && !olmoe
+                && position_embedding.is_none()
+                && embedding_norm.is_none()
+                && s.rotary_dim == s.dim
+                && self.weights.rope_factors.is_none()
+                && rope_base == s.rope_base;
+            let fused_plain_rope_kv = device_state
+                && self.matmul.f32_tiled()
+                && l.q_norm.is_none()
+                && l.k_norm.is_none()
+                && position_embedding.is_none()
+                && embedding_norm.is_none()
+                && s.rotary_dim == s.dim;
+            #[cfg(feature = "qtip-research")]
+            let mut qkv_splitk_partials: Option<(u64, i32)> = None;
             #[cfg(feature = "qtip-research")]
             let ran_plt1_qkv = if let Some(plt1) = &self.plt1_hyb {
                 let pl = &plt1.layers[index];
-                let zero_self = index == 0 || plt1.layers[index - 1].moe_ffn;
-                plt1.run_multi(
-                    &[
-                        (&pl.q, &mut self.work.q),
-                        (&pl.k, &mut self.work.k),
-                        (&pl.v, &mut self.work.v),
-                    ],
-                    &self.work.normalized,
-                    None,
-                    1,
-                    &[(&mut self.work.projected, pl.o.desc.rows as usize)],
-                    zero_self,
-                )?;
+                let can_fuse_qkv_splitk = device_state
+                    && l.qkv_bias.is_none()
+                    && dim == 128
+                    && qw == heads * 128
+                    && kw == kv_heads * 128
+                    && (fused_plain_rope_kv
+                        || (fused_qk_chain && l.q_norm.is_some() && l.k_norm.is_some()));
+                if can_fuse_qkv_splitk {
+                    qkv_splitk_partials = plt1.run_qkv_b1_partials(
+                        &pl.q,
+                        &pl.k,
+                        &pl.v,
+                        &mut self.work.q,
+                        &mut self.work.k,
+                        &mut self.work.v,
+                        &self.work.normalized,
+                    )?;
+                } else {
+                    let zero_self = index == 0 || plt1.layers[index - 1].moe_ffn;
+                    plt1.run_multi(
+                        &[
+                            (&pl.q, &mut self.work.q),
+                            (&pl.k, &mut self.work.k),
+                            (&pl.v, &mut self.work.v),
+                        ],
+                        &self.work.normalized,
+                        None,
+                        1,
+                        &[(&mut self.work.projected, pl.o.desc.rows as usize)],
+                        zero_self,
+                    )?;
+                }
                 true
             } else {
                 false
@@ -2194,17 +2236,84 @@ impl CudaBackend {
             }
             let fusion_research = cfg!(feature = "cuda-decode-fusion-research")
                 && self.matmul == CudaMatmul::ResidualMma3Research;
-            // The fused kernel equals head_norm + rotary + cache_kv only for per-head
-            // norms with full, unscaled RoPE (e.g. Qwen3); other layouts keep the chain.
-            let fused_qk_chain = self.matmul.f32_tiled()
-                && !olmo2
-                && !olmoe
-                && position_embedding.is_none()
-                && embedding_norm.is_none()
-                && s.rotary_dim == s.dim
-                && self.weights.rope_factors.is_none()
-                && rope_base == s.rope_base;
-            if (fusion_research || fused_qk_chain)
+            #[cfg(feature = "qtip-research")]
+            let ran_qkv_splitk_rope = if let Some((partials_ptr, splits_i)) = qkv_splitk_partials {
+                let control = &self
+                    .decode
+                    .as_ref()
+                    .ok_or_else(|| failure("decode control missing"))?
+                    .control;
+                let total_qkv_heads = (heads + kv_heads) as u32;
+                if l.q_norm.is_some() && l.k_norm.is_some() {
+                    let qn = l.q_norm.as_ref().unwrap();
+                    let kn = l.k_norm.as_ref().unwrap();
+                    launch!(
+                        self,
+                        "qkv_splitk_head_norm_rope_cache_decode",
+                        (total_qkv_heads, 1, 1); 256,
+                        &partials_ptr,
+                        &splits_i,
+                        &mut self.work.q,
+                        &qn.bytes,
+                        &heads,
+                        &mut self.keys[index],
+                        &mut self.values[index],
+                        &kn.bytes,
+                        &kv_heads,
+                        &s.epsilon,
+                        control,
+                        &s.rope_base,
+                        &neox
+                    );
+                } else if let Some(factors) = &self.weights.rope_factors {
+                    launch!(
+                        self,
+                        "rotary_splitk_factored_cache_kv_decode",
+                        (total_qkv_heads, 1, 1); 128,
+                        &partials_ptr,
+                        &splits_i,
+                        &mut self.work.q,
+                        &qw,
+                        &mut self.keys[index],
+                        &mut self.values[index],
+                        &kw,
+                        &dim,
+                        control,
+                        &rope_base,
+                        &neox,
+                        &factors.bytes,
+                        &s.rope_attn_factor
+                    );
+                } else {
+                    let null_factors = 0u64;
+                    let unit_mag = 1.0f32;
+                    launch!(
+                        self,
+                        "rotary_splitk_factored_cache_kv_decode",
+                        (total_qkv_heads, 1, 1); 128,
+                        &partials_ptr,
+                        &splits_i,
+                        &mut self.work.q,
+                        &qw,
+                        &mut self.keys[index],
+                        &mut self.values[index],
+                        &kw,
+                        &dim,
+                        control,
+                        &rope_base,
+                        &neox,
+                        &null_factors,
+                        &unit_mag
+                    );
+                }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "qtip-research"))]
+            let ran_qkv_splitk_rope = false;
+            if ran_qkv_splitk_rope {
+            } else if (fusion_research || fused_qk_chain)
                 && dim == 128
                 && qw == heads * 128
                 && kw == kv_heads * 128
@@ -2270,15 +2379,7 @@ impl CudaBackend {
                     &neox,
                     &s.epsilon
                 );
-            } else if device_state
-                && self.matmul.f32_tiled()
-                && l.q_norm.is_none()
-                && l.k_norm.is_none()
-                && position_embedding.is_none()
-                && embedding_norm.is_none()
-                && s.rotary_dim == s.dim
-                && (self.weights.rope_factors.is_some() || self.kv_format == kv::KvFormat::Q8)
-            {
+            } else if fused_plain_rope_kv {
                 let control = &self
                     .decode
                     .as_ref()
@@ -2412,6 +2513,8 @@ impl CudaBackend {
                     &one_page
                 );
             }
+            #[cfg(feature = "qtip-research")]
+            let mut o_prepacked = false;
             if embedding_norm.is_some() {
                 alibi_attention!(self, index, heads, kv_heads, dim, context, count, 1);
             } else if let Some((window, _, scale)) = gemma_attention {
@@ -2568,7 +2671,7 @@ impl CudaBackend {
                     };
                     let (split, combine, grid, blocks) = if rows && sparse_row_chunks >= 1 {
                         threads = 32;
-                        combine_threads = 1024;
+                        combine_threads = (dim as u32).max(32);
                         (
                             pick(
                                 "attention_decode_mma_sparse_decode",
@@ -2623,7 +2726,7 @@ impl CudaBackend {
                         // FP16 / Q8_0 cache: one warp per key range, the group's heads as MMA rows,
                         // so each K/V row is read once per step (attention_decode_mma).
                         threads = 32;
-                        combine_threads = 1024;
+                        combine_threads = (dim as u32).max(32);
                         (
                             pick("attention_decode_mma_decode", "attention_decode_mma"),
                             pick("attention_combine_rows_decode", "attention_combine_rows"),
@@ -2675,10 +2778,45 @@ impl CudaBackend {
                         ),
                     }
                     match control {
-                        Some(control) => launch!(
-                            self, combine, (heads as u32, 1, 1); combine_threads, &*partials,
-                            &mut self.work.attended, &dim, &blocks, control
-                        ),
+                        Some(control) => {
+                            #[cfg(feature = "qtip-research")]
+                            let o_prep_info = if rows
+                                && row_chunks >= 1
+                                && dim == 128
+                                && heads % 2 == 0
+                            {
+                                self.plt1_hyb.as_ref().map(|plt1| {
+                                    plt1.o_col_signs_ptr_and_skip(&plt1.layers[index].o)
+                                })
+                            } else {
+                                None
+                            };
+                            #[cfg(feature = "qtip-research")]
+                            if let Some((o_col_signs_ptr, o_skip_in)) = o_prep_info {
+                                launch!(
+                                    self,
+                                    "attention_combine_rows_o_prep_decode",
+                                    ((heads / 2) as u32, 1, 1); 256,
+                                    &*partials,
+                                    &mut self.work.attended,
+                                    &o_col_signs_ptr,
+                                    &blocks,
+                                    control,
+                                    &o_skip_in
+                                );
+                                o_prepacked = true;
+                            } else {
+                                launch!(
+                                    self, combine, (heads as u32, 1, 1); combine_threads,
+                                    &*partials, &mut self.work.attended, &dim, &blocks, control
+                                );
+                            }
+                            #[cfg(not(feature = "qtip-research"))]
+                            launch!(
+                                self, combine, (heads as u32, 1, 1); combine_threads, &*partials,
+                                &mut self.work.attended, &dim, &blocks, control
+                            );
+                        }
                         None => launch!(
                             self, combine, (heads as u32, 1, 1); combine_threads, &*partials,
                             &mut self.work.attended, &dim, &blocks, &count
@@ -2736,7 +2874,9 @@ impl CudaBackend {
             #[cfg(feature = "qtip-research")]
             let ran_plt1_o = if let Some(plt1) = &self.plt1_hyb {
                 let pl = &plt1.layers[index];
-                if pl.moe_ffn {
+                if o_prepacked {
+                    plt1.run_o_b1_prepacked(&pl.o, &mut self.work.projected, &self.work.attended)?;
+                } else if pl.moe_ffn {
                     plt1.run_multi(
                         &[(&pl.o, &mut self.work.projected)],
                         &self.work.attended,
@@ -2964,30 +3104,29 @@ impl CudaBackend {
             let moe = i32::from(l.router.is_some());
             let gate = l.gate.as_ref().expect("gated CUDA layer");
             #[cfg(feature = "qtip-research")]
-            let ran_plt1_gu = if let Some(plt1) = &self.plt1_hyb {
+            let ran_plt1_mlp = if let Some(plt1) = &self.plt1_hyb {
                 let pl = &plt1.layers[index];
                 if pl.moe_ffn {
-                    plt1.run_moe_gate_up(
+                    plt1.run_moe_mlp_b1(
                         &pl.gate,
                         &pl.up,
+                        &pl.down,
                         &self.work.normalized,
                         &self.work.ids,
                         &mut self.work.gate,
                         &mut self.work.up,
-                        1,
+                        &mut self.work.down,
                         s.used,
                     )?;
                 } else {
-                    plt1.run_multi(
-                        &[
-                            (&pl.gate, &mut self.work.gate),
-                            (&pl.up, &mut self.work.up),
-                        ],
+                    plt1.run_dense_mlp_b1(
+                        &pl.gate,
+                        &pl.up,
+                        &pl.down,
                         &self.work.normalized,
-                        None,
-                        1,
-                        &[(&mut self.work.down, pl.down.desc.rows as usize)],
-                        false,
+                        &mut self.work.gate,
+                        &mut self.work.up,
+                        &mut self.work.down,
                     )?;
                 }
                 true
@@ -2995,8 +3134,8 @@ impl CudaBackend {
                 false
             };
             #[cfg(not(feature = "qtip-research"))]
-            let ran_plt1_gu = false;
-            if ran_plt1_gu {
+            let ran_plt1_mlp = false;
+            if ran_plt1_mlp {
             } else if self.qtip_chain {
                 // SwiGLU happens inside the down launch below.
                 qtip_multi!(
@@ -3089,49 +3228,7 @@ impl CudaBackend {
                 );
             }
             let t = &l.down;
-            #[cfg(feature = "qtip-research")]
-            let ran_plt1_down = if let Some(plt1) = &self.plt1_hyb {
-                let pl = &plt1.layers[index];
-                if pl.moe_ffn {
-                    plt1.run_moe_down(
-                        &pl.down,
-                        &self.work.gate,
-                        &self.work.up,
-                        &self.work.ids,
-                        &mut self.work.down,
-                        1,
-                        s.used,
-                    )?;
-                } else if let Some(next_pl) = plt1.layers.get(index + 1) {
-                    plt1.run_multi(
-                        &[(&pl.down, &mut self.work.down)],
-                        &self.work.gate,
-                        Some(&self.work.up),
-                        1,
-                        &[
-                            (&mut self.work.q, next_pl.q.desc.rows as usize),
-                            (&mut self.work.k, next_pl.k.desc.rows as usize),
-                            (&mut self.work.v, next_pl.v.desc.rows as usize),
-                        ],
-                        false,
-                    )?;
-                } else {
-                    plt1.run_multi(
-                        &[(&pl.down, &mut self.work.down)],
-                        &self.work.gate,
-                        Some(&self.work.up),
-                        1,
-                        &[],
-                        false,
-                    )?;
-                }
-                true
-            } else {
-                false
-            };
-            #[cfg(not(feature = "qtip-research"))]
-            let ran_plt1_down = false;
-            if ran_plt1_down {
+            if ran_plt1_mlp {
             } else if cfg!(feature = "cuda-packed-down-research")
                 && self.matmul == CudaMatmul::ResidualMma3Research
                 && moe != 0

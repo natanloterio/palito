@@ -1904,15 +1904,15 @@ impl CudaBackend {
             let (attn_name, grid_y, threads) = if dim == 128
                 && mma_fast
                 && heads == 4 * kv_heads
-                && self.functions.contains_key("attention_prefill_mma_fast_g4d128")
+                && self.functions.contains_key("attention_prefill_mma_fast4_g4d128")
             {
-                ("attention_prefill_mma_fast_g4d128", (n as u32).div_ceil(32), 256u32)
+                ("attention_prefill_mma_fast4_g4d128", (n as u32).div_ceil(16), 128u32)
             } else if dim == 128
                 && mma_fast
                 && heads == 8 * kv_heads
-                && self.functions.contains_key("attention_prefill_mma_fast")
+                && self.functions.contains_key("attention_prefill_mma_fast4")
             {
-                ("attention_prefill_mma_fast", (n as u32).div_ceil(16), 256u32)
+                ("attention_prefill_mma_fast4", (n as u32).div_ceil(8), 128u32)
             } else {
                 ("attention_prefill_flash4", (n as u32).div_ceil(4), 512u32)
             };

@@ -2977,11 +2977,30 @@ __device__ __forceinline__ void kv_copy_async(void *shared, const void *global) 
 }
 
 // Combine for attention_decode_mma: grid = (heads), block = 1024, dim == 128.
-// Warp w accumulates active chunks w, w + 32, ... (32 in flight per head).
+__device__ __forceinline__ float attention_combine_elem(const float *base, const float *weights,
+                                                        int dim, int active, int d) {
+    float value = 0.0f;
+    if (active <= 32) {
+        for (int j = 0; j < active; j++) {
+            float prod = __fmul_rn(weights[j], base[(u64)j * (dim + 2) + d]);
+            value = __fadd_rn(value, prod);
+        }
+    } else {
+        for (int w = 0; w < 32; w++) {
+            float acc = 0.0f;
+            for (int j = w; j < active; j += 32)
+                acc = fmaf(weights[j], base[(u64)j * (dim + 2) + d], acc);
+            value = __fadd_rn(value, acc);
+        }
+    }
+    return value;
+}
+
+// Direct 1-barrier combine (eliminates 16 KB reduce[32][128] SMEM and 28 idle warps at
+// blockDim.x == 128 while preserving 100% IEEE-754 bit-exactness for all active >= 1).
 __device__ __forceinline__ void attention_combine_rows_impl(const float *partial, float *output,
                                                            int chunks, int count) {
     __shared__ float weights[1024];
-    __shared__ float reduce[32][ATTENTION_KV_DIM];
     __shared__ float denominator;
     const int dim = ATTENTION_KV_DIM;
     int chunk = attention_row_chunk(count, chunks), active = (count + chunk - 1) / chunk;
@@ -3005,23 +3024,104 @@ __device__ __forceinline__ void attention_combine_rows_impl(const float *partial
         if (lane == 0) denominator = total;
     }
     __syncthreads();
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int j = warp; j < active; j += 32) {
-        const float *split = base + (u64)j * (dim + 2) + 4 * lane;
-        float weight = weights[j];
-        float2 a = *(const float2 *)split, b = *(const float2 *)(split + 2);
-        acc.x += weight * a.x;
-        acc.y += weight * a.y;
-        acc.z += weight * b.x;
-        acc.w += weight * b.y;
-    }
-    *(float4 *)&reduce[warp][4 * lane] = acc;
-    __syncthreads();
     if (threadIdx.x < dim) {
-        float value = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < 32; w++) value += reduce[w][threadIdx.x];
+        float value = attention_combine_elem(base, weights, dim, active, threadIdx.x);
         output[(u64)blockIdx.x * dim + threadIdx.x] = value / denominator;
+    }
+}
+
+__device__ __forceinline__ void attention_fwht256_warp(float (&v)[8]) {
+    const int lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int span = 1; span < 8; span <<= 1) {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            if ((e & span) == 0) {
+                const float a = v[e], b = v[e + span];
+                v[e] = __fadd_rn(a, b);
+                v[e + span] = __fsub_rn(a, b);
+            }
+        }
+    }
+    #pragma unroll
+    for (int span = 1; span < 32; span <<= 1) {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float other = __shfl_xor_sync(0xffffffffu, v[e], span);
+            v[e] = (lane & span) ? __fsub_rn(other, v[e]) : __fadd_rn(v[e], other);
+        }
+    }
+}
+
+// Fused B=1 attention_combine_rows + PLT1 O-projection input RHT + f16x2 packing.
+// Grid: (heads / 2, 1, 1), Block: 256 (two 128-thread sub-blocks combine 2 adjacent 128-dim
+// heads = one 256-dim H_256 chunk, then warp 0 packs xr_h2 once for all 8-16 O row-blocks!).
+extern "C" __global__ void __launch_bounds__(256)
+attention_combine_rows_o_prep_decode(const float *partial, unsigned int *xr_h2,
+                                     const float *o_col_signs, int chunks,
+                                     const int *control, int skip_in_rht) {
+    __shared__ float weights[2][1024];
+    __shared__ float denom[2];
+    __shared__ float smem_att[256];
+    const int dim = ATTENTION_KV_DIM;
+    const int count = control[1] + 1;
+    const int chunk = attention_row_chunk(count, chunks);
+    const int active = (count + chunk - 1) / chunk;
+    const int tid = threadIdx.x;
+    const int sub = tid >> 7;
+    const int local_tid = tid & 127;
+    const int lane = tid & 31;
+    const int head = (int)blockIdx.x * 2 + sub;
+    const float *base = partial + (u64)head * chunks * (dim + 2);
+
+    if (local_tid < 32) {
+        float maximum = -__int_as_float(0x7f800000);
+        for (int j = lane; j < active; j += 32)
+            maximum = fmaxf(maximum, base[(u64)j * (dim + 2) + dim]);
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset /= 2)
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, offset));
+        float total = 0.0f;
+        for (int j = lane; j < active; j += 32) {
+            const float *stats = base + (u64)j * (dim + 2) + dim;
+            float weight = expf(stats[0] - maximum);
+            weights[sub][j] = weight;
+            total += weight * stats[1];
+        }
+        total = warp_sum(total);
+        if (lane == 0) denom[sub] = total;
+    }
+    __syncthreads();
+
+    float value = attention_combine_elem(base, weights[sub], dim, active, local_tid);
+    smem_att[sub * 128 + local_tid] = value / denom[sub];
+    __syncthreads();
+
+    if (tid < 32) {
+        const int c = (int)blockIdx.x * 256;
+        float v[8];
+        if (!skip_in_rht) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int idx = lane + 32 * e;
+                v[e] = smem_att[idx] * __ldg(o_col_signs + c + idx);
+            }
+            attention_fwht256_warp(v);
+        } else {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) v[e] = smem_att[lane + 32 * e];
+        }
+        const int pair_lane = lane & ~1;
+        unsigned int *dst = xr_h2 + (c >> 1) + (lane >> 1);
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float partner = __shfl_xor_sync(0xffffffffu, v[e], 1);
+            if (lane == pair_lane) {
+                unsigned int packed;
+                asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(packed) : "f"(v[e]), "f"(partner));
+                dst[16 * e] = packed;
+            }
+        }
     }
 }
 

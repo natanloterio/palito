@@ -684,8 +684,7 @@ impl CudaBackend {
                 && l.k_norm.is_none()
                 && position_embedding.is_none()
                 && embedding_norm.is_none()
-                && s.rotary_dim == s.dim
-                && (self.weights.rope_factors.is_some() || self.kv_format == kv::KvFormat::Q8);
+                && s.rotary_dim == s.dim;
             let fused_qwen_head_rope_kv = tree.is_none()
                 && self.diagnostic.is_none()
                 && !olmo2
@@ -1319,17 +1318,12 @@ impl CudaBackend {
                 let mma_fast = self.matmul == CudaMatmul::Int8Fast && self.kv_format.is_sub_f32();
                 if dim == 128 {
                     let (name, grid_y, threads) = if mma_fast && heads == 8 * kv_heads {
-                        // int8-fast: single FP16 attention straight from the FP16 / Q8_0 K/V
-                        // cache, 16 tokens x 8 heads per block; 8 tokens while that leaves
-                        // fewer than ATTENTION_FAST_BLOCKS blocks.
-                        if kv_heads as u32 * (n as u32).div_ceil(16) >= ATTENTION_FAST_BLOCKS {
-                            ("attention_prefill_mma_fast", (n as u32).div_ceil(16), 256)
-                        } else {
-                            ("attention_prefill_mma_fast4", (n as u32).div_ceil(8), 128)
-                        }
+                        // int8-fast: 4 warps (8 tokens/block), 32 KB swizzled SMEM => 3 CTAs/SM
+                        // (12 warps/SM) on sm_120, eliminating wave stragglers on 4-KV-head MoE.
+                        ("attention_prefill_mma_fast4", (n as u32).div_ceil(8), 128)
                     } else if mma_fast && heads == 4 * kv_heads {
-                        // GQA group 4, head_dim 128 (Llama 3.1 8B, Qwen 3 8B): 32 tokens/block on FP16 tensor cores.
-                        ("attention_prefill_mma_fast_g4d128", (n as u32).div_ceil(32), 256)
+                        // GQA group 4, head_dim 128 (Llama 3.1 8B, Qwen 3 8B): 16 tokens/block, 3 CTAs/SM.
+                        ("attention_prefill_mma_fast4_g4d128", (n as u32).div_ceil(16), 128)
                     } else if mma_fast && heads == kv_heads {
                         // MHA (heads == kv_heads): 64 tokens per block on FP16 tensor cores.
                         ("attention_prefill_mma_fast_mha", (n as u32).div_ceil(64), 128)
@@ -2305,10 +2299,6 @@ const MIX_LARGE: usize = 96;
 
 /// int8-fast router: 64x16-tile blocks below which router_tf32_small is used.
 const ROUTER_WIDE_BLOCKS: u32 = 512;
-
-/// int8-fast prefill attention: 16-token blocks below which 8-token blocks are used
-/// (two waves of 170 SMs).
-const ATTENTION_FAST_BLOCKS: u32 = 340;
 
 /// Mixed expert tiles once experts average MIX_MIN_AVERAGE assignments; below,
 /// 32-tiles (128-wide Q4_K K steps). Qwen3-30B TTFT, 32-tiles / mixed: 0.5k 37 / 44,

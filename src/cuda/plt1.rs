@@ -90,12 +90,14 @@ const MOE_MAX_ASSIGNS: usize = 256;
 struct Plt1KernelSet {
     b1_plain: CudaFunction,
     b1_swiglu: CudaFunction,
+    b1_prepacked: CudaFunction,
     k8_plain: CudaFunction,
     k8_swiglu: CudaFunction,
     k16_plain: CudaFunction,
     k16_swiglu: CudaFunction,
     moe_b1_plain: CudaFunction,
     moe_b1_swiglu: CudaFunction,
+    moe_b1_prepacked: CudaFunction,
     moe_plain: CudaFunction,
     moe_swiglu: CudaFunction,
     prep_input: CudaFunction,
@@ -122,6 +124,7 @@ pub struct Plt1HybRuntime {
     sm_count: usize,
     r1_enter_fn: CudaFunction,
     r1_exit_fn: CudaFunction,
+    splitk_swiglu_prep_b1_fn: CudaFunction,
     moe_group_fn: CudaFunction,
     splitk_reduce_fn: CudaFunction,
     /// Scratch buffer for deterministic split-K reduction (`[splits, tokens_or_assigns, total_rows]`).
@@ -384,11 +387,20 @@ impl Plt1HybRuntime {
         let arch_flag = format!("--gpu-architecture=compute_{}{}", compute_cap.0, compute_cap.1);
         let mut kernels = HashMap::new();
         let mut r1_fns = None;
+        struct SharedR1Kernels {
+            r1_enter: CudaFunction,
+            r1_exit: CudaFunction,
+            splitk_swiglu_prep_b1: CudaFunction,
+            moe_group: CudaFunction,
+            splitk_reduce: CudaFunction,
+        }
         struct ExtraKernels {
             b1_plain: CudaFunction,
             b1_swiglu: CudaFunction,
+            b1_prepacked: CudaFunction,
             moe_b1_plain: CudaFunction,
             moe_b1_swiglu: CudaFunction,
+            moe_b1_prepacked: CudaFunction,
             moe_plain: CudaFunction,
             moe_swiglu: CudaFunction,
             prep_input: CudaFunction,
@@ -412,7 +424,7 @@ impl Plt1HybRuntime {
              -> Result<(
                 CudaFunction,
                 CudaFunction,
-                Option<(CudaFunction, CudaFunction, CudaFunction, CudaFunction)>,
+                Option<SharedR1Kernels>,
                 Option<ExtraKernels>,
             )> {
                 let src = format!(
@@ -433,16 +445,19 @@ impl Plt1HybRuntime {
                 )?;
                 let module = ctx.load_module(ptx).map_err(cuda_err)?;
                 let r1 = if want_r1 {
-                    Some((
-                        module.load_function("hyb_r1_enter").map_err(cuda_err)?,
-                        module.load_function("hyb_r1_exit").map_err(cuda_err)?,
-                        module
+                    Some(SharedR1Kernels {
+                        r1_enter: module.load_function("hyb_r1_enter").map_err(cuda_err)?,
+                        r1_exit: module.load_function("hyb_r1_exit").map_err(cuda_err)?,
+                        splitk_swiglu_prep_b1: module
+                            .load_function("hyb_splitk_swiglu_prep_b1")
+                            .map_err(cuda_err)?,
+                        moe_group: module
                             .load_function("hyb_moe_group_assignments")
                             .map_err(cuda_err)?,
-                        module
+                        splitk_reduce: module
                             .load_function("hyb_splitk_reduce_multi")
                             .map_err(cuda_err)?,
-                    ))
+                    })
                 } else {
                     None
                 };
@@ -452,9 +467,15 @@ impl Plt1HybRuntime {
                         b1_swiglu: module
                             .load_function("hyb_b1_multi_swiglu")
                             .map_err(cuda_err)?,
+                        b1_prepacked: module
+                            .load_function("hyb_b1_prepacked")
+                            .map_err(cuda_err)?,
                         moe_b1_plain: module.load_function("hyb_moe_b1").map_err(cuda_err)?,
                         moe_b1_swiglu: module
                             .load_function("hyb_moe_b1_swiglu")
+                            .map_err(cuda_err)?,
+                        moe_b1_prepacked: module
+                            .load_function("hyb_moe_b1_prepacked")
                             .map_err(cuda_err)?,
                         moe_plain: module.load_function("hyb_moe_small_k").map_err(cuda_err)?,
                         moe_swiglu: module
@@ -523,12 +544,14 @@ impl Plt1HybRuntime {
                 Plt1KernelSet {
                     b1_plain: extra.b1_plain,
                     b1_swiglu: extra.b1_swiglu,
+                    b1_prepacked: extra.b1_prepacked,
                     k8_plain,
                     k8_swiglu,
                     k16_plain,
                     k16_swiglu,
                     moe_b1_plain: extra.moe_b1_plain,
                     moe_b1_swiglu: extra.moe_b1_swiglu,
+                    moe_b1_prepacked: extra.moe_b1_prepacked,
                     moe_plain: extra.moe_plain,
                     moe_swiglu: extra.moe_swiglu,
                     prep_input: extra.prep_input,
@@ -547,8 +570,13 @@ impl Plt1HybRuntime {
                 },
             );
         }
-        let (r1_enter_fn, r1_exit_fn, moe_group_fn, splitk_reduce_fn) =
+        let shared_r1 =
             r1_fns.ok_or_else(|| Error::Invalid("PLT1 file contained no HYB layers".into()))?;
+        let r1_enter_fn = shared_r1.r1_enter;
+        let r1_exit_fn = shared_r1.r1_exit;
+        let splitk_swiglu_prep_b1_fn = shared_r1.splitk_swiglu_prep_b1;
+        let moe_group_fn = shared_r1.moe_group;
+        let splitk_reduce_fn = shared_r1.splitk_reduce;
         let compute_splits = |denom: usize, total_chunks: usize| -> usize {
             let s = (510usize / denom.max(1)).clamp(1, total_chunks);
             let cps = total_chunks.div_ceil(s);
@@ -620,6 +648,7 @@ impl Plt1HybRuntime {
             sm_count,
             r1_enter_fn,
             r1_exit_fn,
+            splitk_swiglu_prep_b1_fn,
             moe_group_fn,
             splitk_reduce_fn,
             splitk_scratch,
@@ -835,6 +864,488 @@ impl Plt1HybRuntime {
                 tokens,
                 splits,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Runs dense B=1 `Gate + Up` + `SwiGLU + Down RHT + f16x2` + `Down` + `splitk_reduce`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_dense_mlp_b1(
+        &self,
+        gate: &Plt1GpuTensor,
+        up: &Plt1GpuTensor,
+        down: &Plt1GpuTensor,
+        x: &CudaSlice<f32>,
+        xr_or_gate: &mut CudaSlice<f32>,
+        y_up: &mut CudaSlice<f32>,
+        y_down: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        let gu_skip_in = (gate.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
+        let gu_skip_out = (gate.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
+        let gu_kset = &self.kernels[&(gate.desc.pair_bits, gu_skip_in, gu_skip_out)];
+        let r0 = gate.desc.rows as usize;
+        let r1 = up.desc.rows as usize;
+        let gu_cols = gate.desc.cols as usize;
+        let rb0 = (r0 / 256) as i32;
+        let rb1 = (r1 / 256) as i32;
+        let gu_total_rb = r0 / 256 + r1 / 256;
+        let gu_total_chunks = gu_cols / 256;
+        let gu_splits = (510usize / gu_total_rb).clamp(1, gu_total_chunks);
+        let gu_cps = gu_total_chunks.div_ceil(gu_splits);
+        let gu_splits = gu_total_chunks.div_ceil(gu_cps);
+        if gu_splits <= 1 {
+            self.run_multi(&[(gate, xr_or_gate), (up, y_up)], x, None, 1, &[], false)?;
+            return self.run_multi(&[(down, y_down)], xr_or_gate, Some(y_up), 1, &[], false);
+        }
+
+        let t0 = gate.tiles.device_ptr(&self.stream).0;
+        let t1 = up.tiles.device_ptr(&self.stream).0;
+        let l0 = gate.lut.device_ptr(&self.stream).0;
+        let l1 = up.lut.device_ptr(&self.stream).0;
+        let s0_ptr = gate.signs.device_ptr(&self.stream).0;
+        let s1_ptr = up.signs.device_ptr(&self.stream).0;
+        let c0_ptr = s0_ptr + (r0 * std::mem::size_of::<f32>()) as u64;
+        let c1_ptr = s1_ptr + (r1 * std::mem::size_of::<f32>()) as u64;
+        let y0 = xr_or_gate.device_ptr(&self.stream).0;
+        let y1 = y_up.device_ptr(&self.stream).0;
+        let zero_u64 = 0u64;
+        let zero_f = 0.0f32;
+        let zero_i = 0i32;
+        let r0_i = r0 as i32;
+        let r1_i = r1 as i32;
+        let x_ptr = x.device_ptr(&self.stream).0;
+        let gu_cols_i = gu_cols as i32;
+        let gu_cps_i = gu_cps as i32;
+        let partials_ptr = self.splitk_scratch.device_ptr(&self.stream).0;
+        {
+            let mut b = self.stream.launch_builder(&gu_kset.b1_plain);
+            b.arg(&t0)
+                .arg(&t1)
+                .arg(&zero_u64)
+                .arg(&l0)
+                .arg(&l1)
+                .arg(&zero_u64)
+                .arg(&c0_ptr)
+                .arg(&c1_ptr)
+                .arg(&zero_u64)
+                .arg(&s0_ptr)
+                .arg(&s1_ptr)
+                .arg(&zero_u64)
+                .arg(&y0)
+                .arg(&y1)
+                .arg(&zero_u64)
+                .arg(&gate.desc.scale)
+                .arg(&up.desc.scale)
+                .arg(&zero_f)
+                .arg(&r0_i)
+                .arg(&r1_i)
+                .arg(&zero_i)
+                .arg(&rb0)
+                .arg(&rb1)
+                .arg(&x_ptr)
+                .arg(&zero_u64)
+                .arg(&gu_cols_i)
+                .arg(&gu_cps_i)
+                .arg(&partials_ptr);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (gu_total_rb as u32, gu_splits as u32, 1),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+
+        let d_rows = down.desc.rows as usize;
+        let d_cols = down.desc.cols as usize;
+        let d_skip_in = (down.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
+        let d_skip_out = (down.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
+        let d_col_signs =
+            down.signs.device_ptr(&self.stream).0 + (d_rows * std::mem::size_of::<f32>()) as u64;
+        let d_cols_i = d_cols as i32;
+        let one_i = 1i32;
+        let gu_splits_i = gu_splits as i32;
+        let d_skip_in_i = i32::from(d_skip_in);
+        {
+            let mut pb = self.stream.launch_builder(&self.splitk_swiglu_prep_b1_fn);
+            pb.arg(&partials_ptr)
+                .arg(&d_col_signs)
+                .arg(&y0)
+                .arg(&d_cols_i)
+                .arg(&one_i)
+                .arg(&gu_splits_i)
+                .arg(&d_skip_in_i);
+            unsafe {
+                pb.launch(LaunchConfig {
+                    grid_dim: ((d_cols / 256) as u32, 1, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+
+        let d_kset = &self.kernels[&(down.desc.pair_bits, d_skip_in, d_skip_out)];
+        let d_total_rb = d_rows / 256;
+        let d_total_chunks = d_cols / 256;
+        let d_splits = (510usize / d_total_rb).clamp(1, d_total_chunks);
+        let d_cps = d_total_chunks.div_ceil(d_splits);
+        let d_splits = d_total_chunks.div_ceil(d_cps);
+        let dt0 = down.tiles.device_ptr(&self.stream).0;
+        let dl0 = down.lut.device_ptr(&self.stream).0;
+        let dr0 = down.signs.device_ptr(&self.stream).0;
+        let dy0 = y_down.device_ptr(&self.stream).0;
+        let d_rows_i = d_rows as i32;
+        let d_cps_i = d_cps as i32;
+        let d_partials_ptr = if d_splits > 1 { partials_ptr } else { 0u64 };
+        {
+            let mut db = self.stream.launch_builder(&d_kset.b1_prepacked);
+            db.arg(&dt0)
+                .arg(&dl0)
+                .arg(&dr0)
+                .arg(&dy0)
+                .arg(&down.desc.scale)
+                .arg(&d_rows_i)
+                .arg(&y0)
+                .arg(&d_cols_i)
+                .arg(&d_cps_i)
+                .arg(&d_partials_ptr);
+            unsafe {
+                db.launch(LaunchConfig {
+                    grid_dim: (d_total_rb as u32, d_splits as u32, 1),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+        if d_splits > 1 {
+            self.launch_splitk_reduce(d_partials_ptr, dy0, 0, 0, d_rows_i, 0, 0, 1, d_splits)?;
+        }
+        Ok(())
+    }
+
+    /// Launches B=1 QKV projection (`hyb_b1_multi`) and returns `Some((partials_ptr, splits))`
+    /// without launching `hyb_splitk_reduce_multi` when `splits > 1`, so the caller can fuse
+    /// the split-K reduction into `rotary_splitk_factored_cache_kv_decode` / `qkv_splitk_head_norm_rope_cache_decode`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_qkv_b1_partials(
+        &self,
+        q: &Plt1GpuTensor,
+        k: &Plt1GpuTensor,
+        v: &Plt1GpuTensor,
+        yq: &mut CudaSlice<f32>,
+        yk: &mut CudaSlice<f32>,
+        yv: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+    ) -> Result<Option<(u64, i32)>> {
+        let skip_in = (q.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
+        let skip_out = (q.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
+        let kset = &self.kernels[&(q.desc.pair_bits, skip_in, skip_out)];
+
+        let cols = q.desc.cols as usize;
+        let mut tiles = [0u64; 3];
+        let mut luts = [0u64; 3];
+        let mut col_signs = [0u64; 3];
+        let mut row_signs = [0u64; 3];
+        let ys = [
+            yq.device_ptr(&self.stream).0,
+            yk.device_ptr(&self.stream).0,
+            yv.device_ptr(&self.stream).0,
+        ];
+        let mut scales = [0.0f32; 3];
+        let mut rows_arr = [0i32; 3];
+        let mut rbs = [0usize; 3];
+        let mut total_rb = 0usize;
+
+        for (i, t) in [q, k, v].iter().enumerate() {
+            let r = t.desc.rows as usize;
+            tiles[i] = t.tiles.device_ptr(&self.stream).0;
+            luts[i] = t.lut.device_ptr(&self.stream).0;
+            let s_ptr = t.signs.device_ptr(&self.stream).0;
+            row_signs[i] = s_ptr;
+            col_signs[i] = s_ptr + (r * std::mem::size_of::<f32>()) as u64;
+            scales[i] = t.desc.scale;
+            rows_arr[i] = r as i32;
+            rbs[i] = r / 256;
+            total_rb += rbs[i];
+        }
+
+        let rb0 = rbs[0] as i32;
+        let rb1 = rbs[1] as i32;
+        let total_chunks = cols / 256;
+        let splits = (510usize / total_rb).clamp(1, total_chunks);
+        let cps = total_chunks.div_ceil(splits);
+        let splits = total_chunks.div_ceil(cps);
+
+        let x_ptr = x.device_ptr(&self.stream).0;
+        let x_up_ptr = 0u64;
+        let partials_ptr = if splits > 1 {
+            self.splitk_scratch.device_ptr(&self.stream).0
+        } else {
+            0u64
+        };
+        let (cols_i, cps_i) = (cols as i32, cps as i32);
+        let mut b = self.stream.launch_builder(&kset.b1_plain);
+        for g in [&tiles, &luts, &col_signs, &row_signs, &ys] {
+            b.arg(&g[0]).arg(&g[1]).arg(&g[2]);
+        }
+        b.arg(&scales[0]).arg(&scales[1]).arg(&scales[2]);
+        b.arg(&rows_arr[0]).arg(&rows_arr[1]).arg(&rows_arr[2]);
+        b.arg(&rb0).arg(&rb1).arg(&x_ptr).arg(&x_up_ptr);
+        b.arg(&cols_i).arg(&cps_i).arg(&partials_ptr);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (total_rb as u32, splits as u32, 1),
+                block_dim: (512, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(cuda_err)?;
+        if splits > 1 {
+            Ok(Some((partials_ptr, splits as i32)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    ///Device pointer to `o`'s column sign vector (`signs[rows..rows+cols]`) and `SKIP_IN_RHT` flag.
+    pub fn o_col_signs_ptr_and_skip(&self, o: &Plt1GpuTensor) -> (u64, i32) {
+        let r = o.desc.rows as usize;
+        let ptr = o.signs.device_ptr(&self.stream).0 + (r * std::mem::size_of::<f32>()) as u64;
+        let skip = i32::from((o.desc.flags & tensor_flags::SKIP_IN_RHT) != 0);
+        (ptr, skip)
+    }
+
+    /// Runs B=1 `O` projection using prepacked `f16x2` rotated input produced by
+    /// `attention_combine_rows_o_prep_decode` (`0` redundant FWHT across `O` row-blocks!).
+    pub fn run_o_b1_prepacked(
+        &self,
+        o: &Plt1GpuTensor,
+        y_out: &mut CudaSlice<f32>,
+        xr_h2: &CudaSlice<f32>,
+    ) -> Result<()> {
+        let skip_in = (o.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
+        let skip_out = (o.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
+        let kset = &self.kernels[&(o.desc.pair_bits, skip_in, skip_out)];
+        let rows = o.desc.rows as usize;
+        let cols = o.desc.cols as usize;
+        let total_rb = rows / 256;
+        let total_chunks = cols / 256;
+        let splits = (510usize / total_rb).clamp(1, total_chunks);
+        let cps = total_chunks.div_ceil(splits);
+        let splits = total_chunks.div_ceil(cps);
+
+        let t0 = o.tiles.device_ptr(&self.stream).0;
+        let l0 = o.lut.device_ptr(&self.stream).0;
+        let r0 = o.signs.device_ptr(&self.stream).0;
+        let dy0 = y_out.device_ptr(&self.stream).0;
+        let xr_ptr = xr_h2.device_ptr(&self.stream).0;
+        let partials_ptr = if splits > 1 {
+            self.splitk_scratch.device_ptr(&self.stream).0
+        } else {
+            0u64
+        };
+        let (rows_i, cols_i, cps_i) = (rows as i32, cols as i32, cps as i32);
+        {
+            let mut db = self.stream.launch_builder(&kset.b1_prepacked);
+            db.arg(&t0)
+                .arg(&l0)
+                .arg(&r0)
+                .arg(&dy0)
+                .arg(&o.desc.scale)
+                .arg(&rows_i)
+                .arg(&xr_ptr)
+                .arg(&cols_i)
+                .arg(&cps_i)
+                .arg(&partials_ptr);
+            unsafe {
+                db.launch(LaunchConfig {
+                    grid_dim: (total_rb as u32, splits as u32, 1),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+        if splits > 1 {
+            self.launch_splitk_reduce(partials_ptr, dy0, 0, 0, rows_i, 0, 0, 1, splits)?;
+        }
+        Ok(())
+    }
+
+    /// Runs MoE B=1 `Gate + Up` + `SwiGLU + Down RHT + f16x2` + `MoE Down` (3 CTAs/SM) + `splitk_reduce`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_moe_mlp_b1(
+        &self,
+        gate: &Plt1GpuTensor,
+        up: &Plt1GpuTensor,
+        down: &Plt1GpuTensor,
+        x: &CudaSlice<f32>,
+        ids: &CudaSlice<i32>,
+        xr_or_gate: &mut CudaSlice<f32>,
+        y_up: &mut CudaSlice<f32>,
+        y_down: &mut CudaSlice<f32>,
+        used: usize,
+    ) -> Result<()> {
+        let gu_skip_in = (gate.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
+        let gu_skip_out = (gate.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
+        let gu_kset = &self.kernels[&(gate.desc.pair_bits, gu_skip_in, gu_skip_out)];
+        let r0 = gate.desc.rows as usize;
+        let r1 = up.desc.rows as usize;
+        let gu_cols = gate.desc.cols as usize;
+        let rb0 = (r0 / 256) as i32;
+        let gu_total_rb = r0 / 256 + r1 / 256;
+        let gu_total_chunks = gu_cols / 256;
+        let gu_splits = (510usize / (gu_total_rb * used).max(1)).clamp(1, gu_total_chunks);
+        let gu_cps = gu_total_chunks.div_ceil(gu_splits);
+        let gu_splits = gu_total_chunks.div_ceil(gu_cps);
+        if gu_splits <= 1 {
+            self.run_moe_gate_up(gate, up, x, ids, xr_or_gate, y_up, 1, used)?;
+            return self.run_moe_down(down, xr_or_gate, y_up, ids, y_down, 1, used);
+        }
+
+        let ids_ptr = ids.device_ptr(&self.stream).0;
+        let y0 = xr_or_gate.device_ptr(&self.stream).0;
+        let y1 = y_up.device_ptr(&self.stream).0;
+        let partials_ptr = self.splitk_scratch.device_ptr(&self.stream).0;
+        let t0 = gate.tiles.device_ptr(&self.stream).0;
+        let t1 = up.tiles.device_ptr(&self.stream).0;
+        let l0 = gate.lut.device_ptr(&self.stream).0;
+        let l1 = up.lut.device_ptr(&self.stream).0;
+        let sc0 = gate
+            .scales
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("MoE gate missing .scales".into()))?
+            .device_ptr(&self.stream)
+            .0;
+        let sc1 = up
+            .scales
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("MoE up missing .scales".into()))?
+            .device_ptr(&self.stream)
+            .0;
+        let s0 = gate.signs.device_ptr(&self.stream).0;
+        let s1 = up.signs.device_ptr(&self.stream).0;
+        let c0 = s0 + (r0 * std::mem::size_of::<f32>()) as u64;
+        let c1 = s1 + (r1 * std::mem::size_of::<f32>()) as u64;
+        let x_ptr = x.device_ptr(&self.stream).0;
+        let (rows0_i, rows1_i, gu_cols_i, used_i, gu_cps_i, gu_splits_i) = (
+            r0 as i32,
+            r1 as i32,
+            gu_cols as i32,
+            used as i32,
+            gu_cps as i32,
+            gu_splits as i32,
+        );
+        {
+            let mut b = self.stream.launch_builder(&gu_kset.moe_b1_plain);
+            b.arg(&t0)
+                .arg(&t1)
+                .arg(&l0)
+                .arg(&l1)
+                .arg(&sc0)
+                .arg(&sc1)
+                .arg(&c0)
+                .arg(&c1)
+                .arg(&s0)
+                .arg(&s1)
+                .arg(&y0)
+                .arg(&y1)
+                .arg(&rows0_i)
+                .arg(&rows1_i)
+                .arg(&rb0)
+                .arg(&x_ptr)
+                .arg(&ids_ptr)
+                .arg(&gu_cols_i)
+                .arg(&used_i)
+                .arg(&gu_cps_i)
+                .arg(&gu_splits_i)
+                .arg(&partials_ptr);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (gu_total_rb as u32, used as u32, gu_splits as u32),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+
+        let d_rows = down.desc.rows as usize;
+        let d_cols = down.desc.cols as usize;
+        let d_skip_in = (down.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
+        let d_skip_out = (down.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
+        let d_col_signs =
+            down.signs.device_ptr(&self.stream).0 + (d_rows * std::mem::size_of::<f32>()) as u64;
+        let d_cols_i = d_cols as i32;
+        let d_skip_in_i = i32::from(d_skip_in);
+        {
+            let mut pb = self.stream.launch_builder(&self.splitk_swiglu_prep_b1_fn);
+            pb.arg(&partials_ptr)
+                .arg(&d_col_signs)
+                .arg(&y0)
+                .arg(&d_cols_i)
+                .arg(&used_i)
+                .arg(&gu_splits_i)
+                .arg(&d_skip_in_i);
+            unsafe {
+                pb.launch(LaunchConfig {
+                    grid_dim: ((d_cols / 256) as u32, used as u32, 1),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+
+        let d_kset = &self.kernels[&(down.desc.pair_bits, d_skip_in, d_skip_out)];
+        let d_total_rb = d_rows / 256;
+        let d_total_chunks = d_cols / 256;
+        let d_splits = (510usize / (d_total_rb * used).max(1)).clamp(1, d_total_chunks);
+        let d_cps = d_total_chunks.div_ceil(d_splits);
+        let d_splits = d_total_chunks.div_ceil(d_cps);
+        let dt0 = down.tiles.device_ptr(&self.stream).0;
+        let dl0 = down.lut.device_ptr(&self.stream).0;
+        let dsc0 = down
+            .scales
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("MoE down missing .scales".into()))?
+            .device_ptr(&self.stream)
+            .0;
+        let dr0 = down.signs.device_ptr(&self.stream).0;
+        let dy0 = y_down.device_ptr(&self.stream).0;
+        let d_rows_i = d_rows as i32;
+        let d_cps_i = d_cps as i32;
+        let d_splits_i = d_splits as i32;
+        let d_partials_ptr = if d_splits > 1 { partials_ptr } else { 0u64 };
+        {
+            let mut db = self.stream.launch_builder(&d_kset.moe_b1_prepacked);
+            db.arg(&dt0)
+                .arg(&dl0)
+                .arg(&dsc0)
+                .arg(&dr0)
+                .arg(&dy0)
+                .arg(&d_rows_i)
+                .arg(&y0)
+                .arg(&ids_ptr)
+                .arg(&d_cols_i)
+                .arg(&used_i)
+                .arg(&d_cps_i)
+                .arg(&d_splits_i)
+                .arg(&d_partials_ptr);
+            unsafe {
+                db.launch(LaunchConfig {
+                    grid_dim: (d_total_rb as u32, used as u32, d_splits as u32),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+        if d_splits > 1 {
+            self.launch_splitk_reduce(d_partials_ptr, dy0, 0, 0, d_rows_i, 0, 0, used, d_splits)?;
         }
         Ok(())
     }

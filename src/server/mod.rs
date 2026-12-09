@@ -6,6 +6,7 @@
 //! at a time, taking turns on the device; others wait in a bounded queue (503
 //! when full).
 
+mod audit;
 mod openai;
 mod reasoning;
 mod sampling;
@@ -107,6 +108,9 @@ pub(crate) struct ServeArgs {
     /// Model id reported by /v1/models [default: the GGUF file name without extension].
     #[arg(long)]
     model_name: Option<String>,
+    /// Append JSONL API request/response logs to this file (including SSE streams).
+    #[arg(long, env = "PALITO_LOG_FILE", value_name = "PATH", value_hint = ValueHint::FilePath)]
+    log_file: Option<PathBuf>,
     /// Defaults for requests that omit a sampling field (temperature, top_p,
     /// top_k, min_p, the penalties or seed).
     #[command(flatten)]
@@ -119,6 +123,7 @@ struct AppState {
     model: Arc<str>,
     report: Arc<ModelReport>,
     api_key: Option<Arc<str>>,
+    api_log: Option<audit::ApiLogger>,
     created: u64,
     sampling: Sampling,
 }
@@ -193,11 +198,20 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
             args.host
         );
     }
+    let api_log = args
+        .log_file
+        .as_deref()
+        .map(audit::ApiLogger::open)
+        .transpose()?;
+    if let Some(path) = &args.log_file {
+        eprintln!("Logging API requests to {}.", path.display());
+    }
     let state = AppState {
         worker,
         model: model.into(),
         report: Arc::new(report),
         api_key: api_key.map(Into::into),
+        api_log,
         created: openai::unix_seconds(),
         sampling,
     };
@@ -230,6 +244,7 @@ async fn serve(state: AppState, listener: std::net::TcpListener) -> palito::Resu
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/models", get(models))
+        .route_layer(middleware::from_fn_with_state(state.clone(), audit::middleware))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_key));
     let app = Router::new()
         .route("/health", get(health))

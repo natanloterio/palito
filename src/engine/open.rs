@@ -82,9 +82,15 @@ fn open_cuda_slots(
 }
 
 fn open_cpu(path: &Path, options: &EngineOptions, trained: u32) -> Result<Opened> {
-    let non_causal = crate::gguf::Gguf::read_metadata(path)
-        .ok()
-        .is_some_and(|m| matches!(m.get("qwen35.attention.causal"), Some(crate::gguf::Value::Bool(false))));
+    let non_causal = crate::gguf::Gguf::read_metadata(path).ok().is_some_and(|m| {
+        matches!(
+            m.get("qwen35.attention.causal"),
+            Some(crate::gguf::Value::Bool(false))
+        ) || matches!(
+            m.get("general.architecture"),
+            Some(crate::gguf::Value::Text(arch)) if arch == "gemma-embedding2"
+        )
+    });
     let context = options.context_tokens.unwrap_or(trained);
     let default_batch = if non_causal { 4096 } else { CPU_BATCH_TOKENS };
     let default_chunk = if non_causal { 4096 } else { CPU_PREFILL_CHUNK };

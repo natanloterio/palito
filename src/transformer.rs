@@ -156,7 +156,7 @@ impl Weights<Tensor> {
     #[cfg_attr(
         any(
             feature = "qtip-research",
-            not(any(feature = "cuda", feature = "vulkan", all(feature = "metal", target_os = "macos")))
+            not(any(feature = "cuda", all(feature = "metal", target_os = "macos")))
         ),
         allow(dead_code)
     )]
@@ -165,8 +165,11 @@ impl Weights<Tensor> {
         Self::from_gguf_inner(Gguf::open(path, false)?, config, crate::plt1::is_plt1_file(path))
     }
 
-    #[cfg(feature = "cuda")]
-    #[cfg_attr(feature = "qtip-research", allow(dead_code))]
+    #[cfg(any(feature = "cuda", feature = "vulkan"))]
+    #[cfg_attr(
+        all(feature = "cuda", feature = "qtip-research", not(feature = "vulkan")),
+        allow(dead_code)
+    )]
     pub(crate) fn open_deferred(path: &Path, config: &Config) -> Result<Self> {
         config.validate()?;
         Self::from_gguf_inner(
@@ -836,7 +839,7 @@ impl Weights<Tensor> {
         })
     }
 
-    #[cfg_attr(not(any(feature = "cuda", feature = "vulkan", all(feature = "metal", target_os = "macos"))), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "cuda", all(feature = "metal", target_os = "macos"))), allow(dead_code))]
     pub fn bytes(&self) -> u64 {
         let mut bytes = self.embedding.allocated_bytes()
             + self

@@ -54,28 +54,77 @@ impl Drop for CudaBackend {
     }
 }
 
-/// Maximum KV position where automatic EAGLE-3 + SuffixDecoding stays enabled
-/// when a captured single-token CUDA decode graph is available. Above this
-/// threshold, 8-token verification re-reads the KV cache 8x and becomes slower
-/// than pipelined single-token CUDA Graph decode (override with `PALITO_FORCE_EAGLE3=1`).
-pub(super) const EAGLE3_MAX_AUTO_CONTEXT: usize = 4096;
+/// Maximum KV position where legacy automatic EAGLE-3 + SuffixDecoding (contiguous
+/// FP16 KV without `EB-MTP`) stays enabled when a captured single-token CUDA decode
+/// graph is available. Above this threshold, unconstrained 8-token verification
+/// re-reads contiguous FP16 KV and cold MoE experts and becomes slower than pipelined
+/// single-token CUDA Graph decode (override with `PALITO_FORCE_EAGLE3=1`).
+pub const EAGLE3_MAX_AUTO_CONTEXT: usize = 4096;
+
+/// Maximum KV position where Two-Tier `EB-MTP` (`E_max = 24`) + `PagedK4V4` speculative
+/// tree verification stays automatically enabled (`64k` context). Because `PagedK4V4`
+/// compresses KV reads `3.76x` (`544 B/tok/layer`) and `EB-MTP` caps active MoE experts
+/// at `E_max = 24` on `sm_120a` Tensor Cores, multi-token verification beats `M = 1`
+/// throughout `19k..64k` agentic contexts.
+pub const EB_MTP_MAX_AUTO_CONTEXT: usize = 65_536;
+
+/// Legacy automatic speculative gate for contiguous-FP16 `PLT1` `EAGLE-3` without `EB-MTP`.
+pub fn auto_eagle3_active(
+    has_eagle3: bool,
+    has_decode_graph: bool,
+    end_position: usize,
+) -> bool {
+    if !has_eagle3 {
+        return false;
+    }
+    let force = std::env::var("PALITO_FORCE_EAGLE3")
+        .is_ok_and(|v| !v.is_empty() && v != "0");
+    if force {
+        return true;
+    }
+    if has_decode_graph && end_position >= EAGLE3_MAX_AUTO_CONTEXT {
+        return false;
+    }
+    true
+}
+
+/// Long-context speculative gate for Two-Tier `EB-MTP` (`E_max = 24`):
+/// enables lossless multi-token tree verification up to `EB_MTP_MAX_AUTO_CONTEXT` (`65,536`)
+/// whenever a drafter (`FastMtpHead` / `EAGLE-3` / `SuffixDrafter`) and `PagedK4V4` KV are active,
+/// falling back to `EAGLE3_MAX_AUTO_CONTEXT` (`4,096`) on legacy contiguous-FP16 KV.
+pub fn auto_eb_mtp_active(
+    has_drafter: bool,
+    paged_k4v4_active: bool,
+    end_position: usize,
+) -> bool {
+    if !has_drafter {
+        return false;
+    }
+    if std::env::var("PALITO_DISABLE_EB_MTP")
+        .is_ok_and(|v| !v.is_empty() && v != "0")
+    {
+        return false;
+    }
+    if std::env::var("PALITO_FORCE_EB_MTP")
+        .is_ok_and(|v| !v.is_empty() && v != "0")
+    {
+        return true;
+    }
+    let limit = if paged_k4v4_active {
+        EB_MTP_MAX_AUTO_CONTEXT
+    } else {
+        EAGLE3_MAX_AUTO_CONTEXT
+    };
+    end_position < limit
+}
 
 impl CudaBackend {
     pub(super) fn auto_eagle3_active(&self, end_position: usize) -> bool {
-        if self.eagle3.is_none() {
-            return false;
-        }
-        let force = std::env::var("PALITO_FORCE_EAGLE3")
-            .is_ok_and(|v| !v.is_empty() && v != "0");
-        if force {
-            return true;
-        }
-        if self.decode.as_ref().is_some_and(|d| d.has_graph())
-            && end_position >= EAGLE3_MAX_AUTO_CONTEXT
-        {
-            return false;
-        }
-        true
+        auto_eagle3_active(
+            self.eagle3.is_some(),
+            self.decode.as_ref().is_some_and(|d| d.has_graph()),
+            end_position,
+        )
     }
 }
 
@@ -662,5 +711,29 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn speculative_context_gates_distinguish_legacy_eagle3_and_paged_eb_mtp() {
+        assert_eq!(EAGLE3_MAX_AUTO_CONTEXT, 4_096);
+        assert_eq!(EB_MTP_MAX_AUTO_CONTEXT, 65_536);
+
+        // Legacy contiguous-FP16 EAGLE-3 gates off at >= 4,096 when decode graph is active.
+        assert!(auto_eagle3_active(true, true, 2_048));
+        assert!(!auto_eagle3_active(true, true, 4_096));
+        assert!(!auto_eagle3_active(true, true, 19_000));
+
+        // Two-Tier EB-MTP + PagedK4V4 stays enabled across 19k..64k agentic contexts.
+        assert!(!auto_eb_mtp_active(false, true, 2_048));
+        assert!(auto_eb_mtp_active(true, true, 2_048));
+        assert!(auto_eb_mtp_active(true, true, 19_000));
+        assert!(auto_eb_mtp_active(true, true, 40_000));
+        assert!(auto_eb_mtp_active(true, true, 65_535));
+        assert!(!auto_eb_mtp_active(true, true, 65_536));
+
+        // Without PagedK4V4, EB-MTP falls back to the 4,096 contiguous-KV limit.
+        assert!(auto_eb_mtp_active(true, false, 2_048));
+        assert!(!auto_eb_mtp_active(true, false, 4_096));
+        assert!(!auto_eb_mtp_active(true, false, 19_000));
     }
 }

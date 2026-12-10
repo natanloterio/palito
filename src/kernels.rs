@@ -3077,7 +3077,7 @@ mod tests {
 
     #[test]
     fn packed_matmul_matches_expansion_across_formats_batches_and_rows() {
-        for kind in [1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 30, 42] {
+        for kind in [1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 23, 30, 39, 42] {
             let (block, size, _) = layout(kind).unwrap();
             let blocks_per_row = if block == 1 { 67 } else { 2 };
             let width = block * blocks_per_row;

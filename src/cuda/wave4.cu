@@ -120,7 +120,9 @@ extern "C" __global__ void w4_matvec_fast(const u8 *w, int kind, const float *x,
                 case 13: sum = W4_SCALAR_ROW(13); break;
                 case 14: sum = W4_SCALAR_ROW(14); break;
                 case 20: sum = W4_SCALAR_ROW(20); break;
+                case 23: sum = W4_SCALAR_ROW(23); break;
                 case 30: sum = W4_SCALAR_ROW(30); break;
+                case 39: sum = W4_SCALAR_ROW(39); break;
                 case 42: sum = W4_SCALAR_ROW(42); break;
 #undef W4_SCALAR_ROW
                 default: sum = __int_as_float(0x7fffffff); break;

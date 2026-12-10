@@ -370,6 +370,27 @@ __device__ __forceinline__ float weight(const u8 *data, int kind, u64 index) {
         int i = index % 32, code = (p[2 + i % 16] >> (4 * (i / 16))) & 15;
         return half_value(p) * (float)codebook[code];
     }
+    if (kind == 23) {
+        constexpr signed char codebook[] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                            1, 13, 25, 38, 53, 69, 89, 113};
+        const u8 *p = data + (index / 256) * 136;
+        int i = index % 256, ib = i >> 5, j = i & 31;
+        unsigned int scales_h = (unsigned int)p[2] | ((unsigned int)p[3] << 8);
+        int lo = (p[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15;
+        int hi = (scales_h >> (2 * ib)) & 3;
+        float dl = half_value(p) * (float)((lo | (hi << 4)) - 32);
+        int code = (p[8 + ib * 16 + (j & 15)] >> (4 * (j >> 4))) & 15;
+        return dl * (float)codebook[code];
+    }
+    if (kind == 39) {
+        constexpr signed char mxfp4_lut[] = {0, 1, 2, 3, 4, 6, 8, 12,
+                                             0, -1, -2, -3, -4, -6, -8, -12};
+        const u8 *p = data + (index / 32) * 17;
+        unsigned int e = p[0];
+        unsigned int bits = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23);
+        int i = index % 32, code = (p[1 + (i & 15)] >> (4 * (i >> 4))) & 15;
+        return __uint_as_float(bits) * (float)mxfp4_lut[code];
+    }
     if (kind == 42) {
         const u8 *p = data + (index / 64) * 18;
         int i = index % 64;
@@ -545,7 +566,9 @@ extern "C" __global__ void matvec(const u8 *w, int kind, const float *x, float *
         case 13: sum = matrix_row<13>(w, input, offset, width); break;
         case 14: sum = matrix_row<14>(w, input, offset, width); break;
         case 20: sum = matrix_row<20>(w, input, offset, width); break;
+        case 23: sum = matrix_row<23>(w, input, offset, width); break;
         case 30: sum = matrix_row<30>(w, input, offset, width); break;
+        case 39: sum = matrix_row<39>(w, input, offset, width); break;
         case 42: sum = matrix_row<42>(w, input, offset, width); break;
         default: sum = __int_as_float(0x7fffffff); break;
     }
@@ -1326,7 +1349,9 @@ extern "C" __global__ void matvec_packed_rows(const u8 *w, int kind, const float
                 case 13: sum = SCALAR_ROW(13); break;
                 case 14: sum = SCALAR_ROW(14); break;
                 case 20: sum = SCALAR_ROW(20); break;
+                case 23: sum = SCALAR_ROW(23); break;
                 case 30: sum = SCALAR_ROW(30); break;
+                case 39: sum = SCALAR_ROW(39); break;
                 case 42: sum = SCALAR_ROW(42); break;
 #undef SCALAR_ROW
                 default: sum = __int_as_float(0x7fffffff); break;

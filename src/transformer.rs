@@ -319,10 +319,6 @@ impl Weights<Tensor> {
         };
         let head_norm = qwen || gemma3;
         for suffix in [
-            "rope.scaling.type",
-            "rope.scaling.factor",
-            "rope.scaling.attn_factor",
-            "rope.scale_linear",
             "attention.sliding_window",
             "attention.logit_softcap",
             "attn_logit_softcapping",
@@ -330,7 +326,6 @@ impl Weights<Tensor> {
         ] {
             if !(gemma && suffix == "attention.sliding_window")
                 && !(gemma2 && suffix == "attn_logit_softcapping")
-                && !(longrope && suffix == "rope.scaling.attn_factor")
                 && model.metadata.contains_key(&format!("{arch}.{suffix}"))
             {
                 return Err(invalid(format!("unsupported model feature {suffix}")));
@@ -728,7 +723,87 @@ impl Weights<Tensor> {
         } else if arch == "llama" && model.tensors.contains_key("rope_freqs.weight") {
             (Some(read_divisors(&mut model, "rope_freqs.weight")?), 1.0)
         } else {
-            (None, 1.0)
+            let make_factor_tensor = |vals: Vec<f32>| Tensor {
+                block_elements: vals.len(),
+                dims: vec![vals.len()],
+                storage: Storage::F32(vals),
+                accelerated: false,
+                int8_kernels: false,
+            };
+            let scaling_type = match model.metadata.get(&format!("{arch}.rope.scaling.type")) {
+                Some(Value::Text(t)) => Some(t.as_str()),
+                None => None,
+                _ => return Err(invalid("invalid rope.scaling.type")),
+            };
+            let opt_f = |key: &str| -> Result<Option<f32>> {
+                match model.metadata.get(key) {
+                    None => Ok(None),
+                    Some(Value::Float(v)) if *v == 0.0 => Ok(None),
+                    Some(Value::Float(v)) if v.is_finite() && *v > 0.0 => Ok(Some(*v)),
+                    _ => Err(invalid(format!("invalid positive float {key}"))),
+                }
+            };
+            let linear_factor = opt_f(&format!("{arch}.rope.scaling.factor"))?
+                .or(opt_f(&format!("{arch}.rope.scale_linear"))?);
+            let attn_factor_meta = opt_f(&format!("{arch}.rope.scaling.attn_factor"))?;
+            match scaling_type {
+                None | Some("none") => match linear_factor {
+                    Some(f) if (f - 1.0).abs() > 1e-6 => (
+                        Some(make_factor_tensor(vec![f; dim / 2])),
+                        attn_factor_meta.unwrap_or(1.0),
+                    ),
+                    _ => (None, attn_factor_meta.unwrap_or(1.0)),
+                },
+                Some("linear") => {
+                    let factor = linear_factor.unwrap_or(1.0);
+                    if (factor - 1.0).abs() > 1e-6 {
+                        (
+                            Some(make_factor_tensor(vec![factor; dim / 2])),
+                            attn_factor_meta.unwrap_or(1.0),
+                        )
+                    } else {
+                        (None, attn_factor_meta.unwrap_or(1.0))
+                    }
+                }
+                Some("yarn") => {
+                    let factor = linear_factor.unwrap_or(1.0);
+                    let orig_ctx = match model
+                        .metadata
+                        .get(&format!("{arch}.rope.scaling.original_context_length"))
+                    {
+                        Some(Value::Integer(n)) if *n > 0 => *n as f32,
+                        _ => (context as f32 / factor.max(1.0)).max(1.0),
+                    };
+                    let beta_fast = opt_f(&format!("{arch}.rope.scaling.beta_fast"))?
+                        .unwrap_or(32.0);
+                    let beta_slow = opt_f(&format!("{arch}.rope.scaling.beta_slow"))?
+                        .unwrap_or(1.0);
+                    let log_base = rope_base.ln();
+                    let corr_dim = |n_rot: f32| -> f32 {
+                        (dim as f32) * (orig_ctx / (n_rot * 2.0 * std::f32::consts::PI)).ln()
+                            / (2.0 * log_base)
+                    };
+                    let low = corr_dim(beta_fast).floor().max(0.0);
+                    let high = corr_dim(beta_slow).ceil().min((dim / 2 - 1) as f32);
+                    let span = (high - low).max(0.001);
+                    let mut factors = Vec::with_capacity(dim / 2);
+                    for i in 0..(dim / 2) {
+                        let ramp = ((i as f32 - low) / span).clamp(0.0, 1.0);
+                        let scale_inv = (1.0 - ramp) / factor + ramp;
+                        factors.push(1.0 / scale_inv);
+                    }
+                    let base_attn = attn_factor_meta.unwrap_or(1.0);
+                    let mscale = if factor > 1.0 {
+                        base_attn * (1.0 + 0.1 * factor.ln())
+                    } else {
+                        base_attn
+                    };
+                    (Some(make_factor_tensor(factors)), mscale)
+                }
+                Some(other) => {
+                    return Err(invalid(format!("unsupported rope.scaling.type {other}")));
+                }
+            }
         };
         let mut layers = Vec::with_capacity(count);
         for i in 0..count {

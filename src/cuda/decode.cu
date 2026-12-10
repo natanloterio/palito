@@ -38,6 +38,8 @@ extern "C" __global__ void matvec_decode(const u8 *w, int kind, const float *x, 
         case 12: sum = decode_row<12>(w, x, offset, width); break;
         case 14: sum = decode_row<14>(w, x, offset, width); break;
         case 30: sum = decode_row<30>(w, x, offset, width); break;
+        case 23: sum = decode_row<23>(w, x, offset, width); break;
+        case 39: sum = decode_row<39>(w, x, offset, width); break;
         case 42: sum = decode_row<42>(w, x, offset, width); break;
         default: sum = __int_as_float(0x7fffffff); break;
     }

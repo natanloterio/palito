@@ -215,55 +215,134 @@ extern "C" __global__ void w4_moe_router_topk(const float *logits, const float *
                                               int *selected_ids, float *selected_weights,
                                               int n_expert, int k_used, int gating_func,
                                               int norm_w, float w_scale, float norm_eps) {
-    if (threadIdx.x != 0) return;
+    int lane = threadIdx.x & 31;
     const float *row = logits + (u64)blockIdx.x * n_expert;
     int *out_ids = selected_ids + (u64)blockIdx.x * k_used;
     float *out_w = selected_weights + (u64)blockIdx.x * k_used;
 
-    float max_l = -__int_as_float(0x7f800000);
+    const float neg_inf = -__int_as_float(0x7f800000);
+    float vals[16];
+    float sels[16];
+    int n_local = 0;
+    float max_l = neg_inf;
+
+    for (int e = lane; e < n_expert; e += 32) {
+        float v = __ldg(row + e);
+        if (n_local < 16) vals[n_local] = v;
+        if (v > max_l) max_l = v;
+        ++n_local;
+    }
+
     float inv_all = 1.0f;
     if (gating_func == 1) {
-        for (int e = 0; e < n_expert; ++e) {
-            if (row[e] > max_l) max_l = row[e];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            max_l = fmaxf(max_l, __shfl_xor_sync(0xffffffffu, max_l, off));
         }
         float sum_all = 0.0f;
-        for (int e = 0; e < n_expert; ++e) {
-            sum_all += expf(row[e] - max_l);
+        if (n_expert <= 512) {
+            for (int j = 0; j < n_local; ++j) {
+                float p = expf(vals[j] - max_l);
+                vals[j] = p;
+                sum_all += p;
+            }
+        } else {
+            for (int e = lane; e < n_expert; e += 32) {
+                sum_all += expf(__ldg(row + e) - max_l);
+            }
         }
+        sum_all = warp_sum(sum_all);
         inv_all = 1.0f / sum_all;
+    }
+
+    if (n_expert <= 512) {
+        for (int j = 0; j < n_local; ++j) {
+            int e = lane + (j << 5);
+            float prob = (gating_func == 2) ? (1.0f / (1.0f + expf(-vals[j])))
+                                            : (vals[j] * inv_all);
+            vals[j] = prob;
+            sels[j] = has_bias ? (prob + __ldg(bias + e)) : prob;
+        }
+        unsigned int used_mask = 0u;
+        float sum_sel = 0.0f;
+        for (int k = 0; k < k_used; ++k) {
+            int b_id = -1;
+            float b_sel = neg_inf;
+            float b_prob = 0.0f;
+            for (int j = 0; j < n_local; ++j) {
+                if (used_mask & (1u << j)) continue;
+                float s = sels[j];
+                int e = lane + (j << 5);
+                if (b_id < 0 || s > b_sel) {
+                    b_sel = s;
+                    b_prob = vals[j];
+                    b_id = e;
+                }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float o_sel = __shfl_xor_sync(0xffffffffu, b_sel, off);
+                float o_prob = __shfl_xor_sync(0xffffffffu, b_prob, off);
+                int o_id = __shfl_xor_sync(0xffffffffu, b_id, off);
+                if (o_id >= 0 && (b_id < 0 || o_sel > b_sel || (o_sel == b_sel && o_id < b_id))) {
+                    b_sel = o_sel;
+                    b_prob = o_prob;
+                    b_id = o_id;
+                }
+            }
+            if ((b_id & 31) == lane) used_mask |= (1u << (b_id >> 5));
+            if (lane == 0) {
+                out_ids[k] = b_id;
+                out_w[k] = b_prob;
+            }
+            sum_sel += b_prob;
+        }
+        float denom = (norm_eps > 0.0f) ? (sum_sel + norm_eps) : fmaxf(sum_sel, 6.103515625e-5f);
+        float factor = norm_w ? (w_scale / denom) : w_scale;
+        for (int k = lane; k < k_used; k += 32) {
+            out_w[k] *= factor;
+        }
+        return;
     }
 
     float sum_sel = 0.0f;
     for (int k = 0; k < k_used; ++k) {
-        int best_id = -1;
-        float best_sel = -__int_as_float(0x7f800000);
-        float best_prob = 0.0f;
-        for (int e = 0; e < n_expert; ++e) {
+        int b_id = -1;
+        float b_sel = neg_inf;
+        float b_prob = 0.0f;
+        for (int e = lane; e < n_expert; e += 32) {
             bool seen = false;
             for (int prev = 0; prev < k; ++prev) {
-                if (out_ids[prev] == e) {
-                    seen = true;
-                    break;
-                }
+                if (out_ids[prev] == e) { seen = true; break; }
             }
             if (seen) continue;
-            float prob = (gating_func == 2) ? (1.0f / (1.0f + expf(-row[e])))
-                                            : (expf(row[e] - max_l) * inv_all);
-            float sel = has_bias ? (prob + bias[e]) : prob;
-            if (best_id < 0 || sel > best_sel) {
-                best_sel = sel;
-                best_prob = prob;
-                best_id = e;
+            float v = __ldg(row + e);
+            float prob = (gating_func == 2) ? (1.0f / (1.0f + expf(-v)))
+                                            : (expf(v - max_l) * inv_all);
+            float sel = has_bias ? (prob + __ldg(bias + e)) : prob;
+            if (b_id < 0 || sel > b_sel) { b_sel = sel; b_prob = prob; b_id = e; }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float o_sel = __shfl_xor_sync(0xffffffffu, b_sel, off);
+            float o_prob = __shfl_xor_sync(0xffffffffu, b_prob, off);
+            int o_id = __shfl_xor_sync(0xffffffffu, b_id, off);
+            if (o_id >= 0 && (b_id < 0 || o_sel > b_sel || (o_sel == b_sel && o_id < b_id))) {
+                b_sel = o_sel;
+                b_prob = o_prob;
+                b_id = o_id;
             }
         }
-        out_ids[k] = best_id;
-        out_w[k] = best_prob;
-        sum_sel += best_prob;
+        if (lane == 0) {
+            out_ids[k] = b_id;
+            out_w[k] = b_prob;
+        }
+        __syncwarp();
+        sum_sel += b_prob;
     }
-
     float denom = (norm_eps > 0.0f) ? (sum_sel + norm_eps) : fmaxf(sum_sel, 6.103515625e-5f);
     float factor = norm_w ? (w_scale / denom) : w_scale;
-    for (int k = 0; k < k_used; ++k) {
+    for (int k = lane; k < k_used; k += 32) {
         out_w[k] *= factor;
     }
 }

@@ -21,6 +21,12 @@ __device__ __forceinline__ unsigned int gf16_pair(float lo, float hi) {
     return pair;
 }
 
+__device__ __forceinline__ unsigned int gbf16_pair(float lo, float hi) {
+    unsigned int pair;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(pair) : "f"(hi), "f"(lo));
+    return pair;
+}
+
 __device__ __forceinline__ unsigned int gf16_shared(const void *p) {
     return (unsigned int)__cvta_generic_to_shared(p);
 }
@@ -29,21 +35,18 @@ __device__ __forceinline__ void gf16_ldmatrix(unsigned int (&r)[4], const unsign
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
         : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(gf16_shared(p)));
 }
-#endif
 
-extern "C" __global__ void __launch_bounds__(256)
-gemm_f16(const u8 *w, int kind, const float *x, float *y, int width, int rows, int tokens) {
-#if __CUDA_ARCH__ >= 800
-    __shared__ __align__(16) unsigned short a_tile[2][GF16_BM][GF16_STRIDE];
-    __shared__ __align__(16) unsigned short b_tile[2][GF16_BN][GF16_STRIDE];
+template<bool IsBf16>
+__device__ __forceinline__ void gemm_f16_bf16_impl(
+    const u8 *w, const float *x, float *y, int width, int rows, int tokens,
+    unsigned short (&a_tile)[2][GF16_BM][GF16_STRIDE],
+    unsigned short (&b_tile)[2][GF16_BN][GF16_STRIDE]) {
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     const int group = lane / 4, thread = lane % 4;
     const int row0 = blockIdx.x * GF16_BM, token0 = blockIdx.y * GF16_BN;
     const int warp_row = (warp % 2) * 64, warp_token = (warp / 2) * 32;
     const unsigned short *weights = (const unsigned short *)w;
 
-    // 128 rows x 32 halves = 512 16-byte chunks, two per thread; rows past the
-    // matrix are zero-filled (source size 0).
     auto load_weights = [&](int k, int buffer) {
         #pragma unroll
         for (int j = 0; j < 2; j++) {
@@ -57,7 +60,6 @@ gemm_f16(const u8 *w, int kind, const float *x, float *y, int width, int rows, i
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
-    // 128 tokens x 32 floats = 1024 float4, four per thread.
     float4 staged[4];
     auto fetch_inputs = [&](int k) {
         #pragma unroll
@@ -72,8 +74,13 @@ gemm_f16(const u8 *w, int kind, const float *x, float *y, int width, int rows, i
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             int item = tid + j * 256, token = item / 8, column = (item % 8) * 4;
-            *(uint2 *)&b_tile[buffer][token][column] = make_uint2(
-                gf16_pair(staged[j].x, staged[j].y), gf16_pair(staged[j].z, staged[j].w));
+            if constexpr (IsBf16) {
+                *(uint2 *)&b_tile[buffer][token][column] = make_uint2(
+                    gbf16_pair(staged[j].x, staged[j].y), gbf16_pair(staged[j].z, staged[j].w));
+            } else {
+                *(uint2 *)&b_tile[buffer][token][column] = make_uint2(
+                    gf16_pair(staged[j].x, staged[j].y), gf16_pair(staged[j].z, staged[j].w));
+            }
         }
     };
 
@@ -103,7 +110,6 @@ gemm_f16(const u8 *w, int kind, const float *x, float *y, int width, int rows, i
             #pragma unroll
             for (int m = 0; m < 4; m++)
                 gf16_ldmatrix(a[m], &a_tile[current][warp_row + m * 16 + lane % 16][kk + (lane / 16) * 8]);
-            // Each x4 load holds two n8 tiles: {b0, b1} of tile 2p, then of 2p + 1.
             #pragma unroll
             for (int p = 0; p < 2; p++)
                 gf16_ldmatrix(b[p], &b_tile[current][warp_token + p * 16 + (lane / 16) * 8 + lane % 8]
@@ -112,11 +118,19 @@ gemm_f16(const u8 *w, int kind, const float *x, float *y, int width, int rows, i
             for (int m = 0; m < 4; m++)
                 #pragma unroll
                 for (int n = 0; n < 4; n++) {
-                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                            : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
-                            : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]),
-                              "r"(b[n / 2][(n % 2) * 2]), "r"(b[n / 2][(n % 2) * 2 + 1]));
+                    if constexpr (IsBf16) {
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
+                                : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]),
+                                  "r"(b[n / 2][(n % 2) * 2]), "r"(b[n / 2][(n % 2) * 2 + 1]));
+                    } else {
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
+                                : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]),
+                                  "r"(b[n / 2][(n % 2) * 2]), "r"(b[n / 2][(n % 2) * 2 + 1]));
+                    }
                 }
         }
         if (more) store_inputs(current ^ 1);
@@ -134,6 +148,19 @@ gemm_f16(const u8 *w, int kind, const float *x, float *y, int width, int rows, i
                 if (row < rows && token < tokens) y[(u64)token * rows + row] = acc[m][n][i];
             }
         }
+    }
+}
+#endif
+
+extern "C" __global__ void __launch_bounds__(256)
+gemm_f16(const u8 *w, int kind, const float *x, float *y, int width, int rows, int tokens) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) unsigned short a_tile[2][GF16_BM][GF16_STRIDE];
+    __shared__ __align__(16) unsigned short b_tile[2][GF16_BN][GF16_STRIDE];
+    if (kind == 30) {
+        gemm_f16_bf16_impl<true>(w, x, y, width, rows, tokens, a_tile, b_tile);
+    } else {
+        gemm_f16_bf16_impl<false>(w, x, y, width, rows, tokens, a_tile, b_tile);
     }
 #endif
 }

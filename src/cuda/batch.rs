@@ -45,10 +45,13 @@ fn packed_gemm_shape(matmul: CudaMatmul, tensor: &DeviceTensor, tokens: i32) -> 
     matmul.f32_tiled() && tokens >= 64 && matches!(tensor.kind, 12 | 14) && tensor.width % 256 == 0
 }
 
-/// FP16 tensor-core GEMM (gemm_f16.cu) for F16 weights in the relaxed tensor-core
-/// profiles; below 32 tokens the F32 kernel is as fast (memory bound).
+/// FP16 / BF16 tensor-core GEMM (gemm_f16.cu) for F16 or BF16 weights in the relaxed
+/// tensor-core profiles; below 32 tokens the F32 kernel is as fast (memory bound).
 fn f16_tensor_shape(matmul: CudaMatmul, tensor: &DeviceTensor, tokens: i32) -> bool {
-    matmul.tensor_prefill() && tokens >= 32 && tensor.kind == 1 && tensor.width % 32 == 0
+    matmul.tensor_prefill()
+        && tokens >= 32
+        && matches!(tensor.kind, 1 | 30)
+        && tensor.width % 32 == 0
 }
 
 fn residual_projection(matmul: CudaMatmul, tensor: &DeviceTensor, tokens: i32) -> bool {

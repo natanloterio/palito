@@ -18,6 +18,76 @@ struct __align__(4) kv_q4 {
 };
 static_assert(sizeof(kv_q4) == 20, "kv_q4 must be 20 bytes (5 x u32)");
 
+// 8-byte-aligned 32-element quantized activation block for __dp4a Q2_0 & Q8_0 decode/prefill:
+// `d` holds the exact IEEE-754 f32 scale (`max|x| / 127`), `sum_q` holds the exact signed
+// sum `sum_{i=0}^{31} q_i` (used once per half-block to cancel Q2_0's `-1` offset without
+// per-element subtraction or f16 overflow), and `qs4` holds 32 signed int8 values (8-byte
+// aligned for single-instruction `int2` / `v2.b32` vector loads).
+struct __align__(8) dp4a_q8_1 {
+    float d;
+    int sum_q;
+    int qs4[8];
+};
+static_assert(sizeof(dp4a_q8_1) == 40, "dp4a_q8_1 must be 40 bytes (5 x uint2)");
+
+__device__ __forceinline__ int palito_dp4a_s8(int a, int b, int c) {
+    int res;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(res) : "r"(a), "r"(b), "r"(c));
+    return res;
+}
+
+__device__ __forceinline__ int palito_dp4a_u8s8(unsigned int a, int b, int c) {
+    int res;
+    asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(res) : "r"(a), "r"(b), "r"(c));
+    return res;
+}
+
+__device__ __forceinline__ void store_dp4a_q8_1_warp(
+    dp4a_q8_1 *dst, u64 blk, float val, int lane, int *status) {
+    if (__any_sync(0xffffffffu, !isfinite(val))) {
+        if (status != nullptr && lane == 0) atomicOr(status, 1);
+        if ((lane & 3) == 0) dst[blk].qs4[lane >> 2] = 0;
+        if (lane == 0) {
+            dst[blk].d = 0.0f;
+            dst[blk].sum_q = 0;
+        }
+        return;
+    }
+    float amax = fabsf(val);
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+    float d = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
+    float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(val * inv_d);
+    q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    int sum_q = q;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum_q += __shfl_down_sync(0xffffffffu, sum_q, offset);
+    unsigned int b0 = (unsigned int)(q & 0xff);
+    unsigned int b1 = __shfl_down_sync(0xffffffffu, b0, 1);
+    unsigned int b2 = __shfl_down_sync(0xffffffffu, b0, 2);
+    unsigned int b3 = __shfl_down_sync(0xffffffffu, b0, 3);
+    if ((lane & 3) == 0) {
+        dst[blk].qs4[lane >> 2] = (int)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    }
+    if (lane == 0) {
+        dst[blk].d = d;
+        dst[blk].sum_q = sum_q;
+    }
+}
+
+extern "C" __global__ void quantize_dp4a_q8_1(
+    const float *x, dp4a_q8_1 *dst, int count, int *status) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int lane = threadIdx.x & 31;
+    int blk = (blockIdx.x * blockDim.x + (threadIdx.x & ~31)) >> 5;
+    if ((blk << 5) >= count) return;
+    float val = (i < count) ? x[i] : 0.0f;
+    store_dp4a_q8_1_warp(dst, (u64)blk, val, lane, status);
+}
+
 // Normalized symmetric orthogonal 32-point Walsh-Hadamard transform W = H_32 / sqrt(32)
 // (W = W^T, W^2 = I_32). Spreads channel-wise RoPE outliers uniformly across all 32 lanes.
 __device__ __forceinline__ float fwht32_unit(float x) {
@@ -965,6 +1035,99 @@ __device__ __forceinline__ int matvec_warps_per_row(int kind, int rows, int sele
     return warps;
 }
 
+__device__ __forceinline__ int q8_1_warps_per_row(int kind, int rows, int selections, int width) {
+    if (kind == 8 || kind == 42) {
+        int blocks = width / 256 > 0 ? width / 256 : 1, warps = 1;
+        while (warps < 8 && warps * 2 <= blocks && rows * selections * warps < 4096) warps *= 2;
+        while (warps < 8 && warps < blocks && rows * selections * warps < 512) warps *= 2;
+        return warps;
+    }
+    return matvec_warps_per_row(kind, rows, selections, width);
+}
+
+// Vectorized Q2_0 x Q8_1 row part using hardware dp4a.u32.s32:
+// 8 lanes cooperate on each 64-element (18-byte) Q2_0 block -> 4 blocks (256 elements) per warp step!
+// Each lane loads 2 qs bytes (8 weights), unpacks 4 unsigned 2-bit codes per byte via
+// `(qs | (qs << 6) | (qs << 12) | (qs << 18)) & 0x03030303u` (zero bit overlap for qs < 256!),
+// executes two dp4a instructions against one 8-byte `int2` load from `x_q8`, and subtracts `sum_q`
+// ONCE per 32-element half-block (`pair == 0`) to eliminate `-1` per element!
+__device__ __forceinline__ float q2_0_q8_1_row_part(
+    const u8 *w, const dp4a_q8_1 *x_q8, u64 offset,
+    int width, int lane, int part, int warps) {
+    int num_blocks = width >> 6;
+    const u8 *row_ptr = w + (offset >> 6) * 18;
+    int sub = lane >> 3;
+    int l8 = lane & 7;
+    int half = l8 >> 2;
+    int pair = l8 & 3;
+    float acc = 0.0f;
+    for (int b = part * 4 + sub; b < num_blocks; b += warps * 4) {
+        const u8 *p = row_ptr + (u64)b * 18;
+        float d_w = half_value_bits(__ldg((const unsigned short *)p));
+        unsigned int qs16 = __ldg((const unsigned short *)(p + 2 + 2 * l8));
+        unsigned int q0 = qs16 & 0xffu;
+        unsigned int q1 = qs16 >> 8;
+        unsigned int u4_lo = (q0 | (q0 << 6) | (q0 << 12) | (q0 << 18)) & 0x03030303u;
+        unsigned int u4_hi = (q1 | (q1 << 6) | (q1 << 12) | (q1 << 18)) & 0x03030303u;
+        const dp4a_q8_1 &xb = x_q8[2 * b + half];
+        int2 xv = *(const int2 *)&xb.qs4[2 * pair];
+        int dot = palito_dp4a_u8s8(u4_lo, xv.x, 0);
+        dot = palito_dp4a_u8s8(u4_hi, xv.y, dot);
+        int diff = dot - (pair == 0 ? xb.sum_q : 0);
+        acc += (d_w * xb.d) * (float)diff;
+    }
+    return warp_sum(acc);
+}
+
+// Helper: load 8 signed int8 weights (`w_lo`, `w_hi`) + fp16 scale `d_w` from 34-byte Q8_0 block `gb`
+// using 4-byte aligned u32 __ldg loads (strictly within [p, p + 34) for every block).
+__device__ __forceinline__ void load_q8_0_lane8(
+    const u8 *w, u64 gb, int pair, int elem, float &d_w, int &w_lo, int &w_hi) {
+    const u8 *p = w + gb * 34;
+    if (gb & 1u) {
+        d_w = half_value_bits(__ldg((const unsigned short *)p));
+        const unsigned int *wp4 = reinterpret_cast<const unsigned int *>(p + 2 + elem);
+        w_lo = (int)__ldg(wp4);
+        w_hi = (int)__ldg(wp4 + 1);
+    } else {
+        const unsigned int *u32p = reinterpret_cast<const unsigned int *>(p + elem);
+        unsigned int u0 = __ldg(u32p);
+        unsigned int u1 = __ldg(u32p + 1);
+        unsigned int u2 = (pair < 3)
+            ? __ldg(u32p + 2)
+            : (unsigned int)__ldg(reinterpret_cast<const unsigned short *>(p + 32));
+        d_w = (pair == 0)
+            ? half_value_bits(u0 & 0xffffu)
+            : half_value_bits(__ldg((const unsigned short *)p));
+        w_lo = (int)__byte_perm(u0, u1, 0x5432);
+        w_hi = (int)__byte_perm(u1, u2, 0x5432);
+    }
+}
+
+// Vectorized Q8_0 x Q8_1 row part using hardware dp4a.s32.s32:
+// 4 lanes cooperate on each 32-element (34-byte) Q8_0 block -> 8 blocks (256 elements) per warp step!
+__device__ __forceinline__ float q8_0_q8_1_row_part(
+    const u8 *w, const dp4a_q8_1 *x_q8, u64 offset,
+    int width, int lane, int part, int warps) {
+    int num_blocks = width >> 5;
+    u64 base_gb = offset >> 5;
+    int sub = lane >> 2;
+    int pair = lane & 3;
+    int elem = pair << 3;
+    float acc = 0.0f;
+    for (int b = part * 8 + sub; b < num_blocks; b += warps * 8) {
+        float d_w;
+        int w_lo, w_hi;
+        load_q8_0_lane8(w, base_gb + (u64)b, pair, elem, d_w, w_lo, w_hi);
+        const dp4a_q8_1 &xb = x_q8[b];
+        int2 xv = *(const int2 *)&xb.qs4[2 * pair];
+        int dot = palito_dp4a_s8(w_lo, xv.x, 0);
+        dot = palito_dp4a_s8(w_hi, xv.y, dot);
+        acc += (d_w * xb.d) * (float)dot;
+    }
+    return warp_sum(acc);
+}
+
 // Q2_0 row part: 16 lanes per 64-element block (4 values/lane), so one warp
 // processes 2 blocks (128 elements) per step with 16-byte aligned float4 loads on x.
 __device__ __forceinline__ float q2_0_row_part(const u8 *w, const float *x, u64 offset,
@@ -1098,7 +1261,7 @@ extern "C" __global__ void matvec_packed_rows(const u8 *w, int kind, const float
             sum = q2_0_row_part(w, input, offset, width, lane, part, warps);
         } else if (kind == 1 && width % 256 == 0) {
             sum = f16_wide_row_part(w, input, offset, width, lane, part, warps);
-        } else if (kind == 30 && width % 256 == 0) {
+        } else if (kind == 30 && width % 8 == 0) {
             sum = bf16_wide_row_part(w, input, offset, width, lane, part, warps);
         } else if (kind == 0 && width % 128 == 0) {
             sum = f32_wide_row_part(w, input, offset, width, lane, part, warps);
@@ -1373,6 +1536,8 @@ extern "C" __global__ void matvec_packed_qkv_rows(
         u64 offset = (u64)local * width;
         sum = kind == 8  ? q8_0_row_part(w, x, offset, width, lane, part, warps)
             : kind == 42 ? q2_0_row_part(w, x, offset, width, lane, part, warps)
+            : kind == 30 ? bf16_wide_row_part(w, x, offset, width, lane, part, warps)
+            : kind == 1  ? f16_wide_row_part(w, x, offset, width, lane, part, warps)
             : kind == 12 ? packed_row_part<12>(w, x, offset, width, lane, part, warps)
             : kind == 13 ? q5k_wide_row_part(w, x, offset, width, lane, part, warps)
                          : packed_row_part<14>(w, x, offset, width, lane, part, warps);
@@ -1386,7 +1551,7 @@ extern "C" __global__ void matvec_packed_qkv_rows(
     if (lane == 0 && row < total) y[local] = sum;
 }
 
-// Fused gate/up projections plus SwiGLU for packed Q8_0/Q4_K/Q5_K/Q6_K dense or MoE
+// Fused gate/up projections plus SwiGLU for packed Q8_0/Q4_K/Q5_K/Q6_K/BF16/Q2_0 dense or MoE
 // weights with block-aligned rows. Same grid as matvec_packed_rows; reads x once
 // per row pair and drops the separate swiglu launch. y = silu(gate . x) * (up . x).
 extern "C" __global__ void matvec_packed_gate_up_rows(
@@ -1402,11 +1567,15 @@ extern "C" __global__ void matvec_packed_gate_up_rows(
         u64 offset = ((u64)expert * rows + row) * width;
         g = gate_kind == 8  ? q8_0_row_part(gate, x, offset, width, lane, part, warps)
           : gate_kind == 42 ? q2_0_row_part(gate, x, offset, width, lane, part, warps)
+          : gate_kind == 30 ? bf16_wide_row_part(gate, x, offset, width, lane, part, warps)
+          : gate_kind == 1  ? f16_wide_row_part(gate, x, offset, width, lane, part, warps)
           : gate_kind == 12 ? packed_row_part<12>(gate, x, offset, width, lane, part, warps)
           : gate_kind == 13 ? q5k_wide_row_part(gate, x, offset, width, lane, part, warps)
                             : packed_row_part<14>(gate, x, offset, width, lane, part, warps);
         u = up_kind == 8  ? q8_0_row_part(up, x, offset, width, lane, part, warps)
           : up_kind == 42 ? q2_0_row_part(up, x, offset, width, lane, part, warps)
+          : up_kind == 30 ? bf16_wide_row_part(up, x, offset, width, lane, part, warps)
+          : up_kind == 1  ? f16_wide_row_part(up, x, offset, width, lane, part, warps)
           : up_kind == 12 ? packed_row_part<12>(up, x, offset, width, lane, part, warps)
           : up_kind == 13 ? q5k_wide_row_part(up, x, offset, width, lane, part, warps)
                           : packed_row_part<14>(up, x, offset, width, lane, part, warps);
@@ -1424,6 +1593,319 @@ extern "C" __global__ void matvec_packed_gate_up_rows(
         }
     }
     if (lane == 0 && row < rows) y[(u64)selected * rows + row] = g / (1.0f + expf(-g)) * u;
+}
+
+__device__ __forceinline__ float mixed_q8_1_row_part(
+    const u8 *w, int kind, const float *x_f32, const dp4a_q8_1 *x_q8,
+    u64 offset, int width, int lane, int part, int warps) {
+    if (kind == 42 && width % 64 == 0) {
+        return q2_0_q8_1_row_part(w, x_q8, offset, width, lane, part, warps);
+    }
+    if (kind == 8 && width >= 256 && width % 32 == 0) {
+        return q8_0_q8_1_row_part(w, x_q8, offset, width, lane, part, warps);
+    }
+    if (kind == 8 && width % 32 == 0) {
+        return q8_0_row_part(w, x_f32, offset, width, lane, part, warps);
+    }
+    if (kind == 12 && width % 256 == 0) {
+        return q4k_wide_row_part(w, x_f32, offset, width, lane, part, warps);
+    }
+    if (kind == 13 && width % 256 == 0) {
+        return q5k_wide_row_part(w, x_f32, offset, width, lane, part, warps);
+    }
+    if (kind == 14 && width % 256 == 0) {
+        return q6k_wide_row_part(w, x_f32, offset, width, lane, part, warps);
+    }
+    if (kind == 30 && width % 8 == 0) {
+        return bf16_wide_row_part(w, x_f32, offset, width, lane, part, warps);
+    }
+    if (kind == 1 && width % 256 == 0) {
+        return f16_wide_row_part(w, x_f32, offset, width, lane, part, warps);
+    }
+    if (kind == 0 && width % 128 == 0) {
+        return f32_wide_row_part(w, x_f32, offset, width, lane, part, warps);
+    }
+    switch (kind) {
+        case 0: return warp_scalar_row<0>(w, x_f32, offset, width, lane, part, warps);
+        case 1: return warp_scalar_row<1>(w, x_f32, offset, width, lane, part, warps);
+        case 30: return warp_scalar_row<30>(w, x_f32, offset, width, lane, part, warps);
+        default: return __int_as_float(0x7fffffff);
+    }
+}
+
+// Shared-memory-staged Q8_1 dp4a matvec for Int8Fast decode (`width <= 10,240` stages `x_q8`
+// once per CTA so all 8 warps read from broadcast SMEM with zero redundant L1/HBM x traffic!).
+extern "C" __global__ void __launch_bounds__(256)
+matvec_q8_1_rows(const u8 *w, int kind, const float *x_f32, const dp4a_q8_1 *x_q8,
+                 float *y, int width, int rows, const int *ids, int moe, int batched) {
+    __shared__ __align__(8) dp4a_q8_1 s_x[320];
+    __shared__ float partial[8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, selected = blockIdx.y;
+    int warps = q8_1_warps_per_row(kind, rows, gridDim.y, width);
+    int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
+
+    const dp4a_q8_1 *in_q8 = x_q8 + (batched ? (u64)selected * (width >> 5) : 0);
+    if ((kind == 8 || kind == 42) && width <= 10240 && (width & 31) == 0) {
+        int n_u2 = (width >> 5) * 5;
+        const uint2 *src2 = reinterpret_cast<const uint2 *>(in_q8);
+        uint2 *dst2 = reinterpret_cast<uint2 *>(s_x);
+        for (int i = threadIdx.x; i < n_u2; i += 256) {
+            dst2[i] = __ldg(src2 + i);
+        }
+        __syncthreads();
+        in_q8 = s_x;
+    }
+
+    float sum = 0.0f;
+    if (row < rows) {
+        int expert = moe ? ids[selected] : 0;
+        u64 offset = ((u64)expert * rows + row) * width;
+        const float *in_f32 = x_f32 + (batched ? (u64)selected * width : 0);
+        sum = mixed_q8_1_row_part(w, kind, in_f32, in_q8, offset, width, lane, part, warps);
+    }
+    if (warps > 1) {
+        if (lane == 0) partial[warp] = sum;
+        __syncthreads();
+        if (part != 0) return;
+        for (int i = 1; i < warps; i++) sum += partial[warp + i];
+    }
+    if (lane == 0 && row < rows) y[(u64)selected * rows + row] = sum;
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+matvec_qkv_q8_1_rows(
+    const u8 *wq, int q_kind, int q_rows, float *yq,
+    const u8 *wk, int k_kind, int k_rows, float *yk,
+    const u8 *wv, int v_kind, int v_rows, float *yv,
+    const float *x_f32, const dp4a_q8_1 *x_q8, int width) {
+    __shared__ __align__(8) dp4a_q8_1 s_x[320];
+    __shared__ float partial[8];
+    int total = q_rows + k_rows + v_rows;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int warps = q8_1_warps_per_row(q_kind, total, 1, width);
+    int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
+
+    const dp4a_q8_1 *in_q8 = x_q8;
+    bool any_q8 = (q_kind == 8 || q_kind == 42 || k_kind == 8 || k_kind == 42 || v_kind == 8 || v_kind == 42);
+    if (any_q8 && width <= 10240 && (width & 31) == 0) {
+        int n_u2 = (width >> 5) * 5;
+        const uint2 *src2 = reinterpret_cast<const uint2 *>(x_q8);
+        uint2 *dst2 = reinterpret_cast<uint2 *>(s_x);
+        for (int i = threadIdx.x; i < n_u2; i += 256) {
+            dst2[i] = __ldg(src2 + i);
+        }
+        __syncthreads();
+        in_q8 = s_x;
+    }
+
+    const u8 *w = wq;
+    int kind = q_kind, local = row;
+    float *y = yq;
+    if (row >= q_rows + k_rows) {
+        w = wv; kind = v_kind; y = yv; local = row - q_rows - k_rows;
+    } else if (row >= q_rows) {
+        w = wk; kind = k_kind; y = yk; local = row - q_rows;
+    }
+    float sum = 0.0f;
+    if (row < total) {
+        sum = mixed_q8_1_row_part(w, kind, x_f32, in_q8, (u64)local * width, width, lane, part, warps);
+    }
+    if (warps > 1) {
+        if (lane == 0) partial[warp] = sum;
+        __syncthreads();
+        if (part != 0) return;
+        for (int i = 1; i < warps; i++) sum += partial[warp + i];
+    }
+    if (lane == 0 && row < total) y[local] = sum;
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+matvec_gate_up_q8_1_rows(
+    const u8 *gate, int gate_kind, const u8 *up, int up_kind,
+    const float *x_f32, const dp4a_q8_1 *x_q8, float *y,
+    int width, int rows, const int *ids, int moe) {
+    __shared__ __align__(8) dp4a_q8_1 s_x[320];
+    __shared__ float partial[2][8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, selected = blockIdx.y;
+    int warps = q8_1_warps_per_row(gate_kind, rows, gridDim.y, width);
+    int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
+
+    const dp4a_q8_1 *in_q8 = x_q8;
+    bool any_q8 = (gate_kind == 8 || gate_kind == 42 || up_kind == 8 || up_kind == 42);
+    if (any_q8 && width <= 10240 && (width & 31) == 0) {
+        int n_u2 = (width >> 5) * 5;
+        const uint2 *src2 = reinterpret_cast<const uint2 *>(x_q8);
+        uint2 *dst2 = reinterpret_cast<uint2 *>(s_x);
+        for (int i = threadIdx.x; i < n_u2; i += 256) {
+            dst2[i] = __ldg(src2 + i);
+        }
+        __syncthreads();
+        in_q8 = s_x;
+    }
+
+    float g = 0.0f, u = 0.0f;
+    if (row < rows) {
+        int expert = moe ? ids[selected] : 0;
+        u64 offset = ((u64)expert * rows + row) * width;
+        if (gate_kind == 42 && up_kind == 42 && (width & 63) == 0) {
+            int num_blocks = width >> 6;
+            const u8 *g_row = gate + (offset >> 6) * 18;
+            const u8 *u_row = up + (offset >> 6) * 18;
+            int sub = lane >> 3, l8 = lane & 7, half = l8 >> 2, pair = l8 & 3;
+            float g_acc = 0.0f, u_acc = 0.0f;
+            for (int b = part * 4 + sub; b < num_blocks; b += warps * 4) {
+                const u8 *gp = g_row + (u64)b * 18;
+                const u8 *up_p = u_row + (u64)b * 18;
+                float gd_w = half_value_bits(__ldg((const unsigned short *)gp));
+                float ud_w = half_value_bits(__ldg((const unsigned short *)up_p));
+                unsigned int gq16 = __ldg((const unsigned short *)(gp + 2 + 2 * l8));
+                unsigned int uq16 = __ldg((const unsigned short *)(up_p + 2 + 2 * l8));
+                unsigned int gq0 = gq16 & 0xffu, gq1 = gq16 >> 8;
+                unsigned int uq0 = uq16 & 0xffu, uq1 = uq16 >> 8;
+                unsigned int gu_lo = (gq0 | (gq0 << 6) | (gq0 << 12) | (gq0 << 18)) & 0x03030303u;
+                unsigned int gu_hi = (gq1 | (gq1 << 6) | (gq1 << 12) | (gq1 << 18)) & 0x03030303u;
+                unsigned int uu_lo = (uq0 | (uq0 << 6) | (uq0 << 12) | (uq0 << 18)) & 0x03030303u;
+                unsigned int uu_hi = (uq1 | (uq1 << 6) | (uq1 << 12) | (uq1 << 18)) & 0x03030303u;
+                const dp4a_q8_1 &xb = in_q8[2 * b + half];
+                int2 xv = *(const int2 *)&xb.qs4[2 * pair];
+                int s_sub = (pair == 0 ? xb.sum_q : 0);
+                float xd = xb.d;
+                int g_dot = palito_dp4a_u8s8(gu_hi, xv.y, palito_dp4a_u8s8(gu_lo, xv.x, 0)) - s_sub;
+                int u_dot = palito_dp4a_u8s8(uu_hi, xv.y, palito_dp4a_u8s8(uu_lo, xv.x, 0)) - s_sub;
+                g_acc += (gd_w * xd) * (float)g_dot;
+                u_acc += (ud_w * xd) * (float)u_dot;
+            }
+            g = warp_sum(g_acc);
+            u = warp_sum(u_acc);
+        } else if (gate_kind == 8 && up_kind == 8 && width >= 256 && (width & 31) == 0) {
+            int num_blocks = width >> 5;
+            u64 base_gb = offset >> 5;
+            int sub = lane >> 2, pair = lane & 3, elem = pair << 3;
+            float g_acc = 0.0f, u_acc = 0.0f;
+            for (int b = part * 8 + sub; b < num_blocks; b += warps * 8) {
+                float gd_w, ud_w;
+                int gw_lo, gw_hi, uw_lo, uw_hi;
+                load_q8_0_lane8(gate, base_gb + (u64)b, pair, elem, gd_w, gw_lo, gw_hi);
+                load_q8_0_lane8(up, base_gb + (u64)b, pair, elem, ud_w, uw_lo, uw_hi);
+                const dp4a_q8_1 &xb = in_q8[b];
+                int2 xv = *(const int2 *)&xb.qs4[2 * pair];
+                float xd = xb.d;
+                int g_dot = palito_dp4a_s8(gw_hi, xv.y, palito_dp4a_s8(gw_lo, xv.x, 0));
+                int u_dot = palito_dp4a_s8(uw_hi, xv.y, palito_dp4a_s8(uw_lo, xv.x, 0));
+                g_acc += (gd_w * xd) * (float)g_dot;
+                u_acc += (ud_w * xd) * (float)u_dot;
+            }
+            g = warp_sum(g_acc);
+            u = warp_sum(u_acc);
+        } else {
+            g = mixed_q8_1_row_part(gate, gate_kind, x_f32, in_q8, offset, width, lane, part, warps);
+            u = mixed_q8_1_row_part(up, up_kind, x_f32, in_q8, offset, width, lane, part, warps);
+        }
+    }
+    if (warps > 1) {
+        if (lane == 0) {
+            partial[0][warp] = g;
+            partial[1][warp] = u;
+        }
+        __syncthreads();
+        if (part != 0) return;
+        for (int i = 1; i < warps; i++) {
+            g += partial[0][warp + i];
+            u += partial[1][warp + i];
+        }
+    }
+    if (lane == 0 && row < rows) y[(u64)selected * rows + row] = g / (1.0f + expf(-g)) * u;
+}
+
+// High-bandwidth 4-rows-per-warp (32 rows/CTA) dp4a LM-head kernel for large vocabularies
+// (`rows >= 32,768`, `width <= 10,240`, `width % 64 == 0`, `kind == 8` or `42`):
+// Cuts CTA count, SMEM staging traffic, barrier overhead, and SMEM LDS instructions 4x
+// while issuing 4 independent weight __ldg streams per warp!
+extern "C" __global__ void __launch_bounds__(256)
+matvec_q8_1_lmhead(const u8 *w, int kind, const dp4a_q8_1 *x_q8, float *y, int width, int rows) {
+    __shared__ __align__(8) dp4a_q8_1 s_x[320];
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    int row_base = (blockIdx.x * 8 + warp) * 4;
+
+    int n_u2 = (width >> 5) * 5;
+    const uint2 *src2 = reinterpret_cast<const uint2 *>(x_q8);
+    uint2 *dst2 = reinterpret_cast<uint2 *>(s_x);
+    for (int i = threadIdx.x; i < n_u2; i += 256) {
+        dst2[i] = __ldg(src2 + i);
+    }
+    __syncthreads();
+
+    if (row_base >= rows) return;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    if (kind == 42) {
+        int num_blocks = width >> 6;
+        u64 row_bytes = (u64)num_blocks * 18;
+        int sub = lane >> 3, l8 = lane & 7, half = l8 >> 2, pair = l8 & 3;
+        if (row_base + 4 <= rows) {
+            const u8 *r0 = w + (u64)row_base * row_bytes;
+            for (int b = sub; b < num_blocks; b += 4) {
+                const dp4a_q8_1 &xb = s_x[2 * b + half];
+                int2 xv = *(const int2 *)&xb.qs4[2 * pair];
+                float xd = xb.d;
+                int s_sub = (pair == 0 ? xb.sum_q : 0);
+                u64 boff = (u64)b * 18;
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const u8 *p = r0 + (u64)r * row_bytes + boff;
+                    float d_w = half_value_bits(__ldg((const unsigned short *)p));
+                    unsigned int qs16 = __ldg((const unsigned short *)(p + 2 + 2 * l8));
+                    unsigned int q0 = qs16 & 0xffu, q1 = qs16 >> 8;
+                    unsigned int u4_lo = (q0 | (q0 << 6) | (q0 << 12) | (q0 << 18)) & 0x03030303u;
+                    unsigned int u4_hi = (q1 | (q1 << 6) | (q1 << 12) | (q1 << 18)) & 0x03030303u;
+                    int dot = palito_dp4a_u8s8(u4_hi, xv.y, palito_dp4a_u8s8(u4_lo, xv.x, 0)) - s_sub;
+                    acc[r] += (d_w * xd) * (float)dot;
+                }
+            }
+        } else {
+            for (int r = 0; r < 4 && row_base + r < rows; ++r) {
+                acc[r] = q2_0_q8_1_row_part(w, s_x, (u64)(row_base + r) * width, width, lane, 0, 1);
+            }
+            if (lane == 0) {
+                for (int r = 0; r < 4 && row_base + r < rows; ++r) y[row_base + r] = acc[r];
+            }
+            return;
+        }
+    } else {
+        int num_blocks = width >> 5;
+        int sub = lane >> 2, pair = lane & 3, elem = pair << 3;
+        if (row_base + 4 <= rows) {
+            for (int b = sub; b < num_blocks; b += 8) {
+                const dp4a_q8_1 &xb = s_x[b];
+                int2 xv = *(const int2 *)&xb.qs4[2 * pair];
+                float xd = xb.d;
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    u64 gb = (u64)(row_base + r) * (u64)num_blocks + (u64)b;
+                    float d_w;
+                    int w_lo, w_hi;
+                    load_q8_0_lane8(w, gb, pair, elem, d_w, w_lo, w_hi);
+                    int dot = palito_dp4a_s8(w_hi, xv.y, palito_dp4a_s8(w_lo, xv.x, 0));
+                    acc[r] += (d_w * xd) * (float)dot;
+                }
+            }
+        } else {
+            for (int r = 0; r < 4 && row_base + r < rows; ++r) {
+                acc[r] = q8_0_q8_1_row_part(w, s_x, (u64)(row_base + r) * width, width, lane, 0, 1);
+            }
+            if (lane == 0) {
+                for (int r = 0; r < 4 && row_base + r < rows; ++r) y[row_base + r] = acc[r];
+            }
+            return;
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        float sum = warp_sum(acc[r]);
+        if (lane == 0) y[row_base + r] = sum;
+    }
 }
 
 template<int Kind>
@@ -3610,6 +4092,95 @@ extern "C" __global__ void combine_rmsnorm(float *x, const float *experts,
         }
     }
     block_rmsnorm(v, nw, y, n, epsilon);
+}
+
+__device__ __forceinline__ void block_rmsnorm_q8_1(
+    const float *v, const float *nw, float *y, dp4a_q8_1 *y_q8,
+    int n, float epsilon, int *status) {
+    __shared__ float partial[32];
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < NORM_ITEMS; k++)
+        if (threadIdx.x + k * blockDim.x < n) sum += v[k] * v[k];
+    sum = warp_sum(sum);
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    float total = 0.0f;
+    for (int i = 0; i < (int)blockDim.x / 32; i++) total += partial[i];
+    float inverse = 1.0f / sqrtf(total / (float)n + epsilon);
+    #pragma unroll
+    for (int k = 0; k < NORM_ITEMS; k++) {
+        int base = warp * 32 + k * blockDim.x;
+        if (base < n) {
+            int i = base + lane;
+            float val = (i < n) ? (v[k] * inverse * nw[k]) : 0.0f;
+            if (i < n) y[i] = val;
+            store_dp4a_q8_1_warp(y_q8, (u64)(base >> 5), val, lane, status);
+        }
+    }
+}
+
+extern "C" __global__ void normalize_warp_q8_1(
+    const float *x, const u8 *w, float *y, dp4a_q8_1 *y_q8,
+    int n, float epsilon, int *status) {
+    __shared__ float partial[32];
+    u64 row_off = (u64)blockIdx.x * n;
+    x += row_off;
+    y += row_off;
+    y_q8 += (u64)blockIdx.x * ((n + 31) >> 5);
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) sum += x[i] * x[i];
+    sum = warp_sum(sum);
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    float total = 0.0f;
+    for (int i = 0; i < (int)blockDim.x / 32; i++) total += partial[i];
+    float inverse = 1.0f / sqrtf(total / (float)n + epsilon);
+    const float *wf = (const float *)w;
+    for (int base = warp * 32; base < n; base += blockDim.x) {
+        int i = base + lane;
+        float val = (i < n) ? (x[i] * inverse * wf[i]) : 0.0f;
+        if (i < n) y[i] = val;
+        store_dp4a_q8_1_warp(y_q8, (u64)(base >> 5), val, lane, status);
+    }
+}
+
+extern "C" __global__ void residual_rmsnorm_q8_1(
+    float *x, const float *projected, const u8 *w,
+    float *y, dp4a_q8_1 *y_q8, int n, float epsilon, int *status) {
+    float v[NORM_ITEMS], nw[NORM_ITEMS];
+    #pragma unroll
+    for (int k = 0; k < NORM_ITEMS; k++) {
+        int i = threadIdx.x + k * blockDim.x;
+        if (i < n) {
+            v[k] = x[i] + projected[i];
+            nw[k] = ((const float *)w)[i];
+            x[i] = v[k];
+        }
+    }
+    block_rmsnorm_q8_1(v, nw, y, y_q8, n, epsilon, status);
+}
+
+extern "C" __global__ void combine_rmsnorm_q8_1(
+    float *x, const float *experts, const float *weights, int n, int used,
+    const u8 *w, float *y, dp4a_q8_1 *y_q8, float epsilon, int *status) {
+    float v[NORM_ITEMS], nw[NORM_ITEMS];
+    #pragma unroll
+    for (int k = 0; k < NORM_ITEMS; k++) {
+        int i = threadIdx.x + k * blockDim.x;
+        if (i < n) {
+            float combined = 0.0f;
+            for (int s = 0; s < used; s++) combined += weights[s] * experts[(u64)s * n + i];
+            v[k] = x[i] + combined;
+            nw[k] = ((const float *)w)[i];
+            x[i] = v[k];
+        }
+    }
+    block_rmsnorm_q8_1(v, nw, y, y_q8, n, epsilon, status);
 }
 #endif
 

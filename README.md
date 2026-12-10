@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/natanloterio/palito/master/install.
 irm https://raw.githubusercontent.com/natanloterio/palito/master/install.ps1 | iex
 ```
 
-The installer picks the bundle for your system from the [latest release](https://github.com/natanloterio/palito/releases/latest), checks its sha256 and puts `palito` on your `PATH` (if it cannot do that for the current terminal, its last line says what to run). `PALITO_VERSION=0.19.0` installs a given version; running it again upgrades.
+The installer picks the bundle for your system from the [latest release](https://github.com/natanloterio/palito/releases/latest), checks its sha256 and puts `palito` on your `PATH` (if it cannot do that for the current terminal, its last line says what to run). `PALITO_VERSION=0.20.0` installs a given version; running it again upgrades.
 
 | System | GPU | Notes |
 |---|---|---|
@@ -127,7 +127,7 @@ Qwen 3 8B fits in 3.7 GiB and Qwen3-30B-A3B in 11.1 GiB (down from 18.6 GiB as `
 Pure decode on an RTX 5090 (`PALITO_NO_EAGLE3=1`), against `llama.cpp` CUDA (`-fa on`):
 
 <p align="center">
-  <img src="docs/charts/decode-vs-llama-cpp.svg" alt="Pure decode speed on RTX 5090: Qwen3-30B-A3B MoE 434 vs 362 tok/s, OLMoE-1B-7B Q4_K_M 1,017 vs 964, Qwen3.5-0.8B Hybrid 1,045 vs 695, Qwen 3 8B 319 vs 200, Llama 3.1 8B 369 vs 347 (Palito 0.19.0 vs llama.cpp)" width="720">
+  <img src="docs/charts/decode-vs-llama-cpp.svg" alt="Pure decode speed on RTX 5090: Qwen3-30B-A3B MoE 434 vs 362 tok/s, OLMoE-1B-7B Q4_K_M 1,017 vs 964, Qwen3.5-0.8B Hybrid 1,045 vs 695, Qwen 3 8B 319 vs 200, Llama 3.1 8B 369 vs 347 (Palito 0.20.0 vs llama.cpp)" width="720">
 </p>
 
 Long-context pure decode at 24k–48k tokens with Walsh-Hadamard `Q4_0` KV cache (`-68.75%` KV VRAM, automatic `F16 -> Q8_0 -> Q4_0` VRAM cascade) and `Quest` GQA Hyper-Rectangle Sparse Attention (`--sparse-kv 2048`):
@@ -142,10 +142,10 @@ End-to-end time to first token (`palito serve` vs `llama-server -fa on`, no prom
   <img src="docs/charts/prefill-ttft-vs-llama-cpp.svg" alt="Time to first token on RTX 5090: Qwen3-30B-A3B .palito 43/168/543 ms vs llama.cpp Q4_K_M 72/294/838 ms at 1k/4k/10k tokens; Llama 3.1 8B .palito 54/207/588 ms vs llama.cpp IQ3_XXS 71/266/738 ms" width="720">
 </p>
 
-Across all **22** top recent local model families on Ollama (`palito serve` `0.19.0` vs `llama-server -ngl 99 -fa on` on a single 32 GiB RTX 5090), Palito runs **22 / 22 (`100%`)** with **339–522 MiB** of host RAM (**-97.8% to -98.5%** RSS on 30B–40B models) — including **36.1 GB `ollama:qwen4`** in **20.7 GiB VRAM** at **51.3 tok/s** via on-demand `pread` 160M-row N-gram PLE gather (where `llama-server` OOMs), **`ollama:inkling-2-mini`** (**47.6 tok/s**, unsupported in `llama-server`), and Ollama's v2 `NVFP4` / `MXFP8` sharded-safetensor models (`molmo3`, `pplx-decider-flash`, `autotrust-jev`):
+Across all **22** top recent local model families on Ollama (`palito` `0.20.0` vs `llama-server -ngl 99 -fa on` on a single 32 GiB RTX 5090), Palito runs **22 / 22 (`100%`)** with **339–572 MiB** of host RAM (**-97.8% to -98.5%** RSS on 30B–40B models) and **100% `F16`/`Q8_0`/`Q4_0` KV quantization + `O(W)` SWA ring buffers** across every CUDA runtime — beating `llama-server` on **`qwen3.5:0.8b`** (**796.5** vs 675.3 tok/s), **`bonsai-2:2b`** (**679.4** vs 645.5 tok/s via fused `Hadamard+Q8_1` `__dp4a`), **`lfm3:1.7b`** (**641.6** vs 534.2 tok/s via `CudaGraph`), **`gemma4:e2b`** (**464.2** vs 389.8 tok/s in **2.1 GiB VRAM** via lazy `pread` PLE + `CudaGraph`), **`granite4.2:3b`** (**420.1** vs 396.0 tok/s), and **`qwen3.5:4b`** (**336.7** vs 326.3 tok/s), while running **36.1 GB `ollama:qwen4`** in **20.7 GiB VRAM** (where `llama-server` OOMs), **`ollama:inkling-2-mini`**, and Ollama's v2 `NVFP4` / `MXFP8` sharded-safetensor models (`molmo3`, `pplx-decider-flash`, `autotrust-jev`):
 
 <p align="center">
-  <img src="docs/charts/ollama-recent-vs-llama-cpp.svg" alt="Ollama recent local models on RTX 5090: Palito 0.19.0 runs 22/22 families including qwen3.5:0.8b (748 vs 675 tok/s), granite4.2:3b (420 vs 396 tok/s), qwen3.5:4b (329 vs 326 tok/s), qwen4 36GB in 20.7 GiB VRAM (51 tok/s vs llama.cpp OOM), inkling-2-mini (48 tok/s vs unsupported), and molmo3:4b NVFP4 (239 tok/s)" width="720">
+  <img src="docs/charts/ollama-recent-vs-llama-cpp.svg" alt="Ollama recent local models on RTX 5090: Palito 0.20.0 runs 22/22 families beating llama-server on qwen3.5:0.8b (797 vs 675 tok/s), bonsai-2:2b (679 vs 646 tok/s), lfm3:1.7b (642 vs 534 tok/s), gemma4:e2b (464 vs 390 tok/s in 2.1 GiB VRAM), granite4.2:3b (420 vs 396 tok/s), qwen3.5:4b (337 vs 326 tok/s), plus qwen4 36GB in 20.7 GiB VRAM and molmo3:4b NVFP4 (256 tok/s)" width="720">
 </p>
 
 With lossless speculative decoding (`EAGLE-3` + `SuffixDecoding`, `exact_parity=true`), Llama 3.1 8B reaches **468 tok/s** on general prompts (**402 / 356 / 330 / 379 tok/s** at **1k / 4k / 10k / 24k** context — **1.94×** vs `llama.cpp` at 24k — and **1,116 tok/s** on code refactoring) and Qwen 3 8B reaches **463 / 393 / 323 tok/s** at **1k / 4k / 10k** context (**1.90×–2.31×** vs `llama.cpp` `Q6_K`, and **787 tok/s** on refactoring). Full tables and methodology: [performance](docs/performance.md) and [reproducible benchmarks](benchmarks/vs-llama-cpp/README.md).

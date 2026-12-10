@@ -54,7 +54,7 @@ def chart(title, legend, groups, vmax, ticks):
 
 decode = chart(
     "Pure decode speed on RTX 5090 (tokens/s, higher is better, no speculation)",
-    [("Palito 0.19.0", ORANGE), ("llama.cpp CUDA (-fa on)", GRAY)],
+    [("Palito 0.20.0", ORANGE), ("llama.cpp CUDA (-fa on)", GRAY)],
     [("Qwen3-30B-A3B MoE", ".palito 11.1 GiB vs Q4_K_M 18.6 GiB", [(434.2, ORANGE, "434"), (361.5, GRAY, "362")], "+20%"),
      ("OLMoE-1B-7B MoE", "same Q4_K_M GGUF (4.2 GiB)", [(1016.7, ORANGE, "1,017"), (963.5, GRAY, "964")], "+6%"),
      ("Qwen3.5-0.8B Hybrid", "same Q4_K_M GGUF (WY Gated-DeltaNet)", [(1045.0, ORANGE, "1,045"), (695.1, GRAY, "695")], "+50%"),
@@ -64,7 +64,7 @@ decode = chart(
 
 longctx = chart(
     "Long-context pure decode at 24k–46k tokens vs llama.cpp (tokens/s, higher is better)",
-    [("Palito 0.19.0 (Q4_0 / Quest Sparse KV)", ORANGE), ("llama.cpp CUDA (-fa on)", GRAY)],
+    [("Palito 0.20.0 (Q4_0 / Quest Sparse KV)", ORANGE), ("llama.cpp CUDA (-fa on)", GRAY)],
     [("Llama 3.1 8B @ 24k", "Palito Q4_0 + Quest 2048 vs llama.cpp FP16", [(277.7, ORANGE, "277.7"), (195.2, GRAY, "195.2")], "+42%"),
      ("Llama 3.1 8B @ 46k (dense)", "Hadamard Q4_0 KV (-2.9 GiB) vs llama.cpp FP16", [(202.9, ORANGE, "202.9"), (141.4, GRAY, "141.4")], "+43%"),
      ("Llama 3.1 8B @ 46k (sparse)", "Quest 2048 + Q8_0 KV vs llama.cpp FP16", [(237.1, ORANGE, "237.1"), (141.4, GRAY, "141.4")], "+68%"),
@@ -91,20 +91,22 @@ for model, sub, pairs in [
         ))
 ttft = chart(
     "Time to first token on RTX 5090 — palito serve vs llama-server -fa on (ms, lower is better)",
-    [("Palito 0.19.0 (IMMA128 + HMMA.F16 FA)", ORANGE), ("llama.cpp CUDA (-fa on)", GRAY)],
+    [("Palito 0.20.0 (IMMA128 + HMMA.F16 FA)", ORANGE), ("llama.cpp CUDA (-fa on)", GRAY)],
     ttft_rows, 900, [0, 225, 450, 675, 900])
 
 ollama_recent = chart(
     "Ollama recent local models on RTX 5090 — pure decode tok/s (22/22 families supported)",
-    [("Palito 0.19.0", ORANGE), ("llama-server -fa on", GRAY)],
-    [("ollama:qwen3.5:0.8b", "qwen35 WY Gated-DeltaNet", [(748.3, ORANGE, "748.3"), (675.3, GRAY, "675.3")], "+11%"),
-     ("ollama:lfm3:1.7b", "lfm3 ShortConv + gated GQA", [(514.4, ORANGE, "514.4"), (534.2, GRAY, "534.2")], "96%"),
+    [("Palito 0.20.0", ORANGE), ("llama-server -fa on", GRAY)],
+    [("ollama:qwen3.5:0.8b", "qwen35 WY Gated-DeltaNet", [(796.5, ORANGE, "796.5"), (675.3, GRAY, "675.3")], "+18%"),
+     ("ollama:bonsai-2:2b", "Q2_0 + fused Hadamard dp4a", [(679.4, ORANGE, "679.4"), (645.5, GRAY, "645.5")], "+5%"),
+     ("ollama:lfm3:1.7b", "lfm3 ShortConv + CudaGraph", [(641.6, ORANGE, "641.6"), (534.2, GRAY, "534.2")], "+20%"),
+     ("ollama:gemma4:e2b", "Lazy pread PLE + CudaGraph (2.1 GiB)", [(464.2, ORANGE, "464.2"), (389.8, GRAY, "389.8")], "+19%"),
      ("ollama:granite4.2:3b", "granite custom attention.scale", [(420.1, ORANGE, "420.1"), (396.0, GRAY, "396.0")], "+6%"),
-     ("ollama:qwen3.5:4b", "qwen35 2:1 GQA-DeltaNet", [(328.6, ORANGE, "328.6"), (326.3, GRAY, "326.3")], "+1%"),
-     ("ollama:molmo3:4b", "Ollama v2 NVFP4 safetensors -> GGUF", [(238.7, ORANGE, "238.7"), (0.0, GRAY, "No GGUF")], "Only Palito"),
+     ("ollama:qwen3.5:4b", "qwen35 2:1 GQA-DeltaNet", [(336.7, ORANGE, "336.7"), (326.3, GRAY, "326.3")], "+3%"),
+     ("ollama:molmo3:4b", "Ollama v2 NVFP4 safetensors -> GGUF", [(255.9, ORANGE, "255.9"), (0.0, GRAY, "No GGUF")], "Only Palito"),
      ("ollama:qwen4 (36 GB)", "qwen4exp lazy PLE (20.7 GiB VRAM)", [(51.3, ORANGE, "51.3"), (0.0, GRAY, "OOM (>32 GiB)")], "Fits 32 GiB"),
      ("ollama:inkling-2-mini", "inkling2_loop 3-pass looped MoE", [(47.6, ORANGE, "47.6"), (0.0, GRAY, "Unsupported")], "Only Palito")],
-    800, [0, 200, 400, 600, 800])
+    850, [0, 200, 400, 600, 800])
 
 out = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent / "docs" / "charts"
 out.mkdir(parents=True, exist_ok=True)

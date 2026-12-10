@@ -203,6 +203,7 @@ impl RuntimeArgs {
             prefix_cache_bytes: self.prefix_cache_bytes,
             speculative_window: self.speculative_window,
             scalar_kernels: self.scalar_kernels,
+            int8_kernels: !self.f32_weights && !self.scalar_kernels,
         }
     }
 
@@ -458,11 +459,23 @@ impl RuntimeArgs {
     }
 
     fn batch(&self) -> u32 {
-        self.batch.unwrap_or(DEFAULT_BATCH_TOKENS)
+        self.batch.unwrap_or_else(|| {
+            if self.resolved_backend() == LocalBackend::Cpu {
+                512.min(self.context())
+            } else {
+                DEFAULT_BATCH_TOKENS
+            }
+        })
     }
 
     fn prefill_chunk(&self) -> u32 {
-        self.prefill_chunk.unwrap_or(DEFAULT_PREFILL_CHUNK)
+        self.prefill_chunk.unwrap_or_else(|| {
+            if self.resolved_backend() == LocalBackend::Cpu {
+                512.min(self.batch())
+            } else {
+                DEFAULT_PREFILL_CHUNK
+            }
+        })
     }
 
     pub(crate) fn execution(

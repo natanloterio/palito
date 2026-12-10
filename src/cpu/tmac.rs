@@ -1586,7 +1586,7 @@ pub fn parse_linux_cpulist(raw: &str) -> Vec<usize> {
 
 /// Pins the calling thread to `cpu_id` on Linux via `libc::sched_setaffinity`.
 #[cfg(target_os = "linux")]
-fn pin_current_thread_to_cpu(cpu_id: usize) -> bool {
+pub(crate) fn pin_current_thread_to_cpu(cpu_id: usize) -> bool {
     #[repr(C, align(8))]
     struct CpuSet {
         bits: [u64; 16], // 128 bytes = 1024 CPUs (glibc `cpu_set_t`)
@@ -1606,8 +1606,91 @@ fn pin_current_thread_to_cpu(cpu_id: usize) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn pin_current_thread_to_cpu(_cpu_id: usize) -> bool {
+pub(crate) fn pin_current_thread_to_cpu(_cpu_id: usize) -> bool {
     false
+}
+
+/// Returns up to `num_threads` logical CPU IDs ordered to maximize per-thread L1/L2/VNNI
+/// throughput on hybrid/SMT CPUs:
+/// 1. Primary physical P-cores (one thread per physical P-core, no SMT sibling collisions)
+/// 2. Primary physical E-cores (one thread per physical E-core)
+/// 3. Secondary SMT hyperthread siblings (only when `num_threads` exceeds physical core count)
+///
+/// Intersected with the calling thread's `sched_getaffinity` mask so `taskset`/cgroup limits
+/// are strictly honored.
+#[cfg(target_os = "linux")]
+pub(crate) fn preferred_cpu_ids_for_pool(num_threads: usize) -> Option<Vec<usize>> {
+    #[repr(C, align(8))]
+    struct CpuSet {
+        bits: [u64; 16],
+    }
+
+    unsafe extern "C" {
+        fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut CpuSet) -> i32;
+    }
+
+    if num_threads == 0 {
+        return None;
+    }
+    let mut allowed = CpuSet { bits: [0u64; 16] };
+    // SAFETY: `pid == 0` queries the calling thread's 128-byte `cpu_set_t` affinity mask.
+    if unsafe { sched_getaffinity(0, std::mem::size_of::<CpuSet>(), &mut allowed) } != 0 {
+        return None;
+    }
+    let is_allowed = |cpu: usize| -> bool {
+        cpu < 1024 && (allowed.bits[cpu / 64] & (1u64 << (cpu % 64))) != 0
+    };
+
+    let entries = fs::read_dir(Path::new("/sys/devices/system/cpu")).ok()?;
+    let mut core_siblings: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        let Some(id_str) = name.strip_prefix("cpu") else { continue };
+        if id_str.is_empty() || !id_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(entry.path().join("topology/thread_siblings_list")) else {
+            continue;
+        };
+        let sibs = parse_linux_cpulist(&raw);
+        if let Some(&canon) = sibs.first() {
+            core_siblings.entry(canon).or_insert(sibs);
+        }
+    }
+    if core_siblings.is_empty() {
+        return None;
+    }
+
+    let mut p_primary = Vec::new();
+    let mut e_primary = Vec::new();
+    let mut smt_extra = Vec::new();
+    for (_canon, sibs) in core_siblings {
+        let is_smt_core = sibs.len() > 1;
+        let mut allowed_sibs = sibs.into_iter().filter(|&c| is_allowed(c));
+        if let Some(first) = allowed_sibs.next() {
+            if is_smt_core {
+                p_primary.push(first);
+            } else {
+                e_primary.push(first);
+            }
+            smt_extra.extend(allowed_sibs);
+        }
+    }
+    let mut ordered = Vec::with_capacity(p_primary.len() + e_primary.len() + smt_extra.len());
+    ordered.extend(p_primary);
+    ordered.extend(e_primary);
+    ordered.extend(smt_extra);
+    if ordered.len() < num_threads {
+        return None;
+    }
+    ordered.truncate(num_threads);
+    Some(ordered)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn preferred_cpu_ids_for_pool(_num_threads: usize) -> Option<Vec<usize>> {
+    None
 }
 
 #[derive(Clone, Copy)]

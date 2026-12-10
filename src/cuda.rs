@@ -5392,6 +5392,7 @@ mod tests {
             dims: vec![width, rows, experts],
             storage,
             accelerated: false,
+            int8_kernels: false,
             block_elements: block,
         }
     }

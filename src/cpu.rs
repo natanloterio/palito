@@ -24,6 +24,7 @@ pub struct CpuOptions {
     pub prefix_cache_bytes: u64,
     pub speculative_window: u32,
     pub scalar_kernels: bool,
+    pub int8_kernels: bool,
 }
 
 struct Workspace {
@@ -199,11 +200,69 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 pub(crate) fn norm(input: &[f32], weights: &Tensor, epsilon: f32, output: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if weights.accelerated && input.len() >= 8 {
+        // SAFETY: `weights.accelerated` is only true when AVX2+FMA+F16C were verified at load.
+        unsafe { norm_avx2(input, weights.floats(), epsilon, output) };
+        return;
+    }
     let inverse = (input.iter().map(|x| x * x).sum::<f32>() / input.len() as f32 + epsilon)
         .sqrt()
         .recip();
     for ((value, x), w) in output.iter_mut().zip(input).zip(weights.floats()) {
         *value = x * inverse * w;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn norm_avx2(input: &[f32], weights: &[f32], epsilon: f32, output: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = input.len();
+    unsafe {
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let ip = input.as_ptr();
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let x0 = _mm256_loadu_ps(ip.add(i));
+            let x1 = _mm256_loadu_ps(ip.add(i + 8));
+            acc0 = _mm256_fmadd_ps(x0, x0, acc0);
+            acc1 = _mm256_fmadd_ps(x1, x1, acc1);
+            i += 16;
+        }
+        if i + 8 <= n {
+            let x0 = _mm256_loadu_ps(ip.add(i));
+            acc0 = _mm256_fmadd_ps(x0, x0, acc0);
+            i += 8;
+        }
+        let sum256 = _mm256_add_ps(acc0, acc1);
+        let sum128 = _mm_add_ps(
+            _mm256_castps256_ps128(sum256),
+            _mm256_extractf128_ps::<1>(sum256),
+        );
+        let shuf = _mm_movehdup_ps(sum128);
+        let sums = _mm_add_ps(sum128, shuf);
+        let shuf2 = _mm_movehl_ps(sums, sums);
+        let mut sq_sum = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+        for k in i..n {
+            let v = *ip.add(k);
+            sq_sum = v.mul_add(v, sq_sum);
+        }
+        let inv = (sq_sum / n as f32 + epsilon).sqrt().recip();
+        let v_inv = _mm256_set1_ps(inv);
+        let wp = weights.as_ptr();
+        let op = output.as_mut_ptr();
+        let mut j = 0usize;
+        while j + 8 <= n {
+            let x = _mm256_loadu_ps(ip.add(j));
+            let w = _mm256_loadu_ps(wp.add(j));
+            _mm256_storeu_ps(op.add(j), _mm256_mul_ps(_mm256_mul_ps(x, v_inv), w));
+            j += 8;
+        }
+        for k in j..n {
+            *op.add(k) = *ip.add(k) * inv * *wp.add(k);
+        }
     }
 }
 
@@ -294,8 +353,9 @@ pub(crate) fn attend(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn attend_with_divisor(
-    query: &[f32],
+fn attend_single_head(
+    head: usize,
+    q: &[f32],
     keys: &[f32],
     values: &[f32],
     heads: usize,
@@ -305,30 +365,40 @@ pub(crate) fn attend_with_divisor(
     divisor: f32,
     softcap: f32,
     alibi_max: f32,
-    output: &mut [f32],
+    out_head: &mut [f32],
     scores: &mut [f32],
+    accelerated: bool,
 ) {
-    output.fill(0.0);
+    out_head.fill(0.0);
     let kv_width = kv_heads * head_dim;
-    for head in 0..heads {
-        let slope = if alibi_max > 0.0 {
-            let base_heads = 1 << heads.ilog2();
-            if head < base_heads {
-                2.0_f32
-                    .powf(-alibi_max / base_heads as f32)
-                    .powi(head as i32 + 1)
-            } else {
-                2.0_f32
-                    .powf(-alibi_max / (2 * base_heads) as f32)
-                    .powi((2 * (head - base_heads) + 1) as i32)
-            }
+    let slope = if alibi_max > 0.0 {
+        let base_heads = 1 << heads.ilog2();
+        if head < base_heads {
+            2.0_f32
+                .powf(-alibi_max / base_heads as f32)
+                .powi(head as i32 + 1)
         } else {
-            0.0
-        };
-        let kv_head = head / (heads / kv_heads);
-        let offset = kv_head * head_dim;
-        let q = &query[head * head_dim..(head + 1) * head_dim];
-        let scores = &mut scores[..count];
+            2.0_f32
+                .powf(-alibi_max / (2 * base_heads) as f32)
+                .powi((2 * (head - base_heads) + 1) as i32)
+        }
+    } else {
+        0.0
+    };
+    let kv_head = head / (heads / kv_heads);
+    let offset = kv_head * head_dim;
+    let scores = &mut scores[..count];
+
+    #[cfg(target_arch = "x86_64")]
+    if accelerated && head_dim >= 8 {
+        // SAFETY: `accelerated` is true only when AVX2+FMA were verified.
+        unsafe {
+            attend_head_scores_avx2(
+                q, keys, kv_width, offset, head_dim, count, divisor, softcap, alibi_max, slope,
+                scores,
+            );
+        }
+    } else {
         for (time, score) in scores.iter_mut().enumerate() {
             *score = q
                 .iter()
@@ -347,17 +417,239 @@ pub(crate) fn attend_with_divisor(
                 *score -= slope * (count - 1 - time) as f32;
             }
         }
-        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        for value in &mut *scores {
-            *value = (*value - max).exp();
-        }
-        let total: f32 = scores.iter().sum();
-        for (time, score) in scores.iter().enumerate() {
-            for dim in 0..head_dim {
-                output[head * head_dim + dim] +=
-                    score / total * values[time * kv_width + offset + dim];
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = accelerated;
+        for (time, score) in scores.iter_mut().enumerate() {
+            *score = q
+                .iter()
+                .zip(&keys[time * kv_width + offset..time * kv_width + offset + head_dim])
+                .map(|(q, k)| q * k)
+                .sum::<f32>()
+                / divisor;
+            if softcap > 0.0 {
+                *score = if score.is_finite() {
+                    softcap * (*score * softcap.recip()).tanh()
+                } else {
+                    f32::NAN
+                };
+            }
+            if alibi_max > 0.0 {
+                *score -= slope * (count - 1 - time) as f32;
             }
         }
+    }
+
+    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut total = 0.0f32;
+    for value in &mut *scores {
+        let e = (*value - max).exp();
+        *value = e;
+        total += e;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if accelerated && head_dim >= 8 {
+        // SAFETY: `accelerated` is true only when AVX2+FMA were verified.
+        unsafe {
+            attend_head_values_avx2(scores, total, values, kv_width, offset, head_dim, out_head);
+        }
+        return;
+    }
+    for (time, score) in scores.iter().enumerate() {
+        let w = *score / total;
+        let v_row = &values[time * kv_width + offset..time * kv_width + offset + head_dim];
+        for (dst, &v) in out_head.iter_mut().zip(v_row) {
+            *dst += w * v;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attend_head_scores_avx2(
+    q: &[f32],
+    keys: &[f32],
+    kv_width: usize,
+    offset: usize,
+    head_dim: usize,
+    count: usize,
+    divisor: f32,
+    softcap: f32,
+    alibi_max: f32,
+    slope: f32,
+    scores: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let inv_div = divisor.recip();
+    let inv_cap = if softcap > 0.0 { softcap.recip() } else { 0.0 };
+    unsafe {
+        let qp = q.as_ptr();
+        let kp_base = keys.as_ptr().add(offset);
+        for (time, out_s) in scores.iter_mut().enumerate().take(count) {
+            let kp = kp_base.add(time * kv_width);
+            let mut acc0 = _mm256_setzero_ps();
+            let mut acc1 = _mm256_setzero_ps();
+            let mut d = 0usize;
+            while d + 16 <= head_dim {
+                acc0 = _mm256_fmadd_ps(
+                    _mm256_loadu_ps(qp.add(d)),
+                    _mm256_loadu_ps(kp.add(d)),
+                    acc0,
+                );
+                acc1 = _mm256_fmadd_ps(
+                    _mm256_loadu_ps(qp.add(d + 8)),
+                    _mm256_loadu_ps(kp.add(d + 8)),
+                    acc1,
+                );
+                d += 16;
+            }
+            if d + 8 <= head_dim {
+                acc0 = _mm256_fmadd_ps(
+                    _mm256_loadu_ps(qp.add(d)),
+                    _mm256_loadu_ps(kp.add(d)),
+                    acc0,
+                );
+                d += 8;
+            }
+            let sum256 = _mm256_add_ps(acc0, acc1);
+            let sum128 = _mm_add_ps(
+                _mm256_castps256_ps128(sum256),
+                _mm256_extractf128_ps::<1>(sum256),
+            );
+            let shuf = _mm_movehdup_ps(sum128);
+            let sums = _mm_add_ps(sum128, shuf);
+            let shuf2 = _mm_movehl_ps(sums, sums);
+            let mut dot = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+            for rem in d..head_dim {
+                dot = (*qp.add(rem)).mul_add(*kp.add(rem), dot);
+            }
+            let mut s = dot * inv_div;
+            if softcap > 0.0 {
+                s = if s.is_finite() {
+                    softcap * (s * inv_cap).tanh()
+                } else {
+                    f32::NAN
+                };
+            }
+            if alibi_max > 0.0 {
+                s -= slope * (count - 1 - time) as f32;
+            }
+            *out_s = s;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn attend_head_values_avx2(
+    scores: &[f32],
+    total: f32,
+    values: &[f32],
+    kv_width: usize,
+    offset: usize,
+    head_dim: usize,
+    out_head: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let inv_total = total.recip();
+    unsafe {
+        let vp_base = values.as_ptr().add(offset);
+        let op = out_head.as_mut_ptr();
+        for (time, &score) in scores.iter().enumerate() {
+            let w = _mm256_set1_ps(score * inv_total);
+            let vp = vp_base.add(time * kv_width);
+            let mut d = 0usize;
+            while d + 16 <= head_dim {
+                let o0 = _mm256_loadu_ps(op.add(d));
+                let o1 = _mm256_loadu_ps(op.add(d + 8));
+                _mm256_storeu_ps(op.add(d), _mm256_fmadd_ps(w, _mm256_loadu_ps(vp.add(d)), o0));
+                _mm256_storeu_ps(
+                    op.add(d + 8),
+                    _mm256_fmadd_ps(w, _mm256_loadu_ps(vp.add(d + 8)), o1),
+                );
+                d += 16;
+            }
+            if d + 8 <= head_dim {
+                let o0 = _mm256_loadu_ps(op.add(d));
+                _mm256_storeu_ps(op.add(d), _mm256_fmadd_ps(w, _mm256_loadu_ps(vp.add(d)), o0));
+                d += 8;
+            }
+            let ws = score * inv_total;
+            for rem in d..head_dim {
+                *op.add(rem) = ws.mul_add(*vp.add(rem), *op.add(rem));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attend_with_divisor(
+    query: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    count: usize,
+    divisor: f32,
+    softcap: f32,
+    alibi_max: f32,
+    output: &mut [f32],
+    scores: &mut [f32],
+) {
+    attend_with_accel(
+        query,
+        keys,
+        values,
+        heads,
+        kv_heads,
+        head_dim,
+        count,
+        divisor,
+        softcap,
+        alibi_max,
+        output,
+        scores,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_with_accel(
+    query: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    count: usize,
+    divisor: f32,
+    softcap: f32,
+    alibi_max: f32,
+    output: &mut [f32],
+    scores: &mut [f32],
+    accelerated: bool,
+) {
+    for head in 0..heads {
+        attend_single_head(
+            head,
+            &query[head * head_dim..(head + 1) * head_dim],
+            keys,
+            values,
+            heads,
+            kv_heads,
+            head_dim,
+            count,
+            divisor,
+            softcap,
+            alibi_max,
+            &mut output[head * head_dim..(head + 1) * head_dim],
+            scores,
+            accelerated,
+        );
     }
 }
 
@@ -396,9 +688,17 @@ impl CpuBackend {
         }
         let is_plt1 = crate::plt1::is_plt1_file(path);
         let mut model = Gguf::open(path, options.expand_weights)?;
+        let use_int8 = options.int8_kernels
+            && !options.scalar_kernels
+            && !options.expand_weights
+            && crate::kernels::avx2_available();
         if options.scalar_kernels {
             for tensor in model.tensors.values_mut() {
                 tensor.accelerated = false;
+            }
+        } else if use_int8 {
+            for tensor in model.tensors.values_mut() {
+                tensor.int8_kernels = true;
             }
         }
         let mut weights_allocated_bytes: u64 =
@@ -524,10 +824,14 @@ impl CpuBackend {
             match (
                 options.expand_weights,
                 !options.scalar_kernels && crate::kernels::avx2_available(),
+                use_int8,
+                crate::kernels::avx_vnni_available(),
             ) {
-                (true, _) => "rust-cpu-f32-reference",
-                (false, true) => "rust-cpu-packed-avx2",
-                (false, false) => "rust-cpu-packed-portable",
+                (true, _, _, _) => "rust-cpu-f32-reference",
+                (false, true, true, true) => "rust-cpu-packed-avx-vnni",
+                (false, true, true, false) => "rust-cpu-packed-q8k-avx2",
+                (false, true, false, _) => "rust-cpu-packed-avx2",
+                (false, false, _, _) => "rust-cpu-packed-portable",
             }
         }
         .into();
@@ -585,8 +889,19 @@ impl CpuBackend {
                 }
             }
         }
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(config.threads as usize)
+        let num_threads = config.threads as usize;
+        let mut pool_builder = rayon::ThreadPoolBuilder::new().num_threads(num_threads);
+        if weights_allocated_bytes >= (1 << 20)
+            && num_threads > 1
+            && let Some(cpu_ids) = tmac::preferred_cpu_ids_for_pool(num_threads)
+        {
+            pool_builder = pool_builder.start_handler(move |idx| {
+                if let Some(&cpu) = cpu_ids.get(idx) {
+                    let _ = tmac::pin_current_thread_to_cpu(cpu);
+                }
+            });
+        }
+        let pool = pool_builder
             .build()
             .map_err(|error| invalid(format!("thread pool: {error}")))?;
         let workspace = Workspace::new(sizes);
@@ -863,6 +1178,7 @@ impl CpuBackend {
                     .map_or_else(|| (head_dim as f32).sqrt(), f32::recip);
                 let keys_ref = &layer.keys;
                 let values_ref = &layer.values;
+                let accel_attn = !self.options.scalar_kernels && crate::kernels::avx2_available();
                 w.attention[..count * q_width]
                     .par_chunks_mut(q_width)
                     .zip(w.query[..count * q_width].par_chunks(q_width))
@@ -889,7 +1205,7 @@ impl CpuBackend {
                             heap_scores = vec![0.0f32; span];
                             &mut heap_scores
                         };
-                        attend_with_divisor(
+                        attend_with_accel(
                             q_tok,
                             &keys_ref[start * kv_width..],
                             &values_ref[start * kv_width..],
@@ -902,9 +1218,11 @@ impl CpuBackend {
                             0.0,
                             attn_out,
                             scores_buf,
+                            accel_attn,
                         );
                     });
             } else {
+                let accel_attn = !self.options.scalar_kernels && crate::kernels::avx2_available();
                 for time in 0..count {
                     let total = base_pos + time + 1;
                     let (start, divisor, softcap) =
@@ -924,20 +1242,59 @@ impl CpuBackend {
                                 .map_or_else(|| (head_dim as f32).sqrt(), f32::recip);
                             (0, divisor, 0.0)
                         };
-                    attend_with_divisor(
-                        &w.query[time * q_width..(time + 1) * q_width],
-                        &layer.keys[start * kv_width..],
-                        &layer.values[start * kv_width..],
-                        self.heads,
-                        self.kv_heads,
-                        head_dim,
-                        total - start,
-                        divisor,
-                        softcap,
-                        0.0,
-                        &mut w.attention[time * q_width..(time + 1) * q_width],
-                        &mut w.scores,
-                    );
+                    let span = total - start;
+                    if accel_attn && span >= 64 && self.heads >= 8 {
+                        let heads = self.heads;
+                        let kv_heads = self.kv_heads;
+                        let q_tok = &w.query[time * q_width..(time + 1) * q_width];
+                        let keys_slice = &layer.keys[start * kv_width..];
+                        let vals_slice = &layer.values[start * kv_width..];
+                        w.attention[time * q_width..(time + 1) * q_width]
+                            .par_chunks_exact_mut(head_dim)
+                            .enumerate()
+                            .for_each(|(head, out_head)| {
+                                let mut stack_scores = [0.0f32; 2048];
+                                let mut heap_scores;
+                                let scores_buf: &mut [f32] = if span <= stack_scores.len() {
+                                    &mut stack_scores[..span]
+                                } else {
+                                    heap_scores = vec![0.0f32; span];
+                                    &mut heap_scores
+                                };
+                                attend_single_head(
+                                    head,
+                                    &q_tok[head * head_dim..(head + 1) * head_dim],
+                                    keys_slice,
+                                    vals_slice,
+                                    heads,
+                                    kv_heads,
+                                    head_dim,
+                                    span,
+                                    divisor,
+                                    softcap,
+                                    0.0,
+                                    out_head,
+                                    scores_buf,
+                                    true,
+                                );
+                            });
+                    } else {
+                        attend_with_accel(
+                            &w.query[time * q_width..(time + 1) * q_width],
+                            &layer.keys[start * kv_width..],
+                            &layer.values[start * kv_width..],
+                            self.heads,
+                            self.kv_heads,
+                            head_dim,
+                            span,
+                            divisor,
+                            softcap,
+                            0.0,
+                            &mut w.attention[time * q_width..(time + 1) * q_width],
+                            &mut w.scores,
+                            accel_attn,
+                        );
+                    }
                 }
             }
             if let Some(plt1) = plt1 {

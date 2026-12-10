@@ -36,7 +36,7 @@ struct GenerateTask {
     run: SlotRun,
     shared: Rc<RefCell<JobEvents>>,
     events: UnboundedSender<Event>,
-    opened: Option<bool>,
+    opened: Option<Option<&'static str>>,
     permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -201,13 +201,14 @@ fn prepare(engine: &mut SlotEngine, item: WorkerItem) -> Option<ServerTask> {
         (Prompt::ChatTools(messages, spec), true) => Some(
             engine
                 .render_chat_tools(messages, spec, options.enable_thinking)
-                .is_ok_and(|text| text.trim_end().ends_with("<think>")),
+                .ok()
+                .and_then(|text| super::reasoning::prompt_opened_close_tag(&text)),
         ),
         _ => None,
     };
     let shared = Rc::new(RefCell::new(JobEvents {
         events: events.clone(),
-        splitter: opened.map(ReasoningSplitter::new),
+        splitter: opened.map(ReasoningSplitter::with_open_close),
         ids: Vec::new(),
     }));
     let run = match &prompt {

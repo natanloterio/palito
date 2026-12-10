@@ -1,12 +1,32 @@
-//! Splits `<think>…</think>` reasoning (Qwen3, DeepSeek-R1 style) from the
-//! answer, for the `reasoning_content` field llama.cpp and vLLM return.
+//! Splits model reasoning blocks from the final answer, for the
+//! `reasoning_content` field (OpenAI/vLLM/llama.cpp) and Anthropic `thinking`
+//! blocks.
+//!
+//! Supported reasoning tag pairs:
+//! - `<think>…</think>` (Qwen3/3.5/3.6/4, DeepSeek-R1, Nemotron, Inkling-2)
+//! - `<|channel>thought…<channel|>` (Gemma 4, MedGemma 2)
+//! - `<thought>…</thought>` (thought-tagged reasoning models)
+//! - `<|thought|>…<|/thought|>` (token-delimited thought models)
 //!
 //! Works on streamed pieces: a tag split across pieces is held until it is
 //! complete. Whitespace around the reasoning and at the start of the answer is
 //! dropped. The result does not depend on where the pieces are cut.
 
-const OPEN: &str = "<think>";
-const CLOSE: &str = "</think>";
+const TAG_PAIRS: &[(&str, &str)] = &[
+    ("<think>", "</think>"),
+    ("<|channel>thought", "<channel|>"),
+    ("<thought>", "</thought>"),
+    ("<|thought|>", "<|/thought|>"),
+];
+
+/// Returns the matching closing tag if `prompt` already opens a reasoning block
+/// at its end (e.g. `<think>` or `<|channel>thought`).
+pub fn prompt_opened_close_tag(prompt: &str) -> Option<&'static str> {
+    let trimmed = prompt.trim_end();
+    TAG_PAIRS
+        .iter()
+        .find_map(|&(open, close)| trimmed.ends_with(open).then_some(close))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
@@ -18,7 +38,7 @@ pub enum Part {
 enum State {
     /// Before any text: an opening tag may follow.
     Start,
-    Reasoning,
+    Reasoning(&'static str),
     Content,
 }
 
@@ -32,16 +52,26 @@ pub struct ReasoningSplitter {
 }
 
 impl ReasoningSplitter {
-    /// `opened`: the prompt already ends with `<think>`, so generation starts
-    /// inside the reasoning.
-    pub fn new(opened: bool) -> Self {
+    /// `opened_close`: if `Some(close)`, the prompt already ends with the
+    /// matching open tag, so generation starts inside reasoning waiting for `close`.
+    pub fn with_open_close(opened_close: Option<&'static str>) -> Self {
         Self {
-            state: if opened { State::Reasoning } else { State::Start },
+            state: match opened_close {
+                Some(close) => State::Reasoning(close),
+                None => State::Start,
+            },
             held: String::new(),
             reasoning_started: false,
             reasoning_space: String::new(),
             content_started: false,
         }
+    }
+
+    /// `opened`: the prompt already ends with `<think>`, so generation starts
+    /// inside the reasoning.
+    #[cfg(test)]
+    pub fn new(opened: bool) -> Self {
+        Self::with_open_close(opened.then_some("</think>"))
     }
 
     pub fn push(&mut self, piece: &str) -> Vec<(Part, String)> {
@@ -62,25 +92,28 @@ impl ReasoningSplitter {
             match self.state {
                 State::Start => {
                     let text = self.held.trim_start();
-                    if let Some(rest) = text.strip_prefix(OPEN) {
+                    if let Some((rest, close)) = TAG_PAIRS
+                        .iter()
+                        .find_map(|&(open, close)| text.strip_prefix(open).map(|r| (r, close)))
+                    {
                         self.held = rest.to_owned();
-                        self.state = State::Reasoning;
-                    } else if !last && OPEN.starts_with(text) {
+                        self.state = State::Reasoning(close);
+                    } else if !last && TAG_PAIRS.iter().any(|&(open, _)| open.starts_with(text)) {
                         return;
                     } else {
                         self.state = State::Content;
                     }
                 }
-                State::Reasoning => {
-                    if let Some(index) = self.held.find(CLOSE) {
+                State::Reasoning(close) => {
+                    if let Some(index) = self.held.find(close) {
                         let reasoning = self.held[..index].to_owned();
-                        self.held.drain(..index + CLOSE.len());
+                        self.held.drain(..index + close.len());
                         self.reasoning(out, &reasoning);
                         self.reasoning_space.clear();
                         self.state = State::Content;
                         continue;
                     }
-                    let keep = if last { 0 } else { partial_close(&self.held) };
+                    let keep = if last { 0 } else { partial_close(&self.held, close) };
                     let rest = self.held.split_off(self.held.len() - keep);
                     let reasoning = std::mem::replace(&mut self.held, rest);
                     self.reasoning(out, &reasoning);
@@ -122,17 +155,17 @@ impl ReasoningSplitter {
     }
 }
 
-/// Length of the longest suffix of `text` that starts `</think>`.
-fn partial_close(text: &str) -> usize {
-    (1..CLOSE.len())
+/// Length of the longest suffix of `text` that starts `close`.
+fn partial_close(text: &str, close: &str) -> usize {
+    (1..close.len())
         .rev()
-        .find(|&n| text.ends_with(&CLOSE[..n]))
+        .find(|&n| close.is_char_boundary(n) && text.ends_with(&close[..n]))
         .unwrap_or(0)
 }
 
 /// (reasoning, answer) of a complete reply.
-pub fn split(text: &str, opened: bool) -> (String, String) {
-    let mut splitter = ReasoningSplitter::new(opened);
+pub fn split_with_open_close(text: &str, opened_close: Option<&'static str>) -> (String, String) {
+    let mut splitter = ReasoningSplitter::with_open_close(opened_close);
     let mut parts = splitter.push(text);
     parts.extend(splitter.finish());
     let mut reasoning = String::new();
@@ -144,6 +177,11 @@ pub fn split(text: &str, opened: bool) -> (String, String) {
         }
     }
     (reasoning, content)
+}
+
+#[cfg(test)]
+pub fn split(text: &str, opened: bool) -> (String, String) {
+    split_with_open_close(text, opened.then_some("</think>"))
 }
 
 #[cfg(test)]
@@ -199,5 +237,63 @@ mod tests {
         for cut in 1..6 {
             assert_eq!(streamed("<think>a</think>b", false, cut), ("a".into(), "b".into()));
         }
+    }
+
+    #[test]
+    fn splits_gemma4_thought_and_token_delimited_dialects_across_all_cuts() {
+        let cases = [
+            (
+                "<|channel>thought\nStep 1: recall Paris.\n<channel|>Paris is the capital of France.",
+                None,
+                "Step 1: recall Paris.",
+                "Paris is the capital of France.",
+            ),
+            (
+                "Step 1: recall Paris.\n<channel|>Paris.",
+                prompt_opened_close_tag("<|turn>model\n<|channel>thought\n"),
+                "Step 1: recall Paris.",
+                "Paris.",
+            ),
+            (
+                "<thought>\nCheck math.\n</thought>\n42",
+                None,
+                "Check math.",
+                "42",
+            ),
+            (
+                "<|thought|>Reasoned.\n<|/thought|>\nDone.",
+                None,
+                "Reasoned.",
+                "Done.",
+            ),
+        ];
+        for (reply, open_close, want_r, want_c) in cases {
+            assert_eq!(
+                split_with_open_close(reply, open_close),
+                (want_r.to_owned(), want_c.to_owned())
+            );
+            for cut in 1..15 {
+                let mut splitter = ReasoningSplitter::with_open_close(open_close);
+                let mut parts = Vec::new();
+                let mut start = 0;
+                while start < reply.len() {
+                    let mut end = (start + cut).min(reply.len());
+                    while !reply.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    parts.extend(splitter.push(&reply[start..end]));
+                    start = end;
+                }
+                parts.extend(splitter.finish());
+                let r: String = parts.iter().filter(|(p, _)| *p == Part::Reasoning).map(|(_, s)| s.as_str()).collect();
+                let c: String = parts.iter().filter(|(p, _)| *p == Part::Content).map(|(_, s)| s.as_str()).collect();
+                assert_eq!((r.as_str(), c.as_str()), (want_r, want_c), "cut {cut} on {reply}");
+            }
+        }
+        assert_eq!(prompt_opened_close_tag("foo <think>\n"), Some("</think>"));
+        assert_eq!(prompt_opened_close_tag("foo <|channel>thought\n"), Some("<channel|>"));
+        assert_eq!(prompt_opened_close_tag("foo <thought>"), Some("</thought>"));
+        assert_eq!(prompt_opened_close_tag("foo <|thought|>"), Some("<|/thought|>"));
+        assert_eq!(prompt_opened_close_tag("foo"), None);
     }
 }

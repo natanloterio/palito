@@ -245,7 +245,7 @@ fn run(engine: &mut Engine, job: Job) {
         (Prompt::Chat(messages), true) => Some(opens_reasoning(engine, messages, &job.options)),
         _ => None,
     };
-    let mut splitter = opened.map(ReasoningSplitter::new);
+    let mut splitter = opened.map(ReasoningSplitter::with_open_close);
     let on_text = |piece: &str| match &mut splitter {
         None => send(false, piece.to_owned()),
         Some(splitter) => splitter
@@ -294,9 +294,10 @@ fn run_tools(engine: &mut Engine, job: &Job, messages: &[Message], spec: &ToolSp
     let opened = job.split_reasoning.then(|| {
         engine
             .render_chat_tools(messages, spec, job.options.enable_thinking)
-            .is_ok_and(|prompt| prompt.trim_end().ends_with("<think>"))
+            .ok()
+            .and_then(|prompt| reasoning::prompt_opened_close_tag(&prompt))
     });
-    let mut splitter = opened.map(ReasoningSplitter::new);
+    let mut splitter = opened.map(ReasoningSplitter::with_open_close);
     let mut ids = Vec::new();
     let result = engine.chat_tools(messages, spec, &job.options, |event| match event {
         ToolEvent::Text(text) => send_text(events, &mut splitter, &text),
@@ -347,7 +348,11 @@ fn send_part(events: &UnboundedSender<Event>, part: Part, text: String) -> bool 
     events.send(Event::Text { reasoning: part == Part::Reasoning, text }).is_ok()
 }
 
-pub(super) fn build_reply(completion: Completion, opened: Option<bool>, tool_calls: Vec<ReplyCall>) -> Reply {
+pub(super) fn build_reply(
+    completion: Completion,
+    opened: Option<Option<&'static str>>,
+    tool_calls: Vec<ReplyCall>,
+) -> Reply {
     if completion.finish_reason == FinishReason::Cancelled {
         eprintln!(
             "request cancelled by the client after {} tokens",
@@ -355,8 +360,8 @@ pub(super) fn build_reply(completion: Completion, opened: Option<bool>, tool_cal
         );
     }
     let (reasoning, content) = match opened {
-        Some(opened) => {
-            let (reasoning, content) = reasoning::split(&completion.text, opened);
+        Some(opened_close) => {
+            let (reasoning, content) = reasoning::split_with_open_close(&completion.text, opened_close);
             ((!reasoning.is_empty()).then_some(reasoning), content)
         }
         None => (None, completion.text.clone()),
@@ -369,13 +374,14 @@ pub(super) fn build_reply(completion: Completion, opened: Option<bool>, tool_cal
     }
 }
 
-/// Whether the rendered prompt already opens a `<think>` block.
+/// Closing tag if the rendered prompt already opens a reasoning block.
 pub(super) fn opens_reasoning<B: Backend + ?Sized>(
     engine: &Engine<B>,
     messages: &[Message],
     options: &GenerationOptions,
-) -> bool {
+) -> Option<&'static str> {
     engine
         .render_chat(messages, options.thinking())
-        .is_ok_and(|prompt| prompt.trim_end().ends_with("<think>"))
+        .ok()
+        .and_then(|prompt| reasoning::prompt_opened_close_tag(&prompt))
 }

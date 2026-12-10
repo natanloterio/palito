@@ -80,6 +80,7 @@ mod qwen4exp;
 
 use crate::cuda::{
     Backend, CompileOptions, CudaContext, CudaFunction, CudaOptions, HashMap, cache, failure,
+    kv::KvFormat,
 };
 use crate::gguf::{Gguf, Storage, Tensor, Value};
 use crate::slots::SlotBackend;
@@ -155,17 +156,23 @@ pub(in crate::cuda) fn compile_wave4_functions(
     major: i32,
     minor: i32,
     cache_dir: Option<&Path>,
+    kv_format: KvFormat,
 ) -> Result<HashMap<&'static str, CudaFunction>> {
+    let kv_define = match kv_format {
+        KvFormat::F32 => "",
+        KvFormat::F16 => "#define CUDA_KV_F16 1\n#define W4_KV_FMT_F16 1\n",
+        KvFormat::Q8 => "#define CUDA_KV_Q8 1\n#define W4_KV_FMT_Q8 1\n",
+        KvFormat::Q4 => "#define CUDA_KV_Q4 1\n#define W4_KV_FMT_Q4 1\n",
+    };
+    let cu_src = format!(
+        "{kv_define}#define CUDA_PACKED_DECODE\n#define CUDA_NATIVE_HALF 1\n{}\n{}\n{}",
+        include_str!("kernels.cu"),
+        include_str!("prefill.cu"),
+        include_str!("wave4.cu")
+    );
     let ptx = cache::compile(
         cache_dir,
-        concat!(
-            "#define CUDA_PACKED_DECODE\n#define CUDA_NATIVE_HALF 1\n",
-            include_str!("kernels.cu"),
-            "\n",
-            include_str!("prefill.cu"),
-            "\n",
-            include_str!("wave4.cu")
-        ),
+        &cu_src,
         CompileOptions {
             fmad: Some(false),
             options: vec![format!("--gpu-architecture=compute_{major}{minor}")],

@@ -5,8 +5,9 @@
 use super::{ARGMAX_BLOCKS, ATTN_MAX_SPLITS, compile_wave4_functions, tensor_gpu_bytes};
 use crate::cuda::{
     Backend, CudaContext, CudaFunction, CudaMatmul, CudaOptions, CudaSlice, CudaStream,
-    DeviceTensor, HashMap, LaunchConfig, PushKernelArg, failure, matvec_grid,
-    result as cuda_result, sys,
+    DeviceTensor, HashMap, KvCacheType, LaunchConfig, PushKernelArg, failure,
+    kv::{KvBuffer, KvFormat},
+    matvec_grid, result as cuda_result, sys,
 };
 use crate::reference::state::{State, greedy};
 use crate::reference::wave4::qwen4exp::{
@@ -134,8 +135,8 @@ struct DevLayer {
 }
 
 struct SlotCache {
-    keys: Vec<CudaSlice<f32>>,
-    values: Vec<CudaSlice<f32>>,
+    keys: Vec<KvBuffer>,
+    values: Vec<KvBuffer>,
     idx_k_raw: Vec<CudaSlice<f32>>,
     idx_k_pooled: Vec<CudaSlice<f32>>,
     gdn_conv_hists: Vec<CudaSlice<f32>>,
@@ -375,21 +376,36 @@ impl Qwen4ExpCuda {
         let mut context = config.context_tokens as usize;
         let mut capacity = (config.prefill_chunk.min(128) as usize).max(1);
 
-        let calc_slot_bytes = |ctx: usize| -> u64 {
+        let can_block_kv = num_qsa_layers > 0 && p.head_dim > 0 && p.head_dim.is_multiple_of(32);
+        let block_kv_dim = if can_block_kv { p.head_dim } else { 16 };
+        let mut kv_format = if num_qsa_layers == 0 {
+            KvFormat::F32
+        } else {
+            options.kv_cache.resolve(options.matmul, block_kv_dim)
+        };
+
+        let calc_slot_bytes = |ctx: usize, fmt: KvFormat| -> u64 {
             let n_pool = if p.kpool > 0 {
                 (ctx / p.kpool).max(1)
             } else {
                 1
             };
-            let qsa_per_layer = 2 * ctx * kv_w
-                + if p.kpool > 0 {
-                    (ctx + n_pool) * p.idx_head_dim
-                } else {
-                    0
-                };
+            let qsa_kv_bytes = (num_qsa_layers as u64)
+                * 2
+                * fmt
+                    .bytes_for_elements((ctx * kv_w) as u64)
+                    .expect("aligned Qwen4Exp KV elements");
+            let idx_per_layer = if p.kpool > 0 {
+                (ctx + n_pool) * p.idx_head_dim
+            } else {
+                0
+            };
             let gdn_per_layer = gdn_hist_elems + gdn_state_elems;
-            ((num_qsa_layers * qsa_per_layer + num_gdn_layers * gdn_per_layer + ple_hist_elems) * 4)
-                as u64
+            qsa_kv_bytes
+                + ((num_qsa_layers * idx_per_layer
+                    + num_gdn_layers * gdn_per_layer
+                    + ple_hist_elems)
+                    * 4) as u64
         };
 
         let calc_work_bytes = |cap: usize, ctx: usize| -> u64 {
@@ -434,8 +450,24 @@ impl Qwen4ExpCuda {
             (floats * 4 + cap * 16 + 8192) as u64
         };
 
-        let mut slot_kv_bytes = calc_slot_bytes(context);
+        let mut slot_kv_bytes = calc_slot_bytes(context, kv_format);
         let mut work_bytes_gpu = calc_work_bytes(capacity, context);
+
+        if num_qsa_layers > 0
+            && options.kv_cache == KvCacheType::Auto
+            && kv_format == KvFormat::F16
+            && can_block_kv
+            && weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes > budget
+        {
+            let q8_bytes = calc_slot_bytes(context, KvFormat::Q8);
+            if weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * q8_bytes <= budget {
+                kv_format = KvFormat::Q8;
+                slot_kv_bytes = q8_bytes;
+            } else {
+                kv_format = KvFormat::Q4;
+                slot_kv_bytes = calc_slot_bytes(context, KvFormat::Q4);
+            }
+        }
 
         if weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes > budget {
             while capacity > 16
@@ -451,7 +483,7 @@ impl Qwen4ExpCuda {
                         > budget
                 {
                     context = (context / 2).max(256);
-                    slot_kv_bytes = calc_slot_bytes(context);
+                    slot_kv_bytes = calc_slot_bytes(context, kv_format);
                     work_bytes_gpu = calc_work_bytes(capacity, context);
                 }
             }
@@ -472,8 +504,13 @@ impl Qwen4ExpCuda {
             cuda.name().map_err(failure)?
         );
 
-        let functions =
-            compile_wave4_functions(&cuda, major, minor, options.kernel_cache_dir.as_deref())?;
+        let functions = compile_wave4_functions(
+            &cuda,
+            major,
+            minor,
+            options.kernel_cache_dir.as_deref(),
+            kv_format,
+        )?;
         let stream = cuda.default_stream();
         let mut staging = Vec::new();
         let mut upload = |t: Tensor| DeviceTensor::upload_with_staging(t, &stream, &mut staging);
@@ -636,8 +673,8 @@ impl Qwen4ExpCuda {
             let mut idx_k_raw = Vec::with_capacity(num_qsa_layers);
             let mut idx_k_pooled = Vec::with_capacity(num_qsa_layers);
             for _ in 0..num_qsa_layers {
-                keys.push(alloc_f32(context * kv_w)?);
-                values.push(alloc_f32(context * kv_w)?);
+                keys.push(KvBuffer::zeros(&stream, context * kv_w, kv_format)?);
+                values.push(KvBuffer::zeros(&stream, context * kv_w, kv_format)?);
                 idx_k_raw.push(alloc_f32(if p.kpool > 0 {
                     context * p.idx_head_dim
                 } else {

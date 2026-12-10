@@ -883,10 +883,11 @@ extern "C" __global__ void qwen35_delta_step(const float *qkv, const float *deca
         }
         __syncthreads();
 
+        const int half_blk = block_size >> 1;
         for (int len = 1; len < block_size; len <<= 1) {
-            int half_blk = block_size >> 1;
+            const int mask = len - 1;
             for (int pair = tid; pair < half_blk; pair += 256) {
-                int j = (pair / len) * (len << 1) + (pair % len);
+                int j = ((pair & ~mask) << 1) | (pair & mask);
                 float a = smem[j];
                 float b = smem[j + len];
                 smem[j] = a + b;
@@ -903,6 +904,599 @@ extern "C" __global__ void qwen35_delta_step(const float *qkv, const float *deca
                 val *= signs[col];
             }
             dst[(u64)tok * width + col] = val;
+        }
+    }
+
+    // Fused (optional sigmoid gate +) prism.hadamard forward rotation + Q8_1 quantization:
+    // Grid: (width / block_size, tokens, 1), Block: 256 (`block_size >= 32` power of 2).
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_hadamard_q8_1(const float *src, const float *gate_ptr, int apply_sigmoid_gate,
+                         float *dst_f32, int write_f32, dp4a_q8_1 *dst_q8,
+                         const u8 *signs_bytes, int width, int has_signs, int block_size,
+                         int perm_hd, int perm_nk, int perm_rep) {
+        __shared__ float smem[4096];
+        const int blk = blockIdx.x;
+        const int tok = blockIdx.y;
+        const int tid = threadIdx.x;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const int col_base = blk * block_size;
+        const float *signs = has_signs ? reinterpret_cast<const float *>(signs_bytes) : nullptr;
+
+        for (int i = tid; i < block_size; i += 256) {
+            int col = col_base + i;
+            int src_col = col;
+            if (perm_rep > 1) {
+                int d = col % perm_hd;
+                int rk = col / perm_hd;
+                int r = rk % perm_rep;
+                int k = rk / perm_rep;
+                src_col = (r * perm_nk + k) * perm_hd + d;
+            }
+            u64 s_idx = (u64)tok * width + src_col;
+            float val = src[s_idx];
+            if (apply_sigmoid_gate) {
+                float g = gate_ptr[s_idx];
+                val *= 1.0f / (1.0f + expf(-g));
+            }
+            if (signs != nullptr) {
+                val *= signs[col];
+            }
+            smem[i] = val;
+        }
+        __syncthreads();
+
+        const int half_blk = block_size >> 1;
+        for (int len = 1; len < block_size; len <<= 1) {
+            const int mask = len - 1;
+            for (int pair = tid; pair < half_blk; pair += 256) {
+                int j = ((pair & ~mask) << 1) | (pair & mask);
+                float a = smem[j];
+                float b = smem[j + len];
+                smem[j] = a + b;
+                smem[j + len] = a - b;
+            }
+            __syncthreads();
+        }
+
+        const float scale = rsqrtf((float)block_size);
+        const int n_q8 = block_size >> 5;
+        const u64 tok_q8_base = (u64)tok * (width >> 5) + (col_base >> 5);
+        for (int b = warp; b < n_q8; b += 8) {
+            int local_i = (b << 5) + lane;
+            float val = smem[local_i] * scale;
+            if (write_f32) {
+                dst_f32[(u64)tok * width + col_base + local_i] = val;
+            }
+            store_dp4a_q8_1_warp(dst_q8, tok_q8_base + b, val, lane, nullptr);
+        }
+    }
+
+    // Fused Dense attention sigmoid/SiLU gate + Q8_1 quantization (when `!output_rot`):
+    // Grid: (ceil(row_width / 256), tokens, 1), Block: 256 (`row_width % 32 == 0`).
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_gate_quantize_q8_1(float *x, const float *gate, dp4a_q8_1 *dst_q8,
+                              int row_width, int silu) {
+        int col = blockIdx.x * 256 + threadIdx.x;
+        int lane = threadIdx.x & 31;
+        int blk_in_row = (blockIdx.x * 256 + (threadIdx.x & ~31)) >> 5;
+        if ((blk_in_row << 5) >= row_width) return;
+        float val = 0.0f;
+        if (col < row_width) {
+            u64 idx = (u64)blockIdx.y * row_width + col;
+            float g = gate[idx];
+            val = x[idx] * ((silu ? g : 1.0f) / (1.0f + expf(-g)));
+            x[idx] = val;
+        }
+        u64 q8_blk = (u64)blockIdx.y * (row_width >> 5) + blk_in_row;
+        store_dp4a_q8_1_warp(dst_q8, q8_blk, val, lane, nullptr);
+    }
+
+    // Fused per-head DeltaNet RMSNorm + SiLU(gate) + Q8_1 quantization (when `!ssm_out_rot`, `state_dim % 32 == 0`):
+    // Grid: (v_heads * tokens, 1, 1), Block: min(256, state_dim).
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_delta_norm_gate_q8_1(float *x, const u8 *weights, const float *gate,
+                                dp4a_q8_1 *dst_q8, int state_dim, float epsilon) {
+        u64 off = (u64)blockIdx.x * state_dim;
+        x += off;
+        gate += off;
+        dst_q8 += (u64)blockIdx.x * (state_dim >> 5);
+        int tid = threadIdx.x;
+        int lane = tid & 31;
+        int warp = tid >> 5;
+        float sq = 0.0f;
+        for (int i = tid; i < state_dim; i += blockDim.x) {
+            float v = x[i];
+            sq += v * v;
+        }
+        float inv = 1.0f / sqrtf(sum_block(sq) / (float)state_dim + epsilon);
+        const float *w = reinterpret_cast<const float *>(weights);
+        for (int base = warp * 32; base < state_dim; base += blockDim.x) {
+            int i = base + lane;
+            float v = x[i] * inv * w[i];
+            float g = gate[i];
+            float val = v * (g / (1.0f + expf(-g)));
+            x[i] = val;
+            store_dp4a_q8_1_warp(dst_q8, (u64)(base >> 5), val, lane, nullptr);
+        }
+    }
+
+    // Fused per-head DeltaNet RMSNorm + SiLU(gate) + Hadamard + Q8_1 quantization
+    // (`perm_rep <= 1`, `state_dim % 32 == 0`, `block_size >= state_dim`, `block_size % state_dim == 0`):
+    // Grid: (inner / block_size, tokens, 1), Block: 256.
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_delta_norm_gate_hadamard_q8_1(
+        const float *attended, const u8 *norm_bytes, const float *gate_ptr,
+        float *dst_f32, int write_f32, dp4a_q8_1 *dst_q8,
+        const u8 *signs_bytes, int inner, int state_dim,
+        int has_signs, int block_size, float epsilon) {
+        __shared__ float smem[4096];
+        const int blk = blockIdx.x;
+        const int tok = blockIdx.y;
+        const int tid = threadIdx.x;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const int col_base = blk * block_size;
+        const int heads_in_blk = block_size / state_dim;
+        const float *att_tok = attended + (u64)tok * inner + col_base;
+        const float *gate_tok = gate_ptr + (u64)tok * inner + col_base;
+        const float *nw = reinterpret_cast<const float *>(norm_bytes);
+        const float *signs = has_signs
+            ? reinterpret_cast<const float *>(signs_bytes) + col_base
+            : nullptr;
+
+        for (int lh = warp; lh < heads_in_blk; lh += 8) {
+            int h_off = lh * state_dim;
+            float sq = 0.0f;
+            for (int i = lane; i < state_dim; i += 32) {
+                float v = att_tok[h_off + i];
+                sq += v * v;
+            }
+            sq = warp_sum(sq);
+            float inv = 1.0f / sqrtf(sq / (float)state_dim + epsilon);
+            for (int i = lane; i < state_dim; i += 32) {
+                float v = att_tok[h_off + i] * inv * nw[i];
+                float g = gate_tok[h_off + i];
+                float val = v * (g / (1.0f + expf(-g)));
+                if (signs != nullptr) val *= signs[h_off + i];
+                smem[h_off + i] = val;
+            }
+        }
+        __syncthreads();
+
+        const int half_blk = block_size >> 1;
+        for (int len = 1; len < block_size; len <<= 1) {
+            const int mask = len - 1;
+            for (int pair = tid; pair < half_blk; pair += 256) {
+                int j = ((pair & ~mask) << 1) | (pair & mask);
+                float a = smem[j];
+                float b = smem[j + len];
+                smem[j] = a + b;
+                smem[j + len] = a - b;
+            }
+            __syncthreads();
+        }
+
+        const float scale = rsqrtf((float)block_size);
+        const int n_q8 = block_size >> 5;
+        const u64 tok_q8_base = (u64)tok * (inner >> 5) + (col_base >> 5);
+        for (int b = warp; b < n_q8; b += 8) {
+            int local_i = (b << 5) + lane;
+            float val = smem[local_i] * scale;
+            if (write_f32) {
+                dst_f32[(u64)tok * inner + col_base + local_i] = val;
+            }
+            store_dp4a_q8_1_warp(dst_q8, tok_q8_base + b, val, lane, nullptr);
+        }
+    }
+
+    // Fused residual + RMSNorm + Q8_1 quantization (no Hadamard, `width % 32 == 0`):
+    // Grid: (tokens, 1, 1), Block: 256.
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_residual_norm_q8_1(float *x, const float *projected, const u8 *w,
+                              float *norm_out, dp4a_q8_1 *norm_q8,
+                              int width, float epsilon) {
+        u64 off = (u64)blockIdx.x * width;
+        x += off;
+        projected += off;
+        norm_out += off;
+        norm_q8 += (u64)blockIdx.x * (width >> 5);
+        int tid = threadIdx.x;
+        int lane = tid & 31;
+        int warp = tid >> 5;
+        float sum = 0.0f;
+        for (int i = tid; i < width; i += 256) {
+            float v = x[i] + projected[i];
+            x[i] = v;
+            sum += v * v;
+        }
+        float inv = 1.0f / sqrtf(sum_block(sum) / (float)width + epsilon);
+        const float *wf = reinterpret_cast<const float *>(w);
+        for (int base = warp * 32; base < width; base += 256) {
+            int i = base + lane;
+            float val = x[i] * inv * wf[i];
+            norm_out[i] = val;
+            store_dp4a_q8_1_warp(norm_q8, (u64)(base >> 5), val, lane, nullptr);
+        }
+    }
+
+    // Single-CTA fused (optional residual +) RMSNorm + Hadamard + Q8_1 quantization
+    // for `width <= 4096`, `block_size >= 32`, `width % block_size == 0`:
+    // Grid: (tokens, 1, 1), Block: 256. Eliminates 2 kernel launches + global memory roundtrips!
+    template<bool HasResidual>
+    __device__ __forceinline__ void qwen35_norm_hadamard_q8_1_impl(
+        float *x, const float *projected, const u8 *w,
+        float *norm_out, dp4a_q8_1 *norm_q8, int write_norm_q8,
+        float *rot_f32, int write_rot_f32, dp4a_q8_1 *rot_q8,
+        const u8 *signs_bytes, int width, int has_signs, int block_size, float epsilon) {
+        __shared__ float smem[4096];
+        u64 off = (u64)blockIdx.x * width;
+        x += off;
+        if constexpr (HasResidual) projected += off;
+        norm_out += off;
+        if (write_rot_f32) rot_f32 += off;
+        u64 tok_q8 = (u64)blockIdx.x * (width >> 5);
+        if (write_norm_q8) norm_q8 += tok_q8;
+        rot_q8 += tok_q8;
+
+        const int tid = threadIdx.x;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        float sum = 0.0f;
+        for (int i = tid; i < width; i += 256) {
+            float v = x[i];
+            if constexpr (HasResidual) {
+                v += projected[i];
+                x[i] = v;
+            }
+            sum += v * v;
+        }
+        float inv = 1.0f / sqrtf(sum_block(sum) / (float)width + epsilon);
+        const float *wf = reinterpret_cast<const float *>(w);
+        const float *signs = has_signs ? reinterpret_cast<const float *>(signs_bytes) : nullptr;
+
+        for (int base = warp * 32; base < width; base += 256) {
+            int i = base + lane;
+            float nval = x[i] * inv * wf[i];
+            norm_out[i] = nval;
+            if (write_norm_q8) {
+                store_dp4a_q8_1_warp(norm_q8, (u64)(base >> 5), nval, lane, nullptr);
+            }
+            smem[i] = (signs != nullptr) ? (nval * signs[i]) : nval;
+        }
+        __syncthreads();
+
+        const int half_w = width >> 1;
+        for (int len = 1; len < block_size; len <<= 1) {
+            const int mask = len - 1;
+            for (int pair = tid; pair < half_w; pair += 256) {
+                int j = ((pair & ~mask) << 1) | (pair & mask);
+                float a = smem[j];
+                float b = smem[j + len];
+                smem[j] = a + b;
+                smem[j + len] = a - b;
+            }
+            __syncthreads();
+        }
+
+        const float scale = rsqrtf((float)block_size);
+        for (int base = warp * 32; base < width; base += 256) {
+            int i = base + lane;
+            float hval = smem[i] * scale;
+            if (write_rot_f32) rot_f32[i] = hval;
+            store_dp4a_q8_1_warp(rot_q8, (u64)(base >> 5), hval, lane, nullptr);
+        }
+    }
+
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_norm_hadamard_q8_1(
+        float *x, const u8 *w,
+        float *norm_out, dp4a_q8_1 *norm_q8, int write_norm_q8,
+        float *rot_f32, int write_rot_f32, dp4a_q8_1 *rot_q8,
+        const u8 *signs_bytes, int width, int has_signs, int block_size, float epsilon) {
+        qwen35_norm_hadamard_q8_1_impl<false>(
+            x, nullptr, w, norm_out, norm_q8, write_norm_q8,
+            rot_f32, write_rot_f32, rot_q8, signs_bytes, width, has_signs, block_size, epsilon);
+    }
+
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_residual_norm_hadamard_q8_1(
+        float *x, const float *projected, const u8 *w,
+        float *norm_out, dp4a_q8_1 *norm_q8, int write_norm_q8,
+        float *rot_f32, int write_rot_f32, dp4a_q8_1 *rot_q8,
+        const u8 *signs_bytes, int width, int has_signs, int block_size, float epsilon) {
+        qwen35_norm_hadamard_q8_1_impl<true>(
+            x, projected, w, norm_out, norm_q8, write_norm_q8,
+            rot_f32, write_rot_f32, rot_q8, signs_bytes, width, has_signs, block_size, epsilon);
+    }
+
+    __device__ __forceinline__ float qwen35_f32_row_part_any(
+        const u8 *w, int kind, const float *x, u64 offset, int width, int lane) {
+        if (kind == 42 && width % 64 == 0) return q2_0_row_part(w, x, offset, width, lane, 0, 1);
+        if (kind == 8 && width % 32 == 0) return q8_0_row_part(w, x, offset, width, lane, 0, 1);
+        if (kind == 12 && width % 256 == 0) return q4k_wide_row_part(w, x, offset, width, lane, 0, 1);
+        if (kind == 13 && width % 256 == 0) return q5k_wide_row_part(w, x, offset, width, lane, 0, 1);
+        if (kind == 14 && width % 256 == 0) return q6k_wide_row_part(w, x, offset, width, lane, 0, 1);
+        if (kind == 30 && width % 8 == 0) return bf16_wide_row_part(w, x, offset, width, lane, 0, 1);
+        if (kind == 1 && width % 256 == 0) return f16_wide_row_part(w, x, offset, width, lane, 0, 1);
+        if (kind == 0 && width % 128 == 0) return f32_wide_row_part(w, x, offset, width, lane, 0, 1);
+        switch (kind) {
+            case 0: return warp_scalar_row<0>(w, x, offset, width, lane, 0, 1);
+            case 1: return warp_scalar_row<1>(w, x, offset, width, lane, 0, 1);
+            case 30: return warp_scalar_row<30>(w, x, offset, width, lane, 0, 1);
+            default: return __int_as_float(0x7fffffff);
+        }
+    }
+
+    // Generalized fused DeltaNet single-token projections + softplus/sigmoid gates:
+    // Fuses `qkv` (`channels` rows) + `z` (`inner` rows) + `alpha` (`v_heads` rows + dt/ssm_a)
+    // + `beta` (`v_heads` rows + sigmoid) in ONE launch across ANY width % 64 == 0, ANY mixed
+    // quantization kinds (Q2_0, Q8_0, Q4_K, Q5_K, Q6_K, F32, BF16, F16), and ANY per-tensor
+    // Hadamard rotation flags! Stages `s_x` in shared memory when all 8 warps in the CTA share
+    // the same Q8_1 activation buffer (`width <= 10,240`).
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_packed_delta_proj_v2(
+        const u8 *wqkv, int qkv_kind, int qkv_rot,
+        const u8 *wz, int z_kind, int z_rot,
+        const u8 *walpha, int alpha_kind, int alpha_rot,
+        const u8 *wbeta, int beta_kind, int beta_rot,
+        const u8 *dt, const u8 *ssm_a,
+        const float *x_norm_f32, const dp4a_q8_1 *x_norm_q8,
+        const float *x_rot_f32, const dp4a_q8_1 *x_rot_q8,
+        float *yqkv, float *yz, float *yalpha, float *ybeta,
+        int width, int channels, int inner, int v_heads, int use_q8) {
+        __shared__ __align__(8) dp4a_q8_1 s_x[320];
+        const int lane = threadIdx.x & 31;
+        const int warp = threadIdx.x >> 5;
+        const int base_row = blockIdx.x * 8;
+        const int row = base_row + warp;
+        const int total = channels + inner + 2 * v_heads;
+
+        const dp4a_q8_1 *staged_q8 = nullptr;
+        int staged_rot = -1;
+        if (use_q8 && width <= 10240 && (width & 31) == 0) {
+            bool qkv_q8 = (qkv_kind == 42) || (qkv_kind == 8 && width >= 256);
+            bool z_q8 = (z_kind == 42) || (z_kind == 8 && width >= 256);
+            if (base_row + 8 <= channels && qkv_q8) {
+                staged_rot = qkv_rot;
+            } else if (base_row >= channels && base_row + 8 <= channels + inner && z_q8) {
+                staged_rot = z_rot;
+            } else if (base_row + 8 <= channels + inner && qkv_rot == z_rot && (qkv_q8 || z_q8)) {
+                staged_rot = qkv_rot;
+            }
+            if (staged_rot >= 0) {
+                const dp4a_q8_1 *src_q8 = staged_rot ? x_rot_q8 : x_norm_q8;
+                int n_u2 = (width >> 5) * 5;
+                const uint2 *src2 = reinterpret_cast<const uint2 *>(src_q8);
+                uint2 *dst2 = reinterpret_cast<uint2 *>(s_x);
+                for (int i = threadIdx.x; i < n_u2; i += 256) {
+                    dst2[i] = __ldg(src2 + i);
+                }
+                __syncthreads();
+                staged_q8 = s_x;
+            }
+        }
+
+        if (row >= total) return;
+
+        const u8 *w = wqkv;
+        int kind = qkv_kind;
+        int is_rot = qkv_rot;
+        int local = row;
+        int seg = 0; // 0: qkv, 1: z, 2: alpha, 3: beta
+        if (row >= channels + inner + v_heads) {
+            w = wbeta; kind = beta_kind; is_rot = beta_rot;
+            local = row - (channels + inner + v_heads); seg = 3;
+        } else if (row >= channels + inner) {
+            w = walpha; kind = alpha_kind; is_rot = alpha_rot;
+            local = row - (channels + inner); seg = 2;
+        } else if (row >= channels) {
+            w = wz; kind = z_kind; is_rot = z_rot;
+            local = row - channels; seg = 1;
+        }
+
+        const float *in_f32 = is_rot ? x_rot_f32 : x_norm_f32;
+        float sum;
+        if (use_q8) {
+            const dp4a_q8_1 *in_q8 = (staged_rot == is_rot && staged_q8 != nullptr)
+                ? staged_q8
+                : (is_rot ? x_rot_q8 : x_norm_q8);
+            sum = mixed_q8_1_row_part(w, kind, in_f32, in_q8, (u64)local * width, width, lane, 0, 1);
+        } else {
+            sum = qwen35_f32_row_part_any(w, kind, in_f32, (u64)local * width, width, lane);
+        }
+
+        if (lane == 0) {
+            if (seg == 0) {
+                yqkv[local] = sum;
+            } else if (seg == 1) {
+                yz[local] = sum;
+            } else if (seg == 2) {
+                float v = sum + reinterpret_cast<const float *>(dt)[local];
+                float sp = v > 20.0f ? v : log1pf(expf(v));
+                yalpha[local] = expf(sp * reinterpret_cast<const float *>(ssm_a)[local]);
+            } else {
+                ybeta[local] = 1.0f / (1.0f + expf(-sum));
+            }
+        }
+    }
+
+    // Multi-token Q2_0 / Q8_0 x Q8_1 prefill tile kernel (`1 <= t_cnt <= 8` per blockIdx.y):
+    // Grid: (ceil(rows / 8), ceil(tokens / 8), 1), Block: 256 (8 warps = 8 rows x 8 tokens).
+    // Reads each Q2_0 / Q8_0 weight block ONCE across up to 8 prompt tokens using hardware dp4a!
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_matvec_q8_1_tile8(
+        const u8 *w, int kind, const dp4a_q8_1 *x_q8, float *y,
+        int width, int rows, int tokens) {
+        const int lane = threadIdx.x & 31;
+        const int warp = threadIdx.x >> 5;
+        const int row = blockIdx.x * 8 + warp;
+        const int t0 = blockIdx.y * 8;
+        const int t_cnt = min(8, tokens - t0);
+        if (row >= rows || t_cnt <= 0) return;
+
+        const int q8_stride = width >> 5;
+        const dp4a_q8_1 *x_base = x_q8 + (u64)t0 * q8_stride;
+        float acc[8] = {};
+
+        if (kind == 42) {
+            const int num_blocks = width >> 6;
+            const u8 *row_ptr = w + ((u64)row * num_blocks) * 18;
+            const int sub = lane >> 3;
+            const int l8 = lane & 7;
+            const int half = l8 >> 2;
+            const int pair = l8 & 3;
+            for (int b = sub; b < num_blocks; b += 4) {
+                const u8 *p = row_ptr + (u64)b * 18;
+                float d_w = half_value_bits(__ldg((const unsigned short *)p));
+                unsigned int qs16 = __ldg((const unsigned short *)(p + 2 + 2 * l8));
+                unsigned int q0 = qs16 & 0xffu;
+                unsigned int q1 = qs16 >> 8;
+                unsigned int u4_lo = (q0 | (q0 << 6) | (q0 << 12) | (q0 << 18)) & 0x03030303u;
+                unsigned int u4_hi = (q1 | (q1 << 6) | (q1 << 12) | (q1 << 18)) & 0x03030303u;
+                int x_blk = 2 * b + half;
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    if (t < t_cnt) {
+                        const dp4a_q8_1 &xb = x_base[(u64)t * q8_stride + x_blk];
+                        int2 xv = *(const int2 *)&xb.qs4[2 * pair];
+                        int dot = palito_dp4a_u8s8(u4_lo, xv.x, 0);
+                        dot = palito_dp4a_u8s8(u4_hi, xv.y, dot);
+                        int diff = dot - (pair == 0 ? xb.sum_q : 0);
+                        acc[t] += (d_w * xb.d) * (float)diff;
+                    }
+                }
+            }
+        } else {
+            const int num_blocks = width >> 5;
+            const u8 *row_ptr = w + ((u64)row * num_blocks) * 34;
+            const int sub = lane >> 2;
+            const int pair = lane & 3;
+            const int elem = pair << 3;
+            for (int b = sub; b < num_blocks; b += 8) {
+                const u8 *p = row_ptr + (u64)b * 34;
+                float d_w = half_value_bits(__ldg((const unsigned short *)p));
+                const unsigned short *wp = (const unsigned short *)(p + 2 + elem);
+                int w_lo = (int)((unsigned int)__ldg(wp) | ((unsigned int)__ldg(wp + 1) << 16));
+                int w_hi = (int)((unsigned int)__ldg(wp + 2) | ((unsigned int)__ldg(wp + 3) << 16));
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    if (t < t_cnt) {
+                        const dp4a_q8_1 &xb = x_base[(u64)t * q8_stride + b];
+                        int2 xv = *(const int2 *)&xb.qs4[2 * pair];
+                        int dot = palito_dp4a_s8(w_lo, xv.x, 0);
+                        dot = palito_dp4a_s8(w_hi, xv.y, dot);
+                        acc[t] += (d_w * xb.d) * (float)dot;
+                    }
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < t_cnt) {
+                float sum = warp_sum(acc[t]);
+                if (lane == 0) {
+                    y[(u64)(t0 + t) * rows + row] = sum;
+                }
+            }
+        }
+    }
+
+    // Fused multi-token gate + up + SwiGLU prefill tile kernel (`1 <= t_cnt <= 8` per blockIdx.y)
+    // for Q2_0 (kind 42) and Q8_0 (kind 8) when `gate_kind == up_kind`:
+    // Grid: (ceil(rows / 8), ceil(tokens / 8), 1), Block: 256.
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_gate_up_q8_1_tile8(
+        const u8 *gate, const u8 *up, int kind, const dp4a_q8_1 *x_q8, float *y,
+        int width, int rows, int tokens) {
+        const int lane = threadIdx.x & 31;
+        const int warp = threadIdx.x >> 5;
+        const int row = blockIdx.x * 8 + warp;
+        const int t0 = blockIdx.y * 8;
+        const int t_cnt = min(8, tokens - t0);
+        if (row >= rows || t_cnt <= 0) return;
+
+        const int q8_stride = width >> 5;
+        const dp4a_q8_1 *x_base = x_q8 + (u64)t0 * q8_stride;
+        float g_acc[8] = {}, u_acc[8] = {};
+
+        if (kind == 42) {
+            const int num_blocks = width >> 6;
+            const u8 *g_ptr = gate + ((u64)row * num_blocks) * 18;
+            const u8 *u_ptr = up + ((u64)row * num_blocks) * 18;
+            const int sub = lane >> 3;
+            const int l8 = lane & 7;
+            const int half = l8 >> 2;
+            const int pair = l8 & 3;
+            for (int b = sub; b < num_blocks; b += 4) {
+                const u8 *gp = g_ptr + (u64)b * 18;
+                const u8 *up_p = u_ptr + (u64)b * 18;
+                float gd_w = half_value_bits(__ldg((const unsigned short *)gp));
+                float ud_w = half_value_bits(__ldg((const unsigned short *)up_p));
+                unsigned int gq16 = __ldg((const unsigned short *)(gp + 2 + 2 * l8));
+                unsigned int uq16 = __ldg((const unsigned short *)(up_p + 2 + 2 * l8));
+                unsigned int gq0 = gq16 & 0xffu, gq1 = gq16 >> 8;
+                unsigned int uq0 = uq16 & 0xffu, uq1 = uq16 >> 8;
+                unsigned int gu_lo = (gq0 | (gq0 << 6) | (gq0 << 12) | (gq0 << 18)) & 0x03030303u;
+                unsigned int gu_hi = (gq1 | (gq1 << 6) | (gq1 << 12) | (gq1 << 18)) & 0x03030303u;
+                unsigned int uu_lo = (uq0 | (uq0 << 6) | (uq0 << 12) | (uq0 << 18)) & 0x03030303u;
+                unsigned int uu_hi = (uq1 | (uq1 << 6) | (uq1 << 12) | (uq1 << 18)) & 0x03030303u;
+                int x_blk = 2 * b + half;
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    if (t < t_cnt) {
+                        const dp4a_q8_1 &xb = x_base[(u64)t * q8_stride + x_blk];
+                        int2 xv = *(const int2 *)&xb.qs4[2 * pair];
+                        int s_sub = (pair == 0 ? xb.sum_q : 0);
+                        int g_dot = palito_dp4a_u8s8(gu_hi, xv.y, palito_dp4a_u8s8(gu_lo, xv.x, 0)) - s_sub;
+                        int u_dot = palito_dp4a_u8s8(uu_hi, xv.y, palito_dp4a_u8s8(uu_lo, xv.x, 0)) - s_sub;
+                        g_acc[t] += (gd_w * xb.d) * (float)g_dot;
+                        u_acc[t] += (ud_w * xb.d) * (float)u_dot;
+                    }
+                }
+            }
+        } else {
+            const int num_blocks = width >> 5;
+            const u8 *g_ptr = gate + ((u64)row * num_blocks) * 34;
+            const u8 *u_ptr = up + ((u64)row * num_blocks) * 34;
+            const int sub = lane >> 2;
+            const int pair = lane & 3;
+            const int elem = pair << 3;
+            for (int b = sub; b < num_blocks; b += 8) {
+                const u8 *gp = g_ptr + (u64)b * 34;
+                const u8 *up_p = u_ptr + (u64)b * 34;
+                float gd_w = half_value_bits(__ldg((const unsigned short *)gp));
+                float ud_w = half_value_bits(__ldg((const unsigned short *)up_p));
+                const unsigned short *gwp = (const unsigned short *)(gp + 2 + elem);
+                const unsigned short *uwp = (const unsigned short *)(up_p + 2 + elem);
+                int gw_lo = (int)((unsigned int)__ldg(gwp) | ((unsigned int)__ldg(gwp + 1) << 16));
+                int gw_hi = (int)((unsigned int)__ldg(gwp + 2) | ((unsigned int)__ldg(gwp + 3) << 16));
+                int uw_lo = (int)((unsigned int)__ldg(uwp) | ((unsigned int)__ldg(uwp + 1) << 16));
+                int uw_hi = (int)((unsigned int)__ldg(uwp + 2) | ((unsigned int)__ldg(uwp + 3) << 16));
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    if (t < t_cnt) {
+                        const dp4a_q8_1 &xb = x_base[(u64)t * q8_stride + b];
+                        int2 xv = *(const int2 *)&xb.qs4[2 * pair];
+                        int g_dot = palito_dp4a_s8(gw_hi, xv.y, palito_dp4a_s8(gw_lo, xv.x, 0));
+                        int u_dot = palito_dp4a_s8(uw_hi, xv.y, palito_dp4a_s8(uw_lo, xv.x, 0));
+                        g_acc[t] += (gd_w * xb.d) * (float)g_dot;
+                        u_acc[t] += (ud_w * xb.d) * (float)u_dot;
+                    }
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < t_cnt) {
+                float gv = warp_sum(g_acc[t]);
+                float uv = warp_sum(u_acc[t]);
+                if (lane == 0) {
+                    y[(u64)(t0 + t) * rows + row] = (gv / (1.0f + expf(-gv))) * uv;
+                }
+            }
         }
     }
 

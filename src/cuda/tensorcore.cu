@@ -74,6 +74,8 @@ extern "C" __global__ void prefill_matmul_tf32(const u8 *w, int kind, const floa
         case 8: tensor_core<8, false>(w, x, y, width, rows, tokens, nullptr, 1, 0); break;
         case 12: tensor_core<12, false>(w, x, y, width, rows, tokens, nullptr, 1, 0); break;
         case 14: tensor_core<14, false>(w, x, y, width, rows, tokens, nullptr, 1, 0); break;
+        case 30: tensor_core<30, false>(w, x, y, width, rows, tokens, nullptr, 1, 0); break;
+        case 42: tensor_core<42, false>(w, x, y, width, rows, tokens, nullptr, 1, 0); break;
     }
 #else
     asm("trap;");
@@ -91,6 +93,8 @@ extern "C" __global__ void grouped_matmul_tf32(const u8 *w, int kind, const floa
         case 8: tensor_core<8, true>(w, x, y, width, rows, 0, groups, used, batched); break;
         case 12: tensor_core<12, true>(w, x, y, width, rows, 0, groups, used, batched); break;
         case 14: tensor_core<14, true>(w, x, y, width, rows, 0, groups, used, batched); break;
+        case 30: tensor_core<30, true>(w, x, y, width, rows, 0, groups, used, batched); break;
+        case 42: tensor_core<42, true>(w, x, y, width, rows, 0, groups, used, batched); break;
     }
 #else
     asm("trap;");
@@ -107,6 +111,8 @@ extern "C" __global__ void prefill_matmul_tf32x3(const u8 *w, int kind, const fl
         case 8: tensor_core<8, false, true>(w, x, y, width, rows, tokens, nullptr, 1, 0); break;
         case 12: tensor_core<12, false, true>(w, x, y, width, rows, tokens, nullptr, 1, 0); break;
         case 14: tensor_core<14, false, true>(w, x, y, width, rows, tokens, nullptr, 1, 0); break;
+        case 30: tensor_core<30, false, true>(w, x, y, width, rows, tokens, nullptr, 1, 0); break;
+        case 42: tensor_core<42, false, true>(w, x, y, width, rows, tokens, nullptr, 1, 0); break;
     }
 #else
     asm("trap;");
@@ -124,6 +130,8 @@ extern "C" __global__ void grouped_matmul_tf32x3(const u8 *w, int kind, const fl
         case 8: tensor_core<8, true, true>(w, x, y, width, rows, 0, groups, used, batched); break;
         case 12: tensor_core<12, true, true>(w, x, y, width, rows, 0, groups, used, batched); break;
         case 14: tensor_core<14, true, true>(w, x, y, width, rows, 0, groups, used, batched); break;
+        case 30: tensor_core<30, true, true>(w, x, y, width, rows, 0, groups, used, batched); break;
+        case 42: tensor_core<42, true, true>(w, x, y, width, rows, 0, groups, used, batched); break;
     }
 #else
     asm("trap;");
@@ -202,6 +210,7 @@ extern "C" __global__ void prefill_matmul_tf32x3_tiled(const u8 *w, int kind, co
         case 8: tensor_core_tiled<8, false>(w, x, y, width, rows, tokens, nullptr, 1, 0, weights, activations); break;
         case 12: tensor_core_tiled<12, false>(w, x, y, width, rows, tokens, nullptr, 1, 0, weights, activations); break;
         case 14: tensor_core_tiled<14, false>(w, x, y, width, rows, tokens, nullptr, 1, 0, weights, activations); break;
+        case 30: tensor_core_tiled<30, false>(w, x, y, width, rows, tokens, nullptr, 1, 0, weights, activations); break;
     }
 #else
     asm("trap;");
@@ -303,6 +312,7 @@ extern "C" __global__ void grouped_matmul_tf32x3_tiled(const u8 *w, int kind, co
         case 8: tensor_core_tiled<8, true>(w, x, y, width, rows, 0, groups, used, batched, weights, activations); break;
         case 12: tensor_core_tiled<12, true>(w, x, y, width, rows, 0, groups, used, batched, weights, activations); break;
         case 14: tensor_core_tiled<14, true>(w, x, y, width, rows, 0, groups, used, batched, weights, activations); break;
+        case 30: tensor_core_tiled<30, true>(w, x, y, width, rows, 0, groups, used, batched, weights, activations); break;
     }
 #else
     asm("trap;");

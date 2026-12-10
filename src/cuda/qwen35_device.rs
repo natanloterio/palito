@@ -1,8 +1,9 @@
 use crate::cuda::{
     Backend, CompileOptions, CudaContext, CudaFunction, CudaMatmul, CudaOptions, CudaSlice,
-    CudaStream, DeviceTensor, HashMap, KvCacheType, LaunchConfig, PushKernelArg, cache, failure,
+    CudaStream, DeviceTensor, HashMap, KvCacheType, LaunchConfig, PushKernelArg, cache,
+    dp4a_q8_kind_ok, failure,
     kv::{KvBuffer, KvFormat},
-    matvec_grid, result, sys,
+    matvec_grid, packed_decode_kind_ok, q8_1_matvec_grid, result, sys,
 };
 use crate::reference::qwen35::{
     Attention, HadamardSpec, LayerFfn, Qwen35, Qwen35MoeExperts, Qwen35Params,
@@ -93,6 +94,90 @@ struct DeviceLayer {
     input_norm: DeviceTensor,
     ffn_norm: DeviceTensor,
     ffn: DeviceFfn,
+}
+
+#[inline]
+fn tensor_uses_q8(t: &DeviceTensor) -> bool {
+    dp4a_q8_kind_ok(t.kind, t.width)
+}
+
+impl DeviceLayer {
+    /// Returns `(any_rot, need_norm_q8, need_rot_f32)` for this layer's attention entry.
+    fn attn_entry_flags(&self) -> (bool, bool, bool) {
+        match &self.attention {
+            DeviceAttention::Dense {
+                qg,
+                k,
+                v,
+                qg_rot,
+                k_rot,
+                v_rot,
+                ..
+            } => {
+                let pairs = [(*qg_rot, qg), (*k_rot, k), (*v_rot, v)];
+                let any_rot = pairs.iter().any(|&(r, _)| r);
+                let need_norm_q8 = pairs.iter().any(|&(r, t)| !r && tensor_uses_q8(t));
+                let need_rot_f32 = pairs.iter().any(|&(r, t)| r && !tensor_uses_q8(t));
+                (any_rot, need_norm_q8, need_rot_f32)
+            }
+            DeviceAttention::Delta {
+                qkv,
+                z,
+                alpha,
+                beta,
+                qkv_rot,
+                z_rot,
+                alpha_rot,
+                beta_rot,
+                ..
+            } => {
+                let pairs = [
+                    (*qkv_rot, qkv),
+                    (*z_rot, z),
+                    (*alpha_rot, alpha),
+                    (*beta_rot, beta),
+                ];
+                let any_rot = pairs.iter().any(|&(r, _)| r);
+                let need_norm_q8 = pairs.iter().any(|&(r, t)| !r && tensor_uses_q8(t));
+                let need_rot_f32 = pairs.iter().any(|&(r, t)| r && !tensor_uses_q8(t));
+                (any_rot, need_norm_q8, need_rot_f32)
+            }
+        }
+    }
+
+    /// Returns `(any_rot, need_norm_q8, need_rot_f32)` for this layer's FFN entry.
+    fn ffn_entry_flags(&self) -> (bool, bool, bool) {
+        match &self.ffn {
+            DeviceFfn::Dense {
+                gate,
+                up,
+                gate_rot,
+                up_rot,
+                ..
+            } => {
+                let pairs = [(*gate_rot, gate), (*up_rot, up)];
+                let any_rot = pairs.iter().any(|&(r, _)| r);
+                let need_norm_q8 = pairs.iter().any(|&(r, t)| !r && tensor_uses_q8(t));
+                let need_rot_f32 = pairs.iter().any(|&(r, t)| r && !tensor_uses_q8(t));
+                (any_rot, need_norm_q8, need_rot_f32)
+            }
+            DeviceFfn::Moe(moe) => {
+                let mut need_q8 = tensor_uses_q8(&moe.router);
+                match &moe.experts {
+                    DeviceMoeExperts::FusedGateUp(gu) => need_q8 |= tensor_uses_q8(gu),
+                    DeviceMoeExperts::Split { gate, up } => {
+                        need_q8 |= tensor_uses_q8(gate) || tensor_uses_q8(up);
+                    }
+                }
+                if let Some(sh) = &moe.shared {
+                    need_q8 |= tensor_uses_q8(&sh.gate)
+                        || tensor_uses_q8(&sh.up)
+                        || tensor_uses_q8(&sh.gate_inp);
+                }
+                (false, need_q8, false)
+            }
+        }
+    }
 }
 
 struct DeviceHadamard {
@@ -194,6 +279,9 @@ struct Work {
     shexp_out: CudaSlice<f32>,
     readout_saved: CudaSlice<f32>,
     dummy_f32: CudaSlice<f32>,
+    norm_q8: CudaSlice<u64>,
+    act_q8: CudaSlice<u64>,
+    q8_status: CudaSlice<i32>,
     logits: CudaSlice<f32>,
     ids: CudaSlice<i32>,
     argmax_scores: CudaSlice<f32>,
@@ -201,6 +289,21 @@ struct Work {
     argmax_status: CudaSlice<i32>,
     argmax_out: CudaSlice<i32>,
     decode_control: CudaSlice<i32>,
+}
+
+fn workspace_q8_u64s(p: &Qwen35Params, capacity: usize, matmul: CudaMatmul) -> (usize, usize) {
+    if matmul != CudaMatmul::Int8Fast {
+        return (1, 1);
+    }
+    let q8_cap = capacity.min(64).max(1);
+    let d_attn = p.heads * p.head_dim;
+    let max_attn_inner = d_attn.max(p.inner);
+    let norm_blocks = q8_cap * p.width.max(32).div_ceil(32);
+    let act_elems = (q8_cap * p.width.max(p.hidden).max(max_attn_inner))
+        .max(p.n_expert_used * p.n_ff_exp)
+        .max(32);
+    let act_blocks = act_elems.div_ceil(32);
+    (norm_blocks * 5, act_blocks * 5)
 }
 
 fn workspace_floats(
@@ -339,9 +442,18 @@ pub(in crate::cuda) fn open(
                 .bytes_for_elements(elems_per_layer)
                 .expect("aligned Qwen3.5 KV elements");
         let ws_floats = workspace_floats(&p, vocab, cap, has_hadamard);
-        let ws_ints = cap + ARGMAX_BLOCKS + 16;
-        let total =
-            weight_bytes + dense_kv_bytes + delta_state_bytes + 4 * (ws_floats + ws_ints) as u64;
+        let ws_ints = cap + ARGMAX_BLOCKS + 17;
+        let (norm_q8_u64, act_q8_u64) = workspace_q8_u64s(&p, cap, options.matmul);
+        let q8_bytes = if options.matmul == CudaMatmul::Int8Fast {
+            8 * (norm_q8_u64 + act_q8_u64) as u64
+        } else {
+            16
+        };
+        let total = weight_bytes
+            + dense_kv_bytes
+            + delta_state_bytes
+            + 4 * (ws_floats + ws_ints) as u64
+            + q8_bytes;
         (cap, dense_kv_bytes, total)
     };
 
@@ -477,6 +589,28 @@ pub(in crate::cuda) fn open(
             _ => name,
         };
         functions.insert(name, module.load_function(entry).map_err(failure)?);
+    }
+    if options.matmul == CudaMatmul::Int8Fast {
+        for name in [
+            "quantize_dp4a_q8_1",
+            "matvec_q8_1_rows",
+            "matvec_q8_1_lmhead",
+            "matvec_qkv_q8_1_rows",
+            "matvec_gate_up_q8_1_rows",
+            "normalize_warp_q8_1",
+            "qwen35_hadamard_q8_1",
+            "qwen35_gate_quantize_q8_1",
+            "qwen35_delta_norm_gate_q8_1",
+            "qwen35_delta_norm_gate_hadamard_q8_1",
+            "qwen35_residual_norm_q8_1",
+            "qwen35_norm_hadamard_q8_1",
+            "qwen35_residual_norm_hadamard_q8_1",
+            "qwen35_packed_delta_proj_v2",
+            "qwen35_matvec_q8_1_tile8",
+            "qwen35_gate_up_q8_1_tile8",
+        ] {
+            functions.insert(name, module.load_function(name).map_err(failure)?);
+        }
     }
 
     let stream = if options.decode_graph {
@@ -675,6 +809,15 @@ pub(in crate::cuda) fn open(
             1
         })?,
         dummy_f32: alloc(1)?,
+        norm_q8: {
+            let (norm_u64, _) = workspace_q8_u64s(&p, capacity, options.matmul);
+            stream.alloc_zeros(norm_u64).map_err(failure)?
+        },
+        act_q8: {
+            let (_, act_u64) = workspace_q8_u64s(&p, capacity, options.matmul);
+            stream.alloc_zeros(act_u64).map_err(failure)?
+        },
+        q8_status: stream.alloc_zeros(1).map_err(failure)?,
         logits: alloc(vocab)?,
         ids: stream.alloc_zeros(capacity).map_err(failure)?,
         argmax_scores: alloc(ARGMAX_BLOCKS)?,
@@ -781,6 +924,223 @@ macro_rules! hadamard_fwd {
     }};
 }
 
+macro_rules! can_hdmd_q8 {
+    ($model:ident, $width:expr) => {{
+        let w_u: usize = $width;
+        $model.hadamard.as_ref().is_some_and(|h| {
+            h.block_size >= 32
+                && h.block_size <= 4096
+                && w_u.is_multiple_of(h.block_size as usize)
+        })
+    }};
+}
+
+macro_rules! hadamard_q8 {
+    ($model:ident, $src:ident, $gate:ident, $apply_gate:expr, $width:expr, $tokens:expr, $perm:expr, $write_f32:expr) => {{
+        let hdmd = $model.hadamard.as_ref().expect("hadamard active");
+        let w_u: usize = $width;
+        let w_i = w_u as i32;
+        let (signs_buf, has_signs) = hdmd.signs_arg(w_u);
+        let (perm_hd, perm_nk, perm_rep): (i32, i32, i32) = $perm;
+        let apply_gate_i = i32::from($apply_gate);
+        let write_f32_i = i32::from($write_f32);
+        launch!(
+            $model,
+            "qwen35_hadamard_q8_1",
+            ((w_u as u32) / (hdmd.block_size as u32), $tokens as u32, 1),
+            &$model.work.$src,
+            &$model.work.$gate,
+            &apply_gate_i,
+            &mut $model.work.hadamard,
+            &write_f32_i,
+            &mut $model.work.act_q8,
+            signs_buf,
+            &w_i,
+            &has_signs,
+            &hdmd.block_size,
+            &perm_hd,
+            &perm_nk,
+            &perm_rep
+        );
+    }};
+}
+
+macro_rules! norm_entry_q8 {
+    ($model:ident, $x_src:expr, $norm_bytes:expr, $w_u:expr, $tokens:expr, $any_rot:expr, $need_norm_q8:expr, $need_rot_f32:expr) => {{
+        let w_u: usize = $w_u;
+        let w_i = w_u as i32;
+        let toks_u: usize = $tokens;
+        let any_rot: bool = $any_rot;
+        let need_norm_q8: bool = $need_norm_q8;
+        let need_rot_f32: bool = $need_rot_f32;
+        if any_rot && w_u <= 4096 && can_hdmd_q8!($model, w_u) {
+            let hdmd = $model.hadamard.as_ref().unwrap();
+            let (signs_buf, has_signs) = hdmd.signs_arg(w_u);
+            let wn_i = i32::from(need_norm_q8);
+            let wr_i = i32::from(need_rot_f32);
+            launch!(
+                $model,
+                "qwen35_norm_hadamard_q8_1",
+                (toks_u as u32, 1, 1),
+                $x_src,
+                $norm_bytes,
+                &mut $model.work.normalized,
+                &mut $model.work.norm_q8,
+                &wn_i,
+                &mut $model.work.hadamard,
+                &wr_i,
+                &mut $model.work.act_q8,
+                signs_buf,
+                &w_i,
+                &has_signs,
+                &hdmd.block_size,
+                &$model.epsilon
+            );
+        } else {
+            if need_norm_q8 {
+                launch!(
+                    $model,
+                    "normalize_warp_q8_1",
+                    (toks_u as u32, 1, 1),
+                    $x_src,
+                    $norm_bytes,
+                    &mut $model.work.normalized,
+                    &mut $model.work.norm_q8,
+                    &w_i,
+                    &$model.epsilon,
+                    &mut $model.work.q8_status
+                );
+            } else {
+                launch!(
+                    $model,
+                    "normalize",
+                    (toks_u as u32, 1, 1),
+                    $x_src,
+                    $norm_bytes,
+                    &mut $model.work.normalized,
+                    &w_i,
+                    &$model.epsilon
+                );
+            }
+            if any_rot {
+                if can_hdmd_q8!($model, w_u) {
+                    hadamard_q8!(
+                        $model,
+                        normalized,
+                        dummy_f32,
+                        false,
+                        w_u,
+                        toks_u,
+                        (0, 0, 0),
+                        need_rot_f32
+                    );
+                } else {
+                    hadamard_fwd!($model, normalized, w_u, toks_u, (0, 0, 0));
+                    let total_i = (toks_u * w_u) as i32;
+                    launch!(
+                        $model,
+                        "quantize_dp4a_q8_1",
+                        ((total_i as u32).div_ceil(256), 1, 1),
+                        &$model.work.hadamard,
+                        &mut $model.work.act_q8,
+                        &total_i,
+                        &mut $model.work.q8_status
+                    );
+                }
+            }
+        }
+    }};
+}
+
+macro_rules! residual_norm_entry_q8 {
+    ($model:ident, $norm_bytes:expr, $w_u:expr, $tokens:expr, $any_rot:expr, $need_norm_q8:expr, $need_rot_f32:expr) => {{
+        let w_u: usize = $w_u;
+        let w_i = w_u as i32;
+        let toks_u: usize = $tokens;
+        let any_rot: bool = $any_rot;
+        let need_norm_q8: bool = $need_norm_q8;
+        let need_rot_f32: bool = $need_rot_f32;
+        if any_rot && w_u <= 4096 && can_hdmd_q8!($model, w_u) {
+            let hdmd = $model.hadamard.as_ref().unwrap();
+            let (signs_buf, has_signs) = hdmd.signs_arg(w_u);
+            let wn_i = i32::from(need_norm_q8);
+            let wr_i = i32::from(need_rot_f32);
+            launch!(
+                $model,
+                "qwen35_residual_norm_hadamard_q8_1",
+                (toks_u as u32, 1, 1),
+                &mut $model.work.x,
+                &$model.work.projected,
+                $norm_bytes,
+                &mut $model.work.normalized,
+                &mut $model.work.norm_q8,
+                &wn_i,
+                &mut $model.work.hadamard,
+                &wr_i,
+                &mut $model.work.act_q8,
+                signs_buf,
+                &w_i,
+                &has_signs,
+                &hdmd.block_size,
+                &$model.epsilon
+            );
+        } else {
+            if need_norm_q8 {
+                launch!(
+                    $model,
+                    "qwen35_residual_norm_q8_1",
+                    (toks_u as u32, 1, 1),
+                    &mut $model.work.x,
+                    &$model.work.projected,
+                    $norm_bytes,
+                    &mut $model.work.normalized,
+                    &mut $model.work.norm_q8,
+                    &w_i,
+                    &$model.epsilon
+                );
+            } else {
+                launch!(
+                    $model,
+                    "qwen35_residual_norm",
+                    (toks_u as u32, 1, 1),
+                    &mut $model.work.x,
+                    &$model.work.projected,
+                    $norm_bytes,
+                    &mut $model.work.normalized,
+                    &w_i,
+                    &$model.epsilon
+                );
+            }
+            if any_rot {
+                if can_hdmd_q8!($model, w_u) {
+                    hadamard_q8!(
+                        $model,
+                        normalized,
+                        dummy_f32,
+                        false,
+                        w_u,
+                        toks_u,
+                        (0, 0, 0),
+                        need_rot_f32
+                    );
+                } else {
+                    hadamard_fwd!($model, normalized, w_u, toks_u, (0, 0, 0));
+                    let total_i = (toks_u * w_u) as i32;
+                    launch!(
+                        $model,
+                        "quantize_dp4a_q8_1",
+                        ((total_i as u32).div_ceil(256), 1, 1),
+                        &$model.work.hadamard,
+                        &mut $model.work.act_q8,
+                        &total_i,
+                        &mut $model.work.q8_status
+                    );
+                }
+            }
+        }
+    }};
+}
+
 macro_rules! project_vec {
     ($model:ident, $t:expr, $x:ident, $y:ident) => {{
         let t = $t;
@@ -819,6 +1179,46 @@ macro_rules! project_vec {
     }};
 }
 
+macro_rules! project_vec_q8 {
+    ($model:ident, $use_q8:expr, $t:expr, $x_f32:ident, $x_q8:ident, $y:ident) => {{
+        let t = $t;
+        if $use_q8 && tensor_uses_q8(t) {
+            if t.rows >= 32768 && t.width <= 10240 && t.width % 64 == 0 {
+                launch!(
+                    $model,
+                    "matvec_q8_1_lmhead",
+                    ((t.rows as u32).div_ceil(32), 1, 1),
+                    &t.bytes,
+                    &t.kind,
+                    &$model.work.$x_q8,
+                    &mut $model.work.$y,
+                    &t.width,
+                    &t.rows
+                );
+            } else {
+                let grid = q8_1_matvec_grid(t.kind, t.rows, 1, t.width);
+                launch!(
+                    $model,
+                    "matvec_q8_1_rows",
+                    grid,
+                    &t.bytes,
+                    &t.kind,
+                    &$model.work.$x_f32,
+                    &$model.work.$x_q8,
+                    &mut $model.work.$y,
+                    &t.width,
+                    &t.rows,
+                    &$model.work.ids,
+                    &0i32,
+                    &0i32
+                );
+            }
+        } else {
+            project_vec!($model, t, $x_f32, $y);
+        }
+    }};
+}
+
 macro_rules! project_batch {
     ($model:ident, $t:expr, $x:ident, $y:ident, $n:ident) => {{
         let t = $t;
@@ -852,6 +1252,28 @@ macro_rules! project_batch {
                 &t.rows,
                 &$n
             );
+        }
+    }};
+}
+
+macro_rules! project_batch_q8 {
+    ($model:ident, $use_q8_tile8:expr, $t:expr, $x_f32:ident, $x_q8:ident, $y:ident, $n:ident) => {{
+        let t = $t;
+        if $use_q8_tile8 && tensor_uses_q8(t) {
+            launch!(
+                $model,
+                "qwen35_matvec_q8_1_tile8",
+                ((t.rows as u32).div_ceil(8), ($n as u32).div_ceil(8), 1),
+                &t.bytes,
+                &t.kind,
+                &$model.work.$x_q8,
+                &mut $model.work.$y,
+                &t.width,
+                &t.rows,
+                &$n
+            );
+        } else {
+            project_batch!($model, t, $x_f32, $y, $n);
         }
     }};
 }
@@ -1009,16 +1431,31 @@ impl Hybrid {
             );
         }
 
-        launch!(
-            self,
-            "normalize",
-            (1, 1, 1),
-            &self.work.x,
-            &self.layers[0].input_norm.bytes,
-            &mut self.work.normalized,
-            &w,
-            &self.epsilon
-        );
+        let use_q8 = self.matmul == CudaMatmul::Int8Fast && p.width.is_multiple_of(32);
+        if use_q8 {
+            let (any_rot, need_norm_q8, need_rot_f32) = self.layers[0].attn_entry_flags();
+            norm_entry_q8!(
+                self,
+                &self.work.x,
+                &self.layers[0].input_norm.bytes,
+                p.width,
+                1,
+                any_rot,
+                need_norm_q8,
+                need_rot_f32
+            );
+        } else {
+            launch!(
+                self,
+                "normalize",
+                (1, 1, 1),
+                &self.work.x,
+                &self.layers[0].input_norm.bytes,
+                &mut self.work.normalized,
+                &w,
+                &self.epsilon
+            );
+        }
 
         let gdn_grouped = self.hadamard.as_ref().is_some_and(|h| h.gdn_v_grouped);
         let n_layers = self.layers.len();
@@ -1047,7 +1484,7 @@ impl Hybrid {
                     *output_rot,
                 ),
             };
-            if any_dense_rot || any_delta_rot {
+            if !use_q8 && (any_dense_rot || any_delta_rot) {
                 hadamard_fwd!(self, normalized, p.width, 1, (0, 0, 0));
             }
 
@@ -1071,15 +1508,50 @@ impl Hybrid {
                     let v_rot = *v_rot;
                     let output_rot = *output_rot;
 
-                    if self.fast_profile
+                    if use_q8
+                        && qg_rot == k_rot
+                        && k_rot == v_rot
+                        && qg.width == k.width
+                        && k.width == v.width
+                        && packed_decode_kind_ok(qg.kind, qg.width)
+                        && packed_decode_kind_ok(k.kind, k.width)
+                        && packed_decode_kind_ok(v.kind, v.width)
+                        && (tensor_uses_q8(qg) || tensor_uses_q8(k) || tensor_uses_q8(v))
+                    {
+                        let (x_f32, x_q8) = if qg_rot {
+                            (&self.work.hadamard, &self.work.act_q8)
+                        } else {
+                            (&self.work.normalized, &self.work.norm_q8)
+                        };
+                        launch!(
+                            self,
+                            "matvec_qkv_q8_1_rows",
+                            q8_1_matvec_grid(qg.kind, qg.rows + k.rows + v.rows, 1, qg.width),
+                            &qg.bytes,
+                            &qg.kind,
+                            &qg.rows,
+                            &mut self.work.qkv,
+                            &k.bytes,
+                            &k.kind,
+                            &k.rows,
+                            &mut self.work.k,
+                            &v.bytes,
+                            &v.kind,
+                            &v.rows,
+                            &mut self.work.v,
+                            x_f32,
+                            x_q8,
+                            &qg.width
+                        );
+                    } else if self.fast_profile
                         && qg_rot == k_rot
                         && k_rot == v_rot
                         && qg.width == k.width
                         && k.width == v.width
                         && qg.width % 256 == 0
-                        && matches!(qg.kind, 8 | 12 | 13 | 14 | 42)
-                        && matches!(k.kind, 8 | 12 | 13 | 14 | 42)
-                        && matches!(v.kind, 8 | 12 | 13 | 14 | 42)
+                        && matches!(qg.kind, 8 | 12 | 13 | 14 | 30 | 42)
+                        && matches!(k.kind, 8 | 12 | 13 | 14 | 30 | 42)
+                        && matches!(v.kind, 8 | 12 | 13 | 14 | 30 | 42)
                     {
                         let x_in = if qg_rot {
                             &self.work.hadamard
@@ -1113,19 +1585,19 @@ impl Hybrid {
                         );
                     } else {
                         if qg_rot {
-                            project_vec!(self, qg, hadamard, qkv);
+                            project_vec_q8!(self, use_q8, qg, hadamard, act_q8, qkv);
                         } else {
-                            project_vec!(self, qg, normalized, qkv);
+                            project_vec_q8!(self, use_q8, qg, normalized, norm_q8, qkv);
                         }
                         if k_rot {
-                            project_vec!(self, k, hadamard, k);
+                            project_vec_q8!(self, use_q8, k, hadamard, act_q8, k);
                         } else {
-                            project_vec!(self, k, normalized, k);
+                            project_vec_q8!(self, use_q8, k, normalized, norm_q8, k);
                         }
                         if v_rot {
-                            project_vec!(self, v, hadamard, v);
+                            project_vec_q8!(self, use_q8, v, hadamard, act_q8, v);
                         } else {
-                            project_vec!(self, v, normalized, v);
+                            project_vec_q8!(self, use_q8, v, normalized, norm_q8, v);
                         }
                     }
 
@@ -1294,24 +1766,73 @@ impl Hybrid {
                         );
                     }
 
-                    launch!(
-                        self,
-                        "qwen35_gate_gqa",
-                        (vector(d_attn).0, 1, 1),
-                        &mut self.work.attended,
-                        &self.work.attention_gate,
-                        &d_attn,
-                        &0i32
-                    );
+                    let d_attn_u = p.heads * p.head_dim;
                     if output_rot {
                         drop((keys, values));
-                        hadamard_fwd!(self, attended, p.heads * p.head_dim, 1, (0, 0, 0));
                         let out_t = match &self.layers[idx].attention {
                             DeviceAttention::Dense { output, .. } => output,
                             _ => unreachable!(),
                         };
-                        project_vec!(self, out_t, hadamard, projected);
+                        if use_q8 && tensor_uses_q8(out_t) && can_hdmd_q8!(self, d_attn_u) {
+                            hadamard_q8!(
+                                self,
+                                attended,
+                                attention_gate,
+                                true,
+                                d_attn_u,
+                                1,
+                                (0, 0, 0),
+                                false
+                            );
+                            project_vec_q8!(self, true, out_t, hadamard, act_q8, projected);
+                        } else {
+                            launch!(
+                                self,
+                                "qwen35_gate_gqa",
+                                (vector(d_attn).0, 1, 1),
+                                &mut self.work.attended,
+                                &self.work.attention_gate,
+                                &d_attn,
+                                &0i32
+                            );
+                            hadamard_fwd!(self, attended, d_attn_u, 1, (0, 0, 0));
+                            if use_q8 && tensor_uses_q8(out_t) {
+                                launch!(
+                                    self,
+                                    "quantize_dp4a_q8_1",
+                                    vector(d_attn),
+                                    &self.work.hadamard,
+                                    &mut self.work.act_q8,
+                                    &d_attn,
+                                    &mut self.work.q8_status
+                                );
+                                project_vec_q8!(self, true, out_t, hadamard, act_q8, projected);
+                            } else {
+                                project_vec!(self, out_t, hadamard, projected);
+                            }
+                        }
+                    } else if use_q8 && tensor_uses_q8(output) && d_attn_u.is_multiple_of(32) {
+                        launch!(
+                            self,
+                            "qwen35_gate_quantize_q8_1",
+                            (vector(d_attn).0, 1, 1),
+                            &mut self.work.attended,
+                            &self.work.attention_gate,
+                            &mut self.work.act_q8,
+                            &d_attn,
+                            &0i32
+                        );
+                        project_vec_q8!(self, true, output, attended, act_q8, projected);
                     } else {
+                        launch!(
+                            self,
+                            "qwen35_gate_gqa",
+                            (vector(d_attn).0, 1, 1),
+                            &mut self.work.attended,
+                            &self.work.attention_gate,
+                            &d_attn,
+                            &0i32
+                        );
                         project_vec!(self, output, attended, projected);
                     }
                 }
@@ -1338,7 +1859,46 @@ impl Hybrid {
                     let alpha_rot = *alpha_rot;
                     let beta_rot = *beta_rot;
 
-                    if self.fast_profile
+                    if use_q8 && p.width.is_multiple_of(64) {
+                        let total_rows = p.channels + p.inner + 2 * p.v_heads;
+                        let inner_i = p.inner as i32;
+                        let qr_i = i32::from(qkv_rot);
+                        let zr_i = i32::from(z_rot);
+                        let ar_i = i32::from(alpha_rot);
+                        let br_i = i32::from(beta_rot);
+                        launch!(
+                            self,
+                            "qwen35_packed_delta_proj_v2",
+                            ((total_rows as u32).div_ceil(8), 1, 1),
+                            &qkv.bytes,
+                            &qkv.kind,
+                            &qr_i,
+                            &z.bytes,
+                            &z.kind,
+                            &zr_i,
+                            &alpha.bytes,
+                            &alpha.kind,
+                            &ar_i,
+                            &beta.bytes,
+                            &beta.kind,
+                            &br_i,
+                            &dt.bytes,
+                            &decay.bytes,
+                            &self.work.normalized,
+                            &self.work.norm_q8,
+                            &self.work.hadamard,
+                            &self.work.act_q8,
+                            &mut self.work.qkv,
+                            &mut self.work.attention_gate,
+                            &mut self.work.alpha,
+                            &mut self.work.beta,
+                            &w,
+                            &channels,
+                            &inner_i,
+                            &v_heads,
+                            &1i32
+                        );
+                    } else if self.fast_profile
                         && !any_delta_rot
                         && w == 1024
                         && p.channels == 6144
@@ -1368,24 +1928,24 @@ impl Hybrid {
                         );
                     } else {
                         if qkv_rot {
-                            project_vec!(self, qkv, hadamard, qkv);
+                            project_vec_q8!(self, use_q8, qkv, hadamard, act_q8, qkv);
                         } else {
-                            project_vec!(self, qkv, normalized, qkv);
+                            project_vec_q8!(self, use_q8, qkv, normalized, norm_q8, qkv);
                         }
                         if z_rot {
-                            project_vec!(self, z, hadamard, attention_gate);
+                            project_vec_q8!(self, use_q8, z, hadamard, act_q8, attention_gate);
                         } else {
-                            project_vec!(self, z, normalized, attention_gate);
+                            project_vec_q8!(self, use_q8, z, normalized, norm_q8, attention_gate);
                         }
                         if alpha_rot {
-                            project_vec!(self, alpha, hadamard, alpha);
+                            project_vec_q8!(self, use_q8, alpha, hadamard, act_q8, alpha);
                         } else {
-                            project_vec!(self, alpha, normalized, alpha);
+                            project_vec_q8!(self, use_q8, alpha, normalized, norm_q8, alpha);
                         }
                         if beta_rot {
-                            project_vec!(self, beta, hadamard, beta);
+                            project_vec_q8!(self, use_q8, beta, hadamard, act_q8, beta);
                         } else {
-                            project_vec!(self, beta, normalized, beta);
+                            project_vec_q8!(self, use_q8, beta, normalized, norm_q8, beta);
                         }
                         let gate_threads = p.v_heads.min(256) as u32;
                         launch!(
@@ -1482,19 +2042,34 @@ impl Hybrid {
                         );
                     }
 
-                    let norm_threads = p.state_dim.min(256) as u32;
-                    launch!(
-                        self,
-                        "qwen35_delta_norm_gate_gqa",
-                        (p.v_heads as u32, 1, 1); norm_threads,
-                        &mut self.work.attended,
-                        &norm.bytes,
-                        &self.work.attention_gate,
-                        &state_dim,
-                        &self.epsilon
-                    );
                     if !ssm_out_rot {
-                        project_vec!(self, output, attended, projected);
+                        let norm_threads = p.state_dim.min(256) as u32;
+                        if use_q8 && tensor_uses_q8(output) && p.state_dim.is_multiple_of(32) {
+                            launch!(
+                                self,
+                                "qwen35_delta_norm_gate_q8_1",
+                                (p.v_heads as u32, 1, 1); norm_threads,
+                                &mut self.work.attended,
+                                &norm.bytes,
+                                &self.work.attention_gate,
+                                &mut self.work.act_q8,
+                                &state_dim,
+                                &self.epsilon
+                            );
+                            project_vec_q8!(self, true, output, attended, act_q8, projected);
+                        } else {
+                            launch!(
+                                self,
+                                "qwen35_delta_norm_gate_gqa",
+                                (p.v_heads as u32, 1, 1); norm_threads,
+                                &mut self.work.attended,
+                                &norm.bytes,
+                                &self.work.attention_gate,
+                                &state_dim,
+                                &self.epsilon
+                            );
+                            project_vec!(self, output, attended, projected);
+                        }
                     }
                 }
             }
@@ -1509,25 +2084,112 @@ impl Hybrid {
                 } else {
                     (0, 0, 0)
                 };
-                hadamard_fwd!(self, attended, p.inner, 1, perm);
-                let out_t = match &self.layers[idx].attention {
-                    DeviceAttention::Delta { output, .. } => output,
+                let (norm_t, out_t) = match &self.layers[idx].attention {
+                    DeviceAttention::Delta { norm, output, .. } => (norm, output),
                     _ => unreachable!(),
                 };
-                project_vec!(self, out_t, hadamard, projected);
+                let can_fuse_delta_out = use_q8
+                    && tensor_uses_q8(out_t)
+                    && perm.2 <= 1
+                    && p.state_dim.is_multiple_of(32)
+                    && self.hadamard.as_ref().is_some_and(|h| {
+                        let bs = h.block_size as usize;
+                        bs >= p.state_dim
+                            && bs <= 4096
+                            && bs.is_multiple_of(p.state_dim)
+                            && p.inner.is_multiple_of(bs)
+                    });
+                if can_fuse_delta_out {
+                    let hdmd = self.hadamard.as_ref().unwrap();
+                    let (signs_buf, has_signs) = hdmd.signs_arg(p.inner);
+                    let inner_i = p.inner as i32;
+                    launch!(
+                        self,
+                        "qwen35_delta_norm_gate_hadamard_q8_1",
+                        ((p.inner as u32) / (hdmd.block_size as u32), 1, 1),
+                        &self.work.attended,
+                        &norm_t.bytes,
+                        &self.work.attention_gate,
+                        &mut self.work.hadamard,
+                        &0i32,
+                        &mut self.work.act_q8,
+                        signs_buf,
+                        &inner_i,
+                        &state_dim,
+                        &has_signs,
+                        &hdmd.block_size,
+                        &self.epsilon
+                    );
+                    project_vec_q8!(self, true, out_t, hadamard, act_q8, projected);
+                } else {
+                    let norm_threads = p.state_dim.min(256) as u32;
+                    launch!(
+                        self,
+                        "qwen35_delta_norm_gate_gqa",
+                        (p.v_heads as u32, 1, 1); norm_threads,
+                        &mut self.work.attended,
+                        &norm_t.bytes,
+                        &self.work.attention_gate,
+                        &state_dim,
+                        &self.epsilon
+                    );
+                    if use_q8 && tensor_uses_q8(out_t) && can_hdmd_q8!(self, p.inner) {
+                        hadamard_q8!(
+                            self,
+                            attended,
+                            dummy_f32,
+                            false,
+                            p.inner,
+                            1,
+                            perm,
+                            false
+                        );
+                        project_vec_q8!(self, true, out_t, hadamard, act_q8, projected);
+                    } else {
+                        hadamard_fwd!(self, attended, p.inner, 1, perm);
+                        if use_q8 && tensor_uses_q8(out_t) {
+                            let inner_i = p.inner as i32;
+                            launch!(
+                                self,
+                                "quantize_dp4a_q8_1",
+                                vector(inner_i),
+                                &self.work.hadamard,
+                                &mut self.work.act_q8,
+                                &inner_i,
+                                &mut self.work.q8_status
+                            );
+                            project_vec_q8!(self, true, out_t, hadamard, act_q8, projected);
+                        } else {
+                            project_vec!(self, out_t, hadamard, projected);
+                        }
+                    }
+                }
             }
 
-            launch!(
-                self,
-                "qwen35_residual_norm",
-                (1, 1, 1),
-                &mut self.work.x,
-                &self.work.projected,
-                &self.layers[idx].ffn_norm.bytes,
-                &mut self.work.normalized,
-                &w,
-                &self.epsilon
-            );
+            if use_q8 {
+                let (ffn_rot, ffn_norm_q8, ffn_rot_f32) = self.layers[idx].ffn_entry_flags();
+                residual_norm_entry_q8!(
+                    self,
+                    &self.layers[idx].ffn_norm.bytes,
+                    p.width,
+                    1,
+                    ffn_rot,
+                    ffn_norm_q8,
+                    ffn_rot_f32
+                );
+            } else {
+                launch!(
+                    self,
+                    "qwen35_residual_norm",
+                    (1, 1, 1),
+                    &mut self.work.x,
+                    &self.work.projected,
+                    &self.layers[idx].ffn_norm.bytes,
+                    &mut self.work.normalized,
+                    &w,
+                    &self.epsilon
+                );
+            }
 
             match &self.layers[idx].ffn {
                 DeviceFfn::Dense {
@@ -1541,16 +2203,45 @@ impl Hybrid {
                     let gate_rot = *gate_rot;
                     let up_rot = *up_rot;
                     let down_rot = *down_rot;
-                    if gate_rot || up_rot {
+                    if !use_q8 && (gate_rot || up_rot) {
                         hadamard_fwd!(self, normalized, p.width, 1, (0, 0, 0));
                     }
-                    if self.fast_profile
+                    if use_q8
+                        && gate_rot == up_rot
+                        && gate_t.width == up_t.width
+                        && gate_t.rows == up_t.rows
+                        && packed_decode_kind_ok(gate_t.kind, gate_t.width)
+                        && packed_decode_kind_ok(up_t.kind, up_t.width)
+                        && (tensor_uses_q8(gate_t) || tensor_uses_q8(up_t))
+                    {
+                        let (x_f32, x_q8) = if gate_rot {
+                            (&self.work.hadamard, &self.work.act_q8)
+                        } else {
+                            (&self.work.normalized, &self.work.norm_q8)
+                        };
+                        launch!(
+                            self,
+                            "matvec_gate_up_q8_1_rows",
+                            q8_1_matvec_grid(gate_t.kind, gate_t.rows, 1, gate_t.width),
+                            &gate_t.bytes,
+                            &gate_t.kind,
+                            &up_t.bytes,
+                            &up_t.kind,
+                            x_f32,
+                            x_q8,
+                            &mut self.work.gate,
+                            &gate_t.width,
+                            &gate_t.rows,
+                            &self.work.ids,
+                            &0i32
+                        );
+                    } else if self.fast_profile
                         && gate_rot == up_rot
                         && gate_t.width == up_t.width
                         && gate_t.rows == up_t.rows
                         && gate_t.width % 256 == 0
-                        && matches!(gate_t.kind, 8 | 12 | 13 | 14 | 42)
-                        && matches!(up_t.kind, 8 | 12 | 13 | 14 | 42)
+                        && matches!(gate_t.kind, 8 | 12 | 13 | 14 | 30 | 42)
+                        && matches!(up_t.kind, 8 | 12 | 13 | 14 | 30 | 42)
                     {
                         let x_in = if gate_rot {
                             &self.work.hadamard
@@ -1574,14 +2265,14 @@ impl Hybrid {
                         );
                     } else {
                         if gate_rot {
-                            project_vec!(self, gate_t, hadamard, gate);
+                            project_vec_q8!(self, use_q8, gate_t, hadamard, act_q8, gate);
                         } else {
-                            project_vec!(self, gate_t, normalized, gate);
+                            project_vec_q8!(self, use_q8, gate_t, normalized, norm_q8, gate);
                         }
                         if up_rot {
-                            project_vec!(self, up_t, hadamard, up);
+                            project_vec_q8!(self, use_q8, up_t, hadamard, act_q8, up);
                         } else {
-                            project_vec!(self, up_t, normalized, up);
+                            project_vec_q8!(self, use_q8, up_t, normalized, norm_q8, up);
                         }
                         let hidden_elements = gate_t.rows;
                         launch!(
@@ -1595,8 +2286,48 @@ impl Hybrid {
                     }
 
                     if down_rot {
-                        hadamard_fwd!(self, gate, p.hidden, 1, (0, 0, 0));
-                        project_vec!(self, down_t, hadamard, projected);
+                        if use_q8 && tensor_uses_q8(down_t) && can_hdmd_q8!(self, p.hidden) {
+                            hadamard_q8!(
+                                self,
+                                gate,
+                                dummy_f32,
+                                false,
+                                p.hidden,
+                                1,
+                                (0, 0, 0),
+                                false
+                            );
+                            project_vec_q8!(self, true, down_t, hadamard, act_q8, projected);
+                        } else {
+                            hadamard_fwd!(self, gate, p.hidden, 1, (0, 0, 0));
+                            if use_q8 && tensor_uses_q8(down_t) {
+                                let hid_i = p.hidden as i32;
+                                launch!(
+                                    self,
+                                    "quantize_dp4a_q8_1",
+                                    vector(hid_i),
+                                    &self.work.hadamard,
+                                    &mut self.work.act_q8,
+                                    &hid_i,
+                                    &mut self.work.q8_status
+                                );
+                                project_vec_q8!(self, true, down_t, hadamard, act_q8, projected);
+                            } else {
+                                project_vec!(self, down_t, hadamard, projected);
+                            }
+                        }
+                    } else if use_q8 && tensor_uses_q8(down_t) {
+                        let hid_i = down_t.width;
+                        launch!(
+                            self,
+                            "quantize_dp4a_q8_1",
+                            vector(hid_i),
+                            &self.work.gate,
+                            &mut self.work.act_q8,
+                            &hid_i,
+                            &mut self.work.q8_status
+                        );
+                        project_vec_q8!(self, true, down_t, gate, act_q8, projected);
                     } else {
                         project_vec!(self, down_t, gate, projected);
                     }
@@ -1613,7 +2344,7 @@ impl Hybrid {
                         "matvec"
                     };
 
-                    project_vec!(self, &moe.router, normalized, router_logits);
+                    project_vec_q8!(self, use_q8, &moe.router, normalized, norm_q8, router_logits);
                     launch!(
                         self,
                         "qwen35_moe_router_topk_softmax",
@@ -1628,20 +2359,38 @@ impl Hybrid {
 
                     match &moe.experts {
                         DeviceMoeExperts::FusedGateUp(gu) => {
-                            launch!(
-                                self,
-                                moe_kernel,
-                                matvec_grid(self.matmul, gu.kind, gu.rows, k_used as u32, gu.width),
-                                &gu.bytes,
-                                &gu.kind,
-                                &self.work.normalized,
-                                &mut self.work.moe_gate_up,
-                                &gu.width,
-                                &gu.rows,
-                                &self.work.selected_ids,
-                                &1i32,
-                                &0i32
-                            );
+                            if use_q8 && tensor_uses_q8(gu) {
+                                launch!(
+                                    self,
+                                    "matvec_q8_1_rows",
+                                    q8_1_matvec_grid(gu.kind, gu.rows, k_used as u32, gu.width),
+                                    &gu.bytes,
+                                    &gu.kind,
+                                    &self.work.normalized,
+                                    &self.work.norm_q8,
+                                    &mut self.work.moe_gate_up,
+                                    &gu.width,
+                                    &gu.rows,
+                                    &self.work.selected_ids,
+                                    &1i32,
+                                    &0i32
+                                );
+                            } else {
+                                launch!(
+                                    self,
+                                    moe_kernel,
+                                    matvec_grid(self.matmul, gu.kind, gu.rows, k_used as u32, gu.width),
+                                    &gu.bytes,
+                                    &gu.kind,
+                                    &self.work.normalized,
+                                    &mut self.work.moe_gate_up,
+                                    &gu.width,
+                                    &gu.rows,
+                                    &self.work.selected_ids,
+                                    &1i32,
+                                    &0i32
+                                );
+                            }
                             launch!(
                                 self,
                                 "qwen35_fused_swiglu",
@@ -1653,12 +2402,35 @@ impl Hybrid {
                             );
                         }
                         DeviceMoeExperts::Split { gate, up } => {
-                            if self.fast_profile
+                            if use_q8
+                                && gate.width == up.width
+                                && gate.rows == up.rows
+                                && packed_decode_kind_ok(gate.kind, gate.width)
+                                && packed_decode_kind_ok(up.kind, up.width)
+                                && (tensor_uses_q8(gate) || tensor_uses_q8(up))
+                            {
+                                launch!(
+                                    self,
+                                    "matvec_gate_up_q8_1_rows",
+                                    q8_1_matvec_grid(gate.kind, gate.rows, k_used as u32, gate.width),
+                                    &gate.bytes,
+                                    &gate.kind,
+                                    &up.bytes,
+                                    &up.kind,
+                                    &self.work.normalized,
+                                    &self.work.norm_q8,
+                                    &mut self.work.moe_acts,
+                                    &gate.width,
+                                    &gate.rows,
+                                    &self.work.selected_ids,
+                                    &1i32
+                                );
+                            } else if self.fast_profile
                                 && gate.kind == up.kind
                                 && gate.width == up.width
                                 && gate.rows == up.rows
                                 && gate.width % 256 == 0
-                                && matches!(gate.kind, 8 | 12 | 13 | 14 | 42)
+                                && matches!(gate.kind, 8 | 12 | 13 | 14 | 30 | 42)
                             {
                                 launch!(
                                     self,
@@ -1735,34 +2507,90 @@ impl Hybrid {
                         }
                     }
 
-                    launch!(
-                        self,
-                        moe_kernel,
-                        matvec_grid(
-                            self.matmul,
-                            moe.down_exps.kind,
-                            moe.down_exps.rows,
-                            k_used as u32,
-                            moe.down_exps.width
-                        ),
-                        &moe.down_exps.bytes,
-                        &moe.down_exps.kind,
-                        &self.work.moe_acts,
-                        &mut self.work.moe_downs,
-                        &moe.down_exps.width,
-                        &moe.down_exps.rows,
-                        &self.work.selected_ids,
-                        &1i32,
-                        &1i32
-                    );
+                    if use_q8 && tensor_uses_q8(&moe.down_exps) {
+                        let act_elems = k_used_i * n_ff_exp_i;
+                        launch!(
+                            self,
+                            "quantize_dp4a_q8_1",
+                            vector(act_elems),
+                            &self.work.moe_acts,
+                            &mut self.work.act_q8,
+                            &act_elems,
+                            &mut self.work.q8_status
+                        );
+                        launch!(
+                            self,
+                            "matvec_q8_1_rows",
+                            q8_1_matvec_grid(
+                                moe.down_exps.kind,
+                                moe.down_exps.rows,
+                                k_used as u32,
+                                moe.down_exps.width
+                            ),
+                            &moe.down_exps.bytes,
+                            &moe.down_exps.kind,
+                            &self.work.moe_acts,
+                            &self.work.act_q8,
+                            &mut self.work.moe_downs,
+                            &moe.down_exps.width,
+                            &moe.down_exps.rows,
+                            &self.work.selected_ids,
+                            &1i32,
+                            &1i32
+                        );
+                    } else {
+                        launch!(
+                            self,
+                            moe_kernel,
+                            matvec_grid(
+                                self.matmul,
+                                moe.down_exps.kind,
+                                moe.down_exps.rows,
+                                k_used as u32,
+                                moe.down_exps.width
+                            ),
+                            &moe.down_exps.bytes,
+                            &moe.down_exps.kind,
+                            &self.work.moe_acts,
+                            &mut self.work.moe_downs,
+                            &moe.down_exps.width,
+                            &moe.down_exps.rows,
+                            &self.work.selected_ids,
+                            &1i32,
+                            &1i32
+                        );
+                    }
 
                     if let Some(sh) = &moe.shared {
-                        if self.fast_profile
+                        if use_q8
+                            && sh.gate.width == sh.up.width
+                            && sh.gate.rows == sh.up.rows
+                            && packed_decode_kind_ok(sh.gate.kind, sh.gate.width)
+                            && packed_decode_kind_ok(sh.up.kind, sh.up.width)
+                            && (tensor_uses_q8(&sh.gate) || tensor_uses_q8(&sh.up))
+                        {
+                            launch!(
+                                self,
+                                "matvec_gate_up_q8_1_rows",
+                                q8_1_matvec_grid(sh.gate.kind, sh.gate.rows, 1, sh.gate.width),
+                                &sh.gate.bytes,
+                                &sh.gate.kind,
+                                &sh.up.bytes,
+                                &sh.up.kind,
+                                &self.work.normalized,
+                                &self.work.norm_q8,
+                                &mut self.work.gate,
+                                &sh.gate.width,
+                                &sh.gate.rows,
+                                &self.work.ids,
+                                &0i32
+                            );
+                        } else if self.fast_profile
                             && sh.gate.kind == sh.up.kind
                             && sh.gate.width == sh.up.width
                             && sh.gate.rows == sh.up.rows
                             && sh.gate.width % 256 == 0
-                            && matches!(sh.gate.kind, 8 | 12 | 13 | 14 | 42)
+                            && matches!(sh.gate.kind, 8 | 12 | 13 | 14 | 30 | 42)
                         {
                             launch!(
                                 self,
@@ -1786,8 +2614,8 @@ impl Hybrid {
                                 &0i32
                             );
                         } else {
-                            project_vec!(self, &sh.gate, normalized, gate);
-                            project_vec!(self, &sh.up, normalized, up);
+                            project_vec_q8!(self, use_q8, &sh.gate, normalized, norm_q8, gate);
+                            project_vec_q8!(self, use_q8, &sh.up, normalized, norm_q8, up);
                             let sh_rows = sh.gate.rows;
                             launch!(
                                 self,
@@ -1798,8 +2626,22 @@ impl Hybrid {
                                 &sh_rows
                             );
                         }
-                        project_vec!(self, &sh.down, gate, shexp_out);
-                        project_vec!(self, &sh.gate_inp, normalized, shexp_gate);
+                        if use_q8 && tensor_uses_q8(&sh.down) {
+                            let sh_w = sh.down.width;
+                            launch!(
+                                self,
+                                "quantize_dp4a_q8_1",
+                                vector(sh_w),
+                                &self.work.gate,
+                                &mut self.work.act_q8,
+                                &sh_w,
+                                &mut self.work.q8_status
+                            );
+                            project_vec_q8!(self, true, &sh.down, gate, act_q8, shexp_out);
+                        } else {
+                            project_vec!(self, &sh.down, gate, shexp_out);
+                        }
+                        project_vec_q8!(self, use_q8, &sh.gate_inp, normalized, norm_q8, shexp_gate);
                         launch!(
                             self,
                             "qwen35_moe_combine_shexp",
@@ -1831,31 +2673,59 @@ impl Hybrid {
                 }
             }
 
-            let next_norm_bytes = if idx + 1 < n_layers {
-                &self.layers[idx + 1].input_norm.bytes
+            if use_q8 {
+                let (next_rot, next_norm_q8, next_rot_f32, next_norm_bytes) = if idx + 1 < n_layers
+                {
+                    let (r, nq, rf) = self.layers[idx + 1].attn_entry_flags();
+                    (r, nq, rf, &self.layers[idx + 1].input_norm.bytes)
+                } else {
+                    let out_rot = self.hadamard.as_ref().is_some_and(|h| h.output_rot);
+                    let head = self.output.as_ref().unwrap_or(&self.embedding);
+                    let h_q8 = tensor_uses_q8(head);
+                    (out_rot, !out_rot && h_q8, out_rot && !h_q8, &self.output_norm.bytes)
+                };
+                residual_norm_entry_q8!(
+                    self,
+                    next_norm_bytes,
+                    p.width,
+                    1,
+                    next_rot,
+                    next_norm_q8,
+                    next_rot_f32
+                );
             } else {
-                &self.output_norm.bytes
-            };
-            launch!(
-                self,
-                "qwen35_residual_norm",
-                (1, 1, 1),
-                &mut self.work.x,
-                &self.work.projected,
-                next_norm_bytes,
-                &mut self.work.normalized,
-                &w,
-                &self.epsilon
-            );
+                let next_norm_bytes = if idx + 1 < n_layers {
+                    &self.layers[idx + 1].input_norm.bytes
+                } else {
+                    &self.output_norm.bytes
+                };
+                launch!(
+                    self,
+                    "qwen35_residual_norm",
+                    (1, 1, 1),
+                    &mut self.work.x,
+                    &self.work.projected,
+                    next_norm_bytes,
+                    &mut self.work.normalized,
+                    &w,
+                    &self.epsilon
+                );
+            }
         }
 
         let out_rot = self.hadamard.as_ref().is_some_and(|h| h.output_rot);
-        if out_rot {
+        let head = self.output.as_ref().unwrap_or(&self.embedding);
+        if use_q8 {
+            if out_rot {
+                project_vec_q8!(self, true, head, hadamard, act_q8, logits);
+            } else {
+                project_vec_q8!(self, true, head, normalized, norm_q8, logits);
+            }
+        } else if out_rot {
             hadamard_fwd!(self, normalized, p.width, 1, (0, 0, 0));
             let head = self.output.as_ref().unwrap_or(&self.embedding);
             project_vec!(self, head, hadamard, logits);
         } else {
-            let head = self.output.as_ref().unwrap_or(&self.embedding);
             project_vec!(self, head, normalized, logits);
         }
         Ok(())
@@ -1929,16 +2799,32 @@ impl Hybrid {
                 &w
             );
         }
-        launch!(
-            self,
-            "normalize",
-            (n as u32, 1, 1),
-            &self.work.x,
-            &self.layers[0].input_norm.bytes,
-            &mut self.work.normalized,
-            &w,
-            &self.epsilon
-        );
+        let use_q8_tile8 =
+            self.matmul == CudaMatmul::Int8Fast && p.width.is_multiple_of(32) && n_u <= 64;
+        if use_q8_tile8 {
+            let (any_rot, need_norm_q8, need_rot_f32) = self.layers[0].attn_entry_flags();
+            norm_entry_q8!(
+                self,
+                &self.work.x,
+                &self.layers[0].input_norm.bytes,
+                p.width,
+                n_u,
+                any_rot,
+                need_norm_q8,
+                need_rot_f32
+            );
+        } else {
+            launch!(
+                self,
+                "normalize",
+                (n as u32, 1, 1),
+                &self.work.x,
+                &self.layers[0].input_norm.bytes,
+                &mut self.work.normalized,
+                &w,
+                &self.epsilon
+            );
+        }
 
         let n_layers = self.layers.len();
         for idx in 0..n_layers {
@@ -1962,7 +2848,7 @@ impl Hybrid {
                     *output_rot,
                 ),
             };
-            if any_dense_rot || any_delta_rot {
+            if !use_q8_tile8 && (any_dense_rot || any_delta_rot) {
                 hadamard_fwd!(self, normalized, p.width, n_u, (0, 0, 0));
             }
 
@@ -1986,19 +2872,19 @@ impl Hybrid {
                     let v_rot = *v_rot;
                     let output_rot = *output_rot;
                     if qg_rot {
-                        project_batch!(self, qg, hadamard, qkv, n);
+                        project_batch_q8!(self, use_q8_tile8, qg, hadamard, act_q8, qkv, n);
                     } else {
-                        project_batch!(self, qg, normalized, qkv, n);
+                        project_batch_q8!(self, use_q8_tile8, qg, normalized, norm_q8, qkv, n);
                     }
                     if k_rot {
-                        project_batch!(self, k, hadamard, k, n);
+                        project_batch_q8!(self, use_q8_tile8, k, hadamard, act_q8, k, n);
                     } else {
-                        project_batch!(self, k, normalized, k, n);
+                        project_batch_q8!(self, use_q8_tile8, k, normalized, norm_q8, k, n);
                     }
                     if v_rot {
-                        project_batch!(self, v, hadamard, v, n);
+                        project_batch_q8!(self, use_q8_tile8, v, hadamard, act_q8, v, n);
                     } else {
-                        project_batch!(self, v, normalized, v, n);
+                        project_batch_q8!(self, use_q8_tile8, v, normalized, norm_q8, v, n);
                     }
                     let prep_items = (p.heads + p.kv_heads) as u32;
                     launch!(
@@ -2054,24 +2940,63 @@ impl Hybrid {
                             &causal_i
                         );
                     }
-                    launch!(
-                        self,
-                        "qwen35_gate_gqa",
-                        (vector(d_attn).0, n as u32, 1),
-                        &mut self.work.attended,
-                        &self.work.attention_gate,
-                        &d_attn,
-                        &0i32
-                    );
+                    let d_attn_u = p.heads * p.head_dim;
                     if output_rot {
                         drop((keys, values));
-                        hadamard_fwd!(self, attended, p.heads * p.head_dim, n_u, (0, 0, 0));
                         let out_t = match &self.layers[idx].attention {
                             DeviceAttention::Dense { output, .. } => output,
                             _ => unreachable!(),
                         };
-                        project_batch!(self, out_t, hadamard, projected, n);
+                        if use_q8_tile8 && tensor_uses_q8(out_t) && can_hdmd_q8!(self, d_attn_u) {
+                            hadamard_q8!(
+                                self,
+                                attended,
+                                attention_gate,
+                                true,
+                                d_attn_u,
+                                n_u,
+                                (0, 0, 0),
+                                false
+                            );
+                            project_batch_q8!(self, true, out_t, hadamard, act_q8, projected, n);
+                        } else {
+                            launch!(
+                                self,
+                                "qwen35_gate_gqa",
+                                (vector(d_attn).0, n as u32, 1),
+                                &mut self.work.attended,
+                                &self.work.attention_gate,
+                                &d_attn,
+                                &0i32
+                            );
+                            hadamard_fwd!(self, attended, d_attn_u, n_u, (0, 0, 0));
+                            project_batch!(self, out_t, hadamard, projected, n);
+                        }
+                    } else if use_q8_tile8
+                        && tensor_uses_q8(output)
+                        && d_attn_u.is_multiple_of(32)
+                    {
+                        launch!(
+                            self,
+                            "qwen35_gate_quantize_q8_1",
+                            (vector(d_attn).0, n as u32, 1),
+                            &mut self.work.attended,
+                            &self.work.attention_gate,
+                            &mut self.work.act_q8,
+                            &d_attn,
+                            &0i32
+                        );
+                        project_batch_q8!(self, true, output, attended, act_q8, projected, n);
                     } else {
+                        launch!(
+                            self,
+                            "qwen35_gate_gqa",
+                            (vector(d_attn).0, n as u32, 1),
+                            &mut self.work.attended,
+                            &self.work.attention_gate,
+                            &d_attn,
+                            &0i32
+                        );
                         project_batch!(self, output, attended, projected, n);
                     }
                 }
@@ -2098,14 +3023,30 @@ impl Hybrid {
                     let alpha_rot = *alpha_rot;
                     let beta_rot = *beta_rot;
                     if qkv_rot {
-                        project_batch!(self, qkv, hadamard, qkv, n);
+                        project_batch_q8!(self, use_q8_tile8, qkv, hadamard, act_q8, qkv, n);
                     } else {
-                        project_batch!(self, qkv, normalized, qkv, n);
+                        project_batch_q8!(self, use_q8_tile8, qkv, normalized, norm_q8, qkv, n);
                     }
                     if z_rot {
-                        project_batch!(self, z, hadamard, attention_gate, n);
+                        project_batch_q8!(
+                            self,
+                            use_q8_tile8,
+                            z,
+                            hadamard,
+                            act_q8,
+                            attention_gate,
+                            n
+                        );
                     } else {
-                        project_batch!(self, z, normalized, attention_gate, n);
+                        project_batch_q8!(
+                            self,
+                            use_q8_tile8,
+                            z,
+                            normalized,
+                            norm_q8,
+                            attention_gate,
+                            n
+                        );
                     }
                     let log_mode = i32::from(use_wy);
                     if (use_wy || self.fast_profile)
@@ -2133,14 +3074,38 @@ impl Hybrid {
                         );
                     } else {
                         if alpha_rot {
-                            project_batch!(self, alpha, hadamard, alpha, n);
+                            project_batch_q8!(
+                                self,
+                                use_q8_tile8,
+                                alpha,
+                                hadamard,
+                                act_q8,
+                                alpha,
+                                n
+                            );
                         } else {
-                            project_batch!(self, alpha, normalized, alpha, n);
+                            project_batch_q8!(
+                                self,
+                                use_q8_tile8,
+                                alpha,
+                                normalized,
+                                norm_q8,
+                                alpha,
+                                n
+                            );
                         }
                         if beta_rot {
-                            project_batch!(self, beta, hadamard, beta, n);
+                            project_batch_q8!(self, use_q8_tile8, beta, hadamard, act_q8, beta, n);
                         } else {
-                            project_batch!(self, beta, normalized, beta, n);
+                            project_batch_q8!(
+                                self,
+                                use_q8_tile8,
+                                beta,
+                                normalized,
+                                norm_q8,
+                                beta,
+                                n
+                            );
                         }
                         let gate_threads = p.v_heads.min(256) as u32;
                         launch!(
@@ -2258,19 +3223,35 @@ impl Hybrid {
                             &n
                         );
                     }
-                    let norm_threads = p.state_dim.min(256) as u32;
-                    launch!(
-                        self,
-                        "qwen35_delta_norm_gate_gqa",
-                        ((p.v_heads * n_u) as u32, 1, 1); norm_threads,
-                        &mut self.work.attended,
-                        &norm.bytes,
-                        &self.work.attention_gate,
-                        &state_dim,
-                        &self.epsilon
-                    );
                     if !ssm_out_rot {
-                        project_batch!(self, output, attended, projected, n);
+                        let norm_threads = p.state_dim.min(256) as u32;
+                        if use_q8_tile8 && tensor_uses_q8(output) && p.state_dim.is_multiple_of(32)
+                        {
+                            launch!(
+                                self,
+                                "qwen35_delta_norm_gate_q8_1",
+                                ((p.v_heads * n_u) as u32, 1, 1); norm_threads,
+                                &mut self.work.attended,
+                                &norm.bytes,
+                                &self.work.attention_gate,
+                                &mut self.work.act_q8,
+                                &state_dim,
+                                &self.epsilon
+                            );
+                            project_batch_q8!(self, true, output, attended, act_q8, projected, n);
+                        } else {
+                            launch!(
+                                self,
+                                "qwen35_delta_norm_gate_gqa",
+                                ((p.v_heads * n_u) as u32, 1, 1); norm_threads,
+                                &mut self.work.attended,
+                                &norm.bytes,
+                                &self.work.attention_gate,
+                                &state_dim,
+                                &self.epsilon
+                            );
+                            project_batch!(self, output, attended, projected, n);
+                        }
                     }
                 }
             }
@@ -2285,25 +3266,98 @@ impl Hybrid {
                 } else {
                     (0, 0, 0)
                 };
-                hadamard_fwd!(self, attended, p.inner, n_u, perm);
-                let out_t = match &self.layers[idx].attention {
-                    DeviceAttention::Delta { output, .. } => output,
+                let (norm_t, out_t) = match &self.layers[idx].attention {
+                    DeviceAttention::Delta { norm, output, .. } => (norm, output),
                     _ => unreachable!(),
                 };
-                project_batch!(self, out_t, hadamard, projected, n);
+                let can_fuse_delta_out = use_q8_tile8
+                    && tensor_uses_q8(out_t)
+                    && perm.2 <= 1
+                    && p.state_dim.is_multiple_of(32)
+                    && self.hadamard.as_ref().is_some_and(|h| {
+                        let bs = h.block_size as usize;
+                        bs >= p.state_dim
+                            && bs <= 4096
+                            && bs.is_multiple_of(p.state_dim)
+                            && p.inner.is_multiple_of(bs)
+                    });
+                if can_fuse_delta_out {
+                    let hdmd = self.hadamard.as_ref().unwrap();
+                    let (signs_buf, has_signs) = hdmd.signs_arg(p.inner);
+                    let inner_i = p.inner as i32;
+                    launch!(
+                        self,
+                        "qwen35_delta_norm_gate_hadamard_q8_1",
+                        ((p.inner as u32) / (hdmd.block_size as u32), n as u32, 1),
+                        &self.work.attended,
+                        &norm_t.bytes,
+                        &self.work.attention_gate,
+                        &mut self.work.hadamard,
+                        &0i32,
+                        &mut self.work.act_q8,
+                        signs_buf,
+                        &inner_i,
+                        &state_dim,
+                        &has_signs,
+                        &hdmd.block_size,
+                        &self.epsilon
+                    );
+                    project_batch_q8!(self, true, out_t, hadamard, act_q8, projected, n);
+                } else {
+                    let norm_threads = p.state_dim.min(256) as u32;
+                    launch!(
+                        self,
+                        "qwen35_delta_norm_gate_gqa",
+                        ((p.v_heads * n_u) as u32, 1, 1); norm_threads,
+                        &mut self.work.attended,
+                        &norm_t.bytes,
+                        &self.work.attention_gate,
+                        &state_dim,
+                        &self.epsilon
+                    );
+                    if use_q8_tile8 && tensor_uses_q8(out_t) && can_hdmd_q8!(self, p.inner) {
+                        hadamard_q8!(
+                            self,
+                            attended,
+                            dummy_f32,
+                            false,
+                            p.inner,
+                            n_u,
+                            perm,
+                            false
+                        );
+                        project_batch_q8!(self, true, out_t, hadamard, act_q8, projected, n);
+                    } else {
+                        hadamard_fwd!(self, attended, p.inner, n_u, perm);
+                        project_batch!(self, out_t, hadamard, projected, n);
+                    }
+                }
             }
 
-            launch!(
-                self,
-                "qwen35_residual_norm",
-                (n as u32, 1, 1),
-                &mut self.work.x,
-                &self.work.projected,
-                &self.layers[idx].ffn_norm.bytes,
-                &mut self.work.normalized,
-                &w,
-                &self.epsilon
-            );
+            if use_q8_tile8 {
+                let (ffn_rot, ffn_norm_q8, ffn_rot_f32) = self.layers[idx].ffn_entry_flags();
+                residual_norm_entry_q8!(
+                    self,
+                    &self.layers[idx].ffn_norm.bytes,
+                    p.width,
+                    n_u,
+                    ffn_rot,
+                    ffn_norm_q8,
+                    ffn_rot_f32
+                );
+            } else {
+                launch!(
+                    self,
+                    "qwen35_residual_norm",
+                    (n as u32, 1, 1),
+                    &mut self.work.x,
+                    &self.work.projected,
+                    &self.layers[idx].ffn_norm.bytes,
+                    &mut self.work.normalized,
+                    &w,
+                    &self.epsilon
+                );
+            }
 
             match &self.layers[idx].ffn {
                 DeviceFfn::Dense {
@@ -2317,31 +3371,108 @@ impl Hybrid {
                     let gate_rot = *gate_rot;
                     let up_rot = *up_rot;
                     let down_rot = *down_rot;
-                    if gate_rot || up_rot {
+                    if !use_q8_tile8 && (gate_rot || up_rot) {
                         hadamard_fwd!(self, normalized, p.width, n_u, (0, 0, 0));
                     }
-                    if gate_rot {
-                        project_batch!(self, gate_t, hadamard, gate, n);
+                    if use_q8_tile8
+                        && gate_rot == up_rot
+                        && gate_t.kind == up_t.kind
+                        && gate_t.width == up_t.width
+                        && gate_t.rows == up_t.rows
+                        && tensor_uses_q8(gate_t)
+                    {
+                        let x_q8 = if gate_rot {
+                            &self.work.act_q8
+                        } else {
+                            &self.work.norm_q8
+                        };
+                        launch!(
+                            self,
+                            "qwen35_gate_up_q8_1_tile8",
+                            ((gate_t.rows as u32).div_ceil(8), (n as u32).div_ceil(8), 1),
+                            &gate_t.bytes,
+                            &up_t.bytes,
+                            &gate_t.kind,
+                            x_q8,
+                            &mut self.work.gate,
+                            &gate_t.width,
+                            &gate_t.rows,
+                            &n
+                        );
                     } else {
-                        project_batch!(self, gate_t, normalized, gate, n);
+                        if gate_rot {
+                            project_batch_q8!(
+                                self,
+                                use_q8_tile8,
+                                gate_t,
+                                hadamard,
+                                act_q8,
+                                gate,
+                                n
+                            );
+                        } else {
+                            project_batch_q8!(
+                                self,
+                                use_q8_tile8,
+                                gate_t,
+                                normalized,
+                                norm_q8,
+                                gate,
+                                n
+                            );
+                        }
+                        if up_rot {
+                            project_batch_q8!(self, use_q8_tile8, up_t, hadamard, act_q8, up, n);
+                        } else {
+                            project_batch_q8!(
+                                self,
+                                use_q8_tile8,
+                                up_t,
+                                normalized,
+                                norm_q8,
+                                up,
+                                n
+                            );
+                        }
+                        let hidden_elements = n * gate_t.rows;
+                        launch!(
+                            self,
+                            "swiglu",
+                            vector(hidden_elements),
+                            &mut self.work.gate,
+                            &self.work.up,
+                            &hidden_elements
+                        );
                     }
-                    if up_rot {
-                        project_batch!(self, up_t, hadamard, up, n);
-                    } else {
-                        project_batch!(self, up_t, normalized, up, n);
-                    }
-                    let hidden_elements = n * gate_t.rows;
-                    launch!(
-                        self,
-                        "swiglu",
-                        vector(hidden_elements),
-                        &mut self.work.gate,
-                        &self.work.up,
-                        &hidden_elements
-                    );
                     if down_rot {
-                        hadamard_fwd!(self, gate, p.hidden, n_u, (0, 0, 0));
-                        project_batch!(self, down_t, hadamard, projected, n);
+                        if use_q8_tile8 && tensor_uses_q8(down_t) && can_hdmd_q8!(self, p.hidden) {
+                            hadamard_q8!(
+                                self,
+                                gate,
+                                dummy_f32,
+                                false,
+                                p.hidden,
+                                n_u,
+                                (0, 0, 0),
+                                false
+                            );
+                            project_batch_q8!(self, true, down_t, hadamard, act_q8, projected, n);
+                        } else {
+                            hadamard_fwd!(self, gate, p.hidden, n_u, (0, 0, 0));
+                            project_batch!(self, down_t, hadamard, projected, n);
+                        }
+                    } else if use_q8_tile8 && tensor_uses_q8(down_t) {
+                        let total_hid = n * down_t.width;
+                        launch!(
+                            self,
+                            "quantize_dp4a_q8_1",
+                            vector(total_hid),
+                            &self.work.gate,
+                            &mut self.work.act_q8,
+                            &total_hid,
+                            &mut self.work.q8_status
+                        );
+                        project_batch_q8!(self, true, down_t, gate, act_q8, projected, n);
                     } else {
                         project_batch!(self, down_t, gate, projected, n);
                     }
@@ -2568,17 +3699,31 @@ impl Hybrid {
             }
 
             if idx + 1 < n_layers {
-                launch!(
-                    self,
-                    "qwen35_residual_norm",
-                    (n as u32, 1, 1),
-                    &mut self.work.x,
-                    &self.work.projected,
-                    &self.layers[idx + 1].input_norm.bytes,
-                    &mut self.work.normalized,
-                    &w,
-                    &self.epsilon
-                );
+                if use_q8_tile8 {
+                    let (next_rot, next_norm_q8, next_rot_f32) =
+                        self.layers[idx + 1].attn_entry_flags();
+                    residual_norm_entry_q8!(
+                        self,
+                        &self.layers[idx + 1].input_norm.bytes,
+                        p.width,
+                        n_u,
+                        next_rot,
+                        next_norm_q8,
+                        next_rot_f32
+                    );
+                } else {
+                    launch!(
+                        self,
+                        "qwen35_residual_norm",
+                        (n as u32, 1, 1),
+                        &mut self.work.x,
+                        &self.work.projected,
+                        &self.layers[idx + 1].input_norm.bytes,
+                        &mut self.work.normalized,
+                        &w,
+                        &self.epsilon
+                    );
+                }
             } else {
                 let elements = n * w;
                 launch!(
@@ -2602,6 +3747,7 @@ impl Hybrid {
             .unwrap_or(tokens.len() - 1);
         let w = self.params.width as i32;
         let w_u = self.params.width;
+        let use_q8 = self.matmul == CudaMatmul::Int8Fast && w_u.is_multiple_of(32);
         let mut offset = 0usize;
         let mut last_chunk_len = 0usize;
         let mut saved_earlier_readout = false;
@@ -2645,36 +3791,88 @@ impl Hybrid {
                 .memcpy_dtod(&self.work.readout_saved, dst)
                 .map_err(failure)?;
             let out_rot = self.hadamard.as_ref().is_some_and(|h| h.output_rot);
-            if out_rot {
+            let head = self.output.as_ref().unwrap_or(&self.embedding);
+            if use_q8 && tensor_uses_q8(head) {
+                if out_rot {
+                    if can_hdmd_q8!(self, w_u) {
+                        hadamard_q8!(self, normalized, dummy_f32, false, w_u, 1, (0, 0, 0), false);
+                    } else {
+                        hadamard_fwd!(self, normalized, w_u, 1, (0, 0, 0));
+                        launch!(
+                            self,
+                            "quantize_dp4a_q8_1",
+                            ((w as u32).div_ceil(256), 1, 1),
+                            &self.work.hadamard,
+                            &mut self.work.act_q8,
+                            &w,
+                            &mut self.work.q8_status
+                        );
+                    }
+                    let head = self.output.as_ref().unwrap_or(&self.embedding);
+                    project_vec_q8!(self, true, head, hadamard, act_q8, logits);
+                } else {
+                    launch!(
+                        self,
+                        "quantize_dp4a_q8_1",
+                        ((w as u32).div_ceil(256), 1, 1),
+                        &self.work.normalized,
+                        &mut self.work.norm_q8,
+                        &w,
+                        &mut self.work.q8_status
+                    );
+                    project_vec_q8!(self, true, head, normalized, norm_q8, logits);
+                }
+            } else if out_rot {
                 hadamard_fwd!(self, normalized, w_u, 1, (0, 0, 0));
                 let head = self.output.as_ref().unwrap_or(&self.embedding);
                 project_vec!(self, head, hadamard, logits);
             } else {
-                let head = self.output.as_ref().unwrap_or(&self.embedding);
                 project_vec!(self, head, normalized, logits);
             }
         } else if last_chunk_len > 1 {
             let last_chunk_start = tokens.len() - last_chunk_len;
             let last = target_idx - last_chunk_start;
-            let row = self.work.x.slice(last * w_u..(last + 1) * w_u);
-            launch!(
-                self,
-                "normalize",
-                (1, 1, 1),
-                &row,
-                &self.output_norm.bytes,
-                &mut self.work.normalized,
-                &w,
-                &self.epsilon
-            );
             let out_rot = self.hadamard.as_ref().is_some_and(|h| h.output_rot);
-            if out_rot {
-                hadamard_fwd!(self, normalized, w_u, 1, (0, 0, 0));
+            let head = self.output.as_ref().unwrap_or(&self.embedding);
+            let h_q8 = tensor_uses_q8(head);
+            if use_q8 {
+                let row = self.work.x.slice(last * w_u..(last + 1) * w_u);
+                norm_entry_q8!(
+                    self,
+                    &row,
+                    &self.output_norm.bytes,
+                    w_u,
+                    1,
+                    out_rot,
+                    !out_rot && h_q8,
+                    out_rot && !h_q8
+                );
                 let head = self.output.as_ref().unwrap_or(&self.embedding);
-                project_vec!(self, head, hadamard, logits);
+                if out_rot {
+                    project_vec_q8!(self, true, head, hadamard, act_q8, logits);
+                } else {
+                    project_vec_q8!(self, true, head, normalized, norm_q8, logits);
+                }
             } else {
-                let head = self.output.as_ref().unwrap_or(&self.embedding);
-                project_vec!(self, head, normalized, logits);
+                let row = self.work.x.slice(last * w_u..(last + 1) * w_u);
+                launch!(
+                    self,
+                    "normalize",
+                    (1, 1, 1),
+                    &row,
+                    &self.output_norm.bytes,
+                    &mut self.work.normalized,
+                    &w,
+                    &self.epsilon
+                );
+                if out_rot {
+                    hadamard_fwd!(self, normalized, w_u, 1, (0, 0, 0));
+                    let head = self.output.as_ref().unwrap_or(&self.embedding);
+                    project_vec!(self, head, hadamard, logits);
+                } else {
+                    let head = self.output.as_ref().unwrap_or(&self.embedding);
+                    project_vec!(self, head, normalized, logits);
+                }
             }
         }
         Ok(())

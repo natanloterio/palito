@@ -2764,54 +2764,119 @@ extern "C" __global__ void qwen35_delta_step(const float *qkv, const float *deca
         }
     }
 
-    // Qwen3.5 MoE softmax router: computes full softmax over `n_expert`, deterministic top-k
-    // (ties broken toward smaller expert ID), normalizes selected weights by max(sum, 6.103515625e-5),
-    // and multiplies by `w_scale`.
+    // Qwen3.5 MoE softmax router: 32-lane warp-parallel register-shuffle top-k.
+    // Computes expf() once per expert across all 32 lanes, preserves deterministic tie-breaking
+    // toward smaller expert ID, normalizes by max(sum, 6.103515625e-5), and scales by `w_scale`.
     // Grid: (tokens, 1, 1), Block: 32
     extern "C" __global__ void __launch_bounds__(32)
     qwen35_moe_router_topk_softmax(const float *logits, int *selected_ids, float *selected_weights,
                                    int n_expert, int k_used, float w_scale) {
-        if (threadIdx.x != 0) return;
+        int lane = threadIdx.x & 31;
         const float *row = logits + (u64)blockIdx.x * n_expert;
         int *out_ids = selected_ids + (u64)blockIdx.x * k_used;
         float *out_w = selected_weights + (u64)blockIdx.x * k_used;
 
-        float max_l = -1e38f;
-        for (int e = 0; e < n_expert; ++e) {
-            if (row[e] > max_l) max_l = row[e];
+        const float neg_inf = -__int_as_float(0x7f800000);
+        float probs[16];
+        int n_local = 0;
+        float max_l = neg_inf;
+        for (int e = lane; e < n_expert; e += 32) {
+            float v = __ldg(row + e);
+            if (n_local < 16) probs[n_local] = v;
+            if (v > max_l) max_l = v;
+            ++n_local;
         }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            max_l = fmaxf(max_l, __shfl_xor_sync(0xffffffffu, max_l, off));
+        }
+
         float sum_all = 0.0f;
-        for (int e = 0; e < n_expert; ++e) {
-            sum_all += expf(row[e] - max_l);
+        if (n_expert <= 512) {
+            for (int j = 0; j < n_local; ++j) {
+                float p = expf(probs[j] - max_l);
+                probs[j] = p;
+                sum_all += p;
+            }
+        } else {
+            for (int e = lane; e < n_expert; e += 32) {
+                sum_all += expf(__ldg(row + e) - max_l);
+            }
         }
+        sum_all = warp_sum(sum_all);
         float inv_all = 1.0f / sum_all;
 
-        float sum_sel = 0.0f;
-        for (int k = 0; k < k_used; ++k) {
-            int best_id = -1;
-            float best_p = -1.0f;
-            for (int e = 0; e < n_expert; ++e) {
-                bool seen = false;
-                for (int prev = 0; prev < k; ++prev) {
-                    if (out_ids[prev] == e) {
-                        seen = true;
-                        break;
+        if (n_expert <= 512) {
+            for (int j = 0; j < n_local; ++j) probs[j] *= inv_all;
+            unsigned int used_mask = 0u;
+            float sum_sel = 0.0f;
+            for (int k = 0; k < k_used; ++k) {
+                int b_id = -1;
+                float b_p = neg_inf;
+                for (int j = 0; j < n_local; ++j) {
+                    if (used_mask & (1u << j)) continue;
+                    float p = probs[j];
+                    int e = lane + (j << 5);
+                    if (b_id < 0 || p > b_p) {
+                        b_p = p;
+                        b_id = e;
                     }
                 }
-                if (seen) continue;
-                float p = expf(row[e] - max_l) * inv_all;
-                if (best_id < 0 || p > best_p) {
-                    best_p = p;
-                    best_id = e;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    float o_p = __shfl_xor_sync(0xffffffffu, b_p, off);
+                    int o_id = __shfl_xor_sync(0xffffffffu, b_id, off);
+                    if (o_id >= 0 && (b_id < 0 || o_p > b_p || (o_p == b_p && o_id < b_id))) {
+                        b_p = o_p;
+                        b_id = o_id;
+                    }
                 }
+                if ((b_id & 31) == lane) used_mask |= (1u << (b_id >> 5));
+                if (lane == 0) {
+                    out_ids[k] = b_id;
+                    out_w[k] = b_p;
+                }
+                sum_sel += b_p;
             }
-            out_ids[k] = best_id;
-            out_w[k] = best_p;
-            sum_sel += best_p;
+            float norm_scale = w_scale / fmaxf(sum_sel, 6.103515625e-5f);
+            for (int k = lane; k < k_used; k += 32) {
+                out_w[k] *= norm_scale;
+            }
+            return;
         }
 
-        float norm_scale = w_scale / fmaxf(sum_sel, 6.103515625e-5f);
+        // General fallback for n_expert > 512 (still 32-lane warp-parallel)
+        float sum_sel = 0.0f;
         for (int k = 0; k < k_used; ++k) {
+            int b_id = -1;
+            float b_p = neg_inf;
+            for (int e = lane; e < n_expert; e += 32) {
+                bool seen = false;
+                for (int prev = 0; prev < k; ++prev) {
+                    if (out_ids[prev] == e) { seen = true; break; }
+                }
+                if (seen) continue;
+                float p = expf(__ldg(row + e) - max_l) * inv_all;
+                if (b_id < 0 || p > b_p) { b_p = p; b_id = e; }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float o_p = __shfl_xor_sync(0xffffffffu, b_p, off);
+                int o_id = __shfl_xor_sync(0xffffffffu, b_id, off);
+                if (o_id >= 0 && (b_id < 0 || o_p > b_p || (o_p == b_p && o_id < b_id))) {
+                    b_p = o_p;
+                    b_id = o_id;
+                }
+            }
+            if (lane == 0) {
+                out_ids[k] = b_id;
+                out_w[k] = b_p;
+            }
+            __syncwarp();
+            sum_sel += b_p;
+        }
+        float norm_scale = w_scale / fmaxf(sum_sel, 6.103515625e-5f);
+        for (int k = lane; k < k_used; k += 32) {
             out_w[k] *= norm_scale;
         }
     }

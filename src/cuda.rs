@@ -337,6 +337,8 @@ struct Workspace {
     quest_pages: Option<CudaSlice<i32>>,
     /// Per-page GQA upper-bound scores `[kv_heads][1024]` for multi-CTA Quest scoring.
     quest_scores: Option<CudaSlice<f32>>,
+    /// 40-byte-per-32-element Q8_1 activation buffer for Int8Fast dp4a Q8_0/Q2_0 decode.
+    decode_q8: Option<CudaSlice<u8>>,
 }
 
 const QUEST_PAGE_TOKENS: u32 = 64;
@@ -400,6 +402,24 @@ fn residual_workspace_bytes(spec: &Spec, matmul: CudaMatmul) -> Result<u64> {
         .checked_mul(components)
         .and_then(|n| n.checked_add(count / 32 * components * 8))
         .ok_or_else(|| invalid("residual INT8 workspace byte overflow"))
+}
+
+fn decode_q8_bytes(spec: &Spec, matmul: CudaMatmul) -> Result<u64> {
+    if matmul != CudaMatmul::Int8Fast {
+        return Ok(0);
+    }
+    let attn_elems = spec
+        .heads
+        .checked_mul(spec.dim)
+        .ok_or_else(|| invalid("decode Q8 workspace overflow"))?;
+    let ffn_elems = spec
+        .used
+        .checked_mul(spec.hidden)
+        .ok_or_else(|| invalid("decode Q8 workspace overflow"))?;
+    let max_elems = spec.width.max(attn_elems).max(ffn_elems).max(32);
+    (max_elems.div_ceil(32) as u64)
+        .checked_mul(40)
+        .ok_or_else(|| invalid("decode Q8 workspace byte overflow"))
 }
 
 /// Largest prefill batch the CUDA workspaces are sized for. Above 512 tokens only
@@ -734,6 +754,10 @@ impl Workspace {
                     Some(stream.alloc_zeros(spec.kv_heads * 1024).map_err(failure)?)
                 }
                 _ => None,
+            },
+            decode_q8: match decode_q8_bytes(spec, matmul)? {
+                0 => None,
+                bytes => Some(stream.alloc_zeros(bytes as usize).map_err(failure)?),
             },
         })
     }
@@ -1157,6 +1181,56 @@ fn matvec_grid(
     ((rows * warps).div_ceil(8), selections, 1)
 }
 
+pub(in crate::cuda) fn q8_1_warps_per_row(
+    kind: i32,
+    rows: u32,
+    selections: u32,
+    width: u32,
+) -> u32 {
+    if matches!(kind, 8 | 42) {
+        let blocks = (width / 256).max(1);
+        let mut warps = 1u32;
+        while warps < 8 && warps * 2 <= blocks && rows * selections * warps < 4096 {
+            warps *= 2;
+        }
+        while warps < 8 && warps < blocks && rows * selections * warps < 512 {
+            warps *= 2;
+        }
+        return warps;
+    }
+    matvec_warps_per_row(kind, rows, selections, width)
+}
+
+pub(in crate::cuda) fn q8_1_matvec_grid(
+    kind: i32,
+    rows: i32,
+    selections: u32,
+    width: i32,
+) -> (u32, u32, u32) {
+    let rows = rows as u32;
+    let warps = q8_1_warps_per_row(kind, rows, selections, width as u32);
+    ((rows * warps).div_ceil(8), selections, 1)
+}
+
+pub(in crate::cuda) fn packed_decode_kind_ok(kind: i32, width: i32) -> bool {
+    match kind {
+        8 => width % 32 == 0,
+        42 => width % 64 == 0,
+        30 => width % 8 == 0,
+        1 | 12 | 13 | 14 => width % 256 == 0,
+        _ => false,
+    }
+}
+
+pub(in crate::cuda) fn dp4a_q8_kind_ok(kind: i32, width: i32) -> bool {
+    (kind == 8 && width >= 256 && width % 32 == 0) || (kind == 42 && width % 64 == 0)
+}
+
+#[inline]
+fn dense_dp4a_q8_kind_ok(kind: i32, width: i32) -> bool {
+    kind == 42 && width % 64 == 0
+}
+
 /// Returns true when CUDA libraries and `device` can be initialized.
 pub fn is_available(device: usize) -> bool {
     cfg!(target_os = "linux")
@@ -1357,13 +1431,6 @@ impl CudaBackend {
         {
             return Err(invalid(
                 "Q4_0/Q4_1/Q5_1/Q2_K/Q3_K/IQ4_NL CUDA requires dense f32 matmul without a decode graph",
-            ));
-        }
-        if s.info.tensor_types.iter().any(|kind| kind == "BF16")
-            && (s.experts != 0 || options.decode_graph || options.matmul != CudaMatmul::F32)
-        {
-            return Err(invalid(
-                "BF16 CUDA requires dense f32 matmul without a decode graph",
             ));
         }
         if options.decode_graph
@@ -1700,6 +1767,14 @@ impl CudaBackend {
                 for name in [
                     "quantize32_q8",
                     "swiglu_quantize32_q8",
+                    "quantize_dp4a_q8_1",
+                    "matvec_q8_1_rows",
+                    "matvec_q8_1_lmhead",
+                    "matvec_qkv_q8_1_rows",
+                    "matvec_gate_up_q8_1_rows",
+                    "normalize_warp_q8_1",
+                    "residual_rmsnorm_q8_1",
+                    "combine_rmsnorm_q8_1",
                     "head_norm_rotary",
                     "prefill_matmul_tf32",
                     "mmq_splitk_reduce",
@@ -2350,6 +2425,9 @@ impl CudaBackend {
         // Set when the previous layer's fused combine already wrote this layer's
         // attention RMSNorm into work.normalized.
         let mut attention_normalized = false;
+        let mut norm_q8_ready = false;
+        let use_q8_decode =
+            self.matmul == CudaMatmul::Int8Fast && self.work.decode_q8.is_some();
         for (index, l) in self.weights.layers.iter().enumerate() {
             if let Some(eagle) = &mut self.eagle3
                 && let Some(slot) = eagle.tap_layers.iter().position(|&tl| tl == index)
@@ -2365,13 +2443,34 @@ impl CudaBackend {
             let olmoe = s.info.architecture == "olmoe";
             if std::mem::take(&mut attention_normalized) {
             } else if olmo2 {
+                norm_q8_ready = false;
                 self.stream
                     .memcpy_dtod(
                         &self.work.x.slice(..s.width),
                         &mut self.work.normalized.slice_mut(..s.width),
                     )
                     .map_err(failure)?;
+            } else if use_q8_decode
+                && affine.is_none()
+                && w % 32 == 0
+                && let Some(norm_w) = l.norm.as_ref()
+            {
+                let q8_buf = self.work.decode_q8.as_mut().unwrap();
+                launch!(
+                    self,
+                    "normalize_warp_q8_1",
+                    (1, 1, 1); 1024,
+                    &self.work.x,
+                    &norm_w.bytes,
+                    &mut self.work.normalized,
+                    q8_buf,
+                    &w,
+                    &s.epsilon,
+                    &mut self.work.status
+                );
+                norm_q8_ready = true;
             } else {
+                norm_q8_ready = false;
                 transformer_norm!(
                     self,
                     &self.work.x,
@@ -2484,37 +2583,93 @@ impl CudaBackend {
             } else if self.matmul.f32_tiled()
                 && l.q.width == l.k.width
                 && l.k.width == l.v.width
-                && l.q.width % 256 == 0
-                && matches!(l.q.kind, 12 | 13 | 14)
-                && matches!(l.k.kind, 12 | 13 | 14)
-                && matches!(l.v.kind, 12 | 13 | 14)
+                && packed_decode_kind_ok(l.q.kind, l.q.width)
+                && packed_decode_kind_ok(l.k.kind, l.k.width)
+                && packed_decode_kind_ok(l.v.kind, l.v.width)
             {
-                launch!(
-                    self,
-                    "matvec_packed_qkv_rows",
-                    matvec_grid(
-                        self.matmul,
-                        l.q.kind,
-                        l.q.rows + l.k.rows + l.v.rows,
-                        1,
-                        l.q.width
-                    ),
-                    &l.q.bytes,
-                    &l.q.kind,
-                    &l.q.rows,
-                    &mut self.work.q,
-                    &l.k.bytes,
-                    &l.k.kind,
-                    &l.k.rows,
-                    &mut self.work.k,
-                    &l.v.bytes,
-                    &l.v.kind,
-                    &l.v.rows,
-                    &mut self.work.v,
-                    &self.work.normalized,
-                    &l.q.width
-                );
+                let qkv_wants_q8 = use_q8_decode
+                    && [&l.q, &l.k, &l.v]
+                        .iter()
+                        .any(|t| dense_dp4a_q8_kind_ok(t.kind, t.width));
+                if qkv_wants_q8 {
+                    if !norm_q8_ready {
+                        let q_in = l.q.width;
+                        let q8_buf = self.work.decode_q8.as_mut().unwrap();
+                        launch!(
+                            self,
+                            "quantize_dp4a_q8_1",
+                            vector(q_in),
+                            &self.work.normalized,
+                            q8_buf,
+                            &q_in,
+                            &mut self.work.status
+                        );
+                    }
+                    let q8_buf = self.work.decode_q8.as_ref().unwrap();
+                    launch!(
+                        self,
+                        "matvec_qkv_q8_1_rows",
+                        q8_1_matvec_grid(l.q.kind, l.q.rows + l.k.rows + l.v.rows, 1, l.q.width),
+                        &l.q.bytes,
+                        &l.q.kind,
+                        &l.q.rows,
+                        &mut self.work.q,
+                        &l.k.bytes,
+                        &l.k.kind,
+                        &l.k.rows,
+                        &mut self.work.k,
+                        &l.v.bytes,
+                        &l.v.kind,
+                        &l.v.rows,
+                        &mut self.work.v,
+                        &self.work.normalized,
+                        q8_buf,
+                        &l.q.width
+                    );
+                } else {
+                    launch!(
+                        self,
+                        "matvec_packed_qkv_rows",
+                        matvec_grid(
+                            self.matmul,
+                            l.q.kind,
+                            l.q.rows + l.k.rows + l.v.rows,
+                            1,
+                            l.q.width
+                        ),
+                        &l.q.bytes,
+                        &l.q.kind,
+                        &l.q.rows,
+                        &mut self.work.q,
+                        &l.k.bytes,
+                        &l.k.kind,
+                        &l.k.rows,
+                        &mut self.work.k,
+                        &l.v.bytes,
+                        &l.v.kind,
+                        &l.v.rows,
+                        &mut self.work.v,
+                        &self.work.normalized,
+                        &l.q.width
+                    );
+                }
             } else {
+                let any_q8 = use_q8_decode
+                    && [&l.q, &l.k, &l.v]
+                        .iter()
+                        .any(|t| !t.is_qtip() && dense_dp4a_q8_kind_ok(t.kind, t.width));
+                if any_q8 && !norm_q8_ready {
+                    let q8_buf = self.work.decode_q8.as_mut().unwrap();
+                    launch!(
+                        self,
+                        "quantize_dp4a_q8_1",
+                        vector(w),
+                        &self.work.normalized,
+                        q8_buf,
+                        &w,
+                        &mut self.work.status
+                    );
+                }
                 for (tensor, output) in [
                     (&l.q, &mut self.work.q),
                     (&l.k, &mut self.work.k),
@@ -2524,20 +2679,39 @@ impl CudaBackend {
                         qtip_matvec!(self, tensor, &self.work.normalized, output);
                         continue;
                     }
-                    launch!(
-                        self,
-                        "matvec",
-                        matvec_grid(self.matmul, tensor.kind, tensor.rows, 1, tensor.width),
-                        &tensor.bytes,
-                        &tensor.kind,
-                        &self.work.normalized,
-                        output,
-                        &tensor.width,
-                        &tensor.rows,
-                        &self.work.ids,
-                        &0i32,
-                        &0i32
-                    );
+                    if use_q8_decode && dense_dp4a_q8_kind_ok(tensor.kind, tensor.width) {
+                        let q8_buf = self.work.decode_q8.as_ref().unwrap();
+                        launch!(
+                            self,
+                            "matvec_q8_1_rows",
+                            q8_1_matvec_grid(tensor.kind, tensor.rows, 1, tensor.width),
+                            &tensor.bytes,
+                            &tensor.kind,
+                            &self.work.normalized,
+                            q8_buf,
+                            output,
+                            &tensor.width,
+                            &tensor.rows,
+                            &self.work.ids,
+                            &0i32,
+                            &0i32
+                        );
+                    } else {
+                        launch!(
+                            self,
+                            "matvec",
+                            matvec_grid(self.matmul, tensor.kind, tensor.rows, 1, tensor.width),
+                            &tensor.bytes,
+                            &tensor.kind,
+                            &self.work.normalized,
+                            output,
+                            &tensor.width,
+                            &tensor.rows,
+                            &self.work.ids,
+                            &0i32,
+                            &0i32
+                        );
+                    }
                 }
             }
             if let Some(biases) = &l.qkv_bias {
@@ -3250,6 +3424,33 @@ impl CudaBackend {
                 );
             } else if t.is_qtip() {
                 qtip_matvec!(self, t, &self.work.attended, &mut self.work.projected);
+            } else if use_q8_decode && dense_dp4a_q8_kind_ok(t.kind, t.width) {
+                let q8_buf = self.work.decode_q8.as_mut().unwrap();
+                launch!(
+                    self,
+                    "quantize_dp4a_q8_1",
+                    vector(t.width),
+                    &self.work.attended,
+                    q8_buf,
+                    &t.width,
+                    &mut self.work.status
+                );
+                let q8_buf = self.work.decode_q8.as_ref().unwrap();
+                launch!(
+                    self,
+                    "matvec_q8_1_rows",
+                    q8_1_matvec_grid(t.kind, t.rows, 1, t.width),
+                    &t.bytes,
+                    &t.kind,
+                    &self.work.attended,
+                    q8_buf,
+                    &mut self.work.projected,
+                    &t.width,
+                    &t.rows,
+                    &self.work.ids,
+                    &0i32,
+                    &0i32
+                );
             } else {
                 launch!(
                     self,
@@ -3298,6 +3499,7 @@ impl CudaBackend {
                 && s.residual_scale == 1.0
                 && self.matmul.f32_tiled()
                 && s.width <= FUSED_NORM_MAX_WIDTH;
+            norm_q8_ready = false;
             let fused_ffn_norm = if plt1_fused_norm {
                 launch!(
                     self,
@@ -3319,17 +3521,35 @@ impl CudaBackend {
                             && !olmo2
                             && affine.is_none() =>
                     {
-                        launch!(
-                            self,
-                            "residual_rmsnorm",
-                            (1, 1, 1); 1024,
-                            &mut self.work.x,
-                            &self.work.projected,
-                            &norm.bytes,
-                            &mut self.work.normalized,
-                            &w,
-                            &s.epsilon
-                        );
+                        if use_q8_decode && w % 32 == 0 {
+                            let q8_buf = self.work.decode_q8.as_mut().unwrap();
+                            launch!(
+                                self,
+                                "residual_rmsnorm_q8_1",
+                                (1, 1, 1); 1024,
+                                &mut self.work.x,
+                                &self.work.projected,
+                                &norm.bytes,
+                                &mut self.work.normalized,
+                                q8_buf,
+                                &w,
+                                &s.epsilon,
+                                &mut self.work.status
+                            );
+                            norm_q8_ready = true;
+                        } else {
+                            launch!(
+                                self,
+                                "residual_rmsnorm",
+                                (1, 1, 1); 1024,
+                                &mut self.work.x,
+                                &self.work.projected,
+                                &norm.bytes,
+                                &mut self.work.normalized,
+                                &w,
+                                &s.epsilon
+                            );
+                        }
                         true
                     }
                     _ => false,
@@ -3366,6 +3586,25 @@ impl CudaBackend {
                         &mut self.work.normalized.slice_mut(..s.width),
                     )
                     .map_err(failure)?;
+            } else if use_q8_decode
+                && affine.is_none()
+                && w % 32 == 0
+                && let Some(norm_w) = l.ffn_norm.as_ref()
+            {
+                let q8_buf = self.work.decode_q8.as_mut().unwrap();
+                launch!(
+                    self,
+                    "normalize_warp_q8_1",
+                    (1, 1, 1); 1024,
+                    &self.work.x,
+                    &norm_w.bytes,
+                    &mut self.work.normalized,
+                    q8_buf,
+                    &w,
+                    &s.epsilon,
+                    &mut self.work.status
+                );
+                norm_q8_ready = true;
             } else {
                 transformer_norm!(
                     self,
@@ -3511,45 +3750,115 @@ impl CudaBackend {
                 && gemma.is_none()
                 && gate.width == l.up.width
                 && gate.rows == l.up.rows
-                && gate.width % 256 == 0
-                && matches!(gate.kind, 12 | 13 | 14)
-                && matches!(l.up.kind, 12 | 13 | 14)
+                && packed_decode_kind_ok(gate.kind, gate.width)
+                && packed_decode_kind_ok(l.up.kind, l.up.width)
             {
-                launch!(
-                    self,
-                    "matvec_packed_gate_up_rows",
-                    matvec_grid(self.matmul, gate.kind, gate.rows, used as u32, gate.width),
-                    &gate.bytes,
-                    &gate.kind,
-                    &l.up.bytes,
-                    &l.up.kind,
-                    &self.work.normalized,
-                    &mut self.work.gate,
-                    &gate.width,
-                    &gate.rows,
-                    &self.work.ids,
-                    &moe
-                );
+                let mlp_wants_q8 = use_q8_decode
+                    && (dense_dp4a_q8_kind_ok(gate.kind, gate.width)
+                        || dense_dp4a_q8_kind_ok(l.up.kind, l.up.width));
+                if mlp_wants_q8 {
+                    if !norm_q8_ready {
+                        let gw = gate.width;
+                        let q8_buf = self.work.decode_q8.as_mut().unwrap();
+                        launch!(
+                            self,
+                            "quantize_dp4a_q8_1",
+                            vector(gw),
+                            &self.work.normalized,
+                            q8_buf,
+                            &gw,
+                            &mut self.work.status
+                        );
+                    }
+                    let q8_buf = self.work.decode_q8.as_ref().unwrap();
+                    launch!(
+                        self,
+                        "matvec_gate_up_q8_1_rows",
+                        q8_1_matvec_grid(gate.kind, gate.rows, used as u32, gate.width),
+                        &gate.bytes,
+                        &gate.kind,
+                        &l.up.bytes,
+                        &l.up.kind,
+                        &self.work.normalized,
+                        q8_buf,
+                        &mut self.work.gate,
+                        &gate.width,
+                        &gate.rows,
+                        &self.work.ids,
+                        &moe
+                    );
+                } else {
+                    launch!(
+                        self,
+                        "matvec_packed_gate_up_rows",
+                        matvec_grid(self.matmul, gate.kind, gate.rows, used as u32, gate.width),
+                        &gate.bytes,
+                        &gate.kind,
+                        &l.up.bytes,
+                        &l.up.kind,
+                        &self.work.normalized,
+                        &mut self.work.gate,
+                        &gate.width,
+                        &gate.rows,
+                        &self.work.ids,
+                        &moe
+                    );
+                }
             } else {
+                let any_q8 = use_q8_decode
+                    && [gate, &l.up]
+                        .iter()
+                        .any(|t| !(t.is_qtip() && moe == 0) && dense_dp4a_q8_kind_ok(t.kind, t.width));
+                if any_q8 && !norm_q8_ready {
+                    let q8_buf = self.work.decode_q8.as_mut().unwrap();
+                    launch!(
+                        self,
+                        "quantize_dp4a_q8_1",
+                        vector(w),
+                        &self.work.normalized,
+                        q8_buf,
+                        &w,
+                        &mut self.work.status
+                    );
+                }
                 for (t, out) in [(gate, &mut self.work.gate), (&l.up, &mut self.work.up)] {
                     if t.is_qtip() && moe == 0 {
                         qtip_matvec!(self, t, &self.work.normalized, out);
                         continue;
                     }
-                    launch!(
-                        self,
-                        "matvec",
-                        matvec_grid(self.matmul, t.kind, t.rows, used as u32, t.width),
-                        &t.bytes,
-                        &t.kind,
-                        &self.work.normalized,
-                        out,
-                        &t.width,
-                        &t.rows,
-                        &self.work.ids,
-                        &moe,
-                        &0i32
-                    );
+                    if use_q8_decode && dense_dp4a_q8_kind_ok(t.kind, t.width) {
+                        let q8_buf = self.work.decode_q8.as_ref().unwrap();
+                        launch!(
+                            self,
+                            "matvec_q8_1_rows",
+                            q8_1_matvec_grid(t.kind, t.rows, used as u32, t.width),
+                            &t.bytes,
+                            &t.kind,
+                            &self.work.normalized,
+                            q8_buf,
+                            out,
+                            &t.width,
+                            &t.rows,
+                            &self.work.ids,
+                            &moe,
+                            &0i32
+                        );
+                    } else {
+                        launch!(
+                            self,
+                            "matvec",
+                            matvec_grid(self.matmul, t.kind, t.rows, used as u32, t.width),
+                            &t.bytes,
+                            &t.kind,
+                            &self.work.normalized,
+                            out,
+                            &t.width,
+                            &t.rows,
+                            &self.work.ids,
+                            &moe,
+                            &0i32
+                        );
+                    }
                 }
                 let activated = (s.hidden * s.used) as i32;
                 launch!(
@@ -3613,6 +3922,34 @@ impl CudaBackend {
                 }
             } else if t.is_qtip() && moe == 0 {
                 qtip_matvec!(self, t, &self.work.gate, &mut self.work.down);
+            } else if use_q8_decode && dense_dp4a_q8_kind_ok(t.kind, t.width) {
+                let act_elems = t.width * used;
+                let q8_buf = self.work.decode_q8.as_mut().unwrap();
+                launch!(
+                    self,
+                    "quantize_dp4a_q8_1",
+                    vector(act_elems),
+                    &self.work.gate,
+                    q8_buf,
+                    &act_elems,
+                    &mut self.work.status
+                );
+                let q8_buf = self.work.decode_q8.as_ref().unwrap();
+                launch!(
+                    self,
+                    "matvec_q8_1_rows",
+                    q8_1_matvec_grid(t.kind, t.rows, used as u32, t.width),
+                    &t.bytes,
+                    &t.kind,
+                    &self.work.gate,
+                    q8_buf,
+                    &mut self.work.down,
+                    &t.width,
+                    &t.rows,
+                    &self.work.ids,
+                    &moe,
+                    &1i32
+                );
             } else {
                 launch!(
                     self,
@@ -3629,6 +3966,7 @@ impl CudaBackend {
                     &1i32
                 );
             }
+            norm_q8_ready = false;
             let next_norm = self
                 .weights
                 .layers
@@ -3673,19 +4011,39 @@ impl CudaBackend {
                         && self.matmul.f32_tiled()
                         && s.width <= FUSED_NORM_MAX_WIDTH)
             }) {
-                launch!(
-                    self,
-                    "combine_rmsnorm",
-                    (1, 1, 1); 1024,
-                    &mut self.work.x,
-                    &self.work.down,
-                    &self.work.probabilities,
-                    &w,
-                    &used,
-                    &norm.bytes,
-                    &mut self.work.normalized,
-                    &s.epsilon
-                );
+                if use_q8_decode && w % 32 == 0 {
+                    let q8_buf = self.work.decode_q8.as_mut().unwrap();
+                    launch!(
+                        self,
+                        "combine_rmsnorm_q8_1",
+                        (1, 1, 1); 1024,
+                        &mut self.work.x,
+                        &self.work.down,
+                        &self.work.probabilities,
+                        &w,
+                        &used,
+                        &norm.bytes,
+                        &mut self.work.normalized,
+                        q8_buf,
+                        &s.epsilon,
+                        &mut self.work.status
+                    );
+                    norm_q8_ready = true;
+                } else {
+                    launch!(
+                        self,
+                        "combine_rmsnorm",
+                        (1, 1, 1); 1024,
+                        &mut self.work.x,
+                        &self.work.down,
+                        &self.work.probabilities,
+                        &w,
+                        &used,
+                        &norm.bytes,
+                        &mut self.work.normalized,
+                        &s.epsilon
+                    );
+                }
                 attention_normalized = true;
             } else {
                 if s.residual_scale != 1.0 {
@@ -3734,34 +4092,130 @@ impl CudaBackend {
         let s = &self.weights.spec;
         let w = s.width as i32;
         let input = self.work.x.slice(offset..offset + s.width);
-        transformer_norm!(
-            self,
-            &input,
-            self.weights.output_norm.as_ref(),
-            self.weights.output_norm_bias.as_ref(),
-            1,
-            w,
-            s.epsilon
-        );
         let t = self
             .weights
             .output
             .as_ref()
             .unwrap_or(&self.weights.embedding);
-        launch!(
-            self,
-            "matvec",
-            matvec_grid(self.matmul, t.kind, t.rows, 1, t.width),
-            &t.bytes,
-            &t.kind,
-            &self.work.normalized,
-            &mut self.work.logits,
-            &t.width,
-            &t.rows,
-            &self.work.ids,
-            &0i32,
-            &0i32
-        );
+        let head_wants_q8 = self.matmul == CudaMatmul::Int8Fast
+            && self.work.decode_q8.is_some()
+            && dense_dp4a_q8_kind_ok(t.kind, t.width);
+        if head_wants_q8
+            && self.weights.output_norm_bias.is_none()
+            && w % 32 == 0
+            && let Some(norm_w) = self.weights.output_norm.as_ref()
+        {
+            let q8_buf = self.work.decode_q8.as_mut().unwrap();
+            launch!(
+                self,
+                "normalize_warp_q8_1",
+                (1, 1, 1); 1024,
+                &input,
+                &norm_w.bytes,
+                &mut self.work.normalized,
+                q8_buf,
+                &w,
+                &s.epsilon,
+                &mut self.work.status
+            );
+            let q8_buf = self.work.decode_q8.as_ref().unwrap();
+            if t.rows >= 32768 && t.width <= 10240 && t.width % 64 == 0 {
+                launch!(
+                    self,
+                    "matvec_q8_1_lmhead",
+                    ((t.rows as u32).div_ceil(32), 1, 1),
+                    &t.bytes,
+                    &t.kind,
+                    q8_buf,
+                    &mut self.work.logits,
+                    &t.width,
+                    &t.rows
+                );
+            } else {
+                launch!(
+                    self,
+                    "matvec_q8_1_rows",
+                    q8_1_matvec_grid(t.kind, t.rows, 1, t.width),
+                    &t.bytes,
+                    &t.kind,
+                    &self.work.normalized,
+                    q8_buf,
+                    &mut self.work.logits,
+                    &t.width,
+                    &t.rows,
+                    &self.work.ids,
+                    &0i32,
+                    &0i32
+                );
+            }
+        } else {
+            transformer_norm!(
+                self,
+                &input,
+                self.weights.output_norm.as_ref(),
+                self.weights.output_norm_bias.as_ref(),
+                1,
+                w,
+                s.epsilon
+            );
+            if head_wants_q8 {
+                let q8_buf = self.work.decode_q8.as_mut().unwrap();
+                launch!(
+                    self,
+                    "quantize_dp4a_q8_1",
+                    ((t.width as u32).div_ceil(256), 1, 1),
+                    &self.work.normalized,
+                    q8_buf,
+                    &t.width,
+                    &mut self.work.status
+                );
+                let q8_buf = self.work.decode_q8.as_ref().unwrap();
+                if t.rows >= 32768 && t.width <= 10240 && t.width % 64 == 0 {
+                    launch!(
+                        self,
+                        "matvec_q8_1_lmhead",
+                        ((t.rows as u32).div_ceil(32), 1, 1),
+                        &t.bytes,
+                        &t.kind,
+                        q8_buf,
+                        &mut self.work.logits,
+                        &t.width,
+                        &t.rows
+                    );
+                } else {
+                    launch!(
+                        self,
+                        "matvec_q8_1_rows",
+                        q8_1_matvec_grid(t.kind, t.rows, 1, t.width),
+                        &t.bytes,
+                        &t.kind,
+                        &self.work.normalized,
+                        q8_buf,
+                        &mut self.work.logits,
+                        &t.width,
+                        &t.rows,
+                        &self.work.ids,
+                        &0i32,
+                        &0i32
+                    );
+                }
+            } else {
+                launch!(
+                    self,
+                    "matvec",
+                    matvec_grid(self.matmul, t.kind, t.rows, 1, t.width),
+                    &t.bytes,
+                    &t.kind,
+                    &self.work.normalized,
+                    &mut self.work.logits,
+                    &t.width,
+                    &t.rows,
+                    &self.work.ids,
+                    &0i32,
+                    &0i32
+                );
+            }
+        }
         if s.logit_scale != 1.0 {
             let inv = s.logit_scale.recip();
             launch!(
@@ -3920,6 +4374,7 @@ fn device_reservation(
         .ok_or_else(|| invalid("workspace byte overflow"))?;
     let workspace_bytes = workspace_bytes
         .checked_add(residual_workspace_bytes(s, options.matmul)?)
+        .and_then(|n| decode_q8_bytes(s, options.matmul).ok().and_then(|q| n.checked_add(q)))
         .and_then(|n| {
             n.checked_add(attention_half_elements(s, options.matmul, kv_format) as u64 * 2)
         })

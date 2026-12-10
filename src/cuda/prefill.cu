@@ -164,6 +164,8 @@ extern "C" __global__ void grouped_matmul(const u8 *w, int kind, const float *x,
         case 8: prompt_tile_workspace<8, true>(w, x, y, width, rows, 0, partial, groups, used, batched); break;
         case 12: prompt_tile_workspace<12, true>(w, x, y, width, rows, 0, partial, groups, used, batched); break;
         case 14: prompt_tile_workspace<14, true>(w, x, y, width, rows, 0, partial, groups, used, batched); break;
+        case 30: prompt_tile_workspace<30, true>(w, x, y, width, rows, 0, partial, groups, used, batched); break;
+        case 42: prompt_tile_workspace<42, true>(w, x, y, width, rows, 0, partial, groups, used, batched); break;
     }
 }
 
@@ -179,7 +181,7 @@ __device__ void projection_weights(const u8 *w, float weights[][KTile + 1],
             for (int k = lane; k < KTile; k += 32) weights[r][k] = 0.0f;
             continue;
         }
-        if (KTile == 32 && Kind != 0 && Kind != 1) {
+        if (KTile == 32 && Kind != 0 && Kind != 1 && Kind != 30) {
             u64 index = ((u64)expert * rows + row) * width + first_k;
             if (first_k + 32 <= width && index % 32 == 0) {
                 // All lanes own valid weights; only decoded operands are staged.
@@ -197,7 +199,7 @@ __device__ void projection_weights(const u8 *w, float weights[][KTile + 1],
             const u8 *p = w;
             float d = 0.0f, minimum = 0.0f, scale = 0.0f, offset = 0.0f;
             unsigned int high_bits = 0;
-            if (Kind != 0 && Kind != 1) {
+            if (Kind != 0 && Kind != 1 && Kind != 30) {
                 p = w + (index / Block) * Bytes;
                 if (lane == 0) d = half_value(p + (Kind == 14 ? 208 : 0));
                 d = __shfl_sync(0xffffffff, d, 0);
@@ -235,6 +237,7 @@ __device__ void projection_weights(const u8 *w, float weights[][KTile + 1],
                     float value;
                     if (Kind == 0) value = ((const float *)w)[index + start + lane];
                     if (Kind == 1) value = half_value(w + (index + start + lane) * 2);
+                    if (Kind == 30) value = weight(w, 30, index + start + lane);
                     if (Kind == 6) {
                         int q = ((p[6 + i % 16] >> (4 * (i / 16))) & 15)
                             + ((high_bits >> i) & 1) * 16 - 16;
@@ -1089,6 +1092,7 @@ extern "C" __global__ void prefill_matmul_tiled(const u8 *w, int kind, const flo
         case 8: projection_tiled<8, false>(w, x, y, width, rows, tokens, nullptr, 1, 0, weights, activations); break;
         case 12: projection_tiled<12, false>(w, x, y, width, rows, tokens, nullptr, 1, 0, weights, activations); break;
         case 14: projection_tiled<14, false>(w, x, y, width, rows, tokens, nullptr, 1, 0, weights, activations); break;
+        case 30: projection_tiled<30, false>(w, x, y, width, rows, tokens, nullptr, 1, 0, weights, activations); break;
     }
 }
 
@@ -1104,5 +1108,6 @@ extern "C" __global__ void grouped_matmul_tiled(const u8 *w, int kind, const flo
         case 8: projection_tiled<8, true>(w, x, y, width, rows, 0, groups, used, batched, weights, activations); break;
         case 12: projection_tiled<12, true>(w, x, y, width, rows, 0, groups, used, batched, weights, activations); break;
         case 14: projection_tiled<14, true>(w, x, y, width, rows, 0, groups, used, batched, weights, activations); break;
+        case 30: projection_tiled<30, true>(w, x, y, width, rows, 0, groups, used, batched, weights, activations); break;
     }
 }

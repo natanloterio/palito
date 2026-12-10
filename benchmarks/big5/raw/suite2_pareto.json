@@ -1,0 +1,576 @@
+{
+  "suite": "suite2_sub4bit_pareto",
+  "date_utc": "2026-12-10T21:24:17Z",
+  "gpu": {
+    "name": "NVIDIA GeForce RTX 5090",
+    "driver": "615.71.09",
+    "mem_total_mib": 32607,
+    "mem_used_mib": 4901,
+    "mem_free_mib": 27294,
+    "temp_c": 43,
+    "power_w": 13.67,
+    "sm_clock_mhz": 195
+  },
+  "tokens": 256,
+  "llama31_8b": {
+    "palito_llama31_plt1_3bpw": {
+      "bpw_approx": 3.15,
+      "file_gb": 3.74,
+      "wikitext2_ppl": 8.2534,
+      "ready_s": 8.808,
+      "summary": {
+        "n": 3,
+        "ttft_ms_median": 12.79,
+        "decode_tps_median": 367.08,
+        "wall_tps_median": 361.86,
+        "bytes_per_s_median": 1792.2,
+        "generated_median": 256,
+        "samples": [
+          {
+            "prompt_tokens": 60,
+            "generated": 256,
+            "chunks": 251,
+            "utf8_bytes": 1245,
+            "ttft_ms": 12.66,
+            "decode_tps": 368.41,
+            "wall_tps": 363.21,
+            "bytes_per_s": 1798.7,
+            "wall_ms": 704.82,
+            "text_preview": "**GPU Memory Bandwidth and Autoregressive LLM Decoding**\n\nAutoregressive Large Language Models (LLMs) are a type of neural network architecture that uses a self"
+          },
+          {
+            "prompt_tokens": 60,
+            "generated": 256,
+            "chunks": 251,
+            "utf8_bytes": 1245,
+            "ttft_ms": 12.79,
+            "decode_tps": 367.08,
+            "wall_tps": 361.86,
+            "bytes_per_s": 1792.2,
+            "wall_ms": 707.45,
+            "text_preview": "**GPU Memory Bandwidth and Autoregressive LLM Decoding**\n\nAutoregressive Large Language Models (LLMs) are a type of neural network architecture that uses a self"
+          },
+          {
+            "prompt_tokens": 60,
+            "generated": 256,
+            "chunks": 251,
+            "utf8_bytes": 1245,
+            "ttft_ms": 13.73,
+            "decode_tps": 367.07,
+            "wall_tps": 361.36,
+            "bytes_per_s": 1792.2,
+            "wall_ms": 708.43,
+            "text_preview": "**GPU Memory Bandwidth and Autoregressive LLM Decoding**\n\nAutoregressive Large Language Models (LLMs) are a type of neural network architecture that uses a self"
+          }
+        ]
+      },
+      "telemetry": {
+        "baseline_vram_mib": 4901,
+        "peak_vram_mib": 10376,
+        "delta_vram_mib": 5475,
+        "peak_rss_mib": 495.0,
+        "peak_temp_c": 59,
+        "peak_power_w": 582.7,
+        "median_sm_clock_mhz": 2475
+      }
+    },
+    "palito_llama31_plt1_2bpw": {
+      "error": "Server exited early with code 1"
+    },
+    "palito_llama31_f16": {
+      "bpw_approx": 16.0,
+      "file_gb": 16.07,
+      "wikitext2_ppl": 7.7082,
+      "ready_s": 21.054,
+      "summary": {
+        "n": 3,
+        "ttft_ms_median": 39.15,
+        "decode_tps_median": 102.5,
+        "wall_tps_median": 101.26,
+        "bytes_per_s_median": 555.9,
+        "generated_median": 256,
+        "samples": [
+          {
+            "prompt_tokens": 60,
+            "generated": 256,
+            "chunks": 255,
+            "utf8_bytes": 1383,
+            "ttft_ms": 40.26,
+            "decode_tps": 102.5,
+            "wall_tps": 101.26,
+            "bytes_per_s": 555.9,
+            "wall_ms": 2528.11,
+            "text_preview": "**GPU Memory Bandwidth and Autoregressive LLM Decoding**\n\nAutoregressive Language Models (LLMs) are a type of neural network architecture used for natural langu"
+          },
+          {
+            "prompt_tokens": 60,
+            "generated": 256,
+            "chunks": 255,
+            "utf8_bytes": 1383,
+            "ttft_ms": 39.15,
+            "decode_tps": 102.5,
+            "wall_tps": 101.3,
+            "bytes_per_s": 555.9,
+            "wall_ms": 2527.08,
+            "text_preview": "**GPU Memory Bandwidth and Autoregressive LLM Decoding**\n\nAutoregressive Language Models (LLMs) are a type of neural network architecture used for natural langu"
+          },
+          {
+            "prompt_tokens": 60,
+            "generated": 256,
+            "chunks": 255,
+            "utf8_bytes": 1383,
+            "ttft_ms": 38.76,
+            "decode_tps": 102.36,
+            "wall_tps": 101.18,
+            "bytes_per_s": 555.1,
+            "wall_ms": 2530.03,
+            "text_preview": "**GPU Memory Bandwidth and Autoregressive LLM Decoding**\n\nAutoregressive Language Models (LLMs) are a type of neural network architecture used for natural langu"
+          }
+        ]
+      },
+      "telemetry": {
+        "baseline_vram_mib": 4901,
+        "peak_vram_mib": 22342,
+        "delta_vram_mib": 17441,
+        "peak_rss_mib": 405.8,
+        "peak_temp_c": 54,
+        "peak_power_w": 463.0,
+        "median_sm_clock_mhz": 2482
+      }
+    },
+    "llamacpp_llama31_iq3xxs": {
+      "bpw_approx": 3.1,
+      "file_gb": 3.54,
+      "wikitext2_ppl": 9.0877,
+      "ready_s": 1.506,
+      "summary": {
+        "n": 3,
+        "ttft_ms_median": 9.96,
+        "decode_tps_median": 344.76,
+        "wall_tps_median": 341.42,
+        "bytes_per_s_median": 1741.4,
+        "generated_median": 256,
+        "samples": [
+          {
+            "prompt_tokens": 60,
+            "generated": 256,
+            "chunks": 256,
+            "utf8_bytes": 1288,
+            "ttft_ms": 9.9,
+            "decode_tps": 344.85,
+            "wall_tps": 341.63,
+            "bytes_per_s": 1741.8,
+            "wall_ms": 749.34,
+            "text_preview": "**GPU Memory Bandwidth Bounds Autoregressive LLM Decoding**\n\nAutoregressive Language Models (LLMs) are a type of neural network architecture used in natural lan"
+          },
+          {
+            "prompt_tokens": 60,
+            "generated": 256,
+            "chunks": 256,
+            "utf8_bytes": 1288,
+            "ttft_ms": 9.96,
+            "decode_tps": 344.29,
+            "wall_tps": 341.06,
+            "bytes_per_s": 1739.0,
+            "wall_ms": 750.61,
+            "text_preview": "**GPU Memory Bandwidth Bounds Autoregressive LLM Decoding**\n\nAutoregressive Language Models (LLMs) are a type of neural network architecture used in natural lan"
+          },
+          {
+            "prompt_tokens": 60,
+            "generated": 256,
+            "chunks": 256,
+            "utf8_bytes": 1288,
+            "ttft_ms": 10.15,
+            "decode_tps": 344.76,
+            "wall_tps": 341.42,
+            "bytes_per_s": 1741.4,
+            "wall_ms": 749.8,
+            "text_preview": "**GPU Memory Bandwidth Bounds Autoregressive LLM Decoding**\n\nAutoregressive Language Models (LLMs) are a type of neural network architecture used in natural lan"
+          }
+        ]
+      },
+      "telemetry": {
+        "baseline_vram_mib": 4882,
+        "peak_vram_mib": 9050,
+        "delta_vram_mib": 4168,
+        "peak_rss_mib": 3830.9,
+        "peak_temp_c": 60,
+        "peak_power_w": 581.7,
+        "median_sm_clock_mhz": 2797
+      }
+    },
+    "llamacpp_llama31_f16": {
+      "bpw_approx": 16.0,
+      "file_gb": 16.07,
+      "wikitext2_ppl": 7.6957,
+      "ready_s": 5.017,
+      "summary": {
+        "n": 3,
+        "ttft_ms_median": 14.38,
+        "decode_tps_median": 102.47,
+        "wall_tps_median": 102.29,
+        "bytes_per_s_median": 538.1,
+        "generated_median": 256,
+        "samples": [
+          {
+            "prompt_tokens": 60,
+            "generated": 256,
+            "chunks": 256,
+            "utf8_bytes": 1339,
+            "ttft_ms": 14.38,
+            "decode_tps": 102.02,
+            "wall_tps": 101.84,
+            "bytes_per_s": 535.7,
+            "wall_ms": 2513.83,
+            "text_preview": "**GPU Memory Bandwidth and Autoregressive LLM Decoding**\n\nAutoregressive Language Models (LLMs) are a type of neural network architecture used for natural langu"
+          },
+          {
+            "prompt_tokens": 60,
+            "generated": 256,
+            "chunks": 256,
+            "utf8_bytes": 1339,
+            "ttft_ms": 14.51,
+            "decode_tps": 102.64,
+            "wall_tps": 102.44,
+            "bytes_per_s": 538.9,
+            "wall_ms": 2498.97,
+            "text_preview": "**GPU Memory Bandwidth and Autoregressive LLM Decoding**\n\nAutoregressive Language Models (LLMs) are a type of neural network architecture used for natural langu"
+          },
+          {
+            "prompt_tokens": 60,
+            "generated": 256,
+            "chunks": 256,
+            "utf8_bytes": 1339,
+            "ttft_ms": 14.31,
+            "decode_tps": 102.47,
+            "wall_tps": 102.29,
+            "bytes_per_s": 538.1,
+            "wall_ms": 2502.81,
+            "text_preview": "**GPU Memory Bandwidth and Autoregressive LLM Decoding**\n\nAutoregressive Language Models (LLMs) are a type of neural network architecture used for natural langu"
+          }
+        ]
+      },
+      "telemetry": {
+        "baseline_vram_mib": 4882,
+        "peak_vram_mib": 20502,
+        "delta_vram_mib": 15620,
+        "peak_rss_mib": 15773.9,
+        "peak_temp_c": 56,
+        "peak_power_w": 462.9,
+        "median_sm_clock_mhz": 2872
+      }
+    },
+    "exllamav3_llama31_exl3_3bpw": {
+      "load_s": 9.924,
+      "ttft_ms_median": 5.34,
+      "decode_tps_median": 218.47,
+      "peak_vram_torch_mib": 4085.4,
+      "wikitext2_ppl": 9.8579,
+      "bpw_approx": 3.0,
+      "file_gb": 4.08,
+      "baseline_vram_mib": 4882
+    }
+  },
+  "qwen3_8b": {
+    "palito_qwen3_8b_plt1_3bpw": {
+      "bpw_approx": 3.15,
+      "file_gb": 3.87,
+      "ready_s": 1.353,
+      "summary": {
+        "n": 3,
+        "ttft_ms_median": 19.41,
+        "decode_tps_median": 347.73,
+        "wall_tps_median": 340.08,
+        "bytes_per_s_median": 1682.8,
+        "generated_median": 256,
+        "samples": [
+          {
+            "prompt_tokens": 33,
+            "generated": 256,
+            "chunks": 249,
+            "utf8_bytes": 1234,
+            "ttft_ms": 19.41,
+            "decode_tps": 348.61,
+            "wall_tps": 340.93,
+            "bytes_per_s": 1687.0,
+            "wall_ms": 750.89,
+            "text_preview": "Okay, so the user wants me to explain in detail how GPU memory bandwidth limits autoregressive LLM decoding and why sub-4-bit quantization helps. Let me start b"
+          },
+          {
+            "prompt_tokens": 33,
+            "generated": 256,
+            "chunks": 249,
+            "utf8_bytes": 1234,
+            "ttft_ms": 19.44,
+            "decode_tps": 347.73,
+            "wall_tps": 340.08,
+            "bytes_per_s": 1682.8,
+            "wall_ms": 752.75,
+            "text_preview": "Okay, so the user wants me to explain in detail how GPU memory bandwidth limits autoregressive LLM decoding and why sub-4-bit quantization helps. Let me start b"
+          },
+          {
+            "prompt_tokens": 33,
+            "generated": 256,
+            "chunks": 249,
+            "utf8_bytes": 1234,
+            "ttft_ms": 19.03,
+            "decode_tps": 347.38,
+            "wall_tps": 339.93,
+            "bytes_per_s": 1681.0,
+            "wall_ms": 753.09,
+            "text_preview": "Okay, so the user wants me to explain in detail how GPU memory bandwidth limits autoregressive LLM decoding and why sub-4-bit quantization helps. Let me start b"
+          }
+        ]
+      },
+      "telemetry": {
+        "baseline_vram_mib": 4882,
+        "peak_vram_mib": 11030,
+        "delta_vram_mib": 6148,
+        "peak_rss_mib": 370.0,
+        "peak_temp_c": 61,
+        "peak_power_w": 583.8,
+        "median_sm_clock_mhz": 2850
+      }
+    },
+    "palito_qwen3_8b_q6k": {
+      "bpw_approx": 6.56,
+      "file_gb": 6.73,
+      "ready_s": 1.165,
+      "summary": {
+        "n": 3,
+        "ttft_ms_median": 39.57,
+        "decode_tps_median": 202.71,
+        "wall_tps_median": 197.34,
+        "bytes_per_s_median": 978.6,
+        "generated_median": 256,
+        "samples": [
+          {
+            "prompt_tokens": 33,
+            "generated": 256,
+            "chunks": 254,
+            "utf8_bytes": 1231,
+            "ttft_ms": 39.63,
+            "decode_tps": 202.97,
+            "wall_tps": 197.53,
+            "bytes_per_s": 979.8,
+            "wall_ms": 1295.99,
+            "text_preview": "Okay, so I need to explain how GPU memory bandwidth limits autoregressive LLM decoding and why sub-4-bit quantization helps. Let me start by recalling what I kn"
+          },
+          {
+            "prompt_tokens": 33,
+            "generated": 256,
+            "chunks": 254,
+            "utf8_bytes": 1231,
+            "ttft_ms": 39.31,
+            "decode_tps": 202.71,
+            "wall_tps": 197.34,
+            "bytes_per_s": 978.6,
+            "wall_ms": 1297.25,
+            "text_preview": "Okay, so I need to explain how GPU memory bandwidth limits autoregressive LLM decoding and why sub-4-bit quantization helps. Let me start by recalling what I kn"
+          },
+          {
+            "prompt_tokens": 33,
+            "generated": 256,
+            "chunks": 254,
+            "utf8_bytes": 1231,
+            "ttft_ms": 39.57,
+            "decode_tps": 202.57,
+            "wall_tps": 197.17,
+            "bytes_per_s": 977.9,
+            "wall_ms": 1298.37,
+            "text_preview": "Okay, so I need to explain how GPU memory bandwidth limits autoregressive LLM decoding and why sub-4-bit quantization helps. Let me start by recalling what I kn"
+          }
+        ]
+      },
+      "telemetry": {
+        "baseline_vram_mib": 4882,
+        "peak_vram_mib": 13972,
+        "delta_vram_mib": 9090,
+        "peak_rss_mib": 363.8,
+        "peak_temp_c": 62,
+        "peak_power_w": 575.4,
+        "median_sm_clock_mhz": 2707
+      }
+    },
+    "llamacpp_qwen3_8b_q6k": {
+      "bpw_approx": 6.56,
+      "file_gb": 6.73,
+      "ready_s": 1.004,
+      "summary": {
+        "n": 3,
+        "ttft_ms_median": 10.51,
+        "decode_tps_median": 206.56,
+        "wall_tps_median": 205.62,
+        "bytes_per_s_median": 996.4,
+        "generated_median": 256,
+        "samples": [
+          {
+            "prompt_tokens": 33,
+            "generated": 256,
+            "chunks": 256,
+            "utf8_bytes": 1230,
+            "ttft_ms": 10.56,
+            "decode_tps": 206.56,
+            "wall_tps": 205.62,
+            "bytes_per_s": 996.4,
+            "wall_ms": 1245.04,
+            "text_preview": "<think>\nOkay, so I need to explain how GPU memory bandwidth limits autoregressive LLM decoding and why sub-4-bit quantization helps. Let me start by recalling w"
+          },
+          {
+            "prompt_tokens": 33,
+            "generated": 256,
+            "chunks": 256,
+            "utf8_bytes": 1230,
+            "ttft_ms": 9.98,
+            "decode_tps": 206.56,
+            "wall_tps": 205.71,
+            "bytes_per_s": 996.4,
+            "wall_ms": 1244.47,
+            "text_preview": "<think>\nOkay, so I need to explain how GPU memory bandwidth limits autoregressive LLM decoding and why sub-4-bit quantization helps. Let me start by recalling w"
+          },
+          {
+            "prompt_tokens": 33,
+            "generated": 256,
+            "chunks": 256,
+            "utf8_bytes": 1230,
+            "ttft_ms": 10.51,
+            "decode_tps": 206.47,
+            "wall_tps": 205.53,
+            "bytes_per_s": 995.9,
+            "wall_ms": 1245.58,
+            "text_preview": "<think>\nOkay, so I need to explain how GPU memory bandwidth limits autoregressive LLM decoding and why sub-4-bit quantization helps. Let me start by recalling w"
+          }
+        ]
+      },
+      "telemetry": {
+        "baseline_vram_mib": 4882,
+        "peak_vram_mib": 12640,
+        "delta_vram_mib": 7758,
+        "peak_rss_mib": 6855.1,
+        "peak_temp_c": 60,
+        "peak_power_w": 527.4,
+        "median_sm_clock_mhz": 2865
+      }
+    },
+    "vllm_0.26_qwen3_8b_fp8": {
+      "bpw_approx": 8.0,
+      "file_gb": 9.44,
+      "ready_s": 101.126,
+      "summary": {
+        "n": 3,
+        "ttft_ms_median": 12.48,
+        "decode_tps_median": 145.09,
+        "wall_tps_median": 144.64,
+        "bytes_per_s_median": 684.5,
+        "generated_median": 256,
+        "samples": [
+          {
+            "prompt_tokens": 33,
+            "generated": 256,
+            "chunks": 256,
+            "utf8_bytes": 1203,
+            "ttft_ms": 12.94,
+            "decode_tps": 145.08,
+            "wall_tps": 144.58,
+            "bytes_per_s": 684.4,
+            "wall_ms": 1770.62,
+            "text_preview": "<think>\nOkay, so I need to explain how GPU memory bandwidth limits autoregressive LLM decoding and why sub-4-bit quantization helps. Let me start by recalling w"
+          },
+          {
+            "prompt_tokens": 33,
+            "generated": 256,
+            "chunks": 256,
+            "utf8_bytes": 1203,
+            "ttft_ms": 12.48,
+            "decode_tps": 145.1,
+            "wall_tps": 144.64,
+            "bytes_per_s": 684.5,
+            "wall_ms": 1769.93,
+            "text_preview": "<think>\nOkay, so I need to explain how GPU memory bandwidth limits autoregressive LLM decoding and why sub-4-bit quantization helps. Let me start by recalling w"
+          },
+          {
+            "prompt_tokens": 33,
+            "generated": 256,
+            "chunks": 256,
+            "utf8_bytes": 1203,
+            "ttft_ms": 12.21,
+            "decode_tps": 145.09,
+            "wall_tps": 144.66,
+            "bytes_per_s": 684.5,
+            "wall_ms": 1769.69,
+            "text_preview": "<think>\nOkay, so I need to explain how GPU memory bandwidth limits autoregressive LLM decoding and why sub-4-bit quantization helps. Let me start by recalling w"
+          }
+        ]
+      },
+      "telemetry": {
+        "baseline_vram_mib": 4876,
+        "peak_vram_mib": 27868,
+        "delta_vram_mib": 22992,
+        "peak_rss_mib": 32.5,
+        "peak_temp_c": 53,
+        "peak_power_w": 390.2,
+        "median_sm_clock_mhz": 2475
+      }
+    },
+    "sglang_qwen3_8b_fp8": {
+      "bpw_approx": 8.0,
+      "file_gb": 9.44,
+      "ready_s": 112.664,
+      "summary": {
+        "n": 3,
+        "ttft_ms_median": 11.96,
+        "decode_tps_median": 149.97,
+        "wall_tps_median": 149.52,
+        "bytes_per_s_median": 709.3,
+        "generated_median": 256,
+        "samples": [
+          {
+            "prompt_tokens": 33,
+            "generated": 256,
+            "chunks": 256,
+            "utf8_bytes": 1206,
+            "ttft_ms": 12.0,
+            "decode_tps": 149.97,
+            "wall_tps": 149.51,
+            "bytes_per_s": 709.3,
+            "wall_ms": 1712.29,
+            "text_preview": "<think>\nOkay, so I need to explain how GPU memory bandwidth limits autoregressive LLM decoding and why sub-4-bit quantization helps. Let me start by recalling w"
+          },
+          {
+            "prompt_tokens": 33,
+            "generated": 256,
+            "chunks": 256,
+            "utf8_bytes": 1206,
+            "ttft_ms": 11.96,
+            "decode_tps": 149.98,
+            "wall_tps": 149.52,
+            "bytes_per_s": 709.3,
+            "wall_ms": 1712.16,
+            "text_preview": "<think>\nOkay, so I need to explain how GPU memory bandwidth limits autoregressive LLM decoding and why sub-4-bit quantization helps. Let me start by recalling w"
+          },
+          {
+            "prompt_tokens": 33,
+            "generated": 256,
+            "chunks": 256,
+            "utf8_bytes": 1206,
+            "ttft_ms": 11.4,
+            "decode_tps": 149.97,
+            "wall_tps": 149.56,
+            "bytes_per_s": 709.3,
+            "wall_ms": 1711.69,
+            "text_preview": "<think>\nOkay, so I need to explain how GPU memory bandwidth limits autoregressive LLM decoding and why sub-4-bit quantization helps. Let me start by recalling w"
+          }
+        ]
+      },
+      "telemetry": {
+        "baseline_vram_mib": 4901,
+        "peak_vram_mib": 26905,
+        "delta_vram_mib": 22004,
+        "peak_rss_mib": 32.1,
+        "peak_temp_c": 64,
+        "peak_power_w": 574.0,
+        "median_sm_clock_mhz": 2475
+      }
+    }
+  }
+}

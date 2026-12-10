@@ -1,0 +1,51 @@
+{
+  "generated_utc": "2026-12-10T21:18:07Z",
+  "host": {
+    "gpu": "NVIDIA GeForce RTX 5090, 615.71.09, 32607 MiB",
+    "cpu": "Intel(R) Core(TM) i9-14900K",
+    "ram_gb": "125",
+    "kernel": "Linux 7.0.0-34-generic x86_64"
+  },
+  "engines": {
+    "palito": {
+      "version": "palito 0.20.0 (backends: cpu, cuda; features: qtip-research)",
+      "git_sha": "61e6065",
+      "binary": "/home/loterio/.local/bin/palito"
+    },
+    "ollama": {
+      "version": "0.30.7",
+      "binary": "/usr/local/bin/ollama"
+    },
+    "llama_cpp": {
+      "version": "1.0.0-dev (build 12434, commit 6b01a4767, CUDA 13)",
+      "binary": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/target/benchmark-llama-cuda13/bin/llama-server"
+    },
+    "exllamav3": {
+      "version": "1.7.2",
+      "python": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/target/big5-venvs/exl3/bin/python"
+    },
+    "sglang": {
+      "version": "1.0.0",
+      "python": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/target/big5-venvs/sglang/bin/python"
+    },
+    "vllm": {
+      "version": "0.26.0",
+      "binary": "/home/loterio/anaconda3/bin/vllm",
+      "torch": "2.11.0+cu130"
+    }
+  },
+  "checkpoints": {
+    "Qwen3-30B-A3B-Q4_K_M.gguf": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/benchmark-qwen3/gguf/Qwen3-30B-A3B-Q4_K_M.gguf",
+    "qwen3-30b-a3b.palito": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/compat-qwen3-30b-2507/qwen3-30b-a3b.palito",
+    "Qwen3-8B-Q6_K.gguf": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf",
+    "qwen3-8b.palito": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/compat-qwen3-8b/qwen3-8b.palito",
+    "Qwen3-8B-FP8": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/target/big5-models/Qwen3-8B-FP8",
+    "llama-3.1-8b.palito": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/compat-llama31-8b/llama-3.1-8b.palito",
+    "Llama-3.1-8B-Instruct-exl3-3.0bpw": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/target/big5-models/Llama-3.1-8B-Instruct-exl3-3.0bpw",
+    "IQ3_XXS-pure-q6k-head.gguf": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/compat-llama31-8b/IQ3_XXS-pure-q6k-head.gguf",
+    "Llama-3.1-8B-Instruct-f16.gguf": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/compat-llama31-8b/Llama-3.1-8B-Instruct-f16.gguf",
+    "ollama--gemma4--e2b.gguf": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/ollama-recent/ollama--gemma4--e2b.gguf",
+    "ollama--qwen3.5--4b.gguf": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/ollama-recent/ollama--qwen3.5--4b.gguf",
+    "ollama--embeddinggemma-2--270m.gguf": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/ollama-recent/ollama--embeddinggemma-2--270m.gguf"
+  }
+}

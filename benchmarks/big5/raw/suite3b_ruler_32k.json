@@ -1,0 +1,353 @@
+{
+  "suite": "suite3b_ruler_32k_accuracy",
+  "date_utc": "2026-12-10T21:50:09Z",
+  "gpu": {
+    "name": "NVIDIA GeForce RTX 5090",
+    "driver": "615.71.09",
+    "mem_total_mib": 32607,
+    "mem_used_mib": 4876,
+    "mem_free_mib": 27318,
+    "temp_c": 41,
+    "power_w": 14.08,
+    "sm_clock_mhz": 195
+  },
+  "model": "qwen3-30b-a3b.palito",
+  "configs": {
+    "palito_kv_f16": {
+      "score_pct": 66.7,
+      "passed": 4,
+      "total": 6,
+      "tasks": [
+        {
+          "task": "niah_single_d10",
+          "prompt_tokens": 30572,
+          "expected": [
+            "749281"
+          ],
+          "passed": true,
+          "ttft_ms": 2621.58,
+          "decode_tps": 200.86,
+          "reply_preview": "749281"
+        },
+        {
+          "task": "niah_single_d50",
+          "prompt_tokens": 30572,
+          "expected": [
+            "381945"
+          ],
+          "passed": true,
+          "ttft_ms": 2637.96,
+          "decode_tps": 202.73,
+          "reply_preview": "381945"
+        },
+        {
+          "task": "niah_single_d90",
+          "prompt_tokens": 30572,
+          "expected": [
+            "902614"
+          ],
+          "passed": true,
+          "ttft_ms": 2646.08,
+          "decode_tps": 199.98,
+          "reply_preview": "902614"
+        },
+        {
+          "task": "niah_multi_3keys",
+          "prompt_tokens": 30582,
+          "expected": [
+            "41820",
+            "65903",
+            "12774"
+          ],
+          "passed": true,
+          "ttft_ms": 2653.72,
+          "decode_tps": 212.16,
+          "reply_preview": "Based on the provided text, the exact numeric values are:\n\n*   **KEY_ALPHA = 41820**\n*   **KEY_BETA = 65903**\n*   **KEY_"
+        },
+        {
+          "task": "vt_3hop_a",
+          "prompt_tokens": 30555,
+          "expected": [
+            "55831"
+          ],
+          "passed": false,
+          "ttft_ms": 2657.75,
+          "decode_tps": 212.97,
+          "reply_preview": "Based on the provided document, the exact numeric value of `VAR_Z` is **120**.\n\nThis value is explicitly defined in the "
+        },
+        {
+          "task": "vt_3hop_b",
+          "prompt_tokens": 30555,
+          "expected": [
+            "83209"
+          ],
+          "passed": false,
+          "ttft_ms": 2658.4,
+          "decode_tps": 212.56,
+          "reply_preview": "Based on the provided document, the exact numeric value of `VAR_Z` is **120**.\n\nThis value is explicitly defined in the "
+        }
+      ],
+      "telemetry": {
+        "baseline_vram_mib": 4876,
+        "peak_vram_mib": 21352,
+        "delta_vram_mib": 16476,
+        "peak_rss_mib": 416.6,
+        "peak_temp_c": 69,
+        "peak_power_w": 581.0,
+        "median_sm_clock_mhz": 2287
+      }
+    },
+    "palito_kv_q8_0": {
+      "score_pct": 66.7,
+      "passed": 4,
+      "total": 6,
+      "tasks": [
+        {
+          "task": "niah_single_d10",
+          "prompt_tokens": 30572,
+          "expected": [
+            "749281"
+          ],
+          "passed": true,
+          "ttft_ms": 4263.28,
+          "decode_tps": 214.91,
+          "reply_preview": "749281"
+        },
+        {
+          "task": "niah_single_d50",
+          "prompt_tokens": 30572,
+          "expected": [
+            "381945"
+          ],
+          "passed": true,
+          "ttft_ms": 4282.04,
+          "decode_tps": 216.47,
+          "reply_preview": "381945"
+        },
+        {
+          "task": "niah_single_d90",
+          "prompt_tokens": 30572,
+          "expected": [
+            "902614"
+          ],
+          "passed": true,
+          "ttft_ms": 4291.14,
+          "decode_tps": 218.23,
+          "reply_preview": "902614"
+        },
+        {
+          "task": "niah_multi_3keys",
+          "prompt_tokens": 30582,
+          "expected": [
+            "41820",
+            "65903",
+            "12774"
+          ],
+          "passed": true,
+          "ttft_ms": 4300.26,
+          "decode_tps": 218.18,
+          "reply_preview": "Based on the provided text, the exact numeric values are:\n\n*   **KEY_ALPHA = 41820**\n*   **KEY_BETA = 65903**\n*   **KEY_"
+        },
+        {
+          "task": "vt_3hop_a",
+          "prompt_tokens": 30555,
+          "expected": [
+            "55831"
+          ],
+          "passed": false,
+          "ttft_ms": 4299.07,
+          "decode_tps": 218.32,
+          "reply_preview": "Based on the provided document, the exact numeric value of `VAR_Z` is **120**.\n\nThis value is explicitly defined in the "
+        },
+        {
+          "task": "vt_3hop_b",
+          "prompt_tokens": 30555,
+          "expected": [
+            "83209"
+          ],
+          "passed": false,
+          "ttft_ms": 4309.88,
+          "decode_tps": 218.52,
+          "reply_preview": "Based on the provided document, the exact numeric value of `VAR_Z` is **120**.\n\nThis value is explicitly defined in the "
+        }
+      ],
+      "telemetry": {
+        "baseline_vram_mib": 4901,
+        "peak_vram_mib": 19688,
+        "delta_vram_mib": 14787,
+        "peak_rss_mib": 420.7,
+        "peak_temp_c": 73,
+        "peak_power_w": 586.6,
+        "median_sm_clock_mhz": 2535
+      }
+    },
+    "palito_kv_q4_0_wh": {
+      "score_pct": 66.7,
+      "passed": 4,
+      "total": 6,
+      "tasks": [
+        {
+          "task": "niah_single_d10",
+          "prompt_tokens": 30572,
+          "expected": [
+            "749281"
+          ],
+          "passed": true,
+          "ttft_ms": 3436.99,
+          "decode_tps": 208.75,
+          "reply_preview": "749281"
+        },
+        {
+          "task": "niah_single_d50",
+          "prompt_tokens": 30572,
+          "expected": [
+            "381945"
+          ],
+          "passed": true,
+          "ttft_ms": 3460.8,
+          "decode_tps": 206.11,
+          "reply_preview": "381945"
+        },
+        {
+          "task": "niah_single_d90",
+          "prompt_tokens": 30572,
+          "expected": [
+            "902614"
+          ],
+          "passed": true,
+          "ttft_ms": 3471.25,
+          "decode_tps": 207.37,
+          "reply_preview": "902614"
+        },
+        {
+          "task": "niah_multi_3keys",
+          "prompt_tokens": 30582,
+          "expected": [
+            "41820",
+            "65903",
+            "12774"
+          ],
+          "passed": true,
+          "ttft_ms": 3482.28,
+          "decode_tps": 229.19,
+          "reply_preview": "Based on the provided text, the exact numeric values are:\n\n*   **KEY_ALPHA = 41820**\n*   **KEY_BETA = 65903**\n*   **KEY_"
+        },
+        {
+          "task": "vt_3hop_a",
+          "prompt_tokens": 30555,
+          "expected": [
+            "55831"
+          ],
+          "passed": false,
+          "ttft_ms": 3485.6,
+          "decode_tps": 230.35,
+          "reply_preview": "Based on the provided document, the exact numeric value of `VAR_Z` is **120**.\n\nThis value is defined in the \"Provisione"
+        },
+        {
+          "task": "vt_3hop_b",
+          "prompt_tokens": 30555,
+          "expected": [
+            "83209"
+          ],
+          "passed": false,
+          "ttft_ms": 3484.24,
+          "decode_tps": 227.97,
+          "reply_preview": "Based on the provided document, the exact numeric value of `VAR_Z` is **VAR_Y**.\n\nThe document states: \"VAR_Z = VAR_Y.\" "
+        }
+      ],
+      "telemetry": {
+        "baseline_vram_mib": 4901,
+        "peak_vram_mib": 18728,
+        "delta_vram_mib": 13827,
+        "peak_rss_mib": 404.4,
+        "peak_temp_c": 74,
+        "peak_power_w": 580.2,
+        "median_sm_clock_mhz": 2310
+      }
+    },
+    "palito_kv_f16_sparse2048": {
+      "score_pct": 100.0,
+      "passed": 6,
+      "total": 6,
+      "tasks": [
+        {
+          "task": "niah_single_d10",
+          "prompt_tokens": 30572,
+          "expected": [
+            "749281"
+          ],
+          "passed": true,
+          "ttft_ms": 2661.51,
+          "decode_tps": 264.3,
+          "reply_preview": "749281"
+        },
+        {
+          "task": "niah_single_d50",
+          "prompt_tokens": 30572,
+          "expected": [
+            "381945"
+          ],
+          "passed": true,
+          "ttft_ms": 2678.81,
+          "decode_tps": 263.15,
+          "reply_preview": "381945"
+        },
+        {
+          "task": "niah_single_d90",
+          "prompt_tokens": 30572,
+          "expected": [
+            "902614"
+          ],
+          "passed": true,
+          "ttft_ms": 2684.19,
+          "decode_tps": 263.23,
+          "reply_preview": "902614"
+        },
+        {
+          "task": "niah_multi_3keys",
+          "prompt_tokens": 30582,
+          "expected": [
+            "41820",
+            "65903",
+            "12774"
+          ],
+          "passed": true,
+          "ttft_ms": 2690.23,
+          "decode_tps": 294.68,
+          "reply_preview": "Based on the provided text, the exact numeric values are:\n\n*   **KEY_ALPHA = 41820**\n*   **KEY_BETA = 65903**\n*   **KEY_"
+        },
+        {
+          "task": "vt_3hop_a",
+          "prompt_tokens": 30555,
+          "expected": [
+            "55831"
+          ],
+          "passed": true,
+          "ttft_ms": 2700.05,
+          "decode_tps": 296.08,
+          "reply_preview": "Based on the provided document, the exact numeric value of `VAR_Z` is **55831**.\n\nThis value is determined from the sect"
+        },
+        {
+          "task": "vt_3hop_b",
+          "prompt_tokens": 30555,
+          "expected": [
+            "83209"
+          ],
+          "passed": true,
+          "ttft_ms": 2697.33,
+          "decode_tps": 295.54,
+          "reply_preview": "Based on the provided document, the exact numeric value of `VAR_Z` is **83209**.\n\nThis value is derived from the context"
+        }
+      ],
+      "telemetry": {
+        "baseline_vram_mib": 4901,
+        "peak_vram_mib": 21416,
+        "delta_vram_mib": 16515,
+        "peak_rss_mib": 414.8,
+        "peak_temp_c": 74,
+        "peak_power_w": 579.4,
+        "median_sm_clock_mhz": 2257
+      }
+    }
+  }
+}

@@ -1,0 +1,2185 @@
+{
+  "suite": "suite1_same_bytes_gguf",
+  "date_utc": "2026-12-10T21:10:02Z",
+  "gpu": {
+    "name": "NVIDIA GeForce RTX 5090",
+    "driver": "615.71.09",
+    "mem_total_mib": 32607,
+    "mem_used_mib": 4876,
+    "mem_free_mib": 27318,
+    "temp_c": 33,
+    "power_w": 11.93,
+    "sm_clock_mhz": 195
+  },
+  "tokens": 256,
+  "runs": 3,
+  "warmups": 1,
+  "models": {
+    "qwen3-30b-a3b-q4km": {
+      "path": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/benchmark-qwen3/gguf/Qwen3-30B-A3B-Q4_K_M.gguf",
+      "file_bytes": 18556685824,
+      "sha256_head64m": "sha256-head64m:25603a39d888e58c",
+      "context": 36000,
+      "sizes": [
+        512,
+        4096,
+        16384,
+        32768
+      ],
+      "engines": {
+        "palito_v0.20_pure": {
+          "ready_s": 23.365,
+          "cold_start_to_first_tok_s": 23.44,
+          "sizes": {
+            "512": {
+              "n": 3,
+              "ttft_ms_median": 46.58,
+              "decode_tps_median": 365.14,
+              "wall_tps_median": 343.65,
+              "bytes_per_s_median": 1739.8,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1215,
+                  "ttft_ms": 46.34,
+                  "decode_tps": 365.11,
+                  "wall_tps": 343.74,
+                  "bytes_per_s": 1739.6,
+                  "wall_ms": 744.75,
+                  "text_preview": "Okay, let's try to understand this document. It's about a project called Palito, which is an independent Rust GGUF engine. The user wants me to explain what thi"
+                },
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1215,
+                  "ttft_ms": 46.84,
+                  "decode_tps": 365.17,
+                  "wall_tps": 343.56,
+                  "bytes_per_s": 1739.9,
+                  "wall_ms": 745.14,
+                  "text_preview": "Okay, let's try to understand this document. It's about a project called Palito, which is an independent Rust GGUF engine. The user wants me to explain what thi"
+                },
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1215,
+                  "ttft_ms": 46.58,
+                  "decode_tps": 365.14,
+                  "wall_tps": 343.65,
+                  "bytes_per_s": 1739.8,
+                  "wall_ms": 744.95,
+                  "text_preview": "Okay, let's try to understand this document. It's about a project called Palito, which is an independent Rust GGUF engine. The user wants me to explain what thi"
+                }
+              ]
+            },
+            "4096": {
+              "n": 3,
+              "ttft_ms_median": 259.41,
+              "decode_tps_median": 300.61,
+              "wall_tps_median": 231.11,
+              "bytes_per_s_median": 1343.9,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 251,
+                  "utf8_bytes": 1140,
+                  "ttft_ms": 259.41,
+                  "decode_tps": 300.61,
+                  "wall_tps": 231.11,
+                  "bytes_per_s": 1343.9,
+                  "wall_ms": 1107.7,
+                  "text_preview": "Okay, let's try to understand this document. It's about a project called Palito, which is an independent Rust GGUF engine. The user wants me to explain what thi"
+                },
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 251,
+                  "utf8_bytes": 1140,
+                  "ttft_ms": 260.1,
+                  "decode_tps": 300.99,
+                  "wall_tps": 231.19,
+                  "bytes_per_s": 1345.6,
+                  "wall_ms": 1107.32,
+                  "text_preview": "Okay, let's try to understand this document. It's about a project called Palito, which is an independent Rust GGUF engine. The user wants me to explain what thi"
+                },
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 251,
+                  "utf8_bytes": 1140,
+                  "ttft_ms": 259.27,
+                  "decode_tps": 300.53,
+                  "wall_tps": 231.1,
+                  "bytes_per_s": 1343.5,
+                  "wall_ms": 1107.77,
+                  "text_preview": "Okay, let's try to understand this document. It's about a project called Palito, which is an independent Rust GGUF engine. The user wants me to explain what thi"
+                }
+              ]
+            },
+            "16384": {
+              "n": 3,
+              "ttft_ms_median": 1298.02,
+              "decode_tps_median": 239.99,
+              "wall_tps_median": 108.46,
+              "bytes_per_s_median": 1149.1,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1221,
+                  "ttft_ms": 1298.02,
+                  "decode_tps": 240.07,
+                  "wall_tps": 108.46,
+                  "bytes_per_s": 1149.5,
+                  "wall_ms": 2360.21,
+                  "text_preview": "Okay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. The user wants me to explain what it descr"
+                },
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1221,
+                  "ttft_ms": 1296.41,
+                  "decode_tps": 239.99,
+                  "wall_tps": 108.52,
+                  "bytes_per_s": 1149.1,
+                  "wall_ms": 2358.97,
+                  "text_preview": "Okay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. The user wants me to explain what it descr"
+                },
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1221,
+                  "ttft_ms": 1308.45,
+                  "decode_tps": 239.9,
+                  "wall_tps": 107.95,
+                  "bytes_per_s": 1148.7,
+                  "wall_ms": 2371.41,
+                  "text_preview": "Okay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. The user wants me to explain what it descr"
+                }
+              ]
+            },
+            "32768": {
+              "n": 3,
+              "ttft_ms_median": 3397.81,
+              "decode_tps_median": 191.72,
+              "wall_tps_median": 54.14,
+              "bytes_per_s_median": 881.2,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 252,
+                  "utf8_bytes": 1172,
+                  "ttft_ms": 3395.38,
+                  "decode_tps": 191.72,
+                  "wall_tps": 54.17,
+                  "bytes_per_s": 881.2,
+                  "wall_ms": 4725.43,
+                  "text_preview": "Okay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. The user wants me to explain what it descr"
+                },
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 252,
+                  "utf8_bytes": 1172,
+                  "ttft_ms": 3397.81,
+                  "decode_tps": 191.68,
+                  "wall_tps": 54.14,
+                  "bytes_per_s": 881.0,
+                  "wall_ms": 4728.17,
+                  "text_preview": "Okay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. The user wants me to explain what it descr"
+                },
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 252,
+                  "utf8_bytes": 1172,
+                  "ttft_ms": 3410.86,
+                  "decode_tps": 191.76,
+                  "wall_tps": 54.0,
+                  "bytes_per_s": 881.3,
+                  "wall_ms": 4740.68,
+                  "text_preview": "Okay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. The user wants me to explain what it descr"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 4876,
+            "peak_vram_mib": 27278,
+            "delta_vram_mib": 22402,
+            "peak_rss_mib": 704.2,
+            "peak_temp_c": 67,
+            "peak_power_w": 582.8,
+            "median_sm_clock_mhz": 2475
+          }
+        },
+        "llamacpp_cuda13_fa_on": {
+          "ready_s": 5.885,
+          "cold_start_to_first_tok_s": 6.061,
+          "sizes": {
+            "512": {
+              "n": 3,
+              "ttft_ms_median": 73.1,
+              "decode_tps_median": 225.2,
+              "wall_tps_median": 213.18,
+              "bytes_per_s_median": 1041.2,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1179,
+                  "ttft_ms": 73.1,
+                  "decode_tps": 237.79,
+                  "wall_tps": 223.49,
+                  "bytes_per_s": 1099.4,
+                  "wall_ms": 1145.46,
+                  "text_preview": "<think>\nOkay, let's try to understand this document. It's about a project called Palito, which is an independent Rust GGUF engine. The user wants me to explain "
+                },
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1179,
+                  "ttft_ms": 68.49,
+                  "decode_tps": 225.2,
+                  "wall_tps": 213.18,
+                  "bytes_per_s": 1041.2,
+                  "wall_ms": 1200.84,
+                  "text_preview": "<think>\nOkay, let's try to understand this document. It's about a project called Palito, which is an independent Rust GGUF engine. The user wants me to explain "
+                },
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1179,
+                  "ttft_ms": 82.19,
+                  "decode_tps": 214.24,
+                  "wall_tps": 201.19,
+                  "bytes_per_s": 990.6,
+                  "wall_ms": 1272.43,
+                  "text_preview": "<think>\nOkay, let's try to understand this document. It's about a project called Palito, which is an independent Rust GGUF engine. The user wants me to explain "
+                }
+              ]
+            },
+            "4096": {
+              "n": 3,
+              "ttft_ms_median": 317.05,
+              "decode_tps_median": 215.27,
+              "wall_tps_median": 168.82,
+              "bytes_per_s_median": 1014.7,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1202,
+                  "ttft_ms": 331.83,
+                  "decode_tps": 215.27,
+                  "wall_tps": 168.82,
+                  "bytes_per_s": 1014.7,
+                  "wall_ms": 1516.38,
+                  "text_preview": "<think>\nOkay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. The user wants me to explain what "
+                },
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1202,
+                  "ttft_ms": 317.05,
+                  "decode_tps": 207.41,
+                  "wall_tps": 165.53,
+                  "bytes_per_s": 977.7,
+                  "wall_ms": 1546.51,
+                  "text_preview": "<think>\nOkay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. The user wants me to explain what "
+                },
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1202,
+                  "ttft_ms": 311.16,
+                  "decode_tps": 216.02,
+                  "wall_tps": 171.63,
+                  "bytes_per_s": 1018.3,
+                  "wall_ms": 1491.59,
+                  "text_preview": "<think>\nOkay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. The user wants me to explain what "
+                }
+              ]
+            },
+            "16384": {
+              "n": 3,
+              "ttft_ms_median": 1590.24,
+              "decode_tps_median": 191.85,
+              "wall_tps_median": 88.37,
+              "bytes_per_s_median": 868.2,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1154,
+                  "ttft_ms": 1567.72,
+                  "decode_tps": 191.85,
+                  "wall_tps": 88.37,
+                  "bytes_per_s": 868.2,
+                  "wall_ms": 2896.9,
+                  "text_preview": "<think>\nOkay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. The user wants me to explain what "
+                },
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1154,
+                  "ttft_ms": 1638.71,
+                  "decode_tps": 188.35,
+                  "wall_tps": 85.54,
+                  "bytes_per_s": 852.4,
+                  "wall_ms": 2992.58,
+                  "text_preview": "<think>\nOkay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. The user wants me to explain what "
+                },
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1154,
+                  "ttft_ms": 1590.24,
+                  "decode_tps": 197.63,
+                  "wall_tps": 88.87,
+                  "bytes_per_s": 894.4,
+                  "wall_ms": 2880.54,
+                  "text_preview": "<think>\nOkay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. The user wants me to explain what "
+                }
+              ]
+            },
+            "32768": {
+              "n": 3,
+              "ttft_ms_median": 4152.64,
+              "decode_tps_median": 156.51,
+              "wall_tps_median": 44.55,
+              "bytes_per_s_median": 762.9,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1243,
+                  "ttft_ms": 4152.64,
+                  "decode_tps": 161.12,
+                  "wall_tps": 44.64,
+                  "bytes_per_s": 785.4,
+                  "wall_ms": 5735.29,
+                  "text_preview": "<think>\nOkay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. The user wants me to explain what "
+                },
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1243,
+                  "ttft_ms": 4117.19,
+                  "decode_tps": 156.51,
+                  "wall_tps": 44.55,
+                  "bytes_per_s": 762.9,
+                  "wall_ms": 5746.44,
+                  "text_preview": "<think>\nOkay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. The user wants me to explain what "
+                },
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1243,
+                  "ttft_ms": 4210.23,
+                  "decode_tps": 137.92,
+                  "wall_tps": 42.25,
+                  "bytes_per_s": 672.3,
+                  "wall_ms": 6059.07,
+                  "text_preview": "<think>\nOkay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. The user wants me to explain what "
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 4876,
+            "peak_vram_mib": 26590,
+            "delta_vram_mib": 21714,
+            "peak_rss_mib": 18139.5,
+            "peak_temp_c": 70,
+            "peak_power_w": 583.2,
+            "median_sm_clock_mhz": 2662
+          }
+        },
+        "ollama_0.30.7_fa_on": {
+          "ready_s": 5.975,
+          "cold_load_first_tok_s": 42.692,
+          "sizes": {
+            "512": {
+              "n": 3,
+              "ttft_ms_median": 134.63,
+              "decode_tps_median": 300.17,
+              "wall_tps_median": 259.99,
+              "bytes_per_s_median": 1478.5,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1256,
+                  "ttft_ms": 137.23,
+                  "decode_tps": 300.4,
+                  "wall_tps": 259.6,
+                  "bytes_per_s": 1479.6,
+                  "wall_ms": 986.11,
+                  "text_preview": "Okay, let's try to understand this document. It's about a project called Palito, which is an independent Rust GGUF engine. The user wants me to explain what thi"
+                },
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1256,
+                  "ttft_ms": 134.63,
+                  "decode_tps": 299.99,
+                  "wall_tps": 259.99,
+                  "bytes_per_s": 1477.6,
+                  "wall_ms": 984.65,
+                  "text_preview": "Okay, let's try to understand this document. It's about a project called Palito, which is an independent Rust GGUF engine. The user wants me to explain what thi"
+                },
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1256,
+                  "ttft_ms": 117.73,
+                  "decode_tps": 300.17,
+                  "wall_tps": 264.67,
+                  "bytes_per_s": 1478.5,
+                  "wall_ms": 967.24,
+                  "text_preview": "Okay, let's try to understand this document. It's about a project called Palito, which is an independent Rust GGUF engine. The user wants me to explain what thi"
+                }
+              ]
+            },
+            "4096": {
+              "n": 3,
+              "ttft_ms_median": 137.22,
+              "decode_tps_median": 260.81,
+              "wall_tps_median": 229.75,
+              "bytes_per_s_median": 1264.2,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1236,
+                  "ttft_ms": 130.86,
+                  "decode_tps": 260.81,
+                  "wall_tps": 230.93,
+                  "bytes_per_s": 1264.2,
+                  "wall_ms": 1108.58,
+                  "text_preview": "Okay, let's try to understand this document. It's a technical description of Palito, an independent Rust GGUF engine. The user wants me to explain what it descr"
+                },
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1236,
+                  "ttft_ms": 145.88,
+                  "decode_tps": 260.43,
+                  "wall_tps": 227.55,
+                  "bytes_per_s": 1262.3,
+                  "wall_ms": 1125.02,
+                  "text_preview": "Okay, let's try to understand this document. It's a technical description of Palito, an independent Rust GGUF engine. The user wants me to explain what it descr"
+                },
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1236,
+                  "ttft_ms": 137.22,
+                  "decode_tps": 261.0,
+                  "wall_tps": 229.75,
+                  "bytes_per_s": 1265.1,
+                  "wall_ms": 1114.24,
+                  "text_preview": "Okay, let's try to understand this document. It's a technical description of Palito, an independent Rust GGUF engine. The user wants me to explain what it descr"
+                }
+              ]
+            },
+            "16384": {
+              "n": 3,
+              "ttft_ms_median": 153.62,
+              "decode_tps_median": 226.56,
+              "wall_tps_median": 200.19,
+              "bytes_per_s_median": 1075.9,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1211,
+                  "ttft_ms": 161.54,
+                  "decode_tps": 226.56,
+                  "wall_tps": 198.9,
+                  "bytes_per_s": 1075.9,
+                  "wall_ms": 1287.07,
+                  "text_preview": "Okay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. Hmm, I need to break it down step by step."
+                },
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1211,
+                  "ttft_ms": 148.2,
+                  "decode_tps": 226.42,
+                  "wall_tps": 200.87,
+                  "bytes_per_s": 1075.3,
+                  "wall_ms": 1274.45,
+                  "text_preview": "Okay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. Hmm, I need to break it down step by step."
+                },
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1211,
+                  "ttft_ms": 153.62,
+                  "decode_tps": 226.64,
+                  "wall_tps": 200.19,
+                  "bytes_per_s": 1076.3,
+                  "wall_ms": 1278.77,
+                  "text_preview": "Okay, let's try to understand this document. It's a technical document about Palito, an independent Rust GGUF engine. Hmm, I need to break it down step by step."
+                }
+              ]
+            },
+            "32768": {
+              "n": 3,
+              "ttft_ms_median": 171.67,
+              "decode_tps_median": 185.35,
+              "wall_tps_median": 165.64,
+              "bytes_per_s_median": 870.1,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1197,
+                  "ttft_ms": 193.87,
+                  "decode_tps": 185.35,
+                  "wall_tps": 163.1,
+                  "bytes_per_s": 870.1,
+                  "wall_ms": 1569.62,
+                  "text_preview": "Okay, let's try to understand this document. It's a technical specification for Palito, an independent Rust GGUF engine. The user wants me to explain what the d"
+                },
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1197,
+                  "ttft_ms": 165.14,
+                  "decode_tps": 184.8,
+                  "wall_tps": 165.7,
+                  "bytes_per_s": 867.5,
+                  "wall_ms": 1545.0,
+                  "text_preview": "Okay, let's try to understand this document. It's a technical specification for Palito, an independent Rust GGUF engine. The user wants me to explain what the d"
+                },
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1197,
+                  "ttft_ms": 171.67,
+                  "decode_tps": 185.62,
+                  "wall_tps": 165.64,
+                  "bytes_per_s": 871.3,
+                  "wall_ms": 1545.48,
+                  "text_preview": "Okay, let's try to understand this document. It's a technical specification for Palito, an independent Rust GGUF engine. The user wants me to explain what the d"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 4876,
+            "peak_vram_mib": 26628,
+            "delta_vram_mib": 21752,
+            "peak_rss_mib": 18129.4,
+            "peak_temp_c": 65,
+            "peak_power_w": 582.3,
+            "median_sm_clock_mhz": 2475
+          }
+        }
+      }
+    },
+    "qwen3-8b-q6k": {
+      "path": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf",
+      "file_bytes": 6725899040,
+      "sha256_head64m": "sha256-head64m:4af4e4b361467c31",
+      "context": 36000,
+      "sizes": [
+        512,
+        4096,
+        16384,
+        32768
+      ],
+      "engines": {
+        "palito_v0.20_pure": {
+          "ready_s": 2.465,
+          "cold_start_to_first_tok_s": 2.544,
+          "sizes": {
+            "512": {
+              "n": 3,
+              "ttft_ms_median": 118.43,
+              "decode_tps_median": 200.09,
+              "wall_tps_median": 183.81,
+              "bytes_per_s_median": 933.0,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1189,
+                  "ttft_ms": 118.43,
+                  "decode_tps": 200.33,
+                  "wall_tps": 183.99,
+                  "bytes_per_s": 934.1,
+                  "wall_ms": 1391.34,
+                  "text_preview": "Okay, let's see. The user provided a technical document about Palito, which is an independent Rust GGUF engine. They want me to explain what the document descri"
+                },
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1189,
+                  "ttft_ms": 118.32,
+                  "decode_tps": 200.09,
+                  "wall_tps": 183.81,
+                  "bytes_per_s": 933.0,
+                  "wall_ms": 1392.75,
+                  "text_preview": "Okay, let's see. The user provided a technical document about Palito, which is an independent Rust GGUF engine. They want me to explain what the document descri"
+                },
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1189,
+                  "ttft_ms": 118.46,
+                  "decode_tps": 199.99,
+                  "wall_tps": 183.7,
+                  "bytes_per_s": 932.5,
+                  "wall_ms": 1393.54,
+                  "text_preview": "Okay, let's see. The user provided a technical document about Palito, which is an independent Rust GGUF engine. They want me to explain what the document descri"
+                }
+              ]
+            },
+            "4096": {
+              "n": 3,
+              "ttft_ms_median": 678.99,
+              "decode_tps_median": 176.99,
+              "wall_tps_median": 120.77,
+              "bytes_per_s_median": 821.1,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1183,
+                  "ttft_ms": 680.24,
+                  "decode_tps": 177.0,
+                  "wall_tps": 120.7,
+                  "bytes_per_s": 821.1,
+                  "wall_ms": 2120.92,
+                  "text_preview": "Okay, let's try to understand this technical document. It's about a Rust-based GGUF engine called Palito. The user wants a detailed explanation of what the docu"
+                },
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1183,
+                  "ttft_ms": 678.99,
+                  "decode_tps": 176.99,
+                  "wall_tps": 120.77,
+                  "bytes_per_s": 821.1,
+                  "wall_ms": 2119.77,
+                  "text_preview": "Okay, let's try to understand this technical document. It's about a Rust-based GGUF engine called Palito. The user wants a detailed explanation of what the docu"
+                },
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1183,
+                  "ttft_ms": 676.05,
+                  "decode_tps": 176.91,
+                  "wall_tps": 120.9,
+                  "bytes_per_s": 820.7,
+                  "wall_ms": 2117.49,
+                  "text_preview": "Okay, let's try to understand this technical document. It's about a Rust-based GGUF engine called Palito. The user wants a detailed explanation of what the docu"
+                }
+              ]
+            },
+            "16384": {
+              "n": 3,
+              "ttft_ms_median": 2881.63,
+              "decode_tps_median": 146.86,
+              "wall_tps_median": 55.44,
+              "bytes_per_s_median": 713.6,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1239,
+                  "ttft_ms": 2868.33,
+                  "decode_tps": 146.94,
+                  "wall_tps": 55.61,
+                  "bytes_per_s": 714.0,
+                  "wall_ms": 4603.74,
+                  "text_preview": "Okay, let's try to understand this document. It's about a Rust-based GGUF engine called Palito. The user wants a detailed explanation of what the document descr"
+                },
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1239,
+                  "ttft_ms": 2881.63,
+                  "decode_tps": 146.86,
+                  "wall_tps": 55.44,
+                  "bytes_per_s": 713.6,
+                  "wall_ms": 4617.99,
+                  "text_preview": "Okay, let's try to understand this document. It's about a Rust-based GGUF engine called Palito. The user wants a detailed explanation of what the document descr"
+                },
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1239,
+                  "ttft_ms": 2896.74,
+                  "decode_tps": 146.67,
+                  "wall_tps": 55.23,
+                  "bytes_per_s": 712.7,
+                  "wall_ms": 4635.3,
+                  "text_preview": "Okay, let's try to understand this document. It's about a Rust-based GGUF engine called Palito. The user wants a detailed explanation of what the document descr"
+                }
+              ]
+            },
+            "32768": {
+              "n": 3,
+              "ttft_ms_median": 6388.15,
+              "decode_tps_median": 121.96,
+              "wall_tps_median": 30.19,
+              "bytes_per_s_median": 592.1,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1238,
+                  "ttft_ms": 6365.7,
+                  "decode_tps": 122.03,
+                  "wall_tps": 30.28,
+                  "bytes_per_s": 592.4,
+                  "wall_ms": 8455.43,
+                  "text_preview": "Okay, let's try to understand this technical document. It's about a Rust-based engine called Palito that's designed to run GGUF models, which are quantized vers"
+                },
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1238,
+                  "ttft_ms": 6388.15,
+                  "decode_tps": 121.96,
+                  "wall_tps": 30.19,
+                  "bytes_per_s": 592.1,
+                  "wall_ms": 8479.08,
+                  "text_preview": "Okay, let's try to understand this technical document. It's about a Rust-based engine called Palito that's designed to run GGUF models, which are quantized vers"
+                },
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 253,
+                  "utf8_bytes": 1238,
+                  "ttft_ms": 6397.25,
+                  "decode_tps": 121.89,
+                  "wall_tps": 30.16,
+                  "bytes_per_s": 591.8,
+                  "wall_ms": 8489.28,
+                  "text_preview": "Okay, let's try to understand this technical document. It's about a Rust-based engine called Palito that's designed to run GGUF models, which are quantized vers"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 4876,
+            "peak_vram_mib": 17902,
+            "delta_vram_mib": 13026,
+            "peak_rss_mib": 364.8,
+            "peak_temp_c": 78,
+            "peak_power_w": 586.2,
+            "median_sm_clock_mhz": 2685
+          }
+        },
+        "llamacpp_cuda13_fa_on": {
+          "ready_s": 1.525,
+          "cold_start_to_first_tok_s": 1.641,
+          "sizes": {
+            "512": {
+              "n": 3,
+              "ttft_ms_median": 50.02,
+              "decode_tps_median": 201.99,
+              "wall_tps_median": 195.09,
+              "bytes_per_s_median": 938.7,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1185,
+                  "ttft_ms": 50.94,
+                  "decode_tps": 202.18,
+                  "wall_tps": 195.09,
+                  "bytes_per_s": 939.5,
+                  "wall_ms": 1312.19,
+                  "text_preview": "<think>\nOkay, let's see. The user provided a technical document about Palito, which is an independent Rust GGUF engine. They want me to explain what the documen"
+                },
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1185,
+                  "ttft_ms": 50.02,
+                  "decode_tps": 200.52,
+                  "wall_tps": 193.69,
+                  "bytes_per_s": 931.8,
+                  "wall_ms": 1321.72,
+                  "text_preview": "<think>\nOkay, let's see. The user provided a technical document about Palito, which is an independent Rust GGUF engine. They want me to explain what the documen"
+                },
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1185,
+                  "ttft_ms": 49.58,
+                  "decode_tps": 201.99,
+                  "wall_tps": 195.12,
+                  "bytes_per_s": 938.7,
+                  "wall_ms": 1312.02,
+                  "text_preview": "<think>\nOkay, let's see. The user provided a technical document about Palito, which is an independent Rust GGUF engine. They want me to explain what the documen"
+                }
+              ]
+            },
+            "4096": {
+              "n": 3,
+              "ttft_ms_median": 359.25,
+              "decode_tps_median": 185.35,
+              "wall_tps_median": 147.44,
+              "bytes_per_s_median": 925.3,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1273,
+                  "ttft_ms": 359.25,
+                  "decode_tps": 185.07,
+                  "wall_tps": 147.37,
+                  "bytes_per_s": 923.9,
+                  "wall_ms": 1737.13,
+                  "text_preview": "<think>\nOkay, let's try to understand this technical document. It's about a Rust-based GGUF engine called Palito. The user wants a detailed explanation of what "
+                },
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1273,
+                  "ttft_ms": 358.8,
+                  "decode_tps": 185.35,
+                  "wall_tps": 147.59,
+                  "bytes_per_s": 925.3,
+                  "wall_ms": 1734.57,
+                  "text_preview": "<think>\nOkay, let's try to understand this technical document. It's about a Rust-based GGUF engine called Palito. The user wants a detailed explanation of what "
+                },
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1273,
+                  "ttft_ms": 360.87,
+                  "decode_tps": 185.4,
+                  "wall_tps": 147.44,
+                  "bytes_per_s": 925.6,
+                  "wall_ms": 1736.25,
+                  "text_preview": "<think>\nOkay, let's try to understand this technical document. It's about a Rust-based GGUF engine called Palito. The user wants a detailed explanation of what "
+                }
+              ]
+            },
+            "16384": {
+              "n": 3,
+              "ttft_ms_median": 1708.74,
+              "decode_tps_median": 153.34,
+              "wall_tps_median": 75.89,
+              "bytes_per_s_median": 721.0,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1199,
+                  "ttft_ms": 1706.28,
+                  "decode_tps": 152.98,
+                  "wall_tps": 75.89,
+                  "bytes_per_s": 719.3,
+                  "wall_ms": 3373.17,
+                  "text_preview": "<think>\nOkay, let's try to understand this document. It's about a Rust-based GGUF engine called Palito. The user wants a detailed explanation of what the docume"
+                },
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1199,
+                  "ttft_ms": 1708.74,
+                  "decode_tps": 153.34,
+                  "wall_tps": 75.93,
+                  "bytes_per_s": 721.0,
+                  "wall_ms": 3371.71,
+                  "text_preview": "<think>\nOkay, let's try to understand this document. It's about a Rust-based GGUF engine called Palito. The user wants a detailed explanation of what the docume"
+                },
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1199,
+                  "ttft_ms": 1714.52,
+                  "decode_tps": 153.49,
+                  "wall_tps": 75.83,
+                  "bytes_per_s": 721.7,
+                  "wall_ms": 3375.83,
+                  "text_preview": "<think>\nOkay, let's try to understand this document. It's about a Rust-based GGUF engine called Palito. The user wants a detailed explanation of what the docume"
+                }
+              ]
+            },
+            "32768": {
+              "n": 3,
+              "ttft_ms_median": 4219.29,
+              "decode_tps_median": 122.76,
+              "wall_tps_median": 40.68,
+              "bytes_per_s_median": 621.5,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1291,
+                  "ttft_ms": 4219.29,
+                  "decode_tps": 123.57,
+                  "wall_tps": 40.75,
+                  "bytes_per_s": 625.6,
+                  "wall_ms": 6282.82,
+                  "text_preview": "<think>\nOkay, let's try to understand this technical document. It's about a Rust-based GGUF engine called Palito. The document is pretty dense with technical de"
+                },
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1291,
+                  "ttft_ms": 4215.48,
+                  "decode_tps": 122.76,
+                  "wall_tps": 40.68,
+                  "bytes_per_s": 621.5,
+                  "wall_ms": 6292.72,
+                  "text_preview": "<think>\nOkay, let's try to understand this technical document. It's about a Rust-based GGUF engine called Palito. The document is pretty dense with technical de"
+                },
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1291,
+                  "ttft_ms": 4229.32,
+                  "decode_tps": 122.71,
+                  "wall_tps": 40.59,
+                  "bytes_per_s": 621.3,
+                  "wall_ms": 6307.33,
+                  "text_preview": "<think>\nOkay, let's try to understand this technical document. It's about a Rust-based GGUF engine called Palito. The document is pretty dense with technical de"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 4876,
+            "peak_vram_mib": 16602,
+            "delta_vram_mib": 11726,
+            "peak_rss_mib": 6851.4,
+            "peak_temp_c": 77,
+            "peak_power_w": 578.6,
+            "median_sm_clock_mhz": 2692
+          }
+        },
+        "ollama_0.30.7_fa_on": {
+          "ready_s": 1.843,
+          "cold_load_first_tok_s": 12.842,
+          "sizes": {
+            "512": {
+              "n": 3,
+              "ttft_ms_median": 125.74,
+              "decode_tps_median": 182.05,
+              "wall_tps_median": 167.71,
+              "bytes_per_s_median": 883.9,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1238,
+                  "ttft_ms": 145.11,
+                  "decode_tps": 182.24,
+                  "wall_tps": 165.76,
+                  "bytes_per_s": 884.8,
+                  "wall_ms": 1544.37,
+                  "text_preview": "Okay, let's see. The user provided a technical document about Palito, which is an independent Rust GGUF engine. They want me to explain what the document descri"
+                },
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1238,
+                  "ttft_ms": 116.12,
+                  "decode_tps": 181.77,
+                  "wall_tps": 168.53,
+                  "bytes_per_s": 882.5,
+                  "wall_ms": 1519.0,
+                  "text_preview": "Okay, let's see. The user provided a technical document about Palito, which is an independent Rust GGUF engine. They want me to explain what the document descri"
+                },
+                {
+                  "prompt_tokens": 519,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1238,
+                  "ttft_ms": 125.74,
+                  "decode_tps": 182.05,
+                  "wall_tps": 167.71,
+                  "bytes_per_s": 883.9,
+                  "wall_ms": 1526.42,
+                  "text_preview": "Okay, let's see. The user provided a technical document about Palito, which is an independent Rust GGUF engine. They want me to explain what the document descri"
+                }
+              ]
+            },
+            "4096": {
+              "n": 3,
+              "ttft_ms_median": 136.93,
+              "decode_tps_median": 169.14,
+              "wall_tps_median": 155.75,
+              "bytes_per_s_median": 795.9,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1200,
+                  "ttft_ms": 136.93,
+                  "decode_tps": 169.24,
+                  "wall_tps": 155.75,
+                  "bytes_per_s": 796.4,
+                  "wall_ms": 1643.67,
+                  "text_preview": "Okay, let's try to understand this technical document about Palito, which is an independent Rust GGUF engine. First, I need to break down what each section says"
+                },
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1200,
+                  "ttft_ms": 135.87,
+                  "decode_tps": 169.14,
+                  "wall_tps": 155.76,
+                  "bytes_per_s": 795.9,
+                  "wall_ms": 1643.52,
+                  "text_preview": "Okay, let's try to understand this technical document about Palito, which is an independent Rust GGUF engine. First, I need to break down what each section says"
+                },
+                {
+                  "prompt_tokens": 4103,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1200,
+                  "ttft_ms": 138.77,
+                  "decode_tps": 169.08,
+                  "wall_tps": 155.44,
+                  "bytes_per_s": 795.7,
+                  "wall_ms": 1646.89,
+                  "text_preview": "Okay, let's try to understand this technical document about Palito, which is an independent Rust GGUF engine. First, I need to break down what each section says"
+                }
+              ]
+            },
+            "16384": {
+              "n": 3,
+              "ttft_ms_median": 162.62,
+              "decode_tps_median": 142.46,
+              "wall_tps_median": 131.15,
+              "bytes_per_s_median": 684.9,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1226,
+                  "ttft_ms": 162.8,
+                  "decode_tps": 142.53,
+                  "wall_tps": 131.15,
+                  "bytes_per_s": 685.2,
+                  "wall_ms": 1951.94,
+                  "text_preview": "Okay, let's try to understand this document. It seems really technical, so I need to break it down step by step.\n\nFirst, the title is \"Palito: independent Rust "
+                },
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1226,
+                  "ttft_ms": 159.87,
+                  "decode_tps": 142.41,
+                  "wall_tps": 131.25,
+                  "bytes_per_s": 684.7,
+                  "wall_ms": 1950.44,
+                  "text_preview": "Okay, let's try to understand this document. It seems really technical, so I need to break it down step by step.\n\nFirst, the title is \"Palito: independent Rust "
+                },
+                {
+                  "prompt_tokens": 16387,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1226,
+                  "ttft_ms": 162.62,
+                  "decode_tps": 142.46,
+                  "wall_tps": 131.11,
+                  "bytes_per_s": 684.9,
+                  "wall_ms": 1952.63,
+                  "text_preview": "Okay, let's try to understand this document. It seems really technical, so I need to break it down step by step.\n\nFirst, the title is \"Palito: independent Rust "
+                }
+              ]
+            },
+            "32768": {
+              "n": 3,
+              "ttft_ms_median": 173.77,
+              "decode_tps_median": 116.42,
+              "wall_tps_median": 108.35,
+              "bytes_per_s_median": 559.3,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1225,
+                  "ttft_ms": 173.77,
+                  "decode_tps": 116.5,
+                  "wall_tps": 108.35,
+                  "bytes_per_s": 559.6,
+                  "wall_ms": 2362.64,
+                  "text_preview": "Okay, let's try to understand this technical document. It seems to be about a Rust-based engine called Palito that's designed for running GGUF models, which are"
+                },
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1225,
+                  "ttft_ms": 178.28,
+                  "decode_tps": 116.42,
+                  "wall_tps": 108.08,
+                  "bytes_per_s": 559.3,
+                  "wall_ms": 2368.63,
+                  "text_preview": "Okay, let's try to understand this technical document. It seems to be about a Rust-based engine called Palito that's designed for running GGUF models, which are"
+                },
+                {
+                  "prompt_tokens": 32767,
+                  "generated": 256,
+                  "chunks": 254,
+                  "utf8_bytes": 1225,
+                  "ttft_ms": 163.56,
+                  "decode_tps": 116.35,
+                  "wall_tps": 108.69,
+                  "bytes_per_s": 558.9,
+                  "wall_ms": 2355.27,
+                  "text_preview": "Okay, let's try to understand this technical document. It seems to be about a Rust-based engine called Palito that's designed for running GGUF models, which are"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 4876,
+            "peak_vram_mib": 17006,
+            "delta_vram_mib": 12130,
+            "peak_rss_mib": 6848.1,
+            "peak_temp_c": 70,
+            "peak_power_w": 580.9,
+            "median_sm_clock_mhz": 2745
+          }
+        }
+      }
+    },
+    "gemma4-e2b": {
+      "path": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/ollama-recent/ollama--gemma4--e2b.gguf",
+      "file_bytes": 3502493472,
+      "sha256_head64m": "sha256-head64m:2d536b093f241f2c",
+      "context": 36000,
+      "sizes": [
+        512,
+        4096,
+        16384
+      ],
+      "engines": {
+        "palito_v0.20_pure": {
+          "ready_s": 6.257,
+          "cold_start_to_first_tok_s": 6.324,
+          "sizes": {
+            "512": {
+              "n": 3,
+              "ttft_ms_median": 353.75,
+              "decode_tps_median": 435.71,
+              "wall_tps_median": 272.63,
+              "bytes_per_s_median": 1922.3,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 525,
+                  "generated": 256,
+                  "chunks": 231,
+                  "utf8_bytes": 1125,
+                  "ttft_ms": 353.89,
+                  "decode_tps": 436.09,
+                  "wall_tps": 272.74,
+                  "bytes_per_s": 1923.9,
+                  "wall_ms": 938.63,
+                  "text_preview": "Here's a thinking process to arrive at the detailed explanation:\n\n1.  **Understand the Goal:** The request asks for a detailed explanation of the provided techn"
+                },
+                {
+                  "prompt_tokens": 525,
+                  "generated": 256,
+                  "chunks": 231,
+                  "utf8_bytes": 1125,
+                  "ttft_ms": 353.75,
+                  "decode_tps": 435.71,
+                  "wall_tps": 272.63,
+                  "bytes_per_s": 1922.3,
+                  "wall_ms": 939.0,
+                  "text_preview": "Here's a thinking process to arrive at the detailed explanation:\n\n1.  **Understand the Goal:** The request asks for a detailed explanation of the provided techn"
+                },
+                {
+                  "prompt_tokens": 525,
+                  "generated": 256,
+                  "chunks": 231,
+                  "utf8_bytes": 1125,
+                  "ttft_ms": 353.73,
+                  "decode_tps": 435.12,
+                  "wall_tps": 272.41,
+                  "bytes_per_s": 1919.7,
+                  "wall_ms": 939.77,
+                  "text_preview": "Here's a thinking process to arrive at the detailed explanation:\n\n1.  **Understand the Goal:** The request asks for a detailed explanation of the provided techn"
+                }
+              ]
+            },
+            "4096": {
+              "n": 3,
+              "ttft_ms_median": 3099.0,
+              "decode_tps_median": 387.02,
+              "wall_tps_median": 68.12,
+              "bytes_per_s_median": 1751.4,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 4109,
+                  "generated": 256,
+                  "chunks": 231,
+                  "utf8_bytes": 1154,
+                  "ttft_ms": 3099.0,
+                  "decode_tps": 387.39,
+                  "wall_tps": 68.13,
+                  "bytes_per_s": 1753.1,
+                  "wall_ms": 3757.26,
+                  "text_preview": "Here's a thinking process to structure the explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for a detailed explanation of w"
+                },
+                {
+                  "prompt_tokens": 4109,
+                  "generated": 256,
+                  "chunks": 231,
+                  "utf8_bytes": 1154,
+                  "ttft_ms": 3098.9,
+                  "decode_tps": 386.78,
+                  "wall_tps": 68.12,
+                  "bytes_per_s": 1750.4,
+                  "wall_ms": 3758.19,
+                  "text_preview": "Here's a thinking process to structure the explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for a detailed explanation of w"
+                },
+                {
+                  "prompt_tokens": 4109,
+                  "generated": 256,
+                  "chunks": 231,
+                  "utf8_bytes": 1154,
+                  "ttft_ms": 3102.18,
+                  "decode_tps": 387.02,
+                  "wall_tps": 68.07,
+                  "bytes_per_s": 1751.4,
+                  "wall_ms": 3761.07,
+                  "text_preview": "Here's a thinking process to structure the explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for a detailed explanation of w"
+                }
+              ]
+            },
+            "16384": {
+              "n": 3,
+              "ttft_ms_median": 16925.31,
+              "decode_tps_median": 315.16,
+              "wall_tps_median": 14.43,
+              "bytes_per_s_median": 1187.7,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 16397,
+                  "generated": 256,
+                  "chunks": 232,
+                  "utf8_bytes": 961,
+                  "ttft_ms": 16901.42,
+                  "decode_tps": 315.61,
+                  "wall_tps": 14.46,
+                  "bytes_per_s": 1189.4,
+                  "wall_ms": 17709.39,
+                  "text_preview": "Here's a thinking process to structure the detailed explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for a detailed explana"
+                },
+                {
+                  "prompt_tokens": 16397,
+                  "generated": 256,
+                  "chunks": 232,
+                  "utf8_bytes": 961,
+                  "ttft_ms": 16925.31,
+                  "decode_tps": 315.06,
+                  "wall_tps": 14.43,
+                  "bytes_per_s": 1187.3,
+                  "wall_ms": 17734.69,
+                  "text_preview": "Here's a thinking process to structure the detailed explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for a detailed explana"
+                },
+                {
+                  "prompt_tokens": 16397,
+                  "generated": 256,
+                  "chunks": 232,
+                  "utf8_bytes": 961,
+                  "ttft_ms": 16941.63,
+                  "decode_tps": 315.16,
+                  "wall_tps": 14.42,
+                  "bytes_per_s": 1187.7,
+                  "wall_ms": 17750.73,
+                  "text_preview": "Here's a thinking process to structure the detailed explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for a detailed explana"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 4901,
+            "peak_vram_mib": 7234,
+            "delta_vram_mib": 2333,
+            "peak_rss_mib": 545.6,
+            "peak_temp_c": 76,
+            "peak_power_w": 545.1,
+            "median_sm_clock_mhz": 2827
+          }
+        },
+        "llamacpp_cuda13_fa_on": {
+          "ready_s": 1.506,
+          "cold_start_to_first_tok_s": 1.621,
+          "sizes": {
+            "512": {
+              "n": 3,
+              "ttft_ms_median": 26.77,
+              "decode_tps_median": 373.22,
+              "wall_tps_median": 360.64,
+              "bytes_per_s_median": 1678.8,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 525,
+                  "generated": 256,
+                  "chunks": 255,
+                  "utf8_bytes": 1147,
+                  "ttft_ms": 26.84,
+                  "decode_tps": 373.16,
+                  "wall_tps": 360.47,
+                  "bytes_per_s": 1678.5,
+                  "wall_ms": 710.18,
+                  "text_preview": "<|channel>thought\nHere's a thinking process to arrive at the detailed explanation:\n\n1.  **Understand the Goal:** The request asks for a detailed explanation of "
+                },
+                {
+                  "prompt_tokens": 525,
+                  "generated": 256,
+                  "chunks": 255,
+                  "utf8_bytes": 1147,
+                  "ttft_ms": 26.46,
+                  "decode_tps": 373.22,
+                  "wall_tps": 360.71,
+                  "bytes_per_s": 1678.8,
+                  "wall_ms": 709.7,
+                  "text_preview": "<|channel>thought\nHere's a thinking process to arrive at the detailed explanation:\n\n1.  **Understand the Goal:** The request asks for a detailed explanation of "
+                },
+                {
+                  "prompt_tokens": 525,
+                  "generated": 256,
+                  "chunks": 255,
+                  "utf8_bytes": 1147,
+                  "ttft_ms": 26.77,
+                  "decode_tps": 373.31,
+                  "wall_tps": 360.64,
+                  "bytes_per_s": 1679.2,
+                  "wall_ms": 709.84,
+                  "text_preview": "<|channel>thought\nHere's a thinking process to arrive at the detailed explanation:\n\n1.  **Understand the Goal:** The request asks for a detailed explanation of "
+                }
+              ]
+            },
+            "4096": {
+              "n": 3,
+              "ttft_ms_median": 94.25,
+              "decode_tps_median": 363.93,
+              "wall_tps_median": 321.83,
+              "bytes_per_s_median": 1679.8,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 4109,
+                  "generated": 256,
+                  "chunks": 255,
+                  "utf8_bytes": 1177,
+                  "ttft_ms": 95.88,
+                  "decode_tps": 363.93,
+                  "wall_tps": 321.38,
+                  "bytes_per_s": 1679.8,
+                  "wall_ms": 796.56,
+                  "text_preview": "<|channel>thought\nHere's a thinking process to structure the detailed explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for "
+                },
+                {
+                  "prompt_tokens": 4109,
+                  "generated": 256,
+                  "chunks": 255,
+                  "utf8_bytes": 1177,
+                  "ttft_ms": 94.25,
+                  "decode_tps": 363.67,
+                  "wall_tps": 321.83,
+                  "bytes_per_s": 1678.6,
+                  "wall_ms": 795.45,
+                  "text_preview": "<|channel>thought\nHere's a thinking process to structure the detailed explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for "
+                },
+                {
+                  "prompt_tokens": 4109,
+                  "generated": 256,
+                  "chunks": 255,
+                  "utf8_bytes": 1177,
+                  "ttft_ms": 91.69,
+                  "decode_tps": 364.06,
+                  "wall_tps": 323.18,
+                  "bytes_per_s": 1680.4,
+                  "wall_ms": 792.13,
+                  "text_preview": "<|channel>thought\nHere's a thinking process to structure the detailed explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for "
+                }
+              ]
+            },
+            "16384": {
+              "n": 3,
+              "ttft_ms_median": 331.54,
+              "decode_tps_median": 341.41,
+              "wall_tps_median": 236.91,
+              "bytes_per_s_median": 1298.7,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 16397,
+                  "generated": 256,
+                  "chunks": 255,
+                  "utf8_bytes": 970,
+                  "ttft_ms": 342.18,
+                  "decode_tps": 341.41,
+                  "wall_tps": 235.06,
+                  "bytes_per_s": 1298.7,
+                  "wall_ms": 1089.08,
+                  "text_preview": "<|channel>thought\nHere's a thinking process to structure the detailed explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for "
+                },
+                {
+                  "prompt_tokens": 16397,
+                  "generated": 256,
+                  "chunks": 255,
+                  "utf8_bytes": 970,
+                  "ttft_ms": 331.54,
+                  "decode_tps": 341.74,
+                  "wall_tps": 237.54,
+                  "bytes_per_s": 1300.0,
+                  "wall_ms": 1077.71,
+                  "text_preview": "<|channel>thought\nHere's a thinking process to structure the detailed explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for "
+                },
+                {
+                  "prompt_tokens": 16397,
+                  "generated": 256,
+                  "chunks": 255,
+                  "utf8_bytes": 970,
+                  "ttft_ms": 329.55,
+                  "decode_tps": 339.54,
+                  "wall_tps": 236.91,
+                  "bytes_per_s": 1291.6,
+                  "wall_ms": 1080.57,
+                  "text_preview": "<|channel>thought\nHere's a thinking process to structure the detailed explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for "
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 4901,
+            "peak_vram_mib": 7416,
+            "delta_vram_mib": 2515,
+            "peak_rss_mib": 3845.9,
+            "peak_temp_c": 63,
+            "peak_power_w": 354.9,
+            "median_sm_clock_mhz": 2865
+          }
+        },
+        "ollama_0.30.7_fa_on": {
+          "ready_s": 1.725,
+          "cold_load_first_tok_s": 19.736,
+          "sizes": {
+            "512": {
+              "n": 3,
+              "ttft_ms_median": 284.77,
+              "decode_tps_median": 276.93,
+              "wall_tps_median": 212.35,
+              "bytes_per_s_median": 1250.0,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 525,
+                  "generated": 256,
+                  "chunks": 234,
+                  "utf8_bytes": 1151,
+                  "ttft_ms": 284.77,
+                  "decode_tps": 276.93,
+                  "wall_tps": 212.35,
+                  "bytes_per_s": 1250.0,
+                  "wall_ms": 1205.56,
+                  "text_preview": "Here's a thinking process to arrive at the detailed explanation:\n\n1.  **Understand the Goal:** The request asks for a detailed explanation of the provided techn"
+                },
+                {
+                  "prompt_tokens": 525,
+                  "generated": 256,
+                  "chunks": 234,
+                  "utf8_bytes": 1151,
+                  "ttft_ms": 282.94,
+                  "decode_tps": 276.97,
+                  "wall_tps": 212.69,
+                  "bytes_per_s": 1250.2,
+                  "wall_ms": 1203.62,
+                  "text_preview": "Here's a thinking process to arrive at the detailed explanation:\n\n1.  **Understand the Goal:** The request asks for a detailed explanation of the provided techn"
+                },
+                {
+                  "prompt_tokens": 525,
+                  "generated": 256,
+                  "chunks": 234,
+                  "utf8_bytes": 1151,
+                  "ttft_ms": 338.42,
+                  "decode_tps": 276.48,
+                  "wall_tps": 203.06,
+                  "bytes_per_s": 1248.0,
+                  "wall_ms": 1260.73,
+                  "text_preview": "Here's a thinking process to arrive at the detailed explanation:\n\n1.  **Understand the Goal:** The request asks for a detailed explanation of the provided techn"
+                }
+              ]
+            },
+            "4096": {
+              "n": 3,
+              "ttft_ms_median": 290.4,
+              "decode_tps_median": 277.7,
+              "wall_tps_median": 211.81,
+              "bytes_per_s_median": 1261.1,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 4109,
+                  "generated": 256,
+                  "chunks": 235,
+                  "utf8_bytes": 1158,
+                  "ttft_ms": 290.4,
+                  "decode_tps": 277.7,
+                  "wall_tps": 211.81,
+                  "bytes_per_s": 1261.1,
+                  "wall_ms": 1208.64,
+                  "text_preview": "Here's a thinking process to structure the explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for a detailed explanation of w"
+                },
+                {
+                  "prompt_tokens": 4109,
+                  "generated": 256,
+                  "chunks": 235,
+                  "utf8_bytes": 1158,
+                  "ttft_ms": 278.74,
+                  "decode_tps": 277.59,
+                  "wall_tps": 213.8,
+                  "bytes_per_s": 1260.6,
+                  "wall_ms": 1197.37,
+                  "text_preview": "Here's a thinking process to structure the explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for a detailed explanation of w"
+                },
+                {
+                  "prompt_tokens": 4109,
+                  "generated": 256,
+                  "chunks": 235,
+                  "utf8_bytes": 1158,
+                  "ttft_ms": 319.54,
+                  "decode_tps": 277.8,
+                  "wall_tps": 206.87,
+                  "bytes_per_s": 1261.5,
+                  "wall_ms": 1237.48,
+                  "text_preview": "Here's a thinking process to structure the explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for a detailed explanation of w"
+                }
+              ]
+            },
+            "16384": {
+              "n": 3,
+              "ttft_ms_median": 376.57,
+              "decode_tps_median": 270.33,
+              "wall_tps_median": 193.66,
+              "bytes_per_s_median": 1218.1,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 16397,
+                  "generated": 256,
+                  "chunks": 228,
+                  "utf8_bytes": 1149,
+                  "ttft_ms": 376.55,
+                  "decode_tps": 269.73,
+                  "wall_tps": 193.66,
+                  "bytes_per_s": 1215.4,
+                  "wall_ms": 1321.93,
+                  "text_preview": "Here's a thinking process to structure the detailed explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for a detailed explana"
+                },
+                {
+                  "prompt_tokens": 16397,
+                  "generated": 256,
+                  "chunks": 228,
+                  "utf8_bytes": 1149,
+                  "ttft_ms": 392.69,
+                  "decode_tps": 270.33,
+                  "wall_tps": 191.62,
+                  "bytes_per_s": 1218.1,
+                  "wall_ms": 1336.0,
+                  "text_preview": "Here's a thinking process to structure the detailed explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for a detailed explana"
+                },
+                {
+                  "prompt_tokens": 16397,
+                  "generated": 256,
+                  "chunks": 228,
+                  "utf8_bytes": 1149,
+                  "ttft_ms": 376.57,
+                  "decode_tps": 270.52,
+                  "wall_tps": 194.06,
+                  "bytes_per_s": 1218.9,
+                  "wall_ms": 1319.18,
+                  "text_preview": "Here's a thinking process to structure the detailed explanation of the technical document:\n\n1.  **Understand the Goal:** The request asks for a detailed explana"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 4901,
+            "peak_vram_mib": 7858,
+            "delta_vram_mib": 2957,
+            "peak_rss_mib": 3872.7,
+            "peak_temp_c": 50,
+            "peak_power_w": 289.6,
+            "median_sm_clock_mhz": 2475
+          }
+        }
+      }
+    },
+    "qwen3.5-4b": {
+      "path": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/ollama-recent/ollama--qwen3.5--4b.gguf",
+      "file_bytes": 2648593216,
+      "sha256_head64m": "sha256-head64m:9fefff479bcc3690",
+      "context": 36000,
+      "sizes": [
+        512,
+        4096,
+        16384
+      ],
+      "engines": {
+        "palito_v0.20_pure": {
+          "ready_s": 12.255,
+          "cold_start_to_first_tok_s": 12.335,
+          "sizes": {
+            "512": {
+              "n": 3,
+              "ttft_ms_median": 197.34,
+              "decode_tps_median": 328.07,
+              "wall_tps_median": 262.63,
+              "bytes_per_s_median": 1339.3,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 521,
+                  "generated": 256,
+                  "chunks": 228,
+                  "utf8_bytes": 1041,
+                  "ttft_ms": 197.54,
+                  "decode_tps": 328.09,
+                  "wall_tps": 262.63,
+                  "bytes_per_s": 1339.4,
+                  "wall_ms": 974.77,
+                  "text_preview": "Here's a thinking process that leads to the explanation:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided technical document snippet and explai"
+                },
+                {
+                  "prompt_tokens": 521,
+                  "generated": 256,
+                  "chunks": 228,
+                  "utf8_bytes": 1041,
+                  "ttft_ms": 197.34,
+                  "decode_tps": 328.01,
+                  "wall_tps": 262.63,
+                  "bytes_per_s": 1339.1,
+                  "wall_ms": 974.75,
+                  "text_preview": "Here's a thinking process that leads to the explanation:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided technical document snippet and explai"
+                },
+                {
+                  "prompt_tokens": 521,
+                  "generated": 256,
+                  "chunks": 228,
+                  "utf8_bytes": 1041,
+                  "ttft_ms": 197.2,
+                  "decode_tps": 328.07,
+                  "wall_tps": 262.71,
+                  "bytes_per_s": 1339.3,
+                  "wall_ms": 974.47,
+                  "text_preview": "Here's a thinking process that leads to the explanation:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided technical document snippet and explai"
+                }
+              ]
+            },
+            "4096": {
+              "n": 3,
+              "ttft_ms_median": 1486.77,
+              "decode_tps_median": 299.23,
+              "wall_tps_median": 109.46,
+              "bytes_per_s_median": 1328.3,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 4105,
+                  "generated": 256,
+                  "chunks": 219,
+                  "utf8_bytes": 1132,
+                  "ttft_ms": 1480.53,
+                  "decode_tps": 299.23,
+                  "wall_tps": 109.74,
+                  "bytes_per_s": 1328.3,
+                  "wall_ms": 2332.71,
+                  "text_preview": "Here's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided technical d"
+                },
+                {
+                  "prompt_tokens": 4105,
+                  "generated": 256,
+                  "chunks": 219,
+                  "utf8_bytes": 1132,
+                  "ttft_ms": 1486.77,
+                  "decode_tps": 299.28,
+                  "wall_tps": 109.46,
+                  "bytes_per_s": 1328.5,
+                  "wall_ms": 2338.83,
+                  "text_preview": "Here's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided technical d"
+                },
+                {
+                  "prompt_tokens": 4105,
+                  "generated": 256,
+                  "chunks": 219,
+                  "utf8_bytes": 1132,
+                  "ttft_ms": 1487.66,
+                  "decode_tps": 299.16,
+                  "wall_tps": 109.4,
+                  "bytes_per_s": 1328.0,
+                  "wall_ms": 2340.06,
+                  "text_preview": "Here's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided technical d"
+                }
+              ]
+            },
+            "16384": {
+              "n": 3,
+              "ttft_ms_median": 7226.34,
+              "decode_tps_median": 255.01,
+              "wall_tps_median": 31.12,
+              "bytes_per_s_median": 1130.0,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 16389,
+                  "generated": 256,
+                  "chunks": 216,
+                  "utf8_bytes": 1130,
+                  "ttft_ms": 7172.3,
+                  "decode_tps": 255.08,
+                  "wall_tps": 31.33,
+                  "bytes_per_s": 1130.3,
+                  "wall_ms": 8172.0,
+                  "text_preview": "Here's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Input:** A long, technical document t"
+                },
+                {
+                  "prompt_tokens": 16389,
+                  "generated": 256,
+                  "chunks": 216,
+                  "utf8_bytes": 1130,
+                  "ttft_ms": 7226.34,
+                  "decode_tps": 255.01,
+                  "wall_tps": 31.12,
+                  "bytes_per_s": 1130.0,
+                  "wall_ms": 8226.31,
+                  "text_preview": "Here's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Input:** A long, technical document t"
+                },
+                {
+                  "prompt_tokens": 16389,
+                  "generated": 256,
+                  "chunks": 216,
+                  "utf8_bytes": 1130,
+                  "ttft_ms": 7231.65,
+                  "decode_tps": 254.83,
+                  "wall_tps": 31.1,
+                  "bytes_per_s": 1129.2,
+                  "wall_ms": 8232.32,
+                  "text_preview": "Here's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Input:** A long, technical document t"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 4901,
+            "peak_vram_mib": 9570,
+            "delta_vram_mib": 4669,
+            "peak_rss_mib": 551.1,
+            "peak_temp_c": 75,
+            "peak_power_w": 581.1,
+            "median_sm_clock_mhz": 2730
+          }
+        },
+        "llamacpp_cuda13_fa_on": {
+          "ready_s": 0.754,
+          "cold_start_to_first_tok_s": 0.856,
+          "sizes": {
+            "512": {
+              "n": 3,
+              "ttft_ms_median": 60.5,
+              "decode_tps_median": 324.47,
+              "wall_tps_median": 302.57,
+              "bytes_per_s_median": 1338.6,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 521,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1052,
+                  "ttft_ms": 61.26,
+                  "decode_tps": 324.47,
+                  "wall_tps": 302.19,
+                  "bytes_per_s": 1338.6,
+                  "wall_ms": 847.15,
+                  "text_preview": "<think>\nHere's a thinking process that leads to the explanation:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided technical document snippet an"
+                },
+                {
+                  "prompt_tokens": 521,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1052,
+                  "ttft_ms": 60.5,
+                  "decode_tps": 324.61,
+                  "wall_tps": 302.58,
+                  "bytes_per_s": 1339.2,
+                  "wall_ms": 846.05,
+                  "text_preview": "<think>\nHere's a thinking process that leads to the explanation:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided technical document snippet an"
+                },
+                {
+                  "prompt_tokens": 521,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1052,
+                  "ttft_ms": 59.59,
+                  "decode_tps": 324.23,
+                  "wall_tps": 302.57,
+                  "bytes_per_s": 1337.6,
+                  "wall_ms": 846.08,
+                  "text_preview": "<think>\nHere's a thinking process that leads to the explanation:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided technical document snippet an"
+                }
+              ]
+            },
+            "4096": {
+              "n": 3,
+              "ttft_ms_median": 242.14,
+              "decode_tps_median": 316.96,
+              "wall_tps_median": 244.57,
+              "bytes_per_s_median": 1343.7,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 4105,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1081,
+                  "ttft_ms": 242.14,
+                  "decode_tps": 317.7,
+                  "wall_tps": 245.03,
+                  "bytes_per_s": 1346.8,
+                  "wall_ms": 1044.78,
+                  "text_preview": "<think>\nHere's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided tec"
+                },
+                {
+                  "prompt_tokens": 4105,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1081,
+                  "ttft_ms": 242.22,
+                  "decode_tps": 316.96,
+                  "wall_tps": 244.57,
+                  "bytes_per_s": 1343.7,
+                  "wall_ms": 1046.74,
+                  "text_preview": "<think>\nHere's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided tec"
+                },
+                {
+                  "prompt_tokens": 4105,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1081,
+                  "ttft_ms": 239.49,
+                  "decode_tps": 315.34,
+                  "wall_tps": 244.24,
+                  "bytes_per_s": 1336.8,
+                  "wall_ms": 1048.14,
+                  "text_preview": "<think>\nHere's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided tec"
+                }
+              ]
+            },
+            "16384": {
+              "n": 3,
+              "ttft_ms_median": 924.23,
+              "decode_tps_median": 287.17,
+              "wall_tps_median": 141.25,
+              "bytes_per_s_median": 1273.7,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 16389,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1131,
+                  "ttft_ms": 920.21,
+                  "decode_tps": 288.68,
+                  "wall_tps": 141.94,
+                  "bytes_per_s": 1280.4,
+                  "wall_ms": 1803.53,
+                  "text_preview": "<think>\nHere's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Input:** A long, technical do"
+                },
+                {
+                  "prompt_tokens": 16389,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1131,
+                  "ttft_ms": 926.37,
+                  "decode_tps": 287.17,
+                  "wall_tps": 141.1,
+                  "bytes_per_s": 1273.7,
+                  "wall_ms": 1814.35,
+                  "text_preview": "<think>\nHere's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Input:** A long, technical do"
+                },
+                {
+                  "prompt_tokens": 16389,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1131,
+                  "ttft_ms": 924.23,
+                  "decode_tps": 287.12,
+                  "wall_tps": 141.25,
+                  "bytes_per_s": 1273.5,
+                  "wall_ms": 1812.35,
+                  "text_preview": "<think>\nHere's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Input:** A long, technical do"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 4901,
+            "peak_vram_mib": 9298,
+            "delta_vram_mib": 4397,
+            "peak_rss_mib": 3002.6,
+            "peak_temp_c": 70,
+            "peak_power_w": 552.8,
+            "median_sm_clock_mhz": 2850
+          }
+        },
+        "ollama_0.30.7_fa_on": {
+          "ready_s": 1.718,
+          "cold_load_first_tok_s": 9.444,
+          "sizes": {
+            "512": {
+              "n": 3,
+              "ttft_ms_median": 199.63,
+              "decode_tps_median": 258.91,
+              "wall_tps_median": 216.23,
+              "bytes_per_s_median": 1089.5,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 521,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1073,
+                  "ttft_ms": 179.48,
+                  "decode_tps": 258.88,
+                  "wall_tps": 219.84,
+                  "bytes_per_s": 1089.3,
+                  "wall_ms": 1164.49,
+                  "text_preview": "Here's a thinking process that leads to the explanation:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided technical document snippet and explai"
+                },
+                {
+                  "prompt_tokens": 521,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1073,
+                  "ttft_ms": 199.63,
+                  "decode_tps": 259.06,
+                  "wall_tps": 216.23,
+                  "bytes_per_s": 1090.1,
+                  "wall_ms": 1183.95,
+                  "text_preview": "Here's a thinking process that leads to the explanation:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided technical document snippet and explai"
+                },
+                {
+                  "prompt_tokens": 521,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1073,
+                  "ttft_ms": 201.53,
+                  "decode_tps": 258.91,
+                  "wall_tps": 215.78,
+                  "bytes_per_s": 1089.5,
+                  "wall_ms": 1186.42,
+                  "text_preview": "Here's a thinking process that leads to the explanation:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided technical document snippet and explai"
+                }
+              ]
+            },
+            "4096": {
+              "n": 3,
+              "ttft_ms_median": 210.65,
+              "decode_tps_median": 254.67,
+              "wall_tps_median": 211.32,
+              "bytes_per_s_median": 1130.5,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 4105,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1132,
+                  "ttft_ms": 210.65,
+                  "decode_tps": 254.8,
+                  "wall_tps": 211.32,
+                  "bytes_per_s": 1131.1,
+                  "wall_ms": 1211.43,
+                  "text_preview": "Here's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided technical d"
+                },
+                {
+                  "prompt_tokens": 4105,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1132,
+                  "ttft_ms": 203.69,
+                  "decode_tps": 254.67,
+                  "wall_tps": 212.45,
+                  "bytes_per_s": 1130.5,
+                  "wall_ms": 1204.99,
+                  "text_preview": "Here's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided technical d"
+                },
+                {
+                  "prompt_tokens": 4105,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1132,
+                  "ttft_ms": 212.5,
+                  "decode_tps": 254.51,
+                  "wall_tps": 210.8,
+                  "bytes_per_s": 1129.8,
+                  "wall_ms": 1214.43,
+                  "text_preview": "Here's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Task:** Read the provided technical d"
+                }
+              ]
+            },
+            "16384": {
+              "n": 3,
+              "ttft_ms_median": 223.22,
+              "decode_tps_median": 236.53,
+              "wall_tps_median": 196.73,
+              "bytes_per_s_median": 1029.6,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 16389,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1110,
+                  "ttft_ms": 231.63,
+                  "decode_tps": 236.5,
+                  "wall_tps": 195.44,
+                  "bytes_per_s": 1029.5,
+                  "wall_ms": 1309.83,
+                  "text_preview": "Here's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Input:** A long, dense technical docu"
+                },
+                {
+                  "prompt_tokens": 16389,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1110,
+                  "ttft_ms": 221.36,
+                  "decode_tps": 237.04,
+                  "wall_tps": 197.36,
+                  "bytes_per_s": 1031.8,
+                  "wall_ms": 1297.15,
+                  "text_preview": "Here's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Input:** A long, dense technical docu"
+                },
+                {
+                  "prompt_tokens": 16389,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1110,
+                  "ttft_ms": 223.22,
+                  "decode_tps": 236.53,
+                  "wall_tps": 196.73,
+                  "bytes_per_s": 1029.6,
+                  "wall_ms": 1301.29,
+                  "text_preview": "Here's a thinking process that leads to the explanation of the technical document:\n\n1.  **Analyze the Request:**\n    *   **Input:** A long, dense technical docu"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 4901,
+            "peak_vram_mib": 9588,
+            "delta_vram_mib": 4687,
+            "peak_rss_mib": 3007.9,
+            "peak_temp_c": 64,
+            "peak_power_w": 529.1,
+            "median_sm_clock_mhz": 2505
+          }
+        }
+      }
+    }
+  }
+}

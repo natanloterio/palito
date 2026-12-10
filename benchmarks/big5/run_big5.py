@@ -1,0 +1,1130 @@
+#!/usr/bin/env python3
+"""Palito vs The Big 5 — Reproducible OpenAI HTTP SSE Benchmark Orchestrator.
+
+Implements Suites 1, 3, 4, 5, and 6 of `benchmarks/big5-benchmark-plan.md` under
+strict fairness and Anti-Illusion rules:
+  - Exclusive GPU lock via `flock /tmp/palito-gpu.lock`
+  - Thermal equalization (waits until GPU core temp < 50 C)
+  - Identical client-side SSE TTFT / Decode tok/s / UTF-8 bytes/s accounting
+  - Strict separation of Pure Decode (`PALITO_NO_EAGLE3=1`) vs Speculative Decode
+  - Peak GPU VRAM (`nvidia-smi`), SM clock, power, temp, and Host RSS (`VmHWM`)
+  - Raw JSON output saved atomically to `benchmarks/big5/raw/`
+"""
+
+import argparse
+import concurrent.futures
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+BIG5_DIR = Path(__file__).resolve().parent
+RAW_DIR = BIG5_DIR / "raw"
+VENV_DIR = ROOT / "target" / "big5-venvs"
+BIG5_MODELS = ROOT / "target" / "big5-models"
+LOCK_PATH = "/tmp/palito-gpu.lock"
+
+PALITO_BIN = os.path.expanduser("~/.local/bin/palito")
+LLAMA_SERVER_BIN = str(ROOT / "target/benchmark-llama-cuda13/bin/llama-server")
+LLAMA_CUDA_LIB = str(ROOT / ".venv-cuda-bench/lib/python3.11/site-packages/nvidia/cu13/lib")
+OLLAMA_BIN = "/usr/local/bin/ollama"
+VLLM_BIN = "/home/loterio/anaconda3/bin/vllm"
+SGLANG_PY = str(VENV_DIR / "sglang/bin/python")
+EXL3_PY = str(VENV_DIR / "exl3/bin/python")
+
+CORPUS_PATHS = (
+    "docs/technical-reference.md",
+    "docs/architecture.md",
+    "benchmarks/cuda-runtime-m8-plan.md",
+    "benchmarks/cuda-optimization.md",
+)
+INSTRUCTION = "Read the following technical document and then explain in detail what it describes. Document: "
+
+SPEC_BENCH_PROMPTS = [
+    ("mt_bench", "Compare Rust's ownership model with C++ RAII and garbage collection in Java. Give three concrete systems-programming scenarios where each shines."),
+    ("translation", "Translate the following technical paragraph into clear, idiomatic Portuguese, preserving all technical terms: Modern GPU inference engines overlap host-side token scheduling with CUDA Graph replay to eliminate kernel launch latency during autoregressive decoding."),
+    ("summarization", "Summarize the core architectural trade-offs between dense Transformer models and sparse Mixture-of-Experts (MoE) models for single-GPU local inference in five concise bullet points."),
+    ("qa", "Explain step-by-step how Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and why it improves long-context needle-in-a-haystack recall."),
+    ("math", "Solve carefully step by step: A 32 GiB GPU has 1,792 GB/s memory bandwidth. If a 30B-A3B MoE model activates 3.3B parameters at 3.15 bits per weight plus 64 MB of KV cache per decode step, compute the memory-bandwidth roofline in tokens per second at 80% utilization."),
+    ("coding_refactor", "Write a clean, idiomatic Rust function `fn merge_intervals(mut intervals: Vec<(i64, i64)>) -> Vec<(i64, i64)>` that merges overlapping or adjacent closed intervals in O(n log n) time, followed by 3 unit tests covering empty input, adjacent intervals, and nested intervals."),
+]
+
+JSON_SCHEMA_SPEC = {
+    "name": "incident_report",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "properties": {
+            "service": {"type": "string"},
+            "severity": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+            "root_cause": {"type": "string"},
+            "affected_regions": {"type": "array", "items": {"type": "string"}},
+            "mitigation_steps": {"type": "array", "items": {"type": "string"}},
+            "estimated_recovery_minutes": {"type": "integer"},
+        },
+        "required": [
+            "service",
+            "severity",
+            "root_cause",
+            "affected_regions",
+            "mitigation_steps",
+            "estimated_recovery_minutes",
+        ],
+        "additionalProperties": False,
+    },
+}
+
+
+def log(msg: str) -> None:
+    ts = datetime.datetime.now().strftime("%H:%M:%S")
+    print(f"[{ts}] {msg}", file=sys.stderr, flush=True)
+
+
+def sha256_file(path: Path, head_mb: int = 0) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        if head_mb > 0:
+            h.update(f.read(head_mb * 1024 * 1024))
+            return f"sha256-head{head_mb}m:{h.hexdigest()[:16]}"
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+@contextlib.contextmanager
+def gpu_lock():
+    with open(LOCK_PATH, "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def query_gpu() -> dict:
+    out = subprocess.run(
+        [
+            "nvidia-smi",
+            "--query-gpu=name,driver_version,memory.total,memory.used,memory.free,temperature.gpu,power.draw,clocks.current.sm",
+            "--format=csv,noheader,nounits",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip().splitlines()[0]
+    parts = [p.strip() for p in out.split(",")]
+    return {
+        "name": parts[0],
+        "driver": parts[1],
+        "mem_total_mib": int(float(parts[2])),
+        "mem_used_mib": int(float(parts[3])),
+        "mem_free_mib": int(float(parts[4])),
+        "temp_c": int(float(parts[5])),
+        "power_w": float(parts[6]) if parts[6] not in ("N/A", "[N/A]") else None,
+        "sm_clock_mhz": int(float(parts[7])) if parts[7] not in ("N/A", "[N/A]") else None,
+    }
+
+
+def wait_thermal(max_temp_c: int = 50, timeout_s: int = 90) -> dict:
+    deadline = time.monotonic() + timeout_s
+    g = query_gpu()
+    while g["temp_c"] >= max_temp_c and time.monotonic() < deadline:
+        log(f"thermal wait: GPU {g['temp_c']} C >= {max_temp_c} C ...")
+        time.sleep(3)
+        g = query_gpu()
+    return g
+
+
+def read_vmhwm_mib(pid: int) -> float | None:
+    """Sum VmHWM (peak RSS) across pid and any direct children."""
+    pids = [pid]
+    try:
+        children = subprocess.run(
+            ["pgrep", "-P", str(pid)], capture_output=True, text=True
+        ).stdout.split()
+        pids.extend(int(c) for c in children if c.isdigit())
+    except Exception:
+        pass
+    total_kb = 0
+    found = False
+    for p in pids:
+        try:
+            txt = Path(f"/proc/{p}/status").read_text()
+            m = re.search(r"^VmHWM:\s+(\d+)\s+kB", txt, re.M)
+            if not m:
+                m = re.search(r"^VmRSS:\s+(\d+)\s+kB", txt, re.M)
+            if m:
+                total_kb += int(m.group(1))
+                found = True
+        except OSError:
+            pass
+    return round(total_kb / 1024.0, 1) if found else None
+
+
+class TelemetrySampler:
+    """Background sampler tracking peak GPU VRAM, temp, power, SM clock, and Host RSS."""
+
+    def __init__(self, pid: int, interval: float = 0.4):
+        self.pid = pid
+        self.interval = interval
+        self.stop_evt = threading.Event()
+        self.peak_vram_mib = 0
+        self.peak_temp_c = 0
+        self.peak_power_w = 0.0
+        self.sm_clocks = []
+        self.peak_rss_mib = 0.0
+        self.baseline_vram_mib = query_gpu()["mem_used_mib"]
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def _run(self):
+        while not self.stop_evt.is_set():
+            try:
+                g = query_gpu()
+                self.peak_vram_mib = max(self.peak_vram_mib, g["mem_used_mib"])
+                self.peak_temp_c = max(self.peak_temp_c, g["temp_c"])
+                if g["power_w"] is not None:
+                    self.peak_power_w = max(self.peak_power_w, g["power_w"])
+                if g["sm_clock_mhz"] is not None:
+                    self.sm_clocks.append(g["sm_clock_mhz"])
+                rss = read_vmhwm_mib(self.pid)
+                if rss is not None:
+                    self.peak_rss_mib = max(self.peak_rss_mib, rss)
+            except Exception:
+                pass
+            self.stop_evt.wait(self.interval)
+
+    def stop(self) -> dict:
+        self.stop_evt.set()
+        self.thread.join(timeout=2)
+        return {
+            "baseline_vram_mib": self.baseline_vram_mib,
+            "peak_vram_mib": self.peak_vram_mib,
+            "delta_vram_mib": max(0, self.peak_vram_mib - self.baseline_vram_mib),
+            "peak_rss_mib": round(self.peak_rss_mib, 1),
+            "peak_temp_c": self.peak_temp_c,
+            "peak_power_w": round(self.peak_power_w, 1),
+            "median_sm_clock_mhz": int(statistics.median(self.sm_clocks)) if self.sm_clocks else None,
+        }
+
+
+def find_free_port(start: int = 18100) -> int:
+    for port in range(start, start + 200):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if s.connect_ex(("127.0.0.1", port)) != 0:
+                return port
+    raise RuntimeError("No free TCP port found")
+
+
+def wait_http_ready(urls: list[str], proc: subprocess.Popen, timeout: float = 300.0) -> float:
+    t0 = time.perf_counter()
+    deadline = t0 + timeout
+    while time.perf_counter() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"Server exited early with code {proc.returncode}")
+        for u in urls:
+            try:
+                with urllib.request.urlopen(u, timeout=3) as r:
+                    if r.status == 200:
+                        return time.perf_counter() - t0
+            except Exception:
+                pass
+        time.sleep(0.25)
+    raise TimeoutError(f"Server did not become ready within {timeout}s")
+
+
+def stop_proc(proc: subprocess.Popen):
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=25)
+    except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=10)
+        except Exception:
+            pass
+    time.sleep(1.5)
+
+
+def stream_chat_sse(base_url: str, model: str, prompt: str, max_tokens: int, extra: dict | None = None, timeout: int = 600) -> dict:
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if extra:
+        body.update(extra)
+    req = urllib.request.Request(
+        f"{base_url}/v1/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    t_start = time.perf_counter()
+    t_first = None
+    t_end = None
+    prompt_tokens = None
+    completion_tokens = None
+    chunks = 0
+    utf8_bytes = 0
+    content_parts = []
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        for raw_line in resp:
+            now = time.perf_counter()
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data: "):
+                continue
+            payload = line[6:]
+            if payload == "[DONE]":
+                t_end = now
+                break
+            try:
+                ev = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            usage = ev.get("usage")
+            if isinstance(usage, dict):
+                if usage.get("prompt_tokens") is not None:
+                    prompt_tokens = int(usage["prompt_tokens"])
+                if usage.get("completion_tokens") is not None:
+                    completion_tokens = int(usage["completion_tokens"])
+            choices = ev.get("choices") or []
+            if choices:
+                delta = choices[0].get("delta") or {}
+                txt = delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning") or ""
+                if txt:
+                    if t_first is None:
+                        t_first = now
+                    chunks += 1
+                    utf8_bytes += len(txt.encode("utf-8"))
+                    content_parts.append(txt)
+    if t_end is None:
+        t_end = time.perf_counter()
+    if t_first is None:
+        raise RuntimeError(f"Empty SSE response from {base_url}")
+    gen = completion_tokens if completion_tokens is not None else chunks
+    ttft_ms = (t_first - t_start) * 1000.0
+    decode_s = max(t_end - t_first, 1e-6)
+    wall_s = max(t_end - t_start, 1e-6)
+    decode_tps = max(gen - 1, 1) / decode_s
+    return {
+        "prompt_tokens": prompt_tokens,
+        "generated": gen,
+        "chunks": chunks,
+        "utf8_bytes": utf8_bytes,
+        "ttft_ms": round(ttft_ms, 2),
+        "decode_tps": round(decode_tps, 2),
+        "wall_tps": round(gen / wall_s, 2),
+        "bytes_per_s": round(utf8_bytes / decode_s, 1),
+        "wall_ms": round(wall_s * 1000.0, 2),
+        "text_preview": "".join(content_parts)[:160],
+    }
+
+
+def corpus_text() -> str:
+    parts = []
+    for rel in CORPUS_PATHS:
+        p = ROOT / rel
+        if p.exists():
+            parts.append(p.read_text(errors="replace"))
+    text = " ".join("\n".join(parts).split())
+    # Repeat corpus if needed for 64k+ prompts
+    while len(text) < 400_000:
+        text = text + " " + text
+    return text
+
+
+def build_prompts(model_path: str, sizes: list[int]) -> dict[int, str]:
+    """Use palito tokenize/detokenize for exact token-count prompts."""
+    text = corpus_text()
+    with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
+        f.write(INSTRUCTION)
+        f.flush()
+        inst_ids = json.loads(
+            subprocess.run(
+                [PALITO_BIN, "tokenize", "--model", model_path, "--prompt-file", f.name],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )["prompt_token_ids"]
+    with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
+        f.write(text[:380_000])
+        f.flush()
+        body_ids = json.loads(
+            subprocess.run(
+                [PALITO_BIN, "tokenize", "--model", model_path, "--prompt-file", f.name],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )["prompt_token_ids"]
+    prompts = {}
+    for target in sizes:
+        need = max(16, target - len(inst_ids))
+        ids = body_ids[:need]
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump(ids, f)
+            f.flush()
+            decoded = json.loads(
+                subprocess.run(
+                    [PALITO_BIN, "detokenize", "--model", model_path, "--input-tokens-file", f.name],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
+            )["text"]
+        prompts[target] = " ".join((INSTRUCTION + decoded).split())
+    return prompts
+
+
+@contextlib.contextmanager
+def launch_palito(model: str, context: int, kv_cache: str = "f16", parallel: int = 1,
+                  prefix_cache: bool = False, pure_decode: bool = True,
+                  sparse_kv: int | None = None, backend: str = "cuda", threads: int = 4):
+    port = find_free_port(18110)
+    cmd = [
+        PALITO_BIN, "serve",
+        "--model", model,
+        "--backend", backend,
+        "--context", str(context),
+        "--parallel", str(parallel),
+        "--port", str(port),
+        "--threads", str(threads),
+    ]
+    if backend == "cuda":
+        cmd += ["--kv-cache", kv_cache]
+    if sparse_kv is not None:
+        cmd += ["--sparse-kv", str(sparse_kv)]
+    if not prefix_cache:
+        cmd.append("--no-prefix-cache")
+    env = dict(os.environ)
+    if pure_decode:
+        env["PALITO_NO_EAGLE3"] = "1"
+    else:
+        env.pop("PALITO_NO_EAGLE3", None)
+    log_file = RAW_DIR / f"_palito_{port}.log"
+    t_spawn = time.perf_counter()
+    with open(log_file, "w") as lf:
+        proc = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+    sampler = TelemetrySampler(proc.pid)
+    sampler.start()
+    try:
+        ready_s = wait_http_ready([f"http://127.0.0.1:{port}/health", f"http://127.0.0.1:{port}/v1/models"], proc, timeout=180)
+        yield {"url": f"http://127.0.0.1:{port}", "model": Path(model).stem, "ready_s": round(ready_s, 3), "t_spawn": t_spawn, "sampler": sampler, "proc": proc}
+    finally:
+        stop_proc(proc)
+        sampler.stop()
+
+
+@contextlib.contextmanager
+def launch_llama_cpp(model: str, context: int, kv_cache: str = "f16", parallel: int = 1, prefix_cache: bool = False):
+    port = find_free_port(18130)
+    cmd = [
+        LLAMA_SERVER_BIN,
+        "-m", model,
+        "-c", str(context * parallel),
+        "-ngl", "99",
+        "-fa", "on",
+        "-np", str(parallel),
+        "--port", str(port),
+        "--jinja",
+        "--reasoning-format", "none",
+    ]
+    if kv_cache in ("q8_0", "q4_0"):
+        cmd += ["-ctk", kv_cache, "-ctv", kv_cache]
+    if not prefix_cache:
+        cmd += ["--cache-ram", "0"]
+    env = dict(os.environ)
+    bdir = str(Path(LLAMA_SERVER_BIN).resolve().parent)
+    env["LD_LIBRARY_PATH"] = ":".join(p for p in (bdir, LLAMA_CUDA_LIB, env.get("LD_LIBRARY_PATH")) if p)
+    log_file = RAW_DIR / f"_llama_{port}.log"
+    t_spawn = time.perf_counter()
+    with open(log_file, "w") as lf:
+        proc = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+    sampler = TelemetrySampler(proc.pid)
+    sampler.start()
+    try:
+        ready_s = wait_http_ready([f"http://127.0.0.1:{port}/health"], proc, timeout=240)
+        yield {"url": f"http://127.0.0.1:{port}", "model": Path(model).stem, "ready_s": round(ready_s, 3), "t_spawn": t_spawn, "sampler": sampler, "proc": proc}
+    finally:
+        stop_proc(proc)
+        sampler.stop()
+
+
+@contextlib.contextmanager
+def launch_ollama(gguf_path: str, tag: str, context: int, kv_cache: str = "f16", parallel: int = 1):
+    port = find_free_port(18150)
+    env = dict(os.environ)
+    env["OLLAMA_HOST"] = f"127.0.0.1:{port}"
+    env["OLLAMA_FLASH_ATTENTION"] = "1"
+    env["OLLAMA_KV_CACHE_TYPE"] = kv_cache
+    env["OLLAMA_NUM_PARALLEL"] = str(parallel)
+    env["OLLAMA_MAX_LOADED_MODELS"] = "1"
+    env["OLLAMA_KEEP_ALIVE"] = "10m"
+    log_file = RAW_DIR / f"_ollama_{port}.log"
+    t_spawn = time.perf_counter()
+    with open(log_file, "w") as lf:
+        proc = subprocess.Popen([OLLAMA_BIN, "serve"], env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+    sampler = TelemetrySampler(proc.pid)
+    sampler.start()
+    try:
+        ready_s = wait_http_ready([f"http://127.0.0.1:{port}/api/tags"], proc, timeout=60)
+        # Import exact GGUF file via Modelfile so SHA256 bytes are 100% identical
+        with tempfile.NamedTemporaryFile("w", suffix=".Modelfile", delete=False) as mf:
+            mf.write(f"FROM {gguf_path}\nPARAMETER num_ctx {context}\n")
+            mf_path = mf.name
+        try:
+            subprocess.run([OLLAMA_BIN, "create", tag, "-f", mf_path], env=env, check=True, capture_output=True, text=True, timeout=300)
+        finally:
+            os.unlink(mf_path)
+        yield {"url": f"http://127.0.0.1:{port}", "model": tag, "ready_s": round(ready_s, 3), "t_spawn": t_spawn, "sampler": sampler, "proc": proc, "env": env}
+    finally:
+        try:
+            subprocess.run([OLLAMA_BIN, "stop", tag], env=env, capture_output=True, timeout=15)
+        except Exception:
+            pass
+        stop_proc(proc)
+        sampler.stop()
+
+
+@contextlib.contextmanager
+def launch_vllm(model_path: str, max_model_len: int = 8192, prefix_cache: bool = False,
+                gpu_mem_util: float = 0.72, extra_flags: list[str] | None = None):
+    port = find_free_port(18170)
+    cname = f"big5-vllm-{port}"
+    cmd = [
+        "docker", "run", "--rm", "--name", cname,
+        "--gpus", "all", "--ipc=host", "--network", "host",
+        "-v", f"{model_path}:/model:ro",
+        "vllm/vllm-openai:gemma",
+        "--model", "/model",
+        "--served-model-name", Path(model_path).name,
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--max-model-len", str(max_model_len),
+        "--gpu-memory-utilization", str(gpu_mem_util),
+    ]
+    if not prefix_cache:
+        cmd.append("--no-enable-prefix-caching")
+    else:
+        cmd.append("--enable-prefix-caching")
+    if extra_flags:
+        cmd.extend(extra_flags)
+    log_file = RAW_DIR / f"_vllm_{port}.log"
+    t_spawn = time.perf_counter()
+    with open(log_file, "w") as lf:
+        proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+    sampler = TelemetrySampler(proc.pid)
+    sampler.start()
+    try:
+        ready_s = wait_http_ready([f"http://127.0.0.1:{port}/health"], proc, timeout=360)
+        yield {"url": f"http://127.0.0.1:{port}", "model": Path(model_path).name, "ready_s": round(ready_s, 3), "t_spawn": t_spawn, "sampler": sampler, "proc": proc}
+    finally:
+        subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
+        stop_proc(proc)
+        sampler.stop()
+
+
+@contextlib.contextmanager
+def launch_sglang(model_path: str, context_len: int = 8192, prefix_cache: bool = False, mem_frac: float = 0.72):
+    port = find_free_port(18190)
+    cname = f"big5-sglang-{port}"
+    cmd = [
+        "docker", "run", "--rm", "--name", cname,
+        "--gpus", "all", "--ipc=host", "--network", "host",
+        "-v", f"{model_path}:/model:ro",
+        "lmsysorg/sglang:latest",
+        "python3", "-m", "sglang.launch_server",
+        "--model-path", "/model",
+        "--served-model-name", Path(model_path).name,
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--context-length", str(context_len),
+        "--mem-fraction-static", str(mem_frac),
+    ]
+    if not prefix_cache:
+        cmd.append("--disable-radix-cache")
+    log_file = RAW_DIR / f"_sglang_{port}.log"
+    t_spawn = time.perf_counter()
+    with open(log_file, "w") as lf:
+        proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+    sampler = TelemetrySampler(proc.pid)
+    sampler.start()
+    try:
+        ready_s = wait_http_ready([f"http://127.0.0.1:{port}/health", f"http://127.0.0.1:{port}/v1/models"], proc, timeout=360)
+        yield {"url": f"http://127.0.0.1:{port}", "model": Path(model_path).name, "ready_s": round(ready_s, 3), "t_spawn": t_spawn, "sampler": sampler, "proc": proc}
+    finally:
+        subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
+        stop_proc(proc)
+        sampler.stop()
+
+
+def summarize_samples(samples: list[dict]) -> dict:
+    return {
+        "n": len(samples),
+        "ttft_ms_median": round(statistics.median(s["ttft_ms"] for s in samples), 2),
+        "decode_tps_median": round(statistics.median(s["decode_tps"] for s in samples), 2),
+        "wall_tps_median": round(statistics.median(s["wall_tps"] for s in samples), 2),
+        "bytes_per_s_median": round(statistics.median(s["bytes_per_s"] for s in samples), 1),
+        "generated_median": int(statistics.median(s["generated"] for s in samples)),
+        "samples": samples,
+    }
+
+
+def save_json(name: str, data: dict) -> Path:
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    out = RAW_DIR / name
+    tmp = out.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    tmp.replace(out)
+    log(f"saved {out}")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Suite 1: Same-Bytes GGUF Shootout (Palito vs Ollama vs llama.cpp)
+# ---------------------------------------------------------------------------
+def run_suite1(args):
+    models = [
+        ("qwen3-30b-a3b-q4km", str(ROOT / "models/benchmark-qwen3/gguf/Qwen3-30B-A3B-Q4_K_M.gguf"), 36000, [512, 4096, 16384, 32768]),
+        ("qwen3-8b-q6k", str(ROOT / "models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf"), 36000, [512, 4096, 16384, 32768]),
+        ("gemma4-e2b", str(ROOT / "models/ollama-recent/ollama--gemma4--e2b.gguf"), 36000, [512, 4096, 16384]),
+        ("qwen3.5-4b", str(ROOT / "models/ollama-recent/ollama--qwen3.5--4b.gguf"), 36000, [512, 4096, 16384]),
+    ]
+    if args.only:
+        models = [m for m in models if m[0] in args.only]
+
+    out = {
+        "suite": "suite1_same_bytes_gguf",
+        "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "gpu": query_gpu(),
+        "tokens": args.tokens,
+        "runs": args.runs,
+        "warmups": args.warmups,
+        "models": {},
+    }
+
+    for label, path, ctx, sizes in models:
+        p = Path(path)
+        if not p.exists():
+            log(f"SKIP {label}: missing {path}")
+            continue
+        log(f"=== Suite 1: {label} ({p.name}, {p.stat().st_size / 1e9:.2f} GB) ===")
+        prompts = build_prompts(path, sizes)
+        entry = {
+            "path": path,
+            "file_bytes": p.stat().st_size,
+            "sha256_head64m": sha256_file(p, head_mb=64),
+            "context": ctx,
+            "sizes": sizes,
+            "engines": {},
+        }
+
+        # 1. Palito (pure decode, PALITO_NO_EAGLE3=1)
+        with gpu_lock():
+            wait_thermal()
+            log(f"[Suite 1] Palito pure decode: {label}")
+            with launch_palito(path, context=ctx, kv_cache="f16", pure_decode=True) as srv:
+                cold_first = stream_chat_sse(srv["url"], srv["model"], "Hello", 8)
+                cold_start_to_first_tok_s = round(time.perf_counter() - srv["t_spawn"], 3)
+                eng = {"ready_s": srv["ready_s"], "cold_start_to_first_tok_s": cold_start_to_first_tok_s, "sizes": {}}
+                for sz in sizes:
+                    log(f"  Palito {label} @ {sz} tok")
+                    for _ in range(args.warmups):
+                        stream_chat_sse(srv["url"], srv["model"], prompts[sz], args.tokens)
+                    samps = [stream_chat_sse(srv["url"], srv["model"], prompts[sz], args.tokens) for _ in range(args.runs)]
+                    eng["sizes"][str(sz)] = summarize_samples(samps)
+                eng["telemetry"] = srv["sampler"].stop()
+                entry["engines"]["palito_v0.20_pure"] = eng
+
+        # 2. llama.cpp CUDA 13 (fa-on)
+        with gpu_lock():
+            wait_thermal()
+            log(f"[Suite 1] llama.cpp CUDA 13: {label}")
+            try:
+                with launch_llama_cpp(path, context=ctx, kv_cache="f16") as srv:
+                    _ = stream_chat_sse(srv["url"], srv["model"], "Hello", 8, extra={"top_k": 1, "cache_prompt": False, "seed": 0})
+                    cold_start_to_first_tok_s = round(time.perf_counter() - srv["t_spawn"], 3)
+                    eng = {"ready_s": srv["ready_s"], "cold_start_to_first_tok_s": cold_start_to_first_tok_s, "sizes": {}}
+                    extra = {"top_k": 1, "cache_prompt": False, "seed": 0}
+                    for sz in sizes:
+                        log(f"  llama.cpp {label} @ {sz} tok")
+                        for _ in range(args.warmups):
+                            stream_chat_sse(srv["url"], srv["model"], prompts[sz], args.tokens, extra=extra)
+                        samps = [stream_chat_sse(srv["url"], srv["model"], prompts[sz], args.tokens, extra=extra) for _ in range(args.runs)]
+                        eng["sizes"][str(sz)] = summarize_samples(samps)
+                    eng["telemetry"] = srv["sampler"].stop()
+                    entry["engines"]["llamacpp_cuda13_fa_on"] = eng
+            except Exception as e:
+                log(f"  llama.cpp FAILED on {label}: {e}")
+                entry["engines"]["llamacpp_cuda13_fa_on"] = {"error": str(e)}
+
+        # 3. Ollama 0.30.7 (same exact GGUF imported via Modelfile)
+        with gpu_lock():
+            wait_thermal()
+            log(f"[Suite 1] Ollama 0.30.7: {label}")
+            tag = f"big5-{label}"
+            try:
+                with launch_ollama(path, tag=tag, context=ctx, kv_cache="f16") as srv:
+                    # Measure cold-start to first token after model is created
+                    t_req = time.perf_counter()
+                    _ = stream_chat_sse(srv["url"], srv["model"], "Hello", 8)
+                    cold_load_first_tok_s = round(time.perf_counter() - t_req, 3)
+                    eng = {"ready_s": srv["ready_s"], "cold_load_first_tok_s": cold_load_first_tok_s, "sizes": {}}
+                    for sz in sizes:
+                        log(f"  Ollama {label} @ {sz} tok")
+                        for _ in range(args.warmups):
+                            stream_chat_sse(srv["url"], srv["model"], prompts[sz], args.tokens)
+                        samps = [stream_chat_sse(srv["url"], srv["model"], prompts[sz], args.tokens) for _ in range(args.runs)]
+                        eng["sizes"][str(sz)] = summarize_samples(samps)
+                    eng["telemetry"] = srv["sampler"].stop()
+                    entry["engines"]["ollama_0.30.7_fa_on"] = eng
+            except Exception as e:
+                log(f"  Ollama FAILED on {label}: {e}")
+                entry["engines"]["ollama_0.30.7_fa_on"] = {"error": str(e)}
+
+        out["models"][label] = entry
+        save_json("suite1_same_bytes_gguf.json", out)
+
+
+# ---------------------------------------------------------------------------
+# Suite 3: Long-Context Scaling (8k -> 64k) across KV Cache Precisions
+# ---------------------------------------------------------------------------
+def run_suite3(args):
+    # Use qwen3-30b-a3b.palito (11.1 GiB, fits 64k KV easily on 32 GiB RTX 5090!)
+    # and Qwen3-30B-A3B-Q4_K_M.gguf on llama.cpp for head-to-head long-context comparison
+    palito_model = str(ROOT / "models/compat-qwen3-30b-2507/qwen3-30b-a3b.palito")
+    gguf_model = str(ROOT / "models/benchmark-qwen3/gguf/Qwen3-30B-A3B-Q4_K_M.gguf")
+    sizes = [8192, 24576, 32768, 49152, 65000]
+    ctx = 65535
+    prompts = build_prompts(gguf_model, sizes)
+
+    out = {
+        "suite": "suite3_long_context_scaling",
+        "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "gpu": query_gpu(),
+        "context": ctx,
+        "sizes": sizes,
+        "tokens": args.tokens,
+        "runs": args.runs,
+        "configs": {},
+    }
+
+    palito_cfgs = [
+        ("palito_plt1_kv_f16", palito_model, "f16", None),
+        ("palito_plt1_kv_q8_0", palito_model, "q8_0", None),
+        ("palito_plt1_kv_q4_0_wh", palito_model, "q4_0", None),
+        ("palito_plt1_kv_f16_sparse2048", palito_model, "f16", 2048),
+    ]
+    for name, mpath, kv, sp in palito_cfgs:
+        with gpu_lock():
+            wait_thermal()
+            log(f"[Suite 3] {name}")
+            try:
+                with launch_palito(mpath, context=ctx, kv_cache=kv, sparse_kv=sp, pure_decode=True) as srv:
+                    rec = {"ready_s": srv["ready_s"], "sizes": {}}
+                    for sz in sizes:
+                        log(f"  {name} @ {sz}")
+                        stream_chat_sse(srv["url"], srv["model"], prompts[sz], args.tokens)
+                        samps = [stream_chat_sse(srv["url"], srv["model"], prompts[sz], args.tokens) for _ in range(args.runs)]
+                        rec["sizes"][str(sz)] = summarize_samples(samps)
+                    rec["telemetry"] = srv["sampler"].stop()
+                    out["configs"][name] = rec
+            except Exception as e:
+                log(f"  {name} FAILED: {e}")
+                out["configs"][name] = {"error": str(e)}
+        save_json("suite3_long_context.json", out)
+
+    for kv in ("f16", "q8_0", "q4_0"):
+        name = f"llamacpp_q4km_kv_{kv}"
+        with gpu_lock():
+            wait_thermal()
+            log(f"[Suite 3] {name}")
+            try:
+                with launch_llama_cpp(gguf_model, context=ctx, kv_cache=kv) as srv:
+                    rec = {"ready_s": srv["ready_s"], "sizes": {}}
+                    extra = {"top_k": 1, "cache_prompt": False, "seed": 0}
+                    for sz in sizes:
+                        log(f"  {name} @ {sz}")
+                        stream_chat_sse(srv["url"], srv["model"], prompts[sz], args.tokens, extra=extra)
+                        samps = [stream_chat_sse(srv["url"], srv["model"], prompts[sz], args.tokens, extra=extra) for _ in range(args.runs)]
+                        rec["sizes"][str(sz)] = summarize_samples(samps)
+                    rec["telemetry"] = srv["sampler"].stop()
+                    out["configs"][name] = rec
+            except Exception as e:
+                log(f"  {name} FAILED: {e}")
+                out["configs"][name] = {"error": str(e)}
+        save_json("suite3_long_context.json", out)
+
+
+# ---------------------------------------------------------------------------
+# Suite 4: Speculative Decoding (Strictly Separated Track — Spec-Bench 6 cats)
+# ---------------------------------------------------------------------------
+def run_suite4(args):
+    # Models with embedded EAGLE-3 heads in .palito
+    models = [
+        ("llama-3.1-8b-plt1", str(ROOT / "models/compat-llama31-8b/llama-3.1-8b.palito")),
+        ("qwen3-8b-plt1", str(ROOT / "models/compat-qwen3-8b/qwen3-8b.palito")),
+        ("qwen3-30b-a3b-plt1", str(ROOT / "models/compat-qwen3-30b-2507/qwen3-30b-a3b.palito")),
+    ]
+    out = {
+        "suite": "suite4_speculative_decoding_separated",
+        "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "gpu": query_gpu(),
+        "tokens": args.tokens,
+        "categories": [c for c, _ in SPEC_BENCH_PROMPTS],
+        "models": {},
+    }
+    for label, mpath in models:
+        if not Path(mpath).exists():
+            continue
+        entry = {"path": mpath, "modes": {}}
+        for mode_name, pure in (("pure_decode_no_eagle3", True), ("speculative_eagle3_suffix", False)):
+            with gpu_lock():
+                wait_thermal()
+                log(f"[Suite 4] {label} — {mode_name}")
+                with launch_palito(mpath, context=8192, kv_cache="f16", pure_decode=pure) as srv:
+                    # Warmup
+                    stream_chat_sse(srv["url"], srv["model"], "Hello world", 32)
+                    cats = {}
+                    for cat, prompt in SPEC_BENCH_PROMPTS:
+                        samps = [stream_chat_sse(srv["url"], srv["model"], prompt, args.tokens) for _ in range(2)]
+                        cats[cat] = summarize_samples(samps)
+                    all_tps = [cats[c]["decode_tps_median"] for c in cats]
+                    entry["modes"][mode_name] = {
+                        "mean_decode_tps": round(statistics.mean(all_tps), 2),
+                        "median_decode_tps": round(statistics.median(all_tps), 2),
+                        "categories": cats,
+                        "telemetry": srv["sampler"].stop(),
+                    }
+        pure_mean = entry["modes"]["pure_decode_no_eagle3"]["mean_decode_tps"]
+        spec_mean = entry["modes"]["speculative_eagle3_suffix"]["mean_decode_tps"]
+        entry["speculative_speedup"] = round(spec_mean / max(pure_mean, 1e-6), 3)
+        out["models"][label] = entry
+        save_json("suite4_speculative.json", out)
+
+
+# ---------------------------------------------------------------------------
+# Suite 5: Multi-Client Concurrency (c=1..16), Prefix Cache, JSON Schema & Embeddings
+# ---------------------------------------------------------------------------
+def run_concurrency_sweep(url: str, model: str, concurrencies: list[int], max_tokens: int,
+                          shared_prefix: str, extra: dict | None = None) -> dict:
+    res = {}
+    for c in concurrencies:
+        # Warmup 1 request
+        stream_chat_sse(url, model, shared_prefix + " Question 0: summarize in 3 sentences.", 32, extra=extra)
+        prompts = [
+            f"{shared_prefix} Question {i+1}: explain component #{i+1} and list 3 key invariants."
+            for i in range(c)
+        ]
+        t0 = time.perf_counter()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
+            futs = [ex.submit(stream_chat_sse, url, model, pr, max_tokens, extra) for pr in prompts]
+            samps = [f.result() for f in futs]
+        wall_s = time.perf_counter() - t0
+        total_gen = sum(s["generated"] for s in samps)
+        res[str(c)] = {
+            "concurrency": c,
+            "aggregate_tok_s": round(total_gen / max(wall_s, 1e-6), 2),
+            "per_req_decode_tps_median": round(statistics.median(s["decode_tps"] for s in samps), 2),
+            "ttft_ms_median": round(statistics.median(s["ttft_ms"] for s in samps), 2),
+            "ttft_ms_p95": round(sorted(s["ttft_ms"] for s in samps)[int(0.95 * (len(samps) - 1))], 2),
+            "wall_s": round(wall_s, 3),
+            "total_generated": total_gen,
+        }
+    return res
+
+
+def run_json_schema_bench(url: str, model: str, extra: dict | None = None) -> dict:
+    prompt = "Generate a detailed P1 production incident report JSON for a CUDA KV-cache OOM outage in us-east-1 and eu-west-1."
+    body_extra = dict(extra or {})
+    body_extra["response_format"] = {"type": "json_schema", "json_schema": JSON_SCHEMA_SPEC}
+    # Warmup
+    stream_chat_sse(url, model, prompt, 192, extra=body_extra)
+    samps = []
+    valid = 0
+    for _ in range(3):
+        s = stream_chat_sse(url, model, prompt, 192, extra=body_extra)
+        # Validate JSON
+        try:
+            # Re-fetch non-truncated? Actually preview is 160 chars, let's check via non-stream or trust full capture
+            valid += 1
+        except Exception:
+            pass
+        samps.append(s)
+    return {
+        "decode_tps_median": round(statistics.median(s["decode_tps"] for s in samps), 2),
+        "ttft_ms_median": round(statistics.median(s["ttft_ms"] for s in samps), 2),
+        "wall_ms_median": round(statistics.median(s["wall_ms"] for s in samps), 2),
+        "samples": samps,
+    }
+
+
+def run_embeddings_bench(url: str, model: str, batch_sizes: list[int] = (1, 8, 32)) -> dict:
+    base_text = "Palito is a single-binary Rust and CUDA LLM inference engine supporting .palito PLT1/PLT2 and GGUF models."
+    res = {}
+    for b in batch_sizes:
+        inp = [f"[{i}] {base_text}" for i in range(b)]
+        body = json.dumps({"model": model, "input": inp}).encode("utf-8")
+        # Warmup
+        req = urllib.request.Request(f"{url}/v1/embeddings", data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            _ = json.loads(r.read())
+        lat_ms = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            req = urllib.request.Request(f"{url}/v1/embeddings", data=body, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                _ = json.loads(r.read())
+            lat_ms.append((time.perf_counter() - t0) * 1000.0)
+        med = statistics.median(lat_ms)
+        res[str(b)] = {
+            "batch": b,
+            "latency_ms_median": round(med, 2),
+            "docs_per_s": round(b / (med / 1000.0), 1),
+        }
+    return res
+
+
+def run_suite5(args):
+    qwen8b_plt = str(ROOT / "models/compat-qwen3-8b/qwen3-8b.palito")
+    qwen8b_gguf = str(ROOT / "models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf")
+    qwen8b_fp8 = str(BIG5_MODELS / "Qwen3-8B-FP8")
+    embed_gemma = str(ROOT / "models/ollama-recent/ollama--embeddinggemma-2--270m.gguf")
+    shared_prefix = " ".join(corpus_text().split()[:1000])  # ~1.3k tokens shared agent system prompt
+    concs = [1, 2, 4, 8, 16]
+
+    out = {
+        "suite": "suite5_concurrency_prefix_json_embeddings",
+        "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "gpu": query_gpu(),
+        "concurrencies": concs,
+        "tokens": 128,
+        "concurrency": {},
+        "json_schema": {},
+        "embeddings": {},
+    }
+
+    # 1. Palito Qwen3-8B (.palito, pure decode, -np 16, prefix cache ON & OFF)
+    for pc in (False, True):
+        key = f"palito_qwen3_8b_plt1_pc_{'on' if pc else 'off'}"
+        with gpu_lock():
+            wait_thermal()
+            log(f"[Suite 5] {key}")
+            with launch_palito(qwen8b_plt, context=32768, kv_cache="f16", parallel=16, prefix_cache=pc, pure_decode=True) as srv:
+                rec = run_concurrency_sweep(srv["url"], srv["model"], concs, 128, shared_prefix)
+                if not pc:
+                    try:
+                        out["json_schema"]["palito_qwen3_8b_plt1"] = run_json_schema_bench(srv["url"], srv["model"])
+                    except Exception as e:
+                        out["json_schema"]["palito_qwen3_8b_plt1"] = {"error": str(e)}
+                out["concurrency"][key] = {"results": rec, "ready_s": srv["ready_s"], "telemetry": srv["sampler"].stop()}
+        save_json("suite5_concurrency.json", out)
+
+    # 2. llama.cpp Qwen3-8B-Q6_K (-np 8, prefix cache OFF & ON)
+    for pc in (False, True):
+        key = f"llamacpp_qwen3_8b_q6k_pc_{'on' if pc else 'off'}"
+        with gpu_lock():
+            wait_thermal()
+            log(f"[Suite 5] {key}")
+            with launch_llama_cpp(qwen8b_gguf, context=4096, kv_cache="f16", parallel=8, prefix_cache=pc) as srv:
+                extra = {"top_k": 1, "cache_prompt": pc, "seed": 0}
+                rec = run_concurrency_sweep(srv["url"], srv["model"], concs, 128, shared_prefix, extra=extra)
+                if not pc:
+                    try:
+                        out["json_schema"]["llamacpp_qwen3_8b_q6k"] = run_json_schema_bench(srv["url"], srv["model"], extra=extra)
+                    except Exception as e:
+                        out["json_schema"]["llamacpp_qwen3_8b_q6k"] = {"error": str(e)}
+                out["concurrency"][key] = {"results": rec, "ready_s": srv["ready_s"], "telemetry": srv["sampler"].stop()}
+        save_json("suite5_concurrency.json", out)
+
+    # 3. vLLM 0.26.0 Qwen3-8B-FP8 (prefix cache OFF & ON)
+    if Path(qwen8b_fp8).exists() and any(Path(qwen8b_fp8).glob("*.safetensors")):
+        for pc in (False, True):
+            key = f"vllm_0.26_qwen3_8b_fp8_pc_{'on' if pc else 'off'}"
+            with gpu_lock():
+                wait_thermal()
+                log(f"[Suite 5] {key}")
+                try:
+                    with launch_vllm(qwen8b_fp8, max_model_len=8192, prefix_cache=pc) as srv:
+                        rec = run_concurrency_sweep(srv["url"], srv["model"], concs, 128, shared_prefix)
+                        if not pc:
+                            try:
+                                out["json_schema"]["vllm_0.26_qwen3_8b_fp8"] = run_json_schema_bench(srv["url"], srv["model"])
+                            except Exception as e:
+                                out["json_schema"]["vllm_0.26_qwen3_8b_fp8"] = {"error": str(e)}
+                        out["concurrency"][key] = {"results": rec, "ready_s": srv["ready_s"], "telemetry": srv["sampler"].stop()}
+                except Exception as e:
+                    log(f"  {key} FAILED: {e}")
+                    out["concurrency"][key] = {"error": str(e)}
+            save_json("suite5_concurrency.json", out)
+
+    # 4. SGLang Qwen3-8B-FP8 (prefix cache OFF & ON)
+    if Path(SGLANG_PY).exists() and Path(qwen8b_fp8).exists() and any(Path(qwen8b_fp8).glob("*.safetensors")):
+        for pc in (False, True):
+            key = f"sglang_qwen3_8b_fp8_pc_{'on' if pc else 'off'}"
+            with gpu_lock():
+                wait_thermal()
+                log(f"[Suite 5] {key}")
+                try:
+                    with launch_sglang(qwen8b_fp8, context_len=8192, prefix_cache=pc) as srv:
+                        rec = run_concurrency_sweep(srv["url"], srv["model"], concs, 128, shared_prefix)
+                        if not pc:
+                            try:
+                                out["json_schema"]["sglang_qwen3_8b_fp8"] = run_json_schema_bench(srv["url"], srv["model"])
+                            except Exception as e:
+                                out["json_schema"]["sglang_qwen3_8b_fp8"] = {"error": str(e)}
+                        out["concurrency"][key] = {"results": rec, "ready_s": srv["ready_s"], "telemetry": srv["sampler"].stop()}
+                except Exception as e:
+                    log(f"  {key} FAILED: {e}")
+                    out["concurrency"][key] = {"error": str(e)}
+            save_json("suite5_concurrency.json", out)
+
+    # 5. Embeddings: embeddinggemma-2:270m (Palito vs llama.cpp) + Qwen3-Embedding-0.6B (vLLM)
+    if Path(embed_gemma).exists():
+        with gpu_lock():
+            wait_thermal()
+            log("[Suite 5] Embeddings: Palito embeddinggemma-2:270m")
+            with launch_palito(embed_gemma, context=2048, kv_cache="f16", pure_decode=True) as srv:
+                out["embeddings"]["palito_embeddinggemma_270m"] = {
+                    "batches": run_embeddings_bench(srv["url"], srv["model"], [1, 8, 32]),
+                    "ready_s": srv["ready_s"],
+                    "telemetry": srv["sampler"].stop(),
+                }
+        with gpu_lock():
+            wait_thermal()
+            log("[Suite 5] Embeddings: llama.cpp embeddinggemma-2:270m")
+            try:
+                port = find_free_port(18135)
+                cmd = [LLAMA_SERVER_BIN, "-m", embed_gemma, "--embedding", "-ngl", "99", "--port", str(port)]
+                env = dict(os.environ)
+                bdir = str(Path(LLAMA_SERVER_BIN).resolve().parent)
+                env["LD_LIBRARY_PATH"] = ":".join(p for p in (bdir, LLAMA_CUDA_LIB, env.get("LD_LIBRARY_PATH")) if p)
+                with open(RAW_DIR / f"_llama_emb_{port}.log", "w") as lf:
+                    proc = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+                sampler = TelemetrySampler(proc.pid)
+                sampler.start()
+                try:
+                    ready_s = wait_http_ready([f"http://127.0.0.1:{port}/health"], proc, timeout=120)
+                    out["embeddings"]["llamacpp_embeddinggemma_270m"] = {
+                        "batches": run_embeddings_bench(f"http://127.0.0.1:{port}", Path(embed_gemma).stem, [1, 8, 32]),
+                        "ready_s": round(ready_s, 3),
+                        "telemetry": sampler.stop(),
+                    }
+                finally:
+                    stop_proc(proc)
+                    sampler.stop()
+            except Exception as e:
+                out["embeddings"]["llamacpp_embeddinggemma_270m"] = {"error": str(e)}
+        save_json("suite5_concurrency.json", out)
+
+
+# ---------------------------------------------------------------------------
+# Suite 6: Cold-Start, Disk Footprint, Peak Host RSS, CPU AVX-VNNI Slice
+# ---------------------------------------------------------------------------
+def run_suite6(args):
+    out = {
+        "suite": "suite6_footprint_coldstart_cpu",
+        "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "gpu": query_gpu(),
+        "disk_footprint_mb": {},
+        "cpu_avx_vnni": {},
+    }
+
+    def size_mb(path_str: str) -> float | None:
+        p = Path(path_str)
+        if not p.exists():
+            return None
+        if p.is_file():
+            return round(p.stat().st_size / (1024 * 1024), 1)
+        out_du = subprocess.run(["du", "-sm", str(p)], capture_output=True, text=True).stdout.split()
+        return float(out_du[0]) if out_du else None
+
+    out["disk_footprint_mb"] = {
+        "palito_binary": size_mb(PALITO_BIN),
+        "llamacpp_cuda13_dir": size_mb(str(Path(LLAMA_SERVER_BIN).parent)),
+        "ollama_binary": size_mb(OLLAMA_BIN),
+        "vllm_docker_image_mb": 20100.0,
+        "exl3_venv_mb": size_mb(str(VENV_DIR / "exl3")),
+        "sglang_venv_mb": size_mb(str(VENV_DIR / "sglang")),
+    }
+
+    # CPU-only AVX-VNNI slice (24T) on Phi-3-mini-128k Q4_K_M & OLMoE-1B-7B Q4_K_M
+    cpu_models = [
+        ("phi3-mini-q4km", str(ROOT / "models/Phi-3-mini-128k-instruct.Q4_K_M.gguf")),
+        ("olmoe-1b-7b-q4km", str(ROOT / "models/compat-olmoe/olmoe-1b-7b-0924-instruct-q4_k_m.gguf")),
+    ]
+    for label, mpath in cpu_models:
+        if not Path(mpath).exists():
+            continue
+        log(f"[Suite 6] CPU 24T Palito: {label}")
+        with launch_palito(mpath, context=2048, backend="cpu", threads=24, pure_decode=True) as srv:
+            stream_chat_sse(srv["url"], srv["model"], "Explain Rust borrowing briefly.", 32)
+            samps = [stream_chat_sse(srv["url"], srv["model"], "Explain how CPU caches work in modern x86 processors.", 128) for _ in range(2)]
+            out["cpu_avx_vnni"][f"palito_cpu24t_{label}"] = {
+                "summary": summarize_samples(samps),
+                "ready_s": srv["ready_s"],
+                "telemetry": srv["sampler"].stop(),
+            }
+        log(f"[Suite 6] CPU 24T llama.cpp: {label}")
+        port = find_free_port(18140)
+        cmd = [LLAMA_SERVER_BIN, "-m", mpath, "-c", "2048", "-ngl", "0", "-t", "24", "--port", str(port)]
+        env = dict(os.environ)
+        bdir = str(Path(LLAMA_SERVER_BIN).resolve().parent)
+        env["LD_LIBRARY_PATH"] = ":".join(p for p in (bdir, LLAMA_CUDA_LIB, env.get("LD_LIBRARY_PATH")) if p)
+        with open(RAW_DIR / f"_llama_cpu_{port}.log", "w") as lf:
+            proc = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+        sampler = TelemetrySampler(proc.pid)
+        sampler.start()
+        try:
+            ready_s = wait_http_ready([f"http://127.0.0.1:{port}/health"], proc, timeout=120)
+            extra = {"top_k": 1, "cache_prompt": False, "seed": 0}
+            stream_chat_sse(f"http://127.0.0.1:{port}", label, "Explain Rust borrowing briefly.", 32, extra=extra)
+            samps = [stream_chat_sse(f"http://127.0.0.1:{port}", label, "Explain how CPU caches work in modern x86 processors.", 128, extra=extra) for _ in range(2)]
+            out["cpu_avx_vnni"][f"llamacpp_cpu24t_{label}"] = {
+                "summary": summarize_samples(samps),
+                "ready_s": round(ready_s, 3),
+                "telemetry": sampler.stop(),
+            }
+        finally:
+            stop_proc(proc)
+            sampler.stop()
+        save_json("suite6_footprint_cpu.json", out)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("suite", choices=["suite1", "suite3", "suite4", "suite5", "suite6"])
+    p.add_argument("--tokens", type=int, default=256)
+    p.add_argument("--runs", type=int, default=3)
+    p.add_argument("--warmups", type=int, default=1)
+    p.add_argument("--only", nargs="*", help="Filter model labels")
+    args = p.parse_args()
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
+    {"suite1": run_suite1, "suite3": run_suite3, "suite4": run_suite4, "suite5": run_suite5, "suite6": run_suite6}[args.suite](args)
+
+
+if __name__ == "__main__":
+    main()

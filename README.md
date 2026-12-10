@@ -148,7 +148,25 @@ Across all **22** top recent local model families on Ollama (`palito` `0.20.0` v
   <img src="docs/charts/ollama-recent-vs-llama-cpp.svg" alt="Ollama recent local models on RTX 5090: Palito 0.20.0 runs 22/22 families beating llama-server on qwen3.5:0.8b (797 vs 675 tok/s), bonsai-2:2b (679 vs 646 tok/s), lfm3:1.7b (642 vs 534 tok/s), gemma4:e2b (464 vs 390 tok/s in 2.1 GiB VRAM), granite4.2:3b (420 vs 396 tok/s), qwen3.5:4b (337 vs 326 tok/s), plus qwen4 36GB in 20.7 GiB VRAM and molmo3:4b NVFP4 (256 tok/s)" width="720">
 </p>
 
-With lossless speculative decoding (`EAGLE-3` + `SuffixDecoding`, `exact_parity=true`), Llama 3.1 8B reaches **468 tok/s** on general prompts (**402 / 356 / 330 / 379 tok/s** at **1k / 4k / 10k / 24k** context — **1.94×** vs `llama.cpp` at 24k — and **1,116 tok/s** on code refactoring) and Qwen 3 8B reaches **463 / 393 / 323 tok/s** at **1k / 4k / 10k** context (**1.90×–2.31×** vs `llama.cpp` `Q6_K`, and **787 tok/s** on refactoring). Full tables and methodology: [performance](docs/performance.md) and [reproducible benchmarks](benchmarks/vs-llama-cpp/README.md).
+With lossless speculative decoding (`EAGLE-3` + `SuffixDecoding`, `exact_parity=true`), Llama 3.1 8B reaches **468 tok/s** on general prompts (**402 / 356 / 330 / 379 tok/s** at **1k / 4k / 10k / 24k** context — **1.94×** vs `llama.cpp` at 24k — and **1,116 tok/s** on code refactoring) and Qwen 3 8B reaches **463 / 393 / 323 tok/s** at **1k / 4k / 10k** context (**1.90×–2.31×** vs `llama.cpp` `Q6_K`, and **787 tok/s** on refactoring).
+
+### Palito vs The Big 5 (`Ollama`, `llama.cpp`, `ExLlamaV3`, `SGLang`, `vLLM`)
+
+We benchmarked Palito `0.20.0` head-to-head against all five major inference engines on the same RTX 5090 + Core i9-14900K workstation across 6 suites — full tables, raw JSON telemetry, and step-by-step instructions to replicate on your own machine are in **[benchmarks/big5/README.md](benchmarks/big5/README.md)**.
+
+<p align="center">
+  <img src="benchmarks/big5/charts/suite2-pareto-8b.svg" alt="Palito vs llama.cpp, ExLlamaV3, SGLang, and vLLM on 8B models (RTX 5090)" width="720">
+</p>
+
+Key findings:
+- **Same-bytes GGUF (`Qwen3-30B-A3B Q4_K_M`, 18.6 GB):** Palito hits **365.1 tok/s** (`47 ms` TTFT) vs Ollama **300.2** (`+22%`) and `llama.cpp` CUDA 13 **225.2** (`+62%`), with **704 MiB Host RAM** vs **18,139 MiB** (**-96.1% RSS**).
+- **8B single-user (`B=1` pure decode) & cold start:** Palito `PLT1 3.0 bpw` hits **347.7 tok/s** in **1.35 s** (`+6.1 GiB` VRAM) — **2.32× faster** than **SGLang FP8** (`150.0 tok/s`, `112.7 s` startup) and **2.40× faster** than **vLLM FP8** (`145.1 tok/s`, `101.1 s` startup). On `Llama-3.1-8B` at 3.0 bpw, `PLT1` leads the quality/speed Pareto (**367.1 tok/s**, `8.25` PPL) over `llama.cpp IQ3_XXS` (`344.8 tok/s`, `9.09` PPL) and `ExLlamaV3 3.0 bpw` (`218.5 tok/s`).
+- **Zero-overhead JSON Schema (`strict: true`):** Palito runs at **347.2 tok/s** (`371 ms` wall, `llguidance` jump-forward) vs `llama.cpp` (`188.4 tok/s`, `846 ms`) and SGLang (`150.2 tok/s`, `988 ms`).
+- **65k Long-Context & 100% RULER 32k:** Quest `--sparse-kv 2048` hits **295.0 tok/s @ 32k** / **193.5 tok/s @ 65k** with **100.0% (6/6)** RULER 32k recall, while Walsh-Hadamard `Q4_0` KV saves **-4.22 GiB VRAM** with zero recall drop vs `FP16`.
+- **29.5 MB binary & 24T CPU AVX-VNNI:** Palito beats `llama.cpp` on CPU (`OLMoE-1B-7B`: **61.0** vs `48.2 tok/s`, `+26.6%`; `Phi-3-mini`: **20.6** vs `19.8 tok/s`, `2.05×` faster TTFT).
+- **Honest concurrency crossover (`c >= 4..16`):** Palito leads at `c = 1` (**269 tok/s**, `0.7 s` ready), while **SGLang** (`1,951 tok/s` @ `c=16`), **vLLM** (`1,651 tok/s`), and **`llama.cpp -np 8`** (`879 tok/s`) pull ahead under high multi-client concurrency where continuous batching shines (Palito `PLT1` currently serializes slots at `~244 tok/s`).
+
+Full tables and methodology: [Big 5 Benchmark Report](benchmarks/big5/README.md) · [Performance Summary](docs/performance.md) · [Identical-GGUF vs llama.cpp](benchmarks/vs-llama-cpp/README.md).
 
 ## Supported models
 

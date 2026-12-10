@@ -1,0 +1,771 @@
+{
+  "suite": "suite3_long_context_scaling",
+  "date_utc": "2026-12-10T21:37:40Z",
+  "gpu": {
+    "name": "NVIDIA GeForce RTX 5090",
+    "driver": "615.71.09",
+    "mem_total_mib": 32607,
+    "mem_used_mib": 4901,
+    "mem_free_mib": 27294,
+    "temp_c": 40,
+    "power_w": 13.08,
+    "sm_clock_mhz": 195
+  },
+  "context": 65535,
+  "sizes": [
+    8192,
+    24576,
+    32768,
+    49152,
+    65000
+  ],
+  "tokens": 256,
+  "runs": 2,
+  "configs": {
+    "palito_plt1_kv_f16": {
+      "ready_s": 3.802,
+      "sizes": {
+        "8192": {
+          "n": 2,
+          "ttft_ms_median": 406.42,
+          "decode_tps_median": 308.25,
+          "wall_tps_median": 207.51,
+          "bytes_per_s_median": 1455.5,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 8199,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1204,
+              "ttft_ms": 400.34,
+              "decode_tps": 308.31,
+              "wall_tps": 208.56,
+              "bytes_per_s": 1455.7,
+              "wall_ms": 1227.44,
+              "text_preview": "The provided technical document describes **Palito**, an independent Rust-based numerical engine for **GGUF (General-purpose Universal Format)** model execution"
+            },
+            {
+              "prompt_tokens": 8199,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1204,
+              "ttft_ms": 412.51,
+              "decode_tps": 308.2,
+              "wall_tps": 206.47,
+              "bytes_per_s": 1455.2,
+              "wall_ms": 1239.9,
+              "text_preview": "The provided technical document describes **Palito**, an independent Rust-based numerical engine for **GGUF (General-purpose Universal Format)** model execution"
+            }
+          ]
+        },
+        "24576": {
+          "n": 2,
+          "ttft_ms_median": 1890.9,
+          "decode_tps_median": 233.41,
+          "wall_tps_median": 85.81,
+          "bytes_per_s_median": 1070.0,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 24577,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1169,
+              "ttft_ms": 1883.66,
+              "decode_tps": 233.38,
+              "wall_tps": 86.01,
+              "bytes_per_s": 1069.9,
+              "wall_ms": 2976.31,
+              "text_preview": "The document describes **Palito**, an independent Rust-based numerical engine for inference of large language models (LLMs), specifically designed to operate wi"
+            },
+            {
+              "prompt_tokens": 24577,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1169,
+              "ttft_ms": 1898.14,
+              "decode_tps": 233.43,
+              "wall_tps": 85.6,
+              "bytes_per_s": 1070.1,
+              "wall_ms": 2990.54,
+              "text_preview": "The document describes **Palito**, an independent Rust-based numerical engine for inference of large language models (LLMs), specifically designed to operate wi"
+            }
+          ]
+        },
+        "32768": {
+          "n": 2,
+          "ttft_ms_median": 2963.77,
+          "decode_tps_median": 208.47,
+          "wall_tps_median": 61.14,
+          "bytes_per_s_median": 854.3,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 32767,
+              "generated": 256,
+              "chunks": 255,
+              "utf8_bytes": 1045,
+              "ttft_ms": 2964.07,
+              "decode_tps": 208.47,
+              "wall_tps": 61.14,
+              "bytes_per_s": 854.3,
+              "wall_ms": 4187.24,
+              "text_preview": "The document describes **Palito**, an independent, standalone Rust-based numerical engine for inference of large language models (LLMs) using **GGUF** (a format"
+            },
+            {
+              "prompt_tokens": 32767,
+              "generated": 256,
+              "chunks": 255,
+              "utf8_bytes": 1045,
+              "ttft_ms": 2963.46,
+              "decode_tps": 208.48,
+              "wall_tps": 61.15,
+              "bytes_per_s": 854.4,
+              "wall_ms": 4186.57,
+              "text_preview": "The document describes **Palito**, an independent, standalone Rust-based numerical engine for inference of large language models (LLMs) using **GGUF** (a format"
+            }
+          ]
+        },
+        "49152": {
+          "n": 2,
+          "ttft_ms_median": 5845.59,
+          "decode_tps_median": 171.45,
+          "wall_tps_median": 34.91,
+          "bytes_per_s_median": 832.4,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 49151,
+              "generated": 256,
+              "chunks": 254,
+              "utf8_bytes": 1238,
+              "ttft_ms": 5831.93,
+              "decode_tps": 171.48,
+              "wall_tps": 34.98,
+              "bytes_per_s": 832.5,
+              "wall_ms": 7318.96,
+              "text_preview": "The document describes **Palito**, an independent Rust-based GGUF engine for large language models (LLMs), designed as a standalone inference runtime with a foc"
+            },
+            {
+              "prompt_tokens": 49151,
+              "generated": 256,
+              "chunks": 254,
+              "utf8_bytes": 1238,
+              "ttft_ms": 5859.25,
+              "decode_tps": 171.43,
+              "wall_tps": 34.85,
+              "bytes_per_s": 832.3,
+              "wall_ms": 7346.7,
+              "text_preview": "The document describes **Palito**, an independent Rust-based GGUF engine for large language models (LLMs), designed as a standalone inference runtime with a foc"
+            }
+          ]
+        },
+        "65000": {
+          "n": 2,
+          "ttft_ms_median": 9550.74,
+          "decode_tps_median": 147.41,
+          "wall_tps_median": 22.7,
+          "bytes_per_s_median": 734.8,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 64999,
+              "generated": 256,
+              "chunks": 254,
+              "utf8_bytes": 1271,
+              "ttft_ms": 9535.02,
+              "decode_tps": 147.44,
+              "wall_tps": 22.73,
+              "bytes_per_s": 734.9,
+              "wall_ms": 11264.58,
+              "text_preview": "The document describes **Palito**, an independent Rust-based inference engine for GGUF (Generalized Generic Universal Format) models, designed to provide high-p"
+            },
+            {
+              "prompt_tokens": 64999,
+              "generated": 256,
+              "chunks": 254,
+              "utf8_bytes": 1271,
+              "ttft_ms": 9566.47,
+              "decode_tps": 147.38,
+              "wall_tps": 22.66,
+              "bytes_per_s": 734.6,
+              "wall_ms": 11296.72,
+              "text_preview": "The document describes **Palito**, an independent Rust-based inference engine for GGUF (Generalized Generic Universal Format) models, designed to provide high-p"
+            }
+          ]
+        }
+      },
+      "telemetry": {
+        "baseline_vram_mib": 4901,
+        "peak_vram_mib": 23688,
+        "delta_vram_mib": 18787,
+        "peak_rss_mib": 418.3,
+        "peak_temp_c": 77,
+        "peak_power_w": 584.7,
+        "median_sm_clock_mhz": 2265
+      }
+    },
+    "palito_plt1_kv_q8_0": {
+      "ready_s": 34.345,
+      "sizes": {
+        "8192": {
+          "n": 2,
+          "ttft_ms_median": 528.45,
+          "decode_tps_median": 302.26,
+          "wall_tps_median": 186.58,
+          "bytes_per_s_median": 1367.9,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 8199,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1154,
+              "ttft_ms": 534.13,
+              "decode_tps": 302.44,
+              "wall_tps": 185.88,
+              "bytes_per_s": 1368.7,
+              "wall_ms": 1377.26,
+              "text_preview": "The provided technical document describes **Palito**, an independent Rust-based numerical engine for **GGUF (General-purpose Universal Format)** model execution"
+            },
+            {
+              "prompt_tokens": 8199,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1154,
+              "ttft_ms": 522.77,
+              "decode_tps": 302.08,
+              "wall_tps": 187.28,
+              "bytes_per_s": 1367.1,
+              "wall_ms": 1366.92,
+              "text_preview": "The provided technical document describes **Palito**, an independent Rust-based numerical engine for **GGUF (General-purpose Universal Format)** model execution"
+            }
+          ]
+        },
+        "24576": {
+          "n": 2,
+          "ttft_ms_median": 2954.03,
+          "decode_tps_median": 234.57,
+          "wall_tps_median": 63.35,
+          "bytes_per_s_median": 1080.9,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 24577,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1175,
+              "ttft_ms": 2946.61,
+              "decode_tps": 234.54,
+              "wall_tps": 63.46,
+              "bytes_per_s": 1080.7,
+              "wall_ms": 4033.87,
+              "text_preview": "The document describes **Palito**, an independent Rust-based numerical engine for inference of large language models (LLMs) using **GGUF** (Generalized Generic "
+            },
+            {
+              "prompt_tokens": 24577,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1175,
+              "ttft_ms": 2961.46,
+              "decode_tps": 234.61,
+              "wall_tps": 63.24,
+              "bytes_per_s": 1081.1,
+              "wall_ms": 4048.35,
+              "text_preview": "The document describes **Palito**, an independent Rust-based numerical engine for inference of large language models (LLMs) using **GGUF** (Generalized Generic "
+            }
+          ]
+        },
+        "32768": {
+          "n": 2,
+          "ttft_ms_median": 4867.35,
+          "decode_tps_median": 212.03,
+          "wall_tps_median": 42.17,
+          "bytes_per_s_median": 952.9,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 32767,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1146,
+              "ttft_ms": 4864.89,
+              "decode_tps": 212.1,
+              "wall_tps": 42.19,
+              "bytes_per_s": 953.2,
+              "wall_ms": 6067.13,
+              "text_preview": "The document describes **Palito**, an independent Rust-based numerical engine for inference of large language models (LLMs), specifically designed to operate wi"
+            },
+            {
+              "prompt_tokens": 32767,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1146,
+              "ttft_ms": 4869.81,
+              "decode_tps": 211.96,
+              "wall_tps": 42.15,
+              "bytes_per_s": 952.6,
+              "wall_ms": 6072.88,
+              "text_preview": "The document describes **Palito**, an independent Rust-based numerical engine for inference of large language models (LLMs), specifically designed to operate wi"
+            }
+          ]
+        },
+        "49152": {
+          "n": 2,
+          "ttft_ms_median": 10096.58,
+          "decode_tps_median": 177.71,
+          "wall_tps_median": 22.2,
+          "bytes_per_s_median": 812.6,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 49151,
+              "generated": 256,
+              "chunks": 255,
+              "utf8_bytes": 1166,
+              "ttft_ms": 10089.8,
+              "decode_tps": 177.73,
+              "wall_tps": 22.21,
+              "bytes_per_s": 812.7,
+              "wall_ms": 11524.58,
+              "text_preview": "The document describes **Palito**, an independent Rust-based GGUF engine for large language models (LLMs), designed as a standalone inference runtime with a foc"
+            },
+            {
+              "prompt_tokens": 49151,
+              "generated": 256,
+              "chunks": 255,
+              "utf8_bytes": 1166,
+              "ttft_ms": 10103.35,
+              "decode_tps": 177.7,
+              "wall_tps": 22.19,
+              "bytes_per_s": 812.5,
+              "wall_ms": 11538.34,
+              "text_preview": "The document describes **Palito**, an independent Rust-based GGUF engine for large language models (LLMs), designed as a standalone inference runtime with a foc"
+            }
+          ]
+        },
+        "65000": {
+          "n": 2,
+          "ttft_ms_median": 16965.01,
+          "decode_tps_median": 153.41,
+          "wall_tps_median": 13.75,
+          "bytes_per_s_median": 619.0,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 64999,
+              "generated": 256,
+              "chunks": 255,
+              "utf8_bytes": 1029,
+              "ttft_ms": 16946.71,
+              "decode_tps": 153.43,
+              "wall_tps": 13.76,
+              "bytes_per_s": 619.1,
+              "wall_ms": 18608.73,
+              "text_preview": "The document describes **Palito**, an independent Rust-based inference engine for GGUF (Generalized Generic Universal Format) models, designed to run on CPU and"
+            },
+            {
+              "prompt_tokens": 64999,
+              "generated": 256,
+              "chunks": 255,
+              "utf8_bytes": 1029,
+              "ttft_ms": 16983.31,
+              "decode_tps": 153.39,
+              "wall_tps": 13.73,
+              "bytes_per_s": 619.0,
+              "wall_ms": 18645.7,
+              "text_preview": "The document describes **Palito**, an independent Rust-based inference engine for GGUF (Generalized Generic Universal Format) models, designed to run on CPU and"
+            }
+          ]
+        }
+      },
+      "telemetry": {
+        "baseline_vram_mib": 4901,
+        "peak_vram_mib": 21000,
+        "delta_vram_mib": 16099,
+        "peak_rss_mib": 949.3,
+        "peak_temp_c": 80,
+        "peak_power_w": 586.5,
+        "median_sm_clock_mhz": 2512
+      }
+    },
+    "palito_plt1_kv_q4_0_wh": {
+      "ready_s": 37.641,
+      "sizes": {
+        "8192": {
+          "n": 2,
+          "ttft_ms_median": 474.84,
+          "decode_tps_median": 310.42,
+          "wall_tps_median": 197.49,
+          "bytes_per_s_median": 1301.3,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 8199,
+              "generated": 256,
+              "chunks": 249,
+              "utf8_bytes": 1069,
+              "ttft_ms": 472.39,
+              "decode_tps": 310.42,
+              "wall_tps": 197.86,
+              "bytes_per_s": 1301.3,
+              "wall_ms": 1293.85,
+              "text_preview": "The provided technical document describes **Palito**, an independent Rust-based numerical engine for **GGUF**-formatted large language models (LLMs), designed t"
+            },
+            {
+              "prompt_tokens": 8199,
+              "generated": 256,
+              "chunks": 249,
+              "utf8_bytes": 1069,
+              "ttft_ms": 477.29,
+              "decode_tps": 310.42,
+              "wall_tps": 197.11,
+              "bytes_per_s": 1301.3,
+              "wall_ms": 1298.76,
+              "text_preview": "The provided technical document describes **Palito**, an independent Rust-based numerical engine for **GGUF**-formatted large language models (LLMs), designed t"
+            }
+          ]
+        },
+        "24576": {
+          "n": 2,
+          "ttft_ms_median": 2419.66,
+          "decode_tps_median": 246.05,
+          "wall_tps_median": 74.07,
+          "bytes_per_s_median": 957.2,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 24577,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 992,
+              "ttft_ms": 2423.63,
+              "decode_tps": 246.0,
+              "wall_tps": 73.98,
+              "bytes_per_s": 957.0,
+              "wall_ms": 3460.2,
+              "text_preview": "The document describes **Palito**, an independent Rust-based numerical engine for **GGUF** (Generalized Generic Universal Format) models, designed as a standalo"
+            },
+            {
+              "prompt_tokens": 24577,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 992,
+              "ttft_ms": 2415.69,
+              "decode_tps": 246.1,
+              "wall_tps": 74.16,
+              "bytes_per_s": 957.4,
+              "wall_ms": 3451.87,
+              "text_preview": "The document describes **Palito**, an independent Rust-based numerical engine for **GGUF** (Generalized Generic Universal Format) models, designed as a standalo"
+            }
+          ]
+        },
+        "32768": {
+          "n": 2,
+          "ttft_ms_median": 3915.9,
+          "decode_tps_median": 223.69,
+          "wall_tps_median": 50.64,
+          "bytes_per_s_median": 903.5,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 32767,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1030,
+              "ttft_ms": 3923.86,
+              "decode_tps": 223.73,
+              "wall_tps": 50.56,
+              "bytes_per_s": 903.7,
+              "wall_ms": 5063.65,
+              "text_preview": "The document describes **Palito**, an independent Rust-based numerical engine for **GGUF** (Generalized GPT-2 Unified Format) models, designed to run **Llama**-"
+            },
+            {
+              "prompt_tokens": 32767,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1030,
+              "ttft_ms": 3907.95,
+              "decode_tps": 223.65,
+              "wall_tps": 50.71,
+              "bytes_per_s": 903.4,
+              "wall_ms": 5048.1,
+              "text_preview": "The document describes **Palito**, an independent Rust-based numerical engine for **GGUF** (Generalized GPT-2 Unified Format) models, designed to run **Llama**-"
+            }
+          ]
+        },
+        "49152": {
+          "n": 2,
+          "ttft_ms_median": 7976.19,
+          "decode_tps_median": 190.41,
+          "wall_tps_median": 27.48,
+          "bytes_per_s_median": 822.9,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 49151,
+              "generated": 256,
+              "chunks": 255,
+              "utf8_bytes": 1102,
+              "ttft_ms": 7951.42,
+              "decode_tps": 190.35,
+              "wall_tps": 27.55,
+              "bytes_per_s": 822.6,
+              "wall_ms": 9291.06,
+              "text_preview": "The document describes **Palito**, an independent Rust-based inference engine for **GGUF** (a format for quantized model weights) models, designed to run on **C"
+            },
+            {
+              "prompt_tokens": 49151,
+              "generated": 256,
+              "chunks": 255,
+              "utf8_bytes": 1102,
+              "ttft_ms": 8000.97,
+              "decode_tps": 190.46,
+              "wall_tps": 27.41,
+              "bytes_per_s": 823.1,
+              "wall_ms": 9339.81,
+              "text_preview": "The document describes **Palito**, an independent Rust-based inference engine for **GGUF** (a format for quantized model weights) models, designed to run on **C"
+            }
+          ]
+        },
+        "65000": {
+          "n": 2,
+          "ttft_ms_median": 13297.49,
+          "decode_tps_median": 167.86,
+          "wall_tps_median": 17.28,
+          "bytes_per_s_median": 843.2,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 64999,
+              "generated": 256,
+              "chunks": 255,
+              "utf8_bytes": 1281,
+              "ttft_ms": 13274.77,
+              "decode_tps": 167.99,
+              "wall_tps": 17.31,
+              "bytes_per_s": 843.9,
+              "wall_ms": 14792.72,
+              "text_preview": "The document describes **Palito**, an independent Rust-based inference engine for GGUF (Generalized Generic Universal Format) models, designed to run large lang"
+            },
+            {
+              "prompt_tokens": 64999,
+              "generated": 256,
+              "chunks": 255,
+              "utf8_bytes": 1281,
+              "ttft_ms": 13320.21,
+              "decode_tps": 167.73,
+              "wall_tps": 17.25,
+              "bytes_per_s": 842.6,
+              "wall_ms": 14840.52,
+              "text_preview": "The document describes **Palito**, an independent Rust-based inference engine for GGUF (Generalized Generic Universal Format) models, designed to run large lang"
+            }
+          ]
+        }
+      },
+      "telemetry": {
+        "baseline_vram_mib": 4901,
+        "peak_vram_mib": 19464,
+        "delta_vram_mib": 14563,
+        "peak_rss_mib": 1031.4,
+        "peak_temp_c": 79,
+        "peak_power_w": 581.6,
+        "median_sm_clock_mhz": 2257
+      }
+    },
+    "palito_plt1_kv_f16_sparse2048": {
+      "ready_s": 1.655,
+      "sizes": {
+        "8192": {
+          "n": 2,
+          "ttft_ms_median": 414.5,
+          "decode_tps_median": 367.68,
+          "wall_tps_median": 231.04,
+          "bytes_per_s_median": 1704.3,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 8199,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1182,
+              "ttft_ms": 409.36,
+              "decode_tps": 367.74,
+              "wall_tps": 232.14,
+              "bytes_per_s": 1704.6,
+              "wall_ms": 1102.78,
+              "text_preview": "The provided technical document describes **Palito**, an independent Rust-based numerical engine designed for running **GGUF (Generalized GPU Format)** models\u2014p"
+            },
+            {
+              "prompt_tokens": 8199,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1182,
+              "ttft_ms": 419.63,
+              "decode_tps": 367.62,
+              "wall_tps": 229.95,
+              "bytes_per_s": 1704.0,
+              "wall_ms": 1113.27,
+              "text_preview": "The provided technical document describes **Palito**, an independent Rust-based numerical engine designed for running **GGUF (Generalized GPU Format)** models\u2014p"
+            }
+          ]
+        },
+        "24576": {
+          "n": 2,
+          "ttft_ms_median": 1917.42,
+          "decode_tps_median": 311.39,
+          "wall_tps_median": 93.56,
+          "bytes_per_s_median": 1404.3,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 24577,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1150,
+              "ttft_ms": 1915.28,
+              "decode_tps": 311.45,
+              "wall_tps": 93.63,
+              "bytes_per_s": 1404.6,
+              "wall_ms": 2734.03,
+              "text_preview": "The document describes **Palito**, an independent Rust-based numerical engine for running large language models (LLMs) using GGUF (Generalized Generic Universal"
+            },
+            {
+              "prompt_tokens": 24577,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1150,
+              "ttft_ms": 1919.56,
+              "decode_tps": 311.33,
+              "wall_tps": 93.48,
+              "bytes_per_s": 1404.0,
+              "wall_ms": 2738.63,
+              "text_preview": "The document describes **Palito**, an independent Rust-based numerical engine for running large language models (LLMs) using GGUF (Generalized Generic Universal"
+            }
+          ]
+        },
+        "32768": {
+          "n": 2,
+          "ttft_ms_median": 3030.42,
+          "decode_tps_median": 294.97,
+          "wall_tps_median": 65.72,
+          "bytes_per_s_median": 1309.5,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 32767,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1132,
+              "ttft_ms": 3029.27,
+              "decode_tps": 295.1,
+              "wall_tps": 65.75,
+              "bytes_per_s": 1310.0,
+              "wall_ms": 3893.39,
+              "text_preview": "The document describes **Palito**, an independent Rust-based numerical engine designed for running large language models (LLMs) with a focus on performance, mod"
+            },
+            {
+              "prompt_tokens": 32767,
+              "generated": 256,
+              "chunks": 256,
+              "utf8_bytes": 1132,
+              "ttft_ms": 3031.57,
+              "decode_tps": 294.84,
+              "wall_tps": 65.7,
+              "bytes_per_s": 1308.9,
+              "wall_ms": 3896.44,
+              "text_preview": "The document describes **Palito**, an independent Rust-based numerical engine designed for running large language models (LLMs) with a focus on performance, mod"
+            }
+          ]
+        },
+        "49152": {
+          "n": 2,
+          "ttft_ms_median": 5936.05,
+          "decode_tps_median": 234.72,
+          "wall_tps_median": 36.45,
+          "bytes_per_s_median": 1034.6,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 49151,
+              "generated": 256,
+              "chunks": 254,
+              "utf8_bytes": 1124,
+              "ttft_ms": 5928.86,
+              "decode_tps": 234.72,
+              "wall_tps": 36.49,
+              "bytes_per_s": 1034.6,
+              "wall_ms": 7015.28,
+              "text_preview": "The document describes **Palito**, an independent Rust-based GGUF engine designed for running large language models (LLMs) with a focus on performance, modulari"
+            },
+            {
+              "prompt_tokens": 49151,
+              "generated": 256,
+              "chunks": 254,
+              "utf8_bytes": 1124,
+              "ttft_ms": 5943.23,
+              "decode_tps": 234.71,
+              "wall_tps": 36.42,
+              "bytes_per_s": 1034.6,
+              "wall_ms": 7029.67,
+              "text_preview": "The document describes **Palito**, an independent Rust-based GGUF engine designed for running large language models (LLMs) with a focus on performance, modulari"
+            }
+          ]
+        },
+        "65000": {
+          "n": 2,
+          "ttft_ms_median": 9658.65,
+          "decode_tps_median": 193.48,
+          "wall_tps_median": 23.32,
+          "bytes_per_s_median": 766.3,
+          "generated_median": 256,
+          "samples": [
+            {
+              "prompt_tokens": 64999,
+              "generated": 256,
+              "chunks": 255,
+              "utf8_bytes": 1010,
+              "ttft_ms": 9655.95,
+              "decode_tps": 193.48,
+              "wall_tps": 23.33,
+              "bytes_per_s": 766.3,
+              "wall_ms": 10973.92,
+              "text_preview": "The document describes **Palito**, an independent Rust-based numerical engine for handling GGUF (General-purpose Universal Format) models, designed to operate w"
+            },
+            {
+              "prompt_tokens": 64999,
+              "generated": 256,
+              "chunks": 255,
+              "utf8_bytes": 1010,
+              "ttft_ms": 9661.35,
+              "decode_tps": 193.48,
+              "wall_tps": 23.32,
+              "bytes_per_s": 766.3,
+              "wall_ms": 10979.29,
+              "text_preview": "The document describes **Palito**, an independent Rust-based numerical engine for handling GGUF (General-purpose Universal Format) models, designed to operate w"
+            }
+          ]
+        }
+      },
+      "telemetry": {
+        "baseline_vram_mib": 4901,
+        "peak_vram_mib": 23784,
+        "delta_vram_mib": 18883,
+        "peak_rss_mib": 416.5,
+        "peak_temp_c": 80,
+        "peak_power_w": 583.0,
+        "median_sm_clock_mhz": 2227
+      }
+    },
+    "llamacpp_q4km_kv_f16": {
+      "error": "HTTP Error 400: Bad Request"
+    },
+    "llamacpp_q4km_kv_q8_0": {
+      "error": "HTTP Error 400: Bad Request"
+    },
+    "llamacpp_q4km_kv_q4_0": {
+      "error": "HTTP Error 400: Bad Request"
+    }
+  }
+}

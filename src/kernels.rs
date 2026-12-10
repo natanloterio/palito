@@ -2805,6 +2805,20 @@ impl Tensor {
         assert_eq!(input.len(), width);
         assert!(out_gate.len() >= k * hidden);
         assert!(out_up.len() >= k * hidden);
+        #[cfg(target_arch = "x86_64")]
+        let q8k = if uses_int8_q8k(gate) || uses_int8_q8k(up) {
+            int8_x86::build_q8k(input, 1, width)
+        } else {
+            int8_x86::Q8KScratch::None
+        };
+        #[cfg(target_arch = "x86_64")]
+        let q8_32 = if uses_int8_q8_32(gate) || uses_int8_q8_32(up) {
+            int8_x86::build_q8_32(input, 1, width)
+        } else {
+            int8_x86::Q8_32Scratch::None
+        };
+        #[cfg(target_arch = "x86_64")]
+        let (q8k_s, q8_32_s) = (q8k.as_slice(), q8_32.as_slice());
         let sx32 = if needs_sum_x32(gate, 1) || needs_sum_x32(up, 1) {
             build_sum_x32(input, 1, width)
         } else {
@@ -2833,10 +2847,34 @@ impl Tensor {
             let first_row = expert * hidden;
             let dst_base = slot * hidden;
             if is_up {
+                #[cfg(target_arch = "x86_64")]
+                if uses_int8_q8k(up) {
+                    up.eval_row_range_q8k(
+                        first_row, r_start, r_end, q8k_s, 1, ptr_u, dst_base, 1, hidden,
+                    );
+                    return;
+                } else if uses_int8_q8_32(up) {
+                    up.eval_row_range_q8_32(
+                        first_row, r_start, r_end, q8_32_s, 1, ptr_u, dst_base, 1, hidden,
+                    );
+                    return;
+                }
                 up.eval_row_range(
                     first_row, r_start, r_end, input, 1, sx32_s, sx16_s, ptr_u, dst_base, 1, hidden,
                 );
             } else {
+                #[cfg(target_arch = "x86_64")]
+                if uses_int8_q8k(gate) {
+                    gate.eval_row_range_q8k(
+                        first_row, r_start, r_end, q8k_s, 1, ptr_g, dst_base, 1, hidden,
+                    );
+                    return;
+                } else if uses_int8_q8_32(gate) {
+                    gate.eval_row_range_q8_32(
+                        first_row, r_start, r_end, q8_32_s, 1, ptr_g, dst_base, 1, hidden,
+                    );
+                    return;
+                }
                 gate.eval_row_range(
                     first_row, r_start, r_end, input, 1, sx32_s, sx16_s, ptr_g, dst_base, 1, hidden,
                 );
@@ -2860,6 +2898,54 @@ impl Tensor {
         assert_eq!(down.dims.len(), 3);
         assert!(expert_inputs.len() >= k * hidden);
         assert!(out_experts.len() >= k * width);
+        #[cfg(target_arch = "x86_64")]
+        if uses_int8_q8k(down) {
+            let q8 = int8_x86::build_q8k(&expert_inputs[..k * hidden], k, hidden);
+            let q8_s = q8.as_slice();
+            let blocks = hidden / 256;
+            let tile = row_tile_size(width, 1);
+            let tiles_per_exp = width.div_ceil(tile);
+            let ptr_out = SendMutPtr(out_experts.as_mut_ptr());
+            (0..k * tiles_per_exp).into_par_iter().for_each(|idx| {
+                let slot = idx / tiles_per_exp;
+                let tile_idx = idx % tiles_per_exp;
+                let r_start = tile_idx * tile;
+                let r_end = (r_start + tile).min(width);
+                let expert = selected[slot].0;
+                assert!(expert < down.dims[2]);
+                let first_row = expert * width;
+                let q8_slot = &q8_s[slot * blocks..(slot + 1) * blocks];
+                let dst_base = slot * width;
+                down.eval_row_range_q8k(
+                    first_row, r_start, r_end, q8_slot, 1, ptr_out, dst_base, 1, width,
+                );
+            });
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if uses_int8_q8_32(down) {
+            let q8 = int8_x86::build_q8_32(&expert_inputs[..k * hidden], k, hidden);
+            let q8_s = q8.as_slice();
+            let blocks = hidden / 32;
+            let tile = row_tile_size(width, 1);
+            let tiles_per_exp = width.div_ceil(tile);
+            let ptr_out = SendMutPtr(out_experts.as_mut_ptr());
+            (0..k * tiles_per_exp).into_par_iter().for_each(|idx| {
+                let slot = idx / tiles_per_exp;
+                let tile_idx = idx % tiles_per_exp;
+                let r_start = tile_idx * tile;
+                let r_end = (r_start + tile).min(width);
+                let expert = selected[slot].0;
+                assert!(expert < down.dims[2]);
+                let first_row = expert * width;
+                let q8_slot = &q8_s[slot * blocks..(slot + 1) * blocks];
+                let dst_base = slot * width;
+                down.eval_row_range_q8_32(
+                    first_row, r_start, r_end, q8_slot, 1, ptr_out, dst_base, 1, width,
+                );
+            });
+            return;
+        }
         let sx32 = if needs_sum_x32(down, 1) {
             build_sum_x32(&expert_inputs[..k * hidden], k, hidden)
         } else {
@@ -2927,6 +3013,36 @@ impl Tensor {
         assert_eq!(input.len(), count * width);
         assert_eq!(columns.len(), count * rows);
         if count == 0 || rows == 0 {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if uses_int8_q8k(self) {
+            let q8 = int8_x86::build_q8k(input, count, width);
+            let q8_s = q8.as_slice();
+            let tile = row_tile_size(rows, count);
+            let num_tiles = rows.div_ceil(tile);
+            let out_ptr = SendMutPtr(columns.as_mut_ptr());
+            (0..num_tiles).into_par_iter().for_each(|tile_idx| {
+                let r_start = tile_idx * tile;
+                let r_end = (r_start + tile).min(rows);
+                self.eval_row_range_q8k(first_row, r_start, r_end, q8_s, count, out_ptr, 0, count, 1);
+            });
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if uses_int8_q8_32(self) {
+            let q8 = int8_x86::build_q8_32(input, count, width);
+            let q8_s = q8.as_slice();
+            let tile = row_tile_size(rows, count);
+            let num_tiles = rows.div_ceil(tile);
+            let out_ptr = SendMutPtr(columns.as_mut_ptr());
+            (0..num_tiles).into_par_iter().for_each(|tile_idx| {
+                let r_start = tile_idx * tile;
+                let r_end = (r_start + tile).min(rows);
+                self.eval_row_range_q8_32(
+                    first_row, r_start, r_end, q8_s, count, out_ptr, 0, count, 1,
+                );
+            });
             return;
         }
         let sx32 = if needs_sum_x32(self, count) {

@@ -374,7 +374,9 @@ pub(crate) fn layout(kind: u32) -> Result<(usize, usize, &'static str)> {
         13 => Ok((256, 176, "Q5_K")),
         14 => Ok((256, 210, "Q6_K")),
         20 => Ok((32, 18, "IQ4_NL")),
+        23 => Ok((256, 136, "IQ4_XS")),
         30 => Ok((1, 2, "BF16")),
+        39 => Ok((32, 17, "MXFP4")),
         42 => Ok((64, 18, "Q2_0")),
         _ => Err(invalid(format!("unsupported tensor type {kind}"))),
     }
@@ -392,6 +394,9 @@ pub(crate) fn finite_packed(kind: u32, bytes: &[u8]) -> bool {
     }
     if kind == 30 {
         return bf16(bytes).is_finite();
+    }
+    if kind == 39 {
+        return bytes[0] != 0xff;
     }
     // Integer quants/scales are bounded: finite F16 scales cannot overflow F32 products.
     half(
@@ -533,6 +538,43 @@ pub(crate) fn decode(kind: u32, bytes: &[u8], output: &mut [f32]) {
             for (i, value) in output.iter_mut().enumerate() {
                 let code = (bytes[2 + i % 16] >> (4 * (i / 16))) & 15;
                 *value = scale * f32::from(CODEBOOK[usize::from(code)]);
+            }
+        }
+        23 => {
+            const CODEBOOK: [i8; 16] = [
+                -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+            ];
+            let d = half(bytes, 0);
+            let scales_h = u16::from_le_bytes([bytes[2], bytes[3]]);
+            for ib in 0..8usize {
+                let lo = (bytes[4 + ib / 2] >> (4 * (ib % 2))) & 0x0f;
+                let hi = ((scales_h >> (2 * ib)) & 0x03) as u8;
+                let ls = i32::from(lo | (hi << 4)) - 32;
+                let dl = d * ls as f32;
+                let qs = &bytes[8 + ib * 16..8 + (ib + 1) * 16];
+                let dst = &mut output[ib * 32..(ib + 1) * 32];
+                for j in 0..16usize {
+                    let b = qs[j];
+                    dst[j] = dl * f32::from(CODEBOOK[usize::from(b & 0x0f)]);
+                    dst[16 + j] = dl * f32::from(CODEBOOK[usize::from(b >> 4)]);
+                }
+            }
+        }
+        39 => {
+            const KVALUES_MXFP4: [i8; 16] = [
+                0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+            ];
+            let e = bytes[0];
+            let bits: u32 = if e < 2 {
+                0x0020_0000u32 << e
+            } else {
+                (u32::from(e) - 1) << 23
+            };
+            let scale = f32::from_bits(bits);
+            for j in 0..16usize {
+                let b = bytes[1 + j];
+                output[j] = scale * f32::from(KVALUES_MXFP4[usize::from(b & 0x0f)]);
+                output[16 + j] = scale * f32::from(KVALUES_MXFP4[usize::from(b >> 4)]);
             }
         }
         42 => {

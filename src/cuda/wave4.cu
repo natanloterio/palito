@@ -5,6 +5,20 @@
 // 3. `qwen4exp` (4-stream Low-Rank Hyper-Connections `hc_*`, PLE gated value + `k=4, dil=3` conv,
 //    GQA-DeltaNet with `sigmoid(z)` gate, Query-Sparse Attention `QSA` Lightning Indexer)
 
+#if defined(W4_KV_FMT_Q4)
+typedef kv_q4 w4_kv_t;
+#define W4_KV_BLOCK_QUANT 1
+#define W4_KV_IS_Q4 1
+#elif defined(W4_KV_FMT_Q8)
+typedef kv_q8 w4_kv_t;
+#define W4_KV_BLOCK_QUANT 1
+#define W4_KV_IS_Q8 1
+#elif defined(W4_KV_FMT_F16)
+typedef kv_f16 w4_kv_t;
+#else
+typedef float w4_kv_t;
+#endif
+
 // ============================================================================
 // Fast Vectorized Decode Matvec (`Q5_0` kind=6 & `IQ4_NL` kind=20 + all existing kinds)
 // ============================================================================
@@ -584,22 +598,40 @@ extern "C" __global__ void w4_grouped_rms_norm_inplace(float *y, const float *no
 
 // Copy K/V batch `[count, kv_w]` into KV cache at `start_pos`.
 extern "C" __global__ void w4_store_kv_nope(const float *k_in, const float *v_in,
-                                            float *k_cache, float *v_cache,
+                                            w4_kv_t *k_cache, w4_kv_t *v_cache,
                                             int kv_w, int start_pos, int count) {
     int c = blockIdx.x * 256 + threadIdx.x;
     int t = blockIdx.y;
-    if (c < kv_w && t < count) {
+    if (t >= count) return;
+#if defined(W4_KV_BLOCK_QUANT)
+    int lane = threadIdx.x & 31;
+    int blk_in_row = (blockIdx.x * 256 + (threadIdx.x & ~31)) >> 5;
+    if ((blk_in_row << 5) >= kv_w) return;
+    u64 src = (u64)t * kv_w + c;
+    u64 dst_blk = (((u64)(start_pos + t) * kv_w) >> 5) + blk_in_row;
+    float kv = k_in[src];
+    float vv = v_in[src];
+#if defined(W4_KV_IS_Q8)
+    kv_store_q8_warp(k_cache, dst_blk, kv, lane);
+    kv_store_q8_warp(v_cache, dst_blk, vv, lane);
+#else
+    kv_store_q4_warp(k_cache, dst_blk, kv, lane);
+    kv_store_q4_warp(v_cache, dst_blk, vv, lane);
+#endif
+#else
+    if (c < kv_w) {
         u64 dst = (u64)(start_pos + t) * kv_w + c;
         u64 src = (u64)t * kv_w + c;
-        k_cache[dst] = k_in[src];
-        v_cache[dst] = v_in[src];
+        kv_store(k_cache, dst, k_in[src]);
+        kv_store(v_cache, dst, v_in[src]);
     }
+#endif
 }
 
 // Batched causal NoPE GQA attention (`head_dim <= 256`).
 // Grid: (heads, count, 1), Block: 256
-extern "C" __global__ void w4_nope_attend_batch(const float *q, const float *k_cache,
-                                                const float *v_cache, float *out,
+extern "C" __global__ void w4_nope_attend_batch(const float *q, const w4_kv_t *k_cache,
+                                                const w4_kv_t *v_cache, float *out,
                                                 int heads, int kv_heads, int head_dim,
                                                 int start_pos) {
     __shared__ float sh_q[256];
@@ -617,9 +649,17 @@ extern "C" __global__ void w4_nope_attend_batch(const float *q, const float *k_c
     float scale = rsqrtf((float)head_dim);
 
     const float *qh = q + ((u64)t * heads + h) * head_dim;
+#if defined(W4_KV_IS_Q4)
+    int n_blks = head_dim >> 5;
+    for (int b = warp; b < n_blks; b += 8) {
+        int d = (b << 5) + lane;
+        sh_q[d] = fwht32_unit(qh[d] * scale);
+    }
+#else
     for (int d = threadIdx.x; d < head_dim; d += 256) {
         sh_q[d] = qh[d] * scale;
     }
+#endif
     __syncthreads();
 
     int end = pos + 1;
@@ -629,12 +669,11 @@ extern "C" __global__ void w4_nope_attend_batch(const float *q, const float *k_c
     float l_i = 0.0f;
 
     for (int tk = warp; tk < end; tk += 8) {
-        const float *kh = k_cache + (u64)tk * kv_w + kv_head * head_dim;
-        const float *vh = v_cache + (u64)tk * kv_w + kv_head * head_dim;
+        u64 kv_base = (u64)tk * kv_w + kv_head * head_dim;
         float dot = 0.0f;
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) dot += sh_q[d] * kh[d];
+            if (d < head_dim) dot += sh_q[d] * kv_load(k_cache, kv_base + d);
         }
         dot = warp_sum(dot);
         float m_new = fmaxf(m_i, dot);
@@ -644,7 +683,7 @@ extern "C" __global__ void w4_nope_attend_batch(const float *q, const float *k_c
         m_i = m_new;
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) acc[c] = acc[c] * alpha + p * vh[d];
+            if (d < head_dim) acc[c] = acc[c] * alpha + p * kv_load(v_cache, kv_base + d);
         }
     }
 
@@ -677,7 +716,11 @@ extern "C" __global__ void w4_nope_attend_batch(const float *q, const float *k_c
             float s = 0.0f;
             #pragma unroll
             for (int w = 0; w < 8; ++w) s += sh_o[w][threadIdx.x];
-            out_h[base + threadIdx.x] = s * inv_l;
+            s *= inv_l;
+#if defined(W4_KV_IS_Q4)
+            s = fwht32_unit(s);
+#endif
+            out_h[base + threadIdx.x] = s;
         }
         __syncthreads();
     }
@@ -685,8 +728,8 @@ extern "C" __global__ void w4_nope_attend_batch(const float *q, const float *k_c
 
 // Split-K decode for NoPE / QSA dense attention (`count == 1`).
 // Grid: (heads, num_splits, 1), Block: 256
-extern "C" __global__ void w4_attend_split_decode(const float *q, const float *k_cache,
-                                                  const float *v_cache, float *partials,
+extern "C" __global__ void w4_attend_split_decode(const float *q, const w4_kv_t *k_cache,
+                                                  const w4_kv_t *v_cache, float *partials,
                                                   int heads, int kv_heads, int head_dim,
                                                   int pos, int num_splits) {
     __shared__ float sh_q[256];
@@ -717,9 +760,17 @@ extern "C" __global__ void w4_attend_split_decode(const float *q, const float *k
     }
 
     const float *qh = q + (u64)h * head_dim;
+#if defined(W4_KV_IS_Q4)
+    int n_blks = head_dim >> 5;
+    for (int b = warp; b < n_blks; b += 8) {
+        int d = (b << 5) + lane;
+        sh_q[d] = fwht32_unit(qh[d] * scale);
+    }
+#else
     for (int d = threadIdx.x; d < head_dim; d += 256) {
         sh_q[d] = qh[d] * scale;
     }
+#endif
     __syncthreads();
 
     float acc[8] = {};
@@ -728,12 +779,11 @@ extern "C" __global__ void w4_attend_split_decode(const float *q, const float *k
     float l_i = 0.0f;
 
     for (int tk = s_start + warp; tk < s_end; tk += 8) {
-        const float *kh = k_cache + (u64)tk * kv_w + kv_head * head_dim;
-        const float *vh = v_cache + (u64)tk * kv_w + kv_head * head_dim;
+        u64 kv_base = (u64)tk * kv_w + kv_head * head_dim;
         float dot = 0.0f;
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) dot += sh_q[d] * kh[d];
+            if (d < head_dim) dot += sh_q[d] * kv_load(k_cache, kv_base + d);
         }
         dot = warp_sum(dot);
         float m_new = fmaxf(m_i, dot);
@@ -743,7 +793,7 @@ extern "C" __global__ void w4_attend_split_decode(const float *q, const float *k
         m_i = m_new;
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) acc[c] = acc[c] * alpha + p * vh[d];
+            if (d < head_dim) acc[c] = acc[c] * alpha + p * kv_load(v_cache, kv_base + d);
         }
     }
 
@@ -779,6 +829,9 @@ extern "C" __global__ void w4_attend_split_decode(const float *q, const float *k
             float s = 0.0f;
             #pragma unroll
             for (int w = 0; w < 8; ++w) s += sh_o[w][threadIdx.x];
+#if defined(W4_KV_IS_Q4)
+            s = fwht32_unit(s);
+#endif
             part_dst[base + threadIdx.x] = s;
         }
         __syncthreads();
@@ -1004,7 +1057,7 @@ extern "C" __global__ void w4_inkling_shortconv(
 // Grid: (heads + kv_heads, count, 1), Block: 256 (`head_dim <= 256`, `n_rel <= 256`)
 extern "C" __global__ void w4_inkling_qkrv_prep(
     float *q, const float *k_in, const float *v_in, float *r, const float *q_clip_w,
-    const float *rel_clip_w, float *k_cache, float *v_cache, int start_pos, int heads,
+    const float *rel_clip_w, w4_kv_t *k_cache, w4_kv_t *v_cache, int start_pos, int heads,
     int kv_heads, int head_dim, int n_rel, int is_swa, int log_floor, float log_alpha,
     float qk_clip, float rel_clip, float eps) {
     int item = blockIdx.x;
@@ -1040,18 +1093,37 @@ extern "C" __global__ void w4_inkling_qkrv_prep(
         int kv_w = kv_heads * head_dim;
         const float *kin = k_in + (u64)t * kv_w + kh * head_dim;
         const float *vin = v_in + (u64)t * kv_w + kh * head_dim;
-        float *kdst = k_cache + (u64)pos * kv_w + kh * head_dim;
-        float *vdst = v_cache + (u64)pos * kv_w + kh * head_dim;
+        u64 kv_off = (u64)pos * kv_w + kh * head_dim;
 
         float kv = (tid < head_dim) ? kin[tid] : 0.0f;
         float k_l2 = sqrtf(sum_block(kv * kv));
         float k_fac = qk_clip / fmaxf(k_l2, qk_clip);
-        if (tid < head_dim) kdst[tid] = kv * k_fac;
+        float k_out = kv * k_fac;
         __syncthreads();
 
         float vv = (tid < head_dim) ? vin[tid] : 0.0f;
         float v_inv = rsqrtf(sum_block(vv * vv) / (float)head_dim + eps);
-        if (tid < head_dim) vdst[tid] = vv * v_inv;
+        float v_out = vv * v_inv;
+#if defined(W4_KV_BLOCK_QUANT)
+        int lane = tid & 31;
+        int warp = tid >> 5;
+        int n_blks = head_dim >> 5;
+        if (warp < n_blks) {
+            u64 dst_blk = (kv_off >> 5) + warp;
+#if defined(W4_KV_IS_Q8)
+            kv_store_q8_warp(k_cache, dst_blk, k_out, lane);
+            kv_store_q8_warp(v_cache, dst_blk, v_out, lane);
+#else
+            kv_store_q4_warp(k_cache, dst_blk, k_out, lane);
+            kv_store_q4_warp(v_cache, dst_blk, v_out, lane);
+#endif
+        }
+#else
+        if (tid < head_dim) {
+            kv_store(k_cache, kv_off + tid, k_out);
+            kv_store(v_cache, kv_off + tid, v_out);
+        }
+#endif
     }
 }
 
@@ -1059,7 +1131,7 @@ extern "C" __global__ void w4_inkling_qkrv_prep(
 // Grid: (heads, count, 1), Block: 256 (`head_dim <= 256`, `n_rel <= 64`)
 extern "C" __global__ void w4_inkling_attend_batch(
     const float *q, const float *r, const float *sinks, const float *rel_bias,
-    const float *k_cache, const float *v_cache, float *out, int heads, int kv_heads,
+    const w4_kv_t *k_cache, const w4_kv_t *v_cache, float *out, int heads, int kv_heads,
     int head_dim, int n_rel, int extent, int start_pos, int is_swa, int swa_window) {
     __shared__ float sh_q[256];
     __shared__ float sh_r[64];
@@ -1080,7 +1152,15 @@ extern "C" __global__ void w4_inkling_attend_batch(
     const float *rh = r + ((u64)t * heads + h) * n_rel;
     float sink_h = sinks[(u64)t * heads + h];
 
+#if defined(W4_KV_IS_Q4)
+    int n_blks = head_dim >> 5;
+    for (int b = warp; b < n_blks; b += 8) {
+        int d = (b << 5) + lane;
+        sh_q[d] = fwht32_unit(qh[d] * scale);
+    }
+#else
     for (int d = threadIdx.x; d < head_dim; d += 256) sh_q[d] = qh[d] * scale;
+#endif
     if (threadIdx.x < n_rel) sh_r[threadIdx.x] = rh[threadIdx.x];
     __syncthreads();
 
@@ -1093,12 +1173,11 @@ extern "C" __global__ void w4_inkling_attend_batch(
     float l_i = 0.0f;
 
     for (int tk = start + warp; tk < end; tk += 8) {
-        const float *kh = k_cache + (u64)tk * kv_w + kv_head * head_dim;
-        const float *vh = v_cache + (u64)tk * kv_w + kv_head * head_dim;
+        u64 kv_base = (u64)tk * kv_w + kv_head * head_dim;
         float dot = 0.0f;
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) dot += sh_q[d] * kh[d];
+            if (d < head_dim) dot += sh_q[d] * kv_load(k_cache, kv_base + d);
         }
         dot = warp_sum(dot);
 
@@ -1119,7 +1198,7 @@ extern "C" __global__ void w4_inkling_attend_batch(
 
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) acc[c] = acc[c] * alpha + p * vh[d];
+            if (d < head_dim) acc[c] = acc[c] * alpha + p * kv_load(v_cache, kv_base + d);
         }
     }
 
@@ -1153,7 +1232,11 @@ extern "C" __global__ void w4_inkling_attend_batch(
             float s = 0.0f;
             #pragma unroll
             for (int w = 0; w < 8; ++w) s += sh_o[w][threadIdx.x];
-            out_h[base + threadIdx.x] = s * inv_l;
+            s *= inv_l;
+#if defined(W4_KV_IS_Q4)
+            s = fwht32_unit(s);
+#endif
+            out_h[base + threadIdx.x] = s;
         }
         __syncthreads();
     }
@@ -1163,7 +1246,7 @@ extern "C" __global__ void w4_inkling_attend_batch(
 // Grid: (heads, num_splits, 1), Block: 256
 extern "C" __global__ void w4_inkling_attend_split_decode(
     const float *q, const float *r, const float *sinks, const float *rel_bias,
-    const float *k_cache, const float *v_cache, float *partials, int heads, int kv_heads,
+    const w4_kv_t *k_cache, const w4_kv_t *v_cache, float *partials, int heads, int kv_heads,
     int head_dim, int n_rel, int extent, int pos, int is_swa, int swa_window, int num_splits) {
     __shared__ float sh_q[256];
     __shared__ float sh_r[64];
@@ -1198,7 +1281,15 @@ extern "C" __global__ void w4_inkling_attend_split_decode(
     const float *qh = q + (u64)h * head_dim;
     const float *rh = r + (u64)h * n_rel;
     float sink_h = sinks[h];
+#if defined(W4_KV_IS_Q4)
+    int n_blks = head_dim >> 5;
+    for (int b = warp; b < n_blks; b += 8) {
+        int d = (b << 5) + lane;
+        sh_q[d] = fwht32_unit(qh[d] * scale);
+    }
+#else
     for (int d = threadIdx.x; d < head_dim; d += 256) sh_q[d] = qh[d] * scale;
+#endif
     if (threadIdx.x < n_rel) sh_r[threadIdx.x] = rh[threadIdx.x];
     __syncthreads();
 
@@ -1208,12 +1299,11 @@ extern "C" __global__ void w4_inkling_attend_split_decode(
     float l_i = 0.0f;
 
     for (int tk = s_start + warp; tk < s_end; tk += 8) {
-        const float *kh = k_cache + (u64)tk * kv_w + kv_head * head_dim;
-        const float *vh = v_cache + (u64)tk * kv_w + kv_head * head_dim;
+        u64 kv_base = (u64)tk * kv_w + kv_head * head_dim;
         float dot = 0.0f;
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) dot += sh_q[d] * kh[d];
+            if (d < head_dim) dot += sh_q[d] * kv_load(k_cache, kv_base + d);
         }
         dot = warp_sum(dot);
 
@@ -1234,7 +1324,7 @@ extern "C" __global__ void w4_inkling_attend_split_decode(
 
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) acc[c] = acc[c] * alpha + p * vh[d];
+            if (d < head_dim) acc[c] = acc[c] * alpha + p * kv_load(v_cache, kv_base + d);
         }
     }
 
@@ -1270,6 +1360,9 @@ extern "C" __global__ void w4_inkling_attend_split_decode(
             float s = 0.0f;
             #pragma unroll
             for (int w = 0; w < 8; ++w) s += sh_o[w][threadIdx.x];
+#if defined(W4_KV_IS_Q4)
+            s = fwht32_unit(s);
+#endif
             part_dst[base + threadIdx.x] = s;
         }
         __syncthreads();
@@ -1621,7 +1714,7 @@ extern "C" __global__ void w4_gdn_norm_sigmoid_gate(float *x, const u8 *norm_w_b
 extern "C" __global__ void w4_qwen4_dense_prep(
     const float *qg, const float *k_in, const float *v_in,
     const u8 *q_norm_bytes, const u8 *k_norm_bytes,
-    float *q_out, float *g_out, float *k_cache, float *v_cache,
+    float *q_out, float *g_out, w4_kv_t *k_cache, w4_kv_t *v_cache,
     int start_pos, int heads, int kv_heads, int head_dim, int rotary_dim,
     float eps, float rope_base) {
     __shared__ float rot_buf[256];
@@ -1662,8 +1755,9 @@ extern "C" __global__ void w4_qwen4_dense_prep(
         u64 in_base = (u64)t * kv_w + kh * head_dim;
         u64 kv_base = (u64)cur_pos * kv_w + kh * head_dim;
         float v = 0.0f;
+        float vv_in = 0.0f;
         if (i < head_dim) {
-            v_cache[kv_base + i] = v_in[in_base + i];
+            vv_in = v_in[in_base + i];
             v = k_in[in_base + i];
         }
         float inv = rsqrtf(sum_block(v * v) / (float)head_dim + eps);
@@ -1680,9 +1774,27 @@ extern "C" __global__ void w4_qwen4_dense_prep(
             rot_buf[i + half_rot] = u0 * s + v0 * c;
         }
         __syncthreads();
-        if (i < head_dim) {
-            k_cache[kv_base + i] = (i < rotary_dim) ? rot_buf[i] : v;
+        float k_out = (i < rotary_dim) ? rot_buf[i] : v;
+#if defined(W4_KV_BLOCK_QUANT)
+        int lane = i & 31;
+        int warp = i >> 5;
+        int n_blks = head_dim >> 5;
+        if (warp < n_blks) {
+            u64 dst_blk = (kv_base >> 5) + warp;
+#if defined(W4_KV_IS_Q8)
+            kv_store_q8_warp(k_cache, dst_blk, k_out, lane);
+            kv_store_q8_warp(v_cache, dst_blk, vv_in, lane);
+#else
+            kv_store_q4_warp(k_cache, dst_blk, k_out, lane);
+            kv_store_q4_warp(v_cache, dst_blk, vv_in, lane);
+#endif
         }
+#else
+        if (i < head_dim) {
+            kv_store(k_cache, kv_base + i, k_out);
+            kv_store(v_cache, kv_base + i, vv_in);
+        }
+#endif
     }
 }
 
@@ -1897,7 +2009,7 @@ extern "C" __global__ void w4_qsa_select_tokens(
 // Indexed sparse GQA attention over `sel_indices[t * sel_stride .. + sel_counts[t]]`.
 // Grid: (heads, count, 1), Block: 256 (`head_dim <= 256`)
 extern "C" __global__ void w4_qsa_attend_indexed(
-    const float *q, const float *k_cache, const float *v_cache,
+    const float *q, const w4_kv_t *k_cache, const w4_kv_t *v_cache,
     const int *sel_indices, const int *sel_counts, int sel_stride,
     float *out, int heads, int kv_heads, int head_dim) {
     __shared__ float sh_q[256];
@@ -1914,9 +2026,17 @@ extern "C" __global__ void w4_qsa_attend_indexed(
     float scale = rsqrtf((float)head_dim);
 
     const float *qh = q + ((u64)t * heads + h) * head_dim;
+#if defined(W4_KV_IS_Q4)
+    int n_blks = head_dim >> 5;
+    for (int b = warp; b < n_blks; b += 8) {
+        int d = (b << 5) + lane;
+        sh_q[d] = fwht32_unit(qh[d] * scale);
+    }
+#else
     for (int d = threadIdx.x; d < head_dim; d += 256) {
         sh_q[d] = qh[d] * scale;
     }
+#endif
     __syncthreads();
 
     int n_sel = sel_counts[t];
@@ -1929,12 +2049,11 @@ extern "C" __global__ void w4_qsa_attend_indexed(
 
     for (int si_idx = warp; si_idx < n_sel; si_idx += 8) {
         int tk = sel[si_idx];
-        const float *kh = k_cache + (u64)tk * kv_w + kv_head * head_dim;
-        const float *vh = v_cache + (u64)tk * kv_w + kv_head * head_dim;
+        u64 kv_base = (u64)tk * kv_w + kv_head * head_dim;
         float dot = 0.0f;
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) dot += sh_q[d] * kh[d];
+            if (d < head_dim) dot += sh_q[d] * kv_load(k_cache, kv_base + d);
         }
         dot = warp_sum(dot);
         float m_new = fmaxf(m_i, dot);
@@ -1944,7 +2063,7 @@ extern "C" __global__ void w4_qsa_attend_indexed(
         m_i = m_new;
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) acc[c] = acc[c] * alpha + p * vh[d];
+            if (d < head_dim) acc[c] = acc[c] * alpha + p * kv_load(v_cache, kv_base + d);
         }
     }
 
@@ -1977,7 +2096,11 @@ extern "C" __global__ void w4_qsa_attend_indexed(
             float s = 0.0f;
             #pragma unroll
             for (int w = 0; w < 8; ++w) s += sh_o[w][threadIdx.x];
-            out_h[base + threadIdx.x] = s * inv_l;
+            s *= inv_l;
+#if defined(W4_KV_IS_Q4)
+            s = fwht32_unit(s);
+#endif
+            out_h[base + threadIdx.x] = s;
         }
         __syncthreads();
     }

@@ -4,8 +4,9 @@
 use super::{ARGMAX_BLOCKS, ATTN_MAX_SPLITS, compile_wave4_functions, tensor_gpu_bytes};
 use crate::cuda::{
     Backend, CudaContext, CudaFunction, CudaMatmul, CudaOptions, CudaSlice, CudaStream,
-    DeviceTensor, HashMap, LaunchConfig, PushKernelArg, failure, matvec_grid,
-    result as cuda_result, sys,
+    DeviceTensor, HashMap, KvCacheType, LaunchConfig, PushKernelArg, failure,
+    kv::{KvBuffer, KvFormat},
+    matvec_grid, result as cuda_result, sys,
 };
 use crate::reference::state::{State, greedy};
 use crate::reference::wave4::nemotron_h::{NemotronBlock, NemotronH, NemotronHParams};
@@ -81,8 +82,8 @@ struct DevLayer {
 }
 
 struct SlotState {
-    keys: Vec<CudaSlice<f32>>,
-    values: Vec<CudaSlice<f32>>,
+    keys: Vec<KvBuffer>,
+    values: Vec<KvBuffer>,
     conv_hists: Vec<CudaSlice<f32>>,
     ssm_states: Vec<CudaSlice<f32>>,
     logits: Vec<f32>,
@@ -265,11 +266,40 @@ impl NemotronHCuda {
             (floats * 4 + cap * 8 + 4096) as u64
         };
 
+        let can_block_kv = num_attn_layers > 0 && p.head_dim > 0 && p.head_dim.is_multiple_of(32);
+        let block_kv_dim = if can_block_kv { p.head_dim } else { 16 };
+        let mut kv_format = if num_attn_layers == 0 {
+            KvFormat::F32
+        } else {
+            options.kv_cache.resolve(options.matmul, block_kv_dim)
+        };
         let ssm_slot_bytes =
             (num_ssm_layers * (ssm_hist_elems + ssm_state_elems) * 4) as u64;
-        let mut slot_kv_bytes =
-            ssm_slot_bytes + (num_attn_layers * 2 * context * kv_w * 4) as u64;
+        let attn_kv_bytes = |ctx: usize, fmt: KvFormat| -> u64 {
+            (num_attn_layers as u64)
+                * 2
+                * fmt
+                    .bytes_for_elements((ctx * kv_w) as u64)
+                    .expect("aligned NemotronH KV elements")
+        };
+        let mut slot_kv_bytes = ssm_slot_bytes + attn_kv_bytes(context, kv_format);
         let mut work_bytes_gpu = calc_work_bytes(capacity);
+
+        if num_attn_layers > 0
+            && options.kv_cache == KvCacheType::Auto
+            && kv_format == KvFormat::F16
+            && can_block_kv
+            && weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes > budget
+        {
+            let q8_bytes = ssm_slot_bytes + attn_kv_bytes(context, KvFormat::Q8);
+            if weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * q8_bytes <= budget {
+                kv_format = KvFormat::Q8;
+                slot_kv_bytes = q8_bytes;
+            } else {
+                kv_format = KvFormat::Q4;
+                slot_kv_bytes = ssm_slot_bytes + attn_kv_bytes(context, KvFormat::Q4);
+            }
+        }
 
         if weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes > budget {
             while capacity > 16
@@ -285,8 +315,7 @@ impl NemotronHCuda {
                         > budget
                 {
                     context = (context / 2).max(256);
-                    slot_kv_bytes =
-                        ssm_slot_bytes + (num_attn_layers * 2 * context * kv_w * 4) as u64;
+                    slot_kv_bytes = ssm_slot_bytes + attn_kv_bytes(context, kv_format);
                 }
             }
             if weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes > budget {
@@ -307,8 +336,13 @@ impl NemotronHCuda {
             cuda.name().map_err(failure)?
         );
 
-        let functions =
-            compile_wave4_functions(&cuda, major, minor, options.kernel_cache_dir.as_deref())?;
+        let functions = compile_wave4_functions(
+            &cuda,
+            major,
+            minor,
+            options.kernel_cache_dir.as_deref(),
+            kv_format,
+        )?;
         let stream = cuda.default_stream();
         let mut staging = Vec::new();
         let mut upload = |t: Tensor| DeviceTensor::upload_with_staging(t, &stream, &mut staging);
@@ -412,8 +446,8 @@ impl NemotronHCuda {
             let mut keys = Vec::with_capacity(num_attn_layers);
             let mut values = Vec::with_capacity(num_attn_layers);
             for _ in 0..num_attn_layers {
-                keys.push(alloc_f32(context * kv_w)?);
-                values.push(alloc_f32(context * kv_w)?);
+                keys.push(KvBuffer::zeros(&stream, context * kv_w, kv_format)?);
+                values.push(KvBuffer::zeros(&stream, context * kv_w, kv_format)?);
             }
             let mut conv_hists = Vec::with_capacity(num_ssm_layers);
             let mut ssm_states = Vec::with_capacity(num_ssm_layers);

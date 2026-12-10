@@ -771,6 +771,51 @@ fn synthetic_nemotron_h_moe_heterogeneous_mamba2_nope_relu2_q5_bf16_and_slots_pa
     slots.evaluate(&prompt_ids[8..], 8).unwrap();
     assert_logit_parity("nemotron_h_moe slot0 resume", &cpu_prefill, slots.logits().unwrap());
 
+    // Verify native F16, Q8_0, and Walsh-Hadamard Q4_0 KV cache on NemotronHCuda!
+    let f32_kv = open_backend(
+        &path,
+        &cfg,
+        CudaOptions {
+            matmul: CudaMatmul::F32,
+            kv_cache: palito::cuda::KvCacheType::F32,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .memory_usage()
+    .unwrap()
+    .kv_allocated_bytes;
+    for (kv_ty, min_cos) in [
+        (palito::cuda::KvCacheType::F16, 0.99999f64),
+        (palito::cuda::KvCacheType::Q8_0, 0.9995f64),
+        (palito::cuda::KvCacheType::Q4_0, 0.985f64),
+    ] {
+        let mut q_gpu = open_backend(
+            &path,
+            &cfg,
+            CudaOptions {
+                matmul: CudaMatmul::Int8Fast,
+                kv_cache: kv_ty,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            q_gpu.memory_usage().unwrap().kv_allocated_bytes < f32_kv,
+            "{kv_ty:?} must shrink NemotronH KV VRAM"
+        );
+        q_gpu.evaluate(&prompt_ids, 0).unwrap();
+        let g = q_gpu.logits().unwrap();
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&a, &b) in cpu_prefill.iter().zip(g.iter()) {
+            dot += (a as f64) * (b as f64);
+            na += (a as f64) * (a as f64);
+            nb += (b as f64) * (b as f64);
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt());
+        assert!(cos >= min_cos, "{kv_ty:?} nemotron_h cosine {cos} < {min_cos}");
+    }
+
     let _ = fs::remove_file(&path);
 }
 

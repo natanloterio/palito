@@ -716,10 +716,24 @@ __device__ __forceinline__ void attention_split_gqa_impl(
         u64 key_base = ((u64)(first + t) * kv_heads + kv_head) * dim;
         const float *query = q + (u64)(first_head + h) * dim;
         float sum = 0.0f;
-        for (int j = lane; j < dim; j += 32) {
-            float qj = query[j];
-            if constexpr (sizeof(KV) == sizeof(kv_q4)) qj = fwht32_unit(qj);
-            sum += qj * kv_load(keys, key_base + j);
+        if constexpr (sizeof(KV) == sizeof(kv_f16) || sizeof(KV) == sizeof(kv_q8)) {
+            if ((dim & 3) == 0) {
+                for (int j = lane * 4; j < dim; j += 128) {
+                    float4 qv = *(const float4 *)(query + j);
+                    float4 kv = kv_load4(keys, key_base + j);
+                    sum += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+                }
+            } else {
+                for (int j = lane; j < dim; j += 32) {
+                    sum += query[j] * kv_load(keys, key_base + j);
+                }
+            }
+        } else {
+            for (int j = lane; j < dim; j += 32) {
+                float qj = query[j];
+                if constexpr (sizeof(KV) == sizeof(kv_q4)) qj = fwht32_unit(qj);
+                sum += qj * kv_load(keys, key_base + j);
+            }
         }
         #pragma unroll
         for (int offset = 16; offset > 0; offset /= 2)
@@ -748,6 +762,33 @@ __device__ __forceinline__ void attention_split_gqa_impl(
         }
     }
     __syncthreads();
+    if constexpr (sizeof(KV) == sizeof(kv_f16) || sizeof(KV) == sizeof(kv_q8)) {
+        if ((dim & 3) == 0) {
+            int n4 = dim >> 2;
+            int i4 = thread % n4;
+            for (int h = thread / n4; h < group; h += blockDim.x / n4) {
+                float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                for (int t = 0; t < tile; t++) {
+                    float s = scores[h][t];
+                    float4 vv = kv_load4(values, ((u64)(first + t) * kv_heads + kv_head) * dim + (i4 << 2));
+                    acc.x = fmaf(s, vv.x, acc.x);
+                    acc.y = fmaf(s, vv.y, acc.y);
+                    acc.z = fmaf(s, vv.z, acc.z);
+                    acc.w = fmaf(s, vv.w, acc.w);
+                }
+                float *out = partial + ((u64)(first_head + h) * chunks + blockIdx.y) * (dim + 2);
+                out[(i4 << 2) + 0] = acc.x;
+                out[(i4 << 2) + 1] = acc.y;
+                out[(i4 << 2) + 2] = acc.z;
+                out[(i4 << 2) + 3] = acc.w;
+                if (i4 == 0) {
+                    out[dim] = stats[h][0];
+                    out[dim + 1] = stats[h][1];
+                }
+            }
+            return;
+        }
+    }
     int i = thread % dim;
     for (int h = thread / dim; h < group; h += blockDim.x / dim) {
         float value = 0.0f;

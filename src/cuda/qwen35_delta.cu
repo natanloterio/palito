@@ -1485,10 +1485,11 @@ extern "C" __global__ void qwen35_delta_step(const float *qkv, const float *deca
         }
     }
 
+    template<typename KV>
     __device__ __forceinline__ void qwen35_dense_prep_gqa_impl(
         const float *qg, const float *k_in, const float *v_in,
         const u8 *q_norm, const u8 *k_norm,
-        float *q_out, float *g_out, float *keys, float *values,
+        float *q_out, float *g_out, KV *keys, KV *values,
         int position, int heads, int kv_heads, int head_dim, int rotary_dim,
         float epsilon, float base) {
         __shared__ float rot_buf[256];
@@ -1528,24 +1529,55 @@ extern "C" __global__ void qwen35_delta_step(const float *qkv, const float *deca
             u64 kv_base = ((u64)cur_pos * kv_heads + kh) * head_dim;
             float sq = 0.0f;
             for (int i = tid; i < head_dim; i += 256) {
-                values[kv_base + i] = v_in[in_base + i];
+                if constexpr (sizeof(KV) == sizeof(float) || sizeof(KV) == sizeof(kv_f16)) {
+                    kv_store(values, kv_base + i, v_in[in_base + i]);
+                }
                 float v = k_in[in_base + i];
                 sq += v * v;
             }
             float inv = 1.0f / sqrtf(sum_block(sq) / (float)head_dim + epsilon);
             const float *kn = reinterpret_cast<const float *>(k_norm);
-            for (int i = tid; i < head_dim; i += 256) {
-                float v = k_in[in_base + i] * inv * kn[i];
-                if (i < rotary_dim) rot_buf[i] = v;
-                else keys[kv_base + i] = v;
-            }
-            __syncthreads();
-            if (tid < half_rot) {
-                float angle = (float)cur_pos * powf(base, -(float)(2 * tid) / (float)rotary_dim);
-                float s = sinf(angle), c = cosf(angle);
-                float u0 = rot_buf[tid], v0 = rot_buf[tid + half_rot];
-                keys[kv_base + tid] = u0 * c - v0 * s;
-                keys[kv_base + tid + half_rot] = u0 * s + v0 * c;
+            if constexpr (sizeof(KV) == sizeof(float) || sizeof(KV) == sizeof(kv_f16)) {
+                for (int i = tid; i < head_dim; i += 256) {
+                    float v = k_in[in_base + i] * inv * kn[i];
+                    if (i < rotary_dim) rot_buf[i] = v;
+                    else kv_store(keys, kv_base + i, v);
+                }
+                __syncthreads();
+                if (tid < half_rot) {
+                    float angle = (float)cur_pos * powf(base, -(float)(2 * tid) / (float)rotary_dim);
+                    float s = sinf(angle), c = cosf(angle);
+                    float u0 = rot_buf[tid], v0 = rot_buf[tid + half_rot];
+                    kv_store(keys, kv_base + tid, u0 * c - v0 * s);
+                    kv_store(keys, kv_base + tid + half_rot, u0 * s + v0 * c);
+                }
+            } else {
+                for (int i = tid; i < head_dim; i += 256) {
+                    rot_buf[i] = k_in[in_base + i] * inv * kn[i];
+                }
+                __syncthreads();
+                if (tid < half_rot) {
+                    float angle = (float)cur_pos * powf(base, -(float)(2 * tid) / (float)rotary_dim);
+                    float s = sinf(angle), c = cosf(angle);
+                    float u0 = rot_buf[tid], v0 = rot_buf[tid + half_rot];
+                    rot_buf[tid] = u0 * c - v0 * s;
+                    rot_buf[tid + half_rot] = u0 * s + v0 * c;
+                }
+                __syncthreads();
+                int lane = tid & 31;
+                int warp = tid >> 5;
+                int n_blks = head_dim >> 5;
+                u64 blk_base = kv_base >> 5;
+                for (int b = warp; b < n_blks; b += 8) {
+                    int d = (b << 5) + lane;
+                    if constexpr (sizeof(KV) == sizeof(kv_q8)) {
+                        kv_store_q8_warp(keys, blk_base + b, rot_buf[d], lane);
+                        kv_store_q8_warp(values, blk_base + b, v_in[in_base + d], lane);
+                    } else {
+                        kv_store_q4_warp(keys, blk_base + b, rot_buf[d], lane);
+                        kv_store_q4_warp(values, blk_base + b, v_in[in_base + d], lane);
+                    }
+                }
             }
         }
     }
@@ -1570,12 +1602,79 @@ extern "C" __global__ void qwen35_delta_step(const float *qkv, const float *deca
                                    control[1], heads, kv_heads, head_dim, rotary_dim, epsilon, base);
     }
 
-    // Parallel FlashAttention supporting arbitrary GQA ratio, head_dim <= 256, and causal / bidirectional prefill.
-    // Grid: (heads, ceil(tokens / 8), 1), Block: 256 threads (8 warps = 8 query tokens sharing 1 KV head!).
+    #ifdef CUDA_KV_F16
     extern "C" __global__ void __launch_bounds__(256)
-    qwen35_attention_flash_gqa(const float *q, const float *keys, const float *values,
-                               float *output, int heads, int kv_heads, int head_dim,
-                               int tokens, int first_count, int causal) {
+    qwen35_dense_prep_gqa_f16(const float *qg, const float *k_in, const float *v_in,
+                              const u8 *q_norm, const u8 *k_norm,
+                              float *q_out, float *g_out, kv_f16 *keys, kv_f16 *values,
+                              int position, int heads, int kv_heads, int head_dim, int rotary_dim,
+                              float epsilon, float base) {
+        qwen35_dense_prep_gqa_impl(qg, k_in, v_in, q_norm, k_norm, q_out, g_out, keys, values,
+                                   position, heads, kv_heads, head_dim, rotary_dim, epsilon, base);
+    }
+
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_dense_prep_gqa_decode_f16(const float *qg, const float *k_in, const float *v_in,
+                                     const u8 *q_norm, const u8 *k_norm,
+                                     float *q_out, float *g_out, kv_f16 *keys, kv_f16 *values,
+                                     const int *control, int heads, int kv_heads, int head_dim, int rotary_dim,
+                                     float epsilon, float base) {
+        qwen35_dense_prep_gqa_impl(qg, k_in, v_in, q_norm, k_norm, q_out, g_out, keys, values,
+                                   control[1], heads, kv_heads, head_dim, rotary_dim, epsilon, base);
+    }
+    #endif
+
+    #ifdef CUDA_KV_Q8
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_dense_prep_gqa_q8(const float *qg, const float *k_in, const float *v_in,
+                             const u8 *q_norm, const u8 *k_norm,
+                             float *q_out, float *g_out, kv_q8 *keys, kv_q8 *values,
+                             int position, int heads, int kv_heads, int head_dim, int rotary_dim,
+                             float epsilon, float base) {
+        qwen35_dense_prep_gqa_impl(qg, k_in, v_in, q_norm, k_norm, q_out, g_out, keys, values,
+                                   position, heads, kv_heads, head_dim, rotary_dim, epsilon, base);
+    }
+
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_dense_prep_gqa_decode_q8(const float *qg, const float *k_in, const float *v_in,
+                                    const u8 *q_norm, const u8 *k_norm,
+                                    float *q_out, float *g_out, kv_q8 *keys, kv_q8 *values,
+                                    const int *control, int heads, int kv_heads, int head_dim, int rotary_dim,
+                                    float epsilon, float base) {
+        qwen35_dense_prep_gqa_impl(qg, k_in, v_in, q_norm, k_norm, q_out, g_out, keys, values,
+                                   control[1], heads, kv_heads, head_dim, rotary_dim, epsilon, base);
+    }
+    #endif
+
+    #ifdef CUDA_KV_Q4
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_dense_prep_gqa_q4(const float *qg, const float *k_in, const float *v_in,
+                             const u8 *q_norm, const u8 *k_norm,
+                             float *q_out, float *g_out, kv_q4 *keys, kv_q4 *values,
+                             int position, int heads, int kv_heads, int head_dim, int rotary_dim,
+                             float epsilon, float base) {
+        qwen35_dense_prep_gqa_impl(qg, k_in, v_in, q_norm, k_norm, q_out, g_out, keys, values,
+                                   position, heads, kv_heads, head_dim, rotary_dim, epsilon, base);
+    }
+
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_dense_prep_gqa_decode_q4(const float *qg, const float *k_in, const float *v_in,
+                                    const u8 *q_norm, const u8 *k_norm,
+                                    float *q_out, float *g_out, kv_q4 *keys, kv_q4 *values,
+                                    const int *control, int heads, int kv_heads, int head_dim, int rotary_dim,
+                                    float epsilon, float base) {
+        qwen35_dense_prep_gqa_impl(qg, k_in, v_in, q_norm, k_norm, q_out, g_out, keys, values,
+                                   control[1], heads, kv_heads, head_dim, rotary_dim, epsilon, base);
+    }
+    #endif
+
+    // Parallel FlashAttention supporting arbitrary GQA ratio, head_dim <= 256, causal / bidirectional
+    // prefill, and vectorized F32 / F16 / Q8_0 / Q4_0 KV caches.
+    // Grid: (heads, ceil(tokens / 8), 1), Block: 256 threads (8 warps = 8 query tokens sharing 1 KV head!).
+    template<typename KV>
+    __device__ __forceinline__ void qwen35_attention_flash_gqa_impl(
+        const float *q, const KV *keys, const KV *values, float *output, int heads, int kv_heads,
+        int head_dim, int tokens, int first_count, int causal) {
         const int head = blockIdx.x;
         const int kv_head = head / (heads / kv_heads);
         const int first_tok = blockIdx.y * 8;
@@ -1594,27 +1693,30 @@ extern "C" __global__ void qwen35_delta_step(const float *qkv, const float *deca
             float q_reg[8] = {};
             for (int p = 0; p < 8; ++p) {
                 int c = lane + p * 32;
-                if (c < head_dim) q_reg[p] = qp[c];
+                if (c < head_dim) {
+                    float qi = qp[c];
+                    if constexpr (sizeof(KV) == sizeof(kv_q4)) qi = fwht32_unit(qi);
+                    q_reg[p] = qi;
+                }
             }
             float m_max = -__int_as_float(0x7f800000);
             float l_sum = 0.0f;
             float acc[8] = {};
             for (int t = 0; t < limit; ++t) {
-                const float *kp = keys + ((u64)t * kv_heads + kv_head) * head_dim;
+                u64 kv_base = ((u64)t * kv_heads + kv_head) * head_dim;
                 float dot = 0.0f;
                 for (int p = 0; p < 8; ++p) {
                     int c = lane + p * 32;
-                    if (c < head_dim) dot += q_reg[p] * kp[c];
+                    if (c < head_dim) dot += q_reg[p] * kv_load(keys, kv_base + c);
                 }
                 dot = warp_sum(dot) * scale;
                 float m_new = fmaxf(m_max, dot);
                 float rescale = expf(m_max - m_new);
                 float p_val = expf(dot - m_new);
                 l_sum = l_sum * rescale + p_val;
-                const float *vp = values + ((u64)t * kv_heads + kv_head) * head_dim;
                 for (int p = 0; p < 8; ++p) {
                     int c = lane + p * 32;
-                    if (c < head_dim) acc[p] = acc[p] * rescale + p_val * vp[c];
+                    if (c < head_dim) acc[p] = acc[p] * rescale + p_val * kv_load(values, kv_base + c);
                 }
                 m_max = m_new;
             }
@@ -1622,7 +1724,11 @@ extern "C" __global__ void qwen35_delta_step(const float *qkv, const float *deca
             float *op = output + ((u64)tok * heads + head) * head_dim;
             for (int p = 0; p < 8; ++p) {
                 int c = lane + p * 32;
-                if (c < head_dim) op[c] = acc[p] * inv_l;
+                if (c < head_dim) {
+                    float val = acc[p] * inv_l;
+                    if constexpr (sizeof(KV) == sizeof(kv_q4)) val = fwht32_unit(val);
+                    op[c] = val;
+                }
             }
             return;
         }
@@ -1651,8 +1757,9 @@ extern "C" __global__ void qwen35_delta_step(const float *qkv, const float *deca
                 int k_row = idx4 >> 6;
                 int c4 = (idx4 & 63) << 2;
                 float4 kv = (k_row < n)
-                    ? *(const float4 *)(keys + ((u64)(base + k_row) * kv_heads + kv_head) * 256 + c4)
+                    ? kv_load4(keys, ((u64)(base + k_row) * kv_heads + kv_head) * 256 + c4)
                     : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if constexpr (sizeof(KV) == sizeof(kv_q4)) kv = fwht32_float4(kv);
                 *(float4 *)&s_kv[k_row][c4] = kv;
             }
             __syncthreads();
@@ -1689,8 +1796,9 @@ extern "C" __global__ void qwen35_delta_step(const float *qkv, const float *deca
                 int k_row = idx4 >> 6;
                 int c4 = (idx4 & 63) << 2;
                 float4 vv = (k_row < n)
-                    ? *(const float4 *)(values + ((u64)(base + k_row) * kv_heads + kv_head) * 256 + c4)
+                    ? kv_load4(values, ((u64)(base + k_row) * kv_heads + kv_head) * 256 + c4)
                     : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if constexpr (sizeof(KV) == sizeof(kv_q4)) vv = fwht32_float4(vv);
                 *(float4 *)&s_kv[k_row][c4] = vv;
             }
             __syncthreads();
@@ -1715,6 +1823,44 @@ extern "C" __global__ void qwen35_delta_step(const float *qkv, const float *deca
             *(float4 *)(op + 4) = make_float4(acc1.x * inv_l, acc1.y * inv_l, acc1.z * inv_l, acc1.w * inv_l);
         }
     }
+
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_attention_flash_gqa(const float *q, const float *keys, const float *values,
+                               float *output, int heads, int kv_heads, int head_dim,
+                               int tokens, int first_count, int causal) {
+        qwen35_attention_flash_gqa_impl(q, keys, values, output, heads, kv_heads, head_dim, tokens,
+                                        first_count, causal);
+    }
+
+    #ifdef CUDA_KV_F16
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_attention_flash_gqa_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
+                                   float *output, int heads, int kv_heads, int head_dim,
+                                   int tokens, int first_count, int causal) {
+        qwen35_attention_flash_gqa_impl(q, keys, values, output, heads, kv_heads, head_dim, tokens,
+                                        first_count, causal);
+    }
+    #endif
+
+    #ifdef CUDA_KV_Q8
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_attention_flash_gqa_q8(const float *q, const kv_q8 *keys, const kv_q8 *values,
+                                  float *output, int heads, int kv_heads, int head_dim,
+                                  int tokens, int first_count, int causal) {
+        qwen35_attention_flash_gqa_impl(q, keys, values, output, heads, kv_heads, head_dim, tokens,
+                                        first_count, causal);
+    }
+    #endif
+
+    #ifdef CUDA_KV_Q4
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_attention_flash_gqa_q4(const float *q, const kv_q4 *keys, const kv_q4 *values,
+                                  float *output, int heads, int kv_heads, int head_dim,
+                                  int tokens, int first_count, int causal) {
+        qwen35_attention_flash_gqa_impl(q, keys, values, output, heads, kv_heads, head_dim, tokens,
+                                        first_count, causal);
+    }
+    #endif
 
     extern "C" __global__ void __launch_bounds__(256)
     qwen35_gate_gqa(float *x, const float *gate, int row_width, int silu) {

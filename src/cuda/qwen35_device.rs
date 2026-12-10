@@ -1,6 +1,7 @@
 use crate::cuda::{
     Backend, CompileOptions, CudaContext, CudaFunction, CudaMatmul, CudaOptions, CudaSlice,
     CudaStream, DeviceTensor, HashMap, KvCacheType, LaunchConfig, PushKernelArg, cache, failure,
+    kv::{KvBuffer, KvFormat},
     matvec_grid, result, sys,
 };
 use crate::reference::qwen35::{
@@ -33,8 +34,8 @@ enum DeviceAttention {
         k_rot: bool,
         v_rot: bool,
         output_rot: bool,
-        keys: CudaSlice<f32>,
-        values: CudaSlice<f32>,
+        keys: KvBuffer,
+        values: KvBuffer,
     },
     Delta {
         qkv: DeviceTensor,
@@ -152,6 +153,7 @@ struct Hybrid {
     sampled_token: Option<i32>,
     state: State,
     matmul: CudaMatmul,
+    kv_format: KvFormat,
     fast_profile: bool,
     capacity: usize,
 }
@@ -315,28 +317,55 @@ pub(in crate::cuda) fn open(
     let vocab = model.info.vocab_tokens as usize;
     let has_hadamard = model.hadamard.is_some();
 
+    let can_block_kv = num_dense_layers > 0 && p.head_dim > 0 && p.head_dim.is_multiple_of(32);
+    let block_kv_dim = if can_block_kv { p.head_dim } else { 16 };
+    let mut kv_format = if num_dense_layers == 0 {
+        KvFormat::F32
+    } else {
+        options.kv_cache.resolve(options.matmul, block_kv_dim)
+    };
+
     let mut context = config.context_tokens as usize;
-    let calc_required = |ctx: usize| -> (usize, u64) {
+    let calc_required = |ctx: usize, fmt: KvFormat| -> (usize, u64, u64) {
         let cap = config
             .prefill_chunk
             .min(config.batch_tokens)
             .min(ctx as u32)
             .clamp(1, 2048) as usize;
-        let kv_bytes = (num_dense_layers * 2 * p.kv_heads * p.head_dim * ctx * 4) as u64;
+        let elems_per_layer = (p.kv_heads * p.head_dim * ctx) as u64;
+        let dense_kv_bytes = (num_dense_layers as u64)
+            * 2
+            * fmt
+                .bytes_for_elements(elems_per_layer)
+                .expect("aligned Qwen3.5 KV elements");
         let ws_floats = workspace_floats(&p, vocab, cap, has_hadamard);
         let ws_ints = cap + ARGMAX_BLOCKS + 16;
-        let total = weight_bytes + kv_bytes + delta_state_bytes + 4 * (ws_floats + ws_ints) as u64;
-        (cap, total)
+        let total =
+            weight_bytes + dense_kv_bytes + delta_state_bytes + 4 * (ws_floats + ws_ints) as u64;
+        (cap, dense_kv_bytes, total)
     };
 
+    if num_dense_layers > 0
+        && options.kv_cache == KvCacheType::Auto
+        && kv_format == KvFormat::F16
+        && can_block_kv
+        && calc_required(context, KvFormat::F16).2 > headroom_budget
+    {
+        if calc_required(context, KvFormat::Q8).2 <= headroom_budget {
+            kv_format = KvFormat::Q8;
+        } else {
+            kv_format = KvFormat::Q4;
+        }
+    }
+
     if options.fit_context {
-        while context > 64 && calc_required(context).1 > headroom_budget {
+        while context > 64 && calc_required(context, kv_format).2 > headroom_budget {
             context = (context / 2).max(64);
         }
         model.info.context_tokens = context as u32;
         model.info.batch_tokens = model.info.batch_tokens.min(context as u32);
     }
-    let (capacity, required) = calc_required(context);
+    let (capacity, dense_kv_bytes, required) = calc_required(context, kv_format);
     if required > hard_budget {
         return Err(invalid(format!(
             "Qwen3.5 CUDA requires {required} device bytes (budget {hard_budget})"
@@ -349,20 +378,23 @@ pub(in crate::cuda) fn open(
     let minor = cuda
         .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
         .map_err(failure)?;
+    let kv_define = match kv_format {
+        KvFormat::F32 => "",
+        KvFormat::F16 => "#define CUDA_KV_F16 1\n",
+        KvFormat::Q8 => "#define CUDA_KV_Q8 1\n",
+        KvFormat::Q4 => "#define CUDA_KV_Q4 1\n",
+    };
+    let cu_src = format!(
+        "{kv_define}#define CUDA_PACKED_DECODE 1\n#define CUDA_NATIVE_HALF 1\n{}\n#define CUDA_REGISTER_PREFILL 1\n#define QWEN35_HYBRID\n{}\n#define CUDA_NORMALIZED_ATTENTION 1\n{}\n{}\n{}",
+        include_str!("kernels.cu"),
+        include_str!("prefill.cu"),
+        include_str!("attention.cu"),
+        include_str!("decode.cu"),
+        include_str!("qwen35_delta.cu")
+    );
     let ptx = cache::compile(
         options.kernel_cache_dir.as_deref(),
-        concat!(
-            "#define CUDA_PACKED_DECODE 1\n#define CUDA_NATIVE_HALF 1\n",
-            include_str!("kernels.cu"),
-            "\n#define CUDA_REGISTER_PREFILL 1\n#define QWEN35_HYBRID\n",
-            include_str!("prefill.cu"),
-            "\n#define CUDA_NORMALIZED_ATTENTION 1\n",
-            include_str!("attention.cu"),
-            "\n",
-            include_str!("decode.cu"),
-            "\n",
-            include_str!("qwen35_delta.cu")
-        ),
+        &cu_src,
         CompileOptions {
             fmad: Some(false),
             options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
@@ -417,7 +449,34 @@ pub(in crate::cuda) fn open(
         "qwen35_argmax_stage1",
         "qwen35_argmax_stage2",
     ] {
-        functions.insert(name, module.load_function(name).map_err(failure)?);
+        let entry = match (name, kv_format) {
+            ("attention_fused", KvFormat::F16) => "attention_fused_f16",
+            ("attention_fused", KvFormat::Q8) => "attention_fused_q8",
+            ("attention_fused", KvFormat::Q4) => "attention_fused_q4",
+            ("attention_split", KvFormat::F16) => "attention_split_f16",
+            ("attention_split", KvFormat::Q8) => "attention_split_q8",
+            ("attention_split", KvFormat::Q4) => "attention_split_q4",
+            ("attention_split_decode", KvFormat::F16) => "attention_split_decode_f16",
+            ("attention_split_decode", KvFormat::Q8) => "attention_split_decode_q8",
+            ("attention_split_decode", KvFormat::Q4) => "attention_split_decode_q4",
+            ("attention_split_gqa", KvFormat::F16) => "attention_split_gqa_f16",
+            ("attention_split_gqa", KvFormat::Q8) => "attention_split_gqa_q8",
+            ("attention_split_gqa", KvFormat::Q4) => "attention_split_gqa_q4",
+            ("attention_split_gqa_decode", KvFormat::F16) => "attention_split_gqa_decode_f16",
+            ("attention_split_gqa_decode", KvFormat::Q8) => "attention_split_gqa_decode_q8",
+            ("attention_split_gqa_decode", KvFormat::Q4) => "attention_split_gqa_decode_q4",
+            ("qwen35_attention_flash_gqa", KvFormat::F16) => "qwen35_attention_flash_gqa_f16",
+            ("qwen35_attention_flash_gqa", KvFormat::Q8) => "qwen35_attention_flash_gqa_q8",
+            ("qwen35_attention_flash_gqa", KvFormat::Q4) => "qwen35_attention_flash_gqa_q4",
+            ("qwen35_dense_prep_gqa", KvFormat::F16) => "qwen35_dense_prep_gqa_f16",
+            ("qwen35_dense_prep_gqa", KvFormat::Q8) => "qwen35_dense_prep_gqa_q8",
+            ("qwen35_dense_prep_gqa", KvFormat::Q4) => "qwen35_dense_prep_gqa_q4",
+            ("qwen35_dense_prep_gqa_decode", KvFormat::F16) => "qwen35_dense_prep_gqa_decode_f16",
+            ("qwen35_dense_prep_gqa_decode", KvFormat::Q8) => "qwen35_dense_prep_gqa_decode_q8",
+            ("qwen35_dense_prep_gqa_decode", KvFormat::Q4) => "qwen35_dense_prep_gqa_decode_q4",
+            _ => name,
+        };
+        functions.insert(name, module.load_function(entry).map_err(failure)?);
     }
 
     let stream = if options.decode_graph {
@@ -447,8 +506,8 @@ pub(in crate::cuda) fn open(
                 k_rot: t.k_rot,
                 v_rot: t.v_rot,
                 output_rot: t.output_rot,
-                keys: alloc(kv)?,
-                values: alloc(kv)?,
+                keys: KvBuffer::zeros(&stream, kv, kv_format)?,
+                values: KvBuffer::zeros(&stream, kv, kv_format)?,
             },
             Attention::Delta(t) => {
                 if !matches!(t.conv.storage, crate::gguf::Storage::F32(_)) {
@@ -626,7 +685,7 @@ pub(in crate::cuda) fn open(
     };
     let pinned_out = unsafe { cuda.alloc_pinned::<i32>(12) }.map_err(failure)?;
 
-    let kv_allocated_bytes = (num_dense_layers * 2 * kv * 4) as u64 + delta_state_bytes;
+    let kv_allocated_bytes = dense_kv_bytes + delta_state_bytes;
     let logits_allocated_bytes = (vocab * 4) as u64;
     let workspace_allocated_bytes =
         required.saturating_sub(weight_bytes + kv_allocated_bytes + logits_allocated_bytes);
@@ -683,6 +742,7 @@ pub(in crate::cuda) fn open(
         sampled_token: None,
         state: State::default(),
         matmul: options.matmul,
+        kv_format,
         fast_profile,
         capacity,
     };
@@ -2627,17 +2687,16 @@ impl Backend for Hybrid {
     }
     fn memory_usage(&self) -> Option<MemoryUsage> {
         let mut mem = self.memory.clone();
-        let dense_live = (self.num_dense_layers
+        let live_elems =
+            (self.params.kv_heads * self.params.head_dim * self.state.position) as u64;
+        let dense_live = (self.num_dense_layers as u64)
             * 2
-            * self.params.kv_heads
-            * self.params.head_dim
-            * self.state.position
-            * 4) as u64;
+            * self.kv_format.bytes_for_elements(live_elems).unwrap_or(0);
         mem.kv_live_bytes = self.memory.kv_live_bytes + dense_live;
         Some(mem)
     }
     fn kv_precision(&self) -> Option<&'static str> {
-        Some("f32")
+        Some(self.kv_format.name())
     }
     fn tokenize(&self, text: &str) -> Result<Vec<i32>> {
         self.tokenizer.as_ref().map_err(failure)?.tokenize(text)

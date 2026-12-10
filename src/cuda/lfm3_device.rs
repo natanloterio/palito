@@ -8,8 +8,9 @@
 
 use crate::cuda::{
     Backend, CompileOptions, CudaContext, CudaFunction, CudaMatmul, CudaOptions, CudaSlice,
-    CudaStream, DeviceTensor, HashMap, LaunchConfig, PushKernelArg, cache, failure, matvec_grid,
-    result as cuda_result, sys,
+    CudaStream, DeviceTensor, HashMap, KvCacheType, LaunchConfig, PushKernelArg, cache, failure,
+    kv::{KvBuffer, KvFormat},
+    matvec_grid, result as cuda_result, sys,
 };
 use crate::reference::lfm3::{Lfm3, Lfm3Operator, Lfm3Params};
 use crate::reference::state::{State, greedy};
@@ -58,8 +59,8 @@ struct DeviceLayer {
 enum SlotLayerState {
     ShortConv { state: CudaSlice<f32> },
     Attention {
-        keys: CudaSlice<f32>,
-        values: CudaSlice<f32>,
+        keys: KvBuffer,
+        values: KvBuffer,
     },
 }
 
@@ -103,6 +104,8 @@ pub(in crate::cuda) struct Lfm3Cuda {
     eog: Vec<i32>,
     params: Lfm3Params,
     matmul: CudaMatmul,
+    kv_format: KvFormat,
+    kv_caps: Vec<usize>,
     embedding: DeviceTensor,
     output_norm: DeviceTensor,
     output: Option<DeviceTensor>,
@@ -208,15 +211,50 @@ pub(in crate::cuda) fn open_slots(
     Ok(Box::new(Lfm3Cuda::open_impl(path, config, options)?))
 }
 
-fn state_floats_per_slot(params: &Lfm3Params, context: usize) -> usize {
-    let d_conv = params.d_conv();
+fn layer_kv_caps(params: &Lfm3Params, context: usize, capacity: usize) -> Vec<usize> {
     (0..params.layers)
         .map(|il| {
             if params.is_recr(il) {
-                params.width * d_conv
+                0
+            } else if params.is_swa[il] && params.sliding_window > 0 {
+                context.min(params.sliding_window + capacity).max(1)
             } else {
-                2 * context * params.kv_width(il)
+                context.max(1)
             }
+        })
+        .collect()
+}
+
+fn slot_kv_bytes_for(
+    params: &Lfm3Params,
+    context: usize,
+    capacity: usize,
+    fmt: KvFormat,
+) -> u64 {
+    layer_kv_caps(params, context, capacity)
+        .into_iter()
+        .enumerate()
+        .filter(|&(il, _)| !params.is_recr(il))
+        .map(|(il, cap)| {
+            let elems = (cap * params.kv_width(il)) as u64;
+            2 * fmt.bytes_for_elements(elems).expect("aligned KV elements")
+        })
+        .sum()
+}
+
+fn slot_kv_live_bytes(
+    params: &Lfm3Params,
+    kv_caps: &[usize],
+    live_pos: usize,
+    fmt: KvFormat,
+) -> u64 {
+    kv_caps
+        .iter()
+        .enumerate()
+        .filter(|&(il, _)| !params.is_recr(il))
+        .map(|(il, &cap)| {
+            let elems = (live_pos.min(cap) * params.kv_width(il)) as u64;
+            2 * fmt.bytes_for_elements(elems).unwrap_or(0)
         })
         .sum()
 }
@@ -319,8 +357,45 @@ impl Lfm3Cuda {
             + p.vocab;
         let work_bytes_gpu = (work_floats * 4 + capacity * 4 + 4096) as u64;
 
+        let d_conv = p.d_conv();
+        let conv_state_bytes: u64 = (0..p.layers)
+            .filter(|&il| p.is_recr(il))
+            .map(|_| (p.width * d_conv * 4) as u64)
+            .sum();
+        let has_attn = (0..p.layers).any(|il| !p.is_recr(il));
+        let can_block_kv = has_attn && p.head_dim > 0 && p.head_dim.is_multiple_of(32);
+        let block_kv_dim = if can_block_kv { p.head_dim } else { 16 };
+        let mut kv_format = if !has_attn {
+            KvFormat::F32
+        } else {
+            options.kv_cache.resolve(options.matmul, block_kv_dim)
+        };
+
         let mut context = config.context_tokens as usize;
-        let mut slot_bytes = 4 * state_floats_per_slot(p, context) as u64;
+        let mut kv_only_bytes = slot_kv_bytes_for(p, context, capacity, kv_format);
+        let mut slot_bytes = conv_state_bytes + kv_only_bytes;
+
+        if has_attn
+            && options.kv_cache == KvCacheType::Auto
+            && kv_format == KvFormat::F16
+            && can_block_kv
+            && weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_bytes > budget
+        {
+            let q8_kv = slot_kv_bytes_for(p, context, capacity, KvFormat::Q8);
+            if weight_bytes_gpu
+                + work_bytes_gpu
+                + (options.slots as u64) * (conv_state_bytes + q8_kv)
+                <= budget
+            {
+                kv_format = KvFormat::Q8;
+                kv_only_bytes = q8_kv;
+            } else {
+                kv_format = KvFormat::Q4;
+                kv_only_bytes = slot_kv_bytes_for(p, context, capacity, KvFormat::Q4);
+            }
+            slot_bytes = conv_state_bytes + kv_only_bytes;
+        }
+
         if weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_bytes > budget {
             if options.fit_context {
                 while context > 256
@@ -328,7 +403,8 @@ impl Lfm3Cuda {
                         > budget
                 {
                     context = (context / 2).max(256);
-                    slot_bytes = 4 * state_floats_per_slot(p, context) as u64;
+                    kv_only_bytes = slot_kv_bytes_for(p, context, capacity, kv_format);
+                    slot_bytes = conv_state_bytes + kv_only_bytes;
                 }
             }
             if weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_bytes > budget {
@@ -339,21 +415,27 @@ impl Lfm3Cuda {
                 )));
             }
         }
+        let kv_caps = layer_kv_caps(p, context, capacity);
 
         model.info.context_tokens = context as u32;
         model.info.batch_tokens = model.info.batch_tokens.min(context as u32);
         model.info.backend = "rust-cuda".into();
 
+        let kv_define = match kv_format {
+            KvFormat::F32 => "",
+            KvFormat::F16 => "#define CUDA_KV_F16 1\n",
+            KvFormat::Q8 => "#define CUDA_KV_Q8 1\n",
+            KvFormat::Q4 => "#define CUDA_KV_Q4 1\n",
+        };
+        let cu_src = format!(
+            "{kv_define}#define CUDA_PACKED_DECODE\n{}\n{}\n{}",
+            include_str!("kernels.cu"),
+            include_str!("prefill.cu"),
+            include_str!("lfm3.cu")
+        );
         let ptx = cache::compile(
             options.kernel_cache_dir.as_deref(),
-            concat!(
-                "#define CUDA_PACKED_DECODE\n",
-                include_str!("kernels.cu"),
-                "\n",
-                include_str!("prefill.cu"),
-                "\n",
-                include_str!("lfm3.cu")
-            ),
+            &cu_src,
             CompileOptions {
                 fmad: Some(false),
                 options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
@@ -379,7 +461,19 @@ impl Lfm3Cuda {
             "lfm3_argmax_stage1",
             "lfm3_argmax_stage2",
         ] {
-            functions.insert(name, module.load_function(name).map_err(failure)?);
+            let entry = match (name, kv_format) {
+                ("lfm3_qk_norm_rope_cache", KvFormat::F16) => "lfm3_qk_norm_rope_cache_f16",
+                ("lfm3_qk_norm_rope_cache", KvFormat::Q8) => "lfm3_qk_norm_rope_cache_q8",
+                ("lfm3_qk_norm_rope_cache", KvFormat::Q4) => "lfm3_qk_norm_rope_cache_q4",
+                ("lfm3_attend_gated_batch", KvFormat::F16) => "lfm3_attend_gated_batch_f16",
+                ("lfm3_attend_gated_batch", KvFormat::Q8) => "lfm3_attend_gated_batch_q8",
+                ("lfm3_attend_gated_batch", KvFormat::Q4) => "lfm3_attend_gated_batch_q4",
+                ("lfm3_attend_split_decode", KvFormat::F16) => "lfm3_attend_split_decode_f16",
+                ("lfm3_attend_split_decode", KvFormat::Q8) => "lfm3_attend_split_decode_q8",
+                ("lfm3_attend_split_decode", KvFormat::Q4) => "lfm3_attend_split_decode_q4",
+                _ => name,
+            };
+            functions.insert(name, module.load_function(entry).map_err(failure)?);
         }
 
         let stream = cuda.default_stream();
@@ -443,7 +537,6 @@ impl Lfm3Cuda {
         let alloc_i32 = |n: usize| stream.alloc_zeros::<i32>(n.max(1)).map_err(failure);
 
         let p = &model.params;
-        let d_conv = p.d_conv();
         let mut slots = Vec::with_capacity(options.slots as usize);
         for _ in 0..options.slots {
             let mut slayers = Vec::with_capacity(p.layers);
@@ -453,10 +546,10 @@ impl Lfm3Cuda {
                         state: alloc_f32(p.width * d_conv)?,
                     });
                 } else {
-                    let elems = context * p.kv_width(il);
+                    let elems = kv_caps[il] * p.kv_width(il);
                     slayers.push(SlotLayerState::Attention {
-                        keys: alloc_f32(elems)?,
-                        values: alloc_f32(elems)?,
+                        keys: KvBuffer::zeros(&stream, elems, kv_format)?,
+                        values: KvBuffer::zeros(&stream, elems, kv_format)?,
                     });
                 }
             }
@@ -495,12 +588,6 @@ impl Lfm3Cuda {
         let pinned_tok = unsafe { cuda.alloc_pinned::<i32>(1) }.map_err(failure)?;
         stream.synchronize().map_err(failure)?;
 
-        let conv_state_bytes: u64 = (0..p.layers)
-            .filter(|&il| p.is_recr(il))
-            .map(|_| (p.width * d_conv * 4) as u64)
-            .sum();
-        let kv_only_bytes = slot_bytes.saturating_sub(conv_state_bytes);
-
         let memory = MemoryUsage {
             allocation_domain: "device",
             weights_allocated_bytes: weight_bytes_gpu,
@@ -524,6 +611,8 @@ impl Lfm3Cuda {
             eog: model.eog,
             params: model.params,
             matmul: options.matmul,
+            kv_format,
+            kv_caps,
             embedding,
             output_norm,
             output,
@@ -651,6 +740,7 @@ impl Lfm3Cuda {
                 } => {
                     let kv_heads = self.params.kv_heads[il];
                     let kv_heads_i32 = kv_heads as i32;
+                    let kv_cap_i32 = self.kv_caps[il] as i32;
                     lfm_project!(self, wq, &self.work.normed, &mut self.work.q, count_i32);
                     lfm_project!(self, wk, &self.work.normed, &mut self.work.k, count_i32);
                     lfm_project!(self, wv, &self.work.normed, &mut self.work.v, count_i32);
@@ -689,6 +779,7 @@ impl Lfm3Cuda {
                         args.arg(&kv_heads_i32);
                         args.arg(&head_dim_i32);
                         args.arg(&start_pos_i32);
+                        args.arg(&kv_cap_i32);
                         args.arg(&rope_base);
                         args.arg(&eps);
                         unsafe { args.launch(cfg) }.map_err(failure)?;
@@ -723,6 +814,7 @@ impl Lfm3Cuda {
                             args.arg(&kv_heads_i32);
                             args.arg(&head_dim_i32);
                             args.arg(&start_pos_i32);
+                            args.arg(&kv_cap_i32);
                             args.arg(&is_swa_i32);
                             args.arg(&swa_win_i32);
                             args.arg(&num_splits);
@@ -761,6 +853,7 @@ impl Lfm3Cuda {
                         args.arg(&kv_heads_i32);
                         args.arg(&head_dim_i32);
                         args.arg(&start_pos_i32);
+                        args.arg(&kv_cap_i32);
                         args.arg(&is_swa_i32);
                         args.arg(&swa_win_i32);
                         unsafe { args.launch(cfg) }.map_err(failure)?;
@@ -941,11 +1034,8 @@ impl Lfm3Cuda {
         }
 
         let new_pos = position as usize + tokens.len();
-        let kv_live_floats: usize = (0..self.params.layers)
-            .filter(|&il| !self.params.is_recr(il))
-            .map(|il| 2 * new_pos * self.params.kv_width(il))
-            .sum();
-        self.memory.kv_live_bytes = (kv_live_floats * 4) as u64;
+        self.memory.kv_live_bytes =
+            slot_kv_live_bytes(&self.params, &self.kv_caps, new_pos, self.kv_format);
         self.slots[self.active_slot].state.finish(tokens.len());
         Ok(())
     }
@@ -1014,7 +1104,7 @@ impl Backend for Lfm3Cuda {
     }
 
     fn kv_precision(&self) -> Option<&'static str> {
-        Some("f32")
+        Some(self.kv_format.name())
     }
 
     fn embed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {

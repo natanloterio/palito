@@ -510,12 +510,13 @@ fn synthetic_gemma4_ple_kvshare_and_dual_swa_global_cpu_vs_cuda_parity() {
     let mut cpu = ReferenceBackend::open(&path, &cfg).unwrap();
     let mut cuda = open_backend(&path, &cfg, default_cuda_opts(CudaMatmul::F32Tiled)).unwrap();
 
-    // Verify shared_kv_layers allocates KV cache ONLY for layers 0 and 1 (not layers 2 and 3)!
+    // Verify shared_kv_layers allocates KV cache ONLY for layers 0 and 1 (not layers 2 and 3),
+    // AND SWA donor layer 0 uses circular ring_cap = min(64, 4 + 16) = 20 while global layer 1 uses 64!
     let mem = cuda.memory_usage().unwrap();
-    let expected_kv_bytes = (64 * (2 * 32 + 1 * 64) * 2 * 4) as u64;
+    let expected_kv_bytes = ((20 * 2 * 32 + 64 * 1 * 64) * 2 * 4) as u64;
     assert_eq!(
         mem.kv_allocated_bytes, expected_kv_bytes,
-        "shared_kv_layers must allocate KV VRAM only for the 2 non-shared donor layers"
+        "shared_kv_layers + SWA ring_cap must allocate exact bounded KV VRAM"
     );
 
     // Prompt longer than sliding_window=4 so SWA masking is actively exercised!
@@ -543,6 +544,58 @@ fn synthetic_gemma4_ple_kvshare_and_dual_swa_global_cpu_vs_cuda_parity() {
     cuda.reset().unwrap();
     cuda.evaluate_for_sampling(&prompt, 0).unwrap();
     assert_eq!(cuda.sample_greedy().unwrap(), cpu_top as i32);
+
+    // Multi-wraparound SWA ring test (38 prefill tokens across chunks 16+16+6 + 10 CudaGraph steps = 48 positions > 2x ring_cap=20)
+    // plus F16, Q8_0, and Q4_0 quantized KV cache verification!
+    cpu.reset().unwrap();
+    cuda.reset().unwrap();
+    let wrap_prompt: Vec<i32> = (0..38).map(|i| if i == 0 { 258 } else { 263 + (i % 40) }).collect();
+    cpu.evaluate(&wrap_prompt[..20], 0).unwrap();
+    cpu.evaluate(&wrap_prompt[20..], 20).unwrap();
+    cuda.evaluate(&wrap_prompt[..20], 0).unwrap();
+    cuda.evaluate(&wrap_prompt[20..], 20).unwrap();
+    let (wa, wc, w_cpu, w_cuda) = vector_metrics(cpu.logits().unwrap(), cuda.logits().unwrap());
+    assert!(wa <= 1e-4, "wrap prefill max_abs={wa}");
+    assert!(wc >= 0.999999, "wrap prefill cos={wc}");
+    assert_eq!(w_cpu, w_cuda);
+
+    let mut graph_wrap = open_backend(&path, &cfg, default_cuda_opts(CudaMatmul::F32Tiled)).unwrap();
+    graph_wrap.evaluate_for_sampling(&wrap_prompt[..20], 0).unwrap();
+    graph_wrap.evaluate_for_sampling(&wrap_prompt[20..], 20).unwrap();
+    assert_eq!(graph_wrap.sample_greedy().unwrap(), w_cpu as i32);
+    let mut tok_w = w_cpu as i32;
+    for step in 0..10usize {
+        let pos = (wrap_prompt.len() + step) as u32;
+        cpu.evaluate(&[tok_w], pos).unwrap();
+        cuda.evaluate(&[tok_w], pos).unwrap();
+        graph_wrap.evaluate_for_sampling(&[tok_w], pos).unwrap();
+        let (da, dc, ca, ga) = vector_metrics(cpu.logits().unwrap(), cuda.logits().unwrap());
+        assert!(da <= 1e-4, "wrap decode {step} max_abs={da}");
+        assert!(dc >= 0.999999, "wrap decode {step} cos={dc}");
+        assert_eq!(ca, ga);
+        assert_eq!(graph_wrap.sample_greedy().unwrap(), ca as i32);
+        tok_w = ca as i32;
+    }
+
+    let total_kv_elems = (20 * 2 * 32 + 64 * 1 * 64) * 2;
+    for (kv_ty, expected_bytes, max_tol, min_cos) in [
+        (KvCacheType::F16, (total_kv_elems * 2) as u64, 1e-2f32, 0.99999f64),
+        (KvCacheType::Q8_0, ((total_kv_elems / 32) * 36) as u64, 1.2e-1f32, 0.998f64),
+        (KvCacheType::Q4_0, ((total_kv_elems / 32) * 20) as u64, 7.5e-1f32, 0.900f64),
+    ] {
+        let mut opts = default_cuda_opts(CudaMatmul::Int8Fast);
+        opts.kv_cache = kv_ty;
+        let mut q_cuda = open_backend(&path, &cfg, opts).unwrap();
+        assert_eq!(q_cuda.memory_usage().unwrap().kv_allocated_bytes, expected_bytes);
+        cpu.reset().unwrap();
+        cpu.evaluate(&wrap_prompt[..20], 0).unwrap();
+        cpu.evaluate(&wrap_prompt[20..], 20).unwrap();
+        q_cuda.evaluate(&wrap_prompt[..20], 0).unwrap();
+        q_cuda.evaluate(&wrap_prompt[20..], 20).unwrap();
+        let (qa, qc, _, _) = vector_metrics(cpu.logits().unwrap(), q_cuda.logits().unwrap());
+        assert!(qa <= max_tol, "{kv_ty:?} gemma4 max_abs={qa} > {max_tol}");
+        assert!(qc >= min_cos, "{kv_ty:?} gemma4 cos={qc} < {min_cos}");
+    }
 
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
@@ -1244,6 +1297,33 @@ fn synthetic_lfm3_shortconv_and_gated_swa_global_attention_cpu_vs_cuda_parity() 
         "ShortConv rolling state must reset cleanly to bitwise-identical logits"
     );
 
+    // Verify LFM3 SWA ring_cap = min(64, 4 + 4) = 8 on layer 3 + global cap = 64 on layer 1,
+    // plus F16, Q8_0, and Q4_0 quantized KV parity across multi-wraparound (22 tokens > 2.5x ring_cap)!
+    let lfm_kv_elems = (64 * 2 * head_dim + 8 * 2 * head_dim) * 2;
+    assert_eq!(
+        cuda.memory_usage().unwrap().kv_allocated_bytes,
+        (lfm_kv_elems * 4) as u64
+    );
+    let long_lfm: Vec<i32> = (0..22).map(|i| if i == 0 { 258 } else { 263 + (i % 40) }).collect();
+    cpu.reset().unwrap();
+    cpu.evaluate(&long_lfm[..12], 0).unwrap();
+    cpu.evaluate(&long_lfm[12..], 12).unwrap();
+    for (kv_ty, expected_bytes, max_tol, min_cos) in [
+        (KvCacheType::F16, (lfm_kv_elems * 2) as u64, 1e-2f32, 0.99999f64),
+        (KvCacheType::Q8_0, ((lfm_kv_elems / 32) * 36) as u64, 1.2e-1f32, 0.9999f64),
+        (KvCacheType::Q4_0, ((lfm_kv_elems / 32) * 20) as u64, 3.5e-1f32, 0.990f64),
+    ] {
+        let mut opts = default_cuda_opts(CudaMatmul::Int8Fast);
+        opts.kv_cache = kv_ty;
+        let mut q_cuda = open_backend(&path, &cfg, opts).unwrap();
+        assert_eq!(q_cuda.memory_usage().unwrap().kv_allocated_bytes, expected_bytes);
+        q_cuda.evaluate(&long_lfm[..12], 0).unwrap();
+        q_cuda.evaluate(&long_lfm[12..], 12).unwrap();
+        let (qa, qc, _, _) = vector_metrics(cpu.logits().unwrap(), q_cuda.logits().unwrap());
+        assert!(qa <= max_tol, "{kv_ty:?} lfm3 max_abs={qa} > {max_tol}");
+        assert!(qc >= min_cos, "{kv_ty:?} lfm3 cos={qc} < {min_cos}");
+    }
+
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
@@ -1409,6 +1489,7 @@ fn real_ollama_wave2_embeddinggemma2_lfm3_and_gemma4_end_to_end() {
         assert!(max_abs <= 0.01, "gemma4 max_abs {max_abs} > 0.01");
         assert!(cos >= 0.99999, "gemma4 cos {cos} < 0.99999");
         assert_eq!(cpu_top, cuda_top);
+        let cpu_prefill_logits = cpu.logits().unwrap().to_vec();
 
         let mut cpu_exec = palito::Executor::new(cpu, cfg.clone()).unwrap();
         let mut cuda_exec = palito::Executor::new(cuda, cfg).unwrap();
@@ -1418,6 +1499,44 @@ fn real_ollama_wave2_embeddinggemma2_lfm3_and_gemma4_end_to_end() {
         let reply = cuda_exec.detokenize(&cuda_gen.generated_tokens).unwrap();
         eprintln!("[gemma4:e2b] greedy reply: {reply:?}");
         assert!(reply.contains("Paris"), "expected coherent Paris reply, got {reply:?}");
+
+        // Also verify default Int8Fast (F16 KV + SWA ring at 4096 ctx) & Q8_0 KV on real gemma4:e2b!
+        let cfg_4k = Config {
+            context_tokens: 4096,
+            batch_tokens: 512,
+            prefill_chunk: 512,
+            threads: 4,
+        };
+        for kv_ty in [KvCacheType::F16, KvCacheType::Q8_0, KvCacheType::Q4_0] {
+            let mut opts = default_cuda_opts(CudaMatmul::Int8Fast);
+            opts.kv_cache = kv_ty;
+            let mut q_be = open_backend(&g4_path, &cfg_4k, opts).unwrap();
+            let q_kv = q_be.memory_usage().unwrap().kv_allocated_bytes;
+            let unringed_f32_4k = (4096usize * (12 * 256 + 3 * 512) * 2 * 4) as u64;
+            assert!(
+                q_kv * 3 < unringed_f32_4k,
+                "{kv_ty:?} @ 4k must cut KV VRAM >3x via SWA ring + quant ({q_kv} vs {unringed_f32_4k})"
+            );
+            q_be.evaluate(&prompt, 0).unwrap();
+            let (_, q_cos, _, _) = vector_metrics(&cpu_prefill_logits, q_be.logits().unwrap());
+            let min_real_cos = if kv_ty == KvCacheType::Q4_0 { 0.998 } else { 0.9999 };
+            assert!(
+                q_cos >= min_real_cos,
+                "real gemma4:e2b {kv_ty:?} prefill cosine {q_cos} < {min_real_cos}"
+            );
+            q_be.reset().unwrap();
+            let mut q_exec = palito::Executor::new(q_be, cfg_4k.clone()).unwrap();
+            let q_gen = q_exec.generate(&prompt, 24, GenerationMode::UntilEog).unwrap();
+            if kv_ty != KvCacheType::Q4_0 {
+                assert_eq!(
+                    q_gen.generated_tokens, cuda_gen.generated_tokens,
+                    "{kv_ty:?} real gemma4:e2b 24-token greedy generation mismatch"
+                );
+            } else {
+                let q4_reply = q_exec.detokenize(&q_gen.generated_tokens).unwrap();
+                assert!(q4_reply.contains("Paris"), "Q4_0 real gemma4:e2b reply={q4_reply:?}");
+            }
+        }
     }
 }
 

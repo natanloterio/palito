@@ -11,8 +11,9 @@
 
 use crate::cuda::{
     Backend, CompileOptions, CudaContext, CudaFunction, CudaMatmul, CudaOptions, CudaSlice,
-    CudaStream, DeviceTensor, HashMap, LaunchConfig, PushKernelArg, cache, failure, matvec_grid,
-    result as cuda_result, sys,
+    CudaStream, DeviceTensor, HashMap, KvCacheType, LaunchConfig, PushKernelArg, cache, failure,
+    kv::{KvBuffer, KvFormat},
+    matvec_grid, result as cuda_result, sys,
 };
 use crate::reference::gemma4::{Gemma4, Gemma4MoeExperts, Gemma4Params};
 use crate::reference::state::{State, greedy};
@@ -280,8 +281,8 @@ struct DeviceModelPle {
 
 struct SlotKvCache {
     /// Indexed `0..first_shared_kv_layer` (empty for `gemma-embedding2`).
-    keys: Vec<CudaSlice<f32>>,
-    values: Vec<CudaSlice<f32>>,
+    keys: Vec<KvBuffer>,
+    values: Vec<KvBuffer>,
     decode_graph: Option<CudaGraph>,
     logits: Vec<f32>,
     sampled_token: Option<i32>,
@@ -335,6 +336,8 @@ pub(in crate::cuda) struct Gemma4Cuda {
     eog: Vec<i32>,
     params: Gemma4Params,
     matmul: CudaMatmul,
+    kv_format: KvFormat,
+    kv_caps: Vec<usize>,
     embedding: DeviceTensor,
     output_norm: DeviceTensor,
     output: Option<DeviceTensor>,
@@ -559,12 +562,64 @@ pub(in crate::cuda) fn open_slots(
     Ok(Box::new(Gemma4Cuda::open_impl(path, config, options)?))
 }
 
-fn kv_floats_per_slot(params: &Gemma4Params, context: usize) -> usize {
+/// Computes collision-free per-donor KV ring capacity `0..first_shared_kv_layer`.
+/// For any consumer `u` with `kv_source[u] == donor`:
+/// - SWA layer (`is_swa[u] && sliding_window > 0`): `min(context, sliding_window + capacity)`
+///   guarantees `(start_pos + count - 1) - (start_pos - (W - 1)) = W + count - 2 < W + capacity`,
+///   so zero live keys needed by earlier queries in the same prefill chunk are overwritten.
+/// - Global layer (`!is_swa[u]`): `context`.
+/// Taking `max` across all consumers `u` of `donor` makes `shared_kv_layers` safe in all configs.
+fn donor_kv_caps(params: &Gemma4Params, context: usize, capacity: usize) -> Vec<usize> {
     if params.is_embedding {
-        return 0;
+        return Vec::new();
     }
     (0..params.first_shared_kv_layer)
-        .map(|il| 2 * context * params.kv_width(il))
+        .map(|donor| {
+            (0..params.layers)
+                .filter(|&u| params.kv_source[u] == donor)
+                .map(|u| {
+                    if params.is_swa[u] && params.sliding_window > 0 {
+                        context.min(params.sliding_window + capacity)
+                    } else {
+                        context
+                    }
+                })
+                .max()
+                .unwrap_or(context)
+                .max(1)
+        })
+        .collect()
+}
+
+fn slot_kv_bytes_for(
+    params: &Gemma4Params,
+    context: usize,
+    capacity: usize,
+    fmt: KvFormat,
+) -> u64 {
+    donor_kv_caps(params, context, capacity)
+        .into_iter()
+        .enumerate()
+        .map(|(donor, cap)| {
+            let elems = (cap * params.kv_width(donor)) as u64;
+            2 * fmt.bytes_for_elements(elems).expect("aligned KV elements")
+        })
+        .sum()
+}
+
+fn slot_kv_live_bytes(
+    params: &Gemma4Params,
+    kv_caps: &[usize],
+    live_pos: usize,
+    fmt: KvFormat,
+) -> u64 {
+    kv_caps
+        .iter()
+        .enumerate()
+        .map(|(donor, &cap)| {
+            let elems = (live_pos.min(cap) * params.kv_width(donor)) as u64;
+            2 * fmt.bytes_for_elements(elems).unwrap_or(0)
+        })
         .sum()
 }
 
@@ -703,8 +758,35 @@ impl Gemma4Cuda {
             (floats * 4 + cap * (8 + ple_tok_row_bytes) + 4096) as u64
         };
 
+        let can_block_kv = !p.is_embedding
+            && p.first_shared_kv_layer > 0
+            && (0..p.first_shared_kv_layer)
+                .all(|il| p.head_dim(il) > 0 && p.head_dim(il).is_multiple_of(32));
+        let block_kv_dim = if can_block_kv { 32 } else { 16 };
+        let mut kv_format = if p.is_embedding {
+            KvFormat::F32
+        } else {
+            options.kv_cache.resolve(options.matmul, block_kv_dim)
+        };
+
         let mut work_bytes_gpu = calc_work_bytes(capacity);
-        let mut slot_kv_bytes = 4 * kv_floats_per_slot(p, context) as u64;
+        let mut slot_kv_bytes = slot_kv_bytes_for(p, context, capacity, kv_format);
+
+        if !p.is_embedding
+            && options.kv_cache == KvCacheType::Auto
+            && kv_format == KvFormat::F16
+            && can_block_kv
+            && weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes > budget
+        {
+            let q8_kv = slot_kv_bytes_for(p, context, capacity, KvFormat::Q8);
+            if weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * q8_kv <= budget {
+                kv_format = KvFormat::Q8;
+                slot_kv_bytes = q8_kv;
+            } else {
+                kv_format = KvFormat::Q4;
+                slot_kv_bytes = slot_kv_bytes_for(p, context, capacity, KvFormat::Q4);
+            }
+        }
 
         if weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes > budget {
             if options.fit_context && !p.is_embedding {
@@ -713,7 +795,7 @@ impl Gemma4Cuda {
                         > budget
                 {
                     context = (context / 2).max(256);
-                    slot_kv_bytes = 4 * kv_floats_per_slot(p, context) as u64;
+                    slot_kv_bytes = slot_kv_bytes_for(p, context, capacity, kv_format);
                 }
             }
             if weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes > budget {
@@ -727,21 +809,27 @@ impl Gemma4Cuda {
         if p.is_embedding {
             work_bytes_gpu = calc_work_bytes(capacity);
         }
+        let kv_caps = donor_kv_caps(p, context, capacity);
 
         model.info.context_tokens = context as u32;
         model.info.batch_tokens = model.info.batch_tokens.min(context as u32);
         model.info.backend = "rust-cuda".into();
 
+        let kv_define = match kv_format {
+            KvFormat::F32 => "",
+            KvFormat::F16 => "#define CUDA_KV_F16 1\n",
+            KvFormat::Q8 => "#define CUDA_KV_Q8 1\n",
+            KvFormat::Q4 => "#define CUDA_KV_Q4 1\n",
+        };
+        let cu_src = format!(
+            "{kv_define}#define CUDA_PACKED_DECODE\n{}\n{}\n{}",
+            include_str!("kernels.cu"),
+            include_str!("prefill.cu"),
+            include_str!("gemma4.cu")
+        );
         let ptx = cache::compile(
             options.kernel_cache_dir.as_deref(),
-            concat!(
-                "#define CUDA_PACKED_DECODE\n",
-                include_str!("kernels.cu"),
-                "\n",
-                include_str!("prefill.cu"),
-                "\n",
-                include_str!("gemma4.cu")
-            ),
+            &cu_src,
             CompileOptions {
                 fmad: Some(false),
                 options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
@@ -792,7 +880,37 @@ impl Gemma4Cuda {
             "g4_argmax_stage1",
             "g4_argmax_stage2",
         ] {
-            functions.insert(name, module.load_function(name).map_err(failure)?);
+            let entry = match (name, kv_format) {
+                ("g4_kv_norm_rope_cache", KvFormat::F16) => "g4_kv_norm_rope_cache_f16",
+                ("g4_kv_norm_rope_cache", KvFormat::Q8) => "g4_kv_norm_rope_cache_q8",
+                ("g4_kv_norm_rope_cache", KvFormat::Q4) => "g4_kv_norm_rope_cache_q4",
+                ("g4_qkv_norm_rope_cache_decode", KvFormat::F16) => {
+                    "g4_qkv_norm_rope_cache_decode_f16"
+                }
+                ("g4_qkv_norm_rope_cache_decode", KvFormat::Q8) => {
+                    "g4_qkv_norm_rope_cache_decode_q8"
+                }
+                ("g4_qkv_norm_rope_cache_decode", KvFormat::Q4) => {
+                    "g4_qkv_norm_rope_cache_decode_q4"
+                }
+                ("g4_attend_batch", KvFormat::F16) => "g4_attend_batch_f16",
+                ("g4_attend_batch", KvFormat::Q8) => "g4_attend_batch_q8",
+                ("g4_attend_batch", KvFormat::Q4) => "g4_attend_batch_q4",
+                ("g4_attend_split_decode", KvFormat::F16) => "g4_attend_split_decode_f16",
+                ("g4_attend_split_decode", KvFormat::Q8) => "g4_attend_split_decode_q8",
+                ("g4_attend_split_decode", KvFormat::Q4) => "g4_attend_split_decode_q4",
+                ("g4_attend_split_decode_graph", KvFormat::F16) => {
+                    "g4_attend_split_decode_graph_f16"
+                }
+                ("g4_attend_split_decode_graph", KvFormat::Q8) => {
+                    "g4_attend_split_decode_graph_q8"
+                }
+                ("g4_attend_split_decode_graph", KvFormat::Q4) => {
+                    "g4_attend_split_decode_graph_q4"
+                }
+                _ => name,
+            };
+            functions.insert(name, module.load_function(entry).map_err(failure)?);
         }
 
         let stream = if !model.params.is_embedding {
@@ -901,10 +1019,10 @@ impl Gemma4Cuda {
             let mut keys = Vec::new();
             let mut values = Vec::new();
             if !model.params.is_embedding {
-                for il in 0..model.params.first_shared_kv_layer {
-                    let elems = context * model.params.kv_width(il);
-                    keys.push(alloc_f32(elems)?);
-                    values.push(alloc_f32(elems)?);
+                for (il, &cap) in kv_caps.iter().enumerate() {
+                    let elems = cap * model.params.kv_width(il);
+                    keys.push(KvBuffer::zeros(&stream, elems, kv_format)?);
+                    values.push(KvBuffer::zeros(&stream, elems, kv_format)?);
                 }
             }
             let logit_len = if model.params.is_embedding {
@@ -1028,6 +1146,8 @@ impl Gemma4Cuda {
             eog: model.eog,
             params: model.params,
             matmul: options.matmul,
+            kv_format,
+            kv_caps,
             embedding,
             output_norm,
             output,
@@ -1184,6 +1304,7 @@ impl Gemma4Cuda {
                 }
 
                 let k_eq_v = i32::from(wv_opt.is_none());
+                let kv_cap_i32 = self.kv_caps[il] as i32;
                 let slot = &mut self.slots[slot_idx];
                 let k_cache = &mut slot.keys[il];
                 let v_cache = &mut slot.values[il];
@@ -1205,6 +1326,7 @@ impl Gemma4Cuda {
                     &heads_i32,
                     &kv_heads_i32,
                     &head_dim_i32,
+                    &kv_cap_i32,
                     &rope_base,
                     &eps
                 );
@@ -1233,6 +1355,7 @@ impl Gemma4Cuda {
 
             // Position-dynamic Split-K causal decode attention
             let donor = self.params.kv_source[il];
+            let donor_cap_i32 = self.kv_caps[donor] as i32;
             let max_splits = if is_swa {
                 self.params.sliding_window.div_ceil(16).clamp(1, ATTN_MAX_SPLITS)
             } else {
@@ -1254,6 +1377,7 @@ impl Gemma4Cuda {
                     &heads_i32,
                     &kv_heads_i32,
                     &head_dim_i32,
+                    &donor_cap_i32,
                     &is_swa_i32,
                     &swa_win_i32,
                     &max_splits
@@ -1958,6 +2082,7 @@ impl Gemma4Cuda {
                     &kv_heads_i32,
                     &head_dim_i32,
                     &0i32,
+                    &count_i32,
                     &rope_base,
                     &eps
                 );
@@ -1974,6 +2099,7 @@ impl Gemma4Cuda {
                     &head_dim_i32,
                     &0i32,
                     &count_i32,
+                    &count_i32,
                     &is_swa_i32,
                     &swa_win_i32,
                     &0i32
@@ -1988,6 +2114,7 @@ impl Gemma4Cuda {
                     } else {
                         1i32
                     };
+                    let kv_cap_i32 = self.kv_caps[il] as i32;
                     let slot = &mut self.slots[slot_idx];
                     let k_cache = &mut slot.keys[il];
                     let v_cache = &mut slot.values[il];
@@ -2011,12 +2138,14 @@ impl Gemma4Cuda {
                     args.arg(&kv_heads_i32);
                     args.arg(&head_dim_i32);
                     args.arg(&start_pos_i32);
+                    args.arg(&kv_cap_i32);
                     args.arg(&rope_base);
                     args.arg(&eps);
                     unsafe { args.launch(cfg) }.map_err(failure)?;
                 }
 
                 let donor = self.params.kv_source[il];
+                let donor_cap_i32 = self.kv_caps[donor] as i32;
                 let total_kv = (start_pos + count) as i32;
                 let span = if is_swa {
                     (start_pos + 1).min(self.params.sliding_window)
@@ -2044,6 +2173,7 @@ impl Gemma4Cuda {
                         args.arg(&kv_heads_i32);
                         args.arg(&head_dim_i32);
                         args.arg(&start_pos_i32);
+                        args.arg(&donor_cap_i32);
                         args.arg(&is_swa_i32);
                         args.arg(&swa_win_i32);
                         args.arg(&num_splits);
@@ -2077,6 +2207,7 @@ impl Gemma4Cuda {
                     args.arg(&head_dim_i32);
                     args.arg(&start_pos_i32);
                     args.arg(&total_kv);
+                    args.arg(&donor_cap_i32);
                     args.arg(&is_swa_i32);
                     args.arg(&swa_win_i32);
                     args.arg(&causal_i32);
@@ -2518,7 +2649,8 @@ impl Gemma4Cuda {
                 return Err(err);
             }
             let new_pos = position as usize + 1;
-            self.memory.kv_live_bytes = 4 * kv_floats_per_slot(&self.params, new_pos) as u64;
+            self.memory.kv_live_bytes =
+                slot_kv_live_bytes(&self.params, &self.kv_caps, new_pos, self.kv_format);
             self.slots[self.active_slot].state.finish(1);
             return Ok(());
         }
@@ -2616,7 +2748,8 @@ impl Gemma4Cuda {
         }
 
         let new_pos = position as usize + tokens.len();
-        self.memory.kv_live_bytes = 4 * kv_floats_per_slot(&self.params, new_pos) as u64;
+        self.memory.kv_live_bytes =
+            slot_kv_live_bytes(&self.params, &self.kv_caps, new_pos, self.kv_format);
         self.slots[self.active_slot].state.finish(tokens.len());
         Ok(())
     }
@@ -2687,7 +2820,7 @@ impl Backend for Gemma4Cuda {
     }
 
     fn kv_precision(&self) -> Option<&'static str> {
-        Some("f32")
+        Some(self.kv_format.name())
     }
 
     fn embed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {

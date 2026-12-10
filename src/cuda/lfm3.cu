@@ -115,14 +115,13 @@ extern "C" __global__ void lfm3_shortconv(const float *bcx, const float *conv_w,
     for (int i = 0; i < d_conv; ++i) st_ptr[i] = st[i];
 }
 
-// Fused QK-RMSNorm + NeoX RoPE + KV cache store.
+// Fused QK-RMSNorm + NeoX RoPE + KV cache store (ring-buffer indexed by `pos % kv_cap`).
 // Grid: (heads + kv_heads, count, 1), Block: 256
-extern "C" __global__ void lfm3_qk_norm_rope_cache(float *q, const float *k_in, const float *v_in,
-                                                   const u8 *q_norm_bytes, const u8 *k_norm_bytes,
-                                                   const float *rope_freqs, int has_freqs,
-                                                   float *k_cache, float *v_cache, int heads,
-                                                   int kv_heads, int head_dim, int start_pos,
-                                                   float rope_base, float eps) {
+template<typename KV>
+__device__ __forceinline__ void lfm3_qk_norm_rope_cache_impl(
+    float *q, const float *k_in, const float *v_in, const u8 *q_norm_bytes, const u8 *k_norm_bytes,
+    const float *rope_freqs, int has_freqs, KV *k_cache, KV *v_cache, int heads, int kv_heads,
+    int head_dim, int start_pos, int kv_cap, float rope_base, float eps) {
     __shared__ float sh[512];
     int blk = blockIdx.x;
     int t = blockIdx.y;
@@ -154,48 +153,130 @@ extern "C" __global__ void lfm3_qk_norm_rope_cache(float *q, const float *k_in, 
         }
     } else {
         int kh = blk - heads;
-        int kv_width = kv_heads * head_dim;
+        int slot = pos % kv_cap;
+        u64 kv_off = ((u64)slot * kv_heads + kh) * head_dim;
         const float *kh_in = k_in + ((u64)t * kv_heads + kh) * head_dim;
         const float *vh_in = v_in + ((u64)t * kv_heads + kh) * head_dim;
-        float *kh_dst = k_cache + (u64)pos * kv_width + kh * head_dim;
-        float *vh_dst = v_cache + (u64)pos * kv_width + kh * head_dim;
         const float *knw = reinterpret_cast<const float *>(k_norm_bytes);
 
         float sq = 0.0f;
         for (int d = threadIdx.x; d < head_dim; d += 256) {
             float v = kh_in[d];
             sq += v * v;
-            vh_dst[d] = vh_in[d];
+            if constexpr (sizeof(KV) == sizeof(float) || sizeof(KV) == sizeof(kv_f16)) {
+                kv_store(v_cache, kv_off + d, vh_in[d]);
+            }
         }
         float inv_rms = rsqrtf(sum_block(sq) / (float)head_dim + eps);
         for (int d = threadIdx.x; d < head_dim; d += 256) {
             sh[d] = kh_in[d] * inv_rms * knw[d];
         }
         __syncthreads();
-        for (int pair = threadIdx.x; pair < pairs; pair += 256) {
-            float angle = (float)pos * powf(rope_base, -(float)(2 * pair) / (float)head_dim);
-            if (has_freqs) angle /= rope_freqs[pair];
-            float s, c;
-            sincosf(angle, &s, &c);
-            float a = sh[pair];
-            float b = sh[pair + pairs];
-            kh_dst[pair] = a * c - b * s;
-            kh_dst[pair + pairs] = a * s + b * c;
+        if constexpr (sizeof(KV) == sizeof(float) || sizeof(KV) == sizeof(kv_f16)) {
+            for (int pair = threadIdx.x; pair < pairs; pair += 256) {
+                float angle = (float)pos * powf(rope_base, -(float)(2 * pair) / (float)head_dim);
+                if (has_freqs) angle /= rope_freqs[pair];
+                float s, c;
+                sincosf(angle, &s, &c);
+                float a = sh[pair];
+                float b = sh[pair + pairs];
+                kv_store(k_cache, kv_off + pair, a * c - b * s);
+                kv_store(k_cache, kv_off + pair + pairs, a * s + b * c);
+            }
+        } else {
+            for (int pair = threadIdx.x; pair < pairs; pair += 256) {
+                float angle = (float)pos * powf(rope_base, -(float)(2 * pair) / (float)head_dim);
+                if (has_freqs) angle /= rope_freqs[pair];
+                float s, c;
+                sincosf(angle, &s, &c);
+                float a = sh[pair];
+                float b = sh[pair + pairs];
+                sh[pair] = a * c - b * s;
+                sh[pair + pairs] = a * s + b * c;
+            }
+            __syncthreads();
+            int lane = threadIdx.x & 31;
+            int warp = threadIdx.x >> 5;
+            int n_blks = head_dim >> 5;
+            u64 blk_base = kv_off >> 5;
+            for (int b = warp; b < n_blks; b += 8) {
+                int d = (b << 5) + lane;
+                if constexpr (sizeof(KV) == sizeof(kv_q8)) {
+                    kv_store_q8_warp(k_cache, blk_base + b, sh[d], lane);
+                    kv_store_q8_warp(v_cache, blk_base + b, vh_in[d], lane);
+                } else {
+                    kv_store_q4_warp(k_cache, blk_base + b, sh[d], lane);
+                    kv_store_q4_warp(v_cache, blk_base + b, vh_in[d], lane);
+                }
+            }
         }
     }
 }
 
+extern "C" __global__ void lfm3_qk_norm_rope_cache(float *q, const float *k_in, const float *v_in,
+                                                   const u8 *q_norm_bytes, const u8 *k_norm_bytes,
+                                                   const float *rope_freqs, int has_freqs,
+                                                   float *k_cache, float *v_cache, int heads,
+                                                   int kv_heads, int head_dim, int start_pos,
+                                                   int kv_cap, float rope_base, float eps) {
+    lfm3_qk_norm_rope_cache_impl(q, k_in, v_in, q_norm_bytes, k_norm_bytes, rope_freqs, has_freqs,
+                                 k_cache, v_cache, heads, kv_heads, head_dim, start_pos, kv_cap,
+                                 rope_base, eps);
+}
+
+#ifdef CUDA_KV_F16
+extern "C" __global__ void lfm3_qk_norm_rope_cache_f16(float *q, const float *k_in,
+                                                       const float *v_in, const u8 *q_norm_bytes,
+                                                       const u8 *k_norm_bytes,
+                                                       const float *rope_freqs, int has_freqs,
+                                                       kv_f16 *k_cache, kv_f16 *v_cache, int heads,
+                                                       int kv_heads, int head_dim, int start_pos,
+                                                       int kv_cap, float rope_base, float eps) {
+    lfm3_qk_norm_rope_cache_impl(q, k_in, v_in, q_norm_bytes, k_norm_bytes, rope_freqs, has_freqs,
+                                 k_cache, v_cache, heads, kv_heads, head_dim, start_pos, kv_cap,
+                                 rope_base, eps);
+}
+#endif
+
+#ifdef CUDA_KV_Q8
+extern "C" __global__ void lfm3_qk_norm_rope_cache_q8(float *q, const float *k_in,
+                                                      const float *v_in, const u8 *q_norm_bytes,
+                                                      const u8 *k_norm_bytes,
+                                                      const float *rope_freqs, int has_freqs,
+                                                      kv_q8 *k_cache, kv_q8 *v_cache, int heads,
+                                                      int kv_heads, int head_dim, int start_pos,
+                                                      int kv_cap, float rope_base, float eps) {
+    lfm3_qk_norm_rope_cache_impl(q, k_in, v_in, q_norm_bytes, k_norm_bytes, rope_freqs, has_freqs,
+                                 k_cache, v_cache, heads, kv_heads, head_dim, start_pos, kv_cap,
+                                 rope_base, eps);
+}
+#endif
+
+#ifdef CUDA_KV_Q4
+extern "C" __global__ void lfm3_qk_norm_rope_cache_q4(float *q, const float *k_in,
+                                                      const float *v_in, const u8 *q_norm_bytes,
+                                                      const u8 *k_norm_bytes,
+                                                      const float *rope_freqs, int has_freqs,
+                                                      kv_q4 *k_cache, kv_q4 *v_cache, int heads,
+                                                      int kv_heads, int head_dim, int start_pos,
+                                                      int kv_cap, float rope_base, float eps) {
+    lfm3_qk_norm_rope_cache_impl(q, k_in, v_in, q_norm_bytes, k_norm_bytes, rope_freqs, has_freqs,
+                                 k_cache, v_cache, heads, kv_heads, head_dim, start_pos, kv_cap,
+                                 rope_base, eps);
+}
+#endif
+
 // Streaming online-softmax causal GQA attention + fused per-head sigmoid `attn_gate`.
+// Supports circular SWA ring buffer (`slot = tk % kv_cap`) and vectorized F32/F16/Q8_0/Q4_0 KV.
 // Grid: (heads, count, 1), Block: 256 (8 warps)
-extern "C" __global__ void lfm3_attend_gated_batch(const float *q, const float *k_cache,
-                                                   const float *v_cache, const float *attn_gates,
-                                                   float *out, int heads, int kv_heads,
-                                                   int head_dim, int start_pos, int is_swa,
-                                                   int swa_window) {
-    __shared__ float sh_q[512];
+template<typename KV>
+__device__ __forceinline__ void lfm3_attend_gated_batch_impl(
+    const float *q, const KV *k_cache, const KV *v_cache, const float *attn_gates, float *out,
+    int heads, int kv_heads, int head_dim, int start_pos, int kv_cap, int is_swa, int swa_window) {
+    __shared__ __align__(16) float sh_q[512];
     __shared__ float sh_m[8];
     __shared__ float sh_l[8];
-    __shared__ float sh_o[8][64];
+    __shared__ __align__(16) float sh_o[8][128];
 
     int h = blockIdx.x;
     int t = blockIdx.y;
@@ -206,14 +287,107 @@ extern "C" __global__ void lfm3_attend_gated_batch(const float *q, const float *
     int warp = threadIdx.x >> 5;
 
     const float *qh = q + ((u64)t * heads + h) * head_dim;
-    for (int d = threadIdx.x; d < head_dim; d += 256) {
-        sh_q[d] = qh[d];
+    if constexpr (sizeof(KV) == sizeof(kv_q4)) {
+        int n_blks = head_dim >> 5;
+        for (int b = warp; b < n_blks; b += 8) {
+            int d = (b << 5) + lane;
+            sh_q[d] = fwht32_unit(qh[d]);
+        }
+    } else {
+        for (int d = threadIdx.x; d < head_dim; d += 256) {
+            sh_q[d] = qh[d];
+        }
     }
     __syncthreads();
 
     int start = is_swa ? max(0, pos + 1 - swa_window) : 0;
     int end = pos + 1;
     float scale = rsqrtf((float)head_dim);
+
+    if ((head_dim & 3) == 0) {
+        int n4 = head_dim >> 2;
+        int chunks4 = (n4 + 31) >> 5;
+        const float4 *sh_q4 = reinterpret_cast<const float4 *>(sh_q);
+        float4 acc4[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) acc4[c] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+        float m_i = -1e38f;
+        float l_i = 0.0f;
+
+        for (int tk = start + warp; tk < end; tk += 8) {
+            int slot = tk % kv_cap;
+            u64 kv_base = (u64)slot * kv_width + kv_head * head_dim;
+            float dot = 0.0f;
+            for (int c = 0; c < chunks4; ++c) {
+                int i4 = (c << 5) + lane;
+                if (i4 < n4) {
+                    float4 qv = sh_q4[i4];
+                    float4 kv = kv_load4(k_cache, kv_base + (i4 << 2));
+                    dot += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+                }
+            }
+            dot = warp_sum(dot) * scale;
+
+            float m_new = fmaxf(m_i, dot);
+            float alpha = (l_i == 0.0f) ? 0.0f : expf(m_i - m_new);
+            float p = expf(dot - m_new);
+            l_i = l_i * alpha + p;
+            m_i = m_new;
+
+            for (int c = 0; c < chunks4; ++c) {
+                int i4 = (c << 5) + lane;
+                if (i4 < n4) {
+                    float4 vv = kv_load4(v_cache, kv_base + (i4 << 2));
+                    acc4[c].x = acc4[c].x * alpha + p * vv.x;
+                    acc4[c].y = acc4[c].y * alpha + p * vv.y;
+                    acc4[c].z = acc4[c].z * alpha + p * vv.z;
+                    acc4[c].w = acc4[c].w * alpha + p * vv.w;
+                }
+            }
+        }
+
+        if (lane == 0) {
+            sh_m[warp] = m_i;
+            sh_l[warp] = l_i;
+        }
+        __syncthreads();
+
+        float m_max = -1e38f;
+        for (int w = 0; w < 8; ++w) {
+            if (sh_l[w] > 0.0f) m_max = fmaxf(m_max, sh_m[w]);
+        }
+        float l_sum = 0.0f;
+        float w_scale[8];
+        for (int w = 0; w < 8; ++w) {
+            w_scale[w] = (sh_l[w] > 0.0f) ? expf(sh_m[w] - m_max) : 0.0f;
+            l_sum += sh_l[w] * w_scale[w];
+        }
+        float head_gate = lfm3_sigmoid(attn_gates[(u64)t * heads + h]);
+        float inv_l_gated = (l_sum > 0.0f) ? (head_gate / l_sum) : 0.0f;
+        float ws = w_scale[warp];
+
+        float *out_h = out + ((u64)t * heads + h) * head_dim;
+        for (int c = 0; c < chunks4; ++c) {
+            int base = c << 7;
+            float4 scaled = (base + (lane << 2) < head_dim)
+                                ? make_float4(acc4[c].x * ws, acc4[c].y * ws, acc4[c].z * ws,
+                                              acc4[c].w * ws)
+                                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            reinterpret_cast<float4 *>(sh_o[warp])[lane] = scaled;
+            __syncthreads();
+            if (threadIdx.x < 128 && base + (int)threadIdx.x < head_dim) {
+                float s = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) s += sh_o[w][threadIdx.x];
+                s *= inv_l_gated;
+                if constexpr (sizeof(KV) == sizeof(kv_q4)) s = fwht32_unit(s);
+                out_h[base + threadIdx.x] = s;
+            }
+            __syncthreads();
+        }
+        return;
+    }
 
     float acc[16];
     int chunks32 = (head_dim + 31) >> 5;
@@ -224,12 +398,12 @@ extern "C" __global__ void lfm3_attend_gated_batch(const float *q, const float *
     float l_i = 0.0f;
 
     for (int tk = start + warp; tk < end; tk += 8) {
-        const float *kh = k_cache + (u64)tk * kv_width + kv_head * head_dim;
-        const float *vh = v_cache + (u64)tk * kv_width + kv_head * head_dim;
+        int slot = tk % kv_cap;
+        u64 kv_base = (u64)slot * kv_width + kv_head * head_dim;
         float dot = 0.0f;
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) dot += sh_q[d] * kh[d];
+            if (d < head_dim) dot += sh_q[d] * kv_load(k_cache, kv_base + d);
         }
         dot = warp_sum(dot) * scale;
 
@@ -241,7 +415,7 @@ extern "C" __global__ void lfm3_attend_gated_batch(const float *q, const float *
 
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) acc[c] = acc[c] * alpha + p * vh[d];
+            if (d < head_dim) acc[c] = acc[c] * alpha + p * kv_load(v_cache, kv_base + d);
         }
     }
 
@@ -275,21 +449,66 @@ extern "C" __global__ void lfm3_attend_gated_batch(const float *q, const float *
             float s = 0.0f;
             #pragma unroll
             for (int w = 0; w < 8; ++w) s += sh_o[w][threadIdx.x];
-            out_h[base + threadIdx.x] = s * inv_l_gated;
+            s *= inv_l_gated;
+            if constexpr (sizeof(KV) == sizeof(kv_q4)) s = fwht32_unit(s);
+            out_h[base + threadIdx.x] = s;
         }
         __syncthreads();
     }
 }
 
+extern "C" __global__ void lfm3_attend_gated_batch(const float *q, const float *k_cache,
+                                                   const float *v_cache, const float *attn_gates,
+                                                   float *out, int heads, int kv_heads,
+                                                   int head_dim, int start_pos, int kv_cap,
+                                                   int is_swa, int swa_window) {
+    lfm3_attend_gated_batch_impl(q, k_cache, v_cache, attn_gates, out, heads, kv_heads, head_dim,
+                                 start_pos, kv_cap, is_swa, swa_window);
+}
+
+#ifdef CUDA_KV_F16
+extern "C" __global__ void lfm3_attend_gated_batch_f16(const float *q, const kv_f16 *k_cache,
+                                                       const kv_f16 *v_cache,
+                                                       const float *attn_gates, float *out,
+                                                       int heads, int kv_heads, int head_dim,
+                                                       int start_pos, int kv_cap, int is_swa,
+                                                       int swa_window) {
+    lfm3_attend_gated_batch_impl(q, k_cache, v_cache, attn_gates, out, heads, kv_heads, head_dim,
+                                 start_pos, kv_cap, is_swa, swa_window);
+}
+#endif
+
+#ifdef CUDA_KV_Q8
+extern "C" __global__ void lfm3_attend_gated_batch_q8(const float *q, const kv_q8 *k_cache,
+                                                      const kv_q8 *v_cache, const float *attn_gates,
+                                                      float *out, int heads, int kv_heads,
+                                                      int head_dim, int start_pos, int kv_cap,
+                                                      int is_swa, int swa_window) {
+    lfm3_attend_gated_batch_impl(q, k_cache, v_cache, attn_gates, out, heads, kv_heads, head_dim,
+                                 start_pos, kv_cap, is_swa, swa_window);
+}
+#endif
+
+#ifdef CUDA_KV_Q4
+extern "C" __global__ void lfm3_attend_gated_batch_q4(const float *q, const kv_q4 *k_cache,
+                                                      const kv_q4 *v_cache, const float *attn_gates,
+                                                      float *out, int heads, int kv_heads,
+                                                      int head_dim, int start_pos, int kv_cap,
+                                                      int is_swa, int swa_window) {
+    lfm3_attend_gated_batch_impl(q, k_cache, v_cache, attn_gates, out, heads, kv_heads, head_dim,
+                                 start_pos, kv_cap, is_swa, swa_window);
+}
+#endif
+
 // Split-K single-token causal decode attention for LFM3 (`scale = 1 / sqrt(head_dim)`).
-extern "C" __global__ void lfm3_attend_split_decode(const float *q, const float *k_cache,
-                                                    const float *v_cache, float *partials,
-                                                    int heads, int kv_heads, int head_dim, int pos,
-                                                    int is_swa, int swa_window, int num_splits) {
-    __shared__ float sh_q[512];
+template<typename KV>
+__device__ __forceinline__ void lfm3_attend_split_decode_impl(
+    const float *q, const KV *k_cache, const KV *v_cache, float *partials, int heads, int kv_heads,
+    int head_dim, int pos, int kv_cap, int is_swa, int swa_window, int num_splits) {
+    __shared__ __align__(16) float sh_q[512];
     __shared__ float sh_m[8];
     __shared__ float sh_l[8];
-    __shared__ float sh_o[8][64];
+    __shared__ __align__(16) float sh_o[8][128];
 
     int h = blockIdx.x;
     int split = blockIdx.y;
@@ -314,12 +533,107 @@ extern "C" __global__ void lfm3_attend_split_decode(const float *q, const float 
     }
 
     const float *qh = q + (u64)h * head_dim;
-    for (int d = threadIdx.x; d < head_dim; d += 256) {
-        sh_q[d] = qh[d];
+    if constexpr (sizeof(KV) == sizeof(kv_q4)) {
+        int n_blks = head_dim >> 5;
+        for (int b = warp; b < n_blks; b += 8) {
+            int d = (b << 5) + lane;
+            sh_q[d] = fwht32_unit(qh[d]);
+        }
+    } else {
+        for (int d = threadIdx.x; d < head_dim; d += 256) {
+            sh_q[d] = qh[d];
+        }
     }
     __syncthreads();
 
     float scale = rsqrtf((float)head_dim);
+
+    if ((head_dim & 3) == 0) {
+        int n4 = head_dim >> 2;
+        int chunks4 = (n4 + 31) >> 5;
+        const float4 *sh_q4 = reinterpret_cast<const float4 *>(sh_q);
+        float4 acc4[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) acc4[c] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+        float m_i = -1e38f;
+        float l_i = 0.0f;
+
+        for (int tk = s_start + warp; tk < s_end; tk += 8) {
+            int slot = tk % kv_cap;
+            u64 kv_base = (u64)slot * kv_width + kv_head * head_dim;
+            float dot = 0.0f;
+            for (int c = 0; c < chunks4; ++c) {
+                int i4 = (c << 5) + lane;
+                if (i4 < n4) {
+                    float4 qv = sh_q4[i4];
+                    float4 kv = kv_load4(k_cache, kv_base + (i4 << 2));
+                    dot += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+                }
+            }
+            dot = warp_sum(dot) * scale;
+
+            float m_new = fmaxf(m_i, dot);
+            float alpha = (l_i == 0.0f) ? 0.0f : expf(m_i - m_new);
+            float p = expf(dot - m_new);
+            l_i = l_i * alpha + p;
+            m_i = m_new;
+
+            for (int c = 0; c < chunks4; ++c) {
+                int i4 = (c << 5) + lane;
+                if (i4 < n4) {
+                    float4 vv = kv_load4(v_cache, kv_base + (i4 << 2));
+                    acc4[c].x = acc4[c].x * alpha + p * vv.x;
+                    acc4[c].y = acc4[c].y * alpha + p * vv.y;
+                    acc4[c].z = acc4[c].z * alpha + p * vv.z;
+                    acc4[c].w = acc4[c].w * alpha + p * vv.w;
+                }
+            }
+        }
+
+        if (lane == 0) {
+            sh_m[warp] = m_i;
+            sh_l[warp] = l_i;
+        }
+        __syncthreads();
+
+        float m_max = -1e38f;
+        for (int w = 0; w < 8; ++w) {
+            if (sh_l[w] > 0.0f) m_max = fmaxf(m_max, sh_m[w]);
+        }
+        float l_sum = 0.0f;
+        float w_scale[8];
+        for (int w = 0; w < 8; ++w) {
+            w_scale[w] = (sh_l[w] > 0.0f) ? expf(sh_m[w] - m_max) : 0.0f;
+            l_sum += sh_l[w] * w_scale[w];
+        }
+
+        if (threadIdx.x == 0) {
+            part_dst[head_dim] = m_max;
+            part_dst[head_dim + 1] = l_sum;
+        }
+        float ws = w_scale[warp];
+
+        for (int c = 0; c < chunks4; ++c) {
+            int base = c << 7;
+            float4 scaled = (base + (lane << 2) < head_dim)
+                                ? make_float4(acc4[c].x * ws, acc4[c].y * ws, acc4[c].z * ws,
+                                              acc4[c].w * ws)
+                                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            reinterpret_cast<float4 *>(sh_o[warp])[lane] = scaled;
+            __syncthreads();
+            if (threadIdx.x < 128 && base + (int)threadIdx.x < head_dim) {
+                float s = 0.0f;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) s += sh_o[w][threadIdx.x];
+                if constexpr (sizeof(KV) == sizeof(kv_q4)) s = fwht32_unit(s);
+                part_dst[base + threadIdx.x] = s;
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
     float acc[16];
     int chunks32 = (head_dim + 31) >> 5;
     #pragma unroll
@@ -329,12 +643,12 @@ extern "C" __global__ void lfm3_attend_split_decode(const float *q, const float 
     float l_i = 0.0f;
 
     for (int tk = s_start + warp; tk < s_end; tk += 8) {
-        const float *kh = k_cache + (u64)tk * kv_width + kv_head * head_dim;
-        const float *vh = v_cache + (u64)tk * kv_width + kv_head * head_dim;
+        int slot = tk % kv_cap;
+        u64 kv_base = (u64)slot * kv_width + kv_head * head_dim;
         float dot = 0.0f;
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) dot += sh_q[d] * kh[d];
+            if (d < head_dim) dot += sh_q[d] * kv_load(k_cache, kv_base + d);
         }
         dot = warp_sum(dot) * scale;
 
@@ -346,7 +660,7 @@ extern "C" __global__ void lfm3_attend_split_decode(const float *q, const float 
 
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) acc[c] = acc[c] * alpha + p * vh[d];
+            if (d < head_dim) acc[c] = acc[c] * alpha + p * kv_load(v_cache, kv_base + d);
         }
     }
 
@@ -382,11 +696,54 @@ extern "C" __global__ void lfm3_attend_split_decode(const float *q, const float 
             float s = 0.0f;
             #pragma unroll
             for (int w = 0; w < 8; ++w) s += sh_o[w][threadIdx.x];
+            if constexpr (sizeof(KV) == sizeof(kv_q4)) s = fwht32_unit(s);
             part_dst[base + threadIdx.x] = s;
         }
         __syncthreads();
     }
 }
+
+extern "C" __global__ void lfm3_attend_split_decode(const float *q, const float *k_cache,
+                                                    const float *v_cache, float *partials,
+                                                    int heads, int kv_heads, int head_dim, int pos,
+                                                    int kv_cap, int is_swa, int swa_window,
+                                                    int num_splits) {
+    lfm3_attend_split_decode_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim, pos,
+                                  kv_cap, is_swa, swa_window, num_splits);
+}
+
+#ifdef CUDA_KV_F16
+extern "C" __global__ void lfm3_attend_split_decode_f16(const float *q, const kv_f16 *k_cache,
+                                                        const kv_f16 *v_cache, float *partials,
+                                                        int heads, int kv_heads, int head_dim,
+                                                        int pos, int kv_cap, int is_swa,
+                                                        int swa_window, int num_splits) {
+    lfm3_attend_split_decode_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim, pos,
+                                  kv_cap, is_swa, swa_window, num_splits);
+}
+#endif
+
+#ifdef CUDA_KV_Q8
+extern "C" __global__ void lfm3_attend_split_decode_q8(const float *q, const kv_q8 *k_cache,
+                                                       const kv_q8 *v_cache, float *partials,
+                                                       int heads, int kv_heads, int head_dim,
+                                                       int pos, int kv_cap, int is_swa,
+                                                       int swa_window, int num_splits) {
+    lfm3_attend_split_decode_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim, pos,
+                                  kv_cap, is_swa, swa_window, num_splits);
+}
+#endif
+
+#ifdef CUDA_KV_Q4
+extern "C" __global__ void lfm3_attend_split_decode_q4(const float *q, const kv_q4 *k_cache,
+                                                       const kv_q4 *v_cache, float *partials,
+                                                       int heads, int kv_heads, int head_dim,
+                                                       int pos, int kv_cap, int is_swa,
+                                                       int swa_window, int num_splits) {
+    lfm3_attend_split_decode_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim, pos,
+                                  kv_cap, is_swa, swa_window, num_splits);
+}
+#endif
 
 extern "C" __global__ void lfm3_attend_combine_gated_decode(const float *partials,
                                                             const float *attn_gates, float *out,

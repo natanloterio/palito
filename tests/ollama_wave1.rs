@@ -528,6 +528,40 @@ fn qwen35_gqa_27b_ratio_3_to_1_cpu_cuda_parity() {
     cuda.evaluate_for_sampling(&prompt, 0).unwrap();
     assert_eq!(cuda.sample_greedy().unwrap(), cpu_top as i32);
 
+    // Verify Qwen35Cuda F16, Q8_0, and Q4_0 quantized Dense KV cache parity + CudaGraph decode!
+    cpu.reset().unwrap();
+    cpu.evaluate(&prompt, 0).unwrap();
+    let f32_kv = cuda.memory_usage().unwrap().kv_allocated_bytes;
+    for (kv_ty, max_tol, min_cos) in [
+        (KvCacheType::F16, 2e-2f32, 0.99999f64),
+        (KvCacheType::Q8_0, 5e-2f32, 0.9999f64),
+        (KvCacheType::Q4_0, 1.5e-1f32, 0.998f64),
+    ] {
+        let mut q_cuda = open_backend(
+            &path,
+            &config,
+            CudaOptions {
+                matmul: CudaMatmul::Int8Fast,
+                kv_cache: kv_ty,
+                decode_graph: true,
+                ..CudaOptions::default()
+            },
+        )
+        .unwrap();
+        let q_kv = q_cuda.memory_usage().unwrap().kv_allocated_bytes;
+        assert!(q_kv < f32_kv, "{kv_ty:?} must shrink Dense KV VRAM ({q_kv} vs {f32_kv})");
+        q_cuda.evaluate(&prompt, 0).unwrap();
+        let (qa, qc, _, _) = logit_metrics(cpu.logits().unwrap(), q_cuda.logits().unwrap());
+        assert!(qa <= max_tol && qc >= min_cos, "{kv_ty:?} qwen35 prefill max_abs={qa} cos={qc}");
+        q_cuda.reset().unwrap();
+        q_cuda.evaluate_for_sampling(&prompt, 0).unwrap();
+        let mut tok = q_cuda.sample_greedy().unwrap();
+        for s in 0..3u32 {
+            q_cuda.evaluate_for_sampling(&[tok], prompt.len() as u32 + s).unwrap();
+            tok = q_cuda.sample_greedy().unwrap();
+        }
+    }
+
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 

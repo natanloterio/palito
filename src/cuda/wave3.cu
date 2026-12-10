@@ -158,9 +158,10 @@ extern "C" __global__ void w3_unpack_qkv(const float *qkv, float *q, float *k, f
 // Per-head QK-RMSNorm + optional RoPE (`neox == 1`: split-half, `neox == 0`: consecutive pairs)
 // + KV cache write.
 // Grid: (heads + kv_heads, count, 1), Block: 256 (head_dim <= 256)
-extern "C" __global__ void w3_qk_norm_rope_cache(
+template<typename KV>
+__device__ __forceinline__ void w3_qk_norm_rope_cache_impl(
     float *q, const float *k_in, const float *v_in, const u8 *q_norm_bytes, const u8 *k_norm_bytes,
-    float *k_cache, float *v_cache, int start_pos, int heads, int kv_heads, int head_dim,
+    KV *k_cache, KV *v_cache, int start_pos, int kv_cap, int heads, int kv_heads, int head_dim,
     int rotary_dim, int has_rope, int neox, float eps, float rope_base) {
     __shared__ float buf[256];
     int item = blockIdx.x;
@@ -204,12 +205,11 @@ extern "C" __global__ void w3_qk_norm_rope_cache(
         int kh = item - heads;
         const float *kin = k_in + ((u64)tok * kv_heads + kh) * head_dim;
         const float *vin = v_in + ((u64)tok * kv_heads + kh) * head_dim;
-        float *kdst = k_cache + ((u64)pos * kv_heads + kh) * head_dim;
-        float *vdst = v_cache + ((u64)pos * kv_heads + kh) * head_dim;
+        int slot = pos % kv_cap;
+        u64 kv_off = ((u64)slot * kv_heads + kh) * head_dim;
         const float *kn = reinterpret_cast<const float *>(k_norm_bytes);
         float sq = 0.0f;
         if (tid < head_dim) {
-            vdst[tid] = vin[tid];
             float v = kin[tid];
             buf[tid] = v;
             sq = v * v;
@@ -220,32 +220,108 @@ extern "C" __global__ void w3_qk_norm_rope_cache(
         }
         __syncthreads();
 
-        if (!has_rope) {
-            if (tid < head_dim) kdst[tid] = buf[tid];
-            return;
-        }
-        if (tid >= rotary_dim && tid < head_dim) {
-            kdst[tid] = buf[tid];
-        }
-        if (tid < half_rot) {
-            float angle = (float)pos * powf(rope_base, -(float)(2 * tid) / (float)rotary_dim);
-            float s = sinf(angle), c = cosf(angle);
-            int a = neox ? tid : (2 * tid);
-            int b = neox ? (tid + half_rot) : (2 * tid + 1);
-            float x0 = buf[a], x1 = buf[b];
-            kdst[a] = x0 * c - x1 * s;
-            kdst[b] = x0 * s + x1 * c;
+        if constexpr (sizeof(KV) == sizeof(float) || sizeof(KV) == sizeof(kv_f16)) {
+            if (tid < head_dim) {
+                kv_store(v_cache, kv_off + tid, vin[tid]);
+            }
+            if (!has_rope) {
+                if (tid < head_dim) kv_store(k_cache, kv_off + tid, buf[tid]);
+                return;
+            }
+            if (tid >= rotary_dim && tid < head_dim) {
+                kv_store(k_cache, kv_off + tid, buf[tid]);
+            }
+            if (tid < half_rot) {
+                float angle = (float)pos * powf(rope_base, -(float)(2 * tid) / (float)rotary_dim);
+                float s = sinf(angle), c = cosf(angle);
+                int a = neox ? tid : (2 * tid);
+                int b = neox ? (tid + half_rot) : (2 * tid + 1);
+                float x0 = buf[a], x1 = buf[b];
+                kv_store(k_cache, kv_off + a, x0 * c - x1 * s);
+                kv_store(k_cache, kv_off + b, x0 * s + x1 * c);
+            }
+        } else {
+            if (has_rope && tid < half_rot) {
+                float angle = (float)pos * powf(rope_base, -(float)(2 * tid) / (float)rotary_dim);
+                float s = sinf(angle), c = cosf(angle);
+                int a = neox ? tid : (2 * tid);
+                int b = neox ? (tid + half_rot) : (2 * tid + 1);
+                float x0 = buf[a], x1 = buf[b];
+                buf[a] = x0 * c - x1 * s;
+                buf[b] = x0 * s + x1 * c;
+            }
+            __syncthreads();
+            int lane = tid & 31;
+            int warp = tid >> 5;
+            int n_blks = head_dim >> 5;
+            u64 blk_base = kv_off >> 5;
+            for (int b = warp; b < n_blks; b += 8) {
+                int d = (b << 5) + lane;
+                float kv_val = buf[d];
+                float vv_val = vin[d];
+                if constexpr (sizeof(KV) == sizeof(kv_q8)) {
+                    kv_store_q8_warp(k_cache, blk_base + b, kv_val, lane);
+                    kv_store_q8_warp(v_cache, blk_base + b, vv_val, lane);
+                } else {
+                    kv_store_q4_warp(k_cache, blk_base + b, kv_val, lane);
+                    kv_store_q4_warp(v_cache, blk_base + b, vv_val, lane);
+                }
+            }
         }
     }
 }
 
-// Batched causal / SWA attention with optional per-head `attn_sinks` (`flint`).
+extern "C" __global__ void w3_qk_norm_rope_cache(
+    float *q, const float *k_in, const float *v_in, const u8 *q_norm_bytes, const u8 *k_norm_bytes,
+    float *k_cache, float *v_cache, int start_pos, int kv_cap, int heads, int kv_heads,
+    int head_dim, int rotary_dim, int has_rope, int neox, float eps, float rope_base) {
+    w3_qk_norm_rope_cache_impl(q, k_in, v_in, q_norm_bytes, k_norm_bytes, k_cache, v_cache,
+                               start_pos, kv_cap, heads, kv_heads, head_dim, rotary_dim, has_rope,
+                               neox, eps, rope_base);
+}
+
+#ifdef CUDA_KV_F16
+extern "C" __global__ void w3_qk_norm_rope_cache_f16(
+    float *q, const float *k_in, const float *v_in, const u8 *q_norm_bytes, const u8 *k_norm_bytes,
+    kv_f16 *k_cache, kv_f16 *v_cache, int start_pos, int kv_cap, int heads, int kv_heads,
+    int head_dim, int rotary_dim, int has_rope, int neox, float eps, float rope_base) {
+    w3_qk_norm_rope_cache_impl(q, k_in, v_in, q_norm_bytes, k_norm_bytes, k_cache, v_cache,
+                               start_pos, kv_cap, heads, kv_heads, head_dim, rotary_dim, has_rope,
+                               neox, eps, rope_base);
+}
+#endif
+
+#ifdef CUDA_KV_Q8
+extern "C" __global__ void w3_qk_norm_rope_cache_q8(
+    float *q, const float *k_in, const float *v_in, const u8 *q_norm_bytes, const u8 *k_norm_bytes,
+    kv_q8 *k_cache, kv_q8 *v_cache, int start_pos, int kv_cap, int heads, int kv_heads,
+    int head_dim, int rotary_dim, int has_rope, int neox, float eps, float rope_base) {
+    w3_qk_norm_rope_cache_impl(q, k_in, v_in, q_norm_bytes, k_norm_bytes, k_cache, v_cache,
+                               start_pos, kv_cap, heads, kv_heads, head_dim, rotary_dim, has_rope,
+                               neox, eps, rope_base);
+}
+#endif
+
+#ifdef CUDA_KV_Q4
+extern "C" __global__ void w3_qk_norm_rope_cache_q4(
+    float *q, const float *k_in, const float *v_in, const u8 *q_norm_bytes, const u8 *k_norm_bytes,
+    kv_q4 *k_cache, kv_q4 *v_cache, int start_pos, int kv_cap, int heads, int kv_heads,
+    int head_dim, int rotary_dim, int has_rope, int neox, float eps, float rope_base) {
+    w3_qk_norm_rope_cache_impl(q, k_in, v_in, q_norm_bytes, k_norm_bytes, k_cache, v_cache,
+                               start_pos, kv_cap, heads, kv_heads, head_dim, rotary_dim, has_rope,
+                               neox, eps, rope_base);
+}
+#endif
+
+// Batched causal / SWA attention with optional per-head `attn_sinks` (`flint`), SWA ring wrap
+// `tk % kv_cap`, and F32/F16/Q8_0/Q4_0 KV storage.
 // Grid: (heads, count, 1), Block: 256 (8 warps cooperate across KV positions).
-extern "C" __global__ void w3_attend_batch(const float *q, const float *k_cache,
-                                           const float *v_cache, const float *sinks,
-                                           int has_sinks, float *out, int heads, int kv_heads,
-                                           int head_dim, int start_pos, int is_swa,
-                                           int swa_window) {
+template<typename KV>
+__device__ __forceinline__ void w3_attend_batch_impl(const float *q, const KV *k_cache,
+                                                     const KV *v_cache, const float *sinks,
+                                                     int has_sinks, float *out, int heads,
+                                                     int kv_heads, int head_dim, int start_pos,
+                                                     int kv_cap, int is_swa, int swa_window) {
     __shared__ float sh_q[256];
     __shared__ float sh_m[8];
     __shared__ float sh_l[8];
@@ -261,8 +337,16 @@ extern "C" __global__ void w3_attend_batch(const float *q, const float *k_cache,
     float scale = rsqrtf((float)head_dim);
 
     const float *qh = q + ((u64)t * heads + h) * head_dim;
-    for (int d = threadIdx.x; d < head_dim; d += 256) {
-        sh_q[d] = qh[d] * scale;
+    if constexpr (sizeof(KV) == sizeof(kv_q4)) {
+        int n_blks = head_dim >> 5;
+        for (int b = warp; b < n_blks; b += 8) {
+            int d = (b << 5) + lane;
+            sh_q[d] = fwht32_unit(qh[d] * scale);
+        }
+    } else {
+        for (int d = threadIdx.x; d < head_dim; d += 256) {
+            sh_q[d] = qh[d] * scale;
+        }
     }
     __syncthreads();
 
@@ -275,12 +359,12 @@ extern "C" __global__ void w3_attend_batch(const float *q, const float *k_cache,
     float l_i = 0.0f;
 
     for (int tk = start + warp; tk < end; tk += 8) {
-        const float *kh = k_cache + (u64)tk * kv_width + kv_head * head_dim;
-        const float *vh = v_cache + (u64)tk * kv_width + kv_head * head_dim;
+        int slot = tk % kv_cap;
+        u64 kv_base = (u64)slot * kv_width + kv_head * head_dim;
         float dot = 0.0f;
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) dot += sh_q[d] * kh[d];
+            if (d < head_dim) dot += sh_q[d] * kv_load(k_cache, kv_base + d);
         }
         dot = warp_sum(dot);
 
@@ -292,7 +376,7 @@ extern "C" __global__ void w3_attend_batch(const float *q, const float *k_cache,
 
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) acc[c] = acc[c] * alpha + p * vh[d];
+            if (d < head_dim) acc[c] = acc[c] * alpha + p * kv_load(v_cache, kv_base + d);
         }
     }
 
@@ -325,18 +409,62 @@ extern "C" __global__ void w3_attend_batch(const float *q, const float *k_cache,
             float s = 0.0f;
             #pragma unroll
             for (int w = 0; w < 8; ++w) s += sh_o[w][threadIdx.x];
-            out_h[base + threadIdx.x] = s * inv_l;
+            s *= inv_l;
+            if constexpr (sizeof(KV) == sizeof(kv_q4)) s = fwht32_unit(s);
+            out_h[base + threadIdx.x] = s;
         }
         __syncthreads();
     }
 }
 
+extern "C" __global__ void w3_attend_batch(const float *q, const float *k_cache,
+                                           const float *v_cache, const float *sinks,
+                                           int has_sinks, float *out, int heads, int kv_heads,
+                                           int head_dim, int start_pos, int kv_cap, int is_swa,
+                                           int swa_window) {
+    w3_attend_batch_impl(q, k_cache, v_cache, sinks, has_sinks, out, heads, kv_heads, head_dim,
+                         start_pos, kv_cap, is_swa, swa_window);
+}
+
+#ifdef CUDA_KV_F16
+extern "C" __global__ void w3_attend_batch_f16(const float *q, const kv_f16 *k_cache,
+                                               const kv_f16 *v_cache, const float *sinks,
+                                               int has_sinks, float *out, int heads, int kv_heads,
+                                               int head_dim, int start_pos, int kv_cap, int is_swa,
+                                               int swa_window) {
+    w3_attend_batch_impl(q, k_cache, v_cache, sinks, has_sinks, out, heads, kv_heads, head_dim,
+                         start_pos, kv_cap, is_swa, swa_window);
+}
+#endif
+
+#ifdef CUDA_KV_Q8
+extern "C" __global__ void w3_attend_batch_q8(const float *q, const kv_q8 *k_cache,
+                                              const kv_q8 *v_cache, const float *sinks,
+                                              int has_sinks, float *out, int heads, int kv_heads,
+                                              int head_dim, int start_pos, int kv_cap, int is_swa,
+                                              int swa_window) {
+    w3_attend_batch_impl(q, k_cache, v_cache, sinks, has_sinks, out, heads, kv_heads, head_dim,
+                         start_pos, kv_cap, is_swa, swa_window);
+}
+#endif
+
+#ifdef CUDA_KV_Q4
+extern "C" __global__ void w3_attend_batch_q4(const float *q, const kv_q4 *k_cache,
+                                              const kv_q4 *v_cache, const float *sinks,
+                                              int has_sinks, float *out, int heads, int kv_heads,
+                                              int head_dim, int start_pos, int kv_cap, int is_swa,
+                                              int swa_window) {
+    w3_attend_batch_impl(q, k_cache, v_cache, sinks, has_sinks, out, heads, kv_heads, head_dim,
+                         start_pos, kv_cap, is_swa, swa_window);
+}
+#endif
+
 // Split-K single-token causal / SWA decode attention.
 // Grid: (heads, num_splits, 1), Block: 256
-extern "C" __global__ void w3_attend_split_decode(const float *q, const float *k_cache,
-                                                  const float *v_cache, float *partials,
-                                                  int heads, int kv_heads, int head_dim, int pos,
-                                                  int is_swa, int swa_window, int num_splits) {
+template<typename KV>
+__device__ __forceinline__ void w3_attend_split_decode_impl(
+    const float *q, const KV *k_cache, const KV *v_cache, float *partials, int heads, int kv_heads,
+    int head_dim, int pos, int kv_cap, int is_swa, int swa_window, int num_splits) {
     __shared__ float sh_q[256];
     __shared__ float sh_m[8];
     __shared__ float sh_l[8];
@@ -367,8 +495,16 @@ extern "C" __global__ void w3_attend_split_decode(const float *q, const float *k
     }
 
     const float *qh = q + (u64)h * head_dim;
-    for (int d = threadIdx.x; d < head_dim; d += 256) {
-        sh_q[d] = qh[d] * scale;
+    if constexpr (sizeof(KV) == sizeof(kv_q4)) {
+        int n_blks = head_dim >> 5;
+        for (int b = warp; b < n_blks; b += 8) {
+            int d = (b << 5) + lane;
+            sh_q[d] = fwht32_unit(qh[d] * scale);
+        }
+    } else {
+        for (int d = threadIdx.x; d < head_dim; d += 256) {
+            sh_q[d] = qh[d] * scale;
+        }
     }
     __syncthreads();
 
@@ -378,12 +514,12 @@ extern "C" __global__ void w3_attend_split_decode(const float *q, const float *k
     float l_i = 0.0f;
 
     for (int tk = s_start + warp; tk < s_end; tk += 8) {
-        const float *kh = k_cache + (u64)tk * kv_width + kv_head * head_dim;
-        const float *vh = v_cache + (u64)tk * kv_width + kv_head * head_dim;
+        int slot = tk % kv_cap;
+        u64 kv_base = (u64)slot * kv_width + kv_head * head_dim;
         float dot = 0.0f;
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) dot += sh_q[d] * kh[d];
+            if (d < head_dim) dot += sh_q[d] * kv_load(k_cache, kv_base + d);
         }
         dot = warp_sum(dot);
 
@@ -395,7 +531,7 @@ extern "C" __global__ void w3_attend_split_decode(const float *q, const float *k
 
         for (int c = 0; c < chunks32; ++c) {
             int d = (c << 5) + lane;
-            if (d < head_dim) acc[c] = acc[c] * alpha + p * vh[d];
+            if (d < head_dim) acc[c] = acc[c] * alpha + p * kv_load(v_cache, kv_base + d);
         }
     }
 
@@ -431,11 +567,54 @@ extern "C" __global__ void w3_attend_split_decode(const float *q, const float *k
             float s = 0.0f;
             #pragma unroll
             for (int w = 0; w < 8; ++w) s += sh_o[w][threadIdx.x];
+            if constexpr (sizeof(KV) == sizeof(kv_q4)) s = fwht32_unit(s);
             part_dst[base + threadIdx.x] = s;
         }
         __syncthreads();
     }
 }
+
+extern "C" __global__ void w3_attend_split_decode(const float *q, const float *k_cache,
+                                                  const float *v_cache, float *partials,
+                                                  int heads, int kv_heads, int head_dim, int pos,
+                                                  int kv_cap, int is_swa, int swa_window,
+                                                  int num_splits) {
+    w3_attend_split_decode_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim, pos,
+                                kv_cap, is_swa, swa_window, num_splits);
+}
+
+#ifdef CUDA_KV_F16
+extern "C" __global__ void w3_attend_split_decode_f16(const float *q, const kv_f16 *k_cache,
+                                                      const kv_f16 *v_cache, float *partials,
+                                                      int heads, int kv_heads, int head_dim,
+                                                      int pos, int kv_cap, int is_swa,
+                                                      int swa_window, int num_splits) {
+    w3_attend_split_decode_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim, pos,
+                                kv_cap, is_swa, swa_window, num_splits);
+}
+#endif
+
+#ifdef CUDA_KV_Q8
+extern "C" __global__ void w3_attend_split_decode_q8(const float *q, const kv_q8 *k_cache,
+                                                     const kv_q8 *v_cache, float *partials,
+                                                     int heads, int kv_heads, int head_dim,
+                                                     int pos, int kv_cap, int is_swa,
+                                                     int swa_window, int num_splits) {
+    w3_attend_split_decode_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim, pos,
+                                kv_cap, is_swa, swa_window, num_splits);
+}
+#endif
+
+#ifdef CUDA_KV_Q4
+extern "C" __global__ void w3_attend_split_decode_q4(const float *q, const kv_q4 *k_cache,
+                                                     const kv_q4 *v_cache, float *partials,
+                                                     int heads, int kv_heads, int head_dim,
+                                                     int pos, int kv_cap, int is_swa,
+                                                     int swa_window, int num_splits) {
+    w3_attend_split_decode_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim, pos,
+                                kv_cap, is_swa, swa_window, num_splits);
+}
+#endif
 
 // Split-K combine with optional learned per-head `attn_sinks[h]` (`flint`).
 // Grid: (heads, 1, 1), Block: 256 (num_splits <= 256)

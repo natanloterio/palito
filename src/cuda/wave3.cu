@@ -280,6 +280,15 @@ extern "C" __global__ void w3_qk_norm_rope_cache(
                                neox, eps, rope_base);
 }
 
+extern "C" __global__ void w3_qk_norm_rope_cache_decode(
+    float *q, const float *k_in, const float *v_in, const u8 *q_norm_bytes, const u8 *k_norm_bytes,
+    float *k_cache, float *v_cache, const int *control, int kv_cap, int heads, int kv_heads,
+    int head_dim, int rotary_dim, int has_rope, int neox, float eps, float rope_base) {
+    w3_qk_norm_rope_cache_impl(q, k_in, v_in, q_norm_bytes, k_norm_bytes, k_cache, v_cache,
+                               control[1], kv_cap, heads, kv_heads, head_dim, rotary_dim, has_rope,
+                               neox, eps, rope_base);
+}
+
 #ifdef CUDA_KV_F16
 extern "C" __global__ void w3_qk_norm_rope_cache_f16(
     float *q, const float *k_in, const float *v_in, const u8 *q_norm_bytes, const u8 *k_norm_bytes,
@@ -287,6 +296,15 @@ extern "C" __global__ void w3_qk_norm_rope_cache_f16(
     int head_dim, int rotary_dim, int has_rope, int neox, float eps, float rope_base) {
     w3_qk_norm_rope_cache_impl(q, k_in, v_in, q_norm_bytes, k_norm_bytes, k_cache, v_cache,
                                start_pos, kv_cap, heads, kv_heads, head_dim, rotary_dim, has_rope,
+                               neox, eps, rope_base);
+}
+
+extern "C" __global__ void w3_qk_norm_rope_cache_decode_f16(
+    float *q, const float *k_in, const float *v_in, const u8 *q_norm_bytes, const u8 *k_norm_bytes,
+    kv_f16 *k_cache, kv_f16 *v_cache, const int *control, int kv_cap, int heads, int kv_heads,
+    int head_dim, int rotary_dim, int has_rope, int neox, float eps, float rope_base) {
+    w3_qk_norm_rope_cache_impl(q, k_in, v_in, q_norm_bytes, k_norm_bytes, k_cache, v_cache,
+                               control[1], kv_cap, heads, kv_heads, head_dim, rotary_dim, has_rope,
                                neox, eps, rope_base);
 }
 #endif
@@ -300,6 +318,15 @@ extern "C" __global__ void w3_qk_norm_rope_cache_q8(
                                start_pos, kv_cap, heads, kv_heads, head_dim, rotary_dim, has_rope,
                                neox, eps, rope_base);
 }
+
+extern "C" __global__ void w3_qk_norm_rope_cache_decode_q8(
+    float *q, const float *k_in, const float *v_in, const u8 *q_norm_bytes, const u8 *k_norm_bytes,
+    kv_q8 *k_cache, kv_q8 *v_cache, const int *control, int kv_cap, int heads, int kv_heads,
+    int head_dim, int rotary_dim, int has_rope, int neox, float eps, float rope_base) {
+    w3_qk_norm_rope_cache_impl(q, k_in, v_in, q_norm_bytes, k_norm_bytes, k_cache, v_cache,
+                               control[1], kv_cap, heads, kv_heads, head_dim, rotary_dim, has_rope,
+                               neox, eps, rope_base);
+}
 #endif
 
 #ifdef CUDA_KV_Q4
@@ -309,6 +336,15 @@ extern "C" __global__ void w3_qk_norm_rope_cache_q4(
     int head_dim, int rotary_dim, int has_rope, int neox, float eps, float rope_base) {
     w3_qk_norm_rope_cache_impl(q, k_in, v_in, q_norm_bytes, k_norm_bytes, k_cache, v_cache,
                                start_pos, kv_cap, heads, kv_heads, head_dim, rotary_dim, has_rope,
+                               neox, eps, rope_base);
+}
+
+extern "C" __global__ void w3_qk_norm_rope_cache_decode_q4(
+    float *q, const float *k_in, const float *v_in, const u8 *q_norm_bytes, const u8 *k_norm_bytes,
+    kv_q4 *k_cache, kv_q4 *v_cache, const int *control, int kv_cap, int heads, int kv_heads,
+    int head_dim, int rotary_dim, int has_rope, int neox, float eps, float rope_base) {
+    w3_qk_norm_rope_cache_impl(q, k_in, v_in, q_norm_bytes, k_norm_bytes, k_cache, v_cache,
+                               control[1], kv_cap, heads, kv_heads, head_dim, rotary_dim, has_rope,
                                neox, eps, rope_base);
 }
 #endif
@@ -583,6 +619,27 @@ extern "C" __global__ void w3_attend_split_decode(const float *q, const float *k
                                 kv_cap, is_swa, swa_window, num_splits);
 }
 
+template<typename KV>
+__device__ __forceinline__ void w3_attend_split_decode_graph_impl(
+    const float *q, const KV *k_cache, const KV *v_cache, float *partials, int heads, int kv_heads,
+    int head_dim, const int *control, int kv_cap, int is_swa, int swa_window, int max_splits) {
+    int pos = control[1];
+    int total = is_swa ? min(pos + 1, swa_window) : (pos + 1);
+    int active_splits = min(max_splits, (total + 15) >> 4);
+    if ((int)blockIdx.y >= active_splits) return;
+    w3_attend_split_decode_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim, pos,
+                                kv_cap, is_swa, swa_window, active_splits);
+}
+
+extern "C" __global__ void w3_attend_split_decode_graph(const float *q, const float *k_cache,
+                                                        const float *v_cache, float *partials,
+                                                        int heads, int kv_heads, int head_dim,
+                                                        const int *control, int kv_cap, int is_swa,
+                                                        int swa_window, int max_splits) {
+    w3_attend_split_decode_graph_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim,
+                                      control, kv_cap, is_swa, swa_window, max_splits);
+}
+
 #ifdef CUDA_KV_F16
 extern "C" __global__ void w3_attend_split_decode_f16(const float *q, const kv_f16 *k_cache,
                                                       const kv_f16 *v_cache, float *partials,
@@ -591,6 +648,16 @@ extern "C" __global__ void w3_attend_split_decode_f16(const float *q, const kv_f
                                                       int swa_window, int num_splits) {
     w3_attend_split_decode_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim, pos,
                                 kv_cap, is_swa, swa_window, num_splits);
+}
+
+extern "C" __global__ void w3_attend_split_decode_graph_f16(const float *q, const kv_f16 *k_cache,
+                                                            const kv_f16 *v_cache, float *partials,
+                                                            int heads, int kv_heads, int head_dim,
+                                                            const int *control, int kv_cap,
+                                                            int is_swa, int swa_window,
+                                                            int max_splits) {
+    w3_attend_split_decode_graph_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim,
+                                      control, kv_cap, is_swa, swa_window, max_splits);
 }
 #endif
 
@@ -603,6 +670,16 @@ extern "C" __global__ void w3_attend_split_decode_q8(const float *q, const kv_q8
     w3_attend_split_decode_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim, pos,
                                 kv_cap, is_swa, swa_window, num_splits);
 }
+
+extern "C" __global__ void w3_attend_split_decode_graph_q8(const float *q, const kv_q8 *k_cache,
+                                                           const kv_q8 *v_cache, float *partials,
+                                                           int heads, int kv_heads, int head_dim,
+                                                           const int *control, int kv_cap,
+                                                           int is_swa, int swa_window,
+                                                           int max_splits) {
+    w3_attend_split_decode_graph_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim,
+                                      control, kv_cap, is_swa, swa_window, max_splits);
+}
 #endif
 
 #ifdef CUDA_KV_Q4
@@ -614,13 +691,23 @@ extern "C" __global__ void w3_attend_split_decode_q4(const float *q, const kv_q4
     w3_attend_split_decode_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim, pos,
                                 kv_cap, is_swa, swa_window, num_splits);
 }
+
+extern "C" __global__ void w3_attend_split_decode_graph_q4(const float *q, const kv_q4 *k_cache,
+                                                           const kv_q4 *v_cache, float *partials,
+                                                           int heads, int kv_heads, int head_dim,
+                                                           const int *control, int kv_cap,
+                                                           int is_swa, int swa_window,
+                                                           int max_splits) {
+    w3_attend_split_decode_graph_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim,
+                                      control, kv_cap, is_swa, swa_window, max_splits);
+}
 #endif
 
 // Split-K combine with optional learned per-head `attn_sinks[h]` (`flint`).
 // Grid: (heads, 1, 1), Block: 256 (num_splits <= 256)
-extern "C" __global__ void w3_attend_combine_decode(const float *partials, const float *sinks,
-                                                    int has_sinks, float *out, int head_dim,
-                                                    int num_splits) {
+__device__ __forceinline__ void w3_attend_combine_impl(const float *partials, const float *sinks,
+                                                       int has_sinks, float *out, int head_dim,
+                                                       int num_splits) {
     __shared__ float sh_m[256];
     __shared__ float sh_l[256];
     __shared__ float sh_w[256];
@@ -668,6 +755,23 @@ extern "C" __global__ void w3_attend_combine_decode(const float *partials, const
         }
         out_h[d] = acc;
     }
+}
+
+extern "C" __global__ void w3_attend_combine_decode(const float *partials, const float *sinks,
+                                                    int has_sinks, float *out, int head_dim,
+                                                    int num_splits) {
+    w3_attend_combine_impl(partials, sinks, has_sinks, out, head_dim, num_splits);
+}
+
+extern "C" __global__ void w3_attend_combine_decode_graph(const float *partials, const float *sinks,
+                                                          int has_sinks, float *out,
+                                                          const int *control, int head_dim,
+                                                          int is_swa, int swa_window,
+                                                          int max_splits) {
+    int pos = control[1];
+    int total = is_swa ? min(pos + 1, swa_window) : (pos + 1);
+    int active_splits = min(max_splits, (total + 15) >> 4);
+    w3_attend_combine_impl(partials, sinks, has_sinks, out, head_dim, active_splits);
 }
 
 // Elementwise sigmoid gate: `x[i] *= sigmoid(gate[i])`.

@@ -25,7 +25,7 @@ use crate::{
     tokenizer::Tokenizer,
     transformer::invalid,
 };
-use cudarc::driver::PinnedHostSlice;
+use cudarc::driver::{CudaGraph, PinnedHostSlice};
 use std::{path::Path, sync::Arc};
 
 const ATTN_MAX_SPLITS: usize = 128;
@@ -82,6 +82,7 @@ struct DeviceLayer {
 struct SlotKvCache {
     keys: Vec<KvBuffer>,
     values: Vec<KvBuffer>,
+    decode_graph: Option<CudaGraph>,
     logits: Vec<f32>,
     sampled_token: Option<i32>,
     state: State,
@@ -89,6 +90,7 @@ struct SlotKvCache {
 
 struct Work {
     tokens: CudaSlice<i32>,
+    decode_control: CudaSlice<i32>,
     zero_ids: CudaSlice<i32>,
     x: CudaSlice<f32>,
     x0: CudaSlice<f32>,
@@ -135,6 +137,7 @@ pub(in crate::cuda) struct Wave3Cuda {
     slots: Vec<SlotKvCache>,
     active_slot: usize,
     work: Work,
+    pinned_control: PinnedHostSlice<i32>,
     pinned_tok: PinnedHostSlice<i32>,
     capacity: usize,
 }
@@ -142,6 +145,9 @@ pub(in crate::cuda) struct Wave3Cuda {
 impl Drop for Wave3Cuda {
     fn drop(&mut self) {
         self.stream.context().record_err(self.stream.synchronize());
+        for slot in &mut self.slots {
+            slot.decode_graph = None;
+        }
     }
 }
 
@@ -186,6 +192,54 @@ macro_rules! w3_project {
                 &0i32,
                 &0i32
             );
+        } else if $self.matmul.f32_tiled() && t.kind == 14 && t.width % 256 == 0 {
+            let total_n = n_i32 as usize;
+            let w_u = t.width as usize;
+            let r_u = t.rows as usize;
+            let grid_x = (t.rows as u32).div_ceil(8);
+            let mut base = 0usize;
+            while base < total_n {
+                let take = (total_n - base).min(16);
+                let take_i32 = take as i32;
+                let x_sub = ($x).slice(base * w_u..(base + take) * w_u);
+                let mut y_sub = ($y).slice_mut(base * r_u..(base + take) * r_u);
+                w3_launch!(
+                    $self,
+                    "matvec_q6k_multi16",
+                    (grid_x, 1, 1),
+                    &t.bytes,
+                    &x_sub,
+                    &mut y_sub,
+                    &t.width,
+                    &t.rows,
+                    &take_i32
+                );
+                base += take;
+            }
+        } else if $self.matmul.f32_tiled() && t.kind == 12 && t.width >= 2048 && t.width % 256 == 0 {
+            let total_n = n_i32 as usize;
+            let w_u = t.width as usize;
+            let r_u = t.rows as usize;
+            let grid_x = (t.rows as u32).div_ceil(2);
+            let mut base = 0usize;
+            while base < total_n {
+                let take = (total_n - base).min(8);
+                let take_i32 = take as i32;
+                let x_sub = ($x).slice(base * w_u..(base + take) * w_u);
+                let mut y_sub = ($y).slice_mut(base * r_u..(base + take) * r_u);
+                w3_launch!(
+                    $self,
+                    "matvec_q4k_multi8",
+                    (grid_x, 1, 1),
+                    &t.bytes,
+                    &x_sub,
+                    &mut y_sub,
+                    &t.width,
+                    &t.rows,
+                    &take_i32
+                );
+                base += take;
+            }
         } else if n_i32 >= 8 {
             w3_launch!(
                 $self,
@@ -455,10 +509,13 @@ impl Wave3Cuda {
         let mut functions = HashMap::new();
         for name in [
             "prefill_embedding",
+            "embedding_decode",
             "matvec",
             "matvec_packed_rows",
             "matvec_packed_qkv_rows",
             "matvec_packed_gate_up_rows",
+            "matvec_q6k_multi16",
+            "matvec_q4k_multi8",
             "prefill_matmul",
             "prefill_matmul_8",
             "w3_scale_inplace",
@@ -471,9 +528,12 @@ impl Wave3Cuda {
             "w3_vres_lerp",
             "w3_unpack_qkv",
             "w3_qk_norm_rope_cache",
+            "w3_qk_norm_rope_cache_decode",
             "w3_attend_batch",
             "w3_attend_split_decode",
+            "w3_attend_split_decode_graph",
             "w3_attend_combine_decode",
+            "w3_attend_combine_decode_graph",
             "w3_sigmoid_mul",
             "w3_swiglu_clamp",
             "w3_fused_swiglu",
@@ -487,18 +547,25 @@ impl Wave3Cuda {
                 ("w3_qk_norm_rope_cache", KvFormat::F16) => "w3_qk_norm_rope_cache_f16",
                 ("w3_qk_norm_rope_cache", KvFormat::Q8) => "w3_qk_norm_rope_cache_q8",
                 ("w3_qk_norm_rope_cache", KvFormat::Q4) => "w3_qk_norm_rope_cache_q4",
+                ("w3_qk_norm_rope_cache_decode", KvFormat::F16) => "w3_qk_norm_rope_cache_decode_f16",
+                ("w3_qk_norm_rope_cache_decode", KvFormat::Q8) => "w3_qk_norm_rope_cache_decode_q8",
+                ("w3_qk_norm_rope_cache_decode", KvFormat::Q4) => "w3_qk_norm_rope_cache_decode_q4",
                 ("w3_attend_batch", KvFormat::F16) => "w3_attend_batch_f16",
                 ("w3_attend_batch", KvFormat::Q8) => "w3_attend_batch_q8",
                 ("w3_attend_batch", KvFormat::Q4) => "w3_attend_batch_q4",
                 ("w3_attend_split_decode", KvFormat::F16) => "w3_attend_split_decode_f16",
                 ("w3_attend_split_decode", KvFormat::Q8) => "w3_attend_split_decode_q8",
                 ("w3_attend_split_decode", KvFormat::Q4) => "w3_attend_split_decode_q4",
+                ("w3_attend_split_decode_graph", KvFormat::F16) => "w3_attend_split_decode_graph_f16",
+                ("w3_attend_split_decode_graph", KvFormat::Q8) => "w3_attend_split_decode_graph_q8",
+                ("w3_attend_split_decode_graph", KvFormat::Q4) => "w3_attend_split_decode_graph_q4",
                 _ => name,
             };
             functions.insert(name, module.load_function(entry).map_err(failure)?);
         }
 
-        let stream = cuda.default_stream();
+        unsafe { cuda.disable_event_tracking() };
+        let stream = cuda.new_stream().map_err(failure)?;
         let mut staging = Vec::new();
         let mut upload = |t: Tensor| DeviceTensor::upload_with_staging(t, &stream, &mut staging);
 
@@ -583,6 +650,7 @@ impl Wave3Cuda {
             slots.push(SlotKvCache {
                 keys,
                 values,
+                decode_graph: None,
                 logits: vec![0.0; p.vocab],
                 sampled_token: None,
                 state: State::default(),
@@ -591,6 +659,7 @@ impl Wave3Cuda {
 
         let work = Work {
             tokens: alloc_i32(capacity)?,
+            decode_control: alloc_i32(2)?,
             zero_ids: alloc_i32(capacity.max(p.n_expert_used).max(4))?,
             x: alloc_f32(capacity * p.width)?,
             x0: alloc_f32(if p.save_x0_vres { capacity * p.width } else { 1 })?,
@@ -643,6 +712,7 @@ impl Wave3Cuda {
             argmax_out: alloc_i32(1)?,
             dummy_f32: alloc_f32(1)?,
         };
+        let pinned_control = unsafe { cuda.alloc_pinned::<i32>(2) }.map_err(failure)?;
         let pinned_tok = unsafe { cuda.alloc_pinned::<i32>(1) }.map_err(failure)?;
 
         let kv_allocated_bytes = (options.slots as u64) * slot_kv_bytes;
@@ -679,6 +749,7 @@ impl Wave3Cuda {
             slots,
             active_slot: 0,
             work,
+            pinned_control,
             pinned_tok,
             capacity,
         })
@@ -690,7 +761,7 @@ impl Wave3Cuda {
         Ok(())
     }
 
-    fn forward_chunk(&mut self, tokens: &[i32], start_pos: usize) -> Result<()> {
+    fn forward_chunk(&mut self, tokens: &[i32], start_pos: usize, graph_mode: bool) -> Result<()> {
         let count = tokens.len();
         let count_i32 = count as i32;
         let w = self.params.width;
@@ -713,20 +784,33 @@ impl Wave3Cuda {
         let slot_idx = self.active_slot;
         let fast = self.matmul.f32_tiled();
 
-        self.stream
-            .memcpy_htod(tokens, &mut self.work.tokens.slice_mut(0..count))
-            .map_err(failure)?;
+        if graph_mode {
+            w3_launch!(
+                self,
+                "embedding_decode",
+                ((w as u32).div_ceil(256), 1, 1),
+                &self.embedding.bytes,
+                &self.embedding.kind,
+                &mut self.work.x,
+                &w_i32,
+                &self.work.decode_control
+            );
+        } else {
+            self.stream
+                .memcpy_htod(tokens, &mut self.work.tokens.slice_mut(0..count))
+                .map_err(failure)?;
 
-        w3_launch!(
-            self,
-            "prefill_embedding",
-            ((w as u32).div_ceil(256), count as u32, 1),
-            &self.embedding.bytes,
-            &self.embedding.kind,
-            &self.work.tokens,
-            &mut self.work.x,
-            &w_i32
-        );
+            w3_launch!(
+                self,
+                "prefill_embedding",
+                ((w as u32).div_ceil(256), count as u32, 1),
+                &self.embedding.bytes,
+                &self.embedding.kind,
+                &self.work.tokens,
+                &mut self.work.x,
+                &w_i32
+            );
+        }
 
         if self.params.embedding_scale != 1.0 {
             let emb_scale = self.params.embedding_scale;
@@ -870,27 +954,51 @@ impl Wave3Cuda {
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 };
-                let mut args =
-                    self.stream
-                        .launch_builder(&self.functions["w3_qk_norm_rope_cache"]);
-                args.arg(&mut self.work.q);
-                args.arg(&self.work.k);
-                args.arg(&self.work.v);
-                args.arg(&self.layers[il].q_norm.bytes);
-                args.arg(&self.layers[il].k_norm.bytes);
-                args.arg(k_cache);
-                args.arg(v_cache);
-                args.arg(&start_pos_i32);
-                args.arg(&kv_cap_i32);
-                args.arg(&heads_i32);
-                args.arg(&kv_heads_i32);
-                args.arg(&hd_i32);
-                args.arg(&rot_dim_i32);
-                args.arg(&has_rope_i32);
-                args.arg(&neox_i32);
-                args.arg(&eps);
-                args.arg(&rope_base);
-                unsafe { args.launch(cfg) }.map_err(failure)?;
+                if graph_mode {
+                    let mut args = self
+                        .stream
+                        .launch_builder(&self.functions["w3_qk_norm_rope_cache_decode"]);
+                    args.arg(&mut self.work.q);
+                    args.arg(&self.work.k);
+                    args.arg(&self.work.v);
+                    args.arg(&self.layers[il].q_norm.bytes);
+                    args.arg(&self.layers[il].k_norm.bytes);
+                    args.arg(k_cache);
+                    args.arg(v_cache);
+                    args.arg(&self.work.decode_control);
+                    args.arg(&kv_cap_i32);
+                    args.arg(&heads_i32);
+                    args.arg(&kv_heads_i32);
+                    args.arg(&hd_i32);
+                    args.arg(&rot_dim_i32);
+                    args.arg(&has_rope_i32);
+                    args.arg(&neox_i32);
+                    args.arg(&eps);
+                    args.arg(&rope_base);
+                    unsafe { args.launch(cfg) }.map_err(failure)?;
+                } else {
+                    let mut args =
+                        self.stream
+                            .launch_builder(&self.functions["w3_qk_norm_rope_cache"]);
+                    args.arg(&mut self.work.q);
+                    args.arg(&self.work.k);
+                    args.arg(&self.work.v);
+                    args.arg(&self.layers[il].q_norm.bytes);
+                    args.arg(&self.layers[il].k_norm.bytes);
+                    args.arg(k_cache);
+                    args.arg(v_cache);
+                    args.arg(&start_pos_i32);
+                    args.arg(&kv_cap_i32);
+                    args.arg(&heads_i32);
+                    args.arg(&kv_heads_i32);
+                    args.arg(&hd_i32);
+                    args.arg(&rot_dim_i32);
+                    args.arg(&has_rope_i32);
+                    args.arg(&neox_i32);
+                    args.arg(&eps);
+                    args.arg(&rope_base);
+                    unsafe { args.launch(cfg) }.map_err(failure)?;
+                }
             }
 
             let is_swa = self.params.is_swa[il];
@@ -903,7 +1011,45 @@ impl Wave3Cuda {
             {
                 let k_cache = &self.slots[slot_idx].keys[il];
                 let v_cache = &self.slots[slot_idx].values[il];
-                if count == 1 {
+                if graph_mode {
+                    let max_splits_i32 = ATTN_MAX_SPLITS as i32;
+                    let cfg_s = LaunchConfig {
+                        grid_dim: (heads as u32, ATTN_MAX_SPLITS as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut args_s = self
+                        .stream
+                        .launch_builder(&self.functions["w3_attend_split_decode_graph"]);
+                    args_s.arg(&self.work.q);
+                    args_s.arg(k_cache);
+                    args_s.arg(v_cache);
+                    args_s.arg(&mut self.work.attn_partials);
+                    args_s.arg(&heads_i32);
+                    args_s.arg(&kv_heads_i32);
+                    args_s.arg(&hd_i32);
+                    args_s.arg(&self.work.decode_control);
+                    args_s.arg(&kv_cap_i32);
+                    args_s.arg(&is_swa_i32);
+                    args_s.arg(&swa_win_i32);
+                    args_s.arg(&max_splits_i32);
+                    unsafe { args_s.launch(cfg_s) }.map_err(failure)?;
+
+                    w3_launch!(
+                        self,
+                        "w3_attend_combine_decode_graph",
+                        (heads as u32, 1, 1),
+                        &self.work.attn_partials,
+                        sinks_buf,
+                        &has_sinks,
+                        &mut self.work.attended,
+                        &self.work.decode_control,
+                        &hd_i32,
+                        &is_swa_i32,
+                        &swa_win_i32,
+                        &max_splits_i32
+                    );
+                } else if count == 1 {
                     let active_kv = if is_swa {
                         (start_pos + 1).min(self.params.swa_window)
                     } else {
@@ -1404,11 +1550,108 @@ impl Wave3Cuda {
             .begin(tokens, position, &self.info)?;
         self.slots[slot_idx].sampled_token = None;
 
+        if !copy_logits && tokens.len() == 1 {
+            if self.slots[slot_idx].decode_graph.is_none() {
+                self.stream.synchronize().map_err(failure)?;
+                self.stream
+                    .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                    .map_err(failure)?;
+                let rec = (|| -> Result<()> {
+                    self.forward_chunk(&[0i32], 0, true)?;
+                    let w = self.params.width;
+                    let w_i32 = w as i32;
+                    let eps = self.params.epsilon;
+                    if self.layers[self.params.layers - 1].post_ffw_norm.is_some() {
+                        w3_launch!(
+                            self,
+                            "w3_rms_norm",
+                            (1, 1, 1),
+                            &self.work.x,
+                            &self.output_norm.bytes,
+                            &mut self.work.normed,
+                            &w_i32,
+                            &eps
+                        );
+                    }
+                    let head = self.output.as_ref().unwrap_or(&self.embedding);
+                    w3_project!(self, head, &self.work.normed, &mut self.work.logits, 1);
+                    let logit_scale = self.params.logit_scale;
+                    let softcap = self.params.final_logit_softcap;
+                    let vocab_i32 = self.params.vocab as i32;
+                    if logit_scale != 1.0 || softcap > 0.0 {
+                        w3_launch!(
+                            self,
+                            "w3_scale_softcap",
+                            ((vocab_i32 as u32).div_ceil(256), 1, 1),
+                            &mut self.work.logits,
+                            &vocab_i32,
+                            &logit_scale,
+                            &softcap
+                        );
+                    }
+                    let n_parts = ARGMAX_BLOCKS as i32;
+                    w3_launch!(
+                        self,
+                        "w3_argmax_stage1",
+                        (ARGMAX_BLOCKS as u32, 1, 1),
+                        &self.work.logits,
+                        &vocab_i32,
+                        &mut self.work.argmax_scores,
+                        &mut self.work.argmax_ids
+                    );
+                    w3_launch!(
+                        self,
+                        "w3_argmax_stage2",
+                        (1, 1, 1),
+                        &self.work.argmax_scores,
+                        &self.work.argmax_ids,
+                        &n_parts,
+                        &mut self.work.argmax_out
+                    );
+                    Ok(())
+                })();
+                let captured = self
+                    .stream
+                    .end_capture(sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)
+                    .map_err(failure)?;
+                rec?;
+                self.slots[slot_idx].decode_graph = Some(
+                    captured.ok_or_else(|| failure("Wave3 decode graph capture was empty"))?,
+                );
+            }
+            {
+                let ctrl = self.pinned_control.as_mut_slice().map_err(failure)?;
+                ctrl[0] = tokens[0];
+                ctrl[1] = position as i32;
+            }
+            self.stream
+                .memcpy_htod(&self.pinned_control, &mut self.work.decode_control)
+                .map_err(failure)?;
+            self.slots[slot_idx]
+                .decode_graph
+                .as_ref()
+                .unwrap()
+                .launch()
+                .map_err(failure)?;
+            self.stream
+                .memcpy_dtoh(&self.work.argmax_out, &mut self.pinned_tok)
+                .map_err(failure)?;
+            self.stream.synchronize().map_err(failure)?;
+            let tok = self.pinned_tok.as_slice().map_err(failure)?[0];
+            if tok < 0 || tok as usize >= self.params.vocab {
+                self.slots[slot_idx].state.failed = true;
+                return Err(Error::Backend("nonfinite CUDA logits during argmax".into()));
+            }
+            self.slots[slot_idx].sampled_token = Some(tok);
+            self.slots[slot_idx].state.finish(1);
+            return Ok(());
+        }
+
         let mut offset = 0usize;
         let mut last_count = 0usize;
         while offset < tokens.len() {
             let take = (tokens.len() - offset).min(self.capacity);
-            self.forward_chunk(&tokens[offset..offset + take], position as usize + offset)?;
+            self.forward_chunk(&tokens[offset..offset + take], position as usize + offset, false)?;
             offset += take;
             last_count = take;
         }
@@ -1582,7 +1825,7 @@ impl Backend for Wave3Cuda {
         let mut last_count = 0usize;
         while offset < tokens.len() {
             let take = (tokens.len() - offset).min(self.capacity);
-            self.forward_chunk(&tokens[offset..offset + take], offset)?;
+            self.forward_chunk(&tokens[offset..offset + take], offset, false)?;
             offset += take;
             last_count = take;
         }

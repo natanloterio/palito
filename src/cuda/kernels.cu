@@ -689,12 +689,57 @@ __device__ __forceinline__ void q4k_wide_block(const u8 *p, const float *x, int 
     }
 }
 
+// 16 lanes per 256-value Q4_K block (8 bytes = 16 nibbles/lane via uint2), so one
+// warp covers 2 blocks (512 elements) with 100% active lanes (eliminates 50% idle
+// warp lanes on width == 512 MoE ffn_down_exps projections).
+__device__ __forceinline__ float q4k_half_row_512(const u8 *w, const float *x, u64 offset,
+                                                  int lane) {
+    int blk = lane >> 4;
+    int sub = lane & 15;
+    int pair = sub >> 2;
+    int col8 = (sub & 3) << 3;
+    int first = blk << 8;
+    const u8 *p = w + ((offset + first) >> 8) * 144;
+    unsigned int dd = __ldg((const unsigned int *)p);
+    float d = half_value_bits(dd & 0xffffu), dm = half_value_bits(dd >> 16);
+    const unsigned int *sw = (const unsigned int *)(p + 4);
+    unsigned int s0 = __ldg(sw), s1 = __ldg(sw + 1), s2 = __ldg(sw + 2);
+    uint2 qv = __ldg((const uint2 *)(p + 16 + (pair << 5) + col8));
+    float acc = 0.0f;
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        int group = 2 * pair + half, shift = 8 * (group & 3);
+        unsigned int lo = (s0 >> shift) & 255u, mid = (s1 >> shift) & 255u,
+                     hi = (s2 >> shift) & 255u;
+        int scale = group < 4 ? (int)(lo & 63u) : (int)((hi & 15u) | ((lo >> 6) << 4));
+        int minimum = group < 4 ? (int)(mid & 63u) : (int)((hi >> 4) | ((mid >> 6) << 4));
+        float ds = d * (float)scale, ms = dm * (float)minimum;
+        int nsh = half << 2;
+        const float *xb = x + first + 32 * group + col8;
+        float4 xa = __ldg((const float4 *)xb);
+        float4 xc = __ldg((const float4 *)(xb + 4));
+        acc += (ds * small_uint_float((qv.x >> (0 + nsh)) & 15u) - ms) * xa.x;
+        acc += (ds * small_uint_float((qv.x >> (8 + nsh)) & 15u) - ms) * xa.y;
+        acc += (ds * small_uint_float((qv.x >> (16 + nsh)) & 15u) - ms) * xa.z;
+        acc += (ds * small_uint_float((qv.x >> (24 + nsh)) & 15u) - ms) * xa.w;
+        acc += (ds * small_uint_float((qv.y >> (0 + nsh)) & 15u) - ms) * xc.x;
+        acc += (ds * small_uint_float((qv.y >> (8 + nsh)) & 15u) - ms) * xc.y;
+        acc += (ds * small_uint_float((qv.y >> (16 + nsh)) & 15u) - ms) * xc.z;
+        acc += (ds * small_uint_float((qv.y >> (24 + nsh)) & 15u) - ms) * xc.w;
+    }
+    return warp_sum(acc);
+}
+
 // One warp's share (`part` of `warps`) of a Q4_K row, already warp-reduced.
 __device__ __forceinline__ float q4k_wide_row_part(const u8 *w, const float *x, u64 offset,
                                                    int width, int lane, int part, int warps) {
     if (width == 256) {
         if (part != 0) return 0.0f;
         return warp_sum(packed_lane_span<12>(w, x, offset, 256, lane, 0, 256));
+    }
+    if (width == 512) {
+        if (part != 0) return 0.0f;
+        return q4k_half_row_512(w, x, offset, lane);
     }
     float parts[8] = {};
     for (int first = (part * 4 + (lane >> 3)) * 256; first < width; first += warps * 1024)

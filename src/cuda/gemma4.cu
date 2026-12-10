@@ -1834,44 +1834,67 @@ extern "C" __global__ void g4_router_prep(const float *x, const u8 *router_scale
 extern "C" __global__ void g4_router_topk_softmax(const float *logits, int *selected_ids,
                                                   float *selected_weights, int n_expert,
                                                   int k_used) {
-    if (threadIdx.x != 0) return;
+    int lane = threadIdx.x & 31;
     int t = blockIdx.x;
     const float *row = logits + (u64)t * n_expert;
     int *out_ids = selected_ids + (u64)t * k_used;
     float *out_w = selected_weights + (u64)t * k_used;
 
-    // Select top-K breaking ties toward smaller expert ID (identical to transformer::route).
-    for (int k = 0; k < k_used; ++k) {
-        int best_id = -1;
-        float best_val = -1e38f;
-        for (int e = 0; e < n_expert; ++e) {
-            bool already = false;
-            for (int prev = 0; prev < k; ++prev) {
-                if (out_ids[prev] == e) {
-                    already = true;
-                    break;
-                }
-            }
-            if (already) continue;
-            float v = row[e];
-            if (best_id < 0 || v > best_val) {
-                best_val = v;
-                best_id = e;
-            }
+    const float neg_inf = -__int_as_float(0x7f800000);
+    float vals[16];
+    int n_local = 0;
+    if (n_expert <= 512) {
+        for (int e = lane; e < n_expert; e += 32) {
+            vals[n_local++] = __ldg(row + e);
         }
-        out_ids[k] = best_id;
-        out_w[k] = best_val;
     }
 
-    float max_v = out_w[0];
-    float sum = 0.0f;
+    unsigned int used_mask = 0u;
+    float max_v = neg_inf;
+    float sum_e = 0.0f;
     for (int k = 0; k < k_used; ++k) {
-        float e = expf(out_w[k] - max_v);
-        out_w[k] = e;
-        sum += e;
+        int b_id = -1;
+        float b_val = neg_inf;
+        if (n_expert <= 512) {
+            for (int j = 0; j < n_local; ++j) {
+                if (used_mask & (1u << j)) continue;
+                float v = vals[j];
+                int e = lane + (j << 5);
+                if (b_id < 0 || v > b_val) { b_val = v; b_id = e; }
+            }
+        } else {
+            for (int e = lane; e < n_expert; e += 32) {
+                bool seen = false;
+                for (int prev = 0; prev < k; ++prev) {
+                    if (out_ids[prev] == e) { seen = true; break; }
+                }
+                if (seen) continue;
+                float v = __ldg(row + e);
+                if (b_id < 0 || v > b_val) { b_val = v; b_id = e; }
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float o_val = __shfl_xor_sync(0xffffffffu, b_val, off);
+            int o_id = __shfl_xor_sync(0xffffffffu, b_id, off);
+            if (o_id >= 0 && (b_id < 0 || o_val > b_val || (o_val == b_val && o_id < b_id))) {
+                b_val = o_val;
+                b_id = o_id;
+            }
+        }
+        if (n_expert <= 512 && (b_id & 31) == lane) used_mask |= (1u << (b_id >> 5));
+        if (k == 0) max_v = b_val;
+        float ew = expf(b_val - max_v);
+        sum_e += ew;
+        if (lane == 0) {
+            out_ids[k] = b_id;
+            out_w[k] = ew;
+        }
+        if (n_expert > 512) __syncwarp();
     }
-    float inv_sum = 1.0f / sum;
-    for (int k = 0; k < k_used; ++k) {
+
+    float inv_sum = 1.0f / sum_e;
+    for (int k = lane; k < k_used; k += 32) {
         out_w[k] *= inv_sum;
     }
 }

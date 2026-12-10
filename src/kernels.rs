@@ -1,6 +1,9 @@
 use crate::gguf::{Storage, Tensor, decode, layout};
 use rayon::prelude::*;
 
+#[cfg(target_arch = "x86_64")]
+mod int8_x86;
+
 pub(crate) fn avx2_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -12,6 +15,38 @@ pub(crate) fn avx2_available() -> bool {
     {
         false
     }
+}
+
+pub(crate) fn avx_vnni_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("avxvnni")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn uses_int8_q8k(tensor: &Tensor) -> bool {
+    tensor.int8_kernels
+        && tensor.accelerated
+        && tensor.dims[0].is_multiple_of(256)
+        && matches!(&tensor.storage, Storage::Packed { kind, .. } if int8_x86::is_q8k_kind(*kind))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn uses_int8_q8_32(tensor: &Tensor) -> bool {
+    tensor.int8_kernels
+        && tensor.accelerated
+        && tensor.dims[0].is_multiple_of(32)
+        && matches!(&tensor.storage, Storage::Packed { kind, .. } if int8_x86::is_q8_32_kind(*kind))
 }
 
 #[derive(Clone, Copy)]
@@ -46,6 +81,10 @@ impl SumScratch {
 
 #[inline(always)]
 fn needs_sum_x32(tensor: &Tensor, count: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if uses_int8_q8k(tensor) || uses_int8_q8_32(tensor) {
+        return false;
+    }
     count < 8
         && matches!(
             &tensor.storage,
@@ -55,6 +94,10 @@ fn needs_sum_x32(tensor: &Tensor, count: usize) -> bool {
 
 #[inline(always)]
 fn needs_sum_x16(tensor: &Tensor, count: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if uses_int8_q8k(tensor) || uses_int8_q8_32(tensor) {
+        return false;
+    }
     count < 8 && matches!(&tensor.storage, Storage::Packed { kind: 10, .. } if tensor.accelerated)
 }
 
@@ -2184,6 +2227,300 @@ impl Tensor {
         self.multiply_direct(input, count, output);
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_row_range_q8k(
+        &self,
+        first_row: usize,
+        r_start: usize,
+        r_end: usize,
+        x_q8: &[int8_x86::BlockQ8K],
+        count: usize,
+        out_ptr: SendMutPtr,
+        dst_offset: usize,
+        row_stride: usize,
+        token_stride: usize,
+    ) {
+        let Storage::Packed { kind, bytes } = &self.storage else {
+            unreachable!();
+        };
+        let kind = *kind;
+        let width = self.dims[0];
+        let use_vnni = avx_vnni_available();
+        if count >= 8 {
+            let mut r = r_start;
+            while r < r_end {
+                let valid = (r_end - r).min(8);
+                let dst_base = dst_offset + r * row_stride;
+                unsafe {
+                    if use_vnni {
+                        int8_x86::vnni::eval_panel_int8_q8k(
+                            kind,
+                            bytes,
+                            first_row,
+                            r,
+                            valid,
+                            width,
+                            x_q8,
+                            count,
+                            out_ptr,
+                            dst_base,
+                            row_stride,
+                            token_stride,
+                        );
+                    } else {
+                        int8_x86::avx2_q8::eval_panel_int8_q8k(
+                            kind,
+                            bytes,
+                            first_row,
+                            r,
+                            valid,
+                            width,
+                            x_q8,
+                            count,
+                            out_ptr,
+                            dst_base,
+                            row_stride,
+                            token_stride,
+                        );
+                    }
+                }
+                r += valid;
+            }
+            return;
+        }
+        let (_, size, _) = layout(kind).expect("validated tensor type");
+        let row_bytes = (width / 256) * size;
+        let blocks = width / 256;
+        if count == 1 {
+            let mut r = r_start;
+            while r + 2 <= r_end {
+                let o0 = (first_row + r) * row_bytes;
+                let o1 = o0 + row_bytes;
+                let (v0, v1) = unsafe {
+                    if use_vnni {
+                        int8_x86::vnni::dot_2rows_q8k(
+                            kind,
+                            &bytes[o0..o0 + row_bytes],
+                            &bytes[o1..o1 + row_bytes],
+                            x_q8,
+                            width,
+                        )
+                    } else {
+                        int8_x86::avx2_q8::dot_2rows_q8k(
+                            kind,
+                            &bytes[o0..o0 + row_bytes],
+                            &bytes[o1..o1 + row_bytes],
+                            x_q8,
+                            width,
+                        )
+                    }
+                };
+                unsafe {
+                    out_ptr.write(dst_offset + r * row_stride, v0);
+                    out_ptr.write(dst_offset + (r + 1) * row_stride, v1);
+                }
+                r += 2;
+            }
+            if r < r_end {
+                let o0 = (first_row + r) * row_bytes;
+                let x_ptrs = [x_q8.as_ptr()];
+                let v = unsafe {
+                    if use_vnni {
+                        int8_x86::vnni::dot_row_q8k::<1>(kind, &bytes[o0..o0 + row_bytes], x_ptrs, width)[0]
+                    } else {
+                        int8_x86::avx2_q8::dot_row_q8k::<1>(kind, &bytes[o0..o0 + row_bytes], x_ptrs, width)[0]
+                    }
+                };
+                unsafe { out_ptr.write(dst_offset + r * row_stride, v) };
+            }
+            return;
+        }
+        for r in r_start..r_end {
+            let o0 = (first_row + r) * row_bytes;
+            let row_slice = &bytes[o0..o0 + row_bytes];
+            let mut t = 0usize;
+            while t + 4 <= count {
+                let ptrs = [
+                    unsafe { x_q8.as_ptr().add(t * blocks) },
+                    unsafe { x_q8.as_ptr().add((t + 1) * blocks) },
+                    unsafe { x_q8.as_ptr().add((t + 2) * blocks) },
+                    unsafe { x_q8.as_ptr().add((t + 3) * blocks) },
+                ];
+                let vals = unsafe {
+                    if use_vnni {
+                        int8_x86::vnni::dot_row_q8k::<4>(kind, row_slice, ptrs, width)
+                    } else {
+                        int8_x86::avx2_q8::dot_row_q8k::<4>(kind, row_slice, ptrs, width)
+                    }
+                };
+                for (k, v) in vals.into_iter().enumerate() {
+                    unsafe { out_ptr.write(dst_offset + r * row_stride + (t + k) * token_stride, v) };
+                }
+                t += 4;
+            }
+            while t < count {
+                let ptrs = [unsafe { x_q8.as_ptr().add(t * blocks) }];
+                let v = unsafe {
+                    if use_vnni {
+                        int8_x86::vnni::dot_row_q8k::<1>(kind, row_slice, ptrs, width)[0]
+                    } else {
+                        int8_x86::avx2_q8::dot_row_q8k::<1>(kind, row_slice, ptrs, width)[0]
+                    }
+                };
+                unsafe { out_ptr.write(dst_offset + r * row_stride + t * token_stride, v) };
+                t += 1;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_row_range_q8_32(
+        &self,
+        first_row: usize,
+        r_start: usize,
+        r_end: usize,
+        x_q8: &[int8_x86::BlockQ8_32],
+        count: usize,
+        out_ptr: SendMutPtr,
+        dst_offset: usize,
+        row_stride: usize,
+        token_stride: usize,
+    ) {
+        let Storage::Packed { kind, bytes } = &self.storage else {
+            unreachable!();
+        };
+        let kind = *kind;
+        let width = self.dims[0];
+        let use_vnni = avx_vnni_available();
+        if count >= 8 {
+            let mut r = r_start;
+            while r < r_end {
+                let valid = (r_end - r).min(8);
+                let dst_base = dst_offset + r * row_stride;
+                unsafe {
+                    if use_vnni {
+                        int8_x86::vnni::eval_panel_int8_q8_32(
+                            kind,
+                            bytes,
+                            first_row,
+                            r,
+                            valid,
+                            width,
+                            x_q8,
+                            count,
+                            out_ptr,
+                            dst_base,
+                            row_stride,
+                            token_stride,
+                        );
+                    } else {
+                        int8_x86::avx2_q8::eval_panel_int8_q8_32(
+                            kind,
+                            bytes,
+                            first_row,
+                            r,
+                            valid,
+                            width,
+                            x_q8,
+                            count,
+                            out_ptr,
+                            dst_base,
+                            row_stride,
+                            token_stride,
+                        );
+                    }
+                }
+                r += valid;
+            }
+            return;
+        }
+        let (_, size, _) = layout(kind).expect("validated tensor type");
+        let row_bytes = (width / 32) * size;
+        let blocks = width / 32;
+        if count == 1 {
+            let mut r = r_start;
+            while r + 2 <= r_end {
+                let o0 = (first_row + r) * row_bytes;
+                let o1 = o0 + row_bytes;
+                let (v0, v1) = unsafe {
+                    if use_vnni {
+                        int8_x86::vnni::dot_2rows_q8_32(
+                            kind,
+                            &bytes[o0..o0 + row_bytes],
+                            &bytes[o1..o1 + row_bytes],
+                            x_q8,
+                            width,
+                        )
+                    } else {
+                        int8_x86::avx2_q8::dot_2rows_q8_32(
+                            kind,
+                            &bytes[o0..o0 + row_bytes],
+                            &bytes[o1..o1 + row_bytes],
+                            x_q8,
+                            width,
+                        )
+                    }
+                };
+                unsafe {
+                    out_ptr.write(dst_offset + r * row_stride, v0);
+                    out_ptr.write(dst_offset + (r + 1) * row_stride, v1);
+                }
+                r += 2;
+            }
+            if r < r_end {
+                let o0 = (first_row + r) * row_bytes;
+                let x_ptrs = [x_q8.as_ptr()];
+                let v = unsafe {
+                    if use_vnni {
+                        int8_x86::vnni::dot_row_q8_32::<1>(kind, &bytes[o0..o0 + row_bytes], x_ptrs, width)[0]
+                    } else {
+                        int8_x86::avx2_q8::dot_row_q8_32::<1>(kind, &bytes[o0..o0 + row_bytes], x_ptrs, width)[0]
+                    }
+                };
+                unsafe { out_ptr.write(dst_offset + r * row_stride, v) };
+            }
+            return;
+        }
+        for r in r_start..r_end {
+            let o0 = (first_row + r) * row_bytes;
+            let row_slice = &bytes[o0..o0 + row_bytes];
+            let mut t = 0usize;
+            while t + 4 <= count {
+                let ptrs = [
+                    unsafe { x_q8.as_ptr().add(t * blocks) },
+                    unsafe { x_q8.as_ptr().add((t + 1) * blocks) },
+                    unsafe { x_q8.as_ptr().add((t + 2) * blocks) },
+                    unsafe { x_q8.as_ptr().add((t + 3) * blocks) },
+                ];
+                let vals = unsafe {
+                    if use_vnni {
+                        int8_x86::vnni::dot_row_q8_32::<4>(kind, row_slice, ptrs, width)
+                    } else {
+                        int8_x86::avx2_q8::dot_row_q8_32::<4>(kind, row_slice, ptrs, width)
+                    }
+                };
+                for (k, v) in vals.into_iter().enumerate() {
+                    unsafe { out_ptr.write(dst_offset + r * row_stride + (t + k) * token_stride, v) };
+                }
+                t += 4;
+            }
+            while t < count {
+                let ptrs = [unsafe { x_q8.as_ptr().add(t * blocks) }];
+                let v = unsafe {
+                    if use_vnni {
+                        int8_x86::vnni::dot_row_q8_32::<1>(kind, row_slice, ptrs, width)[0]
+                    } else {
+                        int8_x86::avx2_q8::dot_row_q8_32::<1>(kind, row_slice, ptrs, width)[0]
+                    }
+                };
+                unsafe { out_ptr.write(dst_offset + r * row_stride + t * token_stride, v) };
+                t += 1;
+            }
+        }
+    }
+
     pub(crate) fn multiply_direct(&self, input: &[f32], count: usize, output: &mut [f32]) {
         let width = self.dims[0];
         let rows = self.dims[1];
@@ -2191,6 +2528,34 @@ impl Tensor {
         assert_eq!(input.len(), count * width);
         assert_eq!(output.len(), count * rows);
         if count == 0 || rows == 0 {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if uses_int8_q8k(self) {
+            let q8 = int8_x86::build_q8k(input, count, width);
+            let q8_s = q8.as_slice();
+            let tile = row_tile_size(rows, count);
+            let num_tiles = rows.div_ceil(tile);
+            let out_ptr = SendMutPtr(output.as_mut_ptr());
+            (0..num_tiles).into_par_iter().for_each(|tile_idx| {
+                let r_start = tile_idx * tile;
+                let r_end = (r_start + tile).min(rows);
+                self.eval_row_range_q8k(0, r_start, r_end, q8_s, count, out_ptr, 0, 1, rows);
+            });
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if uses_int8_q8_32(self) {
+            let q8 = int8_x86::build_q8_32(input, count, width);
+            let q8_s = q8.as_slice();
+            let tile = row_tile_size(rows, count);
+            let num_tiles = rows.div_ceil(tile);
+            let out_ptr = SendMutPtr(output.as_mut_ptr());
+            (0..num_tiles).into_par_iter().for_each(|tile_idx| {
+                let r_start = tile_idx * tile;
+                let r_end = (r_start + tile).min(rows);
+                self.eval_row_range_q8_32(0, r_start, r_end, q8_s, count, out_ptr, 0, 1, rows);
+            });
             return;
         }
         let sx32 = if needs_sum_x32(self, count) {
@@ -2236,6 +2601,20 @@ impl Tensor {
         if count == 0 {
             return;
         }
+        #[cfg(target_arch = "x86_64")]
+        let q8k = if uses_int8_q8k(a) || uses_int8_q8k(b) {
+            int8_x86::build_q8k(input, count, width)
+        } else {
+            int8_x86::Q8KScratch::None
+        };
+        #[cfg(target_arch = "x86_64")]
+        let q8_32 = if uses_int8_q8_32(a) || uses_int8_q8_32(b) {
+            int8_x86::build_q8_32(input, count, width)
+        } else {
+            int8_x86::Q8_32Scratch::None
+        };
+        #[cfg(target_arch = "x86_64")]
+        let (q8k_s, q8_32_s) = (q8k.as_slice(), q8_32.as_slice());
         let sx32 = if needs_sum_x32(a, count) || needs_sum_x32(b, count) {
             build_sum_x32(input, count, width)
         } else {
@@ -2257,6 +2636,14 @@ impl Tensor {
             if idx < tiles_a {
                 let r_start = idx * tile;
                 let r_end = (r_start + tile).min(rows_a);
+                #[cfg(target_arch = "x86_64")]
+                if uses_int8_q8k(a) {
+                    a.eval_row_range_q8k(0, r_start, r_end, q8k_s, count, ptr_a, 0, 1, rows_a);
+                    return;
+                } else if uses_int8_q8_32(a) {
+                    a.eval_row_range_q8_32(0, r_start, r_end, q8_32_s, count, ptr_a, 0, 1, rows_a);
+                    return;
+                }
                 a.eval_row_range(
                     0, r_start, r_end, input, count, sx32_s, sx16_s, ptr_a, 0, 1, rows_a,
                 );
@@ -2264,6 +2651,14 @@ impl Tensor {
                 let idx_b = idx - tiles_a;
                 let r_start = idx_b * tile;
                 let r_end = (r_start + tile).min(rows_b);
+                #[cfg(target_arch = "x86_64")]
+                if uses_int8_q8k(b) {
+                    b.eval_row_range_q8k(0, r_start, r_end, q8k_s, count, ptr_b, 0, 1, rows_b);
+                    return;
+                } else if uses_int8_q8_32(b) {
+                    b.eval_row_range_q8_32(0, r_start, r_end, q8_32_s, count, ptr_b, 0, 1, rows_b);
+                    return;
+                }
                 b.eval_row_range(
                     0, r_start, r_end, input, count, sx32_s, sx16_s, ptr_b, 0, 1, rows_b,
                 );
@@ -2296,6 +2691,20 @@ impl Tensor {
         if count == 0 {
             return;
         }
+        #[cfg(target_arch = "x86_64")]
+        let q8k = if uses_int8_q8k(q) || uses_int8_q8k(k) || uses_int8_q8k(v) {
+            int8_x86::build_q8k(input, count, width)
+        } else {
+            int8_x86::Q8KScratch::None
+        };
+        #[cfg(target_arch = "x86_64")]
+        let q8_32 = if uses_int8_q8_32(q) || uses_int8_q8_32(k) || uses_int8_q8_32(v) {
+            int8_x86::build_q8_32(input, count, width)
+        } else {
+            int8_x86::Q8_32Scratch::None
+        };
+        #[cfg(target_arch = "x86_64")]
+        let (q8k_s, q8_32_s) = (q8k.as_slice(), q8_32.as_slice());
         let sx32 = if needs_sum_x32(q, count) || needs_sum_x32(k, count) || needs_sum_x32(v, count)
         {
             build_sum_x32(input, count, width)
@@ -2323,6 +2732,16 @@ impl Tensor {
                 if idx < tiles_q {
                     let r_start = idx * tile;
                     let r_end = (r_start + tile).min(rows_q);
+                    #[cfg(target_arch = "x86_64")]
+                    if uses_int8_q8k(q) {
+                        q.eval_row_range_q8k(0, r_start, r_end, q8k_s, count, ptr_q, 0, 1, rows_q);
+                        return;
+                    } else if uses_int8_q8_32(q) {
+                        q.eval_row_range_q8_32(
+                            0, r_start, r_end, q8_32_s, count, ptr_q, 0, 1, rows_q,
+                        );
+                        return;
+                    }
                     q.eval_row_range(
                         0, r_start, r_end, input, count, sx32_s, sx16_s, ptr_q, 0, 1, rows_q,
                     );
@@ -2330,6 +2749,16 @@ impl Tensor {
                     let idx_k = idx - tiles_q;
                     let r_start = idx_k * tile;
                     let r_end = (r_start + tile).min(rows_k);
+                    #[cfg(target_arch = "x86_64")]
+                    if uses_int8_q8k(k) {
+                        k.eval_row_range_q8k(0, r_start, r_end, q8k_s, count, ptr_k, 0, 1, rows_k);
+                        return;
+                    } else if uses_int8_q8_32(k) {
+                        k.eval_row_range_q8_32(
+                            0, r_start, r_end, q8_32_s, count, ptr_k, 0, 1, rows_k,
+                        );
+                        return;
+                    }
                     k.eval_row_range(
                         0, r_start, r_end, input, count, sx32_s, sx16_s, ptr_k, 0, 1, rows_k,
                     );
@@ -2337,6 +2766,16 @@ impl Tensor {
                     let idx_v = idx - tiles_q - tiles_k;
                     let r_start = idx_v * tile;
                     let r_end = (r_start + tile).min(rows_v);
+                    #[cfg(target_arch = "x86_64")]
+                    if uses_int8_q8k(v) {
+                        v.eval_row_range_q8k(0, r_start, r_end, q8k_s, count, ptr_v, 0, 1, rows_v);
+                        return;
+                    } else if uses_int8_q8_32(v) {
+                        v.eval_row_range_q8_32(
+                            0, r_start, r_end, q8_32_s, count, ptr_v, 0, 1, rows_v,
+                        );
+                        return;
+                    }
                     v.eval_row_range(
                         0, r_start, r_end, input, count, sx32_s, sx16_s, ptr_v, 0, 1, rows_v,
                     );
@@ -2575,6 +3014,7 @@ mod tests {
                     dims: vec![width, rows],
                     storage: Storage::Packed { kind, bytes },
                     accelerated: avx2_available(),
+                    int8_kernels: false,
                     block_elements: block,
                 };
                 let mut values = vec![0.0; width * rows];
@@ -2585,6 +3025,7 @@ mod tests {
                     dims: vec![width, rows],
                     storage: Storage::F32(values),
                     accelerated: false,
+                    int8_kernels: false,
                     block_elements: block,
                 };
                 assert!(packed.allocated_bytes() < expanded.allocated_bytes());
@@ -2618,6 +3059,25 @@ mod tests {
                         assert!(
                             max_err <= 1e-4,
                             "SIMD error {max_err} > 1e-4 for kind={kind}, rows={rows}, count={count}"
+                        );
+
+                        // AVX-VNNI / AVX2 int8 quantized-activation path matches F32 reference with cosine >= 0.999.
+                        packed.int8_kernels = true;
+                        let mut int8_out = vec![0.0; count * rows];
+                        packed.multiply(&input, count, &mut int8_out, &mut scratch);
+                        packed.int8_kernels = false;
+                        let mut dot = 0.0f64;
+                        let mut na = 0.0f64;
+                        let mut nb = 0.0f64;
+                        for (&a, &b) in int8_out.iter().zip(&ref_out) {
+                            dot += (a as f64) * (b as f64);
+                            na += (a as f64) * (a as f64);
+                            nb += (b as f64) * (b as f64);
+                        }
+                        let cos = if na > 0.0 && nb > 0.0 { dot / (na.sqrt() * nb.sqrt()) } else { 1.0 };
+                        assert!(
+                            cos >= 0.999,
+                            "int8_x86 cosine {cos} < 0.999 for kind={kind}, rows={rows}, count={count}"
                         );
 
                         // Multi-token register blocking (< 8) matches single-token evaluation bit-for-bit,

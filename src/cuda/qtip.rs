@@ -714,6 +714,7 @@ mod tests {
             dims: vec![cols, rows],
             storage: crate::gguf::Storage::Packed { kind, bytes },
             accelerated: true,
+            int8_kernels: false,
             block_elements: 256,
         };
         DeviceTensor::upload(tensor, stream).unwrap()

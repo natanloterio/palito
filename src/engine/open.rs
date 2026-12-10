@@ -11,8 +11,12 @@ use crate::{
 use crate::slots::{PROMPT_TURN_TOKENS, slot_context};
 use std::path::Path;
 
-pub(super) const CPU_BATCH_TOKENS: u32 = 128;
-pub(super) const CPU_PREFILL_CHUNK: u32 = 64;
+pub(super) const CPU_BATCH_TOKENS: u32 = 512;
+pub(super) const CPU_PREFILL_CHUNK: u32 = 512;
+#[allow(dead_code)]
+const PORTABLE_BATCH_TOKENS: u32 = 128;
+#[allow(dead_code)]
+const PORTABLE_PREFILL_CHUNK: u32 = 64;
 
 pub(super) struct Opened<B: Backend + ?Sized = dyn Backend> {
     pub backend: Box<B>,
@@ -102,7 +106,14 @@ fn open_cpu(path: &Path, options: &EngineOptions, trained: u32) -> Result<Opened
         threads: options.threads,
     };
     let backend: Box<dyn Backend> = if crate::cpu::has_fast_path(path)? {
-        Box::new(CpuBackend::open_with_options(path, &config, CpuOptions::default())?)
+        Box::new(CpuBackend::open_with_options(
+            path,
+            &config,
+            CpuOptions {
+                int8_kernels: true,
+                ..CpuOptions::default()
+            },
+        )?)
     } else {
         Box::new(crate::reference::ReferenceBackend::open(path, &config)?)
     };
@@ -281,12 +292,12 @@ fn cuda_config(
     let batch = options.batch_tokens.unwrap_or(if fast {
         FAST_PREFILL_TOKENS.min(context)
     } else {
-        CPU_BATCH_TOKENS.min(context)
+        PORTABLE_BATCH_TOKENS.min(context)
     });
     let chunk = options.prefill_chunk.unwrap_or(if fast {
         FAST_PREFILL_TOKENS.min(batch)
     } else {
-        CPU_PREFILL_CHUNK.min(batch)
+        PORTABLE_PREFILL_CHUNK.min(batch)
     });
     // Slots evaluate prompts in turns, so a larger batch would only cost memory.
     let limit = if slots > 1 { PROMPT_TURN_TOKENS } else { u32::MAX };
@@ -338,8 +349,8 @@ fn open_vulkan(_: &Path, _: &EngineOptions, _: u32) -> Result<Opened> {
 fn open_vulkan(path: &Path, options: &EngineOptions, trained: u32) -> Result<Opened> {
     const CONTEXT_MAX: u32 = 65535;
     let context = options.context_tokens.unwrap_or(trained.min(CONTEXT_MAX));
-    let batch = options.batch_tokens.unwrap_or(CPU_BATCH_TOKENS).min(context);
-    let chunk = options.prefill_chunk.unwrap_or(CPU_PREFILL_CHUNK).min(batch);
+    let batch = options.batch_tokens.unwrap_or(PORTABLE_BATCH_TOKENS).min(context);
+    let chunk = options.prefill_chunk.unwrap_or(PORTABLE_PREFILL_CHUNK).min(batch);
     let config = Config {
         context_tokens: context,
         batch_tokens: batch,
@@ -370,8 +381,8 @@ fn open_metal(_: &Path, _: &EngineOptions, _: u32) -> Result<Opened> {
 fn open_metal(path: &Path, options: &EngineOptions, trained: u32) -> Result<Opened> {
     const CONTEXT_MAX: u32 = 65535;
     let context = options.context_tokens.unwrap_or(trained.min(CONTEXT_MAX));
-    let batch = options.batch_tokens.unwrap_or(CPU_BATCH_TOKENS).min(context);
-    let chunk = options.prefill_chunk.unwrap_or(CPU_PREFILL_CHUNK).min(batch);
+    let batch = options.batch_tokens.unwrap_or(PORTABLE_BATCH_TOKENS).min(context);
+    let chunk = options.prefill_chunk.unwrap_or(PORTABLE_PREFILL_CHUNK).min(batch);
     let config = Config {
         context_tokens: context,
         batch_tokens: batch,

@@ -22,6 +22,7 @@ pub(crate) struct Tensor {
     pub dims: Vec<usize>,
     pub storage: Storage,
     pub accelerated: bool,
+    pub int8_kernels: bool,
     pub block_elements: usize,
 }
 
@@ -46,6 +47,7 @@ impl Tensor {
             dims: dims.to_vec(),
             storage: Storage::F32(vec![0.0f32; 1]),
             accelerated: false,
+            int8_kernels: false,
             block_elements: 1,
         }
     }
@@ -67,6 +69,7 @@ impl Tensor {
             dims: vec![total - count],
             storage: Storage::F32(tail),
             accelerated: self.accelerated,
+            int8_kernels: self.int8_kernels,
             block_elements: self.block_elements,
         };
         Ok((self, right))
@@ -119,6 +122,7 @@ impl Tensor {
             dims: vec![self.dims[0], total - rows],
             storage: tail,
             accelerated: self.accelerated,
+            int8_kernels: self.int8_kernels,
             block_elements: self.block_elements,
         };
         self.dims[1] = rows;
@@ -1012,6 +1016,7 @@ impl Gguf {
                     dims,
                     storage,
                     accelerated: crate::kernels::avx2_available(),
+                    int8_kernels: false,
                     block_elements: if kind == 0 { elements } else { block },
                 },
             );
@@ -1154,6 +1159,7 @@ impl Gguf {
                     dims,
                     storage,
                     accelerated: crate::kernels::avx2_available(),
+                    int8_kernels: false,
                     block_elements: if kind == 0 { elements } else { block },
                 },
             );
@@ -1341,6 +1347,7 @@ mod tests {
                 bytes: [1, 2, 3].into_iter().flat_map(|b| [b; 144]).collect(),
             },
             accelerated: true,
+            int8_kernels: false,
             block_elements: 256,
         };
         let (first, tail) = tensor.split_rows(1).unwrap();

@@ -11,8 +11,9 @@
 
 use crate::cuda::{
     Backend, CompileOptions, CudaContext, CudaFunction, CudaMatmul, CudaOptions, CudaSlice,
-    CudaStream, DeviceTensor, HashMap, LaunchConfig, PushKernelArg, cache, failure, matvec_grid,
-    result as cuda_result, sys,
+    CudaStream, DeviceTensor, HashMap, KvCacheType, LaunchConfig, PushKernelArg, cache, failure,
+    kv::{KvBuffer, KvFormat},
+    matvec_grid, result as cuda_result, sys,
 };
 use crate::reference::state::{State, greedy};
 use crate::reference::wave3::{Wave3, Wave3Ffn, Wave3MoeExperts, Wave3Params, Wave3Qkv};
@@ -79,8 +80,8 @@ struct DeviceLayer {
 }
 
 struct SlotKvCache {
-    keys: Vec<CudaSlice<f32>>,
-    values: Vec<CudaSlice<f32>>,
+    keys: Vec<KvBuffer>,
+    values: Vec<KvBuffer>,
     logits: Vec<f32>,
     sampled_token: Option<i32>,
     state: State,
@@ -126,6 +127,7 @@ pub(in crate::cuda) struct Wave3Cuda {
     eog: Vec<i32>,
     params: Wave3Params,
     matmul: CudaMatmul,
+    kv_caps: Vec<usize>,
     embedding: DeviceTensor,
     output_norm: DeviceTensor,
     output: Option<DeviceTensor>,
@@ -346,8 +348,49 @@ impl Wave3Cuda {
             (floats * 4 + cap * 8 + 4096) as u64
         };
 
+        let layer_kv_caps = |ctx: usize, cap: usize| -> Vec<usize> {
+            (0..p.layers)
+                .map(|il| {
+                    if p.is_swa[il] && p.swa_window > 0 {
+                        ctx.min(p.swa_window + cap).max(1)
+                    } else {
+                        ctx.max(1)
+                    }
+                })
+                .collect()
+        };
+        let slot_kv_bytes_for = |ctx: usize, cap: usize, fmt: KvFormat| -> u64 {
+            layer_kv_caps(ctx, cap)
+                .into_iter()
+                .map(|c| {
+                    2 * fmt
+                        .bytes_for_elements((c * kv_w) as u64)
+                        .expect("aligned Wave3 KV elements")
+                })
+                .sum()
+        };
+
+        let can_block_kv = p.head_dim > 0 && p.head_dim.is_multiple_of(32);
+        let block_kv_dim = if can_block_kv { p.head_dim } else { 16 };
+        let mut kv_format = options.kv_cache.resolve(options.matmul, block_kv_dim);
+
         let mut work_bytes_gpu = calc_work_bytes(capacity);
-        let mut slot_kv_bytes = (p.layers * 2 * context * kv_w * 4) as u64;
+        let mut slot_kv_bytes = slot_kv_bytes_for(context, capacity, kv_format);
+
+        if options.kv_cache == KvCacheType::Auto
+            && kv_format == KvFormat::F16
+            && can_block_kv
+            && weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes > budget
+        {
+            let q8_kv = slot_kv_bytes_for(context, capacity, KvFormat::Q8);
+            if weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * q8_kv <= budget {
+                kv_format = KvFormat::Q8;
+                slot_kv_bytes = q8_kv;
+            } else {
+                kv_format = KvFormat::Q4;
+                slot_kv_bytes = slot_kv_bytes_for(context, capacity, KvFormat::Q4);
+            }
+        }
 
         if weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes > budget {
             // Shrink prefill workspace chunk first before shrinking context.
@@ -357,6 +400,7 @@ impl Wave3Cuda {
             {
                 capacity = (capacity / 2).max(32);
                 work_bytes_gpu = calc_work_bytes(capacity);
+                slot_kv_bytes = slot_kv_bytes_for(context, capacity, kv_format);
             }
             if options.fit_context {
                 while context > 256
@@ -364,7 +408,7 @@ impl Wave3Cuda {
                         > budget
                 {
                     context = (context / 2).max(256);
-                    slot_kv_bytes = (p.layers * 2 * context * kv_w * 4) as u64;
+                    slot_kv_bytes = slot_kv_bytes_for(context, capacity, kv_format);
                 }
             }
             if weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes > budget {
@@ -376,6 +420,7 @@ impl Wave3Cuda {
                 )));
             }
         }
+        let kv_caps = layer_kv_caps(context, capacity);
 
         model.info.context_tokens = context as u32;
         model.info.batch_tokens = model.info.batch_tokens.min(context as u32);
@@ -385,16 +430,21 @@ impl Wave3Cuda {
             cuda.name().map_err(failure)?
         );
 
+        let kv_define = match kv_format {
+            KvFormat::F32 => "",
+            KvFormat::F16 => "#define CUDA_KV_F16 1\n",
+            KvFormat::Q8 => "#define CUDA_KV_Q8 1\n",
+            KvFormat::Q4 => "#define CUDA_KV_Q4 1\n",
+        };
+        let cu_src = format!(
+            "{kv_define}#define CUDA_PACKED_DECODE\n#define CUDA_NATIVE_HALF 1\n{}\n{}\n{}",
+            include_str!("kernels.cu"),
+            include_str!("prefill.cu"),
+            include_str!("wave3.cu")
+        );
         let ptx = cache::compile(
             options.kernel_cache_dir.as_deref(),
-            concat!(
-                "#define CUDA_PACKED_DECODE\n#define CUDA_NATIVE_HALF 1\n",
-                include_str!("kernels.cu"),
-                "\n",
-                include_str!("prefill.cu"),
-                "\n",
-                include_str!("wave3.cu")
-            ),
+            &cu_src,
             CompileOptions {
                 fmad: Some(false),
                 options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
@@ -433,7 +483,19 @@ impl Wave3Cuda {
             "w3_argmax_stage1",
             "w3_argmax_stage2",
         ] {
-            functions.insert(name, module.load_function(name).map_err(failure)?);
+            let entry = match (name, kv_format) {
+                ("w3_qk_norm_rope_cache", KvFormat::F16) => "w3_qk_norm_rope_cache_f16",
+                ("w3_qk_norm_rope_cache", KvFormat::Q8) => "w3_qk_norm_rope_cache_q8",
+                ("w3_qk_norm_rope_cache", KvFormat::Q4) => "w3_qk_norm_rope_cache_q4",
+                ("w3_attend_batch", KvFormat::F16) => "w3_attend_batch_f16",
+                ("w3_attend_batch", KvFormat::Q8) => "w3_attend_batch_q8",
+                ("w3_attend_batch", KvFormat::Q4) => "w3_attend_batch_q4",
+                ("w3_attend_split_decode", KvFormat::F16) => "w3_attend_split_decode_f16",
+                ("w3_attend_split_decode", KvFormat::Q8) => "w3_attend_split_decode_q8",
+                ("w3_attend_split_decode", KvFormat::Q4) => "w3_attend_split_decode_q4",
+                _ => name,
+            };
+            functions.insert(name, module.load_function(entry).map_err(failure)?);
         }
 
         let stream = cuda.default_stream();
@@ -514,9 +576,9 @@ impl Wave3Cuda {
         for _ in 0..options.slots {
             let mut keys = Vec::with_capacity(p.layers);
             let mut values = Vec::with_capacity(p.layers);
-            for _ in 0..p.layers {
-                keys.push(alloc_f32(context * kv_w)?);
-                values.push(alloc_f32(context * kv_w)?);
+            for &cap_il in &kv_caps {
+                keys.push(KvBuffer::zeros(&stream, cap_il * kv_w, kv_format)?);
+                values.push(KvBuffer::zeros(&stream, cap_il * kv_w, kv_format)?);
             }
             slots.push(SlotKvCache {
                 keys,
@@ -609,6 +671,7 @@ impl Wave3Cuda {
             eog: model.eog,
             params: model.params,
             matmul: options.matmul,
+            kv_caps,
             embedding,
             output_norm,
             output,
@@ -795,6 +858,7 @@ impl Wave3Cuda {
             }
 
             let start_pos_i32 = start_pos as i32;
+            let kv_cap_i32 = self.kv_caps[il] as i32;
             let has_rope_i32 = i32::from(self.params.has_rope[il]);
             let rope_base = self.params.rope_base_for_layer(il);
             {
@@ -817,6 +881,7 @@ impl Wave3Cuda {
                 args.arg(k_cache);
                 args.arg(v_cache);
                 args.arg(&start_pos_i32);
+                args.arg(&kv_cap_i32);
                 args.arg(&heads_i32);
                 args.arg(&kv_heads_i32);
                 args.arg(&hd_i32);
@@ -863,6 +928,7 @@ impl Wave3Cuda {
                         args_s.arg(&kv_heads_i32);
                         args_s.arg(&hd_i32);
                         args_s.arg(&start_pos_i32);
+                        args_s.arg(&kv_cap_i32);
                         args_s.arg(&is_swa_i32);
                         args_s.arg(&swa_win_i32);
                         args_s.arg(&num_splits_i32);
@@ -897,6 +963,7 @@ impl Wave3Cuda {
                         args_b.arg(&kv_heads_i32);
                         args_b.arg(&hd_i32);
                         args_b.arg(&start_pos_i32);
+                        args_b.arg(&kv_cap_i32);
                         args_b.arg(&is_swa_i32);
                         args_b.arg(&swa_win_i32);
                         unsafe { args_b.launch(cfg_b) }.map_err(failure)?;
@@ -919,6 +986,7 @@ impl Wave3Cuda {
                     args_b.arg(&kv_heads_i32);
                     args_b.arg(&hd_i32);
                     args_b.arg(&start_pos_i32);
+                    args_b.arg(&kv_cap_i32);
                     args_b.arg(&is_swa_i32);
                     args_b.arg(&swa_win_i32);
                     unsafe { args_b.launch(cfg_b) }.map_err(failure)?;

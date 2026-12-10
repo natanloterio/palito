@@ -946,6 +946,62 @@ fn synthetic_muse_glimmer_swa_nope_postnorm1e8_softcap_and_slots_parity() {
     let s0_after = slot_gpu.logits().unwrap().to_vec();
     assert_ne!(s0_logits, s0_after);
 
+    // Verify O(W) SWA ring wraparound (42 positions > 2x ring_cap=19) + F16/Q8_0/Q4_0 quantized KV!
+    let wrap_cfg = Config {
+        context_tokens: 64,
+        batch_tokens: 16,
+        prefill_chunk: 16,
+        threads: 2,
+    };
+    let wrap_prompt: Vec<i32> = (0..38).map(|i| 10 + (i % 60)).collect();
+    let mut cpu = ReferenceBackend::open(&path, &wrap_cfg).unwrap();
+    cpu.evaluate(&wrap_prompt[..16], 0).unwrap();
+    cpu.evaluate(&wrap_prompt[16..32], 16).unwrap();
+    cpu.evaluate(&wrap_prompt[32..], 32).unwrap();
+    let cpu_wrap_logits = cpu.logits().unwrap().to_vec();
+
+    let f32_kv_bytes = open_backend(
+        &path,
+        &wrap_cfg,
+        CudaOptions {
+            matmul: CudaMatmul::F32,
+            kv_cache: KvCacheType::F32,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .memory_usage()
+    .unwrap()
+    .kv_allocated_bytes;
+
+    for (kv_ty, max_ratio, min_cos) in [
+        (KvCacheType::F16, 0.51f64, 0.99999f64),
+        (KvCacheType::Q8_0, 0.29f64, 0.999f64),
+        (KvCacheType::Q4_0, 0.16f64, 0.95f64),
+    ] {
+        let mut q_be = open_backend(
+            &path,
+            &wrap_cfg,
+            CudaOptions {
+                matmul: CudaMatmul::Int8Fast,
+                kv_cache: kv_ty,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let q_kv = q_be.memory_usage().unwrap().kv_allocated_bytes;
+        assert!(
+            (q_kv as f64) / (f32_kv_bytes as f64) <= max_ratio,
+            "{kv_ty:?} KV ratio {:.3} > {max_ratio} ({q_kv} vs {f32_kv_bytes})",
+            (q_kv as f64) / (f32_kv_bytes as f64)
+        );
+        q_be.evaluate(&wrap_prompt[..16], 0).unwrap();
+        q_be.evaluate(&wrap_prompt[16..32], 16).unwrap();
+        q_be.evaluate(&wrap_prompt[32..], 32).unwrap();
+        let (_, cos, _, _) = vector_metrics(&cpu_wrap_logits, q_be.logits().unwrap());
+        assert!(cos >= min_cos, "{kv_ty:?} wave3 wrap cosine {cos} < {min_cos}");
+    }
+
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 

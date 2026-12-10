@@ -4,7 +4,7 @@ use palito::{
     Config, GenerationMode,
     backend::Backend,
     chat::{ChatTemplate, Message},
-    cuda::{CudaMatmul, CudaOptions, KvCacheType, open_backend},
+    cuda::{CudaMatmul, CudaOptions, KvCacheType, open_backend, open_slot_backend},
     reference::ReferenceBackend,
     tokenizer::Tokenizer,
 };
@@ -1658,5 +1658,368 @@ fn measure_wave2_validation_metrics() {
         "WAVE2_METRICS_JSON={}",
         serde_json::to_string_pretty(&serde_json::json!([emb_json, lfm_json, g4_json])).unwrap()
     );
+}
+
+fn det_q4_k(seed: u64, elements: usize, scale: f32) -> Vec<u8> {
+    assert!(elements.is_multiple_of(256));
+    let mut s = seed ^ 0x444b_1234_5678_9abc;
+    let blocks = elements / 256;
+    let mut out = Vec::with_capacity(blocks * 144);
+    let d_bits = half_bits(scale / 64.0).to_le_bytes();
+    let dm_bits = half_bits(scale * 7.5 / 64.0).to_le_bytes();
+    for _ in 0..blocks {
+        out.extend_from_slice(&d_bits);
+        out.extend_from_slice(&dm_bits);
+        for _ in 0..12 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let sc = (((s >> 56) as u8) & 0x07).max(1);
+            out.push(sc | (sc << 4));
+        }
+        for _ in 0..128 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            out.push((s >> 56) as u8);
+        }
+    }
+    out
+}
+
+fn det_q6_k(seed: u64, elements: usize, scale: f32) -> Vec<u8> {
+    assert!(elements.is_multiple_of(256));
+    let mut s = seed ^ 0x664b_fedc_ba98_7654;
+    let blocks = elements / 256;
+    let mut out = Vec::with_capacity(blocks * 210);
+    let d_bits = half_bits(scale / 128.0).to_le_bytes();
+    for _ in 0..blocks {
+        for _ in 0..192 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            out.push((s >> 56) as u8);
+        }
+        for _ in 0..16 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let sc = (((s >> 56) as i32) % 15 - 7) as i8;
+            out.push((if sc == 0 { 1 } else { sc }) as u8);
+        }
+        out.extend_from_slice(&d_bits);
+    }
+    out
+}
+
+#[test]
+fn synthetic_gemma4_cudagraph_lazy_ple_bf16_q6k_q4k_and_multislot_parity() {
+    // Exercises all 5 exp-021 optimizations simultaneously at width=256 (block-aligned):
+    // 1. Off-GPU lazy `pread` `per_layer_token_embd.weight` (`Q6_K`, excluded from GPU weight VRAM!)
+    // 2. Vectorized `bf16_wide_row_part` + `g4_matvec_bf16_multi16` (`per_layer_model_proj` BF16)
+    // 3. Vectorized `matvec_q6k_multi16` + `g4_matvec_q4k_multi16` across >16-token prefill
+    // 4. Fused `g4_matvec_qkv_rows`, `g4_matvec_geglu_rows`, `g4_matvec_ple_geglu`, `g4_post_norm_add_scale_norm`
+    // 5. Position-dynamic per-slot `CudaGraph` capture + replay across 20 decode steps (crossing
+    //    both `sliding_window=6` and the 16-key `active_splits` 1->2 boundary) + 2-slot `SlotBackend`!
+    let (tokens, types, merges, vocab) = gemma4_vocab_kvs(51);
+    let width = 256usize;
+    let layers = 4usize;
+    let d_ple = 256usize;
+    let ple_total = layers * d_ple; // 1024 (% 256 == 0)
+
+    let kvs = vec![
+        ("general.architecture", KvVal::Str("gemma4".into())),
+        ("gemma4.context_length", KvVal::U32(128)),
+        ("gemma4.embedding_length", KvVal::U32(width as u32)),
+        ("gemma4.embedding_length_per_layer_input", KvVal::U32(d_ple as u32)),
+        ("gemma4.block_count", KvVal::U32(layers as u32)),
+        ("gemma4.feed_forward_length", KvVal::U32Arr(vec![512, 512, 768, 768])),
+        ("gemma4.attention.head_count", KvVal::U32(4)),
+        ("gemma4.attention.head_count_kv", KvVal::U32Arr(vec![2, 1, 2, 1])),
+        ("gemma4.attention.key_length", KvVal::U32(128)),
+        ("gemma4.attention.value_length", KvVal::U32(128)),
+        ("gemma4.attention.key_length_swa", KvVal::U32(64)),
+        ("gemma4.attention.value_length_swa", KvVal::U32(64)),
+        ("gemma4.attention.sliding_window", KvVal::U32(6)),
+        (
+            "gemma4.attention.sliding_window_pattern",
+            KvVal::BoolArr(vec![true, false, true, false]),
+        ),
+        ("gemma4.attention.shared_kv_layers", KvVal::U32(2)),
+        ("gemma4.attention.layer_norm_rms_epsilon", KvVal::F32(1e-6)),
+        ("gemma4.rope.dimension_count", KvVal::U32(128)),
+        ("gemma4.rope.dimension_count_swa", KvVal::U32(64)),
+        ("gemma4.rope.freq_base", KvVal::F32(1_000_000.0)),
+        ("gemma4.rope.freq_base_swa", KvVal::F32(10_000.0)),
+        ("gemma4.final_logit_softcapping", KvVal::F32(30.0)),
+        ("tokenizer.ggml.model", KvVal::Str("gemma4".into())),
+        ("tokenizer.ggml.tokens", KvVal::StrArr(tokens)),
+        ("tokenizer.ggml.token_type", KvVal::I32Arr(types)),
+        ("tokenizer.ggml.merges", KvVal::StrArr(merges)),
+        ("tokenizer.ggml.add_bos_token", KvVal::Bool(true)),
+        ("tokenizer.ggml.bos_token_id", KvVal::U32(258)),
+        ("tokenizer.ggml.eos_token_id", KvVal::U32(257)),
+    ];
+
+    let ple_tok_bytes = det_q6_k(903, ple_total * vocab, 0.15);
+    let ple_tok_len = ple_tok_bytes.len() as u64;
+
+    let mut tensors = vec![
+        TensorDef {
+            name: "token_embd.weight".into(),
+            dims: vec![width as u64, vocab as u64],
+            kind: 14,
+            bytes: det_q6_k(901, width * vocab, 0.2),
+        },
+        TensorDef {
+            name: "output_norm.weight".into(),
+            dims: vec![width as u64],
+            kind: 0,
+            bytes: det_pos_f32(902, width, 0.8, 0.4),
+        },
+        TensorDef {
+            name: "per_layer_token_embd.weight".into(),
+            dims: vec![ple_total as u64, vocab as u64],
+            kind: 14,
+            bytes: ple_tok_bytes,
+        },
+        TensorDef {
+            name: "per_layer_model_proj.weight".into(),
+            dims: vec![width as u64, ple_total as u64],
+            kind: 30, // BF16 with width=256 -> hits bf16_wide_row_part & g4_matvec_bf16_multi16!
+            bytes: det_bf16(904, width * ple_total, 0.12),
+        },
+        TensorDef {
+            name: "per_layer_proj_norm.weight".into(),
+            dims: vec![d_ple as u64],
+            kind: 0,
+            bytes: det_pos_f32(905, d_ple, 0.9, 0.2),
+        },
+    ];
+
+    let is_swa = [true, false, true, false];
+    let kv_heads = [2usize, 1, 2, 1];
+    let ffn_lens = [512usize, 512, 768, 768];
+    for il in 0..layers {
+        let hd = if is_swa[il] { 64 } else { 128 };
+        let qw = 4 * hd; // 256 or 512
+        let kvw = kv_heads[il] * hd; // 128
+        let n_ff = ffn_lens[il];
+        let s = (il as u64 + 1) * 1100;
+
+        tensors.extend([
+            TensorDef {
+                name: format!("blk.{il}.attn_norm.weight"),
+                dims: vec![width as u64],
+                kind: 0,
+                bytes: det_pos_f32(s + 1, width, 0.8, 0.3),
+            },
+            TensorDef {
+                name: format!("blk.{il}.attn_q.weight"),
+                dims: vec![width as u64, qw as u64],
+                kind: 14,
+                bytes: det_q6_k(s + 2, width * qw, 0.18),
+            },
+            TensorDef {
+                name: format!("blk.{il}.attn_q_norm.weight"),
+                dims: vec![hd as u64],
+                kind: 0,
+                bytes: det_pos_f32(s + 3, hd, 0.9, 0.2),
+            },
+        ]);
+        if il < 2 {
+            tensors.push(TensorDef {
+                name: format!("blk.{il}.attn_k.weight"),
+                dims: vec![width as u64, kvw as u64],
+                kind: 14,
+                bytes: det_q6_k(s + 4, width * kvw, 0.18),
+            });
+            tensors.push(TensorDef {
+                name: format!("blk.{il}.attn_v.weight"),
+                dims: vec![width as u64, kvw as u64],
+                kind: 14,
+                bytes: det_q6_k(s + 5, width * kvw, 0.18),
+            });
+            tensors.push(TensorDef {
+                name: format!("blk.{il}.attn_k_norm.weight"),
+                dims: vec![hd as u64],
+                kind: 0,
+                bytes: det_pos_f32(s + 6, hd, 0.9, 0.2),
+            });
+        }
+        tensors.extend([
+            TensorDef {
+                name: format!("blk.{il}.attn_output.weight"),
+                dims: vec![qw as u64, width as u64],
+                kind: 14,
+                bytes: det_q6_k(s + 7, qw * width, 0.18),
+            },
+            TensorDef {
+                name: format!("blk.{il}.post_attention_norm.weight"),
+                dims: vec![width as u64],
+                kind: 0,
+                bytes: det_pos_f32(s + 8, width, 0.8, 0.3),
+            },
+            TensorDef {
+                name: format!("blk.{il}.ffn_norm.weight"),
+                dims: vec![width as u64],
+                kind: 0,
+                bytes: det_pos_f32(s + 9, width, 0.8, 0.3),
+            },
+            TensorDef {
+                name: format!("blk.{il}.ffn_gate.weight"),
+                dims: vec![width as u64, n_ff as u64],
+                kind: 12,
+                bytes: det_q4_k(s + 10, width * n_ff, 0.18),
+            },
+            TensorDef {
+                name: format!("blk.{il}.ffn_up.weight"),
+                dims: vec![width as u64, n_ff as u64],
+                kind: 12,
+                bytes: det_q4_k(s + 11, width * n_ff, 0.18),
+            },
+            TensorDef {
+                name: format!("blk.{il}.ffn_down.weight"),
+                dims: vec![n_ff as u64, width as u64],
+                kind: 14,
+                bytes: det_q6_k(s + 12, n_ff * width, 0.18),
+            },
+            TensorDef {
+                name: format!("blk.{il}.post_ffw_norm.weight"),
+                dims: vec![width as u64],
+                kind: 0,
+                bytes: det_pos_f32(s + 13, width, 0.8, 0.3),
+            },
+            TensorDef {
+                name: format!("blk.{il}.inp_gate.weight"),
+                dims: vec![width as u64, d_ple as u64],
+                kind: 12,
+                bytes: det_q4_k(s + 14, width * d_ple, 0.18),
+            },
+            TensorDef {
+                name: format!("blk.{il}.proj.weight"),
+                dims: vec![d_ple as u64, width as u64],
+                kind: 12,
+                bytes: det_q4_k(s + 15, d_ple * width, 0.18),
+            },
+            TensorDef {
+                name: format!("blk.{il}.post_norm.weight"),
+                dims: vec![width as u64],
+                kind: 0,
+                bytes: det_pos_f32(s + 16, width, 0.8, 0.3),
+            },
+            TensorDef {
+                name: format!("blk.{il}.layer_output_scale.weight"),
+                dims: vec![1],
+                kind: 0,
+                bytes: (0.4f32 + 0.1f32 * il as f32).to_le_bytes().to_vec(),
+            },
+        ]);
+    }
+
+    let total_gguf_weight_bytes: u64 = tensors.iter().map(|t| t.bytes.len() as u64).sum();
+    let path = write_temp_gguf("gemma4-exp021-cudagraph-ple", &encode_gguf(&kvs, &tensors));
+    let cfg = Config {
+        context_tokens: 96,
+        batch_tokens: 64,
+        prefill_chunk: 64,
+        threads: 2,
+    };
+
+    let mut cpu = ReferenceBackend::open(&path, &cfg).unwrap();
+    let mut cuda = open_backend(&path, &cfg, default_cuda_opts(CudaMatmul::F32Tiled)).unwrap();
+
+    // 1. Verify `per_layer_token_embd.weight` stays off-GPU!
+    let mem = cuda.memory_usage().unwrap();
+    let expected_gpu_weights = total_gguf_weight_bytes - ple_tok_len - 4 * 4; // minus 4 scalar layer_output_scale
+    assert_eq!(
+        mem.weights_allocated_bytes, expected_gpu_weights,
+        "GPU weights_allocated_bytes must exclude deferred per_layer_token_embd.weight"
+    );
+
+    // 2. 20-token prefill check (exercises >16 multi-chunk `matvec_q6k_multi16`, `g4_matvec_q4k_multi16`, `g4_matvec_bf16_multi16`)
+    let long_prompt: Vec<i32> = (0..20).map(|i| if i == 0 { 258 } else { 263 + (i % 40) }).collect();
+    cpu.evaluate(&long_prompt, 0).unwrap();
+    cuda.evaluate(&long_prompt, 0).unwrap();
+    let (lp_abs, lp_cos, lp_cpu, lp_cuda) =
+        vector_metrics(cpu.logits().unwrap(), cuda.logits().unwrap());
+    assert!(lp_abs <= 1e-3, "20-tok prefill max_abs={lp_abs}");
+    assert!(lp_cos >= 0.999999, "20-tok prefill cos={lp_cos}");
+    assert_eq!(lp_cpu, lp_cuda);
+    cpu.reset().unwrap();
+    cuda.reset().unwrap();
+
+    // 12-token prefill + 24 decode steps (crosses `sliding_window=6` AND `total=16->17`
+    // `active_splits: 1->2` direct-write->split transition and `32->33` `2->3` transition!)
+    let prompt: Vec<i32> = (0..12).map(|i| if i == 0 { 258 } else { 263 + (i % 40) }).collect();
+    cpu.evaluate(&prompt, 0).unwrap();
+    cuda.evaluate(&prompt, 0).unwrap();
+    let (p_abs, p_cos, cpu_first, cuda_first) =
+        vector_metrics(cpu.logits().unwrap(), cuda.logits().unwrap());
+    assert!(p_abs <= 1e-3, "prefill max_abs={p_abs}");
+    assert!(p_cos >= 0.999999, "prefill cos={p_cos}");
+    assert_eq!(cpu_first, cuda_first);
+
+    // 3. Multi-step logit parity (`evaluate` 1-token fused decode kernels) AND `CudaGraph` replay (`evaluate_for_sampling`)!
+    let mut cuda_graph_arm =
+        open_backend(&path, &cfg, default_cuda_opts(CudaMatmul::F32Tiled)).unwrap();
+    cuda_graph_arm.evaluate_for_sampling(&prompt, 0).unwrap();
+    assert_eq!(cuda_graph_arm.sample_greedy().unwrap(), cpu_first as i32);
+
+    let mut next_tok = cpu_first as i32;
+    for step in 0..24usize {
+        let pos = (prompt.len() + step) as u32;
+        cpu.evaluate(&[next_tok], pos).unwrap();
+        cuda.evaluate(&[next_tok], pos).unwrap();
+        cuda_graph_arm.evaluate_for_sampling(&[next_tok], pos).unwrap();
+
+        let (da, dc, c_arg, g_arg) = vector_metrics(cpu.logits().unwrap(), cuda.logits().unwrap());
+        let graph_tok = cuda_graph_arm.sample_greedy().unwrap();
+        assert!(da <= 1e-3, "decode step {step} max_abs={da}");
+        assert!(dc >= 0.999999, "decode step {step} cos={dc}");
+        assert_eq!(c_arg, g_arg, "decode step {step} argmax mismatch");
+        assert_eq!(
+            graph_tok, c_arg as i32,
+            "CudaGraph replay step {step} token mismatch"
+        );
+        next_tok = c_arg as i32;
+    }
+
+    // 4. Multi-slot (`slots = 2`) independent `CudaGraph` capture + interleaved replay isolation!
+    let mut slot_opts = default_cuda_opts(CudaMatmul::F32Tiled);
+    slot_opts.slots = 2;
+    let mut slots_cuda = open_slot_backend(&path, &cfg, slot_opts).unwrap();
+    assert_eq!(slots_cuda.slot_count(), 2);
+
+    let prompt_b = [258i32, 270, 271, 272, 273];
+    let mut cpu_a = ReferenceBackend::open(&path, &cfg).unwrap();
+    let mut cpu_b = ReferenceBackend::open(&path, &cfg).unwrap();
+    cpu_a.evaluate(&prompt, 0).unwrap();
+    cpu_b.evaluate(&prompt_b, 0).unwrap();
+
+    slots_cuda.select_slot(0).unwrap();
+    slots_cuda.evaluate_for_sampling(&prompt, 0).unwrap();
+    let mut tok_a = slots_cuda.sample_greedy().unwrap();
+
+    slots_cuda.select_slot(1).unwrap();
+    slots_cuda.evaluate_for_sampling(&prompt_b, 0).unwrap();
+    let mut tok_b = slots_cuda.sample_greedy().unwrap();
+
+    assert_eq!(tok_a, vector_metrics(cpu_a.logits().unwrap(), cpu_a.logits().unwrap()).2 as i32);
+    assert_eq!(tok_b, vector_metrics(cpu_b.logits().unwrap(), cpu_b.logits().unwrap()).2 as i32);
+
+    for step in 0..6usize {
+        let pos_a = (prompt.len() + step) as u32;
+        cpu_a.evaluate(&[tok_a], pos_a).unwrap();
+        let exp_a = vector_metrics(cpu_a.logits().unwrap(), cpu_a.logits().unwrap()).2 as i32;
+
+        slots_cuda.select_slot(0).unwrap();
+        slots_cuda.evaluate_for_sampling(&[tok_a], pos_a).unwrap();
+        tok_a = slots_cuda.sample_greedy().unwrap();
+        assert_eq!(tok_a, exp_a, "slot 0 step {step} mismatch");
+
+        let pos_b = (prompt_b.len() + step) as u32;
+        cpu_b.evaluate(&[tok_b], pos_b).unwrap();
+        let exp_b = vector_metrics(cpu_b.logits().unwrap(), cpu_b.logits().unwrap()).2 as i32;
+
+        slots_cuda.select_slot(1).unwrap();
+        slots_cuda.evaluate_for_sampling(&[tok_b], pos_b).unwrap();
+        tok_b = slots_cuda.sample_greedy().unwrap();
+        assert_eq!(tok_b, exp_b, "slot 1 step {step} mismatch");
+    }
+
+    let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 

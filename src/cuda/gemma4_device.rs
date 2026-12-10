@@ -3,33 +3,229 @@
 //!
 //! Features:
 //! - Streaming deferred disk->GPU upload (`Gguf::open_deferred`) for minimal Host RSS.
+//! - Lazy `pread` (`FileExt::read_exact_at`) off-GPU Per-Layer Token Embeddings (`ple.tok_embd`),
+//!   eliminating `1.84 GiB` of idle GPU VRAM on `gemma4:e2b` (`7.35 KB` pinned HtoD per decode step).
 //! - `shared_kv_layers` KV cache aliasing: zero duplicate KV VRAM allocated on shared layers.
-//! - GPU-resident Per-Layer Embeddings (PLE), dual SWA/global attention & proportional RoPE,
-//!   parallel Dense + 128-expert top-8 MoE (`26b`), fast `matvec_packed_rows` + Split-K decode
-//!   + device argmax (`evaluate_for_sampling`), and `SlotBackend` (`--parallel 1..=64`).
+//! - Position-dynamic per-slot `CudaGraph` single-token decode + fused QKV, GeGLU, PLE-GeGLU,
+//!   PostNorm+Scale+NextNorm, `uint4` BF16, and vectorized multi-token Q6_K/Q4_K/BF16/Q8_0 prefill.
 
 use crate::cuda::{
     Backend, CompileOptions, CudaContext, CudaFunction, CudaMatmul, CudaOptions, CudaSlice,
     CudaStream, DeviceTensor, HashMap, LaunchConfig, PushKernelArg, cache, failure, matvec_grid,
     result as cuda_result, sys,
 };
-use crate::reference::gemma4::{
-    Gemma4, Gemma4MoeExperts, Gemma4Params,
-};
+use crate::reference::gemma4::{Gemma4, Gemma4MoeExperts, Gemma4Params};
 use crate::reference::state::{State, greedy};
 use crate::{
     Config, Error, Result,
     backend::{MemoryUsage, ModelInfo, l2_normalize},
-    gguf::{Gguf, Storage, Tensor},
+    gguf::{Gguf, Storage, Tensor, finite_packed, layout},
     slots::SlotBackend,
     tokenizer::Tokenizer,
     transformer::invalid,
 };
-use cudarc::driver::PinnedHostSlice;
-use std::{path::Path, sync::Arc};
+use cudarc::driver::{CudaGraph, PinnedHostSlice};
+use std::{
+    fs::File,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 const ATTN_MAX_SPLITS: usize = 128;
 const ARGMAX_BLOCKS: usize = 248;
+
+enum HostPleTokEmbd {
+    DeferredPacked {
+        file: Arc<Mutex<File>>,
+        kind: u32,
+        block_bytes: usize,
+        offset: u64,
+        row_bytes: usize,
+        vocab: usize,
+        name: String,
+    },
+    Packed {
+        bytes: Vec<u8>,
+        kind: u32,
+        block_bytes: usize,
+        row_bytes: usize,
+        vocab: usize,
+    },
+    F32 {
+        values: Vec<f32>,
+        ple_row: usize,
+        vocab: usize,
+    },
+}
+
+impl HostPleTokEmbd {
+    fn from_tensor(t: Tensor, ple_row: usize, vocab: usize) -> Result<Self> {
+        if t.dims != [ple_row, vocab] {
+            return Err(invalid("invalid per_layer_token_embd.weight dimensions"));
+        }
+        match t.storage {
+            Storage::DeferredPacked {
+                file,
+                kind,
+                offset,
+                length,
+                name,
+            } => {
+                let (block, block_bytes, _) = layout(kind)?;
+                if !ple_row.is_multiple_of(block) {
+                    return Err(invalid("unaligned per_layer_token_embd row"));
+                }
+                let row_bytes = (ple_row / block) * block_bytes;
+                if row_bytes.checked_mul(vocab) != Some(length) {
+                    return Err(invalid("per_layer_token_embd byte length mismatch"));
+                }
+                Ok(Self::DeferredPacked {
+                    file,
+                    kind,
+                    block_bytes,
+                    offset,
+                    row_bytes,
+                    vocab,
+                    name,
+                })
+            }
+            Storage::Packed { kind, bytes } => {
+                let (block, block_bytes, _) = layout(kind)?;
+                if !ple_row.is_multiple_of(block) {
+                    return Err(invalid("unaligned per_layer_token_embd row"));
+                }
+                let row_bytes = (ple_row / block) * block_bytes;
+                if row_bytes.checked_mul(vocab) != Some(bytes.len()) {
+                    return Err(invalid("per_layer_token_embd byte length mismatch"));
+                }
+                Ok(Self::Packed {
+                    bytes,
+                    kind,
+                    block_bytes,
+                    row_bytes,
+                    vocab,
+                })
+            }
+            Storage::F32(values) => {
+                if ple_row.checked_mul(vocab) != Some(values.len()) {
+                    return Err(invalid("per_layer_token_embd F32 length mismatch"));
+                }
+                Ok(Self::F32 {
+                    values,
+                    ple_row,
+                    vocab,
+                })
+            }
+        }
+    }
+
+    #[inline]
+    fn kind_i32(&self) -> i32 {
+        match self {
+            Self::DeferredPacked { kind, .. } | Self::Packed { kind, .. } => *kind as i32,
+            Self::F32 { .. } => 0,
+        }
+    }
+
+    #[inline]
+    fn row_bytes(&self) -> usize {
+        match self {
+            Self::DeferredPacked { row_bytes, .. } | Self::Packed { row_bytes, .. } => *row_bytes,
+            Self::F32 { ple_row, .. } => *ple_row * 4,
+        }
+    }
+
+    fn gather_rows(&self, tokens: &[i32], dst: &mut [u8]) -> Result<()> {
+        let rb = self.row_bytes();
+        debug_assert_eq!(dst.len(), tokens.len() * rb);
+        match self {
+            Self::DeferredPacked {
+                file,
+                kind,
+                block_bytes,
+                offset,
+                row_bytes,
+                vocab,
+                name,
+            } => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt;
+                    let guard = file
+                        .lock()
+                        .map_err(|_| failure("poisoned GGUF stream file lock"))?;
+                    for (i, &tok) in tokens.iter().enumerate() {
+                        if tok < 0 || (tok as usize) >= *vocab {
+                            return Err(invalid("token ID out of range in PLE lookup"));
+                        }
+                        let row_dst = &mut dst[i * *row_bytes..(i + 1) * *row_bytes];
+                        let file_off = *offset + (tok as u64) * (*row_bytes as u64);
+                        guard.read_exact_at(row_dst, file_off)?;
+                        for blk in row_dst.chunks_exact(*block_bytes) {
+                            if !finite_packed(*kind, blk) {
+                                return Err(Error::Invalid(format!(
+                                    "GGUF: non-finite weights in {name}"
+                                )));
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (file, kind, block_bytes, offset, row_bytes, vocab, name);
+                    Err(invalid("Gemma 4 deferred PLE requires Unix pread"))
+                }
+            }
+            Self::Packed {
+                bytes,
+                kind,
+                block_bytes,
+                row_bytes,
+                vocab,
+            } => {
+                for (i, &tok) in tokens.iter().enumerate() {
+                    if tok < 0 || (tok as usize) >= *vocab {
+                        return Err(invalid("token ID out of range in PLE lookup"));
+                    }
+                    let src_off = (tok as usize) * *row_bytes;
+                    let row_src = &bytes[src_off..src_off + *row_bytes];
+                    for blk in row_src.chunks_exact(*block_bytes) {
+                        if !finite_packed(*kind, blk) {
+                            return Err(Error::Invalid(
+                                "GGUF: non-finite weights in per_layer_token_embd.weight".into(),
+                            ));
+                        }
+                    }
+                    dst[i * *row_bytes..(i + 1) * *row_bytes].copy_from_slice(row_src);
+                }
+                Ok(())
+            }
+            Self::F32 {
+                values,
+                ple_row,
+                vocab,
+            } => {
+                for (i, &tok) in tokens.iter().enumerate() {
+                    if tok < 0 || (tok as usize) >= *vocab {
+                        return Err(invalid("token ID out of range in PLE lookup"));
+                    }
+                    let src = &values[(tok as usize) * *ple_row..(tok as usize + 1) * *ple_row];
+                    if src.iter().any(|v| !v.is_finite()) {
+                        return Err(Error::Invalid(
+                            "GGUF: non-finite weights in per_layer_token_embd.weight".into(),
+                        ));
+                    }
+                    let row_dst = &mut dst[i * rb..(i + 1) * rb];
+                    for (chunk, &val) in row_dst.chunks_exact_mut(4).zip(src) {
+                        chunk.copy_from_slice(&val.to_le_bytes());
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
 
 enum DeviceMoeExperts {
     FusedGateUp(DeviceTensor),
@@ -77,7 +273,7 @@ struct DeviceLayer {
 }
 
 struct DeviceModelPle {
-    tok_embd: Option<DeviceTensor>,
+    tok_embd: Option<HostPleTokEmbd>,
     model_proj: DeviceTensor,
     proj_norm: DeviceTensor,
 }
@@ -86,6 +282,7 @@ struct SlotKvCache {
     /// Indexed `0..first_shared_kv_layer` (empty for `gemma-embedding2`).
     keys: Vec<CudaSlice<f32>>,
     values: Vec<CudaSlice<f32>>,
+    decode_graph: Option<CudaGraph>,
     logits: Vec<f32>,
     sampled_token: Option<i32>,
     state: State,
@@ -93,7 +290,10 @@ struct SlotKvCache {
 
 struct Work {
     tokens: CudaSlice<i32>,
+    decode_control: CudaSlice<i32>,
     zero_ids: CudaSlice<i32>,
+    ple_tok_rows: CudaSlice<u8>,
+    dummy_u8: CudaSlice<u8>,
     x: CudaSlice<f32>,
     normed: CudaSlice<f32>,
     ple_all: CudaSlice<f32>,
@@ -144,6 +344,9 @@ pub(in crate::cuda) struct Gemma4Cuda {
     slots: Vec<SlotKvCache>,
     active_slot: usize,
     work: Work,
+    pinned_control: PinnedHostSlice<i32>,
+    pinned_ple_one: PinnedHostSlice<u8>,
+    ple_host_stage: Vec<u8>,
     pinned_tok: PinnedHostSlice<i32>,
     capacity: usize,
 }
@@ -151,6 +354,9 @@ pub(in crate::cuda) struct Gemma4Cuda {
 impl Drop for Gemma4Cuda {
     fn drop(&mut self) {
         self.stream.context().record_err(self.stream.synchronize());
+        for slot in &mut self.slots {
+            slot.decode_graph = None;
+        }
     }
 }
 
@@ -175,26 +381,79 @@ macro_rules! g4_project {
         let t: &DeviceTensor = $t;
         let n_i32: i32 = $n;
         if n_i32 == 1 {
-            let kernel = if $self.matmul.f32_tiled() {
-                "matvec_packed_rows"
+            if $self.matmul.f32_tiled() && g4_fast_row_supported(t.kind, t.width) {
+                let grid = g4_matvec_grid(t.kind, t.rows, 1, t.width);
+                g4_launch!(
+                    $self,
+                    "g4_matvec_rows",
+                    grid,
+                    &t.bytes,
+                    &t.kind,
+                    $x,
+                    $y,
+                    &t.width,
+                    &t.rows,
+                    &$self.work.zero_ids,
+                    &0i32,
+                    &0i32
+                );
             } else {
-                "matvec"
+                let kernel = if $self.matmul.f32_tiled() {
+                    "matvec_packed_rows"
+                } else {
+                    "matvec"
+                };
+                let grid = matvec_grid($self.matmul, t.kind, t.rows, 1, t.width);
+                g4_launch!(
+                    $self,
+                    kernel,
+                    grid,
+                    &t.bytes,
+                    &t.kind,
+                    $x,
+                    $y,
+                    &t.width,
+                    &t.rows,
+                    &$self.work.zero_ids,
+                    &0i32,
+                    &0i32
+                );
+            }
+        } else if $self.matmul.f32_tiled()
+            && ((t.kind == 14 && t.width % 256 == 0)
+                || (t.kind == 12 && t.width % 256 == 0)
+                || (t.kind == 30 && t.width % 256 == 0)
+                || (t.kind == 8 && t.width % 32 == 0))
+        {
+            let multi_kernel = match t.kind {
+                14 => "matvec_q6k_multi16",
+                12 => "g4_matvec_q4k_multi16",
+                30 => "g4_matvec_bf16_multi16",
+                _ => "g4_matvec_q8_0_multi16",
             };
-            let grid = matvec_grid($self.matmul, t.kind, t.rows, 1, t.width);
-            g4_launch!(
-                $self,
-                kernel,
-                grid,
-                &t.bytes,
-                &t.kind,
-                $x,
-                $y,
-                &t.width,
-                &t.rows,
-                &$self.work.zero_ids,
-                &0i32,
-                &0i32
-            );
+            let total_n = n_i32 as usize;
+            let w_u = t.width as usize;
+            let r_u = t.rows as usize;
+            let grid_x = (t.rows as u32).div_ceil(8);
+            let mut base = 0usize;
+            while base < total_n {
+                let take = (total_n - base).min(16);
+                let take_i32 = take as i32;
+                let x_sub = ($x).slice(base * w_u..(base + take) * w_u);
+                let mut y_sub = ($y).slice_mut(base * r_u..(base + take) * r_u);
+                g4_launch!(
+                    $self,
+                    multi_kernel,
+                    (grid_x, 1, 1),
+                    &t.bytes,
+                    &x_sub,
+                    &mut y_sub,
+                    &t.width,
+                    &t.rows,
+                    &take_i32
+                );
+                base += take;
+            }
         } else if n_i32 >= 8 {
             g4_launch!(
                 $self,
@@ -223,6 +482,65 @@ macro_rules! g4_project {
             );
         }
     }};
+}
+
+#[inline]
+fn g4_fast_row_supported(kind: i32, width: i32) -> bool {
+    match kind {
+        12 | 13 | 14 | 1 | 30 => width % 256 == 0,
+        8 => width % 32 == 0,
+        42 => width % 64 == 0,
+        0 => width % 128 == 0,
+        _ => false,
+    }
+}
+
+#[inline]
+fn g4_warps_per_row(kind: i32, rows: i32, selections: u32, width: i32) -> u32 {
+    let step = match kind {
+        12 | 13 => 1024u32,
+        14 | 1 | 30 => 512u32,
+        _ => 128u32,
+    };
+    let steps = ((width as u32) / step).max(1);
+    let rows_u = rows as u32;
+    let mut warps = 1u32;
+    while warps < 8 && warps < steps && rows_u * selections * warps < 2048 {
+        warps *= 2;
+    }
+    warps
+}
+
+#[inline]
+fn g4_matvec_grid(kind: i32, rows: i32, selections: u32, width: i32) -> (u32, u32, u32) {
+    let warps = g4_warps_per_row(kind, rows, selections, width);
+    (((rows as u32) * warps).div_ceil(8), selections, 1)
+}
+
+#[inline]
+fn g4_geglu_grid(
+    gate_kind: i32,
+    up_kind: i32,
+    rows: i32,
+    selections: u32,
+    width: i32,
+) -> (u32, u32, u32) {
+    let step = if gate_kind == 12 && up_kind == 12 {
+        512u32
+    } else if matches!(gate_kind, 12 | 13) {
+        1024u32
+    } else if matches!(gate_kind, 14 | 1 | 30) {
+        512u32
+    } else {
+        128u32
+    };
+    let steps = ((width as u32) / step).max(1);
+    let rows_u = rows as u32;
+    let mut warps = 1u32;
+    while warps < 8 && warps < steps && rows_u * selections * warps < 2048 {
+        warps *= 2;
+    }
+    ((rows_u * warps).div_ceil(8), selections, 1)
 }
 
 pub(in crate::cuda) fn open(
@@ -282,9 +600,8 @@ impl Gemma4Cuda {
             + tensor_bytes(&model.output_norm)
             + model.output.as_ref().map_or(0, tensor_bytes);
         if let Some(ple) = &model.ple {
-            weight_bytes_gpu += ple.tok_embd.as_ref().map_or(0, tensor_bytes)
-                + tensor_bytes(&ple.model_proj)
-                + tensor_bytes(&ple.proj_norm);
+            // `ple.tok_embd` stays off-GPU and is gathered lazily per active token row!
+            weight_bytes_gpu += tensor_bytes(&ple.model_proj) + tensor_bytes(&ple.proj_norm);
         }
         for l in &model.layers {
             weight_bytes_gpu += tensor_bytes(&l.attn_norm)
@@ -358,6 +675,16 @@ impl Gemma4Cuda {
         };
 
         let ple_row = p.layers * p.d_ple;
+        let ple_tok_row_bytes: usize = match model.ple.as_ref().and_then(|pm| pm.tok_embd.as_ref()) {
+            Some(t) => match &t.storage {
+                Storage::F32(_) => ple_row * 4,
+                Storage::Packed { kind, .. } | Storage::DeferredPacked { kind, .. } => {
+                    let (blk, blk_b, _) = layout(*kind)?;
+                    (ple_row / blk) * blk_b
+                }
+            },
+            None => 0,
+        };
         let has_moe = p.n_expert > 0;
         let calc_work_bytes = |cap: usize| -> u64 {
             let mut floats = cap * (3 * p.width + max_qw + 2 * max_kvw + 2 * max_ffn);
@@ -367,13 +694,13 @@ impl Gemma4Cuda {
             if p.is_embedding {
                 floats += 2 * cap * max_kvw + cap * p.out_dim + p.out_dim;
             } else {
-                floats += max_heads * ATTN_MAX_SPLITS * (max_head_dim + 2) + p.vocab;
+                floats += max_heads * ATTN_MAX_SPLITS * (max_head_dim + 4) + p.vocab;
             }
             if has_moe {
                 floats += cap * (3 * p.width + p.n_expert + p.n_expert_used + p.width)
                     + p.n_expert_used * (3 * max_ffn_exp + p.width);
             }
-            (floats * 4 + cap * 8 + 4096) as u64
+            (floats * 4 + cap * (8 + ple_tok_row_bytes) + 4096) as u64
         };
 
         let mut work_bytes_gpu = calc_work_bytes(capacity);
@@ -424,26 +751,39 @@ impl Gemma4Cuda {
         let module = cuda.load_module(ptx).map_err(failure)?;
         let mut functions = HashMap::new();
         for name in [
-            "prefill_embedding",
             "matvec",
             "matvec_packed_rows",
+            "matvec_q6k_multi16",
             "prefill_matmul",
             "prefill_matmul_8",
-            "g4_scale_inplace",
             "g4_add_inplace",
+            "g4_embedding_batch",
+            "g4_embedding_decode",
             "g4_rms_norm",
-            "g4_rms_norm_inplace",
             "g4_post_norm_add",
+            "g4_post_norm_add_scale",
             "g4_post_norm_add_norm",
-            "g4_ple_combine",
+            "g4_post_norm_add_scale_norm",
+            "g4_ple_prep_norm_combine",
             "g4_ple_geglu",
             "g4_geglu",
             "g4_fused_geglu",
+            "g4_matvec_rows",
+            "g4_matvec_qkv_rows",
+            "g4_matvec_geglu_rows",
+            "g4_matvec_ple_geglu",
+            "g4_matvec_q4k_multi16",
+            "g4_matvec_bf16_multi16",
+            "g4_matvec_q8_0_multi16",
             "g4_q_norm_rope",
+            "g4_q_norm_rope_decode",
             "g4_kv_norm_rope_cache",
+            "g4_qkv_norm_rope_cache_decode",
             "g4_attend_batch",
             "g4_attend_split_decode",
+            "g4_attend_split_decode_graph",
             "g4_attend_combine_decode",
+            "g4_attend_combine_decode_graph",
             "g4_router_prep",
             "g4_router_topk_softmax",
             "g4_moe_combine_scale",
@@ -455,10 +795,19 @@ impl Gemma4Cuda {
             functions.insert(name, module.load_function(name).map_err(failure)?);
         }
 
-        let stream = cuda.default_stream();
+        let stream = if !model.params.is_embedding {
+            // Dedicated non-blocking stream with event tracking disabled enables CUDA Graph capture.
+            unsafe {
+                cuda.disable_event_tracking();
+            }
+            cuda.new_stream().map_err(failure)?
+        } else {
+            cuda.default_stream()
+        };
         let mut staging = Vec::new();
         let mut upload = |t: Tensor| DeviceTensor::upload_with_staging(t, &stream, &mut staging);
 
+        let vocab_sz = model.params.vocab;
         let embedding = upload(model.embedding)?;
         let output_norm = upload(model.output_norm)?;
         let output = model.output.map(&mut upload).transpose()?;
@@ -468,7 +817,10 @@ impl Gemma4Cuda {
             .transpose()?;
         let ple = match model.ple {
             Some(ple_m) => Some(DeviceModelPle {
-                tok_embd: ple_m.tok_embd.map(&mut upload).transpose()?,
+                tok_embd: ple_m
+                    .tok_embd
+                    .map(|t| HostPleTokEmbd::from_tensor(t, ple_row, vocab_sz))
+                    .transpose()?,
                 model_proj: upload(ple_m.model_proj)?,
                 proj_norm: upload(ple_m.proj_norm)?,
             }),
@@ -542,6 +894,7 @@ impl Gemma4Cuda {
 
         let alloc_f32 = |n: usize| stream.alloc_zeros::<f32>(n.max(1)).map_err(failure);
         let alloc_i32 = |n: usize| stream.alloc_zeros::<i32>(n.max(1)).map_err(failure);
+        let alloc_u8 = |n: usize| stream.alloc_zeros::<u8>(n.max(4)).map_err(failure);
 
         let mut slots = Vec::with_capacity(options.slots as usize);
         for _ in 0..options.slots {
@@ -562,6 +915,7 @@ impl Gemma4Cuda {
             slots.push(SlotKvCache {
                 keys,
                 values,
+                decode_graph: None,
                 logits: vec![0.0; logit_len],
                 sampled_token: None,
                 state: State::default(),
@@ -576,7 +930,10 @@ impl Gemma4Cuda {
         };
         let work = Work {
             tokens: alloc_i32(capacity)?,
+            decode_control: alloc_i32(2)?,
             zero_ids: alloc_i32(1)?,
+            ple_tok_rows: alloc_u8(capacity * ple_tok_row_bytes)?,
+            dummy_u8: alloc_u8(4)?,
             x: alloc_f32(capacity * p.width)?,
             normed: alloc_f32(capacity * p.width)?,
             ple_all: alloc_f32(if p.d_ple > 0 { capacity * ple_row } else { 1 })?,
@@ -631,7 +988,7 @@ impl Gemma4Cuda {
             attn_partials: alloc_f32(if p.is_embedding {
                 1
             } else {
-                max_heads * ATTN_MAX_SPLITS * (max_head_dim + 2)
+                max_heads * ATTN_MAX_SPLITS * (max_head_dim + 4)
             })?,
             logits: alloc_f32(logits_elems)?,
             pooled: alloc_f32(if p.is_embedding { p.out_dim } else { 1 })?,
@@ -641,6 +998,10 @@ impl Gemma4Cuda {
             dummy_f32: alloc_f32(1)?,
         };
 
+        let pinned_control = unsafe { cuda.alloc_pinned::<i32>(2) }.map_err(failure)?;
+        let pinned_ple_one =
+            unsafe { cuda.alloc_pinned::<u8>(ple_tok_row_bytes.max(4)) }.map_err(failure)?;
+        let ple_host_stage = vec![0u8; capacity * ple_tok_row_bytes];
         let pinned_tok = unsafe { cuda.alloc_pinned::<i32>(1) }.map_err(failure)?;
         stream.synchronize().map_err(failure)?;
 
@@ -676,101 +1037,88 @@ impl Gemma4Cuda {
             slots,
             active_slot: 0,
             work,
+            pinned_control,
+            pinned_ple_one,
+            ple_host_stage,
             pinned_tok,
             capacity,
         })
     }
 
-    fn forward_chunk(&mut self, chunk: &[i32], start_pos: usize) -> Result<()> {
-        let count = chunk.len();
-        let count_i32 = count as i32;
+    /// Records the complete 1-token causal forward pass (`decode_control = [token_id, pos]`
+    /// and `work.ple_tok_rows[0..row_bytes]` already staged on device).
+    /// When `include_argmax == true`, appends fused softcap + 2-stage device argmax into
+    /// `work.argmax_out`, enabling a single static `CudaGraph` per slot across all positions!
+    fn record_decode_step(&mut self, slot_idx: usize, include_argmax: bool) -> Result<()> {
         let w = self.params.width;
         let w_i32 = w as i32;
         let eps = self.params.epsilon;
+        let fast = self.matmul.f32_tiled();
+        let context = self.info.context_tokens as usize;
+        let n_layers = self.params.layers;
 
-        self.stream
-            .memcpy_htod(chunk, &mut self.work.tokens.slice_mut(0..count))
-            .map_err(failure)?;
-
-        // 1. Embedding lookup + sqrt(width) scale
-        g4_launch!(
-            self,
-            "prefill_embedding",
-            ((w as u32).div_ceil(256), count as u32, 1),
-            &self.embedding.bytes,
-            &self.embedding.kind,
-            &self.work.tokens,
-            &mut self.work.x,
-            &w_i32
-        );
-        let total_x = (count * w) as i32;
+        // 1. Fused embedding lookup + sqrt(width) scale (`tok = decode_control[0]`)
         let emb_scale = (w as f32).sqrt();
         g4_launch!(
             self,
-            "g4_scale_inplace",
-            ((total_x as u32).div_ceil(256), 1, 1),
+            "g4_embedding_decode",
+            ((w as u32).div_ceil(256), 1, 1),
+            &self.embedding.bytes,
+            &self.embedding.kind,
+            &self.work.decode_control,
             &mut self.work.x,
-            &total_x,
+            &w_i32,
             &emb_scale
         );
 
-        // 2. Model-level PLE inputs (if d_ple > 0)
+        // 2. Model-level PLE projection + fused scale + RMSNorm + lazy row combine
         if let Some(ple_m) = &self.ple {
             let d_ple = self.params.d_ple;
-            let ple_row = self.params.layers * d_ple;
-            let total_ple = (count * ple_row) as i32;
+            let d_ple_i32 = d_ple as i32;
+            let ple_row = n_layers * d_ple;
+            let ple_row_i32 = ple_row as i32;
             g4_project!(
                 self,
                 &ple_m.model_proj,
                 &self.work.x,
                 &mut self.work.ple_all,
-                count_i32
+                1
             );
             let inv_sqrt_w = (w as f32).sqrt().recip();
+            let (tok_rows_slice, tok_kind, has_tok) = match &ple_m.tok_embd {
+                Some(ht) => (&self.work.ple_tok_rows, ht.kind_i32(), 1i32),
+                None => (&self.work.dummy_u8, 0i32, 0i32),
+            };
             g4_launch!(
                 self,
-                "g4_scale_inplace",
-                ((total_ple as u32).div_ceil(256), 1, 1),
-                &mut self.work.ple_all,
-                &total_ple,
-                &inv_sqrt_w
-            );
-            let d_ple_i32 = d_ple as i32;
-            // In-place RMSNorm across all `count * layers` slices of `d_ple`
-            g4_launch!(
-                self,
-                "g4_rms_norm_inplace",
-                ((count * self.params.layers) as u32, 1, 1),
+                "g4_ple_prep_norm_combine",
+                (n_layers as u32, 1, 1),
                 &mut self.work.ple_all,
                 &ple_m.proj_norm.bytes,
+                tok_rows_slice,
+                &tok_kind,
+                &has_tok,
+                &ple_row_i32,
                 &d_ple_i32,
+                &inv_sqrt_w,
                 &eps
             );
-            if let Some(tok_embd) = &ple_m.tok_embd {
-                let ple_row_i32 = ple_row as i32;
-                g4_launch!(
-                    self,
-                    "g4_ple_combine",
-                    ((ple_row as u32).div_ceil(256), count as u32, 1),
-                    &mut self.work.ple_all,
-                    &tok_embd.bytes,
-                    &tok_embd.kind,
-                    &self.work.tokens,
-                    &ple_row_i32,
-                    &d_ple_i32,
-                    &count_i32
-                );
-            }
         }
 
-        // 3. Layer loop
-        let slot_idx = self.active_slot;
-        let is_emb = self.params.is_embedding;
-        let causal_i32 = i32::from(self.params.causal);
-        let swa_win_i32 = self.params.sliding_window as i32;
-        let start_pos_i32 = start_pos as i32;
+        // Layer-0 pre-attention RMSNorm (subsequent layers fuse this into the previous layer exit!)
+        g4_launch!(
+            self,
+            "g4_rms_norm",
+            (1, 1, 1),
+            &self.work.x,
+            &self.layers[0].attn_norm.bytes,
+            &mut self.work.normed,
+            &w_i32,
+            &eps
+        );
 
-        for il in 0..self.params.layers {
+        let swa_win_i32 = self.params.sliding_window as i32;
+        for il in 0..n_layers {
             let is_swa = self.params.is_swa[il];
             let is_swa_i32 = i32::from(is_swa);
             let head_dim = self.params.head_dim(il);
@@ -789,16 +1137,780 @@ impl Gemma4Cuda {
                 _ => (&self.work.dummy_f32, 0i32),
             };
 
+            if self.params.has_kv(il) {
+                let kv_w = self.layers[il].kv.as_ref().expect("KV weights");
+                let wq = &self.layers[il].wq;
+                let wk = &kv_w.wk;
+                let wv_opt = kv_w.wv.as_ref();
+                if fast
+                    && wq.width == wk.width
+                    && g4_fast_row_supported(wq.kind, wq.width)
+                    && g4_fast_row_supported(wk.kind, wk.width)
+                    && wv_opt.is_none_or(|wv| {
+                        wv.width == wq.width && g4_fast_row_supported(wv.kind, wv.width)
+                    })
+                {
+                    let (wv_bytes, v_kind, v_rows) = match wv_opt {
+                        Some(wv) => (&wv.bytes, wv.kind, wv.rows),
+                        None => (&wk.bytes, wk.kind, 0i32),
+                    };
+                    let total_rows = wq.rows + wk.rows + v_rows;
+                    let grid = g4_matvec_grid(wq.kind, total_rows, 1, wq.width);
+                    g4_launch!(
+                        self,
+                        "g4_matvec_qkv_rows",
+                        grid,
+                        &wq.bytes,
+                        &wq.kind,
+                        &wq.rows,
+                        &mut self.work.q,
+                        &wk.bytes,
+                        &wk.kind,
+                        &wk.rows,
+                        &mut self.work.k,
+                        wv_bytes,
+                        &v_kind,
+                        &v_rows,
+                        &mut self.work.v,
+                        &self.work.normed,
+                        &wq.width
+                    );
+                } else {
+                    g4_project!(self, wq, &self.work.normed, &mut self.work.q, 1);
+                    g4_project!(self, wk, &self.work.normed, &mut self.work.k, 1);
+                    if let Some(wv) = wv_opt {
+                        g4_project!(self, wv, &self.work.normed, &mut self.work.v, 1);
+                    }
+                }
+
+                let k_eq_v = i32::from(wv_opt.is_none());
+                let slot = &mut self.slots[slot_idx];
+                let k_cache = &mut slot.keys[il];
+                let v_cache = &mut slot.values[il];
+                g4_launch!(
+                    self,
+                    "g4_qkv_norm_rope_cache_decode",
+                    ((heads + kv_heads) as u32, 1, 1),
+                    &mut self.work.q,
+                    &self.work.k,
+                    &self.work.v,
+                    &k_eq_v,
+                    &self.layers[il].q_norm.bytes,
+                    &kv_w.k_norm.bytes,
+                    freqs_slice,
+                    &has_freqs,
+                    k_cache,
+                    v_cache,
+                    &self.work.decode_control,
+                    &heads_i32,
+                    &kv_heads_i32,
+                    &head_dim_i32,
+                    &rope_base,
+                    &eps
+                );
+            } else {
+                g4_project!(
+                    self,
+                    &self.layers[il].wq,
+                    &self.work.normed,
+                    &mut self.work.q,
+                    1
+                );
+                g4_launch!(
+                    self,
+                    "g4_q_norm_rope_decode",
+                    (heads as u32, 1, 1),
+                    &mut self.work.q,
+                    &self.layers[il].q_norm.bytes,
+                    freqs_slice,
+                    &has_freqs,
+                    &self.work.decode_control,
+                    &head_dim_i32,
+                    &rope_base,
+                    &eps
+                );
+            }
+
+            // Position-dynamic Split-K causal decode attention
+            let donor = self.params.kv_source[il];
+            let max_splits = if is_swa {
+                self.params.sliding_window.div_ceil(16).clamp(1, ATTN_MAX_SPLITS)
+            } else {
+                context.div_ceil(16).clamp(1, ATTN_MAX_SPLITS)
+            } as i32;
+            {
+                let k_cache = &self.slots[slot_idx].keys[donor];
+                let v_cache = &self.slots[slot_idx].values[donor];
+                g4_launch!(
+                    self,
+                    "g4_attend_split_decode_graph",
+                    (heads as u32, max_splits as u32, 1),
+                    &self.work.q,
+                    k_cache,
+                    v_cache,
+                    &mut self.work.attn_partials,
+                    &mut self.work.attended,
+                    &self.work.decode_control,
+                    &heads_i32,
+                    &kv_heads_i32,
+                    &head_dim_i32,
+                    &is_swa_i32,
+                    &swa_win_i32,
+                    &max_splits
+                );
+            }
             g4_launch!(
                 self,
-                "g4_rms_norm",
-                (count as u32, 1, 1),
-                &self.work.x,
-                &self.layers[il].attn_norm.bytes,
+                "g4_attend_combine_decode_graph",
+                (heads as u32, 1, 1),
+                &self.work.attn_partials,
+                &mut self.work.attended,
+                &self.work.decode_control,
+                &head_dim_i32,
+                &is_swa_i32,
+                &swa_win_i32,
+                &max_splits
+            );
+
+            // Attention output projection + fused post-attn norm + residual + pre-FFN norm
+            g4_project!(
+                self,
+                &self.layers[il].wo,
+                &self.work.attended,
+                &mut self.work.proj,
+                1
+            );
+            g4_launch!(
+                self,
+                "g4_post_norm_add_norm",
+                (1, 1, 1),
+                &mut self.work.x,
+                &self.work.proj,
+                &self.layers[il].post_attn_norm.bytes,
                 &mut self.work.normed,
+                &self.layers[il].ffn_norm.bytes,
                 &w_i32,
                 &eps
             );
+
+            // Fused Dense FFN GeGLU (`ffn_gate + ffn_up + gelu_tanh * up`)
+            let n_ff = self.params.ffn_hidden[il] as i32;
+            let fg = &self.layers[il].ffn_gate;
+            let fu = &self.layers[il].ffn_up;
+            if fast
+                && fg.width == fu.width
+                && fg.rows == fu.rows
+                && g4_fast_row_supported(fg.kind, fg.width)
+                && g4_fast_row_supported(fu.kind, fu.width)
+            {
+                let grid = g4_geglu_grid(fg.kind, fu.kind, fg.rows, 1, fg.width);
+                g4_launch!(
+                    self,
+                    "g4_matvec_geglu_rows",
+                    grid,
+                    &fg.bytes,
+                    &fg.kind,
+                    &fu.bytes,
+                    &fu.kind,
+                    &self.work.normed,
+                    &mut self.work.gate,
+                    &fg.width,
+                    &fg.rows,
+                    &self.work.zero_ids,
+                    &0i32
+                );
+            } else {
+                g4_project!(self, fg, &self.work.normed, &mut self.work.gate, 1);
+                g4_project!(self, fu, &self.work.normed, &mut self.work.up, 1);
+                g4_launch!(
+                    self,
+                    "g4_geglu",
+                    ((n_ff as u32).div_ceil(256), 1, 1),
+                    &mut self.work.gate,
+                    &self.work.up,
+                    &n_ff
+                );
+            }
+            g4_project!(
+                self,
+                &self.layers[il].ffn_down,
+                &self.work.gate,
+                &mut self.work.proj,
+                1
+            );
+
+            // Optional parallel MoE (`26B`)
+            if let Some(moe) = &self.layers[il].moe {
+                g4_launch!(
+                    self,
+                    "g4_rms_norm",
+                    (1, 1, 1),
+                    &self.work.proj,
+                    &moe.post_ffw_norm_1.bytes,
+                    &mut self.work.mlp_normed,
+                    &w_i32,
+                    &eps
+                );
+                g4_launch!(
+                    self,
+                    "g4_rms_norm",
+                    (1, 1, 1),
+                    &self.work.x,
+                    &moe.pre_ffw_norm_2.bytes,
+                    &mut self.work.moe_in,
+                    &w_i32,
+                    &eps
+                );
+                g4_launch!(
+                    self,
+                    "g4_router_prep",
+                    (1, 1, 1),
+                    &self.work.x,
+                    &moe.router_scale.bytes,
+                    &mut self.work.router_in,
+                    &w_i32,
+                    &eps
+                );
+                g4_project!(
+                    self,
+                    &moe.router_proj,
+                    &self.work.router_in,
+                    &mut self.work.router_logits,
+                    1
+                );
+
+                let n_exp_i32 = self.params.n_expert as i32;
+                let k_used = self.params.n_expert_used;
+                let k_used_i32 = k_used as i32;
+                let n_ff_exp = self.params.ffn_exp_hidden[il];
+                let n_ff_exp_i32 = n_ff_exp as i32;
+                g4_launch!(
+                    self,
+                    "g4_router_topk_softmax",
+                    (1, 1, 1); 32,
+                    &self.work.router_logits,
+                    &mut self.work.selected_ids,
+                    &mut self.work.selected_weights,
+                    &n_exp_i32,
+                    &k_used_i32
+                );
+
+                let moe_kernel = if fast { "matvec_packed_rows" } else { "matvec" };
+                let in_t = self.work.moe_in.slice(0..w);
+                let ids_t = self.work.selected_ids.slice(0..k_used);
+                let w_t = self.work.selected_weights.slice(0..k_used);
+
+                match &moe.experts {
+                    DeviceMoeExperts::FusedGateUp(gu) => {
+                        let grid =
+                            matvec_grid(self.matmul, gu.kind, gu.rows, k_used as u32, gu.width);
+                        g4_launch!(
+                            self,
+                            moe_kernel,
+                            grid,
+                            &gu.bytes,
+                            &gu.kind,
+                            &in_t,
+                            &mut self.work.moe_gate_up,
+                            &gu.width,
+                            &gu.rows,
+                            &ids_t,
+                            &1i32,
+                            &0i32
+                        );
+                        g4_launch!(
+                            self,
+                            "g4_fused_geglu",
+                            ((n_ff_exp as u32).div_ceil(256), k_used as u32, 1),
+                            &self.work.moe_gate_up,
+                            &mut self.work.moe_acts,
+                            &n_ff_exp_i32,
+                            &k_used_i32
+                        );
+                    }
+                    DeviceMoeExperts::Split { gate, up } => {
+                        if fast
+                            && gate.width == up.width
+                            && gate.rows == up.rows
+                            && g4_fast_row_supported(gate.kind, gate.width)
+                            && g4_fast_row_supported(up.kind, up.width)
+                        {
+                            let grid = g4_geglu_grid(
+                                gate.kind,
+                                up.kind,
+                                gate.rows,
+                                k_used as u32,
+                                gate.width,
+                            );
+                            g4_launch!(
+                                self,
+                                "g4_matvec_geglu_rows",
+                                grid,
+                                &gate.bytes,
+                                &gate.kind,
+                                &up.bytes,
+                                &up.kind,
+                                &in_t,
+                                &mut self.work.moe_acts,
+                                &gate.width,
+                                &gate.rows,
+                                &ids_t,
+                                &1i32
+                            );
+                        } else {
+                            let grid = matvec_grid(
+                                self.matmul,
+                                gate.kind,
+                                gate.rows,
+                                k_used as u32,
+                                gate.width,
+                            );
+                            g4_launch!(
+                                self,
+                                moe_kernel,
+                                grid,
+                                &gate.bytes,
+                                &gate.kind,
+                                &in_t,
+                                &mut self.work.moe_acts,
+                                &gate.width,
+                                &gate.rows,
+                                &ids_t,
+                                &1i32,
+                                &0i32
+                            );
+                            let grid_u = matvec_grid(
+                                self.matmul,
+                                up.kind,
+                                up.rows,
+                                k_used as u32,
+                                up.width,
+                            );
+                            g4_launch!(
+                                self,
+                                moe_kernel,
+                                grid_u,
+                                &up.bytes,
+                                &up.kind,
+                                &in_t,
+                                &mut self.work.moe_gate_up,
+                                &up.width,
+                                &up.rows,
+                                &ids_t,
+                                &1i32,
+                                &0i32
+                            );
+                            let total_exp = (k_used * n_ff_exp) as i32;
+                            g4_launch!(
+                                self,
+                                "g4_geglu",
+                                ((total_exp as u32).div_ceil(256), 1, 1),
+                                &mut self.work.moe_acts,
+                                &self.work.moe_gate_up,
+                                &total_exp
+                            );
+                        }
+                    }
+                }
+
+                let grid_d = matvec_grid(
+                    self.matmul,
+                    moe.down_exps.kind,
+                    moe.down_exps.rows,
+                    k_used as u32,
+                    moe.down_exps.width,
+                );
+                g4_launch!(
+                    self,
+                    moe_kernel,
+                    grid_d,
+                    &moe.down_exps.bytes,
+                    &moe.down_exps.kind,
+                    &self.work.moe_acts,
+                    &mut self.work.moe_downs,
+                    &moe.down_exps.width,
+                    &moe.down_exps.rows,
+                    &ids_t,
+                    &1i32,
+                    &1i32
+                );
+
+                let (scale_buf, has_scale) = match &moe.down_exps_scale {
+                    Some(s) => (s, 1i32),
+                    None => (&self.work.dummy_f32, 0i32),
+                };
+                let mut out_t = self.work.moe_out.slice_mut(0..w);
+                g4_launch!(
+                    self,
+                    "g4_moe_combine_scale",
+                    ((w as u32).div_ceil(256), 1, 1),
+                    &self.work.moe_downs,
+                    &ids_t,
+                    &w_t,
+                    scale_buf,
+                    &has_scale,
+                    &mut out_t,
+                    &w_i32,
+                    &k_used_i32
+                );
+
+                g4_launch!(
+                    self,
+                    "g4_rms_norm",
+                    (1, 1, 1),
+                    &self.work.moe_out,
+                    &moe.post_ffw_norm_2.bytes,
+                    &mut self.work.proj,
+                    &w_i32,
+                    &eps
+                );
+                g4_launch!(
+                    self,
+                    "g4_add_inplace",
+                    ((w as u32).div_ceil(256), 1, 1),
+                    &mut self.work.proj,
+                    &self.work.mlp_normed,
+                    &w_i32
+                );
+            }
+
+            let next_norm_bytes = if il + 1 < n_layers {
+                &self.layers[il + 1].attn_norm.bytes
+            } else {
+                &self.output_norm.bytes
+            };
+            let (has_lscale, lscale) = match self.layers[il].layer_output_scale {
+                Some(s) => (1i32, s),
+                None => (0i32, 1.0f32),
+            };
+
+            if let Some(ple_l) = &self.layers[il].ple {
+                g4_launch!(
+                    self,
+                    "g4_post_norm_add",
+                    (1, 1, 1),
+                    &mut self.work.x,
+                    &self.work.proj,
+                    &self.layers[il].post_ffw_norm.bytes,
+                    &w_i32,
+                    &eps
+                );
+
+                let d_ple = self.params.d_ple;
+                if fast && g4_fast_row_supported(ple_l.inp_gate.kind, ple_l.inp_gate.width) {
+                    let ple_slice = self.work.ple_all.slice(il * d_ple..(il + 1) * d_ple);
+                    let grid = g4_matvec_grid(
+                        ple_l.inp_gate.kind,
+                        ple_l.inp_gate.rows,
+                        1,
+                        ple_l.inp_gate.width,
+                    );
+                    g4_launch!(
+                        self,
+                        "g4_matvec_ple_geglu",
+                        grid,
+                        &ple_l.inp_gate.bytes,
+                        &ple_l.inp_gate.kind,
+                        &self.work.x,
+                        &ple_slice,
+                        &mut self.work.ple_gated,
+                        &ple_l.inp_gate.width,
+                        &ple_l.inp_gate.rows
+                    );
+                } else {
+                    let d_ple_i32 = d_ple as i32;
+                    let ple_stride_i32 = (n_layers * d_ple) as i32;
+                    let il_i32 = il as i32;
+                    g4_project!(
+                        self,
+                        &ple_l.inp_gate,
+                        &self.work.x,
+                        &mut self.work.ple_gated,
+                        1
+                    );
+                    g4_launch!(
+                        self,
+                        "g4_ple_geglu",
+                        ((d_ple as u32).div_ceil(256), 1, 1),
+                        &mut self.work.ple_gated,
+                        &self.work.ple_all,
+                        &d_ple_i32,
+                        &ple_stride_i32,
+                        &il_i32,
+                        &1i32
+                    );
+                }
+
+                g4_project!(
+                    self,
+                    &ple_l.proj,
+                    &self.work.ple_gated,
+                    &mut self.work.proj,
+                    1
+                );
+                g4_launch!(
+                    self,
+                    "g4_post_norm_add_scale_norm",
+                    (1, 1, 1),
+                    &mut self.work.x,
+                    &self.work.proj,
+                    &ple_l.post_norm.bytes,
+                    &mut self.work.normed,
+                    next_norm_bytes,
+                    &w_i32,
+                    &eps,
+                    &has_lscale,
+                    &lscale
+                );
+            } else {
+                g4_launch!(
+                    self,
+                    "g4_post_norm_add_scale_norm",
+                    (1, 1, 1),
+                    &mut self.work.x,
+                    &self.work.proj,
+                    &self.layers[il].post_ffw_norm.bytes,
+                    &mut self.work.normed,
+                    next_norm_bytes,
+                    &w_i32,
+                    &eps,
+                    &has_lscale,
+                    &lscale
+                );
+            }
+        }
+
+        // Final `output_norm` was already fused into `work.normed` at the exit of layer `n_layers - 1`!
+        let out_t = self.output.as_ref().unwrap_or(&self.embedding);
+        g4_project!(self, out_t, &self.work.normed, &mut self.work.logits, 1);
+
+        if include_argmax {
+            let vocab_i32 = self.params.vocab as i32;
+            let n_parts = ARGMAX_BLOCKS as i32;
+            g4_launch!(
+                self,
+                "g4_argmax_stage1",
+                (ARGMAX_BLOCKS as u32, 1, 1),
+                &self.work.logits,
+                &vocab_i32,
+                &self.params.final_softcap,
+                &mut self.work.argmax_scores,
+                &mut self.work.argmax_ids
+            );
+            g4_launch!(
+                self,
+                "g4_argmax_stage2",
+                (1, 1, 1),
+                &self.work.argmax_scores,
+                &self.work.argmax_ids,
+                &n_parts,
+                &mut self.work.argmax_out
+            );
+        }
+
+        Ok(())
+    }
+
+    fn capture_slot_decode_graph(&mut self, slot_idx: usize) -> Result<()> {
+        self.stream.synchronize().map_err(failure)?;
+        self.stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .map_err(failure)?;
+        let submitted = self.record_decode_step(slot_idx, true);
+        let captured = self.stream.end_capture(
+            sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+        );
+        submitted?;
+        let graph = captured
+            .map_err(failure)?
+            .ok_or_else(|| failure("Gemma 4 decode graph capture was empty"))?;
+        self.slots[slot_idx].decode_graph = Some(graph);
+        Ok(())
+    }
+
+    fn run_decode_one(&mut self, tok_in: i32, pos: usize, copy_logits: bool) -> Result<()> {
+        let slot_idx = self.active_slot;
+        {
+            let ctrl = self.pinned_control.as_mut_slice().map_err(failure)?;
+            ctrl[0] = tok_in;
+            ctrl[1] = pos as i32;
+        }
+        self.stream
+            .memcpy_htod(&self.pinned_control, &mut self.work.decode_control)
+            .map_err(failure)?;
+
+        if let Some(ple_m) = &self.ple
+            && let Some(host_tok) = &ple_m.tok_embd
+        {
+            let row_bytes = host_tok.row_bytes();
+            {
+                let stage = self.pinned_ple_one.as_mut_slice().map_err(failure)?;
+                host_tok.gather_rows(&[tok_in], &mut stage[..row_bytes])?;
+            }
+            self.stream
+                .memcpy_htod(
+                    &self.pinned_ple_one,
+                    &mut self.work.ple_tok_rows.slice_mut(0..row_bytes),
+                )
+                .map_err(failure)?;
+        }
+
+        if copy_logits {
+            self.record_decode_step(slot_idx, false)?;
+            let vocab_i32 = self.params.vocab as i32;
+            if self.params.final_softcap > 0.0 {
+                g4_launch!(
+                    self,
+                    "g4_softcap",
+                    ((vocab_i32 as u32).div_ceil(256), 1, 1),
+                    &mut self.work.logits,
+                    &vocab_i32,
+                    &self.params.final_softcap
+                );
+            }
+            self.stream
+                .memcpy_dtoh(
+                    &self.work.logits.slice(0..self.params.vocab),
+                    &mut self.slots[slot_idx].logits,
+                )
+                .map_err(failure)?;
+            self.stream.synchronize().map_err(failure)?;
+            if self.slots[slot_idx].logits.iter().any(|x| !x.is_finite()) {
+                return Err(Error::Backend("nonfinite CUDA logits".into()));
+            }
+        } else {
+            if self.slots[slot_idx].decode_graph.is_none() {
+                self.capture_slot_decode_graph(slot_idx)?;
+            }
+            self.slots[slot_idx]
+                .decode_graph
+                .as_ref()
+                .expect("captured decode graph")
+                .launch()
+                .map_err(failure)?;
+            self.stream
+                .memcpy_dtoh(&self.work.argmax_out, &mut self.pinned_tok)
+                .map_err(failure)?;
+            self.stream.synchronize().map_err(failure)?;
+            let tok = self.pinned_tok.as_slice().map_err(failure)?[0];
+            if tok < 0 || tok as usize >= self.params.vocab {
+                return Err(Error::Backend("nonfinite CUDA logits during argmax".into()));
+            }
+            self.slots[slot_idx].sampled_token = Some(tok);
+        }
+        Ok(())
+    }
+
+    fn forward_chunk(&mut self, chunk: &[i32], start_pos: usize) -> Result<()> {
+        let count = chunk.len();
+        let count_i32 = count as i32;
+        let w = self.params.width;
+        let w_i32 = w as i32;
+        let eps = self.params.epsilon;
+        let n_layers = self.params.layers;
+
+        self.stream
+            .memcpy_htod(chunk, &mut self.work.tokens.slice_mut(0..count))
+            .map_err(failure)?;
+
+        if let Some(ple_m) = &self.ple
+            && let Some(host_tok) = &ple_m.tok_embd
+        {
+            let total_bytes = count * host_tok.row_bytes();
+            host_tok.gather_rows(chunk, &mut self.ple_host_stage[..total_bytes])?;
+            self.stream
+                .memcpy_htod(
+                    &self.ple_host_stage[..total_bytes],
+                    &mut self.work.ple_tok_rows.slice_mut(0..total_bytes),
+                )
+                .map_err(failure)?;
+        }
+
+        // 1. Fused embedding lookup + sqrt(width) scale
+        let total_x = (count * w) as i32;
+        let emb_scale = (w as f32).sqrt();
+        g4_launch!(
+            self,
+            "g4_embedding_batch",
+            ((w as u32).div_ceil(256), count as u32, 1),
+            &self.embedding.bytes,
+            &self.embedding.kind,
+            &self.work.tokens,
+            &mut self.work.x,
+            &w_i32,
+            &emb_scale
+        );
+
+        // 2. Model-level PLE inputs (if d_ple > 0)
+        if let Some(ple_m) = &self.ple {
+            let d_ple = self.params.d_ple;
+            let d_ple_i32 = d_ple as i32;
+            let ple_row = n_layers * d_ple;
+            let ple_row_i32 = ple_row as i32;
+            g4_project!(
+                self,
+                &ple_m.model_proj,
+                &self.work.x,
+                &mut self.work.ple_all,
+                count_i32
+            );
+            let inv_sqrt_w = (w as f32).sqrt().recip();
+            let (tok_rows_slice, tok_kind, has_tok) = match &ple_m.tok_embd {
+                Some(ht) => (&self.work.ple_tok_rows, ht.kind_i32(), 1i32),
+                None => (&self.work.dummy_u8, 0i32, 0i32),
+            };
+            g4_launch!(
+                self,
+                "g4_ple_prep_norm_combine",
+                (n_layers as u32, count as u32, 1),
+                &mut self.work.ple_all,
+                &ple_m.proj_norm.bytes,
+                tok_rows_slice,
+                &tok_kind,
+                &has_tok,
+                &ple_row_i32,
+                &d_ple_i32,
+                &inv_sqrt_w,
+                &eps
+            );
+        }
+
+        // 3. Layer loop (layer 0 pre-norm + inter-layer exit fusion)
+        g4_launch!(
+            self,
+            "g4_rms_norm",
+            (count as u32, 1, 1),
+            &self.work.x,
+            &self.layers[0].attn_norm.bytes,
+            &mut self.work.normed,
+            &w_i32,
+            &eps
+        );
+
+        let slot_idx = self.active_slot;
+        let is_emb = self.params.is_embedding;
+        let causal_i32 = i32::from(self.params.causal);
+        let swa_win_i32 = self.params.sliding_window as i32;
+        let start_pos_i32 = start_pos as i32;
+
+        for il in 0..n_layers {
+            let is_swa = self.params.is_swa[il];
+            let is_swa_i32 = i32::from(is_swa);
+            let head_dim = self.params.head_dim(il);
+            let head_dim_i32 = head_dim as i32;
+            let heads = self.params.heads[il];
+            let heads_i32 = heads as i32;
+            let kv_heads = self.params.kv_heads[il];
+            let kv_heads_i32 = kv_heads as i32;
+            let rope_base = if is_swa {
+                self.params.rope_base_swa
+            } else {
+                self.params.rope_base
+            };
+            let (freqs_slice, has_freqs) = match (&self.rope_freqs, is_swa) {
+                (Some(f), false) => (f, 1i32),
+                _ => (&self.work.dummy_f32, 0i32),
+            };
 
             g4_project!(
                 self,
@@ -1132,57 +2244,87 @@ impl Gemma4Cuda {
                             );
                         }
                         DeviceMoeExperts::Split { gate, up } => {
-                            let grid = matvec_grid(
-                                self.matmul,
-                                gate.kind,
-                                gate.rows,
-                                k_used as u32,
-                                gate.width,
-                            );
-                            g4_launch!(
-                                self,
-                                moe_kernel,
-                                grid,
-                                &gate.bytes,
-                                &gate.kind,
-                                &in_t,
-                                &mut self.work.moe_acts,
-                                &gate.width,
-                                &gate.rows,
-                                &ids_t,
-                                &1i32,
-                                &0i32
-                            );
-                            let grid_u = matvec_grid(
-                                self.matmul,
-                                up.kind,
-                                up.rows,
-                                k_used as u32,
-                                up.width,
-                            );
-                            g4_launch!(
-                                self,
-                                moe_kernel,
-                                grid_u,
-                                &up.bytes,
-                                &up.kind,
-                                &in_t,
-                                &mut self.work.moe_gate_up,
-                                &up.width,
-                                &up.rows,
-                                &ids_t,
-                                &1i32,
-                                &0i32
-                            );
-                            let total_exp = (k_used * n_ff_exp) as i32;
-                            g4_launch!(
-                                self,
-                                "g4_geglu",
-                                ((total_exp as u32).div_ceil(256), 1, 1),
-                                &mut self.work.moe_acts,
-                                &self.work.moe_gate_up,
-                                &total_exp
-                            );
+                            if self.matmul.f32_tiled()
+                                && gate.width == up.width
+                                && gate.rows == up.rows
+                                && g4_fast_row_supported(gate.kind, gate.width)
+                                && g4_fast_row_supported(up.kind, up.width)
+                            {
+                                let grid = g4_geglu_grid(
+                                    gate.kind,
+                                    up.kind,
+                                    gate.rows,
+                                    k_used as u32,
+                                    gate.width,
+                                );
+                                g4_launch!(
+                                    self,
+                                    "g4_matvec_geglu_rows",
+                                    grid,
+                                    &gate.bytes,
+                                    &gate.kind,
+                                    &up.bytes,
+                                    &up.kind,
+                                    &in_t,
+                                    &mut self.work.moe_acts,
+                                    &gate.width,
+                                    &gate.rows,
+                                    &ids_t,
+                                    &1i32
+                                );
+                            } else {
+                                let grid = matvec_grid(
+                                    self.matmul,
+                                    gate.kind,
+                                    gate.rows,
+                                    k_used as u32,
+                                    gate.width,
+                                );
+                                g4_launch!(
+                                    self,
+                                    moe_kernel,
+                                    grid,
+                                    &gate.bytes,
+                                    &gate.kind,
+                                    &in_t,
+                                    &mut self.work.moe_acts,
+                                    &gate.width,
+                                    &gate.rows,
+                                    &ids_t,
+                                    &1i32,
+                                    &0i32
+                                );
+                                let grid_u = matvec_grid(
+                                    self.matmul,
+                                    up.kind,
+                                    up.rows,
+                                    k_used as u32,
+                                    up.width,
+                                );
+                                g4_launch!(
+                                    self,
+                                    moe_kernel,
+                                    grid_u,
+                                    &up.bytes,
+                                    &up.kind,
+                                    &in_t,
+                                    &mut self.work.moe_gate_up,
+                                    &up.width,
+                                    &up.rows,
+                                    &ids_t,
+                                    &1i32,
+                                    &0i32
+                                );
+                                let total_exp = (k_used * n_ff_exp) as i32;
+                                g4_launch!(
+                                    self,
+                                    "g4_geglu",
+                                    ((total_exp as u32).div_ceil(256), 1, 1),
+                                    &mut self.work.moe_acts,
+                                    &self.work.moe_gate_up,
+                                    &total_exp
+                                );
+                            }
                         }
                     }
 
@@ -1249,22 +2391,26 @@ impl Gemma4Cuda {
                 );
             }
 
-            g4_launch!(
-                self,
-                "g4_post_norm_add",
-                (count as u32, 1, 1),
-                &mut self.work.x,
-                &self.work.proj,
-                &self.layers[il].post_ffw_norm.bytes,
-                &w_i32,
-                &eps
-            );
+            let (has_lscale, lscale) = match self.layers[il].layer_output_scale {
+                Some(s) => (1i32, s),
+                None => (0i32, 1.0f32),
+            };
 
-            // Per-layer PLE injection
+            // Per-layer PLE injection + fused post-norm + optional layer_output_scale (+ next attn_norm)
             if let Some(ple_l) = &self.layers[il].ple {
+                g4_launch!(
+                    self,
+                    "g4_post_norm_add",
+                    (count as u32, 1, 1),
+                    &mut self.work.x,
+                    &self.work.proj,
+                    &self.layers[il].post_ffw_norm.bytes,
+                    &w_i32,
+                    &eps
+                );
                 let d_ple = self.params.d_ple;
                 let d_ple_i32 = d_ple as i32;
-                let ple_stride_i32 = (self.params.layers * d_ple) as i32;
+                let ple_stride_i32 = (n_layers * d_ple) as i32;
                 let il_i32 = il as i32;
                 g4_project!(
                     self,
@@ -1291,26 +2437,62 @@ impl Gemma4Cuda {
                     &mut self.work.proj,
                     count_i32
                 );
+                if il + 1 < n_layers {
+                    g4_launch!(
+                        self,
+                        "g4_post_norm_add_scale_norm",
+                        (count as u32, 1, 1),
+                        &mut self.work.x,
+                        &self.work.proj,
+                        &ple_l.post_norm.bytes,
+                        &mut self.work.normed,
+                        &self.layers[il + 1].attn_norm.bytes,
+                        &w_i32,
+                        &eps,
+                        &has_lscale,
+                        &lscale
+                    );
+                } else {
+                    g4_launch!(
+                        self,
+                        "g4_post_norm_add_scale",
+                        (count as u32, 1, 1),
+                        &mut self.work.x,
+                        &self.work.proj,
+                        &ple_l.post_norm.bytes,
+                        &w_i32,
+                        &eps,
+                        &has_lscale,
+                        &lscale
+                    );
+                }
+            } else if il + 1 < n_layers {
                 g4_launch!(
                     self,
-                    "g4_post_norm_add",
+                    "g4_post_norm_add_scale_norm",
                     (count as u32, 1, 1),
                     &mut self.work.x,
                     &self.work.proj,
-                    &ple_l.post_norm.bytes,
+                    &self.layers[il].post_ffw_norm.bytes,
+                    &mut self.work.normed,
+                    &self.layers[il + 1].attn_norm.bytes,
                     &w_i32,
-                    &eps
+                    &eps,
+                    &has_lscale,
+                    &lscale
                 );
-            }
-
-            if let Some(scale) = self.layers[il].layer_output_scale {
+            } else {
                 g4_launch!(
                     self,
-                    "g4_scale_inplace",
-                    ((total_x as u32).div_ceil(256), 1, 1),
+                    "g4_post_norm_add_scale",
+                    (count as u32, 1, 1),
                     &mut self.work.x,
-                    &total_x,
-                    &scale
+                    &self.work.proj,
+                    &self.layers[il].post_ffw_norm.bytes,
+                    &w_i32,
+                    &eps,
+                    &has_lscale,
+                    &lscale
                 );
             }
         }
@@ -1328,6 +2510,17 @@ impl Gemma4Cuda {
             let slot = &mut self.slots[self.active_slot];
             slot.state.begin(tokens, position, &self.info)?;
             slot.sampled_token = None;
+        }
+
+        if tokens.len() == 1 {
+            if let Err(err) = self.run_decode_one(tokens[0], position as usize, copy_logits) {
+                self.slots[self.active_slot].state.failed = true;
+                return Err(err);
+            }
+            let new_pos = position as usize + 1;
+            self.memory.kv_live_bytes = 4 * kv_floats_per_slot(&self.params, new_pos) as u64;
+            self.slots[self.active_slot].state.finish(1);
+            return Ok(());
         }
 
         let mut offset = 0usize;
@@ -1363,24 +2556,24 @@ impl Gemma4Cuda {
         g4_project!(self, out_t, &self.work.normed, &mut self.work.logits, 1);
 
         let vocab_i32 = self.params.vocab as i32;
-        if self.params.final_softcap > 0.0 {
-            g4_launch!(
-                self,
-                "g4_softcap",
-                ((vocab_i32 as u32).div_ceil(256), 1, 1),
-                &mut self.work.logits,
-                &vocab_i32,
-                &self.params.final_softcap
-            );
-        }
-
         if copy_logits {
+            if self.params.final_softcap > 0.0 {
+                g4_launch!(
+                    self,
+                    "g4_softcap",
+                    ((vocab_i32 as u32).div_ceil(256), 1, 1),
+                    &mut self.work.logits,
+                    &vocab_i32,
+                    &self.params.final_softcap
+                );
+            }
             self.stream
                 .memcpy_dtoh(
                     &self.work.logits.slice(0..self.params.vocab),
                     &mut self.slots[self.active_slot].logits,
                 )
                 .map_err(failure)?;
+            self.stream.synchronize().map_err(failure)?;
             if self.slots[self.active_slot]
                 .logits
                 .iter()
@@ -1397,6 +2590,7 @@ impl Gemma4Cuda {
                 (ARGMAX_BLOCKS as u32, 1, 1),
                 &self.work.logits,
                 &vocab_i32,
+                &self.params.final_softcap,
                 &mut self.work.argmax_scores,
                 &mut self.work.argmax_ids
             );
@@ -1412,6 +2606,7 @@ impl Gemma4Cuda {
             self.stream
                 .memcpy_dtoh(&self.work.argmax_out, &mut self.pinned_tok)
                 .map_err(failure)?;
+            self.stream.synchronize().map_err(failure)?;
             let tok = self.pinned_tok.as_slice().map_err(failure)?[0];
             if tok < 0 || tok as usize >= self.params.vocab {
                 self.slots[self.active_slot].state.failed = true;
@@ -1535,6 +2730,7 @@ impl Backend for Gemma4Cuda {
             self.stream
                 .memcpy_dtoh(&self.work.normed.slice(0..w), &mut out)
                 .map_err(failure)?;
+            self.stream.synchronize().map_err(failure)?;
             if out.iter().any(|x| !x.is_finite()) {
                 return Err(Error::Backend("nonfinite CUDA embedding".into()));
             }
@@ -1591,6 +2787,7 @@ impl Backend for Gemma4Cuda {
         self.stream
             .memcpy_dtoh(&self.work.pooled.slice(0..out_dim), &mut vec_out)
             .map_err(failure)?;
+        self.stream.synchronize().map_err(failure)?;
         if vec_out.iter().any(|x| !x.is_finite()) {
             return Err(Error::Backend("nonfinite CUDA embedding".into()));
         }

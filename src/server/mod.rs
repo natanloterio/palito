@@ -256,7 +256,10 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
         created: openai::unix_seconds(),
         sampling,
     };
+    let http_threads = std::thread::available_parallelism()
+        .map_or(2, |n| n.get().clamp(2, 4));
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(http_threads)
         .enable_all()
         .build()?;
     runtime.block_on(serve(state, listener))

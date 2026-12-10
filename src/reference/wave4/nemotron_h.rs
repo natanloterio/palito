@@ -406,6 +406,7 @@ impl NemotronH {
                     dims: vec![d_inner],
                     storage: crate::gguf::Storage::F32(ssm_norm_vec),
                     accelerated: crate::kernels::avx2_available(),
+                    int8_kernels: false,
                     block_elements: d_inner,
                 };
                 let ssm_out = gguf.tensor(&format!("blk.{il}.ssm_out.weight"), &[d_inner, width])?;

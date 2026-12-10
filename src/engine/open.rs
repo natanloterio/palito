@@ -92,7 +92,8 @@ fn open_cpu(path: &Path, options: &EngineOptions, trained: u32) -> Result<Opened
             Some(crate::gguf::Value::Bool(false))
         ) || matches!(
             m.get("general.architecture"),
-            Some(crate::gguf::Value::Text(arch)) if arch == "gemma-embedding2"
+            Some(crate::gguf::Value::Text(arch))
+                if matches!(arch.as_str(), "gemma-embedding2" | "bert" | "nomic-bert")
         )
     });
     let context = options.context_tokens.unwrap_or(trained);

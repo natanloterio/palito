@@ -53,6 +53,131 @@ enum Segmenter {
     ByteBpe(Box<ByteBpe>),
     Gemma4Bpe(Box<Gemma4Bpe>),
     SentencePiece(Box<SentencePiece>),
+    WordPiece(Box<WordPiece>),
+}
+
+struct WordPiece {
+    vocab: HashMap<String, i32>,
+    unk: i32,
+}
+
+impl WordPiece {
+    fn from_metadata(
+        metadata: &HashMap<String, Value>,
+        tokens: &[String],
+        types: &[u64],
+        unused: Vec<bool>,
+    ) -> Result<Tokenizer> {
+        let mut vocab = HashMap::with_capacity(tokens.len());
+        let mut special = Vec::new();
+        let mut decoded = Vec::with_capacity(tokens.len());
+        for (idx, (tok, kind)) in tokens.iter().zip(types).enumerate() {
+            let id = idx as i32;
+            vocab.insert(tok.clone(), id);
+            match kind {
+                3 | 4 => {
+                    special.push((tok.clone(), id));
+                    decoded.push((*kind == 4).then(|| tok.as_bytes().to_vec()));
+                }
+                5 => decoded.push(None),
+                _ => {
+                    let bytes = if let Some(rest) = tok.strip_prefix("##") {
+                        rest.as_bytes().to_vec()
+                    } else {
+                        format!(" {tok}").into_bytes()
+                    };
+                    decoded.push(Some(bytes));
+                }
+            }
+        }
+        let lookup_id = |key: &str, fallback: &str| -> Option<i32> {
+            match metadata.get(key) {
+                Some(Value::Integer(id)) if *id < tokens.len() as u64 => Some(*id as i32),
+                _ => vocab.get(fallback).copied(),
+            }
+        };
+        let bos = lookup_id("tokenizer.ggml.bos_token_id", "[CLS]");
+        let eos = lookup_id("tokenizer.ggml.sep_token_id", "[SEP]")
+            .or_else(|| lookup_id("tokenizer.ggml.eos_token_id", "[SEP]"));
+        let unk = lookup_id("tokenizer.ggml.unknown_token_id", "[UNK]").unwrap_or(0);
+        special.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        Ok(Tokenizer {
+            segmenter: Segmenter::WordPiece(Box::new(Self { vocab, unk })),
+            decoded,
+            unused,
+            special,
+            bos,
+            eos,
+        })
+    }
+
+    fn encode(&self, text: &str, output: &mut Vec<i32>) {
+        // Basic BERT pre-tokenization: lowercase + split on whitespace and ASCII/Unicode punctuation.
+        let mut word = String::new();
+        let flush_word = |w: &mut String, out: &mut Vec<i32>| {
+            if w.is_empty() {
+                return;
+            }
+            self.encode_word(w, out);
+            w.clear();
+        };
+        for ch in text.chars() {
+            if ch.is_whitespace() {
+                flush_word(&mut word, output);
+            } else if ch.is_ascii_punctuation() || (!ch.is_alphanumeric() && !ch.is_whitespace()) {
+                flush_word(&mut word, output);
+                let mut p = ch.to_lowercase().to_string();
+                flush_word(&mut p, output);
+            } else {
+                for lc in ch.to_lowercase() {
+                    word.push(lc);
+                }
+            }
+        }
+        flush_word(&mut word, output);
+    }
+
+    fn encode_word(&self, word: &str, output: &mut Vec<i32>) {
+        let chars: Vec<(usize, char)> = word.char_indices().collect();
+        if chars.len() > 200 {
+            output.push(self.unk);
+            return;
+        }
+        let mut start_ci = 0usize;
+        let mut sub_ids = Vec::new();
+        let mut buf = String::new();
+        while start_ci < chars.len() {
+            let start_byte = chars[start_ci].0;
+            let mut found = None;
+            for end_ci in (start_ci + 1..=chars.len()).rev() {
+                let end_byte = if end_ci < chars.len() {
+                    chars[end_ci].0
+                } else {
+                    word.len()
+                };
+                buf.clear();
+                if start_ci > 0 {
+                    buf.push_str("##");
+                }
+                buf.push_str(&word[start_byte..end_byte]);
+                if let Some(&id) = self.vocab.get(&buf) {
+                    found = Some((id, end_ci));
+                    break;
+                }
+            }
+            match found {
+                Some((id, next_ci)) => {
+                    sub_ids.push(id);
+                    start_ci = next_ci;
+                }
+                None => {
+                    output.push(self.unk);
+                    return;
+                }
+            }
+        }
+        output.extend_from_slice(&sub_ids);
+    }
 }
 
 struct ByteBpe {
@@ -80,6 +205,19 @@ impl Tokenizer {
             _ => Err(invalid(format!("invalid boolean {key}"))),
         };
         let model = text("tokenizer.ggml.model")?;
+        if model == "bert" {
+            let tokens = match metadata.get("tokenizer.ggml.tokens") {
+                Some(Value::Strings(values)) if !values.is_empty() => values,
+                _ => return Err(invalid("missing vocabulary")),
+            };
+            let types = match metadata.get("tokenizer.ggml.token_type") {
+                Some(Value::Integers(values)) if values.len() == tokens.len() => values.clone(),
+                None => vec![1; tokens.len()],
+                _ => return Err(invalid("token types must match vocabulary length")),
+            };
+            let unused = types.iter().map(|kind| *kind == 5).collect();
+            return WordPiece::from_metadata(metadata, tokens, &types, unused);
+        }
         // Older SentencePiece conversions and Gemma 4 raw-UTF8 BPE omit the pre-tokenizer key.
         let pre = match (model, metadata.contains_key("tokenizer.ggml.pre")) {
             ("llama", false) => "default",
@@ -417,6 +555,10 @@ impl Tokenizer {
                 }
                 Ok(())
             }
+            Segmenter::WordPiece(wp) => {
+                wp.encode(text, output);
+                Ok(())
+            }
         }
     }
 
@@ -433,6 +575,10 @@ impl Tokenizer {
                 if !text.is_empty() {
                     spm.encode_fragment(text, output);
                 }
+                Ok(())
+            }
+            Segmenter::WordPiece(wp) => {
+                wp.encode(text, output);
                 Ok(())
             }
         }

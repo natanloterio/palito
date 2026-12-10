@@ -223,3 +223,97 @@ fn yarn_rope_scaling_with_iq4_xs_and_mxfp4_cpu_vs_cuda_parity() {
 
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
+
+#[test]
+fn wordpiece_and_nomic_bert_and_bert_bidirectional_embeddings() {
+    let width = 64usize;
+    let hidden = 128usize;
+    let heads = 4usize;
+    let vocab_strs: Vec<String> = vec![
+        "[PAD]", "[UNK]", "[CLS]", "[SEP]", "hello", "world", "un", "##known", "play", "##ing", ".",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let vocab = vocab_strs.len();
+    let types = vec![3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1];
+
+    let det_f32 = |seed: u64, n: usize| -> Vec<u8> {
+        let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let mut out = Vec::with_capacity(n * 4);
+        for _ in 0..n {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let v = (((s >> 40) as i32 % 200) - 100) as f32 * 0.002;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+
+    for (arch, is_nomic, pooling) in [("nomic-bert", true, 1u32), ("bert", false, 2u32)] {
+        let kvs = vec![
+            ("general.architecture", Kv::Str(arch)),
+            (if is_nomic { "nomic-bert.context_length" } else { "bert.context_length" }, Kv::U32(64)),
+            (if is_nomic { "nomic-bert.embedding_length" } else { "bert.embedding_length" }, Kv::U32(width as u32)),
+            (if is_nomic { "nomic-bert.feed_forward_length" } else { "bert.feed_forward_length" }, Kv::U32(hidden as u32)),
+            (if is_nomic { "nomic-bert.block_count" } else { "bert.block_count" }, Kv::U32(2)),
+            (if is_nomic { "nomic-bert.attention.head_count" } else { "bert.attention.head_count" }, Kv::U32(heads as u32)),
+            (if is_nomic { "nomic-bert.attention.layer_norm_epsilon" } else { "bert.attention.layer_norm_epsilon" }, Kv::F32(1e-12)),
+            (if is_nomic { "nomic-bert.pooling_type" } else { "bert.pooling_type" }, Kv::U32(pooling)),
+            ("tokenizer.ggml.model", Kv::Str("bert")),
+            ("tokenizer.ggml.bos_token_id", Kv::U32(2)),
+            ("tokenizer.ggml.sep_token_id", Kv::U32(3)),
+            ("tokenizer.ggml.unknown_token_id", Kv::U32(1)),
+            ("tokenizer.ggml.tokens", Kv::StrArr(vocab_strs.clone())),
+            ("tokenizer.ggml.token_type", Kv::I32Arr(types.clone())),
+        ];
+        let mut tensors = vec![
+            TDef { name: "token_embd.weight".into(), dims: vec![width as u64, vocab as u64], kind: 0, bytes: det_f32(1, width * vocab) },
+            TDef { name: "token_types.weight".into(), dims: vec![width as u64, 2], kind: 0, bytes: det_f32(2, width * 2) },
+            TDef { name: "token_embd_norm.weight".into(), dims: vec![width as u64], kind: 0, bytes: det_f32_ones(width) },
+            TDef { name: "token_embd_norm.bias".into(), dims: vec![width as u64], kind: 0, bytes: det_f32(3, width) },
+        ];
+        if !is_nomic {
+            tensors.push(TDef { name: "position_embd.weight".into(), dims: vec![width as u64, 64], kind: 0, bytes: det_f32(4, width * 64) });
+        }
+        for il in 0..2usize {
+            let s = (il as u64 + 1) * 50;
+            if is_nomic {
+                tensors.push(TDef { name: format!("blk.{il}.attn_qkv.weight"), dims: vec![width as u64, (3 * width) as u64], kind: 0, bytes: det_f32(s + 1, width * 3 * width) });
+                tensors.extend([
+                    TDef { name: format!("blk.{il}.ffn_gate.weight"), dims: vec![width as u64, hidden as u64], kind: 0, bytes: det_f32(s + 5, width * hidden) },
+                    TDef { name: format!("blk.{il}.ffn_up.weight"), dims: vec![width as u64, hidden as u64], kind: 0, bytes: det_f32(s + 6, width * hidden) },
+                    TDef { name: format!("blk.{il}.ffn_down.weight"), dims: vec![hidden as u64, width as u64], kind: 0, bytes: det_f32(s + 7, hidden * width) },
+                ]);
+            } else {
+                tensors.extend([
+                    TDef { name: format!("blk.{il}.attn_q.weight"), dims: vec![width as u64, width as u64], kind: 0, bytes: det_f32(s + 1, width * width) },
+                    TDef { name: format!("blk.{il}.attn_k.weight"), dims: vec![width as u64, width as u64], kind: 0, bytes: det_f32(s + 2, width * width) },
+                    TDef { name: format!("blk.{il}.attn_v.weight"), dims: vec![width as u64, width as u64], kind: 0, bytes: det_f32(s + 3, width * width) },
+                    TDef { name: format!("blk.{il}.ffn_up.weight"), dims: vec![width as u64, hidden as u64], kind: 0, bytes: det_f32(s + 5, width * hidden) },
+                    TDef { name: format!("blk.{il}.ffn_down.weight"), dims: vec![hidden as u64, width as u64], kind: 0, bytes: det_f32(s + 6, hidden * width) },
+                ]);
+            }
+            tensors.extend([
+                TDef { name: format!("blk.{il}.attn_output.weight"), dims: vec![width as u64, width as u64], kind: 0, bytes: det_f32(s + 8, width * width) },
+                TDef { name: format!("blk.{il}.attn_output_norm.weight"), dims: vec![width as u64], kind: 0, bytes: det_f32_ones(width) },
+                TDef { name: format!("blk.{il}.attn_output_norm.bias"), dims: vec![width as u64], kind: 0, bytes: det_f32(s + 9, width) },
+                TDef { name: format!("blk.{il}.layer_output_norm.weight"), dims: vec![width as u64], kind: 0, bytes: det_f32_ones(width) },
+                TDef { name: format!("blk.{il}.layer_output_norm.bias"), dims: vec![width as u64], kind: 0, bytes: det_f32(s + 10, width) },
+            ]);
+        }
+
+        let path = write_gguf(arch, &kvs, &tensors);
+        let cfg = Config { context_tokens: 64, batch_tokens: 64, prefill_chunk: 64, threads: 2 };
+        let mut be = palito::reference::ReferenceBackend::open(&path, &cfg).unwrap();
+        let ids = be.tokenize("Hello, Playing!").unwrap();
+        // [CLS]=2, "hello"=4, ","->[UNK]=1, "play"=8, "##ing"=9, "!"->[UNK]=1, [SEP]=3
+        assert_eq!(ids, vec![2, 4, 1, 8, 9, 1, 3], "{arch} WordPiece ids={ids:?}");
+        let emb = be.embed(&ids).unwrap();
+        assert_eq!(emb.len(), width);
+        let norm: f32 = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5, "{arch} L2 norm={norm}");
+        let emb2 = be.embed(&be.tokenize("World.").unwrap()).unwrap();
+        assert_ne!(emb, emb2);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+}

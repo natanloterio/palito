@@ -8,6 +8,7 @@ use crate::{
     transformer::{BLOOM_ALIBI_MAX, Weights, route, route_softmax},
 };
 mod mamba;
+pub(crate) mod bert;
 pub(crate) mod gemma4;
 pub(crate) mod hypersphere_resolvent;
 pub(crate) mod lfm3;
@@ -15,6 +16,7 @@ pub(crate) mod qwen35;
 pub(crate) mod state;
 pub(crate) mod wave3;
 pub(crate) mod wave4;
+use bert::BertEncoder;
 use gemma4::Gemma4;
 use hypersphere_resolvent::HypersphereResolvent;
 use lfm3::Lfm3;
@@ -25,6 +27,7 @@ use wave3::Wave3;
 use wave4::Wave4;
 
 enum Model {
+    Bert(BertEncoder),
     Dense(Weights<Tensor>),
     Gemma4(Gemma4),
     Hybrid(Qwen35),
@@ -38,6 +41,7 @@ enum Model {
 impl Model {
     fn info(&self) -> &ModelInfo {
         match self {
+            Self::Bert(model) => &model.info,
             Self::Dense(model) => &model.spec.info,
             Self::Gemma4(model) => &model.info,
             Self::Hybrid(model) => &model.info,
@@ -51,6 +55,7 @@ impl Model {
 
     fn tokenizer(&self) -> &Result<crate::tokenizer::Tokenizer> {
         match self {
+            Self::Bert(model) => &model.tokenizer,
             Self::Dense(model) => &model.spec.tokenizer,
             Self::Gemma4(model) => &model.tokenizer,
             Self::Hybrid(model) => &model.tokenizer,
@@ -150,6 +155,7 @@ impl ReferenceBackend {
             Gguf::open(path, false)?
         };
         let model = match gguf.text("general.architecture")? {
+            "bert" | "nomic-bert" => Model::Bert(BertEncoder::load(gguf, config)?),
             "gemma4" | "gemma-embedding2" => Model::Gemma4(Gemma4::load(gguf, config, true)?),
             "qwen35" | "qwen35moe" => Model::Hybrid(Qwen35::load(gguf, config, true)?),
             "muse-glimmer" | "ricursive" | "flint" => {
@@ -170,7 +176,8 @@ impl ReferenceBackend {
                 weights.spec.kv_heads * weights.spec.dim,
                 weights.layers.len(),
             ),
-            Model::Gemma4(_)
+            Model::Bert(_)
+            | Model::Gemma4(_)
             | Model::Hybrid(_)
             | Model::HypersphereResolvent(_)
             | Model::Lfm3(_)
@@ -324,6 +331,11 @@ impl ReferenceBackend {
                     }
                 }
                 return Ok(());
+            }
+            Model::Bert(_) => {
+                return Err(Error::Invalid(
+                    "bert/nomic-bert is an embedding encoder; use embed()".into(),
+                ));
             }
         };
         let s = &model.spec;
@@ -670,7 +682,7 @@ impl Backend for ReferenceBackend {
             Model::Mamba(model) => model.reset(),
             Model::Wave3(model) => model.reset(),
             Model::Wave4(model) => model.reset(),
-            Model::Dense(_) => {}
+            Model::Bert(_) | Model::Dense(_) => {}
         }
         Ok(())
     }
@@ -678,6 +690,12 @@ impl Backend for ReferenceBackend {
         self.state.begin(tokens, position, self.model.info())?;
         let pool = Arc::clone(&self.pool);
         match &mut self.model {
+            Model::Bert(_) => {
+                return Err(Error::Invalid(
+                    "bert/nomic-bert is an embedding encoder; use embed() or POST /v1/embeddings"
+                        .into(),
+                ));
+            }
             Model::Gemma4(model) => {
                 let logits = &mut self.logits;
                 pool.install(|| model.evaluate_batch(tokens, position as usize, logits))?;
@@ -742,6 +760,7 @@ impl Backend for ReferenceBackend {
     }
     fn is_eog(&self, token: i32) -> bool {
         match &self.model {
+            Model::Bert(model) => model.eog.contains(&token),
             Model::Dense(model) => model.spec.eog.contains(&token),
             Model::Gemma4(model) => model.eog.contains(&token),
             Model::Hybrid(model) => model.eog.contains(&token),
@@ -767,6 +786,14 @@ impl Backend for ReferenceBackend {
         self.reset()?;
         let pool = Arc::clone(&self.pool);
         match &mut self.model {
+            Model::Bert(model) => {
+                let out = pool.install(|| model.embed_sequence(tokens))?;
+                if out.iter().any(|x| !x.is_finite()) {
+                    self.state.failed = true;
+                    return Err(Error::Backend("nonfinite BERT embedding".into()));
+                }
+                return Ok(out);
+            }
             Model::Gemma4(model) => {
                 let out = pool.install(|| model.embed_sequence(tokens))?;
                 if out.iter().any(|x| !x.is_finite()) {
@@ -808,7 +835,7 @@ impl Backend for ReferenceBackend {
             Model::Hybrid(m) => m.width,
             Model::HypersphereResolvent(m) => m.params.width,
             Model::Mamba(m) => m.width(),
-            Model::Gemma4(_) | Model::Lfm3(_) | Model::Wave3(_) | Model::Wave4(_) => {
+            Model::Bert(_) | Model::Gemma4(_) | Model::Lfm3(_) | Model::Wave3(_) | Model::Wave4(_) => {
                 unreachable!()
             }
         };

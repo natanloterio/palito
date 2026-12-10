@@ -588,11 +588,11 @@ __device__ __forceinline__ float warp_sum(float value) {
 // flight per lane than packed_lane_span; F32 arithmetic, different summation order.
 __device__ __forceinline__ void q4k_wide_block(const u8 *p, const float *x, int sub,
                                                float *parts) {
-    uint4 qv = *(const uint4 *)(p + 16 + sub * 16);
-    unsigned int dd = *(const unsigned int *)p;
+    uint4 qv = __ldg((const uint4 *)(p + 16 + sub * 16));
+    unsigned int dd = __ldg((const unsigned int *)p);
     float d = half_value_bits(dd & 0xffff), dm = half_value_bits(dd >> 16);
     const unsigned int *sw = (const unsigned int *)(p + 4);
-    unsigned int s0 = sw[0], s1 = sw[1], s2 = sw[2];
+    unsigned int s0 = __ldg(sw), s1 = __ldg(sw + 1), s2 = __ldg(sw + 2);
     unsigned int qw[4] = {qv.x, qv.y, qv.z, qv.w};
     int pair = sub >> 1;
     #pragma unroll
@@ -608,7 +608,7 @@ __device__ __forceinline__ void q4k_wide_block(const u8 *p, const float *x, int 
         const float *xb = x + 32 * group + (sub & 1) * 16;
         #pragma unroll
         for (int word = 0; word < 4; word++) {
-            float4 xv = *(const float4 *)(xb + 4 * word);
+            float4 xv = __ldg((const float4 *)(xb + 4 * word));
             float xs[4] = {xv.x, xv.y, xv.z, xv.w};
             #pragma unroll
             for (int b = 0; b < 4; b++) {
@@ -622,6 +622,10 @@ __device__ __forceinline__ void q4k_wide_block(const u8 *p, const float *x, int 
 // One warp's share (`part` of `warps`) of a Q4_K row, already warp-reduced.
 __device__ __forceinline__ float q4k_wide_row_part(const u8 *w, const float *x, u64 offset,
                                                    int width, int lane, int part, int warps) {
+    if (width == 256) {
+        if (part != 0) return 0.0f;
+        return warp_sum(packed_lane_span<12>(w, x, offset, 256, lane, 0, 256));
+    }
     float parts[8] = {};
     for (int first = (part * 4 + (lane >> 3)) * 256; first < width; first += warps * 1024)
         q4k_wide_block(w + ((offset + first) / 256) * 144, x + first, lane & 7, parts);
@@ -755,20 +759,20 @@ __device__ __forceinline__ float q5k_wide_row_part(const u8 *w, const float *x, 
 // so a warp covers 2 blocks (512 elements) per step.
 __device__ __forceinline__ void q6k_wide_block(const u8 *p, const float *x, int sub,
                                                float *parts) {
-    float d = half_value(p + 208);
+    float d = half_value_bits(__ldg((const unsigned short *)(p + 208)));
     int h = sub >> 3, col = (sub & 7) * 4;
     const unsigned short *p_lo0 = (const unsigned short *)(p + h * 64 + col);
     const unsigned short *p_lo1 = (const unsigned short *)(p + h * 64 + 32 + col);
     const unsigned short *p_hi = (const unsigned short *)(p + 128 + h * 32 + col);
-    unsigned int lo0 = (unsigned int)p_lo0[0] | ((unsigned int)p_lo0[1] << 16);
-    unsigned int lo1 = (unsigned int)p_lo1[0] | ((unsigned int)p_lo1[1] << 16);
-    unsigned int hi = (unsigned int)p_hi[0] | ((unsigned int)p_hi[1] << 16);
+    unsigned int lo0 = (unsigned int)__ldg(p_lo0) | ((unsigned int)__ldg(p_lo0 + 1) << 16);
+    unsigned int lo1 = (unsigned int)__ldg(p_lo1) | ((unsigned int)__ldg(p_lo1 + 1) << 16);
+    unsigned int hi = (unsigned int)__ldg(p_hi) | ((unsigned int)__ldg(p_hi + 1) << 16);
     #pragma unroll
     for (int quarter = 0; quarter < 4; quarter++) {
         unsigned int low = (quarter & 1) ? lo1 : lo0;
         int group = h * 8 + quarter * 2 + (col >> 4);
-        float ds = d * (float)((const signed char *)p)[192 + group];
-        float4 xv = *(const float4 *)(x + h * 128 + quarter * 32 + col);
+        float ds = d * (float)__ldg(((const signed char *)p) + 192 + group);
+        float4 xv = __ldg((const float4 *)(x + h * 128 + quarter * 32 + col));
         float xs[4] = {xv.x, xv.y, xv.z, xv.w};
         int lshift = (quarter >> 1) * 4;
         int hshift = quarter * 2;
@@ -1030,6 +1034,27 @@ __device__ __forceinline__ float f16_wide_row_part(const u8 *w, const float *x, 
     return warp_sum(acc);
 }
 
+// BF16 row part: each lane converts 8 consecutive BF16 values from one 16-byte load
+// (exact in F32 via 16-bit shift), so a warp step covers 256 values. width % 256 == 0.
+__device__ __forceinline__ float bf16_wide_row_part(const u8 *w, const float *x, u64 offset,
+                                                    int width, int lane, int part, int warps) {
+    const uint4 *row = (const uint4 *)(w + offset * 2);
+    float acc = 0.0f;
+    for (int i = part * 256 + lane * 8; i < width; i += warps * 256) {
+        uint4 packed = __ldg(row + i / 8);
+        float4 xa = *(const float4 *)(x + i);
+        float4 xb = *(const float4 *)(x + i + 4);
+        unsigned int words[4] = {packed.x, packed.y, packed.z, packed.w};
+        float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            acc += __uint_as_float(words[j] << 16) * xs[2 * j];
+            acc += __uint_as_float(words[j] & 0xffff0000u) * xs[2 * j + 1];
+        }
+    }
+    return warp_sum(acc);
+}
+
 // F32 row part: float4 vectorized loads (16 bytes/lane = 128 floats/warp step). width % 128 == 0.
 __device__ __forceinline__ float f32_wide_row_part(const u8 *w, const float *x, u64 offset,
                                                    int width, int lane, int part, int warps) {
@@ -1073,6 +1098,8 @@ extern "C" __global__ void matvec_packed_rows(const u8 *w, int kind, const float
             sum = q2_0_row_part(w, input, offset, width, lane, part, warps);
         } else if (kind == 1 && width % 256 == 0) {
             sum = f16_wide_row_part(w, input, offset, width, lane, part, warps);
+        } else if (kind == 30 && width % 256 == 0) {
+            sum = bf16_wide_row_part(w, input, offset, width, lane, part, warps);
         } else if (kind == 0 && width % 128 == 0) {
             sum = f32_wide_row_part(w, input, offset, width, lane, part, warps);
         } else {

@@ -158,10 +158,7 @@ impl<T> Weights<T> {
 
 impl Weights<Tensor> {
     #[cfg_attr(
-        any(
-            feature = "qtip-research",
-            not(any(feature = "cuda", all(feature = "metal", target_os = "macos")))
-        ),
+        not(all(feature = "metal", target_os = "macos")),
         allow(dead_code)
     )]
     pub fn open(path: &Path, config: &Config) -> Result<Self> {

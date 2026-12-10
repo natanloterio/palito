@@ -1104,6 +1104,7 @@ pub struct CudaBackend {
     plt1_path: Option<std::path::PathBuf>,
     /// Device compute capability `(major, minor)` and optional on-disk PTX cache directory.
     compute_cap: (i32, i32),
+    #[cfg_attr(not(feature = "qtip-research"), allow(dead_code))]
     kernel_cache_dir: Option<std::path::PathBuf>,
     /// Cached CUDA Graphs for `verify_chain_greedy` keyed by chain length `n` (`2..=16`).
     verify_graphs: HashMap<usize, cudarc::driver::CudaGraph>,
@@ -2238,6 +2239,7 @@ impl CudaBackend {
                         && gate.is_some_and(|g| g.kind == l.up.kind)
                 });
         }
+        #[cfg(feature = "qtip-research")]
         let is_plt1 = crate::plt1::is_plt1_file(path);
         #[cfg(feature = "qtip-research")]
         if is_plt1 {
@@ -4135,6 +4137,7 @@ impl Backend for CudaBackend {
         if let Some(prefix) = &mut self.prefix {
             prefix.overwrite(0);
         }
+        #[cfg_attr(not(feature = "qtip-research"), allow(unused_mut))]
         let mut capacity = prefill_capacity(&self.weights.spec);
         #[cfg(feature = "qtip-research")]
         if self.plt1_hyb.is_some() {
@@ -4802,6 +4805,7 @@ impl CudaBackend {
         if let Some(decode) = &mut self.decode {
             decode.sampled = None;
         }
+        #[cfg_attr(not(feature = "qtip-research"), allow(unused_mut))]
         let mut capacity = prefill_capacity(&self.weights.spec);
         #[cfg(feature = "qtip-research")]
         if self.plt1_hyb.is_some() {

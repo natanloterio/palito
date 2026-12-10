@@ -2,7 +2,9 @@
 """Generate deterministic light/dark SVG charts for Palito vs The Big 5 from raw/*.json."""
 
 import json
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
 BIG5 = Path(__file__).resolve().parent
 RAW = BIG5 / "raw"
@@ -33,21 +35,21 @@ def bar_chart(title: str, legend: list[tuple[str, str]], groups: list, vmax: flo
             y += 14
         h = len(bars) * (BAR_H + GAP) - GAP
         rows.append(
-            f'<text x="{LABEL_W-12}" y="{y+h/2-(3 if sub else -5)}" text-anchor="end" font-size="13.5" font-weight="600">{label}</text>'
+            f'<text x="{LABEL_W-12}" y="{y+h/2-(3 if sub else -5)}" text-anchor="end" font-size="13.5" font-weight="600">{xml_escape(label)}</text>'
         )
         if sub:
             rows.append(
-                f'<text x="{LABEL_W-12}" y="{y+h/2+12}" text-anchor="end" font-size="11.5" class="muted">{sub}</text>'
+                f'<text x="{LABEL_W-12}" y="{y+h/2+12}" text-anchor="end" font-size="11.5" class="muted">{xml_escape(sub)}</text>'
             )
         for i, (v, color, txt) in enumerate(bars):
             by = y + i * (BAR_H + GAP)
             w = max(0.0, min(BAR_W, BAR_W * v / vmax))
             rows.append(f'<rect x="{LABEL_W}" y="{by}" width="{w:.1f}" height="{BAR_H}" rx="3" fill="{color}"/>')
             weight = ' font-weight="600"' if color == ORANGE else ' class="muted"'
-            rows.append(f'<text x="{LABEL_W+w+6:.1f}" y="{by+BAR_H-4}" font-size="11.5"{weight}>{txt}</text>')
+            rows.append(f'<text x="{LABEL_W+w+6:.1f}" y="{by+BAR_H-4}" font-size="11.5"{weight}>{xml_escape(txt)}</text>')
         if note:
             rows.append(
-                f'<text x="{LABEL_W+BAR_W+RIGHT-6}" y="{y+h/2+5}" text-anchor="end" font-size="12.5" font-weight="700" fill="{ORANGE}" style="fill:{ORANGE}">{note}</text>'
+                f'<text x="{LABEL_W+BAR_W+RIGHT-6}" y="{y+h/2+5}" text-anchor="end" font-size="12.5" font-weight="700" fill="{ORANGE}" style="fill:{ORANGE}">{xml_escape(note)}</text>'
             )
         y += h + 18
     height = y + 24
@@ -59,16 +61,18 @@ def bar_chart(title: str, legend: list[tuple[str, str]], groups: list, vmax: flo
     lx, leg = LABEL_W, []
     for name, color in legend:
         leg.append(
-            f'<rect x="{lx}" y="34" width="11" height="11" rx="2" fill="{color}"/><text x="{lx+16}" y="44" font-size="12">{name}</text>'
+            f'<rect x="{lx}" y="34" width="11" height="11" rx="2" fill="{color}"/><text x="{lx+16}" y="44" font-size="12">{xml_escape(name)}</text>'
         )
         lx += 28 + 6.8 * len(name)
     width = LABEL_W + BAR_W + RIGHT
-    return (
+    svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">{STYLE}'
-        f'<text x="16" y="22" font-size="15" font-weight="700">{title}</text>'
+        f'<text x="16" y="22" font-size="15" font-weight="700">{xml_escape(title)}</text>'
         + "".join(leg + grid + rows)
         + "</svg>\n"
     )
+    ET.fromstring(svg)
+    return svg
 
 
 def gen_suite1():

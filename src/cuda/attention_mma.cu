@@ -868,6 +868,21 @@ attention_decode_mma_sparse_f16(const float *q, const kv_f16 *keys, const kv_f16
                               budget_tokens);
 }
 
+// Multi-slot decode: one query token per row, each row with its own slot's FP16 cache.
+// grid = (kv_heads, chunks, rows); keys[r] / values[r] are row r's cache base addresses
+// for this layer, positions[r] its token's position (it attends to positions[r] + 1 keys).
+// Row r writes its own block of the attention_decode_mma_f16 partial layout.
+extern "C" __global__ void __launch_bounds__(32)
+attention_decode_mma_slots_f16(const float *q, const unsigned long long *keys,
+                               const unsigned long long *values, float *partial, int heads,
+                               int kv_heads, const int *positions) {
+    const int r = blockIdx.z;
+    attention_decode_mma_impl(q + (u64)r * heads * FA_DIM, (const kv_f16 *)keys[r],
+                              (const kv_f16 *)values[r],
+                              partial + (u64)r * heads * gridDim.y * (FA_DIM + 2), heads,
+                              kv_heads, positions[r] + 1);
+}
+
 extern "C" __global__ void __launch_bounds__(32)
 attention_decode_mma_sparse_decode_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
                                        float *partial, const int *selected_pages, int dim,

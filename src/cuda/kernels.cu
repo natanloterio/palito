@@ -3010,6 +3010,17 @@ extern "C" __global__ void cache_kv_f16(const float *k, const float *v, kv_f16 *
     cache_kv_impl(k, v, keys, values, width, position);
 }
 
+// Multi-slot K/V write: grid = (ceil(width / 256), rows); row r goes to its own slot's
+// cache (keys[r] / values[r]) at positions[r].
+extern "C" __global__ void cache_kv_slots_f16(const float *k, const float *v,
+                                             const unsigned long long *keys,
+                                             const unsigned long long *values, int width,
+                                             const int *positions) {
+    const int r = blockIdx.y;
+    // cache_kv_impl adds blockIdx.y to the position.
+    cache_kv_impl(k, v, (kv_f16 *)keys[r], (kv_f16 *)values[r], width, positions[r] - r);
+}
+
 extern "C" __global__ void cache_kv_decode_f16(const float *k, const float *v,
                                               kv_f16 *keys, kv_f16 *values, int width,
                                               const int *control) {

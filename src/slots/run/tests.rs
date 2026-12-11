@@ -354,3 +354,39 @@ fn slot_run_splices_forced_constraint_tokens_in_batched_turns() {
     // Prompt (4 tokens at 0) + batched forced turn ([first, 4, 5, 6] at 4): only 2 evaluations total!
     assert_eq!(fake.evaluated, vec![(4, 0), (4, 4)]);
 }
+
+#[test]
+fn only_a_greedy_run_that_is_generating_offers_a_batch_token() {
+    let (mut fake, mut run, record) = setup(4, 8);
+    assert_eq!(run.batch_token(), None, "the prompt is not evaluated yet");
+    run.advance(&mut fake, false).unwrap();
+    let first = record.tokens.borrow()[0];
+    // The first generated token sits at position 4, right after the prompt.
+    assert_eq!(run.batch_token(), Some((first, 4)));
+    let sampling = Sampling { temperature: 0.7, seed: Some(7), ..Sampling::GREEDY };
+    let (mut sampled, _) = run_with(prompt_of(4), 8, sampling, None);
+    sampled.advance(&mut FakeSlots::new(), false).unwrap();
+    assert_eq!(sampled.batch_token(), None);
+}
+
+#[test]
+fn batched_tokens_advance_the_run_like_its_own_turns() {
+    let (mut fake, mut run, record) = setup(4, 4);
+    run.advance(&mut fake, false).unwrap();
+    assert_eq!(run.accept_batched(9).unwrap(), Advance::Working);
+    assert_eq!(run.batch_token(), Some((9, 5)));
+    // A batched end-of-generation token ends the run and drains its output.
+    assert_eq!(run.accept_batched(EOG).unwrap(), Advance::Finished);
+    assert_eq!(run.batch_token(), None);
+    assert!(run.accept_batched(3).is_err());
+    assert_eq!(record.tokens.borrow()[1..], [9, EOG]);
+    assert!(*record.drained.borrow());
+}
+
+#[test]
+fn batched_tokens_stop_at_the_budget() {
+    let (mut fake, mut run, record) = setup(4, 2);
+    run.advance(&mut fake, false).unwrap();
+    assert_eq!(run.accept_batched(9).unwrap(), Advance::Finished);
+    assert_eq!(record.tokens.borrow().len(), 2);
+}

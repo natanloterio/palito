@@ -3606,6 +3606,16 @@ attention_combine_rows(const float *partial, float *output, int dim, int chunks,
     attention_combine_rows_impl<false>(partial, output, chunks, count);
 }
 
+// Combine for attention_decode_mma_slots_f16: grid = (heads, rows).
+extern "C" __global__ void __launch_bounds__(1024)
+attention_combine_rows_slots(const float *partial, float *output, int heads, int chunks,
+                             const int *positions) {
+    const int r = blockIdx.y;
+    attention_combine_rows_impl<false>(partial + (u64)r * heads * chunks * (ATTENTION_KV_DIM + 2),
+                                       output + (u64)r * heads * ATTENTION_KV_DIM, chunks,
+                                       positions[r] + 1);
+}
+
 extern "C" __global__ void __launch_bounds__(1024)
 attention_combine_rows_decode(const float *partial, float *output, int dim, int chunks,
                               const int *control) {

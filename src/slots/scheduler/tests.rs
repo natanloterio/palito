@@ -11,6 +11,9 @@ struct FakeDevice {
     abandoned: Vec<usize>,
     restorable: Vec<usize>,
     dead: bool,
+    batch_capacity: usize,
+    batches: Vec<Vec<BatchRow>>,
+    batch_fails: bool,
 }
 
 struct FakeBackend {
@@ -84,6 +87,16 @@ impl SlotBackend for FakeBackend {
             Ok(())
         }
     }
+    fn batch_capacity(&self) -> usize {
+        self.device.batch_capacity
+    }
+    fn decode_batch(&mut self, rows: &[BatchRow]) -> Result<Vec<i32>> {
+        self.device.batches.push(rows.to_vec());
+        if self.device.batch_fails {
+            return Err(Error::Backend("batch failed".into()));
+        }
+        Ok(rows.iter().map(|row| row.token + 1).collect())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +104,7 @@ enum Seen {
     Advanced(&'static str, bool),
     Completed(&'static str),
     Failed(&'static str),
+    Batched(&'static str, i32),
 }
 
 type Log = Rc<RefCell<Vec<Seen>>>;
@@ -101,11 +115,17 @@ struct Task {
     gone: Rc<RefCell<bool>>,
     error: Option<fn() -> Error>,
     log: Log,
+    /// The token a batched step would evaluate; None when the task never batches.
+    batch: Option<i32>,
 }
 
 impl Task {
     fn new(name: &'static str, steps: usize, log: &Log) -> Self {
-        Self { name, steps, gone: Rc::default(), error: None, log: log.clone() }
+        Self { name, steps, gone: Rc::default(), error: None, log: log.clone(), batch: None }
+    }
+
+    fn batching(name: &'static str, steps: usize, token: i32, log: &Log) -> Self {
+        Self { batch: Some(token), ..Self::new(name, steps, log) }
     }
 }
 
@@ -130,12 +150,21 @@ impl SlotTask for Task {
     fn fail(self, _: String) {
         self.log.borrow_mut().push(Seen::Failed(self.name));
     }
+    fn batch_token(&self) -> Option<(i32, u32)> {
+        self.batch.map(|token| (token, 10))
+    }
+    fn accept_batched(&mut self, token: i32) -> Result<Advance> {
+        self.log.borrow_mut().push(Seen::Batched(self.name, token));
+        self.batch = Some(token);
+        self.steps -= 1;
+        Ok(if self.steps == 0 { Advance::Finished } else { Advance::Working })
+    }
 }
 
 fn outcomes(log: &Log) -> Vec<Seen> {
     log.borrow()
         .iter()
-        .filter(|seen| !matches!(seen, Seen::Advanced(..)))
+        .filter(|seen| !matches!(seen, Seen::Advanced(..) | Seen::Batched(..)))
         .cloned()
         .collect()
 }
@@ -286,4 +315,92 @@ fn an_idle_scheduler_reports_idle() {
     let mut device = backend(1);
     let mut scheduler = Scheduler::<Task>::new(1);
     assert!(matches!(scheduler.round(&mut device), Round::Idle));
+}
+
+#[test]
+fn batchable_tasks_share_one_step_and_skip_their_turns() {
+    let log = Log::default();
+    let mut device = backend(4);
+    device.device.batch_capacity = 2;
+    let mut scheduler = Scheduler::new(4);
+    scheduler.admit(&device, Task::batching("a", 9, 1, &log));
+    scheduler.admit(&device, Task::batching("b", 9, 5, &log));
+    scheduler.admit(&device, Task::batching("c", 9, 7, &log));
+    scheduler.admit(&device, Task::new("d", 9, &log));
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    let row = |slot, token| BatchRow { slot, token, position: 10 };
+    // Capacity 2: a and b batch; c, alone in its chunk, takes a turn like d.
+    assert_eq!(device.device.batches, [vec![row(0, 1), row(1, 5)]]);
+    assert_eq!(device.device.selected, [2, 3]);
+    assert_eq!(
+        *log.borrow(),
+        [
+            Seen::Batched("a", 2),
+            Seen::Batched("b", 6),
+            Seen::Advanced("c", false),
+            Seen::Advanced("d", false)
+        ]
+    );
+    // The next step continues from the batched tokens.
+    scheduler.round(&mut device);
+    assert_eq!(device.device.batches[1], [row(0, 2), row(1, 6)]);
+}
+
+#[test]
+fn a_batched_task_completes_when_its_steps_run_out() {
+    let log = Log::default();
+    let mut device = backend(2);
+    device.device.batch_capacity = 4;
+    let mut scheduler = Scheduler::new(2);
+    scheduler.admit(&device, Task::batching("a", 1, 0, &log));
+    scheduler.admit(&device, Task::batching("b", 2, 0, &log));
+    scheduler.round(&mut device);
+    assert_eq!(outcomes(&log), [Seen::Completed("a")]);
+    scheduler.round(&mut device);
+    assert_eq!(outcomes(&log), [Seen::Completed("a"), Seen::Completed("b")]);
+    assert!(scheduler.is_idle());
+    // b ran its second step alone: a single task is never batched.
+    assert_eq!(device.device.batches.len(), 1);
+    assert_eq!(device.device.selected, [1]);
+}
+
+#[test]
+fn a_failed_batch_fails_and_resets_its_tasks_only() {
+    let log = Log::default();
+    let mut device = backend(3);
+    device.device.batch_capacity = 4;
+    device.device.batch_fails = true;
+    let mut scheduler = Scheduler::new(3);
+    scheduler.admit(&device, Task::batching("a", 9, 0, &log));
+    scheduler.admit(&device, Task::new("b", 9, &log));
+    scheduler.admit(&device, Task::batching("c", 9, 0, &log));
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert_eq!(outcomes(&log), [Seen::Failed("a"), Seen::Failed("c")]);
+    assert_eq!(device.device.abandoned, [0, 2]);
+    assert_eq!(device.device.selected, [1]);
+}
+
+#[test]
+fn a_failed_batch_on_a_lost_device_stops_the_round() {
+    let log = Log::default();
+    let mut device = backend(2);
+    device.device.batch_capacity = 2;
+    device.device.batch_fails = true;
+    device.device.dead = true;
+    let mut scheduler = Scheduler::new(2);
+    scheduler.admit(&device, Task::batching("a", 9, 0, &log));
+    scheduler.admit(&device, Task::batching("b", 9, 0, &log));
+    assert_eq!(scheduler.round(&mut device), Round::DeviceLost);
+}
+
+#[test]
+fn without_batch_capacity_every_task_takes_its_turn() {
+    let log = Log::default();
+    let mut device = backend(2);
+    let mut scheduler = Scheduler::new(2);
+    scheduler.admit(&device, Task::batching("a", 9, 0, &log));
+    scheduler.admit(&device, Task::batching("b", 9, 0, &log));
+    scheduler.round(&mut device);
+    assert!(device.device.batches.is_empty());
+    assert_eq!(device.device.selected, [0, 1]);
 }

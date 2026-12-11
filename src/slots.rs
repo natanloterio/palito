@@ -47,6 +47,23 @@ pub trait SlotBackend: Backend {
     fn abandon_slot(&mut self, slot: usize) -> Result<()>;
     /// Err when the device context no longer responds.
     fn device_alive(&mut self) -> Result<()>;
+    /// Most rows `decode_batch` takes in one call; 0 when slots cannot be batched.
+    fn batch_capacity(&self) -> usize {
+        0
+    }
+    /// Evaluates each row's token on its slot in one pass and returns each slot's
+    /// greedy next token. A failure leaves every row's slot to be reset.
+    fn decode_batch(&mut self, _rows: &[BatchRow]) -> Result<Vec<i32>> {
+        Err(Error::Invalid("this backend cannot batch slots".into()))
+    }
+}
+
+/// One slot's next token in a batched decode step: `token` evaluated at `position`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchRow {
+    pub slot: usize,
+    pub token: i32,
+    pub position: u32,
 }
 
 /// A free slot that could take a request.

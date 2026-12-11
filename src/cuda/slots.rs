@@ -11,14 +11,14 @@ use std::{mem::swap, sync::Arc};
 /// The state of a slot that is not active.
 pub(super) struct ParkedSlot {
     // First: its graph holds raw addresses of the buffers below.
-    decode: Option<decode::DecodeState>,
-    keys: Vec<kv::KvBuffer>,
-    values: Vec<kv::KvBuffer>,
+    pub(super) decode: Option<decode::DecodeState>,
+    pub(super) keys: Vec<kv::KvBuffer>,
+    pub(super) values: Vec<kv::KvBuffer>,
     k_bounds: Vec<CudaSlice<u16>>,
     quest_built_pages: usize,
     logits: Vec<f32>,
-    state: State,
-    prefix: Option<prefix::PrefixCache>,
+    pub(super) state: State,
+    pub(super) prefix: Option<prefix::PrefixCache>,
 }
 
 /// What to allocate for each slot beyond the first.
@@ -191,5 +191,13 @@ impl SlotBackend for CudaBackend {
 
     fn device_alive(&mut self) -> Result<()> {
         self.stream.synchronize().map_err(failure)
+    }
+
+    fn batch_capacity(&self) -> usize {
+        self.slot_batch_capacity()
+    }
+
+    fn decode_batch(&mut self, rows: &[crate::slots::BatchRow]) -> Result<Vec<i32>> {
+        self.decode_slots(rows)
     }
 }

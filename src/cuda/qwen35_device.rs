@@ -558,6 +558,8 @@ pub(in crate::cuda) fn open(
         "qwen35_dense_prep_gqa",
         "qwen35_dense_prep_gqa_decode",
         "qwen35_conv_l2_gqa",
+        "qwen35_conv_halo",
+        "qwen35_conv_l2_chunk",
         "qwen35_conv_general",
         "qwen35_l2_general",
         "qwen35_delta_gates_gqa",
@@ -1269,6 +1271,10 @@ macro_rules! project_vec_q8 {
         }
     }};
 }
+
+/// Tokens per block of the token-parallel prefill conv (`qwen35_conv_l2_chunk`); the
+/// `attended` workspace holds 3 halo rows per chunk (3 * channels / 32 <= max_attn_inner).
+const CONV_CHUNK_TOKENS: i32 = 32;
 
 macro_rules! project_batch {
     ($model:ident, $t:expr, $x:ident, $y:ident, $n:ident) => {{
@@ -3228,7 +3234,9 @@ impl Hybrid {
                         );
                     }
 
-                    if p.state_dim == 128 && p.kernel == 4 {
+                    let conv_chunks = (n_u).div_ceil(CONV_CHUNK_TOKENS as usize);
+                    let halo_fits = conv_chunks * 3 * p.channels <= self.work.attended.len();
+                    if p.state_dim == 128 && p.kernel == 4 && !halo_fits {
                         let total_heads = (2 * p.k_heads + p.v_heads) as u32;
                         launch!(
                             self,
@@ -3240,6 +3248,37 @@ impl Hybrid {
                             &k_heads,
                             &channels,
                             &n,
+                            &self.epsilon
+                        );
+                    } else if p.state_dim == 128 && p.kernel == 4 {
+                        let total_heads = (2 * p.k_heads + p.v_heads) as u32;
+                        // Token-parallel conv: `attended` (idle until the delta sweep) holds
+                        // each chunk's 3-token input halo.
+                        let chunk = CONV_CHUNK_TOKENS;
+                        let chunks = (n as u32).div_ceil(chunk as u32);
+                        launch!(
+                            self,
+                            "qwen35_conv_halo",
+                            ((channels as u32).div_ceil(256), chunks, 1),
+                            &self.work.qkv,
+                            &*history,
+                            &mut self.work.attended,
+                            &channels,
+                            &n,
+                            &chunk
+                        );
+                        launch!(
+                            self,
+                            "qwen35_conv_l2_chunk",
+                            (total_heads, chunks, 1); 128,
+                            &mut self.work.qkv,
+                            history,
+                            &conv.bytes,
+                            &self.work.attended,
+                            &k_heads,
+                            &channels,
+                            &n,
+                            &chunk,
                             &self.epsilon
                         );
                     } else {

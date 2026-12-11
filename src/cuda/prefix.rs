@@ -8,6 +8,11 @@
 //! uncached prefill of the new prompt would evaluate, and the chunks from it on
 //! are batched exactly as they would be without the cache. Kernels never see
 //! a batch shape the uncached run would not, so no batch invariance is assumed.
+//!
+//! The exception is a backend whose prompt evaluation is chunk-invariant: every
+//! prompt row's K/V and logits are the same bytes whatever chunk it is evaluated
+//! in (`exact` below, see `CudaBackend::prompt_chunk_invariant`). Then a request
+//! resumes at the exact token where its prompt leaves the cached one.
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct PrefixCache {
@@ -22,18 +27,18 @@ pub(super) struct PrefixCache {
 
 impl PrefixCache {
     /// Positions of `prompt` whose K/V can be reused: the latest chunk start at
-    /// or before the shared prefix, leaving at least the last token to evaluate
-    /// (its logits are not kept). Drops everything after it and starts recording
-    /// the new prompt's chunks.
-    pub(super) fn restore(&mut self, prompt: &[i32]) -> usize {
-        let restored = self.restorable(prompt);
+    /// or before the shared prefix (the shared prefix itself when `exact`),
+    /// leaving at least the last token to evaluate (its logits are not kept).
+    /// Drops everything after it and starts recording the new prompt's chunks.
+    pub(super) fn restore(&mut self, prompt: &[i32], exact: bool) -> usize {
+        let restored = self.restorable(prompt, exact);
         self.truncate(restored);
         self.recording = true;
         restored
     }
 
     /// What `restore` would return, leaving the cache as it is.
-    pub(super) fn restorable(&self, prompt: &[i32]) -> usize {
+    pub(super) fn restorable(&self, prompt: &[i32], exact: bool) -> usize {
         let shared = self
             .tokens
             .iter()
@@ -41,6 +46,9 @@ impl PrefixCache {
             .take_while(|(cached, token)| cached == token)
             .count()
             .min(prompt.len().saturating_sub(1));
+        if exact {
+            return shared;
+        }
         self.starts
             .iter()
             .rev()
@@ -67,14 +75,17 @@ impl PrefixCache {
     /// Length of the leading positions whose K/V this cache and `other` hold
     /// byte for byte: the same tokens evaluated in the same prompt chunks. It ends at
     /// a chunk boundary both share (a common chunk start, or the end of both caches
-    /// when every chunk matches).
-    pub(super) fn shared_with(&self, other: &PrefixCache) -> usize {
+    /// when every chunk matches); when `exact`, the same tokens are enough.
+    pub(super) fn shared_with(&self, other: &PrefixCache, exact: bool) -> usize {
         let same_tokens = self
             .tokens
             .iter()
             .zip(&other.tokens)
             .take_while(|(a, b)| a == b)
             .count();
+        if exact {
+            return same_tokens;
+        }
         let same_starts = self
             .starts
             .iter()
@@ -124,7 +135,16 @@ mod tests {
     /// Mimics `Executor::prefill`: restore, evaluate the rest in `chunk`-token
     /// pieces, store. Returns (restored, chunk starts evaluated).
     fn prefill(cache: &mut PrefixCache, prompt: &[i32], chunk: usize) -> (usize, Vec<usize>) {
-        let restored = cache.restore(prompt);
+        prefill_with(cache, prompt, chunk, false)
+    }
+
+    fn prefill_with(
+        cache: &mut PrefixCache,
+        prompt: &[i32],
+        chunk: usize,
+        exact: bool,
+    ) -> (usize, Vec<usize>) {
+        let restored = cache.restore(prompt, exact);
         let mut starts = Vec::new();
         for (index, piece) in prompt[restored..].chunks(chunk).enumerate() {
             let position = restored + index * chunk;
@@ -153,9 +173,9 @@ mod tests {
         let mut cache = PrefixCache::default();
         prefill(&mut cache, &ids(0..20), 8);
         let prompt = ids(0..18);
-        let peeked = cache.restorable(&prompt);
+        let peeked = cache.restorable(&prompt, false);
         assert_eq!(cache.cached_tokens(), 20);
-        assert_eq!(cache.restore(&prompt), peeked);
+        assert_eq!(cache.restore(&prompt, false), peeked);
     }
 
     #[test]
@@ -214,7 +234,7 @@ mod tests {
         let mut cache = PrefixCache::default();
         prefill(&mut cache, &ids(0..12), 4);
         let prompt = ids(100..112);
-        assert_eq!(cache.restore(&prompt), 0);
+        assert_eq!(cache.restore(&prompt, false), 0);
         cache.overwrite(0);
         cache.evaluated(&prompt[..4], 0);
         cache.overwrite(4); // fails here; no evaluated(), no store()
@@ -233,23 +253,50 @@ mod tests {
         prefill(&mut a, &prompt_a, 4);
         prefill(&mut b, &prompt_b, 4);
         // Chunks [0,4) and [4,8) match; [8,12) holds different tokens.
-        assert_eq!(a.shared_with(&b), 8);
-        assert_eq!(b.shared_with(&a), 8);
+        assert_eq!(a.shared_with(&b, false), 8);
+        assert_eq!(b.shared_with(&a, false), 8);
         let mut c = PrefixCache::default();
         prefill(&mut c, &prompt_a, 4);
-        assert_eq!(a.shared_with(&c), prompt_a.len(), "identical caches share everything");
+        assert_eq!(a.shared_with(&c, false), prompt_a.len(), "identical caches share everything");
         let mut d = PrefixCache::default();
         prefill(&mut d, &prompt_a, 5);
-        assert_eq!(a.shared_with(&d), 0, "same tokens in other chunks are not the same bytes");
-        assert_eq!(a.shared_with(&PrefixCache::default()), 0);
+        assert_eq!(a.shared_with(&d, false), 0, "same tokens in other chunks are not the same bytes");
+        assert_eq!(a.shared_with(&PrefixCache::default(), false), 0);
     }
 
     #[test]
     fn store_of_a_different_prompt_drops_the_cache() {
         let mut cache = PrefixCache::default();
         prefill(&mut cache, &ids(0..12), 4);
-        cache.restore(&ids(0..12));
+        cache.restore(&ids(0..12), false);
         cache.store(&ids(0..3));
         assert_eq!(cache.cached_tokens(), 0);
+    }
+
+    #[test]
+    fn exact_restore_resumes_at_the_divergence_token() {
+        let mut cache = PrefixCache::default();
+        prefill_with(&mut cache, &ids(0..20), 8, true);
+        let mut prompt = ids(0..20);
+        prompt[13] = 99;
+        assert_eq!(cache.restorable(&prompt, false), 8, "chunk-start rule");
+        assert_eq!(prefill_with(&mut cache, &prompt, 8, true), (13, vec![13]));
+        assert_eq!(cache.cached_tokens(), 20);
+        // Still leaves the last prompt token to evaluate.
+        assert_eq!(prefill_with(&mut cache, &prompt[..14], 8, true).0, 13);
+        assert_eq!(prefill_with(&mut cache, &prompt, 8, true).0, 14);
+    }
+
+    #[test]
+    fn exact_shared_with_counts_the_common_tokens() {
+        let mut a = PrefixCache::default();
+        let mut b = PrefixCache::default();
+        let shared = ids(0..10);
+        prefill_with(&mut a, &[shared.clone(), ids(50..55)].concat(), 4, true);
+        prefill_with(&mut b, &[shared.clone(), ids(60..67)].concat(), 5, true);
+        assert_eq!(a.shared_with(&b, false), 0, "chunk-start rule");
+        assert_eq!(a.shared_with(&b, true), 10);
+        assert_eq!(b.shared_with(&a, true), 10);
+        assert_eq!(a.shared_with(&PrefixCache::default(), true), 0);
     }
 }

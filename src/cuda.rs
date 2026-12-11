@@ -1114,6 +1114,11 @@ pub struct CudaBackend {
     diagnostic: Option<diagnostics::Capture>,
     /// None: prefix cache disabled.
     prefix: Option<prefix::PrefixCache>,
+    /// Between `restore_prefix` and `store_prefix`: evaluations are prompt chunks.
+    prompt_open: bool,
+    /// During a prompt evaluation of a chunk-invariant backend: every chunk takes
+    /// the large-batch path, whatever its length.
+    force_prefill_path: bool,
     /// Fused trellis matvec, when the model has QTIP3 projections.
     #[cfg(feature = "qtip-research")]
     qtip: Option<qtip::QtipKernel>,
@@ -2292,6 +2297,8 @@ impl CudaBackend {
             kv_format,
             diagnostic: None,
             prefix: options.prefix_cache.then(prefix::PrefixCache::default),
+            prompt_open: false,
+            force_prefill_path: false,
             #[cfg(feature = "qtip-research")]
             qtip: None,
             qtip_chain: false,
@@ -4555,6 +4562,7 @@ impl Backend for CudaBackend {
         self.quest_built_pages = 0;
         self.prompt_history.clear();
         self.eagle3_pending_start = 0;
+        self.prompt_open = false;
         Ok(())
     }
     fn evaluate(&mut self, tokens: &[i32], position: u32) -> Result<()> {
@@ -4679,6 +4687,9 @@ impl Backend for CudaBackend {
         Ok(out)
     }
     fn restore_prefix(&mut self, prompt: &[i32]) -> Result<usize> {
+        // Called before every prompt, cache or not: the chunks up to
+        // `store_prefix` are prompt chunks.
+        self.prompt_open = true;
         if self.prefix.is_none() {
             return Ok(0);
         }
@@ -4686,10 +4697,11 @@ impl Backend for CudaBackend {
             return Err(invalid("prefix restoration requires a reset backend"));
         }
         self.adopt_shared_prefix(prompt)?;
+        let exact = self.prompt_chunk_invariant();
         let Some(prefix) = &mut self.prefix else {
             return Ok(0);
         };
-        let restored = prefix.restore(prompt);
+        let restored = prefix.restore(prompt, exact);
         self.state.position = restored;
         self.quest_built_pages = 0;
         self.ensure_quest_bounds(restored)?;
@@ -4701,6 +4713,7 @@ impl Backend for CudaBackend {
         Ok(restored)
     }
     fn store_prefix(&mut self, prompt: &[i32]) -> Result<()> {
+        self.prompt_open = false;
         if let Some(prefix) = &mut self.prefix {
             prefix.store(prompt);
         }
@@ -4709,6 +4722,26 @@ impl Backend for CudaBackend {
 }
 
 impl CudaBackend {
+    /// Whether prompt evaluation gives every row the same bytes whatever chunk it is
+    /// evaluated in, once every prompt chunk takes the large-batch path: PLT1 dense
+    /// projections with int8 tensor-core prefill (integer accumulation, per-row
+    /// activation scales; only chunks of up to 16 tokens took another path). Then the
+    /// prefix cache resumes at the exact divergence token. `PALITO_NO_EXACT_PREFIX=1`
+    /// restores chunk-start resumption.
+    pub(crate) fn prompt_chunk_invariant(&self) -> bool {
+        #[cfg(feature = "qtip-research")]
+        {
+            self.plt1_hyb.is_some()
+                && self.weights.spec.experts == 0
+                && self.matmul.tensor_prefill()
+                && self.eagle3.is_none()
+                && self.diagnostic.is_none()
+                && std::env::var_os("PALITO_NO_EXACT_PREFIX").is_none()
+        }
+        #[cfg(not(feature = "qtip-research"))]
+        false
+    }
+
     /// Returns the resolved on-device KV cache precision (`"f32"`, `"f16"`, `"q8_0"`, or `"q4_0"`).
     pub fn kv_cache_format(&self) -> &'static str {
         self.kv_format.name()
@@ -5336,10 +5369,16 @@ impl CudaBackend {
             self.eagle3_pending_start = position as usize;
         }
         let width = self.weights.spec.width;
+        let invariant = self.prompt_open && self.prompt_chunk_invariant();
         for (index, chunk) in tokens.chunks(capacity).enumerate() {
             let offset = index * capacity;
             let output_logits = offset + chunk.len() == tokens.len();
-            if chunk.len() > 1 {
+            if invariant {
+                self.force_prefill_path = true;
+                let result = self.batched_prefill(chunk, position as usize + offset, output_logits);
+                self.force_prefill_path = false;
+                result?;
+            } else if chunk.len() > 1 {
                 self.batched_prefill(chunk, position as usize + offset, output_logits)?;
             } else if use_decode_graph && output_logits {
                 self.replay_decode(chunk[0], position as usize + offset)?;

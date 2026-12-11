@@ -563,7 +563,7 @@ impl CudaBackend {
             #[cfg(feature = "qtip-research")]
             let ran_plt1_qkv = if let Some(plt1) = &mut self.plt1_hyb {
                 let nt = tokens.len();
-                if nt <= 16 {
+                if nt <= 16 && !self.force_prefill_path {
                     let pl = &plt1.layers[index];
                     let zero_self = index == 0 || plt1.layers[index - 1].moe_ffn;
                     plt1.run_multi(
@@ -1036,6 +1036,7 @@ impl CudaBackend {
             #[cfg(not(feature = "qtip-research"))]
             let plt1_active = false;
             let can_shared_tree_attn = tokens.len() <= 16
+                && !self.force_prefill_path
                 && self.matmul.f32_tiled()
                 && self.work.attention_partials.is_some()
                 && embedding_norm.is_none()
@@ -1601,7 +1602,7 @@ impl CudaBackend {
             #[cfg(feature = "qtip-research")]
             let ran_plt1_o = if let Some(plt1) = &mut self.plt1_hyb {
                 let nt = tokens.len();
-                if nt <= 16 {
+                if nt <= 16 && !self.force_prefill_path {
                     let pl = &plt1.layers[index];
                     if pl.moe_ffn {
                         plt1.run_multi(
@@ -2023,7 +2024,7 @@ impl CudaBackend {
             let ran_plt1_ffn = if let Some(plt1) = &mut self.plt1_hyb {
                 let nt = tokens.len();
                 let is_moe = plt1.layers[index].moe_ffn;
-                if nt <= 16 {
+                if nt <= 16 && !self.force_prefill_path {
                     let pl = &plt1.layers[index];
                     if is_moe {
                         plt1.run_moe_gate_up(

@@ -2047,37 +2047,16 @@ impl CudaBackend {
                             s.used,
                         )?;
                     } else {
-                        plt1.run_multi(
-                            &[(&pl.gate, &mut self.work.gate), (&pl.up, &mut self.work.up)],
+                        plt1.run_dense_mlp_multi(
+                            &pl.gate,
+                            &pl.up,
+                            &pl.down,
                             &self.work.normalized,
-                            None,
+                            &mut self.work.gate,
+                            &mut self.work.up,
+                            &mut self.work.down,
                             nt,
-                            &[(&mut self.work.down, nt * pl.down.desc.rows as usize)],
-                            false,
                         )?;
-                        if let Some(next_pl) = plt1.layers.get(index + 1) {
-                            plt1.run_multi(
-                                &[(&pl.down, &mut self.work.down)],
-                                &self.work.gate,
-                                Some(&self.work.up),
-                                nt,
-                                &[
-                                    (&mut self.work.q, nt * next_pl.q.desc.rows as usize),
-                                    (&mut self.work.k, nt * next_pl.k.desc.rows as usize),
-                                    (&mut self.work.v, nt * next_pl.v.desc.rows as usize),
-                                ],
-                                false,
-                            )?;
-                        } else {
-                            plt1.run_multi(
-                                &[(&pl.down, &mut self.work.down)],
-                                &self.work.gate,
-                                Some(&self.work.up),
-                                nt,
-                                &[],
-                                false,
-                            )?;
-                        }
                     }
                 } else if is_moe {
                     let groups = self

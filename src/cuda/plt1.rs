@@ -95,6 +95,9 @@ struct Plt1KernelSet {
     k8_swiglu: CudaFunction,
     k16_plain: CudaFunction,
     k16_swiglu: CudaFunction,
+    /// Small-batch kernels reading prepacked f16x2 input (`hyb_splitk_swiglu_prep_b1`).
+    k8_prepacked: CudaFunction,
+    k16_prepacked: CudaFunction,
     moe_b1_plain: CudaFunction,
     moe_b1_swiglu: CudaFunction,
     moe_b1_prepacked: CudaFunction,
@@ -185,6 +188,25 @@ fn read_f32_slice_le(file: &mut File, dst: &mut [f32]) -> Result<()> {
 
 /// Bounded 8 MiB (`2M * u32`) L3-resident staging buffer reused across all PLT1 HYB uploads.
 const PLT1_STAGING_WORDS: usize = 2 << 20;
+
+/// Activation input of a small-batch projection launch (device pointers).
+#[derive(Clone, Copy)]
+enum MultiInput {
+    /// `[tokens][cols]` f32.
+    Plain(u64),
+    /// Gate and Up `[tokens][cols]` f32; the kernel applies SwiGLU while staging.
+    SwiGlu(u64, u64),
+    /// `[tokens][cols / 2]` f16x2, already rotated and packed.
+    Prepacked(u64),
+}
+
+/// Where a `launch_multi` call left its outputs.
+struct MultiLaunch {
+    partials_ptr: u64,
+    splits: usize,
+    ys: [u64; 3],
+    rows: [i32; 3],
+}
 
 impl Plt1HybRuntime {
     pub fn open(
@@ -424,6 +446,7 @@ impl Plt1HybRuntime {
              -> Result<(
                 CudaFunction,
                 CudaFunction,
+                CudaFunction,
                 Option<SharedR1Kernels>,
                 Option<ExtraKernels>,
             )> {
@@ -529,16 +552,20 @@ impl Plt1HybRuntime {
                     module
                         .load_function("hyb_small_k_multi_swiglu")
                         .map_err(cuda_err)?,
+                    module
+                        .load_function("hyb_small_k_multi_prepacked")
+                        .map_err(cuda_err)?,
                     r1,
                     extra,
                 ))
             };
-            let (k8_plain, k8_swiglu, r1, extra) = compile_max_k(8, r1_fns.is_none(), true)?;
+            let (k8_plain, k8_swiglu, k8_prepacked, r1, extra) =
+                compile_max_k(8, r1_fns.is_none(), true)?;
             if r1_fns.is_none() {
                 r1_fns = r1;
             }
             let extra = extra.unwrap();
-            let (k16_plain, k16_swiglu, _, _) = compile_max_k(16, false, false)?;
+            let (k16_plain, k16_swiglu, k16_prepacked, _, _) = compile_max_k(16, false, false)?;
             kernels.insert(
                 (pair_bits, skip_in, skip_out),
                 Plt1KernelSet {
@@ -549,6 +576,8 @@ impl Plt1HybRuntime {
                     k8_swiglu,
                     k16_plain,
                     k16_swiglu,
+                    k8_prepacked,
+                    k16_prepacked,
                     moe_b1_plain: extra.moe_b1_plain,
                     moe_b1_swiglu: extra.moe_b1_swiglu,
                     moe_b1_prepacked: extra.moe_b1_prepacked,
@@ -750,6 +779,47 @@ impl Plt1HybRuntime {
         _zero_next: &[(&mut CudaSlice<f32>, usize)],
         _zero_self: bool,
     ) -> Result<()> {
+        let x_ptr = x.device_ptr(&self.stream).0;
+        let x_up_ptr = x_up.map_or(0u64, |u| u.device_ptr(&self.stream).0);
+        let input = if x_up.is_some() {
+            MultiInput::SwiGlu(x_ptr, x_up_ptr)
+        } else {
+            MultiInput::Plain(x_ptr)
+        };
+        let launched = self.launch_multi(matrices, input, tokens)?;
+        if launched.splits > 1 {
+            self.reduce_multi(&launched, tokens)?;
+        }
+        Ok(())
+    }
+
+    fn reduce_multi(&self, launched: &MultiLaunch, tokens: usize) -> Result<()> {
+        self.launch_splitk_reduce(
+            launched.partials_ptr,
+            launched.ys[0],
+            launched.ys[1],
+            launched.ys[2],
+            launched.rows[0],
+            launched.rows[1],
+            launched.rows[2],
+            tokens,
+            launched.splits,
+        )
+    }
+
+    /// Launches the small-batch projection kernel for 1..=3 matrices and returns where its
+    /// split-K partials are, without reducing them.
+    fn launch_multi(
+        &self,
+        matrices: &[(&Plt1GpuTensor, &mut CudaSlice<f32>)],
+        input: MultiInput,
+        tokens: usize,
+    ) -> Result<MultiLaunch> {
+        let (x_ptr, x_up_ptr) = match input {
+            MultiInput::Plain(x) | MultiInput::Prepacked(x) => (x, 0u64),
+            MultiInput::SwiGlu(x, up) => (x, up),
+        };
+        let prepacked = matches!(input, MultiInput::Prepacked(_));
         let first = matrices[0].0;
         let skip_in = (first.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
         let skip_out = (first.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
@@ -793,8 +863,6 @@ impl Plt1HybRuntime {
         let cps = total_chunks.div_ceil(splits);
         let splits = total_chunks.div_ceil(cps);
 
-        let x_ptr = x.device_ptr(&self.stream).0;
-        let x_up_ptr = x_up.map_or(0u64, |u| u.device_ptr(&self.stream).0);
         let partials_ptr = if splits > 1 {
             self.splitk_scratch.device_ptr(&self.stream).0
         } else {
@@ -802,8 +870,8 @@ impl Plt1HybRuntime {
         };
         let (cols_i, tokens_i, cps_i) = (cols as i32, tokens as i32, cps as i32);
 
-        if tokens == 1 {
-            let func = if x_up.is_some() {
+        if tokens == 1 && !prepacked {
+            let func = if x_up_ptr != 0 {
                 &kset.b1_swiglu
             } else {
                 &kset.b1_plain
@@ -825,11 +893,13 @@ impl Plt1HybRuntime {
             }
             .map_err(cuda_err)?;
         } else {
-            let func = match (tokens <= 8, x_up.is_some()) {
-                (true, false) => &kset.k8_plain,
-                (true, true) => &kset.k8_swiglu,
-                (false, false) => &kset.k16_plain,
-                (false, true) => &kset.k16_swiglu,
+            let func = match (tokens <= 8, input) {
+                (true, MultiInput::Plain(_)) => &kset.k8_plain,
+                (true, MultiInput::SwiGlu(..)) => &kset.k8_swiglu,
+                (true, MultiInput::Prepacked(_)) => &kset.k8_prepacked,
+                (false, MultiInput::Plain(_)) => &kset.k16_plain,
+                (false, MultiInput::SwiGlu(..)) => &kset.k16_swiglu,
+                (false, MultiInput::Prepacked(_)) => &kset.k16_prepacked,
             };
             let zs = [0u64; 3];
             let ns = [0i32; 3];
@@ -852,18 +922,73 @@ impl Plt1HybRuntime {
             }
             .map_err(cuda_err)?;
         }
-        if splits > 1 {
-            self.launch_splitk_reduce(
-                partials_ptr,
-                ys[0],
-                ys[1],
-                ys[2],
-                rows_arr[0],
-                rows_arr[1],
-                rows_arr[2],
-                tokens,
-                splits,
-            )?;
+        Ok(MultiLaunch {
+            partials_ptr,
+            splits,
+            ys,
+            rows: rows_arr,
+        })
+    }
+
+    /// Dense SwiGLU MLP for `2 <= tokens <= 16`. Gate+Up split-K partials are reduced once by
+    /// `hyb_splitk_swiglu_prep_b1`, which also applies SwiGLU, the Down input rotation and the
+    /// f16x2 packing, so the Down row-blocks no longer each recompute them. Same arithmetic, in
+    /// the same order, as `run_multi` followed by `run_multi` with SwiGLU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_dense_mlp_multi(
+        &self,
+        gate: &Plt1GpuTensor,
+        up: &Plt1GpuTensor,
+        down: &Plt1GpuTensor,
+        x: &CudaSlice<f32>,
+        y_gate: &mut CudaSlice<f32>,
+        y_up: &mut CudaSlice<f32>,
+        y_down: &mut CudaSlice<f32>,
+        tokens: usize,
+    ) -> Result<()> {
+        let d_cols = down.desc.cols as usize;
+        let fused = tokens >= 2
+            && gate.desc.rows == up.desc.rows
+            && gate.desc.rows as usize == d_cols
+            && gate.desc.pair_bits == up.desc.pair_bits
+            && gate.desc.flags == up.desc.flags
+            && std::env::var_os("PALITO_NO_MLP_PREP").is_none();
+        if !fused {
+            self.run_multi(&[(gate, y_gate), (up, y_up)], x, None, tokens, &[], false)?;
+            return self.run_multi(&[(down, y_down)], y_gate, Some(y_up), tokens, &[], false);
+        }
+        let x_ptr = x.device_ptr(&self.stream).0;
+        let gu = self.launch_multi(&[(gate, y_gate), (up, y_up)], MultiInput::Plain(x_ptr), tokens)?;
+        if gu.splits <= 1 {
+            // Unsplit Gate+Up already wrote its outputs; there are no partials to prepack.
+            return self.run_multi(&[(down, y_down)], y_gate, Some(y_up), tokens, &[], false);
+        }
+        let d_rows = down.desc.rows as usize;
+        let d_skip_in = i32::from((down.desc.flags & tensor_flags::SKIP_IN_RHT) != 0);
+        let d_col_signs =
+            down.signs.device_ptr(&self.stream).0 + (d_rows * std::mem::size_of::<f32>()) as u64;
+        // The prepacked [tokens][d_cols / 2] f16x2 input overwrites the Gate output buffer.
+        let xr_h2 = gu.ys[0];
+        let (d_cols_i, tokens_i, splits_i) = (d_cols as i32, tokens as i32, gu.splits as i32);
+        let mut pb = self.stream.launch_builder(&self.splitk_swiglu_prep_b1_fn);
+        pb.arg(&gu.partials_ptr)
+            .arg(&d_col_signs)
+            .arg(&xr_h2)
+            .arg(&d_cols_i)
+            .arg(&tokens_i)
+            .arg(&splits_i)
+            .arg(&d_skip_in);
+        unsafe {
+            pb.launch(LaunchConfig {
+                grid_dim: ((d_cols / 256) as u32, tokens as u32, 1),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(cuda_err)?;
+        let d = self.launch_multi(&[(down, y_down)], MultiInput::Prepacked(xr_h2), tokens)?;
+        if d.splits > 1 {
+            self.reduce_multi(&d, tokens)?;
         }
         Ok(())
     }
@@ -2462,6 +2587,135 @@ mod tests {
             gpu_y[0],
             cpu_y[0]
         );
+    }
+
+    /// The prepacked Down path (split-K reduce + SwiGLU + RHT + f16 packing once, then a
+    /// plain copy per row-block) gives the bytes of the fused-SwiGLU kernel.
+    #[test]
+    fn prepacked_down_input_matches_fused_swiglu_bytes() {
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.default_stream();
+        let (rows, cols) = (512usize, 1024usize);
+        let cb = HybCodebook::gaussian_for_q(5);
+        let src = format!(
+            "#define HYB_L 10\n#define HYB_B 6\n#define HYB_Q 5\n#define HYB_UNROLL 4\n\
+             #define HYB_SKIP_IN_RHT 0\n#define HYB_SKIP_OUT_RHT 1\n\
+             #define HYB_MAX_K 16\n#define HYB_VEC_K 8\n{}",
+            include_str!("../qtip/hyb_matvec.cu")
+        );
+        let ptx = compile_ptx_with_opts(
+            src,
+            CompileOptions {
+                arch: Some("compute_120"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let module = ctx.load_module(ptx).unwrap();
+        let fused = module.load_function("hyb_small_k_multi_swiglu").unwrap();
+        let prepacked = module.load_function("hyb_small_k_multi_prepacked").unwrap();
+        let prep = module.load_function("hyb_splitk_swiglu_prep_b1").unwrap();
+
+        let mut seed = 0x2545_f491_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let words = (rows / 16) * (cols / 16) * (128 * 6 / 32);
+        let tiles: Vec<u32> = (0..words).map(|_| next()).collect();
+        let signs: Vec<f32> = (0..rows + cols)
+            .map(|_| if next() & 1 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let d_tiles = stream.clone_htod(&tiles).unwrap();
+        let d_lut = stream.clone_htod(&cb.lut_f16x2).unwrap();
+        let d_signs = stream.clone_htod(&signs).unwrap();
+        let t_ptr = d_tiles.device_ptr(&stream).0;
+        let l_ptr = d_lut.device_ptr(&stream).0;
+        let rs_ptr = d_signs.device_ptr(&stream).0;
+        let cs_ptr = rs_ptr + (rows * std::mem::size_of::<f32>()) as u64;
+        let splits = 2usize;
+        for tokens in [3usize, 9, 16] {
+            let value = |i: usize, m: usize| ((i * m % 2000) as f32 - 1000.0) / 250.0;
+            let gate: Vec<f32> = (0..tokens * cols).map(|i| value(i, 37)).collect();
+            let up: Vec<f32> = (0..tokens * cols).map(|i| value(i, 59)).collect();
+            // Gate+Up split-K partials as the multi kernel lays them out: [split][token][2 * cols],
+            // all in split 0 (the prep kernel sums splits in order, from zero).
+            let mut gu = vec![0.0f32; tokens * 2 * cols];
+            for t in 0..tokens {
+                gu[t * 2 * cols..t * 2 * cols + cols].copy_from_slice(&gate[t * cols..(t + 1) * cols]);
+                gu[t * 2 * cols + cols..(t + 1) * 2 * cols].copy_from_slice(&up[t * cols..(t + 1) * cols]);
+            }
+            let d_gate = stream.clone_htod(&gate).unwrap();
+            let d_up = stream.clone_htod(&up).unwrap();
+            let d_gu = stream.clone_htod(&gu).unwrap();
+            let d_xr = stream.alloc_zeros::<u32>(tokens * cols / 2).unwrap();
+            let mut outs = Vec::new();
+            for (func, x_ptr, x_up_ptr) in [
+                (&fused, d_gate.device_ptr(&stream).0, d_up.device_ptr(&stream).0),
+                (&prepacked, d_xr.device_ptr(&stream).0, 0u64),
+            ] {
+                if x_up_ptr == 0 {
+                    let gu_ptr = d_gu.device_ptr(&stream).0;
+                    let xr_ptr = d_xr.device_ptr(&stream).0;
+                    let (cols_i, used, one, skip) = (cols as i32, tokens as i32, 1i32, 0i32);
+                    let mut b = stream.launch_builder(&prep);
+                    b.arg(&gu_ptr).arg(&cs_ptr).arg(&xr_ptr).arg(&cols_i).arg(&used).arg(&one).arg(&skip);
+                    unsafe {
+                        b.launch(LaunchConfig {
+                            grid_dim: ((cols / 256) as u32, tokens as u32, 1),
+                            block_dim: (32, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .unwrap();
+                }
+                let d_y = stream.alloc_zeros::<f32>(tokens * rows).unwrap();
+                let d_partials = stream.alloc_zeros::<f32>(splits * tokens * rows).unwrap();
+                let y_ptr = d_y.device_ptr(&stream).0;
+                let p_ptr = d_partials.device_ptr(&stream).0;
+                let scale = 0.37f32;
+                let (rows_i, cols_i, rb, tokens_i, cps, zero_u64, zero_i) = (
+                    rows as i32,
+                    cols as i32,
+                    (rows / 256) as i32,
+                    tokens as i32,
+                    (cols / 256 / splits) as i32,
+                    0u64,
+                    0i32,
+                );
+                let mut b = stream.launch_builder(func);
+                b.arg(&t_ptr).arg(&t_ptr).arg(&t_ptr);
+                b.arg(&l_ptr).arg(&l_ptr).arg(&l_ptr);
+                b.arg(&cs_ptr).arg(&cs_ptr).arg(&cs_ptr);
+                b.arg(&rs_ptr).arg(&rs_ptr).arg(&rs_ptr);
+                b.arg(&y_ptr).arg(&y_ptr).arg(&y_ptr);
+                b.arg(&scale).arg(&scale).arg(&scale);
+                b.arg(&rows_i).arg(&rows_i).arg(&rows_i);
+                b.arg(&rb).arg(&rb).arg(&x_ptr).arg(&x_up_ptr);
+                b.arg(&zero_u64).arg(&zero_u64).arg(&zero_u64);
+                b.arg(&zero_i).arg(&zero_i).arg(&zero_i);
+                b.arg(&cols_i).arg(&tokens_i).arg(&cps).arg(&p_ptr);
+                unsafe {
+                    b.launch(LaunchConfig {
+                        grid_dim: ((rows / 256) as u32, splits as u32, 1),
+                        block_dim: (512, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
+                outs.push(stream.clone_dtoh(&d_partials).unwrap());
+            }
+            let peak = outs[0].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(peak > 1.0, "tokens {tokens}: degenerate output");
+            let differing = outs[0]
+                .iter()
+                .zip(&outs[1])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(differing, 0, "tokens {tokens}: {differing} partials differ");
+        }
     }
 
     #[test]

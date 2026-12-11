@@ -321,6 +321,8 @@ struct Work {
     attn_partials: CudaSlice<f32>,
     logits: CudaSlice<f32>,
     pooled: CudaSlice<f32>,
+    /// Packed varlen embedding batch metadata: seg_start[cap], seg_len[cap], offsets[cap + 1].
+    seg: CudaSlice<i32>,
     argmax_scores: CudaSlice<f32>,
     argmax_ids: CudaSlice<i32>,
     argmax_out: CudaSlice<i32>,
@@ -356,6 +358,8 @@ pub(in crate::cuda) struct Gemma4Cuda {
     ple_host_stage: Vec<u8>,
     pinned_tok: PinnedHostSlice<i32>,
     capacity: usize,
+    /// `forward_chunk` runs a packed varlen embedding batch described by `work.seg`.
+    seg_active: bool,
 }
 
 impl Drop for Gemma4Cuda {
@@ -916,6 +920,10 @@ impl Gemma4Cuda {
             "g4_moe_combine_scale",
             "g4_softcap",
             "g4_mean_pool",
+            "g4_mean_pool_seg",
+            "g4_q_norm_rope_seg",
+            "g4_kv_norm_rope_seg",
+            "g4_attend_seg",
             "g4_argmax_stage1",
             "g4_argmax_stage2",
         ] {
@@ -1166,7 +1174,8 @@ impl Gemma4Cuda {
                 max_heads * ATTN_MAX_SPLITS * (max_head_dim + 4)
             })?,
             logits: alloc_f32(logits_elems)?,
-            pooled: alloc_f32(if p.is_embedding { p.out_dim } else { 1 })?,
+            pooled: alloc_f32(if p.is_embedding { capacity * p.out_dim } else { 1 })?,
+            seg: alloc_i32(if p.is_embedding { 3 * capacity + 1 } else { 1 })?,
             argmax_scores: alloc_f32(ARGMAX_BLOCKS)?,
             argmax_ids: alloc_i32(ARGMAX_BLOCKS)?,
             argmax_out: alloc_i32(1)?,
@@ -1238,6 +1247,7 @@ impl Gemma4Cuda {
             ple_host_stage,
             pinned_tok,
             capacity,
+            seg_active: false,
         })
     }
 
@@ -2140,22 +2150,82 @@ impl Gemma4Cuda {
                 &mut self.work.q,
                 count_i32
             );
-            g4_launch!(
-                self,
-                "g4_q_norm_rope",
-                (heads as u32, count as u32, 1),
-                &mut self.work.q,
-                &self.layers[il].q_norm.bytes,
-                freqs_slice,
-                &has_freqs,
-                &heads_i32,
-                &head_dim_i32,
-                &start_pos_i32,
-                &rope_base,
-                &eps
-            );
+            if self.seg_active {
+                g4_launch!(
+                    self,
+                    "g4_q_norm_rope_seg",
+                    (heads as u32, count as u32, 1),
+                    &mut self.work.q,
+                    &self.layers[il].q_norm.bytes,
+                    freqs_slice,
+                    &has_freqs,
+                    &heads_i32,
+                    &head_dim_i32,
+                    &self.work.seg,
+                    &rope_base,
+                    &eps
+                );
+            } else {
+                g4_launch!(
+                    self,
+                    "g4_q_norm_rope",
+                    (heads as u32, count as u32, 1),
+                    &mut self.work.q,
+                    &self.layers[il].q_norm.bytes,
+                    freqs_slice,
+                    &has_freqs,
+                    &heads_i32,
+                    &head_dim_i32,
+                    &start_pos_i32,
+                    &rope_base,
+                    &eps
+                );
+            }
 
-            if is_emb {
+            if is_emb && self.seg_active {
+                let kv_w = self.layers[il].kv.as_ref().expect("KV weights");
+                g4_project!(self, &kv_w.wk, &self.work.normed, &mut self.work.k, count_i32);
+                let k_eq_v = if let Some(wv) = &kv_w.wv {
+                    g4_project!(self, wv, &self.work.normed, &mut self.work.v, count_i32);
+                    0i32
+                } else {
+                    1i32
+                };
+                g4_launch!(
+                    self,
+                    "g4_kv_norm_rope_seg",
+                    (kv_heads as u32, count as u32, 1),
+                    &self.work.k,
+                    &self.work.v,
+                    &k_eq_v,
+                    &kv_w.k_norm.bytes,
+                    freqs_slice,
+                    &has_freqs,
+                    &mut self.work.embed_k,
+                    &mut self.work.embed_v,
+                    &kv_heads_i32,
+                    &head_dim_i32,
+                    &self.work.seg,
+                    &rope_base,
+                    &eps
+                );
+                g4_launch!(
+                    self,
+                    "g4_attend_seg",
+                    (heads as u32, count as u32, 1),
+                    &self.work.q,
+                    &self.work.embed_k,
+                    &self.work.embed_v,
+                    &mut self.work.attended,
+                    &heads_i32,
+                    &kv_heads_i32,
+                    &head_dim_i32,
+                    &self.work.seg,
+                    &count_i32,
+                    &is_swa_i32,
+                    &swa_win_i32
+                );
+            } else if is_emb {
                 let kv_w = self.layers[il].kv.as_ref().expect("KV weights");
                 g4_project!(self, &kv_w.wk, &self.work.normed, &mut self.work.k, count_i32);
                 let k_eq_v = if let Some(wv) = &kv_w.wv {
@@ -3097,6 +3167,112 @@ impl Backend for Gemma4Cuda {
         }
         l2_normalize(&mut vec_out);
         Ok(vec_out)
+    }
+
+    fn embed_batch(&mut self, inputs: &[Vec<i32>]) -> Result<Vec<Vec<f32>>> {
+        if !self.params.is_embedding || inputs.len() < 2 {
+            return inputs.iter().map(|tokens| self.embed(tokens)).collect();
+        }
+        let mut out = Vec::with_capacity(inputs.len());
+        let mut begin = 0usize;
+        while begin < inputs.len() {
+            let mut end = begin;
+            let mut total = 0usize;
+            while end < inputs.len() && total + inputs[end].len() <= self.capacity {
+                total += inputs[end].len();
+                end += 1;
+            }
+            if end - begin < 2 {
+                // One sequence fills the workspace (or exceeds it): the single path validates.
+                out.push(self.embed(&inputs[begin])?);
+                begin += 1.max(end - begin);
+                continue;
+            }
+            out.extend(self.embed_packed(&inputs[begin..end])?);
+            begin = end;
+        }
+        Ok(out)
+    }
+}
+
+impl Gemma4Cuda {
+    /// Bidirectional embeddings of several sequences packed into one varlen forward:
+    /// attention stays within each sequence and RoPE uses local positions.
+    fn embed_packed(&mut self, seqs: &[Vec<i32>]) -> Result<Vec<Vec<f32>>> {
+        let vocab = self.info.vocab_tokens;
+        if seqs
+            .iter()
+            .any(|s| s.is_empty() || s.iter().any(|&t| t < 0 || t as u32 >= vocab))
+        {
+            return Err(Error::Invalid("empty tokens or invalid token ID".into()));
+        }
+        let count: usize = seqs.iter().map(Vec::len).sum();
+        let n = seqs.len();
+        let mut tokens = Vec::with_capacity(count);
+        let mut seg = vec![0i32; 2 * count + n + 1];
+        let mut start = 0usize;
+        for (i, s) in seqs.iter().enumerate() {
+            seg[2 * count + i] = start as i32;
+            for t in start..start + s.len() {
+                seg[t] = start as i32;
+                seg[count + t] = s.len() as i32;
+            }
+            tokens.extend_from_slice(s);
+            start += s.len();
+        }
+        seg[2 * count + n] = count as i32;
+        self.stream
+            .memcpy_htod(&seg, &mut self.work.seg.slice_mut(0..seg.len()))
+            .map_err(failure)?;
+
+        self.seg_active = true;
+        let forward = self.forward_chunk(&tokens, 0, true);
+        self.seg_active = false;
+        forward?;
+
+        let w_i32 = self.params.width as i32;
+        let count_i32 = count as i32;
+        let out_dim = self.params.out_dim;
+        let out_dim_i32 = out_dim as i32;
+        let eps = self.params.epsilon;
+        g4_launch!(
+            self,
+            "g4_rms_norm",
+            (count as u32, 1, 1),
+            &self.work.x,
+            &self.output_norm.bytes,
+            &mut self.work.normed,
+            &w_i32,
+            &eps
+        );
+        let out_w = self.output.as_ref().expect("gemma-embedding2 output.weight");
+        g4_project!(self, out_w, &self.work.normed, &mut self.work.logits, count_i32);
+        let offsets = self.work.seg.slice(2 * count..2 * count + n + 1);
+        g4_launch!(
+            self,
+            "g4_mean_pool_seg",
+            ((out_dim as u32).div_ceil(256), n as u32, 1),
+            &self.work.logits,
+            &mut self.work.pooled,
+            &offsets,
+            &out_dim_i32
+        );
+        let mut flat = vec![0.0f32; n * out_dim];
+        self.stream
+            .memcpy_dtoh(&self.work.pooled.slice(0..n * out_dim), &mut flat)
+            .map_err(failure)?;
+        self.stream.synchronize().map_err(failure)?;
+        if flat.iter().any(|x| !x.is_finite()) {
+            return Err(Error::Backend("nonfinite CUDA embedding".into()));
+        }
+        Ok(flat
+            .chunks_exact(out_dim)
+            .map(|row| {
+                let mut v = row.to_vec();
+                l2_normalize(&mut v);
+                v
+            })
+            .collect())
     }
 }
 

@@ -168,6 +168,22 @@ impl<B: Backend> Executor<B> {
         self.backend.embed(tokens)
     }
 
+    /// Embeds several inputs, packed into batched forwards where the backend supports it.
+    pub fn embed_batch(&mut self, inputs: &[Vec<i32>]) -> Result<Vec<Vec<f32>>> {
+        let context = self.config.context_tokens as usize;
+        let vocab = self.info().vocab_tokens;
+        if inputs.iter().any(|tokens| {
+            tokens.is_empty()
+                || tokens.len() > context
+                || tokens.iter().any(|&t| t < 0 || t as u32 >= vocab)
+        }) {
+            return Err(Error::Invalid(
+                "empty tokens, invalid token ID, or input exceeds context".into(),
+            ));
+        }
+        self.backend.embed_batch(inputs)
+    }
+
     pub fn tokenize(&self, text: &str) -> Result<Vec<i32>> {
         self.backend.tokenize(text)
     }

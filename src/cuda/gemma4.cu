@@ -1937,6 +1937,77 @@ extern "C" __global__ void g4_mean_pool(const float *projected, float *pooled, i
     pooled[d] = (float)(sum / (double)count);
 }
 
+// ---- Packed varlen bidirectional embedding batch (many sequences in one forward) ----
+// `seg` = [seg_start[count], seg_len[count], offsets[n_seqs + 1]]: token t belongs to the
+// sequence starting at row seg_start[t] with seg_len[t] tokens; RoPE uses the local position
+// t - seg_start[t] and attention never crosses sequence boundaries.
+
+// Grid: (heads, count, 1), Block: 256
+extern "C" __global__ void g4_q_norm_rope_seg(float *q, const u8 *q_norm_bytes,
+                                              const float *rope_freqs, int has_freqs, int heads,
+                                              int head_dim, const int *seg, float rope_base,
+                                              float eps) {
+    __shared__ float sh[1024];
+    __shared__ float sh_w[8];
+    int h = blockIdx.x;
+    int t = blockIdx.y;
+    float *qh = q + ((u64)t * heads + h) * head_dim;
+    const float *nw = reinterpret_cast<const float *>(q_norm_bytes);
+    g4_q_norm_rope_head(qh, nw, rope_freqs, has_freqs, head_dim, t - seg[t], rope_base, eps, sh,
+                        sh_w);
+}
+
+// F32 K/V rows land at the packed row `t`; RoPE angle uses the local position.
+// Grid: (kv_heads, count, 1), Block: 256
+extern "C" __global__ void g4_kv_norm_rope_seg(const float *k_in, const float *v_in, int k_eq_v,
+                                               const u8 *k_norm_bytes, const float *rope_freqs,
+                                               int has_freqs, float *k_out, float *v_out,
+                                               int kv_heads, int head_dim, const int *seg,
+                                               float rope_base, float eps) {
+    __shared__ float sh_k[1024];
+    __shared__ float sh_w1[8];
+    __shared__ float sh_w2[8];
+    int kh = blockIdx.x;
+    int t = blockIdx.y;
+    int base = seg[t];
+    int kv_width = kv_heads * head_dim;
+    const float *kh_in = k_in + (u64)t * kv_width + (u64)kh * head_dim;
+    const float *vh_in = k_eq_v ? kh_in : (v_in + (u64)t * kv_width + (u64)kh * head_dim);
+    const float *knw = reinterpret_cast<const float *>(k_norm_bytes);
+    u64 off = (u64)base * kv_width;
+    g4_kv_norm_rope_cache_head(kh_in, vh_in, knw, rope_freqs, has_freqs, k_out + off, v_out + off,
+                               kv_heads, kh, head_dim, t - base, 1 << 30, rope_base, eps, sh_k,
+                               sh_w1, sh_w2);
+}
+
+// Non-causal (optionally symmetric-SWA) attention restricted to the token's own sequence.
+// Grid: (heads, count, 1), Block: 256
+extern "C" __global__ void g4_attend_seg(const float *q, const float *k, const float *v,
+                                         float *out, int heads, int kv_heads, int head_dim,
+                                         const int *seg, int count, int is_swa, int swa_window) {
+    int t = blockIdx.y;
+    int base = seg[t];
+    int len = seg[count + t];
+    u64 off = (u64)base * kv_heads * head_dim;
+    g4_attend_batch_impl(q, k + off, v + off, out, heads, kv_heads, head_dim, -base, len, 1 << 30,
+                         is_swa, swa_window, 0);
+}
+
+// Per-sequence FP64 mean pool. Grid: (ceil(out_dim / 256), n_seqs, 1), Block: 256
+extern "C" __global__ void g4_mean_pool_seg(const float *projected, float *pooled,
+                                            const int *offsets, int out_dim) {
+    int d = blockIdx.x * 256 + threadIdx.x;
+    int s = blockIdx.y;
+    if (d >= out_dim) return;
+    int begin = offsets[s];
+    int end = offsets[s + 1];
+    double sum = 0.0;
+    for (int t = begin; t < end; ++t) {
+        sum += (double)projected[(u64)t * out_dim + d];
+    }
+    pooled[(u64)s * out_dim + d] = (float)(sum / (double)(end - begin));
+}
+
 // Two-stage deterministic GPU argmax (fuses optional `final_softcap` & NaN/Inf detection!).
 extern "C" __global__ void g4_argmax_stage1(const float *logits, int vocab, float softcap,
                                             float *part_scores, int *part_ids) {

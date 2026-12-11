@@ -273,20 +273,10 @@ fn run_embed(engine: &mut Engine, job: EmbedJob) {
     if job.reply.is_closed() {
         return;
     }
-    let mut vectors = Vec::with_capacity(job.inputs.len());
-    for tokens in &job.inputs {
-        if job.reply.is_closed() {
-            return;
-        }
-        match engine.embed(tokens) {
-            Ok(vec) => vectors.push(vec),
-            Err(error) => {
-                let _ = job.reply.send(Err(error.to_string()));
-                return;
-            }
-        }
-    }
-    let _ = job.reply.send(Ok(vectors));
+    let reply = engine
+        .embed_batch(&job.inputs)
+        .map_err(|error| error.to_string());
+    let _ = job.reply.send(reply);
 }
 
 fn run_tools(engine: &mut Engine, job: &Job, messages: &[Message], spec: &ToolSpec) {

@@ -284,6 +284,11 @@ impl<B: Backend + ?Sized> Engine<B> {
         self.executor.embed(tokens)
     }
 
+    /// Embeds several inputs in as few batched forwards as the backend allows.
+    pub fn embed_batch(&mut self, inputs: &[Vec<i32>]) -> Result<Vec<Vec<f32>>> {
+        self.executor.embed_batch(inputs)
+    }
+
     /// What `open` changed from the request: profile fallbacks, a context
     /// shrunk to fit device memory.
     pub fn notices(&self) -> &[String] {

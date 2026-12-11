@@ -498,7 +498,7 @@ __device__ __forceinline__ void hyb_small_k_block(
     float* __restrict__ y, float* __restrict__ partials, int rows, int total_rows, int cols,
     int tokens, int chunks_per_split, float scale, int row_block, int global_row_block,
     int split) {
-    __shared__ unsigned xs_h2[HYB_MAX_K][HYB_CHUNK / 2]; // 4 KB (K=8) or 8 KB (K=16)
+    __shared__ unsigned xs_h2[HYB_MAX_K][HYB_CHUNK / 2 + 4]; // padded: conflict-free MMA B loads; 4 KB (K=8) or 8 KB (K=16)
     __shared__ float partial[HYB_MAX_K][HYB_CHUNK];      // 8 KB (K=8) or 16 KB (K=16)
 
     const int warp = threadIdx.x / 32;

@@ -683,9 +683,10 @@ extern "C" __global__ void swiglu_quantize32_q8(const float *gate, const float *
 // q[i] = q1, q[count + i] = q2; scales[2b] = d; sums[2b] = sum of K * q1 + q2,
 // sums[2b + 1] = K for block b = i / 32. count % 32 == 0.
 #define MMQ_PAIR_FACTOR_MAX 32768
-extern "C" __global__ void quantize32_residual_pair(const float *x, signed char *q,
-                                                    float *scales, int *sums, int count,
-                                                    int *status) {
+template<int FactorMax>
+__device__ __forceinline__ void quantize32_residual_pair_impl(const float *x, signed char *q,
+                                                              float *scales, int *sums,
+                                                              int count, int *status) {
     int i = blockIdx.x * blockDim.x + threadIdx.x, lane = threadIdx.x % 32;
     if (i >= count) return;
     float value = x[i];
@@ -702,10 +703,10 @@ extern "C" __global__ void quantize32_residual_pair(const float *x, signed char 
     float rmax = fabsf(r);
     for (int stride = 16; stride > 0; stride /= 2)
         rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffff, rmax, stride));
-    int factor = MMQ_PAIR_FACTOR_MAX;
+    int factor = FactorMax;
     if (rmax > 0.0f) {
         float ratio = __fdiv_rn(127.0f * d1, rmax);
-        factor = ratio >= (float)MMQ_PAIR_FACTOR_MAX ? MMQ_PAIR_FACTOR_MAX : max(1, (int)ratio);
+        factor = ratio >= (float)FactorMax ? FactorMax : max(1, (int)ratio);
     }
     float d = __fdiv_rn(d1, (float)factor);
     int q2 = d == 0.0f ? 0 : max(-127, min(127, __float2int_rn(__fdiv_rn(r, d))));
@@ -719,6 +720,20 @@ extern "C" __global__ void quantize32_residual_pair(const float *x, signed char 
         sums[2 * (i / 32)] = code;
         sums[2 * (i / 32) + 1] = factor;
     }
+}
+
+extern "C" __global__ void quantize32_residual_pair(const float *x, signed char *q,
+                                                    float *scales, int *sums, int count,
+                                                    int *status) {
+    quantize32_residual_pair_impl<MMQ_PAIR_FACTOR_MAX>(x, q, scales, sums, count, status);
+}
+
+// For Q8_0 weights (|w| <= 127): |dot1| <= 32 * 127 * 127 = 516128, so K <= 4096 keeps
+// K * dot1 + dot2 <= 516128 * 4097 < 2^31 (32768 overflows the integer accumulator).
+extern "C" __global__ void quantize32_residual_pair_q8w(const float *x, signed char *q,
+                                                        float *scales, int *sums, int count,
+                                                        int *status) {
+    quantize32_residual_pair_impl<4096>(x, q, scales, sums, count, status);
 }
 
 // int8-fast: per-head RMS norm (head_norm) fused with rotary (rotary): one block of

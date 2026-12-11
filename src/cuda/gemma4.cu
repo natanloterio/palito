@@ -1980,17 +1980,68 @@ extern "C" __global__ void g4_kv_norm_rope_seg(const float *k_in, const float *v
                                sh_w1, sh_w2);
 }
 
-// Non-causal (optionally symmetric-SWA) attention restricted to the token's own sequence.
-// Grid: (heads, count, 1), Block: 256
+// Non-causal (optionally symmetric-SWA) attention restricted to the token's own sequence:
+// one warp per (query token, head) with an online softmax over the sequence's keys; lane l
+// owns dims l, l + 32, ... (coalesced K/V rows). Neighbouring warps share a sequence, so
+// K/V rows are reused from L1/L2. Grid: (heads, ceil(count / 8), 1), Block: 256
+template<int PER>
+__device__ __forceinline__ void g4_attend_seg_warp(const float *q, const float *k, const float *v,
+                                                   float *out, int heads, int kv_heads,
+                                                   const int *seg, int count, int is_swa,
+                                                   int swa_window) {
+    constexpr int HD = PER * 32;
+    int lane = threadIdx.x & 31;
+    int t = blockIdx.y * 8 + (threadIdx.x >> 5);
+    if (t >= count) return;
+    int h = blockIdx.x;
+    int kv_head = h / (heads / kv_heads);
+    int base = seg[t];
+    int len = seg[count + t];
+    int pos = t - base;
+    int half_swa = swa_window / 2;
+    int start = is_swa ? max(0, pos - half_swa) : 0;
+    int end = is_swa ? min(len, pos + half_swa + 1) : len;
+    const float *qh = q + ((u64)t * heads + h) * HD;
+    float qr[PER], acc[PER];
+    #pragma unroll
+    for (int i = 0; i < PER; ++i) {
+        qr[i] = qh[lane + 32 * i];
+        acc[i] = 0.0f;
+    }
+    u64 kv_width = (u64)kv_heads * HD;
+    const float *kb = k + (u64)base * kv_width + (u64)kv_head * HD;
+    const float *vb = v + (u64)base * kv_width + (u64)kv_head * HD;
+    float m_i = -1e38f, l_i = 0.0f;
+    for (int tk = start; tk < end; ++tk) {
+        const float *kr = kb + (u64)tk * kv_width;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < PER; ++i) dot = fmaf(qr[i], __ldg(kr + lane + 32 * i), dot);
+        dot = warp_sum(dot);
+        float m_new = fmaxf(m_i, dot);
+        float alpha = (l_i == 0.0f) ? 0.0f : expf(m_i - m_new);
+        float p = expf(dot - m_new);
+        l_i = l_i * alpha + p;
+        m_i = m_new;
+        const float *vr = vb + (u64)tk * kv_width;
+        #pragma unroll
+        for (int i = 0; i < PER; ++i) acc[i] = fmaf(p, __ldg(vr + lane + 32 * i), acc[i] * alpha);
+    }
+    float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    float *oh = out + ((u64)t * heads + h) * HD;
+    #pragma unroll
+    for (int i = 0; i < PER; ++i) oh[lane + 32 * i] = acc[i] * inv_l;
+}
+
 extern "C" __global__ void g4_attend_seg(const float *q, const float *k, const float *v,
                                          float *out, int heads, int kv_heads, int head_dim,
                                          const int *seg, int count, int is_swa, int swa_window) {
-    int t = blockIdx.y;
-    int base = seg[t];
-    int len = seg[count + t];
-    u64 off = (u64)base * kv_heads * head_dim;
-    g4_attend_batch_impl(q, k + off, v + off, out, heads, kv_heads, head_dim, -base, len, 1 << 30,
-                         is_swa, swa_window, 0);
+    switch (head_dim) {
+    case 128: g4_attend_seg_warp<4>(q, k, v, out, heads, kv_heads, seg, count, is_swa, swa_window); break;
+    case 256: g4_attend_seg_warp<8>(q, k, v, out, heads, kv_heads, seg, count, is_swa, swa_window); break;
+    case 512: g4_attend_seg_warp<16>(q, k, v, out, heads, kv_heads, seg, count, is_swa, swa_window); break;
+    default: break;
+    }
 }
 
 // Per-sequence FP64 mean pool. Grid: (ceil(out_dim / 256), n_seqs, 1), Block: 256

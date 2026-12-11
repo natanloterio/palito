@@ -855,7 +855,7 @@ impl Gemma4Cuda {
         };
         // int8-fast: INT8 tensor-core prefill projections (mmq.cu) on sm_80+.
         let use_mmq = options.matmul == CudaMatmul::Int8Fast
-            && !p.is_embedding
+            && (!p.is_embedding || std::env::var_os("PALITO_G4_EMBED_MMQ").is_some())
             && major >= 8
             && std::env::var_os("PALITO_G4_NO_MMQ").is_none();
         let mmq_src = if use_mmq {
@@ -1188,13 +1188,25 @@ impl Gemma4Cuda {
                 .width
                 .max(p.ffn_hidden.iter().copied().max().unwrap_or(0))
                 .max(max_heads * max_head_dim);
-            Some(super::shared::MmqWork::new(
-                &cuda,
-                &module,
-                &stream,
-                &mut functions,
-                capacity * max_in,
-            )?)
+            // Embeddings keep ~15-bit activations (S16 pair): one q8_1 plane measured
+            // cosine 0.9995 against the F32-activation vectors.
+            if p.is_embedding && std::env::var_os("PALITO_G4_EMBED_MMQ_C1").is_none() {
+                Some(super::shared::MmqWork::new_pair(
+                    &cuda,
+                    &module,
+                    &stream,
+                    &mut functions,
+                    capacity * max_in,
+                )?)
+            } else {
+                Some(super::shared::MmqWork::new(
+                    &cuda,
+                    &module,
+                    &stream,
+                    &mut functions,
+                    capacity * max_in,
+                )?)
+            }
         } else {
             None
         };
@@ -2212,7 +2224,7 @@ impl Gemma4Cuda {
                 g4_launch!(
                     self,
                     "g4_attend_seg",
-                    (heads as u32, count as u32, 1),
+                    (heads as u32, (count as u32).div_ceil(8), 1),
                     &self.work.q,
                     &self.work.embed_k,
                     &self.work.embed_v,
@@ -3170,7 +3182,10 @@ impl Backend for Gemma4Cuda {
     }
 
     fn embed_batch(&mut self, inputs: &[Vec<i32>]) -> Result<Vec<Vec<f32>>> {
-        if !self.params.is_embedding || inputs.len() < 2 {
+        // g4_attend_seg covers head dims 128 / 256 / 512.
+        let packable = (0..self.params.layers)
+            .all(|il| matches!(self.params.head_dim(il), 128 | 256 | 512));
+        if !self.params.is_embedding || !packable || inputs.len() < 2 {
             return inputs.iter().map(|tokens| self.embed(tokens)).collect();
         }
         let mut out = Vec::with_capacity(inputs.len());

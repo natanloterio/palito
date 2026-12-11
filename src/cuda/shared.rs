@@ -105,7 +105,18 @@ pub(super) struct MmqWork {
     status: cudarc::driver::CudaSlice<i32>,
     zero_ids: cudarc::driver::CudaSlice<i32>,
     shared: HashMap<&'static str, u32>,
+    /// S16 residual-pair activations (quantize32_residual_pair + mmq_s16): ~15-bit
+    /// activation precision instead of one q8_1 plane.
+    pair: bool,
 }
+
+/// Kernels of [`MmqWork::new_pair`].
+pub(super) const MMQ_PAIR_KERNELS: [&str; 4] = [
+    "quantize32_residual_pair",
+    "quantize32_residual_pair_q8w",
+    "mmq_s16",
+    "mmq_s16_rows32",
+];
 
 impl MmqWork {
     /// Loads [`MMQ_PROJECTION_KERNELS`] into `functions`, opts the pipelined kernels in to
@@ -129,16 +140,34 @@ impl MmqWork {
             status: stream.alloc_zeros::<i32>(1).map_err(failure)?,
             zero_ids: stream.alloc_zeros::<i32>(1).map_err(failure)?,
             shared,
+            pair: false,
         })
+    }
+
+    /// Like [`MmqWork::new`] with S16 residual-pair activations (two s8 planes per value).
+    pub(super) fn new_pair(
+        context: &Arc<CudaContext>,
+        module: &Arc<CudaModule>,
+        stream: &Arc<cudarc::driver::CudaStream>,
+        functions: &mut HashMap<&'static str, CudaFunction>,
+        max_inputs: usize,
+    ) -> crate::Result<Self> {
+        for name in MMQ_PAIR_KERNELS {
+            functions.insert(name, module.load_function(name).map_err(failure)?);
+        }
+        let mut work = Self::new(context, module, stream, functions, 2 * max_inputs)?;
+        work.pair = true;
+        Ok(work)
     }
 
     /// Whether a (kind, width, rows) projection of `tokens` inputs runs on MMQ:
     /// Q4_K / Q5_K / Q6_K / Q8_0, 256-multiple widths, whole 128-row tiles.
     pub(super) fn fits(&self, kind: i32, width: i32, rows: i32, tokens: usize) -> bool {
+        let planes = if self.pair { 2 } else { 1 };
         matches!(kind, 8 | 12 | 13 | 14)
             && width % 256 == 0
             && rows % 128 == 0
-            && tokens * width as usize <= self.values.len()
+            && planes * tokens * width as usize <= self.values.len()
     }
 
     /// y[token][rows] = x[token][width] . W^T on INT8 tensor cores.
@@ -156,7 +185,13 @@ impl MmqWork {
         tokens: i32,
     ) -> crate::Result<()> {
         let count = tokens * width;
-        let mut args = stream.launch_builder(&functions["quantize32_q8"]);
+        // Q8_0 weights need the smaller pair factor (integer accumulator bound).
+        let quantizer = match (self.pair, kind) {
+            (false, _) => "quantize32_q8",
+            (true, 8) => "quantize32_residual_pair_q8w",
+            (true, _) => "quantize32_residual_pair",
+        };
+        let mut args = stream.launch_builder(&functions[quantizer]);
         args.arg(x);
         args.arg(&mut self.values);
         args.arg(&mut self.scales);
@@ -172,7 +207,13 @@ impl MmqWork {
         let row_tiles = (rows as u32).div_ceil(128);
         let tiles = |bn: u32| (tokens as u32).div_ceil(bn);
         // Same choice as the main backend's int8-fast dense projections.
-        let (kernel, columns) = if row_tiles * tiles(64) >= 100 {
+        let (kernel, columns) = if self.pair {
+            if row_tiles * tiles(64) >= 256 {
+                ("mmq_s16", tiles(64))
+            } else {
+                ("mmq_s16_rows32", tiles(32))
+            }
+        } else if row_tiles * tiles(64) >= 100 {
             ("mmq_c1_pipe128", tiles(128))
         } else {
             ("mmq_c1_pipe32", tiles(32))

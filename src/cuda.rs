@@ -4664,12 +4664,16 @@ impl Backend for CudaBackend {
         Ok(out)
     }
     fn restore_prefix(&mut self, prompt: &[i32]) -> Result<usize> {
-        let Some(prefix) = &mut self.prefix else {
+        if self.prefix.is_none() {
             return Ok(0);
-        };
+        }
         if self.state.position != 0 || self.state.valid || self.state.failed {
             return Err(invalid("prefix restoration requires a reset backend"));
         }
+        self.adopt_shared_prefix(prompt)?;
+        let Some(prefix) = &mut self.prefix else {
+            return Ok(0);
+        };
         let restored = prefix.restore(prompt);
         self.state.position = restored;
         self.quest_built_pages = 0;

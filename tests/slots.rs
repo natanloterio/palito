@@ -116,6 +116,62 @@ fn interleaved_slots_match_isolated_runs() {
     assert_eq!(mixed_b.tokens, alone_b);
 }
 
+/// Like `begin`, prefilling in two chunks split at `split`; returns the restored count.
+fn begin_split(
+    backend: &mut dyn SlotBackend,
+    slot: usize,
+    prompt: &[i32],
+    split: usize,
+    count: usize,
+) -> (usize, Vec<i32>) {
+    backend.select_slot(slot).unwrap();
+    backend.reset().unwrap();
+    let restored = backend.restore_prefix(prompt).unwrap();
+    if restored < split {
+        backend.evaluate(&prompt[restored..split], restored as u32).unwrap();
+    }
+    let from = restored.max(split);
+    backend.evaluate_for_sampling(&prompt[from..], from as u32).unwrap();
+    backend.store_prefix(prompt).unwrap();
+    let mut sequence = Sequence {
+        slot,
+        prompt: prompt.len(),
+        tokens: vec![backend.sample_greedy().unwrap()],
+    };
+    while sequence.tokens.len() < count {
+        advance(backend, &mut sequence);
+    }
+    (restored, sequence.tokens)
+}
+
+#[test]
+#[ignore = "requires a GPU and PALITO_SLOT_MODEL"]
+fn a_slot_reuses_the_prompt_prefix_another_slot_cached() {
+    let mut backend = open(3);
+    let shared = "You are a careful assistant. Answer briefly and cite the rule you used. ".repeat(6);
+    let a = prompt(&*backend, &format!("{shared}{FRANCE}"));
+    let b = prompt(&*backend, &format!("{shared}{RAIN}"));
+    let split = 64;
+    assert!(a.len() > split + 4 && b.len() > split + 4 && a[..split] == b[..split]);
+    // Uncached reference for b; then slot 1 holds unrelated K/V, so a copy that
+    // misses a row cannot be hidden by the reference's leftovers.
+    let (cold, alone_b) = begin_split(&mut *backend, 1, &b, split, 24);
+    assert_eq!(cold, 0);
+    backend.abandon_slot(1).unwrap();
+    let other = prompt(&*backend, &"Count the stars: one two three four. ".repeat(12));
+    begin_split(&mut *backend, 1, &other, split, 4);
+    // Slot 0 caches a's prefix; slot 2 holds an unrelated prompt.
+    begin_split(&mut *backend, 0, &a, split, 4);
+    let rain = prompt(&*backend, RAIN);
+    begin_split(&mut *backend, 2, &rain, 4, 4);
+    // Slot 1 adopts slot 0's first chunk and must still match the uncached run.
+    let (restored, shared_b) = begin_split(&mut *backend, 1, &b, split, 24);
+    assert_eq!(restored, split);
+    assert_eq!(shared_b, alone_b);
+    // Slot 0 keeps its own prefix cache.
+    assert!(backend.restorable(0, &a) >= split);
+}
+
 #[test]
 #[ignore = "requires a GPU and PALITO_SLOT_MODEL"]
 fn switching_after_an_interrupted_burst_keeps_the_other_slot() {

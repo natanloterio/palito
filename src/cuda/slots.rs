@@ -114,6 +114,36 @@ impl CudaBackend {
         Ok(())
     }
 
+    /// Before the active slot restores `prompt`: when another slot's prefix cache
+    /// restores more of it, copies that slot's K/V rows and cache over this slot's.
+    /// The bytes are what this slot would have computed (same tokens, positions and
+    /// prefill chunks), so the result is exactly the uncached one.
+    pub(super) fn adopt_shared_prefix(&mut self, prompt: &[i32]) -> Result<usize> {
+        let Some(own) = self.prefix.as_ref().map(|p| p.restorable(prompt)) else {
+            return Ok(0);
+        };
+        let best = self
+            .parked
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, parked)| {
+                let cache = parked.as_ref()?.prefix.as_ref()?;
+                Some((cache.restorable(prompt), slot))
+            })
+            .max();
+        let Some((rows, slot)) = best.filter(|&(rows, _)| rows > own) else {
+            return Ok(0);
+        };
+        let row_width = self.weights.spec.kv_heads * self.weights.spec.dim;
+        let source = self.parked[slot].as_ref().expect("filtered above");
+        for (layer, (keys, values)) in self.keys.iter_mut().zip(&mut self.values).enumerate() {
+            keys.copy_prefix_from(&self.stream, &source.keys[layer], rows, row_width)?;
+            values.copy_prefix_from(&self.stream, &source.values[layer], rows, row_width)?;
+        }
+        self.prefix.clone_from(&source.prefix);
+        Ok(rows)
+    }
+
     /// Marks the shared status word as a failed kernel would.
     #[doc(hidden)]
     pub fn poison_status_for_test(&mut self) -> Result<()> {

@@ -1530,6 +1530,58 @@ extern "C" __global__ void qwen35_delta_step(const float *qkv, const float *deca
         hp[2] = h2;
     }
 
+    // Token-parallel prefill form of qwen35_conv_l2_gqa (kernel 4, state 128): chunk c of
+    // `chunk` tokens starts from halo[c] = the raw inputs of its 3 preceding tokens
+    // (chunk 0: the conv history), saved by qwen35_conv_halo before any chunk is
+    // overwritten in place. grid = (2 * k_heads + v_heads, chunks), block = 128.
+    extern "C" __global__ void __launch_bounds__(256)
+    qwen35_conv_halo(const float *qkv, const float *history, float *halo, int channels,
+                     int tokens, int chunk) {
+        int channel = blockIdx.x * blockDim.x + threadIdx.x;
+        int c = blockIdx.y;
+        if (channel >= channels) return;
+        float *dst = halo + (u64)c * 3 * channels + channel;
+        for (int k = 0; k < 3; ++k) {
+            int t = c * chunk - 3 + k;
+            dst[(u64)k * channels] = t >= 0 ? qkv[(u64)t * channels + channel]
+                                            : history[(u64)channel * 3 + (3 + t)];
+        }
+    }
+
+    extern "C" __global__ void __launch_bounds__(128)
+    qwen35_conv_l2_chunk(float *qkv, float *history, const u8 *weights, const float *halo,
+                         int k_heads, int channels, int tokens, int chunk, float epsilon) {
+        int b = blockIdx.x;
+        int c = blockIdx.y;
+        int channel = b * 128 + threadIdx.x;
+        float4 wf = reinterpret_cast<const float4 *>(weights)[channel];
+        const float *hp = halo + (u64)c * 3 * channels + channel;
+        float h0 = hp[0], h1 = hp[(u64)channels], h2 = hp[2 * (u64)channels];
+        int qk_blocks = 2 * k_heads;
+        int t_end = min(tokens, (c + 1) * chunk);
+        for (int t = c * chunk; t < t_end; ++t) {
+            u64 idx = (u64)t * channels + channel;
+            float x = qkv[idx];
+            float y = h0 * wf.x + h1 * wf.y + h2 * wf.z + x * wf.w;
+            h0 = h1;
+            h1 = h2;
+            h2 = x;
+            float val = y / (1.0f + expf(-y));
+            if (b < qk_blocks) {
+                float sq_sum = sum_block(val * val);
+                __syncthreads();
+                val = val / sqrtf(sq_sum + epsilon);
+            }
+            qkv[idx] = val;
+        }
+        if (t_end == tokens) {
+            float *out = history + (u64)channel * 3;
+            out[0] = h0;
+            out[1] = h1;
+            out[2] = h2;
+        }
+    }
+
     extern "C" __global__ void __launch_bounds__(256)
     qwen35_conv_general(float *qkv, float *history, const u8 *weights,
                         int channels, int kernel, int tokens) {

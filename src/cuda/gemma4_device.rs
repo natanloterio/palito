@@ -2001,9 +2001,17 @@ impl Gemma4Cuda {
         Ok(())
     }
 
-    fn forward_chunk(&mut self, chunk: &[i32], start_pos: usize) -> Result<()> {
-        let count = chunk.len();
-        let count_i32 = count as i32;
+    /// Runs `chunk` (positions `start_pos..`) through the model, writing every KV layer.
+    /// Returns the row of `work.x` that holds the last token's final hidden state.
+    ///
+    /// Layers from [`Self::kv_free_tail`] on write no KV (they read a donor's cache), so
+    /// their per-token outputs reach nothing but the last token's logits: a non-final
+    /// chunk stops before them, and the final chunk runs them for its last token only.
+    fn forward_chunk(&mut self, chunk: &[i32], start_pos: usize, final_chunk: bool) -> Result<usize> {
+        let mut count = chunk.len();
+        let mut count_i32 = count as i32;
+        let mut start_pos = start_pos;
+        let tail = self.kv_free_tail();
         let w = self.params.width;
         let w_i32 = w as i32;
         let eps = self.params.epsilon;
@@ -2091,9 +2099,22 @@ impl Gemma4Cuda {
         let is_emb = self.params.is_embedding;
         let causal_i32 = i32::from(self.params.causal);
         let swa_win_i32 = self.params.sliding_window as i32;
-        let start_pos_i32 = start_pos as i32;
+        let mut start_pos_i32 = start_pos as i32;
 
         for il in 0..n_layers {
+            if il == tail {
+                if !final_chunk {
+                    return Ok(count - 1);
+                }
+                if count > 1 {
+                    // Continue with the last token alone: its x / normed / PLE rows to row 0.
+                    self.move_row_to_front(count - 1)?;
+                    start_pos += count - 1;
+                    start_pos_i32 = start_pos as i32;
+                    count = 1;
+                    count_i32 = 1;
+                }
+            }
             let is_swa = self.params.is_swa[il];
             let is_swa_i32 = i32::from(is_swa);
             let head_dim = self.params.head_dim(il);
@@ -2734,6 +2755,45 @@ impl Gemma4Cuda {
             }
         }
 
+        Ok(count - 1)
+    }
+
+    /// First layer of the trailing run of layers that write no KV (`n_layers` when the
+    /// last layer writes KV, or for bidirectional embedding models, which need every row).
+    fn kv_free_tail(&self) -> usize {
+        let n = self.params.layers;
+        if self.params.is_embedding
+            || !self.params.causal
+            || std::env::var_os("PALITO_G4_FULL_TAIL").is_some()
+        {
+            return n;
+        }
+        (0..n)
+            .rev()
+            .take_while(|&il| !self.params.has_kv(il))
+            .last()
+            .unwrap_or(n)
+    }
+
+    /// Copies token row `row` of the per-token prefill state (x, normed, PLE inputs) to row 0.
+    fn move_row_to_front(&mut self, row: usize) -> Result<()> {
+        let w = self.params.width;
+        let ple_row = self.params.layers * self.params.d_ple;
+        let stream = self.stream.clone();
+        let copy = |buf: &mut CudaSlice<f32>, len: usize| -> Result<()> {
+            if len == 0 {
+                return Ok(());
+            }
+            let (mut head, tail) = buf.split_at_mut(row * len);
+            let src = tail.slice(0..len);
+            let mut dst = head.slice_mut(0..len);
+            stream.memcpy_dtod(&src, &mut dst).map_err(failure)
+        };
+        copy(&mut self.work.x, w)?;
+        copy(&mut self.work.normed, w)?;
+        if self.ple.is_some() {
+            copy(&mut self.work.ple_all, ple_row)?;
+        }
         Ok(())
     }
 
@@ -2762,23 +2822,28 @@ impl Gemma4Cuda {
         }
 
         let mut offset = 0usize;
-        let mut last_count = 0usize;
+        let mut last_row = 0usize;
         while offset < tokens.len() {
             let take = (tokens.len() - offset).min(self.capacity);
-            if let Err(err) =
-                self.forward_chunk(&tokens[offset..offset + take], position as usize + offset)
-            {
-                self.slots[self.active_slot].state.failed = true;
-                return Err(err);
+            let final_chunk = offset + take == tokens.len();
+            match self.forward_chunk(
+                &tokens[offset..offset + take],
+                position as usize + offset,
+                final_chunk,
+            ) {
+                Ok(row) => last_row = row,
+                Err(err) => {
+                    self.slots[self.active_slot].state.failed = true;
+                    return Err(err);
+                }
             }
             offset += take;
-            last_count = take;
         }
 
         let w = self.params.width;
         let w_i32 = w as i32;
         let eps = self.params.epsilon;
-        let last_slice = self.work.x.slice((last_count - 1) * w..last_count * w);
+        let last_slice = self.work.x.slice(last_row * w..(last_row + 1) * w);
         g4_launch!(
             self,
             "g4_rms_norm",
@@ -2944,17 +3009,17 @@ impl Backend for Gemma4Cuda {
         if !self.params.is_embedding {
             self.reset()?;
             let mut offset = 0usize;
-            let mut last_count = 0usize;
+            let mut last_row = 0usize;
             while offset < tokens.len() {
                 let take = (tokens.len() - offset).min(self.capacity);
-                self.forward_chunk(&tokens[offset..offset + take], offset)?;
+                let final_chunk = offset + take == tokens.len();
+                last_row = self.forward_chunk(&tokens[offset..offset + take], offset, final_chunk)?;
                 offset += take;
-                last_count = take;
             }
             let w = self.params.width;
             let w_i32 = w as i32;
             let eps = self.params.epsilon;
-            let last_slice = self.work.x.slice((last_count - 1) * w..last_count * w);
+            let last_slice = self.work.x.slice(last_row * w..(last_row + 1) * w);
             g4_launch!(
                 self,
                 "g4_rms_norm",
@@ -2985,7 +3050,7 @@ impl Backend for Gemma4Cuda {
                 self.capacity
             )));
         }
-        self.forward_chunk(tokens, 0)?;
+        self.forward_chunk(tokens, 0, true)?;
 
         let w = self.params.width;
         let w_i32 = w as i32;

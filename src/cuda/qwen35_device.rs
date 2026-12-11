@@ -241,6 +241,10 @@ struct Hybrid {
     kv_format: KvFormat,
     fast_profile: bool,
     capacity: usize,
+    /// int8-fast prefill projections on INT8 tensor cores (mmq.cu).
+    mmq: Option<super::shared::MmqWork>,
+    /// Dynamic shared bytes of `gqa_attend_prefill_mma_d256_g4` when loaded.
+    attend_mma_shared: Option<u32>,
 }
 
 impl Drop for Hybrid {
@@ -496,13 +500,23 @@ pub(in crate::cuda) fn open(
         KvFormat::Q8 => "#define CUDA_KV_Q8 1\n",
         KvFormat::Q4 => "#define CUDA_KV_Q4 1\n",
     };
+    // int8-fast: INT8 tensor-core prefill projections (mmq.cu) on sm_80+.
+    let use_mmq = options.matmul == CudaMatmul::Int8Fast
+        && major >= 8
+        && std::env::var_os("PALITO_QWEN35_NO_MMQ").is_none();
+    let mmq_src = if use_mmq {
+        super::shared::mmq_projection_source()
+    } else {
+        String::new()
+    };
     let cu_src = format!(
-        "{kv_define}#define CUDA_PACKED_DECODE 1\n#define CUDA_NATIVE_HALF 1\n{}\n#define CUDA_REGISTER_PREFILL 1\n#define QWEN35_HYBRID\n{}\n#define CUDA_NORMALIZED_ATTENTION 1\n{}\n{}\n{}",
+        "{kv_define}#define CUDA_PACKED_DECODE 1\n#define CUDA_NATIVE_HALF 1\n{}\n#define CUDA_REGISTER_PREFILL 1\n#define QWEN35_HYBRID\n{}\n#define CUDA_NORMALIZED_ATTENTION 1\n{}\n{}\n{}\n{}\n{mmq_src}",
         include_str!("kernels.cu"),
         include_str!("prefill.cu"),
         include_str!("attention.cu"),
         include_str!("decode.cu"),
-        include_str!("qwen35_delta.cu")
+        include_str!("qwen35_delta.cu"),
+        include_str!("attention_gqa_mma.cu")
     );
     let ptx = cache::compile(
         options.kernel_cache_dir.as_deref(),
@@ -590,6 +604,24 @@ pub(in crate::cuda) fn open(
         };
         functions.insert(name, module.load_function(entry).map_err(failure)?);
     }
+    // F16 KV: tensor-core prefill attention for head_dim 256, GQA group 4
+    // (PALITO_QWEN35_SCALAR_ATTN=1 keeps qwen35_attention_flash_gqa, for A/B checks).
+    let attend_mma = if kv_format == KvFormat::F16
+        && major >= 8
+        && p.head_dim == 256
+        && p.heads == 4 * p.kv_heads
+        && std::env::var_os("PALITO_QWEN35_SCALAR_ATTN").is_none()
+    {
+        let sizes = super::shared::load_gqa_prefill_attention(
+            &cuda,
+            &module,
+            &mut functions,
+            &[("gqa_attend_prefill_mma_d256_g4", 0)],
+        )?;
+        Some(sizes[0])
+    } else {
+        None
+    };
     if options.matmul == CudaMatmul::Int8Fast {
         for name in [
             "quantize_dp4a_q8_1",
@@ -855,6 +887,23 @@ pub(in crate::cuda) fn open(
         .map(|h| DeviceHadamard::upload(h, &stream))
         .transpose()?;
     let fast_profile = options.matmul.f32_tiled();
+    // Largest dense projection input: width, FFN hidden or attention/SSM inner width.
+    let mmq = if use_mmq {
+        let max_in = p
+            .width
+            .max(p.hidden)
+            .max(p.heads * p.head_dim)
+            .max(p.inner);
+        Some(super::shared::MmqWork::new(
+            &cuda,
+            &module,
+            &stream,
+            &mut functions,
+            capacity * max_in,
+        )?)
+    } else {
+        None
+    };
     let mut hybrid = Hybrid {
         decode_graph: None,
         embedding,
@@ -887,6 +936,8 @@ pub(in crate::cuda) fn open(
         matmul: options.matmul,
         kv_format,
         fast_profile,
+        mmq,
+        attend_mma_shared: attend_mma,
         capacity,
     };
     hybrid.stream.synchronize().map_err(failure)?;
@@ -1220,6 +1271,34 @@ macro_rules! project_vec_q8 {
 }
 
 macro_rules! project_batch {
+    ($model:ident, $t:expr, $x:ident, $y:ident, $n:ident) => {{
+        let t = $t;
+        if $n >= 2
+            && $model
+                .mmq
+                .as_ref()
+                .is_some_and(|m| m.fits(t.kind, t.width, t.rows, $n as usize))
+        {
+            // int8-fast: q8 activations x packed weights on INT8 tensor cores (mmq.cu).
+            let mmq = $model.mmq.as_mut().expect("checked above");
+            mmq.project(
+                &$model.stream,
+                &$model.functions,
+                &t.bytes,
+                t.kind,
+                t.width,
+                t.rows,
+                &$model.work.$x,
+                &mut $model.work.$y,
+                $n as i32,
+            )?;
+        } else {
+            project_batch_fallback!($model, t, $x, $y, $n);
+        }
+    }};
+}
+
+macro_rules! project_batch_fallback {
     ($model:ident, $t:expr, $x:ident, $y:ident, $n:ident) => {{
         let t = $t;
         let can_gemm = $n >= 32
@@ -2923,6 +3002,34 @@ impl Hybrid {
                             &kv_heads,
                             &first_count
                         );
+                    } else if let Some(shared_bytes) =
+                        self.attend_mma_shared.filter(|_| p.causal && n > 1)
+                    {
+                        // Tensor-core prefill attention: query token t (position pos + t)
+                        // attends keys [0, pos + t] of the plain F16 cache.
+                        let (start, count, cap) = (pos, n as i32, i32::MAX);
+                        let (zero, scale) = (0i32, (dim as f32).sqrt().recip());
+                        let cfg = LaunchConfig {
+                            grid_dim: ((n as u32).div_ceil(16), kv_heads as u32, 1),
+                            block_dim: (512, 1, 1),
+                            shared_mem_bytes: shared_bytes,
+                        };
+                        let mut args = self
+                            .stream
+                            .launch_builder(&self.functions["gqa_attend_prefill_mma_d256_g4"]);
+                        args.arg(&self.work.q);
+                        args.arg(&*keys);
+                        args.arg(&*values);
+                        args.arg(&mut self.work.attended);
+                        args.arg(&heads);
+                        args.arg(&kv_heads);
+                        args.arg(&start);
+                        args.arg(&count);
+                        args.arg(&cap);
+                        args.arg(&zero);
+                        args.arg(&zero);
+                        args.arg(&scale);
+                        unsafe { args.launch(cfg) }.map_err(failure)?;
                     } else {
                         launch!(
                             self,

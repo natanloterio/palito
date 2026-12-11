@@ -1356,3 +1356,156 @@ fn real_ollama_wave1_six_models_parity_and_bench() {
         );
     }
 }
+
+/// Qwen35Cuda tensor-core prefill: GQA group 4 / head_dim 256 dense attention on the F16
+/// KV cache (gqa_attend_prefill_mma_d256_g4) and INT8 MMQ projections (int8-fast, Q8_0
+/// weights, 256-multiple widths, whole 128-row tiles), over a multi-chunk prompt
+/// (32 + 32 + 6 tokens: start_pos > 0 and a partial row block) next to the CPU reference.
+#[test]
+fn qwen35_gqa4_d256_tensor_core_prefill_parity() {
+    let (width, hidden, vocab) = (256usize, 256usize, 16usize);
+    let (k_heads, v_heads, state_dim) = (2usize, 4usize, 128usize);
+    let d_qk = k_heads * state_dim;
+    let inner = v_heads * state_dim;
+    let channels = 2 * d_qk + inner;
+    let (heads, kv_heads, head_dim) = (4usize, 1usize, 256usize);
+    let q8 = |name: &str, seed: u64, cols: usize, rows: usize, scale: f32| TensorDef {
+        name: name.into(),
+        dims: vec![cols as u64, rows as u64],
+        kind: 8,
+        bytes: det_q8_0(seed, cols * rows, scale),
+    };
+    let f32v = |name: &str, seed: u64, n: usize, scale: f32| TensorDef {
+        name: name.into(),
+        dims: vec![n as u64],
+        kind: 0,
+        bytes: det_f32(seed, n, scale),
+    };
+    let mut tensors = vec![
+        q8("token_embd.weight", 1, width, vocab, 0.25),
+        f32v("output_norm.weight", 2, width, 0.5),
+        q8("output.weight", 3, width, vocab, 0.25),
+    ];
+    // Layer 0: GQA-DeltaNet.
+    tensors.extend([
+        f32v("blk.0.attn_norm.weight", 10, width, 0.8),
+        f32v("blk.0.post_attention_norm.weight", 11, width, 0.8),
+        q8("blk.0.attn_qkv.weight", 12, width, channels, 0.12),
+        q8("blk.0.attn_gate.weight", 13, width, inner, 0.12),
+        q8("blk.0.ssm_alpha.weight", 14, width, v_heads, 0.15),
+        q8("blk.0.ssm_beta.weight", 15, width, v_heads, 0.15),
+        TensorDef {
+            name: "blk.0.ssm_conv1d.weight".into(),
+            dims: vec![4, channels as u64],
+            kind: 0,
+            bytes: det_f32(16, 4 * channels, 0.25),
+        },
+        f32v("blk.0.ssm_dt.bias", 17, v_heads, 0.2),
+        TensorDef {
+            name: "blk.0.ssm_a".into(),
+            dims: vec![v_heads as u64],
+            kind: 0,
+            bytes: (0..v_heads)
+                .flat_map(|h| (-0.15f32 - h as f32 * 0.01).to_le_bytes())
+                .collect(),
+        },
+        f32v("blk.0.ssm_norm.weight", 18, state_dim, 0.9),
+        q8("blk.0.ssm_out.weight", 19, inner, width, 0.08),
+        q8("blk.0.ffn_gate.weight", 20, width, hidden, 0.15),
+        q8("blk.0.ffn_up.weight", 21, width, hidden, 0.15),
+        q8("blk.0.ffn_down.weight", 22, hidden, width, 0.15),
+    ]);
+    // Layer 1: dense gated attention, 4 query heads per KV head, head_dim 256.
+    tensors.extend([
+        f32v("blk.1.attn_norm.weight", 30, width, 0.8),
+        f32v("blk.1.post_attention_norm.weight", 31, width, 0.8),
+        q8("blk.1.attn_q.weight", 32, width, heads * head_dim * 2, 0.12),
+        q8("blk.1.attn_k.weight", 33, width, kv_heads * head_dim, 0.12),
+        q8("blk.1.attn_v.weight", 34, width, kv_heads * head_dim, 0.12),
+        q8("blk.1.attn_output.weight", 35, heads * head_dim, width, 0.10),
+        f32v("blk.1.attn_q_norm.weight", 36, head_dim, 0.9),
+        f32v("blk.1.attn_k_norm.weight", 37, head_dim, 0.9),
+        q8("blk.1.ffn_gate.weight", 38, width, hidden, 0.15),
+        q8("blk.1.ffn_up.weight", 39, width, hidden, 0.15),
+        q8("blk.1.ffn_down.weight", 40, hidden, width, 0.15),
+    ]);
+    let vocab_tokens: Vec<String> = (0..vocab)
+        .map(|i| if i == vocab - 1 { "<|im_end|>".into() } else { format!("tok{i}") })
+        .collect();
+    let kvs = [
+        ("general.architecture", KvVal::Str("qwen35".into())),
+        ("qwen35.block_count", KvVal::U32(2)),
+        ("qwen35.attention.recurrent_layers", KvVal::BoolArr(vec![true, false])),
+        ("qwen35.context_length", KvVal::U32(256)),
+        ("qwen35.embedding_length", KvVal::U32(width as u32)),
+        ("qwen35.feed_forward_length", KvVal::U32(hidden as u32)),
+        ("qwen35.attention.head_count", KvVal::U32(heads as u32)),
+        ("qwen35.attention.head_count_kv", KvVal::U32(kv_heads as u32)),
+        ("qwen35.attention.key_length", KvVal::U32(head_dim as u32)),
+        ("qwen35.attention.value_length", KvVal::U32(head_dim as u32)),
+        ("qwen35.attention.layer_norm_rms_epsilon", KvVal::F32(1e-6)),
+        ("qwen35.rope.dimension_count", KvVal::U32(64)),
+        ("qwen35.rope.dimension_sections", KvVal::U32Arr(vec![11, 11, 10, 0])),
+        ("qwen35.rope.freq_base", KvVal::F32(10_000_000.0)),
+        ("qwen35.ssm.conv_kernel", KvVal::U32(4)),
+        ("qwen35.ssm.state_size", KvVal::U32(state_dim as u32)),
+        ("qwen35.ssm.group_count", KvVal::U32(k_heads as u32)),
+        ("qwen35.ssm.time_step_rank", KvVal::U32(v_heads as u32)),
+        ("qwen35.ssm.inner_size", KvVal::U32(inner as u32)),
+        ("tokenizer.ggml.model", KvVal::Str("gpt2".into())),
+        ("tokenizer.ggml.eos_token_id", KvVal::U32((vocab - 1) as u32)),
+        ("tokenizer.ggml.tokens", KvVal::StrArr(vocab_tokens)),
+    ];
+    let path = write_temp_gguf("qwen35-gqa4-tc", &encode_gguf(&kvs, &tensors));
+    let config = Config {
+        context_tokens: 128,
+        batch_tokens: 128,
+        prefill_chunk: 32,
+        threads: 4,
+    };
+    let prompt: Vec<i32> = (0..70).map(|i| ((i * 5 + 3) % 15) as i32).collect();
+    let mut cpu = ReferenceBackend::open(&path, &config).unwrap();
+    cpu.evaluate(&prompt, 0).unwrap();
+    let cpu_logits = cpu.logits().unwrap().to_vec();
+
+    // (matmul, prefill bound max_abs, min cos): f32-tiled isolates the MMA attention
+    // (F16 K/V and F16 P); int8-fast adds q8 activations (llama.cpp MMQ precision).
+    for (matmul, max_tol, min_cos) in [
+        (CudaMatmul::F32Tiled, 2e-2f32, 0.99999f64),
+        (CudaMatmul::Int8Fast, 1e-1f32, 0.9995f64),
+    ] {
+        let mut cuda = open_backend(
+            &path,
+            &config,
+            CudaOptions {
+                matmul,
+                kv_cache: KvCacheType::F16,
+                decode_graph: true,
+                ..CudaOptions::default()
+            },
+        )
+        .unwrap();
+        cuda.evaluate(&prompt, 0).unwrap();
+        let (a, c, ct, gt) = logit_metrics(&cpu_logits, cuda.logits().unwrap());
+        assert!(
+            a <= max_tol && c >= min_cos && ct == gt,
+            "{matmul:?} qwen35 GQA-4 prefill: max_abs={a} cos={c} top=({ct}, {gt})"
+        );
+        // Decode continues from the tensor-core-built KV cache and SSM state.
+        cpu.reset().unwrap();
+        cpu.evaluate(&prompt, 0).unwrap();
+        let mut next = ct as i32;
+        for step in 0..4u32 {
+            let pos = prompt.len() as u32 + step;
+            cpu.evaluate(&[next], pos).unwrap();
+            cuda.evaluate(&[next], pos).unwrap();
+            let (da, dc, dt, gt) = logit_metrics(cpu.logits().unwrap(), cuda.logits().unwrap());
+            assert!(
+                da <= max_tol && dc >= min_cos && dt == gt,
+                "{matmul:?} qwen35 GQA-4 decode {step}: max_abs={da} cos={dc} top=({dt}, {gt})"
+            );
+            next = dt as i32;
+        }
+    }
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}

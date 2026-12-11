@@ -579,7 +579,11 @@ fn synthetic_gemma4_ple_kvshare_and_dual_swa_global_cpu_vs_cuda_parity() {
 
     let total_kv_elems = (20 * 2 * 32 + 64 * 1 * 64) * 2;
     for (kv_ty, expected_bytes, max_tol, min_cos) in [
-        (KvCacheType::F16, (total_kv_elems * 2) as u64, 1e-2f32, 0.99999f64),
+        // int8-fast quantizes prefill activations to q8 (one s8 plane per 32 values, the
+        // llama.cpp MMQ precision) for 256-multiple widths (ffn_down of layers 2-3 here).
+        // On this random 64-wide model that costs cos ~0.9998 (real gemma4:e2b: 0.999997),
+        // so the F16 bound covers the INT8 projection error as well as the FP16 KV.
+        (KvCacheType::F16, (total_kv_elems * 2) as u64, 1e-1f32, 0.9995f64),
         (KvCacheType::Q8_0, ((total_kv_elems / 32) * 36) as u64, 1.2e-1f32, 0.998f64),
         (KvCacheType::Q4_0, ((total_kv_elems / 32) * 20) as u64, 7.5e-1f32, 0.900f64),
     ] {
@@ -597,6 +601,225 @@ fn synthetic_gemma4_ple_kvshare_and_dual_swa_global_cpu_vs_cuda_parity() {
         assert!(qc >= min_cos, "{kv_ty:?} gemma4 cos={qc} < {min_cos}");
     }
 
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn synthetic_gemma4_gqa8_d256_d512_tensor_core_prefill_parity() {
+    // Gemma 4 e2b attention shapes: 8 query heads per KV head, SWA head_dim 256 and
+    // global head_dim 512, so int8-fast + F16 KV prefill runs the tensor-core
+    // gqa_attend_prefill_mma_d256_g8 / _d512_g8 kernels (causal + sliding window + ring slots),
+    // and the 2048/4096-wide attention outputs run the INT8 MMQ projections.
+    // Layers 2-3 reuse layers 0-1 KV (shared_kv_layers = 2).
+    let (tokens, types, merges, vocab) = gemma4_vocab_kvs(51);
+    let width = 256usize;
+    let layers = 4usize;
+    let heads = 8usize;
+    let window = 8usize;
+    let kvs = vec![
+        ("general.architecture", KvVal::Str("gemma4".into())),
+        ("gemma4.context_length", KvVal::U32(128)),
+        ("gemma4.embedding_length", KvVal::U32(width as u32)),
+        ("gemma4.embedding_length_per_layer_input", KvVal::U32(0)),
+        ("gemma4.block_count", KvVal::U32(layers as u32)),
+        ("gemma4.feed_forward_length", KvVal::U32(128)),
+        ("gemma4.attention.head_count", KvVal::U32(heads as u32)),
+        ("gemma4.attention.head_count_kv", KvVal::U32(1)),
+        ("gemma4.attention.key_length", KvVal::U32(512)),
+        ("gemma4.attention.value_length", KvVal::U32(512)),
+        ("gemma4.attention.key_length_swa", KvVal::U32(256)),
+        ("gemma4.attention.value_length_swa", KvVal::U32(256)),
+        ("gemma4.attention.sliding_window", KvVal::U32(window as u32)),
+        (
+            "gemma4.attention.sliding_window_pattern",
+            KvVal::BoolArr(vec![true, false, true, false]),
+        ),
+        ("gemma4.attention.shared_kv_layers", KvVal::U32(2)),
+        ("gemma4.attention.layer_norm_rms_epsilon", KvVal::F32(1e-6)),
+        ("gemma4.rope.dimension_count", KvVal::U32(512)),
+        ("gemma4.rope.dimension_count_swa", KvVal::U32(256)),
+        ("gemma4.rope.freq_base", KvVal::F32(1_000_000.0)),
+        ("gemma4.rope.freq_base_swa", KvVal::F32(10_000.0)),
+        ("gemma4.final_logit_softcapping", KvVal::F32(30.0)),
+        ("tokenizer.ggml.model", KvVal::Str("gemma4".into())),
+        ("tokenizer.ggml.tokens", KvVal::StrArr(tokens)),
+        ("tokenizer.ggml.token_type", KvVal::I32Arr(types)),
+        ("tokenizer.ggml.merges", KvVal::StrArr(merges)),
+        ("tokenizer.ggml.add_bos_token", KvVal::Bool(true)),
+        ("tokenizer.ggml.bos_token_id", KvVal::U32(258)),
+        ("tokenizer.ggml.eos_token_id", KvVal::U32(257)),
+    ];
+    let mut tensors = vec![
+        TensorDef {
+            name: "token_embd.weight".into(),
+            dims: vec![width as u64, vocab as u64],
+            kind: 8,
+            bytes: det_q8_0(1, width * vocab, 0.2),
+        },
+        TensorDef {
+            name: "output_norm.weight".into(),
+            dims: vec![width as u64],
+            kind: 0,
+            bytes: det_pos_f32(2, width, 0.8, 0.4),
+        },
+    ];
+    let is_swa = [true, false, true, false];
+    for il in 0..layers {
+        let hd = if is_swa[il] { 256 } else { 512 };
+        let qw = heads * hd;
+        let s = (il as u64 + 1) * 100;
+        let mut push = |name: &str, dims: Vec<u64>, kind: u32, bytes: Vec<u8>| {
+            tensors.push(TensorDef {
+                name: format!("blk.{il}.{name}"),
+                dims,
+                kind,
+                bytes,
+            })
+        };
+        push(
+            "attn_norm.weight",
+            vec![width as u64],
+            0,
+            det_pos_f32(s + 1, width, 0.8, 0.3),
+        );
+        push(
+            "attn_q.weight",
+            vec![width as u64, qw as u64],
+            8,
+            det_q8_0(s + 2, width * qw, 0.2),
+        );
+        push(
+            "attn_q_norm.weight",
+            vec![hd as u64],
+            0,
+            det_pos_f32(s + 3, hd, 0.9, 0.2),
+        );
+        if il < 2 {
+            push(
+                "attn_k.weight",
+                vec![width as u64, hd as u64],
+                8,
+                det_q8_0(s + 4, width * hd, 0.2),
+            );
+            push(
+                "attn_v.weight",
+                vec![width as u64, hd as u64],
+                8,
+                det_q8_0(s + 5, width * hd, 0.2),
+            );
+            push(
+                "attn_k_norm.weight",
+                vec![hd as u64],
+                0,
+                det_pos_f32(s + 6, hd, 0.9, 0.2),
+            );
+        }
+        push(
+            "attn_output.weight",
+            vec![qw as u64, width as u64],
+            8,
+            det_q8_0(s + 7, qw * width, 0.2),
+        );
+        push(
+            "post_attention_norm.weight",
+            vec![width as u64],
+            0,
+            det_pos_f32(s + 8, width, 0.8, 0.3),
+        );
+        push(
+            "ffn_norm.weight",
+            vec![width as u64],
+            0,
+            det_pos_f32(s + 9, width, 0.8, 0.3),
+        );
+        push(
+            "ffn_gate.weight",
+            vec![width as u64, 128],
+            8,
+            det_q8_0(s + 10, width * 128, 0.2),
+        );
+        push(
+            "ffn_up.weight",
+            vec![width as u64, 128],
+            8,
+            det_q8_0(s + 11, width * 128, 0.2),
+        );
+        push(
+            "ffn_down.weight",
+            vec![128, width as u64],
+            8,
+            det_q8_0(s + 12, 128 * width, 0.2),
+        );
+        push(
+            "post_ffw_norm.weight",
+            vec![width as u64],
+            0,
+            det_pos_f32(s + 13, width, 0.8, 0.3),
+        );
+    }
+    let path = write_temp_gguf("gemma4-gqa8-mma", &encode_gguf(&kvs, &tensors));
+    let cfg = Config {
+        context_tokens: 96,
+        batch_tokens: 32,
+        prefill_chunk: 16,
+        threads: 2,
+    };
+    let mut cpu = ReferenceBackend::open(&path, &cfg).unwrap();
+    let mut control = open_backend(&path, &cfg, default_cuda_opts(CudaMatmul::F32Tiled)).unwrap();
+    // F16 KV selects the tensor-core attention kernels; f32-tiled keeps F32 projections.
+    let mut attn_opts = default_cuda_opts(CudaMatmul::F32Tiled);
+    attn_opts.kv_cache = KvCacheType::F16;
+    let mut attn = open_backend(&path, &cfg, attn_opts).unwrap();
+    // int8-fast adds the INT8 MMQ projections (q8 activations, llama.cpp precision).
+    let mut fast_opts = default_cuda_opts(CudaMatmul::Int8Fast);
+    fast_opts.kv_cache = KvCacheType::F16;
+    let mut fast = open_backend(&path, &cfg, fast_opts).unwrap();
+
+    // 45 prompt tokens in 16 + 16 + 13 chunks: later chunks attend keys written by
+    // earlier ones, and the SWA ring (window 8 + chunk 16 = 24 slots) wraps.
+    let prompt: Vec<i32> = (0..45)
+        .map(|i| if i == 0 { 258 } else { 263 + (i * 7) % 40 })
+        .collect();
+    for w in [0usize, 16, 32, 45].windows(2) {
+        let (chunk, pos) = (&prompt[w[0]..w[1]], w[0] as u32);
+        cpu.evaluate(chunk, pos).unwrap();
+        control.evaluate(chunk, pos).unwrap();
+        attn.evaluate(chunk, pos).unwrap();
+        fast.evaluate(chunk, pos).unwrap();
+    }
+    let reference = cpu.logits().unwrap().to_vec();
+    let (ca, cc, top, control_top) = vector_metrics(&reference, control.logits().unwrap());
+    assert!(ca <= 1e-3, "f32-tiled control max_abs={ca}");
+    assert!(cc >= 0.99999, "f32-tiled control cos={cc}");
+    assert_eq!(top, control_top);
+    // Tensor-core attention: FP16 Q/K/V/P with F32 accumulation and softmax.
+    let (aa, ac, _, attn_top) = vector_metrics(&reference, attn.logits().unwrap());
+    println!("tensor-core attention: max_abs {aa:.4} cos {ac:.7}");
+    assert!(aa <= 2e-2, "tensor-core attention max_abs={aa}");
+    assert!(ac >= 0.99999, "tensor-core attention cos={ac}");
+    assert_eq!(top, attn_top);
+    // This random model is badly conditioned for q8 activations: attention scale 1
+    // with head_dim 512 gives q.k logits with std ~20, so the softmax amplifies
+    // activation rounding (real gemma4:e2b at 17k tokens: cos 0.999997). The bound
+    // checks the MMQ wiring (a layout bug gives cos << 0.99), not precision.
+    let (fa, fc, _, fast_top) = vector_metrics(&reference, fast.logits().unwrap());
+    println!("int8-fast (MMQ + tensor-core attention): max_abs {fa:.4} cos {fc:.7}");
+    assert!(fc >= 0.995, "int8-fast cos={fc}");
+    assert_eq!(top, fast_top);
+
+    // Decode continues from the tensor-core-prefilled F16 KV cache.
+    let mut next = top as i32;
+    for step in 0..4usize {
+        let pos = (prompt.len() + step) as u32;
+        cpu.evaluate(&[next], pos).unwrap();
+        attn.evaluate(&[next], pos).unwrap();
+        let (da, dc, ct, at) = vector_metrics(cpu.logits().unwrap(), attn.logits().unwrap());
+        // Decode reads the FP16 cache through the unchanged split-decode kernel.
+        assert!(da <= 5e-2, "decode step {step} max_abs={da}");
+        assert!(dc >= 0.9999, "decode step {step} cos={dc}");
+        assert_eq!(ct, at);
+        next = ct as i32;
+    }
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 

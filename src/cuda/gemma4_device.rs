@@ -337,6 +337,10 @@ pub(in crate::cuda) struct Gemma4Cuda {
     params: Gemma4Params,
     matmul: CudaMatmul,
     kv_format: KvFormat,
+    /// Dynamic shared bytes of `gqa_attend_prefill_mma_d256_g8` / `_d512_g8` when loaded.
+    attend_mma_shared: Option<[u32; 2]>,
+    /// int8-fast prefill projections on INT8 tensor cores (mmq.cu).
+    mmq: Option<super::shared::MmqWork>,
     kv_caps: Vec<usize>,
     embedding: DeviceTensor,
     output_norm: DeviceTensor,
@@ -422,6 +426,24 @@ macro_rules! g4_project {
                     &0i32
                 );
             }
+        } else if $self
+            .mmq
+            .as_ref()
+            .is_some_and(|m| m.fits(t.kind, t.width, t.rows, n_i32 as usize))
+        {
+            // int8-fast: q8 activations x packed weights on INT8 tensor cores (mmq.cu).
+            let mmq = $self.mmq.as_mut().expect("checked above");
+            mmq.project(
+                &$self.stream,
+                &$self.functions,
+                &t.bytes,
+                t.kind,
+                t.width,
+                t.rows,
+                $x,
+                $y,
+                n_i32,
+            )?;
         } else if $self.matmul.f32_tiled()
             && ((t.kind == 14 && t.width % 256 == 0)
                 || (t.kind == 12 && t.width % 256 == 0)
@@ -726,7 +748,13 @@ impl Gemma4Cuda {
             }
             context.max(1)
         } else {
-            (config.prefill_chunk.min(512) as usize).max(1)
+            // 1024-token chunks: 17k-token TTFT 1.98 s (512) -> 1.56 s for +89 MB of
+            // workspace on gemma4:e2b (2048: 1.48 s, 4096: 1.31 s for +0.6 GB).
+            let cap = std::env::var("PALITO_G4_PREFILL_CAP")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(1024);
+            (config.prefill_chunk.min(cap) as usize).max(1)
         };
 
         let ple_row = p.layers * p.d_ple;
@@ -821,11 +849,22 @@ impl Gemma4Cuda {
             KvFormat::Q8 => "#define CUDA_KV_Q8 1\n",
             KvFormat::Q4 => "#define CUDA_KV_Q4 1\n",
         };
+        // int8-fast: INT8 tensor-core prefill projections (mmq.cu) on sm_80+.
+        let use_mmq = options.matmul == CudaMatmul::Int8Fast
+            && !p.is_embedding
+            && major >= 8
+            && std::env::var_os("PALITO_G4_NO_MMQ").is_none();
+        let mmq_src = if use_mmq {
+            super::shared::mmq_projection_source()
+        } else {
+            String::new()
+        };
         let cu_src = format!(
-            "{kv_define}#define CUDA_PACKED_DECODE\n{}\n{}\n{}",
+            "{kv_define}#define CUDA_PACKED_DECODE\n{}\n{}\n{}\n{}\n{mmq_src}",
             include_str!("kernels.cu"),
             include_str!("prefill.cu"),
-            include_str!("gemma4.cu")
+            include_str!("gemma4.cu"),
+            include_str!("attention_gqa_mma.cu")
         );
         let ptx = cache::compile(
             options.kernel_cache_dir.as_deref(),
@@ -912,6 +951,24 @@ impl Gemma4Cuda {
             };
             functions.insert(name, module.load_function(entry).map_err(failure)?);
         }
+        // F16 KV: tensor-core prefill attention (PALITO_G4_SCALAR_ATTN=1 keeps the
+        // per-query kernel, for A/B checks).
+        let attend_mma = if kv_format == KvFormat::F16
+            && major >= 8
+            && std::env::var_os("PALITO_G4_SCALAR_ATTN").is_none()
+        {
+            Some(super::shared::load_gqa_prefill_attention(
+                &cuda,
+                &module,
+                &mut functions,
+                &[
+                    ("gqa_attend_prefill_mma_d256_g8", 0),
+                    ("gqa_attend_prefill_mma_d512_g8", 1),
+                ],
+            )?)
+        } else {
+            None
+        };
 
         let stream = if !model.params.is_embedding {
             // Dedicated non-blocking stream with event tracking disabled enables CUDA Graph capture.
@@ -1116,6 +1173,23 @@ impl Gemma4Cuda {
             dummy_f32: alloc_f32(1)?,
         };
 
+        // Largest projection input: width, FFN hidden (down) or heads * head_dim (wo).
+        let mmq = if use_mmq {
+            let max_in = p
+                .width
+                .max(p.ffn_hidden.iter().copied().max().unwrap_or(0))
+                .max(max_heads * max_head_dim);
+            Some(super::shared::MmqWork::new(
+                &cuda,
+                &module,
+                &stream,
+                &mut functions,
+                capacity * max_in,
+            )?)
+        } else {
+            None
+        };
+
         let pinned_control = unsafe { cuda.alloc_pinned::<i32>(2) }.map_err(failure)?;
         let pinned_ple_one =
             unsafe { cuda.alloc_pinned::<u8>(ple_tok_row_bytes.max(4)) }.map_err(failure)?;
@@ -1147,6 +1221,8 @@ impl Gemma4Cuda {
             params: model.params,
             matmul: options.matmul,
             kv_format,
+            attend_mma_shared: attend_mma,
+            mmq,
             kv_caps,
             embedding,
             output_norm,
@@ -2188,6 +2264,36 @@ impl Gemma4Cuda {
                         &head_dim_i32,
                         &num_splits
                     );
+                } else if let Some((kernel, shared_bytes, rows)) = self
+                    .attend_mma_shared
+                    .filter(|_| count > 1 && causal_i32 == 1 && heads == kv_heads * 8)
+                    .and_then(|sh| match head_dim {
+                        256 => Some(("gqa_attend_prefill_mma_d256_g8", sh[0], 64u32)),
+                        512 => Some(("gqa_attend_prefill_mma_d512_g8", sh[1], 32u32)),
+                        _ => None,
+                    })
+                {
+                    let k_cache = &self.slots[slot_idx].keys[donor];
+                    let v_cache = &self.slots[slot_idx].values[donor];
+                    let cfg = LaunchConfig {
+                        grid_dim: ((count as u32).div_ceil(rows / 8), kv_heads as u32, 1),
+                        block_dim: (rows * 8, 1, 1),
+                        shared_mem_bytes: shared_bytes,
+                    };
+                    let mut args = self.stream.launch_builder(&self.functions[kernel]);
+                    args.arg(&self.work.q);
+                    args.arg(k_cache);
+                    args.arg(v_cache);
+                    args.arg(&mut self.work.attended);
+                    args.arg(&heads_i32);
+                    args.arg(&kv_heads_i32);
+                    args.arg(&start_pos_i32);
+                    args.arg(&count_i32);
+                    args.arg(&donor_cap_i32);
+                    args.arg(&is_swa_i32);
+                    args.arg(&swa_win_i32);
+                    args.arg(&1.0f32);
+                    unsafe { args.launch(cfg) }.map_err(failure)?;
                 } else {
                     let k_cache = &self.slots[slot_idx].keys[donor];
                     let v_cache = &self.slots[slot_idx].values[donor];

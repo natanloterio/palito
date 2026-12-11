@@ -291,6 +291,38 @@ fn batched_decode_over_a_shared_prefix_matches_isolated_decode() {
 
 #[test]
 #[ignore = "requires a GPU and PALITO_SLOT_MODEL"]
+fn batched_decode_of_more_than_eight_slots_matches_isolated_decode() {
+    // Over 8 rows the batched LM head runs on tensor cores (matvec_q6k_mma16 for Q6_K).
+    let slots = 12;
+    let config = Config { context_tokens: 256 * slots as u32, ..config() };
+    let mut backend = open_slot_backend(&model(), &config, int8_fast_options(slots)).unwrap();
+    assert!(backend.batch_capacity() >= slots as usize);
+    let texts = [FRANCE, RAIN, "List three prime numbers:", "The opposite of hot is"];
+    let prompts: Vec<Vec<i32>> = texts.iter().map(|t| prompt(&*backend, t)).collect();
+    let count = 32;
+    let alone: Vec<Vec<i32>> = prompts
+        .iter()
+        .map(|p| {
+            let tokens = run_alone(&mut *backend, 0, p, count);
+            backend.abandon_slot(0).unwrap();
+            tokens
+        })
+        .collect();
+    let mut sequences: Vec<Sequence> = (0..slots as usize)
+        .map(|slot| begin(&mut *backend, slot, &prompts[slot % prompts.len()]))
+        .collect();
+    advance_batched(&mut *backend, &mut sequences, count);
+    for sequence in &sequences {
+        let reference = &alone[sequence.slot % prompts.len()];
+        let agree = sequence.tokens.iter().zip(reference).take_while(|(x, y)| x == y).count();
+        eprintln!("slot {}: {agree}/{count} tokens agree", sequence.slot);
+        assert!(agree >= 16, "slot {} diverged after {agree} tokens", sequence.slot);
+        assert_eq!(sequence.tokens, sequences[sequence.slot % prompts.len()].tokens);
+    }
+}
+
+#[test]
+#[ignore = "requires a GPU and PALITO_SLOT_MODEL"]
 fn switching_after_an_interrupted_burst_keeps_the_other_slot() {
     let mut backend = open(2);
     let (a, b) = (prompt(&*backend, FRANCE), prompt(&*backend, RAIN));

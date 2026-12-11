@@ -1058,6 +1058,8 @@ mod model_quality;
 #[cfg(test)]
 mod model_replay;
 pub mod nvfp4;
+#[cfg(test)]
+mod q6k_mma_tests;
 pub(crate) mod nvrtc;
 #[cfg(test)]
 mod packed_decode;
@@ -1677,6 +1679,7 @@ impl CudaBackend {
             for name in [
                 "matvec_q6k_multi8",
                 "matvec_q6k_multi16",
+                "matvec_q6k_mma16",
                 "matvec_q4k_multi8",
                 "eagle3_concat3",
                 "eagle3_norm_cat",
@@ -4739,7 +4742,23 @@ impl CudaBackend {
             .as_ref()
             .unwrap_or(&self.weights.embedding);
         let batch_logits = self.work.batch_logits.as_mut().unwrap();
-        if t.kind == 14 && t.width % 256 == 0 {
+        let q6k_mma = n > 8
+            && self.functions.contains_key("matvec_q6k_mma16")
+            && std::env::var_os("PALITO_NO_Q6K_MMA").is_none();
+        if t.kind == 14 && t.width % 256 == 0 && q6k_mma {
+            // Tensor cores: 32 output rows x up to 16 tokens per warp.
+            launch!(
+                self,
+                "matvec_q6k_mma16",
+                ((t.rows as u32).div_ceil(256), 1, 1); 256,
+                &t.bytes,
+                &self.work.normalized,
+                batch_logits,
+                &t.width,
+                &t.rows,
+                &n_i32
+            );
+        } else if t.kind == 14 && t.width % 256 == 0 {
             let kernel = if n <= 8 {
                 "matvec_q6k_multi8"
             } else {

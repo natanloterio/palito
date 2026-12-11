@@ -998,6 +998,167 @@ extern "C" __global__ void matvec_q6k_multi8(const u8 *w, const float *x, float 
     }
 }
 
+// Batched Q6_K product on FP16 tensor cores (sm_80+) for 1 <= tokens <= 16 input
+// vectors: block = 256 (8 warps of 32 output rows), grid = ceil(rows / 256). Per
+// 256-wide superblock the block stages x[0..16) as FP16 hi + lo pairs (x = hi + lo
+// to about 22 bits) in shared memory. Each k16 step is 16 weights of one Q6_K scale
+// group (one quarter, l in [16s, 16s + 16)), so A = q - 32 is exact in FP16 and the
+// step's m16n8k16 sum (FP32) is scaled by d * scale into the FP32 totals. The MMA's k
+// order is permuted so that thread t holds weights l = 16s + 4t .. 4t + 3: logical
+// columns 2t, 2t + 1, 2t + 8, 2t + 9 are those four, in order, for both A and B.
+#define Q6M_WARPS 8
+#define Q6M_TILES 2
+#define Q6M_XSTRIDE (256 + 8)
+
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ unsigned int q6m_pack(float lo, float hi) {
+    unsigned int out;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(out) : "f"(hi), "f"(lo));
+    return out;
+}
+
+__device__ __forceinline__ float2 q6m_unpack(unsigned int packed) {
+    float lo, hi;
+    asm("{.reg .f16 l, h; mov.b32 {l, h}, %2; cvt.f32.f16 %0, l; cvt.f32.f16 %1, h;}"
+        : "=f"(lo), "=f"(hi)
+        : "r"(packed));
+    return make_float2(lo, hi);
+}
+
+// Four bytes at a 2-byte aligned address (superblocks are 210 bytes).
+__device__ __forceinline__ unsigned int q6m_word(const u8 *p) {
+    const unsigned short *h = (const unsigned short *)p;
+    return (unsigned int)h[0] | ((unsigned int)h[1] << 16);
+}
+
+// Weights q - 32 of bytes b, b + 1 (nibble at lshift, high bits at hshift) as FP16.
+__device__ __forceinline__ unsigned int q6m_pair(unsigned int low, unsigned int high, int b,
+                                                 int lshift, int hshift) {
+    int q0 = ((low >> (8 * b + lshift)) & 15) | (((high >> (8 * b + hshift)) & 3) << 4);
+    int q1 = ((low >> (8 * b + 8 + lshift)) & 15) | (((high >> (8 * b + 8 + hshift)) & 3) << 4);
+    return q6m_pack((float)(q0 - 32), (float)(q1 - 32));
+}
+
+__device__ __forceinline__ void q6m_mma(float c[4], const unsigned int a[4], unsigned int b0,
+                                        unsigned int b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#endif
+
+extern "C" __global__ void __launch_bounds__(256)
+matvec_q6k_mma16(const u8 *w, const float *x, float *y, int width, int rows, int tokens) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) unsigned short xh[16 * Q6M_XSTRIDE];
+    __shared__ __align__(16) unsigned short xl[16 * Q6M_XSTRIDE];
+    int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    int row_base = (blockIdx.x * Q6M_WARPS + warp) * 16 * Q6M_TILES;
+    int superblocks = width / 256;
+    // Per tile: rows g and g + 8. Rows past the end read the last row, unwritten.
+    const u8 *wr[Q6M_TILES][2];
+    #pragma unroll
+    for (int m = 0; m < Q6M_TILES; m++) {
+        #pragma unroll
+        for (int u = 0; u < 2; u++)
+            wr[m][u] = w + (u64)min(row_base + 16 * m + 8 * u + g, rows - 1) * superblocks * 210;
+    }
+    float acc[Q6M_TILES][2][4];
+    #pragma unroll
+    for (int m = 0; m < Q6M_TILES; m++) {
+        #pragma unroll
+        for (int nt = 0; nt < 2; nt++) acc[m][nt][0] = acc[m][nt][1] = acc[m][nt][2] = acc[m][nt][3] = 0.0f;
+    }
+    for (int sb = 0; sb < superblocks; sb++) {
+        __syncthreads();
+        for (int i = tid; i < 16 * 128; i += 256) {
+            int token = i >> 7, pair = i & 127;
+            float2 v = token < tokens
+                ? *(const float2 *)(x + (u64)token * width + sb * 256 + 2 * pair)
+                : make_float2(0.0f, 0.0f);
+            unsigned int hi = q6m_pack(v.x, v.y);
+            float2 back = q6m_unpack(hi);
+            *(unsigned int *)&xh[token * Q6M_XSTRIDE + 2 * pair] = hi;
+            *(unsigned int *)&xl[token * Q6M_XSTRIDE + 2 * pair] =
+                q6m_pack(v.x - back.x, v.y - back.y);
+        }
+        __syncthreads();
+        if (row_base >= rows) continue;
+        #pragma unroll
+        for (int hs = 0; hs < 4; hs++) {
+            // Half h, l range [16s, 16s + 16): this thread's l = 16s + 4t .. + 3.
+            int h = hs >> 1, l = (hs & 1) * 16 + 4 * t;
+            unsigned int low0[Q6M_TILES][2], low1[Q6M_TILES][2], high[Q6M_TILES][2];
+            float d[Q6M_TILES][2];
+            #pragma unroll
+            for (int m = 0; m < Q6M_TILES; m++) {
+                #pragma unroll
+                for (int u = 0; u < 2; u++) {
+                    const u8 *p = wr[m][u] + (u64)sb * 210;
+                    low0[m][u] = q6m_word(p + h * 64 + l);
+                    low1[m][u] = q6m_word(p + h * 64 + 32 + l);
+                    high[m][u] = q6m_word(p + 128 + h * 32 + l);
+                    d[m][u] = half_value(p + 208);
+                }
+            }
+            #pragma unroll
+            for (int qd = 0; qd < 4; qd++) {
+                int lshift = (qd >> 1) * 4, hshift = 2 * qd;
+                int column = h * 128 + qd * 32 + l;
+                unsigned int bh[2][2], bl[2][2];
+                #pragma unroll
+                for (int nt = 0; nt < 2; nt++) {
+                    const unsigned short *xr = &xh[(nt * 8 + g) * Q6M_XSTRIDE + column];
+                    const unsigned short *yr = &xl[(nt * 8 + g) * Q6M_XSTRIDE + column];
+                    bh[nt][0] = *(const unsigned int *)xr;
+                    bh[nt][1] = *(const unsigned int *)(xr + 2);
+                    bl[nt][0] = *(const unsigned int *)yr;
+                    bl[nt][1] = *(const unsigned int *)(yr + 2);
+                }
+                int scale = 192 + h * 8 + (hs & 1) + 2 * qd;
+                #pragma unroll
+                for (int m = 0; m < Q6M_TILES; m++) {
+                    unsigned int lo_0 = (qd & 1) ? low1[m][0] : low0[m][0];
+                    unsigned int lo_1 = (qd & 1) ? low1[m][1] : low0[m][1];
+                    unsigned int a[4] = {
+                        q6m_pair(lo_0, high[m][0], 0, lshift, hshift),
+                        q6m_pair(lo_1, high[m][1], 0, lshift, hshift),
+                        q6m_pair(lo_0, high[m][0], 2, lshift, hshift),
+                        q6m_pair(lo_1, high[m][1], 2, lshift, hshift),
+                    };
+                    const u8 *p0 = wr[m][0] + (u64)sb * 210, *p1 = wr[m][1] + (u64)sb * 210;
+                    float ds0 = d[m][0] * (float)((const signed char *)p0)[scale];
+                    float ds1 = d[m][1] * (float)((const signed char *)p1)[scale];
+                    #pragma unroll
+                    for (int nt = 0; nt < 2; nt++) {
+                        float step[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                        q6m_mma(step, a, bh[nt][0], bh[nt][1]);
+                        q6m_mma(step, a, bl[nt][0], bl[nt][1]);
+                        acc[m][nt][0] = fmaf(ds0, step[0], acc[m][nt][0]);
+                        acc[m][nt][1] = fmaf(ds0, step[1], acc[m][nt][1]);
+                        acc[m][nt][2] = fmaf(ds1, step[2], acc[m][nt][2]);
+                        acc[m][nt][3] = fmaf(ds1, step[3], acc[m][nt][3]);
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < Q6M_TILES; m++) {
+        #pragma unroll
+        for (int nt = 0; nt < 2; nt++) {
+            #pragma unroll
+            for (int e = 0; e < 4; e++) {
+                int row = row_base + 16 * m + g + (e >> 1) * 8, token = nt * 8 + 2 * t + (e & 1);
+                if (row < rows && token < tokens) y[(u64)token * rows + row] = acc[m][nt][e];
+            }
+        }
+    }
+#endif
+}
+
 // Vectorized Q6_K multi-vector product for tree verification (1 <= tokens <= 16):
 // 1 warp per output row (8 rows/block), reads each 210-byte Q6_K superblock ONCE
 // and multiplies by all `tokens <= 16` input vectors in registers.

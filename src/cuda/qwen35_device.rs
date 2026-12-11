@@ -3011,7 +3011,7 @@ impl Hybrid {
                         let (zero, scale) = (0i32, (dim as f32).sqrt().recip());
                         let cfg = LaunchConfig {
                             grid_dim: ((n as u32).div_ceil(16), kv_heads as u32, 1),
-                            block_dim: (512, 1, 1),
+                            block_dim: (256, 1, 1),
                             shared_mem_bytes: shared_bytes,
                         };
                         let mut args = self

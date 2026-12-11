@@ -19,7 +19,7 @@ pub(super) struct ParkedSlot {
     logits: Vec<f32>,
     pub(super) state: State,
     pub(super) prefix: Option<prefix::PrefixCache>,
-    prompt_open: bool,
+    pub(super) prompt_open: bool,
 }
 
 /// What to allocate for each slot beyond the first.
@@ -205,5 +205,13 @@ impl SlotBackend for CudaBackend {
 
     fn decode_batch(&mut self, rows: &[crate::slots::BatchRow]) -> Result<Vec<i32>> {
         self.decode_slots(rows)
+    }
+
+    fn prompt_batch_capacity(&self) -> usize {
+        self.slot_prefill_capacity()
+    }
+
+    fn prefill_batch(&mut self, rows: &[crate::slots::PromptRow]) -> Result<Vec<i32>> {
+        self.prefill_slots(rows)
     }
 }

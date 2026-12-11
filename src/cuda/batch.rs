@@ -350,6 +350,12 @@ impl CudaBackend {
         } else {
             None
         };
+        // Batched prompt chunks of several slots (`prefill_slots`): rows are grouped by
+        // slot, each segment at its own position with its own K/V cache.
+        let slot_prefill = self.slot_prefill.take();
+        if slot_prefill.as_ref().is_some_and(|p| p.rows != tokens.len()) {
+            return Err(failure("slot prompt batch rows do not match the tokens"));
+        }
         let row_positions = tree.map(|(p, _)| p).or(slot_batch.as_ref().map(|b| &b.positions));
         let per_row = row_positions.is_some();
         let s = &self.weights.spec;
@@ -716,7 +722,36 @@ impl CudaBackend {
                 && self
                     .functions
                     .contains_key("qkv_head_norm_rope_cache_batch");
-            if fused_rope_kv {
+            if let Some(p) = &slot_prefill {
+                if !fused_qwen_head_rope_kv {
+                    return Err(failure("slot prompt batch needs the fused Q/K norm RoPE path"));
+                }
+                let qn = l.q_norm.as_ref().unwrap();
+                let kn = l.k_norm.as_ref().unwrap();
+                let rows = n as usize;
+                let (key_table, value_table) = (
+                    p.row_keys.slice(index * rows..(index + 1) * rows),
+                    p.row_values.slice(index * rows..(index + 1) * rows),
+                );
+                launch!(
+                    self,
+                    "qkv_rope_cache_slots",
+                    ((heads + kv_heads) as u32, n as u32, 1),
+                    &mut self.work.q,
+                    &qn.bytes,
+                    &heads,
+                    &mut self.work.k,
+                    &kn.bytes,
+                    &self.work.v,
+                    &key_table,
+                    &value_table,
+                    &kv_heads,
+                    &s.epsilon,
+                    &p.positions,
+                    &rope_base,
+                    &neox
+                );
+            } else if fused_rope_kv {
                 let k_threads = if self.kv_format.is_block_quantized() {
                     kw as u32
                 } else {
@@ -1046,7 +1081,25 @@ impl CudaBackend {
                 && kv_heads > 0
                 && heads % kv_heads == 0
                 && (1..=8).contains(&(heads / kv_heads));
-            if let Some(b) = slot_batch.as_ref().filter(|b| b.prefix_len > 0) {
+            if let Some(p) = &slot_prefill {
+                let segments = p.count;
+                let (key_table, value_table) = (
+                    p.segment_keys.slice(index * segments..(index + 1) * segments),
+                    p.segment_values.slice(index * segments..(index + 1) * segments),
+                );
+                launch!(
+                    self,
+                    "attention_prefill_slots",
+                    (kv_heads as u32, p.tiles, segments as u32); 128,
+                    &self.work.q,
+                    &key_table,
+                    &value_table,
+                    &mut self.work.attended,
+                    &heads,
+                    &kv_heads,
+                    &p.segments
+                );
+            } else if let Some(b) = slot_batch.as_ref().filter(|b| b.prefix_len > 0) {
                 // Cascade: the shared prefix once for all rows (row 0's cache), then
                 // each row's own suffix, merged per row.
                 let rows = n as usize;
@@ -2419,6 +2472,7 @@ impl CudaBackend {
         if slot_batch.is_some() {
             self.slot_batch = slot_batch;
         }
+        drop(slot_prefill);
         Ok(())
     }
 }

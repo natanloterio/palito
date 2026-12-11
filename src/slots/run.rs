@@ -36,6 +36,8 @@ pub struct SlotRun {
     last: i32,
     cancelled: bool,
     cached: usize,
+    /// Prompt chunk length, set by `open_prompt`.
+    turn: usize,
     start: Instant,
     ttft_ns: u64,
     decode_start: Option<Instant>,
@@ -64,6 +66,7 @@ impl SlotRun {
             last: 0,
             cancelled: false,
             cached: 0,
+            turn: 0,
             start: Instant::now(),
             ttft_ns: 0,
             decode_start: None,
@@ -87,6 +90,52 @@ impl SlotRun {
         if self.batch_token().is_none() {
             return Err(Error::Backend("batched token for a task that is not batching".into()));
         }
+        self.deliver(token)?;
+        self.after_tokens()
+    }
+
+    /// Before its last prompt chunk, a greedy run without a constraint can have that
+    /// chunk evaluated in a batch with other slots' (`SlotBackend::prefill_batch`).
+    pub fn wants_prompt_batch(&self) -> bool {
+        matches!(self.phase, Phase::Prompt { .. }) && self.token_only() && !self.cancelled
+    }
+
+    /// On the slot already selected: consults the prefix cache once, then returns the
+    /// position and tokens of the prompt's rest when it is the last chunk.
+    pub fn open_prompt(&mut self, backend: &mut dyn SlotBackend) -> Result<Option<usize>> {
+        if let Phase::Prompt { next: None } = self.phase {
+            self.sampler.check_vocabulary(backend.info().vocab_tokens)?;
+            let next = self.restore(backend)?;
+            self.phase = Phase::Prompt { next: Some(next) };
+        }
+        self.turn = PROMPT_TURN_TOKENS.min(backend.info().batch_tokens) as usize;
+        Ok(self.prompt_rest().map(|(_, rest)| rest.len()))
+    }
+
+    /// After `open_prompt`: the position and tokens of the last prompt chunk.
+    pub fn prompt_rest(&self) -> Option<(u32, &[i32])> {
+        let Phase::Prompt { next: Some(next) } = self.phase else {
+            return None;
+        };
+        let turn = self.turn.max(1);
+        let end = ((next / turn + 1) * turn).min(self.prompt.len());
+        (end == self.prompt.len() && next < end).then(|| (next as u32, &self.prompt[next..]))
+    }
+
+    /// Takes the first token a batched prompt step computed for `open_prompt`'s
+    /// chunk; the slot must be selected.
+    pub fn accept_prompt_batched(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        token: i32,
+    ) -> Result<Advance> {
+        if !matches!(self.phase, Phase::Prompt { next: Some(_) }) || !self.token_only() {
+            return Err(Error::Backend("batched prompt for a task that is not batching".into()));
+        }
+        backend.store_prefix(&self.prompt)?;
+        self.ttft_ns = self.start.elapsed().as_nanos() as u64;
+        self.decode_start = Some(Instant::now());
+        self.phase = Phase::Generate;
         self.deliver(token)?;
         self.after_tokens()
     }

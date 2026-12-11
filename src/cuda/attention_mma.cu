@@ -404,8 +404,13 @@ attention_prefill_mma_half(const float *q, const unsigned short *halves, float *
 template<int WARPS, int GROUP = 8, int DIM = FA_DIM>
 __device__ __forceinline__ void attention_prefill_fast_impl(
     const float *q, const kv_f16 *keys, const kv_f16 *values, float *output, int heads,
-    int kv_heads, int tokens, int count) {
+    int kv_heads, int tokens, int count, int tile = -1, int tiles = -1) {
 #if __CUDA_ARCH__ >= 800
+    // Token tile of this block, last-token-first; a slot batch passes its own.
+    if (tiles < 0) {
+        tile = blockIdx.y;
+        tiles = gridDim.y;
+    }
     constexpr int THREADS = 32 * WARPS, K = FA_FAST_KEYS;
     constexpr bool SWIZZLE128 = (DIM == 128);
     constexpr int K_STRIDE = SWIZZLE128 ? DIM : (DIM + 8);
@@ -419,7 +424,7 @@ __device__ __forceinline__ void attention_prefill_fast_impl(
     __shared__ __align__(16) unsigned short vs[K * K_STRIDE];
     int kv_head = blockIdx.x, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     int group = lane / 4, thread = lane % 4;
-    int first = (gridDim.y - 1 - blockIdx.y) * BLOCK_TOKENS;
+    int first = (tiles - 1 - tile) * BLOCK_TOKENS;
     int token0 = first + TOKENS_PER_WARP * warp + group / GROUP;
     int token1 = token0 + 8 / GROUP;
     // Rows of tokens past the chunk compute on one valid key and are not stored.
@@ -682,6 +687,23 @@ attention_prefill_mma_fast4_g4d128_f16(const float *q, const kv_f16 *keys, const
                                        float *output, int heads, int kv_heads, int tokens,
                                        int count) {
     attention_prefill_fast_impl<4, 4, 128>(q, keys, values, output, heads, kv_heads, tokens, count);
+}
+
+// attention_prefill_mma_fast4_g4d128_f16 over several slots in one launch: grid z is the
+// slot, segments[3 * z] = {first row in q/output, tokens, count}; keys/values hold each
+// slot's cache base. Every row computes exactly what the one-slot kernel computes.
+extern "C" __global__ void __launch_bounds__(128, 3)
+attention_prefill_mma_fast4_g4d128_slots_f16(const float *q, const unsigned long long *keys,
+                                             const unsigned long long *values, float *output,
+                                             int heads, int kv_heads, const int *segments) {
+    const int *segment = segments + 3 * blockIdx.z;
+    int tokens = segment[1];
+    int tiles = (tokens + 15) / 16;
+    if ((int)blockIdx.y >= tiles) return;
+    u64 offset = (u64)segment[0] * heads * 128;
+    attention_prefill_fast_impl<4, 4, 128>(
+        q + offset, (const kv_f16 *)keys[blockIdx.z], (const kv_f16 *)values[blockIdx.z],
+        output + offset, heads, kv_heads, tokens, segment[2], blockIdx.y, tiles);
 }
 
 // GQA group 4 with head_dim == 64 (e.g. Llama 3.2 1B): 4 warps x 4 tokens.

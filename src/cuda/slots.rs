@@ -19,6 +19,7 @@ pub(super) struct ParkedSlot {
     logits: Vec<f32>,
     pub(super) state: State,
     pub(super) prefix: Option<prefix::PrefixCache>,
+    prompt_open: bool,
 }
 
 /// What to allocate for each slot beyond the first.
@@ -71,6 +72,7 @@ fn new_slot(stream: &Arc<CudaStream>, shape: &SlotShape) -> Result<ParkedSlot> {
         logits: vec![0.0; shape.vocabulary],
         state: State::default(),
         prefix: shape.prefix_cache.then(prefix::PrefixCache::default),
+        prompt_open: false,
     })
 }
 
@@ -109,6 +111,7 @@ impl CudaBackend {
         swap(&mut self.logits, &mut next.logits);
         swap(&mut self.state, &mut next.state);
         swap(&mut self.prefix, &mut next.prefix);
+        swap(&mut self.prompt_open, &mut next.prompt_open);
         self.parked[self.active_slot] = Some(next);
         self.active_slot = slot;
         Ok(())
@@ -117,9 +120,11 @@ impl CudaBackend {
     /// Before the active slot restores `prompt`: when another slot's prefix cache
     /// restores more of it, copies that slot's K/V rows and cache over this slot's.
     /// The bytes are what this slot would have computed (same tokens, positions and
-    /// prefill chunks), so the result is exactly the uncached one.
+    /// prefill chunks, or any chunks when prompt evaluation is chunk-invariant), so
+    /// the result is exactly the uncached one.
     pub(super) fn adopt_shared_prefix(&mut self, prompt: &[i32]) -> Result<usize> {
-        let Some(own) = self.prefix.as_ref().map(|p| p.restorable(prompt)) else {
+        let exact = self.prompt_chunk_invariant();
+        let Some(own) = self.prefix.as_ref().map(|p| p.restorable(prompt, exact)) else {
             return Ok(0);
         };
         let best = self
@@ -128,7 +133,7 @@ impl CudaBackend {
             .enumerate()
             .filter_map(|(slot, parked)| {
                 let cache = parked.as_ref()?.prefix.as_ref()?;
-                Some((cache.restorable(prompt), slot))
+                Some((cache.restorable(prompt, exact), slot))
             })
             .max();
         let Some((rows, slot)) = best.filter(|&(rows, _)| rows > own) else {
@@ -177,7 +182,8 @@ impl SlotBackend for CudaBackend {
                 .and_then(Option::as_ref)
                 .and_then(|parked| parked.prefix.as_ref())
         };
-        cache.map_or(0, |cache| cache.restorable(prompt))
+        let exact = self.prompt_chunk_invariant();
+        cache.map_or(0, |cache| cache.restorable(prompt, exact))
     }
 
     fn abandon_slot(&mut self, slot: usize) -> Result<()> {

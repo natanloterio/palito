@@ -93,6 +93,7 @@ impl CudaBackend {
                     .and_then(|parked| parked.prefix.as_ref())
             }
         };
+        let exact = self.prompt_chunk_invariant();
         let Some(first) = cache(rows[0].slot) else {
             return 0;
         };
@@ -101,7 +102,7 @@ impl CudaBackend {
             let Some(other) = cache(row.slot) else {
                 return 0;
             };
-            shared = shared.min(first.shared_with(other));
+            shared = shared.min(first.shared_with(other, exact));
         }
         if shared >= MIN_SHARED_PREFIX { shared } else { 0 }
     }

@@ -2174,6 +2174,16 @@ impl CudaBackend {
         };
         #[cfg(feature = "qtip-research")]
         let is_plt1 = crate::plt1::is_plt1_file(path);
+        // The CUDA PLT1 path (slabs, kernels) is built only with `qtip-research`; without
+        // it a .palito bundle would load as a plain GGUF and decode to non-finite logits.
+        #[cfg(not(feature = "qtip-research"))]
+        if crate::plt1::is_plt1_file(path) {
+            return Err(Error::Invalid(
+                ".palito (PLT1) models need palito built with the `qtip-research` feature for \
+                 CUDA (for example `--features cuda,qtip-research`)"
+                    .into(),
+            ));
+        }
         #[cfg(not(feature = "qtip-research"))]
         let is_plt1 = false;
         let stream = if options.decode_graph || is_plt1 {

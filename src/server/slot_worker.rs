@@ -98,6 +98,20 @@ impl SlotTask for ServerTask {
         }
     }
 
+    fn batch_token(&self) -> Option<(i32, u32)> {
+        match self {
+            Self::Generate(task) => task.run.batch_token(),
+            Self::Embed(_) => None,
+        }
+    }
+
+    fn accept_batched(&mut self, token: i32) -> Result<Advance> {
+        match self {
+            Self::Generate(task) => task.run.accept_batched(token),
+            Self::Embed(_) => Err(palito::Error::Backend("embedding tasks are not batched".into())),
+        }
+    }
+
     fn complete(self) {
         match self {
             Self::Generate(task) => {

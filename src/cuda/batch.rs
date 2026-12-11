@@ -312,12 +312,12 @@ impl CudaBackend {
         position: usize,
         output_logits: bool,
     ) -> Result<()> {
-        self.batched_prefill_inner(tokens, position, output_logits, None, false)
+        self.batched_prefill_inner(tokens, position, output_logits, None, false, false)
     }
 
     pub(super) fn batched_prefill_graph(&mut self, n_tokens: usize) -> Result<()> {
         let dummy = vec![0i32; n_tokens];
-        self.batched_prefill_inner(&dummy, 0, false, None, true)
+        self.batched_prefill_inner(&dummy, 0, false, None, true, false)
     }
 
     pub(super) fn batched_prefill_tree(
@@ -327,17 +327,31 @@ impl CudaBackend {
         tree_pos: &CudaSlice<i32>,
         tree_mask: &CudaSlice<u64>,
     ) -> Result<()> {
-        self.batched_prefill_inner(tokens, position, false, Some((tree_pos, tree_mask)), false)
+        self.batched_prefill_inner(tokens, position, false, Some((tree_pos, tree_mask)), false, false)
     }
 
-    fn batched_prefill_inner(
+    pub(super) fn batched_prefill_inner(
         &mut self,
         tokens: &[i32],
         position: usize,
         output_logits: bool,
         tree: Option<(&CudaSlice<i32>, &CudaSlice<u64>)>,
         device_pos: bool,
+        slots: bool,
     ) -> Result<()> {
+        // Multi-slot decode (`decode_slots`): row r is the next token of its own slot,
+        // at its own position, with its own K/V cache (pointer tables in `slot_batch`).
+        let slot_batch = if slots {
+            Some(
+                self.slot_batch
+                    .take()
+                    .ok_or_else(|| failure("slot batch state missing"))?,
+            )
+        } else {
+            None
+        };
+        let row_positions = tree.map(|(p, _)| p).or(slot_batch.as_ref().map(|b| &b.positions));
+        let per_row = row_positions.is_some();
         let s = &self.weights.spec;
         let n = tokens.len() as i32;
         let (projection, grouped_projection, row_tile, token_tile, group_row_tile) = match self
@@ -681,14 +695,14 @@ impl CudaBackend {
                     }
                 }
             }
-            let fused_rope_kv = tree.is_none()
+            let fused_rope_kv = !per_row
                 && self.diagnostic.is_none()
                 && l.q_norm.is_none()
                 && l.k_norm.is_none()
                 && position_embedding.is_none()
                 && embedding_norm.is_none()
                 && s.rotary_dim == s.dim;
-            let fused_qwen_head_rope_kv = tree.is_none()
+            let fused_qwen_head_rope_kv = !per_row
                 && self.diagnostic.is_none()
                 && !olmo2
                 && !olmoe
@@ -842,7 +856,7 @@ impl CudaBackend {
                 ] {
                     if let (Some(norm), true) = (
                         norm,
-                        tree.is_none()
+                        !per_row
                             && matmul == CudaMatmul::Int8Fast
                             && !(olmo2 || olmoe)
                             && position_embedding.is_none()
@@ -883,7 +897,7 @@ impl CudaBackend {
                         continue;
                     }
                     let grid = (((size / 2) as u32).div_ceil(256), n as u32, 1);
-                    if let Some((tree_pos, _)) = tree {
+                    if let Some(tree_pos) = row_positions {
                         if let Some(factors) = &self.weights.rope_factors {
                             launch!(self, "rotary_factored_tree", grid;
                             256, values, &size, &dim, tree_pos, &rope_base, &neox, &factors.bytes, &s.rope_attn_factor);
@@ -953,7 +967,24 @@ impl CudaBackend {
                     &self.work.v,
                     kw as usize
                 );
-                if device_pos {
+                if let Some(b) = &slot_batch {
+                    let rows = n as usize;
+                    let (key_table, value_table) = (
+                        b.keys.slice(index * rows..(index + 1) * rows),
+                        b.values.slice(index * rows..(index + 1) * rows),
+                    );
+                    launch!(
+                        self,
+                        "cache_kv_slots",
+                        ((kw as u32).div_ceil(256), n as u32, 1),
+                        &self.work.k,
+                        &self.work.v,
+                        &key_table,
+                        &value_table,
+                        &kw,
+                        &b.positions
+                    );
+                } else if device_pos {
                     let control = &self.verify_control;
                     launch!(
                         self,
@@ -1014,7 +1045,36 @@ impl CudaBackend {
                 && kv_heads > 0
                 && heads % kv_heads == 0
                 && (1..=8).contains(&(heads / kv_heads));
-            if can_shared_tree_attn && (tree.is_some() || plt1_active) {
+            if let Some(b) = slot_batch.as_ref() {
+                let rows = n as usize;
+                let chunks = b.chunks;
+                let (key_table, value_table) = (
+                    b.keys.slice(index * rows..(index + 1) * rows),
+                    b.values.slice(index * rows..(index + 1) * rows),
+                );
+                launch!(
+                    self,
+                    "attention_decode_mma_slots",
+                    (kv_heads as u32, chunks as u32, n as u32); 32,
+                    &self.work.q,
+                    &key_table,
+                    &value_table,
+                    &b.partials,
+                    &heads,
+                    &kv_heads,
+                    &b.positions
+                );
+                launch!(
+                    self,
+                    "attention_combine_rows_slots",
+                    (heads as u32, n as u32, 1); (dim as u32).max(32),
+                    &b.partials,
+                    &mut self.work.attended,
+                    &heads,
+                    &chunks,
+                    &b.positions
+                );
+            } else if can_shared_tree_attn && (tree.is_some() || plt1_active) {
                 let splits = attention_splits(s) as i32;
                 let row_chunks = splits.min(ATTENTION_ROW_CHUNKS);
                 let group = (heads / kv_heads) as u32;
@@ -2321,6 +2381,9 @@ impl CudaBackend {
         );
         if output_logits {
             self.project_logits((tokens.len() - 1) * s.width)?;
+        }
+        if slot_batch.is_some() {
+            self.slot_batch = slot_batch;
         }
         Ok(())
     }

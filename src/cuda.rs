@@ -1083,6 +1083,7 @@ mod residual;
 #[cfg(test)]
 mod residual_precise;
 mod shared;
+mod slot_batch;
 mod slots;
 
 pub struct CudaBackend {
@@ -1120,6 +1121,7 @@ pub struct CudaBackend {
     qtip_chain: bool,
     /// Optional embedded EAGLE-3 speculative draft head (loaded from PLT1).
     eagle3: Option<eagle3::Eagle3State>,
+    slot_batch: Option<slot_batch::SlotBatch>,
     /// Optional PLT1 HYB Q=5 projection overlay (loaded via `load_plt1_projections`).
     #[cfg(feature = "qtip-research")]
     plt1_hyb: Option<plt1::Plt1HybRuntime>,
@@ -1851,6 +1853,9 @@ impl CudaBackend {
                                 "attention_combine_rows_decode",
                                 "attention_combine_rows_decode",
                             ),
+                            ("cache_kv_slots", "cache_kv_slots_f16"),
+                            ("attention_decode_mma_slots", "attention_decode_mma_slots_f16"),
+                            ("attention_combine_rows_slots", "attention_combine_rows_slots"),
                             (
                                 "attention_combine_rows_o_prep_decode",
                                 "attention_combine_rows_o_prep_decode",
@@ -2282,6 +2287,7 @@ impl CudaBackend {
             qtip: None,
             qtip_chain: false,
             eagle3: None,
+            slot_batch: None,
             #[cfg(feature = "qtip-research")]
             plt1_hyb: None,
             #[cfg(feature = "qtip-research")]

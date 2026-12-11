@@ -75,6 +75,22 @@ impl SlotRun {
         &self.prompt
     }
 
+    /// While generating greedily without a constraint: the token to evaluate next
+    /// and its position, so the scheduler can batch it with other slots.
+    pub fn batch_token(&self) -> Option<(i32, u32)> {
+        (matches!(self.phase, Phase::Generate) && self.token_only() && !self.cancelled)
+            .then(|| (self.last, (self.prompt.len() + self.generated - 1) as u32))
+    }
+
+    /// Takes the greedy token a batched step computed for `batch_token`.
+    pub fn accept_batched(&mut self, token: i32) -> Result<Advance> {
+        if self.batch_token().is_none() {
+            return Err(Error::Backend("batched token for a task that is not batching".into()));
+        }
+        self.deliver(token)?;
+        self.after_tokens()
+    }
+
     /// One turn on the slot already selected. `alone` allows a short burst.
     pub fn advance(&mut self, backend: &mut dyn SlotBackend, alone: bool) -> Result<Advance> {
         match self.phase {

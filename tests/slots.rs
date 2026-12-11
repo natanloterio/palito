@@ -10,7 +10,7 @@ use palito::{
     engine::{
         Completion, Device, Engine, EngineOptions, GenerationOptions, SlotEngine, SlotReply,
     },
-    slots::{Advance, SlotBackend, SlotRun},
+    slots::{Advance, BatchRow, SlotBackend, SlotRun},
 };
 use std::path::PathBuf;
 
@@ -170,6 +170,78 @@ fn a_slot_reuses_the_prompt_prefix_another_slot_cached() {
     assert_eq!(shared_b, alone_b);
     // Slot 0 keeps its own prefix cache.
     assert!(backend.restorable(0, &a) >= split);
+}
+
+fn int8_fast_options(slots: u32) -> CudaOptions {
+    CudaOptions {
+        matmul: CudaMatmul::Int8Fast,
+        kv_cache: palito::cuda::KvCacheType::F16,
+        decode_graph: true,
+        prefix_cache: true,
+        slots,
+        ..CudaOptions::default()
+    }
+}
+
+/// Decodes `sequences` (already begun) together in batched steps until each has
+/// `count` tokens.
+fn advance_batched(backend: &mut dyn SlotBackend, sequences: &mut [Sequence], count: usize) {
+    while sequences.iter().any(|s| s.tokens.len() < count) {
+        let rows: Vec<BatchRow> = sequences
+            .iter()
+            .map(|s| BatchRow {
+                slot: s.slot,
+                token: *s.tokens.last().unwrap(),
+                position: (s.prompt + s.tokens.len() - 1) as u32,
+            })
+            .collect();
+        let next = backend.decode_batch(&rows).unwrap();
+        for (sequence, token) in sequences.iter_mut().zip(next) {
+            sequence.tokens.push(token);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a GPU and PALITO_SLOT_MODEL"]
+fn batched_slot_decode_matches_isolated_decode() {
+    // 1024 tokens per slot: the long row spans more attention chunks than the short ones.
+    let config = Config { context_tokens: 4096, ..config() };
+    let mut backend = open_slot_backend(&model(), &config, int8_fast_options(4)).unwrap();
+    assert!(backend.batch_capacity() >= 3);
+    let (a, b) = (prompt(&*backend, FRANCE), prompt(&*backend, RAIN));
+    let long = prompt(&*backend, &"Explain how a compiler turns source code into machine code. ".repeat(40));
+    assert!(long.len() > 400 && long.len() + 40 < 1024);
+    let count = 32;
+    let alone: Vec<Vec<i32>> = [&a, &b, &long]
+        .iter()
+        .map(|p| {
+            let tokens = run_alone(&mut *backend, 0, p, count);
+            backend.abandon_slot(0).unwrap();
+            tokens
+        })
+        .collect();
+    // Slots 1 and 3 run the same prompt: rows must not leak into each other.
+    let mut sequences = vec![
+        begin(&mut *backend, 0, &a),
+        begin(&mut *backend, 1, &b),
+        begin(&mut *backend, 2, &long),
+        begin(&mut *backend, 3, &b),
+    ];
+    advance_batched(&mut *backend, &mut sequences, count);
+    assert_eq!(sequences[1].tokens, sequences[3].tokens);
+    for (sequence, alone) in sequences.iter().zip([&alone[0], &alone[1], &alone[2]]) {
+        let agree = sequence.tokens.iter().zip(alone).take_while(|(x, y)| x == y).count();
+        eprintln!("slot {}: {agree}/{count} tokens agree", sequence.slot);
+        eprintln!("  batched {:?}\n  alone   {:?}", sequence.tokens, alone);
+        // int8-fast batched projections may round differently from one-token decode;
+        // on Qwen3-0.6B all 32 agree, so a short prefix is a safe exact check.
+        assert!(agree >= 16, "slot {} diverged after {agree} tokens", sequence.slot);
+    }
+    // After batched steps a slot continues on its own from the right state.
+    let mut tail = Sequence { slot: 0, prompt: a.len(), tokens: sequences[0].tokens.clone() };
+    advance(&mut *backend, &mut tail);
+    assert_eq!(tail.tokens.len(), count + 1);
 }
 
 #[test]

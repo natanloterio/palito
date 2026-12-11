@@ -580,6 +580,17 @@ pub(super) enum KvBuffer {
 }
 
 impl KvBuffer {
+    /// Device address of the buffer (the cache's row 0).
+    pub(super) fn device_address(&self, stream: &Arc<CudaStream>) -> u64 {
+        use cudarc::driver::DevicePtr;
+        match self {
+            Self::F32(b) => b.device_ptr(stream).0,
+            Self::F16(b) => b.device_ptr(stream).0,
+            Self::Q8(b) => b.device_ptr(stream).0,
+            Self::Q4(b) => b.device_ptr(stream).0,
+        }
+    }
+
     /// Copies rows `[0, rows)` of `source` (same format and row width) into this buffer.
     pub(super) fn copy_prefix_from(
         &mut self,

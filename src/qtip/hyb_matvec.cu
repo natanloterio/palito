@@ -490,7 +490,9 @@ hyb_matvec_mma(const unsigned* __restrict__ tiles,
 // optional offline-folded RHT (HYB_SKIP_IN_RHT / HYB_SKIP_OUT_RHT), and optional
 // fused SwiGLU. 1-2 mma.sync.aligned.m16n8k16 instructions compute up to 16 tokens
 // directly from decoded half2 LUT registers with ZERO weight cvt!
-template <bool SwiGLU>
+// Prepacked: `x` holds [tokens][cols / 2] f16x2 words already rotated (for instance by
+// hyb_splitk_swiglu_prep_b1), so staging is a plain copy.
+template <bool SwiGLU, bool Prepacked = false>
 __device__ __forceinline__ void hyb_small_k_block(
     const unsigned* __restrict__ tiles, const unsigned* __restrict__ lut_global,
     const float* __restrict__ x, const float* __restrict__ x_up,
@@ -530,7 +532,16 @@ __device__ __forceinline__ void hyb_small_k_block(
 
     for (int ch = ch0; ch < ch1; ++ch) {
         const int c = ch * HYB_CHUNK;
-        if (warp < tokens) {
+        if (Prepacked) {
+            if (warp < tokens) {
+                const unsigned* xh =
+                    reinterpret_cast<const unsigned*>(x) + ((size_t)warp * cols + c) / 2;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    xs_h2[warp][lane + 32 * e] = __ldg(xh + lane + 32 * e);
+                }
+            }
+        } else if (warp < tokens) {
             float v[8];
             const float* xt = x + (size_t)warp * cols + c;
 #pragma unroll
@@ -721,7 +732,7 @@ __device__ __forceinline__ void hyb_small_k_block(
         float* __restrict__ z2, int n0, int n1, int n2, int cols, int tokens,               \
         int chunks_per_split, float* __restrict__ partials
 
-template <bool SwiGLU>
+template <bool SwiGLU, bool Prepacked = false>
 __device__ __forceinline__ void hyb_small_k_multi_body(HYB_SMALL_K_MULTI_PARAMS) {
     // Zero the next projection's output buffers in-kernel when using legacy atomicAdd path.
     if (partials == nullptr && (n0 > 0 || n1 > 0 || n2 > 0)) {
@@ -753,7 +764,7 @@ __device__ __forceinline__ void hyb_small_k_multi_body(HYB_SMALL_K_MULTI_PARAMS)
         }
     }
     const int total_rows = gridDim.x * HYB_CHUNK;
-    hyb_small_k_block<SwiGLU>(tiles, lut, x, SwiGLU ? x_up : nullptr, col_signs, row_signs, y,
+    hyb_small_k_block<SwiGLU, Prepacked>(tiles, lut, x, SwiGLU ? x_up : nullptr, col_signs, row_signs, y,
                               partials, rows, total_rows, cols, tokens, chunks_per_split, scale,
                               row_block, blockIdx.x, blockIdx.y);
 }
@@ -771,6 +782,12 @@ hyb_small_k_multi(HYB_SMALL_K_MULTI_PARAMS) {
 extern "C" __global__ void __launch_bounds__(512)
 hyb_small_k_multi_swiglu(HYB_SMALL_K_MULTI_PARAMS) {
     hyb_small_k_multi_body<true>(HYB_SMALL_K_MULTI_ARGS);
+}
+
+// `x` is [tokens][cols / 2] prepacked f16x2 input (see hyb_splitk_swiglu_prep_b1).
+extern "C" __global__ void __launch_bounds__(512)
+hyb_small_k_multi_prepacked(HYB_SMALL_K_MULTI_PARAMS) {
+    hyb_small_k_multi_body<false, true>(HYB_SMALL_K_MULTI_ARGS);
 }
 
 // Deterministic split-K reduction for both dense (hyb_small_k_multi) and MoE (hyb_moe_small_k).

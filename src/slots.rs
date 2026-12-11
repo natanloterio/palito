@@ -56,6 +56,24 @@ pub trait SlotBackend: Backend {
     fn decode_batch(&mut self, _rows: &[BatchRow]) -> Result<Vec<i32>> {
         Err(Error::Invalid("this backend cannot batch slots".into()))
     }
+    /// Most prompt tokens (over all rows) `prefill_batch` takes; 0 when it cannot.
+    fn prompt_batch_capacity(&self) -> usize {
+        0
+    }
+    /// Evaluates each row's last prompt tokens on its slot (restored and open for
+    /// the prompt) in one pass and returns each slot's greedy next token, exactly as
+    /// evaluating each row alone. A failure leaves every row's slot to be reset.
+    fn prefill_batch(&mut self, _rows: &[PromptRow]) -> Result<Vec<i32>> {
+        Err(Error::Invalid("this backend cannot batch slot prompts".into()))
+    }
+}
+
+/// One slot's last prompt tokens in a batched prompt step, evaluated at `position`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptRow<'a> {
+    pub slot: usize,
+    pub position: u32,
+    pub tokens: &'a [i32],
 }
 
 /// One slot's next token in a batched decode step: `token` evaluated at `position`.

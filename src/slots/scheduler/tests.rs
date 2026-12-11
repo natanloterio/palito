@@ -14,6 +14,9 @@ struct FakeDevice {
     batch_capacity: usize,
     batches: Vec<Vec<BatchRow>>,
     batch_fails: bool,
+    prompt_capacity: usize,
+    /// Per batched prompt step: (slot, position, tokens) of each row.
+    prompt_batches: Vec<Vec<(usize, u32, usize)>>,
 }
 
 struct FakeBackend {
@@ -97,6 +100,15 @@ impl SlotBackend for FakeBackend {
         }
         Ok(rows.iter().map(|row| row.token + 1).collect())
     }
+    fn prompt_batch_capacity(&self) -> usize {
+        self.device.prompt_capacity
+    }
+    fn prefill_batch(&mut self, rows: &[PromptRow]) -> Result<Vec<i32>> {
+        self.device
+            .prompt_batches
+            .push(rows.iter().map(|r| (r.slot, r.position, r.tokens.len())).collect());
+        Ok(rows.iter().map(|r| r.tokens.len() as i32).collect())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -105,6 +117,7 @@ enum Seen {
     Completed(&'static str),
     Failed(&'static str),
     Batched(&'static str, i32),
+    Prompted(&'static str, i32),
 }
 
 type Log = Rc<RefCell<Vec<Seen>>>;
@@ -117,11 +130,25 @@ struct Task {
     log: Log,
     /// The token a batched step would evaluate; None when the task never batches.
     batch: Option<i32>,
+    /// The last prompt chunk a batched prompt step would evaluate (at position 5).
+    chunk: Option<Vec<i32>>,
 }
 
 impl Task {
     fn new(name: &'static str, steps: usize, log: &Log) -> Self {
-        Self { name, steps, gone: Rc::default(), error: None, log: log.clone(), batch: None }
+        Self {
+            name,
+            steps,
+            gone: Rc::default(),
+            error: None,
+            log: log.clone(),
+            batch: None,
+            chunk: None,
+        }
+    }
+
+    fn prompting(name: &'static str, steps: usize, chunk: usize, log: &Log) -> Self {
+        Self { chunk: Some(vec![1; chunk]), ..Self::new(name, steps, log) }
     }
 
     fn batching(name: &'static str, steps: usize, token: i32, log: &Log) -> Self {
@@ -153,6 +180,21 @@ impl SlotTask for Task {
     fn batch_token(&self) -> Option<(i32, u32)> {
         self.batch.map(|token| (token, 10))
     }
+    fn wants_prompt_batch(&self) -> bool {
+        self.chunk.is_some()
+    }
+    fn open_prompt(&mut self, _: &mut dyn SlotBackend) -> Result<Option<usize>> {
+        Ok(self.chunk.as_ref().map(Vec::len))
+    }
+    fn prompt_rest(&self) -> Option<(u32, &[i32])> {
+        self.chunk.as_deref().map(|chunk| (5, chunk))
+    }
+    fn accept_prompt_batched(&mut self, _: &mut dyn SlotBackend, token: i32) -> Result<Advance> {
+        self.log.borrow_mut().push(Seen::Prompted(self.name, token));
+        self.chunk = None;
+        self.steps -= 1;
+        Ok(if self.steps == 0 { Advance::Finished } else { Advance::Working })
+    }
     fn accept_batched(&mut self, token: i32) -> Result<Advance> {
         self.log.borrow_mut().push(Seen::Batched(self.name, token));
         self.batch = Some(token);
@@ -164,7 +206,7 @@ impl SlotTask for Task {
 fn outcomes(log: &Log) -> Vec<Seen> {
     log.borrow()
         .iter()
-        .filter(|seen| !matches!(seen, Seen::Advanced(..) | Seen::Batched(..)))
+        .filter(|seen| !matches!(seen, Seen::Advanced(..) | Seen::Batched(..) | Seen::Prompted(..)))
         .cloned()
         .collect()
 }
@@ -403,4 +445,34 @@ fn without_batch_capacity_every_task_takes_its_turn() {
     scheduler.round(&mut device);
     assert!(device.device.batches.is_empty());
     assert_eq!(device.device.selected, [0, 1]);
+}
+
+#[test]
+fn last_prompt_chunks_share_one_batched_step() {
+    let log = Log::default();
+    let mut device = backend(3);
+    device.device.prompt_capacity = 8;
+    let mut scheduler = Scheduler::new(3);
+    scheduler.admit(&device, Task::prompting("a", 9, 3, &log));
+    scheduler.admit(&device, Task::new("b", 9, &log));
+    scheduler.admit(&device, Task::prompting("c", 9, 4, &log));
+    scheduler.round(&mut device);
+    assert_eq!(device.device.prompt_batches, [vec![(0, 5, 3), (2, 5, 4)]]);
+    let log = log.borrow();
+    assert!(log.contains(&Seen::Prompted("a", 3)) && log.contains(&Seen::Prompted("c", 4)));
+    // The prompted tasks had their turn; only b advanced alone.
+    assert_eq!(log.iter().filter(|s| matches!(s, Seen::Advanced(..))).count(), 1);
+}
+
+#[test]
+fn prompt_chunks_past_the_capacity_take_their_own_turns() {
+    let log = Log::default();
+    let mut device = backend(2);
+    device.device.prompt_capacity = 4;
+    let mut scheduler = Scheduler::new(2);
+    scheduler.admit(&device, Task::prompting("a", 9, 3, &log));
+    scheduler.admit(&device, Task::prompting("b", 9, 3, &log));
+    scheduler.round(&mut device);
+    assert!(device.device.prompt_batches.is_empty());
+    assert_eq!(log.borrow().iter().filter(|s| matches!(s, Seen::Advanced(..))).count(), 2);
 }

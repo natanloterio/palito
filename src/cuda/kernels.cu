@@ -3859,6 +3859,22 @@ extern "C" __global__ void qkv_head_norm_rope_cache_batch_graph_f16(
         v + (u64)tok * kv_heads * 128,
         keys, values, kv_heads, epsilon, control[1] + tok, base, neox);
 }
+
+// qkv_head_norm_rope_cache_batch_f16 with each row at its own position in its own
+// slot's cache (positions[row], keys[row], values[row]).
+extern "C" __global__ void qkv_head_norm_rope_cache_slots_f16(
+    float *q, const u8 *q_norm, int heads,
+    float *k, const u8 *k_norm, const float *v,
+    const unsigned long long *keys, const unsigned long long *values, int kv_heads,
+    float epsilon, const int *positions, float base, int neox) {
+    int tok = blockIdx.y;
+    qkv_head_norm_rope_cache_impl(
+        q + (u64)tok * heads * 128, q_norm, heads,
+        k + (u64)tok * kv_heads * 128, k_norm,
+        v + (u64)tok * kv_heads * 128,
+        (kv_f16 *)keys[tok], (kv_f16 *)values[tok], kv_heads, epsilon, positions[tok],
+        base, neox);
+}
 #endif
 
 #ifdef CUDA_KV_Q8

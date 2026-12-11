@@ -112,6 +112,38 @@ impl SlotTask for ServerTask {
         }
     }
 
+    fn wants_prompt_batch(&self) -> bool {
+        match self {
+            Self::Generate(task) => task.run.wants_prompt_batch(),
+            Self::Embed(_) => false,
+        }
+    }
+
+    fn open_prompt(&mut self, backend: &mut dyn SlotBackend) -> Result<Option<usize>> {
+        match self {
+            Self::Generate(task) => task.run.open_prompt(backend),
+            Self::Embed(_) => Ok(None),
+        }
+    }
+
+    fn prompt_rest(&self) -> Option<(u32, &[i32])> {
+        match self {
+            Self::Generate(task) => task.run.prompt_rest(),
+            Self::Embed(_) => None,
+        }
+    }
+
+    fn accept_prompt_batched(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        token: i32,
+    ) -> Result<Advance> {
+        match self {
+            Self::Generate(task) => task.run.accept_prompt_batched(backend, token),
+            Self::Embed(_) => Err(palito::Error::Backend("embedding tasks are not batched".into())),
+        }
+    }
+
     fn complete(self) {
         match self {
             Self::Generate(task) => {

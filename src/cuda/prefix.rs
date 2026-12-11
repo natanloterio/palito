@@ -9,7 +9,7 @@
 //! are batched exactly as they would be without the cache. Kernels never see
 //! a batch shape the uncached run would not, so no batch invariance is assumed.
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct PrefixCache {
     /// Tokens whose K/V the device buffers hold at positions `[0, len)`, all
     /// written by prompt prefill.

@@ -580,6 +580,36 @@ pub(super) enum KvBuffer {
 }
 
 impl KvBuffer {
+    /// Copies rows `[0, rows)` of `source` (same format and row width) into this buffer.
+    pub(super) fn copy_prefix_from(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        source: &Self,
+        rows: usize,
+        row_width: usize,
+    ) -> Result<()> {
+        fn copy<T: cudarc::driver::DeviceRepr>(
+            stream: &Arc<CudaStream>,
+            dst: &mut CudaSlice<T>,
+            src: &CudaSlice<T>,
+            len: usize,
+        ) -> Result<()> {
+            if len > dst.len() || len > src.len() {
+                return Err(invalid("KV prefix copy exceeds the buffer"));
+            }
+            stream
+                .memcpy_dtod(&src.slice(0..len), &mut dst.slice_mut(0..len))
+                .map_err(failure)
+        }
+        match (self, source) {
+            (Self::F32(d), Self::F32(s)) => copy(stream, d, s, rows * row_width),
+            (Self::F16(d), Self::F16(s)) => copy(stream, d, s, rows * row_width),
+            (Self::Q8(d), Self::Q8(s)) => copy(stream, d, s, rows * (row_width / 32) * 9),
+            (Self::Q4(d), Self::Q4(s)) => copy(stream, d, s, rows * (row_width / 32) * 5),
+            _ => Err(invalid("KV prefix copy between different formats")),
+        }
+    }
+
     /// Copies one KV row (`src_row` -> `dst_row`, `dst_row < src_row`) in-place
     /// during speculative tree compaction.
     pub(super) fn copy_row(

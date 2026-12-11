@@ -608,7 +608,7 @@ fn synthetic_gemma4_ple_kvshare_and_dual_swa_global_cpu_vs_cuda_parity() {
 fn synthetic_gemma4_gqa8_d256_d512_tensor_core_prefill_parity() {
     // Gemma 4 e2b attention shapes: 8 query heads per KV head, SWA head_dim 256 and
     // global head_dim 512, so int8-fast + F16 KV prefill runs the tensor-core
-    // g4_attend_prefill_mma_d256 / _d512 kernels (causal + sliding window + ring slots),
+    // gqa_attend_prefill_mma_d256_g8 / _d512_g8 kernels (causal + sliding window + ring slots),
     // and the 2048/4096-wide attention outputs run the INT8 MMQ projections.
     // Layers 2-3 reuse layers 0-1 KV (shared_kv_layers = 2).
     let (tokens, types, merges, vocab) = gemma4_vocab_kvs(51);

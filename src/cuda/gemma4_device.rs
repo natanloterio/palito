@@ -2298,7 +2298,7 @@ impl Gemma4Cuda {
                     let v_cache = &self.slots[slot_idx].values[donor];
                     let cfg = LaunchConfig {
                         grid_dim: ((count as u32).div_ceil(rows / 8), kv_heads as u32, 1),
-                        block_dim: (rows * 8, 1, 1),
+                        block_dim: (256, 1, 1),
                         shared_mem_bytes: shared_bytes,
                     };
                     let mut args = self.stream.launch_builder(&self.functions[kernel]);

@@ -1,20 +1,24 @@
 // ---------------------------------------------------------------------------------
-// Tensor-core causal prefill attention for an FP16 KV cache with GQA group GROUP
-// (Gemma4Cuda, Qwen35Cuda). q/out: [token][heads][D] F32; keys/values:
-// [slot][kv_heads][D] FP16 with slot = position % kv_cap (a ring for sliding-window
-// layers; kv_cap >= positions for a plain cache). Query token t (position
-// start_pos + t) attends keys [lo, start_pos + t] with lo = is_swa ?
+// Tensor-core causal prefill attention (FlashAttention-2 style) for an FP16 KV cache
+// with GQA group GROUP (Gemma4Cuda, Qwen35Cuda). q/out: [token][heads][D] F32;
+// keys/values: [slot][kv_heads][D] FP16 with slot = position % kv_cap (a ring for
+// sliding-window layers; kv_cap >= positions for a plain cache). Query token t
+// (position start_pos + t) attends keys [lo, start_pos + t] with lo = is_swa ?
 // max(0, pos + 1 - window) : 0; logits are scaled by `scale` (applied to Q).
-// grid = (ceil(count / (ROWS / GROUP)), kv_heads), block = ROWS * 8 threads.
-// The block owns ROWS MMA rows: row r -> token blockIdx.x * ROWS / GROUP + r / GROUP,
-// head kv_head * GROUP + r % GROUP. Warp w = (row group w / 4, quarter w % 4): it computes S
-// for its 16 rows x 8 keys of each 32-key tile, and O for its 16 rows x D / 4 dims.
+//
+// grid = (ceil(count / (ROWS / GROUP)), kv_heads), block = 256 threads (8 warps).
+// The block owns ROWS = 16 * RG MMA rows: row r -> token blockIdx.x * ROWS / GROUP +
+// r / GROUP, head kv_head * GROUP + r % GROUP. Warp w = (row group w / DS, D slice
+// w % DS) holds its 16 rows x 128 dims of Q (FP16 A fragments) and O (F32) in
+// registers. Per 32-key tile: S partials over each warp's 128 dims (ldmatrix K) are
+// summed through shared memory, the online softmax runs in registers, P feeds the
+// PV MMA straight from registers and V is read with ldmatrix.trans (no transpose).
+// cp.async prefetches V during S and the next K tile during softmax / PV.
 // S = Q K^T and O += P V use mma.m16n8k16 (FP16 inputs, FP32 accumulation).
-// SharedKV stages V (transposed) into K's buffer after S, to fit the 99 KB
-// per-block shared memory limit of sm_86/sm_89/sm_120 at D = 512.
 // ---------------------------------------------------------------------------------
 #if defined(CUDA_KV_F16) && __CUDA_ARCH__ >= 800
 #define GQA_FA_KEYS 32
+#define GQA_FA_DW 128
 #define GQA_FA_NEG_INF __int_as_float(0xff800000)
 
 __device__ __forceinline__ unsigned int gqa_fa_pack(float lo, float hi) {
@@ -33,263 +37,283 @@ __device__ __forceinline__ void gqa_fa_mma(float c[4], unsigned int a0, unsigned
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-template<int D, int ROWS, bool SharedKV>
+__device__ __forceinline__ void gqa_fa_ldsm(unsigned int r[4], const unsigned short *p) {
+    unsigned int a = (unsigned int)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+}
+
+__device__ __forceinline__ void gqa_fa_ldsm_t(unsigned int r[4], const unsigned short *p) {
+    unsigned int a = (unsigned int)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+}
+
+// 16-byte global -> shared copy; zero-fills when !valid (src must still be mapped).
+__device__ __forceinline__ void gqa_fa_cp16(unsigned short *dst, const void *src, bool valid) {
+    unsigned int a = (unsigned int)__cvta_generic_to_shared(dst);
+    int n = valid ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(a), "l"(src), "r"(n));
+}
+
+__device__ __forceinline__ void gqa_fa_commit() {
+    asm volatile("cp.async.commit_group;\n" ::);
+}
+
+template<int N>
+__device__ __forceinline__ void gqa_fa_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+}
+
+template<int D>
 struct GqaFaLayout {
-    static constexpr int QS = D + 8;               // Q / K row stride (halves)
-    static constexpr int VS = GQA_FA_KEYS + 8;       // V^T / P row stride (halves)
-    static constexpr int SS = GQA_FA_KEYS + 1;       // score row stride (floats)
-    static constexpr int Q_BYTES = ROWS * QS * 2;
-    static constexpr int K_ONLY = GQA_FA_KEYS * QS * 2;
-    static constexpr int V_ONLY = D * VS * 2;
-    static constexpr int K_BYTES = SharedKV ? (K_ONLY > V_ONLY ? K_ONLY : V_ONLY) : K_ONLY;
-    static constexpr int V_BYTES = SharedKV ? 0 : V_ONLY;
-    static constexpr int S_BYTES = ROWS * SS * 4;
-    static constexpr int P_BYTES = ROWS * VS * 2;
-    static constexpr int STAT_BYTES = 3 * ROWS * 4;
-    static constexpr int BYTES = Q_BYTES + K_BYTES + V_BYTES + S_BYTES + P_BYTES + STAT_BYTES;
+    static constexpr int DS = D / GQA_FA_DW;           // warps sharing a row group
+    static constexpr int RG = 8 / DS;                  // row groups of 16 rows
+    static constexpr int ROWS = RG * 16;
+    static constexpr int THREADS = 256;
+    static constexpr int KS = D + 8;                   // K / V row stride (halves)
+    static constexpr int PS = GQA_FA_KEYS + 4;         // partial-S row stride (floats)
+    static constexpr int KV_BYTES = GQA_FA_KEYS * KS * 2;
+    static constexpr int S_BYTES = RG * DS * 16 * PS * 4;
+    static constexpr int BYTES = 2 * KV_BYTES + S_BYTES;
 };
 
-template<int D, int ROWS, bool SharedKV, int GROUP>
+template<int D, int GROUP>
 __device__ __forceinline__ void gqa_attend_prefill_mma_impl(
     const float *q, const kv_f16 *k_cache, const kv_f16 *v_cache, float *out, int heads,
     int kv_heads, int start_pos, int count, int kv_cap, int is_swa, int swa_window,
     float scale) {
-    using L = GqaFaLayout<D, ROWS, SharedKV>;
-    constexpr int THREADS = ROWS * 8, TOKENS = ROWS / GROUP;
-    static_assert(ROWS % GROUP == 0 && ROWS % 16 == 0, "row tiling");
+    using L = GqaFaLayout<D>;
+    constexpr int DS = L::DS, ROWS = L::ROWS, TOKENS = ROWS / GROUP, KT = GQA_FA_KEYS;
+    constexpr int NK = GQA_FA_DW / 16;  // S k-steps per warp
+    constexpr int NO = GQA_FA_DW / 8;   // O n-tiles per warp
+    static_assert(ROWS % GROUP == 0, "row tiling");
     extern __shared__ __align__(16) unsigned char gqa_fa_raw[];
-    unsigned short *qs = reinterpret_cast<unsigned short *>(gqa_fa_raw);
-    unsigned short *ks = reinterpret_cast<unsigned short *>(gqa_fa_raw + L::Q_BYTES);
-    unsigned short *vt = SharedKV
-        ? ks
-        : reinterpret_cast<unsigned short *>(gqa_fa_raw + L::Q_BYTES + L::K_BYTES);
-    float *ss = reinterpret_cast<float *>(gqa_fa_raw + L::Q_BYTES + L::K_BYTES + L::V_BYTES);
-    unsigned short *ps = reinterpret_cast<unsigned short *>(
-        gqa_fa_raw + L::Q_BYTES + L::K_BYTES + L::V_BYTES + L::S_BYTES);
-    float *row_m = reinterpret_cast<float *>(
-        gqa_fa_raw + L::Q_BYTES + L::K_BYTES + L::V_BYTES + L::S_BYTES + L::P_BYTES);
-    float *row_l = row_m + ROWS;
-    float *row_a = row_l + ROWS;
+    unsigned short *ks = reinterpret_cast<unsigned short *>(gqa_fa_raw);
+    unsigned short *vs = reinterpret_cast<unsigned short *>(gqa_fa_raw + L::KV_BYTES);
+    float *sp = reinterpret_cast<float *>(gqa_fa_raw + 2 * L::KV_BYTES);
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int g = lane >> 2, t4 = lane & 3;
-    const int rg = warp >> 2, quarter = warp & 3;
+    const int rg = warp / DS, ds = warp % DS;
     const int kv_head = blockIdx.y;
     const int first_token = blockIdx.x * TOKENS;
     const int kv_width = kv_heads * D;
+    const int dim0 = ds * GQA_FA_DW;
 
-    // Stage Q (F32 -> FP16) for the block's rows; rows past count are zero.
-    for (int i = tid; i < ROWS * (D / 4); i += THREADS) {
-        int r = i / (D / 4), c = 4 * (i % (D / 4));
-        int token = first_token + r / GROUP, head = kv_head * GROUP + r % GROUP;
-        float4 v = token < count
-            ? *reinterpret_cast<const float4 *>(q + ((u64)token * heads + head) * D + c)
-            : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        v.x *= scale;
-        v.y *= scale;
-        v.z *= scale;
-        v.w *= scale;
-        unsigned int *dst = reinterpret_cast<unsigned int *>(&qs[r * L::QS + c]);
-        dst[0] = gqa_fa_pack(v.x, v.y);
-        dst[1] = gqa_fa_pack(v.z, v.w);
-    }
-    if (tid < ROWS) {
-        row_m[tid] = GQA_FA_NEG_INF;
-        row_l[tid] = 0.0f;
+    // This thread's two rows (g, g + 8 of the warp's row group).
+    const int ra = rg * 16 + g, rb = ra + 8;
+    const int tok_a = first_token + ra / GROUP, tok_b = first_token + rb / GROUP;
+    const int head_a = kv_head * GROUP + ra % GROUP, head_b = kv_head * GROUP + rb % GROUP;
+    const int pos_a = start_pos + tok_a, pos_b = start_pos + tok_b;
+    const int lo_a = is_swa ? max(0, pos_a + 1 - swa_window) : 0;
+    const int lo_b = is_swa ? max(0, pos_b + 1 - swa_window) : 0;
+
+    // Q (scaled, FP16) as A fragments for the warp's 128 dims.
+    unsigned int qa[NK][4];
+    {
+        const bool ok_a = tok_a < count, ok_b = tok_b < count;
+        const float *qp_a = q + ((u64)(ok_a ? tok_a : 0) * heads + head_a) * D + dim0 + 2 * t4;
+        const float *qp_b = q + ((u64)(ok_b ? tok_b : 0) * heads + head_b) * D + dim0 + 2 * t4;
+        const float2 zero = make_float2(0.0f, 0.0f);
+        #pragma unroll
+        for (int kk = 0; kk < NK; kk++) {
+            float2 a0 = ok_a ? *reinterpret_cast<const float2 *>(qp_a + kk * 16) : zero;
+            float2 b0 = ok_b ? *reinterpret_cast<const float2 *>(qp_b + kk * 16) : zero;
+            float2 a1 = ok_a ? *reinterpret_cast<const float2 *>(qp_a + kk * 16 + 8) : zero;
+            float2 b1 = ok_b ? *reinterpret_cast<const float2 *>(qp_b + kk * 16 + 8) : zero;
+            qa[kk][0] = gqa_fa_pack(a0.x * scale, a0.y * scale);
+            qa[kk][1] = gqa_fa_pack(b0.x * scale, b0.y * scale);
+            qa[kk][2] = gqa_fa_pack(a1.x * scale, a1.y * scale);
+            qa[kk][3] = gqa_fa_pack(b1.x * scale, b1.y * scale);
+        }
     }
 
     const int last_token = min(first_token + TOKENS - 1, count - 1);
     const int pos_first = start_pos + first_token;
-    const int pos_last = start_pos + last_token;
     const int key_begin = is_swa ? max(0, pos_first + 1 - swa_window) : 0;
-    const int key_end = pos_last + 1;
+    const int key_end = start_pos + last_token + 1;
 
-    constexpr int NT = D / 32;  // n-tiles of 8 dims per warp quarter
-    float o[NT][4];
-    #pragma unroll
-    for (int j = 0; j < NT; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
-
-    // This thread's softmax row (8 threads per row, 4 keys each).
-    const int srow = tid >> 3, ssub = tid & 7;
-    const int srow_pos = start_pos + first_token + srow / GROUP;
-    const int srow_lo = is_swa ? max(0, srow_pos + 1 - swa_window) : 0;
-
-    for (int base = key_begin; base < key_end; base += GQA_FA_KEYS) {
-        __syncthreads();  // previous tile fully consumed (and Q / stats staged)
-        // Stage K rows (and, without SharedKV, V transposed); keys past key_end are zero.
-        for (int i = tid; i < GQA_FA_KEYS * (D / 8); i += THREADS) {
-            int key = i / (D / 8), c = 8 * (i % (D / 8));
+    // Stages keys [base, base + KT) of `src` into `dst`; keys >= key_end are zero.
+    auto load_tile = [&](unsigned short *dst, const kv_f16 *src, int base) {
+        constexpr int CH = D / 8;
+        #pragma unroll
+        for (int i = tid; i < KT * CH; i += L::THREADS) {
+            int key = i / CH, c = 8 * (i % CH);
             int pos = base + key;
-            uint4 kv = make_uint4(0u, 0u, 0u, 0u), vv = make_uint4(0u, 0u, 0u, 0u);
-            u64 at = (u64)(pos % kv_cap) * kv_width + (u64)kv_head * D + c;
-            if (pos < key_end) {
-                kv = *reinterpret_cast<const uint4 *>(k_cache + at);
-                if (!SharedKV) vv = *reinterpret_cast<const uint4 *>(v_cache + at);
-            }
-            *reinterpret_cast<uint4 *>(&ks[key * L::QS + c]) = kv;
-            if (!SharedKV) {
-                const unsigned short *vh = reinterpret_cast<const unsigned short *>(&vv);
-                #pragma unroll
-                for (int e = 0; e < 8; e++) vt[(c + e) * L::VS + key] = vh[e];
-            }
+            bool ok = pos < key_end;
+            const kv_f16 *s =
+                src + (u64)((ok ? pos : base) % kv_cap) * kv_width + (u64)kv_head * D + c;
+            gqa_fa_cp16(dst + key * L::KS + c, s, ok);
         }
-        __syncthreads();
+    };
 
-        // S tile: rows rg*16.., keys quarter*8..
-        {
-            float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            const unsigned short *qa = qs + (rg * 16 + g) * L::QS + 2 * t4;
-            const unsigned short *kb = ks + (quarter * 8 + g) * L::QS + 2 * t4;
-            #pragma unroll 8
-            for (int kd = 0; kd < D; kd += 16) {
-                unsigned int a0 = *reinterpret_cast<const unsigned int *>(qa + kd);
-                unsigned int a1 = *reinterpret_cast<const unsigned int *>(qa + 8 * L::QS + kd);
-                unsigned int a2 = *reinterpret_cast<const unsigned int *>(qa + kd + 8);
-                unsigned int a3 = *reinterpret_cast<const unsigned int *>(qa + 8 * L::QS + kd + 8);
-                unsigned int b0 = *reinterpret_cast<const unsigned int *>(kb + kd);
-                unsigned int b1 = *reinterpret_cast<const unsigned int *>(kb + kd + 8);
-                gqa_fa_mma(s, a0, a1, a2, a3, b0, b1);
-            }
-            int r0 = rg * 16 + g, key0 = quarter * 8 + 2 * t4;
-            ss[r0 * L::SS + key0] = s[0];
-            ss[r0 * L::SS + key0 + 1] = s[1];
-            ss[(r0 + 8) * L::SS + key0] = s[2];
-            ss[(r0 + 8) * L::SS + key0 + 1] = s[3];
-        }
-        __syncthreads();
+    float o[NO][4];
+    #pragma unroll
+    for (int n = 0; n < NO; n++) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
+    float m_a = GQA_FA_NEG_INF, m_b = GQA_FA_NEG_INF, l_a = 0.0f, l_b = 0.0f;
+    float *my_sp = sp + (rg * DS + ds) * 16 * L::PS;
+    const float *rg_sp = sp + rg * DS * 16 * L::PS;
 
-        if (SharedKV) {
-            // K is consumed: stage V transposed into the same buffer.
-            for (int i = tid; i < GQA_FA_KEYS * (D / 8); i += THREADS) {
-                int key = i / (D / 8), c = 8 * (i % (D / 8));
-                int pos = base + key;
-                uint4 vv = make_uint4(0u, 0u, 0u, 0u);
-                if (pos < key_end) {
-                    u64 at = (u64)(pos % kv_cap) * kv_width + (u64)kv_head * D + c;
-                    vv = *reinterpret_cast<const uint4 *>(v_cache + at);
-                }
-                const unsigned short *vh = reinterpret_cast<const unsigned short *>(&vv);
-                #pragma unroll
-                for (int e = 0; e < 8; e++) vt[(c + e) * L::VS + key] = vh[e];
-            }
-        }
+    load_tile(ks, k_cache, key_begin);
+    gqa_fa_commit();
+    for (int base = key_begin; base < key_end; base += KT) {
+        gqa_fa_wait<0>();
+        __syncthreads();  // K(base) visible; every warp is done with the previous V
+        load_tile(vs, v_cache, base);
+        gqa_fa_commit();
 
-        // Online softmax for one row per 8 threads.
-        {
-            float v[4];
-            float mx = GQA_FA_NEG_INF;
+        // Partial S over this warp's 128 dims: 16 rows x 32 keys.
+        float s[4][4];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
+        #pragma unroll
+        for (int kk = 0; kk < NK; kk += 2) {
             #pragma unroll
-            for (int e = 0; e < 4; e++) {
-                int key = ssub * 4 + e, pos = base + key;
-                bool ok = pos <= srow_pos && pos >= srow_lo;
-                v[e] = ok ? ss[srow * L::SS + key] : GQA_FA_NEG_INF;
-                mx = fmaxf(mx, v[e]);
-            }
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 4));
-            float m_old = row_m[srow];
-            float m_new = fmaxf(m_old, mx);
-            float alpha = 1.0f, sum = 0.0f;
-            float p[4];
-            if (m_new == GQA_FA_NEG_INF) {
-                p[0] = p[1] = p[2] = p[3] = 0.0f;
-            } else {
-                alpha = m_old == GQA_FA_NEG_INF ? 0.0f : expf(m_old - m_new);
-                #pragma unroll
-                for (int e = 0; e < 4; e++) {
-                    p[e] = v[e] == GQA_FA_NEG_INF ? 0.0f : expf(v[e] - m_new);
-                    sum += p[e];
-                }
-            }
-            sum += __shfl_xor_sync(0xffffffff, sum, 1);
-            sum += __shfl_xor_sync(0xffffffff, sum, 2);
-            sum += __shfl_xor_sync(0xffffffff, sum, 4);
-            unsigned int *pd = reinterpret_cast<unsigned int *>(&ps[srow * L::VS + ssub * 4]);
-            pd[0] = gqa_fa_pack(p[0], p[1]);
-            pd[1] = gqa_fa_pack(p[2], p[3]);
-            __syncwarp();
-            if (ssub == 0) {
-                row_m[srow] = m_new;
-                row_l[srow] = row_l[srow] * alpha + sum;
-                row_a[srow] = alpha;
+            for (int j = 0; j < 4; j++) {
+                unsigned int b[4];
+                gqa_fa_ldsm(b, ks + (j * 8 + (lane & 7)) * L::KS + dim0 + kk * 16 + (lane >> 3) * 8);
+                gqa_fa_mma(s[j], qa[kk][0], qa[kk][1], qa[kk][2], qa[kk][3], b[0], b[1]);
+                gqa_fa_mma(s[j], qa[kk + 1][0], qa[kk + 1][1], qa[kk + 1][2], qa[kk + 1][3],
+                           b[2], b[3]);
             }
         }
-        __syncthreads();
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            *reinterpret_cast<float2 *>(my_sp + g * L::PS + j * 8 + 2 * t4) =
+                make_float2(s[j][0], s[j][1]);
+            *reinterpret_cast<float2 *>(my_sp + (g + 8) * L::PS + j * 8 + 2 * t4) =
+                make_float2(s[j][2], s[j][3]);
+        }
+        __syncthreads();  // partials visible; K buffer free
+        if (base + KT < key_end) load_tile(ks, k_cache, base + KT);
+        gqa_fa_commit();
 
-        // O = O * alpha + P V for rows rg*16.., dims quarter * D / 4 ..
-        {
-            float al0 = row_a[rg * 16 + g], al1 = row_a[rg * 16 + g + 8];
+        // Full S (same order in every warp of the row group), mask, online softmax.
+        float mx_a = GQA_FA_NEG_INF, mx_b = GQA_FA_NEG_INF;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            float2 sa = make_float2(0.0f, 0.0f), sb = make_float2(0.0f, 0.0f);
             #pragma unroll
-            for (int j = 0; j < NT; j++) {
-                o[j][0] *= al0;
-                o[j][1] *= al0;
-                o[j][2] *= al1;
-                o[j][3] *= al1;
+            for (int d = 0; d < DS; d++) {
+                const float *src = rg_sp + d * 16 * L::PS + j * 8 + 2 * t4;
+                float2 x = *reinterpret_cast<const float2 *>(src + g * L::PS);
+                float2 y = *reinterpret_cast<const float2 *>(src + (g + 8) * L::PS);
+                sa.x += x.x;
+                sa.y += x.y;
+                sb.x += y.x;
+                sb.y += y.y;
             }
-            const unsigned short *pa = ps + (rg * 16 + g) * L::VS + 2 * t4;
+            int kp = base + j * 8 + 2 * t4;
+            s[j][0] = (kp >= lo_a && kp <= pos_a) ? sa.x : GQA_FA_NEG_INF;
+            s[j][1] = (kp + 1 >= lo_a && kp + 1 <= pos_a) ? sa.y : GQA_FA_NEG_INF;
+            s[j][2] = (kp >= lo_b && kp <= pos_b) ? sb.x : GQA_FA_NEG_INF;
+            s[j][3] = (kp + 1 >= lo_b && kp + 1 <= pos_b) ? sb.y : GQA_FA_NEG_INF;
+            mx_a = fmaxf(mx_a, fmaxf(s[j][0], s[j][1]));
+            mx_b = fmaxf(mx_b, fmaxf(s[j][2], s[j][3]));
+        }
+        mx_a = fmaxf(mx_a, __shfl_xor_sync(0xffffffff, mx_a, 1));
+        mx_a = fmaxf(mx_a, __shfl_xor_sync(0xffffffff, mx_a, 2));
+        mx_b = fmaxf(mx_b, __shfl_xor_sync(0xffffffff, mx_b, 1));
+        mx_b = fmaxf(mx_b, __shfl_xor_sync(0xffffffff, mx_b, 2));
+        const float mn_a = fmaxf(m_a, mx_a), mn_b = fmaxf(m_b, mx_b);
+        const bool dead_a = mn_a == GQA_FA_NEG_INF, dead_b = mn_b == GQA_FA_NEG_INF;
+        const float al_a = dead_a ? 1.0f : __expf(m_a - mn_a);
+        const float al_b = dead_b ? 1.0f : __expf(m_b - mn_b);
+        float sum_a = 0.0f, sum_b = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            s[j][0] = dead_a ? 0.0f : __expf(s[j][0] - mn_a);
+            s[j][1] = dead_a ? 0.0f : __expf(s[j][1] - mn_a);
+            s[j][2] = dead_b ? 0.0f : __expf(s[j][2] - mn_b);
+            s[j][3] = dead_b ? 0.0f : __expf(s[j][3] - mn_b);
+            sum_a += s[j][0] + s[j][1];
+            sum_b += s[j][2] + s[j][3];
+        }
+        sum_a += __shfl_xor_sync(0xffffffff, sum_a, 1);
+        sum_a += __shfl_xor_sync(0xffffffff, sum_a, 2);
+        sum_b += __shfl_xor_sync(0xffffffff, sum_b, 1);
+        sum_b += __shfl_xor_sync(0xffffffff, sum_b, 2);
+        l_a = l_a * al_a + sum_a;
+        l_b = l_b * al_b + sum_b;
+        m_a = mn_a;
+        m_b = mn_b;
+        #pragma unroll
+        for (int n = 0; n < NO; n++) {
+            o[n][0] *= al_a;
+            o[n][1] *= al_a;
+            o[n][2] *= al_b;
+            o[n][3] *= al_b;
+        }
+        unsigned int pa[2][4];
+        #pragma unroll
+        for (int kk = 0; kk < 2; kk++) {
+            pa[kk][0] = gqa_fa_pack(s[2 * kk][0], s[2 * kk][1]);
+            pa[kk][1] = gqa_fa_pack(s[2 * kk][2], s[2 * kk][3]);
+            pa[kk][2] = gqa_fa_pack(s[2 * kk + 1][0], s[2 * kk + 1][1]);
+            pa[kk][3] = gqa_fa_pack(s[2 * kk + 1][2], s[2 * kk + 1][3]);
+        }
+
+        gqa_fa_wait<1>();  // V(base) landed (the next K may still be in flight)
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < 2; kk++) {
             #pragma unroll
-            for (int kk = 0; kk < GQA_FA_KEYS; kk += 16) {
-                unsigned int a0 = *reinterpret_cast<const unsigned int *>(pa + kk);
-                unsigned int a1 = *reinterpret_cast<const unsigned int *>(pa + 8 * L::VS + kk);
-                unsigned int a2 = *reinterpret_cast<const unsigned int *>(pa + kk + 8);
-                unsigned int a3 = *reinterpret_cast<const unsigned int *>(pa + 8 * L::VS + kk + 8);
-                #pragma unroll
-                for (int j = 0; j < NT; j++) {
-                    int d = quarter * (D / 4) + j * 8 + g;
-                    const unsigned short *vb = vt + d * L::VS + kk + 2 * t4;
-                    unsigned int b0 = *reinterpret_cast<const unsigned int *>(vb);
-                    unsigned int b1 = *reinterpret_cast<const unsigned int *>(vb + 8);
-                    gqa_fa_mma(o[j], a0, a1, a2, a3, b0, b1);
-                }
+            for (int n = 0; n < NO; n += 2) {
+                unsigned int b[4];
+                gqa_fa_ldsm_t(b, vs + (kk * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * L::KS +
+                                     dim0 + n * 8 + (lane >> 4) * 8);
+                gqa_fa_mma(o[n], pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], b[0], b[1]);
+                gqa_fa_mma(o[n + 1], pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], b[2], b[3]);
             }
         }
     }
-    __syncthreads();
+    gqa_fa_wait<0>();
 
-    #pragma unroll
-    for (int half = 0; half < 2; half++) {
-        int r = rg * 16 + g + 8 * half;
-        int token = first_token + r / GROUP, head = kv_head * GROUP + r % GROUP;
-        if (token >= count) continue;
-        float l = row_l[r];
-        float inv = l > 0.0f ? 1.0f / l : 0.0f;
-        float *dst = out + ((u64)token * heads + head) * D + quarter * (D / 4) + 2 * t4;
+    const float inv_a = l_a > 0.0f ? 1.0f / l_a : 0.0f;
+    const float inv_b = l_b > 0.0f ? 1.0f / l_b : 0.0f;
+    if (tok_a < count) {
+        float *dst = out + ((u64)tok_a * heads + head_a) * D + dim0 + 2 * t4;
         #pragma unroll
-        for (int j = 0; j < NT; j++) {
-            *reinterpret_cast<float2 *>(dst + j * 8) =
-                make_float2(o[j][2 * half] * inv, o[j][2 * half + 1] * inv);
-        }
+        for (int n = 0; n < NO; n++)
+            *reinterpret_cast<float2 *>(dst + n * 8) = make_float2(o[n][0] * inv_a, o[n][1] * inv_a);
+    }
+    if (tok_b < count) {
+        float *dst = out + ((u64)tok_b * heads + head_b) * D + dim0 + 2 * t4;
+        #pragma unroll
+        for (int n = 0; n < NO; n++)
+            *reinterpret_cast<float2 *>(dst + n * 8) = make_float2(o[n][2] * inv_b, o[n][3] * inv_b);
     }
 }
 #endif
 
 #ifdef CUDA_KV_F16
 #if __CUDA_ARCH__ >= 800
-#define GQA_FA_BODY(D, ROWS, SHARED, GROUP) \
-    gqa_attend_prefill_mma_impl<D, ROWS, SHARED, GROUP>(q, k_cache, v_cache, out, heads, \
-        kv_heads, start_pos, count, kv_cap, is_swa, swa_window, scale);
+#define GQA_FA_BODY(D, GROUP) \
+    gqa_attend_prefill_mma_impl<D, GROUP>(q, k_cache, v_cache, out, heads, kv_heads, \
+        start_pos, count, kv_cap, is_swa, swa_window, scale);
 #else
-#define GQA_FA_BODY(D, ROWS, SHARED, GROUP)
+#define GQA_FA_BODY(D, GROUP)
 #endif
-#define GQA_FA_KERNEL(Name, D, ROWS, SHARED, GROUP)                                             \
-extern "C" __global__ void __launch_bounds__(ROWS * 8, 1)                                       \
+#define GQA_FA_KERNEL(Name, D, GROUP)                                                           \
+extern "C" __global__ void __launch_bounds__(256, 1)                                            \
 Name(const float *q, const kv_f16 *k_cache, const kv_f16 *v_cache, float *out, int heads,       \
      int kv_heads, int start_pos, int count, int kv_cap, int is_swa, int swa_window,           \
      float scale) {                                                                             \
-    GQA_FA_BODY(D, ROWS, SHARED, GROUP)                                                         \
+    GQA_FA_BODY(D, GROUP)                                                                       \
 }
-// Rows per block: D = 256 -> 64 rows (512 threads, 85.5 KB); D = 512 -> 32 rows
-// (256 threads, shared K/V buffer, ~81 KB). Tokens per block = rows / GROUP.
-GQA_FA_KERNEL(gqa_attend_prefill_mma_d256_g8, 256, 64, false, 8)
-GQA_FA_KERNEL(gqa_attend_prefill_mma_d512_g8, 512, 32, true, 8)
-GQA_FA_KERNEL(gqa_attend_prefill_mma_d256_g4, 256, 64, false, 4)
+// 256 threads; rows per block: D = 256 -> 64, D = 512 -> 32. Tokens per block = rows / GROUP.
+GQA_FA_KERNEL(gqa_attend_prefill_mma_d256_g8, 256, 8)
+GQA_FA_KERNEL(gqa_attend_prefill_mma_d512_g8, 512, 8)
+GQA_FA_KERNEL(gqa_attend_prefill_mma_d256_g4, 256, 4)
 
-// Dynamic shared bytes of the D = 256 (64-row) and D = 512 (32-row) kernels.
+// Dynamic shared bytes of the D = 256 and D = 512 kernels.
 extern "C" __global__ void gqa_attend_prefill_mma_shared(int *bytes) {
 #if __CUDA_ARCH__ >= 800
-    bytes[0] = GqaFaLayout<256, 64, false>::BYTES;
-    bytes[1] = GqaFaLayout<512, 32, true>::BYTES;
+    bytes[0] = GqaFaLayout<256>::BYTES;
+    bytes[1] = GqaFaLayout<512>::BYTES;
 #endif
 }
 #endif

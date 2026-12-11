@@ -783,8 +783,27 @@ extern "C" __global__ void g4_matvec_bf16_multi16(const u8 *w, const float *x, f
 
 // Vectorized Q8_0 multi-vector product (1 <= tokens <= 16, width % 32 == 0):
 // 1 warp per output row (8 rows/block, grid = ceil(rows / 8)).
+__device__ __forceinline__ void g4_matvec_q8_0_multi16_body(const u8 *w, const float *x,
+                                                            float *y, int width, int rows,
+                                                            int tokens);
+
 extern "C" __global__ void g4_matvec_q8_0_multi16(const u8 *w, const float *x, float *y,
                                                   int width, int rows, int tokens) {
+    g4_matvec_q8_0_multi16_body(w, x, y, width, rows, tokens);
+}
+
+// All `tokens` in one launch: blockIdx.y selects a 16-token tile (same per-token arithmetic
+// as g4_matvec_q8_0_multi16, so results are bitwise identical). Grid: (ceil(rows / 8), ceil(tokens / 16))
+extern "C" __global__ void g4_matvec_q8_0_multi16_grid(const u8 *w, const float *x, float *y,
+                                                       int width, int rows, int tokens) {
+    int base = blockIdx.y * 16;
+    g4_matvec_q8_0_multi16_body(w, x + (u64)base * width, y + (u64)base * rows, width, rows,
+                                min(16, tokens - base));
+}
+
+__device__ __forceinline__ void g4_matvec_q8_0_multi16_body(const u8 *w, const float *x,
+                                                            float *y, int width, int rows,
+                                                            int tokens) {
     int lane = threadIdx.x & 31;
     int warp = threadIdx.x >> 5;
     int row = blockIdx.x * 8 + warp;

@@ -605,6 +605,9 @@ Name(const u8 *weights, int kind, const signed char *values, const float *scales
 MMQ_KERNEL(mmq_s16, 2, 64, 64, true)
 MMQ_KERNEL(mmq_s16_rows32, 2, 32, 128, true)
 MMQ_KERNEL(mmq_s16_grouped, 2, 32, 128, true)
+// Split-K S16 32-token tiles (gridDim.z K splits, then mmq_splitk_reduce) for few-block
+// projections (packed embedding batches of a few hundred tokens).
+MMQ_KERNEL_SPLIT(mmq_s16_rows32_splitk, 2, 32, 128, true, 2, true, true)
 // Three residual components (residual_quantize32_precise3) for FFN inputs.
 MMQ_KERNEL(mmq_c3, 3, 64, 64, false)
 MMQ_KERNEL(mmq_c3_rows32, 3, 32, 128, false)

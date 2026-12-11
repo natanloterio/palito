@@ -343,6 +343,8 @@ pub(in crate::cuda) struct Gemma4Cuda {
     attend_mma_shared: Option<[u32; 2]>,
     /// int8-fast prefill projections on INT8 tensor cores (mmq.cu).
     mmq: Option<super::shared::MmqWork>,
+    /// Fewest projection tokens routed to `mmq` (embeddings: F32 multi16 below).
+    mmq_min_tokens: i32,
     kv_caps: Vec<usize>,
     embedding: DeviceTensor,
     output_norm: DeviceTensor,
@@ -434,6 +436,7 @@ macro_rules! g4_project {
             .mmq
             .as_ref()
             .is_some_and(|m| m.fits(t.kind, t.width, t.rows, n_i32 as usize))
+            && n_i32 >= $self.mmq_min_tokens
         {
             // int8-fast: q8 activations x packed weights on INT8 tensor cores (mmq.cu).
             let mmq = $self.mmq.as_mut().expect("checked above");
@@ -465,6 +468,21 @@ macro_rules! g4_project {
             let r_u = t.rows as usize;
             let grid_x = (t.rows as u32).div_ceil(8);
             let mut base = 0usize;
+            if t.kind == 8 {
+                // Every 16-token tile in one launch (bitwise identical to the loop below).
+                g4_launch!(
+                    $self,
+                    "g4_matvec_q8_0_multi16_grid",
+                    (grid_x, (n_i32 as u32).div_ceil(16), 1),
+                    &t.bytes,
+                    $x,
+                    $y,
+                    &t.width,
+                    &t.rows,
+                    &n_i32
+                );
+                base = total_n;
+            }
             while base < total_n {
                 let take = (total_n - base).min(16);
                 let take_i32 = take as i32;
@@ -512,6 +530,10 @@ macro_rules! g4_project {
         }
     }};
 }
+
+/// Packed embedding projections of fewer tokens stay on the F32 multi16 kernels
+/// (bitwise-identical single-input vectors; S16 MMQ tiles are latency-bound there).
+const EMBED_MMQ_MIN_TOKENS: i32 = 128;
 
 #[inline]
 fn g4_fast_row_supported(kind: i32, width: i32) -> bool {
@@ -855,7 +877,7 @@ impl Gemma4Cuda {
         };
         // int8-fast: INT8 tensor-core prefill projections (mmq.cu) on sm_80+.
         let use_mmq = options.matmul == CudaMatmul::Int8Fast
-            && (!p.is_embedding || std::env::var_os("PALITO_G4_EMBED_MMQ").is_some())
+            && (!p.is_embedding || std::env::var_os("PALITO_G4_EMBED_NO_MMQ").is_none())
             && major >= 8
             && std::env::var_os("PALITO_G4_NO_MMQ").is_none();
         let mmq_src = if use_mmq {
@@ -921,6 +943,7 @@ impl Gemma4Cuda {
             "g4_softcap",
             "g4_mean_pool",
             "g4_mean_pool_seg",
+            "g4_matvec_q8_0_multi16_grid",
             "g4_q_norm_rope_seg",
             "g4_kv_norm_rope_seg",
             "g4_attend_seg",
@@ -1106,6 +1129,14 @@ impl Gemma4Cuda {
         }
 
         let p = &model.params;
+        let mmq_min_tokens = if p.is_embedding {
+            std::env::var("PALITO_G4_EMBED_MMQ_MIN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(EMBED_MMQ_MIN_TOKENS)
+        } else {
+            2
+        };
         let logits_elems = if p.is_embedding {
             capacity * p.out_dim
         } else {
@@ -1244,6 +1275,7 @@ impl Gemma4Cuda {
             kv_format,
             attend_mma_shared: attend_mma,
             mmq,
+            mmq_min_tokens,
             kv_caps,
             embedding,
             output_norm,

@@ -246,6 +246,51 @@ fn batched_slot_decode_matches_isolated_decode() {
 
 #[test]
 #[ignore = "requires a GPU and PALITO_SLOT_MODEL"]
+fn batched_decode_over_a_shared_prefix_matches_isolated_decode() {
+    // Slots that adopted one cached prefix attend to it once for all rows (cascade).
+    let config = Config { context_tokens: 4096, ..config() };
+    let mut backend = open_slot_backend(&model(), &config, int8_fast_options(4)).unwrap();
+    let shared = "Explain how a compiler turns source code into machine code. ".repeat(40);
+    // Slot 2's own tail spans several suffix chunks of the others' single one.
+    let long_tail = "Now list the stages of an optimizing compiler in order. ".repeat(24);
+    let prompts: Vec<Vec<i32>> = [FRANCE, RAIN, long_tail.as_str(), FRANCE]
+        .iter()
+        .map(|tail| prompt(&*backend, &format!("{shared}{tail}")))
+        .collect();
+    let split = prompt(&*backend, &shared).len() - 4;
+    assert!(split > 400 && prompts.iter().all(|p| p[..split] == prompts[0][..split]));
+    assert!(prompts[2].len() > split + 256);
+    let count = 32;
+    let alone: Vec<Vec<i32>> = prompts[..3]
+        .iter()
+        .map(|p| {
+            let (cold, tokens) = begin_split(&mut *backend, 0, p, split, count);
+            assert_eq!(cold, 0);
+            backend.abandon_slot(0).unwrap();
+            tokens
+        })
+        .collect();
+    // Slot 0 evaluates the shared prefix; slots 1..3 adopt it and add their own tails.
+    let mut sequences: Vec<Sequence> = prompts
+        .iter()
+        .enumerate()
+        .map(|(slot, p)| {
+            let (restored, tokens) = begin_split(&mut *backend, slot, p, split, 1);
+            assert_eq!(restored, if slot == 0 { 0 } else { split });
+            Sequence { slot, prompt: p.len(), tokens }
+        })
+        .collect();
+    advance_batched(&mut *backend, &mut sequences, count);
+    assert_eq!(sequences[0].tokens, sequences[3].tokens);
+    for (sequence, alone) in sequences.iter().zip(&alone) {
+        let agree = sequence.tokens.iter().zip(alone).take_while(|(x, y)| x == y).count();
+        eprintln!("slot {}: {agree}/{count} tokens agree", sequence.slot);
+        assert!(agree >= 16, "slot {} diverged after {agree} tokens", sequence.slot);
+    }
+}
+
+#[test]
+#[ignore = "requires a GPU and PALITO_SLOT_MODEL"]
 fn switching_after_an_interrupted_burst_keeps_the_other_slot() {
     let mut backend = open(2);
     let (a, b) = (prompt(&*backend, FRANCE), prompt(&*backend, RAIN));

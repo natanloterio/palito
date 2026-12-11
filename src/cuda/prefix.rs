@@ -64,6 +64,38 @@ impl PrefixCache {
         }
     }
 
+    /// Length of the leading positions whose K/V this cache and `other` hold
+    /// byte for byte: the same tokens evaluated in the same prompt chunks. It ends at
+    /// a chunk boundary both share (a common chunk start, or the end of both caches
+    /// when every chunk matches).
+    pub(super) fn shared_with(&self, other: &PrefixCache) -> usize {
+        let same_tokens = self
+            .tokens
+            .iter()
+            .zip(&other.tokens)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let same_starts = self
+            .starts
+            .iter()
+            .zip(&other.starts)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let whole = same_starts == self.starts.len()
+            && same_starts == other.starts.len()
+            && same_tokens == self.tokens.len()
+            && same_tokens == other.tokens.len();
+        if whole {
+            return same_tokens;
+        }
+        self.starts[..same_starts]
+            .iter()
+            .rev()
+            .copied()
+            .find(|&start| start <= same_tokens)
+            .unwrap_or(0)
+    }
+
     /// The prompt is evaluated: stop recording (generated tokens are evaluated
     /// one at a time, unlike an uncached prefill, so they are never reused).
     pub(super) fn store(&mut self, prompt: &[i32]) {
@@ -189,6 +221,27 @@ mod tests {
         assert_eq!(cache.cached_tokens(), 4);
         assert_eq!(prefill(&mut cache, &prompt, 4), (0, vec![0, 4, 8]));
         assert_eq!(prefill(&mut cache, &prompt, 4).0, 8);
+    }
+
+    #[test]
+    fn shared_with_ends_at_a_common_chunk_boundary() {
+        let mut a = PrefixCache::default();
+        let mut b = PrefixCache::default();
+        let shared = ids(0..10);
+        let prompt_a = [shared.clone(), ids(50..55)].concat();
+        let prompt_b = [shared.clone(), ids(60..67)].concat();
+        prefill(&mut a, &prompt_a, 4);
+        prefill(&mut b, &prompt_b, 4);
+        // Chunks [0,4) and [4,8) match; [8,12) holds different tokens.
+        assert_eq!(a.shared_with(&b), 8);
+        assert_eq!(b.shared_with(&a), 8);
+        let mut c = PrefixCache::default();
+        prefill(&mut c, &prompt_a, 4);
+        assert_eq!(a.shared_with(&c), prompt_a.len(), "identical caches share everything");
+        let mut d = PrefixCache::default();
+        prefill(&mut d, &prompt_a, 5);
+        assert_eq!(a.shared_with(&d), 0, "same tokens in other chunks are not the same bytes");
+        assert_eq!(a.shared_with(&PrefixCache::default()), 0);
     }
 
     #[test]

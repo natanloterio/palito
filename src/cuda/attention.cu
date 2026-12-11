@@ -3616,6 +3616,53 @@ attention_combine_rows_slots(const float *partial, float *output, int heads, int
                                        positions[r] + 1);
 }
 
+// Combine for attention_slots_prefix_f16 + attention_slots_suffix_f16: grid = (heads,
+// rows). Row r's partials are prefix_chunks chunks over keys [0, prefix_len), then
+// suffix_chunks chunks over [prefix_len, positions[r] + 1); only the chunks that
+// received keys are read.
+extern "C" __global__ void __launch_bounds__(1024)
+attention_combine_rows_slots_cascade(const float *partial, float *output, int heads,
+                                     int prefix_chunks, int suffix_chunks, int prefix_len,
+                                     const int *positions) {
+    __shared__ float weights[64];
+    __shared__ float denominator;
+    const int dim = ATTENTION_KV_DIM, r = blockIdx.y, stride = prefix_chunks + suffix_chunks;
+    const int suffix = positions[r] + 1 - prefix_len;
+    const int prefix_active = (prefix_len + attention_row_chunk(prefix_len, prefix_chunks) - 1) /
+                              attention_row_chunk(prefix_len, prefix_chunks);
+    const int suffix_active = (suffix + attention_row_chunk(suffix, suffix_chunks) - 1) /
+                              attention_row_chunk(suffix, suffix_chunks);
+    const int active = prefix_active + suffix_active;
+    const float *base = partial + ((u64)r * heads + blockIdx.x) * stride * (dim + 2);
+    auto chunk_at = [&](int j) -> u64 {
+        return (u64)(j < prefix_active ? j : prefix_chunks + (j - prefix_active)) * (dim + 2);
+    };
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    if (warp == 0) {
+        float maximum = -__int_as_float(0x7f800000);
+        for (int j = lane; j < active; j += 32) maximum = fmaxf(maximum, base[chunk_at(j) + dim]);
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset /= 2)
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, offset));
+        float total = 0.0f;
+        for (int j = lane; j < active; j += 32) {
+            const float *stats = base + chunk_at(j) + dim;
+            float weight = expf(stats[0] - maximum);
+            weights[j] = weight;
+            total += weight * stats[1];
+        }
+        total = warp_sum(total);
+        if (lane == 0) denominator = total;
+    }
+    __syncthreads();
+    if (threadIdx.x < dim) {
+        float value = 0.0f;
+        for (int j = 0; j < active; j++)
+            value = fmaf(weights[j], base[chunk_at(j) + threadIdx.x], value);
+        output[((u64)r * heads + blockIdx.x) * dim + threadIdx.x] = value / denominator;
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(1024)
 attention_combine_rows_decode(const float *partial, float *output, int dim, int chunks,
                               const int *control) {

@@ -1856,6 +1856,12 @@ impl CudaBackend {
                             ("cache_kv_slots", "cache_kv_slots_f16"),
                             ("attention_decode_mma_slots", "attention_decode_mma_slots_f16"),
                             ("attention_combine_rows_slots", "attention_combine_rows_slots"),
+                            ("attention_slots_prefix", "attention_slots_prefix_f16"),
+                            ("attention_slots_suffix", "attention_slots_suffix_f16"),
+                            (
+                                "attention_combine_rows_slots_cascade",
+                                "attention_combine_rows_slots_cascade",
+                            ),
                             (
                                 "attention_combine_rows_o_prep_decode",
                                 "attention_combine_rows_o_prep_decode",

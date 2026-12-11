@@ -18,6 +18,13 @@ pub(super) const MAX_ROWS: usize = 16;
 const CHUNK_KEYS: usize = 128;
 const MAX_CHUNKS: usize = 32;
 
+/// Shortest shared prefix attended once for all rows (cascade attention).
+const MIN_SHARED_PREFIX: usize = 256;
+/// Keys per shared-prefix chunk, and the most such chunks: one block per chunk
+/// and KV head serves every row, so smaller chunks keep the SMs busy.
+const PREFIX_CHUNK_KEYS: usize = 64;
+const MAX_PREFIX_CHUNKS: usize = 24;
+
 /// Device state of one multi-slot pass.
 pub(super) struct SlotBatch {
     /// Position of each row's token.
@@ -25,9 +32,14 @@ pub(super) struct SlotBatch {
     /// Per layer, per row: the base address of the row's slot cache.
     pub keys: CudaSlice<u64>,
     pub values: CudaSlice<u64>,
-    /// attention_decode_mma partials: rows x heads x chunks x (dim + 2).
+    /// attention_decode_mma partials: rows x heads x chunks x (dim + 2); with a
+    /// shared prefix, rows x heads x (prefix_chunks + chunks) x (dim + 2).
     pub partials: CudaSlice<f32>,
     pub chunks: i32,
+    /// Leading positions whose K/V every row's slot holds byte for byte (0: none).
+    /// Row 0's cache serves them for all rows; `chunks` then covers the rest.
+    pub prefix_len: i32,
+    pub prefix_chunks: i32,
 }
 
 impl CudaBackend {
@@ -55,6 +67,43 @@ impl CudaBackend {
                 .all(|name| self.functions.contains_key(name))
             && std::env::var_os("PALITO_NO_SLOT_BATCH").is_none();
         if supported { MAX_ROWS.min(self.parked.len()) } else { 0 }
+    }
+
+    /// Leading positions whose K/V every slot in `rows` holds byte for byte, when
+    /// long enough to attend once for all rows; else 0.
+    fn shared_slot_prefix(&self, rows: &[SlotToken]) -> usize {
+        let cascade = [
+            "attention_slots_prefix",
+            "attention_slots_suffix",
+            "attention_combine_rows_slots_cascade",
+        ]
+        .iter()
+        .all(|name| self.functions.contains_key(name))
+            && std::env::var_os("PALITO_NO_SLOT_CASCADE").is_none();
+        if !cascade {
+            return 0;
+        }
+        let cache = |slot: usize| {
+            if slot == self.active_slot {
+                self.prefix.as_ref()
+            } else {
+                self.parked
+                    .get(slot)
+                    .and_then(Option::as_ref)
+                    .and_then(|parked| parked.prefix.as_ref())
+            }
+        };
+        let Some(first) = cache(rows[0].slot) else {
+            return 0;
+        };
+        let mut shared = rows.iter().map(|row| row.position as usize).min().unwrap_or(0);
+        for row in &rows[1..] {
+            let Some(other) = cache(row.slot) else {
+                return 0;
+            };
+            shared = shared.min(first.shared_with(other));
+        }
+        if shared >= MIN_SHARED_PREFIX { shared } else { 0 }
     }
 
     /// Evaluates each row's token on its slot and returns each slot's greedy next
@@ -167,7 +216,15 @@ impl CudaBackend {
         let layers = self.keys.len();
         let s = &self.weights.spec;
         let longest = rows.iter().map(|r| r.position as usize + 1).max().unwrap_or(1);
-        let chunks = longest.div_ceil(CHUNK_KEYS).clamp(1, MAX_CHUNKS);
+        let prefix_len = self.shared_slot_prefix(rows);
+        let prefix_chunks = if prefix_len > 0 {
+            prefix_len.div_ceil(PREFIX_CHUNK_KEYS).clamp(1, MAX_PREFIX_CHUNKS)
+        } else {
+            0
+        };
+        let chunks = (longest - prefix_len)
+            .div_ceil(CHUNK_KEYS)
+            .clamp(1, MAX_CHUNKS - prefix_chunks);
         if self.slot_batch.is_none() {
             let partials = MAX_ROWS * s.heads * MAX_CHUNKS * (s.dim + 2);
             self.slot_batch = Some(SlotBatch {
@@ -176,6 +233,8 @@ impl CudaBackend {
                 values: self.stream.alloc_zeros(layers * MAX_ROWS).map_err(failure)?,
                 partials: self.stream.alloc_zeros(partials).map_err(failure)?,
                 chunks: 1,
+                prefix_len: 0,
+                prefix_chunks: 0,
             });
         }
         let mut keys = vec![0u64; layers * n];
@@ -197,6 +256,8 @@ impl CudaBackend {
         let positions: Vec<i32> = rows.iter().map(|r| r.position as i32).collect();
         let batch = self.slot_batch.as_mut().unwrap();
         batch.chunks = chunks as i32;
+        batch.prefix_len = prefix_len as i32;
+        batch.prefix_chunks = prefix_chunks as i32;
         self.stream
             .memcpy_htod(&positions, &mut batch.positions.slice_mut(..n))
             .map_err(failure)?;

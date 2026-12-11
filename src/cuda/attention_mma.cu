@@ -712,7 +712,8 @@ attention_prefill_mma_fast_mha96_f16(const float *q, const kv_f16 *keys, const k
 // attention_combine_rows.
 __device__ __forceinline__ void attention_decode_mma_impl(
     const float *q, const kv_f16 *keys, const kv_f16 *values, float *partial, int heads,
-    int kv_heads, int count, const int *selected_pages = nullptr, int budget_tokens = 0) {
+    int kv_heads, int count, const int *selected_pages = nullptr, int budget_tokens = 0,
+    int first = 0, int chunk_stride = -1, int chunk_offset = 0) {
 #if __CUDA_ARCH__ >= 800
     constexpr int B = ATTENTION_ROW_BATCH;
     __shared__ __align__(16) unsigned short ks[2][B * FA_K_STRIDE];
@@ -722,8 +723,11 @@ __device__ __forceinline__ void attention_decode_mma_impl(
     int eff_count = (selected_pages != nullptr)
         ? quest_effective_count(count, budget_tokens)
         : count;
-    int chunks = gridDim.y, index = blockIdx.y, chunk = attention_row_chunk(eff_count, chunks);
-    int begin = index * chunk, end = min(eff_count, begin + chunk);
+    // Keys [first, eff_count) split over the chunks (first is 0 unless a shared prefix
+    // is attended separately; it is never combined with selected_pages).
+    int chunks = gridDim.y, index = blockIdx.y;
+    int chunk = attention_row_chunk(eff_count - first, chunks);
+    int begin = first + index * chunk, end = min(eff_count, begin + chunk);
     if (begin >= end) return;
     const int *head_pages = (selected_pages != nullptr)
         ? (selected_pages + (u64)kv_head * (budget_tokens >> 6))
@@ -835,7 +839,8 @@ __device__ __forceinline__ void attention_decode_mma_impl(
     total += __shfl_xor_sync(0xffffffff, total, 1);
     total += __shfl_xor_sync(0xffffffff, total, 2);
     if (!row) return;
-    float *out = partial + ((u64)(kv_head * group + g) * chunks + index) * (FA_DIM + 2);
+    int out_stride = chunk_stride < 0 ? chunks : chunk_stride;
+    float *out = partial + ((u64)(kv_head * group + g) * out_stride + chunk_offset + index) * (FA_DIM + 2);
     // dim + 2 is even: partial rows are 8-byte aligned.
     #pragma unroll
     for (int j = 0; j < FA_DIM / 8; j++)
@@ -900,7 +905,7 @@ attention_decode_mma_sparse_decode_f16(const float *q, const kv_f16 *keys, const
 __device__ __forceinline__ void attention_tree_prefix_mma_f16_impl(
     const float *q, const kv_f16 *keys, const kv_f16 *values, float *partial, int heads,
     int kv_heads, int tree_len, int prefix_len, const int *selected_pages = nullptr,
-    int budget_tokens = 0) {
+    int budget_tokens = 0, int chunk_stride = -1) {
 #if __CUDA_ARCH__ >= 800
     if (prefix_len <= 0) return;
     constexpr int WARPS = 4, THREADS = 32 * WARPS, B = ATTENTION_ROW_BATCH;
@@ -916,6 +921,7 @@ __device__ __forceinline__ void attention_tree_prefix_mma_f16_impl(
     int chunks = gridDim.y, index = blockIdx.y, chunk = attention_row_chunk(eff_prefix, chunks);
     int begin = index * chunk, end = min(eff_prefix, begin + chunk);
     if (begin >= end) return;
+    int out_stride = chunk_stride < 0 ? chunks : chunk_stride;
     const int *head_pages = (selected_pages != nullptr)
         ? (selected_pages + (u64)kv_head * (budget_tokens >> 6))
         : nullptr;
@@ -1059,7 +1065,7 @@ __device__ __forceinline__ void attention_tree_prefix_mma_f16_impl(
     }
     if (valid0) {
         int tok0 = r0 / group, head0 = kv_head * group + (r0 % group);
-        float *out0 = partial + (((u64)tok0 * heads + head0) * chunks + index) * (FA_DIM + 2);
+        float *out0 = partial + (((u64)tok0 * heads + head0) * out_stride + index) * (FA_DIM + 2);
         #pragma unroll
         for (int j = 0; j < FA_DIM / 8; j++)
             *(float2 *)(out0 + 8 * j + 2 * t) = make_float2(o[j][0], o[j][1]);
@@ -1070,7 +1076,7 @@ __device__ __forceinline__ void attention_tree_prefix_mma_f16_impl(
     }
     if (valid1) {
         int tok1 = r1 / group, head1 = kv_head * group + (r1 % group);
-        float *out1 = partial + (((u64)tok1 * heads + head1) * chunks + index) * (FA_DIM + 2);
+        float *out1 = partial + (((u64)tok1 * heads + head1) * out_stride + index) * (FA_DIM + 2);
         #pragma unroll
         for (int j = 0; j < FA_DIM / 8; j++)
             *(float2 *)(out1 + 8 * j + 2 * t) = make_float2(o[j][2], o[j][3]);
@@ -1115,6 +1121,35 @@ attention_tree_prefix_mma_sparse_graph_f16(const float *q, const kv_f16 *keys,
                                            int budget_tokens) {
     attention_tree_prefix_mma_f16_impl(q, keys, values, partial, heads, kv_heads, tree_len,
                                        control[1], selected_pages, budget_tokens);
+}
+
+// Multi-slot decode over a shared prompt prefix (cascade): keys [0, prefix_len) are
+// the same tokens with the same bytes in every row's cache, so row 0's copy serves
+// all rows at once. Partials: rows x heads x (prefix_chunks + suffix_chunks) x
+// (dim + 2), the prefix chunks first; attention_combine_rows_slots_cascade merges them.
+//
+// Prefix: grid = (kv_heads, prefix_chunks, ceil(rows * group / 64)), block = 128.
+extern "C" __global__ void __launch_bounds__(128)
+attention_slots_prefix_f16(const float *q, const unsigned long long *keys,
+                           const unsigned long long *values, float *partial, int heads,
+                           int kv_heads, int rows, int prefix_len, int chunk_stride) {
+    attention_tree_prefix_mma_f16_impl(q, (const kv_f16 *)keys[0], (const kv_f16 *)values[0],
+                                       partial, heads, kv_heads, rows, prefix_len, nullptr, 0,
+                                       chunk_stride);
+}
+
+// Suffix: grid = (kv_heads, suffix_chunks, rows), block = 32. Row r attends to its own
+// keys [prefix_len, positions[r] + 1), writing chunks after the prefix_chunks ones.
+extern "C" __global__ void __launch_bounds__(32)
+attention_slots_suffix_f16(const float *q, const unsigned long long *keys,
+                           const unsigned long long *values, float *partial, int heads,
+                           int kv_heads, const int *positions, int prefix_len,
+                           int prefix_chunks) {
+    const int r = blockIdx.z, stride = prefix_chunks + gridDim.y;
+    attention_decode_mma_impl(q + (u64)r * heads * FA_DIM, (const kv_f16 *)keys[r],
+                              (const kv_f16 *)values[r],
+                              partial + (u64)r * heads * stride * (FA_DIM + 2), heads, kv_heads,
+                              positions[r] + 1, nullptr, 0, prefix_len, stride, prefix_chunks);
 }
 #endif
 

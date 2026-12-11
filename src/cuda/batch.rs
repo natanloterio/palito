@@ -1045,7 +1045,61 @@ impl CudaBackend {
                 && kv_heads > 0
                 && heads % kv_heads == 0
                 && (1..=8).contains(&(heads / kv_heads));
-            if let Some(b) = slot_batch.as_ref() {
+            if let Some(b) = slot_batch.as_ref().filter(|b| b.prefix_len > 0) {
+                // Cascade: the shared prefix once for all rows (row 0's cache), then
+                // each row's own suffix, merged per row.
+                let rows = n as usize;
+                let (key_table, value_table) = (
+                    b.keys.slice(index * rows..(index + 1) * rows),
+                    b.values.slice(index * rows..(index + 1) * rows),
+                );
+                let group = (heads / kv_heads) as u32;
+                let stride = b.prefix_chunks + b.chunks;
+                launch!(
+                    self,
+                    "attention_slots_prefix",
+                    (
+                        kv_heads as u32,
+                        b.prefix_chunks as u32,
+                        (n as u32 * group).div_ceil(64)
+                    ); 128,
+                    &self.work.q,
+                    &key_table,
+                    &value_table,
+                    &b.partials,
+                    &heads,
+                    &kv_heads,
+                    &n,
+                    &b.prefix_len,
+                    &stride
+                );
+                launch!(
+                    self,
+                    "attention_slots_suffix",
+                    (kv_heads as u32, b.chunks as u32, n as u32); 32,
+                    &self.work.q,
+                    &key_table,
+                    &value_table,
+                    &b.partials,
+                    &heads,
+                    &kv_heads,
+                    &b.positions,
+                    &b.prefix_len,
+                    &b.prefix_chunks
+                );
+                launch!(
+                    self,
+                    "attention_combine_rows_slots_cascade",
+                    (heads as u32, n as u32, 1); (dim as u32).max(32),
+                    &b.partials,
+                    &mut self.work.attended,
+                    &heads,
+                    &b.prefix_chunks,
+                    &b.chunks,
+                    &b.prefix_len,
+                    &b.positions
+                );
+            } else if let Some(b) = slot_batch.as_ref() {
                 let rows = n as usize;
                 let chunks = b.chunks;
                 let (key_table, value_table) = (

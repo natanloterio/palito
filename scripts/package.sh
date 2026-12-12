@@ -73,6 +73,7 @@ cp "$release/$lib" "$dist/lib/$lib"
 cp include/palito.h "$dist/include/palito.h"
 cp -R examples/c "$dist/examples/"
 cp LICENSE "$dist/LICENSE"
+cp COMMERCIAL-LICENSE.md "$dist/COMMERCIAL-LICENSE.md"
 # Binding sources only: no dependencies, build output or caches.
 tar -cf - --exclude node_modules --exclude package-lock.json --exclude target --exclude bin \
     --exclude obj --exclude __pycache__ --exclude '*.sln' bindings | tar -C "$dist" -xf -

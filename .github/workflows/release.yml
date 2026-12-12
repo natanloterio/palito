@@ -178,7 +178,7 @@ jobs:
       - name: npm with trusted publishing
         run: npm install -g npm@11.6.2
       - name: Include the license
-        run: cp ../../LICENSE .
+        run: cp ../../LICENSE ../../COMMERCIAL-LICENSE.md .
       - name: npm publish
         run: |
           if [ "$PUBLISH" = true ]; then

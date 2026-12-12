@@ -2389,17 +2389,6 @@ impl CudaBackend {
     ) -> Result<()> {
         let s = &self.weights.spec;
         let w = s.width as i32;
-        let qw = (s.heads * s.dim) as i32;
-        let kw = (s.kv_heads * s.dim) as i32;
-        let dim = s.dim as i32;
-        let pos = position as i32;
-        let neox = i32::from(s.neox);
-        let heads = s.heads as i32;
-        let kv_heads = s.kv_heads as i32;
-        let context = s.info.context_tokens as i32;
-        let used = s.used as i32;
-        let experts = s.experts as i32;
-        let count = pos + 1;
         let vector = |n: i32| ((n as u32).div_ceil(256), 1, 1);
         let t = &self.weights.embedding;
         launch_position!(
@@ -2412,8 +2401,45 @@ impl CudaBackend {
             &token,
             []
         );
+        self.step_from_x(position, output_logits, device_state, true)
+    }
+
+    fn step_embedding(
+        &mut self,
+        embedding: &[f32],
+        position: usize,
+        output_logits: bool,
+    ) -> Result<()> {
+        let w = self.weights.spec.width;
+        self.stream
+            .memcpy_htod(embedding, &mut self.work.x.slice_mut(0..w))
+            .map_err(failure)?;
+        self.step_from_x(position, output_logits, false, false)
+    }
+
+    fn step_from_x(
+        &mut self,
+        position: usize,
+        output_logits: bool,
+        device_state: bool,
+        apply_token_scale: bool,
+    ) -> Result<()> {
+        let s = &self.weights.spec;
+        let w = s.width as i32;
+        let qw = (s.heads * s.dim) as i32;
+        let kw = (s.kv_heads * s.dim) as i32;
+        let dim = s.dim as i32;
+        let pos = position as i32;
+        let neox = i32::from(s.neox);
+        let heads = s.heads as i32;
+        let kv_heads = s.kv_heads as i32;
+        let context = s.info.context_tokens as i32;
+        let used = s.used as i32;
+        let experts = s.experts as i32;
+        let count = pos + 1;
+        let vector = |n: i32| ((n as u32).div_ceil(256), 1, 1);
         let embedding_norm = self.weights.embedding_norm.as_ref();
-        if let Some([weight, bias]) = embedding_norm {
+        if apply_token_scale && let Some([weight, bias]) = embedding_norm {
             transformer_norm!(
                 self,
                 &self.work.x,
@@ -2426,7 +2452,7 @@ impl CudaBackend {
             std::mem::swap(&mut self.work.x, &mut self.work.normalized);
         }
         let position_embedding = self.weights.position_embedding.as_ref();
-        if let Some(t) = position_embedding {
+        if apply_token_scale && let Some(t) = position_embedding {
             launch!(
                 self,
                 "add_position_embedding",
@@ -2439,7 +2465,7 @@ impl CudaBackend {
             );
         }
         let gemma = self.weights.gemma.as_ref();
-        if gemma.is_some() {
+        if apply_token_scale && gemma.is_some() {
             let scale = (w as f32).sqrt();
             launch!(
                 self,
@@ -2449,7 +2475,7 @@ impl CudaBackend {
                 &w,
                 &scale
             );
-        } else if s.embedding_scale != 1.0 {
+        } else if apply_token_scale && s.embedding_scale != 1.0 {
             launch!(
                 self,
                 "gemma_embedding_scale",
@@ -4580,6 +4606,19 @@ impl Backend for CudaBackend {
     fn evaluate_for_sampling(&mut self, tokens: &[i32], position: u32) -> Result<()> {
         self.evaluate_inner(tokens, position, self.decode.is_none())
     }
+    fn embedding_dim(&self) -> Option<usize> {
+        Some(self.weights.spec.width)
+    }
+    fn evaluate_embeddings(&mut self, embeddings: &[f32], position: u32) -> Result<()> {
+        self.evaluate_embeddings_inner(embeddings, position, true)
+    }
+    fn evaluate_embeddings_for_sampling(
+        &mut self,
+        embeddings: &[f32],
+        position: u32,
+    ) -> Result<()> {
+        self.evaluate_embeddings_inner(embeddings, position, self.decode.is_none())
+    }
     fn sample_tokens(&mut self, maximum: usize, mode: crate::GenerationMode) -> Result<Vec<i32>> {
         self.sample_decode_tokens(maximum, mode, &mut |_| Ok(()))
     }
@@ -5444,6 +5483,47 @@ impl CudaBackend {
         if let Some(prefix) = &mut self.prefix {
             prefix.evaluated(tokens, position as usize);
         }
+        Ok(())
+    }
+
+    fn evaluate_embeddings_inner(
+        &mut self,
+        embeddings: &[f32],
+        position: u32,
+        host_logits: bool,
+    ) -> Result<()> {
+        let width = self.weights.spec.width;
+        if embeddings.is_empty() || !embeddings.len().is_multiple_of(width) {
+            return Err(invalid(
+                "embeddings length must be a positive multiple of hidden width",
+            ));
+        }
+        let count = embeddings.len() / width;
+        self.state
+            .begin_embeddings(count, position, &self.weights.spec.info)?;
+        self.quest_built_pages = self.quest_built_pages.min((position as usize) / 64);
+        self.ensure_quest_bounds(position as usize)?;
+        if let Some(prefix) = &mut self.prefix {
+            prefix.overwrite(position as usize);
+        }
+        if let Some(decode) = &mut self.decode {
+            decode.sampled = None;
+        }
+        for i in 0..count {
+            let row = &embeddings[i * width..(i + 1) * width];
+            let output_logits = i + 1 == count;
+            self.step_embedding(row, position as usize + i, output_logits)?;
+            self.ensure_quest_bounds(position as usize + i + 1)?;
+        }
+        if host_logits {
+            self.finish_evaluation()?;
+        } else {
+            self.prepare_decode(0, position as usize + count - 1, 0)?;
+            self.device_sample()?;
+            let sampled = self.read_decode_tokens(1)?[0];
+            self.decode.as_mut().unwrap().sampled = Some(sampled);
+        }
+        self.state.finish(count);
         Ok(())
     }
 }

@@ -1049,16 +1049,9 @@ impl Qwen4ExpCuda {
 
     fn forward_chunk(&mut self, tokens: &[i32], start_pos: usize) -> Result<()> {
         let count = tokens.len();
-        let count_i32 = count as i32;
         let w = self.params.width;
         let w_i32 = w as i32;
-        let hc = self.params.hc;
-        let hc_i32 = hc as i32;
-        let hc_dim = self.params.hc_dim();
-        let hc_dim_i32 = hc_dim as i32;
-        let eps = self.params.epsilon;
         let slot_idx = self.active_slot;
-        let fast = self.matmul.f32_tiled();
 
         self.slots[slot_idx].tok_history.truncate(start_pos);
         self.slots[slot_idx].tok_history.extend_from_slice(tokens);
@@ -1110,6 +1103,41 @@ impl Qwen4ExpCuda {
             &mut self.work.emb,
             &w_i32
         );
+
+        self.forward_chunk_from_emb(count, start_pos)
+    }
+
+    fn forward_chunk_embeddings(&mut self, embeddings: &[f32], start_pos: usize) -> Result<()> {
+        let w = self.params.width;
+        let count = embeddings.len() / w;
+        let slot_idx = self.active_slot;
+        self.slots[slot_idx].tok_history.truncate(start_pos);
+        self.slots[slot_idx]
+            .tok_history
+            .resize(start_pos + count, 0);
+        if let Some(ps) = &self.params.ple {
+            let emb_elems = count * ps.emb_dim();
+            self.stream
+                .memset_zeros(&mut self.work.ple_emb.slice_mut(0..emb_elems))
+                .map_err(failure)?;
+        }
+        self.stream
+            .memcpy_htod(embeddings, &mut self.work.emb.slice_mut(0..count * w))
+            .map_err(failure)?;
+        self.forward_chunk_from_emb(count, start_pos)
+    }
+
+    fn forward_chunk_from_emb(&mut self, count: usize, start_pos: usize) -> Result<()> {
+        let count_i32 = count as i32;
+        let w = self.params.width;
+        let w_i32 = w as i32;
+        let hc = self.params.hc;
+        let hc_i32 = hc as i32;
+        let hc_dim = self.params.hc_dim();
+        let hc_dim_i32 = hc_dim as i32;
+        let eps = self.params.epsilon;
+        let slot_idx = self.active_slot;
+        let fast = self.matmul.f32_tiled();
 
         w4_launch!(
             self,
@@ -2126,6 +2154,48 @@ impl Qwen4ExpCuda {
             last_count = take;
         }
 
+        self.finish_eval_logits(last_count, tokens.len(), position, copy_logits)
+    }
+
+    fn run_eval_embeddings(
+        &mut self,
+        embeddings: &[f32],
+        position: u32,
+        copy_logits: bool,
+    ) -> Result<()> {
+        let w = self.params.width;
+        if embeddings.is_empty() || !embeddings.len().is_multiple_of(w) {
+            return Err(Error::Invalid(
+                "qwen4exp embedding input length must be a positive multiple of hidden width".into(),
+            ));
+        }
+        let total = embeddings.len() / w;
+        let slot_idx = self.active_slot;
+        self.slots[slot_idx]
+            .state
+            .begin_embeddings(total, position, &self.info)?;
+        self.slots[slot_idx].sampled_token = None;
+
+        let mut offset = 0usize;
+        let mut last_count = 0usize;
+        while offset < total {
+            let take = (total - offset).min(self.capacity);
+            let slice = &embeddings[offset * w..(offset + take) * w];
+            self.forward_chunk_embeddings(slice, position as usize + offset)?;
+            offset += take;
+            last_count = take;
+        }
+        self.finish_eval_logits(last_count, total, position, copy_logits)
+    }
+
+    fn finish_eval_logits(
+        &mut self,
+        last_count: usize,
+        total: usize,
+        position: u32,
+        copy_logits: bool,
+    ) -> Result<()> {
+        let slot_idx = self.active_slot;
         self.eval_final_hc_head(last_count)?;
 
         let vocab_i32 = self.params.vocab as i32;
@@ -2175,10 +2245,10 @@ impl Qwen4ExpCuda {
             self.slots[slot_idx].sampled_token = Some(tok);
         }
 
-        let new_pos = position as usize + tokens.len();
+        let new_pos = position as usize + total;
         self.memory.kv_live_bytes =
             (self.num_qsa_layers * 2 * new_pos * self.params.kv_width() * 4) as u64;
-        self.slots[slot_idx].state.finish(tokens.len());
+        self.slots[slot_idx].state.finish(total);
         Ok(())
     }
 }
@@ -2224,6 +2294,22 @@ impl Backend for Qwen4ExpCuda {
 
     fn evaluate_for_sampling(&mut self, tokens: &[i32], position: u32) -> Result<()> {
         self.run_eval(tokens, position, false)
+    }
+
+    fn embedding_dim(&self) -> Option<usize> {
+        Some(self.params.width)
+    }
+
+    fn evaluate_embeddings(&mut self, embeddings: &[f32], position: u32) -> Result<()> {
+        self.run_eval_embeddings(embeddings, position, true)
+    }
+
+    fn evaluate_embeddings_for_sampling(
+        &mut self,
+        embeddings: &[f32],
+        position: u32,
+    ) -> Result<()> {
+        self.run_eval_embeddings(embeddings, position, false)
     }
 
     fn sample_greedy(&mut self) -> Result<i32> {

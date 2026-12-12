@@ -14,6 +14,7 @@ use palito::{
     engine::FinishReason,
     grammar::JsonSchema,
     tools::{ToolMode, ToolSpec},
+    vision::{ImageInput, image_placeholder},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -77,16 +78,22 @@ impl ChatMessage {
                 .is_some_and(|calls| calls.as_array().is_none_or(|calls| !calls.is_empty()))
     }
 
-    fn to_message(&self, string_arguments: bool) -> Result<Message, String> {
+    fn to_message(
+        &self,
+        string_arguments: bool,
+        next_image: &mut usize,
+    ) -> Result<Message, String> {
         let tool_calls = match &self.tool_calls {
             None | Some(Value::Null) => None,
             Some(calls) => Some(history_calls(calls, string_arguments)?),
         };
+        let (text, images) = content_parts(self.content.as_ref(), next_image)?;
         Ok(Message {
             tool_calls,
             tool_call_id: self.tool_call_id.clone(),
             reasoning_content: self.reasoning_content.clone(),
-            ..Message::new(&self.role, content_text(self.content.as_ref())?)
+            images,
+            ..Message::new(&self.role, text)
         })
     }
 }
@@ -144,9 +151,10 @@ impl ChatRequest {
         if self.messages.is_empty() {
             return Err("messages must not be empty".into());
         }
+        let mut next_image = 0usize;
         self.messages
             .iter()
-            .map(|message| message.to_message(string_arguments))
+            .map(|message| message.to_message(string_arguments, &mut next_image))
             .collect()
     }
 
@@ -287,22 +295,54 @@ fn stop_sequences(stop: Option<&Value>) -> Result<Vec<String>, String> {
     Ok(stops)
 }
 
-/// Message content: a string, or text parts `[{"type": "text", "text": ...}]`.
-fn content_text(content: Option<&Value>) -> Result<String, String> {
+/// Message content: a string, or multimodal parts `[{"type": "text", ...}, {"type": "image_url", ...}]`.
+fn content_parts(
+    content: Option<&Value>,
+    next_image: &mut usize,
+) -> Result<(String, Vec<ImageInput>), String> {
     match content {
-        None | Some(Value::Null) => Ok(String::new()),
-        Some(Value::String(text)) => Ok(text.clone()),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .map(|part| match (part.get("type"), part.get("text")) {
-                (Some(Value::String(kind)), Some(Value::String(text))) if kind == "text" => {
-                    Ok(text.as_str())
+        None | Some(Value::Null) => Ok((String::new(), Vec::new())),
+        Some(Value::String(text)) => Ok((text.clone(), Vec::new())),
+        Some(Value::Array(parts)) => {
+            let mut text = String::new();
+            let mut images = Vec::new();
+            for part in parts {
+                let kind = part
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .ok_or("content part must have a string \"type\"")?;
+                match kind {
+                    "text" => {
+                        let s = part
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .ok_or("text content part needs a string \"text\"")?;
+                        text.push_str(s);
+                    }
+                    "image_url" => {
+                        let url = match part.get("image_url") {
+                            Some(Value::String(url)) => url.as_str(),
+                            Some(Value::Object(obj)) => obj
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .ok_or("image_url object needs a string \"url\"")?,
+                            _ => return Err("image_url part needs an \"image_url\" object or URL string".into()),
+                        };
+                        let img = ImageInput::from_url(url).map_err(|e| e.to_string())?;
+                        text.push_str(&image_placeholder(*next_image));
+                        *next_image += 1;
+                        images.push(img);
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported content part type {other:?} (supported: text, image_url)"
+                        ));
+                    }
                 }
-                _ => Err("only text content parts are supported".to_owned()),
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map(|texts| texts.concat()),
-        Some(_) => Err("message content must be a string or text parts".into()),
+            }
+            Ok((text, images))
+        }
+        Some(_) => Err("message content must be a string or content parts".into()),
     }
 }
 

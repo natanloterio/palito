@@ -728,10 +728,9 @@ impl Gemma4 {
         }
     }
 
-    fn compute_ple_inputs(&self, tokens: &[i32], x: &[f32]) -> Option<Vec<f32>> {
+    fn compute_ple_inputs(&self, tokens: Option<&[i32]>, count: usize, x: &[f32]) -> Option<Vec<f32>> {
         let ple = self.ple.as_ref()?;
         let p = &self.params;
-        let count = tokens.len();
         let ple_row = p.layers * p.d_ple;
         let mut proj = vec![0.0f32; count * ple_row];
         ple.model_proj.multiply_direct(x, count, &mut proj);
@@ -748,7 +747,7 @@ impl Gemma4 {
                 norm(src, &ple.proj_norm, p.epsilon, dst);
             });
 
-        if let Some(tok_embd) = &ple.tok_embd {
+        if let (Some(tok_embd), Some(tokens)) = (&ple.tok_embd, tokens) {
             let emb_scale = (p.d_ple as f32).sqrt();
             let combine_scale = std::f32::consts::FRAC_1_SQRT_2;
             let mut row_buf = vec![0.0f32; ple_row];
@@ -777,15 +776,44 @@ impl Gemma4 {
         }
         let mut last_hidden = vec![0.0f32; self.params.width];
         self.forward_causal_hidden(tokens, start_pos, &mut last_hidden)?;
+        self.project_logits(&last_hidden, logits);
+        Ok(())
+    }
+
+    /// Evaluates pre-computed embeddings (`embeddings.len() == count * width`) starting at `start_pos`.
+    pub(crate) fn evaluate_embeddings(
+        &mut self,
+        embeddings: &[f32],
+        start_pos: usize,
+        logits: &mut [f32],
+    ) -> Result<()> {
+        if self.params.is_embedding {
+            return Err(Error::Invalid(
+                "gemma-embedding2 is an embedding model; use embed() or POST /v1/embeddings".into(),
+            ));
+        }
+        let w = self.params.width;
+        if embeddings.is_empty() || !embeddings.len().is_multiple_of(w) {
+            return Err(Error::Invalid(
+                "gemma4 embedding input length must be a positive multiple of hidden width".into(),
+            ));
+        }
+        let count = embeddings.len() / w;
+        let mut last_hidden = vec![0.0f32; w];
+        self.forward_causal_from_x(embeddings.to_vec(), None, count, start_pos, &mut last_hidden)?;
+        self.project_logits(&last_hidden, logits);
+        Ok(())
+    }
+
+    fn project_logits(&self, last_hidden: &[f32], logits: &mut [f32]) {
         let out_proj = self.output.as_ref().unwrap_or(&self.embedding);
-        out_proj.multiply_direct(&last_hidden, 1, logits);
+        out_proj.multiply_direct(last_hidden, 1, logits);
         if self.params.final_softcap > 0.0 {
             let cap = self.params.final_softcap;
             for l in logits.iter_mut() {
                 *l = cap * (*l / cap).tanh();
             }
         }
-        Ok(())
     }
 
     pub(crate) fn evaluate_hidden_last(
@@ -814,8 +842,19 @@ impl Gemma4 {
                 *v *= embed_scale;
             }
         }
+        self.forward_causal_from_x(x, Some(tokens), count, start_pos, last_hidden)
+    }
 
-        let ple_inputs = self.compute_ple_inputs(tokens, &x);
+    fn forward_causal_from_x(
+        &mut self,
+        mut x: Vec<f32>,
+        tokens: Option<&[i32]>,
+        count: usize,
+        start_pos: usize,
+        last_hidden: &mut [f32],
+    ) -> Result<()> {
+        let w = self.params.width;
+        let ple_inputs = self.compute_ple_inputs(tokens, count, &x);
         let mut normed = vec![0.0f32; count * w];
         let mut attn_proj = vec![0.0f32; count * w];
         let mut attn_post = vec![0.0f32; count * w];
@@ -980,7 +1019,7 @@ impl Gemma4 {
             }
         }
 
-        let ple_inputs = self.compute_ple_inputs(tokens, &x);
+        let ple_inputs = self.compute_ple_inputs(Some(tokens), count, &x);
         let mut normed = vec![0.0f32; count * w];
         let mut attn_proj = vec![0.0f32; count * w];
         let mut attn_post = vec![0.0f32; count * w];

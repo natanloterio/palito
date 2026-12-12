@@ -34,6 +34,32 @@ impl State {
         Ok(())
     }
 
+    pub(crate) fn begin_embeddings(
+        &mut self,
+        count: usize,
+        position: u32,
+        info: &ModelInfo,
+    ) -> Result<()> {
+        if self.failed {
+            return Err(Error::Backend("failed request must be reset".into()));
+        }
+        if count == 0
+            || count > info.batch_tokens as usize
+            || position as usize != self.position
+            || self
+                .position
+                .checked_add(count)
+                .is_none_or(|n| n > info.context_tokens as usize)
+        {
+            return Err(Error::Invalid(
+                "invalid embedding count, batch, position, or context capacity".into(),
+            ));
+        }
+        self.valid = false;
+        self.failed = true;
+        Ok(())
+    }
+
     pub(crate) fn finish(&mut self, count: usize) {
         self.position += count;
         self.valid = true;

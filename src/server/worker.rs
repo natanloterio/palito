@@ -93,6 +93,8 @@ pub struct ModelReport {
     pub slots: u32,
     pub profile: &'static str,
     pub has_chat_template: bool,
+    pub has_vision: bool,
+    pub vision_arch: Option<&'static str>,
     /// None when the template has no tool call format Palito can generate.
     pub tool_format: Option<ToolFormat>,
     pub tokenizer: Arc<Tokenizer>,
@@ -228,6 +230,8 @@ fn report<B: Backend + ?Sized>(engine: &Engine<B>, slots: u32) -> ModelReport {
         slots,
         profile: engine.profile(),
         has_chat_template: engine.has_chat_template(),
+        has_vision: engine.has_vision(),
+        vision_arch: engine.vision_arch().map(|a| a.as_str()),
         tool_format: engine.tool_format(),
         tokenizer: engine.shared_tokenizer(),
         chat_template: engine.shared_chat_template(),

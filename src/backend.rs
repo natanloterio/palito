@@ -129,6 +129,25 @@ pub trait Backend {
     fn embed_batch(&mut self, inputs: &[Vec<i32>]) -> Result<Vec<Vec<f32>>> {
         inputs.iter().map(|tokens| self.embed(tokens)).collect()
     }
+    /// Hidden embedding width `n_embd` when the backend accepts pre-computed embeddings.
+    fn embedding_dim(&self) -> Option<usize> {
+        None
+    }
+    /// Evaluates pre-computed token embeddings (`embeddings.len() == count * embedding_dim`)
+    /// starting at `position` and populates host logits for the last row.
+    fn evaluate_embeddings(&mut self, _embeddings: &[f32], _position: u32) -> Result<()> {
+        Err(crate::Error::Backend(
+            "backend does not support multimodal embedding inputs".into(),
+        ))
+    }
+    /// Evaluates pre-computed token embeddings for greedy sampling (host logits optional).
+    fn evaluate_embeddings_for_sampling(
+        &mut self,
+        embeddings: &[f32],
+        position: u32,
+    ) -> Result<()> {
+        self.evaluate_embeddings(embeddings, position)
+    }
 }
 
 impl<B: Backend + ?Sized> Backend for Box<B> {
@@ -190,6 +209,19 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
     }
     fn embed_batch(&mut self, inputs: &[Vec<i32>]) -> Result<Vec<Vec<f32>>> {
         (**self).embed_batch(inputs)
+    }
+    fn embedding_dim(&self) -> Option<usize> {
+        (**self).embedding_dim()
+    }
+    fn evaluate_embeddings(&mut self, embeddings: &[f32], position: u32) -> Result<()> {
+        (**self).evaluate_embeddings(embeddings, position)
+    }
+    fn evaluate_embeddings_for_sampling(
+        &mut self,
+        embeddings: &[f32],
+        position: u32,
+    ) -> Result<()> {
+        (**self).evaluate_embeddings_for_sampling(embeddings, position)
     }
 }
 

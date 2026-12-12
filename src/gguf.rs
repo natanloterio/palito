@@ -75,6 +75,24 @@ impl Tensor {
         Ok((self, right))
     }
 
+    pub(crate) fn to_f32_vec(&self) -> Result<Vec<f32>> {
+        let elements: usize = self.dims.iter().product();
+        match &self.storage {
+            Storage::F32(values) => Ok(values.clone()),
+            Storage::Packed { kind, bytes } => {
+                let (block, size, _) = layout(*kind)?;
+                let mut out = vec![0.0f32; elements];
+                for (inp, dst) in bytes.chunks_exact(size).zip(out.chunks_exact_mut(block)) {
+                    decode(*kind, inp, dst);
+                }
+                Ok(out)
+            }
+            Storage::DeferredPacked { .. } => Err(invalid(
+                "cannot decode deferred packed tensor into host F32 vector",
+            )),
+        }
+    }
+
     /// Partition a matrix along its output dimension without unpacking or requantizing rows.
     pub fn split_rows(mut self, rows: usize) -> Result<(Self, Self)> {
         let [_, total] = self.dims[..] else {
@@ -670,9 +688,9 @@ impl Directory {
         for _ in 0..tensor_count {
             let name = reader.string()?;
             let rank = reader.integer(4)?;
-            if !(1..=3).contains(&rank) {
+            if !(1..=4).contains(&rank) {
                 return Err(invalid(
-                    "only vectors, matrices, and expert stacks are supported",
+                    "only 1D to 4D tensors are supported",
                 ));
             }
             let dims = (0..rank)
@@ -800,9 +818,9 @@ fn parse_directory(
             return Err(invalid("duplicate tensor name"));
         }
         let rank = reader.integer(4)?;
-        if !(1..=3).contains(&rank) {
+        if !(1..=4).contains(&rank) {
             return Err(invalid(
-                "only vectors, matrices, and expert stacks are supported",
+                "only 1D to 4D tensors are supported",
             ));
         }
         let mut dims = Vec::with_capacity(rank as usize);
@@ -1091,9 +1109,9 @@ impl Gguf {
             for _ in 0..tensor_count {
                 names.push(reader.string()?);
                 let rank = reader.integer(4)?;
-                if !(1..=3).contains(&rank) {
+                if !(1..=4).contains(&rank) {
                     return Err(invalid(
-                        "only vectors, matrices, and expert stacks are supported",
+                        "only 1D to 4D tensors are supported",
                     ));
                 }
                 for _ in 0..rank {
@@ -1254,6 +1272,23 @@ impl Gguf {
             )));
         }
         Ok(tensor)
+    }
+
+    pub fn tensor_optional(&mut self, name: &str, dims: &[usize]) -> Result<Option<Tensor>> {
+        if !self.tensors.contains_key(name) {
+            return Ok(None);
+        }
+        self.tensor(name, dims).map(Some)
+    }
+
+    pub fn has_vision_encoder(path: &Path) -> bool {
+        let Ok((meta, names)) = Self::read_layout(path) else {
+            return false;
+        };
+        let has_proj_type = meta.contains_key("clip.projector_type")
+            || meta.contains_key("clip.vision.projector_type");
+        let has_patch = names.iter().any(|n| n == "v.patch_embd.weight");
+        has_proj_type && has_patch
     }
 }
 

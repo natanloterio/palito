@@ -2062,22 +2062,19 @@ impl Gemma4Cuda {
     /// their per-token outputs reach nothing but the last token's logits: a non-final
     /// chunk stops before them, and the final chunk runs them for its last token only.
     fn forward_chunk(&mut self, chunk: &[i32], start_pos: usize, final_chunk: bool) -> Result<usize> {
-        let mut count = chunk.len();
-        let mut count_i32 = count as i32;
-        let mut start_pos = start_pos;
-        let tail = self.kv_free_tail();
+        let count = chunk.len();
         let w = self.params.width;
         let w_i32 = w as i32;
-        let eps = self.params.epsilon;
-        let n_layers = self.params.layers;
 
         self.stream
             .memcpy_htod(chunk, &mut self.work.tokens.slice_mut(0..count))
             .map_err(failure)?;
 
+        let mut has_ple_tok = false;
         if let Some(ple_m) = &self.ple
             && let Some(host_tok) = &ple_m.tok_embd
         {
+            has_ple_tok = true;
             let total_bytes = count * host_tok.row_bytes();
             host_tok.gather_rows(chunk, &mut self.ple_host_stage[..total_bytes])?;
             self.stream
@@ -2089,7 +2086,6 @@ impl Gemma4Cuda {
         }
 
         // 1. Fused embedding lookup + sqrt(width) scale
-        let total_x = (count * w) as i32;
         let emb_scale = (w as f32).sqrt();
         g4_launch!(
             self,
@@ -2102,6 +2098,38 @@ impl Gemma4Cuda {
             &w_i32,
             &emb_scale
         );
+
+        self.forward_chunk_with_x(count, start_pos, final_chunk, has_ple_tok)
+    }
+
+    fn forward_chunk_embeddings(
+        &mut self,
+        embeddings: &[f32],
+        start_pos: usize,
+        final_chunk: bool,
+    ) -> Result<usize> {
+        let w = self.params.width;
+        let count = embeddings.len() / w;
+        self.stream
+            .memcpy_htod(embeddings, &mut self.work.x.slice_mut(0..count * w))
+            .map_err(failure)?;
+        self.forward_chunk_with_x(count, start_pos, final_chunk, false)
+    }
+
+    fn forward_chunk_with_x(
+        &mut self,
+        mut count: usize,
+        mut start_pos: usize,
+        final_chunk: bool,
+        has_ple_tok: bool,
+    ) -> Result<usize> {
+        let mut count_i32 = count as i32;
+        let tail = self.kv_free_tail();
+        let w = self.params.width;
+        let w_i32 = w as i32;
+        let eps = self.params.epsilon;
+        let n_layers = self.params.layers;
+        let total_x = (count * w) as i32;
 
         // 2. Model-level PLE inputs (if d_ple > 0)
         if let Some(ple_m) = &self.ple {
@@ -2117,9 +2145,9 @@ impl Gemma4Cuda {
                 count_i32
             );
             let inv_sqrt_w = (w as f32).sqrt().recip();
-            let (tok_rows_slice, tok_kind, has_tok) = match &ple_m.tok_embd {
-                Some(ht) => (&self.work.ple_tok_rows, ht.kind_i32(), 1i32),
-                None => (&self.work.dummy_u8, 0i32, 0i32),
+            let (tok_rows_slice, tok_kind, has_tok) = match (&ple_m.tok_embd, has_ple_tok) {
+                (Some(ht), true) => (&self.work.ple_tok_rows, ht.kind_i32(), 1i32),
+                _ => (&self.work.dummy_u8, 0i32, 0i32),
             };
             g4_launch!(
                 self,
@@ -2954,6 +2982,57 @@ impl Gemma4Cuda {
             offset += take;
         }
 
+        self.finish_causal_logits(last_row, tokens.len(), position, copy_logits)
+    }
+
+    fn run_causal_embeddings(
+        &mut self,
+        embeddings: &[f32],
+        position: u32,
+        copy_logits: bool,
+    ) -> Result<()> {
+        if self.params.is_embedding {
+            return Err(Error::Invalid(
+                "gemma-embedding2 is an embedding model; use embed() or POST /v1/embeddings".into(),
+            ));
+        }
+        let w = self.params.width;
+        if embeddings.is_empty() || !embeddings.len().is_multiple_of(w) {
+            return Err(Error::Invalid(
+                "gemma4 embedding input length must be a positive multiple of hidden width".into(),
+            ));
+        }
+        let total = embeddings.len() / w;
+        {
+            let slot = &mut self.slots[self.active_slot];
+            slot.state.begin_embeddings(total, position, &self.info)?;
+            slot.sampled_token = None;
+        }
+        let mut offset = 0usize;
+        let mut last_row = 0usize;
+        while offset < total {
+            let take = (total - offset).min(self.capacity);
+            let final_chunk = offset + take == total;
+            let slice = &embeddings[offset * w..(offset + take) * w];
+            match self.forward_chunk_embeddings(slice, position as usize + offset, final_chunk) {
+                Ok(row) => last_row = row,
+                Err(err) => {
+                    self.slots[self.active_slot].state.failed = true;
+                    return Err(err);
+                }
+            }
+            offset += take;
+        }
+        self.finish_causal_logits(last_row, total, position, copy_logits)
+    }
+
+    fn finish_causal_logits(
+        &mut self,
+        last_row: usize,
+        count: usize,
+        position: u32,
+        copy_logits: bool,
+    ) -> Result<()> {
         let w = self.params.width;
         let w_i32 = w as i32;
         let eps = self.params.epsilon;
@@ -3032,10 +3111,10 @@ impl Gemma4Cuda {
             self.slots[self.active_slot].sampled_token = Some(tok);
         }
 
-        let new_pos = position as usize + tokens.len();
+        let new_pos = position as usize + count;
         self.memory.kv_live_bytes =
             slot_kv_live_bytes(&self.params, &self.kv_caps, new_pos, self.kv_format);
-        self.slots[self.active_slot].state.finish(tokens.len());
+        self.slots[self.active_slot].state.finish(count);
         Ok(())
     }
 }
@@ -3083,6 +3162,22 @@ impl Backend for Gemma4Cuda {
 
     fn evaluate_for_sampling(&mut self, tokens: &[i32], position: u32) -> Result<()> {
         self.run_causal(tokens, position, false)
+    }
+
+    fn embedding_dim(&self) -> Option<usize> {
+        Some(self.params.width)
+    }
+
+    fn evaluate_embeddings(&mut self, embeddings: &[f32], position: u32) -> Result<()> {
+        self.run_causal_embeddings(embeddings, position, true)
+    }
+
+    fn evaluate_embeddings_for_sampling(
+        &mut self,
+        embeddings: &[f32],
+        position: u32,
+    ) -> Result<()> {
+        self.run_causal_embeddings(embeddings, position, false)
     }
 
     fn sample_greedy(&mut self) -> Result<i32> {

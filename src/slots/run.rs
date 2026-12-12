@@ -26,6 +26,8 @@ enum Phase {
 
 pub struct SlotRun {
     prompt: Vec<i32>,
+    multimodal: Option<Vec<crate::vision::PromptChunk>>,
+    prompt_len: usize,
     budget: usize,
     sampler: Sampler,
     constraint: Option<Box<dyn LogitConstraint>>,
@@ -54,8 +56,52 @@ impl SlotRun {
         eog: Arc<[i32]>,
     ) -> Self {
         sampler.begin(&prompt);
+        let prompt_len = prompt.len();
         Self {
             prompt,
+            multimodal: None,
+            prompt_len,
+            budget: budget as usize,
+            sampler,
+            constraint,
+            output,
+            eog,
+            phase: Phase::Prompt { next: None },
+            generated: 0,
+            last: 0,
+            cancelled: false,
+            cached: 0,
+            turn: 0,
+            start: Instant::now(),
+            ttft_ns: 0,
+            decode_start: None,
+            decode_ns: 0,
+        }
+    }
+
+    pub(crate) fn new_multimodal(
+        chunks: Vec<crate::vision::PromptChunk>,
+        prompt_len: usize,
+        budget: u32,
+        mut sampler: Sampler,
+        constraint: Option<Box<dyn LogitConstraint>>,
+        output: Box<dyn ReplyOutput>,
+        eog: Arc<[i32]>,
+    ) -> Self {
+        let text_history: Vec<i32> = chunks
+            .iter()
+            .filter_map(|c| match c {
+                crate::vision::PromptChunk::Tokens(ts) => Some(ts.as_slice()),
+                crate::vision::PromptChunk::Embeddings { .. } => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        sampler.begin(&text_history);
+        Self {
+            prompt: Vec::new(),
+            multimodal: Some(chunks),
+            prompt_len,
             budget: budget as usize,
             sampler,
             constraint,
@@ -82,7 +128,7 @@ impl SlotRun {
     /// and its position, so the scheduler can batch it with other slots.
     pub fn batch_token(&self) -> Option<(i32, u32)> {
         (matches!(self.phase, Phase::Generate) && self.token_only() && !self.cancelled)
-            .then(|| (self.last, (self.prompt.len() + self.generated - 1) as u32))
+            .then(|| (self.last, (self.prompt_len + self.generated - 1) as u32))
     }
 
     /// Takes the greedy token a batched step computed for `batch_token`.
@@ -97,7 +143,10 @@ impl SlotRun {
     /// Before its last prompt chunk, a greedy run without a constraint can have that
     /// chunk evaluated in a batch with other slots' (`SlotBackend::prefill_batch`).
     pub fn wants_prompt_batch(&self) -> bool {
-        matches!(self.phase, Phase::Prompt { .. }) && self.token_only() && !self.cancelled
+        self.multimodal.is_none()
+            && matches!(self.phase, Phase::Prompt { .. })
+            && self.token_only()
+            && !self.cancelled
     }
 
     /// On the slot already selected: consults the prefix cache once, then returns the
@@ -172,6 +221,9 @@ impl SlotRun {
         backend: &mut dyn SlotBackend,
         next: Option<usize>,
     ) -> Result<Advance> {
+        if self.multimodal.is_some() {
+            return self.prompt_turn_multimodal(backend);
+        }
         let next = match next {
             Some(next) => next,
             None => {
@@ -213,6 +265,70 @@ impl SlotRun {
         self.after_tokens()
     }
 
+    fn prompt_turn_multimodal(&mut self, backend: &mut dyn SlotBackend) -> Result<Advance> {
+        self.sampler.check_vocabulary(backend.info().vocab_tokens)?;
+        backend.reset()?;
+        let chunks = self.multimodal.take().unwrap_or_default();
+        let chunk_size = PROMPT_TURN_TOKENS.min(backend.info().batch_tokens) as usize;
+        let emb_dim = backend.embedding_dim().unwrap_or(0);
+        let forced_first = if !self.token_only() {
+            self.forced_next()?
+        } else {
+            None
+        };
+        let host_logits = !self.token_only() && forced_first.is_none();
+        let non_empty: Vec<_> = chunks
+            .iter()
+            .filter(|c| c.token_count() > 0)
+            .collect();
+        let mut position = 0usize;
+        for (seg_idx, segment) in non_empty.iter().enumerate() {
+            let is_last_seg = seg_idx + 1 == non_empty.len();
+            match segment {
+                crate::vision::PromptChunk::Tokens(tokens) => {
+                    let n_sub = tokens.len().div_ceil(chunk_size);
+                    for (sub_idx, sub) in tokens.chunks(chunk_size).enumerate() {
+                        let is_last = is_last_seg && sub_idx + 1 == n_sub;
+                        if host_logits && is_last {
+                            backend.evaluate(sub, position as u32)?;
+                        } else {
+                            backend.evaluate_for_sampling(sub, position as u32)?;
+                        }
+                        position += sub.len();
+                    }
+                }
+                crate::vision::PromptChunk::Embeddings { data, count } => {
+                    let n_sub = (*count).div_ceil(chunk_size);
+                    for sub_idx in 0..n_sub {
+                        let tok_start = sub_idx * chunk_size;
+                        let tok_end = (tok_start + chunk_size).min(*count);
+                        let sub = &data[tok_start * emb_dim..tok_end * emb_dim];
+                        let is_last = is_last_seg && sub_idx + 1 == n_sub;
+                        if host_logits && is_last {
+                            backend.evaluate_embeddings(sub, position as u32)?;
+                        } else {
+                            backend.evaluate_embeddings_for_sampling(sub, position as u32)?;
+                        }
+                        position += tok_end - tok_start;
+                    }
+                }
+            }
+        }
+        let first = if self.token_only() {
+            backend.sample_greedy()?
+        } else if let Some(token) = forced_first {
+            self.sampler.accept(token);
+            token
+        } else {
+            self.draw(backend)?
+        };
+        self.ttft_ns = self.start.elapsed().as_nanos() as u64;
+        self.decode_start = Some(Instant::now());
+        self.phase = Phase::Generate;
+        self.deliver(first)?;
+        self.after_tokens()
+    }
+
     fn restore(&mut self, backend: &mut dyn SlotBackend) -> Result<usize> {
         backend.reset()?;
         let restored = backend.restore_prefix(&self.prompt)?;
@@ -224,7 +340,7 @@ impl SlotRun {
     }
 
     fn generate_turn(&mut self, backend: &mut dyn SlotBackend, alone: bool) -> Result<Advance> {
-        let position = (self.prompt.len() + self.generated - 1) as u32;
+        let position = (self.prompt_len + self.generated - 1) as u32;
         if self.token_only() {
             backend.evaluate_for_sampling(&[self.last], position)?;
             self.sample_burst(backend, alone)?;

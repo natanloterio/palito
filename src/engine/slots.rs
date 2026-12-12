@@ -30,6 +30,7 @@ impl SlotEngine {
             options.chat_template.as_deref(),
         )?;
         engine.notices = opened.notices;
+        engine.attach_vision(path, options.mmproj.as_deref())?;
         Ok(engine)
     }
 
@@ -48,6 +49,40 @@ impl SlotEngine {
         on_text: Box<dyn FnMut(&str) -> bool>,
     ) -> Result<SlotRun> {
         let prompt = self.render_chat(messages, options.thinking())?;
+        if super::messages_have_images(messages) {
+            let (chunks, prompt_tokens) = self.build_multimodal_chunks(&prompt, messages)?;
+            crate::stop::validate(&options.stop)?;
+            let sampler = crate::sampling::Sampler::new(options.sampling.clone())?;
+            let constraint = match &options.json_schema {
+                Some(schema) => Some(Box::new(self.json_decoder()?.constraint(schema)?)
+                    as Box<dyn LogitConstraint>),
+                None => None,
+            };
+            let context = self.context_tokens() as usize;
+            if prompt_tokens == 0 || prompt_tokens >= context {
+                return Err(crate::Error::Invalid(format!(
+                    "multimodal prompt of {prompt_tokens} tokens does not fit in the {context}-token context"
+                )));
+            }
+            let room = (context + 1 - prompt_tokens) as u32;
+            let budget = options.max_tokens.map_or(room, |max| max.min(room));
+            if budget == 0 {
+                return Err(crate::Error::Invalid("max_tokens must be positive".into()));
+            }
+            let plan = self.reply_plan(prompt_tokens, budget, room);
+            let output: Box<dyn ReplyOutput> = Box::new(
+                TextOutput::new(plan, &options.stop, TrimmedText::new(on_text)).trimmed(),
+            );
+            return Ok(SlotRun::new_multimodal(
+                chunks,
+                prompt_tokens,
+                budget,
+                sampler,
+                constraint,
+                output,
+                self.eog.clone(),
+            ));
+        }
         self.prepare_text(&prompt, options, TrimmedText::new(on_text), true)
     }
 
@@ -69,6 +104,8 @@ impl SlotEngine {
     ) -> Result<SlotRun> {
         let ToolRequest {
             tokens,
+            multimodal,
+            prompt_tokens,
             budget,
             room,
             sampler,
@@ -77,11 +114,22 @@ impl SlotEngine {
             watch_xml_open,
             applies_stops,
         } = self.tool_request(messages, spec, options)?;
-        let plan = self.reply_plan(tokens.len(), budget, room);
+        let plan = self.reply_plan(prompt_tokens, budget, room);
         let stops = applies_stops.then_some(options.stop.as_slice());
         let output: Box<dyn ReplyOutput> =
             Box::new(ToolOutput::new(plan, role, watch_xml_open, stops, on_event));
         let gate: Box<dyn LogitConstraint> = Box::new(gate);
+        if let Some(chunks) = multimodal {
+            return Ok(SlotRun::new_multimodal(
+                chunks,
+                prompt_tokens,
+                budget,
+                sampler,
+                Some(gate),
+                output,
+                self.eog.clone(),
+            ));
+        }
         Ok(SlotRun::new(tokens, budget, sampler, Some(gate), output, self.eog.clone()))
     }
 

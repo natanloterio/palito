@@ -75,6 +75,8 @@ pub struct EngineOptions {
     pub decode_graph: Option<bool>,
     /// Jinja source replacing the GGUF `tokenizer.chat_template`.
     pub chat_template: Option<String>,
+    /// Optional multimodal vision projector GGUF (`mmproj-*.gguf`).
+    pub mmproj: Option<PathBuf>,
     /// CUDA: reuse the previous prompt's K/V when the next prompt starts with it
     /// (a chat resent with one more turn). Greedy output is unchanged.
     pub prefix_cache: bool,
@@ -106,6 +108,7 @@ impl Default for EngineOptions {
             #[cfg(feature = "cuda")]
             decode_graph: None,
             chat_template: None,
+            mmproj: None,
             prefix_cache: true,
         }
     }
@@ -189,6 +192,8 @@ pub struct Engine<B: Backend + ?Sized = dyn Backend> {
     json_decoder: Option<JsonDecoder>,
     /// Built on the first request with tools.
     tool_vocab: Option<tools::ToolVocab>,
+    /// Optional multimodal vision encoder (`--mmproj` or embedded vision GGUF).
+    vision: Option<Arc<crate::vision::VisionProjector>>,
 }
 
 impl Engine {
@@ -202,6 +207,7 @@ impl Engine {
             options.chat_template.as_deref(),
         )?;
         engine.notices = opened.notices;
+        engine.attach_vision(path, options.mmproj.as_deref())?;
         Ok(engine)
     }
 
@@ -250,7 +256,53 @@ impl<B: Backend + ?Sized> Engine<B> {
             notices: Vec::new(),
             json_decoder: None,
             tool_vocab: None,
+            vision: None,
         })
+    }
+
+    pub(crate) fn attach_vision(&mut self, model_path: &Path, mmproj: Option<&Path>) -> Result<()> {
+        let vision_path = match mmproj {
+            Some(path) => Some(path),
+            None if crate::gguf::Gguf::has_vision_encoder(model_path) => Some(model_path),
+            None => None,
+        };
+        let Some(path) = vision_path else {
+            return Ok(());
+        };
+        let projector = crate::vision::VisionProjector::open(path)?;
+        if let Some(dim) = self.executor.embedding_dim()
+            && projector.projection_dim() != dim
+        {
+            return Err(Error::Invalid(format!(
+                "mmproj projection_dim ({}) does not match model embedding width ({dim})",
+                projector.projection_dim()
+            )));
+        }
+        self.vision = Some(Arc::new(projector));
+        Ok(())
+    }
+
+    /// Attaches an external `mmproj` vision projector GGUF to an already-opened engine.
+    pub fn attach_mmproj(&mut self, mmproj: &Path) -> Result<()> {
+        let projector = crate::vision::VisionProjector::open(mmproj)?;
+        if let Some(dim) = self.executor.embedding_dim()
+            && projector.projection_dim() != dim
+        {
+            return Err(Error::Invalid(format!(
+                "mmproj projection_dim ({}) does not match model embedding width ({dim})",
+                projector.projection_dim()
+            )));
+        }
+        self.vision = Some(Arc::new(projector));
+        Ok(())
+    }
+
+    pub fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    pub fn vision_arch(&self) -> Option<crate::vision::VisionArch> {
+        self.vision.as_ref().map(|v| v.arch())
     }
 
     /// Context tokens actually opened (may be below the requested context).
@@ -329,9 +381,144 @@ impl<B: Backend + ?Sized> Engine<B> {
         on_text: impl FnMut(&str) -> bool,
     ) -> Result<Completion> {
         let prompt = self.render_chat(messages, options.thinking())?;
-        let mut completion = self.generate(&prompt, options, TrimmedText::new(on_text))?;
+        let mut completion = if messages_have_images(messages) {
+            let (chunks, prompt_tokens) = self.build_multimodal_chunks(&prompt, messages)?;
+            self.generate_multimodal(&chunks, prompt_tokens, options, TrimmedText::new(on_text))?
+        } else {
+            self.generate(&prompt, options, TrimmedText::new(on_text))?
+        };
         completion.text = completion.text.trim().to_owned();
         Ok(completion)
+    }
+
+    pub(crate) fn build_multimodal_chunks(
+        &self,
+        rendered_prompt: &str,
+        messages: &[Message],
+    ) -> Result<(Vec<crate::vision::PromptChunk>, usize)> {
+        let projector = self.vision.as_ref().ok_or_else(|| {
+            Error::Invalid(
+                "this model has no vision projector loaded; pass --mmproj <path>".into(),
+            )
+        })?;
+        let all_images: Vec<&crate::vision::ImageInput> =
+            messages.iter().flat_map(|m| m.images.iter()).collect();
+        let (texts, indices) = crate::vision::split_prompt_placeholders(rendered_prompt);
+        let (img_beg, img_end) = projector.arch().image_markers();
+        let beg_id = self.tokenizer.special_token_id(img_beg);
+        let end_id = self.tokenizer.special_token_id(img_end);
+
+        let mut chunks: Vec<crate::vision::PromptChunk> = Vec::new();
+        let mut total_tokens = 0usize;
+        let mut first_text = true;
+
+        for (seg_idx, text) in texts.iter().enumerate() {
+            let mut seg_tokens = if !text.is_empty() || first_text {
+                if first_text {
+                    first_text = false;
+                    self.tokenizer.tokenize(text)?
+                } else {
+                    self.tokenizer.tokenize_without_bos(text)?
+                }
+            } else {
+                Vec::new()
+            };
+            if seg_idx < indices.len() {
+                if let Some(id) = beg_id {
+                    seg_tokens.push(id);
+                }
+                if !seg_tokens.is_empty() {
+                    total_tokens += seg_tokens.len();
+                    chunks.push(crate::vision::PromptChunk::Tokens(seg_tokens));
+                }
+                let img_idx = indices[seg_idx];
+                let input = all_images.get(img_idx).ok_or_else(|| {
+                    Error::Invalid(format!("image placeholder index {img_idx} out of range"))
+                })?;
+                let encoded = projector.encode_input(input)?;
+                total_tokens += encoded.n_tokens;
+                chunks.push(crate::vision::PromptChunk::Embeddings {
+                    data: encoded.embeddings,
+                    count: encoded.n_tokens,
+                });
+                if let Some(id) = end_id {
+                    total_tokens += 1;
+                    chunks.push(crate::vision::PromptChunk::Tokens(vec![id]));
+                }
+            } else if !seg_tokens.is_empty() {
+                total_tokens += seg_tokens.len();
+                chunks.push(crate::vision::PromptChunk::Tokens(seg_tokens));
+            }
+        }
+
+        // Merge adjacent Token chunks for cleaner prefill batches.
+        let mut merged: Vec<crate::vision::PromptChunk> = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            match (merged.last_mut(), chunk) {
+                (
+                    Some(crate::vision::PromptChunk::Tokens(prev)),
+                    crate::vision::PromptChunk::Tokens(next),
+                ) => prev.extend(next),
+                (_, chunk) => merged.push(chunk),
+            }
+        }
+
+        Ok((merged, total_tokens))
+    }
+
+    fn generate_multimodal(
+        &mut self,
+        chunks: &[crate::vision::PromptChunk],
+        prompt_tokens: usize,
+        options: &GenerationOptions,
+        sink: impl TextSink,
+    ) -> Result<Completion> {
+        stop::validate(&options.stop)?;
+        let mut sampler = Sampler::new(options.sampling.clone())?;
+        let mut constraint = match &options.json_schema {
+            Some(schema) => Some(self.json_decoder()?.constraint(schema)?),
+            None => None,
+        };
+        let context = self.context_tokens() as usize;
+        if prompt_tokens == 0 || prompt_tokens >= context {
+            return Err(Error::Invalid(format!(
+                "multimodal prompt of {prompt_tokens} tokens does not fit in the {context}-token context"
+            )));
+        }
+        let room = (context + 1 - prompt_tokens) as u32;
+        let budget = options.max_tokens.map_or(room, |max| max.min(room));
+        if budget == 0 {
+            return Err(Error::Invalid("max_tokens must be positive".into()));
+        }
+        let plan = self.reply_plan(prompt_tokens, budget, room);
+        let mut output = TextOutput::new(plan, &options.stop, sink);
+        let mode = GenerationMode::UntilEog;
+        let result = if !sampler.needs_host_logits() && constraint.is_none() {
+            self.executor.generate_multimodal_streaming(
+                chunks,
+                budget,
+                mode,
+                |token| output.token(token),
+            )
+        } else {
+            self.executor.generate_multimodal_constrained(
+                chunks,
+                budget,
+                mode,
+                &mut sampler,
+                constraint.as_mut().map(|c| c as &mut dyn LogitConstraint),
+                |token| output.token(token),
+            )
+        };
+        let sample = match result {
+            Ok(sample) => Some(sample),
+            Err(Error::Cancelled) => None,
+            Err(error) => return Err(error),
+        };
+        if sample.is_some() {
+            output.drain()?;
+        }
+        output.complete(sample.as_ref().map(run_stats))
     }
 
     /// Continues `prompt` without a chat template.
@@ -428,6 +615,10 @@ impl<B: Backend + ?Sized> Engine<B> {
             room,
         }
     }
+}
+
+pub(super) fn messages_have_images(messages: &[Message]) -> bool {
+    messages.iter().any(|m| !m.images.is_empty())
 }
 
 struct TextRequest {

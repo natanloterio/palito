@@ -27,6 +27,7 @@ pub mod plt2;
 pub mod qtip;
 pub mod speculative;
 pub mod tools;
+pub mod vision;
 mod transformer;
 
 use backend::{Backend, ModelInfo};
@@ -152,6 +153,10 @@ impl<B: Backend> Executor<B> {
 
     pub fn kv_precision(&self) -> Option<&'static str> {
         self.backend.kv_precision()
+    }
+
+    pub fn embedding_dim(&self) -> Option<usize> {
+        self.backend.embedding_dim()
     }
 
     pub fn embed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
@@ -369,6 +374,262 @@ impl<B: Backend> Executor<B> {
             cached_prompt_tokens,
             speculation: self.backend.speculation_stats(),
         })
+    }
+
+    /// Multimodal greedy streaming generation over alternating token IDs and vision embeddings.
+    pub fn generate_multimodal_streaming(
+        &mut self,
+        chunks: &[vision::PromptChunk],
+        max_tokens: u32,
+        mode: GenerationMode,
+        mut on_token: impl FnMut(i32) -> Result<()>,
+    ) -> Result<Sample> {
+        let prompt_len = self.check_multimodal_request(chunks, max_tokens)?;
+        let start = Instant::now();
+        self.prefill_chunks(chunks, false)?;
+        let prefill_ns = nanos(start);
+        let first = self.backend.sample_greedy()?;
+        let ttft_ns = nanos(start);
+        on_token(first)?;
+        let mut generated_tokens = vec![first];
+        let decode_start = Instant::now();
+        while generated_tokens.len() < max_tokens as usize {
+            let last = *generated_tokens.last().expect("first token exists");
+            if mode == GenerationMode::UntilEog && self.backend.is_eog(last) {
+                break;
+            }
+            let position = (prompt_len + generated_tokens.len() - 1) as u32;
+            self.backend.evaluate_for_sampling(&[last], position)?;
+            let maximum = max_tokens as usize - generated_tokens.len();
+            let sampled = self
+                .backend
+                .sample_tokens_streaming(maximum, mode, &mut on_token)?;
+            if sampled.is_empty()
+                || sampled.len() > maximum
+                || sampled
+                    .iter()
+                    .any(|&token| token < 0 || token as u32 >= self.info().vocab_tokens)
+            {
+                return Err(Error::Backend("invalid sampled token batch".into()));
+            }
+            generated_tokens.extend(sampled);
+        }
+        let decode_steps = generated_tokens.len() - 1;
+        Ok(Sample {
+            prefill_ns,
+            ttft_ns,
+            decode_ns: if decode_steps == 0 {
+                0
+            } else {
+                nanos(decode_start)
+            },
+            decode_steps,
+            decode_passes: None,
+            forced_tokens: 0,
+            generated_tokens,
+            cached_prompt_tokens: 0,
+            speculation: self.backend.speculation_stats(),
+        })
+    }
+
+    /// Multimodal sampled/constrained generation over alternating token IDs and vision embeddings.
+    pub fn generate_multimodal_constrained(
+        &mut self,
+        chunks: &[vision::PromptChunk],
+        max_tokens: u32,
+        mode: GenerationMode,
+        sampler: &mut sampling::Sampler,
+        mut constraint: Option<&mut (dyn grammar::LogitConstraint + '_)>,
+        mut on_token: impl FnMut(i32) -> Result<()>,
+    ) -> Result<Sample> {
+        let prompt_len = self.check_multimodal_request(chunks, max_tokens)?;
+        let start = Instant::now();
+        sampler.check_vocabulary(self.info().vocab_tokens)?;
+        let text_history: Vec<i32> = chunks
+            .iter()
+            .filter_map(|c| match c {
+                vision::PromptChunk::Tokens(ts) => Some(ts.as_slice()),
+                vision::PromptChunk::Embeddings { .. } => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        sampler.begin(&text_history);
+        let forced_first = match constraint.as_deref_mut() {
+            Some(c) => c.forced_next()?,
+            None => None,
+        };
+        self.prefill_chunks(chunks, forced_first.is_none())?;
+        let prefill_ns = nanos(start);
+        let mut forced_tokens = 0usize;
+        let first = match forced_first {
+            Some(tok) => {
+                sampler.accept(tok);
+                forced_tokens += 1;
+                tok
+            }
+            None => self.draw(sampler, constraint.as_deref_mut())?,
+        };
+        let ttft_ns = nanos(start);
+        on_token(first)?;
+        let mut generated_tokens = vec![first];
+        let decode_start = Instant::now();
+        let batch_cap = grammar::MAX_FF_BATCH
+            .min(self.config.batch_tokens as usize)
+            .max(1);
+        let mut pending = Vec::with_capacity(batch_cap + 1);
+        let mut decode_passes = 0usize;
+        while generated_tokens.len() < max_tokens as usize {
+            let last = *generated_tokens.last().expect("first token exists");
+            if mode == GenerationMode::UntilEog && self.backend.is_eog(last) {
+                break;
+            }
+            let position = (prompt_len + generated_tokens.len() - 1) as u32;
+            pending.clear();
+            pending.push(last);
+            while generated_tokens.len() < max_tokens as usize && pending.len() <= batch_cap {
+                let next = match constraint.as_deref_mut() {
+                    Some(c) => c.forced_next()?,
+                    None => None,
+                };
+                let Some(tok) = next else { break };
+                sampler.accept(tok);
+                on_token(tok)?;
+                generated_tokens.push(tok);
+                forced_tokens += 1;
+                if mode == GenerationMode::UntilEog && self.backend.is_eog(tok) {
+                    break;
+                }
+                pending.push(tok);
+            }
+            if generated_tokens.len() >= max_tokens as usize {
+                break;
+            }
+            let tail = *generated_tokens.last().expect("generated non-empty");
+            if mode == GenerationMode::UntilEog && self.backend.is_eog(tail) {
+                break;
+            }
+            if pending.len() > batch_cap {
+                self.backend
+                    .evaluate_for_sampling(&pending[..batch_cap], position)?;
+                decode_passes += 1;
+                continue;
+            }
+            self.backend.evaluate(&pending, position)?;
+            decode_passes += 1;
+            let token = self.draw(sampler, constraint.as_deref_mut())?;
+            on_token(token)?;
+            generated_tokens.push(token);
+        }
+        let decode_steps = generated_tokens.len() - 1;
+        Ok(Sample {
+            prefill_ns,
+            ttft_ns,
+            decode_ns: if decode_steps == 0 {
+                0
+            } else {
+                nanos(decode_start)
+            },
+            decode_steps,
+            decode_passes: (forced_tokens > 0).then_some(decode_passes),
+            forced_tokens,
+            generated_tokens,
+            cached_prompt_tokens: 0,
+            speculation: self.backend.speculation_stats(),
+        })
+    }
+
+    fn check_multimodal_request(
+        &self,
+        chunks: &[vision::PromptChunk],
+        max_tokens: u32,
+    ) -> Result<usize> {
+        let mut total = 0usize;
+        let emb_dim = self.backend.embedding_dim();
+        for chunk in chunks {
+            match chunk {
+                vision::PromptChunk::Tokens(tokens) => {
+                    if tokens
+                        .iter()
+                        .any(|&t| t < 0 || t as u32 >= self.info().vocab_tokens)
+                    {
+                        return Err(Error::Invalid("invalid token ID in multimodal prompt".into()));
+                    }
+                    total = total.saturating_add(tokens.len());
+                }
+                vision::PromptChunk::Embeddings { data, count } => {
+                    let dim = emb_dim.ok_or_else(|| {
+                        Error::Invalid(
+                            "active backend does not support multimodal embedding inputs".into(),
+                        )
+                    })?;
+                    if *count == 0 || data.len() != (*count) * dim {
+                        return Err(Error::Invalid(format!(
+                            "multimodal embedding size mismatch: expected {}x{dim}, got {} floats",
+                            count,
+                            data.len()
+                        )));
+                    }
+                    total = total.saturating_add(*count);
+                }
+            }
+        }
+        let evaluated = total.checked_add(max_tokens.saturating_sub(1) as usize);
+        if total == 0
+            || max_tokens == 0
+            || evaluated.is_none_or(|n| n > self.config.context_tokens as usize)
+        {
+            return Err(Error::Invalid(
+                "empty prompt, invalid token/count, or prompt + generated - 1 exceeds context"
+                    .into(),
+            ));
+        }
+        Ok(total)
+    }
+
+    fn prefill_chunks(&mut self, chunks: &[vision::PromptChunk], host_logits: bool) -> Result<()> {
+        self.backend.reset()?;
+        let chunk_size = self.config.prefill_chunk as usize;
+        let emb_dim = self.backend.embedding_dim().unwrap_or(0);
+        let non_empty: Vec<&vision::PromptChunk> = chunks
+            .iter()
+            .filter(|c| c.token_count() > 0)
+            .collect();
+        let mut position = 0usize;
+        for (seg_idx, segment) in non_empty.iter().enumerate() {
+            let is_last_seg = seg_idx + 1 == non_empty.len();
+            match segment {
+                vision::PromptChunk::Tokens(tokens) => {
+                    let n_sub = tokens.len().div_ceil(chunk_size);
+                    for (sub_idx, sub) in tokens.chunks(chunk_size).enumerate() {
+                        let is_last = is_last_seg && sub_idx + 1 == n_sub;
+                        if host_logits && is_last {
+                            self.backend.evaluate(sub, position as u32)?;
+                        } else {
+                            self.backend.evaluate_for_sampling(sub, position as u32)?;
+                        }
+                        position += sub.len();
+                    }
+                }
+                vision::PromptChunk::Embeddings { data, count } => {
+                    let n_sub = (*count).div_ceil(chunk_size);
+                    for sub_idx in 0..n_sub {
+                        let tok_start = sub_idx * chunk_size;
+                        let tok_end = (tok_start + chunk_size).min(*count);
+                        let sub = &data[tok_start * emb_dim..tok_end * emb_dim];
+                        let is_last = is_last_seg && sub_idx + 1 == n_sub;
+                        if host_logits && is_last {
+                            self.backend.evaluate_embeddings(sub, position as u32)?;
+                        } else {
+                            self.backend
+                                .evaluate_embeddings_for_sampling(sub, position as u32)?;
+                        }
+                        position += tok_end - tok_start;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn draw(

@@ -40,8 +40,8 @@ use std::{net::IpAddr, path::PathBuf, sync::Arc, time::Instant};
 use stream::Kind;
 use worker::{Event, ModelReport, Prompt, Reply, ReplyCall, SubmitError, Worker};
 
-/// Request bodies above this are refused (a 65k-token prompt is well below it).
-const BODY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+/// Request bodies above this are refused (64 MiB allows base64-encoded screenshots).
+const BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Only the backends this binary was built with.
 #[derive(Clone, Copy, ValueEnum)]
@@ -60,6 +60,9 @@ pub(crate) struct ServeArgs {
     /// Model: a .palito/.gguf file or a downloaded model name (see 'palito list').
     #[arg(short, long, env = "PALITO_MODEL", value_name = "MODEL", value_hint = ValueHint::FilePath)]
     model: PathBuf,
+    /// Multimodal vision projector GGUF (`mmproj-*.gguf`) for image_url / image inputs.
+    #[arg(long, env = "PALITO_MMPROJ", value_name = "FILE", value_hint = ValueHint::FilePath)]
+    mmproj: Option<PathBuf>,
     /// Download the model first if it is a name that is not downloaded yet, without asking.
     #[arg(long)]
     pull: bool,
@@ -177,6 +180,7 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
         kv_cache: args.kv_cache.unwrap_or_default(),
         #[cfg(feature = "cuda")]
         sparse_kv_tokens: args.sparse_kv,
+        mmproj: args.mmproj.clone(),
         prefix_cache: !args.no_prefix_cache,
         ..EngineOptions::default()
     };
@@ -355,6 +359,8 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "profile": state.report.profile,
         "context_tokens": state.report.context_tokens,
         "slots": state.report.slots,
+        "vision": state.report.has_vision,
+        "vision_arch": state.report.vision_arch,
     }))
 }
 
@@ -367,6 +373,7 @@ async fn models(State(state): State<AppState>) -> Json<Value> {
             "created": state.created,
             "owned_by": "palito",
             "context_length": state.report.context_tokens,
+            "vision": state.report.has_vision,
         }],
     }))
 }
@@ -397,6 +404,9 @@ async fn chat_completions(State(state): State<AppState>, body: Bytes) -> Respons
         Ok(parsed) => parsed,
         Err(message) => return invalid(&message),
     };
+    if messages.iter().any(|m| !m.images.is_empty()) && !state.report.has_vision {
+        return invalid("this model has no vision projector loaded; pass --mmproj <path>");
+    }
     let prompt = match tools {
         Some(spec) => Prompt::ChatTools(messages, spec),
         None => Prompt::Chat(messages),

@@ -948,15 +948,26 @@ impl Qwen35 {
     pub fn evaluate_batch(&mut self, tokens: &[i32], pos: usize, logits: &mut [f32]) {
         let mut last_hidden = vec![0.0; self.width];
         self.evaluate_hidden_batch(tokens, pos, &mut last_hidden);
+        self.project_logits(&last_hidden, logits);
+    }
+
+    pub fn evaluate_embeddings(&mut self, embeddings: &[f32], pos: usize, logits: &mut [f32]) {
+        let n = embeddings.len() / self.width;
+        let mut last_hidden = vec![0.0; self.width];
+        self.evaluate_hidden_from_x(embeddings.to_vec(), None, n, pos, &mut last_hidden);
+        self.project_logits(&last_hidden, logits);
+    }
+
+    fn project_logits(&self, last_hidden: &[f32], logits: &mut [f32]) {
         let head = self.output.as_ref().unwrap_or(&self.embedding);
         if let Some(ref hdmd) = self.hadamard
             && hdmd.output_rot
         {
             let mut rot = vec![0.0; self.width];
-            hdmd.transform_input(&last_hidden, &mut rot, self.width, None);
+            hdmd.transform_input(last_hidden, &mut rot, self.width, None);
             head.multiply_direct(&rot, 1, logits);
         } else {
-            head.multiply_direct(&last_hidden, 1, logits);
+            head.multiply_direct(last_hidden, 1, logits);
         }
     }
 
@@ -964,6 +975,25 @@ impl Qwen35 {
         let p = self.params;
         let n = tokens.len();
         let mut x = vec![0.0; n * p.width];
+        for (t, &tok) in tokens.iter().enumerate() {
+            self.embedding
+                .row(tok as usize, &mut x[t * p.width..(t + 1) * p.width]);
+        }
+        if let Some(ref hdmd) = self.hadamard {
+            hdmd.apply_embd_inverse(&mut x, p.width);
+        }
+        self.evaluate_hidden_from_x(x, Some(tokens), n, pos, last_hidden);
+    }
+
+    fn evaluate_hidden_from_x(
+        &mut self,
+        mut x: Vec<f32>,
+        tokens: Option<&[i32]>,
+        n: usize,
+        pos: usize,
+        last_hidden: &mut [f32],
+    ) {
+        let p = self.params;
         let mut normalized = vec![0.0; n * p.width];
         let mut rot_buf = vec![
             0.0;
@@ -976,14 +1006,6 @@ impl Qwen35 {
         let mut projected = vec![0.0; n * p.width];
         let mut gate = vec![0.0; n * p.hidden];
         let mut up = vec![0.0; n * p.hidden];
-
-        for (t, &tok) in tokens.iter().enumerate() {
-            self.embedding
-                .row(tok as usize, &mut x[t * p.width..(t + 1) * p.width]);
-        }
-        if let Some(ref hdmd) = self.hadamard {
-            hdmd.apply_embd_inverse(&mut x, p.width);
-        }
 
         let hdmd_ref = self.hadamard.as_ref();
         for layer in &mut self.layers {
@@ -1184,7 +1206,7 @@ impl Qwen35 {
         }
         let readout_idx = p
             .readout_marker_token_id
-            .and_then(|marker| tokens.iter().rposition(|&t| t == marker))
+            .and_then(|marker| tokens.and_then(|ts| ts.iter().rposition(|&t| t == marker)))
             .unwrap_or(n - 1);
         let last_row = &x[readout_idx * p.width..(readout_idx + 1) * p.width];
         norm(last_row, &self.output_norm, p.epsilon, last_hidden);

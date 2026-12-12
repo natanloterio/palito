@@ -387,6 +387,7 @@ impl RuntimeArgs {
                 None
             },
             chat_template: None,
+            mmproj: None,
             prefix_cache: !self.no_prefix_cache,
         })
     }

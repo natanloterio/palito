@@ -19,6 +19,7 @@ use palito::{
     engine::{Completion, FinishReason, GenerationOptions},
     sampling::Sampling,
     tools::{ToolMode, ToolSpec},
+    vision::{ImageInput, image_placeholder},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -107,6 +108,17 @@ impl MessagesRequest {
             self.tool_choice.as_ref(),
             report.tool_format.as_ref(),
         )?;
+        let has_images = match &prompt {
+            Prompt::Chat(msgs) | Prompt::ChatTools(msgs, _) => {
+                msgs.iter().any(|m| !m.images.is_empty())
+            }
+            Prompt::Text(_) => false,
+        };
+        if has_images && !report.has_vision {
+            return Err(
+                "this model has no vision projector loaded; pass --mmproj <path>".into(),
+            );
+        }
         let sampling_fields = SamplingFields {
             temperature: self.temperature,
             top_p: self.top_p,
@@ -221,9 +233,15 @@ fn translate_messages(
         out.push(Message::system(sys_text));
     }
     let mut has_tool_history = false;
+    let mut next_image = 0usize;
     for msg in raw_messages {
         match msg.role.as_str() {
-            "user" => translate_user_turn(&msg.content, &mut out, &mut has_tool_history)?,
+            "user" => translate_user_turn(
+                &msg.content,
+                &mut out,
+                &mut has_tool_history,
+                &mut next_image,
+            )?,
             "assistant" => {
                 translate_assistant_turn(
                     &msg.content,
@@ -277,6 +295,7 @@ fn translate_user_turn(
     content: &Value,
     out: &mut Vec<Message>,
     has_tool_history: &mut bool,
+    next_image: &mut usize,
 ) -> Result<(), String> {
     match content {
         Value::String(text) => {
@@ -284,7 +303,8 @@ fn translate_user_turn(
             Ok(())
         }
         Value::Array(blocks) => {
-            let mut text_parts = Vec::new();
+            let mut text_buf = String::new();
+            let mut images = Vec::new();
             let mut tool_results = Vec::new();
             for block in blocks {
                 let kind = block
@@ -297,7 +317,48 @@ fn translate_user_turn(
                             .get("text")
                             .and_then(Value::as_str)
                             .ok_or("text block requires a string \"text\"")?;
-                        text_parts.push(text);
+                        text_buf.push_str(text);
+                    }
+                    "image" => {
+                        let source = block
+                            .get("source")
+                            .and_then(Value::as_object)
+                            .ok_or("image block requires a \"source\" object")?;
+                        let src_type = source
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .ok_or("image source requires a string \"type\"")?;
+                        let img = match src_type {
+                            "base64" => {
+                                let media_type = source
+                                    .get("media_type")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("image/png")
+                                    .to_owned();
+                                let data = source
+                                    .get("data")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or("base64 image source requires non-empty \"data\"")?
+                                    .to_owned();
+                                ImageInput::Base64 { media_type, data }
+                            }
+                            "url" => {
+                                let url = source
+                                    .get("url")
+                                    .and_then(Value::as_str)
+                                    .ok_or("url image source requires a string \"url\"")?;
+                                ImageInput::from_url(url).map_err(|e| e.to_string())?
+                            }
+                            other => {
+                                return Err(format!(
+                                    "unsupported Anthropic image source type {other:?}"
+                                ));
+                            }
+                        };
+                        text_buf.push_str(&image_placeholder(*next_image));
+                        *next_image += 1;
+                        images.push(img);
                     }
                     "tool_result" => {
                         let id = block
@@ -320,12 +381,15 @@ fn translate_user_turn(
                     msg.tool_call_id = Some(id);
                     out.push(msg);
                 }
-                let combined_text = text_parts.concat();
-                if !combined_text.is_empty() {
-                    out.push(Message::user(combined_text));
+                if !text_buf.is_empty() || !images.is_empty() {
+                    let mut msg = Message::user(text_buf);
+                    msg.images = images;
+                    out.push(msg);
                 }
             } else {
-                out.push(Message::user(text_parts.concat()));
+                let mut msg = Message::user(text_buf);
+                msg.images = images;
+                out.push(msg);
             }
             Ok(())
         }

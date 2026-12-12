@@ -33,6 +33,9 @@ pub(crate) struct ChatArgs {
     /// Jinja template replacing the GGUF tokenizer.chat_template.
     #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
     chat_template_file: Option<PathBuf>,
+    /// Multimodal vision projector GGUF (`mmproj-*.gguf`).
+    #[arg(long, env = "PALITO_MMPROJ", value_name = "FILE", value_hint = ValueHint::FilePath)]
+    mmproj: Option<PathBuf>,
     /// Disable reasoning for templates that support it (Qwen3 `enable_thinking`).
     #[arg(long)]
     no_thinking: bool,
@@ -108,6 +111,12 @@ pub(crate) struct RunArgs {
     /// Jinja template replacing the GGUF tokenizer.chat_template.
     #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
     chat_template_file: Option<PathBuf>,
+    /// Multimodal vision projector GGUF (`mmproj-*.gguf`).
+    #[arg(long, env = "PALITO_MMPROJ", value_name = "FILE", value_hint = ValueHint::FilePath)]
+    mmproj: Option<PathBuf>,
+    /// Image file(s) to attach to a one-shot prompt (repeat for multiple images).
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
+    image: Vec<PathBuf>,
     /// Disable reasoning for templates that support it (Qwen3).
     #[arg(long)]
     no_thinking: bool,
@@ -335,7 +344,16 @@ pub(crate) fn run_cmd(mut args: RunArgs) -> Result<()> {
         let stream = !args.no_stream;
         let completion = if engine.has_chat_template() {
             let mut messages: Vec<Message> = args.system.iter().map(Message::system).collect();
-            messages.push(Message::user(&prompt_text));
+            let mut user_content = String::new();
+            let mut images = Vec::with_capacity(args.image.len());
+            for (idx, path) in args.image.iter().enumerate() {
+                user_content.push_str(&palito::vision::image_placeholder(idx));
+                images.push(palito::vision::ImageInput::File(path.clone()));
+            }
+            user_content.push_str(&prompt_text);
+            let mut user_msg = Message::user(user_content);
+            user_msg.images = images;
+            messages.push(user_msg);
             if stream {
                 let mut stdout = std::io::stdout().lock();
                 let mut failed = None;
@@ -419,6 +437,7 @@ fn open_run_engine(args: &RunArgs, template: Option<String>) -> Result<Engine> {
         #[cfg(feature = "cuda")]
         kv_cache: args.kv_cache.unwrap_or_default(),
         chat_template: template.clone(),
+        mmproj: args.mmproj.clone(),
         ..EngineOptions::default()
     };
 
@@ -445,13 +464,17 @@ fn open_run_engine(args: &RunArgs, template: Option<String>) -> Result<Engine> {
                     &args.model,
                     &config,
                 )?);
-                Engine::from_backend(
+                let mut engine = Engine::from_backend(
                     &args.model,
                     backend,
                     config,
                     "cpu-reference",
                     template.as_deref(),
-                )
+                )?;
+                if let Some(mmproj) = &args.mmproj {
+                    engine.attach_mmproj(mmproj)?;
+                }
+                Ok(engine)
             }
         };
     }
@@ -560,7 +583,7 @@ impl Session {
             None => None,
         };
         let runtime = &mut args.runtime;
-        let engine = if runtime.is_cuda() {
+        let mut engine = if runtime.is_cuda() {
             open_cuda(runtime, template)?
         } else {
             runtime.use_model_context()?;
@@ -574,6 +597,9 @@ impl Session {
                 template.as_deref(),
             )?
         };
+        if let Some(mmproj) = &args.mmproj {
+            engine.attach_mmproj(mmproj)?;
+        }
         Self::from_engine(
             engine,
             runtime.chat_tokens(),

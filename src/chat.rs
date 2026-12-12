@@ -31,6 +31,10 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    /// Multimodal images attached to this message (omitted from Jinja serialization;
+    /// placeholders in `content` mark where each image belongs).
+    #[serde(skip)]
+    pub images: Vec<crate::vision::ImageInput>,
 }
 
 impl Message {
@@ -41,6 +45,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
+            images: Vec::new(),
         }
     }
     pub fn system(content: impl Into<String>) -> Self {

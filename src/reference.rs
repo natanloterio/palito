@@ -226,6 +226,10 @@ impl ReferenceBackend {
         self.step_with_hidden(token, position, None)
     }
 
+    fn step_embedding(&mut self, embedding: &[f32], position: usize) -> Result<()> {
+        self.step_dense_from_x(embedding.to_vec(), position, None)
+    }
+
     fn step_with_hidden(
         &mut self,
         token: i32,
@@ -340,31 +344,14 @@ impl ReferenceBackend {
         };
         let s = &model.spec;
         let w = s.width;
-        let qw = s.heads * s.dim;
-        let kw = s.kv_heads * s.dim;
-        let factors = model.rope_factors.as_ref().map(|t| match &t.storage {
-            Storage::F32(values) => values.as_slice(),
-            _ => unreachable!("loader validates frequency divisors"),
-        });
         let mut x = vec![0.0; w];
         let mut normalized = vec![0.0; w];
-        let mut q = vec![0.0; qw];
-        let mut k = vec![0.0; kw];
-        let mut v = vec![0.0; kw];
-        let mut attended = vec![0.0; qw];
         let mut projected = vec![0.0; w];
-        let mut scores = vec![0.0; position + 1];
-        let mut gate = vec![0.0; s.hidden];
-        let mut up = vec![0.0; s.hidden];
-        let mut routed = vec![0.0; s.experts];
         model.embedding.row(token as usize, &mut x);
-        let alibi_max = if let Some([weight, bias]) = &model.embedding_norm {
+        if let Some([weight, bias]) = &model.embedding_norm {
             normalize(&x, Some(weight), Some(bias), s.epsilon, &mut normalized);
             std::mem::swap(&mut x, &mut normalized);
-            BLOOM_ALIBI_MAX
-        } else {
-            0.0
-        };
+        }
         if let Some(embedding) = &model.position_embedding {
             embedding.row(position, &mut projected);
             for (value, positional) in x.iter_mut().zip(&projected) {
@@ -381,6 +368,41 @@ impl ReferenceBackend {
                 *value *= s.embedding_scale;
             }
         }
+        self.step_dense_from_x(x, position, hidden_out)
+    }
+
+    fn step_dense_from_x(
+        &mut self,
+        mut x: Vec<f32>,
+        position: usize,
+        hidden_out: Option<&mut [f32]>,
+    ) -> Result<()> {
+        let Model::Dense(model) = &mut self.model else {
+            return Err(Error::Backend("dense step called on non-dense model".into()));
+        };
+        let s = &model.spec;
+        let w = s.width;
+        let qw = s.heads * s.dim;
+        let kw = s.kv_heads * s.dim;
+        let factors = model.rope_factors.as_ref().map(|t| match &t.storage {
+            Storage::F32(values) => values.as_slice(),
+            _ => unreachable!("loader validates frequency divisors"),
+        });
+        let mut normalized = vec![0.0; w];
+        let mut q = vec![0.0; qw];
+        let mut k = vec![0.0; kw];
+        let mut v = vec![0.0; kw];
+        let mut attended = vec![0.0; qw];
+        let mut projected = vec![0.0; w];
+        let mut scores = vec![0.0; position + 1];
+        let mut gate = vec![0.0; s.hidden];
+        let mut up = vec![0.0; s.hidden];
+        let mut routed = vec![0.0; s.experts];
+        let alibi_max = if model.embedding_norm.is_some() {
+            BLOOM_ALIBI_MAX
+        } else {
+            0.0
+        };
         for (index, l) in model.layers.iter().enumerate() {
             let gemma_attention = model.gemma.as_ref().map(|g| g.attention(s, index));
             let (window, rope_base, _) = gemma_attention.unwrap_or((0, s.rope_base, 1.0));
@@ -757,6 +779,68 @@ impl Backend for ReferenceBackend {
     }
     fn sample_greedy(&mut self) -> Result<i32> {
         greedy(self.logits()?)
+    }
+    fn embedding_dim(&self) -> Option<usize> {
+        match &self.model {
+            Model::Dense(model) => Some(model.spec.width),
+            Model::Gemma4(model) => Some(model.params.width),
+            Model::Hybrid(model) => Some(model.width),
+            _ => None,
+        }
+    }
+    fn evaluate_embeddings(&mut self, embeddings: &[f32], position: u32) -> Result<()> {
+        let Some(width) = self.embedding_dim() else {
+            return Err(Error::Backend(
+                "model architecture does not support multimodal embedding inputs".into(),
+            ));
+        };
+        if embeddings.is_empty() || !embeddings.len().is_multiple_of(width) {
+            return Err(Error::Invalid(format!(
+                "embeddings length {} is not a positive multiple of hidden width {width}",
+                embeddings.len()
+            )));
+        }
+        let count = embeddings.len() / width;
+        self.state
+            .begin_embeddings(count, position, self.model.info())?;
+        let pool = Arc::clone(&self.pool);
+        match &mut self.model {
+            Model::Gemma4(model) => {
+                let logits = &mut self.logits;
+                pool.install(|| model.evaluate_embeddings(embeddings, position as usize, logits))?;
+                if self.logits.iter().any(|x| !x.is_finite()) {
+                    return Err(Error::Backend("nonfinite reference logits".into()));
+                }
+                self.state.finish(count);
+                Ok(())
+            }
+            Model::Hybrid(model) => {
+                let logits = &mut self.logits;
+                pool.install(|| model.evaluate_embeddings(embeddings, position as usize, logits));
+                if self.logits.iter().any(|x| !x.is_finite()) {
+                    return Err(Error::Backend("nonfinite reference logits".into()));
+                }
+                self.state.finish(count);
+                Ok(())
+            }
+            Model::Dense(_) => {
+                pool.install(|| -> Result<()> {
+                    for i in 0..count {
+                        let row = &embeddings[i * width..(i + 1) * width];
+                        self.step_embedding(row, position as usize + i)?;
+                    }
+                    Ok(())
+                })?;
+                if let Some(trace) = &mut self.trace {
+                    trace.writer.flush()?;
+                }
+                self.state.finish(count);
+                Ok(())
+            }
+            _ => Err(Error::Backend(
+                "model architecture does not support multimodal embedding inputs".into(),
+            )),
+        }
     }
     fn is_eog(&self, token: i32) -> bool {
         match &self.model {

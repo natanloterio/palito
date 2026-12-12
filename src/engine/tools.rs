@@ -77,6 +77,8 @@ impl LogitConstraint for RoleGate {
 /// A validated request with tools.
 pub(super) struct ToolRequest {
     pub tokens: Vec<i32>,
+    pub multimodal: Option<Vec<crate::vision::PromptChunk>>,
+    pub prompt_tokens: usize,
     pub budget: u32,
     pub room: u32,
     pub sampler: Sampler,
@@ -137,6 +139,8 @@ impl<B: Backend + ?Sized> Engine<B> {
     ) -> Result<ToolCompletion> {
         let ToolRequest {
             tokens,
+            multimodal,
+            prompt_tokens,
             budget,
             room,
             mut sampler,
@@ -145,17 +149,28 @@ impl<B: Backend + ?Sized> Engine<B> {
             watch_xml_open,
             applies_stops,
         } = self.tool_request(messages, spec, options)?;
-        let plan = self.reply_plan(tokens.len(), budget, room);
+        let plan = self.reply_plan(prompt_tokens, budget, room);
         let stops = applies_stops.then_some(options.stop.as_slice());
         let mut output = ToolOutput::new(plan, role, watch_xml_open, stops, on_event);
-        let result = self.executor.generate_constrained(
-            &tokens,
-            budget,
-            GenerationMode::UntilEog,
-            &mut sampler,
-            Some(&mut gate as &mut dyn LogitConstraint),
-            |token| output.token(token),
-        );
+        let result = if let Some(chunks) = &multimodal {
+            self.executor.generate_multimodal_constrained(
+                chunks,
+                budget,
+                GenerationMode::UntilEog,
+                &mut sampler,
+                Some(&mut gate as &mut dyn LogitConstraint),
+                |token| output.token(token),
+            )
+        } else {
+            self.executor.generate_constrained(
+                &tokens,
+                budget,
+                GenerationMode::UntilEog,
+                &mut sampler,
+                Some(&mut gate as &mut dyn LogitConstraint),
+                |token| output.token(token),
+            )
+        };
         let sample = match result {
             Ok(sample) => Some(sample),
             Err(Error::Cancelled) => None,
@@ -182,8 +197,15 @@ impl<B: Backend + ?Sized> Engine<B> {
         })?;
         let sampler = Sampler::new(options.sampling.clone())?;
         let prompt = self.render_chat_tools(messages, spec, options.enable_thinking)?;
-        let tokens = self.executor.tokenize(&prompt)?;
-        let (budget, room) = self.reply_budget(tokens.len(), options.max_tokens)?;
+        let (tokens, multimodal, prompt_tokens) = if super::messages_have_images(messages) {
+            let (chunks, count) = self.build_multimodal_chunks(&prompt, messages)?;
+            (Vec::new(), Some(chunks), count)
+        } else {
+            let toks = self.executor.tokenize(&prompt)?;
+            let count = toks.len();
+            (toks, None, count)
+        };
+        let (budget, room) = self.reply_budget(prompt_tokens, options.max_tokens)?;
         let role = Rc::new(Cell::new(TokenRole::Text));
         let (gate, watch_xml_open) = self.tool_gate(spec, &prompt, format)?;
         let gate = RoleGate { gate, role: role.clone() };
@@ -193,6 +215,8 @@ impl<B: Backend + ?Sized> Engine<B> {
         let applies_stops = matches!(spec.mode, ToolMode::Auto | ToolMode::Forbidden);
         Ok(ToolRequest {
             tokens,
+            multimodal,
+            prompt_tokens,
             budget,
             room,
             sampler,

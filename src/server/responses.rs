@@ -17,6 +17,7 @@ use palito::{
     grammar::JsonSchema,
     sampling::Sampling,
     tools::{ToolMode, ToolSpec},
+    vision::{ImageInput, image_placeholder},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -107,6 +108,11 @@ impl ResponsesRequest {
             .is_none_or(|f| f.string_arguments);
         let (messages, has_tool_history) =
             parse_input_messages(self.instructions.as_deref(), raw_input, string_arguments)?;
+        if messages.iter().any(|m| !m.images.is_empty()) && !report.has_vision {
+            return Err(
+                "this model has no vision projector loaded; pass --mmproj <path>".into(),
+            );
+        }
         let prompt = build_prompt(
             messages,
             has_tool_history,
@@ -218,6 +224,7 @@ fn parse_input_messages(
                 return Err("input array must not be empty".into());
             }
             let mut pending_reasoning: Option<String> = None;
+            let mut next_image = 0usize;
             for item in items {
                 let obj = item
                     .as_object()
@@ -239,8 +246,10 @@ fn parse_input_messages(
                                 ));
                             }
                         };
-                        let content = extract_message_content(obj.get("content"))?;
+                        let (content, images) =
+                            extract_message_content(obj.get("content"), &mut next_image)?;
                         let mut msg = Message::new(role, content);
+                        msg.images = images;
                         if role == "assistant"
                             && let Some(r) = pending_reasoning.take()
                         {
@@ -354,12 +363,16 @@ fn parse_input_messages(
     Ok((out, has_tool_history))
 }
 
-fn extract_message_content(content: Option<&Value>) -> Result<String, String> {
+fn extract_message_content(
+    content: Option<&Value>,
+    next_image: &mut usize,
+) -> Result<(String, Vec<ImageInput>), String> {
     match content {
-        None | Some(Value::Null) => Ok(String::new()),
-        Some(Value::String(text)) => Ok(text.clone()),
+        None | Some(Value::Null) => Ok((String::new(), Vec::new())),
+        Some(Value::String(text)) => Ok((text.clone(), Vec::new())),
         Some(Value::Array(parts)) => {
             let mut out = String::new();
+            let mut images = Vec::new();
             for part in parts {
                 let kind = part
                     .get("type")
@@ -373,6 +386,20 @@ fn extract_message_content(content: Option<&Value>) -> Result<String, String> {
                             .ok_or("text content part needs a string \"text\"")?;
                         out.push_str(text);
                     }
+                    "input_image" | "image_url" => {
+                        let url = match part.get("image_url") {
+                            Some(Value::String(url)) => url.as_str(),
+                            Some(Value::Object(obj)) => obj
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .ok_or("input_image image_url object needs a string \"url\"")?,
+                            _ => return Err("input_image part needs \"image_url\"".into()),
+                        };
+                        let img = ImageInput::from_url(url).map_err(|e| e.to_string())?;
+                        out.push_str(&image_placeholder(*next_image));
+                        *next_image += 1;
+                        images.push(img);
+                    }
                     "refusal" => {
                         let text = part
                             .get("refusal")
@@ -385,7 +412,7 @@ fn extract_message_content(content: Option<&Value>) -> Result<String, String> {
                     }
                 }
             }
-            Ok(out)
+            Ok((out, images))
         }
         Some(_) => Err("message content must be a string or content parts".into()),
     }

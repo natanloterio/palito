@@ -1253,15 +1253,7 @@ impl CpuBackend {
 
     fn forward_inner(&mut self, tokens: &[i32], verify: bool, compute_logits: bool) -> Result<()> {
         let width = self.width;
-        let q_width = self.heads * self.head_dim;
-        let kv_width = self.kv_heads * self.head_dim;
         let count = tokens.len();
-        let hidden = self.layers[0].gate.dims[1];
-        let olmo2 = self.info.architecture == "olmo2";
-        let olmoe = self.info.architecture == "olmoe";
-        let gemma_arch = self.info.architecture == "gemma3";
-        let factors = self.rope_factors.as_ref().map(Tensor::floats);
-        let plt1 = self.plt1.as_ref();
         let w = &mut self.workspace;
         for (&token, output) in tokens.iter().zip(w.state.chunks_mut(width)) {
             self.embedding.row(token as usize, output);
@@ -1276,6 +1268,33 @@ impl CpuBackend {
                 }
             }
         }
+        self.forward_from_state(Some(tokens), count, verify, compute_logits)
+    }
+
+    fn forward_embeddings(&mut self, embeddings: &[f32], compute_logits: bool) -> Result<()> {
+        let width = self.width;
+        let count = embeddings.len() / width;
+        self.workspace.state[..count * width].copy_from_slice(embeddings);
+        self.forward_from_state(None, count, false, compute_logits)
+    }
+
+    fn forward_from_state(
+        &mut self,
+        tokens: Option<&[i32]>,
+        count: usize,
+        verify: bool,
+        compute_logits: bool,
+    ) -> Result<()> {
+        let width = self.width;
+        let q_width = self.heads * self.head_dim;
+        let kv_width = self.kv_heads * self.head_dim;
+        let hidden = self.layers[0].gate.dims[1];
+        let olmo2 = self.info.architecture == "olmo2";
+        let olmoe = self.info.architecture == "olmoe";
+        let gemma_arch = self.info.architecture == "gemma3";
+        let factors = self.rope_factors.as_ref().map(Tensor::floats);
+        let plt1 = self.plt1.as_ref();
+        let w = &mut self.workspace;
         if let Some(plt1) = plt1 {
             plt1.r1_enter(&mut w.state[..count * width], width, count);
         }
@@ -2068,7 +2087,9 @@ impl CpuBackend {
                 ));
             }
             self.position += count;
-            self.history.extend_from_slice(tokens);
+            if let Some(tokens) = tokens {
+                self.history.extend_from_slice(tokens);
+            }
             return Ok(());
         }
         let output = self.output.as_ref().unwrap_or(&self.embedding);
@@ -2118,7 +2139,9 @@ impl CpuBackend {
         }
         self.logits_valid = true;
         self.position += count;
-        self.history.extend_from_slice(tokens);
+        if let Some(tokens) = tokens {
+            self.history.extend_from_slice(tokens);
+        }
         Ok(())
     }
 
@@ -2309,6 +2332,51 @@ impl Backend for CpuBackend {
                 }
             } else {
                 self.forward(tokens, false)?;
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            self.logits_valid = false;
+            self.failed = true;
+        }
+        result
+    }
+    fn embedding_dim(&self) -> Option<usize> {
+        Some(self.width)
+    }
+    fn evaluate_embeddings(&mut self, embeddings: &[f32], position: u32) -> Result<()> {
+        if self.failed {
+            return Err(Error::Backend(
+                "Rust CPU: failed evaluation; reset or rollback required".into(),
+            ));
+        }
+        if embeddings.is_empty() || !embeddings.len().is_multiple_of(self.width) {
+            return Err(invalid(
+                "embeddings length must be a positive multiple of hidden width",
+            ));
+        }
+        let count = embeddings.len() / self.width;
+        if count > self.info.batch_tokens as usize
+            || position as usize != self.position
+            || self
+                .position
+                .checked_add(count)
+                .is_none_or(|end| end > self.info.context_tokens as usize)
+        {
+            return Err(invalid(
+                "invalid embedding batch size, position, or context capacity",
+            ));
+        }
+        self.logits_valid = false;
+        let pool = Arc::clone(&self.pool);
+        let width = self.width;
+        let result = pool.install(|| {
+            if self.options.sequential_prefill {
+                for row in embeddings.chunks_exact(width) {
+                    self.forward_embeddings(row, true)?;
+                }
+            } else {
+                self.forward_embeddings(embeddings, true)?;
             }
             Ok(())
         });

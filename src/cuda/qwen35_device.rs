@@ -3492,25 +3492,11 @@ impl Hybrid {
         pos: i32,
         readout_row: Option<usize>,
     ) -> Result<Option<usize>> {
-        let vector = |n: i32| ((n as u32).div_ceil(256), 1, 1);
         let p = self.params;
         let w = p.width as i32;
-        let heads = p.heads as i32;
-        let kv_heads = p.kv_heads as i32;
-        let dim = p.head_dim as i32;
-        let rotary_dim = p.rotary_dim as i32;
-        let d_attn = (p.heads * p.head_dim) as i32;
-        let k_heads = p.k_heads as i32;
-        let v_heads = p.v_heads as i32;
-        let state_dim = p.state_dim as i32;
-        let channels = p.channels as i32;
-        let kernel = p.kernel as i32;
-        let causal_i = i32::from(p.causal);
         let n_u = tokens.len();
         let n = n_u as i32;
-        let use_wy = n_u >= 32 && p.state_dim == 128;
         let embd_inv = self.hadamard.as_ref().is_some_and(|h| h.embd_inv);
-        let gdn_grouped = self.hadamard.as_ref().is_some_and(|h| h.gdn_v_grouped);
 
         self.stream
             .memcpy_htod(tokens, &mut self.work.ids.slice_mut(..n_u))
@@ -3557,6 +3543,42 @@ impl Hybrid {
                 &w
             );
         }
+        self.prefill_chunk_from_x(n_u, pos, readout_row)
+    }
+
+    fn prefill_chunk_embeddings(&mut self, embeddings: &[f32], pos: i32) -> Result<()> {
+        let p = self.params;
+        let n_u = embeddings.len() / p.width;
+        self.stream
+            .memcpy_htod(embeddings, &mut self.work.x.slice_mut(..n_u * p.width))
+            .map_err(failure)?;
+        let _ = self.prefill_chunk_from_x(n_u, pos, None)?;
+        Ok(())
+    }
+
+    fn prefill_chunk_from_x(
+        &mut self,
+        n_u: usize,
+        pos: i32,
+        readout_row: Option<usize>,
+    ) -> Result<Option<usize>> {
+        let vector = |n: i32| ((n as u32).div_ceil(256), 1, 1);
+        let p = self.params;
+        let w = p.width as i32;
+        let heads = p.heads as i32;
+        let kv_heads = p.kv_heads as i32;
+        let dim = p.head_dim as i32;
+        let rotary_dim = p.rotary_dim as i32;
+        let d_attn = (p.heads * p.head_dim) as i32;
+        let k_heads = p.k_heads as i32;
+        let v_heads = p.v_heads as i32;
+        let state_dim = p.state_dim as i32;
+        let channels = p.channels as i32;
+        let kernel = p.kernel as i32;
+        let causal_i = i32::from(p.causal);
+        let n = n_u as i32;
+        let use_wy = n_u >= 32 && p.state_dim == 128;
+        let gdn_grouped = self.hadamard.as_ref().is_some_and(|h| h.gdn_v_grouped);
         let use_q8_tile8 =
             self.matmul == CudaMatmul::Int8Fast && p.width.is_multiple_of(32) && n_u <= 64;
         if use_q8_tile8 {
@@ -5296,6 +5318,67 @@ impl Hybrid {
         }
         Ok(())
     }
+
+    fn run_embedding_chunks_to_logits(&mut self, embeddings: &[f32], position: u32) -> Result<()> {
+        let w_u = self.params.width;
+        let w = w_u as i32;
+        let total = embeddings.len() / w_u;
+        let use_q8 = self.matmul == CudaMatmul::Int8Fast && w_u.is_multiple_of(32);
+        let mut offset = 0usize;
+        let mut last_chunk_len = 0usize;
+        while offset < total {
+            let end = (offset + self.capacity).min(total);
+            let chunk = &embeddings[offset * w_u..end * w_u];
+            let chunk_pos = position as i32 + offset as i32;
+            self.prefill_chunk_embeddings(chunk, chunk_pos)?;
+            last_chunk_len = end - offset;
+            offset = end;
+        }
+        let last = last_chunk_len - 1;
+        let out_rot = self.hadamard.as_ref().is_some_and(|h| h.output_rot);
+        let head = self.output.as_ref().unwrap_or(&self.embedding);
+        let h_q8 = tensor_uses_q8(head);
+        if use_q8 {
+            let row = self.work.x.slice(last * w_u..(last + 1) * w_u);
+            norm_entry_q8!(
+                self,
+                &row,
+                &self.output_norm.bytes,
+                w_u,
+                1,
+                out_rot,
+                !out_rot && h_q8,
+                out_rot && !h_q8
+            );
+            let head = self.output.as_ref().unwrap_or(&self.embedding);
+            if out_rot {
+                project_vec_q8!(self, true, head, hadamard, act_q8, logits);
+            } else {
+                project_vec_q8!(self, true, head, normalized, norm_q8, logits);
+            }
+        } else {
+            let row = self.work.x.slice(last * w_u..(last + 1) * w_u);
+            launch!(
+                self,
+                "normalize",
+                (1, 1, 1),
+                &row,
+                &self.output_norm.bytes,
+                &mut self.work.normalized,
+                &w,
+                &self.epsilon
+            );
+            if out_rot {
+                hadamard_fwd!(self, normalized, w_u, 1, (0, 0, 0));
+                let head = self.output.as_ref().unwrap_or(&self.embedding);
+                project_vec!(self, head, hadamard, logits);
+            } else {
+                let head = self.output.as_ref().unwrap_or(&self.embedding);
+                project_vec!(self, head, normalized, logits);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Backend for Hybrid {
@@ -5376,6 +5459,52 @@ impl Backend for Hybrid {
         }
         let sampled = self.read_single_argmax()?;
         self.state.finish(tokens.len());
+        self.state.valid = false;
+        self.sampled_token = Some(sampled);
+        Ok(())
+    }
+    fn embedding_dim(&self) -> Option<usize> {
+        Some(self.params.width)
+    }
+    fn evaluate_embeddings(&mut self, embeddings: &[f32], position: u32) -> Result<()> {
+        let w = self.params.width;
+        if embeddings.is_empty() || !embeddings.len().is_multiple_of(w) {
+            return Err(invalid(
+                "embeddings length must be a positive multiple of hidden width",
+            ));
+        }
+        let count = embeddings.len() / w;
+        self.state.begin_embeddings(count, position, &self.info)?;
+        self.sampled_token = None;
+        self.run_embedding_chunks_to_logits(embeddings, position)?;
+        self.stream
+            .memcpy_dtoh(&self.work.logits, &mut self.logits)
+            .map_err(failure)?;
+        self.stream.synchronize().map_err(failure)?;
+        if self.logits.iter().any(|x| !x.is_finite()) {
+            return Err(failure("nonfinite Qwen3.5 logits; request poisoned"));
+        }
+        self.state.finish(count);
+        Ok(())
+    }
+    fn evaluate_embeddings_for_sampling(
+        &mut self,
+        embeddings: &[f32],
+        position: u32,
+    ) -> Result<()> {
+        let w = self.params.width;
+        if embeddings.is_empty() || !embeddings.len().is_multiple_of(w) {
+            return Err(invalid(
+                "embeddings length must be a positive multiple of hidden width",
+            ));
+        }
+        let count = embeddings.len() / w;
+        self.state.begin_embeddings(count, position, &self.info)?;
+        self.sampled_token = None;
+        self.run_embedding_chunks_to_logits(embeddings, position)?;
+        self.launch_device_argmax(false)?;
+        let sampled = self.read_single_argmax()?;
+        self.state.finish(count);
         self.state.valid = false;
         self.sampled_token = Some(sampled);
         Ok(())

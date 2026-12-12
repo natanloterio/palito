@@ -587,9 +587,31 @@ impl Tokenizer {
     /// Recognizes embedded control/user-defined tokens and applies configured BOS/EOS.
     /// Qwen2 uses NFC normalization. No chat template is applied.
     pub fn tokenize(&self, text: &str) -> Result<Vec<i32>> {
-        let mut output: Vec<_> = self.bos.into_iter().collect();
+        self.tokenize_inner(text, true)
+    }
+
+    /// Like `tokenize`, but omits the leading BOS token (for text fragments
+    /// following multimodal image embeddings in the same prompt).
+    pub fn tokenize_without_bos(&self, text: &str) -> Result<Vec<i32>> {
+        self.tokenize_inner(text, false)
+    }
+
+    /// Looks up a special/control token ID by its exact surface string.
+    pub fn special_token_id(&self, token: &str) -> Option<i32> {
+        self.special
+            .iter()
+            .find(|(piece, _)| piece == token)
+            .map(|(_, id)| *id)
+    }
+
+    fn tokenize_inner(&self, text: &str, add_bos: bool) -> Result<Vec<i32>> {
+        let mut output: Vec<_> = if add_bos {
+            self.bos.into_iter().collect()
+        } else {
+            Vec::new()
+        };
         let mut remaining = text;
-        let mut first_fragment = true;
+        let mut first_fragment = add_bos;
         while !remaining.is_empty() {
             let next = self
                 .special

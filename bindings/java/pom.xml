@@ -12,8 +12,9 @@
 
   <licenses>
     <license>
-      <name>MIT License</name>
-      <url>https://opensource.org/licenses/MIT</url>
+      <name>GNU Affero General Public License v3.0 only</name>
+      <url>https://spdx.org/licenses/AGPL-3.0-only.html</url>
+      <distribution>repo</distribution>
     </license>
   </licenses>
 

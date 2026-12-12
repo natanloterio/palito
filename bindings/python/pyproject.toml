@@ -8,7 +8,7 @@ version = "0.21.0"
 description = "Fast local LLM inference for Python powered by Rust, custom CUDA/Vulkan/Metal kernels, PLT1/QTIP quantization, and native EAGLE-3 + SuffixDecoding speculative decoding (up to 1,360+ tok/s on 1B and 1.3x faster than llama.cpp on 8B) — no llama.cpp or Python ML stack required."
 readme = "README.md"
 requires-python = ">=3.9"
-license = "MIT"
+license = "AGPL-3.0-only"
 keywords = ["llm", "gguf", "inference", "cuda", "ai", "local-llm", "qwen", "llama"]
 classifiers = ["Programming Language :: Python :: 3"]
 dependencies = []

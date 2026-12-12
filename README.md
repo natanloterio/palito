@@ -236,4 +236,4 @@ Universal grammar-constrained tool calling works out of the box across **all** s
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Dual-licensed under **GNU AGPL-3.0-only** ([LICENSE](LICENSE)) for open-source and community use, and a **Commercial / OEM License** ([COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)) for embedding `libpalito` or redistributing Palito in closed-source software, appliances, or proprietary deployments. (Releases up to `v0.20.0` were published under MIT.)

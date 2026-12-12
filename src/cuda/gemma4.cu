@@ -783,8 +783,27 @@ extern "C" __global__ void g4_matvec_bf16_multi16(const u8 *w, const float *x, f
 
 // Vectorized Q8_0 multi-vector product (1 <= tokens <= 16, width % 32 == 0):
 // 1 warp per output row (8 rows/block, grid = ceil(rows / 8)).
+__device__ __forceinline__ void g4_matvec_q8_0_multi16_body(const u8 *w, const float *x,
+                                                            float *y, int width, int rows,
+                                                            int tokens);
+
 extern "C" __global__ void g4_matvec_q8_0_multi16(const u8 *w, const float *x, float *y,
                                                   int width, int rows, int tokens) {
+    g4_matvec_q8_0_multi16_body(w, x, y, width, rows, tokens);
+}
+
+// All `tokens` in one launch: blockIdx.y selects a 16-token tile (same per-token arithmetic
+// as g4_matvec_q8_0_multi16, so results are bitwise identical). Grid: (ceil(rows / 8), ceil(tokens / 16))
+extern "C" __global__ void g4_matvec_q8_0_multi16_grid(const u8 *w, const float *x, float *y,
+                                                       int width, int rows, int tokens) {
+    int base = blockIdx.y * 16;
+    g4_matvec_q8_0_multi16_body(w, x + (u64)base * width, y + (u64)base * rows, width, rows,
+                                min(16, tokens - base));
+}
+
+__device__ __forceinline__ void g4_matvec_q8_0_multi16_body(const u8 *w, const float *x,
+                                                            float *y, int width, int rows,
+                                                            int tokens) {
     int lane = threadIdx.x & 31;
     int warp = threadIdx.x >> 5;
     int row = blockIdx.x * 8 + warp;
@@ -1935,6 +1954,128 @@ extern "C" __global__ void g4_mean_pool(const float *projected, float *pooled, i
         sum += (double)projected[(u64)t * out_dim + d];
     }
     pooled[d] = (float)(sum / (double)count);
+}
+
+// ---- Packed varlen bidirectional embedding batch (many sequences in one forward) ----
+// `seg` = [seg_start[count], seg_len[count], offsets[n_seqs + 1]]: token t belongs to the
+// sequence starting at row seg_start[t] with seg_len[t] tokens; RoPE uses the local position
+// t - seg_start[t] and attention never crosses sequence boundaries.
+
+// Grid: (heads, count, 1), Block: 256
+extern "C" __global__ void g4_q_norm_rope_seg(float *q, const u8 *q_norm_bytes,
+                                              const float *rope_freqs, int has_freqs, int heads,
+                                              int head_dim, const int *seg, float rope_base,
+                                              float eps) {
+    __shared__ float sh[1024];
+    __shared__ float sh_w[8];
+    int h = blockIdx.x;
+    int t = blockIdx.y;
+    float *qh = q + ((u64)t * heads + h) * head_dim;
+    const float *nw = reinterpret_cast<const float *>(q_norm_bytes);
+    g4_q_norm_rope_head(qh, nw, rope_freqs, has_freqs, head_dim, t - seg[t], rope_base, eps, sh,
+                        sh_w);
+}
+
+// F32 K/V rows land at the packed row `t`; RoPE angle uses the local position.
+// Grid: (kv_heads, count, 1), Block: 256
+extern "C" __global__ void g4_kv_norm_rope_seg(const float *k_in, const float *v_in, int k_eq_v,
+                                               const u8 *k_norm_bytes, const float *rope_freqs,
+                                               int has_freqs, float *k_out, float *v_out,
+                                               int kv_heads, int head_dim, const int *seg,
+                                               float rope_base, float eps) {
+    __shared__ float sh_k[1024];
+    __shared__ float sh_w1[8];
+    __shared__ float sh_w2[8];
+    int kh = blockIdx.x;
+    int t = blockIdx.y;
+    int base = seg[t];
+    int kv_width = kv_heads * head_dim;
+    const float *kh_in = k_in + (u64)t * kv_width + (u64)kh * head_dim;
+    const float *vh_in = k_eq_v ? kh_in : (v_in + (u64)t * kv_width + (u64)kh * head_dim);
+    const float *knw = reinterpret_cast<const float *>(k_norm_bytes);
+    u64 off = (u64)base * kv_width;
+    g4_kv_norm_rope_cache_head(kh_in, vh_in, knw, rope_freqs, has_freqs, k_out + off, v_out + off,
+                               kv_heads, kh, head_dim, t - base, 1 << 30, rope_base, eps, sh_k,
+                               sh_w1, sh_w2);
+}
+
+// Non-causal (optionally symmetric-SWA) attention restricted to the token's own sequence:
+// one warp per (query token, head) with an online softmax over the sequence's keys; lane l
+// owns dims l, l + 32, ... (coalesced K/V rows). Neighbouring warps share a sequence, so
+// K/V rows are reused from L1/L2. Grid: (heads, ceil(count / 8), 1), Block: 256
+template<int PER>
+__device__ __forceinline__ void g4_attend_seg_warp(const float *q, const float *k, const float *v,
+                                                   float *out, int heads, int kv_heads,
+                                                   const int *seg, int count, int is_swa,
+                                                   int swa_window) {
+    constexpr int HD = PER * 32;
+    int lane = threadIdx.x & 31;
+    int t = blockIdx.y * 8 + (threadIdx.x >> 5);
+    if (t >= count) return;
+    int h = blockIdx.x;
+    int kv_head = h / (heads / kv_heads);
+    int base = seg[t];
+    int len = seg[count + t];
+    int pos = t - base;
+    int half_swa = swa_window / 2;
+    int start = is_swa ? max(0, pos - half_swa) : 0;
+    int end = is_swa ? min(len, pos + half_swa + 1) : len;
+    const float *qh = q + ((u64)t * heads + h) * HD;
+    float qr[PER], acc[PER];
+    #pragma unroll
+    for (int i = 0; i < PER; ++i) {
+        qr[i] = qh[lane + 32 * i];
+        acc[i] = 0.0f;
+    }
+    u64 kv_width = (u64)kv_heads * HD;
+    const float *kb = k + (u64)base * kv_width + (u64)kv_head * HD;
+    const float *vb = v + (u64)base * kv_width + (u64)kv_head * HD;
+    float m_i = -1e38f, l_i = 0.0f;
+    for (int tk = start; tk < end; ++tk) {
+        const float *kr = kb + (u64)tk * kv_width;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < PER; ++i) dot = fmaf(qr[i], __ldg(kr + lane + 32 * i), dot);
+        dot = warp_sum(dot);
+        float m_new = fmaxf(m_i, dot);
+        float alpha = (l_i == 0.0f) ? 0.0f : expf(m_i - m_new);
+        float p = expf(dot - m_new);
+        l_i = l_i * alpha + p;
+        m_i = m_new;
+        const float *vr = vb + (u64)tk * kv_width;
+        #pragma unroll
+        for (int i = 0; i < PER; ++i) acc[i] = fmaf(p, __ldg(vr + lane + 32 * i), acc[i] * alpha);
+    }
+    float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    float *oh = out + ((u64)t * heads + h) * HD;
+    #pragma unroll
+    for (int i = 0; i < PER; ++i) oh[lane + 32 * i] = acc[i] * inv_l;
+}
+
+extern "C" __global__ void g4_attend_seg(const float *q, const float *k, const float *v,
+                                         float *out, int heads, int kv_heads, int head_dim,
+                                         const int *seg, int count, int is_swa, int swa_window) {
+    switch (head_dim) {
+    case 128: g4_attend_seg_warp<4>(q, k, v, out, heads, kv_heads, seg, count, is_swa, swa_window); break;
+    case 256: g4_attend_seg_warp<8>(q, k, v, out, heads, kv_heads, seg, count, is_swa, swa_window); break;
+    case 512: g4_attend_seg_warp<16>(q, k, v, out, heads, kv_heads, seg, count, is_swa, swa_window); break;
+    default: break;
+    }
+}
+
+// Per-sequence FP64 mean pool. Grid: (ceil(out_dim / 256), n_seqs, 1), Block: 256
+extern "C" __global__ void g4_mean_pool_seg(const float *projected, float *pooled,
+                                            const int *offsets, int out_dim) {
+    int d = blockIdx.x * 256 + threadIdx.x;
+    int s = blockIdx.y;
+    if (d >= out_dim) return;
+    int begin = offsets[s];
+    int end = offsets[s + 1];
+    double sum = 0.0;
+    for (int t = begin; t < end; ++t) {
+        sum += (double)projected[(u64)t * out_dim + d];
+    }
+    pooled[(u64)s * out_dim + d] = (float)(sum / (double)(end - begin));
 }
 
 // Two-stage deterministic GPU argmax (fuses optional `final_softcap` & NaN/Inf detection!).

@@ -105,7 +105,25 @@ pub(super) struct MmqWork {
     status: cudarc::driver::CudaSlice<i32>,
     zero_ids: cudarc::driver::CudaSlice<i32>,
     shared: HashMap<&'static str, u32>,
+    /// S16 residual-pair activations (quantize32_residual_pair + mmq_s16): ~15-bit
+    /// activation precision instead of one q8_1 plane.
+    pair: bool,
+    /// Split-K partial sums (pair mode only).
+    partials: Option<cudarc::driver::CudaSlice<f32>>,
 }
+
+/// Kernels of [`MmqWork::new_pair`].
+pub(super) const MMQ_PAIR_KERNELS: [&str; 6] = [
+    "quantize32_residual_pair",
+    "quantize32_residual_pair_q8w",
+    "mmq_s16",
+    "mmq_s16_rows32",
+    "mmq_s16_rows32_splitk",
+    "mmq_splitk_reduce",
+];
+
+/// Split-K partials of [`MmqWork::new_pair`] (floats): 32 MiB.
+const MMQ_PAIR_SPLIT_FLOATS: usize = 8 << 20;
 
 impl MmqWork {
     /// Loads [`MMQ_PROJECTION_KERNELS`] into `functions`, opts the pipelined kernels in to
@@ -129,16 +147,40 @@ impl MmqWork {
             status: stream.alloc_zeros::<i32>(1).map_err(failure)?,
             zero_ids: stream.alloc_zeros::<i32>(1).map_err(failure)?,
             shared,
+            pair: false,
+            partials: None,
         })
+    }
+
+    /// Like [`MmqWork::new`] with S16 residual-pair activations (two s8 planes per value).
+    pub(super) fn new_pair(
+        context: &Arc<CudaContext>,
+        module: &Arc<CudaModule>,
+        stream: &Arc<cudarc::driver::CudaStream>,
+        functions: &mut HashMap<&'static str, CudaFunction>,
+        max_inputs: usize,
+    ) -> crate::Result<Self> {
+        for name in MMQ_PAIR_KERNELS {
+            functions.insert(name, module.load_function(name).map_err(failure)?);
+        }
+        let mut work = Self::new(context, module, stream, functions, 2 * max_inputs)?;
+        work.pair = true;
+        work.partials = Some(
+            stream
+                .alloc_zeros::<f32>(MMQ_PAIR_SPLIT_FLOATS)
+                .map_err(failure)?,
+        );
+        Ok(work)
     }
 
     /// Whether a (kind, width, rows) projection of `tokens` inputs runs on MMQ:
     /// Q4_K / Q5_K / Q6_K / Q8_0, 256-multiple widths, whole 128-row tiles.
     pub(super) fn fits(&self, kind: i32, width: i32, rows: i32, tokens: usize) -> bool {
+        let planes = if self.pair { 2 } else { 1 };
         matches!(kind, 8 | 12 | 13 | 14)
             && width % 256 == 0
             && rows % 128 == 0
-            && tokens * width as usize <= self.values.len()
+            && planes * tokens * width as usize <= self.values.len()
     }
 
     /// y[token][rows] = x[token][width] . W^T on INT8 tensor cores.
@@ -156,7 +198,13 @@ impl MmqWork {
         tokens: i32,
     ) -> crate::Result<()> {
         let count = tokens * width;
-        let mut args = stream.launch_builder(&functions["quantize32_q8"]);
+        // Q8_0 weights need the smaller pair factor (integer accumulator bound).
+        let quantizer = match (self.pair, kind) {
+            (false, _) => "quantize32_q8",
+            (true, 8) => "quantize32_residual_pair_q8w",
+            (true, _) => "quantize32_residual_pair",
+        };
+        let mut args = stream.launch_builder(&functions[quantizer]);
         args.arg(x);
         args.arg(&mut self.values);
         args.arg(&mut self.scales);
@@ -172,7 +220,19 @@ impl MmqWork {
         let row_tiles = (rows as u32).div_ceil(128);
         let tiles = |bn: u32| (tokens as u32).div_ceil(bn);
         // Same choice as the main backend's int8-fast dense projections.
-        let (kernel, columns) = if row_tiles * tiles(64) >= 100 {
+        if self.pair && row_tiles * tiles(64) < 256 {
+            let splits = pair_splits(width, rows, tokens, row_tiles * tiles(32));
+            if splits > 1 {
+                return self.project_pair_splitk(stream, functions, weights, kind, width, rows, y, tokens, splits);
+            }
+        }
+        let (kernel, columns) = if self.pair {
+            if row_tiles * tiles(64) >= 256 {
+                ("mmq_s16", tiles(64))
+            } else {
+                ("mmq_s16_rows32", tiles(32))
+            }
+        } else if row_tiles * tiles(64) >= 100 {
             ("mmq_c1_pipe128", tiles(128))
         } else {
             ("mmq_c1_pipe32", tiles(32))
@@ -201,6 +261,74 @@ impl MmqWork {
         unsafe { args.launch(cfg) }.map_err(failure)?;
         Ok(())
     }
+
+    /// S16 32-token tiles over `splits` K ranges into `partials`, then a fixed-order reduce.
+    #[allow(clippy::too_many_arguments)]
+    fn project_pair_splitk(
+        &mut self,
+        stream: &Arc<cudarc::driver::CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        weights: &cudarc::driver::CudaSlice<u8>,
+        kind: i32,
+        width: i32,
+        rows: i32,
+        y: &mut cudarc::driver::CudaSlice<f32>,
+        tokens: i32,
+        splits: u32,
+    ) -> crate::Result<()> {
+        let partials = self.partials.as_mut().expect("pair split-K partials");
+        let cfg = LaunchConfig {
+            grid_dim: ((rows as u32).div_ceil(128), (tokens as u32).div_ceil(32), splits),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (zero, one) = (0i32, 1i32);
+        let mut args = stream.launch_builder(&functions["mmq_s16_rows32_splitk"]);
+        args.arg(weights);
+        args.arg(&kind);
+        args.arg(&self.values);
+        args.arg(&self.scales);
+        args.arg(&self.sums);
+        args.arg(&mut *partials);
+        args.arg(&width);
+        args.arg(&rows);
+        args.arg(&tokens);
+        args.arg(&self.zero_ids);
+        args.arg(&one);
+        args.arg(&zero);
+        args.arg(&zero);
+        args.arg(&mut self.status);
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+        let count = tokens * rows;
+        let splits_i32 = splits as i32;
+        let mut args = stream.launch_builder(&functions["mmq_splitk_reduce"]);
+        args.arg(&*partials);
+        args.arg(y);
+        args.arg(&count);
+        args.arg(&splits_i32);
+        args.arg(&mut self.status);
+        let cfg = LaunchConfig {
+            grid_dim: ((count as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+        Ok(())
+    }
+}
+
+/// K splits (powers of two, each a multiple of 256 columns) bringing a few-block S16
+/// projection towards two blocks per SM (RTX 5090: 170 SMs), within the partials buffer.
+fn pair_splits(width: i32, rows: i32, tokens: i32, blocks: u32) -> u32 {
+    let max_blocks: u32 = 340;
+    let mut splits = 1u32;
+    while (width as u32).is_multiple_of(splits * 2 * 256)
+        && blocks * splits * 2 <= max_blocks
+        && (splits as usize * 2) * tokens as usize * rows as usize <= MMQ_PAIR_SPLIT_FLOATS
+    {
+        splits *= 2;
+    }
+    splits
 }
 
 /// Loads tensor-core GQA prefill attention kernels (attention_gqa_mma.cu) and opts

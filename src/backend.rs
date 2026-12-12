@@ -125,6 +125,10 @@ pub trait Backend {
             "backend does not expose embeddings".into(),
         ))
     }
+    /// Embeds several inputs; backends with a packed batched forward override this.
+    fn embed_batch(&mut self, inputs: &[Vec<i32>]) -> Result<Vec<Vec<f32>>> {
+        inputs.iter().map(|tokens| self.embed(tokens)).collect()
+    }
 }
 
 impl<B: Backend + ?Sized> Backend for Box<B> {
@@ -183,6 +187,9 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
     }
     fn embed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
         (**self).embed(tokens)
+    }
+    fn embed_batch(&mut self, inputs: &[Vec<i32>]) -> Result<Vec<Vec<f32>>> {
+        (**self).embed_batch(inputs)
     }
 }
 

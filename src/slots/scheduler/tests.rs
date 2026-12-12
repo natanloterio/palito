@@ -476,3 +476,229 @@ fn prompt_chunks_past_the_capacity_take_their_own_turns() {
     assert!(device.device.prompt_batches.is_empty());
     assert_eq!(log.borrow().iter().filter(|s| matches!(s, Seen::Advanced(..))).count(), 2);
 }
+
+struct ChunkDevice {
+    inner: FakeBackend,
+    chunk_batches: Vec<Vec<(usize, u32, usize, bool)>>,
+    embed_batches: Vec<usize>,
+}
+
+impl ChunkDevice {
+    fn new(slots: usize, prompt_capacity: usize, batch_capacity: usize) -> Self {
+        let mut inner = backend(slots);
+        inner.device.prompt_capacity = prompt_capacity;
+        inner.device.batch_capacity = batch_capacity;
+        Self {
+            inner,
+            chunk_batches: Vec::new(),
+            embed_batches: Vec::new(),
+        }
+    }
+}
+
+impl Backend for ChunkDevice {
+    fn info(&self) -> &ModelInfo {
+        self.inner.info()
+    }
+    fn tokenize(&self, s: &str) -> Result<Vec<i32>> {
+        self.inner.tokenize(s)
+    }
+    fn detokenize(&self, t: &[i32]) -> Result<String> {
+        self.inner.detokenize(t)
+    }
+    fn reset(&mut self) -> Result<()> {
+        self.inner.reset()
+    }
+    fn evaluate(&mut self, t: &[i32], p: u32) -> Result<()> {
+        self.inner.evaluate(t, p)
+    }
+    fn sample_greedy(&mut self) -> Result<i32> {
+        self.inner.sample_greedy()
+    }
+    fn is_eog(&self, t: i32) -> bool {
+        self.inner.is_eog(t)
+    }
+    fn embed_batch(&mut self, inputs: &[Vec<i32>]) -> Result<Vec<Vec<f32>>> {
+        self.embed_batches.push(inputs.len());
+        Ok(inputs.iter().map(|inp| vec![inp.len() as f32]).collect())
+    }
+}
+
+impl SlotBackend for ChunkDevice {
+    fn slot_count(&self) -> usize {
+        self.inner.slot_count()
+    }
+    fn select_slot(&mut self, slot: usize) -> Result<()> {
+        self.inner.select_slot(slot)
+    }
+    fn restorable(&self, slot: usize, p: &[i32]) -> usize {
+        self.inner.restorable(slot, p)
+    }
+    fn abandon_slot(&mut self, slot: usize) -> Result<()> {
+        self.inner.abandon_slot(slot)
+    }
+    fn device_alive(&mut self) -> Result<()> {
+        self.inner.device_alive()
+    }
+    fn batch_capacity(&self) -> usize {
+        self.inner.batch_capacity()
+    }
+    fn decode_batch(&mut self, rows: &[BatchRow]) -> Result<Vec<i32>> {
+        self.inner.decode_batch(rows)
+    }
+    fn prompt_batch_capacity(&self) -> usize {
+        self.inner.prompt_batch_capacity()
+    }
+    fn supports_prompt_chunks(&self) -> bool {
+        true
+    }
+    fn prefill_chunks(&mut self, chunks: &[PromptChunk]) -> Result<Vec<Option<i32>>> {
+        self.chunk_batches.push(
+            chunks
+                .iter()
+                .map(|c| (c.slot, c.position, c.tokens.len(), c.sample))
+                .collect(),
+        );
+        Ok(chunks
+            .iter()
+            .map(|c| c.sample.then_some(c.tokens.len() as i32))
+            .collect())
+    }
+}
+
+struct MultiChunkTask {
+    name: &'static str,
+    chunks: Vec<Vec<i32>>,
+    cursor: usize,
+    decode_tok: Option<i32>,
+    decode_left: usize,
+    embeds: Option<Vec<Vec<i32>>>,
+    log: Log,
+}
+
+impl SlotTask for MultiChunkTask {
+    fn prompt(&self) -> &[i32] {
+        &[]
+    }
+    fn abandoned(&self) -> bool {
+        false
+    }
+    fn advance(&mut self, _: &mut dyn SlotBackend, alone: bool) -> Result<Advance> {
+        self.log.borrow_mut().push(Seen::Advanced(self.name, alone));
+        Ok(Advance::Finished)
+    }
+    fn complete(self) {
+        self.log.borrow_mut().push(Seen::Completed(self.name));
+    }
+    fn fail(self, _: String) {
+        self.log.borrow_mut().push(Seen::Failed(self.name));
+    }
+    fn batch_token(&self) -> Option<(i32, u32)> {
+        self.decode_tok.map(|t| (t, 16))
+    }
+    fn accept_batched(&mut self, token: i32) -> Result<Advance> {
+        self.log.borrow_mut().push(Seen::Batched(self.name, token));
+        self.decode_tok = Some(token);
+        self.decode_left -= 1;
+        Ok(if self.decode_left == 0 { Advance::Finished } else { Advance::Working })
+    }
+    fn wants_prompt_batch(&self) -> bool {
+        self.cursor < self.chunks.len()
+    }
+    fn open_prompt_slot(&mut self, _: &mut dyn SlotBackend, _: usize, _: bool) -> Result<Option<usize>> {
+        Ok(self.chunks.get(self.cursor).map(Vec::len))
+    }
+    fn prompt_chunk(&self, _: bool) -> Option<(u32, &[i32], bool)> {
+        let chunk = self.chunks.get(self.cursor)?;
+        let pos = (self.cursor * 4) as u32;
+        let last = self.cursor + 1 == self.chunks.len();
+        Some((pos, chunk, last))
+    }
+    fn accept_prompt_chunk(
+        &mut self,
+        _: &mut dyn SlotBackend,
+        _: usize,
+        _: bool,
+        token: Option<i32>,
+    ) -> Result<Advance> {
+        self.cursor += 1;
+        if let Some(tok) = token {
+            self.log.borrow_mut().push(Seen::Prompted(self.name, tok));
+            self.decode_tok = Some(tok);
+        }
+        Ok(Advance::Working)
+    }
+    fn embed_inputs(&self) -> Option<&[Vec<i32>]> {
+        self.embeds.as_deref()
+    }
+    fn accept_embedded(&mut self, vectors: Vec<Vec<f32>>) -> Result<Advance> {
+        assert_eq!(vectors.len(), self.embeds.as_ref().unwrap().len());
+        self.embeds = None;
+        Ok(Advance::Finished)
+    }
+}
+
+#[test]
+fn intermediate_and_multi_group_prompt_chunks_interleave_with_batched_decode() {
+    let log = Log::default();
+    let mut device = ChunkDevice::new(4, 8, 4);
+    let mut scheduler = Scheduler::new(4);
+    for name in ["a", "b", "c", "d"] {
+        scheduler.admit(
+            &device,
+            MultiChunkTask {
+                name,
+                chunks: vec![vec![1; 4], vec![2; 3]],
+                cursor: 0,
+                decode_tok: None,
+                decode_left: 1,
+                embeds: None,
+                log: log.clone(),
+            },
+        );
+    }
+    while !scheduler.is_idle() {
+        assert_eq!(scheduler.round(&mut device), Round::Ran);
+    }
+    // Every chunk (both sample=false intermediate and sample=true final) batched via prefill_chunks;
+    // zero fallback single-slot turns.
+    assert!(!log.borrow().iter().any(|s| matches!(s, Seen::Advanced(..))));
+    assert!(device.chunk_batches.iter().any(|b| b.iter().any(|r| !r.3)));
+    assert!(device.chunk_batches.iter().any(|b| b.iter().any(|r| r.3)));
+    assert_eq!(outcomes(&log).len(), 4);
+}
+
+#[test]
+fn concurrent_embedding_tasks_share_one_embed_batch_pass() {
+    let log = Log::default();
+    let mut device = ChunkDevice::new(3, 8, 4);
+    let mut scheduler = Scheduler::new(3);
+    scheduler.admit(
+        &device,
+        MultiChunkTask {
+            name: "e1",
+            chunks: vec![],
+            cursor: 0,
+            decode_tok: None,
+            decode_left: 0,
+            embeds: Some(vec![vec![1, 2], vec![3, 4, 5]]),
+            log: log.clone(),
+        },
+    );
+    scheduler.admit(
+        &device,
+        MultiChunkTask {
+            name: "e2",
+            chunks: vec![],
+            cursor: 0,
+            decode_tok: None,
+            decode_left: 0,
+            embeds: Some(vec![vec![6]]),
+            log: log.clone(),
+        },
+    );
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert!(scheduler.is_idle());
+    assert_eq!(device.embed_batches, [3]);
+    assert_eq!(outcomes(&log), [Seen::Completed("e1"), Seen::Completed("e2")]);
+}

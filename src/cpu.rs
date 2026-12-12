@@ -43,10 +43,28 @@ struct Workspace {
     verification: Vec<f32>,
     routed: Vec<f32>,
     moe_expert: Vec<f32>,
+    moe_batch: usize,
+    moe_max_assign: usize,
+    moe_inter: Vec<f32>,
+    moe_down: Vec<f32>,
+    moe_token_probs: Vec<f32>,
+    moe_u32: Vec<u32>,
+    moe_usize: Vec<usize>,
+    moe_q8: crate::kernels::MoeQuantScratch,
 }
 
 impl Workspace {
-    fn new(sizes: [usize; 15]) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        sizes: [usize; 15],
+        moe_batch: usize,
+        moe_max_assign: usize,
+        moe_inter_len: usize,
+        moe_down_len: usize,
+        moe_u32_len: usize,
+        moe_usize_len: usize,
+        moe_q8: crate::kernels::MoeQuantScratch,
+    ) -> Self {
         let [
             state,
             normalized,
@@ -80,11 +98,19 @@ impl Workspace {
             verification,
             routed,
             moe_expert,
+            moe_batch,
+            moe_max_assign,
+            moe_inter: vec![0.0; moe_inter_len],
+            moe_down: vec![0.0; moe_down_len],
+            moe_token_probs: vec![0.0; moe_max_assign],
+            moe_u32: vec![0u32; moe_u32_len],
+            moe_usize: vec![0usize; moe_usize_len],
+            moe_q8,
         }
     }
 
     fn allocated_bytes(&self) -> u64 {
-        [
+        let f32_bytes: u64 = [
             &self.state,
             &self.normalized,
             &self.query,
@@ -100,10 +126,17 @@ impl Workspace {
             &self.verification,
             &self.routed,
             &self.moe_expert,
+            &self.moe_inter,
+            &self.moe_down,
+            &self.moe_token_probs,
         ]
         .iter()
         .map(|buffer| buffer.capacity() as u64 * 4)
-        .sum()
+        .sum();
+        f32_bytes
+            + self.moe_u32.capacity() as u64 * 4
+            + self.moe_usize.capacity() as u64 * std::mem::size_of::<usize>() as u64
+            + self.moe_q8.allocated_bytes()
     }
 }
 
@@ -266,8 +299,174 @@ unsafe fn norm_avx2(input: &[f32], weights: &[f32], epsilon: f32, output: &mut [
     }
 }
 
+pub(crate) fn norm_in_place(values: &mut [f32], weights: &Tensor, epsilon: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if weights.accelerated && values.len() >= 8 {
+        // SAFETY: `weights.accelerated` is only true when AVX2+FMA+F16C were verified at load.
+        unsafe { norm_in_place_avx2(values, weights.floats(), epsilon) };
+        return;
+    }
+    let inverse = (values.iter().map(|x| x * x).sum::<f32>() / values.len() as f32 + epsilon)
+        .sqrt()
+        .recip();
+    for (value, w) in values.iter_mut().zip(weights.floats()) {
+        *value = *value * inverse * w;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn norm_in_place_avx2(values: &mut [f32], weights: &[f32], epsilon: f32) {
+    use std::arch::x86_64::*;
+    let n = values.len();
+    unsafe {
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let vp = values.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let x0 = _mm256_loadu_ps(vp.add(i));
+            let x1 = _mm256_loadu_ps(vp.add(i + 8));
+            acc0 = _mm256_fmadd_ps(x0, x0, acc0);
+            acc1 = _mm256_fmadd_ps(x1, x1, acc1);
+            i += 16;
+        }
+        if i + 8 <= n {
+            let x0 = _mm256_loadu_ps(vp.add(i));
+            acc0 = _mm256_fmadd_ps(x0, x0, acc0);
+            i += 8;
+        }
+        let sum256 = _mm256_add_ps(acc0, acc1);
+        let sum128 = _mm_add_ps(
+            _mm256_castps256_ps128(sum256),
+            _mm256_extractf128_ps::<1>(sum256),
+        );
+        let shuf = _mm_movehdup_ps(sum128);
+        let sums = _mm_add_ps(sum128, shuf);
+        let shuf2 = _mm_movehl_ps(sums, sums);
+        let mut sq_sum = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+        for k in i..n {
+            let v = *vp.add(k);
+            sq_sum = v.mul_add(v, sq_sum);
+        }
+        let inv = (sq_sum / n as f32 + epsilon).sqrt().recip();
+        let v_inv = _mm256_set1_ps(inv);
+        let wp = weights.as_ptr();
+        let mut j = 0usize;
+        while j + 8 <= n {
+            let x = _mm256_loadu_ps(vp.add(j));
+            let w = _mm256_loadu_ps(wp.add(j));
+            _mm256_storeu_ps(vp.add(j), _mm256_mul_ps(_mm256_mul_ps(x, v_inv), w));
+            j += 8;
+        }
+        for k in j..n {
+            *vp.add(k) = *vp.add(k) * inv * *wp.add(k);
+        }
+    }
+}
+
 pub(crate) fn rotary(vector: &mut [f32], head_dim: usize, position: usize, base: f32, neox: bool) {
     rotary_with_factors(vector, head_dim, position, base, neox, None, 1.0);
+}
+
+#[inline]
+fn apply_rope_table(
+    vector: &mut [f32],
+    head_dim: usize,
+    neox: bool,
+    sin_buf: &[f32],
+    cos_buf: &[f32],
+) {
+    let pairs = head_dim / 2;
+    #[cfg(target_arch = "x86_64")]
+    if neox && pairs >= 8 && crate::kernels::avx2_available() {
+        // SAFETY: `avx2_available()` checked above; IEEE-754 mul+sub/add matches scalar bit-for-bit.
+        unsafe { apply_rope_neox_avx2(vector, head_dim, sin_buf, cos_buf) };
+        return;
+    }
+    for head in vector.chunks_exact_mut(head_dim) {
+        for pair in 0..pairs {
+            let (sin, cos) = (sin_buf[pair], cos_buf[pair]);
+            let (a, b) = if neox {
+                (pair, pair + pairs)
+            } else {
+                (2 * pair, 2 * pair + 1)
+            };
+            let (x, y) = (head[a], head[b]);
+            head[a] = x * cos - y * sin;
+            head[b] = x * sin + y * cos;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn apply_rope_neox_avx2(
+    vector: &mut [f32],
+    head_dim: usize,
+    sin_buf: &[f32],
+    cos_buf: &[f32],
+) {
+    use std::arch::x86_64::*;
+    let pairs = head_dim / 2;
+    unsafe {
+        let sp = sin_buf.as_ptr();
+        let cp = cos_buf.as_ptr();
+        for head in vector.chunks_exact_mut(head_dim) {
+            let hp = head.as_mut_ptr();
+            let mut p = 0usize;
+            while p + 8 <= pairs {
+                let vsin = _mm256_loadu_ps(sp.add(p));
+                let vcos = _mm256_loadu_ps(cp.add(p));
+                let vx = _mm256_loadu_ps(hp.add(p));
+                let vy = _mm256_loadu_ps(hp.add(pairs + p));
+                let nx = _mm256_sub_ps(_mm256_mul_ps(vx, vcos), _mm256_mul_ps(vy, vsin));
+                let ny = _mm256_add_ps(_mm256_mul_ps(vx, vsin), _mm256_mul_ps(vy, vcos));
+                _mm256_storeu_ps(hp.add(p), nx);
+                _mm256_storeu_ps(hp.add(pairs + p), ny);
+                p += 8;
+            }
+            for pair in p..pairs {
+                let (sin, cos) = (*sp.add(pair), *cp.add(pair));
+                let (x, y) = (*hp.add(pair), *hp.add(pairs + pair));
+                *hp.add(pair) = x * cos - y * sin;
+                *hp.add(pairs + pair) = x * sin + y * cos;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rotary_pair_with_factors(
+    key: &mut [f32],
+    query: &mut [f32],
+    head_dim: usize,
+    position: usize,
+    base: f32,
+    neox: bool,
+    factors: Option<&[f32]>,
+    magnitude: f32,
+) {
+    if head_dim == 0 {
+        return;
+    }
+    let pairs = head_dim / 2;
+    if pairs <= 256 {
+        let mut sin_buf = [0.0f32; 256];
+        let mut cos_buf = [0.0f32; 256];
+        for pair in 0..pairs {
+            let angle = position as f32 * base.powf(-((2 * pair) as f32) / head_dim as f32);
+            let angle = factors.map_or(angle, |factors| angle / factors[pair]);
+            let (sin, cos) = angle.sin_cos();
+            sin_buf[pair] = sin * magnitude;
+            cos_buf[pair] = cos * magnitude;
+        }
+        apply_rope_table(key, head_dim, neox, &sin_buf[..pairs], &cos_buf[..pairs]);
+        apply_rope_table(query, head_dim, neox, &sin_buf[..pairs], &cos_buf[..pairs]);
+        return;
+    }
+    rotary_with_factors(key, head_dim, position, base, neox, factors, magnitude);
+    rotary_with_factors(query, head_dim, position, base, neox, factors, magnitude);
 }
 
 pub(crate) fn rotary_with_factors(
@@ -756,6 +955,63 @@ impl CpuBackend {
         let bq = product(batch, q_width)?;
         let bk = product(batch, kv_width)?;
         let bh = product(batch, hidden)?;
+        let moe_batch = if experts > 0 && plt1.is_none() && batch > 1 {
+            batch.min(512)
+        } else {
+            0
+        };
+        let moe_max_assign = product(moe_batch, used)?;
+        let routed_len = if moe_batch > 0 {
+            product(moe_batch, experts)?
+        } else {
+            experts
+        };
+        let moe_inter_len = product(moe_max_assign, hidden)?;
+        let moe_down_len = product(moe_max_assign, width)?;
+        let moe_u32_len = if moe_batch > 0 {
+            product(moe_max_assign, 3)?
+                .checked_add(moe_batch)
+                .ok_or_else(|| invalid("allocation size overflow"))?
+        } else {
+            0
+        };
+        let moe_usize_len = if moe_batch > 0 {
+            product(experts, 3)?
+                .checked_add(1)
+                .ok_or_else(|| invalid("allocation size overflow"))?
+        } else {
+            0
+        };
+        let need_q8k_in = moe_batch > 0
+            && weights.layers.iter().any(|l| {
+                l.router.is_some()
+                    && (l.gate.as_ref().is_some_and(Tensor::uses_q8k) || l.up.uses_q8k())
+            });
+        let need_q8k_inter = moe_batch > 0
+            && weights
+                .layers
+                .iter()
+                .any(|l| l.router.is_some() && l.down.uses_q8k());
+        let need_q8_32_in = moe_batch > 0
+            && weights.layers.iter().any(|l| {
+                l.router.is_some()
+                    && (l.gate.as_ref().is_some_and(Tensor::uses_q8_32) || l.up.uses_q8_32())
+            });
+        let need_q8_32_inter = moe_batch > 0
+            && weights
+                .layers
+                .iter()
+                .any(|l| l.router.is_some() && l.down.uses_q8_32());
+        let moe_q8_bytes = crate::kernels::MoeQuantScratch::byte_size(
+            need_q8k_in,
+            need_q8k_inter,
+            need_q8_32_in,
+            need_q8_32_inter,
+            moe_batch,
+            moe_max_assign,
+            width,
+            hidden,
+        );
         let sizes = [
             bw,
             bw,
@@ -770,16 +1026,27 @@ impl CpuBackend {
             context,
             vocab,
             product(options.speculative_window as usize, vocab)?,
-            experts,
+            routed_len,
             if experts > 0 { width } else { 0 },
         ];
-        let workspace_bytes = sizes
+        let base_f32_elems = sizes
             .iter()
-            .try_fold(0u64, |sum, &size| {
+            .copied()
+            .chain([moe_inter_len, moe_down_len, moe_max_assign])
+            .try_fold(0u64, |sum, size| {
                 sum.checked_add(size as u64)
                     .ok_or_else(|| invalid("workspace overflow"))
-            })?
-            .checked_mul(4)
+            })?;
+        let workspace_bytes = base_f32_elems
+            .checked_add(moe_u32_len as u64)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|b| {
+                b.checked_add(
+                    (moe_usize_len as u64)
+                        .checked_mul(std::mem::size_of::<usize>() as u64)?,
+                )
+            })
+            .and_then(|b| b.checked_add(moe_q8_bytes))
             .ok_or_else(|| invalid("workspace byte overflow"))?;
         let kv_allocated_bytes = (product(product(context, kv_width)?, layer_count)? as u64)
             .checked_mul(8)
@@ -904,8 +1171,28 @@ impl CpuBackend {
         let pool = pool_builder
             .build()
             .map_err(|error| invalid(format!("thread pool: {error}")))?;
-        let workspace = Workspace::new(sizes);
+        let moe_q8 = crate::kernels::MoeQuantScratch::new(
+            need_q8k_in,
+            need_q8k_inter,
+            need_q8_32_in,
+            need_q8_32_inter,
+            moe_batch,
+            moe_max_assign,
+            width,
+            hidden,
+        );
+        let workspace = Workspace::new(
+            sizes,
+            moe_batch,
+            moe_max_assign,
+            moe_inter_len,
+            moe_down_len,
+            moe_u32_len,
+            moe_usize_len,
+            moe_q8,
+        );
         let workspace_allocated_bytes = workspace.allocated_bytes();
+        debug_assert_eq!(workspace_allocated_bytes, workspace_bytes);
         Ok(Self {
             info,
             pool: Arc::new(pool),
@@ -1012,8 +1299,13 @@ impl CpuBackend {
                 &w.state[..count * width]
             } else {
                 let attn_norm = layer.attention_norm.as_ref().unwrap();
-                if count == 1 {
-                    norm(&w.state[..width], attn_norm, self.epsilon, &mut w.normalized[..width]);
+                if count < 8 {
+                    for (output, input) in w.normalized[..count * width]
+                        .chunks_exact_mut(width)
+                        .zip(w.state[..count * width].chunks_exact(width))
+                    {
+                        norm(input, attn_norm, self.epsilon, output);
+                    }
                 } else {
                     w.normalized[..count * width]
                         .par_chunks_mut(width)
@@ -1084,30 +1376,18 @@ impl CpuBackend {
                         let position = base_pos + time;
                         if let Some(qn) = q_norm_ref {
                             let nw = if olmo2 || olmoe { q_width } else { head_dim };
-                            let mut tmp = vec![0.0; nw];
                             for chunk in query.chunks_exact_mut(nw) {
-                                norm(chunk, qn, epsilon, &mut tmp);
-                                chunk.copy_from_slice(&tmp);
+                                norm_in_place(chunk, qn, epsilon);
                             }
                         }
                         if let Some(kn) = k_norm_ref {
                             let nw = if olmo2 || olmoe { kv_width } else { head_dim };
-                            let mut tmp = vec![0.0; nw];
                             for chunk in key.chunks_exact_mut(nw) {
-                                norm(chunk, kn, epsilon, &mut tmp);
-                                chunk.copy_from_slice(&tmp);
+                                norm_in_place(chunk, kn, epsilon);
                             }
                         }
-                        rotary_with_factors(
+                        rotary_pair_with_factors(
                             key,
-                            head_dim,
-                            position,
-                            rope_base,
-                            neox,
-                            factors,
-                            rope_attn_factor,
-                        );
-                        rotary_with_factors(
                             query,
                             head_dim,
                             position,
@@ -1128,30 +1408,18 @@ impl CpuBackend {
                     let key = &mut w.key[time * kv_width..(time + 1) * kv_width];
                     if let Some(qn) = q_norm_ref {
                         let nw = if olmo2 || olmoe { q_width } else { head_dim };
-                        let mut tmp = vec![0.0; nw];
                         for chunk in query.chunks_exact_mut(nw) {
-                            norm(chunk, qn, epsilon, &mut tmp);
-                            chunk.copy_from_slice(&tmp);
+                            norm_in_place(chunk, qn, epsilon);
                         }
                     }
                     if let Some(kn) = k_norm_ref {
                         let nw = if olmo2 || olmoe { kv_width } else { head_dim };
-                        let mut tmp = vec![0.0; nw];
                         for chunk in key.chunks_exact_mut(nw) {
-                            norm(chunk, kn, epsilon, &mut tmp);
-                            chunk.copy_from_slice(&tmp);
+                            norm_in_place(chunk, kn, epsilon);
                         }
                     }
-                    rotary_with_factors(
+                    rotary_pair_with_factors(
                         key,
-                        head_dim,
-                        position,
-                        rope_base,
-                        neox,
-                        factors,
-                        rope_attn_factor,
-                    );
-                    rotary_with_factors(
                         query,
                         head_dim,
                         position,
@@ -1178,49 +1446,60 @@ impl CpuBackend {
                     .map_or_else(|| (head_dim as f32).sqrt(), f32::recip);
                 let keys_ref = &layer.keys;
                 let values_ref = &layer.values;
+                let query_ref = &w.query[..count * q_width];
                 let accel_attn = !self.options.scalar_kernels && crate::kernels::avx2_available();
-                w.attention[..count * q_width]
-                    .par_chunks_mut(q_width)
-                    .zip(w.query[..count * q_width].par_chunks(q_width))
-                    .enumerate()
-                    .for_each(|(time, (attn_out, q_tok))| {
-                        let total = base_pos + time + 1;
-                        let (start, divisor, softcap) =
-                            if let Some((window, _, _, softcap)) = gemma_attn {
-                                let start = if window > 0 && total > window {
-                                    total - window
-                                } else {
-                                    0
-                                };
-                                (start, 1.0, softcap)
-                            } else {
-                                (0, default_divisor, 0.0)
-                            };
-                        let span = total - start;
-                        let mut stack_scores = [0.0f32; 2048];
-                        let mut heap_scores;
-                        let scores_buf: &mut [f32] = if span <= stack_scores.len() {
-                            &mut stack_scores[..span]
+                let attn_base = w.attention.as_mut_ptr() as usize;
+                crate::kernels::par_for_tiles(count * heads, |idx| {
+                    let time = count - 1 - (idx / heads);
+                    let head = idx % heads;
+                    let total = base_pos + time + 1;
+                    let (start, divisor, softcap) = if let Some((window, _, _, softcap)) =
+                        gemma_attn
+                    {
+                        let start = if window > 0 && total > window {
+                            total - window
                         } else {
-                            heap_scores = vec![0.0f32; span];
-                            &mut heap_scores
+                            0
                         };
-                        attend_with_accel(
-                            q_tok,
-                            &keys_ref[start * kv_width..],
-                            &values_ref[start * kv_width..],
-                            heads,
-                            kv_heads,
+                        (start, 1.0, softcap)
+                    } else {
+                        (0, default_divisor, 0.0)
+                    };
+                    let span = total - start;
+                    let mut stack_scores = [0.0f32; 2048];
+                    let mut heap_scores;
+                    let scores_buf: &mut [f32] = if span <= stack_scores.len() {
+                        &mut stack_scores[..span]
+                    } else {
+                        heap_scores = vec![0.0f32; span];
+                        &mut heap_scores
+                    };
+                    let q_head =
+                        &query_ref[time * q_width + head * head_dim..][..head_dim];
+                    // SAFETY: Every `(time, head)` pair maps to a strictly disjoint `head_dim` slice.
+                    let out_head = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (attn_base as *mut f32).add(time * q_width + head * head_dim),
                             head_dim,
-                            span,
-                            divisor,
-                            softcap,
-                            0.0,
-                            attn_out,
-                            scores_buf,
-                            accel_attn,
-                        );
-                    });
+                        )
+                    };
+                    attend_single_head(
+                        head,
+                        q_head,
+                        &keys_ref[start * kv_width..],
+                        &values_ref[start * kv_width..],
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        span,
+                        divisor,
+                        softcap,
+                        0.0,
+                        out_head,
+                        scores_buf,
+                        accel_attn,
+                    );
+                });
             } else {
                 let accel_attn = !self.options.scalar_kernels && crate::kernels::avx2_available();
                 for time in 0..count {
@@ -1357,8 +1636,13 @@ impl CpuBackend {
                 &w.state[..count * width]
             } else {
                 let ffn_norm = layer.ffn_norm.as_ref().unwrap();
-                if count == 1 {
-                    norm(&w.state[..width], ffn_norm, self.epsilon, &mut w.normalized[..width]);
+                if count < 8 {
+                    for (output, input) in w.normalized[..count * width]
+                        .chunks_exact_mut(width)
+                        .zip(w.state[..count * width].chunks_exact(width))
+                    {
+                        norm(input, ffn_norm, self.epsilon, output);
+                    }
                 } else {
                     w.normalized[..count * width]
                         .par_chunks_mut(width)
@@ -1466,6 +1750,120 @@ impl CpuBackend {
                     );
                 }
             } else if let Some(router) = &layer.router {
+                if count > 1 && w.moe_batch > 0 && self.used > 0 {
+                    let moe_batch = w.moe_batch;
+                    let max_assign = w.moe_max_assign;
+                    let experts = self.experts;
+                    let used = self.used;
+                    let is_gemma = self.gemma.is_some();
+
+                    for chunk_start in (0..count).step_by(moe_batch) {
+                        let c = (count - chunk_start).min(moe_batch);
+                        let x_chunk = &ffn_input[chunk_start * width..(chunk_start + c) * width];
+                        router.multiply_direct(x_chunk, c, &mut w.routed[..c * experts]);
+
+                        let (u32_tok_exp, u32_rest) = w.moe_u32.split_at_mut(max_assign);
+                        let (u32_assign_tok, u32_rest2) = u32_rest.split_at_mut(max_assign);
+                        let (u32_slot_assign, u32_tok_k) = u32_rest2.split_at_mut(max_assign);
+                        let (expert_offsets, usize_rest) = w.moe_usize.split_at_mut(experts + 1);
+                        let (expert_counts, active_experts) = usize_rest.split_at_mut(experts);
+
+                        expert_counts.fill(0);
+                        for t in 0..c {
+                            let selected = if olmoe {
+                                route_softmax(&w.routed[t * experts..(t + 1) * experts], used, false)?
+                            } else {
+                                route(&w.routed[t * experts..(t + 1) * experts], used)?
+                            };
+                            let k_sel = selected.len();
+                            u32_tok_k[t] = k_sel as u32;
+                            for (s, &(e, prob)) in selected.iter().enumerate() {
+                                u32_tok_exp[t * used + s] = e as u32;
+                                w.moe_token_probs[t * used + s] = prob;
+                                expert_counts[e] += 1;
+                            }
+                        }
+
+                        expert_offsets[0] = 0;
+                        let mut n_active = 0usize;
+                        for e in 0..experts {
+                            let cnt = expert_counts[e];
+                            expert_offsets[e + 1] = expert_offsets[e] + cnt;
+                            if cnt > 0 {
+                                active_experts[n_active] = e;
+                                n_active += 1;
+                            }
+                        }
+                        let total_assign = expert_offsets[experts];
+                        expert_counts.copy_from_slice(&expert_offsets[..experts]);
+                        for t in 0..c {
+                            let k_sel = u32_tok_k[t] as usize;
+                            for s in 0..k_sel {
+                                let e = u32_tok_exp[t * used + s] as usize;
+                                let a_idx = expert_counts[e];
+                                expert_counts[e] = a_idx + 1;
+                                u32_assign_tok[a_idx] = t as u32;
+                                u32_slot_assign[t * used + s] = a_idx as u32;
+                            }
+                        }
+
+                        Tensor::multiply_experts_grouped(
+                            &layer.gate,
+                            &layer.up,
+                            &layer.down,
+                            x_chunk,
+                            c,
+                            &active_experts[..n_active],
+                            expert_offsets,
+                            &u32_assign_tok[..total_assign],
+                            is_gemma,
+                            &mut w.moe_inter[..total_assign * hidden],
+                            &mut w.moe_down[..total_assign * width],
+                            &mut w.moe_q8,
+                        );
+
+                        let out_chunk =
+                            &mut w.projected[chunk_start * width..(chunk_start + c) * width];
+                        let probs_ref = &w.moe_token_probs;
+                        let down_ref = &w.moe_down[..total_assign * width];
+                        let slot_assign_ref = &u32_slot_assign[..c * used];
+                        let tok_k_ref = &u32_tok_k[..c];
+                        if c >= 8 {
+                            out_chunk
+                                .par_chunks_exact_mut(width)
+                                .enumerate()
+                                .for_each(|(t, out_tok)| {
+                                    out_tok.fill(0.0);
+                                    let k_sel = tok_k_ref[t] as usize;
+                                    for s in 0..k_sel {
+                                        let prob = probs_ref[t * used + s];
+                                        let a_idx = slot_assign_ref[t * used + s] as usize;
+                                        for (dst, &val) in out_tok
+                                            .iter_mut()
+                                            .zip(&down_ref[a_idx * width..(a_idx + 1) * width])
+                                        {
+                                            *dst += prob * val;
+                                        }
+                                    }
+                                });
+                        } else {
+                            for (t, out_tok) in out_chunk.chunks_exact_mut(width).enumerate() {
+                                out_tok.fill(0.0);
+                                let k_sel = tok_k_ref[t] as usize;
+                                for s in 0..k_sel {
+                                    let prob = probs_ref[t * used + s];
+                                    let a_idx = slot_assign_ref[t * used + s] as usize;
+                                    for (dst, &val) in out_tok
+                                        .iter_mut()
+                                        .zip(&down_ref[a_idx * width..(a_idx + 1) * width])
+                                    {
+                                        *dst += prob * val;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
                 for t in 0..count {
                     let x_tok = &ffn_input[t * width..(t + 1) * width];
                     router.multiply_direct(x_tok, 1, &mut w.routed[..self.experts]);
@@ -1551,6 +1949,7 @@ impl CpuBackend {
                             }
                         }
                     }
+                }
                 }
             } else {
                 Tensor::multiply_pair(

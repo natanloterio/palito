@@ -186,9 +186,6 @@ fn read_f32_slice_le(file: &mut File, dst: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
-/// Bounded 8 MiB (`2M * u32`) L3-resident staging buffer reused across all PLT1 HYB uploads.
-const PLT1_STAGING_WORDS: usize = 2 << 20;
-
 /// Activation input of a small-batch projection launch (device pointers).
 #[derive(Clone, Copy)]
 enum MultiInput {
@@ -218,22 +215,20 @@ impl Plt1HybRuntime {
     ) -> Result<Self> {
         let mut file = File::open(path)?;
         let index = Plt1Index::read_from(&mut file)?;
-
-        let max_hyb_words = index
+        let tensor_map: HashMap<&str, &TensorDesc> = index
             .tensors
             .iter()
-            .filter(|t| t.codec == Codec::QtipHybQ5)
-            .map(|t| (t.data_size as usize) / 4)
-            .max()
-            .unwrap_or(0);
-        let mut staging = vec![0u32; max_hyb_words.min(PLT1_STAGING_WORDS)];
+            .map(|t| (t.name.as_str(), t))
+            .collect();
+
+        let mut uploader = super::DoublePinnedStaging::new(&stream);
         let mut f32_staging: Vec<f32> = Vec::new();
 
         let read_f32_into = |file: &mut File,
                              name: &str,
                              buf: &mut Vec<f32>|
          -> Result<Option<usize>> {
-            let Some(desc) = index.tensors.iter().find(|t| t.name == name) else {
+            let Some(&desc) = tensor_map.get(name) else {
                 return Ok(None);
             };
             if desc.data_size % 4 != 0 {
@@ -252,7 +247,7 @@ impl Plt1HybRuntime {
         };
 
         let r1_signs = match read_f32_into(&mut file, "plt1.r1_signs", &mut f32_staging)? {
-            Some(n) => Some(stream.clone_htod(&f32_staging[..n]).map_err(cuda_err)?),
+            Some(n) => Some(uploader.upload_host_slice(&stream, &f32_staging[..n])?),
             None => None,
         };
         let folded_rmsnorm = (index.header.flags & flags::FOLDED_RMSNORM) != 0;
@@ -276,10 +271,10 @@ impl Plt1HybRuntime {
 
         let mut kernel_keys = Vec::new();
         let mut load_hyb = |file: &mut File, name: &str| -> Result<Plt1GpuTensor> {
-            let desc = index
-                .tensors
-                .iter()
-                .find(|t| t.name == name && t.codec == Codec::QtipHybQ5)
+            let desc = tensor_map
+                .get(name)
+                .copied()
+                .filter(|t| t.codec == Codec::QtipHybQ5)
                 .ok_or_else(|| Error::Invalid(format!("missing PLT1 HYB Q=5 tensor {name}")))?
                 .clone();
             if desc.data_size % 4 != 0 {
@@ -289,20 +284,7 @@ impl Plt1HybRuntime {
                 )));
             }
             let n_words = (desc.data_size / 4) as usize;
-            file.seek(SeekFrom::Start(desc.data_offset))?;
-            let mut tiles = unsafe { stream.alloc::<u32>(n_words) }.map_err(cuda_err)?;
-            let mut uploaded = 0usize;
-            while uploaded < n_words {
-                let chunk = (n_words - uploaded).min(staging.len());
-                read_u32_slice_le(file, &mut staging[..chunk])?;
-                stream
-                    .memcpy_htod(
-                        &staging[..chunk],
-                        &mut tiles.slice_mut(uploaded..uploaded + chunk),
-                    )
-                    .map_err(cuda_err)?;
-                uploaded += chunk;
-            }
+            let tiles = uploader.upload_u32_slice(&stream, file, desc.data_offset, n_words)?;
 
             let lut_entries = 1usize << desc.lut_bits;
             file.seek(SeekFrom::Start(desc.lut_offset))?;
@@ -317,32 +299,30 @@ impl Plt1HybRuntime {
                 &lut_heap
             };
             let (lut_i8_words, lut_i8_scale) = pack_lut_i8(lut_words);
-            let lut = stream.clone_htod(lut_words).map_err(cuda_err)?;
-            let lut_i8 = stream.clone_htod(&lut_i8_words).map_err(cuda_err)?;
+            let lut = uploader.upload_host_slice(&stream, lut_words)?;
+            let lut_i8 = uploader.upload_host_slice(&stream, &lut_i8_words)?;
             let i8_scale = desc.scale * lut_i8_scale;
 
             let signs_name = format!("{name}.signs");
             let signs = match read_f32_into(file, &signs_name, &mut f32_staging)? {
-                Some(n) => stream.clone_htod(&f32_staging[..n]).map_err(cuda_err)?,
+                Some(n) => uploader.upload_host_slice(&stream, &f32_staging[..n])?,
                 None => {
                     let total_signs = (desc.rows + desc.cols) as usize;
                     if f32_staging.len() < total_signs {
                         f32_staging.resize(total_signs, 1.0f32);
                     }
                     f32_staging[..total_signs].fill(1.0f32);
-                    stream
-                        .clone_htod(&f32_staging[..total_signs])
-                        .map_err(cuda_err)?
+                    uploader.upload_host_slice(&stream, &f32_staging[..total_signs])?
                 }
             };
             let (scales, scales_i8) =
                 match read_f32_into(file, &format!("{name}.scales"), &mut f32_staging)? {
                     Some(n) => {
-                        let d_scales = stream.clone_htod(&f32_staging[..n]).map_err(cuda_err)?;
+                        let d_scales = uploader.upload_host_slice(&stream, &f32_staging[..n])?;
                         for v in &mut f32_staging[..n] {
                             *v *= lut_i8_scale;
                         }
-                        let d_scales_i8 = stream.clone_htod(&f32_staging[..n]).map_err(cuda_err)?;
+                        let d_scales_i8 = uploader.upload_host_slice(&stream, &f32_staging[..n])?;
                         (Some(d_scales), Some(d_scales_i8))
                     }
                     None => (None, None),
@@ -369,10 +349,7 @@ impl Plt1HybRuntime {
         let n_layers = index.header.n_layers as usize;
         let mut layers = Vec::with_capacity(n_layers);
         for l in 0..n_layers {
-            let moe_ffn = index
-                .tensors
-                .iter()
-                .any(|t| t.name == format!("blk.{l}.ffn_gate_exps.weight"));
+            let moe_ffn = tensor_map.contains_key(format!("blk.{l}.ffn_gate_exps.weight").as_str());
             let (gate, up, down) = if moe_ffn {
                 (
                     load_hyb(&mut file, &format!("blk.{l}.ffn_gate_exps.weight"))?,
@@ -399,7 +376,8 @@ impl Plt1HybRuntime {
         }
 
         drop(load_hyb);
-        drop(staging);
+        drop(tensor_map);
+        drop(uploader);
         drop(f32_staging);
 
         let sm_count = ctx

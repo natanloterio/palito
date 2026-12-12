@@ -94,14 +94,43 @@ impl SlotRun {
         self.after_tokens()
     }
 
-    /// Before its last prompt chunk, a greedy run without a constraint can have that
-    /// chunk evaluated in a batch with other slots' (`SlotBackend::prefill_batch`).
+    /// Before a prompt chunk, a greedy run without a constraint can have its chunk
+    /// evaluated in a batch with other slots' (`SlotBackend::prefill_chunks`).
     pub fn wants_prompt_batch(&self) -> bool {
         matches!(self.phase, Phase::Prompt { .. }) && self.token_only() && !self.cancelled
     }
 
+    /// Consults the prefix cache once on `slot`, then returns the length of the next
+    /// prompt chunk when it can join a batched prompt step (`allow_intermediate` allows
+    /// non-final chunks).
+    pub fn open_prompt_slot(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        slot: usize,
+        allow_intermediate: bool,
+    ) -> Result<Option<usize>> {
+        if let Phase::Prompt { next: None } = self.phase {
+            self.sampler.check_vocabulary(backend.info().vocab_tokens)?;
+            let next = backend.restore_slot_prompt(slot, &self.prompt)?;
+            if next > self.prompt.len() {
+                return Err(Error::Backend("prefix restoration exceeds prompt length".into()));
+            }
+            self.cached = next;
+            self.phase = Phase::Prompt { next: Some(next) };
+        }
+        let cap = backend.prompt_batch_capacity();
+        self.turn = if backend.prompt_chunk_invariant_slots() && cap > 0 {
+            cap.min(2048).min(backend.info().context_tokens as usize)
+        } else {
+            PROMPT_TURN_TOKENS.min(backend.info().batch_tokens) as usize
+        };
+        Ok(self
+            .prompt_chunk(allow_intermediate)
+            .map(|(_, chunk, _)| chunk.len()))
+    }
+
     /// On the slot already selected: consults the prefix cache once, then returns the
-    /// position and tokens of the prompt's rest when it is the last chunk.
+    /// length of the prompt's rest when it is the last chunk.
     pub fn open_prompt(&mut self, backend: &mut dyn SlotBackend) -> Result<Option<usize>> {
         if let Phase::Prompt { next: None } = self.phase {
             self.sampler.check_vocabulary(backend.info().vocab_tokens)?;
@@ -112,14 +141,54 @@ impl SlotRun {
         Ok(self.prompt_rest().map(|(_, rest)| rest.len()))
     }
 
-    /// After `open_prompt`: the position and tokens of the last prompt chunk.
-    pub fn prompt_rest(&self) -> Option<(u32, &[i32])> {
+    /// After `open_prompt_slot`: `(position, tokens, is_last)` of the next chunk.
+    pub fn prompt_chunk(&self, allow_intermediate: bool) -> Option<(u32, &[i32], bool)> {
         let Phase::Prompt { next: Some(next) } = self.phase else {
             return None;
         };
         let turn = self.turn.max(1);
         let end = ((next / turn + 1) * turn).min(self.prompt.len());
-        (end == self.prompt.len() && next < end).then(|| (next as u32, &self.prompt[next..]))
+        let last = end == self.prompt.len();
+        (next < end && (last || allow_intermediate)).then(|| (next as u32, &self.prompt[next..end], last))
+    }
+
+    /// After `open_prompt`: the position and tokens of the last prompt chunk.
+    pub fn prompt_rest(&self) -> Option<(u32, &[i32])> {
+        self.prompt_chunk(false).map(|(pos, tokens, _)| (pos, tokens))
+    }
+
+    /// Accepts the result of a batched prompt chunk on `slot`: `Some(token)` for the
+    /// final chunk, or `None` after an intermediate chunk.
+    pub fn accept_prompt_chunk(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        slot: usize,
+        allow_intermediate: bool,
+        token: Option<i32>,
+    ) -> Result<Advance> {
+        let Some((pos, chunk, last)) = self.prompt_chunk(allow_intermediate) else {
+            return Err(Error::Backend("batched prompt for a task that is not batching".into()));
+        };
+        if !self.token_only() {
+            return Err(Error::Backend("batched prompt for a task that is not batching".into()));
+        }
+        let end = pos as usize + chunk.len();
+        if !last {
+            if token.is_some() {
+                return Err(Error::Backend("unexpected token for intermediate prompt chunk".into()));
+            }
+            self.phase = Phase::Prompt { next: Some(end) };
+            return Ok(Advance::Working);
+        }
+        let Some(first) = token else {
+            return Err(Error::Backend("missing token for final prompt chunk".into()));
+        };
+        backend.finish_slot_prompt(slot, &self.prompt)?;
+        self.ttft_ns = self.start.elapsed().as_nanos() as u64;
+        self.decode_start = Some(Instant::now());
+        self.phase = Phase::Generate;
+        self.deliver(first)?;
+        self.after_tokens()
     }
 
     /// Takes the first token a batched prompt step computed for `open_prompt`'s
@@ -179,7 +248,11 @@ impl SlotRun {
                 self.restore(backend)?
             }
         };
-        let turn = PROMPT_TURN_TOKENS.min(backend.info().batch_tokens) as usize;
+        let turn = if backend.prompt_chunk_invariant_slots() {
+            2048usize.min(backend.info().batch_tokens as usize)
+        } else {
+            PROMPT_TURN_TOKENS.min(backend.info().batch_tokens) as usize
+        };
         // Blocks aligned to position 0, so a restored prefix evaluates the same blocks.
         let end = ((next / turn + 1) * turn).min(self.prompt.len());
         let last = end == self.prompt.len();

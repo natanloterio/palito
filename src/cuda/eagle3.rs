@@ -115,6 +115,9 @@ impl CudaBackend {
     /// `Eagle3SpecHead` section and Q8_0 projections, enabling 3-layer hidden-state
     /// tapping on the target model.
     pub fn load_eagle3(&mut self, path: &Path) -> Result<()> {
+        if let Some(def) = self.deferred_embedding.take() {
+            self.weights.embedding = DeviceTensor::upload(def.into_tensor(), &self.stream)?;
+        }
         let mut file = File::open(path)?;
         let index = Plt1Index::read_from(&mut file)?;
         let sec = index

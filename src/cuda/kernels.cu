@@ -893,34 +893,109 @@ __device__ __forceinline__ float q5k_wide_row_part(const u8 *w, const float *x, 
     return warp_sum(fold_parts(parts));
 }
 
+// Branchless 4-byte load from a 2-byte-aligned Q6_K pointer (`shift = ptr & 2` in `{0, 2}`,
+// zero warp divergence even when lanes 0..15 read an even block and lanes 16..31 read an odd block).
+__device__ __forceinline__ unsigned int q6k_load_u32_branchless(const u8 *ptr) {
+    unsigned int shift = (unsigned int)(((unsigned long long)ptr) & 2ull);
+    const unsigned int *a = reinterpret_cast<const unsigned int *>(ptr - shift);
+    unsigned int u0 = __ldg(a);
+    unsigned int u1 = __ldg(a + (shift >> 1));
+    return __byte_perm(u0, u1, shift ? 0x5432u : 0x3210u);
+}
+
 // Q6_K with 16 lanes per 256-value block (4 values/lane/quarter, float4 loads on x),
 // so a warp covers 2 blocks (512 elements) per step.
 __device__ __forceinline__ void q6k_wide_block(const u8 *p, const float *x, int sub,
                                                float *parts) {
     float d = half_value_bits(__ldg((const unsigned short *)(p + 208)));
     int h = sub >> 3, col = (sub & 7) * 4;
-    const unsigned short *p_lo0 = (const unsigned short *)(p + h * 64 + col);
-    const unsigned short *p_lo1 = (const unsigned short *)(p + h * 64 + 32 + col);
-    const unsigned short *p_hi = (const unsigned short *)(p + 128 + h * 32 + col);
-    unsigned int lo0 = (unsigned int)__ldg(p_lo0) | ((unsigned int)__ldg(p_lo0 + 1) << 16);
-    unsigned int lo1 = (unsigned int)__ldg(p_lo1) | ((unsigned int)__ldg(p_lo1 + 1) << 16);
-    unsigned int hi = (unsigned int)__ldg(p_hi) | ((unsigned int)__ldg(p_hi + 1) << 16);
+    unsigned int lo0 = q6k_load_u32_branchless(p + h * 64 + col);
+    unsigned int lo1 = q6k_load_u32_branchless(p + h * 64 + 32 + col);
+    unsigned int hi  = q6k_load_u32_branchless(p + 128 + h * 32 + col);
+    unsigned int sc_lo = q6k_load_u32_branchless(p + 192 + h * 8);
+    unsigned int sc_hi = q6k_load_u32_branchless(p + 196 + h * 8);
+    int sub_sc = col >> 4;
     #pragma unroll
     for (int quarter = 0; quarter < 4; quarter++) {
         unsigned int low = (quarter & 1) ? lo1 : lo0;
-        int group = h * 8 + quarter * 2 + (col >> 4);
-        float ds = d * (float)__ldg(((const signed char *)p) + 192 + group);
+        unsigned int scw = (quarter < 2) ? sc_lo : sc_hi;
+        int ssh = (((quarter & 1) * 2) + sub_sc) * 8;
+        float ds = d * (float)(signed char)(scw >> ssh);
         float4 xv = __ldg((const float4 *)(x + h * 128 + quarter * 32 + col));
         float xs[4] = {xv.x, xv.y, xv.z, xv.w};
         int lshift = (quarter >> 1) * 4;
         int hshift = quarter * 2;
+        unsigned int u6 = ((low >> lshift) & 0x0f0f0f0fu) | (((hi >> hshift) & 0x03030303u) << 4);
         #pragma unroll
         for (int b = 0; b < 4; b++) {
-            int ql = (low >> (8 * b + lshift)) & 15;
-            int qh = (hi >> (8 * b + hshift)) & 3;
-            float decoded = ds * (small_uint_float(ql | (qh << 4)) - 32.0f);
+            float decoded = ds * (small_uint_float((u6 >> (8 * b)) & 0x3fu) - 32.0f);
             parts[(quarter & 1) * 4 + b] += decoded * xs[b];
         }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 6)
+matvec_q6k_lmhead_f32(const u8 *w, const float *x, float *y, int width, int rows) {
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int row0 = (blockIdx.x * 8 + warp) * 2;
+    if (row0 >= rows) return;
+    int blk = lane >> 4, sub = lane & 15;
+    int h = sub >> 3, col = (sub & 7) * 4, sub_sc = col >> 4;
+    u64 row_bytes = (u64)(width >> 8) * 210;
+    const u8 *r0 = w + (u64)row0 * row_bytes;
+    const u8 *r1 = (row0 + 1 < rows) ? (r0 + row_bytes) : r0;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int first = blk * 256; first < width; first += 512) {
+        u64 b_off = (u64)(first >> 8) * 210;
+        const u8 *p0 = r0 + b_off, *p1 = r1 + b_off;
+        float d0 = half_value_bits(__ldg((const unsigned short *)(p0 + 208)));
+        float d1 = half_value_bits(__ldg((const unsigned short *)(p1 + 208)));
+        unsigned int lo0_0 = q6k_load_u32_branchless(p0 + h * 64 + col);
+        unsigned int lo1_0 = q6k_load_u32_branchless(p0 + h * 64 + 32 + col);
+        unsigned int hi_0  = q6k_load_u32_branchless(p0 + 128 + h * 32 + col);
+        unsigned int sc0_l = q6k_load_u32_branchless(p0 + 192 + h * 8);
+        unsigned int sc0_h = q6k_load_u32_branchless(p0 + 196 + h * 8);
+
+        unsigned int lo0_1 = q6k_load_u32_branchless(p1 + h * 64 + col);
+        unsigned int lo1_1 = q6k_load_u32_branchless(p1 + h * 64 + 32 + col);
+        unsigned int hi_1  = q6k_load_u32_branchless(p1 + 128 + h * 32 + col);
+        unsigned int sc1_l = q6k_load_u32_branchless(p1 + 192 + h * 8);
+        unsigned int sc1_h = q6k_load_u32_branchless(p1 + 196 + h * 8);
+
+        float sb0 = 0.0f, sb1 = 0.0f;
+        #pragma unroll
+        for (int quarter = 0; quarter < 4; quarter++) {
+            float4 xv = __ldg((const float4 *)(x + first + h * 128 + quarter * 32 + col));
+            float xsum = (xv.x + xv.y) + (xv.z + xv.w);
+            int lsh = (quarter >> 1) * 4, hsh = quarter * 2;
+            int ssh = (((quarter & 1) * 2) + sub_sc) * 8;
+            unsigned int lw0 = (quarter & 1) ? lo1_0 : lo0_0;
+            unsigned int lw1 = (quarter & 1) ? lo1_1 : lo0_1;
+            unsigned int u6_0 = ((lw0 >> lsh) & 0x0f0f0f0fu) | (((hi_0 >> hsh) & 0x03030303u) << 4);
+            unsigned int u6_1 = ((lw1 >> lsh) & 0x0f0f0f0fu) | (((hi_1 >> hsh) & 0x03030303u) << 4);
+            float scf0 = (float)(signed char)(((quarter < 2) ? sc0_l : sc0_h) >> ssh);
+            float scf1 = (float)(signed char)(((quarter < 2) ? sc1_l : sc1_h) >> ssh);
+            float qd0 = small_uint_float(u6_0 & 0x3fu) * xv.x
+                      + small_uint_float((u6_0 >> 8) & 0x3fu) * xv.y
+                      + small_uint_float((u6_0 >> 16) & 0x3fu) * xv.z
+                      + small_uint_float((u6_0 >> 24) & 0x3fu) * xv.w
+                      - 32.0f * xsum;
+            float qd1 = small_uint_float(u6_1 & 0x3fu) * xv.x
+                      + small_uint_float((u6_1 >> 8) & 0x3fu) * xv.y
+                      + small_uint_float((u6_1 >> 16) & 0x3fu) * xv.z
+                      + small_uint_float((u6_1 >> 24) & 0x3fu) * xv.w
+                      - 32.0f * xsum;
+            sb0 = fmaf(scf0, qd0, sb0);
+            sb1 = fmaf(scf1, qd1, sb1);
+        }
+        acc0 = fmaf(d0, sb0, acc0);
+        acc1 = fmaf(d1, sb1, acc1);
+    }
+    float s0 = warp_sum(acc0);
+    float s1 = warp_sum(acc1);
+    if (lane == 0) {
+        y[row0] = s0;
+        if (row0 + 1 < rows) y[row0 + 1] = s1;
     }
 }
 
@@ -1265,13 +1340,100 @@ __device__ __forceinline__ int matvec_warps_per_row(int kind, int rows, int sele
 }
 
 __device__ __forceinline__ int q8_1_warps_per_row(int kind, int rows, int selections, int width) {
-    if (kind == 8 || kind == 42) {
+    if (kind == 8 || kind == 42 || (kind == 14 && (width & 255) == 0)) {
         int blocks = width / 256 > 0 ? width / 256 : 1, warps = 1;
-        while (warps < 8 && warps * 2 <= blocks && rows * selections * warps < 4096) warps *= 2;
+        int limit = (kind == 14) ? 8192 : 4096;
+        while (warps < 8 && warps * 2 <= blocks && rows * selections * warps < limit) warps *= 2;
         while (warps < 8 && warps < blocks && rows * selections * warps < 512) warps *= 2;
         return warps;
     }
     return matvec_warps_per_row(kind, rows, selections, width);
+}
+
+// Warp-uniform 4-byte load from a 2-byte-aligned Q6_K superblock pointer `ptr` (`unaligned2` is
+// uniform across all 32 lanes when all 32 lanes cooperate on one superblock -> zero divergence!).
+__device__ __forceinline__ unsigned int load_q6k_u32_uniform(const u8 *ptr, bool unaligned2) {
+    if (!unaligned2) {
+        return __ldg(reinterpret_cast<const unsigned int *>(ptr));
+    }
+    const unsigned int *a = reinterpret_cast<const unsigned int *>(ptr - 2);
+    return __byte_perm(__ldg(a), __ldg(a + 1), 0x5432);
+}
+
+// Coalesced 32-lane Q6_K x Q8_1 row part using hardware dp4a.s32.s32 with 2x superblock unroll:
+// Pre-issues global `__ldg`s for 2 superblocks (420 bytes) per warp step before `dp4a` to double
+// GDDR7 memory-level parallelism, and loads sub-block scales via 4-byte `u32` reads.
+__device__ __forceinline__ float q6k_q8_1_row_part(
+    const u8 *w, const dp4a_q8_1 *x_q8, u64 offset,
+    int width, int lane, int part, int warps) {
+    int num_sb = width >> 8;
+    const u8 *row_ptr = w + (offset >> 8) * 210;
+    int h = lane >> 4;
+    int sub16 = lane & 15;
+    int q_odd = sub16 >> 3;
+    int pair8 = sub16 & 7;
+    int col = pair8 << 2;
+    int sub_sc = pair8 >> 2;
+    int hsh0 = q_odd * 2;
+    int sc_shA = (q_odd * 2 + sub_sc) * 8;
+    float acc = 0.0f;
+    int sb = part;
+    int stride = warps * 2;
+    for (; sb + warps < num_sb; sb += stride) {
+        int sb0 = sb, sb1 = sb + warps;
+        const u8 *p0 = row_ptr + (u64)sb0 * 210;
+        const u8 *p1 = row_ptr + (u64)sb1 * 210;
+        bool un0 = ((((unsigned long long)p0) & 2ull) != 0ull);
+        bool un1 = ((((unsigned long long)p1) & 2ull) != 0ull);
+        unsigned int lo0 = load_q6k_u32_uniform(p0 + lane * 4, un0);
+        unsigned int hi0 = load_q6k_u32_uniform(p0 + 128 + h * 32 + col, un0);
+        unsigned int sc0_lo = load_q6k_u32_uniform(p0 + 192 + h * 8, un0);
+        unsigned int sc0_hi = load_q6k_u32_uniform(p0 + 196 + h * 8, un0);
+        unsigned short dw0_b = __ldg(reinterpret_cast<const unsigned short *>(p0 + 208));
+
+        unsigned int lo1 = load_q6k_u32_uniform(p1 + lane * 4, un1);
+        unsigned int hi1 = load_q6k_u32_uniform(p1 + 128 + h * 32 + col, un1);
+        unsigned int sc1_lo = load_q6k_u32_uniform(p1 + 192 + h * 8, un1);
+        unsigned int sc1_hi = load_q6k_u32_uniform(p1 + 196 + h * 8, un1);
+        unsigned short dw1_b = __ldg(reinterpret_cast<const unsigned short *>(p1 + 208));
+
+        {
+            int wA = (int)(((lo0 & 0x0f0f0f0fu) | (((hi0 >> hsh0) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+            int wB = (int)((((lo0 >> 4) & 0x0f0f0f0fu) | (((hi0 >> (hsh0 + 4)) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+            int bA = sb0 * 8 + h * 4 + q_odd, bB = bA + 2;
+            int sA = (int)(signed char)(sc0_lo >> sc_shA);
+            int sB = (int)(signed char)(sc0_hi >> sc_shA);
+            int dA = palito_dp4a_s8(wA, x_q8[bA].qs4[pair8], 0) * sA;
+            int dB = palito_dp4a_s8(wB, x_q8[bB].qs4[pair8], 0) * sB;
+            acc = fmaf(half_value_bits(dw0_b), (float)dA * x_q8[bA].d + (float)dB * x_q8[bB].d, acc);
+        }
+        {
+            int wA = (int)(((lo1 & 0x0f0f0f0fu) | (((hi1 >> hsh0) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+            int wB = (int)((((lo1 >> 4) & 0x0f0f0f0fu) | (((hi1 >> (hsh0 + 4)) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+            int bA = sb1 * 8 + h * 4 + q_odd, bB = bA + 2;
+            int sA = (int)(signed char)(sc1_lo >> sc_shA);
+            int sB = (int)(signed char)(sc1_hi >> sc_shA);
+            int dA = palito_dp4a_s8(wA, x_q8[bA].qs4[pair8], 0) * sA;
+            int dB = palito_dp4a_s8(wB, x_q8[bB].qs4[pair8], 0) * sB;
+            acc = fmaf(half_value_bits(dw1_b), (float)dA * x_q8[bA].d + (float)dB * x_q8[bB].d, acc);
+        }
+    }
+    for (; sb < num_sb; sb += warps) {
+        const u8 *p = row_ptr + (u64)sb * 210;
+        bool un = ((((unsigned long long)p) & 2ull) != 0ull);
+        float d_w = half_value_bits(__ldg(reinterpret_cast<const unsigned short *>(p + 208)));
+        unsigned int lo = load_q6k_u32_uniform(p + lane * 4, un);
+        unsigned int hi = load_q6k_u32_uniform(p + 128 + h * 32 + col, un);
+        unsigned int sc_lo = load_q6k_u32_uniform(p + 192 + h * 8, un);
+        unsigned int sc_hi = load_q6k_u32_uniform(p + 196 + h * 8, un);
+        int wA = (int)(((lo & 0x0f0f0f0fu) | (((hi >> hsh0) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+        int wB = (int)((((lo >> 4) & 0x0f0f0f0fu) | (((hi >> (hsh0 + 4)) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+        int bA = sb * 8 + h * 4 + q_odd, bB = bA + 2;
+        int dA = palito_dp4a_s8(wA, x_q8[bA].qs4[pair8], 0) * (int)(signed char)(sc_lo >> sc_shA);
+        int dB = palito_dp4a_s8(wB, x_q8[bB].qs4[pair8], 0) * (int)(signed char)(sc_hi >> sc_shA);
+        acc = fmaf(d_w, (float)dA * x_q8[bA].d + (float)dB * x_q8[bB].d, acc);
+    }
+    return warp_sum(acc);
 }
 
 // Vectorized Q2_0 x Q8_1 row part using hardware dp4a.u32.s32:
@@ -1835,6 +1997,9 @@ __device__ __forceinline__ float mixed_q8_1_row_part(
     if (kind == 8 && width >= 256 && width % 32 == 0) {
         return q8_0_q8_1_row_part(w, x_q8, offset, width, lane, part, warps);
     }
+    if (kind == 14 && width % 256 == 0) {
+        return q6k_q8_1_row_part(w, x_q8, offset, width, lane, part, warps);
+    }
     if (kind == 8 && width % 32 == 0) {
         return q8_0_row_part(w, x_f32, offset, width, lane, part, warps);
     }
@@ -1843,9 +2008,6 @@ __device__ __forceinline__ float mixed_q8_1_row_part(
     }
     if (kind == 13 && width % 256 == 0) {
         return q5k_wide_row_part(w, x_f32, offset, width, lane, part, warps);
-    }
-    if (kind == 14 && width % 256 == 0) {
-        return q6k_wide_row_part(w, x_f32, offset, width, lane, part, warps);
     }
     if (kind == 30 && width % 8 == 0) {
         return bf16_wide_row_part(w, x_f32, offset, width, lane, part, warps);
@@ -1864,19 +2026,19 @@ __device__ __forceinline__ float mixed_q8_1_row_part(
     }
 }
 
-// Shared-memory-staged Q8_1 dp4a matvec for Int8Fast decode (`width <= 10,240` stages `x_q8`
-// once per CTA so all 8 warps read from broadcast SMEM with zero redundant L1/HBM x traffic!).
+// Shared-memory-staged Q8_1 dp4a matvec for Int8Fast decode (`width <= 12,288` -> 15 KB SMEM =
+// 6 CTAs / 48 warps per SM = 100% SM occupancy on sm_120!).
 extern "C" __global__ void __launch_bounds__(256)
 matvec_q8_1_rows(const u8 *w, int kind, const float *x_f32, const dp4a_q8_1 *x_q8,
                  float *y, int width, int rows, const int *ids, int moe, int batched) {
-    __shared__ __align__(8) dp4a_q8_1 s_x[320];
+    __shared__ __align__(8) dp4a_q8_1 s_x[384];
     __shared__ float partial[8];
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, selected = blockIdx.y;
     int warps = q8_1_warps_per_row(kind, rows, gridDim.y, width);
     int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
 
     const dp4a_q8_1 *in_q8 = x_q8 + (batched ? (u64)selected * (width >> 5) : 0);
-    if ((kind == 8 || kind == 42) && width <= 10240 && (width & 31) == 0) {
+    if ((kind == 8 || kind == 14 || kind == 42) && width <= 12288 && (width & 31) == 0) {
         int n_u2 = (width >> 5) * 5;
         const uint2 *src2 = reinterpret_cast<const uint2 *>(in_q8);
         uint2 *dst2 = reinterpret_cast<uint2 *>(s_x);
@@ -1909,7 +2071,7 @@ matvec_qkv_q8_1_rows(
     const u8 *wk, int k_kind, int k_rows, float *yk,
     const u8 *wv, int v_kind, int v_rows, float *yv,
     const float *x_f32, const dp4a_q8_1 *x_q8, int width) {
-    __shared__ __align__(8) dp4a_q8_1 s_x[320];
+    __shared__ __align__(8) dp4a_q8_1 s_x[384];
     __shared__ float partial[8];
     int total = q_rows + k_rows + v_rows;
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -1917,8 +2079,10 @@ matvec_qkv_q8_1_rows(
     int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
 
     const dp4a_q8_1 *in_q8 = x_q8;
-    bool any_q8 = (q_kind == 8 || q_kind == 42 || k_kind == 8 || k_kind == 42 || v_kind == 8 || v_kind == 42);
-    if (any_q8 && width <= 10240 && (width & 31) == 0) {
+    bool any_q8 = (q_kind == 8 || q_kind == 14 || q_kind == 42 ||
+                   k_kind == 8 || k_kind == 14 || k_kind == 42 ||
+                   v_kind == 8 || v_kind == 14 || v_kind == 42);
+    if (any_q8 && width <= 12288 && (width & 31) == 0) {
         int n_u2 = (width >> 5) * 5;
         const uint2 *src2 = reinterpret_cast<const uint2 *>(x_q8);
         uint2 *dst2 = reinterpret_cast<uint2 *>(s_x);
@@ -1955,15 +2119,16 @@ matvec_gate_up_q8_1_rows(
     const u8 *gate, int gate_kind, const u8 *up, int up_kind,
     const float *x_f32, const dp4a_q8_1 *x_q8, float *y,
     int width, int rows, const int *ids, int moe) {
-    __shared__ __align__(8) dp4a_q8_1 s_x[320];
+    __shared__ __align__(8) dp4a_q8_1 s_x[384];
     __shared__ float partial[2][8];
     int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, selected = blockIdx.y;
     int warps = q8_1_warps_per_row(gate_kind, rows, gridDim.y, width);
     int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
 
     const dp4a_q8_1 *in_q8 = x_q8;
-    bool any_q8 = (gate_kind == 8 || gate_kind == 42 || up_kind == 8 || up_kind == 42);
-    if (any_q8 && width <= 10240 && (width & 31) == 0) {
+    bool any_q8 = (gate_kind == 8 || gate_kind == 14 || gate_kind == 42 ||
+                   up_kind == 8 || up_kind == 14 || up_kind == 42);
+    if (any_q8 && width <= 12288 && (width & 31) == 0) {
         int n_u2 = (width >> 5) * 5;
         const uint2 *src2 = reinterpret_cast<const uint2 *>(x_q8);
         uint2 *dst2 = reinterpret_cast<uint2 *>(s_x);
@@ -1978,7 +2143,48 @@ matvec_gate_up_q8_1_rows(
     if (row < rows) {
         int expert = moe ? ids[selected] : 0;
         u64 offset = ((u64)expert * rows + row) * width;
-        if (gate_kind == 42 && up_kind == 42 && (width & 63) == 0) {
+        if (gate_kind == 14 && up_kind == 14 && (width & 255) == 0) {
+            int num_sb = width >> 8;
+            const u8 *g_row = gate + (offset >> 8) * 210;
+            const u8 *u_row = up + (offset >> 8) * 210;
+            int h = lane >> 4, sub16 = lane & 15, q_odd = sub16 >> 3;
+            int pair8 = sub16 & 7, col = pair8 << 2, sub_sc = pair8 >> 2;
+            int hsh0 = q_odd * 2, sc_shA = (q_odd * 2 + sub_sc) * 8;
+            float g_acc = 0.0f, u_acc = 0.0f;
+            for (int sb = part; sb < num_sb; sb += warps) {
+                const u8 *gp = g_row + (u64)sb * 210;
+                const u8 *up_p = u_row + (u64)sb * 210;
+                bool gun = ((((unsigned long long)gp) & 2ull) != 0ull);
+                bool uun = ((((unsigned long long)up_p) & 2ull) != 0ull);
+                unsigned int glo = load_q6k_u32_uniform(gp + lane * 4, gun);
+                unsigned int ghi = load_q6k_u32_uniform(gp + 128 + h * 32 + col, gun);
+                unsigned int gsc_lo = load_q6k_u32_uniform(gp + 192 + h * 8, gun);
+                unsigned int gsc_hi = load_q6k_u32_uniform(gp + 196 + h * 8, gun);
+                unsigned short gdw_b = __ldg(reinterpret_cast<const unsigned short *>(gp + 208));
+
+                unsigned int ulo = load_q6k_u32_uniform(up_p + lane * 4, uun);
+                unsigned int uhi = load_q6k_u32_uniform(up_p + 128 + h * 32 + col, uun);
+                unsigned int usc_lo = load_q6k_u32_uniform(up_p + 192 + h * 8, uun);
+                unsigned int usc_hi = load_q6k_u32_uniform(up_p + 196 + h * 8, uun);
+                unsigned short udw_b = __ldg(reinterpret_cast<const unsigned short *>(up_p + 208));
+
+                int bA = sb * 8 + h * 4 + q_odd, bB = bA + 2;
+                int xA = in_q8[bA].qs4[pair8], xB = in_q8[bB].qs4[pair8];
+                float xdA = in_q8[bA].d, xdB = in_q8[bB].d;
+                int gwA = (int)(((glo & 0x0f0f0f0fu) | (((ghi >> hsh0) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+                int gwB = (int)((((glo >> 4) & 0x0f0f0f0fu) | (((ghi >> (hsh0 + 4)) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+                int uwA = (int)(((ulo & 0x0f0f0f0fu) | (((uhi >> hsh0) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+                int uwB = (int)((((ulo >> 4) & 0x0f0f0f0fu) | (((uhi >> (hsh0 + 4)) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+                g_acc = fmaf(half_value_bits(gdw_b),
+                             (float)(palito_dp4a_s8(gwA, xA, 0) * (int)(signed char)(gsc_lo >> sc_shA)) * xdA
+                           + (float)(palito_dp4a_s8(gwB, xB, 0) * (int)(signed char)(gsc_hi >> sc_shA)) * xdB, g_acc);
+                u_acc = fmaf(half_value_bits(udw_b),
+                             (float)(palito_dp4a_s8(uwA, xA, 0) * (int)(signed char)(usc_lo >> sc_shA)) * xdA
+                           + (float)(palito_dp4a_s8(uwB, xB, 0) * (int)(signed char)(usc_hi >> sc_shA)) * xdB, u_acc);
+            }
+            g = warp_sum(g_acc);
+            u = warp_sum(u_acc);
+        } else if (gate_kind == 42 && up_kind == 42 && (width & 63) == 0) {
             int num_blocks = width >> 6;
             const u8 *g_row = gate + (offset >> 6) * 18;
             const u8 *u_row = up + (offset >> 6) * 18;
@@ -2049,15 +2255,14 @@ matvec_gate_up_q8_1_rows(
 }
 
 // High-bandwidth 4-rows-per-warp (32 rows/CTA) dp4a LM-head kernel for large vocabularies
-// (`rows >= 32,768`, `width <= 10,240`, `width % 64 == 0`, `kind == 8` or `42`):
+// (`rows >= 32,768`, `width <= 16,384`, `width % 64 == 0`, `kind == 8`, `14`, or `42`):
 // Cuts CTA count, SMEM staging traffic, barrier overhead, and SMEM LDS instructions 4x
 // while issuing 4 independent weight __ldg streams per warp!
 extern "C" __global__ void __launch_bounds__(256)
 matvec_q8_1_lmhead(const u8 *w, int kind, const dp4a_q8_1 *x_q8, float *y, int width, int rows) {
-    __shared__ __align__(8) dp4a_q8_1 s_x[320];
+    __shared__ __align__(8) dp4a_q8_1 s_x[384];
     int lane = threadIdx.x & 31;
     int warp = threadIdx.x >> 5;
-    int row_base = (blockIdx.x * 8 + warp) * 4;
 
     int n_u2 = (width >> 5) * 5;
     const uint2 *src2 = reinterpret_cast<const uint2 *>(x_q8);
@@ -2067,6 +2272,63 @@ matvec_q8_1_lmhead(const u8 *w, int kind, const dp4a_q8_1 *x_q8, float *y, int w
     }
     __syncthreads();
 
+    if (kind == 14) {
+        int row_base = (blockIdx.x * 8 + warp) * 2;
+        if (row_base >= rows) return;
+        float acc0 = 0.0f, acc1 = 0.0f;
+        int num_sb = width >> 8;
+        u64 row_bytes = (u64)num_sb * 210;
+        int h = lane >> 4, sub16 = lane & 15, q_odd = sub16 >> 3;
+        int pair8 = sub16 & 7, col = pair8 << 2, sub_sc = pair8 >> 2;
+        int hsh0 = q_odd * 2, sc_shA = (q_odd * 2 + sub_sc) * 8;
+        if (row_base + 2 <= rows) {
+            const u8 *r0 = w + (u64)row_base * row_bytes;
+            const u8 *r1 = r0 + row_bytes;
+            for (int sb = 0; sb < num_sb; ++sb) {
+                int bA = sb * 8 + h * 4 + q_odd, bB = bA + 2;
+                int xA = s_x[bA].qs4[pair8], xB = s_x[bB].qs4[pair8];
+                float xdA = s_x[bA].d, xdB = s_x[bB].d;
+                const u8 *p0 = r0 + (u64)sb * 210;
+                const u8 *p1 = r1 + (u64)sb * 210;
+                bool un0 = ((((unsigned long long)p0) & 2ull) != 0ull);
+                bool un1 = ((((unsigned long long)p1) & 2ull) != 0ull);
+                unsigned int lo0 = load_q6k_u32_uniform(p0 + lane * 4, un0);
+                unsigned int hi0 = load_q6k_u32_uniform(p0 + 128 + h * 32 + col, un0);
+                unsigned int sc0_lo = load_q6k_u32_uniform(p0 + 192 + h * 8, un0);
+                unsigned int sc0_hi = load_q6k_u32_uniform(p0 + 196 + h * 8, un0);
+                unsigned short dw0_b = __ldg(reinterpret_cast<const unsigned short *>(p0 + 208));
+
+                unsigned int lo1 = load_q6k_u32_uniform(p1 + lane * 4, un1);
+                unsigned int hi1 = load_q6k_u32_uniform(p1 + 128 + h * 32 + col, un1);
+                unsigned int sc1_lo = load_q6k_u32_uniform(p1 + 192 + h * 8, un1);
+                unsigned int sc1_hi = load_q6k_u32_uniform(p1 + 196 + h * 8, un1);
+                unsigned short dw1_b = __ldg(reinterpret_cast<const unsigned short *>(p1 + 208));
+
+                int w0A = (int)(((lo0 & 0x0f0f0f0fu) | (((hi0 >> hsh0) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+                int w0B = (int)((((lo0 >> 4) & 0x0f0f0f0fu) | (((hi0 >> (hsh0 + 4)) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+                int w1A = (int)(((lo1 & 0x0f0f0f0fu) | (((hi1 >> hsh0) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+                int w1B = (int)((((lo1 >> 4) & 0x0f0f0f0fu) | (((hi1 >> (hsh0 + 4)) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+                acc0 = fmaf(half_value_bits(dw0_b),
+                            (float)(palito_dp4a_s8(w0A, xA, 0) * (int)(signed char)(sc0_lo >> sc_shA)) * xdA
+                          + (float)(palito_dp4a_s8(w0B, xB, 0) * (int)(signed char)(sc0_hi >> sc_shA)) * xdB, acc0);
+                acc1 = fmaf(half_value_bits(dw1_b),
+                            (float)(palito_dp4a_s8(w1A, xA, 0) * (int)(signed char)(sc1_lo >> sc_shA)) * xdA
+                          + (float)(palito_dp4a_s8(w1B, xB, 0) * (int)(signed char)(sc1_hi >> sc_shA)) * xdB, acc1);
+            }
+            float s0 = warp_sum(acc0);
+            float s1 = warp_sum(acc1);
+            if (lane == 0) {
+                y[row_base] = s0;
+                y[row_base + 1] = s1;
+            }
+        } else {
+            float s0 = q6k_q8_1_row_part(w, s_x, (u64)row_base * width, width, lane, 0, 1);
+            if (lane == 0) y[row_base] = s0;
+        }
+        return;
+    }
+
+    int row_base = (blockIdx.x * 8 + warp) * 4;
     if (row_base >= rows) return;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
@@ -4487,3 +4749,770 @@ extern "C" __global__ void combine_batch(float *x, const float *experts,
         x[(u64)token * width + i] += sum;
     }
 }
+
+extern "C" __global__ void embedding_from_mapped(const float *mapped_row, float *x, int width) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < width) x[i] = mapped_row[i];
+}
+
+#ifdef CUDA_PACKED_DECODE
+// Global-memory `__ldg` variant for the 0-SMEM 6-CTA/SM (`48` warps/SM) fast Q6_K kernels:
+// `x_q8` (`5-15` KB) broadcasts from L1 read-only cache with zero shared-memory staging or barrier!
+__device__ __forceinline__ float q6k_q8_1_ldg_row_part(
+    const u8 *w, const dp4a_q8_1 *x_q8, u64 offset,
+    int width, int lane, int part, int warps) {
+    int num_sb = width >> 8;
+    const u8 *row_ptr = w + (offset >> 8) * 210;
+    int h = lane >> 4;
+    int sub16 = lane & 15;
+    int q_odd = sub16 >> 3;
+    int pair8 = sub16 & 7;
+    int col = pair8 << 2;
+    int sub_sc = pair8 >> 2;
+    int hsh0 = q_odd * 2;
+    int sc_shA = (q_odd * 2 + sub_sc) * 8;
+    float acc = 0.0f;
+    for (int sb = part; sb < num_sb; sb += warps) {
+        const u8 *p = row_ptr + (u64)sb * 210;
+        bool un = ((((unsigned long long)p) & 2ull) != 0ull);
+        unsigned short dw_b = __ldg(reinterpret_cast<const unsigned short *>(p + 208));
+        unsigned int lo = load_q6k_u32_uniform(p + lane * 4, un);
+        unsigned int hi = load_q6k_u32_uniform(p + 128 + h * 32 + col, un);
+        unsigned int sc_lo = load_q6k_u32_uniform(p + 192 + h * 8, un);
+        unsigned int sc_hi = load_q6k_u32_uniform(p + 196 + h * 8, un);
+        int wA = (int)(((lo & 0x0f0f0f0fu) | (((hi >> hsh0) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+        int wB = (int)((((lo >> 4) & 0x0f0f0f0fu) | (((hi >> (hsh0 + 4)) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+        int bA = sb * 8 + h * 4 + q_odd, bB = bA + 2;
+        int dA = palito_dp4a_s8(wA, __ldg(&x_q8[bA].qs4[pair8]), 0) * (int)(signed char)(sc_lo >> sc_shA);
+        int dB = palito_dp4a_s8(wB, __ldg(&x_q8[bB].qs4[pair8]), 0) * (int)(signed char)(sc_hi >> sc_shA);
+        acc = fmaf(half_value_bits(dw_b), (float)dA * __ldg(&x_q8[bA].d) + (float)dB * __ldg(&x_q8[bB].d), acc);
+    }
+    return warp_sum(acc);
+}
+
+// Ultra-lean 6-CTA/SM (`48` warps/SM, `<= 40` regs, `0` local spill, `32`B SMEM)
+// L1-cached `Q6_K x Q8_1` decode kernels for `sm_120` GDDR7 bandwidth saturation!
+extern "C" __global__ void __launch_bounds__(256, 6)
+matvec_q6k_q8_1_fast(const u8 *w, const dp4a_q8_1 *x_q8, float *y,
+                     int width, int rows, const int *ids, int moe, int batched) {
+    __shared__ float partial[8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, selected = blockIdx.y;
+    int warps = q8_1_warps_per_row(14, rows, gridDim.y, width);
+    int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
+    const dp4a_q8_1 *in_q8 = x_q8 + (batched ? (u64)selected * (width >> 5) : 0);
+    float sum = 0.0f;
+    if (row < rows) {
+        int expert = moe ? ids[selected] : 0;
+        sum = q6k_q8_1_ldg_row_part(w, in_q8, ((u64)expert * rows + row) * width, width, lane, part, warps);
+    }
+    if (warps > 1) {
+        if (lane == 0) partial[warp] = sum;
+        __syncthreads();
+        if (part != 0) return;
+        for (int i = 1; i < warps; i++) sum += partial[warp + i];
+    }
+    if (lane == 0 && row < rows) y[(u64)selected * rows + row] = sum;
+}
+
+extern "C" __global__ void __launch_bounds__(256, 6)
+matvec_qkv_q6k_q8_1_fast(
+    const u8 *wq, int q_rows, float *yq,
+    const u8 *wk, int k_rows, float *yk,
+    const u8 *wv, int v_rows, float *yv,
+    const dp4a_q8_1 *x_q8, int width) {
+    __shared__ float partial[8];
+    int total = q_rows + k_rows + v_rows;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int warps = q8_1_warps_per_row(14, total, 1, width);
+    int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
+    const u8 *w = wq;
+    int local = row;
+    float *y = yq;
+    if (row >= q_rows + k_rows) {
+        w = wv; y = yv; local = row - q_rows - k_rows;
+    } else if (row >= q_rows) {
+        w = wk; y = yk; local = row - q_rows;
+    }
+    float sum = 0.0f;
+    if (row < total) {
+        sum = q6k_q8_1_ldg_row_part(w, x_q8, (u64)local * width, width, lane, part, warps);
+    }
+    if (warps > 1) {
+        if (lane == 0) partial[warp] = sum;
+        __syncthreads();
+        if (part != 0) return;
+        for (int i = 1; i < warps; i++) sum += partial[warp + i];
+    }
+    if (lane == 0 && row < total) y[local] = sum;
+}
+
+extern "C" __global__ void __launch_bounds__(256, 6)
+matvec_gate_up_q6k_q8_1_fast(
+    const u8 *gate, const u8 *up, const dp4a_q8_1 *x_q8, float *y,
+    int width, int rows, const int *ids, int moe) {
+    __shared__ float partial[2][8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, selected = blockIdx.y;
+    int warps = q8_1_warps_per_row(14, rows, gridDim.y, width);
+    int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
+    float g = 0.0f, u = 0.0f;
+    if (row < rows) {
+        int expert = moe ? ids[selected] : 0;
+        u64 offset = ((u64)expert * rows + row) * width;
+        int num_sb = width >> 8;
+        const u8 *g_row = gate + (offset >> 8) * 210;
+        const u8 *u_row = up + (offset >> 8) * 210;
+        int h = lane >> 4, sub16 = lane & 15, q_odd = sub16 >> 3;
+        int pair8 = sub16 & 7, col = pair8 << 2, sub_sc = pair8 >> 2;
+        int hsh0 = q_odd * 2, sc_shA = (q_odd * 2 + sub_sc) * 8;
+        float g_acc = 0.0f, u_acc = 0.0f;
+        for (int sb = part; sb < num_sb; sb += warps) {
+            const u8 *gp = g_row + (u64)sb * 210;
+            const u8 *up_p = u_row + (u64)sb * 210;
+            bool gun = ((((unsigned long long)gp) & 2ull) != 0ull);
+            bool uun = ((((unsigned long long)up_p) & 2ull) != 0ull);
+            unsigned int glo = load_q6k_u32_uniform(gp + lane * 4, gun);
+            unsigned int ghi = load_q6k_u32_uniform(gp + 128 + h * 32 + col, gun);
+            unsigned int gsc_lo = load_q6k_u32_uniform(gp + 192 + h * 8, gun);
+            unsigned int gsc_hi = load_q6k_u32_uniform(gp + 196 + h * 8, gun);
+            unsigned short gdw_b = __ldg(reinterpret_cast<const unsigned short *>(gp + 208));
+
+            unsigned int ulo = load_q6k_u32_uniform(up_p + lane * 4, uun);
+            unsigned int uhi = load_q6k_u32_uniform(up_p + 128 + h * 32 + col, uun);
+            unsigned int usc_lo = load_q6k_u32_uniform(up_p + 192 + h * 8, uun);
+            unsigned int usc_hi = load_q6k_u32_uniform(up_p + 196 + h * 8, uun);
+            unsigned short udw_b = __ldg(reinterpret_cast<const unsigned short *>(up_p + 208));
+
+            int bA = sb * 8 + h * 4 + q_odd, bB = bA + 2;
+            int xA = __ldg(&x_q8[bA].qs4[pair8]), xB = __ldg(&x_q8[bB].qs4[pair8]);
+            float xdA = __ldg(&x_q8[bA].d), xdB = __ldg(&x_q8[bB].d);
+            int gwA = (int)(((glo & 0x0f0f0f0fu) | (((ghi >> hsh0) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+            int gwB = (int)((((glo >> 4) & 0x0f0f0f0fu) | (((ghi >> (hsh0 + 4)) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+            int uwA = (int)(((ulo & 0x0f0f0f0fu) | (((uhi >> hsh0) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+            int uwB = (int)((((ulo >> 4) & 0x0f0f0f0fu) | (((uhi >> (hsh0 + 4)) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+            g_acc = fmaf(half_value_bits(gdw_b),
+                         (float)(palito_dp4a_s8(gwA, xA, 0) * (int)(signed char)(gsc_lo >> sc_shA)) * xdA
+                       + (float)(palito_dp4a_s8(gwB, xB, 0) * (int)(signed char)(gsc_hi >> sc_shA)) * xdB, g_acc);
+            u_acc = fmaf(half_value_bits(udw_b),
+                         (float)(palito_dp4a_s8(uwA, xA, 0) * (int)(signed char)(usc_lo >> sc_shA)) * xdA
+                       + (float)(palito_dp4a_s8(uwB, xB, 0) * (int)(signed char)(usc_hi >> sc_shA)) * xdB, u_acc);
+        }
+        g = warp_sum(g_acc);
+        u = warp_sum(u_acc);
+    }
+    if (warps > 1) {
+        if (lane == 0) {
+            partial[0][warp] = g;
+            partial[1][warp] = u;
+        }
+        __syncthreads();
+        if (part != 0) return;
+        for (int i = 1; i < warps; i++) {
+            g += partial[0][warp + i];
+            u += partial[1][warp + i];
+        }
+    }
+    if (lane == 0 && row < rows) y[(u64)selected * rows + row] = g / (1.0f + expf(-g)) * u;
+}
+
+// ============================================================================
+// Zero-overhead lossless Structure-of-Arrays (`SoA`) 16B-aligned Q6_K (`kind = 140`):
+// Splits `[total_sb x 210B]` into 4 contiguous 16B-aligned planes in the EXACT same
+// `total_sb * 210` byte footprint (0 extra VRAM!):
+//   - `ql_plane`: `[total_sb * 8]` `uint4`s (`128`B/sb)
+//   - `qh_plane`: `[total_sb * 8]` `uint2`s (`64`B/sb)
+//   - `sc_plane`: `[total_sb * 8]` `ushort`s (`16`B/sb)
+//   - `d_plane`:  `[total_sb]`     `ushort`s (`2`B/sb)
+// ============================================================================
+extern "C" __global__ void repack_q6k_soa_chunk(
+    const u8 *src_raw, u8 *dst_tensor, u64 num_sb, u64 rows, u64 sb_base, int chunk_sb) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int sb_local = idx >> 3;
+    if (sb_local >= chunk_sb) return;
+    int g = idx & 7;
+    u64 sb_linear = sb_base + (u64)sb_local;
+    u64 row = sb_linear / num_sb;
+    u64 sb = sb_linear % num_sb;
+    u64 sb_cm = sb * rows + row;
+    u64 total_sb = rows * num_sb;
+    const u8 *src = src_raw + (u64)sb_local * 210;
+
+    int h = g >> 2, q = g & 3;
+    const u8 *s_ql = src + h * 64 + (q & 1) * 32;
+    const u8 *s_qh = src + 128 + h * 32;
+    int lsh = (q >> 1) * 4, hsh = 2 * q;
+
+    unsigned int ql_w[4];
+    unsigned int qh_x = 0u, qh_y = 0u;
+    #pragma unroll
+    for (int t = 0; t < 4; t++) {
+        unsigned int lo_h0 = (q6k_load_u32_branchless(s_ql + 4 * t) >> lsh) & 0x0f0f0f0fu;
+        unsigned int lo_h1 = (q6k_load_u32_branchless(s_ql + 16 + 4 * t) >> lsh) & 0x0f0f0f0fu;
+        ql_w[t] = lo_h0 | (lo_h1 << 4);
+        unsigned int hi_h0 = (q6k_load_u32_branchless(s_qh + 4 * t) >> hsh) & 0x03030303u;
+        unsigned int hi_h1 = (q6k_load_u32_branchless(s_qh + 16 + 4 * t) >> hsh) & 0x03030303u;
+        qh_x |= (hi_h0 << (2 * t));
+        qh_y |= (hi_h1 << (2 * t));
+    }
+
+    uint4 *dst_ql = reinterpret_cast<uint4 *>(dst_tensor);
+    uint2 *dst_qh = reinterpret_cast<uint2 *>(dst_tensor + total_sb * 128ull);
+    unsigned short *dst_sc = reinterpret_cast<unsigned short *>(dst_tensor + total_sb * 192ull);
+    unsigned short *dst_d  = reinterpret_cast<unsigned short *>(dst_tensor + total_sb * 208ull);
+
+    u64 g_global = sb_cm * 8ull + (u64)g;
+    dst_ql[g_global] = make_uint4(ql_w[0], ql_w[1], ql_w[2], ql_w[3]);
+    dst_qh[g_global] = make_uint2(qh_x, qh_y);
+    dst_sc[g_global] = *reinterpret_cast<const unsigned short *>(src + 192 + g * 2);
+    if (g == 0) {
+        dst_d[sb_cm] = *reinterpret_cast<const unsigned short *>(src + 208);
+    }
+}
+
+__device__ __forceinline__ int q6k_soa_warps(int row_pairs, int width) {
+    int blocks = width >> 8;
+    int warps = 1;
+    while (warps < 8 && warps * 4 <= blocks && row_pairs * warps < 3072) warps *= 2;
+    return warps;
+}
+
+__device__ __forceinline__ void q6k_soa_q8_1_pair_part(
+    const u8 *w0, int rows0, int row0,
+    const u8 *w1, int rows1, int row1, bool valid1,
+    const dp4a_q8_1 *xq, int width, int lane, int part, int warps,
+    float &sum0, float &sum1) {
+    int num_sb = width >> 8;
+    u64 total_sb0 = (u64)rows0 * (u64)num_sb;
+    u64 total_sb1 = (u64)rows1 * (u64)num_sb;
+    const uint4 *ql0_b = reinterpret_cast<const uint4 *>(w0);
+    const uint2 *qh0_b = reinterpret_cast<const uint2 *>(w0 + total_sb0 * 128ull);
+    const unsigned short *sc0_b = reinterpret_cast<const unsigned short *>(w0 + total_sb0 * 192ull);
+    const unsigned short *d0_b  = reinterpret_cast<const unsigned short *>(w0 + total_sb0 * 208ull);
+
+    const uint4 *ql1_b = valid1 ? reinterpret_cast<const uint4 *>(w1) : ql0_b;
+    const uint2 *qh1_b = valid1 ? reinterpret_cast<const uint2 *>(w1 + total_sb1 * 128ull) : qh0_b;
+    const unsigned short *sc1_b = valid1 ? reinterpret_cast<const unsigned short *>(w1 + total_sb1 * 192ull) : sc0_b;
+    const unsigned short *d1_b  = valid1 ? reinterpret_cast<const unsigned short *>(w1 + total_sb1 * 208ull) : d0_b;
+
+    int r1_eff = valid1 ? row1 : row0;
+    int rows1_eff = valid1 ? rows1 : rows0;
+    int blk = lane >> 3, sub = lane & 7;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int sb = part * 4 + blk; sb < num_sb; sb += warps * 4) {
+        u64 sb0 = (u64)sb * (u64)rows0 + (u64)row0;
+        u64 sb1 = (u64)sb * (u64)rows1_eff + (u64)r1_eff;
+        u64 g0 = sb0 * 8ull + (u64)sub, g1 = sb1 * 8ull + (u64)sub;
+        int g_x = sb * 8 + sub;
+        uint4 ql0 = __ldg(ql0_b + g0), ql1 = __ldg(ql1_b + g1);
+        uint2 qh0 = __ldg(qh0_b + g0), qh1 = __ldg(qh1_b + g1);
+        unsigned int scp0 = (unsigned int)__ldg(sc0_b + g0);
+        unsigned int scp1 = (unsigned int)__ldg(sc1_b + g1);
+        float wd0 = half_value_bits(__ldg(d0_b + sb0));
+        float wd1 = half_value_bits(__ldg(d1_b + sb1));
+
+        float xd = __ldg(&xq[g_x].d);
+        int2 x0a = __ldg(reinterpret_cast<const int2 *>(&xq[g_x].qs4[0]));
+        int2 x0b = __ldg(reinterpret_cast<const int2 *>(&xq[g_x].qs4[2]));
+        int2 x1a = __ldg(reinterpret_cast<const int2 *>(&xq[g_x].qs4[4]));
+        int2 x1b = __ldg(reinterpret_cast<const int2 *>(&xq[g_x].qs4[6]));
+        int x0[4] = {x0a.x, x0a.y, x0b.x, x0b.y};
+        int x1[4] = {x1a.x, x1a.y, x1b.x, x1b.y};
+        unsigned int ql0_w[4] = {ql0.x, ql0.y, ql0.z, ql0.w};
+        unsigned int ql1_w[4] = {ql1.x, ql1.y, ql1.z, ql1.w};
+
+        int dt00 = 0, dt01 = 0, dt10 = 0, dt11 = 0;
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            unsigned int a0 = (((ql0_w[t] & 0x0f0f0f0fu) | (((qh0.x >> (2 * t)) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+            unsigned int a1 = ((((ql0_w[t] >> 4) & 0x0f0f0f0fu) | (((qh0.y >> (2 * t)) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+            unsigned int b0 = (((ql1_w[t] & 0x0f0f0f0fu) | (((qh1.x >> (2 * t)) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+            unsigned int b1 = ((((ql1_w[t] >> 4) & 0x0f0f0f0fu) | (((qh1.y >> (2 * t)) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+            dt00 = palito_dp4a_s8((int)a0, x0[t], dt00);
+            dt01 = palito_dp4a_s8((int)a1, x1[t], dt01);
+            dt10 = palito_dp4a_s8((int)b0, x0[t], dt10);
+            dt11 = palito_dp4a_s8((int)b1, x1[t], dt11);
+        }
+        int r0_sc0 = (int)(signed char)(scp0 & 0xffu), r0_sc1 = (int)(signed char)(scp0 >> 8);
+        int r1_sc0 = (int)(signed char)(scp1 & 0xffu), r1_sc1 = (int)(signed char)(scp1 >> 8);
+        acc0 = fmaf(wd0 * xd, (float)(r0_sc0 * dt00 + r0_sc1 * dt01), acc0);
+        acc1 = fmaf(wd1 * xd, (float)(r1_sc0 * dt10 + r1_sc1 * dt11), acc1);
+    }
+    sum0 = warp_sum(acc0);
+    sum1 = warp_sum(acc1);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+matvec_q6k_soa(const u8 *w, const dp4a_q8_1 *xq, float *y, int width, int rows) {
+    __shared__ float partial[2][8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int row_pairs = (rows + 1) >> 1;
+    int warps = q6k_soa_warps(row_pairs, width);
+    int part = warp % warps, row0 = (blockIdx.x * (8 / warps) + warp / warps) * 2;
+    float s0 = 0.0f, s1 = 0.0f;
+    if (row0 < rows) {
+        q6k_soa_q8_1_pair_part(
+            w, rows, row0, w, rows, row0 + 1, (row0 + 1) < rows,
+            xq, width, lane, part, warps, s0, s1);
+    }
+    if (warps > 1) {
+        if (lane == 0) {
+            partial[0][warp] = s0;
+            partial[1][warp] = s1;
+        }
+        __syncthreads();
+        if (part != 0) return;
+        for (int i = 1; i < warps; i++) {
+            s0 += partial[0][warp + i];
+            s1 += partial[1][warp + i];
+        }
+    }
+    if (lane == 0 && row0 < rows) {
+        y[row0] = s0;
+        if (row0 + 1 < rows) y[row0 + 1] = s1;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+matvec_qkv_q6k_soa(
+    const u8 *wq, int q_rows, float *yq,
+    const u8 *wk, int k_rows, float *yk,
+    const u8 *wv, int v_rows, float *yv,
+    const dp4a_q8_1 *xq, int width) {
+    __shared__ float partial[2][8];
+    int total = q_rows + k_rows + v_rows;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int warps = q6k_soa_warps((total + 1) >> 1, width);
+    int part = warp % warps, row0 = (blockIdx.x * (8 / warps) + warp / warps) * 2;
+    auto resolve = [&](int r, const u8 *&w, int &tr, float *&y, int &loc) {
+        tr = q_rows; w = wq; y = yq; loc = r;
+        if (r >= q_rows + k_rows) {
+            w = wv; tr = v_rows; y = yv; loc = r - q_rows - k_rows;
+        } else if (r >= q_rows) {
+            w = wk; tr = k_rows; y = yk; loc = r - q_rows;
+        }
+    };
+    const u8 *w0 = wq, *w1 = wq;
+    int tr0 = q_rows, tr1 = q_rows;
+    float *y0 = yq, *y1 = yq;
+    int loc0 = 0, loc1 = 0;
+    float s0 = 0.0f, s1 = 0.0f;
+    bool v1 = (row0 + 1) < total;
+    if (row0 < total) {
+        resolve(row0, w0, tr0, y0, loc0);
+        if (v1) resolve(row0 + 1, w1, tr1, y1, loc1);
+        q6k_soa_q8_1_pair_part(
+            w0, tr0, loc0, w1, tr1, loc1, v1,
+            xq, width, lane, part, warps, s0, s1);
+    }
+    if (warps > 1) {
+        if (lane == 0) {
+            partial[0][warp] = s0;
+            partial[1][warp] = s1;
+        }
+        __syncthreads();
+        if (part != 0) return;
+        for (int i = 1; i < warps; i++) {
+            s0 += partial[0][warp + i];
+            s1 += partial[1][warp + i];
+        }
+    }
+    if (lane == 0 && row0 < total) {
+        y0[loc0] = s0;
+        if (v1) y1[loc1] = s1;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+matvec_gate_up_q6k_soa(const u8 *gate, const u8 *up, const dp4a_q8_1 *xq, float *y, int width, int rows) {
+    __shared__ float partial[4][8];
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int warps = q6k_soa_warps((rows + 1) >> 1, width);
+    int part = warp % warps, row0 = (blockIdx.x * (8 / warps) + warp / warps) * 2;
+    int num_sb = width >> 8;
+    u64 total_sb = (u64)rows * (u64)num_sb;
+    bool v1 = (row0 + 1) < rows;
+    float g0 = 0.0f, u0 = 0.0f, g1 = 0.0f, u1 = 0.0f;
+    if (row0 < rows) {
+        const uint4 *g_ql = reinterpret_cast<const uint4 *>(gate);
+        const uint2 *g_qh = reinterpret_cast<const uint2 *>(gate + total_sb * 128ull);
+        const unsigned short *g_sc = reinterpret_cast<const unsigned short *>(gate + total_sb * 192ull);
+        const unsigned short *g_d  = reinterpret_cast<const unsigned short *>(gate + total_sb * 208ull);
+
+        const uint4 *u_ql = reinterpret_cast<const uint4 *>(up);
+        const uint2 *u_qh = reinterpret_cast<const uint2 *>(up + total_sb * 128ull);
+        const unsigned short *u_sc = reinterpret_cast<const unsigned short *>(up + total_sb * 192ull);
+        const unsigned short *u_d  = reinterpret_cast<const unsigned short *>(up + total_sb * 208ull);
+
+        int r1_eff = v1 ? (row0 + 1) : row0;
+        int blk = lane >> 3, sub = lane & 7;
+        float ga0 = 0.0f, ua0 = 0.0f, ga1 = 0.0f, ua1 = 0.0f;
+        for (int sb = part * 4 + blk; sb < num_sb; sb += warps * 4) {
+            u64 sb0 = (u64)sb * (u64)rows + (u64)row0;
+            u64 sb1 = (u64)sb * (u64)rows + (u64)r1_eff;
+            u64 i0 = sb0 * 8ull + (u64)sub, i1 = sb1 * 8ull + (u64)sub;
+            int g_x = sb * 8 + sub;
+            uint4 gql0 = __ldg(g_ql + i0), uql0 = __ldg(u_ql + i0);
+            uint4 gql1 = __ldg(g_ql + i1), uql1 = __ldg(u_ql + i1);
+            uint2 gqh0 = __ldg(g_qh + i0), uqh0 = __ldg(u_qh + i0);
+            uint2 gqh1 = __ldg(g_qh + i1), uqh1 = __ldg(u_qh + i1);
+            unsigned int gscp0 = (unsigned int)__ldg(g_sc + i0), uscp0 = (unsigned int)__ldg(u_sc + i0);
+            unsigned int gscp1 = (unsigned int)__ldg(g_sc + i1), uscp1 = (unsigned int)__ldg(u_sc + i1);
+            float gd0f = half_value_bits(__ldg(g_d + sb0)), ud0f = half_value_bits(__ldg(u_d + sb0));
+            float gd1f = half_value_bits(__ldg(g_d + sb1)), ud1f = half_value_bits(__ldg(u_d + sb1));
+
+            float xd = __ldg(&xq[g_x].d);
+            int2 x0a = __ldg(reinterpret_cast<const int2 *>(&xq[g_x].qs4[0]));
+            int2 x0b = __ldg(reinterpret_cast<const int2 *>(&xq[g_x].qs4[2]));
+            int2 x1a = __ldg(reinterpret_cast<const int2 *>(&xq[g_x].qs4[4]));
+            int2 x1b = __ldg(reinterpret_cast<const int2 *>(&xq[g_x].qs4[6]));
+            int x0[4] = {x0a.x, x0a.y, x0b.x, x0b.y};
+            int x1[4] = {x1a.x, x1a.y, x1b.x, x1b.y};
+
+            unsigned int gql0_w[4] = {gql0.x, gql0.y, gql0.z, gql0.w};
+            unsigned int uql0_w[4] = {uql0.x, uql0.y, uql0.z, uql0.w};
+            unsigned int gql1_w[4] = {gql1.x, gql1.y, gql1.z, gql1.w};
+            unsigned int uql1_w[4] = {uql1.x, uql1.y, uql1.z, uql1.w};
+
+            int gd00 = 0, gd01 = 0, ud00 = 0, ud01 = 0;
+            int gd10 = 0, gd11 = 0, ud10 = 0, ud11 = 0;
+            #pragma unroll
+            for (int t = 0; t < 4; t++) {
+                int sh = 2 * t;
+                unsigned int gw00 = (((gql0_w[t] & 0x0f0f0f0fu) | (((gqh0.x >> sh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                unsigned int gw01 = ((((gql0_w[t] >> 4) & 0x0f0f0f0fu) | (((gqh0.y >> sh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                unsigned int uw00 = (((uql0_w[t] & 0x0f0f0f0fu) | (((uqh0.x >> sh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                unsigned int uw01 = ((((uql0_w[t] >> 4) & 0x0f0f0f0fu) | (((uqh0.y >> sh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                unsigned int gw10 = (((gql1_w[t] & 0x0f0f0f0fu) | (((gqh1.x >> sh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                unsigned int gw11 = ((((gql1_w[t] >> 4) & 0x0f0f0f0fu) | (((gqh1.y >> sh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                unsigned int uw10 = (((uql1_w[t] & 0x0f0f0f0fu) | (((uqh1.x >> sh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                unsigned int uw11 = ((((uql1_w[t] >> 4) & 0x0f0f0f0fu) | (((uqh1.y >> sh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                gd00 = palito_dp4a_s8((int)gw00, x0[t], gd00);
+                gd01 = palito_dp4a_s8((int)gw01, x1[t], gd01);
+                ud00 = palito_dp4a_s8((int)uw00, x0[t], ud00);
+                ud01 = palito_dp4a_s8((int)uw01, x1[t], ud01);
+                gd10 = palito_dp4a_s8((int)gw10, x0[t], gd10);
+                gd11 = palito_dp4a_s8((int)gw11, x1[t], gd11);
+                ud10 = palito_dp4a_s8((int)uw10, x0[t], ud10);
+                ud11 = palito_dp4a_s8((int)uw11, x1[t], ud11);
+            }
+            ga0 = fmaf(gd0f * xd, (float)((int)(signed char)(gscp0 & 0xffu) * gd00 + (int)(signed char)(gscp0 >> 8) * gd01), ga0);
+            ua0 = fmaf(ud0f * xd, (float)((int)(signed char)(uscp0 & 0xffu) * ud00 + (int)(signed char)(uscp0 >> 8) * ud01), ua0);
+            ga1 = fmaf(gd1f * xd, (float)((int)(signed char)(gscp1 & 0xffu) * gd10 + (int)(signed char)(gscp1 >> 8) * gd11), ga1);
+            ua1 = fmaf(ud1f * xd, (float)((int)(signed char)(uscp1 & 0xffu) * ud10 + (int)(signed char)(uscp1 >> 8) * ud11), ua1);
+        }
+        g0 = warp_sum(ga0); u0 = warp_sum(ua0);
+        g1 = warp_sum(ga1); u1 = warp_sum(ua1);
+    }
+    if (warps > 1) {
+        if (lane == 0) {
+            partial[0][warp] = g0; partial[1][warp] = u0;
+            partial[2][warp] = g1; partial[3][warp] = u1;
+        }
+        __syncthreads();
+        if (part != 0) return;
+        for (int i = 1; i < warps; i++) {
+            g0 += partial[0][warp + i]; u0 += partial[1][warp + i];
+            g1 += partial[2][warp + i]; u1 += partial[3][warp + i];
+        }
+    }
+    if (lane == 0 && row0 < rows) {
+        y[row0] = g0 / (1.0f + expf(-g0)) * u0;
+        if (v1) y[row0 + 1] = g1 / (1.0f + expf(-g1)) * u1;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+matvec_q6k_soa_lmhead(const u8 *w, const dp4a_q8_1 *xq, float *y, int width, int rows) {
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int row0 = (blockIdx.x * 8 + warp) * 2;
+    if (row0 >= rows) return;
+    int num_sb = width >> 8;
+    u64 total_sb = (u64)rows * (u64)num_sb;
+    const uint4 *ql_base = reinterpret_cast<const uint4 *>(w);
+    const uint2 *qh_base = reinterpret_cast<const uint2 *>(w + total_sb * 128ull);
+    const unsigned short *sc_base = reinterpret_cast<const unsigned short *>(w + total_sb * 192ull);
+    const unsigned short *d_base  = reinterpret_cast<const unsigned short *>(w + total_sb * 208ull);
+
+    int blk = lane >> 3, sub = lane & 7;
+    int r1_eff = (row0 + 1 < rows) ? (row0 + 1) : row0;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (int sb = blk; sb < num_sb; sb += 4) {
+        u64 sb0 = (u64)sb * (u64)rows + (u64)row0;
+        u64 sb1 = (u64)sb * (u64)rows + (u64)r1_eff;
+        u64 g0 = sb0 * 8ull + (u64)sub, g1 = sb1 * 8ull + (u64)sub;
+        int g_x = sb * 8 + sub;
+        uint4 ql0 = __ldg(ql_base + g0), ql1 = __ldg(ql_base + g1);
+        uint2 qh0 = __ldg(qh_base + g0), qh1 = __ldg(qh_base + g1);
+        unsigned int scp0 = (unsigned int)__ldg(sc_base + g0);
+        unsigned int scp1 = (unsigned int)__ldg(sc_base + g1);
+        float d0 = half_value_bits(__ldg(d_base + sb0));
+        float d1 = half_value_bits(__ldg(d_base + sb1));
+
+        float xd = __ldg(&xq[g_x].d);
+        int2 x0a = __ldg(reinterpret_cast<const int2 *>(&xq[g_x].qs4[0]));
+        int2 x0b = __ldg(reinterpret_cast<const int2 *>(&xq[g_x].qs4[2]));
+        int2 x1a = __ldg(reinterpret_cast<const int2 *>(&xq[g_x].qs4[4]));
+        int2 x1b = __ldg(reinterpret_cast<const int2 *>(&xq[g_x].qs4[6]));
+        int x0[4] = {x0a.x, x0a.y, x0b.x, x0b.y};
+        int x1[4] = {x1a.x, x1a.y, x1b.x, x1b.y};
+        unsigned int ql0_w[4] = {ql0.x, ql0.y, ql0.z, ql0.w};
+        unsigned int ql1_w[4] = {ql1.x, ql1.y, ql1.z, ql1.w};
+
+        int dt00 = 0, dt01 = 0, dt10 = 0, dt11 = 0;
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            unsigned int a0 = (((ql0_w[t] & 0x0f0f0f0fu) | (((qh0.x >> (2 * t)) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+            unsigned int a1 = ((((ql0_w[t] >> 4) & 0x0f0f0f0fu) | (((qh0.y >> (2 * t)) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+            unsigned int b0 = (((ql1_w[t] & 0x0f0f0f0fu) | (((qh1.x >> (2 * t)) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+            unsigned int b1 = ((((ql1_w[t] >> 4) & 0x0f0f0f0fu) | (((qh1.y >> (2 * t)) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+            dt00 = palito_dp4a_s8((int)a0, x0[t], dt00);
+            dt01 = palito_dp4a_s8((int)a1, x1[t], dt01);
+            dt10 = palito_dp4a_s8((int)b0, x0[t], dt10);
+            dt11 = palito_dp4a_s8((int)b1, x1[t], dt11);
+        }
+        int r0_sc0 = (int)(signed char)(scp0 & 0xffu), r0_sc1 = (int)(signed char)(scp0 >> 8);
+        int r1_sc0 = (int)(signed char)(scp1 & 0xffu), r1_sc1 = (int)(signed char)(scp1 >> 8);
+        acc0 = fmaf(d0 * xd, (float)(r0_sc0 * dt00 + r0_sc1 * dt01), acc0);
+        acc1 = fmaf(d1 * xd, (float)(r1_sc0 * dt10 + r1_sc1 * dt11), acc1);
+    }
+    float out0 = warp_sum(acc0), out1 = warp_sum(acc1);
+    if (lane == 0) {
+        y[row0] = out0;
+        if (row0 + 1 < rows) y[row0 + 1] = out1;
+    }
+}
+
+#ifdef CUDA_KV_F16
+// ============================================================================
+// High-occupancy ping-pong `B = 32` FP16 Tensor-Core GQA decode attention:
+// Uses 17,408 bytes (17.0 KB) static SMEM per warp (`ks[32*136] + vs[32*136]`)
+// instead of 34.8 KB, raising SM occupancy from 1 warp/SM to 5 warps/SM on sm_120!
+// ============================================================================
+__device__ __forceinline__ void attention_decode_mma_fast_f16_impl(
+    const float *q, const kv_f16 *keys, const kv_f16 *values, float *partial,
+    int heads, int kv_heads, int count) {
+#if __CUDA_ARCH__ >= 800
+    constexpr int B = 32, DIM = 128, K_STRIDE = 136;
+    const float NEG_INF = __int_as_float(0xff800000);
+    __shared__ __align__(16) unsigned short ks[B * K_STRIDE];
+    __shared__ __align__(16) unsigned short vs[B * K_STRIDE];
+    int kv_head = blockIdx.x, group = heads / kv_heads, lane = threadIdx.x;
+    int g = lane >> 2, t = lane & 3;
+    int chunks = gridDim.y, index = blockIdx.y;
+    int per = (count + chunks - 1) / chunks;
+    int chunk = max(32, ((per + 31) >> 5) << 5);
+    int begin = index * chunk, end = min(count, begin + chunk);
+    if (begin >= end) return;
+
+    auto pack_f16x2 = [](float lo, float hi) -> unsigned int {
+        unsigned int out;
+        asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(out) : "f"(hi), "f"(lo));
+        return out;
+    };
+    auto mma_f16_f32 = [](float (&c)[4], const unsigned int (&a)[4], unsigned int b0, unsigned int b1) {
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    };
+
+    const float qscale = 1.4426950408889634f * rsqrtf((float)DIM);
+    bool row_ok = g < group;
+    const float *query = q + (u64)(kv_head * group + (row_ok ? g : 0)) * DIM;
+    unsigned int qf[DIM / 16][2];
+    #pragma unroll
+    for (int s = 0; s < DIM / 16; s++) {
+        int d = 16 * s + 2 * t;
+        float2 x = row_ok ? *(const float2 *)(query + d) : make_float2(0.0f, 0.0f);
+        float2 y = row_ok ? *(const float2 *)(query + d + 8) : make_float2(0.0f, 0.0f);
+        qf[s][0] = pack_f16x2(x.x * qscale, x.y * qscale);
+        qf[s][1] = pack_f16x2(y.x * qscale, y.y * qscale);
+    }
+
+    float o[DIM / 8][4];
+    #pragma unroll
+    for (int j = 0; j < DIM / 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
+    float maximum = NEG_INF, total = 0.0f;
+    u64 stride = (u64)kv_heads * DIM;
+    const kv_f16 *key_base = keys + (u64)kv_head * DIM;
+    const kv_f16 *val_base = values + (u64)kv_head * DIM;
+
+    auto issue_plane = [&](unsigned short *dst_plane, const kv_f16 *src_base, int first) {
+        int n = min(B, end - first);
+        #pragma unroll
+        for (int i = lane; i < B * (DIM / 8); i += 32) {
+            int key = i >> 4, c = i & 15;
+            unsigned short *dst = &dst_plane[key * K_STRIDE + 8 * c];
+            unsigned int addr = (unsigned int)__cvta_generic_to_shared(dst);
+            int sz = (key < n) ? 16 : 0;
+            const kv_f16 *src = src_base + (u64)(first + (key < n ? key : 0)) * stride + 8 * c;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                :: "r"(addr), "l"(src), "r"(sz) : "memory");
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+
+    issue_plane(ks, key_base, begin);
+    issue_plane(vs, val_base, begin);
+
+    for (int base = begin; base < end; base += B) {
+        int n = min(B, end - base);
+        bool more = (base + B) < end;
+        asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        __syncwarp();
+
+        float s[B / 8][4];
+        #pragma unroll
+        for (int j = 0; j < B / 8; j++) {
+            s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
+            const unsigned int *krow = (const unsigned int *)&ks[(8 * j + g) * K_STRIDE];
+            #pragma unroll
+            for (int k = 0; k < DIM / 16; k++) {
+                unsigned int a[4] = {qf[k][0], 0u, qf[k][1], 0u};
+                mma_f16_f32(s[j], a, krow[8 * k + t], krow[8 * k + 4 + t]);
+            }
+        }
+        __syncwarp();
+        if (more) issue_plane(ks, key_base, base + B);
+
+        float step = NEG_INF;
+        #pragma unroll
+        for (int j = 0; j < B / 8; j++) {
+            #pragma unroll
+            for (int e = 0; e < 2; e++) {
+                if (8 * j + 2 * t + e >= n) s[j][e] = NEG_INF;
+                step = fmaxf(step, s[j][e]);
+            }
+        }
+        step = fmaxf(step, __shfl_xor_sync(0xffffffffu, step, 1));
+        step = fmaxf(step, __shfl_xor_sync(0xffffffffu, step, 2));
+        float updated = fmaxf(maximum, step), rescale = exp2f(maximum - updated);
+        maximum = updated;
+        total *= rescale;
+        #pragma unroll
+        for (int j = 0; j < DIM / 8; j++) {
+            o[j][0] *= rescale;
+            o[j][1] *= rescale;
+        }
+        #pragma unroll
+        for (int j = 0; j < B / 8; j++) {
+            s[j][0] = exp2f(s[j][0] - maximum);
+            s[j][1] = exp2f(s[j][1] - maximum);
+            total += s[j][0] + s[j][1];
+        }
+
+        if (more) {
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        }
+        __syncwarp();
+
+        #pragma unroll
+        for (int k = 0; k < B / 16; k++) {
+            unsigned int pa[4] = {
+                pack_f16x2(s[2 * k][0], s[2 * k][1]), 0u,
+                pack_f16x2(s[2 * k + 1][0], s[2 * k + 1][1]), 0u
+            };
+            const unsigned short *vrow = &vs[(16 * k + (lane & 15)) * K_STRIDE + 8 * (lane >> 4)];
+            #pragma unroll
+            for (int j = 0; j < DIM / 8; j += 2) {
+                unsigned int b[4];
+                unsigned int vaddr = (unsigned int)__cvta_generic_to_shared(vrow + 8 * j);
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                    : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(vaddr));
+                mma_f16_f32(o[j], pa, b[0], b[1]);
+                mma_f16_f32(o[j + 1], pa, b[2], b[3]);
+            }
+        }
+        __syncwarp();
+        if (more) issue_plane(vs, val_base, base + B);
+    }
+
+    total += __shfl_xor_sync(0xffffffffu, total, 1);
+    total += __shfl_xor_sync(0xffffffffu, total, 2);
+    if (!row_ok) return;
+    float *out = partial + ((u64)(kv_head * group + g) * chunks + index) * (DIM + 2);
+    #pragma unroll
+    for (int j = 0; j < DIM / 8; j++) {
+        *(float2 *)(out + 8 * j + 2 * t) = make_float2(o[j][0], o[j][1]);
+    }
+    if (t == 0) {
+        out[DIM] = maximum * 0.6931471805599453f;
+        out[DIM + 1] = total;
+    }
+#else
+    (void)q; (void)keys; (void)values; (void)partial; (void)heads; (void)kv_heads; (void)count;
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(32, 5)
+attention_decode_mma_fast_f16(
+    const float *q, const kv_f16 *keys, const kv_f16 *values,
+    float *partial, int dim, int heads, int kv_heads, int count) {
+    (void)dim;
+    attention_decode_mma_fast_f16_impl(q, keys, values, partial, heads, kv_heads, count);
+}
+
+extern "C" __global__ void __launch_bounds__(32, 5)
+attention_decode_mma_fast_decode_f16(
+    const float *q, const kv_f16 *keys, const kv_f16 *values,
+    float *partial, int dim, int heads, int kv_heads, const int *control) {
+    (void)dim;
+    attention_decode_mma_fast_f16_impl(q, keys, values, partial, heads, kv_heads, control[1] + 1);
+}
+#endif
+
+// Fused `attention_combine_rows_decode` + `store_dp4a_q8_1_warp` (`dim == 128`, `block = 128`):
+// Writes both `output[head * 128 + d]` and `q8_out[head * 4 + warp]` in a single kernel!
+extern "C" __global__ void __launch_bounds__(128)
+attention_combine_rows_q8_1_decode(
+    const float *partial, float *output, dp4a_q8_1 *q8_out,
+    int chunks, const int *control, int *status) {
+    __shared__ float weights[1024];
+    __shared__ float denominator;
+    constexpr int dim = 128;
+    int count = control[1] + 1;
+    int per = (count + chunks - 1) / chunks;
+    int chunk = max(32, ((per + 31) >> 5) << 5);
+    int active = (count + chunk - 1) / chunk;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float *base = partial + (u64)blockIdx.x * chunks * (dim + 2);
+    if (warp == 0) {
+        float maximum = -__int_as_float(0x7f800000);
+        for (int j = lane; j < active; j += 32)
+            maximum = fmaxf(maximum, base[(u64)j * (dim + 2) + dim]);
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, offset));
+        float total = 0.0f;
+        for (int j = lane; j < active; j += 32) {
+            const float *stats = base + (u64)j * (dim + 2) + dim;
+            float weight = expf(stats[0] - maximum);
+            weights[j] = weight;
+            total += weight * stats[1];
+        }
+        total = warp_sum(total);
+        if (lane == 0) denominator = total;
+    }
+    __syncthreads();
+    int d = threadIdx.x;
+    float value = 0.0f;
+    if (active <= 32) {
+        for (int j = 0; j < active; j++) {
+            value = __fadd_rn(value, __fmul_rn(weights[j], base[(u64)j * (dim + 2) + d]));
+        }
+    } else {
+        for (int w = 0; w < 32; w++) {
+            float acc = 0.0f;
+            for (int j = w; j < active; j += 32)
+                acc = fmaf(weights[j], base[(u64)j * (dim + 2) + d], acc);
+            value = __fadd_rn(value, acc);
+        }
+    }
+    value /= denominator;
+    output[(u64)blockIdx.x * dim + d] = value;
+    store_dp4a_q8_1_warp(q8_out, (u64)blockIdx.x * 4ull + (u64)warp, value, lane, status);
+}
+#endif

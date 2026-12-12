@@ -175,6 +175,7 @@ pub(super) struct DecodeState {
     /// Pinned copies of `tokens` taken after each pipelined replay (see
     /// `sample_decode_tokens`); one more slot than replays allowed in flight.
     ring: Vec<PinnedHostSlice<i32>>,
+    step_done: cudarc::driver::CudaEvent,
     pub sampled: Option<i32>,
 }
 
@@ -203,6 +204,10 @@ impl DecodeState {
                     unsafe { stream.context().alloc_pinned::<i32>(9) }.map_err(failure)
                 })
                 .collect::<Result<_>>()?,
+            step_done: stream
+                .context()
+                .new_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))
+                .map_err(failure)?,
             sampled: None,
         })
     }
@@ -393,6 +398,10 @@ impl CudaBackend {
     }
 
     pub(super) fn replay_decode(&mut self, token: i32, position: usize) -> Result<()> {
+        if let Some(def) = &mut self.deferred_embedding {
+            self.stream.synchronize().map_err(failure)?;
+            def.stage_decode_token(token)?;
+        }
         self.prepare_decode(token, position, 0)?;
         self.launch_decode()
     }
@@ -510,6 +519,89 @@ impl CudaBackend {
         self.state.failed = true;
         if let Some(prefix) = &mut self.prefix {
             prefix.overwrite(self.state.position);
+        }
+        if self.deferred_embedding.is_some() {
+            self.stream.synchronize().map_err(failure)?;
+            self.deferred_embedding
+                .as_mut()
+                .unwrap()
+                .stage_decode_token(first)?;
+            self.prepare_decode(first, self.state.position, 1)?;
+            {
+                let decode = self.decode.as_mut().unwrap();
+                self.stream
+                    .memcpy_htod(&[first], &mut decode.tokens.slice_mut(..1))
+                    .map_err(failure)?;
+            }
+            self.launch_decode()?;
+            let ring_len = self.decode.as_ref().unwrap().ring.len();
+            {
+                let decode = self.decode.as_mut().unwrap();
+                self.stream
+                    .memcpy_dtoh(&decode.tokens, &mut decode.ring[1 % ring_len])
+                    .map_err(failure)?;
+                decode.step_done.record(&self.stream).map_err(failure)?;
+            }
+            let mut tokens = vec![first];
+            while tokens.len() < count {
+                let index = tokens.len();
+                let token = {
+                    let decode = self.decode.as_ref().unwrap();
+                    let spin_deadline = std::time::Instant::now() + std::time::Duration::from_millis(25);
+                    while !decode.step_done.is_complete() && std::time::Instant::now() < spin_deadline {
+                        std::hint::spin_loop();
+                    }
+                    if !decode.step_done.is_complete() {
+                        decode.step_done.synchronize().map_err(failure)?;
+                    }
+                    let copy = decode.ring[index % ring_len]
+                        .as_slice()
+                        .map_err(failure)?;
+                    let token = copy[index % 8];
+                    if copy[8] != 0
+                        || token < 0
+                        || token as u32 >= self.weights.spec.info.vocab_tokens
+                    {
+                        return Err(failure(
+                            "nonfinite router scores/logits or invalid device sample; request poisoned",
+                        ));
+                    }
+                    token
+                };
+                let stop = (until_eog && self.is_eog(token)) || (index + 1 >= count);
+                if !stop {
+                    // Launch step t+1 immediately (0.6 us pread + 2 us graph launch) BEFORE
+                    // sink(token) so HTTP/SSE streaming runs 100% in parallel with the GPU!
+                    let next_launched = index + 1;
+                    if next_launched % 8 == 0 {
+                        let decode = self.decode.as_mut().unwrap();
+                        self.stream
+                            .memcpy_htod(&[0], &mut decode.control.slice_mut(2..3))
+                            .map_err(failure)?;
+                    }
+                    self.deferred_embedding
+                        .as_mut()
+                        .unwrap()
+                        .stage_decode_token(token)?;
+                    self.launch_decode()?;
+                    let decode = self.decode.as_mut().unwrap();
+                    self.stream
+                        .memcpy_dtoh(&decode.tokens, &mut decode.ring[next_launched % ring_len])
+                        .map_err(failure)?;
+                    decode.step_done.record(&self.stream).map_err(failure)?;
+                }
+                tokens.push(token);
+                sink(token)?;
+                if stop {
+                    break;
+                }
+            }
+            self.state.finish(tokens.len() - 1);
+            if !self.k_bounds.is_empty() {
+                self.quest_built_pages = self.state.position / 64;
+            }
+            self.decode.as_mut().unwrap().sampled = tokens.last().copied();
+            return Ok(tokens);
         }
         self.prepare_decode(first, self.state.position, 1)?;
         let decode = self.decode.as_mut().unwrap();

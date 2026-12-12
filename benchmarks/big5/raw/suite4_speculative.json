@@ -1,15 +1,15 @@
 {
   "suite": "suite4_speculative_decoding_separated",
-  "date_utc": "2026-12-10T21:52:30Z",
+  "date_utc": "2026-12-12T22:45:42Z",
   "gpu": {
     "name": "NVIDIA GeForce RTX 5090",
-    "driver": "615.71.09",
+    "driver": "620.70.10",
     "mem_total_mib": 32607,
-    "mem_used_mib": 4901,
-    "mem_free_mib": 27294,
-    "temp_c": 46,
-    "power_w": 14.25,
-    "sm_clock_mhz": 195
+    "mem_used_mib": 1893,
+    "mem_free_mib": 30270,
+    "temp_c": 41,
+    "power_w": 30.29,
+    "sm_clock_mhz": 262
   },
   "tokens": 256,
   "categories": [
@@ -23,1335 +23,3315 @@
   "models": {
     "llama-3.1-8b-plt1": {
       "path": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/compat-llama31-8b/llama-3.1-8b.palito",
+      "competitor_gguf": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/compat-llama31-8b/IQ3_XXS-pure-q6k-head.gguf",
       "modes": {
         "pure_decode_no_eagle3": {
-          "mean_decode_tps": 365.76,
-          "median_decode_tps": 365.44,
+          "mean_decode_tps": 364.45,
+          "median_decode_tps": 364.33,
           "categories": {
             "mt_bench": {
               "n": 2,
-              "ttft_ms_median": 13.32,
-              "decode_tps_median": 367.02,
-              "wall_tps_median": 361.53,
-              "bytes_per_s_median": 1748.8,
+              "ttft_ms_median": 13.96,
+              "decode_tps_median": 365.13,
+              "wall_tps_median": 359.38,
+              "bytes_per_s_median": 1694.0,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 62,
+                  "prompt_tokens": 68,
                   "generated": 256,
                   "chunks": 251,
                   "utf8_bytes": 1215,
-                  "ttft_ms": 14.17,
-                  "decode_tps": 367.82,
-                  "wall_tps": 361.87,
-                  "bytes_per_s": 1752.6,
-                  "wall_ms": 707.43,
+                  "ttft_ms": 14.06,
+                  "decode_tps": 365.49,
+                  "wall_tps": 359.67,
+                  "bytes_per_s": 1741.4,
+                  "wall_ms": 711.76,
                   "text_preview": "Here's a comparison of Rust's ownership model with C++ RAII and garbage collection in Java, along with three concrete systems-programming scenarios where each s"
                 },
                 {
-                  "prompt_tokens": 62,
+                  "prompt_tokens": 68,
                   "generated": 256,
-                  "chunks": 251,
-                  "utf8_bytes": 1215,
-                  "ttft_ms": 12.47,
-                  "decode_tps": 366.22,
-                  "wall_tps": 361.19,
-                  "bytes_per_s": 1744.9,
-                  "wall_ms": 708.77,
-                  "text_preview": "Here's a comparison of Rust's ownership model with C++ RAII and garbage collection in Java, along with three concrete systems-programming scenarios where each s"
+                  "chunks": 250,
+                  "utf8_bytes": 1151,
+                  "ttft_ms": 13.86,
+                  "decode_tps": 364.78,
+                  "wall_tps": 359.09,
+                  "bytes_per_s": 1646.5,
+                  "wall_ms": 712.91,
+                  "text_preview": "Here are three concrete systems-programming scenarios where Rust's ownership model, C++ RAII (Resource Acquisition Is Initialization), and Java's garbage collec"
                 }
               ]
             },
             "translation": {
               "n": 2,
-              "ttft_ms_median": 15.29,
-              "decode_tps_median": 367.48,
-              "wall_tps_median": 337.49,
-              "bytes_per_s_median": 1549.2,
+              "ttft_ms_median": 14.27,
+              "decode_tps_median": 366.12,
+              "wall_tps_median": 338.6,
+              "bytes_per_s_median": 1550.6,
               "generated_median": 52,
               "samples": [
                 {
-                  "prompt_tokens": 76,
+                  "prompt_tokens": 82,
                   "generated": 52,
                   "chunks": 51,
-                  "utf8_bytes": 215,
-                  "ttft_ms": 15.25,
-                  "decode_tps": 367.53,
-                  "wall_tps": 337.63,
-                  "bytes_per_s": 1549.4,
-                  "wall_ms": 154.02,
-                  "text_preview": "Os motores de infer\u00eancia de GPU modernos superposto a agendamento de tokens no lado do host com o replay de gr\u00e1fico CUDA para eliminar a lat\u00eancia de lan\u00e7amento "
+                  "utf8_bytes": 216,
+                  "ttft_ms": 14.54,
+                  "decode_tps": 366.33,
+                  "wall_tps": 338.18,
+                  "bytes_per_s": 1551.5,
+                  "wall_ms": 153.76,
+                  "text_preview": "Os motores de infer\u00eancia de GPU modernos superposto a agendamento de tokens no lado do host com o replay de gr\u00e1ficos CUDA para eliminar a lat\u00eancia de lan\u00e7amento"
                 },
                 {
-                  "prompt_tokens": 76,
+                  "prompt_tokens": 82,
                   "generated": 52,
                   "chunks": 51,
-                  "utf8_bytes": 215,
-                  "ttft_ms": 15.34,
-                  "decode_tps": 367.42,
-                  "wall_tps": 337.34,
-                  "bytes_per_s": 1548.9,
-                  "wall_ms": 154.15,
-                  "text_preview": "Os motores de infer\u00eancia de GPU modernos superposto a agendamento de tokens no lado do host com o replay de gr\u00e1fico CUDA para eliminar a lat\u00eancia de lan\u00e7amento "
+                  "utf8_bytes": 216,
+                  "ttft_ms": 14.01,
+                  "decode_tps": 365.9,
+                  "wall_tps": 339.01,
+                  "bytes_per_s": 1549.7,
+                  "wall_ms": 153.39,
+                  "text_preview": "Os motores de infer\u00eancia de GPU modernos superposto a agendamento de tokens no lado do host com o replay de gr\u00e1ficos CUDA para eliminar a lat\u00eancia de lan\u00e7amento"
                 }
               ]
             },
             "summarization": {
               "n": 2,
-              "ttft_ms_median": 15.39,
-              "decode_tps_median": 365.49,
-              "wall_tps_median": 359.0,
-              "bytes_per_s_median": 1919.2,
+              "ttft_ms_median": 13.99,
+              "decode_tps_median": 364.51,
+              "wall_tps_median": 358.77,
+              "bytes_per_s_median": 1994.2,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 71,
+                  "prompt_tokens": 77,
                   "generated": 256,
                   "chunks": 256,
-                  "utf8_bytes": 1339,
-                  "ttft_ms": 15.63,
-                  "decode_tps": 365.29,
-                  "wall_tps": 358.69,
-                  "bytes_per_s": 1918.1,
-                  "wall_ms": 713.72,
+                  "utf8_bytes": 1395,
+                  "ttft_ms": 13.91,
+                  "decode_tps": 364.36,
+                  "wall_tps": 358.66,
+                  "bytes_per_s": 1993.3,
+                  "wall_ms": 713.76,
                   "text_preview": "Here are the core architectural trade-offs between dense Transformer models and sparse Mixture-of-Experts (MoE) models for single-GPU local inference in five co"
                 },
                 {
-                  "prompt_tokens": 71,
+                  "prompt_tokens": 77,
                   "generated": 256,
                   "chunks": 256,
-                  "utf8_bytes": 1339,
-                  "ttft_ms": 15.15,
-                  "decode_tps": 365.68,
-                  "wall_tps": 359.31,
-                  "bytes_per_s": 1920.2,
-                  "wall_ms": 712.48,
+                  "utf8_bytes": 1395,
+                  "ttft_ms": 14.07,
+                  "decode_tps": 364.67,
+                  "wall_tps": 358.88,
+                  "bytes_per_s": 1995.0,
+                  "wall_ms": 713.33,
                   "text_preview": "Here are the core architectural trade-offs between dense Transformer models and sparse Mixture-of-Experts (MoE) models for single-GPU local inference in five co"
                 }
               ]
             },
             "qa": {
               "n": 2,
-              "ttft_ms_median": 14.57,
-              "decode_tps_median": 365.38,
-              "wall_tps_median": 359.31,
-              "bytes_per_s_median": 1725.2,
+              "ttft_ms_median": 14.15,
+              "decode_tps_median": 364.15,
+              "wall_tps_median": 358.34,
+              "bytes_per_s_median": 1711.5,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 70,
+                  "prompt_tokens": 75,
                   "generated": 256,
-                  "chunks": 253,
-                  "utf8_bytes": 1204,
-                  "ttft_ms": 14.0,
-                  "decode_tps": 365.42,
-                  "wall_tps": 359.64,
-                  "bytes_per_s": 1725.4,
-                  "wall_ms": 711.82,
-                  "text_preview": "I'm not familiar with the Walsh-Hadamard rotation or its application in KV caches. However, I can provide a general explanation of how Walsh-Hadamard rotation m"
+                  "chunks": 252,
+                  "utf8_bytes": 1197,
+                  "ttft_ms": 14.2,
+                  "decode_tps": 364.22,
+                  "wall_tps": 358.38,
+                  "bytes_per_s": 1709.7,
+                  "wall_ms": 714.33,
+                  "text_preview": "Walsh-Hadamard rotation is a technique used to reduce quantization error in 4-bit K-V caches. Here's a step-by-step explanation:\n\n**What is quantization error?*"
                 },
                 {
-                  "prompt_tokens": 70,
+                  "prompt_tokens": 75,
                   "generated": 256,
-                  "chunks": 253,
-                  "utf8_bytes": 1204,
-                  "ttft_ms": 15.15,
-                  "decode_tps": 365.35,
-                  "wall_tps": 358.99,
-                  "bytes_per_s": 1725.0,
-                  "wall_ms": 713.11,
-                  "text_preview": "I'm not familiar with the Walsh-Hadamard rotation or its application in KV caches. However, I can provide a general explanation of how Walsh-Hadamard rotation m"
+                  "chunks": 254,
+                  "utf8_bytes": 1200,
+                  "ttft_ms": 14.11,
+                  "decode_tps": 364.08,
+                  "wall_tps": 358.29,
+                  "bytes_per_s": 1713.3,
+                  "wall_ms": 714.51,
+                  "text_preview": "Walsh-Hadamard rotation is a technique used in the context of cache memory, particularly in 4-bit Key-Value (KV) caches. The goal is to reduce quantization erro"
                 }
               ]
             },
             "math": {
               "n": 2,
-              "ttft_ms_median": 15.5,
-              "decode_tps_median": 364.6,
-              "wall_tps_median": 358.09,
-              "bytes_per_s_median": 1298.2,
+              "ttft_ms_median": 14.7,
+              "decode_tps_median": 363.75,
+              "wall_tps_median": 357.69,
+              "bytes_per_s_median": 1161.8,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 112,
+                  "prompt_tokens": 117,
                   "generated": 256,
-                  "chunks": 234,
-                  "utf8_bytes": 908,
-                  "ttft_ms": 15.59,
-                  "decode_tps": 364.61,
-                  "wall_tps": 358.05,
-                  "bytes_per_s": 1298.3,
-                  "wall_ms": 714.97,
-                  "text_preview": "To solve this problem, we'll break it down step by step.\n\n### Step 1: Convert the memory bandwidth from GB/s to bits per second\n\nFirst, we need to convert the m"
+                  "chunks": 226,
+                  "utf8_bytes": 775,
+                  "ttft_ms": 14.28,
+                  "decode_tps": 364.06,
+                  "wall_tps": 358.19,
+                  "bytes_per_s": 1106.5,
+                  "wall_ms": 714.7,
+                  "text_preview": "To solve this problem, we'll break it down step by step.\n\n1. **Compute the memory bandwidth in bytes per second**:\n   - The GPU has a memory bandwidth of 1,792 "
                 },
                 {
-                  "prompt_tokens": 112,
+                  "prompt_tokens": 117,
                   "generated": 256,
-                  "chunks": 234,
-                  "utf8_bytes": 908,
-                  "ttft_ms": 15.4,
-                  "decode_tps": 364.59,
-                  "wall_tps": 358.13,
-                  "bytes_per_s": 1298.2,
-                  "wall_ms": 714.82,
-                  "text_preview": "To solve this problem, we'll break it down step by step.\n\n### Step 1: Convert the memory bandwidth from GB/s to bits per second\n\nFirst, we need to convert the m"
+                  "chunks": 228,
+                  "utf8_bytes": 854,
+                  "ttft_ms": 15.11,
+                  "decode_tps": 363.45,
+                  "wall_tps": 357.18,
+                  "bytes_per_s": 1217.2,
+                  "wall_ms": 716.72,
+                  "text_preview": "To solve this problem, we'll break it down step by step.\n\n1. **Compute the memory bandwidth in bytes per second**:\n   - The GPU has a memory bandwidth of 1,792 "
                 }
               ]
             },
             "coding_refactor": {
               "n": 2,
-              "ttft_ms_median": 15.48,
-              "decode_tps_median": 364.57,
-              "wall_tps_median": 358.08,
-              "bytes_per_s_median": 1303.8,
+              "ttft_ms_median": 14.44,
+              "decode_tps_median": 363.06,
+              "wall_tps_median": 357.14,
+              "bytes_per_s_median": 1510.6,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 101,
+                  "prompt_tokens": 107,
                   "generated": 256,
-                  "chunks": 234,
-                  "utf8_bytes": 912,
-                  "ttft_ms": 15.41,
-                  "decode_tps": 364.75,
-                  "wall_tps": 358.29,
-                  "bytes_per_s": 1304.5,
-                  "wall_ms": 714.51,
-                  "text_preview": "Here is a clean, idiomatic Rust function that merges overlapping or adjacent closed intervals in O(n log n) time:\n\n```rust\nfn merge_intervals(mut intervals: Vec"
+                  "chunks": 244,
+                  "utf8_bytes": 1061,
+                  "ttft_ms": 14.48,
+                  "decode_tps": 363.13,
+                  "wall_tps": 357.19,
+                  "bytes_per_s": 1510.9,
+                  "wall_ms": 716.71,
+                  "text_preview": "Here's a clean and idiomatic Rust function that merges overlapping or adjacent closed intervals in O(n log n) time:\n\n```rust\nfn merge_intervals(mut intervals: V"
                 },
                 {
-                  "prompt_tokens": 101,
+                  "prompt_tokens": 107,
                   "generated": 256,
-                  "chunks": 234,
-                  "utf8_bytes": 912,
-                  "ttft_ms": 15.55,
-                  "decode_tps": 364.39,
-                  "wall_tps": 357.86,
-                  "bytes_per_s": 1303.2,
-                  "wall_ms": 715.36,
-                  "text_preview": "Here is a clean, idiomatic Rust function that merges overlapping or adjacent closed intervals in O(n log n) time:\n\n```rust\nfn merge_intervals(mut intervals: Vec"
+                  "chunks": 244,
+                  "utf8_bytes": 1061,
+                  "ttft_ms": 14.4,
+                  "decode_tps": 362.98,
+                  "wall_tps": 357.09,
+                  "bytes_per_s": 1510.3,
+                  "wall_ms": 716.91,
+                  "text_preview": "Here's a clean and idiomatic Rust function that merges overlapping or adjacent closed intervals in O(n log n) time:\n\n```rust\nfn merge_intervals(mut intervals: V"
                 }
               ]
             }
           },
           "telemetry": {
-            "baseline_vram_mib": 4901,
-            "peak_vram_mib": 10888,
-            "delta_vram_mib": 5987,
-            "peak_rss_mib": 413.7,
-            "peak_temp_c": 66,
-            "peak_power_w": 581.9,
-            "median_sm_clock_mhz": 2790
+            "baseline_vram_mib": 1893,
+            "peak_vram_mib": 6473,
+            "delta_vram_mib": 4580,
+            "peak_rss_mib": 451.7,
+            "peak_temp_c": 63,
+            "peak_power_w": 580.9,
+            "median_sm_clock_mhz": 2842
           }
         },
         "speculative_eagle3_suffix": {
-          "mean_decode_tps": 497.69,
-          "median_decode_tps": 521.58,
+          "mean_decode_tps": 572.23,
+          "median_decode_tps": 610.98,
           "categories": {
             "mt_bench": {
               "n": 2,
-              "ttft_ms_median": 13.39,
-              "decode_tps_median": 508.76,
-              "wall_tps_median": 497.47,
-              "bytes_per_s_median": 2424.1,
+              "ttft_ms_median": 28.81,
+              "decode_tps_median": 571.35,
+              "wall_tps_median": 538.79,
+              "bytes_per_s_median": 2651.9,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 62,
+                  "prompt_tokens": 68,
                   "generated": 256,
                   "chunks": 251,
                   "utf8_bytes": 1215,
-                  "ttft_ms": 13.38,
-                  "decode_tps": 508.86,
-                  "wall_tps": 497.57,
-                  "bytes_per_s": 2424.5,
-                  "wall_ms": 514.5,
+                  "ttft_ms": 28.73,
+                  "decode_tps": 582.23,
+                  "wall_tps": 548.53,
+                  "bytes_per_s": 2774.1,
+                  "wall_ms": 466.71,
                   "text_preview": "Here's a comparison of Rust's ownership model with C++ RAII and garbage collection in Java, along with three concrete systems-programming scenarios where each s"
                 },
                 {
-                  "prompt_tokens": 62,
+                  "prompt_tokens": 68,
                   "generated": 256,
-                  "chunks": 251,
-                  "utf8_bytes": 1215,
-                  "ttft_ms": 13.4,
-                  "decode_tps": 508.66,
-                  "wall_tps": 497.36,
-                  "bytes_per_s": 2423.6,
-                  "wall_ms": 514.72,
-                  "text_preview": "Here's a comparison of Rust's ownership model with C++ RAII and garbage collection in Java, along with three concrete systems-programming scenarios where each s"
+                  "chunks": 250,
+                  "utf8_bytes": 1151,
+                  "ttft_ms": 28.9,
+                  "decode_tps": 560.46,
+                  "wall_tps": 529.06,
+                  "bytes_per_s": 2529.8,
+                  "wall_ms": 483.88,
+                  "text_preview": "Here are three concrete systems-programming scenarios where Rust's ownership model, C++ RAII (Resource Acquisition Is Initialization), and Java's garbage collec"
                 }
               ]
             },
             "translation": {
               "n": 2,
-              "ttft_ms_median": 14.53,
-              "decode_tps_median": 287.89,
-              "wall_tps_median": 271.29,
-              "bytes_per_s_median": 1213.7,
+              "ttft_ms_median": 32.8,
+              "decode_tps_median": 324.89,
+              "wall_tps_median": 274.0,
+              "bytes_per_s_median": 1376.0,
               "generated_median": 52,
               "samples": [
                 {
-                  "prompt_tokens": 76,
+                  "prompt_tokens": 82,
                   "generated": 52,
                   "chunks": 51,
-                  "utf8_bytes": 215,
-                  "ttft_ms": 14.43,
-                  "decode_tps": 288.33,
-                  "wall_tps": 271.81,
-                  "bytes_per_s": 1215.5,
-                  "wall_ms": 191.31,
-                  "text_preview": "Os motores de infer\u00eancia de GPU modernos superposto a agendamento de tokens no lado do host com o replay de gr\u00e1fico CUDA para eliminar a lat\u00eancia de lan\u00e7amento "
+                  "utf8_bytes": 216,
+                  "ttft_ms": 32.78,
+                  "decode_tps": 325.14,
+                  "wall_tps": 274.21,
+                  "bytes_per_s": 1377.1,
+                  "wall_ms": 189.63,
+                  "text_preview": "Os motores de infer\u00eancia de GPU modernos superposto a agendamento de tokens no lado do host com o replay de gr\u00e1ficos CUDA para eliminar a lat\u00eancia de lan\u00e7amento"
                 },
                 {
-                  "prompt_tokens": 76,
+                  "prompt_tokens": 82,
                   "generated": 52,
                   "chunks": 51,
-                  "utf8_bytes": 215,
-                  "ttft_ms": 14.63,
-                  "decode_tps": 287.46,
-                  "wall_tps": 270.78,
-                  "bytes_per_s": 1211.9,
-                  "wall_ms": 192.04,
-                  "text_preview": "Os motores de infer\u00eancia de GPU modernos superposto a agendamento de tokens no lado do host com o replay de gr\u00e1fico CUDA para eliminar a lat\u00eancia de lan\u00e7amento "
+                  "utf8_bytes": 216,
+                  "ttft_ms": 32.83,
+                  "decode_tps": 324.64,
+                  "wall_tps": 273.79,
+                  "bytes_per_s": 1375.0,
+                  "wall_ms": 189.93,
+                  "text_preview": "Os motores de infer\u00eancia de GPU modernos superposto a agendamento de tokens no lado do host com o replay de gr\u00e1ficos CUDA para eliminar a lat\u00eancia de lan\u00e7amento"
                 }
               ]
             },
             "summarization": {
               "n": 2,
-              "ttft_ms_median": 14.37,
-              "decode_tps_median": 520.31,
-              "wall_tps_median": 507.48,
-              "bytes_per_s_median": 2732.2,
-              "generated_median": 256,
+              "ttft_ms_median": 32.72,
+              "decode_tps_median": 624.65,
+              "wall_tps_median": 579.34,
+              "bytes_per_s_median": 3342.3,
+              "generated_median": 249,
               "samples": [
                 {
-                  "prompt_tokens": 71,
-                  "generated": 256,
-                  "chunks": 256,
-                  "utf8_bytes": 1339,
-                  "ttft_ms": 14.35,
-                  "decode_tps": 520.09,
-                  "wall_tps": 507.29,
-                  "bytes_per_s": 2731.0,
-                  "wall_ms": 504.64,
+                  "prompt_tokens": 77,
+                  "generated": 243,
+                  "chunks": 242,
+                  "utf8_bytes": 1268,
+                  "ttft_ms": 32.73,
+                  "decode_tps": 648.84,
+                  "wall_tps": 598.96,
+                  "bytes_per_s": 3399.7,
+                  "wall_ms": 405.7,
                   "text_preview": "Here are the core architectural trade-offs between dense Transformer models and sparse Mixture-of-Experts (MoE) models for single-GPU local inference in five co"
                 },
                 {
-                  "prompt_tokens": 71,
+                  "prompt_tokens": 77,
                   "generated": 256,
                   "chunks": 256,
-                  "utf8_bytes": 1339,
-                  "ttft_ms": 14.39,
-                  "decode_tps": 520.53,
-                  "wall_tps": 507.66,
-                  "bytes_per_s": 2733.3,
-                  "wall_ms": 504.28,
+                  "utf8_bytes": 1395,
+                  "ttft_ms": 32.7,
+                  "decode_tps": 600.47,
+                  "wall_tps": 559.72,
+                  "bytes_per_s": 3284.9,
+                  "wall_ms": 457.37,
                   "text_preview": "Here are the core architectural trade-offs between dense Transformer models and sparse Mixture-of-Experts (MoE) models for single-GPU local inference in five co"
                 }
               ]
             },
             "qa": {
               "n": 2,
-              "ttft_ms_median": 14.43,
-              "decode_tps_median": 522.84,
-              "wall_tps_median": 509.81,
-              "bytes_per_s_median": 2468.6,
+              "ttft_ms_median": 32.45,
+              "decode_tps_median": 631.11,
+              "wall_tps_median": 586.47,
+              "bytes_per_s_median": 2966.3,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 70,
+                  "prompt_tokens": 75,
                   "generated": 256,
-                  "chunks": 253,
-                  "utf8_bytes": 1204,
-                  "ttft_ms": 14.36,
-                  "decode_tps": 522.27,
-                  "wall_tps": 509.34,
-                  "bytes_per_s": 2465.9,
-                  "wall_ms": 502.61,
-                  "text_preview": "I'm not familiar with the Walsh-Hadamard rotation or its application in KV caches. However, I can provide a general explanation of how Walsh-Hadamard rotation m"
+                  "chunks": 252,
+                  "utf8_bytes": 1197,
+                  "ttft_ms": 32.38,
+                  "decode_tps": 619.37,
+                  "wall_tps": 576.46,
+                  "bytes_per_s": 2907.4,
+                  "wall_ms": 444.09,
+                  "text_preview": "Walsh-Hadamard rotation is a technique used to reduce quantization error in 4-bit K-V caches. Here's a step-by-step explanation:\n\n**What is quantization error?*"
                 },
                 {
-                  "prompt_tokens": 70,
+                  "prompt_tokens": 75,
                   "generated": 256,
-                  "chunks": 253,
-                  "utf8_bytes": 1204,
-                  "ttft_ms": 14.49,
-                  "decode_tps": 523.41,
-                  "wall_tps": 510.28,
-                  "bytes_per_s": 2471.3,
-                  "wall_ms": 501.68,
-                  "text_preview": "I'm not familiar with the Walsh-Hadamard rotation or its application in KV caches. However, I can provide a general explanation of how Walsh-Hadamard rotation m"
+                  "chunks": 254,
+                  "utf8_bytes": 1200,
+                  "ttft_ms": 32.52,
+                  "decode_tps": 642.85,
+                  "wall_tps": 596.48,
+                  "bytes_per_s": 3025.2,
+                  "wall_ms": 429.18,
+                  "text_preview": "Walsh-Hadamard rotation is a technique used in the context of cache memory, particularly in 4-bit Key-Value (KV) caches. The goal is to reduce quantization erro"
                 }
               ]
             },
             "math": {
               "n": 2,
-              "ttft_ms_median": 14.71,
-              "decode_tps_median": 591.65,
-              "wall_tps_median": 574.36,
-              "bytes_per_s_median": 2106.8,
+              "ttft_ms_median": 40.78,
+              "decode_tps_median": 684.08,
+              "wall_tps_median": 618.89,
+              "bytes_per_s_median": 2172.1,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 112,
+                  "prompt_tokens": 117,
                   "generated": 256,
-                  "chunks": 234,
-                  "utf8_bytes": 908,
-                  "ttft_ms": 14.68,
-                  "decode_tps": 591.75,
-                  "wall_tps": 574.49,
-                  "bytes_per_s": 2107.1,
-                  "wall_ms": 445.61,
-                  "text_preview": "To solve this problem, we'll break it down step by step.\n\n### Step 1: Convert the memory bandwidth from GB/s to bits per second\n\nFirst, we need to convert the m"
+                  "chunks": 226,
+                  "utf8_bytes": 770,
+                  "ttft_ms": 40.61,
+                  "decode_tps": 721.96,
+                  "wall_tps": 650.05,
+                  "bytes_per_s": 2180.0,
+                  "wall_ms": 393.82,
+                  "text_preview": "To solve this problem, we'll break it down step by step.\n\n1. **Compute the memory bandwidth in bytes per second**:\n   - The GPU has a memory bandwidth of 1,792 "
                 },
                 {
-                  "prompt_tokens": 112,
+                  "prompt_tokens": 117,
                   "generated": 256,
-                  "chunks": 234,
-                  "utf8_bytes": 908,
-                  "ttft_ms": 14.75,
-                  "decode_tps": 591.56,
-                  "wall_tps": 574.23,
-                  "bytes_per_s": 2106.4,
-                  "wall_ms": 445.81,
-                  "text_preview": "To solve this problem, we'll break it down step by step.\n\n### Step 1: Convert the memory bandwidth from GB/s to bits per second\n\nFirst, we need to convert the m"
+                  "chunks": 228,
+                  "utf8_bytes": 854,
+                  "ttft_ms": 40.95,
+                  "decode_tps": 646.19,
+                  "wall_tps": 587.74,
+                  "bytes_per_s": 2164.1,
+                  "wall_ms": 435.56,
+                  "text_preview": "To solve this problem, we'll break it down step by step.\n\n1. **Compute the memory bandwidth in bytes per second**:\n   - The GPU has a memory bandwidth of 1,792 "
                 }
               ]
             },
             "coding_refactor": {
               "n": 2,
-              "ttft_ms_median": 14.69,
-              "decode_tps_median": 554.71,
-              "wall_tps_median": 539.65,
-              "bytes_per_s_median": 1983.9,
+              "ttft_ms_median": 40.36,
+              "decode_tps_median": 597.31,
+              "wall_tps_median": 547.86,
+              "bytes_per_s_median": 2485.2,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 101,
+                  "prompt_tokens": 107,
                   "generated": 256,
-                  "chunks": 234,
-                  "utf8_bytes": 912,
-                  "ttft_ms": 14.64,
-                  "decode_tps": 554.55,
-                  "wall_tps": 539.55,
-                  "bytes_per_s": 1983.3,
-                  "wall_ms": 474.47,
-                  "text_preview": "Here is a clean, idiomatic Rust function that merges overlapping or adjacent closed intervals in O(n log n) time:\n\n```rust\nfn merge_intervals(mut intervals: Vec"
+                  "chunks": 244,
+                  "utf8_bytes": 1061,
+                  "ttft_ms": 40.31,
+                  "decode_tps": 599.92,
+                  "wall_tps": 550.11,
+                  "bytes_per_s": 2496.1,
+                  "wall_ms": 465.36,
+                  "text_preview": "Here's a clean and idiomatic Rust function that merges overlapping or adjacent closed intervals in O(n log n) time:\n\n```rust\nfn merge_intervals(mut intervals: V"
                 },
                 {
-                  "prompt_tokens": 101,
+                  "prompt_tokens": 107,
                   "generated": 256,
-                  "chunks": 234,
-                  "utf8_bytes": 912,
-                  "ttft_ms": 14.73,
-                  "decode_tps": 554.88,
-                  "wall_tps": 539.76,
-                  "bytes_per_s": 1984.5,
-                  "wall_ms": 474.29,
-                  "text_preview": "Here is a clean, idiomatic Rust function that merges overlapping or adjacent closed intervals in O(n log n) time:\n\n```rust\nfn merge_intervals(mut intervals: Vec"
+                  "chunks": 244,
+                  "utf8_bytes": 1061,
+                  "ttft_ms": 40.41,
+                  "decode_tps": 594.69,
+                  "wall_tps": 545.61,
+                  "bytes_per_s": 2474.4,
+                  "wall_ms": 469.2,
+                  "text_preview": "Here's a clean and idiomatic Rust function that merges overlapping or adjacent closed intervals in O(n log n) time:\n\n```rust\nfn merge_intervals(mut intervals: V"
                 }
               ]
             }
           },
           "telemetry": {
-            "baseline_vram_mib": 4901,
-            "peak_vram_mib": 11374,
-            "delta_vram_mib": 6473,
-            "peak_rss_mib": 415.3,
-            "peak_temp_c": 67,
-            "peak_power_w": 581.3,
-            "median_sm_clock_mhz": 2782
+            "baseline_vram_mib": 1893,
+            "peak_vram_mib": 7215,
+            "delta_vram_mib": 5322,
+            "peak_rss_mib": 450.1,
+            "peak_temp_c": 65,
+            "peak_power_w": 574.4,
+            "median_sm_clock_mhz": 2797
           }
+        },
+        "llamacpp_pure_decode": {
+          "mean_decode_tps": 341.9,
+          "median_decode_tps": 341.97,
+          "categories": {
+            "mt_bench": {
+              "n": 2,
+              "ttft_ms_median": 10.54,
+              "decode_tps_median": 342.64,
+              "wall_tps_median": 339.19,
+              "bytes_per_s_median": 1742.2,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 68,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1292,
+                  "ttft_ms": 10.65,
+                  "decode_tps": 343.33,
+                  "wall_tps": 339.81,
+                  "bytes_per_s": 1739.6,
+                  "wall_ms": 753.37,
+                  "text_preview": "Rust's ownership model, C++ RAII (Resource Acquisition Is Initialization), and Java's garbage collection are all mechanisms for managing memory and resources in"
+                },
+                {
+                  "prompt_tokens": 68,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1301,
+                  "ttft_ms": 10.43,
+                  "decode_tps": 341.96,
+                  "wall_tps": 338.57,
+                  "bytes_per_s": 1744.7,
+                  "wall_ms": 756.13,
+                  "text_preview": "Rust's ownership model, C++ RAII (Resource Acquisition Is Initialization), and Java's garbage collection are all mechanisms for managing memory and resources in"
+                }
+              ]
+            },
+            "translation": {
+              "n": 2,
+              "ttft_ms_median": 12.55,
+              "decode_tps_median": 342.38,
+              "wall_tps_median": 337.77,
+              "bytes_per_s_median": 1348.2,
+              "generated_median": 242,
+              "samples": [
+                {
+                  "prompt_tokens": 82,
+                  "generated": 242,
+                  "chunks": 241,
+                  "utf8_bytes": 949,
+                  "ttft_ms": 13.08,
+                  "decode_tps": 342.22,
+                  "wall_tps": 337.37,
+                  "bytes_per_s": 1347.6,
+                  "wall_ms": 717.31,
+                  "text_preview": "Aqui est\u00e1 a tradu\u00e7\u00e3o do par\u00e1grafo t\u00e9cnico:\n\n\"Os motores de infer\u00eancia de GPU modernos superp\u00f5em a programa\u00e7\u00e3o de tokens no lado do host com a reexecu\u00e7\u00e3o de Gr\u00e1f"
+                },
+                {
+                  "prompt_tokens": 82,
+                  "generated": 242,
+                  "chunks": 241,
+                  "utf8_bytes": 949,
+                  "ttft_ms": 12.03,
+                  "decode_tps": 342.54,
+                  "wall_tps": 338.18,
+                  "bytes_per_s": 1348.8,
+                  "wall_ms": 715.59,
+                  "text_preview": "Aqui est\u00e1 a tradu\u00e7\u00e3o do par\u00e1grafo t\u00e9cnico:\n\n\"Os motores de infer\u00eancia de GPU modernos superp\u00f5em a programa\u00e7\u00e3o de tokens no lado do host com a reexecu\u00e7\u00e3o de Gr\u00e1f"
+                }
+              ]
+            },
+            "summarization": {
+              "n": 2,
+              "ttft_ms_median": 10.98,
+              "decode_tps_median": 341.84,
+              "wall_tps_median": 338.12,
+              "bytes_per_s_median": 1877.5,
+              "generated_median": 250,
+              "samples": [
+                {
+                  "prompt_tokens": 77,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1382,
+                  "ttft_ms": 10.73,
+                  "decode_tps": 341.51,
+                  "wall_tps": 337.99,
+                  "bytes_per_s": 1850.8,
+                  "wall_ms": 757.42,
+                  "text_preview": "Here are five concise bullet points summarizing the core architectural trade-offs between dense Transformer models and sparse Mixture-of-Experts (MoE) models fo"
+                },
+                {
+                  "prompt_tokens": 77,
+                  "generated": 245,
+                  "chunks": 244,
+                  "utf8_bytes": 1358,
+                  "ttft_ms": 11.23,
+                  "decode_tps": 342.16,
+                  "wall_tps": 338.24,
+                  "bytes_per_s": 1904.3,
+                  "wall_ms": 724.33,
+                  "text_preview": "Here are five concise bullet points summarizing the core architectural trade-offs between dense Transformer models and sparse Mixture-of-Experts (MoE) models fo"
+                }
+              ]
+            },
+            "qa": {
+              "n": 2,
+              "ttft_ms_median": 10.73,
+              "decode_tps_median": 342.1,
+              "wall_tps_median": 338.57,
+              "bytes_per_s_median": 1569.0,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 75,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1145,
+                  "ttft_ms": 10.64,
+                  "decode_tps": 342.52,
+                  "wall_tps": 339.02,
+                  "bytes_per_s": 1538.0,
+                  "wall_ms": 755.12,
+                  "text_preview": "I can provide a simplified explanation of the Walsh-Hadamard transform and its application in quantization error reduction in 4-bit Key-Value (KV) caches. Howev"
+                },
+                {
+                  "prompt_tokens": 75,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1194,
+                  "ttft_ms": 10.81,
+                  "decode_tps": 341.68,
+                  "wall_tps": 338.13,
+                  "bytes_per_s": 1599.9,
+                  "wall_ms": 757.11,
+                  "text_preview": "I can provide a simplified explanation of the Walsh-Hadamard rotation concept and its application in 4-bit Key-Value (KV) caches. However, please note that the "
+                }
+              ]
+            },
+            "math": {
+              "n": 2,
+              "ttft_ms_median": 15.43,
+              "decode_tps_median": 341.6,
+              "wall_tps_median": 336.0,
+              "bytes_per_s_median": 1039.6,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 117,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 776,
+                  "ttft_ms": 17.08,
+                  "decode_tps": 341.31,
+                  "wall_tps": 334.99,
+                  "bytes_per_s": 1038.7,
+                  "wall_ms": 764.19,
+                  "text_preview": "To solve this problem, we need to break down the information given and calculate the memory-bandwidth roofline in tokens per second at 80% utilization.\n\nGiven:\n"
+                },
+                {
+                  "prompt_tokens": 117,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 776,
+                  "ttft_ms": 13.78,
+                  "decode_tps": 341.88,
+                  "wall_tps": 337.0,
+                  "bytes_per_s": 1040.4,
+                  "wall_ms": 759.64,
+                  "text_preview": "To solve this problem, we need to break down the information given and calculate the memory-bandwidth roofline in tokens per second at 80% utilization.\n\nGiven:\n"
+                }
+              ]
+            },
+            "coding_refactor": {
+              "n": 2,
+              "ttft_ms_median": 13.02,
+              "decode_tps_median": 340.82,
+              "wall_tps_median": 336.3,
+              "bytes_per_s_median": 1418.2,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 107,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1028,
+                  "ttft_ms": 13.25,
+                  "decode_tps": 339.91,
+                  "wall_tps": 335.32,
+                  "bytes_per_s": 1370.3,
+                  "wall_ms": 763.46,
+                  "text_preview": "Here's a well-documented and idiomatic Rust function that merges overlapping or adjacent closed intervals in O(n log n) time.\n\n```rust\nuse std::cmp::Orderling;\n"
+                },
+                {
+                  "prompt_tokens": 107,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1094,
+                  "ttft_ms": 12.79,
+                  "decode_tps": 341.72,
+                  "wall_tps": 337.28,
+                  "bytes_per_s": 1466.0,
+                  "wall_ms": 759.01,
+                  "text_preview": "Here's a well-documented and idiomatic Rust function that merges overlapping or adjacent closed intervals in O(n log n) time.\n\n```rust\nuse std::cmp::Orderling;\n"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 1893,
+            "peak_vram_mib": 6574,
+            "delta_vram_mib": 4681,
+            "peak_rss_mib": 3829.1,
+            "peak_temp_c": 66,
+            "peak_power_w": 576.9,
+            "median_sm_clock_mhz": 2767
+          }
+        },
+        "llamacpp_speculative_ngram": {
+          "mean_decode_tps": 345.49,
+          "median_decode_tps": 342.28,
+          "categories": {
+            "mt_bench": {
+              "n": 2,
+              "ttft_ms_median": 10.6,
+              "decode_tps_median": 341.29,
+              "wall_tps_median": 337.84,
+              "bytes_per_s_median": 1735.2,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 68,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1292,
+                  "ttft_ms": 10.73,
+                  "decode_tps": 342.7,
+                  "wall_tps": 339.15,
+                  "bytes_per_s": 1736.4,
+                  "wall_ms": 754.82,
+                  "text_preview": "Rust's ownership model, C++ RAII (Resource Acquisition Is Initialization), and Java's garbage collection are all mechanisms for managing memory and resources in"
+                },
+                {
+                  "prompt_tokens": 68,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1301,
+                  "ttft_ms": 10.47,
+                  "decode_tps": 339.89,
+                  "wall_tps": 336.53,
+                  "bytes_per_s": 1734.1,
+                  "wall_ms": 760.7,
+                  "text_preview": "Rust's ownership model, C++ RAII (Resource Acquisition Is Initialization), and Java's garbage collection are all mechanisms for managing memory and resources in"
+                }
+              ]
+            },
+            "translation": {
+              "n": 2,
+              "ttft_ms_median": 11.88,
+              "decode_tps_median": 340.71,
+              "wall_tps_median": 336.47,
+              "bytes_per_s_median": 1341.7,
+              "generated_median": 242,
+              "samples": [
+                {
+                  "prompt_tokens": 82,
+                  "generated": 242,
+                  "chunks": 241,
+                  "utf8_bytes": 949,
+                  "ttft_ms": 11.97,
+                  "decode_tps": 341.54,
+                  "wall_tps": 337.23,
+                  "bytes_per_s": 1344.9,
+                  "wall_ms": 717.6,
+                  "text_preview": "Aqui est\u00e1 a tradu\u00e7\u00e3o do par\u00e1grafo t\u00e9cnico:\n\n\"Os motores de infer\u00eancia de GPU modernos superp\u00f5em a programa\u00e7\u00e3o de tokens no lado do host com a reexecu\u00e7\u00e3o de Gr\u00e1f"
+                },
+                {
+                  "prompt_tokens": 82,
+                  "generated": 242,
+                  "chunks": 241,
+                  "utf8_bytes": 949,
+                  "ttft_ms": 11.78,
+                  "decode_tps": 339.88,
+                  "wall_tps": 335.71,
+                  "bytes_per_s": 1338.4,
+                  "wall_ms": 720.86,
+                  "text_preview": "Aqui est\u00e1 a tradu\u00e7\u00e3o do par\u00e1grafo t\u00e9cnico:\n\n\"Os motores de infer\u00eancia de GPU modernos superp\u00f5em a programa\u00e7\u00e3o de tokens no lado do host com a reexecu\u00e7\u00e3o de Gr\u00e1f"
+                }
+              ]
+            },
+            "summarization": {
+              "n": 2,
+              "ttft_ms_median": 10.72,
+              "decode_tps_median": 357.55,
+              "wall_tps_median": 353.56,
+              "bytes_per_s_median": 1978.8,
+              "generated_median": 250,
+              "samples": [
+                {
+                  "prompt_tokens": 77,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1380,
+                  "ttft_ms": 10.66,
+                  "decode_tps": 355.9,
+                  "wall_tps": 352.06,
+                  "bytes_per_s": 1926.0,
+                  "wall_ms": 727.16,
+                  "text_preview": "Here are five concise bullet points summarizing the core architectural trade-offs between dense Transformer models and sparse Mixture-of-Experts (MoE) models fo"
+                },
+                {
+                  "prompt_tokens": 77,
+                  "generated": 245,
+                  "chunks": 244,
+                  "utf8_bytes": 1380,
+                  "ttft_ms": 10.78,
+                  "decode_tps": 359.21,
+                  "wall_tps": 355.05,
+                  "bytes_per_s": 2031.6,
+                  "wall_ms": 690.04,
+                  "text_preview": "Here are five concise bullet points summarizing the core architectural trade-offs between dense Transformer models and sparse Mixture-of-Experts (MoE) models fo"
+                }
+              ]
+            },
+            "qa": {
+              "n": 2,
+              "ttft_ms_median": 10.82,
+              "decode_tps_median": 340.77,
+              "wall_tps_median": 337.24,
+              "bytes_per_s_median": 1562.9,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 75,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1145,
+                  "ttft_ms": 10.92,
+                  "decode_tps": 340.53,
+                  "wall_tps": 336.95,
+                  "bytes_per_s": 1529.0,
+                  "wall_ms": 759.75,
+                  "text_preview": "I can provide a simplified explanation of the Walsh-Hadamard transform and its application in quantization error reduction in 4-bit Key-Value (KV) caches. Howev"
+                },
+                {
+                  "prompt_tokens": 75,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1194,
+                  "ttft_ms": 10.71,
+                  "decode_tps": 341.02,
+                  "wall_tps": 337.53,
+                  "bytes_per_s": 1596.8,
+                  "wall_ms": 758.46,
+                  "text_preview": "I can provide a simplified explanation of the Walsh-Hadamard rotation concept and its application in 4-bit Key-Value (KV) caches. However, please note that the "
+                }
+              ]
+            },
+            "math": {
+              "n": 2,
+              "ttft_ms_median": 13.82,
+              "decode_tps_median": 343.27,
+              "wall_tps_median": 338.33,
+              "bytes_per_s_median": 1062.2,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 117,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 776,
+                  "ttft_ms": 13.83,
+                  "decode_tps": 342.74,
+                  "wall_tps": 337.8,
+                  "bytes_per_s": 1043.0,
+                  "wall_ms": 757.84,
+                  "text_preview": "To solve this problem, we need to break down the information given and calculate the memory-bandwidth roofline in tokens per second at 80% utilization.\n\nGiven:\n"
+                },
+                {
+                  "prompt_tokens": 117,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 802,
+                  "ttft_ms": 13.81,
+                  "decode_tps": 343.81,
+                  "wall_tps": 338.85,
+                  "bytes_per_s": 1081.3,
+                  "wall_ms": 755.49,
+                  "text_preview": "To solve this problem, we need to break down the information given and calculate the memory-bandwidth roofline in tokens per second at 80% utilization.\n\nGiven:\n"
+                }
+              ]
+            },
+            "coding_refactor": {
+              "n": 2,
+              "ttft_ms_median": 12.62,
+              "decode_tps_median": 349.33,
+              "wall_tps_median": 344.74,
+              "bytes_per_s_median": 1507.0,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 107,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1091,
+                  "ttft_ms": 12.7,
+                  "decode_tps": 345.92,
+                  "wall_tps": 341.39,
+                  "bytes_per_s": 1480.0,
+                  "wall_ms": 749.88,
+                  "text_preview": "Here's a well-documented and idiomatic Rust function that merges overlapping or adjacent closed intervals in O(n log n) time.\n\n```rust\nuse std::cmp::Orderling;\n"
+                },
+                {
+                  "prompt_tokens": 107,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1109,
+                  "ttft_ms": 12.54,
+                  "decode_tps": 352.74,
+                  "wall_tps": 348.08,
+                  "bytes_per_s": 1534.1,
+                  "wall_ms": 735.46,
+                  "text_preview": "Here's a well-documented and idiomatic Rust function that merges overlapping or adjacent closed intervals in O(n log n) time.\n\n```rust\nuse std::cmp::Orderling;\n"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 1883,
+            "peak_vram_mib": 6574,
+            "delta_vram_mib": 4691,
+            "peak_rss_mib": 3830.7,
+            "peak_temp_c": 67,
+            "peak_power_w": 575.9,
+            "median_sm_clock_mhz": 2775
+          }
+        },
+        "llamacpp_speculative_draft": {
+          "mean_decode_tps": 341.56,
+          "median_decode_tps": 341.46,
+          "categories": {
+            "mt_bench": {
+              "n": 2,
+              "ttft_ms_median": 10.8,
+              "decode_tps_median": 341.25,
+              "wall_tps_median": 337.69,
+              "bytes_per_s_median": 1735.0,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 68,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1292,
+                  "ttft_ms": 10.89,
+                  "decode_tps": 341.73,
+                  "wall_tps": 338.13,
+                  "bytes_per_s": 1731.4,
+                  "wall_ms": 757.1,
+                  "text_preview": "Rust's ownership model, C++ RAII (Resource Acquisition Is Initialization), and Java's garbage collection are all mechanisms for managing memory and resources in"
+                },
+                {
+                  "prompt_tokens": 68,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1301,
+                  "ttft_ms": 10.72,
+                  "decode_tps": 340.76,
+                  "wall_tps": 337.26,
+                  "bytes_per_s": 1738.5,
+                  "wall_ms": 759.05,
+                  "text_preview": "Rust's ownership model, C++ RAII (Resource Acquisition Is Initialization), and Java's garbage collection are all mechanisms for managing memory and resources in"
+                }
+              ]
+            },
+            "translation": {
+              "n": 2,
+              "ttft_ms_median": 12.0,
+              "decode_tps_median": 341.43,
+              "wall_tps_median": 337.11,
+              "bytes_per_s_median": 1344.5,
+              "generated_median": 242,
+              "samples": [
+                {
+                  "prompt_tokens": 82,
+                  "generated": 242,
+                  "chunks": 241,
+                  "utf8_bytes": 949,
+                  "ttft_ms": 12.07,
+                  "decode_tps": 342.26,
+                  "wall_tps": 337.88,
+                  "bytes_per_s": 1347.7,
+                  "wall_ms": 716.22,
+                  "text_preview": "Aqui est\u00e1 a tradu\u00e7\u00e3o do par\u00e1grafo t\u00e9cnico:\n\n\"Os motores de infer\u00eancia de GPU modernos superp\u00f5em a programa\u00e7\u00e3o de tokens no lado do host com a reexecu\u00e7\u00e3o de Gr\u00e1f"
+                },
+                {
+                  "prompt_tokens": 82,
+                  "generated": 242,
+                  "chunks": 241,
+                  "utf8_bytes": 949,
+                  "ttft_ms": 11.93,
+                  "decode_tps": 340.6,
+                  "wall_tps": 336.34,
+                  "bytes_per_s": 1341.2,
+                  "wall_ms": 719.51,
+                  "text_preview": "Aqui est\u00e1 a tradu\u00e7\u00e3o do par\u00e1grafo t\u00e9cnico:\n\n\"Os motores de infer\u00eancia de GPU modernos superp\u00f5em a programa\u00e7\u00e3o de tokens no lado do host com a reexecu\u00e7\u00e3o de Gr\u00e1f"
+                }
+              ]
+            },
+            "summarization": {
+              "n": 2,
+              "ttft_ms_median": 10.89,
+              "decode_tps_median": 342.01,
+              "wall_tps_median": 338.33,
+              "bytes_per_s_median": 1878.5,
+              "generated_median": 250,
+              "samples": [
+                {
+                  "prompt_tokens": 77,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1382,
+                  "ttft_ms": 10.98,
+                  "decode_tps": 341.81,
+                  "wall_tps": 338.17,
+                  "bytes_per_s": 1852.5,
+                  "wall_ms": 757.01,
+                  "text_preview": "Here are five concise bullet points summarizing the core architectural trade-offs between dense Transformer models and sparse Mixture-of-Experts (MoE) models fo"
+                },
+                {
+                  "prompt_tokens": 77,
+                  "generated": 245,
+                  "chunks": 244,
+                  "utf8_bytes": 1358,
+                  "ttft_ms": 10.8,
+                  "decode_tps": 342.21,
+                  "wall_tps": 338.48,
+                  "bytes_per_s": 1904.6,
+                  "wall_ms": 723.82,
+                  "text_preview": "Here are five concise bullet points summarizing the core architectural trade-offs between dense Transformer models and sparse Mixture-of-Experts (MoE) models fo"
+                }
+              ]
+            },
+            "qa": {
+              "n": 2,
+              "ttft_ms_median": 10.66,
+              "decode_tps_median": 342.08,
+              "wall_tps_median": 338.58,
+              "bytes_per_s_median": 1568.8,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 75,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1145,
+                  "ttft_ms": 10.58,
+                  "decode_tps": 341.99,
+                  "wall_tps": 338.53,
+                  "bytes_per_s": 1535.6,
+                  "wall_ms": 756.22,
+                  "text_preview": "I can provide a simplified explanation of the Walsh-Hadamard transform and its application in quantization error reduction in 4-bit Key-Value (KV) caches. Howev"
+                },
+                {
+                  "prompt_tokens": 75,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1194,
+                  "ttft_ms": 10.73,
+                  "decode_tps": 342.16,
+                  "wall_tps": 338.63,
+                  "bytes_per_s": 1602.1,
+                  "wall_ms": 755.98,
+                  "text_preview": "I can provide a simplified explanation of the Walsh-Hadamard rotation concept and its application in 4-bit Key-Value (KV) caches. However, please note that the "
+                }
+              ]
+            },
+            "math": {
+              "n": 2,
+              "ttft_ms_median": 13.66,
+              "decode_tps_median": 341.49,
+              "wall_tps_median": 336.67,
+              "bytes_per_s_median": 1039.2,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 117,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 776,
+                  "ttft_ms": 13.71,
+                  "decode_tps": 341.34,
+                  "wall_tps": 336.51,
+                  "bytes_per_s": 1038.8,
+                  "wall_ms": 760.75,
+                  "text_preview": "To solve this problem, we need to break down the information given and calculate the memory-bandwidth roofline in tokens per second at 80% utilization.\n\nGiven:\n"
+                },
+                {
+                  "prompt_tokens": 117,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 776,
+                  "ttft_ms": 13.62,
+                  "decode_tps": 341.63,
+                  "wall_tps": 336.83,
+                  "bytes_per_s": 1039.6,
+                  "wall_ms": 760.03,
+                  "text_preview": "To solve this problem, we need to break down the information given and calculate the memory-bandwidth roofline in tokens per second at 80% utilization.\n\nGiven:\n"
+                }
+              ]
+            },
+            "coding_refactor": {
+              "n": 2,
+              "ttft_ms_median": 12.66,
+              "decode_tps_median": 341.12,
+              "wall_tps_median": 336.75,
+              "bytes_per_s_median": 1419.3,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 107,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1028,
+                  "ttft_ms": 12.56,
+                  "decode_tps": 341.12,
+                  "wall_tps": 336.8,
+                  "bytes_per_s": 1375.2,
+                  "wall_ms": 760.1,
+                  "text_preview": "Here's a well-documented and idiomatic Rust function that merges overlapping or adjacent closed intervals in O(n log n) time.\n\n```rust\nuse std::cmp::Orderling;\n"
+                },
+                {
+                  "prompt_tokens": 107,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1094,
+                  "ttft_ms": 12.76,
+                  "decode_tps": 341.11,
+                  "wall_tps": 336.7,
+                  "bytes_per_s": 1463.4,
+                  "wall_ms": 760.32,
+                  "text_preview": "Here's a well-documented and idiomatic Rust function that merges overlapping or adjacent closed intervals in O(n log n) time.\n\n```rust\nuse std::cmp::Orderling;\n"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 1883,
+            "peak_vram_mib": 6574,
+            "delta_vram_mib": 4691,
+            "peak_rss_mib": 3832.6,
+            "peak_temp_c": 67,
+            "peak_power_w": 581.9,
+            "median_sm_clock_mhz": 2760
+          },
+          "draft_model": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/compat-llama32/Llama-3.2-1B-Instruct-Q8_0.gguf"
         }
       },
-      "speculative_speedup": 1.361
+      "speculative_speedup": 1.57,
+      "vs_llamacpp_spec_speedup": 1.656
     },
     "qwen3-8b-plt1": {
       "path": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/compat-qwen3-8b/qwen3-8b.palito",
+      "competitor_gguf": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf",
       "modes": {
         "pure_decode_no_eagle3": {
-          "mean_decode_tps": 346.0,
-          "median_decode_tps": 346.01,
+          "mean_decode_tps": 343.56,
+          "median_decode_tps": 343.53,
           "categories": {
             "mt_bench": {
               "n": 2,
-              "ttft_ms_median": 19.49,
-              "decode_tps_median": 347.23,
-              "wall_tps_median": 339.57,
-              "bytes_per_s_median": 1764.7,
+              "ttft_ms_median": 18.84,
+              "decode_tps_median": 344.04,
+              "wall_tps_median": 336.83,
+              "bytes_per_s_median": 1820.7,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 35,
+                  "prompt_tokens": 43,
                   "generated": 256,
                   "chunks": 254,
-                  "utf8_bytes": 1296,
-                  "ttft_ms": 20.13,
-                  "decode_tps": 348.06,
-                  "wall_tps": 340.08,
-                  "bytes_per_s": 1768.9,
-                  "wall_ms": 752.77,
-                  "text_preview": "Okay, so I need to compare Rust's ownership model with C++ RAII and garbage collection in Java. The user wants three concrete systems programming scenarios wher"
+                  "utf8_bytes": 1344,
+                  "ttft_ms": 19.03,
+                  "decode_tps": 344.05,
+                  "wall_tps": 336.75,
+                  "bytes_per_s": 1813.3,
+                  "wall_ms": 760.2,
+                  "text_preview": "Okay, the user wants me to compare Rust's ownership model with C++ RAII and Java's garbage collection. They want three concrete scenarios where each shines. Let"
                 },
                 {
-                  "prompt_tokens": 35,
+                  "prompt_tokens": 43,
                   "generated": 256,
                   "chunks": 254,
-                  "utf8_bytes": 1296,
-                  "ttft_ms": 18.85,
-                  "decode_tps": 346.39,
-                  "wall_tps": 339.07,
-                  "bytes_per_s": 1760.5,
-                  "wall_ms": 755.01,
-                  "text_preview": "Okay, so I need to compare Rust's ownership model with C++ RAII and garbage collection in Java. The user wants three concrete systems programming scenarios wher"
+                  "utf8_bytes": 1355,
+                  "ttft_ms": 18.64,
+                  "decode_tps": 344.03,
+                  "wall_tps": 336.91,
+                  "bytes_per_s": 1828.1,
+                  "wall_ms": 759.85,
+                  "text_preview": "Okay, the user wants me to compare Rust's ownership model with C++ RAII and Java's garbage collection. They want three concrete scenarios where each shines. Let"
                 }
               ]
             },
             "translation": {
               "n": 2,
-              "ttft_ms_median": 19.53,
-              "decode_tps_median": 346.08,
-              "wall_tps_median": 338.46,
-              "bytes_per_s_median": 1579.7,
+              "ttft_ms_median": 19.04,
+              "decode_tps_median": 343.83,
+              "wall_tps_median": 336.54,
+              "bytes_per_s_median": 1498.1,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 49,
+                  "prompt_tokens": 57,
                   "generated": 256,
-                  "chunks": 253,
-                  "utf8_bytes": 1164,
-                  "ttft_ms": 19.8,
-                  "decode_tps": 346.23,
-                  "wall_tps": 338.48,
-                  "bytes_per_s": 1580.4,
-                  "wall_ms": 756.31,
-                  "text_preview": "Okay, I need to translate this technical paragraph into clear, idiomatic Portuguese while preserving all technical terms. Let me start by understanding the orig"
+                  "chunks": 250,
+                  "utf8_bytes": 1111,
+                  "ttft_ms": 19.1,
+                  "decode_tps": 343.64,
+                  "wall_tps": 336.33,
+                  "bytes_per_s": 1497.2,
+                  "wall_ms": 761.17,
+                  "text_preview": "Okay, I need to translate this technical paragraph into clear, idiomatic Portuguese. Let me start by understanding the original text. The key terms are \"GPU inf"
                 },
                 {
-                  "prompt_tokens": 49,
+                  "prompt_tokens": 57,
                   "generated": 256,
-                  "chunks": 253,
-                  "utf8_bytes": 1164,
-                  "ttft_ms": 19.26,
-                  "decode_tps": 345.92,
-                  "wall_tps": 338.43,
-                  "bytes_per_s": 1579.0,
-                  "wall_ms": 756.43,
-                  "text_preview": "Okay, I need to translate this technical paragraph into clear, idiomatic Portuguese while preserving all technical terms. Let me start by understanding the orig"
+                  "chunks": 250,
+                  "utf8_bytes": 1111,
+                  "ttft_ms": 18.98,
+                  "decode_tps": 344.03,
+                  "wall_tps": 336.75,
+                  "bytes_per_s": 1498.9,
+                  "wall_ms": 760.2,
+                  "text_preview": "Okay, I need to translate this technical paragraph into clear, idiomatic Portuguese. Let me start by understanding the original text. The key terms are \"GPU inf"
                 }
               ]
             },
             "summarization": {
               "n": 2,
-              "ttft_ms_median": 19.84,
-              "decode_tps_median": 346.12,
-              "wall_tps_median": 338.37,
-              "bytes_per_s_median": 1764.6,
+              "ttft_ms_median": 19.04,
+              "decode_tps_median": 343.2,
+              "wall_tps_median": 335.94,
+              "bytes_per_s_median": 1732.8,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 44,
+                  "prompt_tokens": 52,
                   "generated": 256,
                   "chunks": 250,
-                  "utf8_bytes": 1300,
-                  "ttft_ms": 19.93,
-                  "decode_tps": 346.2,
-                  "wall_tps": 338.4,
-                  "bytes_per_s": 1764.9,
-                  "wall_ms": 756.5,
+                  "utf8_bytes": 1326,
+                  "ttft_ms": 18.98,
+                  "decode_tps": 342.77,
+                  "wall_tps": 335.55,
+                  "bytes_per_s": 1782.4,
+                  "wall_ms": 762.93,
                   "text_preview": "Okay, the user wants a summary of the core architectural trade-offs between dense Transformer models and sparse MoE models for single-GPU local inference. Let m"
                 },
                 {
-                  "prompt_tokens": 44,
+                  "prompt_tokens": 52,
                   "generated": 256,
-                  "chunks": 250,
-                  "utf8_bytes": 1300,
-                  "ttft_ms": 19.74,
-                  "decode_tps": 346.04,
-                  "wall_tps": 338.34,
-                  "bytes_per_s": 1764.2,
-                  "wall_ms": 756.64,
+                  "chunks": 249,
+                  "utf8_bytes": 1249,
+                  "ttft_ms": 19.09,
+                  "decode_tps": 343.63,
+                  "wall_tps": 336.33,
+                  "bytes_per_s": 1683.1,
+                  "wall_ms": 761.17,
                   "text_preview": "Okay, the user wants a summary of the core architectural trade-offs between dense Transformer models and sparse MoE models for single-GPU local inference. Let m"
                 }
               ]
             },
             "qa": {
               "n": 2,
-              "ttft_ms_median": 19.34,
-              "decode_tps_median": 345.94,
-              "wall_tps_median": 338.42,
-              "bytes_per_s_median": 1539.8,
+              "ttft_ms_median": 18.94,
+              "decode_tps_median": 343.61,
+              "wall_tps_median": 336.38,
+              "bytes_per_s_median": 1646.7,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 43,
+                  "prompt_tokens": 50,
                   "generated": 256,
                   "chunks": 247,
-                  "utf8_bytes": 1135,
-                  "ttft_ms": 19.08,
-                  "decode_tps": 345.88,
-                  "wall_tps": 338.48,
-                  "bytes_per_s": 1539.5,
-                  "wall_ms": 756.32,
-                  "text_preview": "Okay, so the user is asking about how Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and why it improves long-context needle-in-a-haystac"
+                  "utf8_bytes": 1257,
+                  "ttft_ms": 18.86,
+                  "decode_tps": 343.4,
+                  "wall_tps": 336.21,
+                  "bytes_per_s": 1692.8,
+                  "wall_ms": 761.44,
+                  "text_preview": "Okay, so the user is asking about how Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and improves long-context recall. Let me break this "
                 },
                 {
-                  "prompt_tokens": 43,
+                  "prompt_tokens": 50,
                   "generated": 256,
-                  "chunks": 247,
-                  "utf8_bytes": 1135,
-                  "ttft_ms": 19.61,
-                  "decode_tps": 346.0,
-                  "wall_tps": 338.36,
-                  "bytes_per_s": 1540.0,
-                  "wall_ms": 756.6,
-                  "text_preview": "Okay, so the user is asking about how Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and why it improves long-context needle-in-a-haystac"
+                  "chunks": 249,
+                  "utf8_bytes": 1187,
+                  "ttft_ms": 19.01,
+                  "decode_tps": 343.82,
+                  "wall_tps": 336.55,
+                  "bytes_per_s": 1600.5,
+                  "wall_ms": 760.66,
+                  "text_preview": "Okay, so the user is asking about how Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and improves long-context recall. Hmm, I need to exp"
                 }
               ]
             },
             "math": {
               "n": 2,
-              "ttft_ms_median": 20.48,
-              "decode_tps_median": 345.23,
-              "wall_tps_median": 337.23,
-              "bytes_per_s_median": 955.8,
+              "ttft_ms_median": 21.64,
+              "decode_tps_median": 343.25,
+              "wall_tps_median": 334.84,
+              "bytes_per_s_median": 1222.9,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 92,
+                  "prompt_tokens": 99,
                   "generated": 256,
-                  "chunks": 237,
-                  "utf8_bytes": 706,
-                  "ttft_ms": 20.54,
-                  "decode_tps": 345.41,
-                  "wall_tps": 337.38,
-                  "bytes_per_s": 956.3,
-                  "wall_ms": 758.79,
-                  "text_preview": "Okay, let's try to figure out this problem. So, the user wants me to compute the memory-bandwidth roofline in tokens per second at 80% utilization. Let me break"
+                  "chunks": 238,
+                  "utf8_bytes": 936,
+                  "ttft_ms": 21.59,
+                  "decode_tps": 343.33,
+                  "wall_tps": 334.94,
+                  "bytes_per_s": 1260.2,
+                  "wall_ms": 764.31,
+                  "text_preview": "Okay, let's try to figure out this problem. So, the user is asking about calculating the memory-bandwidth roofline in tokens per second at 80% utilization. Hmm,"
                 },
                 {
-                  "prompt_tokens": 92,
+                  "prompt_tokens": 99,
                   "generated": 256,
                   "chunks": 237,
-                  "utf8_bytes": 706,
-                  "ttft_ms": 20.42,
-                  "decode_tps": 345.04,
-                  "wall_tps": 337.08,
-                  "bytes_per_s": 955.3,
-                  "wall_ms": 759.46,
-                  "text_preview": "Okay, let's try to figure out this problem. So, the user wants me to compute the memory-bandwidth roofline in tokens per second at 80% utilization. Let me break"
+                  "utf8_bytes": 881,
+                  "ttft_ms": 21.69,
+                  "decode_tps": 343.16,
+                  "wall_tps": 334.73,
+                  "bytes_per_s": 1185.6,
+                  "wall_ms": 764.79,
+                  "text_preview": "Okay, let's try to figure out this problem. So, the user is asking about calculating the memory-bandwidth roofline in tokens per second at 80% utilization. Hmm,"
                 }
               ]
             },
             "coding_refactor": {
               "n": 2,
-              "ttft_ms_median": 21.36,
-              "decode_tps_median": 345.38,
-              "wall_tps_median": 336.99,
-              "bytes_per_s_median": 1564.4,
+              "ttft_ms_median": 21.25,
+              "decode_tps_median": 343.46,
+              "wall_tps_median": 335.21,
+              "bytes_per_s_median": 1513.2,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 78,
+                  "prompt_tokens": 86,
                   "generated": 256,
-                  "chunks": 251,
-                  "utf8_bytes": 1155,
-                  "ttft_ms": 21.5,
-                  "decode_tps": 345.25,
-                  "wall_tps": 336.8,
-                  "bytes_per_s": 1563.8,
-                  "wall_ms": 760.09,
-                  "text_preview": "Okay, I need to write a Rust function that merges overlapping or adjacent intervals. The function is called merge_intervals, and it takes a vector of tuples (i6"
+                  "chunks": 254,
+                  "utf8_bytes": 1103,
+                  "ttft_ms": 21.1,
+                  "decode_tps": 343.37,
+                  "wall_tps": 335.19,
+                  "bytes_per_s": 1485.2,
+                  "wall_ms": 763.74,
+                  "text_preview": "Okay, I need to write a Rust function that merges overlapping or adjacent intervals. The function is called `merge_intervals`, and it takes a vector of tuples ("
                 },
                 {
-                  "prompt_tokens": 78,
+                  "prompt_tokens": 86,
                   "generated": 256,
-                  "chunks": 251,
-                  "utf8_bytes": 1155,
-                  "ttft_ms": 21.21,
-                  "decode_tps": 345.51,
-                  "wall_tps": 337.18,
-                  "bytes_per_s": 1565.0,
-                  "wall_ms": 759.24,
+                  "chunks": 254,
+                  "utf8_bytes": 1144,
+                  "ttft_ms": 21.4,
+                  "decode_tps": 343.55,
+                  "wall_tps": 335.23,
+                  "bytes_per_s": 1541.2,
+                  "wall_ms": 763.66,
                   "text_preview": "Okay, I need to write a Rust function that merges overlapping or adjacent intervals. The function is called merge_intervals, and it takes a vector of tuples (i6"
                 }
               ]
             }
           },
           "telemetry": {
-            "baseline_vram_mib": 4901,
-            "peak_vram_mib": 11080,
-            "delta_vram_mib": 6179,
-            "peak_rss_mib": 374.2,
-            "peak_temp_c": 67,
-            "peak_power_w": 583.8,
-            "median_sm_clock_mhz": 2808
+            "baseline_vram_mib": 1883,
+            "peak_vram_mib": 6654,
+            "delta_vram_mib": 4771,
+            "peak_rss_mib": 443.7,
+            "peak_temp_c": 68,
+            "peak_power_w": 578.3,
+            "median_sm_clock_mhz": 2842
           }
         },
         "speculative_eagle3_suffix": {
-          "mean_decode_tps": 392.27,
-          "median_decode_tps": 374.13,
+          "mean_decode_tps": 432.2,
+          "median_decode_tps": 422.13,
           "categories": {
             "mt_bench": {
               "n": 2,
-              "ttft_ms_median": 21.25,
-              "decode_tps_median": 369.96,
-              "wall_tps_median": 360.31,
-              "bytes_per_s_median": 1880.2,
+              "ttft_ms_median": 31.3,
+              "decode_tps_median": 403.02,
+              "wall_tps_median": 385.53,
+              "bytes_per_s_median": 2132.8,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 35,
+                  "prompt_tokens": 43,
                   "generated": 256,
                   "chunks": 254,
-                  "utf8_bytes": 1296,
-                  "ttft_ms": 21.16,
-                  "decode_tps": 370.19,
-                  "wall_tps": 360.57,
-                  "bytes_per_s": 1881.4,
-                  "wall_ms": 709.99,
-                  "text_preview": "Okay, so I need to compare Rust's ownership model with C++ RAII and garbage collection in Java. The user wants three concrete systems programming scenarios wher"
+                  "utf8_bytes": 1344,
+                  "ttft_ms": 30.74,
+                  "decode_tps": 402.65,
+                  "wall_tps": 385.52,
+                  "bytes_per_s": 2122.2,
+                  "wall_ms": 664.04,
+                  "text_preview": "Okay, the user wants me to compare Rust's ownership model with C++ RAII and Java's garbage collection. They want three concrete scenarios where each shines. Let"
                 },
                 {
-                  "prompt_tokens": 35,
+                  "prompt_tokens": 43,
                   "generated": 256,
                   "chunks": 254,
-                  "utf8_bytes": 1296,
-                  "ttft_ms": 21.34,
-                  "decode_tps": 369.73,
-                  "wall_tps": 360.04,
-                  "bytes_per_s": 1879.1,
-                  "wall_ms": 711.03,
-                  "text_preview": "Okay, so I need to compare Rust's ownership model with C++ RAII and garbage collection in Java. The user wants three concrete systems programming scenarios wher"
+                  "utf8_bytes": 1355,
+                  "ttft_ms": 31.87,
+                  "decode_tps": 403.39,
+                  "wall_tps": 385.54,
+                  "bytes_per_s": 2143.5,
+                  "wall_ms": 664.01,
+                  "text_preview": "Okay, the user wants me to compare Rust's ownership model with C++ RAII and Java's garbage collection. They want three concrete scenarios where each shines. Let"
                 }
               ]
             },
             "translation": {
               "n": 2,
-              "ttft_ms_median": 21.55,
-              "decode_tps_median": 380.17,
-              "wall_tps_median": 369.78,
-              "bytes_per_s_median": 1735.3,
+              "ttft_ms_median": 31.63,
+              "decode_tps_median": 449.51,
+              "wall_tps_median": 427.44,
+              "bytes_per_s_median": 1958.5,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 49,
+                  "prompt_tokens": 57,
                   "generated": 256,
-                  "chunks": 253,
-                  "utf8_bytes": 1164,
-                  "ttft_ms": 21.58,
-                  "decode_tps": 379.75,
-                  "wall_tps": 369.36,
-                  "bytes_per_s": 1733.4,
-                  "wall_ms": 693.08,
-                  "text_preview": "Okay, I need to translate this technical paragraph into clear, idiomatic Portuguese while preserving all technical terms. Let me start by understanding the orig"
+                  "chunks": 250,
+                  "utf8_bytes": 1111,
+                  "ttft_ms": 31.7,
+                  "decode_tps": 449.06,
+                  "wall_tps": 426.99,
+                  "bytes_per_s": 1956.5,
+                  "wall_ms": 599.55,
+                  "text_preview": "Okay, I need to translate this technical paragraph into clear, idiomatic Portuguese. Let me start by understanding the original text. The key terms are \"GPU inf"
                 },
                 {
-                  "prompt_tokens": 49,
+                  "prompt_tokens": 57,
                   "generated": 256,
-                  "chunks": 253,
-                  "utf8_bytes": 1164,
-                  "ttft_ms": 21.51,
-                  "decode_tps": 380.59,
-                  "wall_tps": 370.2,
-                  "bytes_per_s": 1737.3,
-                  "wall_ms": 691.51,
-                  "text_preview": "Okay, I need to translate this technical paragraph into clear, idiomatic Portuguese while preserving all technical terms. Let me start by understanding the orig"
+                  "chunks": 250,
+                  "utf8_bytes": 1111,
+                  "ttft_ms": 31.57,
+                  "decode_tps": 449.96,
+                  "wall_tps": 427.89,
+                  "bytes_per_s": 1960.4,
+                  "wall_ms": 598.28,
+                  "text_preview": "Okay, I need to translate this technical paragraph into clear, idiomatic Portuguese. Let me start by understanding the original text. The key terms are \"GPU inf"
                 }
               ]
             },
             "summarization": {
               "n": 2,
-              "ttft_ms_median": 21.33,
-              "decode_tps_median": 351.74,
-              "wall_tps_median": 343.02,
-              "bytes_per_s_median": 1793.2,
+              "ttft_ms_median": 31.2,
+              "decode_tps_median": 380.47,
+              "wall_tps_median": 364.97,
+              "bytes_per_s_median": 1920.0,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 44,
+                  "prompt_tokens": 52,
                   "generated": 256,
                   "chunks": 250,
-                  "utf8_bytes": 1300,
-                  "ttft_ms": 21.46,
-                  "decode_tps": 351.96,
-                  "wall_tps": 343.17,
-                  "bytes_per_s": 1794.3,
-                  "wall_ms": 745.98,
+                  "utf8_bytes": 1326,
+                  "ttft_ms": 31.22,
+                  "decode_tps": 374.06,
+                  "wall_tps": 359.08,
+                  "bytes_per_s": 1945.1,
+                  "wall_ms": 712.93,
                   "text_preview": "Okay, the user wants a summary of the core architectural trade-offs between dense Transformer models and sparse MoE models for single-GPU local inference. Let m"
                 },
                 {
-                  "prompt_tokens": 44,
+                  "prompt_tokens": 52,
                   "generated": 256,
-                  "chunks": 250,
-                  "utf8_bytes": 1300,
-                  "ttft_ms": 21.2,
-                  "decode_tps": 351.52,
-                  "wall_tps": 342.87,
-                  "bytes_per_s": 1792.0,
-                  "wall_ms": 746.63,
+                  "chunks": 249,
+                  "utf8_bytes": 1249,
+                  "ttft_ms": 31.17,
+                  "decode_tps": 386.88,
+                  "wall_tps": 370.86,
+                  "bytes_per_s": 1895.0,
+                  "wall_ms": 690.29,
                   "text_preview": "Okay, the user wants a summary of the core architectural trade-offs between dense Transformer models and sparse MoE models for single-GPU local inference. Let m"
                 }
               ]
             },
             "qa": {
               "n": 2,
-              "ttft_ms_median": 21.23,
-              "decode_tps_median": 367.0,
-              "wall_tps_median": 357.51,
-              "bytes_per_s_median": 1633.5,
+              "ttft_ms_median": 30.91,
+              "decode_tps_median": 412.15,
+              "wall_tps_median": 394.03,
+              "bytes_per_s_median": 1963.6,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 43,
+                  "prompt_tokens": 50,
                   "generated": 256,
                   "chunks": 247,
-                  "utf8_bytes": 1135,
-                  "ttft_ms": 21.23,
-                  "decode_tps": 366.91,
-                  "wall_tps": 357.43,
-                  "bytes_per_s": 1633.1,
-                  "wall_ms": 716.23,
-                  "text_preview": "Okay, so the user is asking about how Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and why it improves long-context needle-in-a-haystac"
+                  "utf8_bytes": 1257,
+                  "ttft_ms": 31.1,
+                  "decode_tps": 429.9,
+                  "wall_tps": 410.08,
+                  "bytes_per_s": 2119.1,
+                  "wall_ms": 624.27,
+                  "text_preview": "Okay, so the user is asking about how Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and improves long-context recall. Let me break this "
                 },
                 {
-                  "prompt_tokens": 43,
+                  "prompt_tokens": 50,
                   "generated": 256,
-                  "chunks": 247,
-                  "utf8_bytes": 1135,
-                  "ttft_ms": 21.24,
-                  "decode_tps": 367.09,
-                  "wall_tps": 357.6,
-                  "bytes_per_s": 1633.9,
-                  "wall_ms": 715.89,
-                  "text_preview": "Okay, so the user is asking about how Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and why it improves long-context needle-in-a-haystac"
+                  "chunks": 249,
+                  "utf8_bytes": 1169,
+                  "ttft_ms": 30.73,
+                  "decode_tps": 394.4,
+                  "wall_tps": 377.98,
+                  "bytes_per_s": 1808.1,
+                  "wall_ms": 677.28,
+                  "text_preview": "Okay, so the user is asking about how Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and improves long-context recall. Hmm, I need to exp"
                 }
               ]
             },
             "math": {
               "n": 2,
-              "ttft_ms_median": 23.09,
-              "decode_tps_median": 506.48,
-              "wall_tps_median": 486.16,
-              "bytes_per_s_median": 1402.2,
+              "ttft_ms_median": 44.3,
+              "decode_tps_median": 515.94,
+              "wall_tps_median": 475.35,
+              "bytes_per_s_median": 1837.2,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 92,
+                  "prompt_tokens": 99,
                   "generated": 256,
-                  "chunks": 237,
-                  "utf8_bytes": 706,
-                  "ttft_ms": 23.14,
-                  "decode_tps": 506.6,
-                  "wall_tps": 486.23,
-                  "bytes_per_s": 1402.6,
-                  "wall_ms": 526.5,
-                  "text_preview": "Okay, let's try to figure out this problem. So, the user wants me to compute the memory-bandwidth roofline in tokens per second at 80% utilization. Let me break"
+                  "chunks": 238,
+                  "utf8_bytes": 936,
+                  "ttft_ms": 44.26,
+                  "decode_tps": 525.35,
+                  "wall_tps": 483.34,
+                  "bytes_per_s": 1928.3,
+                  "wall_ms": 529.65,
+                  "text_preview": "Okay, let's try to figure out this problem. So, the user is asking about calculating the memory-bandwidth roofline in tokens per second at 80% utilization. Hmm,"
                 },
                 {
-                  "prompt_tokens": 92,
+                  "prompt_tokens": 99,
                   "generated": 256,
                   "chunks": 237,
-                  "utf8_bytes": 706,
-                  "ttft_ms": 23.05,
-                  "decode_tps": 506.35,
-                  "wall_tps": 486.09,
-                  "bytes_per_s": 1401.9,
-                  "wall_ms": 526.65,
-                  "text_preview": "Okay, let's try to figure out this problem. So, the user wants me to compute the memory-bandwidth roofline in tokens per second at 80% utilization. Let me break"
+                  "utf8_bytes": 879,
+                  "ttft_ms": 44.35,
+                  "decode_tps": 506.53,
+                  "wall_tps": 467.35,
+                  "bytes_per_s": 1746.0,
+                  "wall_ms": 547.77,
+                  "text_preview": "Okay, let's try to figure out this problem. So, the user is asking about computing the memory-bandwidth roofline in tokens per second at 80% utilization. Hmm, I"
                 }
               ]
             },
             "coding_refactor": {
               "n": 2,
-              "ttft_ms_median": 22.79,
-              "decode_tps_median": 378.3,
-              "wall_tps_median": 367.37,
-              "bytes_per_s_median": 1720.9,
+              "ttft_ms_median": 40.7,
+              "decode_tps_median": 432.12,
+              "wall_tps_median": 405.81,
+              "bytes_per_s_median": 1873.5,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 78,
+                  "prompt_tokens": 86,
                   "generated": 256,
-                  "chunks": 253,
-                  "utf8_bytes": 1160,
-                  "ttft_ms": 22.8,
-                  "decode_tps": 378.19,
-                  "wall_tps": 367.26,
-                  "bytes_per_s": 1720.4,
-                  "wall_ms": 697.05,
-                  "text_preview": "Okay, I need to write a Rust function that merges overlapping or adjacent intervals. The function is called merge_intervals, and it takes a vector of tuples (i6"
+                  "chunks": 254,
+                  "utf8_bytes": 1065,
+                  "ttft_ms": 40.74,
+                  "decode_tps": 420.57,
+                  "wall_tps": 395.64,
+                  "bytes_per_s": 1756.5,
+                  "wall_ms": 647.05,
+                  "text_preview": "Okay, I need to write a Rust function that merges overlapping or adjacent intervals. The function is called `merge_intervals`, and it takes a vector of tuples ("
                 },
                 {
-                  "prompt_tokens": 78,
+                  "prompt_tokens": 86,
                   "generated": 256,
-                  "chunks": 253,
-                  "utf8_bytes": 1160,
-                  "ttft_ms": 22.78,
-                  "decode_tps": 378.41,
-                  "wall_tps": 367.47,
-                  "bytes_per_s": 1721.4,
-                  "wall_ms": 696.66,
+                  "chunks": 254,
+                  "utf8_bytes": 1144,
+                  "ttft_ms": 40.66,
+                  "decode_tps": 443.68,
+                  "wall_tps": 415.99,
+                  "bytes_per_s": 1990.5,
+                  "wall_ms": 615.4,
                   "text_preview": "Okay, I need to write a Rust function that merges overlapping or adjacent intervals. The function is called merge_intervals, and it takes a vector of tuples (i6"
                 }
               ]
             }
           },
           "telemetry": {
-            "baseline_vram_mib": 4901,
-            "peak_vram_mib": 11538,
-            "delta_vram_mib": 6637,
-            "peak_rss_mib": 375.0,
-            "peak_temp_c": 69,
-            "peak_power_w": 578.3,
-            "median_sm_clock_mhz": 2805
+            "baseline_vram_mib": 1851,
+            "peak_vram_mib": 7432,
+            "delta_vram_mib": 5581,
+            "peak_rss_mib": 442.4,
+            "peak_temp_c": 68,
+            "peak_power_w": 578.4,
+            "median_sm_clock_mhz": 2790
           }
+        },
+        "llamacpp_pure_decode": {
+          "mean_decode_tps": 203.33,
+          "median_decode_tps": 203.57,
+          "categories": {
+            "mt_bench": {
+              "n": 2,
+              "ttft_ms_median": 13.75,
+              "decode_tps_median": 204.06,
+              "wall_tps_median": 202.62,
+              "bytes_per_s_median": 1045.1,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 43,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1336,
+                  "ttft_ms": 16.31,
+                  "decode_tps": 204.28,
+                  "wall_tps": 202.44,
+                  "bytes_per_s": 1070.3,
+                  "wall_ms": 1264.56,
+                  "text_preview": "<think>\nOkay, so I need to compare Rust's ownership model with C++ RAII and Java's garbage collection. The user wants three concrete systems-programming scenari"
+                },
+                {
+                  "prompt_tokens": 43,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1276,
+                  "ttft_ms": 11.19,
+                  "decode_tps": 203.83,
+                  "wall_tps": 202.81,
+                  "bytes_per_s": 1019.9,
+                  "wall_ms": 1262.26,
+                  "text_preview": "<think>\nOkay, so I need to compare Rust's ownership model with C++ RAII and Java's garbage collection. The user wants three concrete systems-programming scenari"
+                }
+              ]
+            },
+            "translation": {
+              "n": 2,
+              "ttft_ms_median": 12.76,
+              "decode_tps_median": 204.13,
+              "wall_tps_median": 202.86,
+              "bytes_per_s_median": 973.0,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 57,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1209,
+                  "ttft_ms": 12.68,
+                  "decode_tps": 204.3,
+                  "wall_tps": 203.04,
+                  "bytes_per_s": 968.6,
+                  "wall_ms": 1260.86,
+                  "text_preview": "<think>\nOkay, the user wants me to translate a technical paragraph from English to Portuguese, making sure to keep all the technical terms intact. Let me start "
+                },
+                {
+                  "prompt_tokens": 57,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1222,
+                  "ttft_ms": 12.84,
+                  "decode_tps": 203.96,
+                  "wall_tps": 202.68,
+                  "bytes_per_s": 977.4,
+                  "wall_ms": 1263.05,
+                  "text_preview": "<think>\nOkay, the user wants me to translate a technical paragraph from English to Portuguese, making sure to keep all the technical terms intact. Let me start "
+                }
+              ]
+            },
+            "summarization": {
+              "n": 2,
+              "ttft_ms_median": 12.38,
+              "decode_tps_median": 203.87,
+              "wall_tps_median": 202.66,
+              "bytes_per_s_median": 1060.1,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 52,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1337,
+                  "ttft_ms": 12.17,
+                  "decode_tps": 203.99,
+                  "wall_tps": 202.81,
+                  "bytes_per_s": 1069.5,
+                  "wall_ms": 1262.24,
+                  "text_preview": "<think>\nOkay, the user wants a summary of the core architectural trade-offs between dense Transformer models and sparse MoE models for single-GPU local inferenc"
+                },
+                {
+                  "prompt_tokens": 52,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1315,
+                  "ttft_ms": 12.6,
+                  "decode_tps": 203.74,
+                  "wall_tps": 202.5,
+                  "bytes_per_s": 1050.7,
+                  "wall_ms": 1264.17,
+                  "text_preview": "<think>\nOkay, the user wants a summary of the core architectural trade-offs between dense Transformer models and sparse MoE models for single-GPU local inferenc"
+                }
+              ]
+            },
+            "qa": {
+              "n": 2,
+              "ttft_ms_median": 12.24,
+              "decode_tps_median": 202.52,
+              "wall_tps_median": 201.36,
+              "bytes_per_s_median": 1017.4,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 50,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1274,
+                  "ttft_ms": 11.95,
+                  "decode_tps": 203.28,
+                  "wall_tps": 202.15,
+                  "bytes_per_s": 1015.6,
+                  "wall_ms": 1266.39,
+                  "text_preview": "<think>\nOkay, so I need to explain how the Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and why it improves long-context needle-in-a-ha"
+                },
+                {
+                  "prompt_tokens": 50,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1288,
+                  "ttft_ms": 12.53,
+                  "decode_tps": 201.76,
+                  "wall_tps": 200.57,
+                  "bytes_per_s": 1019.1,
+                  "wall_ms": 1276.38,
+                  "text_preview": "<think>\nOkay, so I need to explain how the Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and why it helps with long-context needle-in-a-"
+                }
+              ]
+            },
+            "math": {
+              "n": 2,
+              "ttft_ms_median": 15.88,
+              "decode_tps_median": 202.1,
+              "wall_tps_median": 200.37,
+              "bytes_per_s_median": 788.6,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 99,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 995,
+                  "ttft_ms": 15.8,
+                  "decode_tps": 202.05,
+                  "wall_tps": 200.33,
+                  "bytes_per_s": 788.4,
+                  "wall_ms": 1277.87,
+                  "text_preview": "<think>\nOkay, let's try to figure out this problem step by step. So, the question is about calculating the memory-bandwidth roofline in tokens per second for a "
+                },
+                {
+                  "prompt_tokens": 99,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 995,
+                  "ttft_ms": 15.95,
+                  "decode_tps": 202.15,
+                  "wall_tps": 200.41,
+                  "bytes_per_s": 788.8,
+                  "wall_ms": 1277.39,
+                  "text_preview": "<think>\nOkay, let's try to figure out this problem step by step. So, the question is about calculating the memory-bandwidth roofline in tokens per second for a "
+                }
+              ]
+            },
+            "coding_refactor": {
+              "n": 2,
+              "ttft_ms_median": 14.92,
+              "decode_tps_median": 203.28,
+              "wall_tps_median": 201.67,
+              "bytes_per_s_median": 896.0,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 86,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1123,
+                  "ttft_ms": 14.77,
+                  "decode_tps": 203.11,
+                  "wall_tps": 201.53,
+                  "bytes_per_s": 894.5,
+                  "wall_ms": 1270.28,
+                  "text_preview": "<think>\nOkay, I need to write a Rust function called merge_intervals that takes a vector of intervals and merges overlapping or adjacent ones. The function shou"
+                },
+                {
+                  "prompt_tokens": 86,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1125,
+                  "ttft_ms": 15.07,
+                  "decode_tps": 203.44,
+                  "wall_tps": 201.81,
+                  "bytes_per_s": 897.5,
+                  "wall_ms": 1268.51,
+                  "text_preview": "<think>\nOkay, I need to write a Rust function called merge_intervals that takes a vector of intervals and merges overlapping or adjacent ones. The function shou"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 1851,
+            "peak_vram_mib": 9616,
+            "delta_vram_mib": 7765,
+            "peak_rss_mib": 6855.0,
+            "peak_temp_c": 67,
+            "peak_power_w": 535.5,
+            "median_sm_clock_mhz": 2857
+          }
+        },
+        "llamacpp_speculative_ngram": {
+          "mean_decode_tps": 206.98,
+          "median_decode_tps": 205.56,
+          "categories": {
+            "mt_bench": {
+              "n": 2,
+              "ttft_ms_median": 13.64,
+              "decode_tps_median": 202.07,
+              "wall_tps_median": 200.69,
+              "bytes_per_s_median": 1035.1,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 43,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1336,
+                  "ttft_ms": 16.3,
+                  "decode_tps": 203.44,
+                  "wall_tps": 201.62,
+                  "bytes_per_s": 1065.9,
+                  "wall_ms": 1269.74,
+                  "text_preview": "<think>\nOkay, so I need to compare Rust's ownership model with C++ RAII and Java's garbage collection. The user wants three concrete systems-programming scenari"
+                },
+                {
+                  "prompt_tokens": 43,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1276,
+                  "ttft_ms": 10.99,
+                  "decode_tps": 200.7,
+                  "wall_tps": 199.75,
+                  "bytes_per_s": 1004.3,
+                  "wall_ms": 1281.57,
+                  "text_preview": "<think>\nOkay, so I need to compare Rust's ownership model with C++ RAII and Java's garbage collection. The user wants three concrete systems-programming scenari"
+                }
+              ]
+            },
+            "translation": {
+              "n": 2,
+              "ttft_ms_median": 12.61,
+              "decode_tps_median": 209.45,
+              "wall_tps_median": 208.12,
+              "bytes_per_s_median": 950.0,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 57,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1104,
+                  "ttft_ms": 12.57,
+                  "decode_tps": 208.67,
+                  "wall_tps": 207.35,
+                  "bytes_per_s": 903.4,
+                  "wall_ms": 1234.62,
+                  "text_preview": "<think>\nOkay, the user wants me to translate a technical paragraph from English to Portuguese, making sure to keep all the technical terms intact. Let me start "
+                },
+                {
+                  "prompt_tokens": 57,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1209,
+                  "ttft_ms": 12.65,
+                  "decode_tps": 210.23,
+                  "wall_tps": 208.88,
+                  "bytes_per_s": 996.7,
+                  "wall_ms": 1225.61,
+                  "text_preview": "<think>\nOkay, the user wants me to translate a technical paragraph from English to Portuguese, making sure to keep all the technical terms intact. Let me start "
+                }
+              ]
+            },
+            "summarization": {
+              "n": 2,
+              "ttft_ms_median": 12.25,
+              "decode_tps_median": 203.22,
+              "wall_tps_median": 202.03,
+              "bytes_per_s_median": 1056.8,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 52,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1337,
+                  "ttft_ms": 12.28,
+                  "decode_tps": 203.63,
+                  "wall_tps": 202.44,
+                  "bytes_per_s": 1067.7,
+                  "wall_ms": 1264.55,
+                  "text_preview": "<think>\nOkay, the user wants a summary of the core architectural trade-offs between dense Transformer models and sparse MoE models for single-GPU local inferenc"
+                },
+                {
+                  "prompt_tokens": 52,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1315,
+                  "ttft_ms": 12.21,
+                  "decode_tps": 202.8,
+                  "wall_tps": 201.63,
+                  "bytes_per_s": 1045.8,
+                  "wall_ms": 1269.63,
+                  "text_preview": "<think>\nOkay, the user wants a summary of the core architectural trade-offs between dense Transformer models and sparse MoE models for single-GPU local inferenc"
+                }
+              ]
+            },
+            "qa": {
+              "n": 2,
+              "ttft_ms_median": 12.23,
+              "decode_tps_median": 216.24,
+              "wall_tps_median": 214.86,
+              "bytes_per_s_median": 1088.8,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 50,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1274,
+                  "ttft_ms": 12.23,
+                  "decode_tps": 216.12,
+                  "wall_tps": 214.74,
+                  "bytes_per_s": 1079.7,
+                  "wall_ms": 1192.13,
+                  "text_preview": "<think>\nOkay, so I need to explain how the Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and why it improves long-context needle-in-a-ha"
+                },
+                {
+                  "prompt_tokens": 50,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1294,
+                  "ttft_ms": 12.22,
+                  "decode_tps": 216.35,
+                  "wall_tps": 214.97,
+                  "bytes_per_s": 1097.9,
+                  "wall_ms": 1190.84,
+                  "text_preview": "<think>\nOkay, so I need to explain how the Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and why it improves long-context needle-in-a-ha"
+                }
+              ]
+            },
+            "math": {
+              "n": 2,
+              "ttft_ms_median": 15.64,
+              "decode_tps_median": 207.89,
+              "wall_tps_median": 206.07,
+              "bytes_per_s_median": 811.1,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 99,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 995,
+                  "ttft_ms": 15.64,
+                  "decode_tps": 208.18,
+                  "wall_tps": 206.36,
+                  "bytes_per_s": 812.3,
+                  "wall_ms": 1240.56,
+                  "text_preview": "<think>\nOkay, let's try to figure out this problem step by step. So, the question is about calculating the memory-bandwidth roofline in tokens per second for a "
+                },
+                {
+                  "prompt_tokens": 99,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 995,
+                  "ttft_ms": 15.64,
+                  "decode_tps": 207.6,
+                  "wall_tps": 205.79,
+                  "bytes_per_s": 810.0,
+                  "wall_ms": 1243.96,
+                  "text_preview": "<think>\nOkay, let's try to figure out this problem step by step. So, the question is about calculating the memory-bandwidth roofline in tokens per second for a "
+                }
+              ]
+            },
+            "coding_refactor": {
+              "n": 2,
+              "ttft_ms_median": 14.95,
+              "decode_tps_median": 203.03,
+              "wall_tps_median": 201.43,
+              "bytes_per_s_median": 895.0,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 86,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1123,
+                  "ttft_ms": 15.03,
+                  "decode_tps": 202.61,
+                  "wall_tps": 201.01,
+                  "bytes_per_s": 892.3,
+                  "wall_ms": 1273.6,
+                  "text_preview": "<think>\nOkay, I need to write a Rust function called merge_intervals that takes a vector of intervals and merges overlapping or adjacent ones. The function shou"
+                },
+                {
+                  "prompt_tokens": 86,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1125,
+                  "ttft_ms": 14.87,
+                  "decode_tps": 203.45,
+                  "wall_tps": 201.85,
+                  "bytes_per_s": 897.6,
+                  "wall_ms": 1268.27,
+                  "text_preview": "<think>\nOkay, I need to write a Rust function called merge_intervals that takes a vector of intervals and merges overlapping or adjacent ones. The function shou"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 1851,
+            "peak_vram_mib": 9616,
+            "delta_vram_mib": 7765,
+            "peak_rss_mib": 6855.0,
+            "peak_temp_c": 67,
+            "peak_power_w": 535.9,
+            "median_sm_clock_mhz": 2857
+          }
+        },
+        "llamacpp_speculative_draft": {
+          "mean_decode_tps": 203.39,
+          "median_decode_tps": 203.7,
+          "categories": {
+            "mt_bench": {
+              "n": 2,
+              "ttft_ms_median": 12.83,
+              "decode_tps_median": 202.46,
+              "wall_tps_median": 201.2,
+              "bytes_per_s_median": 1037.0,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 43,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1336,
+                  "ttft_ms": 14.28,
+                  "decode_tps": 202.98,
+                  "wall_tps": 201.48,
+                  "bytes_per_s": 1063.4,
+                  "wall_ms": 1270.59,
+                  "text_preview": "<think>\nOkay, so I need to compare Rust's ownership model with C++ RAII and Java's garbage collection. The user wants three concrete systems-programming scenari"
+                },
+                {
+                  "prompt_tokens": 43,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1276,
+                  "ttft_ms": 11.38,
+                  "decode_tps": 201.94,
+                  "wall_tps": 200.92,
+                  "bytes_per_s": 1010.5,
+                  "wall_ms": 1274.16,
+                  "text_preview": "<think>\nOkay, so I need to compare Rust's ownership model with C++ RAII and Java's garbage collection. The user wants three concrete systems-programming scenari"
+                }
+              ]
+            },
+            "translation": {
+              "n": 2,
+              "ttft_ms_median": 12.66,
+              "decode_tps_median": 203.79,
+              "wall_tps_median": 202.54,
+              "bytes_per_s_median": 971.4,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 57,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1209,
+                  "ttft_ms": 12.8,
+                  "decode_tps": 203.83,
+                  "wall_tps": 202.56,
+                  "bytes_per_s": 966.4,
+                  "wall_ms": 1263.84,
+                  "text_preview": "<think>\nOkay, the user wants me to translate a technical paragraph from English to Portuguese, making sure to keep all the technical terms intact. Let me start "
+                },
+                {
+                  "prompt_tokens": 57,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1222,
+                  "ttft_ms": 12.51,
+                  "decode_tps": 203.75,
+                  "wall_tps": 202.52,
+                  "bytes_per_s": 976.4,
+                  "wall_ms": 1264.06,
+                  "text_preview": "<think>\nOkay, the user wants me to translate a technical paragraph from English to Portuguese, making sure to keep all the technical terms intact. Let me start "
+                }
+              ]
+            },
+            "summarization": {
+              "n": 2,
+              "ttft_ms_median": 12.38,
+              "decode_tps_median": 203.88,
+              "wall_tps_median": 202.68,
+              "bytes_per_s_median": 1060.2,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 52,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1337,
+                  "ttft_ms": 12.4,
+                  "decode_tps": 203.96,
+                  "wall_tps": 202.75,
+                  "bytes_per_s": 1069.4,
+                  "wall_ms": 1262.67,
+                  "text_preview": "<think>\nOkay, the user wants a summary of the core architectural trade-offs between dense Transformer models and sparse MoE models for single-GPU local inferenc"
+                },
+                {
+                  "prompt_tokens": 52,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1315,
+                  "ttft_ms": 12.35,
+                  "decode_tps": 203.81,
+                  "wall_tps": 202.61,
+                  "bytes_per_s": 1051.0,
+                  "wall_ms": 1263.53,
+                  "text_preview": "<think>\nOkay, the user wants a summary of the core architectural trade-offs between dense Transformer models and sparse MoE models for single-GPU local inferenc"
+                }
+              ]
+            },
+            "qa": {
+              "n": 2,
+              "ttft_ms_median": 12.54,
+              "decode_tps_median": 203.81,
+              "wall_tps_median": 202.57,
+              "bytes_per_s_median": 1023.8,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 50,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1274,
+                  "ttft_ms": 12.3,
+                  "decode_tps": 203.74,
+                  "wall_tps": 202.55,
+                  "bytes_per_s": 1017.9,
+                  "wall_ms": 1263.88,
+                  "text_preview": "<think>\nOkay, so I need to explain how the Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and why it improves long-context needle-in-a-ha"
+                },
+                {
+                  "prompt_tokens": 50,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1288,
+                  "ttft_ms": 12.79,
+                  "decode_tps": 203.88,
+                  "wall_tps": 202.6,
+                  "bytes_per_s": 1029.8,
+                  "wall_ms": 1263.54,
+                  "text_preview": "<think>\nOkay, so I need to explain how the Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and why it helps with long-context needle-in-a-"
+                }
+              ]
+            },
+            "math": {
+              "n": 2,
+              "ttft_ms_median": 16.06,
+              "decode_tps_median": 202.81,
+              "wall_tps_median": 201.04,
+              "bytes_per_s_median": 791.3,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 99,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 995,
+                  "ttft_ms": 16.49,
+                  "decode_tps": 202.18,
+                  "wall_tps": 200.36,
+                  "bytes_per_s": 788.9,
+                  "wall_ms": 1277.73,
+                  "text_preview": "<think>\nOkay, let's try to figure out this problem step by step. So, the question is about calculating the memory-bandwidth roofline in tokens per second for a "
+                },
+                {
+                  "prompt_tokens": 99,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 995,
+                  "ttft_ms": 15.63,
+                  "decode_tps": 203.44,
+                  "wall_tps": 201.72,
+                  "bytes_per_s": 793.8,
+                  "wall_ms": 1269.08,
+                  "text_preview": "<think>\nOkay, let's try to figure out this problem step by step. So, the question is about calculating the memory-bandwidth roofline in tokens per second for a "
+                }
+              ]
+            },
+            "coding_refactor": {
+              "n": 2,
+              "ttft_ms_median": 14.85,
+              "decode_tps_median": 203.61,
+              "wall_tps_median": 202.01,
+              "bytes_per_s_median": 897.5,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 86,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1123,
+                  "ttft_ms": 14.96,
+                  "decode_tps": 203.7,
+                  "wall_tps": 202.09,
+                  "bytes_per_s": 897.1,
+                  "wall_ms": 1266.77,
+                  "text_preview": "<think>\nOkay, I need to write a Rust function called merge_intervals that takes a vector of intervals and merges overlapping or adjacent ones. The function shou"
+                },
+                {
+                  "prompt_tokens": 86,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1125,
+                  "ttft_ms": 14.73,
+                  "decode_tps": 203.52,
+                  "wall_tps": 201.94,
+                  "bytes_per_s": 897.9,
+                  "wall_ms": 1267.68,
+                  "text_preview": "<think>\nOkay, I need to write a Rust function called merge_intervals that takes a vector of intervals and merges overlapping or adjacent ones. The function shou"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 1817,
+            "peak_vram_mib": 9584,
+            "delta_vram_mib": 7767,
+            "peak_rss_mib": 6855.3,
+            "peak_temp_c": 67,
+            "peak_power_w": 535.1,
+            "median_sm_clock_mhz": 2857
+          },
+          "draft_model": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/compat-qwen3/Qwen3-0.6B-Q4_K_M.gguf"
         }
       },
-      "speculative_speedup": 1.134
+      "speculative_speedup": 1.258,
+      "vs_llamacpp_spec_speedup": 2.088
     },
     "qwen3-30b-a3b-plt1": {
       "path": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/compat-qwen3-30b-2507/qwen3-30b-a3b.palito",
+      "competitor_gguf": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/benchmark-qwen3/gguf/Qwen3-30B-A3B-Q4_K_M.gguf",
       "modes": {
         "pure_decode_no_eagle3": {
-          "mean_decode_tps": 433.0,
-          "median_decode_tps": 433.28,
+          "mean_decode_tps": 422.2,
+          "median_decode_tps": 421.64,
           "categories": {
             "mt_bench": {
               "n": 2,
-              "ttft_ms_median": 12.0,
-              "decode_tps_median": 433.31,
-              "wall_tps_median": 426.31,
-              "bytes_per_s_median": 2231.1,
+              "ttft_ms_median": 13.17,
+              "decode_tps_median": 421.96,
+              "wall_tps_median": 414.6,
+              "bytes_per_s_median": 2073.0,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 35,
+                  "prompt_tokens": 43,
                   "generated": 256,
                   "chunks": 255,
-                  "utf8_bytes": 1313,
-                  "ttft_ms": 12.32,
-                  "decode_tps": 433.33,
-                  "wall_tps": 426.1,
-                  "bytes_per_s": 2231.2,
-                  "wall_ms": 600.79,
-                  "text_preview": "Rust\u2019s ownership model, C++ RAII (Resource Acquisition Is Initialization), and Java\u2019s garbage collection represent three distinct approaches to managing resourc"
+                  "utf8_bytes": 1207,
+                  "ttft_ms": 14.46,
+                  "decode_tps": 419.6,
+                  "wall_tps": 411.46,
+                  "bytes_per_s": 1986.1,
+                  "wall_ms": 622.18,
+                  "text_preview": "Certainly! Here's a comparative analysis of **Rust\u2019s ownership model**, **C++ RAII**, and **Java\u2019s garbage collection**\u2014with three concrete systems-programming "
                 },
                 {
-                  "prompt_tokens": 35,
+                  "prompt_tokens": 43,
                   "generated": 256,
-                  "chunks": 255,
-                  "utf8_bytes": 1313,
-                  "ttft_ms": 11.69,
-                  "decode_tps": 433.29,
-                  "wall_tps": 426.52,
-                  "bytes_per_s": 2231.0,
-                  "wall_ms": 600.21,
-                  "text_preview": "Rust\u2019s ownership model, C++ RAII (Resource Acquisition Is Initialization), and Java\u2019s garbage collection represent three distinct approaches to managing resourc"
+                  "chunks": 256,
+                  "utf8_bytes": 1298,
+                  "ttft_ms": 11.88,
+                  "decode_tps": 424.32,
+                  "wall_tps": 417.73,
+                  "bytes_per_s": 2159.9,
+                  "wall_ms": 612.84,
+                  "text_preview": "Certainly! Here's a comparative analysis of Rust\u2019s ownership model, C++ RAII (Resource Acquisition Is Initialization), and Java\u2019s garbage collection (GC), follo"
                 }
               ]
             },
             "translation": {
               "n": 2,
-              "ttft_ms_median": 12.7,
-              "decode_tps_median": 433.53,
-              "wall_tps_median": 398.98,
-              "bytes_per_s_median": 1810.7,
+              "ttft_ms_median": 13.48,
+              "decode_tps_median": 424.8,
+              "wall_tps_median": 389.54,
+              "bytes_per_s_median": 1790.8,
               "generated_median": 52,
               "samples": [
                 {
-                  "prompt_tokens": 49,
+                  "prompt_tokens": 57,
                   "generated": 52,
                   "chunks": 51,
-                  "utf8_bytes": 213,
-                  "ttft_ms": 12.4,
-                  "decode_tps": 433.42,
-                  "wall_tps": 399.78,
-                  "bytes_per_s": 1810.2,
-                  "wall_ms": 130.07,
-                  "text_preview": "Os modernos motores de infer\u00eancia GPU sobrep\u00f5em o planejamento de tokens do lado host com a reprodu\u00e7\u00e3o de grafos CUDA, eliminando a lat\u00eancia de lan\u00e7amento de ke"
+                  "utf8_bytes": 215,
+                  "ttft_ms": 14.83,
+                  "decode_tps": 420.03,
+                  "wall_tps": 381.66,
+                  "bytes_per_s": 1770.7,
+                  "wall_ms": 136.25,
+                  "text_preview": "Os modernos motores de infer\u00eancia GPU sobrep\u00f5em o planejamento de tokens do lado hospedeiro com o replay de grafos CUDA para eliminar a lat\u00eancia de lan\u00e7amento d"
                 },
                 {
-                  "prompt_tokens": 49,
+                  "prompt_tokens": 57,
                   "generated": 52,
                   "chunks": 51,
-                  "utf8_bytes": 213,
-                  "ttft_ms": 12.99,
-                  "decode_tps": 433.64,
-                  "wall_tps": 398.17,
-                  "bytes_per_s": 1811.1,
-                  "wall_ms": 130.6,
-                  "text_preview": "Os modernos motores de infer\u00eancia GPU sobrep\u00f5em o planejamento de tokens do lado host com a reprodu\u00e7\u00e3o de grafos CUDA, eliminando a lat\u00eancia de lan\u00e7amento de ke"
+                  "utf8_bytes": 215,
+                  "ttft_ms": 12.13,
+                  "decode_tps": 429.57,
+                  "wall_tps": 397.41,
+                  "bytes_per_s": 1810.9,
+                  "wall_ms": 130.85,
+                  "text_preview": "Os modernos motores de infer\u00eancia GPU sobrep\u00f5em o planejamento de tokens do lado hospedeiro com o replay de grafos CUDA para eliminar a lat\u00eancia de lan\u00e7amento d"
                 }
               ]
             },
             "summarization": {
               "n": 2,
-              "ttft_ms_median": 12.93,
-              "decode_tps_median": 433.46,
-              "wall_tps_median": 423.52,
-              "bytes_per_s_median": 2358.5,
-              "generated_median": 196,
+              "ttft_ms_median": 14.72,
+              "decode_tps_median": 421.07,
+              "wall_tps_median": 409.84,
+              "bytes_per_s_median": 2300.8,
+              "generated_median": 187,
               "samples": [
                 {
-                  "prompt_tokens": 44,
-                  "generated": 196,
+                  "prompt_tokens": 52,
+                  "generated": 195,
                   "chunks": 194,
-                  "utf8_bytes": 1061,
-                  "ttft_ms": 13.05,
-                  "decode_tps": 433.4,
-                  "wall_tps": 423.35,
-                  "bytes_per_s": 2358.2,
-                  "wall_ms": 462.97,
-                  "text_preview": "- **Compute Efficiency**: Dense Transformers use uniform computation across all tokens, while MoE models dynamically activate only a subset of experts per token"
+                  "utf8_bytes": 1048,
+                  "ttft_ms": 17.45,
+                  "decode_tps": 417.45,
+                  "wall_tps": 404.42,
+                  "bytes_per_s": 2255.1,
+                  "wall_ms": 482.18,
+                  "text_preview": "- **Compute Efficiency**: Dense models use uniform computation across all tokens, while MoE models dynamically activate only a subset of experts per token, redu"
                 },
                 {
-                  "prompt_tokens": 44,
-                  "generated": 196,
-                  "chunks": 194,
-                  "utf8_bytes": 1061,
-                  "ttft_ms": 12.8,
-                  "decode_tps": 433.52,
-                  "wall_tps": 423.69,
-                  "bytes_per_s": 2358.8,
-                  "wall_ms": 462.6,
-                  "text_preview": "- **Compute Efficiency**: Dense Transformers use uniform computation across all tokens, while MoE models dynamically activate only a subset of experts per token"
+                  "prompt_tokens": 52,
+                  "generated": 180,
+                  "chunks": 179,
+                  "utf8_bytes": 989,
+                  "ttft_ms": 11.99,
+                  "decode_tps": 424.7,
+                  "wall_tps": 415.26,
+                  "bytes_per_s": 2346.5,
+                  "wall_ms": 433.46,
+                  "text_preview": "- **Compute Efficiency**: Dense models use uniform computation across all tokens, while MoE models dynamically activate only a subset of experts per token, redu"
                 }
               ]
             },
             "qa": {
               "n": 2,
-              "ttft_ms_median": 12.52,
-              "decode_tps_median": 433.25,
-              "wall_tps_median": 425.9,
-              "bytes_per_s_median": 1964.0,
+              "ttft_ms_median": 13.27,
+              "decode_tps_median": 421.32,
+              "wall_tps_median": 413.9,
+              "bytes_per_s_median": 1894.2,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 43,
+                  "prompt_tokens": 50,
                   "generated": 256,
-                  "chunks": 251,
-                  "utf8_bytes": 1156,
-                  "ttft_ms": 13.29,
-                  "decode_tps": 433.24,
-                  "wall_tps": 425.34,
-                  "bytes_per_s": 1964.0,
-                  "wall_ms": 601.87,
-                  "text_preview": "The **Walsh-Hadamard transform (WHT)** is a mathematical transformation used in signal processing and data compression. In the context of **4-bit quantized key-"
+                  "chunks": 247,
+                  "utf8_bytes": 1173,
+                  "ttft_ms": 14.56,
+                  "decode_tps": 420.54,
+                  "wall_tps": 412.29,
+                  "bytes_per_s": 1934.5,
+                  "wall_ms": 620.92,
+                  "text_preview": "The **Walsh-Hadamard transform (WHT)** is a mathematical transformation used in signal processing and data compression, and when applied to **4-bit quantized ke"
                 },
                 {
-                  "prompt_tokens": 43,
+                  "prompt_tokens": 50,
                   "generated": 256,
-                  "chunks": 251,
-                  "utf8_bytes": 1156,
-                  "ttft_ms": 11.75,
-                  "decode_tps": 433.27,
-                  "wall_tps": 426.46,
-                  "bytes_per_s": 1964.1,
-                  "wall_ms": 600.3,
-                  "text_preview": "The **Walsh-Hadamard transform (WHT)** is a mathematical transformation used in signal processing and data compression. In the context of **4-bit quantized key-"
+                  "chunks": 247,
+                  "utf8_bytes": 1120,
+                  "ttft_ms": 11.98,
+                  "decode_tps": 422.1,
+                  "wall_tps": 415.51,
+                  "bytes_per_s": 1853.9,
+                  "wall_ms": 616.1,
+                  "text_preview": "Certainly! Let's break down **how the Walsh-Hadamard transform (WHT) reduces quantization error in 4-bit key-value (KV) caches**, and why this improves **long-c"
                 }
               ]
             },
             "math": {
               "n": 2,
-              "ttft_ms_median": 13.48,
-              "decode_tps_median": 432.19,
-              "wall_tps_median": 424.19,
-              "bytes_per_s_median": 1661.0,
+              "ttft_ms_median": 14.22,
+              "decode_tps_median": 421.1,
+              "wall_tps_median": 413.04,
+              "bytes_per_s_median": 1659.6,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 92,
+                  "prompt_tokens": 99,
                   "generated": 256,
                   "chunks": 239,
-                  "utf8_bytes": 980,
-                  "ttft_ms": 13.04,
-                  "decode_tps": 432.39,
-                  "wall_tps": 424.7,
-                  "bytes_per_s": 1661.7,
-                  "wall_ms": 602.78,
-                  "text_preview": "We are asked to compute the **memory-bandwidth roofline** (in **tokens per second**) for a large language model (LLM) under specific conditions. Let's break dow"
+                  "utf8_bytes": 994,
+                  "ttft_ms": 14.7,
+                  "decode_tps": 421.46,
+                  "wall_tps": 413.08,
+                  "bytes_per_s": 1642.9,
+                  "wall_ms": 619.74,
+                  "text_preview": "We are asked to compute the **memory-bandwidth roofline** (in **tokens per second**) for a large language model (LLM) under specific conditions, using a GPU wit"
                 },
                 {
-                  "prompt_tokens": 92,
+                  "prompt_tokens": 99,
                   "generated": 256,
                   "chunks": 239,
-                  "utf8_bytes": 980,
-                  "ttft_ms": 13.92,
-                  "decode_tps": 431.99,
-                  "wall_tps": 423.69,
-                  "bytes_per_s": 1660.2,
-                  "wall_ms": 604.22,
-                  "text_preview": "We are asked to compute the **memory-bandwidth roofline** (in **tokens per second**) for a large language model (LLM) under specific conditions. Let's break dow"
+                  "utf8_bytes": 1016,
+                  "ttft_ms": 13.74,
+                  "decode_tps": 420.73,
+                  "wall_tps": 413.01,
+                  "bytes_per_s": 1676.3,
+                  "wall_ms": 619.83,
+                  "text_preview": "Let's solve this step by step, carefully analyzing the problem and computing the **memory-bandwidth roofline** in **tokens per second** at **80% utilization**.\n"
                 }
               ]
             },
             "coding_refactor": {
               "n": 2,
-              "ttft_ms_median": 13.63,
-              "decode_tps_median": 432.29,
-              "wall_tps_median": 424.19,
-              "bytes_per_s_median": 1537.6,
+              "ttft_ms_median": 13.72,
+              "decode_tps_median": 422.96,
+              "wall_tps_median": 415.18,
+              "bytes_per_s_median": 1491.2,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 78,
+                  "prompt_tokens": 86,
                   "generated": 256,
-                  "chunks": 231,
-                  "utf8_bytes": 907,
-                  "ttft_ms": 13.93,
-                  "decode_tps": 432.27,
-                  "wall_tps": 423.96,
-                  "bytes_per_s": 1537.5,
-                  "wall_ms": 603.83,
-                  "text_preview": "```rust\nuse std::cmp::Ordering;\n\n/// Merges overlapping or adjacent closed intervals in O(n log n) time.\n/// \n/// Intervals are represented as (start, end) tupl"
+                  "chunks": 229,
+                  "utf8_bytes": 902,
+                  "ttft_ms": 13.97,
+                  "decode_tps": 423.39,
+                  "wall_tps": 415.42,
+                  "bytes_per_s": 1497.6,
+                  "wall_ms": 616.25,
+                  "text_preview": "```rust\n/// Merges overlapping or adjacent closed intervals in O(n log n) time.\n/// \n/// Intervals are represented as (start, end) tuples, inclusive of both end"
                 },
                 {
-                  "prompt_tokens": 78,
+                  "prompt_tokens": 86,
                   "generated": 256,
-                  "chunks": 231,
-                  "utf8_bytes": 907,
-                  "ttft_ms": 13.34,
-                  "decode_tps": 432.32,
-                  "wall_tps": 424.41,
-                  "bytes_per_s": 1537.7,
-                  "wall_ms": 603.19,
-                  "text_preview": "```rust\nuse std::cmp::Ordering;\n\n/// Merges overlapping or adjacent closed intervals in O(n log n) time.\n/// \n/// Intervals are represented as (start, end) tupl"
+                  "chunks": 229,
+                  "utf8_bytes": 896,
+                  "ttft_ms": 13.47,
+                  "decode_tps": 422.53,
+                  "wall_tps": 414.93,
+                  "bytes_per_s": 1484.7,
+                  "wall_ms": 616.97,
+                  "text_preview": "```rust\n/// Merges overlapping or adjacent closed intervals in O(n log n) time.\n/// \n/// Intervals are represented as (start, end) tuples, inclusive of both end"
                 }
               ]
             }
           },
           "telemetry": {
-            "baseline_vram_mib": 4901,
-            "peak_vram_mib": 18248,
-            "delta_vram_mib": 13347,
-            "peak_rss_mib": 415.0,
-            "peak_temp_c": 60,
-            "peak_power_w": 422.7,
+            "baseline_vram_mib": 1817,
+            "peak_vram_mib": 14428,
+            "delta_vram_mib": 12611,
+            "peak_rss_mib": 490.8,
+            "peak_temp_c": 61,
+            "peak_power_w": 415.1,
             "median_sm_clock_mhz": 2857
           }
         },
         "speculative_eagle3_suffix": {
-          "mean_decode_tps": 432.29,
-          "median_decode_tps": 432.32,
+          "mean_decode_tps": 427.94,
+          "median_decode_tps": 428.42,
           "categories": {
             "mt_bench": {
               "n": 2,
-              "ttft_ms_median": 12.03,
-              "decode_tps_median": 432.56,
-              "wall_tps_median": 425.58,
-              "bytes_per_s_median": 2227.2,
+              "ttft_ms_median": 12.41,
+              "decode_tps_median": 428.46,
+              "wall_tps_median": 421.36,
+              "bytes_per_s_median": 2104.4,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 35,
+                  "prompt_tokens": 43,
                   "generated": 256,
                   "chunks": 255,
-                  "utf8_bytes": 1313,
-                  "ttft_ms": 12.3,
-                  "decode_tps": 432.59,
-                  "wall_tps": 425.41,
-                  "bytes_per_s": 2227.4,
-                  "wall_ms": 601.77,
-                  "text_preview": "Rust\u2019s ownership model, C++ RAII (Resource Acquisition Is Initialization), and Java\u2019s garbage collection represent three distinct approaches to managing resourc"
+                  "utf8_bytes": 1207,
+                  "ttft_ms": 13.11,
+                  "decode_tps": 429.14,
+                  "wall_tps": 421.53,
+                  "bytes_per_s": 2031.3,
+                  "wall_ms": 607.32,
+                  "text_preview": "Certainly! Here's a comparative analysis of **Rust\u2019s ownership model**, **C++ RAII**, and **Java\u2019s garbage collection**\u2014with three concrete systems-programming "
                 },
                 {
-                  "prompt_tokens": 35,
+                  "prompt_tokens": 43,
                   "generated": 256,
-                  "chunks": 255,
-                  "utf8_bytes": 1313,
-                  "ttft_ms": 11.75,
-                  "decode_tps": 432.53,
-                  "wall_tps": 425.74,
-                  "bytes_per_s": 2227.1,
-                  "wall_ms": 601.31,
-                  "text_preview": "Rust\u2019s ownership model, C++ RAII (Resource Acquisition Is Initialization), and Java\u2019s garbage collection represent three distinct approaches to managing resourc"
+                  "chunks": 256,
+                  "utf8_bytes": 1298,
+                  "ttft_ms": 11.71,
+                  "decode_tps": 427.78,
+                  "wall_tps": 421.19,
+                  "bytes_per_s": 2177.5,
+                  "wall_ms": 607.8,
+                  "text_preview": "Certainly! Here's a comparative analysis of Rust\u2019s ownership model, C++ RAII (Resource Acquisition Is Initialization), and Java\u2019s garbage collection (GC), follo"
                 }
               ]
             },
             "translation": {
               "n": 2,
-              "ttft_ms_median": 12.79,
-              "decode_tps_median": 432.9,
-              "wall_tps_median": 398.14,
-              "bytes_per_s_median": 1808.0,
+              "ttft_ms_median": 12.78,
+              "decode_tps_median": 429.03,
+              "wall_tps_median": 395.0,
+              "bytes_per_s_median": 1808.7,
               "generated_median": 52,
               "samples": [
                 {
-                  "prompt_tokens": 49,
+                  "prompt_tokens": 57,
                   "generated": 52,
                   "chunks": 51,
-                  "utf8_bytes": 213,
-                  "ttft_ms": 12.61,
-                  "decode_tps": 432.88,
-                  "wall_tps": 398.69,
-                  "bytes_per_s": 1807.9,
-                  "wall_ms": 130.43,
-                  "text_preview": "Os modernos motores de infer\u00eancia GPU sobrep\u00f5em o planejamento de tokens do lado host com a reprodu\u00e7\u00e3o de grafos CUDA, eliminando a lat\u00eancia de lan\u00e7amento de ke"
+                  "utf8_bytes": 215,
+                  "ttft_ms": 12.46,
+                  "decode_tps": 429.05,
+                  "wall_tps": 395.97,
+                  "bytes_per_s": 1808.8,
+                  "wall_ms": 131.32,
+                  "text_preview": "Os modernos motores de infer\u00eancia GPU sobrep\u00f5em o planejamento de tokens do lado hospedeiro com o replay de grafos CUDA para eliminar a lat\u00eancia de lan\u00e7amento d"
                 },
                 {
-                  "prompt_tokens": 49,
+                  "prompt_tokens": 57,
                   "generated": 52,
                   "chunks": 51,
-                  "utf8_bytes": 213,
-                  "ttft_ms": 12.98,
-                  "decode_tps": 432.93,
-                  "wall_tps": 397.6,
-                  "bytes_per_s": 1808.1,
-                  "wall_ms": 130.79,
-                  "text_preview": "Os modernos motores de infer\u00eancia GPU sobrep\u00f5em o planejamento de tokens do lado host com a reprodu\u00e7\u00e3o de grafos CUDA, eliminando a lat\u00eancia de lan\u00e7amento de ke"
+                  "utf8_bytes": 215,
+                  "ttft_ms": 13.1,
+                  "decode_tps": 429.02,
+                  "wall_tps": 394.02,
+                  "bytes_per_s": 1808.6,
+                  "wall_ms": 131.97,
+                  "text_preview": "Os modernos motores de infer\u00eancia GPU sobrep\u00f5em o planejamento de tokens do lado hospedeiro com o replay de grafos CUDA para eliminar a lat\u00eancia de lan\u00e7amento d"
                 }
               ]
             },
             "summarization": {
               "n": 2,
-              "ttft_ms_median": 12.64,
-              "decode_tps_median": 432.4,
-              "wall_tps_median": 422.76,
-              "bytes_per_s_median": 2352.7,
-              "generated_median": 196,
+              "ttft_ms_median": 13.06,
+              "decode_tps_median": 428.5,
+              "wall_tps_median": 418.24,
+              "bytes_per_s_median": 2341.1,
+              "generated_median": 187,
               "samples": [
                 {
-                  "prompt_tokens": 44,
-                  "generated": 196,
+                  "prompt_tokens": 52,
+                  "generated": 195,
                   "chunks": 194,
-                  "utf8_bytes": 1061,
-                  "ttft_ms": 12.91,
-                  "decode_tps": 432.22,
-                  "wall_tps": 422.34,
-                  "bytes_per_s": 2351.7,
-                  "wall_ms": 464.08,
-                  "text_preview": "- **Compute Efficiency**: Dense Transformers use uniform computation across all tokens, while MoE models dynamically activate only a subset of experts per token"
+                  "utf8_bytes": 1048,
+                  "ttft_ms": 12.96,
+                  "decode_tps": 429.4,
+                  "wall_tps": 419.58,
+                  "bytes_per_s": 2319.6,
+                  "wall_ms": 464.75,
+                  "text_preview": "- **Compute Efficiency**: Dense models use uniform computation across all tokens, while MoE models dynamically activate only a subset of experts per token, redu"
                 },
                 {
-                  "prompt_tokens": 44,
-                  "generated": 196,
-                  "chunks": 194,
-                  "utf8_bytes": 1061,
-                  "ttft_ms": 12.38,
-                  "decode_tps": 432.59,
-                  "wall_tps": 423.18,
-                  "bytes_per_s": 2353.7,
-                  "wall_ms": 463.16,
-                  "text_preview": "- **Compute Efficiency**: Dense Transformers use uniform computation across all tokens, while MoE models dynamically activate only a subset of experts per token"
+                  "prompt_tokens": 52,
+                  "generated": 180,
+                  "chunks": 179,
+                  "utf8_bytes": 989,
+                  "ttft_ms": 13.16,
+                  "decode_tps": 427.61,
+                  "wall_tps": 416.9,
+                  "bytes_per_s": 2362.6,
+                  "wall_ms": 431.76,
+                  "text_preview": "- **Compute Efficiency**: Dense models use uniform computation across all tokens, while MoE models dynamically activate only a subset of experts per token, redu"
                 }
               ]
             },
             "qa": {
               "n": 2,
-              "ttft_ms_median": 12.72,
-              "decode_tps_median": 432.25,
-              "wall_tps_median": 424.78,
-              "bytes_per_s_median": 1959.5,
+              "ttft_ms_median": 13.39,
+              "decode_tps_median": 428.38,
+              "wall_tps_median": 420.59,
+              "bytes_per_s_median": 1926.0,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 43,
+                  "prompt_tokens": 50,
                   "generated": 256,
-                  "chunks": 251,
-                  "utf8_bytes": 1156,
-                  "ttft_ms": 12.92,
-                  "decode_tps": 432.22,
-                  "wall_tps": 424.61,
-                  "bytes_per_s": 1959.4,
-                  "wall_ms": 602.9,
-                  "text_preview": "The **Walsh-Hadamard transform (WHT)** is a mathematical transformation used in signal processing and data compression. In the context of **4-bit quantized key-"
+                  "chunks": 247,
+                  "utf8_bytes": 1173,
+                  "ttft_ms": 12.93,
+                  "decode_tps": 428.15,
+                  "wall_tps": 420.69,
+                  "bytes_per_s": 1969.5,
+                  "wall_ms": 608.52,
+                  "text_preview": "The **Walsh-Hadamard transform (WHT)** is a mathematical transformation used in signal processing and data compression, and when applied to **4-bit quantized ke"
                 },
                 {
-                  "prompt_tokens": 43,
+                  "prompt_tokens": 50,
                   "generated": 256,
-                  "chunks": 251,
-                  "utf8_bytes": 1156,
-                  "ttft_ms": 12.52,
-                  "decode_tps": 432.27,
-                  "wall_tps": 424.95,
-                  "bytes_per_s": 1959.6,
-                  "wall_ms": 602.42,
-                  "text_preview": "The **Walsh-Hadamard transform (WHT)** is a mathematical transformation used in signal processing and data compression. In the context of **4-bit quantized key-"
+                  "chunks": 247,
+                  "utf8_bytes": 1120,
+                  "ttft_ms": 13.86,
+                  "decode_tps": 428.6,
+                  "wall_tps": 420.48,
+                  "bytes_per_s": 1882.5,
+                  "wall_ms": 608.83,
+                  "text_preview": "Certainly! Let's break down **how the Walsh-Hadamard transform (WHT) reduces quantization error in 4-bit key-value (KV) caches**, and why this improves **long-c"
                 }
               ]
             },
             "math": {
               "n": 2,
-              "ttft_ms_median": 13.68,
-              "decode_tps_median": 431.77,
-              "wall_tps_median": 423.66,
-              "bytes_per_s_median": 1659.4,
+              "ttft_ms_median": 14.04,
+              "decode_tps_median": 426.66,
+              "wall_tps_median": 418.5,
+              "bytes_per_s_median": 1681.6,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 92,
+                  "prompt_tokens": 99,
                   "generated": 256,
                   "chunks": 239,
-                  "utf8_bytes": 980,
-                  "ttft_ms": 13.79,
-                  "decode_tps": 431.81,
-                  "wall_tps": 423.61,
-                  "bytes_per_s": 1659.5,
-                  "wall_ms": 604.32,
-                  "text_preview": "We are asked to compute the **memory-bandwidth roofline** (in **tokens per second**) for a large language model (LLM) under specific conditions. Let's break dow"
+                  "utf8_bytes": 994,
+                  "ttft_ms": 14.07,
+                  "decode_tps": 426.28,
+                  "wall_tps": 418.12,
+                  "bytes_per_s": 1661.7,
+                  "wall_ms": 612.26,
+                  "text_preview": "We are asked to compute the **memory-bandwidth roofline** (in **tokens per second**) for a large language model (LLM) under specific conditions, using a GPU wit"
                 },
                 {
-                  "prompt_tokens": 92,
+                  "prompt_tokens": 99,
                   "generated": 256,
                   "chunks": 239,
-                  "utf8_bytes": 980,
-                  "ttft_ms": 13.56,
-                  "decode_tps": 431.74,
-                  "wall_tps": 423.71,
-                  "bytes_per_s": 1659.3,
-                  "wall_ms": 604.19,
-                  "text_preview": "We are asked to compute the **memory-bandwidth roofline** (in **tokens per second**) for a large language model (LLM) under specific conditions. Let's break dow"
+                  "utf8_bytes": 1016,
+                  "ttft_ms": 14.01,
+                  "decode_tps": 427.04,
+                  "wall_tps": 418.89,
+                  "bytes_per_s": 1701.5,
+                  "wall_ms": 611.14,
+                  "text_preview": "Let's solve this step by step, carefully analyzing the problem and computing the **memory-bandwidth roofline** in **tokens per second** at **80% utilization**.\n"
                 }
               ]
             },
             "coding_refactor": {
               "n": 2,
-              "ttft_ms_median": 13.44,
-              "decode_tps_median": 431.84,
-              "wall_tps_median": 423.88,
-              "bytes_per_s_median": 1536.0,
+              "ttft_ms_median": 14.25,
+              "decode_tps_median": 426.6,
+              "wall_tps_median": 418.31,
+              "bytes_per_s_median": 1504.0,
               "generated_median": 256,
               "samples": [
                 {
-                  "prompt_tokens": 78,
+                  "prompt_tokens": 86,
                   "generated": 256,
-                  "chunks": 231,
-                  "utf8_bytes": 907,
-                  "ttft_ms": 13.96,
-                  "decode_tps": 431.93,
-                  "wall_tps": 423.61,
-                  "bytes_per_s": 1536.3,
-                  "wall_ms": 604.33,
-                  "text_preview": "```rust\nuse std::cmp::Ordering;\n\n/// Merges overlapping or adjacent closed intervals in O(n log n) time.\n/// \n/// Intervals are represented as (start, end) tupl"
+                  "chunks": 229,
+                  "utf8_bytes": 902,
+                  "ttft_ms": 14.16,
+                  "decode_tps": 426.66,
+                  "wall_tps": 418.42,
+                  "bytes_per_s": 1509.2,
+                  "wall_ms": 611.83,
+                  "text_preview": "```rust\n/// Merges overlapping or adjacent closed intervals in O(n log n) time.\n/// \n/// Intervals are represented as (start, end) tuples, inclusive of both end"
                 },
                 {
-                  "prompt_tokens": 78,
+                  "prompt_tokens": 86,
                   "generated": 256,
-                  "chunks": 231,
-                  "utf8_bytes": 907,
-                  "ttft_ms": 12.92,
-                  "decode_tps": 431.75,
-                  "wall_tps": 424.16,
-                  "bytes_per_s": 1535.7,
-                  "wall_ms": 603.54,
-                  "text_preview": "```rust\nuse std::cmp::Ordering;\n\n/// Merges overlapping or adjacent closed intervals in O(n log n) time.\n/// \n/// Intervals are represented as (start, end) tupl"
+                  "chunks": 229,
+                  "utf8_bytes": 896,
+                  "ttft_ms": 14.33,
+                  "decode_tps": 426.54,
+                  "wall_tps": 418.19,
+                  "bytes_per_s": 1498.7,
+                  "wall_ms": 612.16,
+                  "text_preview": "```rust\n/// Merges overlapping or adjacent closed intervals in O(n log n) time.\n/// \n/// Intervals are represented as (start, end) tuples, inclusive of both end"
                 }
               ]
             }
           },
           "telemetry": {
-            "baseline_vram_mib": 4901,
-            "peak_vram_mib": 18472,
-            "delta_vram_mib": 13571,
-            "peak_rss_mib": 414.3,
+            "baseline_vram_mib": 1825,
+            "peak_vram_mib": 14820,
+            "delta_vram_mib": 12995,
+            "peak_rss_mib": 489.8,
             "peak_temp_c": 60,
-            "peak_power_w": 419.3,
+            "peak_power_w": 423.5,
             "median_sm_clock_mhz": 2857
           }
+        },
+        "llamacpp_pure_decode": {
+          "mean_decode_tps": 354.86,
+          "median_decode_tps": 354.9,
+          "categories": {
+            "mt_bench": {
+              "n": 2,
+              "ttft_ms_median": 2112.55,
+              "decode_tps_median": 354.0,
+              "wall_tps_median": 200.58,
+              "bytes_per_s_median": 1806.0,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 43,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1331,
+                  "ttft_ms": 4210.31,
+                  "decode_tps": 352.94,
+                  "wall_tps": 51.9,
+                  "bytes_per_s": 1842.2,
+                  "wall_ms": 4932.81,
+                  "text_preview": "<think>\nOkay, I need to compare Rust's ownership model with C++ RAII and Java's garbage collection. The user wants three concrete systems-programming scenarios "
+                },
+                {
+                  "prompt_tokens": 43,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1271,
+                  "ttft_ms": 14.78,
+                  "decode_tps": 355.06,
+                  "wall_tps": 349.27,
+                  "bytes_per_s": 1769.7,
+                  "wall_ms": 732.96,
+                  "text_preview": "<think>\nOkay, I need to compare Rust's ownership model with C++'s RAII and Java's garbage collection. The user wants three concrete systems-programming scenario"
+                }
+              ]
+            },
+            "translation": {
+              "n": 2,
+              "ttft_ms_median": 18.45,
+              "decode_tps_median": 354.89,
+              "wall_tps_median": 347.37,
+              "bytes_per_s_median": 1585.2,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 57,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1095,
+                  "ttft_ms": 20.44,
+                  "decode_tps": 354.82,
+                  "wall_tps": 346.36,
+                  "bytes_per_s": 1523.6,
+                  "wall_ms": 739.12,
+                  "text_preview": "<think>\nOkay, I need to translate this technical paragraph into Portuguese. Let me start by understanding the original sentence. The key terms here are \"Modern "
+                },
+                {
+                  "prompt_tokens": 57,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1183,
+                  "ttft_ms": 16.45,
+                  "decode_tps": 354.96,
+                  "wall_tps": 348.38,
+                  "bytes_per_s": 1646.8,
+                  "wall_ms": 734.84,
+                  "text_preview": "<think>\nOkay, I need to translate this technical paragraph from English to Portuguese. Let me start by reading the original sentence carefully to understand the"
+                }
+              ]
+            },
+            "summarization": {
+              "n": 2,
+              "ttft_ms_median": 15.94,
+              "decode_tps_median": 355.88,
+              "wall_tps_median": 349.5,
+              "bytes_per_s_median": 1774.5,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 52,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1279,
+                  "ttft_ms": 16.16,
+                  "decode_tps": 355.46,
+                  "wall_tps": 348.99,
+                  "bytes_per_s": 1782.9,
+                  "wall_ms": 733.54,
+                  "text_preview": "<think>\nOkay, I need to summarize the core architectural trade-offs between dense Transformer models and sparse Mixture-of-Experts (MoE) models for single-GPU l"
+                },
+                {
+                  "prompt_tokens": 52,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1264,
+                  "ttft_ms": 15.72,
+                  "decode_tps": 356.3,
+                  "wall_tps": 350.01,
+                  "bytes_per_s": 1766.1,
+                  "wall_ms": 731.41,
+                  "text_preview": "<think>\nOkay, I need to summarize the core architectural trade-offs between dense Transformer models and sparse Mixture-of-Experts (MoE) models for single-GPU l"
+                }
+              ]
+            },
+            "qa": {
+              "n": 2,
+              "ttft_ms_median": 16.01,
+              "decode_tps_median": 355.46,
+              "wall_tps_median": 349.06,
+              "bytes_per_s_median": 1656.0,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 50,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1196,
+                  "ttft_ms": 16.02,
+                  "decode_tps": 355.69,
+                  "wall_tps": 349.28,
+                  "bytes_per_s": 1668.3,
+                  "wall_ms": 732.94,
+                  "text_preview": "<think>\nOkay, so I need to figure out how the Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and why that helps with long-context needle-"
+                },
+                {
+                  "prompt_tokens": 50,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1180,
+                  "ttft_ms": 16.0,
+                  "decode_tps": 355.22,
+                  "wall_tps": 348.84,
+                  "bytes_per_s": 1643.8,
+                  "wall_ms": 733.86,
+                  "text_preview": "<think>\nOkay, so I need to figure out how the Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and why that helps with long-context needle-"
+                }
+              ]
+            },
+            "math": {
+              "n": 2,
+              "ttft_ms_median": 20.96,
+              "decode_tps_median": 354.0,
+              "wall_tps_median": 345.34,
+              "bytes_per_s_median": 1491.7,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 99,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1047,
+                  "ttft_ms": 21.81,
+                  "decode_tps": 354.28,
+                  "wall_tps": 345.21,
+                  "bytes_per_s": 1454.7,
+                  "wall_ms": 741.57,
+                  "text_preview": "<think>\nOkay, let's try to figure out this problem step by step. So, the question is about calculating the memory-bandwidth roofline in tokens per second for a "
+                },
+                {
+                  "prompt_tokens": 99,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1102,
+                  "ttft_ms": 20.11,
+                  "decode_tps": 353.72,
+                  "wall_tps": 345.47,
+                  "bytes_per_s": 1528.6,
+                  "wall_ms": 741.02,
+                  "text_preview": "<think>\nOkay, let's try to figure out this problem step by step. So, the question is about calculating the memory-bandwidth roofline in tokens per second for a "
+                }
+              ]
+            },
+            "coding_refactor": {
+              "n": 2,
+              "ttft_ms_median": 19.91,
+              "decode_tps_median": 354.92,
+              "wall_tps_median": 346.7,
+              "bytes_per_s_median": 1626.3,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 86,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1176,
+                  "ttft_ms": 19.7,
+                  "decode_tps": 354.23,
+                  "wall_tps": 346.15,
+                  "bytes_per_s": 1633.6,
+                  "wall_ms": 739.57,
+                  "text_preview": "<think>\nOkay, I need to write a Rust function called merge_intervals that takes a vector of intervals and merges overlapping or adjacent ones. The function shou"
+                },
+                {
+                  "prompt_tokens": 86,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1161,
+                  "ttft_ms": 20.11,
+                  "decode_tps": 355.6,
+                  "wall_tps": 347.25,
+                  "bytes_per_s": 1619.0,
+                  "wall_ms": 737.22,
+                  "text_preview": "<think>\nOkay, I need to write a Rust function called merge_intervals that takes a vector of intervals and merges overlapping or adjacent ones. The function shou"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 1825,
+            "peak_vram_mib": 20890,
+            "delta_vram_mib": 19065,
+            "peak_rss_mib": 18114.4,
+            "peak_temp_c": 58,
+            "peak_power_w": 407.4,
+            "median_sm_clock_mhz": 2857
+          }
+        },
+        "llamacpp_speculative_ngram": {
+          "mean_decode_tps": 354.96,
+          "median_decode_tps": 353.53,
+          "categories": {
+            "mt_bench": {
+              "n": 2,
+              "ttft_ms_median": 108.67,
+              "decode_tps_median": 355.24,
+              "wall_tps_median": 313.74,
+              "bytes_per_s_median": 1812.4,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 43,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1331,
+                  "ttft_ms": 202.45,
+                  "decode_tps": 355.47,
+                  "wall_tps": 278.32,
+                  "bytes_per_s": 1855.4,
+                  "wall_ms": 919.81,
+                  "text_preview": "<think>\nOkay, I need to compare Rust's ownership model with C++ RAII and Java's garbage collection. The user wants three concrete systems-programming scenarios "
+                },
+                {
+                  "prompt_tokens": 43,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1271,
+                  "ttft_ms": 14.89,
+                  "decode_tps": 355.0,
+                  "wall_tps": 349.15,
+                  "bytes_per_s": 1769.4,
+                  "wall_ms": 733.2,
+                  "text_preview": "<think>\nOkay, I need to compare Rust's ownership model with C++'s RAII and Java's garbage collection. The user wants three concrete systems-programming scenario"
+                }
+              ]
+            },
+            "translation": {
+              "n": 2,
+              "ttft_ms_median": 17.34,
+              "decode_tps_median": 349.19,
+              "wall_tps_median": 342.41,
+              "bytes_per_s_median": 1562.5,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 57,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1095,
+                  "ttft_ms": 18.33,
+                  "decode_tps": 352.81,
+                  "wall_tps": 345.43,
+                  "bytes_per_s": 1515.0,
+                  "wall_ms": 741.1,
+                  "text_preview": "<think>\nOkay, I need to translate this technical paragraph into Portuguese. Let me start by understanding the original sentence. The key terms here are \"Modern "
+                },
+                {
+                  "prompt_tokens": 57,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1188,
+                  "ttft_ms": 16.35,
+                  "decode_tps": 345.57,
+                  "wall_tps": 339.4,
+                  "bytes_per_s": 1609.9,
+                  "wall_ms": 754.27,
+                  "text_preview": "<think>\nOkay, I need to translate this technical paragraph from English to Portuguese. Let me start by reading the original sentence carefully to understand the"
+                }
+              ]
+            },
+            "summarization": {
+              "n": 2,
+              "ttft_ms_median": 15.71,
+              "decode_tps_median": 374.19,
+              "wall_tps_median": 367.19,
+              "bytes_per_s_median": 1896.8,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 52,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1302,
+                  "ttft_ms": 15.67,
+                  "decode_tps": 377.19,
+                  "wall_tps": 370.09,
+                  "bytes_per_s": 1925.9,
+                  "wall_ms": 691.73,
+                  "text_preview": "<think>\nOkay, I need to summarize the core architectural trade-offs between dense Transformer models and sparse Mixture-of-Experts (MoE) models for single-GPU l"
+                },
+                {
+                  "prompt_tokens": 52,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1283,
+                  "ttft_ms": 15.76,
+                  "decode_tps": 371.19,
+                  "wall_tps": 364.29,
+                  "bytes_per_s": 1867.6,
+                  "wall_ms": 702.73,
+                  "text_preview": "<think>\nOkay, I need to summarize the core architectural trade-offs between dense Transformer models and sparse Mixture-of-Experts (MoE) models for single-GPU l"
+                }
+              ]
+            },
+            "qa": {
+              "n": 2,
+              "ttft_ms_median": 16.06,
+              "decode_tps_median": 353.38,
+              "wall_tps_median": 347.04,
+              "bytes_per_s_median": 1710.2,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 50,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1255,
+                  "ttft_ms": 16.1,
+                  "decode_tps": 354.21,
+                  "wall_tps": 347.82,
+                  "bytes_per_s": 1743.2,
+                  "wall_ms": 736.02,
+                  "text_preview": "<think>\nOkay, so I need to figure out how the Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and why that helps with long-context needle-"
+                },
+                {
+                  "prompt_tokens": 50,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1213,
+                  "ttft_ms": 16.02,
+                  "decode_tps": 352.56,
+                  "wall_tps": 346.27,
+                  "bytes_per_s": 1677.1,
+                  "wall_ms": 739.3,
+                  "text_preview": "<think>\nOkay, so I need to figure out how the Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and why that helps with long-context needle-"
+                }
+              ]
+            },
+            "math": {
+              "n": 2,
+              "ttft_ms_median": 20.98,
+              "decode_tps_median": 344.1,
+              "wall_tps_median": 335.91,
+              "bytes_per_s_median": 1431.3,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 99,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1085,
+                  "ttft_ms": 21.47,
+                  "decode_tps": 353.49,
+                  "wall_tps": 344.62,
+                  "bytes_per_s": 1504.1,
+                  "wall_ms": 742.84,
+                  "text_preview": "<think>\nOkay, let's try to figure out this problem step by step. So, the question is about calculating the memory-bandwidth roofline in tokens per second for a "
+                },
+                {
+                  "prompt_tokens": 99,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1035,
+                  "ttft_ms": 20.5,
+                  "decode_tps": 334.7,
+                  "wall_tps": 327.21,
+                  "bytes_per_s": 1358.5,
+                  "wall_ms": 782.38,
+                  "text_preview": "<think>\nOkay, let's try to figure out this problem step by step. So, the question is about calculating the memory-bandwidth roofline in tokens per second for a "
+                }
+              ]
+            },
+            "coding_refactor": {
+              "n": 2,
+              "ttft_ms_median": 19.95,
+              "decode_tps_median": 353.68,
+              "wall_tps_median": 345.5,
+              "bytes_per_s_median": 1620.7,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 86,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1176,
+                  "ttft_ms": 19.71,
+                  "decode_tps": 353.53,
+                  "wall_tps": 345.48,
+                  "bytes_per_s": 1630.4,
+                  "wall_ms": 741.0,
+                  "text_preview": "<think>\nOkay, I need to write a Rust function called merge_intervals that takes a vector of intervals and merges overlapping or adjacent ones. The function shou"
+                },
+                {
+                  "prompt_tokens": 86,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1161,
+                  "ttft_ms": 20.2,
+                  "decode_tps": 353.83,
+                  "wall_tps": 345.53,
+                  "bytes_per_s": 1611.0,
+                  "wall_ms": 740.89,
+                  "text_preview": "<think>\nOkay, I need to write a Rust function called merge_intervals that takes a vector of intervals and merges overlapping or adjacent ones. The function shou"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 1825,
+            "peak_vram_mib": 20890,
+            "delta_vram_mib": 19065,
+            "peak_rss_mib": 18136.4,
+            "peak_temp_c": 58,
+            "peak_power_w": 408.4,
+            "median_sm_clock_mhz": 2865
+          }
+        },
+        "llamacpp_speculative_draft": {
+          "mean_decode_tps": 354.76,
+          "median_decode_tps": 354.56,
+          "categories": {
+            "mt_bench": {
+              "n": 2,
+              "ttft_ms_median": 106.77,
+              "decode_tps_median": 355.95,
+              "wall_tps_median": 314.77,
+              "bytes_per_s_median": 1816.2,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 43,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1331,
+                  "ttft_ms": 198.57,
+                  "decode_tps": 356.72,
+                  "wall_tps": 280.27,
+                  "bytes_per_s": 1862.0,
+                  "wall_ms": 913.41,
+                  "text_preview": "<think>\nOkay, I need to compare Rust's ownership model with C++ RAII and Java's garbage collection. The user wants three concrete systems-programming scenarios "
+                },
+                {
+                  "prompt_tokens": 43,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1271,
+                  "ttft_ms": 14.97,
+                  "decode_tps": 355.17,
+                  "wall_tps": 349.28,
+                  "bytes_per_s": 1770.3,
+                  "wall_ms": 732.94,
+                  "text_preview": "<think>\nOkay, I need to compare Rust's ownership model with C++'s RAII and Java's garbage collection. The user wants three concrete systems-programming scenario"
+                }
+              ]
+            },
+            "translation": {
+              "n": 2,
+              "ttft_ms_median": 16.89,
+              "decode_tps_median": 354.45,
+              "wall_tps_median": 347.68,
+              "bytes_per_s_median": 1583.2,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 57,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1095,
+                  "ttft_ms": 17.3,
+                  "decode_tps": 354.84,
+                  "wall_tps": 347.86,
+                  "bytes_per_s": 1523.7,
+                  "wall_ms": 735.93,
+                  "text_preview": "<think>\nOkay, I need to translate this technical paragraph into Portuguese. Let me start by understanding the original sentence. The key terms here are \"Modern "
+                },
+                {
+                  "prompt_tokens": 57,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1183,
+                  "ttft_ms": 16.48,
+                  "decode_tps": 354.07,
+                  "wall_tps": 347.5,
+                  "bytes_per_s": 1642.6,
+                  "wall_ms": 736.68,
+                  "text_preview": "<think>\nOkay, I need to translate this technical paragraph from English to Portuguese. Let me start by reading the original sentence carefully to understand the"
+                }
+              ]
+            },
+            "summarization": {
+              "n": 2,
+              "ttft_ms_median": 15.76,
+              "decode_tps_median": 353.81,
+              "wall_tps_median": 347.6,
+              "bytes_per_s_median": 1764.2,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 52,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1279,
+                  "ttft_ms": 15.91,
+                  "decode_tps": 352.84,
+                  "wall_tps": 346.59,
+                  "bytes_per_s": 1769.7,
+                  "wall_ms": 738.62,
+                  "text_preview": "<think>\nOkay, I need to summarize the core architectural trade-offs between dense Transformer models and sparse Mixture-of-Experts (MoE) models for single-GPU l"
+                },
+                {
+                  "prompt_tokens": 52,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1264,
+                  "ttft_ms": 15.61,
+                  "decode_tps": 354.79,
+                  "wall_tps": 348.61,
+                  "bytes_per_s": 1758.6,
+                  "wall_ms": 734.35,
+                  "text_preview": "<think>\nOkay, I need to summarize the core architectural trade-offs between dense Transformer models and sparse Mixture-of-Experts (MoE) models for single-GPU l"
+                }
+              ]
+            },
+            "qa": {
+              "n": 2,
+              "ttft_ms_median": 15.93,
+              "decode_tps_median": 355.22,
+              "wall_tps_median": 348.87,
+              "bytes_per_s_median": 1654.9,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 50,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1196,
+                  "ttft_ms": 16.15,
+                  "decode_tps": 355.39,
+                  "wall_tps": 348.93,
+                  "bytes_per_s": 1666.9,
+                  "wall_ms": 733.67,
+                  "text_preview": "<think>\nOkay, so I need to figure out how the Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and why that helps with long-context needle-"
+                },
+                {
+                  "prompt_tokens": 50,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1180,
+                  "ttft_ms": 15.71,
+                  "decode_tps": 355.04,
+                  "wall_tps": 348.8,
+                  "bytes_per_s": 1642.9,
+                  "wall_ms": 733.94,
+                  "text_preview": "<think>\nOkay, so I need to figure out how the Walsh-Hadamard rotation reduces quantization error in 4-bit KV caches and why that helps with long-context needle-"
+                }
+              ]
+            },
+            "math": {
+              "n": 2,
+              "ttft_ms_median": 21.13,
+              "decode_tps_median": 354.43,
+              "wall_tps_median": 345.67,
+              "bytes_per_s_median": 1493.5,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 99,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1047,
+                  "ttft_ms": 21.66,
+                  "decode_tps": 354.22,
+                  "wall_tps": 345.22,
+                  "bytes_per_s": 1454.4,
+                  "wall_ms": 741.56,
+                  "text_preview": "<think>\nOkay, let's try to figure out this problem step by step. So, the question is about calculating the memory-bandwidth roofline in tokens per second for a "
+                },
+                {
+                  "prompt_tokens": 99,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1102,
+                  "ttft_ms": 20.6,
+                  "decode_tps": 354.64,
+                  "wall_tps": 346.11,
+                  "bytes_per_s": 1532.6,
+                  "wall_ms": 739.65,
+                  "text_preview": "<think>\nOkay, let's try to figure out this problem step by step. So, the question is about calculating the memory-bandwidth roofline in tokens per second for a "
+                }
+              ]
+            },
+            "coding_refactor": {
+              "n": 2,
+              "ttft_ms_median": 19.75,
+              "decode_tps_median": 354.68,
+              "wall_tps_median": 346.54,
+              "bytes_per_s_median": 1625.2,
+              "generated_median": 256,
+              "samples": [
+                {
+                  "prompt_tokens": 86,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1176,
+                  "ttft_ms": 20.08,
+                  "decode_tps": 354.85,
+                  "wall_tps": 346.55,
+                  "bytes_per_s": 1636.5,
+                  "wall_ms": 738.7,
+                  "text_preview": "<think>\nOkay, I need to write a Rust function called merge_intervals that takes a vector of intervals and merges overlapping or adjacent ones. The function shou"
+                },
+                {
+                  "prompt_tokens": 86,
+                  "generated": 256,
+                  "chunks": 256,
+                  "utf8_bytes": 1161,
+                  "ttft_ms": 19.43,
+                  "decode_tps": 354.5,
+                  "wall_tps": 346.53,
+                  "bytes_per_s": 1614.0,
+                  "wall_ms": 738.76,
+                  "text_preview": "<think>\nOkay, I need to write a Rust function called merge_intervals that takes a vector of intervals and merges overlapping or adjacent ones. The function shou"
+                }
+              ]
+            }
+          },
+          "telemetry": {
+            "baseline_vram_mib": 1825,
+            "peak_vram_mib": 20890,
+            "delta_vram_mib": 19065,
+            "peak_rss_mib": 18137.4,
+            "peak_temp_c": 59,
+            "peak_power_w": 409.8,
+            "median_sm_clock_mhz": 2865
+          },
+          "draft_model": "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/compat-qwen3/Qwen3-0.6B-Q4_K_M.gguf"
         }
       },
-      "speculative_speedup": 0.998
+      "speculative_speedup": 1.014,
+      "vs_llamacpp_spec_speedup": 1.206
     }
   }
 }

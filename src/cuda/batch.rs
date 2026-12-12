@@ -46,15 +46,94 @@ fn packed_gemm_shape(matmul: CudaMatmul, tensor: &DeviceTensor, tokens: i32) -> 
 }
 
 /// FP16 / BF16 tensor-core GEMM (gemm_f16.cu) for F16 or BF16 weights in the relaxed
-/// tensor-core profiles; below 32 tokens the F32 kernel is as fast (memory bound).
+/// tensor-core profiles (`tokens >= 128`).
 fn f16_tensor_shape(matmul: CudaMatmul, tensor: &DeviceTensor, tokens: i32) -> bool {
     matmul.tensor_prefill()
-        && tokens >= 32
+        && tokens >= 128
         && matches!(tensor.kind, 1 | 30)
         && tensor.width % 32 == 0
 }
 
+/// Small-M (`2 <= tokens < 128`) FP16 / BF16 64x32 Tensor-Core GEMM with Split-K.
+fn f16_small_tensor_shape(matmul: CudaMatmul, tensor: &DeviceTensor, tokens: i32) -> bool {
+    matmul.tensor_prefill()
+        && (2..128).contains(&tokens)
+        && matches!(tensor.kind, 1 | 30)
+        && tensor.width % 32 == 0
+}
+
+fn f16_small_splits(width: i32, rows: i32, tokens: i32, blocks: u32, scratch_floats: usize) -> u32 {
+    let max_blocks: u32 = 340;
+    let mut splits = 1u32;
+    while width > 0
+        && (width as u32) % (splits * 2 * 64) == 0
+        && blocks * splits * 2 <= max_blocks
+        && (splits as usize * 2) * tokens.max(0) as usize * rows.max(0) as usize <= scratch_floats
+    {
+        splits *= 2;
+    }
+    splits
+}
+
+macro_rules! launch_f16_small_or {
+    ($backend:ident, $tensor:expr, $input:expr, $output:expr, $tokens:expr, $scratch:expr, $fallback:block) => {{
+        let t = $tensor;
+        let n_tok: i32 = $tokens;
+        if f16_small_tensor_shape($backend.matmul, t, n_tok) {
+            let gx = (t.rows as u32).div_ceil(64);
+            let gy = (n_tok as u32).div_ceil(32);
+            let scratch_opt: Option<&mut CudaSlice<f32>> = $scratch;
+            let scratch_len = scratch_opt.as_ref().map_or(0, |b| b.len());
+            let splits = f16_small_splits(t.width, t.rows, n_tok, gx * gy, scratch_len);
+            if splits > 1 {
+                let partials = scratch_opt.unwrap();
+                let splits_i32 = splits as i32;
+                let count = (n_tok as usize) * (t.rows as usize);
+                let count_i32 = count as i32;
+                launch!(
+                    $backend,
+                    "gemm_f16_small",
+                    (gx, gy, splits); 128,
+                    &t.bytes,
+                    &t.kind,
+                    $input,
+                    &mut *partials,
+                    &t.width,
+                    &t.rows,
+                    &n_tok
+                );
+                launch!(
+                    $backend,
+                    "mmq_splitk_reduce",
+                    ((count as u32).div_ceil(256), 1, 1); 256,
+                    &*partials,
+                    $output,
+                    &count_i32,
+                    &splits_i32,
+                    &mut $backend.work.status
+                );
+            } else {
+                launch!(
+                    $backend,
+                    "gemm_f16_small",
+                    (gx, gy, 1); 128,
+                    &t.bytes,
+                    &t.kind,
+                    $input,
+                    $output,
+                    &t.width,
+                    &t.rows,
+                    &n_tok
+                );
+            }
+        } else $fallback
+    }};
+}
+
 fn residual_projection(matmul: CudaMatmul, tensor: &DeviceTensor, tokens: i32) -> bool {
+    if tensor.kind == 140 {
+        return matmul == CudaMatmul::Int8Fast && tokens >= 1 && tensor.width % 256 == 0;
+    }
     matmul.residual_components() > 0
         && tokens >= matmul.residual_min_tokens() as i32
         && (matches!(tensor.kind, 12 | 14)
@@ -89,7 +168,13 @@ macro_rules! prepare_residual {
     ($backend:ident,$input:expr,$count:expr) => {
         prepare_residual!($backend, $input, $count, false)
     };
-    ($backend:ident,$input:expr,$count:expr,$pair:expr) => {{
+    ($backend:ident,$input:expr,$count:expr,$pair:expr) => {
+        prepare_residual!($backend, $input, $count, $pair, false)
+    };
+    // $q8w: a Q8_0 projection reads this input, so the S16 pair caps its factor at
+    // 4096 (quantize32_residual_pair_q8w): K * dot1 with |dot1| <= 32 * 127 * 127
+    // overflows the int32 MMQ accumulator at the generic 32768.
+    ($backend:ident,$input:expr,$count:expr,$pair:expr,$q8w:expr) => {{
         let count: i32 = $count;
         if $backend.matmul.integer_mma() {
             let format = match $backend.matmul {
@@ -107,6 +192,7 @@ macro_rules! prepare_residual {
                 $backend,
                 match format {
                     ResidualFormat::Single => "quantize32_q8",
+                    ResidualFormat::Pair if $q8w => "quantize32_residual_pair_q8w",
                     ResidualFormat::Pair => "quantize32_residual_pair",
                     ResidualFormat::Three => "residual_quantize32_precise3",
                 },
@@ -204,32 +290,47 @@ macro_rules! project_residual {
                     &*partials,$output,&count_i32,&splits_i32,&mut $backend.work.status);
             } else {
                 let (kernel, grid, threads) = if $backend.matmul.tensor_prefill() {
-                    let row_tiles = (tensor.rows as u32).div_ceil(128);
                     let format = $backend
                         .work
                         .residual_mma3
                         .as_ref()
                         .map_or(ResidualFormat::Three, |w| w.format);
                     let tiles = |bn: u32| (tokens as u32).div_ceil(bn);
-                    // Measured on Qwen3-30B (2.9k prompt). int8-prefill: 64-token tiles
-                    // for wide projections, 32 for few-row ones (K/V, attention output).
-                    // int8-fast (cp.async-pipelined Q4_K tiles): 128-token tiles once
-                    // there are >= 100 64-token blocks (Q/K/V/O 48 -> 38 ms), else 32;
-                    // experts in 32-assignment tiles unless group_mix is set.
-                    let (name, columns) = match format {
-                        ResidualFormat::Single if grouped != 0 => ("mmq_c1_pipe32", $slots),
-                        ResidualFormat::Single if row_tiles * tiles(64) >= 100 => {
-                            ("mmq_c1_pipe128", tiles(128))
+                    if format == ResidualFormat::Single && tensor.kind == 140 && grouped == 0 {
+                        let scratch_cap = scratch.as_ref().map_or(0, |b| b.len());
+                        let out_elems = (tokens.max(0) as usize) * (tensor.rows.max(0) as usize);
+                        let b128 = (tensor.rows as u32).div_ceil(128) * tiles(128);
+                        if tokens >= 128 && (b128 >= 170 || (b128 >= 128 && scratch_cap >= 2 * out_elems)) {
+                            let row_tiles = (tensor.rows as u32).div_ceil(128);
+                            ("mmq_q6k_soa_128", (row_tiles, tiles(128), 1), 256)
+                        } else if tokens > 48 {
+                            let row_tiles = (tensor.rows as u32).div_ceil(64);
+                            ("mmq_q6k_soa_64", (row_tiles, tiles(64), 1), 256)
+                        } else {
+                            let row_tiles = (tensor.rows as u32).div_ceil(64);
+                            ("mmq_q6k_soa_32", (row_tiles, tiles(32), 1), 256)
                         }
-                        ResidualFormat::Single => ("mmq_c1_pipe32", tiles(32)),
-                        ResidualFormat::Pair if grouped != 0 => ("mmq_s16_grouped", $slots),
-                        ResidualFormat::Three if grouped != 0 => ("mmq_c3_grouped", $slots),
-                        ResidualFormat::Pair if row_tiles * tiles(64) >= 256 => ("mmq_s16", tiles(64)),
-                        ResidualFormat::Three if row_tiles * tiles(64) >= 256 => ("mmq_c3", tiles(64)),
-                        ResidualFormat::Pair => ("mmq_s16_rows32", tiles(32)),
-                        ResidualFormat::Three => ("mmq_c3_rows32", tiles(32)),
-                    };
-                    (name, (row_tiles, columns, 1), 256)
+                    } else if format == ResidualFormat::Single && tensor.kind == 14 {
+                        let row_tiles = (tensor.rows as u32).div_ceil(64);
+                        let columns = if grouped != 0 { $slots } else { tiles(32) };
+                        ("mmq_q6k_pipe32", (row_tiles, columns, 1), 256)
+                    } else {
+                        let row_tiles = (tensor.rows as u32).div_ceil(128);
+                        let (name, columns) = match format {
+                            ResidualFormat::Single if grouped != 0 => ("mmq_c1_pipe32", $slots),
+                            ResidualFormat::Single if row_tiles * tiles(64) >= 100 => {
+                                ("mmq_c1_pipe128", tiles(128))
+                            }
+                            ResidualFormat::Single => ("mmq_c1_pipe32", tiles(32)),
+                            ResidualFormat::Pair if grouped != 0 => ("mmq_s16_grouped", $slots),
+                            ResidualFormat::Three if grouped != 0 => ("mmq_c3_grouped", $slots),
+                            ResidualFormat::Pair if row_tiles * tiles(64) >= 256 => ("mmq_s16", tiles(64)),
+                            ResidualFormat::Three if row_tiles * tiles(64) >= 256 => ("mmq_c3", tiles(64)),
+                            ResidualFormat::Pair => ("mmq_s16_rows32", tiles(32)),
+                            ResidualFormat::Three => ("mmq_c3_rows32", tiles(32)),
+                        };
+                        (name, (row_tiles, columns, 1), 256)
+                    }
                 } else if cfg!(feature = "cuda-mma3-wide-rows-research")
                     && tokens == 512
                     && (grouped != 0 || cfg!(feature = "cuda-mma3-dense-wide-rows-research"))
@@ -240,26 +341,38 @@ macro_rules! project_residual {
                 };
                 let scratch_floats = scratch.as_ref().map_or(0, |buf| buf.len());
                 let splits = match kernel {
-                    "mmq_c1_pipe32" if grouped == 0 => fast_splits(
-                        tensor.width,
-                        tensor.rows,
-                        tokens,
-                        grid.0 * grid.1,
-                        scratch_floats,
-                    ),
-                    "mmq_c1_pipe128" if grouped == 0 => wave_splits(
-                        tensor.width,
-                        tensor.rows,
-                        tokens,
-                        grid.0 * grid.1,
-                        scratch_floats,
-                    ),
+                    "mmq_c1_pipe32"
+                    | "mmq_q6k_pipe32"
+                    | "mmq_q6k_soa_32"
+                    | "mmq_q6k_soa_64"
+                        if grouped == 0 =>
+                    {
+                        fast_splits(
+                            tensor.width,
+                            tensor.rows,
+                            tokens,
+                            grid.0 * grid.1,
+                            scratch_floats,
+                        )
+                    }
+                    "mmq_c1_pipe128" | "mmq_q6k_soa_128" if grouped == 0 => {
+                        wave_splits(
+                            tensor.width,
+                            tensor.rows,
+                            tokens,
+                            grid.0 * grid.1,
+                            scratch_floats,
+                        )
+                    }
                     _ => 1,
                 };
-                let split_kernel = if kernel == "mmq_c1_pipe128" {
-                    "mmq_c1_pipe128_splitk"
-                } else {
-                    "mmq_c1_pipe32_splitk"
+                let split_kernel = match kernel {
+                    "mmq_c1_pipe128" => "mmq_c1_pipe128_splitk",
+                    "mmq_q6k_pipe32" => "mmq_q6k_pipe32_splitk",
+                    "mmq_q6k_soa_128" => "mmq_q6k_soa_128_splitk",
+                    "mmq_q6k_soa_64" => "mmq_q6k_soa_64_splitk",
+                    "mmq_q6k_soa_32" => "mmq_q6k_soa_32_splitk",
+                    _ => "mmq_c1_pipe32_splitk",
                 };
                 if splits > 1 {
                     let partials = scratch.as_deref_mut()
@@ -407,25 +520,29 @@ impl CudaBackend {
         let activated = s.hidden as i32 * used * n;
         let assignments = tokens.len() * s.used;
         let vector = |size: i32| ((size as u32).div_ceil(256), 1, 1);
-        if !device_pos {
-            let ids = self
-                .work
-                .tokens
-                .as_mut()
-                .ok_or_else(|| failure("batched prefill token workspace missing"))?;
-            self.stream.memcpy_htod(tokens, ids).map_err(failure)?;
+        if let Some(def) = self.deferred_embedding.as_mut().filter(|_| !device_pos) {
+            def.upload_batch(&self.stream, tokens, &mut self.work.x)?;
+        } else {
+            if !device_pos {
+                let ids = self
+                    .work
+                    .tokens
+                    .as_mut()
+                    .ok_or_else(|| failure("batched prefill token workspace missing"))?;
+                self.stream.memcpy_htod(tokens, ids).map_err(failure)?;
+            }
+            let t = &self.weights.embedding;
+            launch!(
+                self,
+                "prefill_embedding",
+                ((w as u32).div_ceil(256), n as u32, 1),
+                &t.bytes,
+                &t.kind,
+                self.work.tokens.as_ref().unwrap(),
+                &mut self.work.x,
+                &w
+            );
         }
-        let t = &self.weights.embedding;
-        launch!(
-            self,
-            "prefill_embedding",
-            ((w as u32).div_ceil(256), n as u32, 1),
-            &t.bytes,
-            &t.kind,
-            self.work.tokens.as_ref().unwrap(),
-            &mut self.work.x,
-            &w
-        );
         let embedding_norm = self.weights.embedding_norm.as_ref();
         if let Some([weight, bias]) = embedding_norm {
             transformer_norm!(
@@ -478,8 +595,13 @@ impl CudaBackend {
             plt1.r1_enter(&mut self.work.x, s.width, tokens.len())?;
         }
         let n_layers = self.weights.layers.len();
+        let alias_attn = tokens.len() > 16 && super::can_alias_attn_into_ffn(s);
         let mut plt1_attn_normed = false;
         for (index, l) in self.weights.layers.iter().enumerate() {
+            if alias_attn {
+                std::mem::swap(&mut self.work.q, &mut self.work.gate);
+                std::mem::swap(&mut self.work.attended, &mut self.work.up);
+            }
             if let Some(eagle) = &mut self.eagle3
                 && let Some(slot) = eagle.tap_layers.iter().position(|&tl| tl == index)
             {
@@ -564,7 +686,8 @@ impl CudaBackend {
                     .iter()
                     .any(|t| residual_projection(matmul, t, n))
             {
-                prepare_residual!(self, &self.work.normalized, n * w, true);
+                let q8w = [&l.q, &l.k, &l.v].iter().any(|t| t.kind == 8);
+                prepare_residual!(self, &self.work.normalized, n * w, true, q8w);
             }
             #[cfg(feature = "qtip-research")]
             let ran_plt1_qkv = if let Some(plt1) = &mut self.plt1_hyb {
@@ -657,25 +780,39 @@ impl CudaBackend {
                             0i32,
                             used,
                             group_slots,
-                            Some(&mut self.work.down)
+                            if alias_attn {
+                                Some(&mut self.work.attended)
+                            } else {
+                                Some(&mut self.work.down)
+                            }
                         );
                     } else {
                         qtip_or!(self, tensor, &self.work.normalized, &mut *output, n, {
-                            launch!(
+                            launch_f16_small_or!(
                                 self,
-                                projection,
-                                (
-                                    (tensor.rows as u32).div_ceil(row_tile),
-                                    (n as u32).div_ceil(token_tile),
-                                    1
-                                ),
-                                &tensor.bytes,
-                                &tensor.kind,
+                                tensor,
                                 &self.work.normalized,
                                 &mut *output,
-                                &tensor.width,
-                                &tensor.rows,
-                                &n
+                                n,
+                                Some(&mut self.work.down),
+                                {
+                                    launch!(
+                                        self,
+                                        projection,
+                                        (
+                                            (tensor.rows as u32).div_ceil(row_tile),
+                                            (n as u32).div_ceil(token_tile),
+                                            1
+                                        ),
+                                        &tensor.bytes,
+                                        &tensor.kind,
+                                        &self.work.normalized,
+                                        &mut *output,
+                                        &tensor.width,
+                                        &tensor.rows,
+                                        &n
+                                    );
+                                }
                             );
                         });
                     }
@@ -1641,6 +1778,9 @@ impl CudaBackend {
                     &count
                 );
             }
+            if alias_attn {
+                std::mem::swap(&mut self.work.q, &mut self.work.projected);
+            }
             let t = &l.output;
             let (output_projection, output_rows, output_tokens) = dense_projection(t);
             capture_projection!(
@@ -1700,7 +1840,7 @@ impl CudaBackend {
             let ran_plt1_o = false;
             if ran_plt1_o {
             } else if residual_projection(matmul, t, n) {
-                prepare_residual!(self, &self.work.attended, n * t.width, true);
+                prepare_residual!(self, &self.work.attended, n * t.width, true, t.kind == 8);
                 project_residual!(
                     self,
                     t,
@@ -1711,25 +1851,35 @@ impl CudaBackend {
                     0i32,
                     used,
                     group_slots,
-                    Some(&mut self.work.down)
+                    Some(&mut self.work.normalized)
                 );
             } else {
                 qtip_or!(self, t, &self.work.attended, &mut self.work.projected, n, {
-                    launch!(
+                    launch_f16_small_or!(
                         self,
-                        output_projection,
-                        (
-                            (t.rows as u32).div_ceil(output_rows),
-                            (n as u32).div_ceil(output_tokens),
-                            1
-                        ),
-                        &t.bytes,
-                        &t.kind,
+                        t,
                         &self.work.attended,
                         &mut self.work.projected,
-                        &t.width,
-                        &t.rows,
-                        &n
+                        n,
+                        Some(&mut self.work.normalized),
+                        {
+                            launch!(
+                                self,
+                                output_projection,
+                                (
+                                    (t.rows as u32).div_ceil(output_rows),
+                                    (n as u32).div_ceil(output_tokens),
+                                    1
+                                ),
+                                &t.bytes,
+                                &t.kind,
+                                &self.work.attended,
+                                &mut self.work.projected,
+                                &t.width,
+                                &t.rows,
+                                &n
+                            );
+                        }
                     );
                 });
             }
@@ -1838,6 +1988,10 @@ impl CudaBackend {
                 &self.work.normalized,
                 s.width
             );
+            if alias_attn {
+                std::mem::swap(&mut self.work.projected, &mut self.work.gate);
+                std::mem::swap(&mut self.work.attended, &mut self.work.up);
+            }
             if let Some(b) = affine {
                 affine_ffn!(self, l, b, n, w, s.parallel_residual);
                 capture_projection!(
@@ -2173,6 +2327,7 @@ impl CudaBackend {
                 && gate.kind == l.up.kind;
             #[cfg(not(feature = "qtip-research"))]
             let fused_small_ffn = false;
+            let mut swapped_down = false;
             if ran_plt1_ffn {
             } else if fused_small_ffn {
                 #[cfg(feature = "qtip-research")]
@@ -2230,21 +2385,31 @@ impl CudaBackend {
                     } else {
                         let (projection, row_tile, token_tile) = dense_projection(t);
                         qtip_or!(self, t, &self.work.normalized, &mut *out, n, {
-                            launch!(
+                            launch_f16_small_or!(
                                 self,
-                                projection,
-                                (
-                                    (t.rows as u32).div_ceil(row_tile),
-                                    (n as u32).div_ceil(token_tile),
-                                    1
-                                ),
-                                &t.bytes,
-                                &t.kind,
+                                t,
                                 &self.work.normalized,
-                                out,
-                                &t.width,
-                                &t.rows,
-                                &n
+                                &mut *out,
+                                n,
+                                Some(&mut self.work.down),
+                                {
+                                    launch!(
+                                        self,
+                                        projection,
+                                        (
+                                            (t.rows as u32).div_ceil(row_tile),
+                                            (n as u32).div_ceil(token_tile),
+                                            1
+                                        ),
+                                        &t.bytes,
+                                        &t.kind,
+                                        &self.work.normalized,
+                                        out,
+                                        &t.width,
+                                        &t.rows,
+                                        &n
+                                    );
+                                }
                             );
                         });
                     }
@@ -2318,6 +2483,14 @@ impl CudaBackend {
                         s.hidden * s.used
                     );
                 }
+                let alias_down = !plt1_active
+                    && alias_attn
+                    && s.experts == 0
+                    && s.hidden >= s.width;
+                if alias_down {
+                    std::mem::swap(&mut self.work.down, &mut self.work.up);
+                    swapped_down = true;
+                }
                 if quantized_down {
                     if !fused_down {
                         prepare_residual!(
@@ -2338,8 +2511,10 @@ impl CudaBackend {
                         group_slots,
                         if integer_groups {
                             None
+                        } else if !alias_down && self.work.up.len() >= self.work.normalized.len() {
+                            Some(&mut self.work.up)
                         } else {
-                            Some(&mut self.work.projected)
+                            Some(&mut self.work.normalized)
                         }
                     );
                 } else if let Some(groups) = &self.work.groups {
@@ -2360,21 +2535,31 @@ impl CudaBackend {
                 } else {
                     let (projection, row_tile, token_tile) = dense_projection(t);
                     qtip_or!(self, t, &self.work.gate, &mut self.work.down, n, {
-                        launch!(
+                        launch_f16_small_or!(
                             self,
-                            projection,
-                            (
-                                (t.rows as u32).div_ceil(row_tile),
-                                (n as u32).div_ceil(token_tile),
-                                1
-                            ),
-                            &t.bytes,
-                            &t.kind,
+                            t,
                             &self.work.gate,
                             &mut self.work.down,
-                            &t.width,
-                            &t.rows,
-                            &n
+                            n,
+                            Some(&mut self.work.projected),
+                            {
+                                launch!(
+                                    self,
+                                    projection,
+                                    (
+                                        (t.rows as u32).div_ceil(row_tile),
+                                        (n as u32).div_ceil(token_tile),
+                                        1
+                                    ),
+                                    &t.bytes,
+                                    &t.kind,
+                                    &self.work.gate,
+                                    &mut self.work.down,
+                                    &t.width,
+                                    &t.rows,
+                                    &n
+                                );
+                            }
                         );
                     });
                 }
@@ -2453,6 +2638,9 @@ impl CudaBackend {
                 &self.work.x,
                 s.width
             );
+            if swapped_down {
+                std::mem::swap(&mut self.work.down, &mut self.work.up);
+            }
         }
         #[cfg(feature = "qtip-research")]
         if let Some(plt1) = &self.plt1_hyb {

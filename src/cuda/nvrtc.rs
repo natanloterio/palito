@@ -27,18 +27,47 @@ fn missing_nvrtc_message(cause: &str) -> String {
     )
 }
 
+/// Preloads `libnvrtc-builtins.so*` from `lib_dir` if present so NVRTC can
+/// compile directly to native SASS (`CUBIN` via `--gpu-architecture=sm_XX`)
+/// even when the directory is not on `LD_LIBRARY_PATH`.
+fn preload_bundled_builtins(lib_dir: & std::path::Path) {
+    let Ok(entries) = fs::read_dir(lib_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with("libnvrtc-builtins.so") {
+            let path = entry.path();
+            if path.is_file()
+                && let Ok(lib) = unsafe { libloading::Library::new(&path) }
+            {
+                std::mem::forget(lib);
+                break;
+            }
+        }
+    }
+}
+
 /// Reports missing libraries as errors, because cudarc's loader would panic.
 /// A bundled NVRTC stays loaded so that cudarc's lookup by name resolves to it.
 pub(crate) fn ensure_libraries() -> Result<(), String> {
     // These are fixed CUDA libraries, not user-supplied executable paths.
     unsafe { libloading::Library::new(CUDA) }
         .map_err(|e| format!("{CUDA}: {e}; install an NVIDIA driver with CUDA 13 support"))?;
-    let Err(by_name) = (unsafe { libloading::Library::new(NVRTC) }) else {
+    if unsafe { libloading::Library::new(NVRTC) }.is_ok() {
         return Ok(());
-    };
+    }
     let path = env::var_os("PATH");
     let bundled = bundled_nvrtc(path.as_deref())
-        .ok_or_else(|| missing_nvrtc_message(&by_name.to_string()))?;
+        .ok_or_else(|| {
+            let cause = unsafe { libloading::Library::new(NVRTC) }
+                .err()
+                .map_or_else(|| "not found".to_owned(), |e| e.to_string());
+            missing_nvrtc_message(&cause)
+        })?;
+    if let Some(lib_dir) = bundled.parent() {
+        preload_bundled_builtins(lib_dir);
+    }
     // The path comes from the user's own PATH, the same trust as running `palito`.
     let library = unsafe { libloading::Library::new(&bundled) }
         .map_err(|e| format!("{}: {e}", bundled.display()))?;

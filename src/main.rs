@@ -13,6 +13,8 @@ mod cli_ui;
 mod convert;
 mod help_text;
 mod hub;
+#[cfg(feature = "cuda")]
+mod jit_cache;
 mod runtime_args;
 mod server;
 
@@ -551,6 +553,8 @@ fn execute() -> Result<()> {
 }
 
 fn main() {
+    #[cfg(feature = "cuda")]
+    jit_cache::configure();
     if let Err(error) = execute() {
         cli_ui::report(&error);
         std::process::exit(cli_ui::exit_code());

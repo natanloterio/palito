@@ -20,7 +20,8 @@ use cudarc::driver::{CudaGraph, PinnedHostSlice};
 use std::{path::Path, sync::Arc};
 
 const WY_CHUNK: usize = 64;
-const ATTN_SPLIT_CHUNKS: usize = 256;
+const WY_MAX_CHUNKS: usize = 12;
+const ATTN_SPLIT_CHUNKS: usize = 84;
 const ARGMAX_BLOCKS: usize = 248;
 
 enum DeviceAttention {
@@ -240,11 +241,523 @@ struct Hybrid {
     matmul: CudaMatmul,
     kv_format: KvFormat,
     fast_profile: bool,
+    reuse_k_proj: bool,
     capacity: usize,
-    /// int8-fast prefill projections on INT8 tensor cores (mmq.cu).
-    mmq: Option<super::shared::MmqWork>,
+    /// int8-fast prefill projections on zero-spill multi-block INT8 tensor cores (mmq.cu).
+    fast_mmq: Option<Qwen35FastMmq>,
     /// Dynamic shared bytes of `gqa_attend_prefill_mma_d256_g4` when loaded.
     attend_mma_shared: Option<u32>,
+}
+
+struct Qwen35FastMmq {
+    xds: CudaSlice<u64>,
+    sk_ctas: u32,
+    x_f16: CudaSlice<u16>,
+    x_scales: CudaSlice<f32>,
+    values: CudaSlice<i8>,
+    scales: CudaSlice<f32>,
+    sums: CudaSlice<i32>,
+    status: CudaSlice<i32>,
+    zero_ids: CudaSlice<i32>,
+    shared: HashMap<&'static str, u32>,
+    f16_gemm: bool,
+}
+
+impl Qwen35FastMmq {
+    fn new(
+        context: &Arc<CudaContext>,
+        module: &Arc<cudarc::driver::CudaModule>,
+        stream: &Arc<CudaStream>,
+        functions: &mut HashMap<&'static str, CudaFunction>,
+        capacity: usize,
+        max_inputs: usize,
+        need_int8_mmq: bool,
+    ) -> Result<Self> {
+        for name in [
+            "quantize32_q8_xds",
+            "swiglu_quantize32_q8_xds",
+            "sigmoid_gate_quantize32_q8_xds",
+            "qwen35_delta_norm_gate_q8_xds",
+            "mmq_q4_fast64_v2",
+            "mmq_q4_fast128_v2",
+            "mmq_q6_fast64_v2",
+            "mmq_q6_fast128_v2",
+            "mmq_q4_streamk_128",
+            "mmq_q6_streamk_128",
+            "mmq_streamk_fixup128",
+            "quantize_row_f16",
+            "swiglu_row_f16",
+            "sigmoid_gate_row_f16",
+            "qwen35_delta_norm_gate_f16_unit",
+            "gemm_q4k_f16_bn128",
+            "gemm_q4k_f16_bn64",
+            "gemm_q4k_f16_bk64_bn64",
+            "gemm_q4k_f16_bk64_bn128",
+            "gemm_q6k_f16_bn128",
+            "gemm_q6k_f16_bn64",
+            "gemm_q6k_f16_bk64_bn64",
+            "gemm_q6k_f16_bk64_bn128",
+            "quantize32_q8",
+            "mmq_c1_pipe128",
+            "mmq_c1_pipe32",
+        ] {
+            let f = module.load_function(name).map_err(failure)?;
+            if name.ends_with("_bk64_bn128") {
+                f.set_attribute(
+                    sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    65536,
+                )
+                .map_err(failure)?;
+            }
+            functions.insert(name, f);
+        }
+        let shared = super::shared::configure(context, module, functions)?;
+        let sm_count = context
+            .attribute(sys::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+            .map_err(failure)?
+            .max(1) as u32;
+        let sk_ctas = 2 * sm_count;
+        let max_inputs = max_inputs.next_multiple_of(32);
+        let f16_gemm = std::env::var_os("PALITO_QWEN35_F16_GEMM").is_some();
+        let i8_len = if !f16_gemm || need_int8_mmq {
+            max_inputs
+        } else {
+            32
+        };
+        let xds_len = if !f16_gemm { max_inputs / 32 } else { 1 };
+        let legacy_len = if need_int8_mmq { max_inputs / 32 } else { 1 };
+        let f16_len = if f16_gemm { max_inputs } else { 32 };
+        Ok(Self {
+            xds: stream.alloc_zeros::<u64>(xds_len).map_err(failure)?,
+            sk_ctas,
+            x_f16: stream.alloc_zeros::<u16>(f16_len).map_err(failure)?,
+            x_scales: stream
+                .alloc_zeros::<f32>(if f16_gemm { capacity.max(1) } else { 1 })
+                .map_err(failure)?,
+            values: stream.alloc_zeros::<i8>(i8_len).map_err(failure)?,
+            scales: stream.alloc_zeros::<f32>(legacy_len).map_err(failure)?,
+            sums: stream.alloc_zeros::<i32>(legacy_len).map_err(failure)?,
+            status: stream.alloc_zeros::<i32>(1).map_err(failure)?,
+            zero_ids: stream.alloc_zeros::<i32>(1).map_err(failure)?,
+            shared,
+            f16_gemm,
+        })
+    }
+
+    #[inline]
+    fn fits(&self, kind: i32, width: i32, rows: i32, tokens: usize) -> bool {
+        if self.f16_gemm && matches!(kind, 12 | 14) {
+            return width % 256 == 0
+                && rows % 128 == 0
+                && tokens * width as usize <= self.x_f16.len();
+        }
+        matches!(kind, 8 | 12 | 13 | 14)
+            && width % 256 == 0
+            && rows % 128 == 0
+            && tokens * width as usize <= self.values.len()
+    }
+
+    #[inline]
+    fn uses_f16_for(&self, kind: i32) -> bool {
+        matches!(kind, 12 | 14)
+    }
+
+    fn quantize_f16(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        x: &CudaSlice<f32>,
+        tokens: i32,
+        width: i32,
+    ) -> Result<()> {
+        if !self.f16_gemm {
+            let count = tokens * width;
+            let mut args = stream.launch_builder(&functions["quantize32_q8_xds"]);
+            args.arg(x);
+            args.arg(&mut self.values);
+            args.arg(&mut self.xds);
+            args.arg(&count);
+            let cfg = LaunchConfig {
+                grid_dim: ((count as u32).div_ceil(1024), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { args.launch(cfg) }.map_err(failure)?;
+            return Ok(());
+        }
+        let mut args = stream.launch_builder(&functions["quantize_row_f16"]);
+        args.arg(x);
+        args.arg(&mut self.x_f16);
+        args.arg(&mut self.x_scales);
+        args.arg(&width);
+        let cfg = LaunchConfig {
+            grid_dim: (tokens as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+        Ok(())
+    }
+
+    fn swiglu_quantize_f16(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        gate: &CudaSlice<f32>,
+        up: &CudaSlice<f32>,
+        tokens: i32,
+        width: i32,
+    ) -> Result<()> {
+        if !self.f16_gemm {
+            let count = tokens * width;
+            let mut args = stream.launch_builder(&functions["swiglu_quantize32_q8_xds"]);
+            args.arg(gate);
+            args.arg(up);
+            args.arg(&mut self.values);
+            args.arg(&mut self.xds);
+            args.arg(&count);
+            let cfg = LaunchConfig {
+                grid_dim: ((count as u32).div_ceil(1024), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { args.launch(cfg) }.map_err(failure)?;
+            return Ok(());
+        }
+        let mut args = stream.launch_builder(&functions["swiglu_row_f16"]);
+        args.arg(gate);
+        args.arg(up);
+        args.arg(&mut self.x_f16);
+        args.arg(&mut self.x_scales);
+        args.arg(&width);
+        let cfg = LaunchConfig {
+            grid_dim: (tokens as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+        Ok(())
+    }
+
+    fn sigmoid_gate_quantize_f16(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        src: &CudaSlice<f32>,
+        gate: &CudaSlice<f32>,
+        tokens: i32,
+        width: i32,
+        silu: i32,
+    ) -> Result<()> {
+        if !self.f16_gemm {
+            let count = tokens * width;
+            let mut args = stream.launch_builder(&functions["sigmoid_gate_quantize32_q8_xds"]);
+            args.arg(src);
+            args.arg(gate);
+            args.arg(&mut self.values);
+            args.arg(&mut self.xds);
+            args.arg(&count);
+            args.arg(&silu);
+            let cfg = LaunchConfig {
+                grid_dim: ((count as u32).div_ceil(1024), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { args.launch(cfg) }.map_err(failure)?;
+            return Ok(());
+        }
+        let mut args = stream.launch_builder(&functions["sigmoid_gate_row_f16"]);
+        args.arg(src);
+        args.arg(gate);
+        args.arg(&mut self.x_f16);
+        args.arg(&mut self.x_scales);
+        args.arg(&width);
+        args.arg(&silu);
+        let cfg = LaunchConfig {
+            grid_dim: (tokens as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+        Ok(())
+    }
+
+    fn delta_norm_gate_quantize_f16(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        x: &CudaSlice<f32>,
+        norm_bytes: &CudaSlice<u8>,
+        gate: &CudaSlice<f32>,
+        v_heads: i32,
+        blocks_128: u32,
+        epsilon: f32,
+    ) -> Result<()> {
+        if !self.f16_gemm {
+            let total_heads = blocks_128 as i32;
+            let mut args = stream.launch_builder(&functions["qwen35_delta_norm_gate_q8_xds"]);
+            args.arg(x);
+            args.arg(norm_bytes);
+            args.arg(gate);
+            args.arg(&mut self.values);
+            args.arg(&mut self.xds);
+            args.arg(&total_heads);
+            args.arg(&epsilon);
+            let cfg = LaunchConfig {
+                grid_dim: (blocks_128.div_ceil(8), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { args.launch(cfg) }.map_err(failure)?;
+            return Ok(());
+        }
+        let mut args = stream.launch_builder(&functions["qwen35_delta_norm_gate_f16_unit"]);
+        args.arg(x);
+        args.arg(norm_bytes);
+        args.arg(gate);
+        args.arg(&mut self.x_f16);
+        args.arg(&mut self.x_scales);
+        args.arg(&v_heads);
+        args.arg(&epsilon);
+        let cfg = LaunchConfig {
+            grid_dim: (blocks_128, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+        Ok(())
+    }
+
+    fn quantize_i8(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        x: &CudaSlice<f32>,
+        count: i32,
+    ) -> Result<()> {
+        let mut args = stream.launch_builder(&functions["quantize32_q8"]);
+        args.arg(x);
+        args.arg(&mut self.values);
+        args.arg(&mut self.scales);
+        args.arg(&mut self.sums);
+        args.arg(&count);
+        args.arg(&mut self.status);
+        let cfg = LaunchConfig {
+            grid_dim: ((count as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_f16(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        weights: &CudaSlice<u8>,
+        kind: i32,
+        width: i32,
+        rows: i32,
+        y: &mut CudaSlice<f32>,
+        sk_partials: &mut CudaSlice<f32>,
+        tokens: i32,
+    ) -> Result<()> {
+        let row_tiles = (rows as u32).div_ceil(128);
+        if !self.f16_gemm {
+            let n_tiles_128 = (tokens as u32).div_ceil(128);
+            let total_tiles_128 = row_tiles * n_tiles_128;
+            let total_iters_128 = total_tiles_128 * ((width as u32) / 64);
+            let use_streamk = tokens >= 576
+                && sk_partials.len() >= (self.sk_ctas as usize) * 16_384
+                && total_iters_128 >= self.sk_ctas * 2
+                && !total_tiles_128.is_multiple_of(self.sk_ctas)
+                && std::env::var_os("PALITO_NO_STREAMK").is_none();
+            if use_streamk {
+                let sk_kern = if kind == 12 {
+                    "mmq_q4_streamk_128"
+                } else {
+                    "mmq_q6_streamk_128"
+                };
+                let cfg = LaunchConfig {
+                    grid_dim: (self.sk_ctas, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut args = stream.launch_builder(&functions[sk_kern]);
+                args.arg(weights);
+                args.arg(&self.values);
+                args.arg(&self.xds);
+                args.arg(&mut *y);
+                args.arg(&mut *sk_partials);
+                args.arg(&width);
+                args.arg(&rows);
+                args.arg(&tokens);
+                unsafe { args.launch(cfg) }.map_err(failure)?;
+
+                let sk_ctas_i = self.sk_ctas as i32;
+                let mut fix = stream.launch_builder(&functions["mmq_streamk_fixup128"]);
+                fix.arg(y);
+                fix.arg(&*sk_partials);
+                fix.arg(&width);
+                fix.arg(&rows);
+                fix.arg(&tokens);
+                fix.arg(&sk_ctas_i);
+                unsafe { fix.launch(cfg) }.map_err(failure)?;
+                return Ok(());
+            }
+            let use_128 = tokens >= 128 && total_tiles_128 >= 144;
+            let (kernel, bn) = match (kind, use_128) {
+                (12, true) => ("mmq_q4_fast128_v2", 128u32),
+                (12, false) => ("mmq_q4_fast64_v2", 64u32),
+                (_, true) => ("mmq_q6_fast128_v2", 128u32),
+                (_, false) => ("mmq_q6_fast64_v2", 64u32),
+            };
+            let col_tiles = (tokens as u32).div_ceil(bn);
+            let base_ctas = row_tiles * col_tiles;
+            let sb = (width as u32) / 256;
+            let k_splits = if std::env::var_os("PALITO_MMQ_SPLITK").is_none() || base_ctas >= 170 {
+                1u32
+            } else if base_ctas <= 64 && sb.is_multiple_of(4) {
+                4u32
+            } else if base_ctas <= 112 && sb.is_multiple_of(3) {
+                3u32
+            } else if sb.is_multiple_of(2) {
+                2u32
+            } else {
+                1u32
+            };
+            if k_splits > 1 {
+                let len = tokens as usize * rows as usize;
+                let mut dst = y.slice_mut(0..len);
+                stream.memset_zeros(&mut dst).map_err(failure)?;
+            }
+            let cfg = LaunchConfig {
+                grid_dim: (row_tiles, col_tiles, k_splits),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut args = stream.launch_builder(&functions[kernel]);
+            args.arg(weights);
+            args.arg(&self.values);
+            args.arg(&self.xds);
+            args.arg(y);
+            args.arg(&width);
+            args.arg(&rows);
+            args.arg(&tokens);
+            unsafe { args.launch(cfg) }.map_err(failure)?;
+            return Ok(());
+        }
+        let use_bk64 = std::env::var_os("PALITO_GEMM_BK32").is_none();
+        let use_128 = tokens >= 128 && row_tiles * (tokens as u32).div_ceil(128) >= 170;
+        let (kernel, bn, smem) = match (kind, use_128, use_bk64) {
+            (12, true, true) => ("gemm_q4k_f16_bk64_bn128", 128u32, 65536u32),
+            (12, true, false) => ("gemm_q4k_f16_bn128", 128u32, 0u32),
+            (12, false, true) => ("gemm_q4k_f16_bk64_bn64", 64u32, 0u32),
+            (12, false, false) => ("gemm_q4k_f16_bn64", 64u32, 0u32),
+            (_, true, true) => ("gemm_q6k_f16_bk64_bn128", 128u32, 65536u32),
+            (_, true, false) => ("gemm_q6k_f16_bn128", 128u32, 0u32),
+            (_, false, true) => ("gemm_q6k_f16_bk64_bn64", 64u32, 0u32),
+            (_, false, false) => ("gemm_q6k_f16_bn64", 64u32, 0u32),
+        };
+        let cfg = LaunchConfig {
+            grid_dim: (row_tiles, (tokens as u32).div_ceil(bn), 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: smem,
+        };
+        let mut args = stream.launch_builder(&functions[kernel]);
+        args.arg(weights);
+        args.arg(&self.x_f16);
+        args.arg(&self.x_scales);
+        args.arg(y);
+        args.arg(&width);
+        args.arg(&rows);
+        args.arg(&tokens);
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_i8(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        weights: &CudaSlice<u8>,
+        kind: i32,
+        width: i32,
+        rows: i32,
+        y: &mut CudaSlice<f32>,
+        tokens: i32,
+    ) -> Result<()> {
+        let row_tiles = (rows as u32).div_ceil(128);
+        let tiles = |bn: u32| (tokens as u32).div_ceil(bn);
+        let (kernel, columns, shared_mem_bytes) = if row_tiles * tiles(64) >= 100 {
+            (
+                "mmq_c1_pipe128",
+                tiles(128),
+                self.shared.get("mmq_c1_pipe128").copied().unwrap_or(0),
+            )
+        } else {
+            ("mmq_c1_pipe32", tiles(32), 0)
+        };
+        let cfg = LaunchConfig {
+            grid_dim: (row_tiles, columns, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes,
+        };
+        let (zero, one) = (0i32, 1i32);
+        let mut args = stream.launch_builder(&functions[kernel]);
+        args.arg(weights);
+        args.arg(&kind);
+        args.arg(&self.values);
+        args.arg(&self.scales);
+        args.arg(&self.sums);
+        args.arg(y);
+        args.arg(&width);
+        args.arg(&rows);
+        args.arg(&tokens);
+        args.arg(&self.zero_ids);
+        args.arg(&one);
+        args.arg(&zero);
+        args.arg(&zero);
+        args.arg(&mut self.status);
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        weights: &CudaSlice<u8>,
+        kind: i32,
+        width: i32,
+        rows: i32,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        sk_partials: &mut CudaSlice<f32>,
+        tokens: i32,
+    ) -> Result<()> {
+        if self.uses_f16_for(kind) {
+            self.quantize_f16(stream, functions, x, tokens, width)?;
+            self.project_f16(
+                stream,
+                functions,
+                weights,
+                kind,
+                width,
+                rows,
+                y,
+                sk_partials,
+                tokens,
+            )
+        } else {
+            self.quantize_i8(stream, functions, x, tokens * width)?;
+            self.project_i8(stream, functions, weights, kind, width, rows, y, tokens)
+        }
+    }
 }
 
 impl Drop for Hybrid {
@@ -258,20 +771,20 @@ struct Work {
     normalized: CudaSlice<f32>,
     hadamard: CudaSlice<f32>,
     projected: CudaSlice<f32>,
-    gate: CudaSlice<f32>,
-    up: CudaSlice<f32>,
+    /// Attention/DeltaNet `qkv`, then FFN `gate` (non-overlapping phases).
     qkv: CudaSlice<f32>,
+    /// Dense `q`, or DeltaNet `wy_u` (mutually exclusive layer kinds).
     q: CudaSlice<f32>,
+    /// Dense `k`, or DeltaNet `wy_w` (mutually exclusive layer kinds).
     k: CudaSlice<f32>,
+    /// Dense `v`, or DeltaNet `wy_a` (mutually exclusive layer kinds).
     v: CudaSlice<f32>,
+    /// Attention/DeltaNet `attention_gate`, then FFN `up` (non-overlapping phases).
     attention_gate: CudaSlice<f32>,
     attended: CudaSlice<f32>,
     alpha: CudaSlice<f32>,
     beta: CudaSlice<f32>,
     attn_partials: CudaSlice<f32>,
-    wy_u: CudaSlice<f32>,
-    wy_w: CudaSlice<f32>,
-    wy_a: CudaSlice<f32>,
     wy_g: CudaSlice<f32>,
     router_logits: CudaSlice<f32>,
     selected_ids: CudaSlice<i32>,
@@ -318,18 +831,34 @@ fn workspace_floats(
 ) -> usize {
     let wy_active = capacity >= 32 && p.state_dim == 128;
     let wy_chunks = if wy_active {
-        capacity.div_ceil(WY_CHUNK)
+        capacity.div_ceil(WY_CHUNK).min(WY_MAX_CHUNKS)
     } else {
         1
     };
-    let wy_elems = if wy_active {
-        p.v_heads * wy_chunks * (2 * WY_CHUNK * p.state_dim + WY_CHUNK * WY_CHUNK + WY_CHUNK)
+    let wy_u_elems = if wy_active {
+        p.v_heads * wy_chunks * WY_CHUNK * p.state_dim
     } else {
-        4
+        1
+    };
+    let wy_a_elems = if wy_active {
+        p.v_heads * wy_chunks * WY_CHUNK * WY_CHUNK
+    } else {
+        1
+    };
+    let wy_g_elems = if wy_active {
+        p.v_heads * wy_chunks * WY_CHUNK
+    } else {
+        1
     };
     let d_attn = p.heads * p.head_dim;
     let max_attn_inner = d_attn.max(p.inner);
     let qkv_cap = p.channels.max(2 * d_attn);
+    let kv_dim = p.kv_heads * p.head_dim;
+    let qkv_gate_elems = capacity * qkv_cap.max(p.hidden);
+    let ag_up_elems = capacity * max_attn_inner.max(p.hidden);
+    let q_wyu_elems = (capacity * max_attn_inner).max(wy_u_elems);
+    let k_wyw_elems = (capacity * kv_dim).max(wy_u_elems);
+    let v_wya_elems = (capacity * kv_dim).max(wy_a_elems);
     let hdmd_elems = if has_hadamard {
         capacity * p.width.max(p.hidden).max(max_attn_inner)
     } else {
@@ -347,17 +876,16 @@ fn workspace_floats(
     } else {
         max_splits
     };
-    capacity
-        * (3 * p.width
-            + 2 * p.hidden
-            + qkv_cap
-            + 3 * max_attn_inner
-            + 2 * p.kv_heads * p.head_dim
-            + 2 * p.v_heads)
+    capacity * (3 * p.width + max_attn_inner + 2 * p.v_heads)
+        + qkv_gate_elems
+        + ag_up_elems
+        + q_wyu_elems
+        + k_wyw_elems
+        + v_wya_elems
+        + wy_g_elems
         + hdmd_elems
         + moe_elems
-        + p.heads * partials_splits * (p.head_dim + 2)
-        + wy_elems
+        + p.heads * partials_splits * (p.head_dim + 4)
         + vocab
         + ARGMAX_BLOCKS
 }
@@ -432,13 +960,17 @@ pub(in crate::cuda) fn open(
         options.kv_cache.resolve(options.matmul, block_kv_dim)
     };
 
+    let cap_limit = std::env::var("PALITO_QWEN35_PREFILL_CAP")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(768);
     let mut context = config.context_tokens as usize;
     let calc_required = |ctx: usize, fmt: KvFormat| -> (usize, u64, u64) {
         let cap = config
             .prefill_chunk
             .min(config.batch_tokens)
             .min(ctx as u32)
-            .clamp(1, 2048) as usize;
+            .clamp(1, cap_limit) as usize;
         let elems_per_layer = (p.kv_heads * p.head_dim * ctx) as u64;
         let dense_kv_bytes = (num_dense_layers as u64)
             * 2
@@ -505,7 +1037,11 @@ pub(in crate::cuda) fn open(
         && major >= 8
         && std::env::var_os("PALITO_QWEN35_NO_MMQ").is_none();
     let mmq_src = if use_mmq {
-        super::shared::mmq_projection_source()
+        format!(
+            "{}\n{}",
+            super::shared::mmq_projection_source(),
+            include_str!("gemm_f16.cu")
+        )
     } else {
         String::new()
     };
@@ -557,6 +1093,8 @@ pub(in crate::cuda) fn open(
         "qwen35_attention_flash_gqa",
         "qwen35_dense_prep_gqa",
         "qwen35_dense_prep_gqa_decode",
+        "qwen35_kv_only_prep_gqa",
+        "qwen35_q_only_prep_gqa",
         "qwen35_conv_l2_gqa",
         "qwen35_conv_halo",
         "qwen35_conv_l2_chunk",
@@ -602,9 +1140,22 @@ pub(in crate::cuda) fn open(
             ("qwen35_dense_prep_gqa_decode", KvFormat::F16) => "qwen35_dense_prep_gqa_decode_f16",
             ("qwen35_dense_prep_gqa_decode", KvFormat::Q8) => "qwen35_dense_prep_gqa_decode_q8",
             ("qwen35_dense_prep_gqa_decode", KvFormat::Q4) => "qwen35_dense_prep_gqa_decode_q4",
+            ("qwen35_kv_only_prep_gqa", KvFormat::F16) => "qwen35_kv_only_prep_gqa_f16",
+            ("qwen35_kv_only_prep_gqa", KvFormat::Q8) => "qwen35_kv_only_prep_gqa_q8",
+            ("qwen35_kv_only_prep_gqa", KvFormat::Q4) => "qwen35_kv_only_prep_gqa_q4",
             _ => name,
         };
         functions.insert(name, module.load_function(entry).map_err(failure)?);
+    }
+    if kv_format == KvFormat::F16 && major >= 8 {
+        for name in [
+            "qwen35_attend_split_gqa4_f16",
+            "qwen35_attend_split_gqa4_decode_f16",
+            "qwen35_attend_combine_gqa",
+            "qwen35_attend_combine_gqa_decode",
+        ] {
+            functions.insert(name, module.load_function(name).map_err(failure)?);
+        }
     }
     // F16 KV: tensor-core prefill attention for head_dim 256, GQA group 4
     // (PALITO_QWEN35_SCALAR_ATTN=1 keeps qwen35_attention_flash_gqa, for A/B checks).
@@ -614,6 +1165,12 @@ pub(in crate::cuda) fn open(
         && p.heads == 4 * p.kv_heads
         && std::env::var_os("PALITO_QWEN35_SCALAR_ATTN").is_none()
     {
+        functions.insert(
+            "gqa_attend_prefill_mma_d256_g4_t128",
+            module
+                .load_function("gqa_attend_prefill_mma_d256_g4_t128")
+                .map_err(failure)?,
+        );
         let sizes = super::shared::load_gqa_prefill_attention(
             &cuda,
             &module,
@@ -754,19 +1311,40 @@ pub(in crate::cuda) fn open(
 
     let wy_active = capacity >= 32 && p.state_dim == 128;
     let wy_chunks = if wy_active {
-        capacity.div_ceil(WY_CHUNK)
+        capacity.div_ceil(WY_CHUNK).min(WY_MAX_CHUNKS)
+    } else {
+        1
+    };
+    let wy_u_elems = if wy_active {
+        p.v_heads * wy_chunks * WY_CHUNK * p.state_dim
+    } else {
+        1
+    };
+    let wy_a_elems = if wy_active {
+        p.v_heads * wy_chunks * WY_CHUNK * WY_CHUNK
     } else {
         1
     };
     let d_attn = p.heads * p.head_dim;
     let max_attn_inner = d_attn.max(p.inner);
     let qkv_cap = p.channels.max(2 * d_attn);
+    let kv_dim = p.kv_heads * p.head_dim;
     let partials_splits = if p.head_dim <= 256 && 256 % p.head_dim == 0 {
         ATTN_SPLIT_CHUNKS
     } else {
         context.div_ceil(16).max(ATTN_SPLIT_CHUNKS)
     };
+    let sk_q_elems = if use_mmq && capacity >= 128 {
+        let sm_count = cuda
+            .attribute(sys::CUdevice_attribute_enum::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+            .map_err(failure)?
+            .max(1) as usize;
+        2 * sm_count * 16_384
+    } else {
+        1
+    };
     let has_moe = p.n_expert > 0;
+    let reuse_k_proj = !has_moe && !has_hadamard && use_mmq;
     let work = Work {
         x: alloc(capacity * p.width)?,
         normalized: alloc(capacity * p.width)?,
@@ -775,33 +1353,24 @@ pub(in crate::cuda) fn open(
         } else {
             1
         })?,
-        projected: alloc(capacity * p.width)?,
-        gate: alloc(capacity * p.hidden)?,
-        up: alloc(capacity * p.hidden)?,
-        qkv: alloc(capacity * qkv_cap)?,
-        q: alloc(capacity * max_attn_inner)?,
-        k: alloc(capacity * p.kv_heads * p.head_dim)?,
-        v: alloc(capacity * p.kv_heads * p.head_dim)?,
-        attention_gate: alloc(capacity * max_attn_inner)?,
+        projected: alloc(if reuse_k_proj {
+            capacity.min(64).max(1) * p.width
+        } else {
+            capacity * p.width
+        })?,
+        qkv: alloc(capacity * qkv_cap.max(p.hidden))?,
+        q: alloc((capacity * max_attn_inner).max(wy_u_elems).max(sk_q_elems))?,
+        k: alloc(
+            (capacity * kv_dim)
+                .max(wy_u_elems)
+                .max(if reuse_k_proj { capacity * p.width } else { 1 }),
+        )?,
+        v: alloc((capacity * kv_dim).max(wy_a_elems))?,
+        attention_gate: alloc(capacity * max_attn_inner.max(p.hidden))?,
         attended: alloc(capacity * max_attn_inner)?,
         alpha: alloc(capacity * p.v_heads)?,
         beta: alloc(capacity * p.v_heads)?,
-        attn_partials: alloc(p.heads * partials_splits * (p.head_dim + 2))?,
-        wy_u: alloc(if wy_active {
-            p.v_heads * wy_chunks * WY_CHUNK * p.state_dim
-        } else {
-            1
-        })?,
-        wy_w: alloc(if wy_active {
-            p.v_heads * wy_chunks * WY_CHUNK * p.state_dim
-        } else {
-            1
-        })?,
-        wy_a: alloc(if wy_active {
-            p.v_heads * wy_chunks * WY_CHUNK * WY_CHUNK
-        } else {
-            1
-        })?,
+        attn_partials: alloc(p.heads * partials_splits * (p.head_dim + 4))?,
         wy_g: alloc(if wy_active {
             p.v_heads * wy_chunks * WY_CHUNK
         } else {
@@ -890,18 +1459,43 @@ pub(in crate::cuda) fn open(
         .transpose()?;
     let fast_profile = options.matmul.f32_tiled();
     // Largest dense projection input: width, FFN hidden or attention/SSM inner width.
-    let mmq = if use_mmq {
+    let fast_mmq = if use_mmq {
         let max_in = p
             .width
             .max(p.hidden)
             .max(p.heads * p.head_dim)
             .max(p.inner);
-        Some(super::shared::MmqWork::new(
+        let need_int8_mmq = layers.iter().any(|l| {
+            let chk = |t: &DeviceTensor| {
+                matches!(t.kind, 8 | 13) && t.width % 256 == 0 && t.rows % 128 == 0
+            };
+            let attn_need = match &l.attention {
+                DeviceAttention::Dense { qg, k, v, output, .. } => {
+                    chk(qg) || chk(k) || chk(v) || chk(output)
+                }
+                DeviceAttention::Delta { qkv, z, output, .. } => {
+                    chk(qkv) || chk(z) || chk(output)
+                }
+            };
+            let ffn_need = match &l.ffn {
+                DeviceFfn::Dense { gate, up, down, .. } => chk(gate) || chk(up) || chk(down),
+                DeviceFfn::Moe(m) => {
+                    chk(&m.router)
+                        || m.shared
+                            .as_ref()
+                            .is_some_and(|sh| chk(&sh.gate) || chk(&sh.up) || chk(&sh.down))
+                }
+            };
+            attn_need || ffn_need
+        });
+        Some(Qwen35FastMmq::new(
             &cuda,
             &module,
             &stream,
             &mut functions,
+            capacity,
             capacity * max_in,
+            need_int8_mmq,
         )?)
     } else {
         None
@@ -938,7 +1532,8 @@ pub(in crate::cuda) fn open(
         matmul: options.matmul,
         kv_format,
         fast_profile,
-        mmq,
+        reuse_k_proj,
+        fast_mmq,
         attend_mma_shared: attend_mma,
         capacity,
     };
@@ -1113,6 +1708,11 @@ macro_rules! residual_norm_entry_q8 {
         let any_rot: bool = $any_rot;
         let need_norm_q8: bool = $need_norm_q8;
         let need_rot_f32: bool = $need_rot_f32;
+        let proj_buf = if $model.reuse_k_proj && toks_u > 64 {
+            &$model.work.k
+        } else {
+            &$model.work.projected
+        };
         if any_rot && w_u <= 4096 && can_hdmd_q8!($model, w_u) {
             let hdmd = $model.hadamard.as_ref().unwrap();
             let (signs_buf, has_signs) = hdmd.signs_arg(w_u);
@@ -1123,7 +1723,7 @@ macro_rules! residual_norm_entry_q8 {
                 "qwen35_residual_norm_hadamard_q8_1",
                 (toks_u as u32, 1, 1),
                 &mut $model.work.x,
-                &$model.work.projected,
+                proj_buf,
                 $norm_bytes,
                 &mut $model.work.normalized,
                 &mut $model.work.norm_q8,
@@ -1144,7 +1744,7 @@ macro_rules! residual_norm_entry_q8 {
                     "qwen35_residual_norm_q8_1",
                     (toks_u as u32, 1, 1),
                     &mut $model.work.x,
-                    &$model.work.projected,
+                    proj_buf,
                     $norm_bytes,
                     &mut $model.work.normalized,
                     &mut $model.work.norm_q8,
@@ -1157,7 +1757,7 @@ macro_rules! residual_norm_entry_q8 {
                     "qwen35_residual_norm",
                     (toks_u as u32, 1, 1),
                     &mut $model.work.x,
-                    &$model.work.projected,
+                    proj_buf,
                     $norm_bytes,
                     &mut $model.work.normalized,
                     &w_i,
@@ -1281,13 +1881,12 @@ macro_rules! project_batch {
         let t = $t;
         if $n >= 2
             && $model
-                .mmq
+                .fast_mmq
                 .as_ref()
                 .is_some_and(|m| m.fits(t.kind, t.width, t.rows, $n as usize))
         {
-            // int8-fast: q8 activations x packed weights on INT8 tensor cores (mmq.cu).
-            let mmq = $model.mmq.as_mut().expect("checked above");
-            mmq.project(
+            let fm = $model.fast_mmq.as_mut().expect("checked above");
+            fm.project(
                 &$model.stream,
                 &$model.functions,
                 &t.bytes,
@@ -1296,6 +1895,7 @@ macro_rules! project_batch {
                 t.rows,
                 &$model.work.$x,
                 &mut $model.work.$y,
+                &mut $model.work.q,
                 $n as i32,
             )?;
         } else {
@@ -1734,6 +2334,12 @@ impl Hybrid {
                     }
 
                     let gqa_split_ok = p.head_dim <= 256 && 256 % p.head_dim == 0;
+                    let use_gqa4_fast = self
+                        .functions
+                        .contains_key("qwen35_attend_split_gqa4_decode_f16")
+                        && p.heads == 4 * p.kv_heads
+                        && matches!(p.head_dim, 128 | 256)
+                        && std::env::var_os("PALITO_QWEN35_NO_GQA4_DECODE").is_none();
                     if !self.fast_profile && !device_state && pos + 1 <= 1024 {
                         let count = pos + 1;
                         launch!(
@@ -1747,6 +2353,59 @@ impl Hybrid {
                             &dim,
                             &heads,
                             &kv_heads,
+                            &count
+                        );
+                    } else if use_gqa4_fast && device_state {
+                        let gqa4_splits = chunks.min(84);
+                        launch!(
+                            self,
+                            "qwen35_attend_split_gqa4_decode_f16",
+                            (kv_heads as u32, gqa4_splits as u32, 1); 128,
+                            &self.work.q,
+                            &*keys,
+                            &*values,
+                            &mut self.work.attn_partials,
+                            &mut self.work.attended,
+                            &dim,
+                            &kv_heads,
+                            &self.work.decode_control,
+                            &gqa4_splits
+                        );
+                        launch!(
+                            self,
+                            "qwen35_attend_combine_gqa_decode",
+                            (heads as u32, 1, 1),
+                            &self.work.attn_partials,
+                            &mut self.work.attended,
+                            &dim,
+                            &gqa4_splits,
+                            &self.work.decode_control
+                        );
+                    } else if use_gqa4_fast {
+                        let count = pos + 1;
+                        let gqa4_splits = chunks.min(84);
+                        launch!(
+                            self,
+                            "qwen35_attend_split_gqa4_f16",
+                            (kv_heads as u32, gqa4_splits as u32, 1); 128,
+                            &self.work.q,
+                            &*keys,
+                            &*values,
+                            &mut self.work.attn_partials,
+                            &mut self.work.attended,
+                            &dim,
+                            &kv_heads,
+                            &count,
+                            &gqa4_splits
+                        );
+                        launch!(
+                            self,
+                            "qwen35_attend_combine_gqa",
+                            (heads as u32, 1, 1),
+                            &self.work.attn_partials,
+                            &mut self.work.attended,
+                            &dim,
+                            &gqa4_splits,
                             &count
                         );
                     } else if gqa_split_ok && device_state {
@@ -2088,7 +2747,7 @@ impl Hybrid {
                         launch!(
                             self,
                             "qwen35_delta_step_fast_gqa",
-                            (p.v_heads as u32, 8, 1); 128,
+                            (p.v_heads as u32, 4, 1); 128,
                             &self.work.qkv,
                             &self.work.alpha,
                             &self.work.beta,
@@ -2314,7 +2973,7 @@ impl Hybrid {
                             &up_t.kind,
                             x_f32,
                             x_q8,
-                            &mut self.work.gate,
+                            &mut self.work.qkv,
                             &gate_t.width,
                             &gate_t.rows,
                             &self.work.ids,
@@ -2342,7 +3001,7 @@ impl Hybrid {
                             &up_t.bytes,
                             &up_t.kind,
                             x_in,
-                            &mut self.work.gate,
+                            &mut self.work.qkv,
                             &gate_t.width,
                             &gate_t.rows,
                             &self.work.ids,
@@ -2350,22 +3009,22 @@ impl Hybrid {
                         );
                     } else {
                         if gate_rot {
-                            project_vec_q8!(self, use_q8, gate_t, hadamard, act_q8, gate);
+                            project_vec_q8!(self, use_q8, gate_t, hadamard, act_q8, qkv);
                         } else {
-                            project_vec_q8!(self, use_q8, gate_t, normalized, norm_q8, gate);
+                            project_vec_q8!(self, use_q8, gate_t, normalized, norm_q8, qkv);
                         }
                         if up_rot {
-                            project_vec_q8!(self, use_q8, up_t, hadamard, act_q8, up);
+                            project_vec_q8!(self, use_q8, up_t, hadamard, act_q8, attention_gate);
                         } else {
-                            project_vec_q8!(self, use_q8, up_t, normalized, norm_q8, up);
+                            project_vec_q8!(self, use_q8, up_t, normalized, norm_q8, attention_gate);
                         }
                         let hidden_elements = gate_t.rows;
                         launch!(
                             self,
                             "swiglu",
                             vector(hidden_elements),
-                            &mut self.work.gate,
-                            &self.work.up,
+                            &mut self.work.qkv,
+                            &self.work.attention_gate,
                             &hidden_elements
                         );
                     }
@@ -2374,7 +3033,7 @@ impl Hybrid {
                         if use_q8 && tensor_uses_q8(down_t) && can_hdmd_q8!(self, p.hidden) {
                             hadamard_q8!(
                                 self,
-                                gate,
+                                qkv,
                                 dummy_f32,
                                 false,
                                 p.hidden,
@@ -2384,7 +3043,7 @@ impl Hybrid {
                             );
                             project_vec_q8!(self, true, down_t, hadamard, act_q8, projected);
                         } else {
-                            hadamard_fwd!(self, gate, p.hidden, 1, (0, 0, 0));
+                            hadamard_fwd!(self, qkv, p.hidden, 1, (0, 0, 0));
                             if use_q8 && tensor_uses_q8(down_t) {
                                 let hid_i = p.hidden as i32;
                                 launch!(
@@ -2407,14 +3066,14 @@ impl Hybrid {
                             self,
                             "quantize_dp4a_q8_1",
                             vector(hid_i),
-                            &self.work.gate,
+                            &self.work.qkv,
                             &mut self.work.act_q8,
                             &hid_i,
                             &mut self.work.q8_status
                         );
-                        project_vec_q8!(self, true, down_t, gate, act_q8, projected);
+                        project_vec_q8!(self, true, down_t, qkv, act_q8, projected);
                     } else {
-                        project_vec!(self, down_t, gate, projected);
+                        project_vec!(self, down_t, qkv, projected);
                     }
                 }
                 DeviceFfn::Moe(moe) => {
@@ -2664,7 +3323,7 @@ impl Hybrid {
                                 &sh.up.kind,
                                 &self.work.normalized,
                                 &self.work.norm_q8,
-                                &mut self.work.gate,
+                                &mut self.work.qkv,
                                 &sh.gate.width,
                                 &sh.gate.rows,
                                 &self.work.ids,
@@ -2692,22 +3351,29 @@ impl Hybrid {
                                 &sh.up.bytes,
                                 &sh.up.kind,
                                 &self.work.normalized,
-                                &mut self.work.gate,
+                                &mut self.work.qkv,
                                 &sh.gate.width,
                                 &sh.gate.rows,
                                 &self.work.ids,
                                 &0i32
                             );
                         } else {
-                            project_vec_q8!(self, use_q8, &sh.gate, normalized, norm_q8, gate);
-                            project_vec_q8!(self, use_q8, &sh.up, normalized, norm_q8, up);
+                            project_vec_q8!(self, use_q8, &sh.gate, normalized, norm_q8, qkv);
+                            project_vec_q8!(
+                                self,
+                                use_q8,
+                                &sh.up,
+                                normalized,
+                                norm_q8,
+                                attention_gate
+                            );
                             let sh_rows = sh.gate.rows;
                             launch!(
                                 self,
                                 "swiglu",
                                 vector(sh_rows),
-                                &mut self.work.gate,
-                                &self.work.up,
+                                &mut self.work.qkv,
+                                &self.work.attention_gate,
                                 &sh_rows
                             );
                         }
@@ -2717,14 +3383,14 @@ impl Hybrid {
                                 self,
                                 "quantize_dp4a_q8_1",
                                 vector(sh_w),
-                                &self.work.gate,
+                                &self.work.qkv,
                                 &mut self.work.act_q8,
                                 &sh_w,
                                 &mut self.work.q8_status
                             );
-                            project_vec_q8!(self, true, &sh.down, gate, act_q8, shexp_out);
+                            project_vec_q8!(self, true, &sh.down, qkv, act_q8, shexp_out);
                         } else {
-                            project_vec!(self, &sh.down, gate, shexp_out);
+                            project_vec!(self, &sh.down, qkv, shexp_out);
                         }
                         project_vec_q8!(self, use_q8, &sh.gate_inp, normalized, norm_q8, shexp_gate);
                         launch!(
@@ -2817,8 +3483,15 @@ impl Hybrid {
     }
 
     /// Multi-token prefill chunk (`tokens.len() >= 2`) using WY Chunkwise-Parallel Gated-DeltaNet
-    /// (`C = 64`), parallel FlashAttention, and register-blocked packed GEMM.
-    fn prefill_chunk(&mut self, tokens: &[i32], pos: i32) -> Result<()> {
+    /// (`C = 64`), parallel FlashAttention, and zero-spill multi-block INT8 MMQ.
+    /// `readout_row` (`Some(r)` when the readout token lies in this chunk) enables exact
+    /// last-layer token pruning: non-readout tokens on the final dense layer only write KV!
+    fn prefill_chunk(
+        &mut self,
+        tokens: &[i32],
+        pos: i32,
+        readout_row: Option<usize>,
+    ) -> Result<Option<usize>> {
         let vector = |n: i32| ((n as u32).div_ceil(256), 1, 1);
         let p = self.params;
         let w = p.width as i32;
@@ -2937,6 +3610,15 @@ impl Hybrid {
                 hadamard_fwd!(self, normalized, p.width, n_u, (0, 0, 0));
             }
 
+            let ffn_plain_dense = matches!(
+                self.layers[idx].ffn,
+                DeviceFfn::Dense {
+                    gate_rot: false,
+                    up_rot: false,
+                    down_rot: false,
+                    ..
+                }
+            );
             match &mut self.layers[idx].attention {
                 DeviceAttention::Dense {
                     qg,
@@ -2956,20 +3638,314 @@ impl Hybrid {
                     let k_rot = *k_rot;
                     let v_rot = *v_rot;
                     let output_rot = *output_rot;
-                    if qg_rot {
-                        project_batch_q8!(self, use_q8_tile8, qg, hadamard, act_q8, qkv, n);
-                    } else {
-                        project_batch_q8!(self, use_q8_tile8, qg, normalized, norm_q8, qkv, n);
+
+                    // Exact last-layer pruning: non-readout tokens on the final dense layer
+                    // never reach any future layer or logits, so only their K and V cache
+                    // entries are needed!
+                    let prune_last_dense = idx + 1 == n_layers
+                        && p.causal
+                        && ffn_plain_dense
+                        && !qg_rot
+                        && !k_rot
+                        && !v_rot
+                        && !output_rot
+                        && std::env::var_os("PALITO_QWEN35_FULL_LAST").is_none();
+                    if prune_last_dense {
+                        if !use_q8_tile8
+                            && self.fast_mmq.as_ref().is_some_and(|fm| {
+                                fm.uses_f16_for(k.kind)
+                                    && fm.uses_f16_for(v.kind)
+                                    && fm.fits(k.kind, k.width, k.rows, n_u)
+                                    && fm.fits(v.kind, v.width, v.rows, n_u)
+                            })
+                        {
+                            let fm = self.fast_mmq.as_mut().expect("checked above");
+                            fm.quantize_f16(
+                                &self.stream,
+                                &self.functions,
+                                &self.work.normalized,
+                                n,
+                                k.width,
+                            )?;
+                            fm.project_f16(
+                                &self.stream,
+                                &self.functions,
+                                &k.bytes,
+                                k.kind,
+                                k.width,
+                                k.rows,
+                                &mut self.work.k,
+                                &mut self.work.q,
+                                n,
+                            )?;
+                            fm.project_f16(
+                                &self.stream,
+                                &self.functions,
+                                &v.bytes,
+                                v.kind,
+                                v.width,
+                                v.rows,
+                                &mut self.work.v,
+                                &mut self.work.q,
+                                n,
+                            )?;
+                        } else {
+                            project_batch_q8!(self, use_q8_tile8, &*k, normalized, norm_q8, k, n);
+                            project_batch_q8!(self, use_q8_tile8, &*v, normalized, norm_q8, v, n);
+                        }
+                        launch!(
+                            self,
+                            "qwen35_kv_only_prep_gqa",
+                            (p.kv_heads as u32, n as u32, 1),
+                            &self.work.k,
+                            &self.work.v,
+                            &k_norm.bytes,
+                            &mut *keys,
+                            &mut *values,
+                            &pos,
+                            &kv_heads,
+                            &dim,
+                            &rotary_dim,
+                            &self.epsilon,
+                            &self.base
+                        );
+                        let Some(r) = readout_row else {
+                            return Ok(None);
+                        };
+                        if r > 0 {
+                            let (mut h_x, t_x) = self.work.x.split_at_mut(r * p.width);
+                            self.stream
+                                .memcpy_dtod(&t_x.slice(..p.width), &mut h_x.slice_mut(..p.width))
+                                .map_err(failure)?;
+                            let (mut h_n, t_n) = self.work.normalized.split_at_mut(r * p.width);
+                            self.stream
+                                .memcpy_dtod(&t_n.slice(..p.width), &mut h_n.slice_mut(..p.width))
+                                .map_err(failure)?;
+                        }
+                        let r_pos = pos + r as i32;
+                        let r_count = r_pos + 1;
+                        project_vec!(self, &*qg, normalized, qkv);
+                        launch!(
+                            self,
+                            "qwen35_q_only_prep_gqa",
+                            (heads as u32, 1, 1),
+                            &self.work.qkv,
+                            &q_norm.bytes,
+                            &mut self.work.q,
+                            &mut self.work.attention_gate,
+                            &r_pos,
+                            &heads,
+                            &dim,
+                            &rotary_dim,
+                            &self.epsilon,
+                            &self.base
+                        );
+                        let context_i = self.info.context_tokens as usize;
+                        let chunks_i = context_i.div_ceil(16).clamp(1, ATTN_SPLIT_CHUNKS) as i32;
+                        if self.functions.contains_key("qwen35_attend_split_gqa4_f16")
+                            && p.heads == 4 * p.kv_heads
+                            && matches!(p.head_dim, 128 | 256)
+                            && std::env::var_os("PALITO_QWEN35_NO_GQA4_DECODE").is_none()
+                        {
+                            let gqa4_splits = chunks_i.min(84);
+                            launch!(
+                                self,
+                                "qwen35_attend_split_gqa4_f16",
+                                (kv_heads as u32, gqa4_splits as u32, 1); 128,
+                                &self.work.q,
+                                &*keys,
+                                &*values,
+                                &mut self.work.attn_partials,
+                                &mut self.work.attended,
+                                &dim,
+                                &kv_heads,
+                                &r_count,
+                                &gqa4_splits
+                            );
+                            launch!(
+                                self,
+                                "qwen35_attend_combine_gqa",
+                                (heads as u32, 1, 1),
+                                &self.work.attn_partials,
+                                &mut self.work.attended,
+                                &dim,
+                                &gqa4_splits,
+                                &r_count
+                            );
+                        } else if p.head_dim <= 256 && 256 % p.head_dim == 0 {
+                            launch!(
+                                self,
+                                "attention_split_gqa",
+                                (heads as u32, chunks_i as u32, 1),
+                                &self.work.q,
+                                &*keys,
+                                &*values,
+                                &mut self.work.attn_partials,
+                                &dim,
+                                &heads,
+                                &kv_heads,
+                                &r_count
+                            );
+                            launch!(
+                                self,
+                                "attention_combine_chunks",
+                                (heads as u32, 1, 1),
+                                &self.work.attn_partials,
+                                &mut self.work.attended,
+                                &dim,
+                                &chunks_i,
+                                &r_count
+                            );
+                        } else {
+                            let splits = context_i.div_ceil(16) as i32;
+                            launch!(
+                                self,
+                                "attention_split",
+                                (heads as u32, splits as u32, 1),
+                                &self.work.q,
+                                &*keys,
+                                &*values,
+                                &mut self.work.attn_partials,
+                                &dim,
+                                &heads,
+                                &kv_heads,
+                                &r_count
+                            );
+                            launch!(
+                                self,
+                                "attention_combine",
+                                (heads as u32, 1, 1),
+                                &self.work.attn_partials,
+                                &mut self.work.attended,
+                                &dim,
+                                &splits,
+                                &r_count
+                            );
+                        }
+                        launch!(
+                            self,
+                            "qwen35_gate_gqa",
+                            (vector(d_attn).0, 1, 1),
+                            &mut self.work.attended,
+                            &self.work.attention_gate,
+                            &d_attn,
+                            &0i32
+                        );
+                        project_vec!(self, &*output, attended, projected);
+                        let _ = (qg, k, v, q_norm, k_norm, output, keys, values);
+                        launch!(
+                            self,
+                            "qwen35_residual_norm",
+                            (1, 1, 1),
+                            &mut self.work.x,
+                            &self.work.projected,
+                            &self.layers[idx].ffn_norm.bytes,
+                            &mut self.work.normalized,
+                            &w,
+                            &self.epsilon
+                        );
+                        let DeviceFfn::Dense {
+                            gate: gate_t,
+                            up: up_t,
+                            down: down_t,
+                            ..
+                        } = &self.layers[idx].ffn
+                        else {
+                            unreachable!("checked ffn_plain_dense above");
+                        };
+                        project_vec!(self, gate_t, normalized, qkv);
+                        project_vec!(self, up_t, normalized, attention_gate);
+                        let hid = gate_t.rows;
+                        launch!(
+                            self,
+                            "swiglu",
+                            vector(hid),
+                            &mut self.work.qkv,
+                            &self.work.attention_gate,
+                            &hid
+                        );
+                        project_vec!(self, down_t, qkv, projected);
+                        launch!(
+                            self,
+                            "residual",
+                            vector(w),
+                            &mut self.work.x,
+                            &self.work.projected,
+                            &w
+                        );
+                        return Ok(Some(0));
                     }
-                    if k_rot {
-                        project_batch_q8!(self, use_q8_tile8, k, hadamard, act_q8, k, n);
+
+                    let qkv_mmq_shared = !use_q8_tile8
+                        && !qg_rot
+                        && !k_rot
+                        && !v_rot
+                        && self.fast_mmq.as_ref().is_some_and(|fm| {
+                            fm.uses_f16_for(qg.kind)
+                                && fm.uses_f16_for(k.kind)
+                                && fm.uses_f16_for(v.kind)
+                                && fm.fits(qg.kind, qg.width, qg.rows, n_u)
+                                && fm.fits(k.kind, k.width, k.rows, n_u)
+                                && fm.fits(v.kind, v.width, v.rows, n_u)
+                        });
+                    if qkv_mmq_shared {
+                        let fm = self.fast_mmq.as_mut().expect("checked above");
+                        fm.quantize_f16(
+                            &self.stream,
+                            &self.functions,
+                            &self.work.normalized,
+                            n,
+                            qg.width,
+                        )?;
+                        fm.project_f16(
+                            &self.stream,
+                            &self.functions,
+                            &qg.bytes,
+                            qg.kind,
+                            qg.width,
+                            qg.rows,
+                            &mut self.work.qkv,
+                            &mut self.work.q,
+                            n,
+                        )?;
+                        fm.project_f16(
+                            &self.stream,
+                            &self.functions,
+                            &k.bytes,
+                            k.kind,
+                            k.width,
+                            k.rows,
+                            &mut self.work.k,
+                            &mut self.work.q,
+                            n,
+                        )?;
+                        fm.project_f16(
+                            &self.stream,
+                            &self.functions,
+                            &v.bytes,
+                            v.kind,
+                            v.width,
+                            v.rows,
+                            &mut self.work.v,
+                            &mut self.work.q,
+                            n,
+                        )?;
                     } else {
-                        project_batch_q8!(self, use_q8_tile8, k, normalized, norm_q8, k, n);
-                    }
-                    if v_rot {
-                        project_batch_q8!(self, use_q8_tile8, v, hadamard, act_q8, v, n);
-                    } else {
-                        project_batch_q8!(self, use_q8_tile8, v, normalized, norm_q8, v, n);
+                        if qg_rot {
+                            project_batch_q8!(self, use_q8_tile8, qg, hadamard, act_q8, qkv, n);
+                        } else {
+                            project_batch_q8!(self, use_q8_tile8, qg, normalized, norm_q8, qkv, n);
+                        }
+                        if k_rot {
+                            project_batch_q8!(self, use_q8_tile8, k, hadamard, act_q8, k, n);
+                        } else {
+                            project_batch_q8!(self, use_q8_tile8, k, normalized, norm_q8, k, n);
+                        }
+                        if v_rot {
+                            project_batch_q8!(self, use_q8_tile8, v, hadamard, act_q8, v, n);
+                        } else {
+                            project_batch_q8!(self, use_q8_tile8, v, normalized, norm_q8, v, n);
+                        }
                     }
                     let prep_items = (p.heads + p.kv_heads) as u32;
                     launch!(
@@ -3015,14 +3991,28 @@ impl Hybrid {
                         // attends keys [0, pos + t] of the plain F16 cache.
                         let (start, count, cap) = (pos, n as i32, i32::MAX);
                         let (zero, scale) = (0i32, (dim as f32).sqrt().recip());
-                        let cfg = LaunchConfig {
-                            grid_dim: ((n as u32).div_ceil(16), kv_heads as u32, 1),
-                            block_dim: (256, 1, 1),
-                            shared_mem_bytes: shared_bytes,
+                        let use_t128 = (n as u32).div_ceil(16) * (kv_heads as u32) < 340
+                            && std::env::var_os("PALITO_QWEN35_ATTN_256").is_none();
+                        let (kern, cfg) = if use_t128 {
+                            (
+                                "gqa_attend_prefill_mma_d256_g4_t128",
+                                LaunchConfig {
+                                    grid_dim: ((n as u32).div_ceil(8), kv_heads as u32, 1),
+                                    block_dim: (128, 1, 1),
+                                    shared_mem_bytes: 0,
+                                },
+                            )
+                        } else {
+                            (
+                                "gqa_attend_prefill_mma_d256_g4",
+                                LaunchConfig {
+                                    grid_dim: ((n as u32).div_ceil(16), kv_heads as u32, 1),
+                                    block_dim: (256, 1, 1),
+                                    shared_mem_bytes: shared_bytes,
+                                },
+                            )
                         };
-                        let mut args = self
-                            .stream
-                            .launch_builder(&self.functions["gqa_attend_prefill_mma_d256_g4"]);
+                        let mut args = self.stream.launch_builder(&self.functions[kern]);
                         args.arg(&self.work.q);
                         args.arg(&*keys);
                         args.arg(&*values);
@@ -3100,6 +4090,38 @@ impl Hybrid {
                             &0i32
                         );
                         project_batch_q8!(self, true, output, attended, act_q8, projected, n);
+                    } else if !use_q8_tile8
+                        && self.fast_mmq.as_ref().is_some_and(|fm| {
+                            fm.uses_f16_for(output.kind)
+                                && fm.fits(output.kind, output.width, output.rows, n_u)
+                        })
+                    {
+                        let fm = self.fast_mmq.as_mut().expect("checked above");
+                        fm.sigmoid_gate_quantize_f16(
+                            &self.stream,
+                            &self.functions,
+                            &self.work.attended,
+                            &self.work.attention_gate,
+                            n,
+                            d_attn,
+                            0,
+                        )?;
+                        let dst_proj = if self.reuse_k_proj && n_u > 64 {
+                            &mut self.work.k
+                        } else {
+                            &mut self.work.projected
+                        };
+                        fm.project_f16(
+                            &self.stream,
+                            &self.functions,
+                            &output.bytes,
+                            output.kind,
+                            output.width,
+                            output.rows,
+                            dst_proj,
+                            &mut self.work.q,
+                            n,
+                        )?;
                     } else {
                         launch!(
                             self,
@@ -3110,7 +4132,11 @@ impl Hybrid {
                             &d_attn,
                             &0i32
                         );
-                        project_batch!(self, output, attended, projected, n);
+                        if self.reuse_k_proj && n_u > 64 {
+                            project_batch!(self, output, attended, k, n);
+                        } else {
+                            project_batch!(self, output, attended, projected, n);
+                        }
                     }
                 }
                 DeviceAttention::Delta {
@@ -3135,31 +4161,81 @@ impl Hybrid {
                     let z_rot = *z_rot;
                     let alpha_rot = *alpha_rot;
                     let beta_rot = *beta_rot;
-                    if qkv_rot {
-                        project_batch_q8!(self, use_q8_tile8, qkv, hadamard, act_q8, qkv, n);
+                    let delta_mmq_shared = !use_q8_tile8
+                        && !qkv_rot
+                        && !z_rot
+                        && self.fast_mmq.as_ref().is_some_and(|fm| {
+                            fm.uses_f16_for(qkv.kind)
+                                && fm.uses_f16_for(z.kind)
+                                && fm.fits(qkv.kind, qkv.width, qkv.rows, n_u)
+                                && fm.fits(z.kind, z.width, z.rows, n_u)
+                        });
+                    if delta_mmq_shared {
+                        let fm = self.fast_mmq.as_mut().expect("checked above");
+                        fm.quantize_f16(
+                            &self.stream,
+                            &self.functions,
+                            &self.work.normalized,
+                            n,
+                            qkv.width,
+                        )?;
+                        fm.project_f16(
+                            &self.stream,
+                            &self.functions,
+                            &qkv.bytes,
+                            qkv.kind,
+                            qkv.width,
+                            qkv.rows,
+                            &mut self.work.qkv,
+                            &mut self.work.q,
+                            n,
+                        )?;
+                        fm.project_f16(
+                            &self.stream,
+                            &self.functions,
+                            &z.bytes,
+                            z.kind,
+                            z.width,
+                            z.rows,
+                            &mut self.work.attention_gate,
+                            &mut self.work.q,
+                            n,
+                        )?;
                     } else {
-                        project_batch_q8!(self, use_q8_tile8, qkv, normalized, norm_q8, qkv, n);
-                    }
-                    if z_rot {
-                        project_batch_q8!(
-                            self,
-                            use_q8_tile8,
-                            z,
-                            hadamard,
-                            act_q8,
-                            attention_gate,
-                            n
-                        );
-                    } else {
-                        project_batch_q8!(
-                            self,
-                            use_q8_tile8,
-                            z,
-                            normalized,
-                            norm_q8,
-                            attention_gate,
-                            n
-                        );
+                        if qkv_rot {
+                            project_batch_q8!(self, use_q8_tile8, qkv, hadamard, act_q8, qkv, n);
+                        } else {
+                            project_batch_q8!(
+                                self,
+                                use_q8_tile8,
+                                qkv,
+                                normalized,
+                                norm_q8,
+                                qkv,
+                                n
+                            );
+                        }
+                        if z_rot {
+                            project_batch_q8!(
+                                self,
+                                use_q8_tile8,
+                                z,
+                                hadamard,
+                                act_q8,
+                                attention_gate,
+                                n
+                            );
+                        } else {
+                            project_batch_q8!(
+                                self,
+                                use_q8_tile8,
+                                z,
+                                normalized,
+                                norm_q8,
+                                attention_gate,
+                                n
+                            );
+                        }
                     }
                     let log_mode = i32::from(use_wy);
                     if (use_wy || self.fast_profile)
@@ -3306,39 +4382,62 @@ impl Hybrid {
                     }
 
                     if use_wy {
-                        let num_chunks = n_u.div_ceil(WY_CHUNK) as i32;
-                        launch!(
-                            self,
-                            "qwen35_delta_wy_prep_gqa",
-                            (p.v_heads as u32, num_chunks as u32, 1),
-                            &self.work.qkv,
-                            &self.work.alpha,
-                            &self.work.beta,
-                            &mut self.work.wy_u,
-                            &mut self.work.wy_w,
-                            &mut self.work.wy_a,
-                            &mut self.work.wy_g,
-                            &k_heads,
-                            &v_heads,
-                            &n,
-                            &num_chunks
-                        );
-                        launch!(
-                            self,
-                            "qwen35_delta_wy_sweep_gqa",
-                            (p.v_heads as u32, 8, 1); 128,
-                            &self.work.qkv,
-                            &self.work.wy_u,
-                            &self.work.wy_w,
-                            &self.work.wy_a,
-                            &self.work.wy_g,
-                            state,
-                            &mut self.work.attended,
-                            &k_heads,
-                            &v_heads,
-                            &n,
-                            &num_chunks
-                        );
+                        let wy_max_tok = WY_MAX_CHUNKS * WY_CHUNK;
+                        let mut t_off = 0usize;
+                        while t_off < n_u {
+                            let sub_u = (n_u - t_off).min(wy_max_tok);
+                            let sub_i = sub_u as i32;
+                            let num_chunks = sub_u.div_ceil(WY_CHUNK) as i32;
+                            let qkv_sub = self
+                                .work
+                                .qkv
+                                .slice(t_off * p.channels..(t_off + sub_u) * p.channels);
+                            let alpha_sub = self
+                                .work
+                                .alpha
+                                .slice(t_off * p.v_heads..(t_off + sub_u) * p.v_heads);
+                            let beta_sub = self
+                                .work
+                                .beta
+                                .slice(t_off * p.v_heads..(t_off + sub_u) * p.v_heads);
+                            launch!(
+                                self,
+                                "qwen35_delta_wy_prep_gqa",
+                                (p.v_heads as u32, num_chunks as u32, 1),
+                                &qkv_sub,
+                                &alpha_sub,
+                                &beta_sub,
+                                &mut self.work.q,
+                                &mut self.work.k,
+                                &mut self.work.v,
+                                &mut self.work.wy_g,
+                                &k_heads,
+                                &v_heads,
+                                &sub_i,
+                                &num_chunks
+                            );
+                            let mut att_sub = self
+                                .work
+                                .attended
+                                .slice_mut(t_off * p.inner..(t_off + sub_u) * p.inner);
+                            launch!(
+                                self,
+                                "qwen35_delta_wy_sweep_gqa",
+                                (p.v_heads as u32, 4, 1); 256,
+                                &qkv_sub,
+                                &self.work.q,
+                                &self.work.k,
+                                &self.work.v,
+                                &self.work.wy_g,
+                                &mut *state,
+                                &mut att_sub,
+                                &k_heads,
+                                &v_heads,
+                                &sub_i,
+                                &num_chunks
+                            );
+                            t_off += sub_u;
+                        }
                     } else if p.state_dim == 128 && n >= 16 {
                         launch!(
                             self,
@@ -3385,6 +4484,40 @@ impl Hybrid {
                                 &self.epsilon
                             );
                             project_batch_q8!(self, true, output, attended, act_q8, projected, n);
+                        } else if !use_q8_tile8
+                            && p.state_dim == 128
+                            && self.fast_mmq.as_ref().is_some_and(|fm| {
+                                fm.uses_f16_for(output.kind)
+                                    && fm.fits(output.kind, output.width, output.rows, n_u)
+                            })
+                        {
+                            let fm = self.fast_mmq.as_mut().expect("checked above");
+                            fm.delta_norm_gate_quantize_f16(
+                                &self.stream,
+                                &self.functions,
+                                &self.work.attended,
+                                &norm.bytes,
+                                &self.work.attention_gate,
+                                v_heads,
+                                (p.v_heads * n_u) as u32,
+                                self.epsilon,
+                            )?;
+                            let dst_proj = if self.reuse_k_proj && n_u > 64 {
+                                &mut self.work.k
+                            } else {
+                                &mut self.work.projected
+                            };
+                            fm.project_f16(
+                                &self.stream,
+                                &self.functions,
+                                &output.bytes,
+                                output.kind,
+                                output.width,
+                                output.rows,
+                                dst_proj,
+                                &mut self.work.q,
+                                n,
+                            )?;
                         } else {
                             launch!(
                                 self,
@@ -3396,7 +4529,11 @@ impl Hybrid {
                                 &state_dim,
                                 &self.epsilon
                             );
-                            project_batch!(self, output, attended, projected, n);
+                            if self.reuse_k_proj && n_u > 64 {
+                                project_batch!(self, output, attended, k, n);
+                            } else {
+                                project_batch!(self, output, attended, projected, n);
+                            }
                         }
                     }
                 }
@@ -3492,12 +4629,17 @@ impl Hybrid {
                     ffn_rot_f32
                 );
             } else {
+                let src_proj = if self.reuse_k_proj && n_u > 64 {
+                    &self.work.k
+                } else {
+                    &self.work.projected
+                };
                 launch!(
                     self,
                     "qwen35_residual_norm",
                     (n as u32, 1, 1),
                     &mut self.work.x,
-                    &self.work.projected,
+                    src_proj,
                     &self.layers[idx].ffn_norm.bytes,
                     &mut self.work.normalized,
                     &w,
@@ -3540,11 +4682,107 @@ impl Hybrid {
                             &up_t.bytes,
                             &gate_t.kind,
                             x_q8,
-                            &mut self.work.gate,
+                            &mut self.work.qkv,
                             &gate_t.width,
                             &gate_t.rows,
                             &n
                         );
+                    } else if !use_q8_tile8
+                        && !gate_rot
+                        && !up_rot
+                        && !down_rot
+                        && self.fast_mmq.as_ref().is_some_and(|fm| {
+                            fm.uses_f16_for(gate_t.kind)
+                                && fm.uses_f16_for(up_t.kind)
+                                && fm.uses_f16_for(down_t.kind)
+                                && fm.fits(gate_t.kind, gate_t.width, gate_t.rows, n_u)
+                                && fm.fits(up_t.kind, up_t.width, up_t.rows, n_u)
+                                && fm.fits(down_t.kind, down_t.width, down_t.rows, n_u)
+                        })
+                    {
+                        let fm = self.fast_mmq.as_mut().expect("checked above");
+                        fm.quantize_f16(
+                            &self.stream,
+                            &self.functions,
+                            &self.work.normalized,
+                            n,
+                            gate_t.width,
+                        )?;
+                        fm.project_f16(
+                            &self.stream,
+                            &self.functions,
+                            &gate_t.bytes,
+                            gate_t.kind,
+                            gate_t.width,
+                            gate_t.rows,
+                            &mut self.work.qkv,
+                            &mut self.work.q,
+                            n,
+                        )?;
+                        fm.project_f16(
+                            &self.stream,
+                            &self.functions,
+                            &up_t.bytes,
+                            up_t.kind,
+                            up_t.width,
+                            up_t.rows,
+                            &mut self.work.attention_gate,
+                            &mut self.work.q,
+                            n,
+                        )?;
+                        fm.swiglu_quantize_f16(
+                            &self.stream,
+                            &self.functions,
+                            &self.work.qkv,
+                            &self.work.attention_gate,
+                            n,
+                            gate_t.rows,
+                        )?;
+                        let dst_proj = if self.reuse_k_proj && n_u > 64 {
+                            &mut self.work.k
+                        } else {
+                            &mut self.work.projected
+                        };
+                        fm.project_f16(
+                            &self.stream,
+                            &self.functions,
+                            &down_t.bytes,
+                            down_t.kind,
+                            down_t.width,
+                            down_t.rows,
+                            dst_proj,
+                            &mut self.work.q,
+                            n,
+                        )?;
+                        let src_proj = if self.reuse_k_proj && n_u > 64 {
+                            &self.work.k
+                        } else {
+                            &self.work.projected
+                        };
+                        if idx + 1 < n_layers {
+                            launch!(
+                                self,
+                                "qwen35_residual_norm",
+                                (n as u32, 1, 1),
+                                &mut self.work.x,
+                                src_proj,
+                                &self.layers[idx + 1].input_norm.bytes,
+                                &mut self.work.normalized,
+                                &w,
+                                &self.epsilon
+                            );
+                        } else {
+                            let elements = n * w;
+                            launch!(
+                                self,
+                                "residual",
+                                vector(elements),
+                                &mut self.work.x,
+                                src_proj,
+                                &elements
+                            );
+                        }
+                        continue;
                     } else {
                         if gate_rot {
                             project_batch_q8!(
@@ -3553,7 +4791,7 @@ impl Hybrid {
                                 gate_t,
                                 hadamard,
                                 act_q8,
-                                gate,
+                                qkv,
                                 n
                             );
                         } else {
@@ -3563,12 +4801,20 @@ impl Hybrid {
                                 gate_t,
                                 normalized,
                                 norm_q8,
-                                gate,
+                                qkv,
                                 n
                             );
                         }
                         if up_rot {
-                            project_batch_q8!(self, use_q8_tile8, up_t, hadamard, act_q8, up, n);
+                            project_batch_q8!(
+                                self,
+                                use_q8_tile8,
+                                up_t,
+                                hadamard,
+                                act_q8,
+                                attention_gate,
+                                n
+                            );
                         } else {
                             project_batch_q8!(
                                 self,
@@ -3576,7 +4822,7 @@ impl Hybrid {
                                 up_t,
                                 normalized,
                                 norm_q8,
-                                up,
+                                attention_gate,
                                 n
                             );
                         }
@@ -3585,8 +4831,8 @@ impl Hybrid {
                             self,
                             "swiglu",
                             vector(hidden_elements),
-                            &mut self.work.gate,
-                            &self.work.up,
+                            &mut self.work.qkv,
+                            &self.work.attention_gate,
                             &hidden_elements
                         );
                     }
@@ -3594,7 +4840,7 @@ impl Hybrid {
                         if use_q8_tile8 && tensor_uses_q8(down_t) && can_hdmd_q8!(self, p.hidden) {
                             hadamard_q8!(
                                 self,
-                                gate,
+                                qkv,
                                 dummy_f32,
                                 false,
                                 p.hidden,
@@ -3604,7 +4850,7 @@ impl Hybrid {
                             );
                             project_batch_q8!(self, true, down_t, hadamard, act_q8, projected, n);
                         } else {
-                            hadamard_fwd!(self, gate, p.hidden, n_u, (0, 0, 0));
+                            hadamard_fwd!(self, qkv, p.hidden, n_u, (0, 0, 0));
                             project_batch!(self, down_t, hadamard, projected, n);
                         }
                     } else if use_q8_tile8 && tensor_uses_q8(down_t) {
@@ -3613,14 +4859,16 @@ impl Hybrid {
                             self,
                             "quantize_dp4a_q8_1",
                             vector(total_hid),
-                            &self.work.gate,
+                            &self.work.qkv,
                             &mut self.work.act_q8,
                             &total_hid,
                             &mut self.work.q8_status
                         );
-                        project_batch_q8!(self, true, down_t, gate, act_q8, projected, n);
+                        project_batch_q8!(self, true, down_t, qkv, act_q8, projected, n);
+                    } else if self.reuse_k_proj && n_u > 64 {
+                        project_batch!(self, down_t, qkv, k, n);
                     } else {
-                        project_batch!(self, down_t, gate, projected, n);
+                        project_batch!(self, down_t, qkv, projected, n);
                     }
                 }
                 DeviceFfn::Moe(moe) => {
@@ -3649,18 +4897,18 @@ impl Hybrid {
                     );
 
                     if let Some(sh) = &moe.shared {
-                        project_batch!(self, &sh.gate, normalized, gate, n);
-                        project_batch!(self, &sh.up, normalized, up, n);
+                        project_batch!(self, &sh.gate, normalized, qkv, n);
+                        project_batch!(self, &sh.up, normalized, attention_gate, n);
                         let sh_elems = n * sh.gate.rows;
                         launch!(
                             self,
                             "swiglu",
                             vector(sh_elems),
-                            &mut self.work.gate,
-                            &self.work.up,
+                            &mut self.work.qkv,
+                            &self.work.attention_gate,
                             &sh_elems
                         );
-                        project_batch!(self, &sh.down, gate, shexp_out, n);
+                        project_batch!(self, &sh.down, qkv, shexp_out, n);
                         project_batch!(self, &sh.gate_inp, normalized, shexp_gate, n);
                     }
 
@@ -3858,12 +5106,17 @@ impl Hybrid {
                         next_rot_f32
                     );
                 } else {
+                    let src_proj = if self.reuse_k_proj && n_u > 64 {
+                        &self.work.k
+                    } else {
+                        &self.work.projected
+                    };
                     launch!(
                         self,
                         "qwen35_residual_norm",
                         (n as u32, 1, 1),
                         &mut self.work.x,
-                        &self.work.projected,
+                        src_proj,
                         &self.layers[idx + 1].input_norm.bytes,
                         &mut self.work.normalized,
                         &w,
@@ -3872,17 +5125,22 @@ impl Hybrid {
                 }
             } else {
                 let elements = n * w;
+                let src_proj = if self.reuse_k_proj && n_u > 64 {
+                    &self.work.k
+                } else {
+                    &self.work.projected
+                };
                 launch!(
                     self,
                     "residual",
                     vector(elements),
                     &mut self.work.x,
-                    &self.work.projected,
+                    src_proj,
                     &elements
                 );
             }
         }
-        Ok(())
+        Ok(readout_row)
     }
 
     fn run_chunks_to_logits(&mut self, tokens: &[i32], position: u32) -> Result<()> {
@@ -3896,37 +5154,53 @@ impl Hybrid {
         let use_q8 = self.matmul == CudaMatmul::Int8Fast && w_u.is_multiple_of(32);
         let mut offset = 0usize;
         let mut last_chunk_len = 0usize;
+        let mut last_readout_row = 0usize;
         let mut saved_earlier_readout = false;
         while offset < tokens.len() {
-            let end = (offset + self.capacity).min(tokens.len());
+            let rem = tokens.len() - offset;
+            let step = if rem > self.capacity && self.capacity >= 256 {
+                let n_sub = rem.div_ceil(self.capacity);
+                rem.div_ceil(n_sub)
+                    .next_multiple_of(128)
+                    .min(self.capacity)
+                    .min(rem)
+            } else {
+                rem.min(self.capacity)
+            };
+            let end = offset + step;
             let chunk = &tokens[offset..end];
             let chunk_pos = position as i32 + offset as i32;
-            if chunk.len() == 1 {
+            let chunk_readout = (offset..end).contains(&target_idx).then_some(target_idx - offset);
+            let actual_row = if chunk.len() == 1 {
                 self.step_one(chunk[0], chunk_pos, false)?;
+                chunk_readout.map(|_| 0)
             } else {
-                self.prefill_chunk(chunk, chunk_pos)?;
-            }
-            if (offset..end).contains(&target_idx) && end < tokens.len() {
-                let local = target_idx - offset;
-                if chunk.len() == 1 {
-                    let src = self.work.normalized.slice(..w_u);
-                    self.stream
-                        .memcpy_dtod(&src, &mut self.work.readout_saved)
-                        .map_err(failure)?;
+                self.prefill_chunk(chunk, chunk_pos, chunk_readout)?
+            };
+            if let Some(local) = actual_row {
+                if end < tokens.len() {
+                    if chunk.len() == 1 {
+                        let src = self.work.normalized.slice(..w_u);
+                        self.stream
+                            .memcpy_dtod(&src, &mut self.work.readout_saved)
+                            .map_err(failure)?;
+                    } else {
+                        let row = self.work.x.slice(local * w_u..(local + 1) * w_u);
+                        launch!(
+                            self,
+                            "normalize",
+                            (1, 1, 1),
+                            &row,
+                            &self.output_norm.bytes,
+                            &mut self.work.readout_saved,
+                            &w,
+                            &self.epsilon
+                        );
+                    }
+                    saved_earlier_readout = true;
                 } else {
-                    let row = self.work.x.slice(local * w_u..(local + 1) * w_u);
-                    launch!(
-                        self,
-                        "normalize",
-                        (1, 1, 1),
-                        &row,
-                        &self.output_norm.bytes,
-                        &mut self.work.readout_saved,
-                        &w,
-                        &self.epsilon
-                    );
+                    last_readout_row = local;
                 }
-                saved_earlier_readout = true;
             }
             last_chunk_len = chunk.len();
             offset = end;
@@ -3976,8 +5250,7 @@ impl Hybrid {
                 project_vec!(self, head, normalized, logits);
             }
         } else if last_chunk_len > 1 {
-            let last_chunk_start = tokens.len() - last_chunk_len;
-            let last = target_idx - last_chunk_start;
+            let last = last_readout_row;
             let out_rot = self.hadamard.as_ref().is_some_and(|h| h.output_rot);
             let head = self.output.as_ref().unwrap_or(&self.embedding);
             let h_q8 = tensor_uses_q8(head);
@@ -4205,37 +5478,53 @@ impl Backend for Hybrid {
         let w_u = w as usize;
         let mut offset = 0usize;
         let mut last_chunk_len = 0usize;
+        let mut last_readout_row = 0usize;
         let mut saved_earlier = false;
         while offset < tokens.len() {
-            let end = (offset + self.capacity).min(tokens.len());
+            let rem = tokens.len() - offset;
+            let step = if rem > self.capacity && self.capacity >= 256 {
+                let n_sub = rem.div_ceil(self.capacity);
+                rem.div_ceil(n_sub)
+                    .next_multiple_of(128)
+                    .min(self.capacity)
+                    .min(rem)
+            } else {
+                rem.min(self.capacity)
+            };
+            let end = offset + step;
             let chunk = &tokens[offset..end];
             let chunk_pos = offset as i32;
-            if chunk.len() == 1 {
+            let chunk_readout = (offset..end).contains(&target_idx).then_some(target_idx - offset);
+            let actual_row = if chunk.len() == 1 {
                 self.step_one(chunk[0], chunk_pos, false)?;
+                chunk_readout.map(|_| 0)
             } else {
-                self.prefill_chunk(chunk, chunk_pos)?;
-            }
-            if (offset..end).contains(&target_idx) && end < tokens.len() {
-                let local = target_idx - offset;
-                if chunk.len() == 1 {
-                    let src = self.work.normalized.slice(..w_u);
-                    self.stream
-                        .memcpy_dtod(&src, &mut self.work.readout_saved)
-                        .map_err(failure)?;
+                self.prefill_chunk(chunk, chunk_pos, chunk_readout)?
+            };
+            if let Some(local) = actual_row {
+                if end < tokens.len() {
+                    if chunk.len() == 1 {
+                        let src = self.work.normalized.slice(..w_u);
+                        self.stream
+                            .memcpy_dtod(&src, &mut self.work.readout_saved)
+                            .map_err(failure)?;
+                    } else {
+                        let row = self.work.x.slice(local * w_u..(local + 1) * w_u);
+                        launch!(
+                            self,
+                            "normalize",
+                            (1, 1, 1),
+                            &row,
+                            &self.output_norm.bytes,
+                            &mut self.work.readout_saved,
+                            &w,
+                            &self.epsilon
+                        );
+                    }
+                    saved_earlier = true;
                 } else {
-                    let row = self.work.x.slice(local * w_u..(local + 1) * w_u);
-                    launch!(
-                        self,
-                        "normalize",
-                        (1, 1, 1),
-                        &row,
-                        &self.output_norm.bytes,
-                        &mut self.work.readout_saved,
-                        &w,
-                        &self.epsilon
-                    );
+                    last_readout_row = local;
                 }
-                saved_earlier = true;
             }
             last_chunk_len = chunk.len();
             offset = end;
@@ -4247,8 +5536,7 @@ impl Backend for Hybrid {
                 .map_err(failure)?;
         } else {
             if last_chunk_len > 1 {
-                let last_chunk_start = tokens.len() - last_chunk_len;
-                let last = target_idx - last_chunk_start;
+                let last = last_readout_row;
                 let row = self.work.x.slice(last * w_u..(last + 1) * w_u);
                 launch!(
                     self,

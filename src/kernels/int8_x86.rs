@@ -15,6 +15,16 @@ pub(crate) struct BlockQ8K {
     pub d: f32,
 }
 
+impl BlockQ8K {
+    pub(crate) const fn zeroed() -> Self {
+        Self {
+            qs: [0; 256],
+            bsums: [0; 16],
+            d: 0.0,
+        }
+    }
+}
+
 /// 32-element quantized activation block matching 32-weight GGUF blocks (`Q4_0/1, Q5_0/1, Q8_0, IQ4_NL`).
 #[repr(C, align(32))]
 #[derive(Clone, Copy)]
@@ -23,6 +33,17 @@ pub(crate) struct BlockQ8_32 {
     pub d: f32,
     pub sum_i: i32,
     pub sum_f32: f32,
+}
+
+impl BlockQ8_32 {
+    pub(crate) const fn zeroed() -> Self {
+        Self {
+            qs: [0; 32],
+            d: 0.0,
+            sum_i: 0,
+            sum_f32: 0.0,
+        }
+    }
 }
 
 pub(crate) enum Q8KScratch {
@@ -35,7 +56,7 @@ pub(crate) enum Q8KScratch {
 }
 
 #[repr(C, align(32))]
-pub(crate) struct Box_Or_StackQ8K(MaybeUninit<[BlockQ8K; 64]>);
+pub(crate) struct Box_Or_StackQ8K(MaybeUninit<[BlockQ8K; 256]>);
 
 impl Q8KScratch {
     #[inline(always)]
@@ -87,18 +108,63 @@ pub(crate) fn is_q8_32_kind(kind: u32) -> bool {
     matches!(kind, 2 | 3 | 6 | 7 | 8 | 20)
 }
 
+pub(crate) fn quantize_q8k_into(input: &[f32], count: usize, width: usize, dst: &mut [BlockQ8K]) {
+    if count == 0 || width < 256 || !width.is_multiple_of(256) {
+        return;
+    }
+    let blocks_per_tok = width / 256;
+    let total = count * blocks_per_tok;
+    debug_assert!(dst.len() >= total);
+    let dst = &mut dst[..total];
+    // SAFETY: Caller only invokes INT8 x86 paths when `avx2_available()` is true.
+    unsafe {
+        if count >= 8 && count * width >= 16384 && rayon::current_num_threads() > 1 {
+            dst.par_chunks_exact_mut(blocks_per_tok)
+                .zip(input[..count * width].par_chunks_exact(width))
+                .for_each(|(out_tok, in_tok)| quantize_q8k_slice_avx2(in_tok, out_tok));
+        } else {
+            quantize_q8k_slice_avx2(&input[..count * width], dst);
+        }
+    }
+}
+
+pub(crate) fn quantize_q8_32_into(
+    input: &[f32],
+    count: usize,
+    width: usize,
+    dst: &mut [BlockQ8_32],
+) {
+    if count == 0 || width < 32 || !width.is_multiple_of(32) {
+        return;
+    }
+    let blocks_per_tok = width / 32;
+    let total = count * blocks_per_tok;
+    debug_assert!(dst.len() >= total);
+    let dst = &mut dst[..total];
+    // SAFETY: Caller only invokes INT8 x86 paths when `avx2_available()` is true.
+    unsafe {
+        if count >= 8 && count * width >= 16384 && rayon::current_num_threads() > 1 {
+            dst.par_chunks_exact_mut(blocks_per_tok)
+                .zip(input[..count * width].par_chunks_exact(width))
+                .for_each(|(out_tok, in_tok)| quantize_q8_32_slice_avx2(in_tok, out_tok));
+        } else {
+            quantize_q8_32_slice_avx2(&input[..count * width], dst);
+        }
+    }
+}
+
 pub(crate) fn build_q8k(input: &[f32], count: usize, width: usize) -> Q8KScratch {
     if count == 0 || width < 256 || !width.is_multiple_of(256) {
         return Q8KScratch::None;
     }
     let blocks_per_tok = width / 256;
     let total = count * blocks_per_tok;
-    if total <= 64 {
+    if total <= 256 {
         let mut raw = Box_Or_StackQ8K(MaybeUninit::uninit());
-        // SAFETY: `total <= 64` fits inside `[BlockQ8K; 64]`, and `avx2_available()` was checked.
+        // SAFETY: `total <= 256` fits inside `[BlockQ8K; 256]`, and `avx2_available()` was checked.
         unsafe {
             let dst = std::slice::from_raw_parts_mut(raw.0.as_mut_ptr().cast::<BlockQ8K>(), total);
-            quantize_q8k_slice_avx2(input, dst);
+            quantize_q8k_slice_avx2(&input[..count * width], dst);
         }
         return Q8KScratch::Stack {
             buf: raw,
@@ -106,16 +172,10 @@ pub(crate) fn build_q8k(input: &[f32], count: usize, width: usize) -> Q8KScratch
         };
     }
     let mut vec: Vec<BlockQ8K> = Vec::with_capacity(total);
-    // SAFETY: Every `BlockQ8K` element in `0..total` is written completely by `quantize_q8k_slice_avx2`.
+    // SAFETY: Every `BlockQ8K` element in `0..total` is written completely by `quantize_q8k_into`.
     unsafe {
         let dst = std::slice::from_raw_parts_mut(vec.as_mut_ptr(), total);
-        if count >= 8 && count * width >= 32768 && rayon::current_num_threads() > 1 {
-            dst.par_chunks_exact_mut(blocks_per_tok)
-                .zip(input[..count * width].par_chunks_exact(width))
-                .for_each(|(out_tok, in_tok)| quantize_q8k_slice_avx2(in_tok, out_tok));
-        } else {
-            quantize_q8k_slice_avx2(&input[..count * width], dst);
-        }
+        quantize_q8k_into(input, count, width, dst);
         vec.set_len(total);
     }
     Q8KScratch::Heap(vec)
@@ -1641,6 +1701,57 @@ macro_rules! impl_int8_kernels {
                         }
                         t0 += 8;
                     }
+                    while t0 + 4 <= tc {
+                        let mut c0 = zero;
+                        let mut c1 = zero;
+                        let mut c2 = zero;
+                        let mut c3 = zero;
+
+                        let x0 = x_q8
+                            .as_ptr()
+                            .add((t_start + t0) * blocks_per_tok + b);
+                        let w0p = (*x0).qs.as_ptr().cast::<i32>().add(word_off);
+                        let w1p = (*x0.add(blocks_per_tok))
+                            .qs
+                            .as_ptr()
+                            .cast::<i32>()
+                            .add(word_off);
+                        let w2p = (*x0.add(2 * blocks_per_tok))
+                            .qs
+                            .as_ptr()
+                            .cast::<i32>()
+                            .add(word_off);
+                        let w3p = (*x0.add(3 * blocks_per_tok))
+                            .qs
+                            .as_ptr()
+                            .cast::<i32>()
+                            .add(word_off);
+
+                        for p in 0..8usize {
+                            let wv = tile[p];
+                            c0 = $dpbusd_u7(c0, wv, _mm256_set1_epi32(*w0p.add(p)));
+                            c1 = $dpbusd_u7(c1, wv, _mm256_set1_epi32(*w1p.add(p)));
+                            c2 = $dpbusd_u7(c2, wv, _mm256_set1_epi32(*w2p.add(p)));
+                            c3 = $dpbusd_u7(c3, wv, _mm256_set1_epi32(*w3p.add(p)));
+                        }
+
+                        for (dt, ci) in [c0, c1, c2, c3].into_iter().enumerate() {
+                            let xb = &*x0.add(dt * blocks_per_tok);
+                            let dx = xb.d;
+                            let bs = (i32::from(xb.bsums[2 * g]) + i32::from(xb.bsums[2 * g + 1]))
+                                as f32
+                                * dx;
+                            let acc = acc_f32[t0 + dt];
+                            let acc = _mm256_fmadd_ps(
+                                _mm256_mul_ps(v_eff_d, _mm256_set1_ps(dx)),
+                                _mm256_cvtepi32_ps(ci),
+                                acc,
+                            );
+                            acc_f32[t0 + dt] =
+                                _mm256_fmadd_ps(v_eff_m, _mm256_set1_ps(bs), acc);
+                        }
+                        t0 += 4;
+                    }
                     while t0 < tc {
                         let xb = &x_q8[(t_start + t0) * blocks_per_tok + b];
                         let wp = xb.qs.as_ptr().cast::<i32>().add(word_off);
@@ -1758,6 +1869,54 @@ macro_rules! impl_int8_kernels {
                                 _mm256_fmadd_ps(v_eff_m, _mm256_set1_ps(bs), acc);
                         }
                         t0 += 8;
+                    }
+                    while t0 + 4 <= tc {
+                        let mut c0 = zero;
+                        let mut c1 = zero;
+                        let mut c2 = zero;
+                        let mut c3 = zero;
+
+                        let x0 = x_q8
+                            .as_ptr()
+                            .add((t_start + t0) * blocks_per_tok + b);
+                        let w0p = (*x0).qs.as_ptr().cast::<i32>().add(word_off);
+                        let w1p = (*x0.add(blocks_per_tok))
+                            .qs
+                            .as_ptr()
+                            .cast::<i32>()
+                            .add(word_off);
+                        let w2p = (*x0.add(2 * blocks_per_tok))
+                            .qs
+                            .as_ptr()
+                            .cast::<i32>()
+                            .add(word_off);
+                        let w3p = (*x0.add(3 * blocks_per_tok))
+                            .qs
+                            .as_ptr()
+                            .cast::<i32>()
+                            .add(word_off);
+
+                        for p in 0..4usize {
+                            let wv = *tile4.get_unchecked(p);
+                            c0 = $dpbusd_u7(c0, wv, _mm256_set1_epi32(*w0p.add(p)));
+                            c1 = $dpbusd_u7(c1, wv, _mm256_set1_epi32(*w1p.add(p)));
+                            c2 = $dpbusd_u7(c2, wv, _mm256_set1_epi32(*w2p.add(p)));
+                            c3 = $dpbusd_u7(c3, wv, _mm256_set1_epi32(*w3p.add(p)));
+                        }
+
+                        for (dt, ci) in [c0, c1, c2, c3].into_iter().enumerate() {
+                            let xb = &*x0.add(dt * blocks_per_tok);
+                            let dx = xb.d;
+                            let bs = (i32::from(xb.bsums[g16]) as f32) * dx;
+                            let acc = _mm256_fmadd_ps(
+                                _mm256_mul_ps(v_eff_d, _mm256_set1_ps(dx)),
+                                _mm256_cvtepi32_ps(ci),
+                                acc_f32[t0 + dt],
+                            );
+                            acc_f32[t0 + dt] =
+                                _mm256_fmadd_ps(v_eff_m, _mm256_set1_ps(bs), acc);
+                        }
+                        t0 += 4;
                     }
                     while t0 < tc {
                         let xb = &x_q8[(t_start + t0) * blocks_per_tok + b];
@@ -2272,6 +2431,54 @@ macro_rules! impl_int8_kernels {
                                         _mm256_fmadd_ps(vm, _mm256_set1_ps(x_off), acc);
                                 }
                                 t0 += 8;
+                            }
+                            while t0 + 4 <= tc {
+                                let mut c0 = zero;
+                                let mut c1 = zero;
+                                let mut c2 = zero;
+                                let mut c3 = zero;
+
+                                let x0 = x_q8.as_ptr().add((t_start + t0) * blocks + b);
+                                let w0p = (*x0).qs.as_ptr().cast::<i32>();
+                                let w1p = (*x0.add(blocks)).qs.as_ptr().cast::<i32>();
+                                let w2p = (*x0.add(2 * blocks)).qs.as_ptr().cast::<i32>();
+                                let w3p = (*x0.add(3 * blocks)).qs.as_ptr().cast::<i32>();
+
+                                if is_full_u8 {
+                                    for p in 0..8usize {
+                                        let wv = tile[p];
+                                        c0 = $dpbusd_u8(c0, wv, _mm256_set1_epi32(*w0p.add(p)));
+                                        c1 = $dpbusd_u8(c1, wv, _mm256_set1_epi32(*w1p.add(p)));
+                                        c2 = $dpbusd_u8(c2, wv, _mm256_set1_epi32(*w2p.add(p)));
+                                        c3 = $dpbusd_u8(c3, wv, _mm256_set1_epi32(*w3p.add(p)));
+                                    }
+                                } else {
+                                    for p in 0..8usize {
+                                        let wv = tile[p];
+                                        c0 = $dpbusd_u7(c0, wv, _mm256_set1_epi32(*w0p.add(p)));
+                                        c1 = $dpbusd_u7(c1, wv, _mm256_set1_epi32(*w1p.add(p)));
+                                        c2 = $dpbusd_u7(c2, wv, _mm256_set1_epi32(*w2p.add(p)));
+                                        c3 = $dpbusd_u7(c3, wv, _mm256_set1_epi32(*w3p.add(p)));
+                                    }
+                                }
+
+                                for (dt, ci) in [c0, c1, c2, c3].into_iter().enumerate() {
+                                    let xb = &*x0.add(dt * blocks);
+                                    let dx = xb.d;
+                                    let x_off = if is_affine {
+                                        xb.sum_f32
+                                    } else {
+                                        dx * (xb.sum_i as f32)
+                                    };
+                                    let acc = _mm256_fmadd_ps(
+                                        _mm256_mul_ps(vd, _mm256_set1_ps(dx)),
+                                        _mm256_cvtepi32_ps(ci),
+                                        acc_f32[t0 + dt],
+                                    );
+                                    acc_f32[t0 + dt] =
+                                        _mm256_fmadd_ps(vm, _mm256_set1_ps(x_off), acc);
+                                }
+                                t0 += 4;
                             }
                             while t0 < tc {
                                 let xb = &x_q8[(t_start + t0) * blocks + b];

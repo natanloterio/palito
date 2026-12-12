@@ -1664,6 +1664,225 @@ extern "C" __global__ void g4_attend_split_decode_graph(const float *q, const fl
 }
 
 #ifdef CUDA_KV_F16
+#if __CUDA_ARCH__ >= 800
+// GQA-grouped (GROUP = 8) Flash-Decoding split kernel for FP16 KV cache (D = 256 or 512).
+// Grid: (kv_heads, splits, 1), Block: 256 (warp w = 0..7 owns query head kv_head * 8 + w).
+// Cooperatively stages 16-key K and V tiles via cp.async so K and V are read from HBM 1x
+// instead of 8x across the 8 query heads sharing each KV head.
+template<int D>
+__device__ __forceinline__ void g4_attend_split_gqa8_range_f16(
+    const float *q, const kv_f16 *k_cache, const kv_f16 *v_cache, float *partials,
+    float *direct_out, int kv_head, int kv_heads, int kv_cap, int s_start, int s_end,
+    int max_splits, int part_stride, unsigned short (&s_k)[16][D], unsigned short (&s_v)[16][D]) {
+    constexpr int VECS = D / 128;
+    constexpr int CH = D / 8;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int h = kv_head * 8 + warp;
+    float *part_dst = partials + ((u64)h * max_splits + blockIdx.y) * part_stride;
+
+    if (s_start >= s_end) {
+        if (direct_out != nullptr) {
+            float4 *out4 = reinterpret_cast<float4 *>(direct_out + (u64)h * D);
+            #pragma unroll
+            for (int c = 0; c < VECS; ++c) out4[c * 32 + lane] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        } else if (lane == 0) {
+            part_dst[D] = -1e38f;
+            part_dst[D + 1] = 0.0f;
+        }
+        return;
+    }
+
+    const float4 *qh4 = reinterpret_cast<const float4 *>(q + (u64)h * D);
+    float4 q_reg[VECS];
+    float4 acc[VECS];
+    #pragma unroll
+    for (int c = 0; c < VECS; ++c) {
+        q_reg[c] = qh4[c * 32 + lane];
+        acc[c] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    const int kv_width = kv_heads * D;
+    auto load_kv = [&](unsigned short (&dst)[16][D], const kv_f16 *src, int base) {
+        #pragma unroll
+        for (int j = 0; j < (16 * CH) / 256; ++j) {
+            int idx = threadIdx.x + j * 256;
+            int key = idx / CH, col = (idx % CH) * 8;
+            int tk = base + key;
+            bool ok = tk < s_end;
+            int slot = (ok ? tk : s_start) % kv_cap;
+            const void *sp = src + (u64)slot * kv_width + (u64)kv_head * D + col;
+            unsigned int dp = (unsigned int)__cvta_generic_to_shared(&dst[key][col]);
+            int nbytes = ok ? 16 : 0;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                         :: "r"(dp), "l"(sp), "r"(nbytes) : "memory");
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+
+    float m_i = -1e38f, l_i = 0.0f;
+    load_kv(s_k, k_cache, s_start);
+    for (int base = s_start; base < s_end; base += 16) {
+        int n_keys = min(16, s_end - base);
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+        load_kv(s_v, v_cache, base);
+
+        float my_dot = -1e38f;
+        for (int u = 0; u < n_keys; ++u) {
+            const uint2 *ku2 = reinterpret_cast<const uint2 *>(s_k[u]);
+            float dot = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < VECS; ++c) {
+                uint2 raw = ku2[c * 32 + lane];
+                float k0, k1, k2, k3;
+                asm("cvt.f32.f16 %0, %1;" : "=f"(k0) : "h"((unsigned short)(raw.x & 0xffffu)));
+                asm("cvt.f32.f16 %0, %1;" : "=f"(k1) : "h"((unsigned short)(raw.x >> 16)));
+                asm("cvt.f32.f16 %0, %1;" : "=f"(k2) : "h"((unsigned short)(raw.y & 0xffffu)));
+                asm("cvt.f32.f16 %0, %1;" : "=f"(k3) : "h"((unsigned short)(raw.y >> 16)));
+                float4 qv = q_reg[c];
+                dot += qv.x * k0 + qv.y * k1 + qv.z * k2 + qv.w * k3;
+            }
+            dot = warp_sum(dot);
+            if (lane == u) my_dot = dot;
+        }
+        __syncthreads();
+        if (base + 16 < s_end) load_kv(s_k, k_cache, base + 16);
+
+        float k_max = my_dot;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            k_max = fmaxf(k_max, __shfl_xor_sync(0xffffffffu, k_max, off));
+        float m_new = fmaxf(m_i, k_max);
+        float alpha = (l_i == 0.0f) ? 0.0f : expf(m_i - m_new);
+        #pragma unroll
+        for (int c = 0; c < VECS; ++c) {
+            acc[c].x *= alpha;
+            acc[c].y *= alpha;
+            acc[c].z *= alpha;
+            acc[c].w *= alpha;
+        }
+        float my_p = (lane < n_keys) ? expf(my_dot - m_new) : 0.0f;
+        l_i = l_i * alpha + warp_sum(my_p);
+        m_i = m_new;
+
+        if (base + 16 < s_end) {
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        }
+        __syncthreads();
+        for (int u = 0; u < n_keys; ++u) {
+            float p = __shfl_sync(0xffffffffu, my_p, u);
+            const uint2 *vu2 = reinterpret_cast<const uint2 *>(s_v[u]);
+            #pragma unroll
+            for (int c = 0; c < VECS; ++c) {
+                uint2 raw = vu2[c * 32 + lane];
+                float v0, v1, v2, v3;
+                asm("cvt.f32.f16 %0, %1;" : "=f"(v0) : "h"((unsigned short)(raw.x & 0xffffu)));
+                asm("cvt.f32.f16 %0, %1;" : "=f"(v1) : "h"((unsigned short)(raw.x >> 16)));
+                asm("cvt.f32.f16 %0, %1;" : "=f"(v2) : "h"((unsigned short)(raw.y & 0xffffu)));
+                asm("cvt.f32.f16 %0, %1;" : "=f"(v3) : "h"((unsigned short)(raw.y >> 16)));
+                acc[c].x = fmaf(p, v0, acc[c].x);
+                acc[c].y = fmaf(p, v1, acc[c].y);
+                acc[c].z = fmaf(p, v2, acc[c].z);
+                acc[c].w = fmaf(p, v3, acc[c].w);
+            }
+        }
+    }
+
+    if (direct_out != nullptr) {
+        float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        float4 *out4 = reinterpret_cast<float4 *>(direct_out + (u64)h * D);
+        #pragma unroll
+        for (int c = 0; c < VECS; ++c) {
+            out4[c * 32 + lane] =
+                make_float4(acc[c].x * inv_l, acc[c].y * inv_l, acc[c].z * inv_l, acc[c].w * inv_l);
+        }
+    } else if ((part_stride & 3) == 0) {
+        float4 *pd4 = reinterpret_cast<float4 *>(part_dst);
+        #pragma unroll
+        for (int c = 0; c < VECS; ++c) pd4[c * 32 + lane] = acc[c];
+        if (lane == 0) {
+            part_dst[D] = m_i;
+            part_dst[D + 1] = l_i;
+        }
+    } else {
+        float2 *pd2 = reinterpret_cast<float2 *>(part_dst);
+        #pragma unroll
+        for (int c = 0; c < VECS; ++c) {
+            pd2[(c * 32 + lane) * 2] = make_float2(acc[c].x, acc[c].y);
+            pd2[(c * 32 + lane) * 2 + 1] = make_float2(acc[c].z, acc[c].w);
+        }
+        if (lane == 0) {
+            part_dst[D] = m_i;
+            part_dst[D + 1] = l_i;
+        }
+    }
+}
+#endif
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+g4_attend_split_gqa8_decode_f16(const float *q, const kv_f16 *k_cache, const kv_f16 *v_cache,
+                                float *partials, int heads, int kv_heads, int head_dim, int pos,
+                                int kv_cap, int is_swa, int swa_window, int num_splits) {
+#if __CUDA_ARCH__ >= 800
+    (void)heads;
+    int split = blockIdx.y;
+    int win_start = is_swa ? max(0, pos + 1 - swa_window) : 0;
+    int total = pos + 1 - win_start;
+    int per_split = (total + num_splits - 1) / num_splits;
+    int s_start = win_start + split * per_split;
+    int s_end = min(pos + 1, s_start + per_split);
+    __shared__ __align__(16) unsigned short s_k512[16][512];
+    __shared__ __align__(16) unsigned short s_v512[16][512];
+    if (head_dim == 256) {
+        auto &s_k = reinterpret_cast<unsigned short (&)[16][256]>(s_k512);
+        auto &s_v = reinterpret_cast<unsigned short (&)[16][256]>(s_v512);
+        g4_attend_split_gqa8_range_f16<256>(q, k_cache, v_cache, partials, nullptr, blockIdx.x,
+                                            kv_heads, kv_cap, s_start, s_end, num_splits, 258, s_k,
+                                            s_v);
+    } else {
+        g4_attend_split_gqa8_range_f16<512>(q, k_cache, v_cache, partials, nullptr, blockIdx.x,
+                                            kv_heads, kv_cap, s_start, s_end, num_splits, 514,
+                                            s_k512, s_v512);
+    }
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+g4_attend_split_gqa8_decode_graph_f16(const float *q, const kv_f16 *k_cache, const kv_f16 *v_cache,
+                                      float *partials, float *out, const int *control, int heads,
+                                      int kv_heads, int head_dim, int kv_cap, int is_swa,
+                                      int swa_window, int max_splits) {
+#if __CUDA_ARCH__ >= 800
+    (void)heads;
+    int pos = control[1];
+    int win_start = is_swa ? max(0, pos + 1 - swa_window) : 0;
+    int total = pos + 1 - win_start;
+    int active_splits = min(max_splits, (total + 15) >> 4);
+    int split = blockIdx.y;
+    if (split >= active_splits) return;
+    int per_split = (total + active_splits - 1) / active_splits;
+    int s_start = win_start + split * per_split;
+    int s_end = min(pos + 1, s_start + per_split);
+    float *direct_out = (active_splits == 1) ? out : nullptr;
+    __shared__ __align__(16) unsigned short s_k512[16][512];
+    __shared__ __align__(16) unsigned short s_v512[16][512];
+    if (head_dim == 256) {
+        auto &s_k = reinterpret_cast<unsigned short (&)[16][256]>(s_k512);
+        auto &s_v = reinterpret_cast<unsigned short (&)[16][256]>(s_v512);
+        g4_attend_split_gqa8_range_f16<256>(q, k_cache, v_cache, partials, direct_out, blockIdx.x,
+                                            kv_heads, kv_cap, s_start, s_end, max_splits, 260, s_k,
+                                            s_v);
+    } else {
+        g4_attend_split_gqa8_range_f16<512>(q, k_cache, v_cache, partials, direct_out, blockIdx.x,
+                                            kv_heads, kv_cap, s_start, s_end, max_splits, 516,
+                                            s_k512, s_v512);
+    }
+#endif
+}
+
 extern "C" __global__ void g4_attend_split_decode_f16(const float *q, const kv_f16 *k_cache,
                                                       const kv_f16 *v_cache, float *partials,
                                                       int heads, int kv_heads, int head_dim,

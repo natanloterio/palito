@@ -19,7 +19,8 @@ use palito::{
 use std::{
     cell::RefCell,
     rc::Rc,
-    sync::mpsc::{Receiver, TryRecvError},
+    sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError},
+    time::{Duration, Instant},
 };
 use tokio::sync::{OwnedSemaphorePermit, mpsc::UnboundedSender};
 
@@ -80,14 +81,12 @@ impl SlotTask for ServerTask {
         match self {
             Self::Generate(task) => task.run.advance(backend, alone),
             Self::Embed(task) => {
-                let burst = if alone { 4 } else { 1 };
-                for _ in 0..burst {
-                    if task.index >= task.inputs.len() {
-                        break;
-                    }
-                    let vec = backend.embed(&task.inputs[task.index])?;
-                    task.vectors.push(vec);
-                    task.index += 1;
+                if task.index < task.inputs.len() {
+                    let rem = task.inputs.len() - task.index;
+                    let take = if alone { rem } else { rem.min(32) };
+                    let batch = backend.embed_batch(&task.inputs[task.index..task.index + take])?;
+                    task.vectors.extend(batch);
+                    task.index += take;
                 }
                 if task.index >= task.inputs.len() {
                     Ok(Advance::Finished)
@@ -141,6 +140,64 @@ impl SlotTask for ServerTask {
         match self {
             Self::Generate(task) => task.run.accept_prompt_batched(backend, token),
             Self::Embed(_) => Err(palito::Error::Backend("embedding tasks are not batched".into())),
+        }
+    }
+
+    fn open_prompt_slot(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        slot: usize,
+        allow_intermediate: bool,
+    ) -> Result<Option<usize>> {
+        match self {
+            Self::Generate(task) => task.run.open_prompt_slot(backend, slot, allow_intermediate),
+            Self::Embed(_) => Ok(None),
+        }
+    }
+
+    fn prompt_chunk(&self, allow_intermediate: bool) -> Option<(u32, &[i32], bool)> {
+        match self {
+            Self::Generate(task) => task.run.prompt_chunk(allow_intermediate),
+            Self::Embed(_) => None,
+        }
+    }
+
+    fn accept_prompt_chunk(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        slot: usize,
+        allow_intermediate: bool,
+        token: Option<i32>,
+    ) -> Result<Advance> {
+        match self {
+            Self::Generate(task) => {
+                task.run
+                    .accept_prompt_chunk(backend, slot, allow_intermediate, token)
+            }
+            Self::Embed(_) => Err(palito::Error::Backend("embedding tasks are not batched".into())),
+        }
+    }
+
+    fn embed_inputs(&self) -> Option<&[Vec<i32>]> {
+        match self {
+            Self::Generate(_) => None,
+            Self::Embed(task) if task.index < task.inputs.len() => Some(&task.inputs[task.index..]),
+            Self::Embed(_) => None,
+        }
+    }
+
+    fn accept_embedded(&mut self, vectors: Vec<Vec<f32>>) -> Result<Advance> {
+        match self {
+            Self::Generate(_) => Err(palito::Error::Backend("generate tasks do not embed".into())),
+            Self::Embed(task) => {
+                task.index += vectors.len();
+                task.vectors.extend(vectors);
+                if task.index >= task.inputs.len() {
+                    Ok(Advance::Finished)
+                } else {
+                    Ok(Advance::Working)
+                }
+            }
         }
     }
 
@@ -305,14 +362,65 @@ fn next_job(inbox: &Receiver<WorkerItem>, block: bool) -> Next {
     }
 }
 
+/// Waits up to `timeout` for the next live request during a concurrent arrival burst.
+fn next_job_timeout(inbox: &Receiver<WorkerItem>, deadline: Instant) -> Next {
+    loop {
+        let now = Instant::now();
+        let Some(remaining) = deadline.checked_duration_since(now) else {
+            return Next::Empty;
+        };
+        let item = match inbox.recv_timeout(remaining) {
+            Ok(item) => item,
+            Err(RecvTimeoutError::Timeout) => return Next::Empty,
+            Err(RecvTimeoutError::Disconnected) => return Next::Closed,
+        };
+        let closed = match &item {
+            WorkerItem::Generate(job) => job.events.is_closed(),
+            WorkerItem::Embed(job) => job.reply.is_closed(),
+        };
+        if !closed {
+            return Next::Job(Box::new(item));
+        }
+    }
+}
+
 pub(super) fn serve_slots(mut engine: SlotEngine, inbox: Receiver<WorkerItem>) {
+    const FIRST_COALESCE: Duration = Duration::from_micros(2000);
+    const BURST_COALESCE: Duration = Duration::from_micros(1600);
+    const MAX_COALESCE: Duration = Duration::from_millis(20);
+
+    let coalesce_enabled = std::env::var_os("PALITO_NO_SLOT_COALESCE").is_none();
     let mut scheduler = Scheduler::new(engine.slots());
     loop {
+        let woke_from_idle = scheduler.is_idle();
+        let mut admitted = 0usize;
+        let mut burst_cap: Option<Instant> = None;
         while scheduler.has_free_slot() {
-            match next_job(&inbox, scheduler.is_idle()) {
+            let next = if scheduler.is_idle() {
+                next_job(&inbox, true)
+            } else if woke_from_idle && coalesce_enabled && admitted > 0 {
+                // Fast path: check non-blocking first before computing deadlines.
+                match next_job(&inbox, false) {
+                    Next::Empty => {
+                        let cap = *burst_cap.get_or_insert_with(|| Instant::now() + MAX_COALESCE);
+                        let gap = if admitted == 1 {
+                            FIRST_COALESCE
+                        } else {
+                            BURST_COALESCE
+                        };
+                        let deadline = (Instant::now() + gap).min(cap);
+                        next_job_timeout(&inbox, deadline)
+                    }
+                    other => other,
+                }
+            } else {
+                next_job(&inbox, false)
+            };
+            match next {
                 Next::Job(item) => {
                     if let Some(task) = prepare(&mut engine, *item) {
                         scheduler.admit(engine.backend_mut(), task);
+                        admitted += 1;
                     }
                 }
                 Next::Empty => break,

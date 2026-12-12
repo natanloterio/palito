@@ -1,6 +1,6 @@
 //! Gives each active slot one turn at a time on the device.
 
-use super::{Advance, BatchRow, PromptRow, SlotBackend, SlotCandidate, pick_slot};
+use super::{Advance, BatchRow, PromptChunk, PromptRow, SlotBackend, SlotCandidate, pick_slot};
 use crate::{Error, Result};
 
 /// A request occupying a slot.
@@ -20,12 +20,12 @@ pub trait SlotTask {
     fn accept_batched(&mut self, _token: i32) -> Result<Advance> {
         Err(Error::Backend("task cannot take batched tokens".into()))
     }
-    /// Whether the task's last prompt chunk may join a batched prompt step.
+    /// Whether the task's prompt chunk may join a batched prompt step.
     fn wants_prompt_batch(&self) -> bool {
         false
     }
     /// On its selected slot: prepares the prompt (prefix cache) and returns the
-    /// position and tokens of its last chunk, when that is what remains.
+    /// length of its last chunk, when that is what remains.
     fn open_prompt(&mut self, _backend: &mut dyn SlotBackend) -> Result<Option<usize>> {
         Ok(None)
     }
@@ -40,6 +40,41 @@ pub trait SlotTask {
         _token: i32,
     ) -> Result<Advance> {
         Err(Error::Backend("task cannot take batched prompts".into()))
+    }
+    /// Prepares `slot`'s prompt (without forcing unnecessary slot switches) and returns
+    /// the length of the next batchable chunk.
+    fn open_prompt_slot(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        slot: usize,
+        _allow_intermediate: bool,
+    ) -> Result<Option<usize>> {
+        backend.select_slot(slot)?;
+        self.open_prompt(backend)
+    }
+    /// After `open_prompt_slot`: `(position, tokens, is_last)` of the next chunk.
+    fn prompt_chunk(&self, _allow_intermediate: bool) -> Option<(u32, &[i32], bool)> {
+        self.prompt_rest().map(|(pos, tokens)| (pos, tokens, true))
+    }
+    /// Accepts the result of a batched prompt chunk on `slot`.
+    fn accept_prompt_chunk(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        slot: usize,
+        _allow_intermediate: bool,
+        token: Option<i32>,
+    ) -> Result<Advance> {
+        let token = token.ok_or_else(|| Error::Backend("missing batched prompt token".into()))?;
+        backend.select_slot(slot)?;
+        self.accept_prompt_batched(backend, token)
+    }
+    /// Remaining embedding inputs when this task is an embedding request.
+    fn embed_inputs(&self) -> Option<&[Vec<i32>]> {
+        None
+    }
+    /// Accepts vectors computed by `embed_batch` for `embed_inputs`.
+    fn accept_embedded(&mut self, _vectors: Vec<Vec<f32>>) -> Result<Advance> {
+        Err(Error::Backend("task cannot take batched embeddings".into()))
     }
 }
 
@@ -100,18 +135,97 @@ impl<T: SlotTask> Scheduler<T> {
         if self.is_idle() {
             return Round::Idle;
         }
-        let Some(prompted) = self.prompt_batch_turn(backend) else {
+        let Some(embedded) = self.embed_batch_turn(backend) else {
             return Round::DeviceLost;
         };
         let Some(batched) = self.batch_turn(backend) else {
             return Round::DeviceLost;
         };
+        let Some(prompted) = self.prompt_batch_turn(backend) else {
+            return Round::DeviceLost;
+        };
         for slot in 0..self.tasks.len() {
-            if !batched[slot] && !prompted[slot] && !self.turn(backend, slot) {
+            if !embedded[slot] && !batched[slot] && !prompted[slot] && !self.turn(backend, slot) {
                 return Round::DeviceLost;
             }
         }
         Round::Ran
+    }
+
+    /// Evaluates active embedding requests together in a single `embed_batch` pass.
+    fn embed_batch_turn(&mut self, backend: &mut dyn SlotBackend) -> Option<Vec<bool>> {
+        let mut done = vec![false; self.tasks.len()];
+        let ready: Vec<usize> = (0..self.tasks.len())
+            .filter(|&slot| {
+                self.tasks[slot]
+                    .as_ref()
+                    .is_some_and(|t| !t.abandoned() && t.embed_inputs().is_some())
+            })
+            .collect();
+        if ready.is_empty() {
+            return Some(done);
+        }
+        let first_slot = ready[0];
+        if let Err(error) = backend.select_slot(first_slot) {
+            for slot in ready {
+                if let Some(task) = self.tasks[slot].take() {
+                    task.fail(error.to_string());
+                }
+            }
+            return None;
+        }
+        let result = if ready.len() == 1 {
+            let inputs = self.tasks[first_slot]
+                .as_ref()
+                .and_then(SlotTask::embed_inputs)
+                .unwrap_or(&[])
+                .to_vec();
+            backend.embed_batch(&inputs)
+        } else {
+            let mut combined = Vec::new();
+            for &slot in &ready {
+                if let Some(inputs) = self.tasks[slot].as_ref().and_then(SlotTask::embed_inputs) {
+                    combined.extend_from_slice(inputs);
+                }
+            }
+            backend.embed_batch(&combined)
+        };
+        for &slot in &ready {
+            done[slot] = true;
+        }
+        match result {
+            Ok(all_vectors) => {
+                let mut iter = all_vectors.into_iter();
+                for slot in ready {
+                    let mut task = self.tasks[slot].take().expect("ready embed slot has a task");
+                    let count = task.embed_inputs().map_or(0, <[Vec<i32>]>::len);
+                    let vectors: Vec<Vec<f32>> = iter.by_ref().take(count).collect();
+                    match task.accept_embedded(vectors) {
+                        Ok(Advance::Working) => self.tasks[slot] = Some(task),
+                        Ok(Advance::Finished) => {
+                            self.touch(slot);
+                            task.complete();
+                        }
+                        Err(error) => {
+                            self.tasks[slot] = Some(task);
+                            if !self.drop_task(backend, slot, &error.to_string()) {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                Some(done)
+            }
+            Err(error) => {
+                let msg = error.to_string();
+                for slot in ready {
+                    if !self.drop_task(backend, slot, &msg) {
+                        return None;
+                    }
+                }
+                backend.device_alive().is_ok().then_some(done)
+            }
+        }
     }
 
     /// Runs the batchable tasks in steps of at most the backend's capacity (at least
@@ -174,12 +288,13 @@ impl<T: SlotTask> Scheduler<T> {
         Some(done)
     }
 
-    /// Evaluates the last prompt chunks of the waiting greedy tasks in one batched
-    /// step (at most the backend's capacity in tokens, at least two tasks). Returns
-    /// which slots had their turn, or None when the device is lost.
+    /// Evaluates prompt chunks of waiting greedy tasks in batched passes of up to
+    /// `prompt_batch_capacity` tokens (intermediate chunks included when supported).
+    /// Returns which slots had their turn, or None when the device is lost.
     fn prompt_batch_turn(&mut self, backend: &mut dyn SlotBackend) -> Option<Vec<bool>> {
         let mut done = vec![false; self.tasks.len()];
         let capacity = backend.prompt_batch_capacity();
+        let allow_intermediate = backend.supports_prompt_chunks();
         let waiting: Vec<usize> = (0..self.tasks.len())
             .filter(|&slot| {
                 self.tasks[slot]
@@ -187,81 +302,138 @@ impl<T: SlotTask> Scheduler<T> {
                     .is_some_and(|task| !task.abandoned() && task.wants_prompt_batch())
             })
             .collect();
-        if capacity == 0 || waiting.len() < 2 {
+        if capacity == 0 || waiting.is_empty() || (!allow_intermediate && waiting.len() < 2) {
             return Some(done);
         }
-        // Consult each prefix cache first: what remains decides the batch.
-        let mut ready = Vec::new();
-        let mut total = 0usize;
+        // Consult each prefix cache first: what remains decides the batches.
+        let mut opened: Vec<(usize, usize)> = Vec::with_capacity(waiting.len());
         for slot in waiting {
-            if let Err(error) = backend.select_slot(slot) {
-                let task = self.tasks[slot].take().expect("waiting slot has a task");
-                task.fail(error.to_string());
-                return None;
-            }
-            let task = self.tasks[slot].as_mut().expect("waiting slot has a task");
-            match task.open_prompt(backend) {
-                Ok(Some(rest)) if total + rest <= capacity => {
-                    total += rest;
-                    ready.push(slot);
+            let mut task = self.tasks[slot].take().expect("waiting slot has a task");
+            let open_res = task.open_prompt_slot(backend, slot, allow_intermediate);
+            self.tasks[slot] = Some(task);
+            match open_res {
+                Ok(Some(rest)) if rest <= capacity => {
+                    opened.push((slot, rest));
                 }
                 Ok(_) => {}
                 Err(error) => {
                     done[slot] = true;
-                    if !self.drop_task(backend, slot, &error.to_string()) {
+                    if !self.drop_task(backend, slot, &error.to_string())
+                        || backend.device_alive().is_err()
+                    {
                         return None;
                     }
                 }
             }
         }
-        if ready.len() < 2 {
+        if opened.is_empty() || (!allow_intermediate && opened.len() < 2) {
             return Some(done);
         }
-        let result = {
-            let rows: Vec<PromptRow> = ready
-                .iter()
-                .map(|&slot| {
-                    let task = self.tasks[slot].as_ref().expect("ready slot has a task");
-                    let (position, tokens) = task.prompt_rest().expect("ready task has a chunk");
-                    PromptRow { slot, position, tokens }
-                })
-                .collect();
-            backend.prefill_batch(&rows)
-        };
-        for &slot in &ready {
-            done[slot] = true;
-        }
-        let next = match result {
-            Ok(next) if next.len() == ready.len() => next,
-            result => {
-                let error = match result {
-                    Err(error) => error.to_string(),
-                    Ok(_) => "batched prompt returned the wrong number of tokens".into(),
-                };
-                for &slot in &ready {
-                    if !self.drop_task(backend, slot, &error) {
-                        return None;
-                    }
-                }
-                return backend.device_alive().is_ok().then_some(done);
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut current: Vec<usize> = Vec::new();
+        let mut total = 0usize;
+        for (slot, rest) in opened {
+            if !current.is_empty() && total + rest > capacity {
+                groups.push(std::mem::take(&mut current));
+                total = 0;
             }
-        };
-        for (&slot, token) in ready.iter().zip(next) {
-            let mut task = self.tasks[slot].take().expect("ready slot has a task");
-            let accepted = backend
-                .select_slot(slot)
-                .and_then(|()| task.accept_prompt_batched(backend, token));
-            match accepted {
-                Ok(Advance::Working) => self.tasks[slot] = Some(task),
-                Ok(Advance::Finished) => {
-                    self.touch(slot);
-                    task.complete();
-                }
-                Err(error) => {
-                    self.tasks[slot] = Some(task);
-                    if !self.drop_task(backend, slot, &error.to_string()) {
+            current.push(slot);
+            total += rest;
+        }
+        if !current.is_empty() {
+            groups.push(current);
+        }
+        let total_groups = groups.len();
+        for (g_idx, group) in groups.into_iter().enumerate() {
+            if !allow_intermediate && group.len() < 2 {
+                continue;
+            }
+            let result: Result<Vec<Option<i32>>> = if allow_intermediate {
+                let chunks: Vec<PromptChunk> = group
+                    .iter()
+                    .map(|&slot| {
+                        let task = self.tasks[slot].as_ref().expect("ready slot has a task");
+                        let (position, tokens, sample) =
+                            task.prompt_chunk(true).expect("ready task has a chunk");
+                        PromptChunk { slot, position, tokens, sample }
+                    })
+                    .collect();
+                backend.prefill_chunks(&chunks)
+            } else {
+                let rows: Vec<PromptRow> = group
+                    .iter()
+                    .map(|&slot| {
+                        let task = self.tasks[slot].as_ref().expect("ready slot has a task");
+                        let (position, tokens) =
+                            task.prompt_rest().expect("ready task has a chunk");
+                        PromptRow { slot, position, tokens }
+                    })
+                    .collect();
+                backend
+                    .prefill_batch(&rows)
+                    .map(|tokens| tokens.into_iter().map(Some).collect())
+            };
+            for &slot in &group {
+                done[slot] = true;
+            }
+            let next = match result {
+                Ok(next) if next.len() == group.len() => next,
+                result => {
+                    let error = match result {
+                        Err(error) => error.to_string(),
+                        Ok(_) => "batched prompt returned the wrong number of tokens".into(),
+                    };
+                    for &slot in &group {
+                        if !self.drop_task(backend, slot, &error) {
+                            return None;
+                        }
+                    }
+                    if backend.device_alive().is_err() {
                         return None;
                     }
+                    continue;
+                }
+            };
+            for (&slot, token) in group.iter().zip(next) {
+                let mut task = self.tasks[slot].take().expect("ready slot has a task");
+                let accepted = task.accept_prompt_chunk(backend, slot, allow_intermediate, token);
+                match accepted {
+                    Ok(Advance::Working) => self.tasks[slot] = Some(task),
+                    Ok(Advance::Finished) => {
+                        self.touch(slot);
+                        task.complete();
+                    }
+                    Err(error) => {
+                        self.tasks[slot] = Some(task);
+                        if !self.drop_task(backend, slot, &error.to_string()) {
+                            return None;
+                        }
+                    }
+                }
+            }
+            // When multiple multi-slot prompt groups remain, yield after one capacity-sized
+            // group (unless only a 1-slot tail group is left) so already-prefilled slots can
+            // take a ~4 ms batched decode step and stream their first SSE tokens immediately.
+            if allow_intermediate && g_idx == 0 && total_groups > 1 {
+                let remaining_waiting = (0..self.tasks.len())
+                    .filter(|&s| {
+                        !done[s]
+                            && self.tasks[s]
+                                .as_ref()
+                                .is_some_and(|t| !t.abandoned() && t.wants_prompt_batch())
+                    })
+                    .count();
+                if remaining_waiting >= 2 {
+                    for s in 0..self.tasks.len() {
+                        if !done[s]
+                            && self.tasks[s]
+                                .as_ref()
+                                .is_some_and(|t| !t.abandoned() && t.wants_prompt_batch())
+                        {
+                            done[s] = true;
+                        }
+                    }
+                    break;
                 }
             }
         }

@@ -9,7 +9,7 @@ pub use scheduler::{Round, Scheduler, SlotTask};
 use crate::{Error, Result, backend::Backend};
 
 pub const MAX_SLOTS: u32 = 64;
-/// Most prompt tokens one slot evaluates in a turn.
+/// Most prompt tokens one slot evaluates in an unbatched turn.
 pub const PROMPT_TURN_TOKENS: u32 = 512;
 /// Most tokens a slot generates in a turn while no other slot is active.
 pub const SOLO_BURST_TOKENS: u32 = 8;
@@ -66,6 +66,44 @@ pub trait SlotBackend: Backend {
     fn prefill_batch(&mut self, _rows: &[PromptRow]) -> Result<Vec<i32>> {
         Err(Error::Invalid("this backend cannot batch slot prompts".into()))
     }
+    /// Prepares `slot` for a prompt and restores any cached prefix without capturing
+    /// single-token decode graphs or synchronizing between slots.
+    fn restore_slot_prompt(&mut self, slot: usize, prompt: &[i32]) -> Result<usize> {
+        self.select_slot(slot)?;
+        self.reset()?;
+        self.restore_prefix(prompt)
+    }
+    /// Commits `prompt` to `slot`'s prefix cache after its prompt finishes.
+    fn finish_slot_prompt(&mut self, slot: usize, prompt: &[i32]) -> Result<()> {
+        self.select_slot(slot)?;
+        self.store_prefix(prompt)
+    }
+    /// Whether prompt evaluation produces identical bytes regardless of chunk size.
+    fn prompt_chunk_invariant_slots(&self) -> bool {
+        false
+    }
+    /// Whether `prefill_chunks` can evaluate non-final (`sample == false`) chunks.
+    fn supports_prompt_chunks(&self) -> bool {
+        false
+    }
+    /// Evaluates prompt chunks (intermediate or final) across slots in one pass.
+    /// Final chunks (`sample == true`) return `Some(token)`, intermediate ones `None`.
+    fn prefill_chunks(&mut self, chunks: &[PromptChunk]) -> Result<Vec<Option<i32>>> {
+        if chunks.iter().all(|c| c.sample) {
+            let rows: Vec<PromptRow> = chunks
+                .iter()
+                .map(|c| PromptRow {
+                    slot: c.slot,
+                    position: c.position,
+                    tokens: c.tokens,
+                })
+                .collect();
+            return self
+                .prefill_batch(&rows)
+                .map(|tokens| tokens.into_iter().map(Some).collect());
+        }
+        Err(Error::Invalid("this backend cannot batch intermediate prompt chunks".into()))
+    }
 }
 
 /// One slot's last prompt tokens in a batched prompt step, evaluated at `position`.
@@ -74,6 +112,15 @@ pub struct PromptRow<'a> {
     pub slot: usize,
     pub position: u32,
     pub tokens: &'a [i32],
+}
+
+/// One slot's prompt chunk in `SlotBackend::prefill_chunks`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptChunk<'a> {
+    pub slot: usize,
+    pub position: u32,
+    pub tokens: &'a [i32],
+    pub sample: bool,
 }
 
 /// One slot's next token in a batched decode step: `token` evaluated at `position`.

@@ -404,7 +404,9 @@ attention_prefill_mma_half(const float *q, const unsigned short *halves, float *
 template<int WARPS, int GROUP = 8, int DIM = FA_DIM>
 __device__ __forceinline__ void attention_prefill_fast_impl(
     const float *q, const kv_f16 *keys, const kv_f16 *values, float *output, int heads,
-    int kv_heads, int tokens, int count, int tile = -1, int tiles = -1) {
+    int kv_heads, int tokens, int count, int tile = -1, int tiles = -1,
+    const kv_f16 *shared_keys = nullptr, const kv_f16 *shared_values = nullptr,
+    int shared_prefix = 0) {
 #if __CUDA_ARCH__ >= 800
     // Token tile of this block, last-token-first; a slot batch passes its own.
     if (tiles < 0) {
@@ -462,7 +464,7 @@ __device__ __forceinline__ void attention_prefill_fast_impl(
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
-    issue_plane(ks, keys, 0);
+    issue_plane(ks, (K <= shared_prefix) ? shared_keys : keys, 0);
     // Scores are kept in log2 units: Q is pre-scaled by log2(e) / sqrt(dim).
     const float qscale = 1.4426950408889634f * rsqrtf((float)DIM);
     unsigned int qf[DIM / 16][4];
@@ -494,7 +496,7 @@ __device__ __forceinline__ void attention_prefill_fast_impl(
     for (int base = 0; base < span; base += K) {
         asm volatile("cp.async.wait_group 0;\n" ::);
         __syncthreads();
-        issue_plane(vs, values, base);
+        issue_plane(vs, (base + K <= shared_prefix) ? shared_values : values, base);
         // Reuse sh[K/16][4] in-place for both S scores and packed P fragments (-16 regs!).
         unsigned int sh[K / 16][4];
         float tile_alpha[2] = {0.0f, 0.0f};
@@ -608,7 +610,7 @@ __device__ __forceinline__ void attention_prefill_fast_impl(
         asm volatile("cp.async.wait_group 0;\n" ::);
         __syncthreads();
         if (base + K < span) {
-            issue_plane(ks, keys, base + K);
+            issue_plane(ks, (base + 2 * K <= shared_prefix) ? shared_keys : keys, base + K);
         }
         if (base < warp_limit) {
             #pragma unroll
@@ -690,20 +692,22 @@ attention_prefill_mma_fast4_g4d128_f16(const float *q, const kv_f16 *keys, const
 }
 
 // attention_prefill_mma_fast4_g4d128_f16 over several slots in one launch: grid z is the
-// slot, segments[3 * z] = {first row in q/output, tokens, count}; keys/values hold each
-// slot's cache base. Every row computes exactly what the one-slot kernel computes.
+// slot, segments[4 * z] = {first row in q/output, tokens, count, shared_prefix};
+// keys/values hold each slot's cache base. Tiles inside [0, shared_prefix) read segment 0's
+// identical prefix rows from L2; every row computes the exact bytes of the one-slot kernel.
 extern "C" __global__ void __launch_bounds__(128, 3)
 attention_prefill_mma_fast4_g4d128_slots_f16(const float *q, const unsigned long long *keys,
                                              const unsigned long long *values, float *output,
                                              int heads, int kv_heads, const int *segments) {
-    const int *segment = segments + 3 * blockIdx.z;
+    const int *segment = segments + 4 * blockIdx.z;
     int tokens = segment[1];
     int tiles = (tokens + 15) / 16;
     if ((int)blockIdx.y >= tiles) return;
     u64 offset = (u64)segment[0] * heads * 128;
     attention_prefill_fast_impl<4, 4, 128>(
         q + offset, (const kv_f16 *)keys[blockIdx.z], (const kv_f16 *)values[blockIdx.z],
-        output + offset, heads, kv_heads, tokens, segment[2], blockIdx.y, tiles);
+        output + offset, heads, kv_heads, tokens, segment[2], blockIdx.y, tiles,
+        (const kv_f16 *)keys[0], (const kv_f16 *)values[0], segment[3]);
 }
 
 // GQA group 4 with head_dim == 64 (e.g. Llama 3.2 1B): 4 warps x 4 tokens.

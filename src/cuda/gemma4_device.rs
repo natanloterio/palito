@@ -26,31 +26,40 @@ use crate::{
     transformer::invalid,
 };
 use cudarc::driver::{CudaGraph, PinnedHostSlice};
+use rayon::prelude::*;
 use std::{
     fs::File,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-const ATTN_MAX_SPLITS: usize = 128;
+const ATTN_MAX_SPLITS: usize = 170;
 const ARGMAX_BLOCKS: usize = 248;
 
 enum HostPleTokEmbd {
     DeferredPacked {
-        file: Arc<Mutex<File>>,
+        #[cfg_attr(not(unix), allow(dead_code))]
+        pread_file: File,
         kind: u32,
+        block: usize,
         block_bytes: usize,
         offset: u64,
         row_bytes: usize,
         vocab: usize,
         name: String,
+        validated: Vec<AtomicU64>,
     },
     Packed {
         bytes: Vec<u8>,
         kind: u32,
+        block: usize,
         block_bytes: usize,
         row_bytes: usize,
         vocab: usize,
+        validated: Vec<AtomicU64>,
     },
     F32 {
         values: Vec<f32>,
@@ -64,6 +73,7 @@ impl HostPleTokEmbd {
         if t.dims != [ple_row, vocab] {
             return Err(invalid("invalid per_layer_token_embd.weight dimensions"));
         }
+        let make_validated = || (0..vocab.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
         match t.storage {
             Storage::DeferredPacked {
                 file,
@@ -80,14 +90,20 @@ impl HostPleTokEmbd {
                 if row_bytes.checked_mul(vocab) != Some(length) {
                     return Err(invalid("per_layer_token_embd byte length mismatch"));
                 }
+                let pread_file = file
+                    .lock()
+                    .map_err(|_| failure("poisoned GGUF stream file lock"))?
+                    .try_clone()?;
                 Ok(Self::DeferredPacked {
-                    file,
+                    pread_file,
                     kind,
+                    block,
                     block_bytes,
                     offset,
                     row_bytes,
                     vocab,
                     name,
+                    validated: make_validated(),
                 })
             }
             Storage::Packed { kind, bytes } => {
@@ -102,9 +118,11 @@ impl HostPleTokEmbd {
                 Ok(Self::Packed {
                     bytes,
                     kind,
+                    block,
                     block_bytes,
                     row_bytes,
                     vocab,
+                    validated: make_validated(),
                 })
             }
             Storage::F32(values) => {
@@ -136,45 +154,98 @@ impl HostPleTokEmbd {
         }
     }
 
-    fn gather_rows(&self, tokens: &[i32], dst: &mut [u8]) -> Result<()> {
-        let rb = self.row_bytes();
-        debug_assert_eq!(dst.len(), tokens.len() * rb);
+    #[inline]
+    fn prefix_bytes(&self, active_ple_row: usize) -> usize {
         match self {
             Self::DeferredPacked {
-                file,
+                block,
+                block_bytes,
+                row_bytes,
+                ..
+            }
+            | Self::Packed {
+                block,
+                block_bytes,
+                row_bytes,
+                ..
+            } => {
+                if active_ple_row.is_multiple_of(*block) {
+                    ((active_ple_row / *block) * *block_bytes).min(*row_bytes)
+                } else {
+                    *row_bytes
+                }
+            }
+            Self::F32 { ple_row, .. } => active_ple_row.min(*ple_row) * 4,
+        }
+    }
+
+    fn gather_rows(&self, tokens: &[i32], dst: &mut [u8]) -> Result<()> {
+        let rb = self.row_bytes();
+        self.gather_rows_prefix_bytes(tokens, rb, dst)
+    }
+
+    fn gather_rows_prefix_bytes(
+        &self,
+        tokens: &[i32],
+        active_rb: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        debug_assert_eq!(dst.len(), tokens.len() * active_rb);
+        if tokens.is_empty() || active_rb == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::DeferredPacked {
+                pread_file,
                 kind,
                 block_bytes,
                 offset,
                 row_bytes,
                 vocab,
                 name,
+                validated,
+                ..
             } => {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::FileExt;
-                    let guard = file
-                        .lock()
-                        .map_err(|_| failure("poisoned GGUF stream file lock"))?;
-                    for (i, &tok) in tokens.iter().enumerate() {
+                    let full = active_rb == *row_bytes;
+                    let gather_one = |(row_dst, &tok): (&mut [u8], &i32)| -> Result<()> {
                         if tok < 0 || (tok as usize) >= *vocab {
                             return Err(invalid("token ID out of range in PLE lookup"));
                         }
-                        let row_dst = &mut dst[i * *row_bytes..(i + 1) * *row_bytes];
-                        let file_off = *offset + (tok as u64) * (*row_bytes as u64);
-                        guard.read_exact_at(row_dst, file_off)?;
-                        for blk in row_dst.chunks_exact(*block_bytes) {
-                            if !finite_packed(*kind, blk) {
-                                return Err(Error::Invalid(format!(
-                                    "GGUF: non-finite weights in {name}"
-                                )));
+                        let u = tok as usize;
+                        let file_off = *offset + (u as u64) * (*row_bytes as u64);
+                        pread_file.read_exact_at(row_dst, file_off)?;
+                        let word = &validated[u >> 6];
+                        let bit = 1u64 << (u & 63);
+                        if (word.load(Ordering::Relaxed) & bit) == 0 {
+                            for blk in row_dst.chunks_exact(*block_bytes) {
+                                if !finite_packed(*kind, blk) {
+                                    return Err(Error::Invalid(format!(
+                                        "GGUF: non-finite weights in {name}"
+                                    )));
+                                }
+                            }
+                            if full {
+                                word.fetch_or(bit, Ordering::Relaxed);
                             }
                         }
+                        Ok(())
+                    };
+                    if tokens.len() >= 64 {
+                        dst.par_chunks_exact_mut(active_rb)
+                            .zip(tokens.par_iter())
+                            .try_for_each(gather_one)
+                    } else {
+                        dst.chunks_exact_mut(active_rb)
+                            .zip(tokens.iter())
+                            .try_for_each(gather_one)
                     }
-                    Ok(())
                 }
                 #[cfg(not(unix))]
                 {
-                    let _ = (file, kind, block_bytes, offset, row_bytes, vocab, name);
+                    let _ = (pread_file, kind, block_bytes, offset, row_bytes, vocab, name, validated);
                     Err(invalid("Gemma 4 deferred PLE requires Unix pread"))
                 }
             }
@@ -184,21 +255,33 @@ impl HostPleTokEmbd {
                 block_bytes,
                 row_bytes,
                 vocab,
+                validated,
+                ..
             } => {
-                for (i, &tok) in tokens.iter().enumerate() {
+                let full = active_rb == *row_bytes;
+                for (row_dst, &tok) in dst.chunks_exact_mut(active_rb).zip(tokens) {
                     if tok < 0 || (tok as usize) >= *vocab {
                         return Err(invalid("token ID out of range in PLE lookup"));
                     }
-                    let src_off = (tok as usize) * *row_bytes;
-                    let row_src = &bytes[src_off..src_off + *row_bytes];
-                    for blk in row_src.chunks_exact(*block_bytes) {
-                        if !finite_packed(*kind, blk) {
-                            return Err(Error::Invalid(
-                                "GGUF: non-finite weights in per_layer_token_embd.weight".into(),
-                            ));
+                    let u = tok as usize;
+                    let src_off = u * *row_bytes;
+                    let row_src = &bytes[src_off..src_off + active_rb];
+                    let word = &validated[u >> 6];
+                    let bit = 1u64 << (u & 63);
+                    if (word.load(Ordering::Relaxed) & bit) == 0 {
+                        for blk in row_src.chunks_exact(*block_bytes) {
+                            if !finite_packed(*kind, blk) {
+                                return Err(Error::Invalid(
+                                    "GGUF: non-finite weights in per_layer_token_embd.weight"
+                                        .into(),
+                                ));
+                            }
+                        }
+                        if full {
+                            word.fetch_or(bit, Ordering::Relaxed);
                         }
                     }
-                    dst[i * *row_bytes..(i + 1) * *row_bytes].copy_from_slice(row_src);
+                    row_dst.copy_from_slice(row_src);
                 }
                 Ok(())
             }
@@ -207,17 +290,18 @@ impl HostPleTokEmbd {
                 ple_row,
                 vocab,
             } => {
-                for (i, &tok) in tokens.iter().enumerate() {
+                let active_elems = active_rb / 4;
+                for (row_dst, &tok) in dst.chunks_exact_mut(active_rb).zip(tokens) {
                     if tok < 0 || (tok as usize) >= *vocab {
                         return Err(invalid("token ID out of range in PLE lookup"));
                     }
-                    let src = &values[(tok as usize) * *ple_row..(tok as usize + 1) * *ple_row];
+                    let src =
+                        &values[(tok as usize) * *ple_row..(tok as usize) * *ple_row + active_elems];
                     if src.iter().any(|v| !v.is_finite()) {
                         return Err(Error::Invalid(
                             "GGUF: non-finite weights in per_layer_token_embd.weight".into(),
                         ));
                     }
-                    let row_dst = &mut dst[i * rb..(i + 1) * rb];
                     for (chunk, &val) in row_dst.chunks_exact_mut(4).zip(src) {
                         chunk.copy_from_slice(&val.to_le_bytes());
                     }
@@ -289,25 +373,383 @@ struct SlotKvCache {
     state: State,
 }
 
+struct G4FastMmq {
+    xds: CudaSlice<u64>,
+    x_f16: CudaSlice<u16>,
+    x_scales: CudaSlice<f32>,
+    values: CudaSlice<i8>,
+    scales: CudaSlice<f32>,
+    sums: CudaSlice<i32>,
+    status: CudaSlice<i32>,
+    zero_ids: CudaSlice<i32>,
+    shared: HashMap<&'static str, u32>,
+    f16_gemm: bool,
+}
+
+impl G4FastMmq {
+    fn new(
+        context: &Arc<CudaContext>,
+        module: &Arc<cudarc::driver::CudaModule>,
+        stream: &Arc<CudaStream>,
+        functions: &mut HashMap<&'static str, CudaFunction>,
+        capacity: usize,
+        max_inputs: usize,
+        need_int8_mmq: bool,
+    ) -> Result<Self> {
+        for name in [
+            "quantize32_q8_xds",
+            "geglu_quantize32_q8_xds",
+            "mmq_q4_fast64_v2",
+            "mmq_q4_fast128_v2",
+            "mmq_q6_fast64_v2",
+            "mmq_q6_fast128_v2",
+            "quantize_row_f16",
+            "geglu_row_f16",
+            "gemm_q4k_f16_bn128",
+            "gemm_q4k_f16_bn64",
+            "gemm_q4k_f16_bk64_bn64",
+            "gemm_q4k_f16_bk64_bn128",
+            "gemm_q6k_f16_bn128",
+            "gemm_q6k_f16_bn64",
+            "gemm_q6k_f16_bk64_bn64",
+            "gemm_q6k_f16_bk64_bn128",
+            "quantize32_q8",
+            "geglu_quantize32_q8",
+            "mmq_c1_pipe128",
+            "mmq_c1_pipe32",
+        ] {
+            let f = module.load_function(name).map_err(failure)?;
+            if name.ends_with("_bk64_bn128") {
+                f.set_attribute(
+                    sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    65536,
+                )
+                .map_err(failure)?;
+            }
+            functions.insert(name, f);
+        }
+        let shared = super::shared::configure(context, module, functions)?;
+        let max_inputs = max_inputs.next_multiple_of(32);
+        let f16_gemm = std::env::var_os("PALITO_G4_F16_GEMM").is_some();
+        let i8_len = if !f16_gemm || need_int8_mmq {
+            max_inputs
+        } else {
+            32
+        };
+        let xds_len = if !f16_gemm { max_inputs / 32 } else { 1 };
+        let legacy_len = if need_int8_mmq { max_inputs / 32 } else { 1 };
+        let f16_len = if f16_gemm { max_inputs } else { 32 };
+        Ok(Self {
+            xds: stream.alloc_zeros::<u64>(xds_len).map_err(failure)?,
+            x_f16: stream.alloc_zeros::<u16>(f16_len).map_err(failure)?,
+            x_scales: stream
+                .alloc_zeros::<f32>(if f16_gemm { capacity.max(1) } else { 1 })
+                .map_err(failure)?,
+            values: stream.alloc_zeros::<i8>(i8_len).map_err(failure)?,
+            scales: stream.alloc_zeros::<f32>(legacy_len).map_err(failure)?,
+            sums: stream.alloc_zeros::<i32>(legacy_len).map_err(failure)?,
+            status: stream.alloc_zeros::<i32>(1).map_err(failure)?,
+            zero_ids: stream.alloc_zeros::<i32>(1).map_err(failure)?,
+            shared,
+            f16_gemm,
+        })
+    }
+
+    #[inline]
+    fn fits(&self, kind: i32, width: i32, rows: i32, tokens: usize) -> bool {
+        if self.f16_gemm && matches!(kind, 12 | 14) {
+            return width % 256 == 0
+                && rows % 128 == 0
+                && tokens * width as usize <= self.x_f16.len();
+        }
+        matches!(kind, 8 | 12 | 13 | 14)
+            && width % 256 == 0
+            && rows % 128 == 0
+            && tokens * width as usize <= self.values.len()
+    }
+
+    #[inline]
+    fn uses_f16_for(&self, kind: i32) -> bool {
+        matches!(kind, 12 | 14)
+    }
+
+    fn quantize_f16(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        x: &CudaSlice<f32>,
+        tokens: i32,
+        width: i32,
+    ) -> Result<()> {
+        if !self.f16_gemm {
+            let count = tokens * width;
+            let mut args = stream.launch_builder(&functions["quantize32_q8_xds"]);
+            args.arg(x);
+            args.arg(&mut self.values);
+            args.arg(&mut self.xds);
+            args.arg(&count);
+            let cfg = LaunchConfig {
+                grid_dim: ((count as u32).div_ceil(1024), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { args.launch(cfg) }.map_err(failure)?;
+            return Ok(());
+        }
+        let mut args = stream.launch_builder(&functions["quantize_row_f16"]);
+        args.arg(x);
+        args.arg(&mut self.x_f16);
+        args.arg(&mut self.x_scales);
+        args.arg(&width);
+        let cfg = LaunchConfig {
+            grid_dim: (tokens as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+        Ok(())
+    }
+
+    fn geglu_quantize_f16(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        gate: &CudaSlice<f32>,
+        up: &CudaSlice<f32>,
+        tokens: i32,
+        width: i32,
+    ) -> Result<()> {
+        if !self.f16_gemm {
+            let count = tokens * width;
+            let mut args = stream.launch_builder(&functions["geglu_quantize32_q8_xds"]);
+            args.arg(gate);
+            args.arg(up);
+            args.arg(&mut self.values);
+            args.arg(&mut self.xds);
+            args.arg(&count);
+            let cfg = LaunchConfig {
+                grid_dim: ((count as u32).div_ceil(1024), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { args.launch(cfg) }.map_err(failure)?;
+            return Ok(());
+        }
+        let mut args = stream.launch_builder(&functions["geglu_row_f16"]);
+        args.arg(gate);
+        args.arg(up);
+        args.arg(&mut self.x_f16);
+        args.arg(&mut self.x_scales);
+        args.arg(&width);
+        let cfg = LaunchConfig {
+            grid_dim: (tokens as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+        Ok(())
+    }
+
+    fn quantize_i8(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        x: &CudaSlice<f32>,
+        count: i32,
+    ) -> Result<()> {
+        let mut args = stream.launch_builder(&functions["quantize32_q8"]);
+        args.arg(x);
+        args.arg(&mut self.values);
+        args.arg(&mut self.scales);
+        args.arg(&mut self.sums);
+        args.arg(&count);
+        args.arg(&mut self.status);
+        let cfg = LaunchConfig {
+            grid_dim: ((count as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_f16(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        weights: &CudaSlice<u8>,
+        kind: i32,
+        width: i32,
+        rows: i32,
+        y: &mut CudaSlice<f32>,
+        tokens: i32,
+    ) -> Result<()> {
+        let row_tiles = (rows as u32).div_ceil(128);
+        if !self.f16_gemm {
+            let use_128 = tokens >= 128 && row_tiles * (tokens as u32).div_ceil(128) >= 144;
+            let (kernel, bn) = match (kind, use_128) {
+                (12, true) => ("mmq_q4_fast128_v2", 128u32),
+                (12, false) => ("mmq_q4_fast64_v2", 64u32),
+                (_, true) => ("mmq_q6_fast128_v2", 128u32),
+                (_, false) => ("mmq_q6_fast64_v2", 64u32),
+            };
+            let col_tiles = (tokens as u32).div_ceil(bn);
+            let base_ctas = row_tiles * col_tiles;
+            let sb = (width as u32) / 256;
+            let k_splits = if std::env::var_os("PALITO_MMQ_SPLITK").is_none() || base_ctas >= 170 {
+                1u32
+            } else if base_ctas <= 64 && sb.is_multiple_of(4) {
+                4u32
+            } else if base_ctas <= 112 && sb.is_multiple_of(3) {
+                3u32
+            } else if sb.is_multiple_of(2) {
+                2u32
+            } else {
+                1u32
+            };
+            if k_splits > 1 {
+                let len = tokens as usize * rows as usize;
+                let mut dst = y.slice_mut(0..len);
+                stream.memset_zeros(&mut dst).map_err(failure)?;
+            }
+            let cfg = LaunchConfig {
+                grid_dim: (row_tiles, col_tiles, k_splits),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut args = stream.launch_builder(&functions[kernel]);
+            args.arg(weights);
+            args.arg(&self.values);
+            args.arg(&self.xds);
+            args.arg(y);
+            args.arg(&width);
+            args.arg(&rows);
+            args.arg(&tokens);
+            unsafe { args.launch(cfg) }.map_err(failure)?;
+            return Ok(());
+        }
+        let use_bk64 = std::env::var_os("PALITO_GEMM_BK32").is_none();
+        let use_128 = tokens >= 128 && row_tiles * (tokens as u32).div_ceil(128) >= 170;
+        let (kernel, bn, smem) = match (kind, use_128, use_bk64) {
+            (12, true, true) => ("gemm_q4k_f16_bk64_bn128", 128u32, 65536u32),
+            (12, true, false) => ("gemm_q4k_f16_bn128", 128u32, 0u32),
+            (12, false, true) => ("gemm_q4k_f16_bk64_bn64", 64u32, 0u32),
+            (12, false, false) => ("gemm_q4k_f16_bn64", 64u32, 0u32),
+            (_, true, true) => ("gemm_q6k_f16_bk64_bn128", 128u32, 65536u32),
+            (_, true, false) => ("gemm_q6k_f16_bn128", 128u32, 0u32),
+            (_, false, true) => ("gemm_q6k_f16_bk64_bn64", 64u32, 0u32),
+            (_, false, false) => ("gemm_q6k_f16_bn64", 64u32, 0u32),
+        };
+        let cfg = LaunchConfig {
+            grid_dim: (row_tiles, (tokens as u32).div_ceil(bn), 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: smem,
+        };
+        let mut args = stream.launch_builder(&functions[kernel]);
+        args.arg(weights);
+        args.arg(&self.x_f16);
+        args.arg(&self.x_scales);
+        args.arg(y);
+        args.arg(&width);
+        args.arg(&rows);
+        args.arg(&tokens);
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_i8(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        weights: &CudaSlice<u8>,
+        kind: i32,
+        width: i32,
+        rows: i32,
+        y: &mut CudaSlice<f32>,
+        tokens: i32,
+    ) -> Result<()> {
+        let row_tiles = (rows as u32).div_ceil(128);
+        let tiles = |bn: u32| (tokens as u32).div_ceil(bn);
+        let (kernel, columns, shared_mem_bytes) = if row_tiles * tiles(64) >= 100 {
+            (
+                "mmq_c1_pipe128",
+                tiles(128),
+                self.shared.get("mmq_c1_pipe128").copied().unwrap_or(0),
+            )
+        } else {
+            ("mmq_c1_pipe32", tiles(32), 0)
+        };
+        let cfg = LaunchConfig {
+            grid_dim: (row_tiles, columns, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes,
+        };
+        let (zero, one) = (0i32, 1i32);
+        let mut args = stream.launch_builder(&functions[kernel]);
+        args.arg(weights);
+        args.arg(&kind);
+        args.arg(&self.values);
+        args.arg(&self.scales);
+        args.arg(&self.sums);
+        args.arg(y);
+        args.arg(&width);
+        args.arg(&rows);
+        args.arg(&tokens);
+        args.arg(&self.zero_ids);
+        args.arg(&one);
+        args.arg(&zero);
+        args.arg(&zero);
+        args.arg(&mut self.status);
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        weights: &CudaSlice<u8>,
+        kind: i32,
+        width: i32,
+        rows: i32,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        tokens: i32,
+    ) -> Result<()> {
+        if self.uses_f16_for(kind) {
+            self.quantize_f16(stream, functions, x, tokens, width)?;
+            self.project_f16(stream, functions, weights, kind, width, rows, y, tokens)
+        } else {
+            self.quantize_i8(stream, functions, x, tokens * width)?;
+            self.project_i8(stream, functions, weights, kind, width, rows, y, tokens)
+        }
+    }
+}
+
 struct Work {
     tokens: CudaSlice<i32>,
     decode_control: CudaSlice<i32>,
     zero_ids: CudaSlice<i32>,
     ple_tok_rows: CudaSlice<u8>,
+    ple_tok_one: CudaSlice<u8>,
     dummy_u8: CudaSlice<u8>,
     x: CudaSlice<f32>,
     normed: CudaSlice<f32>,
     ple_all: CudaSlice<f32>,
+    ple_last: CudaSlice<f32>,
     ple_gated: CudaSlice<f32>,
+    /// Attention queries, then the FFN `up` projection (sized for both phases).
     q: CudaSlice<f32>,
     k: CudaSlice<f32>,
     v: CudaSlice<f32>,
     embed_k: CudaSlice<f32>,
     embed_v: CudaSlice<f32>,
+    /// Attention output, then the FFN `gate` projection / GEGLU activations.
     attended: CudaSlice<f32>,
     proj: CudaSlice<f32>,
-    gate: CudaSlice<f32>,
-    up: CudaSlice<f32>,
     mlp_normed: CudaSlice<f32>,
     moe_in: CudaSlice<f32>,
     router_in: CudaSlice<f32>,
@@ -341,7 +783,9 @@ pub(in crate::cuda) struct Gemma4Cuda {
     kv_format: KvFormat,
     /// Dynamic shared bytes of `gqa_attend_prefill_mma_d256_g8` / `_d512_g8` when loaded.
     attend_mma_shared: Option<[u32; 2]>,
-    /// int8-fast prefill projections on INT8 tensor cores (mmq.cu).
+    /// int8-fast causal prefill projections on zero-spill multi-block INT8 tensor cores.
+    fast_mmq: Option<G4FastMmq>,
+    /// S16 residual-pair prefill projections for embedding models (`mmq.cu`).
     mmq: Option<super::shared::MmqWork>,
     /// Fewest projection tokens routed to `mmq` (embeddings: F32 multi16 below).
     mmq_min_tokens: i32,
@@ -391,11 +835,17 @@ macro_rules! g4_launch {
 
 macro_rules! g4_project {
     ($self:ident, $t:expr, $x:expr, $y:expr, $n:expr) => {{
+        let t_ref: &DeviceTensor = $t;
+        let rows_v: i32 = t_ref.rows;
+        g4_project!($self, t_ref, $x, $y, $n; rows = rows_v)
+    }};
+    ($self:ident, $t:expr, $x:expr, $y:expr, $n:expr; rows = $rows:expr) => {{
         let t: &DeviceTensor = $t;
+        let rows_i32: i32 = $rows;
         let n_i32: i32 = $n;
         if n_i32 == 1 {
             if $self.matmul.f32_tiled() && g4_fast_row_supported(t.kind, t.width) {
-                let grid = g4_matvec_grid(t.kind, t.rows, 1, t.width);
+                let grid = g4_matvec_grid(t.kind, rows_i32, 1, t.width);
                 g4_launch!(
                     $self,
                     "g4_matvec_rows",
@@ -405,7 +855,7 @@ macro_rules! g4_project {
                     $x,
                     $y,
                     &t.width,
-                    &t.rows,
+                    &rows_i32,
                     &$self.work.zero_ids,
                     &0i32,
                     &0i32
@@ -416,7 +866,7 @@ macro_rules! g4_project {
                 } else {
                     "matvec"
                 };
-                let grid = matvec_grid($self.matmul, t.kind, t.rows, 1, t.width);
+                let grid = matvec_grid($self.matmul, t.kind, rows_i32, 1, t.width);
                 g4_launch!(
                     $self,
                     kernel,
@@ -426,19 +876,37 @@ macro_rules! g4_project {
                     $x,
                     $y,
                     &t.width,
-                    &t.rows,
+                    &rows_i32,
                     &$self.work.zero_ids,
                     &0i32,
                     &0i32
                 );
             }
         } else if $self
-            .mmq
+            .fast_mmq
             .as_ref()
-            .is_some_and(|m| m.fits(t.kind, t.width, t.rows, n_i32 as usize))
+            .is_some_and(|m| m.fits(t.kind, t.width, rows_i32, n_i32 as usize))
             && n_i32 >= $self.mmq_min_tokens
         {
-            // int8-fast: q8 activations x packed weights on INT8 tensor cores (mmq.cu).
+            let fm = $self.fast_mmq.as_mut().expect("checked above");
+            fm.project(
+                &$self.stream,
+                &$self.functions,
+                &t.bytes,
+                t.kind,
+                t.width,
+                rows_i32,
+                $x,
+                $y,
+                n_i32,
+            )?;
+        } else if $self
+            .mmq
+            .as_ref()
+            .is_some_and(|m| m.fits(t.kind, t.width, rows_i32, n_i32 as usize))
+            && n_i32 >= $self.mmq_min_tokens
+        {
+            // S16 pair activations x packed weights on INT8 tensor cores (mmq.cu).
             let mmq = $self.mmq.as_mut().expect("checked above");
             mmq.project(
                 &$self.stream,
@@ -446,11 +914,51 @@ macro_rules! g4_project {
                 &t.bytes,
                 t.kind,
                 t.width,
-                t.rows,
+                rows_i32,
                 $x,
                 $y,
                 n_i32,
             )?;
+        } else if t.kind == 30
+            && n_i32 >= 16
+            && t.width % 32 == 0
+            && $self.functions.contains_key("gemm_f16")
+            && std::env::var_os("PALITO_G4_NO_BF16_GEMM").is_none()
+        {
+            g4_launch!(
+                $self,
+                "gemm_f16",
+                (
+                    (rows_i32 as u32).div_ceil(128),
+                    (n_i32 as u32).div_ceil(128),
+                    1
+                ),
+                &t.bytes,
+                &t.kind,
+                $x,
+                $y,
+                &t.width,
+                &rows_i32,
+                &n_i32
+            );
+            if $self.functions.contains_key("gemm_bf16_lo") {
+                g4_launch!(
+                    $self,
+                    "gemm_bf16_lo",
+                    (
+                        (rows_i32 as u32).div_ceil(128),
+                        (n_i32 as u32).div_ceil(128),
+                        1
+                    ),
+                    &t.bytes,
+                    &t.kind,
+                    $x,
+                    $y,
+                    &t.width,
+                    &rows_i32,
+                    &n_i32
+                );
+            }
         } else if $self.matmul.f32_tiled()
             && ((t.kind == 14 && t.width % 256 == 0)
                 || (t.kind == 12 && t.width % 256 == 0)
@@ -465,8 +973,8 @@ macro_rules! g4_project {
             };
             let total_n = n_i32 as usize;
             let w_u = t.width as usize;
-            let r_u = t.rows as usize;
-            let grid_x = (t.rows as u32).div_ceil(8);
+            let r_u = rows_i32 as usize;
+            let grid_x = (rows_i32 as u32).div_ceil(8);
             let mut base = 0usize;
             if t.kind == 8 {
                 // Every 16-token tile in one launch (bitwise identical to the loop below).
@@ -478,7 +986,7 @@ macro_rules! g4_project {
                     $x,
                     $y,
                     &t.width,
-                    &t.rows,
+                    &rows_i32,
                     &n_i32
                 );
                 base = total_n;
@@ -496,7 +1004,7 @@ macro_rules! g4_project {
                     &x_sub,
                     &mut y_sub,
                     &t.width,
-                    &t.rows,
+                    &rows_i32,
                     &take_i32
                 );
                 base += take;
@@ -505,26 +1013,26 @@ macro_rules! g4_project {
             g4_launch!(
                 $self,
                 "prefill_matmul_8",
-                (t.rows as u32, (n_i32 as u32).div_ceil(8), 1),
+                (rows_i32 as u32, (n_i32 as u32).div_ceil(8), 1),
                 &t.bytes,
                 &t.kind,
                 $x,
                 $y,
                 &t.width,
-                &t.rows,
+                &rows_i32,
                 &n_i32
             );
         } else {
             g4_launch!(
                 $self,
                 "prefill_matmul",
-                (t.rows as u32, (n_i32 as u32).div_ceil(4), 1),
+                (rows_i32 as u32, (n_i32 as u32).div_ceil(4), 1),
                 &t.bytes,
                 &t.kind,
                 $x,
                 $y,
                 &t.width,
-                &t.rows,
+                &rows_i32,
                 &n_i32
             );
         }
@@ -608,6 +1116,23 @@ pub(in crate::cuda) fn open_slots(
     options: CudaOptions,
 ) -> Result<Box<dyn SlotBackend>> {
     Ok(Box::new(Gemma4Cuda::open_impl(path, config, options)?))
+}
+
+/// First layer of the trailing run of layers that write no KV (`n_layers` when the
+/// last layer writes KV, or for bidirectional embedding models, which need every row).
+fn kv_free_tail_of(params: &Gemma4Params) -> usize {
+    let n = params.layers;
+    if params.is_embedding
+        || !params.causal
+        || std::env::var_os("PALITO_G4_FULL_TAIL").is_some()
+    {
+        return n;
+    }
+    (0..n)
+        .rev()
+        .take_while(|&il| !params.has_kv(il))
+        .last()
+        .unwrap_or(n)
 }
 
 /// Computes collision-free per-donor KV ring capacity `0..first_shared_kv_layer`.
@@ -762,6 +1287,16 @@ impl Gemma4Cuda {
         let max_kvw = (0..p.layers).map(|il| p.kv_width(il)).max().unwrap_or(p.width);
         let max_ffn = p.ffn_hidden.iter().copied().max().unwrap_or(p.width);
         let max_ffn_exp = p.ffn_exp_hidden.iter().copied().max().unwrap_or(0);
+        let tail_layers = kv_free_tail_of(p);
+        let multi_ffn = p
+            .ffn_hidden
+            .iter()
+            .take(tail_layers)
+            .copied()
+            .max()
+            .unwrap_or(0);
+        let ffn_floats = |cap: usize| (cap * multi_ffn).max(max_ffn);
+        let phase_floats = |cap: usize| (cap * max_qw).max(ffn_floats(cap));
         let max_head_dim = p.key_length.max(p.key_length_swa);
         let max_heads = p.heads.iter().copied().max().unwrap_or(1);
 
@@ -774,31 +1309,46 @@ impl Gemma4Cuda {
             }
             context.max(1)
         } else {
-            // 1024-token chunks: 17k-token TTFT 1.98 s (512) -> 1.56 s for +89 MB of
-            // workspace on gemma4:e2b (2048: 1.48 s, 4096: 1.31 s for +0.6 GB).
+            // 2048-token chunks saturate all 170 SMs with 64-token MMQ tiles while keeping
+            // workspace + SWA KV ring well under llama.cpp's VRAM footprint.
             let cap = std::env::var("PALITO_G4_PREFILL_CAP")
                 .ok()
                 .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(1024);
+                .unwrap_or(2048);
             (config.prefill_chunk.min(cap) as usize).max(1)
         };
 
         let ple_row = p.layers * p.d_ple;
-        let ple_tok_row_bytes: usize = match model.ple.as_ref().and_then(|pm| pm.tok_embd.as_ref()) {
-            Some(t) => match &t.storage {
-                Storage::F32(_) => ple_row * 4,
-                Storage::Packed { kind, .. } | Storage::DeferredPacked { kind, .. } => {
-                    let (blk, blk_b, _) = layout(*kind)?;
-                    (ple_row / blk) * blk_b
-                }
-            },
-            None => 0,
+        let multi_ple_layers = if tail_layers < p.layers && (tail_layers * p.d_ple).is_multiple_of(128) {
+            tail_layers
+        } else {
+            p.layers
         };
+        let multi_ple_row = multi_ple_layers * p.d_ple;
+        let (ple_tok_row_bytes, multi_ple_tok_bytes): (usize, usize) =
+            match model.ple.as_ref().and_then(|pm| pm.tok_embd.as_ref()) {
+                Some(t) => match &t.storage {
+                    Storage::F32(_) => (ple_row * 4, multi_ple_row * 4),
+                    Storage::Packed { kind, .. } | Storage::DeferredPacked { kind, .. } => {
+                        let (blk, blk_b, _) = layout(*kind)?;
+                        let full_b = (ple_row / blk) * blk_b;
+                        let multi_b = if multi_ple_row.is_multiple_of(blk) {
+                            (multi_ple_row / blk) * blk_b
+                        } else {
+                            full_b
+                        };
+                        (full_b, multi_b)
+                    }
+                },
+                None => (0, 0),
+            };
+        let ple_all_floats = |cap: usize| (cap * multi_ple_row).max(ple_row);
+        let ple_tok_buf_bytes = |cap: usize| (cap * multi_ple_tok_bytes).max(ple_tok_row_bytes);
         let has_moe = p.n_expert > 0;
         let calc_work_bytes = |cap: usize| -> u64 {
-            let mut floats = cap * (3 * p.width + max_qw + 2 * max_kvw + 2 * max_ffn);
+            let mut floats = cap * (3 * p.width + 2 * max_kvw) + 2 * phase_floats(cap);
             if p.d_ple > 0 {
-                floats += cap * (ple_row + p.d_ple);
+                floats += ple_all_floats(cap) + ple_row + cap * p.d_ple;
             }
             if p.is_embedding {
                 floats += 2 * cap * max_kvw + cap * p.out_dim + p.out_dim;
@@ -809,7 +1359,7 @@ impl Gemma4Cuda {
                 floats += cap * (3 * p.width + p.n_expert + p.n_expert_used + p.width)
                     + p.n_expert_used * (3 * max_ffn_exp + p.width);
             }
-            (floats * 4 + cap * (8 + ple_tok_row_bytes) + 4096) as u64
+            (floats * 4 + cap * 8 + ple_tok_buf_bytes(cap) + ple_tok_row_bytes + 4096) as u64
         };
 
         let can_block_kv = !p.is_embedding
@@ -881,12 +1431,16 @@ impl Gemma4Cuda {
             && major >= 8
             && std::env::var_os("PALITO_G4_NO_MMQ").is_none();
         let mmq_src = if use_mmq {
-            super::shared::mmq_projection_source()
+            format!(
+                "{}\n{}",
+                super::shared::mmq_projection_source(),
+                include_str!("gemm_f16.cu")
+            )
         } else {
             String::new()
         };
         let cu_src = format!(
-            "{kv_define}#define CUDA_PACKED_DECODE\n{}\n{}\n{}\n{}\n{mmq_src}",
+            "{kv_define}#define CUDA_PACKED_DECODE\n#define CUDA_NATIVE_HALF 1\n{}\n{}\n{}\n{}\n{mmq_src}",
             include_str!("kernels.cu"),
             include_str!("prefill.cu"),
             include_str!("gemma4.cu"),
@@ -981,6 +1535,14 @@ impl Gemma4Cuda {
                 _ => name,
             };
             functions.insert(name, module.load_function(entry).map_err(failure)?);
+        }
+        if kv_format == KvFormat::F16 && major >= 8 {
+            for name in [
+                "g4_attend_split_gqa8_decode_f16",
+                "g4_attend_split_gqa8_decode_graph_f16",
+            ] {
+                functions.insert(name, module.load_function(name).map_err(failure)?);
+            }
         }
         // F16 KV: tensor-core prefill attention (PALITO_G4_SCALAR_ATTN=1 keeps the
         // per-query kernel, for A/B checks).
@@ -1146,13 +1708,19 @@ impl Gemma4Cuda {
             tokens: alloc_i32(capacity)?,
             decode_control: alloc_i32(2)?,
             zero_ids: alloc_i32(1)?,
-            ple_tok_rows: alloc_u8(capacity * ple_tok_row_bytes)?,
+            ple_tok_rows: alloc_u8(ple_tok_buf_bytes(capacity))?,
+            ple_tok_one: alloc_u8(ple_tok_row_bytes)?,
             dummy_u8: alloc_u8(4)?,
             x: alloc_f32(capacity * p.width)?,
             normed: alloc_f32(capacity * p.width)?,
-            ple_all: alloc_f32(if p.d_ple > 0 { capacity * ple_row } else { 1 })?,
+            ple_all: alloc_f32(if p.d_ple > 0 {
+                ple_all_floats(capacity)
+            } else {
+                1
+            })?,
+            ple_last: alloc_f32(if p.d_ple > 0 { ple_row } else { 1 })?,
             ple_gated: alloc_f32(if p.d_ple > 0 { capacity * p.d_ple } else { 1 })?,
-            q: alloc_f32(capacity * max_qw)?,
+            q: alloc_f32(phase_floats(capacity))?,
             k: alloc_f32(capacity * max_kvw)?,
             v: alloc_f32(capacity * max_kvw)?,
             embed_k: alloc_f32(if p.is_embedding {
@@ -1165,10 +1733,8 @@ impl Gemma4Cuda {
             } else {
                 1
             })?,
-            attended: alloc_f32(capacity * max_qw)?,
+            attended: alloc_f32(phase_floats(capacity))?,
             proj: alloc_f32(capacity * p.width)?,
-            gate: alloc_f32(capacity * max_ffn)?,
-            up: alloc_f32(capacity * max_ffn)?,
             mlp_normed: alloc_f32(if has_moe { capacity * p.width } else { 1 })?,
             moe_in: alloc_f32(if has_moe { capacity * p.width } else { 1 })?,
             router_in: alloc_f32(if has_moe { capacity * p.width } else { 1 })?,
@@ -1213,39 +1779,68 @@ impl Gemma4Cuda {
             dummy_f32: alloc_f32(1)?,
         };
 
-        // Largest projection input: width, FFN hidden (down) or heads * head_dim (wo).
-        let mmq = if use_mmq {
+        // Largest projection input: width, multi-token FFN hidden (down) or heads * head_dim (wo).
+        let (fast_mmq, mmq) = if use_mmq {
             let max_in = p
                 .width
-                .max(p.ffn_hidden.iter().copied().max().unwrap_or(0))
+                .max(multi_ffn)
                 .max(max_heads * max_head_dim);
+            functions.insert("gemm_f16", module.load_function("gemm_f16").map_err(failure)?);
+            if std::env::var_os("PALITO_G4_BF16_HI_ONLY").is_none() {
+                functions.insert(
+                    "gemm_bf16_lo",
+                    module.load_function("gemm_bf16_lo").map_err(failure)?,
+                );
+            }
             // Embeddings keep ~15-bit activations (S16 pair): one q8_1 plane measured
             // cosine 0.9995 against the F32-activation vectors.
             if p.is_embedding && std::env::var_os("PALITO_G4_EMBED_MMQ_C1").is_none() {
-                Some(super::shared::MmqWork::new_pair(
-                    &cuda,
-                    &module,
-                    &stream,
-                    &mut functions,
-                    capacity * max_in,
-                )?)
+                (
+                    None,
+                    Some(super::shared::MmqWork::new_pair(
+                        &cuda,
+                        &module,
+                        &stream,
+                        &mut functions,
+                        capacity * max_in,
+                    )?),
+                )
             } else {
-                Some(super::shared::MmqWork::new(
-                    &cuda,
-                    &module,
-                    &stream,
-                    &mut functions,
-                    capacity * max_in,
-                )?)
+                let need_int8_mmq = layers.iter().any(|l| {
+                    let chk = |t: &DeviceTensor| matches!(t.kind, 8 | 13);
+                    chk(&l.wq)
+                        || chk(&l.wo)
+                        || chk(&l.ffn_gate)
+                        || chk(&l.ffn_up)
+                        || chk(&l.ffn_down)
+                        || l.kv
+                            .as_ref()
+                            .is_some_and(|kv| chk(&kv.wk) || kv.wv.as_ref().is_some_and(chk))
+                        || l.ple
+                            .as_ref()
+                            .is_some_and(|pl| chk(&pl.inp_gate) || chk(&pl.proj))
+                });
+                (
+                    Some(G4FastMmq::new(
+                        &cuda,
+                        &module,
+                        &stream,
+                        &mut functions,
+                        capacity,
+                        capacity * max_in,
+                        need_int8_mmq,
+                    )?),
+                    None,
+                )
             }
         } else {
-            None
+            (None, None)
         };
 
         let pinned_control = unsafe { cuda.alloc_pinned::<i32>(2) }.map_err(failure)?;
         let pinned_ple_one =
             unsafe { cuda.alloc_pinned::<u8>(ple_tok_row_bytes.max(4)) }.map_err(failure)?;
-        let ple_host_stage = vec![0u8; capacity * ple_tok_row_bytes];
+        let ple_host_stage = vec![0u8; ple_tok_buf_bytes(capacity)];
         let pinned_tok = unsafe { cuda.alloc_pinned::<i32>(1) }.map_err(failure)?;
         stream.synchronize().map_err(failure)?;
 
@@ -1274,6 +1869,7 @@ impl Gemma4Cuda {
             matmul: options.matmul,
             kv_format,
             attend_mma_shared: attend_mma,
+            fast_mmq,
             mmq,
             mmq_min_tokens,
             kv_caps,
@@ -1494,10 +2090,21 @@ impl Gemma4Cuda {
             {
                 let k_cache = &self.slots[slot_idx].keys[donor];
                 let v_cache = &self.slots[slot_idx].values[donor];
+                let use_gqa8 = self
+                    .functions
+                    .contains_key("g4_attend_split_gqa8_decode_graph_f16")
+                    && heads == kv_heads * 8
+                    && matches!(head_dim, 256 | 512)
+                    && std::env::var_os("PALITO_G4_NO_GQA8_DECODE").is_none();
+                let (split_fn, gx) = if use_gqa8 {
+                    ("g4_attend_split_gqa8_decode_graph_f16", kv_heads as u32)
+                } else {
+                    ("g4_attend_split_decode_graph", heads as u32)
+                };
                 g4_launch!(
                     self,
-                    "g4_attend_split_decode_graph",
-                    (heads as u32, max_splits as u32, 1),
+                    split_fn,
+                    (gx, max_splits as u32, 1),
                     &self.work.q,
                     k_cache,
                     v_cache,
@@ -1567,28 +2174,28 @@ impl Gemma4Cuda {
                     &fu.bytes,
                     &fu.kind,
                     &self.work.normed,
-                    &mut self.work.gate,
+                    &mut self.work.attended,
                     &fg.width,
                     &fg.rows,
                     &self.work.zero_ids,
                     &0i32
                 );
             } else {
-                g4_project!(self, fg, &self.work.normed, &mut self.work.gate, 1);
-                g4_project!(self, fu, &self.work.normed, &mut self.work.up, 1);
+                g4_project!(self, fg, &self.work.normed, &mut self.work.attended, 1);
+                g4_project!(self, fu, &self.work.normed, &mut self.work.q, 1);
                 g4_launch!(
                     self,
                     "g4_geglu",
                     ((n_ff as u32).div_ceil(256), 1, 1),
-                    &mut self.work.gate,
-                    &self.work.up,
+                    &mut self.work.attended,
+                    &self.work.q,
                     &n_ff
                 );
             }
             g4_project!(
                 self,
                 &self.layers[il].ffn_down,
-                &self.work.gate,
+                &self.work.attended,
                 &mut self.work.proj,
                 1
             );
@@ -2075,17 +2682,41 @@ impl Gemma4Cuda {
             .memcpy_htod(chunk, &mut self.work.tokens.slice_mut(0..count))
             .map_err(failure)?;
 
+        let slice_ple = count > 1
+            && tail < n_layers
+            && (tail * self.params.d_ple).is_multiple_of(128);
+        let active_ple_layers = if slice_ple { tail } else { n_layers };
+        let active_ple_row = active_ple_layers * self.params.d_ple;
+
         if let Some(ple_m) = &self.ple
             && let Some(host_tok) = &ple_m.tok_embd
         {
-            let total_bytes = count * host_tok.row_bytes();
-            host_tok.gather_rows(chunk, &mut self.ple_host_stage[..total_bytes])?;
+            let row_b = host_tok.prefix_bytes(active_ple_row);
+            let total_bytes = count * row_b;
+            host_tok.gather_rows_prefix_bytes(
+                chunk,
+                row_b,
+                &mut self.ple_host_stage[..total_bytes],
+            )?;
             self.stream
                 .memcpy_htod(
                     &self.ple_host_stage[..total_bytes],
                     &mut self.work.ple_tok_rows.slice_mut(0..total_bytes),
                 )
                 .map_err(failure)?;
+            if slice_ple && final_chunk {
+                let full_rb = host_tok.row_bytes();
+                {
+                    let stage = self.pinned_ple_one.as_mut_slice().map_err(failure)?;
+                    host_tok.gather_rows(&chunk[count - 1..count], &mut stage[..full_rb])?;
+                }
+                self.stream
+                    .memcpy_htod(
+                        &self.pinned_ple_one,
+                        &mut self.work.ple_tok_one.slice_mut(0..full_rb),
+                    )
+                    .map_err(failure)?;
+            }
         }
 
         // 1. Fused embedding lookup + sqrt(width) scale
@@ -2104,17 +2735,18 @@ impl Gemma4Cuda {
         );
 
         // 2. Model-level PLE inputs (if d_ple > 0)
+        let mut ple_stride_i32 = active_ple_row as i32;
         if let Some(ple_m) = &self.ple {
             let d_ple = self.params.d_ple;
             let d_ple_i32 = d_ple as i32;
-            let ple_row = n_layers * d_ple;
-            let ple_row_i32 = ple_row as i32;
+            let active_ple_row_i32 = active_ple_row as i32;
             g4_project!(
                 self,
                 &ple_m.model_proj,
                 &self.work.x,
                 &mut self.work.ple_all,
-                count_i32
+                count_i32;
+                rows = active_ple_row_i32
             );
             let inv_sqrt_w = (w as f32).sqrt().recip();
             let (tok_rows_slice, tok_kind, has_tok) = match &ple_m.tok_embd {
@@ -2124,17 +2756,78 @@ impl Gemma4Cuda {
             g4_launch!(
                 self,
                 "g4_ple_prep_norm_combine",
-                (n_layers as u32, count as u32, 1),
+                (active_ple_layers as u32, count as u32, 1),
                 &mut self.work.ple_all,
                 &ple_m.proj_norm.bytes,
                 tok_rows_slice,
                 &tok_kind,
                 &has_tok,
-                &ple_row_i32,
+                &active_ple_row_i32,
                 &d_ple_i32,
                 &inv_sqrt_w,
                 &eps
             );
+            if slice_ple && final_chunk {
+                let full_ple_row_i32 = (n_layers * d_ple) as i32;
+                let last_x = self.work.x.slice((count - 1) * w..count * w);
+                let mp = &ple_m.model_proj;
+                if self.matmul.f32_tiled() && g4_fast_row_supported(mp.kind, mp.width) {
+                    let grid = g4_matvec_grid(mp.kind, mp.rows, 1, mp.width);
+                    g4_launch!(
+                        self,
+                        "g4_matvec_rows",
+                        grid,
+                        &mp.bytes,
+                        &mp.kind,
+                        &last_x,
+                        &mut self.work.ple_last,
+                        &mp.width,
+                        &mp.rows,
+                        &self.work.zero_ids,
+                        &0i32,
+                        &0i32
+                    );
+                } else {
+                    let kernel = if self.matmul.f32_tiled() {
+                        "matvec_packed_rows"
+                    } else {
+                        "matvec"
+                    };
+                    let grid = matvec_grid(self.matmul, mp.kind, mp.rows, 1, mp.width);
+                    g4_launch!(
+                        self,
+                        kernel,
+                        grid,
+                        &mp.bytes,
+                        &mp.kind,
+                        &last_x,
+                        &mut self.work.ple_last,
+                        &mp.width,
+                        &mp.rows,
+                        &self.work.zero_ids,
+                        &0i32,
+                        &0i32
+                    );
+                }
+                let (one_slice, one_kind, one_has) = match &ple_m.tok_embd {
+                    Some(ht) => (&self.work.ple_tok_one, ht.kind_i32(), 1i32),
+                    None => (&self.work.dummy_u8, 0i32, 0i32),
+                };
+                g4_launch!(
+                    self,
+                    "g4_ple_prep_norm_combine",
+                    (n_layers as u32, 1, 1),
+                    &mut self.work.ple_last,
+                    &ple_m.proj_norm.bytes,
+                    one_slice,
+                    &one_kind,
+                    &one_has,
+                    &full_ple_row_i32,
+                    &d_ple_i32,
+                    &inv_sqrt_w,
+                    &eps
+                );
+            }
         }
 
         // 3. Layer loop (layer 0 pre-norm + inter-layer exit fusion)
@@ -2162,7 +2855,8 @@ impl Gemma4Cuda {
                 }
                 if count > 1 {
                     // Continue with the last token alone: its x / normed / PLE rows to row 0.
-                    self.move_row_to_front(count - 1)?;
+                    self.move_row_to_front(count - 1, slice_ple)?;
+                    ple_stride_i32 = (n_layers * self.params.d_ple) as i32;
                     start_pos += count - 1;
                     start_pos_i32 = start_pos as i32;
                     count = 1;
@@ -2187,13 +2881,51 @@ impl Gemma4Cuda {
                 _ => (&self.work.dummy_f32, 0i32),
             };
 
-            g4_project!(
-                self,
-                &self.layers[il].wq,
-                &self.work.normed,
-                &mut self.work.q,
-                count_i32
-            );
+            let qkv_mmq_shared = !is_emb
+                && count_i32 >= self.mmq_min_tokens
+                && self.params.has_kv(il)
+                && self.fast_mmq.as_ref().is_some_and(|fm| {
+                    let wq = &self.layers[il].wq;
+                    let kv_w = self.layers[il].kv.as_ref().expect("KV weights");
+                    fm.uses_f16_for(wq.kind)
+                        && fm.uses_f16_for(kv_w.wk.kind)
+                        && kv_w.wv.as_ref().is_none_or(|wv| fm.uses_f16_for(wv.kind))
+                        && fm.fits(wq.kind, wq.width, wq.rows, count)
+                        && fm.fits(kv_w.wk.kind, kv_w.wk.width, kv_w.wk.rows, count)
+                        && kv_w
+                            .wv
+                            .as_ref()
+                            .is_none_or(|wv| fm.fits(wv.kind, wv.width, wv.rows, count))
+                });
+            if qkv_mmq_shared {
+                let wq = &self.layers[il].wq;
+                let fm = self.fast_mmq.as_mut().expect("checked above");
+                fm.quantize_f16(
+                    &self.stream,
+                    &self.functions,
+                    &self.work.normed,
+                    count_i32,
+                    wq.width,
+                )?;
+                fm.project_f16(
+                    &self.stream,
+                    &self.functions,
+                    &wq.bytes,
+                    wq.kind,
+                    wq.width,
+                    wq.rows,
+                    &mut self.work.q,
+                    count_i32,
+                )?;
+            } else {
+                g4_project!(
+                    self,
+                    &self.layers[il].wq,
+                    &self.work.normed,
+                    &mut self.work.q,
+                    count_i32
+                );
+            }
             if self.seg_active {
                 g4_launch!(
                     self,
@@ -2318,12 +3050,41 @@ impl Gemma4Cuda {
             } else {
                 if self.params.has_kv(il) {
                     let kv_w = self.layers[il].kv.as_ref().expect("KV weights");
-                    g4_project!(self, &kv_w.wk, &self.work.normed, &mut self.work.k, count_i32);
-                    let k_eq_v = if let Some(wv) = &kv_w.wv {
-                        g4_project!(self, wv, &self.work.normed, &mut self.work.v, count_i32);
-                        0i32
+                    let k_eq_v = if qkv_mmq_shared {
+                        let fm = self.fast_mmq.as_mut().expect("checked above");
+                        fm.project_f16(
+                            &self.stream,
+                            &self.functions,
+                            &kv_w.wk.bytes,
+                            kv_w.wk.kind,
+                            kv_w.wk.width,
+                            kv_w.wk.rows,
+                            &mut self.work.k,
+                            count_i32,
+                        )?;
+                        if let Some(wv) = &kv_w.wv {
+                            fm.project_f16(
+                                &self.stream,
+                                &self.functions,
+                                &wv.bytes,
+                                wv.kind,
+                                wv.width,
+                                wv.rows,
+                                &mut self.work.v,
+                                count_i32,
+                            )?;
+                            0i32
+                        } else {
+                            1i32
+                        }
                     } else {
-                        1i32
+                        g4_project!(self, &kv_w.wk, &self.work.normed, &mut self.work.k, count_i32);
+                        if let Some(wv) = &kv_w.wv {
+                            g4_project!(self, wv, &self.work.normed, &mut self.work.v, count_i32);
+                            0i32
+                        } else {
+                            1i32
+                        }
                     };
                     let kv_cap_i32 = self.kv_caps[il] as i32;
                     let slot = &mut self.slots[slot_idx];
@@ -2368,14 +3129,25 @@ impl Gemma4Cuda {
                     {
                         let k_cache = &self.slots[slot_idx].keys[donor];
                         let v_cache = &self.slots[slot_idx].values[donor];
+                        let use_gqa8 = self
+                            .functions
+                            .contains_key("g4_attend_split_gqa8_decode_f16")
+                            && heads == kv_heads * 8
+                            && matches!(head_dim, 256 | 512)
+                            && std::env::var_os("PALITO_G4_NO_GQA8_DECODE").is_none();
+                        let (split_fn, gx) = if use_gqa8 {
+                            ("g4_attend_split_gqa8_decode_f16", kv_heads as u32)
+                        } else {
+                            ("g4_attend_split_decode", heads as u32)
+                        };
                         let cfg = LaunchConfig {
-                            grid_dim: (heads as u32, num_splits as u32, 1),
+                            grid_dim: (gx, num_splits as u32, 1),
                             block_dim: (256, 1, 1),
                             shared_mem_bytes: 0,
                         };
                         let mut args = self
                             .stream
-                            .launch_builder(&self.functions["g4_attend_split_decode"]);
+                            .launch_builder(&self.functions[split_fn]);
                         args.arg(&self.work.q);
                         args.arg(k_cache);
                         args.arg(v_cache);
@@ -2404,7 +3176,7 @@ impl Gemma4Cuda {
                     .filter(|_| count > 1 && causal_i32 == 1 && heads == kv_heads * 8)
                     .and_then(|sh| match head_dim {
                         256 => Some(("gqa_attend_prefill_mma_d256_g8", sh[0], 64u32)),
-                        512 => Some(("gqa_attend_prefill_mma_d512_g8", sh[1], 32u32)),
+                        512 => Some(("gqa_attend_prefill_mma_d512_g8", sh[1], 64u32)),
                         _ => None,
                     })
                 {
@@ -2477,38 +3249,104 @@ impl Gemma4Cuda {
                 &eps
             );
 
-            // Dense FFN (shared expert when MoE is present)
+            // Dense FFN (shared expert when MoE is present): `attended` holds gate, `q` holds up.
             let n_ff = self.params.ffn_hidden[il];
             let total_ff = (count * n_ff) as i32;
-            g4_project!(
-                self,
-                &self.layers[il].ffn_gate,
-                &self.work.normed,
-                &mut self.work.gate,
-                count_i32
-            );
-            g4_project!(
-                self,
-                &self.layers[il].ffn_up,
-                &self.work.normed,
-                &mut self.work.up,
-                count_i32
-            );
-            g4_launch!(
-                self,
-                "g4_geglu",
-                ((total_ff as u32).div_ceil(256), 1, 1),
-                &mut self.work.gate,
-                &self.work.up,
-                &total_ff
-            );
-            g4_project!(
-                self,
-                &self.layers[il].ffn_down,
-                &self.work.gate,
-                &mut self.work.proj,
-                count_i32
-            );
+            let ffn_mmq_fused = !is_emb
+                && count_i32 >= self.mmq_min_tokens
+                && self.layers[il].moe.is_none()
+                && self.fast_mmq.as_ref().is_some_and(|fm| {
+                    let fg = &self.layers[il].ffn_gate;
+                    let fu = &self.layers[il].ffn_up;
+                    let fd = &self.layers[il].ffn_down;
+                    fm.uses_f16_for(fg.kind)
+                        && fm.uses_f16_for(fu.kind)
+                        && fm.uses_f16_for(fd.kind)
+                        && fm.fits(fg.kind, fg.width, fg.rows, count)
+                        && fm.fits(fu.kind, fu.width, fu.rows, count)
+                        && fm.fits(fd.kind, fd.width, fd.rows, count)
+                });
+            if ffn_mmq_fused {
+                let fg = &self.layers[il].ffn_gate;
+                let fu = &self.layers[il].ffn_up;
+                let fd = &self.layers[il].ffn_down;
+                let fm = self.fast_mmq.as_mut().expect("checked above");
+                fm.quantize_f16(
+                    &self.stream,
+                    &self.functions,
+                    &self.work.normed,
+                    count_i32,
+                    fg.width,
+                )?;
+                fm.project_f16(
+                    &self.stream,
+                    &self.functions,
+                    &fg.bytes,
+                    fg.kind,
+                    fg.width,
+                    fg.rows,
+                    &mut self.work.attended,
+                    count_i32,
+                )?;
+                fm.project_f16(
+                    &self.stream,
+                    &self.functions,
+                    &fu.bytes,
+                    fu.kind,
+                    fu.width,
+                    fu.rows,
+                    &mut self.work.q,
+                    count_i32,
+                )?;
+                fm.geglu_quantize_f16(
+                    &self.stream,
+                    &self.functions,
+                    &self.work.attended,
+                    &self.work.q,
+                    count_i32,
+                    n_ff as i32,
+                )?;
+                fm.project_f16(
+                    &self.stream,
+                    &self.functions,
+                    &fd.bytes,
+                    fd.kind,
+                    fd.width,
+                    fd.rows,
+                    &mut self.work.proj,
+                    count_i32,
+                )?;
+            } else {
+                g4_project!(
+                    self,
+                    &self.layers[il].ffn_gate,
+                    &self.work.normed,
+                    &mut self.work.attended,
+                    count_i32
+                );
+                g4_project!(
+                    self,
+                    &self.layers[il].ffn_up,
+                    &self.work.normed,
+                    &mut self.work.q,
+                    count_i32
+                );
+                g4_launch!(
+                    self,
+                    "g4_geglu",
+                    ((total_ff as u32).div_ceil(256), 1, 1),
+                    &mut self.work.attended,
+                    &self.work.q,
+                    &total_ff
+                );
+                g4_project!(
+                    self,
+                    &self.layers[il].ffn_down,
+                    &self.work.attended,
+                    &mut self.work.proj,
+                    count_i32
+                );
+            }
 
             if let Some(moe) = &self.layers[il].moe {
                 // Path 1 post-norm
@@ -2782,7 +3620,6 @@ impl Gemma4Cuda {
                 );
                 let d_ple = self.params.d_ple;
                 let d_ple_i32 = d_ple as i32;
-                let ple_stride_i32 = (n_layers * d_ple) as i32;
                 let il_i32 = il as i32;
                 g4_project!(
                     self,
@@ -2875,22 +3712,11 @@ impl Gemma4Cuda {
     /// First layer of the trailing run of layers that write no KV (`n_layers` when the
     /// last layer writes KV, or for bidirectional embedding models, which need every row).
     fn kv_free_tail(&self) -> usize {
-        let n = self.params.layers;
-        if self.params.is_embedding
-            || !self.params.causal
-            || std::env::var_os("PALITO_G4_FULL_TAIL").is_some()
-        {
-            return n;
-        }
-        (0..n)
-            .rev()
-            .take_while(|&il| !self.params.has_kv(il))
-            .last()
-            .unwrap_or(n)
+        kv_free_tail_of(&self.params)
     }
 
     /// Copies token row `row` of the per-token prefill state (x, normed, PLE inputs) to row 0.
-    fn move_row_to_front(&mut self, row: usize) -> Result<()> {
+    fn move_row_to_front(&mut self, row: usize, use_ple_last: bool) -> Result<()> {
         let w = self.params.width;
         let ple_row = self.params.layers * self.params.d_ple;
         let stream = self.stream.clone();
@@ -2906,7 +3732,12 @@ impl Gemma4Cuda {
         copy(&mut self.work.x, w)?;
         copy(&mut self.work.normed, w)?;
         if self.ple.is_some() {
-            copy(&mut self.work.ple_all, ple_row)?;
+            if use_ple_last {
+                let mut dst = self.work.ple_all.slice_mut(0..ple_row);
+                stream.memcpy_dtod(&self.work.ple_last, &mut dst).map_err(failure)?;
+            } else {
+                copy(&mut self.work.ple_all, ple_row)?;
+            }
         }
         Ok(())
     }

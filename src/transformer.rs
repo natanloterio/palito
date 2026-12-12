@@ -31,6 +31,7 @@ pub(crate) struct Spec {
     pub residual_scale: f32,
     pub logit_scale: f32,
     pub neox: bool,
+    pub multi_slot: bool,
     pub eog: Vec<i32>,
     pub tokenizer: Result<Tokenizer>,
 }
@@ -957,6 +958,7 @@ impl Weights<Tensor> {
                 embedding_scale,
                 residual_scale,
                 logit_scale,
+                multi_slot: false,
                 neox: head_norm
                     || phi
                     || qwen2

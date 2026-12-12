@@ -52,22 +52,23 @@ load_s = time.perf_counter() - t0
 gen = Generator(model=model, cache=cache, tokenizer=tokenizer)
 
 prompt = "Explain in detail how GPU memory bandwidth bounds autoregressive LLM decoding and why sub-4-bit quantization helps."
-input_ids = tokenizer.encode(prompt, add_bos=True)
 
-# Warmup
-job = Job(input_ids=input_ids, max_new_tokens=32, stop_conditions=[])
+# Warmup (cold nonce 0)
+warmup_ids = tokenizer.encode(f"[Sample 1000] {prompt}", add_bos=True)
+job = Job(input_ids=warmup_ids, max_new_tokens=32, stop_conditions=[])
 gen.enqueue(job)
 while gen.num_remaining_jobs():
     gen.iterate()
 
-# Measured pure decode runs
+# Measured pure decode runs (cold nonces 1..3 matching HTTP engines)
 tps_list = []
 ttft_list = []
-for _ in range(3):
+for r_idx in range(3):
+    run_ids = tokenizer.encode(f"[Sample {1001 + r_idx}] {prompt}", add_bos=True)
     t_s = time.perf_counter()
     t_first = None
     toks = 0
-    job = Job(input_ids=input_ids, max_new_tokens=max_tokens, stop_conditions=[])
+    job = Job(input_ids=run_ids, max_new_tokens=max_tokens, stop_conditions=[])
     gen.enqueue(job)
     while gen.num_remaining_jobs():
         res = gen.iterate()
@@ -117,21 +118,32 @@ print(json.dumps({
     "wikitext2_ppl": ppl,
 }))
 '''
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         [b5.EXL3_PY, "-c", script, str(model_dir), str(wiki_path), str(max_tokens)],
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=600,
+        start_new_session=True,
     )
+    sampler = b5.TelemetrySampler(proc.pid)
+    sampler.start()
+    try:
+        stdout, stderr = proc.communicate(timeout=600)
+    finally:
+        telemetry = sampler.stop()
+        b5.stop_proc(proc)
     if proc.returncode != 0:
-        return {"error": (proc.stderr or proc.stdout)[-1500:]}
-    for line in reversed(proc.stdout.strip().splitlines()):
+        return {"error": (stderr or stdout)[-1500:], "telemetry": telemetry}
+    for line in reversed(stdout.strip().splitlines()):
         if line.startswith("{"):
-            return json.loads(line)
-    return {"error": f"no json output: {proc.stdout[-500:]}"}
+            parsed = json.loads(line)
+            parsed["telemetry"] = telemetry
+            return parsed
+    return {"error": f"no json output: {stdout[-500:]}", "telemetry": telemetry}
 
 
 def run_suite2(args):
+    only = getattr(args, "only", None)
     prompt = "Explain in detail how GPU memory bandwidth bounds autoregressive LLM decoding and why sub-4-bit quantization helps."
     wiki_path = ROOT / "models/wikitext-2-raw/wiki.test.raw"
 
@@ -143,16 +155,20 @@ def run_suite2(args):
         "llamacpp_llama31_iq3xxs": 9.0877,
     }
 
-    out = {
-        "suite": "suite2_sub4bit_pareto",
-        "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "gpu": b5.query_gpu(),
-        "tokens": args.tokens,
-        "llama31_8b": {},
-        "qwen3_8b": {},
-    }
+    out = b5.load_existing_json(
+        "suite2_pareto.json",
+        {
+            "suite": "suite2_sub4bit_pareto",
+            "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "gpu": b5.query_gpu(),
+            "tokens": args.tokens,
+            "llama31_8b": {},
+            "qwen3_8b": {},
+        },
+        merge=bool(only),
+    )
 
-    # --- Llama-3.1-8B Pareto points ---
+    # --- Llama-3.1-8B Pareto points (strict context=4096 parity across all engines) ---
     llama_points = [
         ("palito_llama31_plt1_3bpw", "palito", str(ROOT / "models/compat-llama31-8b/llama-3.1-8b.palito"), 3.15),
         ("palito_llama31_plt1_2bpw", "palito", str(ROOT / "models/compat-llama31-8b/plt1-hyb-q5-2bpw.palito"), 2.15),
@@ -161,6 +177,8 @@ def run_suite2(args):
         ("llamacpp_llama31_f16", "llama", str(ROOT / "models/compat-llama31-8b/Llama-3.1-8B-Instruct-f16.gguf"), 16.0),
     ]
     for name, eng, path, bpw in llama_points:
+        if not b5.matches_only(only, name, "llama31_8b"):
+            continue
         p = Path(path)
         if not p.exists():
             continue
@@ -169,17 +187,25 @@ def run_suite2(args):
             b5.log(f"[Suite 2] {name}")
             try:
                 ctx_mgr = (
-                    b5.launch_palito(path, context=4096, kv_cache="f16", pure_decode=True)
+                    b5.launch_palito(path, context=4096, kv_cache="f16", prefix_cache=False, pure_decode=True)
                     if eng == "palito"
-                    else b5.launch_llama_cpp(path, context=4096, kv_cache="f16")
+                    else b5.launch_llama_cpp(path, context=4096, kv_cache="f16", prefix_cache=False)
                 )
-                extra = {"top_k": 1, "cache_prompt": False, "seed": 0} if eng == "llama" else None
+                extra = (
+                    {"top_k": 1, "cache_prompt": False, "seed": 0}
+                    if eng == "llama"
+                    else {"reasoning_format": "none"}
+                )
                 with ctx_mgr as srv:
-                    b5.stream_chat_sse(srv["url"], srv["model"], prompt, 64, extra=extra)
-                    samps = [b5.stream_chat_sse(srv["url"], srv["model"], prompt, args.tokens, extra=extra) for _ in range(3)]
+                    b5.stream_chat_sse(srv["url"], srv["model"], b5.cold_prefill_prompt(prompt, 0), 64, extra=extra)
+                    samps = [
+                        b5.stream_chat_sse(srv["url"], srv["model"], b5.cold_prefill_prompt(prompt, 1 + r_idx), args.tokens, extra=extra)
+                        for r_idx in range(3)
+                    ]
                     out["llama31_8b"][name] = {
                         "bpw_approx": bpw,
                         "file_gb": round(p.stat().st_size / 1e9, 2),
+                        "context": 4096,
                         "wikitext2_ppl": known_ppl_llama31.get(name),
                         "ready_s": srv["ready_s"],
                         "summary": b5.summarize_samples(samps),
@@ -190,9 +216,14 @@ def run_suite2(args):
                 out["llama31_8b"][name] = {"error": str(e)}
         b5.save_json("suite2_pareto.json", out)
 
-    # ExLlamaV3 EXL3 3.0 bpw on Llama-3.1-8B
+    # ExLlamaV3 EXL3 3.0 bpw on Llama-3.1-8B (context=4096 parity + nvidia-smi delta VRAM)
     exl3_dir = BIG5_MODELS / "Llama-3.1-8B-Instruct-exl3-3.0bpw"
-    if Path(b5.EXL3_PY).exists() and exl3_dir.exists() and any(exl3_dir.glob("*.safetensors")):
+    if (
+        b5.matches_only(only, "exllamav3_llama31_exl3_3bpw", "exl3", "llama31_8b")
+        and Path(b5.EXL3_PY).exists()
+        and exl3_dir.exists()
+        and any(exl3_dir.glob("*.safetensors"))
+    ):
         with b5.gpu_lock():
             b5.wait_thermal()
             b5.log("[Suite 2] exllamav3_llama31_exl3_3bpw")
@@ -201,17 +232,20 @@ def run_suite2(args):
             disk_gb = round(sum(f.stat().st_size for f in exl3_dir.rglob("*") if f.is_file()) / 1e9, 2)
             res["bpw_approx"] = 3.0
             res["file_gb"] = disk_gb
+            res["context"] = 4096
             res["baseline_vram_mib"] = t_vram0
             out["llama31_8b"]["exllamav3_llama31_exl3_3bpw"] = res
         b5.save_json("suite2_pareto.json", out)
 
-    # --- Qwen3-8B Pareto points (Palito PLT1 vs llama.cpp Q6_K vs vLLM FP8 vs SGLang FP8) ---
+    # --- Qwen3-8B Pareto points (strict context=8192 parity across Palito, llama.cpp, vLLM, SGLang) ---
     qwen_points = [
         ("palito_qwen3_8b_plt1_3bpw", "palito", str(ROOT / "models/compat-qwen3-8b/qwen3-8b.palito"), 3.15),
         ("palito_qwen3_8b_q6k", "palito", str(ROOT / "models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf"), 6.56),
         ("llamacpp_qwen3_8b_q6k", "llama", str(ROOT / "models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf"), 6.56),
     ]
     for name, eng, path, bpw in qwen_points:
+        if not b5.matches_only(only, name, "qwen3_8b"):
+            continue
         p = Path(path)
         if not p.exists():
             continue
@@ -219,17 +253,25 @@ def run_suite2(args):
             b5.wait_thermal()
             b5.log(f"[Suite 2] {name}")
             ctx_mgr = (
-                b5.launch_palito(path, context=8192, kv_cache="f16", pure_decode=True)
+                b5.launch_palito(path, context=8192, kv_cache="f16", prefix_cache=False, pure_decode=True)
                 if eng == "palito"
-                else b5.launch_llama_cpp(path, context=8192, kv_cache="f16")
+                else b5.launch_llama_cpp(path, context=8192, kv_cache="f16", prefix_cache=False)
             )
-            extra = {"top_k": 1, "cache_prompt": False, "seed": 0} if eng == "llama" else None
+            extra = (
+                {"top_k": 1, "cache_prompt": False, "seed": 0}
+                if eng == "llama"
+                else {"reasoning_format": "none"}
+            )
             with ctx_mgr as srv:
-                b5.stream_chat_sse(srv["url"], srv["model"], prompt, 64, extra=extra)
-                samps = [b5.stream_chat_sse(srv["url"], srv["model"], prompt, args.tokens, extra=extra) for _ in range(3)]
+                b5.stream_chat_sse(srv["url"], srv["model"], b5.cold_prefill_prompt(prompt, 0), 64, extra=extra)
+                samps = [
+                    b5.stream_chat_sse(srv["url"], srv["model"], b5.cold_prefill_prompt(prompt, 1 + r_idx), args.tokens, extra=extra)
+                    for r_idx in range(3)
+                ]
                 out["qwen3_8b"][name] = {
                     "bpw_approx": bpw,
                     "file_gb": round(p.stat().st_size / 1e9, 2),
+                    "context": 8192,
                     "ready_s": srv["ready_s"],
                     "summary": b5.summarize_samples(samps),
                     "telemetry": srv["sampler"].stop(),
@@ -239,35 +281,44 @@ def run_suite2(args):
     qwen8b_fp8 = BIG5_MODELS / "Qwen3-8B-FP8"
     if qwen8b_fp8.exists() and any(qwen8b_fp8.glob("*.safetensors")):
         fp8_gb = round(sum(f.stat().st_size for f in qwen8b_fp8.rglob("*.safetensors")) / 1e9, 2)
-        with b5.gpu_lock():
-            b5.wait_thermal()
-            b5.log("[Suite 2] vllm_0.26_qwen3_8b_fp8")
-            try:
-                with b5.launch_vllm(str(qwen8b_fp8), max_model_len=8192, prefix_cache=False) as srv:
-                    b5.stream_chat_sse(srv["url"], srv["model"], prompt, 64)
-                    samps = [b5.stream_chat_sse(srv["url"], srv["model"], prompt, args.tokens) for _ in range(3)]
-                    out["qwen3_8b"]["vllm_0.26_qwen3_8b_fp8"] = {
-                        "bpw_approx": 8.0,
-                        "file_gb": fp8_gb,
-                        "ready_s": srv["ready_s"],
-                        "summary": b5.summarize_samples(samps),
-                        "telemetry": srv["sampler"].stop(),
-                    }
-            except Exception as e:
-                out["qwen3_8b"]["vllm_0.26_qwen3_8b_fp8"] = {"error": str(e)}
-        b5.save_json("suite2_pareto.json", out)
+        if b5.matches_only(only, "vllm_0.26_qwen3_8b_fp8", "vllm", "qwen3_8b"):
+            with b5.gpu_lock():
+                b5.wait_thermal()
+                b5.log("[Suite 2] vllm_0.26_qwen3_8b_fp8")
+                try:
+                    with b5.launch_vllm(str(qwen8b_fp8), max_model_len=8192, prefix_cache=False) as srv:
+                        b5.stream_chat_sse(srv["url"], srv["model"], b5.cold_prefill_prompt(prompt, 0), 64)
+                        samps = [
+                            b5.stream_chat_sse(srv["url"], srv["model"], b5.cold_prefill_prompt(prompt, 1 + r_idx), args.tokens)
+                            for r_idx in range(3)
+                        ]
+                        out["qwen3_8b"]["vllm_0.26_qwen3_8b_fp8"] = {
+                            "bpw_approx": 8.0,
+                            "file_gb": fp8_gb,
+                            "context": 8192,
+                            "ready_s": srv["ready_s"],
+                            "summary": b5.summarize_samples(samps),
+                            "telemetry": srv["sampler"].stop(),
+                        }
+                except Exception as e:
+                    out["qwen3_8b"]["vllm_0.26_qwen3_8b_fp8"] = {"error": str(e)}
+            b5.save_json("suite2_pareto.json", out)
 
-        if Path(b5.SGLANG_PY).exists():
+        if b5.matches_only(only, "sglang_qwen3_8b_fp8", "sglang", "qwen3_8b") and Path(b5.SGLANG_PY).exists():
             with b5.gpu_lock():
                 b5.wait_thermal()
                 b5.log("[Suite 2] sglang_qwen3_8b_fp8")
                 try:
                     with b5.launch_sglang(str(qwen8b_fp8), context_len=8192, prefix_cache=False) as srv:
-                        b5.stream_chat_sse(srv["url"], srv["model"], prompt, 64)
-                        samps = [b5.stream_chat_sse(srv["url"], srv["model"], prompt, args.tokens) for _ in range(3)]
+                        b5.stream_chat_sse(srv["url"], srv["model"], b5.cold_prefill_prompt(prompt, 0), 64)
+                        samps = [
+                            b5.stream_chat_sse(srv["url"], srv["model"], b5.cold_prefill_prompt(prompt, 1 + r_idx), args.tokens)
+                            for r_idx in range(3)
+                        ]
                         out["qwen3_8b"]["sglang_qwen3_8b_fp8"] = {
                             "bpw_approx": 8.0,
                             "file_gb": fp8_gb,
+                            "context": 8192,
                             "ready_s": srv["ready_s"],
                             "summary": b5.summarize_samples(samps),
                             "telemetry": srv["sampler"].stop(),
@@ -331,17 +382,22 @@ def build_ruler_tasks(haystack_words: list[str], total_words: int = 23000) -> li
 
 
 def run_ruler32k(args):
+    only = getattr(args, "only", None)
     model = str(ROOT / "models/compat-qwen3-30b-2507/qwen3-30b-a3b.palito")
     haystack_words = b5.corpus_text().split()
     tasks = build_ruler_tasks(haystack_words, total_words=15000)
 
-    out = {
-        "suite": "suite3b_ruler_32k_accuracy",
-        "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "gpu": b5.query_gpu(),
-        "model": Path(model).name,
-        "configs": {},
-    }
+    out = b5.load_existing_json(
+        "suite3b_ruler_32k.json",
+        {
+            "suite": "suite3b_ruler_32k_accuracy",
+            "date_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "gpu": b5.query_gpu(),
+            "model": Path(model).name,
+            "configs": {},
+        },
+        merge=bool(only),
+    )
 
     cfgs = [
         ("palito_kv_f16", "f16", None),
@@ -350,10 +406,12 @@ def run_ruler32k(args):
         ("palito_kv_f16_sparse2048", "f16", 2048),
     ]
     for name, kv, sp in cfgs:
+        if not b5.matches_only(only, name):
+            continue
         with b5.gpu_lock():
             b5.wait_thermal()
             b5.log(f"[Suite 3B RULER 32k] {name}")
-            with b5.launch_palito(model, context=40960, kv_cache=kv, sparse_kv=sp, pure_decode=True) as srv:
+            with b5.launch_palito(model, context=40960, kv_cache=kv, sparse_kv=sp, prefix_cache=False, pure_decode=True) as srv:
                 results = []
                 passed = 0
                 for t in tasks:
@@ -383,11 +441,12 @@ def run_ruler32k(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("suite", choices=["suite2", "ruler32k"])
+    p.add_argument("suite", choices=["suite2", "suite3b", "ruler32k"])
     p.add_argument("--tokens", type=int, default=256)
+    p.add_argument("--only", nargs="*", help="Filter model/config labels (substring or exact match)")
     args = p.parse_args()
     RAW_DIR.mkdir(parents=True, exist_ok=True)
-    {"suite2": run_suite2, "ruler32k": run_ruler32k}[args.suite](args)
+    {"suite2": run_suite2, "suite3b": run_ruler32k, "ruler32k": run_ruler32k}[args.suite](args)
 
 
 if __name__ == "__main__":

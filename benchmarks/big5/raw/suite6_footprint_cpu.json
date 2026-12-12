@@ -1,18 +1,18 @@
 {
   "suite": "suite6_footprint_coldstart_cpu",
-  "date_utc": "2026-12-10T21:53:53Z",
+  "date_utc": "2026-12-12T22:44:48Z",
   "gpu": {
     "name": "NVIDIA GeForce RTX 5090",
-    "driver": "615.71.09",
+    "driver": "620.70.10",
     "mem_total_mib": 32607,
-    "mem_used_mib": 4901,
-    "mem_free_mib": 27294,
-    "temp_c": 50,
-    "power_w": 95.81,
-    "sm_clock_mhz": 2895
+    "mem_used_mib": 1893,
+    "mem_free_mib": 30270,
+    "temp_c": 42,
+    "power_w": 30.84,
+    "sm_clock_mhz": 285
   },
   "disk_footprint_mb": {
-    "palito_binary": 29.5,
+    "palito_binary": 32.4,
     "llamacpp_cuda13_dir": 101.0,
     "ollama_binary": 36.3,
     "vllm_docker_image_mb": 20100.0,
@@ -23,10 +23,10 @@
     "palito_cpu24t_phi3-mini-q4km": {
       "summary": {
         "n": 2,
-        "ttft_ms_median": 94.17,
-        "decode_tps_median": 20.57,
-        "wall_tps_median": 20.42,
-        "bytes_per_s_median": 89.1,
+        "ttft_ms_median": 97.34,
+        "decode_tps_median": 20.38,
+        "wall_tps_median": 20.23,
+        "bytes_per_s_median": 88.3,
         "generated_median": 128,
         "samples": [
           {
@@ -34,11 +34,11 @@
             "generated": 128,
             "chunks": 122,
             "utf8_bytes": 550,
-            "ttft_ms": 91.6,
-            "decode_tps": 20.6,
-            "wall_tps": 20.46,
-            "bytes_per_s": 89.2,
-            "wall_ms": 6255.96,
+            "ttft_ms": 101.65,
+            "decode_tps": 20.32,
+            "wall_tps": 20.15,
+            "bytes_per_s": 88.0,
+            "wall_ms": 6350.86,
             "text_preview": "CPU caches in modern x86 processors are small, fast memory locations that store copies of the data from frequently accessed main memory locations. The purpose o"
           },
           {
@@ -46,79 +46,79 @@
             "generated": 128,
             "chunks": 122,
             "utf8_bytes": 550,
-            "ttft_ms": 96.74,
-            "decode_tps": 20.54,
-            "wall_tps": 20.38,
-            "bytes_per_s": 88.9,
-            "wall_ms": 6280.48,
+            "ttft_ms": 93.03,
+            "decode_tps": 20.45,
+            "wall_tps": 20.31,
+            "bytes_per_s": 88.6,
+            "wall_ms": 6302.79,
             "text_preview": "CPU caches in modern x86 processors are small, fast memory locations that store copies of the data from frequently accessed main memory locations. The purpose o"
           }
         ]
       },
-      "ready_s": 2.039,
+      "ready_s": 1.165,
       "telemetry": {
-        "baseline_vram_mib": 4901,
-        "peak_vram_mib": 4901,
+        "baseline_vram_mib": 1893,
+        "peak_vram_mib": 1893,
         "delta_vram_mib": 0,
-        "peak_rss_mib": 2558.8,
-        "peak_temp_c": 48,
-        "peak_power_w": 59.4,
-        "median_sm_clock_mhz": 195
+        "peak_rss_mib": 2557.3,
+        "peak_temp_c": 42,
+        "peak_power_w": 30.9,
+        "median_sm_clock_mhz": 292
       }
     },
     "llamacpp_cpu24t_phi3-mini-q4km": {
       "summary": {
         "n": 2,
-        "ttft_ms_median": 193.24,
-        "decode_tps_median": 19.77,
-        "wall_tps_median": 19.35,
-        "bytes_per_s_median": 85.8,
+        "ttft_ms_median": 127.03,
+        "decode_tps_median": 19.51,
+        "wall_tps_median": 19.29,
+        "bytes_per_s_median": 83.9,
         "generated_median": 128,
         "samples": [
           {
             "prompt_tokens": 19,
             "generated": 128,
             "chunks": 128,
-            "utf8_bytes": 551,
-            "ttft_ms": 162.48,
-            "decode_tps": 19.92,
-            "wall_tps": 19.58,
-            "bytes_per_s": 86.4,
-            "wall_ms": 6538.9,
-            "text_preview": " CPU caches are a critical component in modern x86 processors, designed to reduce the time it takes to access data from the main memory. They operate on the pri"
+            "utf8_bytes": 546,
+            "ttft_ms": 125.37,
+            "decode_tps": 19.53,
+            "wall_tps": 19.31,
+            "bytes_per_s": 84.0,
+            "wall_ms": 6628.02,
+            "text_preview": " CPU caches in modern x86 processors are small, fast memory locations that store copies of the data from frequently accessed main memory locations. The purpose "
           },
           {
             "prompt_tokens": 19,
             "generated": 128,
             "chunks": 128,
-            "utf8_bytes": 551,
-            "ttft_ms": 224.0,
-            "decode_tps": 19.63,
-            "wall_tps": 19.12,
-            "bytes_per_s": 85.2,
-            "wall_ms": 6694.61,
-            "text_preview": " CPU caches are a critical component in modern x86 processors, designed to reduce the time it takes to access data from the main memory. They operate on the pri"
+            "utf8_bytes": 546,
+            "ttft_ms": 128.69,
+            "decode_tps": 19.49,
+            "wall_tps": 19.26,
+            "bytes_per_s": 83.8,
+            "wall_ms": 6645.59,
+            "text_preview": " CPU caches in modern x86 processors are small, fast memory locations that store copies of the data from frequently accessed main memory locations. The purpose "
           }
         ]
       },
-      "ready_s": 0.754,
+      "ready_s": 1.256,
       "telemetry": {
-        "baseline_vram_mib": 4901,
-        "peak_vram_mib": 5500,
-        "delta_vram_mib": 599,
-        "peak_rss_mib": 3544.2,
-        "peak_temp_c": 43,
-        "peak_power_w": 70.9,
-        "median_sm_clock_mhz": 2475
+        "baseline_vram_mib": 1893,
+        "peak_vram_mib": 1893,
+        "delta_vram_mib": 0,
+        "peak_rss_mib": 4525.5,
+        "peak_temp_c": 42,
+        "peak_power_w": 31.2,
+        "median_sm_clock_mhz": 296
       }
     },
     "palito_cpu24t_olmoe-1b-7b-q4km": {
       "summary": {
         "n": 2,
-        "ttft_ms_median": 180.06,
-        "decode_tps_median": 60.99,
-        "wall_tps_median": 56.58,
-        "bytes_per_s_median": 281.9,
+        "ttft_ms_median": 72.05,
+        "decode_tps_median": 59.09,
+        "wall_tps_median": 57.63,
+        "bytes_per_s_median": 273.1,
         "generated_median": 128,
         "samples": [
           {
@@ -126,11 +126,11 @@
             "generated": 128,
             "chunks": 124,
             "utf8_bytes": 587,
-            "ttft_ms": 177.81,
-            "decode_tps": 62.32,
-            "wall_tps": 57.77,
-            "bytes_per_s": 288.0,
-            "wall_ms": 2215.68,
+            "ttft_ms": 72.07,
+            "decode_tps": 59.32,
+            "wall_tps": 57.84,
+            "bytes_per_s": 274.2,
+            "wall_ms": 2213.05,
             "text_preview": "CPU caches are small, fast memory storage areas built into modern x86 processors to improve the performance of the system. They are designed to store frequently"
           },
           {
@@ -138,70 +138,70 @@
             "generated": 128,
             "chunks": 124,
             "utf8_bytes": 587,
-            "ttft_ms": 182.3,
-            "decode_tps": 59.66,
-            "wall_tps": 55.39,
-            "bytes_per_s": 275.8,
-            "wall_ms": 2311.04,
+            "ttft_ms": 72.03,
+            "decode_tps": 58.87,
+            "wall_tps": 57.42,
+            "bytes_per_s": 272.1,
+            "wall_ms": 2229.23,
             "text_preview": "CPU caches are small, fast memory storage areas built into modern x86 processors to improve the performance of the system. They are designed to store frequently"
           }
         ]
       },
-      "ready_s": 2.443,
+      "ready_s": 1.66,
       "telemetry": {
-        "baseline_vram_mib": 4901,
-        "peak_vram_mib": 4901,
+        "baseline_vram_mib": 1893,
+        "peak_vram_mib": 1893,
         "delta_vram_mib": 0,
-        "peak_rss_mib": 4270.4,
+        "peak_rss_mib": 4282.2,
         "peak_temp_c": 41,
-        "peak_power_w": 60.3,
-        "median_sm_clock_mhz": 195
+        "peak_power_w": 30.9,
+        "median_sm_clock_mhz": 285
       }
     },
     "llamacpp_cpu24t_olmoe-1b-7b-q4km": {
       "summary": {
         "n": 2,
-        "ttft_ms_median": 117.87,
-        "decode_tps_median": 48.22,
-        "wall_tps_median": 46.52,
-        "bytes_per_s_median": 232.1,
+        "ttft_ms_median": 97.95,
+        "decode_tps_median": 48.27,
+        "wall_tps_median": 46.91,
+        "bytes_per_s_median": 228.1,
         "generated_median": 128,
         "samples": [
           {
             "prompt_tokens": 26,
             "generated": 128,
             "chunks": 128,
-            "utf8_bytes": 611,
-            "ttft_ms": 115.03,
-            "decode_tps": 49.26,
-            "wall_tps": 47.52,
-            "bytes_per_s": 237.0,
-            "wall_ms": 2693.4,
+            "utf8_bytes": 600,
+            "ttft_ms": 98.86,
+            "decode_tps": 48.26,
+            "wall_tps": 46.88,
+            "bytes_per_s": 228.0,
+            "wall_ms": 2730.27,
             "text_preview": "CPU caches are small, fast memory storage areas built into modern x86 processors to improve the performance of the system. They are designed to store frequently"
           },
           {
             "prompt_tokens": 26,
             "generated": 128,
             "chunks": 128,
-            "utf8_bytes": 611,
-            "ttft_ms": 120.71,
-            "decode_tps": 47.19,
-            "wall_tps": 45.52,
-            "bytes_per_s": 227.1,
-            "wall_ms": 2811.7,
+            "utf8_bytes": 600,
+            "ttft_ms": 97.05,
+            "decode_tps": 48.29,
+            "wall_tps": 46.94,
+            "bytes_per_s": 228.1,
+            "wall_ms": 2727.11,
             "text_preview": "CPU caches are small, fast memory storage areas built into modern x86 processors to improve the performance of the system. They are designed to store frequently"
           }
         ]
       },
-      "ready_s": 1.758,
+      "ready_s": 1.757,
       "telemetry": {
-        "baseline_vram_mib": 4901,
-        "peak_vram_mib": 5582,
-        "delta_vram_mib": 681,
-        "peak_rss_mib": 4739.0,
-        "peak_temp_c": 40,
-        "peak_power_w": 69.5,
-        "median_sm_clock_mhz": 2475
+        "baseline_vram_mib": 1893,
+        "peak_vram_mib": 1893,
+        "delta_vram_mib": 0,
+        "peak_rss_mib": 7523.7,
+        "peak_temp_c": 41,
+        "peak_power_w": 30.2,
+        "median_sm_clock_mhz": 285
       }
     }
   }

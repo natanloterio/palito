@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate deterministic light/dark SVG charts for Palito vs The Big 5 from raw/*.json."""
 
+import argparse
 import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -9,9 +10,9 @@ from xml.sax.saxutils import escape as xml_escape
 BIG5 = Path(__file__).resolve().parent
 RAW = BIG5 / "raw"
 OUT = BIG5 / "charts"
-OUT.mkdir(parents=True, exist_ok=True)
 
 ORANGE = "#E8762B"
+AMBER = "#D97706"
 BLUE = "#2F81F7"
 GREEN = "#2DA44E"
 PURPLE = "#8250DF"
@@ -143,11 +144,18 @@ def gen_suite2():
     q8 = d.get("qwen3_8b", {})
     l8 = d.get("llama31_8b", {})
 
-    # Qwen3-8B across Palito PLT1, llama.cpp Q6_K, vLLM FP8, SGLang FP8
+    # Qwen3-8B across Palito PLT1, Palito Q6_K, llama.cpp Q6_K, vLLM FP8, SGLang FP8
     q_bars = []
+    best_palito_q8 = None
+    vllm_q8 = None
     if "palito_qwen3_8b_plt1_3bpw" in q8 and "summary" in q8["palito_qwen3_8b_plt1_3bpw"]:
         v = q8["palito_qwen3_8b_plt1_3bpw"]["summary"]["decode_tps_median"]
+        best_palito_q8 = v
         q_bars.append((v, ORANGE, f"Palito PLT1 3.0bpw: {v:.1f}"))
+    if "palito_qwen3_8b_q6k" in q8 and "summary" in q8["palito_qwen3_8b_q6k"]:
+        v = q8["palito_qwen3_8b_q6k"]["summary"]["decode_tps_median"]
+        best_palito_q8 = max(best_palito_q8 or 0.0, v)
+        q_bars.append((v, AMBER, f"Palito Q6_K: {v:.1f}"))
     if "llamacpp_qwen3_8b_q6k" in q8 and "summary" in q8["llamacpp_qwen3_8b_q6k"]:
         v = q8["llamacpp_qwen3_8b_q6k"]["summary"]["decode_tps_median"]
         q_bars.append((v, BLUE, f"llama.cpp Q6_K: {v:.1f}"))
@@ -156,9 +164,15 @@ def gen_suite2():
         q_bars.append((v, GREEN, f"SGLang FP8: {v:.1f}"))
     if "vllm_0.26_qwen3_8b_fp8" in q8 and "summary" in q8["vllm_0.26_qwen3_8b_fp8"]:
         v = q8["vllm_0.26_qwen3_8b_fp8"]["summary"]["decode_tps_median"]
+        vllm_q8 = v
         q_bars.append((v, PURPLE, f"vLLM 0.26 FP8: {v:.1f}"))
     if q_bars:
-        groups.append(("Qwen3-8B (B=1 Pure)", "PLT1 3.0bpw vs Q6_K vs FP8", q_bars, "2.4× vs vLLM"))
+        q_note = (
+            f"{best_palito_q8 / vllm_q8:.1f}× vs vLLM"
+            if best_palito_q8 and vllm_q8
+            else ""
+        )
+        groups.append(("Qwen3-8B (B=1 Pure)", "PLT1 3.0bpw vs Q6_K vs FP8", q_bars, q_note))
 
     # Llama-3.1-8B sub-4-bit
     l_bars = []
@@ -179,7 +193,7 @@ def gen_suite2():
 
     svg = bar_chart(
         "Suite 2: 8B Pure Decode Across Formats & Engines on RTX 5090 (tok/s, higher is better)",
-        [("Palito PLT1", ORANGE), ("llama.cpp", BLUE), ("ExLlamaV3", TEAL), ("SGLang", GREEN), ("vLLM", PURPLE)],
+        [("Palito PLT1", ORANGE), ("Palito GGUF", AMBER), ("llama.cpp", BLUE), ("ExLlamaV3", TEAL), ("SGLang", GREEN), ("vLLM", PURPLE)],
         groups, 450, [0, 100, 200, 300, 400, 450],
     )
     (OUT / "suite2-pareto-8b.svg").write_text(svg)
@@ -219,6 +233,7 @@ def gen_suite4():
         return
     d = json.loads(p.read_text())["models"]
     groups = []
+    has_rival_spec = False
     for key, label in [
         ("qwen3-30b-a3b-plt1", "Qwen3-30B-A3B MoE"),
         ("llama-3.1-8b-plt1", "Llama-3.1-8B Dense"),
@@ -226,18 +241,44 @@ def gen_suite4():
     ]:
         if key not in d:
             continue
-        pure = d[key]["modes"]["pure_decode_no_eagle3"]["mean_decode_tps"]
-        spec = d[key]["modes"]["speculative_eagle3_suffix"]["mean_decode_tps"]
-        sp = d[key]["speculative_speedup"]
-        groups.append((
-            label, "6-category Spec-Bench mean",
-            [(spec, ORANGE, f"{spec:.1f} tok/s (EAGLE-3 + Suffix)"), (pure, GRAY, f"{pure:.1f} tok/s (Pure B=1)")],
-            f"{sp:.2f}×",
-        ))
+        modes = d[key].get("modes", {})
+        if "pure_decode_no_eagle3" not in modes or "speculative_eagle3_suffix" not in modes:
+            continue
+        pure = modes["pure_decode_no_eagle3"]["mean_decode_tps"]
+        spec = modes["speculative_eagle3_suffix"]["mean_decode_tps"]
+        bars = [(spec, ORANGE, f"{spec:.1f} tok/s (EAGLE-3 + Suffix)")]
+        rival_candidates = [
+            (rk, rl)
+            for rk, rl in (
+                ("llamacpp_speculative_draft", "llama.cpp Draft"),
+                ("llamacpp_speculative_ngram", "llama.cpp N-gram"),
+            )
+            if rk in modes and "mean_decode_tps" in modes[rk]
+        ]
+        if rival_candidates:
+            has_rival_spec = True
+            best_rk, best_rl = max(rival_candidates, key=lambda x: modes[x[0]]["mean_decode_tps"])
+            rv = modes[best_rk]["mean_decode_tps"]
+            bars.append((rv, BLUE, f"{rv:.1f} tok/s ({best_rl})"))
+            note = f"{spec / max(rv, 1e-6):.2f}× vs rival"
+        else:
+            sp = d[key].get("speculative_speedup", spec / max(pure, 1e-6))
+            note = f"{sp:.2f}×"
+        bars.append((pure, GRAY, f"{pure:.1f} tok/s (Pure B=1)"))
+        groups.append((label, "6-category Spec-Bench mean", bars, note))
+    if not groups:
+        return
+    legend = [("Palito Speculative (EAGLE-3 + Suffix)", ORANGE)]
+    if has_rival_spec:
+        legend.append(("llama.cpp Speculative (Draft / N-gram)", BLUE))
+    legend.append(("Palito Pure Decode (PALITO_NO_EAGLE3=1)", GRAY))
+    vmax_raw = max(b[0] for _, _, bs, _ in groups for b in bs) * 1.18
+    vmax = max(1100, int((vmax_raw // 250 + 1) * 250))
+    ticks = [0, vmax // 4, vmax // 2, (3 * vmax) // 4, vmax]
     svg = bar_chart(
-        "Suite 4 (Separated Track): Lossless EAGLE-3 + SuffixDecoding vs Pure Decode (tok/s)",
-        [("Palito Speculative (EAGLE-3 + Suffix)", ORANGE), ("Palito Pure Decode (PALITO_NO_EAGLE3=1)", GRAY)],
-        groups, 1100, [0, 250, 500, 750, 1000],
+        "Suite 4 (Separated Track): Lossless Speculative Decoding vs Competitor Speculative & Pure (tok/s)",
+        legend,
+        groups, vmax, ticks,
     )
     (OUT / "suite4-speculative.svg").write_text(svg)
 
@@ -248,10 +289,12 @@ def gen_suite5():
         return
     d = json.loads(p.read_text()).get("concurrency", {})
     groups = []
+    has_palito_q6k = "palito_qwen3_8b_q6k_pc_on" in d and "results" in d["palito_qwen3_8b_q6k_pc_on"]
     for c in ("1", "2", "4", "8", "16"):
         bars = []
         for k, col, nm in [
             ("palito_qwen3_8b_plt1_pc_on", ORANGE, "Palito PLT1"),
+            ("palito_qwen3_8b_q6k_pc_on", AMBER, "Palito Q6_K"),
             ("sglang_qwen3_8b_fp8_pc_on", GREEN, "SGLang FP8"),
             ("vllm_0.26_qwen3_8b_fp8_pc_on", PURPLE, "vLLM FP8"),
             ("llamacpp_qwen3_8b_q6k_pc_on", BLUE, "llama.cpp Q6_K"),
@@ -265,20 +308,40 @@ def gen_suite5():
         vmax = max(b[0] for _, _, bs, _ in groups for b in bs) * 1.15
         vmax = max(500, int((vmax // 500 + 1) * 500))
         ticks = [0, vmax // 4, vmax // 2, (3 * vmax) // 4, vmax]
+        legend = [("Palito PLT1", ORANGE)]
+        if has_palito_q6k:
+            legend.append(("Palito Q6_K", AMBER))
+        legend.extend([
+            ("SGLang FP8", GREEN),
+            ("vLLM 0.26 FP8", PURPLE),
+            ("llama.cpp Q6_K", BLUE),
+        ])
         svg = bar_chart(
             "Suite 5: Multi-Client Concurrency Scaling (Qwen3-8B, Aggregate tok/s, Prefix Cache ON)",
-            [("Palito 0.20.0 PLT1", ORANGE), ("SGLang FP8", GREEN), ("vLLM 0.26 FP8", PURPLE), ("llama.cpp Q6_K", BLUE)],
+            legend,
             groups, vmax, ticks,
         )
         (OUT / "suite5-concurrency.svg").write_text(svg)
 
 
 def main():
-    gen_suite1()
-    gen_suite2()
-    gen_suite3()
-    gen_suite4()
-    gen_suite5()
+    global OUT
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out-dir", type=Path, default=OUT, help="Output SVG directory")
+    parser.add_argument("--only", nargs="*", help="Filter suite names (e.g. suite1 suite4 suite5)")
+    args = parser.parse_args()
+    OUT = args.out_dir
+    OUT.mkdir(parents=True, exist_ok=True)
+    suites = [
+        ("suite1", gen_suite1),
+        ("suite2", gen_suite2),
+        ("suite3", gen_suite3),
+        ("suite4", gen_suite4),
+        ("suite5", gen_suite5),
+    ]
+    for name, fn in suites:
+        if not args.only or any(flt == name or flt in name for flt in args.only):
+            fn()
     print("Generated charts in", OUT)
 
 

@@ -157,6 +157,178 @@ impl CudaBackend {
             .map_err(failure)?;
         self.stream.synchronize().map_err(failure)
     }
+
+    /// Resets `slot` for a prompt and restores its longest available cached prefix
+    /// (adopting from any other slot asynchronously on `self.stream` without CPU syncs
+    /// or single-token decode graph captures).
+    fn restore_slot_prompt_inner(&mut self, slot: usize, prompt: &[i32]) -> Result<usize> {
+        if slot >= self.parked.len() {
+            return Err(invalid("slot out of range"));
+        }
+        self.clear_slot_live_prompt(slot);
+        if !self.k_bounds.is_empty() || self.eagle3.is_some() {
+            self.activate(slot)?;
+            crate::backend::Backend::reset(self)?;
+            return crate::backend::Backend::restore_prefix(self, prompt);
+        }
+        let exact = self.exact_slot_prefix();
+        if slot == self.active_slot {
+            self.stream
+                .memset_zeros(&mut self.work.status)
+                .map_err(failure)?;
+            self.state = State::default();
+            self.diagnostic = None;
+            if let Some(decode) = &mut self.decode {
+                decode.sampled = None;
+            }
+            self.quest_built_pages = 0;
+            self.prompt_history.clear();
+            self.eagle3_pending_start = 0;
+            self.prompt_open = true;
+            if self.prefix.is_none() {
+                return Ok(0);
+            }
+            self.adopt_shared_prefix(prompt)?;
+            let restored = self
+                .prefix
+                .as_mut()
+                .expect("checked above")
+                .restore(prompt, exact);
+            self.state.position = restored;
+            return Ok(restored);
+        }
+
+        let has_prefix = {
+            let parked = self.parked[slot]
+                .as_mut()
+                .ok_or_else(|| failure("slot state missing"))?;
+            parked.state = State::default();
+            if let Some(decode) = &mut parked.decode {
+                decode.sampled = None;
+            }
+            parked.quest_built_pages = 0;
+            parked.prompt_open = true;
+            parked.prefix.is_some()
+        };
+        if !has_prefix {
+            return Ok(0);
+        }
+        let own = self.parked[slot]
+            .as_ref()
+            .and_then(|p| p.prefix.as_ref())
+            .map_or(0, |p| p.restorable(prompt, exact));
+        let mut best: Option<(usize, usize)> = self
+            .prefix
+            .as_ref()
+            .map(|p| (p.restorable(prompt, exact), self.active_slot));
+        for (other, parked) in self.parked.iter().enumerate() {
+            if other == slot {
+                continue;
+            }
+            if let Some(cache) = parked.as_ref().and_then(|p| p.prefix.as_ref()) {
+                let rows = cache.restorable(prompt, exact);
+                if best.is_none_or(|(b_rows, _)| rows > b_rows) {
+                    best = Some((rows, other));
+                }
+            }
+        }
+        if let Some((rows, src_slot)) = best.filter(|&(rows, _)| rows > own) {
+            let row_width = self.weights.spec.kv_heads * self.weights.spec.dim;
+            if src_slot == self.active_slot {
+                let dest = self.parked[slot]
+                    .as_mut()
+                    .ok_or_else(|| failure("slot state missing"))?;
+                for layer in 0..self.keys.len() {
+                    dest.keys[layer].copy_prefix_from(
+                        &self.stream,
+                        &self.keys[layer],
+                        rows,
+                        row_width,
+                    )?;
+                    dest.values[layer].copy_prefix_from(
+                        &self.stream,
+                        &self.values[layer],
+                        rows,
+                        row_width,
+                    )?;
+                }
+                dest.prefix.clone_from(&self.prefix);
+            } else if src_slot < slot {
+                let (left, right) = self.parked.split_at_mut(slot);
+                let src = left[src_slot]
+                    .as_ref()
+                    .ok_or_else(|| failure("slot state missing"))?;
+                let dest = right[0]
+                    .as_mut()
+                    .ok_or_else(|| failure("slot state missing"))?;
+                for layer in 0..src.keys.len() {
+                    dest.keys[layer].copy_prefix_from(
+                        &self.stream,
+                        &src.keys[layer],
+                        rows,
+                        row_width,
+                    )?;
+                    dest.values[layer].copy_prefix_from(
+                        &self.stream,
+                        &src.values[layer],
+                        rows,
+                        row_width,
+                    )?;
+                }
+                dest.prefix.clone_from(&src.prefix);
+            } else {
+                let (left, right) = self.parked.split_at_mut(src_slot);
+                let dest = left[slot]
+                    .as_mut()
+                    .ok_or_else(|| failure("slot state missing"))?;
+                let src = right[0]
+                    .as_ref()
+                    .ok_or_else(|| failure("slot state missing"))?;
+                for layer in 0..src.keys.len() {
+                    dest.keys[layer].copy_prefix_from(
+                        &self.stream,
+                        &src.keys[layer],
+                        rows,
+                        row_width,
+                    )?;
+                    dest.values[layer].copy_prefix_from(
+                        &self.stream,
+                        &src.values[layer],
+                        rows,
+                        row_width,
+                    )?;
+                }
+                dest.prefix.clone_from(&src.prefix);
+            }
+        }
+        let parked = self.parked[slot]
+            .as_mut()
+            .ok_or_else(|| failure("slot state missing"))?;
+        let restored = parked
+            .prefix
+            .as_mut()
+            .expect("checked above")
+            .restore(prompt, exact);
+        parked.state.position = restored;
+        Ok(restored)
+    }
+
+    fn finish_slot_prompt_inner(&mut self, slot: usize, prompt: &[i32]) -> Result<()> {
+        if slot >= self.parked.len() {
+            return Err(invalid("slot out of range"));
+        }
+        if slot == self.active_slot {
+            return crate::backend::Backend::store_prefix(self, prompt);
+        }
+        let parked = self.parked[slot]
+            .as_mut()
+            .ok_or_else(|| failure("slot state missing"))?;
+        parked.prompt_open = false;
+        if let Some(prefix) = &mut parked.prefix {
+            prefix.store(prompt);
+        }
+        Ok(())
+    }
 }
 
 impl SlotBackend for CudaBackend {
@@ -165,6 +337,16 @@ impl SlotBackend for CudaBackend {
     }
 
     fn select_slot(&mut self, slot: usize) -> Result<()> {
+        if self.slot_prefill_capacity() >= 2048
+            && self.weights.spec.info.context_tokens >= 2048
+            && (self.weights.spec.info.batch_tokens as usize) < 2048
+        {
+            self.ensure_slot_prefill_workspace(4096)?;
+        }
+        if self.slot_batch_capacity() >= 2 && self.weights.spec.info.context_tokens >= 2048 {
+            self.ensure_slot_batch_init()?;
+            self.ensure_slot_batch_outputs()?;
+        }
         self.activate(slot)?;
         // Slot 0's graph is captured at open, the others on first use.
         if self.decode.as_ref().is_some_and(|d| !d.has_graph()) {
@@ -182,11 +364,12 @@ impl SlotBackend for CudaBackend {
                 .and_then(Option::as_ref)
                 .and_then(|parked| parked.prefix.as_ref())
         };
-        let exact = self.prompt_chunk_invariant();
+        let exact = self.exact_slot_prefix();
         cache.map_or(0, |cache| cache.restorable(prompt, exact))
     }
 
     fn abandon_slot(&mut self, slot: usize) -> Result<()> {
+        self.clear_slot_live_prompt(slot);
         self.activate(slot)?;
         crate::backend::Backend::reset(self)?;
         if let Some(prefix) = &mut self.prefix {
@@ -213,5 +396,28 @@ impl SlotBackend for CudaBackend {
 
     fn prefill_batch(&mut self, rows: &[crate::slots::PromptRow]) -> Result<Vec<i32>> {
         self.prefill_slots(rows)
+    }
+
+    fn restore_slot_prompt(&mut self, slot: usize, prompt: &[i32]) -> Result<usize> {
+        self.restore_slot_prompt_inner(slot, prompt)
+    }
+
+    fn finish_slot_prompt(&mut self, slot: usize, prompt: &[i32]) -> Result<()> {
+        self.finish_slot_prompt_inner(slot, prompt)
+    }
+
+    fn prompt_chunk_invariant_slots(&self) -> bool {
+        self.exact_slot_prefix()
+    }
+
+    fn supports_prompt_chunks(&self) -> bool {
+        self.slot_prefill_capacity() > 0
+    }
+
+    fn prefill_chunks(
+        &mut self,
+        chunks: &[crate::slots::PromptChunk],
+    ) -> Result<Vec<Option<i32>>> {
+        self.prefill_slot_chunks(chunks)
     }
 }

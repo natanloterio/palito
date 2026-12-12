@@ -36,7 +36,12 @@ __device__ __forceinline__ void gf16_ldmatrix(unsigned int (&r)[4], const unsign
         : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(gf16_shared(p)));
 }
 
-template<bool IsBf16>
+// x minus its BF16 rounding: the low part of a two-term BF16 split of x.
+__device__ __forceinline__ float gbf16_residual(float v) {
+    return v - __uint_as_float(gbf16_pair(v, 0.0f) << 16);
+}
+
+template<bool IsBf16, bool Lo = false>
 __device__ __forceinline__ void gemm_f16_bf16_impl(
     const u8 *w, const float *x, float *y, int width, int rows, int tokens,
     unsigned short (&a_tile)[2][GF16_BM][GF16_STRIDE],
@@ -74,7 +79,11 @@ __device__ __forceinline__ void gemm_f16_bf16_impl(
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             int item = tid + j * 256, token = item / 8, column = (item % 8) * 4;
-            if constexpr (IsBf16) {
+            if constexpr (Lo) {
+                *(uint2 *)&b_tile[buffer][token][column] = make_uint2(
+                    gbf16_pair(gbf16_residual(staged[j].x), gbf16_residual(staged[j].y)),
+                    gbf16_pair(gbf16_residual(staged[j].z), gbf16_residual(staged[j].w)));
+            } else if constexpr (IsBf16) {
                 *(uint2 *)&b_tile[buffer][token][column] = make_uint2(
                     gbf16_pair(staged[j].x, staged[j].y), gbf16_pair(staged[j].z, staged[j].w));
             } else {
@@ -145,7 +154,10 @@ __device__ __forceinline__ void gemm_f16_bf16_impl(
             for (int i = 0; i < 4; i++) {
                 int row = row0 + warp_row + m * 16 + group + (i / 2) * 8;
                 int token = token0 + warp_token + n * 8 + thread * 2 + i % 2;
-                if (row < rows && token < tokens) y[(u64)token * rows + row] = acc[m][n][i];
+                if (row < rows && token < tokens) {
+                    if constexpr (Lo) y[(u64)token * rows + row] += acc[m][n][i];
+                    else y[(u64)token * rows + row] = acc[m][n][i];
+                }
             }
         }
     }
@@ -162,6 +174,635 @@ gemm_f16(const u8 *w, int kind, const float *x, float *y, int width, int rows, i
     } else {
         gemm_f16_bf16_impl<false>(w, x, y, width, rows, tokens, a_tile, b_tile);
     }
+#endif
+}
+
+// Second term of a two-term BF16 split for BF16 weights: y += W . (x - bf16(x)).
+// Run after gemm_f16 (kind 30) on the same grid; together they keep ~16 mantissa bits
+// of the F32 activations instead of BF16's 8.
+extern "C" __global__ void __launch_bounds__(256)
+gemm_bf16_lo(const u8 *w, int kind, const float *x, float *y, int width, int rows, int tokens) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) unsigned short a_tile[2][GF16_BM][GF16_STRIDE];
+    __shared__ __align__(16) unsigned short b_tile[2][GF16_BN][GF16_STRIDE];
+    gemm_f16_bf16_impl<true, true>(w, x, y, width, rows, tokens, a_tile, b_tile);
+#endif
+}
+
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ float gf16_block_max256(float val, float (&sh)[8]) {
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        val = fmaxf(val, __shfl_xor_sync(0xffffffffu, val, off));
+    if (lane == 0) sh[warp] = val;
+    __syncthreads();
+    float mx = (lane < 8) ? sh[lane] : 0.0f;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1)
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+    return __shfl_sync(0xffffffffu, mx, 0);
+}
+#endif
+
+// Per-token dynamically scaled F32 -> FP16 row quantizer (full FP32 dynamic range, 11-bit mantissa).
+// Grid: (tokens, 1, 1), Block: 256. Requires width % 8 == 0.
+extern "C" __global__ void __launch_bounds__(256)
+quantize_row_f16(const float *x, unsigned short *x_f16, float *x_scales, int width) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ float sh_max[8];
+    const int tid = threadIdx.x, tok = blockIdx.x, n4 = width >> 2;
+    const float4 *xr = reinterpret_cast<const float4 *>(x + (u64)tok * width);
+    uint2 *yr = reinterpret_cast<uint2 *>(x_f16 + (u64)tok * width);
+    float mx = 0.0f;
+    for (int i = tid; i < n4; i += 256) {
+        float4 v = xr[i];
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    mx = gf16_block_max256(mx, sh_max);
+    float scale = mx > 0.0f ? (mx * (1.0f / 256.0f)) : 0.0f;
+    float inv = mx > 0.0f ? (256.0f / mx) : 0.0f;
+    if (tid == 0) x_scales[tok] = scale;
+    for (int i = tid; i < n4; i += 256) {
+        float4 v = xr[i];
+        yr[i] = make_uint2(gf16_pair(v.x * inv, v.y * inv), gf16_pair(v.z * inv, v.w * inv));
+    }
+#endif
+}
+
+// Fused SwiGLU + per-token scaled FP16 quantizer (zero spills, L1-cached 2-pass).
+// Grid: (tokens, 1, 1), Block: 256. Requires width % 4 == 0.
+extern "C" __global__ void __launch_bounds__(256)
+swiglu_row_f16(const float *gate, const float *up, unsigned short *x_f16, float *x_scales, int width) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ float sh_max[8];
+    const int tid = threadIdx.x, tok = blockIdx.x, n4 = width >> 2;
+    const float4 *gr = reinterpret_cast<const float4 *>(gate + (u64)tok * width);
+    const float4 *ur = reinterpret_cast<const float4 *>(up + (u64)tok * width);
+    uint2 *yr = reinterpret_cast<uint2 *>(x_f16 + (u64)tok * width);
+    auto act = [](float g, float u) { return (g / (1.0f + expf(-g))) * u; };
+    float mx = 0.0f;
+    for (int i = tid; i < n4; i += 256) {
+        float4 gv = gr[i], uv = ur[i];
+        float4 v = make_float4(act(gv.x, uv.x), act(gv.y, uv.y), act(gv.z, uv.z), act(gv.w, uv.w));
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    mx = gf16_block_max256(mx, sh_max);
+    float scale = mx > 0.0f ? (mx * (1.0f / 256.0f)) : 0.0f;
+    float inv = mx > 0.0f ? (256.0f / mx) : 0.0f;
+    if (tid == 0) x_scales[tok] = scale;
+    for (int i = tid; i < n4; i += 256) {
+        float4 gv = gr[i], uv = ur[i];
+        float4 v = make_float4(act(gv.x, uv.x), act(gv.y, uv.y), act(gv.z, uv.z), act(gv.w, uv.w));
+        yr[i] = make_uint2(gf16_pair(v.x * inv, v.y * inv), gf16_pair(v.z * inv, v.w * inv));
+    }
+#endif
+}
+
+// Fused Gemma 4 GeGLU + per-token scaled FP16 quantizer (zero spills, L1-cached 2-pass).
+// Grid: (tokens, 1, 1), Block: 256. Requires width % 4 == 0.
+extern "C" __global__ void __launch_bounds__(256)
+geglu_row_f16(const float *gate, const float *up, unsigned short *x_f16, float *x_scales, int width) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ float sh_max[8];
+    const int tid = threadIdx.x, tok = blockIdx.x, n4 = width >> 2;
+    const float4 *gr = reinterpret_cast<const float4 *>(gate + (u64)tok * width);
+    const float4 *ur = reinterpret_cast<const float4 *>(up + (u64)tok * width);
+    uint2 *yr = reinterpret_cast<uint2 *>(x_f16 + (u64)tok * width);
+    auto act = [](float g, float u) {
+        return 0.5f * g * (1.0f + tanhf(0.7978845608028654f * g * (1.0f + 0.044715f * g * g))) * u;
+    };
+    float mx = 0.0f;
+    for (int i = tid; i < n4; i += 256) {
+        float4 gv = gr[i], uv = ur[i];
+        float4 v = make_float4(act(gv.x, uv.x), act(gv.y, uv.y), act(gv.z, uv.z), act(gv.w, uv.w));
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    mx = gf16_block_max256(mx, sh_max);
+    float scale = mx > 0.0f ? (mx * (1.0f / 256.0f)) : 0.0f;
+    float inv = mx > 0.0f ? (256.0f / mx) : 0.0f;
+    if (tid == 0) x_scales[tok] = scale;
+    for (int i = tid; i < n4; i += 256) {
+        float4 gv = gr[i], uv = ur[i];
+        float4 v = make_float4(act(gv.x, uv.x), act(gv.y, uv.y), act(gv.z, uv.z), act(gv.w, uv.w));
+        yr[i] = make_uint2(gf16_pair(v.x * inv, v.y * inv), gf16_pair(v.z * inv, v.w * inv));
+    }
+#endif
+}
+
+// Fused sigmoid/SiLU gate + per-token scaled FP16 quantizer. Grid: (tokens, 1, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256)
+sigmoid_gate_row_f16(const float *src, const float *gate, unsigned short *x_f16, float *x_scales,
+                     int width, int silu) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ float sh_max[8];
+    const int tid = threadIdx.x, tok = blockIdx.x, n4 = width >> 2;
+    const float4 *sr = reinterpret_cast<const float4 *>(src + (u64)tok * width);
+    const float4 *gr = reinterpret_cast<const float4 *>(gate + (u64)tok * width);
+    uint2 *yr = reinterpret_cast<uint2 *>(x_f16 + (u64)tok * width);
+    auto act = [&](float s, float g) { return s * ((silu ? g : 1.0f) / (1.0f + expf(-g))); };
+    float mx = 0.0f;
+    for (int i = tid; i < n4; i += 256) {
+        float4 sv = sr[i], gv = gr[i];
+        float4 v = make_float4(act(sv.x, gv.x), act(sv.y, gv.y), act(sv.z, gv.z), act(sv.w, gv.w));
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    mx = gf16_block_max256(mx, sh_max);
+    float scale = mx > 0.0f ? (mx * (1.0f / 256.0f)) : 0.0f;
+    float inv = mx > 0.0f ? (256.0f / mx) : 0.0f;
+    if (tid == 0) x_scales[tok] = scale;
+    for (int i = tid; i < n4; i += 256) {
+        float4 sv = sr[i], gv = gr[i];
+        float4 v = make_float4(act(sv.x, gv.x), act(sv.y, gv.y), act(sv.z, gv.z), act(sv.w, gv.w));
+        yr[i] = make_uint2(gf16_pair(v.x * inv, v.y * inv), gf16_pair(v.z * inv, v.w * inv));
+    }
+#endif
+}
+
+// High-occupancy (2-3 blocks/SM, 0 spills) on-the-fly dequantizing Q4_K / Q6_K -> FP16 Tensor-Core GEMM.
+// Unpacks 16 weights/thread into shared memory once across BN=64/128 tokens while streaming pre-converted
+// FP16 activations via cp.async, accumulating straight in FP32 MMA registers across all K.
+#if __CUDA_ARCH__ >= 800
+template<int Kind, int BN>
+__device__ __forceinline__ void gemm_packed_f16_scaled_impl(
+    const u8 *w, const unsigned short *x_f16, const float *x_scales, float *y,
+    int width, int rows, int tokens,
+    unsigned short (&a_tile)[2][GF16_BM][GF16_STRIDE],
+    unsigned short (&b_tile)[2][BN][GF16_STRIDE]) {
+    constexpr int WT = BN / 32;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int group = lane >> 2, thread = lane & 3;
+    const int m_tiles = (int)gridDim.x, n_tiles = (int)gridDim.y;
+    const int bid = (int)blockIdx.y * m_tiles + (int)blockIdx.x;
+    const int group_blocks = 8 * n_tiles;
+    const int group_id = bid / group_blocks;
+    const int first_m = group_id * 8;
+    const int gs = min(m_tiles - first_m, 8);
+    const int rem = bid - group_id * group_blocks;
+    const int row0 = (first_m + (rem % gs)) * GF16_BM;
+    const int token0 = (rem / gs) * BN;
+    const int warp_row = (warp & 1) * 64, warp_token = (warp >> 1) * (BN / 4);
+    const int w_row = tid >> 1, w_half = tid & 1;
+    const bool row_ok = row0 + w_row < rows;
+
+    auto load_b = [&](int k, int buf) {
+        constexpr int ITERS = (BN * 4) / 256;
+        #pragma unroll
+        for (int j = 0; j < ITERS; j++) {
+            int chunk = tid + j * 256, tok = chunk >> 2, col = (chunk & 3) * 8;
+            bool ok = token0 + tok < tokens;
+            const unsigned short *src = x_f16 + (u64)(ok ? (token0 + tok) : 0) * width + k + col;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                :: "r"(gf16_shared(&b_tile[buf][tok][col])), "l"(src), "r"(ok ? 16 : 0) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    uint4 wq, wh;
+    float w_scale = 0.0f, w_nmin = 0.0f;
+    auto fetch_all = [&](int k) {
+        wq = make_uint4(0u, 0u, 0u, 0u);
+        wh = make_uint4(0u, 0u, 0u, 0u);
+        w_scale = 0.0f;
+        w_nmin = 0.0f;
+        if (!row_ok) return;
+        if constexpr (Kind == 12) {
+            const u8 *p = w + (((u64)(row0 + w_row) * width + k) >> 8) * 144;
+            int gi = (k & 255) >> 5;
+            uint4 hdr = *(const uint4 *)p;
+            wq = *(const uint4 *)(p + 16 + (gi >> 1) * 32 + w_half * 16);
+            int sh8 = 8 * (gi & 3);
+            int b_lo = (int)((hdr.y >> sh8) & 255u);
+            int b_mi = (int)((hdr.z >> sh8) & 255u);
+            int b_hi = (int)((hdr.w >> sh8) & 255u);
+            int sc = gi < 4 ? (b_lo & 63) : ((b_hi & 15) | ((b_lo >> 6) << 4));
+            int mn = gi < 4 ? (b_mi & 63) : ((b_hi >> 4) | ((b_mi >> 6) << 4));
+            w_scale = half_value_bits(hdr.x & 0xffffu) * (float)sc;
+            w_nmin = -half_value_bits(hdr.x >> 16) * (float)mn;
+        } else {
+            const u8 *p = w + (((u64)(row0 + w_row) * width + k) >> 8) * 210;
+            int i = (k & 255) + w_half * 16;
+            int ph = i >> 7, pq = (i & 127) >> 5, col0 = i & 31;
+            const unsigned short *lo = (const unsigned short *)(p + ph * 64 + (pq & 1) * 32 + col0);
+            const unsigned short *hi = (const unsigned short *)(p + 128 + ph * 32 + col0);
+            wq = make_uint4(
+                (unsigned int)lo[0] | ((unsigned int)lo[1] << 16),
+                (unsigned int)lo[2] | ((unsigned int)lo[3] << 16),
+                (unsigned int)lo[4] | ((unsigned int)lo[5] << 16),
+                (unsigned int)lo[6] | ((unsigned int)lo[7] << 16));
+            wh = make_uint4(
+                (unsigned int)hi[0] | ((unsigned int)hi[1] << 16),
+                (unsigned int)hi[2] | ((unsigned int)hi[3] << 16),
+                (unsigned int)hi[4] | ((unsigned int)hi[5] << 16),
+                (unsigned int)hi[6] | ((unsigned int)hi[7] << 16));
+            w_scale = half_value_bits(*(const unsigned short *)(p + 208))
+                * (float)(signed char)p[192 + (i >> 4)];
+        }
+    };
+
+    auto store_w = [&](int k, int buf) {
+        unsigned int words[4] = {wq.x, wq.y, wq.z, wq.w};
+        unsigned int hwords[4] = {wh.x, wh.y, wh.z, wh.w};
+        unsigned int out_p[8];
+        if constexpr (Kind == 12) {
+            int shift = ((k >> 5) & 1) * 4;
+            #pragma unroll
+            for (int u = 0; u < 4; u++) {
+                unsigned int v = words[u] >> shift;
+                float f0 = fmaf(w_scale, (float)(v & 15u), w_nmin);
+                float f1 = fmaf(w_scale, (float)((v >> 8) & 15u), w_nmin);
+                float f2 = fmaf(w_scale, (float)((v >> 16) & 15u), w_nmin);
+                float f3 = fmaf(w_scale, (float)((v >> 24) & 15u), w_nmin);
+                out_p[2 * u] = gf16_pair(f0, f1);
+                out_p[2 * u + 1] = gf16_pair(f2, f3);
+            }
+        } else {
+            int pq = ((k & 127) >> 5);
+            int lsh = 4 * (pq >> 1), hsh = 2 * pq;
+            float bias = -32.0f * w_scale;
+            #pragma unroll
+            for (int u = 0; u < 4; u++) {
+                unsigned int lo = (words[u] >> lsh) & 0x0f0f0f0fu;
+                unsigned int hi = ((hwords[u] >> hsh) & 0x03030303u) << 4;
+                unsigned int v = lo | hi;
+                float f0 = fmaf(w_scale, (float)(v & 63u), bias);
+                float f1 = fmaf(w_scale, (float)((v >> 8) & 63u), bias);
+                float f2 = fmaf(w_scale, (float)((v >> 16) & 63u), bias);
+                float f3 = fmaf(w_scale, (float)((v >> 24) & 63u), bias);
+                out_p[2 * u] = gf16_pair(f0, f1);
+                out_p[2 * u + 1] = gf16_pair(f2, f3);
+            }
+        }
+        uint4 *dst = reinterpret_cast<uint4 *>(&a_tile[buf][w_row][w_half * 16]);
+        dst[0] = make_uint4(out_p[0], out_p[1], out_p[2], out_p[3]);
+        dst[1] = make_uint4(out_p[4], out_p[5], out_p[6], out_p[7]);
+    };
+
+    float acc[4][WT][4];
+    #pragma unroll
+    for (int m = 0; m < 4; m++)
+        #pragma unroll
+        for (int n = 0; n < WT; n++)
+            #pragma unroll
+            for (int i = 0; i < 4; i++) acc[m][n][i] = 0.0f;
+
+    load_b(0, 0);
+    fetch_all(0);
+    store_w(0, 0);
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+
+    for (int k = 0; k < width; k += GF16_BK) {
+        int cur = (k >> 5) & 1;
+        bool more = k + GF16_BK < width;
+        if (more) {
+            load_b(k + GF16_BK, cur ^ 1);
+            fetch_all(k + GF16_BK);
+        }
+        #pragma unroll
+        for (int kk = 0; kk < GF16_BK; kk += 16) {
+            unsigned int a[4][4], b[WT / 2][4];
+            #pragma unroll
+            for (int m = 0; m < 4; m++)
+                gf16_ldmatrix(a[m], &a_tile[cur][warp_row + m * 16 + (lane & 15)][kk + (lane >> 4) * 8]);
+            #pragma unroll
+            for (int p = 0; p < WT / 2; p++)
+                gf16_ldmatrix(b[p], &b_tile[cur][warp_token + p * 16 + (lane >> 4) * 8 + (lane & 7)][kk + ((lane >> 3) & 1) * 8]);
+            #pragma unroll
+            for (int m = 0; m < 4; m++)
+                #pragma unroll
+                for (int n = 0; n < WT; n++)
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
+                        : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]),
+                          "r"(b[n / 2][(n % 2) * 2]), "r"(b[n / 2][(n % 2) * 2 + 1]));
+        }
+        if (more) store_w(k + GF16_BK, cur ^ 1);
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int n = 0; n < WT; n++) {
+        int t0 = token0 + warp_token + n * 8 + thread * 2;
+        float s0 = t0 < tokens ? x_scales[t0] : 0.0f;
+        float s1 = t0 + 1 < tokens ? x_scales[t0 + 1] : 0.0f;
+        #pragma unroll
+        for (int m = 0; m < 4; m++) {
+            int r0 = row0 + warp_row + m * 16 + group;
+            if (r0 < rows) {
+                if (t0 < tokens) y[(u64)t0 * rows + r0] = acc[m][n][0] * s0;
+                if (t0 + 1 < tokens) y[(u64)(t0 + 1) * rows + r0] = acc[m][n][1] * s1;
+            }
+            if (r0 + 8 < rows) {
+                if (t0 < tokens) y[(u64)t0 * rows + r0 + 8] = acc[m][n][2] * s0;
+                if (t0 + 1 < tokens) y[(u64)(t0 + 1) * rows + r0 + 8] = acc[m][n][3] * s1;
+            }
+        }
+    }
+}
+#endif
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+gemm_q4k_f16_bn128(const u8 *w, const unsigned short *x_f16, const float *x_scales, float *y,
+                   int width, int rows, int tokens) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) unsigned short a_tile[2][GF16_BM][GF16_STRIDE];
+    __shared__ __align__(16) unsigned short b_tile[2][128][GF16_STRIDE];
+    gemm_packed_f16_scaled_impl<12, 128>(w, x_f16, x_scales, y, width, rows, tokens, a_tile, b_tile);
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+gemm_q6k_f16_bn128(const u8 *w, const unsigned short *x_f16, const float *x_scales, float *y,
+                   int width, int rows, int tokens) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) unsigned short a_tile[2][GF16_BM][GF16_STRIDE];
+    __shared__ __align__(16) unsigned short b_tile[2][128][GF16_STRIDE];
+    gemm_packed_f16_scaled_impl<14, 128>(w, x_f16, x_scales, y, width, rows, tokens, a_tile, b_tile);
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+gemm_q4k_f16_bn64(const u8 *w, const unsigned short *x_f16, const float *x_scales, float *y,
+                  int width, int rows, int tokens) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) unsigned short a_tile[2][GF16_BM][GF16_STRIDE];
+    __shared__ __align__(16) unsigned short b_tile[2][64][GF16_STRIDE];
+    gemm_packed_f16_scaled_impl<12, 64>(w, x_f16, x_scales, y, width, rows, tokens, a_tile, b_tile);
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3)
+gemm_q6k_f16_bn64(const u8 *w, const unsigned short *x_f16, const float *x_scales, float *y,
+                  int width, int rows, int tokens) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) unsigned short a_tile[2][GF16_BM][GF16_STRIDE];
+    __shared__ __align__(16) unsigned short b_tile[2][64][GF16_STRIDE];
+    gemm_packed_f16_scaled_impl<14, 64>(w, x_f16, x_scales, y, width, rows, tokens, a_tile, b_tile);
+#endif
+}
+
+#if __CUDA_ARCH__ >= 800
+// BK = 64, BN = 64 XOR-swizzled 48 KB Tensor-Core GEMM (2 blocks/SM, 0 spills):
+// unpacks both low and high nibbles of each Q4_K uint4 in a single load (50% fewer global
+// weight reads and 50% fewer barriers than BK = 32, hiding full GDDR7 HBM latency).
+template<int Kind, int BN>
+__device__ __forceinline__ void gemm_packed_f16_bk64_impl(
+    const u8 *w, const unsigned short *x_f16, const float *x_scales, float *y,
+    int width, int rows, int tokens,
+    unsigned short (&a_tile)[2][128][64], unsigned short (&b_tile)[2][BN][64]) {
+    constexpr int WT = BN / 32;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int group = lane >> 2, thread = lane & 3, l7 = lane & 7;
+    const int m_tiles = (int)gridDim.x, n_tiles = (int)gridDim.y;
+    const int bid = (int)blockIdx.y * m_tiles + (int)blockIdx.x;
+    const int group_blocks = 8 * n_tiles;
+    const int group_id = bid / group_blocks;
+    const int first_m = group_id * 8;
+    const int gs = min(m_tiles - first_m, 8);
+    const int rem = bid - group_id * group_blocks;
+    const int row0 = (first_m + (rem % gs)) * 128;
+    const int token0 = (rem / gs) * BN;
+    const int warp_row = (warp & 1) * 64, warp_token = (warp >> 1) * (BN / 4);
+    const int w_row = tid >> 1, w_half = tid & 1, r7 = w_row & 7;
+    const bool row_ok = row0 + w_row < rows;
+
+    auto load_b = [&](int k, int buf) {
+        constexpr int ITERS = (BN * 8) / 256;
+        #pragma unroll
+        for (int j = 0; j < ITERS; j++) {
+            int chunk = tid + j * 256, tok = chunk >> 3, c8 = chunk & 7;
+            bool ok = token0 + tok < tokens;
+            const unsigned short *src = x_f16 + (u64)(ok ? (token0 + tok) : 0) * width + k + c8 * 8;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                :: "r"(gf16_shared(&b_tile[buf][tok][(c8 ^ (tok & 7)) * 8])), "l"(src), "r"(ok ? 16 : 0) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    uint4 wq0, wq1, wh;
+    float ws0 = 0.0f, wm0 = 0.0f, ws1 = 0.0f, wm1 = 0.0f;
+    auto fetch_all = [&](int k) {
+        wq0 = make_uint4(0u, 0u, 0u, 0u);
+        wq1 = make_uint4(0u, 0u, 0u, 0u);
+        wh = make_uint4(0u, 0u, 0u, 0u);
+        ws0 = wm0 = ws1 = wm1 = 0.0f;
+        if (!row_ok) return;
+        if constexpr (Kind == 12) {
+            const u8 *p = w + (((u64)(row0 + w_row) * width + k) >> 8) * 144;
+            int gi = (k & 255) >> 5;
+            uint4 hdr = *(const uint4 *)p;
+            wq0 = *(const uint4 *)(p + 16 + (gi >> 1) * 32 + w_half * 16);
+            float d = half_value_bits(hdr.x & 0xffffu);
+            float dm = -half_value_bits(hdr.x >> 16);
+            #pragma unroll
+            for (int subg = 0; subg < 2; subg++) {
+                int g = gi + subg, sh8 = 8 * (g & 3);
+                int b_lo = (int)((hdr.y >> sh8) & 255u);
+                int b_mi = (int)((hdr.z >> sh8) & 255u);
+                int b_hi = (int)((hdr.w >> sh8) & 255u);
+                int sc = g < 4 ? (b_lo & 63) : ((b_hi & 15) | ((b_lo >> 6) << 4));
+                int mn = g < 4 ? (b_mi & 63) : ((b_hi >> 4) | ((b_mi >> 6) << 4));
+                if (subg == 0) {
+                    ws0 = d * (float)sc;
+                    wm0 = dm * (float)mn;
+                } else {
+                    ws1 = d * (float)sc;
+                    wm1 = dm * (float)mn;
+                }
+            }
+        } else {
+            const u8 *p = w + (((u64)(row0 + w_row) * width + k) >> 8) * 210;
+            int sub = k & 255, ph = sub >> 7, col0 = w_half * 16;
+            const unsigned short *lo0 = (const unsigned short *)(p + ph * 64 + col0);
+            const unsigned short *lo1 = (const unsigned short *)(p + ph * 64 + 32 + col0);
+            const unsigned short *hi = (const unsigned short *)(p + 128 + ph * 32 + col0);
+            wq0 = make_uint4(
+                (unsigned int)lo0[0] | ((unsigned int)lo0[1] << 16),
+                (unsigned int)lo0[2] | ((unsigned int)lo0[3] << 16),
+                (unsigned int)lo0[4] | ((unsigned int)lo0[5] << 16),
+                (unsigned int)lo0[6] | ((unsigned int)lo0[7] << 16));
+            wq1 = make_uint4(
+                (unsigned int)lo1[0] | ((unsigned int)lo1[1] << 16),
+                (unsigned int)lo1[2] | ((unsigned int)lo1[3] << 16),
+                (unsigned int)lo1[4] | ((unsigned int)lo1[5] << 16),
+                (unsigned int)lo1[6] | ((unsigned int)lo1[7] << 16));
+            wh = make_uint4(
+                (unsigned int)hi[0] | ((unsigned int)hi[1] << 16),
+                (unsigned int)hi[2] | ((unsigned int)hi[3] << 16),
+                (unsigned int)hi[4] | ((unsigned int)hi[5] << 16),
+                (unsigned int)hi[6] | ((unsigned int)hi[7] << 16));
+            float d = half_value_bits(*(const unsigned short *)(p + 208));
+            int sc_base = 192 + (sub >> 4) + w_half;
+            ws0 = d * (float)(signed char)p[sc_base];
+            ws1 = d * (float)(signed char)p[sc_base + 2];
+        }
+    };
+
+    auto store_w = [&](int k, int buf) {
+        unsigned int w0[4] = {wq0.x, wq0.y, wq0.z, wq0.w};
+        if constexpr (Kind == 12) {
+            #pragma unroll
+            for (int subg = 0; subg < 2; subg++) {
+                float sc = subg == 0 ? ws0 : ws1;
+                float mn = subg == 0 ? wm0 : wm1;
+                int shift = subg * 4;
+                unsigned int out_p[8];
+                #pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    unsigned int v = w0[u] >> shift;
+                    out_p[2 * u] = gf16_pair(
+                        fmaf(sc, (float)(v & 15u), mn),
+                        fmaf(sc, (float)((v >> 8) & 15u), mn));
+                    out_p[2 * u + 1] = gf16_pair(
+                        fmaf(sc, (float)((v >> 16) & 15u), mn),
+                        fmaf(sc, (float)((v >> 24) & 15u), mn));
+                }
+                int c8_0 = subg * 4 + w_half * 2;
+                *reinterpret_cast<uint4 *>(&a_tile[buf][w_row][(c8_0 ^ r7) * 8]) =
+                    make_uint4(out_p[0], out_p[1], out_p[2], out_p[3]);
+                *reinterpret_cast<uint4 *>(&a_tile[buf][w_row][((c8_0 + 1) ^ r7) * 8]) =
+                    make_uint4(out_p[4], out_p[5], out_p[6], out_p[7]);
+            }
+        } else {
+            unsigned int w1[4] = {wq1.x, wq1.y, wq1.z, wq1.w};
+            unsigned int hw[4] = {wh.x, wh.y, wh.z, wh.w};
+            int pq0 = (k & 127) >> 5;
+            int lsh = 4 * (pq0 >> 1);
+            #pragma unroll
+            for (int subg = 0; subg < 2; subg++) {
+                float sc = subg == 0 ? ws0 : ws1;
+                float bias = -32.0f * sc;
+                int hsh = 2 * (pq0 + subg);
+                unsigned int out_p[8];
+                #pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    unsigned int src_w = subg == 0 ? w0[u] : w1[u];
+                    unsigned int v = ((src_w >> lsh) & 0x0f0f0f0fu)
+                        | (((hw[u] >> hsh) & 0x03030303u) << 4);
+                    out_p[2 * u] = gf16_pair(
+                        fmaf(sc, (float)(v & 63u), bias),
+                        fmaf(sc, (float)((v >> 8) & 63u), bias));
+                    out_p[2 * u + 1] = gf16_pair(
+                        fmaf(sc, (float)((v >> 16) & 63u), bias),
+                        fmaf(sc, (float)((v >> 24) & 63u), bias));
+                }
+                int c8_0 = subg * 4 + w_half * 2;
+                *reinterpret_cast<uint4 *>(&a_tile[buf][w_row][(c8_0 ^ r7) * 8]) =
+                    make_uint4(out_p[0], out_p[1], out_p[2], out_p[3]);
+                *reinterpret_cast<uint4 *>(&a_tile[buf][w_row][((c8_0 + 1) ^ r7) * 8]) =
+                    make_uint4(out_p[4], out_p[5], out_p[6], out_p[7]);
+            }
+        }
+    };
+
+    float acc[4][WT][4];
+    #pragma unroll
+    for (int m = 0; m < 4; m++)
+        #pragma unroll
+        for (int n = 0; n < WT; n++)
+            #pragma unroll
+            for (int i = 0; i < 4; i++) acc[m][n][i] = 0.0f;
+
+    load_b(0, 0);
+    fetch_all(0);
+    store_w(0, 0);
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+
+    for (int k = 0; k < width; k += 64) {
+        int cur = (k >> 6) & 1;
+        bool more = k + 64 < width;
+        if (more) {
+            load_b(k + 64, cur ^ 1);
+            fetch_all(k + 64);
+        }
+        #pragma unroll
+        for (int kk = 0; kk < 64; kk += 16) {
+            unsigned int a[4][4], b[WT / 2][4];
+            int ac8 = (kk >> 3) + (lane >> 4);
+            int bc8 = (kk >> 3) + ((lane >> 3) & 1);
+            #pragma unroll
+            for (int m = 0; m < 4; m++)
+                gf16_ldmatrix(a[m], &a_tile[cur][warp_row + m * 16 + (lane & 15)][(ac8 ^ l7) * 8]);
+            #pragma unroll
+            for (int p = 0; p < WT / 2; p++)
+                gf16_ldmatrix(b[p], &b_tile[cur][warp_token + p * 16 + (lane >> 4) * 8 + l7][(bc8 ^ l7) * 8]);
+            #pragma unroll
+            for (int m = 0; m < 4; m++)
+                #pragma unroll
+                for (int n = 0; n < WT; n++)
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
+                        : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]),
+                          "r"(b[n / 2][(n % 2) * 2]), "r"(b[n / 2][(n % 2) * 2 + 1]));
+        }
+        if (more) store_w(k + 64, cur ^ 1);
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int n = 0; n < WT; n++) {
+        int t0 = token0 + warp_token + n * 8 + thread * 2;
+        float s0 = t0 < tokens ? x_scales[t0] : 0.0f;
+        float s1 = t0 + 1 < tokens ? x_scales[t0 + 1] : 0.0f;
+        #pragma unroll
+        for (int m = 0; m < 4; m++) {
+            int r0 = row0 + warp_row + m * 16 + group;
+            if (r0 < rows) {
+                if (t0 < tokens) y[(u64)t0 * rows + r0] = acc[m][n][0] * s0;
+                if (t0 + 1 < tokens) y[(u64)(t0 + 1) * rows + r0] = acc[m][n][1] * s1;
+            }
+            if (r0 + 8 < rows) {
+                if (t0 < tokens) y[(u64)t0 * rows + r0 + 8] = acc[m][n][2] * s0;
+                if (t0 + 1 < tokens) y[(u64)(t0 + 1) * rows + r0 + 8] = acc[m][n][3] * s1;
+            }
+        }
+    }
+}
+#endif
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+gemm_q4k_f16_bk64_bn64(const u8 *w, const unsigned short *x_f16, const float *x_scales, float *y,
+                       int width, int rows, int tokens) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) unsigned short a_tile[2][128][64];
+    __shared__ __align__(16) unsigned short b_tile[2][64][64];
+    gemm_packed_f16_bk64_impl<12, 64>(w, x_f16, x_scales, y, width, rows, tokens, a_tile, b_tile);
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+gemm_q6k_f16_bk64_bn64(const u8 *w, const unsigned short *x_f16, const float *x_scales, float *y,
+                       int width, int rows, int tokens) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) unsigned short a_tile[2][128][64];
+    __shared__ __align__(16) unsigned short b_tile[2][64][64];
+    gemm_packed_f16_bk64_impl<14, 64>(w, x_f16, x_scales, y, width, rows, tokens, a_tile, b_tile);
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(256, 1)
+gemm_q4k_f16_bk64_bn128(const u8 *w, const unsigned short *x_f16, const float *x_scales, float *y,
+                        int width, int rows, int tokens) {
+#if __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(16) unsigned char raw_bk64[];
+    auto &a_tile = *reinterpret_cast<unsigned short (*)[2][128][64]>(raw_bk64);
+    auto &b_tile = *reinterpret_cast<unsigned short (*)[2][128][64]>(raw_bk64 + 32768);
+    gemm_packed_f16_bk64_impl<12, 128>(w, x_f16, x_scales, y, width, rows, tokens, a_tile, b_tile);
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(256, 1)
+gemm_q6k_f16_bk64_bn128(const u8 *w, const unsigned short *x_f16, const float *x_scales, float *y,
+                        int width, int rows, int tokens) {
+#if __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(16) unsigned char raw_bk64[];
+    auto &a_tile = *reinterpret_cast<unsigned short (*)[2][128][64]>(raw_bk64);
+    auto &b_tile = *reinterpret_cast<unsigned short (*)[2][128][64]>(raw_bk64 + 32768);
+    gemm_packed_f16_bk64_impl<14, 128>(w, x_f16, x_scales, y, width, rows, tokens, a_tile, b_tile);
 #endif
 }
 

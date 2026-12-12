@@ -1,6 +1,6 @@
 {
   "suite": "suite5_concurrency_prefix_json_embeddings",
-  "date_utc": "2026-12-10T21:57:09Z",
+  "date_utc": "2026-12-12T23:07:39Z",
   "gpu": {
     "name": "NVIDIA GeForce RTX 5090",
     "driver": "615.71.09",
@@ -24,235 +24,235 @@
       "results": {
         "1": {
           "concurrency": 1,
-          "aggregate_tok_s": 218.87,
-          "per_req_decode_tps_median": 291.53,
-          "ttft_ms_median": 127.21,
-          "ttft_ms_p95": 127.21,
-          "wall_s": 0.53,
-          "total_generated": 116
+          "aggregate_tok_s": 232.89,
+          "per_req_decode_tps_median": 287.24,
+          "ttft_ms_median": 103.84,
+          "ttft_ms_p95": 103.84,
+          "wall_s": 0.55,
+          "total_generated": 128
         },
         "2": {
           "concurrency": 2,
-          "aggregate_tok_s": 222.86,
-          "per_req_decode_tps_median": 146.21,
-          "ttft_ms_median": 251.38,
-          "ttft_ms_p95": 249.19,
-          "wall_s": 1.041,
-          "total_generated": 232
+          "aggregate_tok_s": 375.38,
+          "per_req_decode_tps_median": 260.13,
+          "ttft_ms_median": 191.86,
+          "ttft_ms_p95": 191.22,
+          "wall_s": 0.682,
+          "total_generated": 256
         },
         "4": {
           "concurrency": 4,
-          "aggregate_tok_s": 223.93,
-          "per_req_decode_tps_median": 73.09,
-          "ttft_ms_median": 492.24,
-          "ttft_ms_p95": 493.44,
-          "wall_s": 2.072,
-          "total_generated": 464
+          "aggregate_tok_s": 576.92,
+          "per_req_decode_tps_median": 221.1,
+          "ttft_ms_median": 294.19,
+          "ttft_ms_p95": 389.19,
+          "wall_s": 0.887,
+          "total_generated": 512
         },
         "8": {
           "concurrency": 8,
-          "aggregate_tok_s": 223.71,
-          "per_req_decode_tps_median": 36.54,
-          "ttft_ms_median": 986.52,
-          "ttft_ms_p95": 995.57,
-          "wall_s": 4.148,
-          "total_generated": 928
+          "aggregate_tok_s": 794.58,
+          "per_req_decode_tps_median": 161.7,
+          "ttft_ms_median": 484.73,
+          "ttft_ms_p95": 774.13,
+          "wall_s": 1.289,
+          "total_generated": 1024
         },
         "16": {
           "concurrency": 16,
-          "aggregate_tok_s": 223.97,
-          "per_req_decode_tps_median": 18.34,
-          "ttft_ms_median": 1948.41,
-          "ttft_ms_p95": 1968.56,
-          "wall_s": 8.224,
-          "total_generated": 1842
+          "aggregate_tok_s": 943.57,
+          "per_req_decode_tps_median": 100.74,
+          "ttft_ms_median": 883.23,
+          "ttft_ms_p95": 1551.28,
+          "wall_s": 2.17,
+          "total_generated": 2048
         }
       },
-      "ready_s": 1.419,
+      "ready_s": 0.718,
       "telemetry": {
-        "baseline_vram_mib": 4901,
-        "peak_vram_mib": 13688,
-        "delta_vram_mib": 8787,
-        "peak_rss_mib": 478.8,
-        "peak_temp_c": 64,
-        "peak_power_w": 582.0,
-        "median_sm_clock_mhz": 2850
+        "baseline_vram_mib": 1825,
+        "peak_vram_mib": 16078,
+        "delta_vram_mib": 14253,
+        "peak_rss_mib": 518.2,
+        "peak_temp_c": 65,
+        "peak_power_w": 587.0,
+        "median_sm_clock_mhz": 2790
       }
     },
     "palito_qwen3_8b_plt1_pc_on": {
       "results": {
         "1": {
           "concurrency": 1,
-          "aggregate_tok_s": 268.98,
-          "per_req_decode_tps_median": 291.38,
-          "ttft_ms_median": 36.05,
-          "ttft_ms_p95": 36.05,
-          "wall_s": 0.431,
-          "total_generated": 116
+          "aggregate_tok_s": 279.59,
+          "per_req_decode_tps_median": 288.34,
+          "ttft_ms_median": 16.66,
+          "ttft_ms_p95": 16.66,
+          "wall_s": 0.458,
+          "total_generated": 128
         },
         "2": {
           "concurrency": 2,
-          "aggregate_tok_s": 243.64,
-          "per_req_decode_tps_median": 142.74,
-          "ttft_ms_median": 137.05,
-          "ttft_ms_p95": 99.72,
-          "wall_s": 0.952,
-          "total_generated": 232
+          "aggregate_tok_s": 500.72,
+          "per_req_decode_tps_median": 259.93,
+          "ttft_ms_median": 22.08,
+          "ttft_ms_p95": 21.95,
+          "wall_s": 0.511,
+          "total_generated": 256
         },
         "4": {
           "concurrency": 4,
-          "aggregate_tok_s": 243.4,
-          "per_req_decode_tps_median": 71.22,
-          "ttft_ms_median": 272.32,
-          "ttft_ms_p95": 344.97,
-          "wall_s": 1.906,
-          "total_generated": 464
+          "aggregate_tok_s": 961.33,
+          "per_req_decode_tps_median": 256.76,
+          "ttft_ms_median": 35.47,
+          "ttft_ms_p95": 35.84,
+          "wall_s": 0.533,
+          "total_generated": 512
         },
         "8": {
           "concurrency": 8,
-          "aggregate_tok_s": 243.77,
-          "per_req_decode_tps_median": 35.59,
-          "ttft_ms_median": 534.47,
-          "ttft_ms_p95": 684.21,
-          "wall_s": 3.807,
-          "total_generated": 928
+          "aggregate_tok_s": 1849.79,
+          "per_req_decode_tps_median": 248.37,
+          "ttft_ms_median": 37.27,
+          "ttft_ms_p95": 39.99,
+          "wall_s": 0.554,
+          "total_generated": 1024
         },
         "16": {
           "concurrency": 16,
-          "aggregate_tok_s": 243.58,
-          "per_req_decode_tps_median": 17.71,
-          "ttft_ms_median": 1059.43,
-          "ttft_ms_p95": 1364.36,
-          "wall_s": 7.562,
-          "total_generated": 1842
+          "aggregate_tok_s": 3166.62,
+          "per_req_decode_tps_median": 211.5,
+          "ttft_ms_median": 36.67,
+          "ttft_ms_p95": 43.51,
+          "wall_s": 0.647,
+          "total_generated": 2048
         }
       },
-      "ready_s": 0.739,
+      "ready_s": 0.691,
       "telemetry": {
-        "baseline_vram_mib": 4901,
-        "peak_vram_mib": 13656,
-        "delta_vram_mib": 8755,
-        "peak_rss_mib": 409.9,
-        "peak_temp_c": 68,
-        "peak_power_w": 578.5,
-        "median_sm_clock_mhz": 2842
+        "baseline_vram_mib": 1825,
+        "peak_vram_mib": 16008,
+        "delta_vram_mib": 14183,
+        "peak_rss_mib": 440.7,
+        "peak_temp_c": 63,
+        "peak_power_w": 552.5,
+        "median_sm_clock_mhz": 2857
       }
     },
     "llamacpp_qwen3_8b_q6k_pc_off": {
       "results": {
         "1": {
           "concurrency": 1,
-          "aggregate_tok_s": 154.05,
-          "per_req_decode_tps_median": 190.85,
-          "ttft_ms_median": 164.88,
-          "ttft_ms_p95": 164.88,
-          "wall_s": 0.831,
+          "aggregate_tok_s": 154.77,
+          "per_req_decode_tps_median": 191.94,
+          "ttft_ms_median": 164.83,
+          "ttft_ms_p95": 164.83,
+          "wall_s": 0.827,
           "total_generated": 128
         },
         "2": {
           "concurrency": 2,
-          "aggregate_tok_s": 238.1,
-          "per_req_decode_tps_median": 158.28,
-          "ttft_ms_median": 261.61,
-          "ttft_ms_p95": 180.67,
+          "aggregate_tok_s": 238.18,
+          "per_req_decode_tps_median": 156.64,
+          "ttft_ms_median": 252.21,
+          "ttft_ms_p95": 166.11,
           "wall_s": 1.075,
           "total_generated": 256
         },
         "4": {
           "concurrency": 4,
-          "aggregate_tok_s": 330.34,
-          "per_req_decode_tps_median": 117.0,
-          "ttft_ms_median": 446.72,
-          "ttft_ms_p95": 541.71,
-          "wall_s": 1.55,
+          "aggregate_tok_s": 329.08,
+          "per_req_decode_tps_median": 116.63,
+          "ttft_ms_median": 449.11,
+          "ttft_ms_p95": 544.61,
+          "wall_s": 1.556,
           "total_generated": 512
         },
         "8": {
           "concurrency": 8,
-          "aggregate_tok_s": 417.71,
-          "per_req_decode_tps_median": 80.23,
-          "ttft_ms_median": 838.87,
-          "ttft_ms_p95": 1307.28,
-          "wall_s": 2.451,
+          "aggregate_tok_s": 411.15,
+          "per_req_decode_tps_median": 78.47,
+          "ttft_ms_median": 842.62,
+          "ttft_ms_p95": 1313.76,
+          "wall_s": 2.491,
           "total_generated": 1024
         },
         "16": {
           "concurrency": 16,
-          "aggregate_tok_s": 417.71,
-          "per_req_decode_tps_median": 57.83,
-          "ttft_ms_median": 2005.37,
-          "ttft_ms_p95": 3674.57,
-          "wall_s": 4.903,
+          "aggregate_tok_s": 414.34,
+          "per_req_decode_tps_median": 57.63,
+          "ttft_ms_median": 2029.36,
+          "ttft_ms_p95": 3693.82,
+          "wall_s": 4.943,
           "total_generated": 2048
         }
       },
-      "ready_s": 1.256,
+      "ready_s": 1.005,
       "telemetry": {
-        "baseline_vram_mib": 4901,
-        "peak_vram_mib": 16126,
+        "baseline_vram_mib": 1825,
+        "peak_vram_mib": 13050,
         "delta_vram_mib": 11225,
-        "peak_rss_mib": 6855.3,
-        "peak_temp_c": 70,
-        "peak_power_w": 586.4,
-        "median_sm_clock_mhz": 2850
+        "peak_rss_mib": 6853.8,
+        "peak_temp_c": 71,
+        "peak_power_w": 580.1,
+        "median_sm_clock_mhz": 2835
       }
     },
     "llamacpp_qwen3_8b_q6k_pc_on": {
       "results": {
         "1": {
           "concurrency": 1,
-          "aggregate_tok_s": 190.27,
-          "per_req_decode_tps_median": 193.0,
-          "ttft_ms_median": 14.06,
-          "ttft_ms_p95": 14.06,
-          "wall_s": 0.673,
+          "aggregate_tok_s": 187.7,
+          "per_req_decode_tps_median": 190.58,
+          "ttft_ms_median": 15.06,
+          "ttft_ms_p95": 15.06,
+          "wall_s": 0.682,
           "total_generated": 128
         },
         "2": {
           "concurrency": 2,
-          "aggregate_tok_s": 282.72,
-          "per_req_decode_tps_median": 173.42,
-          "ttft_ms_median": 172.59,
-          "ttft_ms_p95": 172.18,
-          "wall_s": 0.905,
+          "aggregate_tok_s": 281.3,
+          "per_req_decode_tps_median": 172.8,
+          "ttft_ms_median": 174.09,
+          "ttft_ms_p95": 173.99,
+          "wall_s": 0.91,
           "total_generated": 256
         },
         "4": {
           "concurrency": 4,
-          "aggregate_tok_s": 521.16,
-          "per_req_decode_tps_median": 150.22,
-          "ttft_ms_median": 135.5,
-          "ttft_ms_p95": 135.68,
-          "wall_s": 0.982,
+          "aggregate_tok_s": 473.76,
+          "per_req_decode_tps_median": 147.95,
+          "ttft_ms_median": 221.29,
+          "ttft_ms_p95": 221.74,
+          "wall_s": 1.081,
           "total_generated": 512
         },
         "8": {
           "concurrency": 8,
-          "aggregate_tok_s": 767.99,
-          "per_req_decode_tps_median": 121.75,
-          "ttft_ms_median": 288.15,
-          "ttft_ms_p95": 288.77,
-          "wall_s": 1.333,
+          "aggregate_tok_s": 802.07,
+          "per_req_decode_tps_median": 119.68,
+          "ttft_ms_median": 212.95,
+          "ttft_ms_p95": 213.48,
+          "wall_s": 1.277,
           "total_generated": 1024
         },
         "16": {
           "concurrency": 16,
-          "aggregate_tok_s": 879.15,
-          "per_req_decode_tps_median": 120.3,
-          "ttft_ms_median": 670.55,
-          "ttft_ms_p95": 1272.93,
-          "wall_s": 2.33,
+          "aggregate_tok_s": 812.51,
+          "per_req_decode_tps_median": 119.38,
+          "ttft_ms_median": 770.33,
+          "ttft_ms_p95": 1456.77,
+          "wall_s": 2.521,
           "total_generated": 2048
         }
       },
       "ready_s": 1.004,
       "telemetry": {
-        "baseline_vram_mib": 4901,
-        "peak_vram_mib": 16126,
+        "baseline_vram_mib": 1821,
+        "peak_vram_mib": 13046,
         "delta_vram_mib": 11225,
-        "peak_rss_mib": 6855.2,
-        "peak_temp_c": 66,
-        "peak_power_w": 533.3,
+        "peak_rss_mib": 6853.9,
+        "peak_temp_c": 68,
+        "peak_power_w": 534.9,
         "median_sm_clock_mhz": 2865
       }
     },
@@ -491,24 +491,142 @@
         "peak_power_w": 576.1,
         "median_sm_clock_mhz": 2475
       }
+    },
+    "palito_qwen3_8b_q6k_pc_off": {
+      "results": {
+        "1": {
+          "concurrency": 1,
+          "aggregate_tok_s": 135.72,
+          "per_req_decode_tps_median": 176.18,
+          "ttft_ms_median": 221.43,
+          "ttft_ms_p95": 221.43,
+          "wall_s": 0.943,
+          "total_generated": 128
+        },
+        "2": {
+          "concurrency": 2,
+          "aggregate_tok_s": 199.3,
+          "per_req_decode_tps_median": 143.06,
+          "ttft_ms_median": 395.83,
+          "ttft_ms_p95": 395.54,
+          "wall_s": 1.285,
+          "total_generated": 256
+        },
+        "4": {
+          "concurrency": 4,
+          "aggregate_tok_s": 267.43,
+          "per_req_decode_tps_median": 99.72,
+          "ttft_ms_median": 605.31,
+          "ttft_ms_p95": 804.63,
+          "wall_s": 1.915,
+          "total_generated": 512
+        },
+        "8": {
+          "concurrency": 8,
+          "aggregate_tok_s": 324.59,
+          "per_req_decode_tps_median": 59.84,
+          "ttft_ms_median": 1001.35,
+          "ttft_ms_p95": 1608.45,
+          "wall_s": 3.155,
+          "total_generated": 1024
+        },
+        "16": {
+          "concurrency": 16,
+          "aggregate_tok_s": 413.71,
+          "per_req_decode_tps_median": 41.37,
+          "ttft_ms_median": 1826.97,
+          "ttft_ms_p95": 3248.19,
+          "wall_s": 4.95,
+          "total_generated": 2048
+        }
+      },
+      "ready_s": 0.876,
+      "telemetry": {
+        "baseline_vram_mib": 1825,
+        "peak_vram_mib": 18964,
+        "delta_vram_mib": 17139,
+        "peak_rss_mib": 495.0,
+        "peak_temp_c": 67,
+        "peak_power_w": 581.9,
+        "median_sm_clock_mhz": 2673
+      }
+    },
+    "palito_qwen3_8b_q6k_pc_on": {
+      "results": {
+        "1": {
+          "concurrency": 1,
+          "aggregate_tok_s": 167.39,
+          "per_req_decode_tps_median": 176.01,
+          "ttft_ms_median": 41.61,
+          "ttft_ms_p95": 41.61,
+          "wall_s": 0.765,
+          "total_generated": 128
+        },
+        "2": {
+          "concurrency": 2,
+          "aggregate_tok_s": 267.83,
+          "per_req_decode_tps_median": 143.11,
+          "ttft_ms_median": 66.88,
+          "ttft_ms_p95": 66.36,
+          "wall_s": 0.956,
+          "total_generated": 256
+        },
+        "4": {
+          "concurrency": 4,
+          "aggregate_tok_s": 439.13,
+          "per_req_decode_tps_median": 115.32,
+          "ttft_ms_median": 62.0,
+          "ttft_ms_p95": 62.63,
+          "wall_s": 1.166,
+          "total_generated": 512
+        },
+        "8": {
+          "concurrency": 8,
+          "aggregate_tok_s": 626.03,
+          "per_req_decode_tps_median": 81.81,
+          "ttft_ms_median": 79.5,
+          "ttft_ms_p95": 81.51,
+          "wall_s": 1.636,
+          "total_generated": 1024
+        },
+        "16": {
+          "concurrency": 16,
+          "aggregate_tok_s": 1147.06,
+          "per_req_decode_tps_median": 74.66,
+          "ttft_ms_median": 80.62,
+          "ttft_ms_p95": 82.27,
+          "wall_s": 1.785,
+          "total_generated": 2048
+        }
+      },
+      "ready_s": 0.894,
+      "telemetry": {
+        "baseline_vram_mib": 1825,
+        "peak_vram_mib": 18950,
+        "delta_vram_mib": 17125,
+        "peak_rss_mib": 429.3,
+        "peak_temp_c": 66,
+        "peak_power_w": 588.1,
+        "median_sm_clock_mhz": 2737
+      }
     }
   },
   "json_schema": {
     "palito_qwen3_8b_plt1": {
-      "decode_tps_median": 347.22,
-      "ttft_ms_median": 13.74,
-      "wall_ms_median": 370.75,
+      "decode_tps_median": 344.05,
+      "ttft_ms_median": 15.5,
+      "wall_ms_median": 375.84,
       "samples": [
         {
           "prompt_tokens": 40,
           "generated": 125,
           "chunks": 106,
           "utf8_bytes": 443,
-          "ttft_ms": 13.64,
-          "decode_tps": 347.22,
-          "wall_tps": 337.15,
-          "bytes_per_s": 1240.5,
-          "wall_ms": 370.75,
+          "ttft_ms": 15.43,
+          "decode_tps": 344.05,
+          "wall_tps": 332.59,
+          "bytes_per_s": 1229.2,
+          "wall_ms": 375.84,
           "text_preview": "{\n  \"service\": \"P1\",\n  \"severity\": \"P1\",\n  \"root_cause\": \"CUDA KV-cache Out of Memory (OOM)\",\n  \"affected_regions\": [\n    \"us-east-1\",\n    \"eu-west-1\"\n  ],\n  \"m"
         },
         {
@@ -516,11 +634,11 @@
           "generated": 125,
           "chunks": 106,
           "utf8_bytes": 443,
-          "ttft_ms": 13.79,
-          "decode_tps": 346.6,
-          "wall_tps": 336.42,
-          "bytes_per_s": 1238.2,
-          "wall_ms": 371.56,
+          "ttft_ms": 15.5,
+          "decode_tps": 344.63,
+          "wall_tps": 333.06,
+          "bytes_per_s": 1231.2,
+          "wall_ms": 375.3,
           "text_preview": "{\n  \"service\": \"P1\",\n  \"severity\": \"P1\",\n  \"root_cause\": \"CUDA KV-cache Out of Memory (OOM)\",\n  \"affected_regions\": [\n    \"us-east-1\",\n    \"eu-west-1\"\n  ],\n  \"m"
         },
         {
@@ -528,30 +646,30 @@
           "generated": 125,
           "chunks": 106,
           "utf8_bytes": 443,
-          "ttft_ms": 13.74,
-          "decode_tps": 347.37,
-          "wall_tps": 337.19,
-          "bytes_per_s": 1241.0,
-          "wall_ms": 370.71,
+          "ttft_ms": 15.82,
+          "decode_tps": 343.24,
+          "wall_tps": 331.49,
+          "bytes_per_s": 1226.3,
+          "wall_ms": 377.08,
           "text_preview": "{\n  \"service\": \"P1\",\n  \"severity\": \"P1\",\n  \"root_cause\": \"CUDA KV-cache Out of Memory (OOM)\",\n  \"affected_regions\": [\n    \"us-east-1\",\n    \"eu-west-1\"\n  ],\n  \"m"
         }
       ]
     },
     "llamacpp_qwen3_8b_q6k": {
-      "decode_tps_median": 188.41,
-      "ttft_ms_median": 53.04,
-      "wall_ms_median": 845.64,
+      "decode_tps_median": 186.02,
+      "ttft_ms_median": 57.67,
+      "wall_ms_median": 856.32,
       "samples": [
         {
           "prompt_tokens": 36,
           "generated": 150,
           "chunks": 147,
           "utf8_bytes": 649,
-          "ttft_ms": 53.04,
-          "decode_tps": 188.56,
-          "wall_tps": 177.88,
-          "bytes_per_s": 821.3,
-          "wall_ms": 843.25,
+          "ttft_ms": 57.75,
+          "decode_tps": 186.58,
+          "wall_tps": 175.17,
+          "bytes_per_s": 812.7,
+          "wall_ms": 856.32,
           "text_preview": "{\n  \"service\": \"CUDA KV-cache\",\n  \"severity\": \"P1\",\n  \"root_cause\": \"Out of Memory (OOM) error due to excessive memory allocation in the KV-cache during high-co"
         },
         {
@@ -559,11 +677,11 @@
           "generated": 150,
           "chunks": 147,
           "utf8_bytes": 649,
-          "ttft_ms": 52.89,
-          "decode_tps": 187.95,
-          "wall_tps": 177.38,
-          "bytes_per_s": 818.7,
-          "wall_ms": 845.64,
+          "ttft_ms": 53.31,
+          "decode_tps": 186.02,
+          "wall_tps": 175.59,
+          "bytes_per_s": 810.3,
+          "wall_ms": 854.28,
           "text_preview": "{\n  \"service\": \"CUDA KV-cache\",\n  \"severity\": \"P1\",\n  \"root_cause\": \"Out of Memory (OOM) error due to excessive memory allocation in the KV-cache during high-co"
         },
         {
@@ -571,11 +689,11 @@
           "generated": 150,
           "chunks": 147,
           "utf8_bytes": 649,
-          "ttft_ms": 56.52,
-          "decode_tps": 188.41,
-          "wall_tps": 177.02,
-          "bytes_per_s": 820.6,
-          "wall_ms": 847.37,
+          "ttft_ms": 57.67,
+          "decode_tps": 184.06,
+          "wall_tps": 172.98,
+          "bytes_per_s": 801.7,
+          "wall_ms": 867.17,
           "text_preview": "{\n  \"service\": \"CUDA KV-cache\",\n  \"severity\": \"P1\",\n  \"root_cause\": \"Out of Memory (OOM) error due to excessive memory allocation in the KV-cache during high-co"
         }
       ]
@@ -625,6 +743,49 @@
           "text_preview": "{\n  \"service\": \"CUDA KV-cache\",\n  \"severity\": \"P1\",\n  \"root_cause\": \"Out of Memory (OOM) error due to excessive memory allocation in the KV-cache during high tr"
         }
       ]
+    },
+    "palito_qwen3_8b_q6k": {
+      "decode_tps_median": 190.16,
+      "ttft_ms_median": 23.48,
+      "wall_ms_median": 727.7,
+      "samples": [
+        {
+          "prompt_tokens": 40,
+          "generated": 135,
+          "chunks": 117,
+          "utf8_bytes": 485,
+          "ttft_ms": 23.5,
+          "decode_tps": 190.55,
+          "wall_tps": 185.76,
+          "bytes_per_s": 689.7,
+          "wall_ms": 726.74,
+          "text_preview": "{\n  \"service\": \"KV\",\n  \"severity\": \"P1\",\n  \"root_cause\": \"Outage in us-west-1 region\",\n  \"affected_regions\": [\n    \"us-west-1\",\n    \"us-west-2\"\n  ],\n  \"mitigati"
+        },
+        {
+          "prompt_tokens": 40,
+          "generated": 135,
+          "chunks": 117,
+          "utf8_bytes": 485,
+          "ttft_ms": 23.03,
+          "decode_tps": 190.16,
+          "wall_tps": 185.52,
+          "bytes_per_s": 688.3,
+          "wall_ms": 727.7,
+          "text_preview": "{\n  \"service\": \"KV\",\n  \"severity\": \"P1\",\n  \"root_cause\": \"Outage in us-west-1 region\",\n  \"affected_regions\": [\n    \"us-west-1\",\n    \"us-west-2\"\n  ],\n  \"mitigati"
+        },
+        {
+          "prompt_tokens": 40,
+          "generated": 135,
+          "chunks": 117,
+          "utf8_bytes": 485,
+          "ttft_ms": 23.48,
+          "decode_tps": 189.96,
+          "wall_tps": 185.21,
+          "bytes_per_s": 687.5,
+          "wall_ms": 728.89,
+          "text_preview": "{\n  \"service\": \"KV\",\n  \"severity\": \"P1\",\n  \"root_cause\": \"Outage in us-west-1 region\",\n  \"affected_regions\": [\n    \"us-west-1\",\n    \"us-west-2\"\n  ],\n  \"mitigati"
+        }
+      ]
     }
   },
   "embeddings": {
@@ -632,58 +793,58 @@
       "batches": {
         "1": {
           "batch": 1,
-          "latency_ms_median": 6.37,
-          "docs_per_s": 157.1
+          "latency_ms_median": 3.37,
+          "docs_per_s": 297.2
         },
         "8": {
           "batch": 8,
-          "latency_ms_median": 46.8,
-          "docs_per_s": 170.9
+          "latency_ms_median": 7.41,
+          "docs_per_s": 1079.8
         },
         "32": {
           "batch": 32,
-          "latency_ms_median": 183.86,
-          "docs_per_s": 174.0
+          "latency_ms_median": 13.93,
+          "docs_per_s": 2297.0
         }
       },
-      "ready_s": 8.774,
+      "ready_s": 0.696,
       "telemetry": {
-        "baseline_vram_mib": 4901,
-        "peak_vram_mib": 5888,
-        "delta_vram_mib": 987,
-        "peak_rss_mib": 605.2,
-        "peak_temp_c": 43,
-        "peak_power_w": 197.9,
-        "median_sm_clock_mhz": 2475
+        "baseline_vram_mib": 1821,
+        "peak_vram_mib": 2616,
+        "delta_vram_mib": 795,
+        "peak_rss_mib": 402.4,
+        "peak_temp_c": 40,
+        "peak_power_w": 32.9,
+        "median_sm_clock_mhz": 795
       }
     },
     "llamacpp_embeddinggemma_270m": {
       "batches": {
         "1": {
           "batch": 1,
-          "latency_ms_median": 3.86,
-          "docs_per_s": 259.0
+          "latency_ms_median": 4.53,
+          "docs_per_s": 220.5
         },
         "8": {
           "batch": 8,
-          "latency_ms_median": 12.61,
-          "docs_per_s": 634.2
+          "latency_ms_median": 12.5,
+          "docs_per_s": 639.9
         },
         "32": {
           "batch": 32,
-          "latency_ms_median": 42.91,
-          "docs_per_s": 745.8
+          "latency_ms_median": 44.67,
+          "docs_per_s": 716.3
         }
       },
       "ready_s": 0.754,
       "telemetry": {
-        "baseline_vram_mib": 4901,
-        "peak_vram_mib": 5770,
+        "baseline_vram_mib": 1821,
+        "peak_vram_mib": 2690,
         "delta_vram_mib": 869,
-        "peak_rss_mib": 944.8,
-        "peak_temp_c": 38,
-        "peak_power_w": 91.5,
-        "median_sm_clock_mhz": 2595
+        "peak_rss_mib": 900.7,
+        "peak_temp_c": 42,
+        "peak_power_w": 76.2,
+        "median_sm_clock_mhz": 2505
       }
     }
   }

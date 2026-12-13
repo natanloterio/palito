@@ -1,6 +1,9 @@
 //! Gives each active slot one turn at a time on the device.
 
-use super::{Advance, BatchRow, PromptChunk, PromptRow, SlotBackend, SlotCandidate, pick_slot};
+use super::{
+    Advance, BatchOutput, BatchRow, PromptChunk, PromptRow, RowSample, SampledBatchRow,
+    SlotBackend, SlotCandidate, pick_slot,
+};
 use crate::{Error, Result};
 
 /// A request occupying a slot.
@@ -19,6 +22,35 @@ pub trait SlotTask {
     /// Takes the token a batched step computed for `batch_token`.
     fn accept_batched(&mut self, _token: i32) -> Result<Advance> {
         Err(Error::Backend("task cannot take batched tokens".into()))
+    }
+    /// Whether this task can join a sampled/constrained batched decode step.
+    fn can_batch_sampled(&self) -> bool {
+        self.batch_token().is_some()
+    }
+    /// Prepares one row for `SlotBackend::decode_batch_sampled`.
+    fn prepare_sampled_row(
+        &mut self,
+        slot: usize,
+        _vocab_tokens: usize,
+    ) -> Result<SampledBatchRow<'_>> {
+        let Some((token, position)) = self.batch_token() else {
+            return Err(Error::Backend("task cannot take sampled batched tokens".into()));
+        };
+        Ok(SampledBatchRow {
+            slot,
+            token,
+            position,
+            sample: RowSample::Greedy,
+        })
+    }
+    /// Accepts the result of `SlotBackend::decode_batch_sampled` for this task.
+    fn accept_sampled_batch(&mut self, output: BatchOutput) -> Result<Advance> {
+        match output {
+            BatchOutput::Token(token) => self.accept_batched(token),
+            BatchOutput::Logits(_) => {
+                Err(Error::Backend("task cannot take sampled batched logits".into()))
+            }
+        }
     }
     /// Whether the task's prompt chunk may join a batched prompt step.
     fn wants_prompt_batch(&self) -> bool {
@@ -236,53 +268,162 @@ impl<T: SlotTask> Scheduler<T> {
         if capacity < 2 {
             return Some(done);
         }
-        let ready: Vec<BatchRow> = (0..self.tasks.len())
-            .filter_map(|slot| {
-                let task = self.tasks[slot].as_ref()?;
+        let supports_sampled = backend.supports_sampled_batch();
+        let ready: Vec<usize> = (0..self.tasks.len())
+            .filter(|&slot| {
+                let Some(task) = self.tasks[slot].as_ref() else {
+                    return false;
+                };
                 if task.abandoned() {
-                    return None;
+                    return false;
                 }
-                let (token, position) = task.batch_token()?;
-                Some(BatchRow { slot, token, position })
+                if supports_sampled {
+                    task.can_batch_sampled()
+                } else {
+                    task.batch_token().is_some()
+                }
             })
             .collect();
-        for rows in ready.chunks(capacity).filter(|rows| rows.len() >= 2) {
-            for row in rows {
-                done[row.slot] = true;
-            }
-            let next = match backend.decode_batch(rows) {
-                Ok(next) if next.len() == rows.len() => next,
-                result => {
-                    let error = match result {
-                        Err(error) => error.to_string(),
-                        Ok(_) => "batched decode returned the wrong number of tokens".into(),
-                    };
-                    for row in rows {
-                        if !self.drop_task(backend, row.slot, &error) {
+        let vocab_tokens = backend.info().vocab_tokens as usize;
+        for chunk in ready.chunks(capacity).filter(|chunk| chunk.len() >= 2) {
+            let all_greedy = chunk.iter().all(|&slot| {
+                self.tasks[slot]
+                    .as_ref()
+                    .is_some_and(|task| task.batch_token().is_some())
+            });
+            if all_greedy {
+                let rows: Vec<BatchRow> = chunk
+                    .iter()
+                    .map(|&slot| {
+                        let (token, position) = self.tasks[slot]
+                            .as_ref()
+                            .expect("ready slot has a task")
+                            .batch_token()
+                            .expect("all_greedy slot has batch_token");
+                        BatchRow { slot, token, position }
+                    })
+                    .collect();
+                for row in &rows {
+                    done[row.slot] = true;
+                }
+                let next = match backend.decode_batch(&rows) {
+                    Ok(next) if next.len() == rows.len() => next,
+                    result => {
+                        let error = match result {
+                            Err(error) => error.to_string(),
+                            Ok(_) => "batched decode returned the wrong number of tokens".into(),
+                        };
+                        for row in &rows {
+                            if !self.drop_task(backend, row.slot, &error) {
+                                return None;
+                            }
+                        }
+                        if backend.device_alive().is_err() {
                             return None;
                         }
+                        continue;
                     }
-                    if backend.device_alive().is_err() {
-                        return None;
+                };
+                for (row, token) in rows.iter().zip(next) {
+                    let mut task = self.tasks[row.slot].take().expect("batched slot has a task");
+                    match task.accept_batched(token) {
+                        Ok(Advance::Working) => self.tasks[row.slot] = Some(task),
+                        Ok(Advance::Finished) => {
+                            self.touch(row.slot);
+                            task.complete();
+                        }
+                        Err(error) => {
+                            self.tasks[row.slot] = Some(task);
+                            if !self.drop_task(backend, row.slot, &error.to_string()) {
+                                return None;
+                            }
+                        }
                     }
-                    continue;
+                }
+                continue;
+            }
+
+            let mut batch_tasks: Vec<(usize, T)> = chunk
+                .iter()
+                .map(|&slot| (slot, self.tasks[slot].take().expect("ready slot has a task")))
+                .collect();
+            let mut ok_slots: Vec<usize> = Vec::with_capacity(batch_tasks.len());
+            let mut failed_prep: Vec<(usize, String)> = Vec::new();
+            let result = {
+                let mut rows: Vec<SampledBatchRow<'_>> = Vec::with_capacity(batch_tasks.len());
+                for (slot, task) in &mut batch_tasks {
+                    match task.prepare_sampled_row(*slot, vocab_tokens) {
+                        Ok(row) => {
+                            ok_slots.push(*slot);
+                            rows.push(row);
+                        }
+                        Err(error) => failed_prep.push((*slot, error.to_string())),
+                    }
+                }
+                if rows.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    backend.decode_batch_sampled(&rows)
                 }
             };
-            for (row, token) in rows.iter().zip(next) {
-                let mut task = self.tasks[row.slot].take().expect("batched slot has a task");
-                match task.accept_batched(token) {
-                    Ok(Advance::Working) => self.tasks[row.slot] = Some(task),
-                    Ok(Advance::Finished) => {
-                        self.touch(row.slot);
-                        task.complete();
-                    }
-                    Err(error) => {
-                        self.tasks[row.slot] = Some(task);
-                        if !self.drop_task(backend, row.slot, &error.to_string()) {
+            for (slot, task) in batch_tasks {
+                self.tasks[slot] = Some(task);
+            }
+            for (slot, error) in &failed_prep {
+                done[*slot] = true;
+                if !self.drop_task(backend, *slot, error) {
+                    return None;
+                }
+            }
+            for &slot in &ok_slots {
+                done[slot] = true;
+            }
+            if !ok_slots.is_empty() {
+                let next = match result {
+                    Ok(next) if next.len() == ok_slots.len() => next,
+                    result => {
+                        let error = match result {
+                            Err(error) => error.to_string(),
+                            Ok(_) => {
+                                "sampled batched decode returned the wrong number of outputs".into()
+                            }
+                        };
+                        for &slot in &ok_slots {
+                            if !self.drop_task(backend, slot, &error) {
+                                return None;
+                            }
+                        }
+                        if backend.device_alive().is_err() {
                             return None;
+                        }
+                        continue;
+                    }
+                };
+                for (slot, output) in ok_slots.into_iter().zip(next) {
+                    let mut task = self.tasks[slot].take().expect("batched slot has a task");
+                    let accepted = match &output {
+                        BatchOutput::Logits(logits) if logits.len() != vocab_tokens => {
+                            Err(Error::Backend("logits do not cover the vocabulary".into()))
+                        }
+                        _ => task.accept_sampled_batch(output),
+                    };
+                    match accepted {
+                        Ok(Advance::Working) => self.tasks[slot] = Some(task),
+                        Ok(Advance::Finished) => {
+                            self.touch(slot);
+                            task.complete();
+                        }
+                        Err(error) => {
+                            self.tasks[slot] = Some(task);
+                            if !self.drop_task(backend, slot, &error.to_string()) {
+                                return None;
+                            }
                         }
                     }
                 }
+            }
+            if !failed_prep.is_empty() && backend.device_alive().is_err() {
+                return None;
             }
         }
         Some(done)

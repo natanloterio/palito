@@ -6,7 +6,7 @@ mod scheduler;
 pub use run::{Advance, SlotRun};
 pub use scheduler::{Round, Scheduler, SlotTask};
 
-use crate::{Error, Result, backend::Backend};
+use crate::{Error, Result, backend::Backend, sampling::DeviceSampleParams};
 
 pub const MAX_SLOTS: u32 = 64;
 /// Most prompt tokens one slot evaluates in an unbatched turn.
@@ -55,6 +55,15 @@ pub trait SlotBackend: Backend {
     /// greedy next token. A failure leaves every row's slot to be reset.
     fn decode_batch(&mut self, _rows: &[BatchRow]) -> Result<Vec<i32>> {
         Err(Error::Invalid("this backend cannot batch slots".into()))
+    }
+    /// Whether `decode_batch_sampled` can batch mixed greedy, sampled, and constrained rows.
+    fn supports_sampled_batch(&self) -> bool {
+        false
+    }
+    /// Evaluates each row's token on its slot in one pass and samples or returns host logits
+    /// according to `row.sample`. A failure leaves every row's slot to be reset.
+    fn decode_batch_sampled(&mut self, _rows: &[SampledBatchRow<'_>]) -> Result<Vec<BatchOutput>> {
+        Err(Error::Invalid("this backend cannot batch sampled slots".into()))
     }
     /// Most prompt tokens (over all rows) `prefill_batch` takes; 0 when it cannot.
     fn prompt_batch_capacity(&self) -> usize {
@@ -129,6 +138,36 @@ pub struct BatchRow {
     pub slot: usize,
     pub token: i32,
     pub position: u32,
+}
+
+/// How one row in `SlotBackend::decode_batch_sampled` selects its next token.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RowSample<'a> {
+    /// Greedy argmax on device, no grammar mask.
+    Greedy,
+    /// Device sampling with optional packed `u32` vocab bitmask.
+    Device {
+        params: DeviceSampleParams,
+        mask: Option<&'a [u32]>,
+    },
+    /// Backend returns host logits for this row (penalties / `logit_bias` fallback).
+    HostLogits,
+}
+
+/// One slot's input row in `SlotBackend::decode_batch_sampled`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SampledBatchRow<'a> {
+    pub slot: usize,
+    pub token: i32,
+    pub position: u32,
+    pub sample: RowSample<'a>,
+}
+
+/// One slot's output from `SlotBackend::decode_batch_sampled`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BatchOutput {
+    Token(i32),
+    Logits(Vec<f32>),
 }
 
 /// A free slot that could take a request.

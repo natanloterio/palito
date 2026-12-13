@@ -13,7 +13,7 @@ use super::{
 use palito::{
     Result,
     engine::{SlotEngine, SlotReply},
-    slots::{Advance, Round, Scheduler, SlotBackend, SlotRun, SlotTask},
+    slots::{Advance, BatchOutput, Round, SampledBatchRow, Scheduler, SlotBackend, SlotRun, SlotTask},
     tools::ToolEvent,
 };
 use std::{
@@ -107,6 +107,31 @@ impl SlotTask for ServerTask {
     fn accept_batched(&mut self, token: i32) -> Result<Advance> {
         match self {
             Self::Generate(task) => task.run.accept_batched(token),
+            Self::Embed(_) => Err(palito::Error::Backend("embedding tasks are not batched".into())),
+        }
+    }
+
+    fn can_batch_sampled(&self) -> bool {
+        match self {
+            Self::Generate(task) => task.run.can_batch_sampled(),
+            Self::Embed(_) => false,
+        }
+    }
+
+    fn prepare_sampled_row(
+        &mut self,
+        slot: usize,
+        vocab_tokens: usize,
+    ) -> Result<SampledBatchRow<'_>> {
+        match self {
+            Self::Generate(task) => task.run.prepare_sampled_row(slot, vocab_tokens),
+            Self::Embed(_) => Err(palito::Error::Backend("embedding tasks are not batched".into())),
+        }
+    }
+
+    fn accept_sampled_batch(&mut self, output: BatchOutput) -> Result<Advance> {
+        match self {
+            Self::Generate(task) => task.run.accept_sampled_batch(output),
             Self::Embed(_) => Err(palito::Error::Backend("embedding tasks are not batched".into())),
         }
     }

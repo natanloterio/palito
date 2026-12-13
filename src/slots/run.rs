@@ -2,7 +2,9 @@
 //! Follows the rules of `Executor::generate_streaming` and
 //! `generate_constrained`, one turn at a time.
 
-use super::{PROMPT_TURN_TOKENS, SOLO_BURST_TOKENS, SlotBackend};
+use super::{
+    BatchOutput, PROMPT_TURN_TOKENS, RowSample, SOLO_BURST_TOKENS, SampledBatchRow, SlotBackend,
+};
 use crate::{
     Error, GenerationMode, Result,
     engine::{ReplyOutput, RunStats, SlotReply},
@@ -36,6 +38,7 @@ pub struct SlotRun {
     phase: Phase,
     generated: usize,
     last: i32,
+    pending_forced: Option<i32>,
     cancelled: bool,
     cached: usize,
     /// Prompt chunk length, set by `open_prompt`.
@@ -69,6 +72,7 @@ impl SlotRun {
             phase: Phase::Prompt { next: None },
             generated: 0,
             last: 0,
+            pending_forced: None,
             cancelled: false,
             cached: 0,
             turn: 0,
@@ -110,6 +114,7 @@ impl SlotRun {
             phase: Phase::Prompt { next: None },
             generated: 0,
             last: 0,
+            pending_forced: None,
             cancelled: false,
             cached: 0,
             turn: 0,
@@ -138,6 +143,105 @@ impl SlotRun {
         }
         self.deliver(token)?;
         self.after_tokens()
+    }
+
+    /// Whether this run is generating and can join a `decode_batch_sampled` step.
+    pub fn can_batch_sampled(&self) -> bool {
+        matches!(self.phase, Phase::Generate) && !self.cancelled
+    }
+
+    /// Prepares one row for `SlotBackend::decode_batch_sampled`.
+    pub fn prepare_sampled_row(
+        &mut self,
+        slot: usize,
+        vocab_tokens: usize,
+    ) -> Result<SampledBatchRow<'_>> {
+        if !self.can_batch_sampled() {
+            return Err(Error::Backend(
+                "sampled batch row for a task that is not generating".into(),
+            ));
+        }
+        let token = self.last;
+        let position = (self.prompt_len + self.generated - 1) as u32;
+        self.pending_forced = None;
+
+        if self.token_only() {
+            return Ok(SampledBatchRow {
+                slot,
+                token,
+                position,
+                sample: RowSample::Greedy,
+            });
+        }
+
+        if let Some(forced) = self.forced_next()? {
+            self.pending_forced = Some(forced);
+            return Ok(SampledBatchRow {
+                slot,
+                token,
+                position,
+                sample: RowSample::Greedy,
+            });
+        }
+
+        let sample = match &mut self.constraint {
+            None => match self.sampler.next_device_params() {
+                Some(params) => RowSample::Device { params, mask: None },
+                None => RowSample::HostLogits,
+            },
+            Some(constraint) => match constraint.next_mask_words(vocab_tokens)? {
+                Some(mask) => match self.sampler.next_device_params() {
+                    Some(params) => RowSample::Device { params, mask: Some(mask) },
+                    None => RowSample::HostLogits,
+                },
+                None => RowSample::HostLogits,
+            },
+        };
+        Ok(SampledBatchRow { slot, token, position, sample })
+    }
+
+    /// Accepts a device-sampled (or greedy) token from `decode_batch_sampled`.
+    pub fn accept_batched_sampled(&mut self, token: i32) -> Result<Advance> {
+        if !self.can_batch_sampled() {
+            return Err(Error::Backend("batched token for a task that is not batching".into()));
+        }
+        if let Some(forced) = self.pending_forced.take() {
+            // `forced_next()` already accepted `forced` into `self.constraint`.
+            self.sampler.accept(forced);
+            self.deliver(forced)?;
+            return self.after_tokens();
+        }
+        if let Some(constraint) = &mut self.constraint {
+            constraint.accept_token(token)?;
+        }
+        if !self.token_only() {
+            self.sampler.accept(token);
+        }
+        self.deliver(token)?;
+        self.after_tokens()
+    }
+
+    /// Accepts host logits from `decode_batch_sampled` and runs host constraint + sampler.
+    pub fn accept_batched_logits(&mut self, logits: &[f32]) -> Result<Advance> {
+        if !self.can_batch_sampled() {
+            return Err(Error::Backend("batched logits for a task that is not batching".into()));
+        }
+        if let Some(forced) = self.pending_forced.take() {
+            self.sampler.accept(forced);
+            self.deliver(forced)?;
+            return self.after_tokens();
+        }
+        let token = self.draw_from_logits(logits)?;
+        self.deliver(token)?;
+        self.after_tokens()
+    }
+
+    /// Accepts one output from `SlotBackend::decode_batch_sampled`.
+    pub fn accept_sampled_batch(&mut self, output: BatchOutput) -> Result<Advance> {
+        match output {
+            BatchOutput::Token(token) => self.accept_batched_sampled(token),
+            BatchOutput::Logits(logits) => self.accept_batched_logits(&logits),
+        }
     }
 
     /// Before a prompt chunk, a greedy run without a constraint can have its chunk
@@ -280,9 +384,9 @@ impl SlotRun {
         self.output.finish(stats)
     }
 
-    /// Greedy without a constraint needs no host logits.
+    /// Plain greedy without penalties, logit bias, or a constraint needs no host logits.
     fn token_only(&self) -> bool {
-        self.sampler.is_greedy() && self.constraint.is_none()
+        !self.sampler.needs_host_logits() && self.constraint.is_none()
     }
 
     fn prompt_turn(
@@ -490,6 +594,10 @@ impl SlotRun {
         if logits.len() != backend.info().vocab_tokens as usize {
             return Err(Error::Backend("logits do not cover the vocabulary".into()));
         }
+        self.draw_from_logits(logits)
+    }
+
+    fn draw_from_logits(&mut self, logits: &[f32]) -> Result<i32> {
         let sampler = &mut self.sampler;
         let token = match &mut self.constraint {
             None => sampler.sample(logits)?,

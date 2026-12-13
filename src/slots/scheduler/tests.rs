@@ -702,3 +702,448 @@ fn concurrent_embedding_tasks_share_one_embed_batch_pass() {
     assert_eq!(device.embed_batches, [3]);
     assert_eq!(outcomes(&log), [Seen::Completed("e1"), Seen::Completed("e2")]);
 }
+
+#[derive(Clone, Debug, PartialEq)]
+enum RecordedSampleKind {
+    Greedy,
+    DeviceNoMask,
+    DeviceWithMask(Vec<u32>),
+    HostLogits,
+}
+
+struct SampledDevice {
+    inner: FakeBackend,
+    sampled_batches: Vec<Vec<(usize, i32, u32, RecordedSampleKind)>>,
+}
+
+impl SampledDevice {
+    fn new(slots: usize, batch_capacity: usize) -> Self {
+        let mut inner = backend(slots);
+        inner.device.batch_capacity = batch_capacity;
+        Self {
+            inner,
+            sampled_batches: Vec::new(),
+        }
+    }
+}
+
+impl Backend for SampledDevice {
+    fn info(&self) -> &ModelInfo {
+        self.inner.info()
+    }
+    fn logits(&self) -> Result<&[f32]> {
+        Ok(&[0.0; 32])
+    }
+    fn tokenize(&self, s: &str) -> Result<Vec<i32>> {
+        self.inner.tokenize(s)
+    }
+    fn detokenize(&self, t: &[i32]) -> Result<String> {
+        self.inner.detokenize(t)
+    }
+    fn reset(&mut self) -> Result<()> {
+        self.inner.reset()
+    }
+    fn evaluate(&mut self, t: &[i32], p: u32) -> Result<()> {
+        self.inner.evaluate(t, p)
+    }
+    fn sample_greedy(&mut self) -> Result<i32> {
+        Ok(2)
+    }
+    fn is_eog(&self, t: i32) -> bool {
+        self.inner.is_eog(t)
+    }
+}
+
+impl SlotBackend for SampledDevice {
+    fn slot_count(&self) -> usize {
+        self.inner.slot_count()
+    }
+    fn select_slot(&mut self, slot: usize) -> Result<()> {
+        self.inner.select_slot(slot)
+    }
+    fn restorable(&self, slot: usize, p: &[i32]) -> usize {
+        self.inner.restorable(slot, p)
+    }
+    fn abandon_slot(&mut self, slot: usize) -> Result<()> {
+        self.inner.abandon_slot(slot)
+    }
+    fn device_alive(&mut self) -> Result<()> {
+        self.inner.device_alive()
+    }
+    fn batch_capacity(&self) -> usize {
+        self.inner.batch_capacity()
+    }
+    fn decode_batch(&mut self, rows: &[BatchRow]) -> Result<Vec<i32>> {
+        self.inner.decode_batch(rows)
+    }
+    fn supports_sampled_batch(&self) -> bool {
+        true
+    }
+    fn decode_batch_sampled(&mut self, rows: &[SampledBatchRow<'_>]) -> Result<Vec<BatchOutput>> {
+        let mut recorded = Vec::with_capacity(rows.len());
+        let mut outputs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let kind = match row.sample {
+                RowSample::Greedy => RecordedSampleKind::Greedy,
+                RowSample::Device { mask: None, .. } => RecordedSampleKind::DeviceNoMask,
+                RowSample::Device { mask: Some(m), .. } => {
+                    RecordedSampleKind::DeviceWithMask(m.to_vec())
+                }
+                RowSample::HostLogits => RecordedSampleKind::HostLogits,
+            };
+            recorded.push((row.slot, row.token, row.position, kind));
+            match row.sample {
+                RowSample::HostLogits => {
+                    let mut logits = vec![0.0f32; self.inner.info.vocab_tokens as usize];
+                    logits[11] = 10.0;
+                    outputs.push(BatchOutput::Logits(logits));
+                }
+                RowSample::Greedy | RowSample::Device { .. } => {
+                    outputs.push(BatchOutput::Token(row.token + 1));
+                }
+            }
+        }
+        self.sampled_batches.push(recorded);
+        Ok(outputs)
+    }
+}
+
+struct RunTask {
+    name: &'static str,
+    run: super::super::SlotRun,
+    gone: Rc<RefCell<bool>>,
+    log: Log,
+}
+
+impl SlotTask for RunTask {
+    fn prompt(&self) -> &[i32] {
+        self.run.prompt()
+    }
+    fn abandoned(&self) -> bool {
+        *self.gone.borrow()
+    }
+    fn advance(&mut self, backend: &mut dyn SlotBackend, alone: bool) -> Result<Advance> {
+        self.log.borrow_mut().push(Seen::Advanced(self.name, alone));
+        self.run.advance(backend, alone)
+    }
+    fn batch_token(&self) -> Option<(i32, u32)> {
+        self.run.batch_token()
+    }
+    fn accept_batched(&mut self, token: i32) -> Result<Advance> {
+        self.log.borrow_mut().push(Seen::Batched(self.name, token));
+        self.run.accept_batched(token)
+    }
+    fn can_batch_sampled(&self) -> bool {
+        self.run.can_batch_sampled()
+    }
+    fn prepare_sampled_row(
+        &mut self,
+        slot: usize,
+        vocab_tokens: usize,
+    ) -> Result<SampledBatchRow<'_>> {
+        self.run.prepare_sampled_row(slot, vocab_tokens)
+    }
+    fn accept_sampled_batch(&mut self, output: BatchOutput) -> Result<Advance> {
+        let tok = match &output {
+            BatchOutput::Token(t) => *t,
+            BatchOutput::Logits(_) => -1,
+        };
+        self.log.borrow_mut().push(Seen::Batched(self.name, tok));
+        self.run.accept_sampled_batch(output)
+    }
+    fn complete(self) {
+        self.log.borrow_mut().push(Seen::Completed(self.name));
+    }
+    fn fail(self, _: String) {
+        self.log.borrow_mut().push(Seen::Failed(self.name));
+    }
+}
+
+struct TestReplyOutput {
+    tokens: Rc<RefCell<Vec<i32>>>,
+}
+
+impl crate::engine::ReplyOutput for TestReplyOutput {
+    fn token(&mut self, token: i32) -> Result<()> {
+        self.tokens.borrow_mut().push(token);
+        Ok(())
+    }
+    fn drain(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn finish(self: Box<Self>, _: Option<crate::engine::RunStats>) -> Result<crate::engine::SlotReply> {
+        Ok(crate::engine::SlotReply::Text(crate::engine::Completion {
+            text: String::new(),
+            finish_reason: crate::engine::FinishReason::Stop,
+            stop_sequence: None,
+            prompt_tokens: 0,
+            cached_tokens: 0,
+            generated_tokens: self.tokens.borrow().len(),
+            ttft_ns: 0,
+            tokens_per_second: 0.0,
+        }))
+    }
+}
+
+struct FakeGrammarConstraint {
+    mask: Vec<u32>,
+    forced: std::collections::VecDeque<Option<i32>>,
+    accepted: Rc<RefCell<Vec<i32>>>,
+}
+
+impl crate::grammar::LogitConstraint for FakeGrammarConstraint {
+    fn sample(
+        &mut self,
+        logits: &[f32],
+        pick: &mut dyn FnMut(&[f32]) -> Result<i32>,
+    ) -> Result<i32> {
+        let tok = pick(logits)?;
+        self.accepted.borrow_mut().push(tok);
+        Ok(tok)
+    }
+    fn forced_next(&mut self) -> Result<Option<i32>> {
+        Ok(self.forced.pop_front().flatten())
+    }
+    fn next_mask_words(&mut self, _vocab_tokens: usize) -> Result<Option<&[u32]>> {
+        Ok(Some(&self.mask))
+    }
+    fn accept_token(&mut self, token: i32) -> Result<()> {
+        self.accepted.borrow_mut().push(token);
+        Ok(())
+    }
+}
+
+fn make_run_task(
+    name: &'static str,
+    sampling: crate::sampling::Sampling,
+    constraint: Option<Box<dyn crate::grammar::LogitConstraint>>,
+    budget: u32,
+    log: &Log,
+) -> (RunTask, Rc<RefCell<Vec<i32>>>, Rc<RefCell<bool>>) {
+    let tokens = Rc::new(RefCell::new(Vec::new()));
+    let gone = Rc::new(RefCell::new(false));
+    let run = super::super::SlotRun::new(
+        vec![2, 3, 4],
+        budget,
+        crate::sampling::Sampler::new(sampling).unwrap(),
+        constraint,
+        Box::new(TestReplyOutput { tokens: tokens.clone() }),
+        std::sync::Arc::from([1]),
+    );
+    (
+        RunTask { name, run, gone: gone.clone(), log: log.clone() },
+        tokens,
+        gone,
+    )
+}
+
+#[test]
+fn scheduler_batches_mixed_greedy_sampled_and_constrained_slots() {
+    use crate::sampling::Sampling;
+
+    let log = Log::default();
+    let mut device = SampledDevice::new(4, 4);
+    let mut scheduler = Scheduler::new(4);
+
+    // Slot 0: plain greedy
+    let (t0, _, _) = make_run_task("greedy", Sampling::GREEDY, None, 5, &log);
+    // Slot 1: sampled without mask
+    let (t1, _, _) = make_run_task(
+        "sampled",
+        Sampling { temperature: 0.7, top_p: 0.9, top_k: 20, seed: Some(1), ..Sampling::GREEDY },
+        None,
+        5,
+        &log,
+    );
+    // Slot 2: constrained with mask
+    let accepted = Rc::new(RefCell::new(Vec::new()));
+    let (t2, _, _) = make_run_task(
+        "constrained",
+        Sampling { temperature: 0.7, seed: Some(2), ..Sampling::GREEDY },
+        Some(Box::new(FakeGrammarConstraint {
+            mask: vec![0x00ff_00ff],
+            forced: std::collections::VecDeque::new(),
+            accepted: accepted.clone(),
+        })),
+        5,
+        &log,
+    );
+    // Slot 3: penalized -> HostLogits
+    let (t3, tok3, _) = make_run_task(
+        "penalized",
+        Sampling { repeat_penalty: 1.1, repeat_last_n: 8, ..Sampling::GREEDY },
+        None,
+        5,
+        &log,
+    );
+
+    scheduler.admit(&device, t0);
+    scheduler.admit(&device, t1);
+    scheduler.admit(&device, t2);
+    scheduler.admit(&device, t3);
+
+    // Round 1: prompt turns for all 4 slots.
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert!(device.sampled_batches.is_empty());
+
+    // Round 2: all 4 generating slots join ONE decode_batch_sampled call.
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert_eq!(device.sampled_batches.len(), 1);
+    assert!(device.inner.device.batches.is_empty(), "mixed batch uses decode_batch_sampled");
+    let kinds: Vec<_> = device.sampled_batches[0].iter().map(|r| r.3.clone()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            RecordedSampleKind::Greedy,
+            RecordedSampleKind::DeviceNoMask,
+            RecordedSampleKind::DeviceWithMask(vec![0x00ff_00ff]),
+            RecordedSampleKind::HostLogits,
+        ]
+    );
+    // HostLogits row picked argmax token 11 from logits.
+    assert_eq!(*tok3.borrow().last().unwrap(), 11);
+    // Constrained row called accept_token on the device-sampled token.
+    assert_eq!(accepted.borrow().len(), 2);
+}
+
+#[test]
+fn constrained_slot_advances_forced_token_one_per_batch_step() {
+    use crate::sampling::Sampling;
+
+    let log = Log::default();
+    let mut device = SampledDevice::new(2, 4);
+    let mut scheduler = Scheduler::new(2);
+
+    let accepted = Rc::new(RefCell::new(Vec::new()));
+    // First None is for prompt's first token; then two forced tokens 14, 15; then None (normal masked step).
+    let (t0, tok0, _) = make_run_task(
+        "forced",
+        Sampling { temperature: 0.7, seed: Some(1), ..Sampling::GREEDY },
+        Some(Box::new(FakeGrammarConstraint {
+            mask: vec![0x0000_ffff],
+            forced: [None, Some(14), Some(15), None].into(),
+            accepted: accepted.clone(),
+        })),
+        6,
+        &log,
+    );
+    let (t1, tok1, _) = make_run_task(
+        "peer",
+        Sampling { temperature: 0.7, seed: Some(2), ..Sampling::GREEDY },
+        None,
+        6,
+        &log,
+    );
+
+    scheduler.admit(&device, t0);
+    scheduler.admit(&device, t1);
+
+    // Round 1: prompts.
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert_eq!(tok0.borrow().len(), 1);
+    assert_eq!(tok1.borrow().len(), 1);
+
+    // Round 2: slot 0 has forced_next() == Some(14) -> passes Greedy in batch, emits 14, advances KV pos 3->4.
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert_eq!(device.sampled_batches.len(), 1);
+    assert_eq!(device.sampled_batches[0][0].2, 3);
+    assert_eq!(device.sampled_batches[0][0].3, RecordedSampleKind::Greedy);
+    assert_eq!(device.sampled_batches[0][1].3, RecordedSampleKind::DeviceNoMask);
+    assert_eq!(*tok0.borrow().last().unwrap(), 14);
+    assert_eq!(accepted.borrow().len(), 1, "forced token must not be double-accepted");
+
+    // Round 3: slot 0 evaluates token 14 at position 4, emits second forced token 15.
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert_eq!(device.sampled_batches.len(), 2);
+    assert_eq!(device.sampled_batches[1][0].1, 14);
+    assert_eq!(device.sampled_batches[1][0].2, 4);
+    assert_eq!(device.sampled_batches[1][0].3, RecordedSampleKind::Greedy);
+    assert_eq!(*tok0.borrow().last().unwrap(), 15);
+    assert_eq!(accepted.borrow().len(), 1, "second forced token must not be double-accepted");
+
+    // Round 4: slot 0 evaluates token 15 at position 5 with DeviceWithMask, accepts sampled token 16.
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert_eq!(device.sampled_batches.len(), 3);
+    assert_eq!(device.sampled_batches[2][0].1, 15);
+    assert_eq!(device.sampled_batches[2][0].2, 5);
+    assert_eq!(
+        device.sampled_batches[2][0].3,
+        RecordedSampleKind::DeviceWithMask(vec![0x0000_ffff])
+    );
+    assert_eq!(*tok0.borrow().last().unwrap(), 16);
+    assert_eq!(*accepted.borrow().last().unwrap(), 16);
+}
+
+#[test]
+fn abandoned_sampled_slot_releases_without_affecting_peers() {
+    use crate::sampling::Sampling;
+
+    let log = Log::default();
+    let mut device = SampledDevice::new(3, 4);
+    let mut scheduler = Scheduler::new(3);
+
+    let (t0, _, gone0) = make_run_task(
+        "drop_me",
+        Sampling { temperature: 0.7, seed: Some(1), ..Sampling::GREEDY },
+        Some(Box::new(FakeGrammarConstraint {
+            mask: vec![0xffff_ffff],
+            forced: std::collections::VecDeque::new(),
+            accepted: Rc::new(RefCell::new(Vec::new())),
+        })),
+        5,
+        &log,
+    );
+    let (t1, tok1, _) = make_run_task(
+        "peer1",
+        Sampling { temperature: 0.7, seed: Some(2), ..Sampling::GREEDY },
+        None,
+        3,
+        &log,
+    );
+    let (t2, tok2, _) = make_run_task("peer2", Sampling::GREEDY, None, 3, &log);
+
+    scheduler.admit(&device, t0);
+    scheduler.admit(&device, t1);
+    scheduler.admit(&device, t2);
+
+    // Round 1: prompts.
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    // Round 2: all 3 batched together.
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert_eq!(device.sampled_batches.len(), 1);
+    assert_eq!(device.sampled_batches[0].len(), 3);
+
+    // Client 0 disconnects mid-batch.
+    *gone0.borrow_mut() = true;
+
+    // Round 3: slot 0 is released without error; slots 1 and 2 finish cleanly in one batch.
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert!(scheduler.has_free_slot());
+    assert!(scheduler.is_idle());
+    assert_eq!(device.sampled_batches.len(), 2);
+    assert_eq!(device.sampled_batches[1].len(), 2);
+    assert_eq!(tok1.borrow().len(), 3);
+    assert_eq!(tok2.borrow().len(), 3);
+    assert_eq!(outcomes(&log), [Seen::Completed("peer1"), Seen::Completed("peer2")]);
+}
+
+#[test]
+fn all_greedy_batch_keeps_decode_batch_fast_path_even_when_sampled_supported() {
+    use crate::sampling::Sampling;
+
+    let log = Log::default();
+    let mut device = SampledDevice::new(2, 4);
+    let mut scheduler = Scheduler::new(2);
+
+    let (t0, _, _) = make_run_task("g0", Sampling::GREEDY, None, 3, &log);
+    let (t1, _, _) = make_run_task("g1", Sampling::GREEDY, None, 3, &log);
+    scheduler.admit(&device, t0);
+    scheduler.admit(&device, t1);
+
+    // Round 1: prompts.
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    // Round 2: both plain greedy -> must call decode_batch, not decode_batch_sampled.
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert_eq!(device.inner.device.batches.len(), 1);
+    assert!(device.sampled_batches.is_empty());
+}

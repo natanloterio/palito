@@ -251,18 +251,22 @@ def sha256_file(path: Path, head_mb: int = 0) -> str:
 def gpu_lock():
     # If a parent `flock /tmp/palito-gpu.lock ...` already holds the lock on an
     # inherited fd, avoid re-opening LOCK_PATH (which would deadlock on flock(2)).
+    inherited = False
     try:
         for entry in os.listdir("/proc/self/fd"):
             try:
                 fd = int(entry)
                 if os.readlink(f"/proc/self/fd/{entry}") == LOCK_PATH:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    yield
-                    return
+                    inherited = True
+                    break
             except (OSError, ValueError):
                 continue
     except OSError:
         pass
+    if inherited:
+        yield
+        return
     with open(LOCK_PATH, "a") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:

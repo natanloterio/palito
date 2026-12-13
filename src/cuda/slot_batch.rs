@@ -1373,7 +1373,9 @@ impl CudaBackend {
                 let gate = l.gate.as_ref().unwrap();
                 [&l.q, &l.k, &l.v, &l.output, gate, &l.up, &l.down]
                     .into_iter()
-                    .all(|t| matches!(t.kind, 12 | 14) && t.width % 256 == 0)
+                    .all(|t| {
+                        matches!(t.kind, 12 | 14 | 150) && t.width % 256 == 0
+                    })
             })
     }
 
@@ -2505,7 +2507,22 @@ impl CudaBackend {
             let batch_logits = self.work.batch_logits.as_mut().unwrap();
             let q6k_mma = self.functions.contains_key("matvec_q6k_mma16")
                 && std::env::var_os("PALITO_NO_Q6K_MMA").is_none();
-            if t.kind == 14 && t.width % 256 == 0 && q6k_mma {
+            if t.kind == crate::gguf::NVFP4_KIND as i32 {
+                let (kname, grid, threads) =
+                    super::nvfp4::nvfp4_matmul_launch(t.rows as u32, n as u32);
+                launch!(
+                    self,
+                    kname,
+                    grid; threads,
+                    &t.bytes,
+                    &t.kind,
+                    &self.work.normalized,
+                    batch_logits,
+                    &t.width,
+                    &t.rows,
+                    &n_i32
+                );
+            } else if t.kind == 14 && t.width % 256 == 0 && q6k_mma {
                 launch!(
                     self,
                     "matvec_q6k_mma16",
@@ -2800,12 +2817,13 @@ impl CudaBackend {
         n: i32,
         q6k: Option<&Q6kSlotKernels>,
     ) -> Result<()> {
+        let nvfp4 = crate::gguf::NVFP4_KIND as i32;
         let width = self.weights.layers[layer].q.width;
         let need_q8 = {
             let l = &self.weights.layers[layer];
             [&l.q, &l.k, &l.v]
                 .into_iter()
-                .any(|t| t.kind != 14 || q6k.is_none())
+                .any(|t| t.kind != nvfp4 && (t.kind != 14 || q6k.is_none()))
         };
         if need_q8 {
             self.quantize_slot_q8_from_normalized(n * width)?;
@@ -2817,7 +2835,28 @@ impl CudaBackend {
                 SlotProj::V => self.weights.layers[layer].v.kind,
                 _ => unreachable!(),
             };
-            if let Some(q6k) = q6k
+            if kind == nvfp4 {
+                let (t, out) = match proj {
+                    SlotProj::Q => (&self.weights.layers[layer].q, &mut self.work.q),
+                    SlotProj::K => (&self.weights.layers[layer].k, &mut self.work.k),
+                    SlotProj::V => (&self.weights.layers[layer].v, &mut self.work.v),
+                    _ => unreachable!(),
+                };
+                let (kname, grid, threads) =
+                    super::nvfp4::nvfp4_matmul_launch(t.rows as u32, n as u32);
+                launch!(
+                    self,
+                    kname,
+                    grid; threads,
+                    &t.bytes,
+                    &t.kind,
+                    &self.work.normalized,
+                    out,
+                    &t.width,
+                    &t.rows,
+                    &n
+                );
+            } else if let Some(q6k) = q6k
                 && kind == 14
             {
                 let t = match proj {
@@ -2856,15 +2895,34 @@ impl CudaBackend {
         activated: i32,
         q6k: Option<&Q6kSlotKernels>,
     ) -> Result<()> {
+        let nvfp4 = crate::gguf::NVFP4_KIND as i32;
         let width = self.weights.spec.width as i32;
         let (gate_kind, up_kind, down_kind) = {
             let l = &self.weights.layers[layer];
             (l.gate.as_ref().unwrap().kind, l.up.kind, l.down.kind)
         };
-        if gate_kind != 14 || up_kind != 14 || q6k.is_none() {
+        let need_q8 = (gate_kind != nvfp4 && (gate_kind != 14 || q6k.is_none()))
+            || (up_kind != nvfp4 && (up_kind != 14 || q6k.is_none()));
+        if need_q8 {
             self.quantize_slot_q8_from_normalized(n * width)?;
         }
-        if let Some(q6k) = q6k
+        if gate_kind == nvfp4 {
+            let t = self.weights.layers[layer].gate.as_ref().unwrap();
+            let (kname, grid, threads) =
+                super::nvfp4::nvfp4_matmul_launch(t.rows as u32, n as u32);
+            launch!(
+                self,
+                kname,
+                grid; threads,
+                &t.bytes,
+                &t.kind,
+                &self.work.normalized,
+                &mut self.work.gate,
+                &t.width,
+                &t.rows,
+                &n
+            );
+        } else if let Some(q6k) = q6k
             && gate_kind == 14
         {
             Self::launch_q6k_decode(
@@ -2883,7 +2941,23 @@ impl CudaBackend {
         } else {
             self.launch_mmq_pipe32_prequantized(layer, SlotProj::Gate, n)?;
         }
-        if let Some(q6k) = q6k
+        if up_kind == nvfp4 {
+            let t = &self.weights.layers[layer].up;
+            let (kname, grid, threads) =
+                super::nvfp4::nvfp4_matmul_launch(t.rows as u32, n as u32);
+            launch!(
+                self,
+                kname,
+                grid; threads,
+                &t.bytes,
+                &t.kind,
+                &self.work.normalized,
+                &mut self.work.up,
+                &t.width,
+                &t.rows,
+                &n
+            );
+        } else if let Some(q6k) = q6k
             && up_kind == 14
         {
             Self::launch_q6k_decode(
@@ -2899,7 +2973,31 @@ impl CudaBackend {
         } else {
             self.launch_mmq_pipe32_prequantized(layer, SlotProj::Up, n)?;
         }
-        if let Some(q6k) = q6k
+        if down_kind == nvfp4 {
+            launch!(
+                self,
+                "swiglu",
+                ((activated as u32).div_ceil(256), 1, 1),
+                &mut self.work.gate,
+                &self.work.up,
+                &activated
+            );
+            let t = &self.weights.layers[layer].down;
+            let (kname, grid, threads) =
+                super::nvfp4::nvfp4_matmul_launch(t.rows as u32, n as u32);
+            launch!(
+                self,
+                kname,
+                grid; threads,
+                &t.bytes,
+                &t.kind,
+                &self.work.gate,
+                &mut self.work.down,
+                &t.width,
+                &t.rows,
+                &n
+            );
+        } else if let Some(q6k) = q6k
             && down_kind == 14
         {
             Self::launch_q6k_decode(
@@ -2939,6 +3037,24 @@ impl CudaBackend {
     }
 
     fn gguf_slot_mmq_single(&mut self, layer: usize, proj: SlotProj, n: i32) -> Result<()> {
+        if self.weights.layers[layer].output.kind == crate::gguf::NVFP4_KIND as i32 {
+            let t = &self.weights.layers[layer].output;
+            let (kname, grid, threads) =
+                super::nvfp4::nvfp4_matmul_launch(t.rows as u32, n as u32);
+            launch!(
+                self,
+                kname,
+                grid; threads,
+                &t.bytes,
+                &t.kind,
+                &self.work.attended,
+                &mut self.work.projected,
+                &t.width,
+                &t.rows,
+                &n
+            );
+            return Ok(());
+        }
         let count = n * self.weights.layers[layer].output.width;
         {
             let work = self

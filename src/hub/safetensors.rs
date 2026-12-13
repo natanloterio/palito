@@ -15,7 +15,13 @@ use super::{
 };
 use crate::cli_ui::fail;
 use half::f16;
-use palito::{Error, Result};
+use palito::{
+    Error, Result,
+    nvfp4::{
+        NVFP4_SUPERBLOCK_BYTES, Q6K_SUPERBLOCK, Q6K_SUPERBLOCK_BYTES, nvfp4_row_to_q6k,
+        nvfp4_row_to_superblocks,
+    },
+};
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -39,7 +45,14 @@ const SHARD_WORKERS: usize = 6;
 
 const GGUF_TYPE_F32: u32 = 0;
 const GGUF_TYPE_Q8_0: u32 = 8;
+const GGUF_TYPE_Q6_K: u32 = 14;
 const GGUF_TYPE_BF16: u32 = 30;
+/// `gguf::NVFP4_KIND`: the checkpoint's codes, untouched.
+const GGUF_TYPE_NVFP4: u32 = 150;
+
+/// How `NVFP4` projections are stored in the assembled GGUF: `q8_0` (default), `q6_k` or
+/// `nvfp4` (native; dense CUDA and CPU only).
+const NVFP4_STORAGE_ENV: &str = "PALITO_NVFP4_STORAGE";
 
 const FP4_E2M1_LUT: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
@@ -364,11 +377,32 @@ fn choose_matrix_kind(cols: usize) -> u32 {
     }
 }
 
+/// The GGUF kind `PALITO_NVFP4_STORAGE` asks for, or `None` for the default expansion.
+fn nvfp4_storage_requested(value: Option<&str>) -> Result<Option<u32>> {
+    match value.map(|v| v.to_ascii_lowercase()).as_deref() {
+        None | Some("" | "q8_0") => Ok(None),
+        Some("q6_k") => Ok(Some(GGUF_TYPE_Q6_K)),
+        Some("nvfp4") => Ok(Some(GGUF_TYPE_NVFP4)),
+        Some(other) => Err(Error::Invalid(format!(
+            "{NVFP4_STORAGE_ENV}={other} is not supported (expected q8_0, q6_k or nvfp4)"
+        ))),
+    }
+}
+
+/// Storage of a projection that the checkpoint holds as `NVFP4`.
+fn choose_nvfp4_kind(cols: usize, storage: Option<u32>) -> u32 {
+    storage
+        .filter(|_| cols >= Q6K_SUPERBLOCK && cols.is_multiple_of(Q6K_SUPERBLOCK))
+        .unwrap_or_else(|| choose_matrix_kind(cols))
+}
+
 #[inline]
 fn gguf_row_bytes(cols: usize, kind: u32) -> u64 {
     match kind {
         GGUF_TYPE_F32 => (cols as u64) * 4,
         GGUF_TYPE_Q8_0 => ((cols / 32) as u64) * 34,
+        GGUF_TYPE_NVFP4 => ((cols / Q6K_SUPERBLOCK) * NVFP4_SUPERBLOCK_BYTES) as u64,
+        GGUF_TYPE_Q6_K => ((cols / Q6K_SUPERBLOCK) * Q6K_SUPERBLOCK_BYTES) as u64,
         GGUF_TYPE_BF16 => (cols as u64) * 2,
         _ => unreachable!("unsupported output GGUF kind {kind}"),
     }
@@ -941,6 +975,67 @@ impl<'a> RowDecoder<'a> {
         }
     }
 
+    /// Reads row `row_idx` of an `NVFP4` tensor into `w_buf` (nibbles) and `s_buf` (scales) and
+    /// returns its global scale.
+    fn read_nvfp4_row(&mut self, row_idx: usize) -> Result<f32> {
+        let RowDecodeMode::Nvfp4 {
+            w_start,
+            w_row_bytes,
+            s_start,
+            s_row_bytes,
+            global_scales,
+        } = &self.mode
+        else {
+            return Err(Error::Invalid(
+                "Q6_K and NVFP4 storage need an nvfp4 source tensor".into(),
+            ));
+        };
+        self.backing.read_range(
+            self.data_start,
+            w_start + (row_idx as u64) * (*w_row_bytes as u64),
+            *w_row_bytes,
+            &mut self.w_buf,
+        )?;
+        self.backing.read_range(
+            self.data_start,
+            s_start + (row_idx as u64) * (*s_row_bytes as u64),
+            *s_row_bytes,
+            &mut self.s_buf,
+        )?;
+        Ok(match global_scales {
+            Some(gs_vec) => {
+                let rows_per_scale = self.total_rows / gs_vec.len();
+                gs_vec[row_idx / rows_per_scale]
+            }
+            None => 1.0,
+        })
+    }
+
+    /// Writes row `row_idx` as GGUF `kind`: `Q6_K` straight from the `NVFP4` codes, any other
+    /// kind through `f32_row`.
+    fn encode_row(
+        &mut self,
+        row_idx: usize,
+        e4m3_lut: &[f32; 256],
+        e8m0_lut: &[f32; 256],
+        f32_row: &mut [f32],
+        kind: u32,
+        out: &mut [u8],
+    ) -> Result<()> {
+        if matches!(kind, GGUF_TYPE_Q6_K | GGUF_TYPE_NVFP4) {
+            let gs = self.read_nvfp4_row(row_idx)?;
+            let repack = if kind == GGUF_TYPE_Q6_K {
+                nvfp4_row_to_q6k
+            } else {
+                nvfp4_row_to_superblocks
+            };
+            return repack(&self.w_buf, &self.s_buf, gs, out);
+        }
+        self.decode_row(row_idx, e4m3_lut, e8m0_lut, f32_row)?;
+        encode_row_from_f32(f32_row, kind, out);
+        Ok(())
+    }
+
     fn decode_row(
         &mut self,
         row_idx: usize,
@@ -978,32 +1073,8 @@ impl<'a> RowDecoder<'a> {
                     _ => unreachable!(),
                 }
             }
-            RowDecodeMode::Nvfp4 {
-                w_start,
-                w_row_bytes,
-                s_start,
-                s_row_bytes,
-                global_scales,
-            } => {
-                self.backing.read_range(
-                    self.data_start,
-                    w_start + (row_idx as u64) * (*w_row_bytes as u64),
-                    *w_row_bytes,
-                    &mut self.w_buf,
-                )?;
-                self.backing.read_range(
-                    self.data_start,
-                    s_start + (row_idx as u64) * (*s_row_bytes as u64),
-                    *s_row_bytes,
-                    &mut self.s_buf,
-                )?;
-                let gs = match global_scales {
-                    Some(gs_vec) => {
-                        let rows_per_scale = self.total_rows / gs_vec.len();
-                        gs_vec[row_idx / rows_per_scale]
-                    }
-                    None => 1.0,
-                };
+            RowDecodeMode::Nvfp4 { .. } => {
+                let gs = self.read_nvfp4_row(row_idx)?;
                 for (grp_idx, (&sb, out_grp)) in self
                     .s_buf
                     .iter()
@@ -1285,12 +1356,14 @@ fn execute_shard_op(
             while r < *total_rows {
                 let cur = (r + batch).min(*total_rows) - r;
                 for b in 0..cur {
-                    dec.decode_row(r + b, e4m3_lut, e8m0_lut, &mut f32_row)?;
-                    encode_row_from_f32(
-                        &f32_row,
+                    dec.encode_row(
+                        r + b,
+                        e4m3_lut,
+                        e8m0_lut,
+                        &mut f32_row,
                         *out_kind,
                         &mut out_buf[b * row_bytes..(b + 1) * row_bytes],
-                    );
+                    )?;
                 }
                 write_at_all(
                     part_file,
@@ -1316,12 +1389,14 @@ fn execute_shard_op(
                 while local < row_count {
                     let cur = (local + batch).min(row_count) - local;
                     for b in 0..cur {
-                        dec.decode_row(row_start + local + b, e4m3_lut, e8m0_lut, &mut f32_row)?;
-                        encode_row_from_f32(
-                            &f32_row,
+                        dec.encode_row(
+                            row_start + local + b,
+                            e4m3_lut,
+                            e8m0_lut,
+                            &mut f32_row,
                             out_kind,
                             &mut out_buf[b * row_bytes..(b + 1) * row_bytes],
-                        );
+                        )?;
                     }
                     write_at_all(
                         part_file,
@@ -2082,6 +2157,7 @@ fn plan_molmo3(
     tpl_str: Option<&str>,
     renderer_hint: &str,
     by_name: &HashMap<String, OllamaLayer>,
+    nvfp4_storage: Option<u32>,
 ) -> Result<ConversionPlan> {
     let tcfg = top_cfg.get("text_config").unwrap_or(top_cfg);
     let width = json_usize(tcfg, "hidden_size")?;
@@ -2133,8 +2209,10 @@ fn plan_molmo3(
     let mat_kind = choose_matrix_kind(width);
     let q_size = heads * head_dim;
     let kv_size = kv_heads * head_dim;
-    let out_mat_kind = choose_matrix_kind(q_size);
-    let down_mat_kind = choose_matrix_kind(hidden);
+    // Only the decoder projections are NVFP4; the embedding and lm_head are BF16.
+    let proj_kind = choose_nvfp4_kind(width, nvfp4_storage);
+    let out_mat_kind = choose_nvfp4_kind(q_size, nvfp4_storage);
+    let down_mat_kind = choose_nvfp4_kind(hidden, nvfp4_storage);
 
     let mut tensors = Vec::new();
     let mut tensor_idx_by_name = HashMap::new();
@@ -2160,15 +2238,15 @@ fn plan_molmo3(
 
     for i in 0..n_layers {
         add_tensor(format!("blk.{i}.attn_norm.weight"), vec![width as u64], GGUF_TYPE_F32);
-        add_tensor(format!("blk.{i}.attn_q.weight"), vec![width as u64, q_size as u64], mat_kind);
-        add_tensor(format!("blk.{i}.attn_k.weight"), vec![width as u64, kv_size as u64], mat_kind);
-        add_tensor(format!("blk.{i}.attn_v.weight"), vec![width as u64, kv_size as u64], mat_kind);
+        add_tensor(format!("blk.{i}.attn_q.weight"), vec![width as u64, q_size as u64], proj_kind);
+        add_tensor(format!("blk.{i}.attn_k.weight"), vec![width as u64, kv_size as u64], proj_kind);
+        add_tensor(format!("blk.{i}.attn_v.weight"), vec![width as u64, kv_size as u64], proj_kind);
         add_tensor(format!("blk.{i}.attn_q_norm.weight"), vec![head_dim as u64], GGUF_TYPE_F32);
         add_tensor(format!("blk.{i}.attn_k_norm.weight"), vec![head_dim as u64], GGUF_TYPE_F32);
         add_tensor(format!("blk.{i}.attn_output.weight"), vec![q_size as u64, width as u64], out_mat_kind);
         add_tensor(format!("blk.{i}.ffn_norm.weight"), vec![width as u64], GGUF_TYPE_F32);
-        add_tensor(format!("blk.{i}.ffn_gate.weight"), vec![width as u64, hidden as u64], mat_kind);
-        add_tensor(format!("blk.{i}.ffn_up.weight"), vec![width as u64, hidden as u64], mat_kind);
+        add_tensor(format!("blk.{i}.ffn_gate.weight"), vec![width as u64, hidden as u64], proj_kind);
+        add_tensor(format!("blk.{i}.ffn_up.weight"), vec![width as u64, hidden as u64], proj_kind);
         add_tensor(format!("blk.{i}.ffn_down.weight"), vec![hidden as u64, width as u64], down_mat_kind);
     }
 
@@ -2261,12 +2339,12 @@ fn plan_molmo3(
                 total_rows: q_size + 2 * kv_size,
                 cols: width,
                 slices: vec![
-                    (0, q_size, mat_kind, off_of(&format!("blk.{i}.attn_q.weight"))),
-                    (q_size, kv_size, mat_kind, off_of(&format!("blk.{i}.attn_k.weight"))),
+                    (0, q_size, proj_kind, off_of(&format!("blk.{i}.attn_q.weight"))),
+                    (q_size, kv_size, proj_kind, off_of(&format!("blk.{i}.attn_k.weight"))),
                     (
                         q_size + kv_size,
                         kv_size,
-                        mat_kind,
+                        proj_kind,
                         off_of(&format!("blk.{i}.attn_v.weight")),
                     ),
                 ],
@@ -2294,8 +2372,8 @@ fn plan_molmo3(
                 total_rows: 2 * hidden,
                 cols: width,
                 slices: vec![
-                    (0, hidden, mat_kind, off_of(&format!("blk.{i}.ffn_up.weight"))),
-                    (hidden, hidden, mat_kind, off_of(&format!("blk.{i}.ffn_gate.weight"))),
+                    (0, hidden, proj_kind, off_of(&format!("blk.{i}.ffn_up.weight"))),
+                    (hidden, hidden, proj_kind, off_of(&format!("blk.{i}.ffn_gate.weight"))),
                 ],
             },
         });
@@ -3304,6 +3382,18 @@ pub(crate) fn assemble_ollama_safetensors(
         .or_else(|| top_cfg["text_config"]["model_type"].as_str())
         .unwrap_or("");
 
+    let mut nvfp4_storage =
+        nvfp4_storage_requested(std::env::var(NVFP4_STORAGE_ENV).ok().as_deref())?;
+    if nvfp4_storage.is_some()
+        && !fetch_opt_json("hf_quant_config.json")?.is_some_and(|c| {
+            c["quantization"]["quant_algo"]
+                .as_str()
+                .is_some_and(|a| a.ends_with("NVFP4"))
+        })
+    {
+        nvfp4_storage = None;
+    }
+
     let mut plan = if arch_name == "Molmo3ForConditionalGeneration"
         || model_type.starts_with("molmo3")
         || renderer_hint == "molmo3"
@@ -3316,6 +3406,7 @@ pub(crate) fn assemble_ollama_safetensors(
             tpl_str.as_deref(),
             &renderer_hint,
             &by_name,
+            nvfp4_storage,
         )?
     } else if matches!(
         arch_name,
@@ -3698,4 +3789,152 @@ fn process_one_blob(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One-tensor nvfp4 shard laid out like the molmo3 blobs: `U32` nibbles, `U8` scales and an
+    /// `F32` global scale.
+    fn nvfp4_shard(rows: usize, cols: usize, gs: f32) -> Vec<u8> {
+        let (w, s) = (rows * cols / 2, rows * cols / 16);
+        let header = format!(
+            r#"{{"__metadata__":{{"quant_type":"nvfp4"}},"t.weight":{{"dtype":"U32","shape":[{rows},{}],"data_offsets":[0,{w}]}},"t.weight.scale":{{"dtype":"U8","shape":[{rows},{}],"data_offsets":[{w},{}]}},"t.weight.global_scale":{{"dtype":"F32","shape":[],"data_offsets":[{},{}]}}}}"#,
+            cols / 8,
+            cols / 16,
+            w + s,
+            w + s,
+            w + s + 4
+        );
+        let mut out = (header.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(header.as_bytes());
+        out.extend((0..w).map(|i| (i * 37 + i / 8) as u8));
+        out.extend((0..s).map(|i| 88 + (i * 7 % 39) as u8));
+        out.extend_from_slice(&gs.to_le_bytes());
+        out
+    }
+
+    fn decoder(shard: &[u8], rows: usize, cols: usize) -> RowDecoder<'_> {
+        let data_start = 8 + u64::from_le_bytes(shard[..8].try_into().unwrap());
+        let hdr = parse_safetensor_header_bytes(
+            &shard[8..data_start as usize],
+            data_start,
+            shard.len() as u64 - data_start,
+        )
+        .unwrap();
+        RowDecoder::new(&hdr, ShardBacking::Memory(shard), "t.weight", rows, cols).unwrap()
+    }
+
+    /// Minimal GGUF block readers, so the check does not depend on the encoders.
+    fn q8_0(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .chunks_exact(34)
+            .flat_map(|b| {
+                let d = f16_bytes_to_f32(b[0], b[1]);
+                b[2..].iter().map(move |&q| d * f32::from(q as i8))
+            })
+            .collect()
+    }
+
+    fn q6_k(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .chunks_exact(Q6K_SUPERBLOCK_BYTES)
+            .flat_map(|b| {
+                let d = f16_bytes_to_f32(b[208], b[209]);
+                (0..256).map(move |i| {
+                    let (h, lane, quarter) = (i / 128, i % 32, (i % 128) / 32);
+                    let low = (b[h * 64 + lane + (quarter % 2) * 32] >> (4 * (quarter / 2))) & 15;
+                    let high = (b[128 + h * 32 + lane] >> (2 * quarter)) & 3;
+                    let q = i32::from(low | (high << 4)) - 32;
+                    d * f32::from(b[192 + i / 16] as i8) * q as f32
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nvfp4_rows_repack_to_q6k_closer_than_q8_0() {
+        let (rows, cols) = (4usize, 512usize);
+        let shard = nvfp4_shard(rows, cols, 0.000_2);
+        let (e4m3, e8m0) = (build_e4m3_lut(), build_e8m0_lut());
+        let mut dec = decoder(&shard, rows, cols);
+        let mut f32_row = vec![0.0f32; cols];
+        let (mut err6, mut err8, mut power) = (0.0f64, 0.0f64, 0.0f64);
+        for r in 0..rows {
+            let mut six = vec![0u8; gguf_row_bytes(cols, GGUF_TYPE_Q6_K) as usize];
+            let mut eight = vec![0u8; gguf_row_bytes(cols, GGUF_TYPE_Q8_0) as usize];
+            dec.encode_row(r, &e4m3, &e8m0, &mut f32_row, GGUF_TYPE_Q6_K, &mut six)
+                .unwrap();
+            dec.encode_row(r, &e4m3, &e8m0, &mut f32_row, GGUF_TYPE_Q8_0, &mut eight)
+                .unwrap();
+            let sq = |a: &[f32]| -> f64 {
+                a.iter()
+                    .zip(&f32_row)
+                    .map(|(x, y)| f64::from(x - y).powi(2))
+                    .sum()
+            };
+            err6 += sq(&q6_k(&six));
+            err8 += sq(&q8_0(&eight));
+            power += f32_row.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+        }
+        assert!(power > 0.0);
+        assert!(err6 < 1e-5 * power, "q6_k error {:e}", err6 / power);
+        assert!(err6 < err8, "{err6:e} vs {err8:e}");
+    }
+
+    #[test]
+    fn q6k_storage_refuses_unquantized_sources() {
+        let header = r#"{"t.weight":{"dtype":"BF16","shape":[1,256],"data_offsets":[0,512]}}"#;
+        let mut shard = (header.len() as u64).to_le_bytes().to_vec();
+        shard.extend_from_slice(header.as_bytes());
+        shard.extend_from_slice(&[0; 512]);
+        let mut out = vec![0u8; Q6K_SUPERBLOCK_BYTES];
+        assert!(
+            decoder(&shard, 1, 256)
+                .encode_row(
+                    0,
+                    &build_e4m3_lut(),
+                    &build_e8m0_lut(),
+                    &mut [0.0; 256],
+                    GGUF_TYPE_Q6_K,
+                    &mut out
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn nvfp4_storage_defaults_to_q8_0() {
+        assert_eq!(nvfp4_storage_requested(None).unwrap(), None);
+        assert_eq!(nvfp4_storage_requested(Some("Q8_0")).unwrap(), None);
+        assert_eq!(nvfp4_storage_requested(Some("Q6_K")).unwrap(), Some(GGUF_TYPE_Q6_K));
+        assert_eq!(nvfp4_storage_requested(Some("nvfp4")).unwrap(), Some(GGUF_TYPE_NVFP4));
+        assert!(nvfp4_storage_requested(Some("fp4")).is_err());
+        assert_eq!(choose_nvfp4_kind(2560, None), GGUF_TYPE_Q8_0);
+        assert_eq!(choose_nvfp4_kind(2560, Some(GGUF_TYPE_Q6_K)), GGUF_TYPE_Q6_K);
+        assert_eq!(choose_nvfp4_kind(2592, Some(GGUF_TYPE_NVFP4)), GGUF_TYPE_Q8_0);
+    }
+
+    #[test]
+    fn every_e4m3_and_e8m0_code_decodes_to_the_format_value() {
+        for code in 0u8..=255 {
+            let got = decode_e4m3fn(code);
+            let (exp, man) = (i32::from((code >> 3) & 15), f32::from(code & 7) / 8.0);
+            if code & 0x7f == 0x7f {
+                assert!(got.is_nan());
+                continue;
+            }
+            let mag = if exp == 0 {
+                man * 2f32.powi(-6)
+            } else {
+                (1.0 + man) * 2f32.powi(exp - 7)
+            };
+            assert_eq!(got, if code & 0x80 != 0 { -mag } else { mag }, "e4m3 {code:#x}");
+        }
+        for code in 0u8..255 {
+            assert_eq!(f64::from(decode_e8m0(code)), 2f64.powi(i32::from(code) - 127));
+        }
+        assert!(decode_e8m0(255).is_nan());
+    }
 }

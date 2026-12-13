@@ -351,6 +351,10 @@ pub(crate) fn qtip_tile_bytes(kind: u32) -> Option<usize> {
         _ => None,
     }
 }
+/// Native `NVFP4` projections written by the safetensors loader (`palito` only, not ggml): row
+/// superblocks of 256 `E2M1` nibbles, 16 `UE4M3` scales and the tensor's `f32` global scale.
+pub(crate) const NVFP4_KIND: u32 = 150;
+
 /// Suffix of the companion vector of a QTIP3 tensor.
 pub(crate) const QTIP3_COMPANION: &str = ".qtip";
 
@@ -379,6 +383,7 @@ pub(crate) fn layout(kind: u32) -> Result<(usize, usize, &'static str)> {
     match kind {
         QTIP3_KIND if cfg!(feature = "qtip-research") => Ok((256, QTIP3_TILE_BYTES, "QTIP3")),
         QTIP2_KIND if cfg!(feature = "qtip-research") => Ok((256, QTIP2_TILE_BYTES, "QTIP2")),
+        NVFP4_KIND => Ok((256, crate::nvfp4::NVFP4_SUPERBLOCK_BYTES, "NVFP4")),
         0 => Ok((1, 4, "F32")),
         1 => Ok((1, 2, "F16")),
         2 => Ok((32, 18, "Q4_0")),
@@ -421,6 +426,9 @@ pub(crate) fn finite_packed(kind: u32, bytes: &[u8]) -> bool {
     }
     if kind == 39 {
         return bytes[0] != 0xff;
+    }
+    if kind == NVFP4_KIND {
+        return crate::nvfp4::superblock_finite(bytes);
     }
     // Integer quants/scales are bounded: finite F16 scales cannot overflow F32 products.
     half_bits_finite(
@@ -498,6 +506,7 @@ pub(crate) fn decode(kind: u32, bytes: &[u8], output: &mut [f32]) {
         0 => output[0] = f32::from_le_bytes(bytes.try_into().expect("validated F32 block")),
         1 => output[0] = half(bytes, 0),
         30 => output[0] = bf16(bytes),
+        NVFP4_KIND => crate::nvfp4::decode_superblock(bytes, output),
         2 => {
             let scale = half(bytes, 0);
             for (i, value) in output.iter_mut().enumerate() {

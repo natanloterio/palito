@@ -1743,6 +1743,294 @@ hyb_moe_b1_swiglu(const unsigned* __restrict__ t0,
 }
 
 // ============================================================================
+// B=1 fused split-K kernels: the last block to finish a row-block also runs the step that
+// used to be the next launch (split-K reduction, SwiGLU prep, residual add + unit norm).
+// - Blocks never wait for each other: every block publishes its partials, then counts itself
+//   on a device counter; only the block that completes the count continues.
+// - That one block sums the partials in split order (and experts in rank order), so the result
+//   does not depend on which block finishes last and matches the separate launches bit for bit.
+// - Counters wrap to zero on the last arrival (atomicInc), so replays need no reset launch.
+// - Partials of the same launch are read with ordinary loads: __ldg is not coherent with them.
+// ============================================================================
+
+#define HYB_FUSED_LOADS 8
+
+// Whole block, after its stores. True in the last of `arrivals` blocks, which may then read
+// what all of them stored.
+__device__ __forceinline__ bool hyb_block_arrives_last(unsigned* counter, unsigned arrivals,
+                                                       int& flag) {
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        flag = atomicInc(counter, arrivals - 1u) == arrivals - 1u ? 1 : 0;
+        __threadfence();
+    }
+    __syncthreads();
+    return flag != 0;
+}
+
+// p[0] + p[stride] + ... in order from zero, as hyb_splitk_reduce_multi, with
+// HYB_FUSED_LOADS loads in flight. Padding adds +0.0f to a sum that is never -0.0f.
+__device__ __forceinline__ float hyb_sum_splits(const float* p, size_t stride, int splits) {
+    float acc = 0.0f;
+    for (int s = 0; s < splits; s += HYB_FUSED_LOADS) {
+        float v[HYB_FUSED_LOADS];
+#pragma unroll
+        for (int u = 0; u < HYB_FUSED_LOADS; ++u) {
+            v[u] = (s + u < splits) ? p[(size_t)(s + u) * stride] : 0.0f;
+        }
+#pragma unroll
+        for (int u = 0; u < HYB_FUSED_LOADS; ++u) {
+            acc += v[u];
+        }
+    }
+    return acc;
+}
+
+__device__ __forceinline__ float hyb_warp_sum(float value) {
+#pragma unroll
+    for (int stride = 16; stride > 0; stride /= 2) {
+        value += __shfl_xor_sync(0xffffffffu, value, stride);
+    }
+    return value;
+}
+
+// Whole 512-thread block: norm_out = x * rsqrt(mean(x^2) + eps), the tail of residual_unit_norm
+// and combine_unit_norm (kernels.cu). That module is compiled without FMA contraction and this
+// one with it, hence the explicit __fmul_rn / __fadd_rn. Needs width <= 2048, a multiple of 4.
+__device__ __forceinline__ void hyb_unit_norm_tail(const float* x, float* norm_out, int width,
+                                                   float epsilon, float (&partial)[HYB_CHUNK]) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int n4 = width >> 2;
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float sum = 0.0f;
+    if (tid < n4) {
+        v = reinterpret_cast<const float4*>(x)[tid];
+        sum = __fadd_rn(__fadd_rn(__fadd_rn(__fmul_rn(v.x, v.x), __fmul_rn(v.y, v.y)),
+                                  __fmul_rn(v.z, v.z)),
+                        __fmul_rn(v.w, v.w));
+    }
+    sum = hyb_warp_sum(sum);
+    if (lane == 0) {
+        partial[tid >> 5] = sum;
+    }
+    __syncthreads();
+    const float total = hyb_warp_sum(lane < 16 ? partial[lane] : 0.0f);
+    const float inverse = rsqrtf(__fadd_rn(total / (float)width, epsilon));
+    if (tid < n4) {
+        reinterpret_cast<float4*>(norm_out)[tid] =
+            make_float4(v.x * inverse, v.y * inverse, v.z * inverse, v.w * inverse);
+    }
+}
+
+// hyb_b1_prepacked + hyb_splitk_reduce_multi, and with `x_res` also residual_unit_norm
+// (y0 is then not written). Grid and block as hyb_b1_prepacked with splits > 1.
+// Counters: one per row-block, then one for the whole launch.
+extern "C" __global__ void __launch_bounds__(512, 3)
+hyb_b1_prepacked_fused(const unsigned* __restrict__ t0,
+                       const unsigned* __restrict__ l0,
+                       const float* __restrict__ r0,
+                       float* y0,
+                       float s0,
+                       int rows0,
+                       const unsigned* __restrict__ xr_h2,
+                       int cols,
+                       int chunks_per_split,
+                       float* partials,
+                       unsigned* counters,
+                       float* x_res,
+                       float* norm_out,
+                       float epsilon) {
+    __shared__ float scratch[HYB_CHUNK];
+    __shared__ int last;
+    const int rb = blockIdx.x;
+    const int splits = gridDim.y;
+    hyb_b1_core<false, true>(t0, l0, reinterpret_cast<const float*>(xr_h2), nullptr, nullptr, r0,
+                             y0, partials, rows0, rows0, cols, chunks_per_split, splits, s0, rb, rb,
+                             blockIdx.y, 0, 1);
+    if (!hyb_block_arrives_last(counters + rb, splits, last)) {
+        return;
+    }
+    const int row = rb * HYB_CHUNK + threadIdx.x;
+    if (threadIdx.x < HYB_CHUNK) {
+        const float sum = hyb_sum_splits(partials + row, rows0, splits);
+        if (x_res != nullptr) {
+            x_res[row] += sum;
+        } else {
+            y0[row] = sum;
+        }
+    }
+    if (x_res != nullptr && hyb_block_arrives_last(counters + gridDim.x, gridDim.x, last)) {
+        hyb_unit_norm_tail(x_res, norm_out, rows0, epsilon, scratch);
+    }
+}
+
+// hyb_moe_b1 (splits > 1) + hyb_splitk_swiglu_prep_b1. Gate and Up must have the same shape,
+// rows == Down cols. Grid and block as hyb_moe_b1.
+// Counters: [used][rows / 256], each counting the Gate and the Up splits of one 256-chunk.
+extern "C" __global__ void __launch_bounds__(512, 3)
+hyb_moe_b1_gate_up_prep(const unsigned* __restrict__ t0,
+                        const unsigned* __restrict__ t1,
+                        const unsigned* __restrict__ l0,
+                        const unsigned* __restrict__ l1,
+                        const float* __restrict__ sc0,
+                        const float* __restrict__ sc1,
+                        const float* __restrict__ c0,
+                        const float* __restrict__ c1,
+                        const float* __restrict__ r0,
+                        const float* __restrict__ r1,
+                        int rows,
+                        const float* __restrict__ x,
+                        const int* __restrict__ ids,
+                        int cols,
+                        int used,
+                        int chunks_per_split,
+                        int splits,
+                        float* partials,
+                        const float* __restrict__ down_col_signs,
+                        unsigned* xr_h2,
+                        int skip_down_rht,
+                        unsigned* counters) {
+    __shared__ float scratch[HYB_CHUNK];
+    __shared__ int last;
+    const int rbs = rows / HYB_CHUNK;
+    const bool is_up = (int)blockIdx.x >= rbs;
+    const int chunk = is_up ? blockIdx.x - rbs : blockIdx.x;
+    const int assign = blockIdx.y;
+    const int expert = __ldg(ids + assign);
+    const size_t expert_stride = (size_t)(rows / HYB_TILE) * (cols / HYB_TILE) * HYB_WORDS;
+    hyb_b1_core<false>((is_up ? t1 : t0) + (size_t)expert * expert_stride, is_up ? l1 : l0, x,
+                       nullptr, is_up ? c1 : c0, is_up ? r1 : r0, nullptr, partials, rows, 2 * rows,
+                       cols, chunks_per_split, splits, __ldg((is_up ? sc1 : sc0) + expert), chunk,
+                       blockIdx.x, blockIdx.z, assign, used);
+    if (!hyb_block_arrives_last(counters + assign * rbs + chunk, 2 * splits, last)) {
+        return;
+    }
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int c = chunk * HYB_CHUNK;
+    if (tid < HYB_CHUNK) {
+        const size_t stride = (size_t)used * 2 * rows;
+        const float* p = partials + (size_t)assign * 2 * rows + c + tid;
+        const float gate = hyb_sum_splits(p, stride, splits);
+        const float up = hyb_sum_splits(p + rows, stride, splits);
+        float v = gate / (1.0f + expf(-gate)) * up;
+        if (!skip_down_rht) {
+            v *= __ldg(down_col_signs + c + tid);
+        }
+        scratch[tid] = v;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        float v[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            v[e] = scratch[lane + 32 * e];
+        }
+        if (!skip_down_rht) {
+            hyb_fwht256_warp(v);
+        }
+        unsigned* dst = xr_h2 + (size_t)assign * (rows >> 1) + (c >> 1);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float other = __shfl_xor_sync(0xffffffffu, v[e], 1);
+            if ((lane & 1) == 0) {
+                unsigned h2;
+                asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(h2) : "f"(v[e]), "f"(other));
+                dst[(lane >> 1) + 16 * e] = h2;
+            }
+        }
+    }
+}
+
+// hyb_moe_b1_prepacked (splits > 1) + hyb_splitk_reduce_multi, and with `x_res` also
+// combine_unit_norm over the `used` experts (y0 is then not written).
+// Grid and block as hyb_moe_b1_prepacked. Counters: without x_res [rows0 / 256][used], each
+// counting the splits; with x_res one per row-block (splits * used), then one for the launch.
+extern "C" __global__ void __launch_bounds__(512, 3)
+hyb_moe_b1_prepacked_fused(const unsigned* __restrict__ t0,
+                           const unsigned* __restrict__ l0,
+                           const float* __restrict__ sc0,
+                           const float* __restrict__ r0,
+                           float* y0,
+                           int rows0,
+                           const unsigned* __restrict__ xr_h2,
+                           const int* __restrict__ ids,
+                           int cols,
+                           int used,
+                           int chunks_per_split,
+                           int splits,
+                           float* partials,
+                           unsigned* counters,
+                           float* x_res,
+                           const float* __restrict__ weights,
+                           float* norm_out,
+                           float epsilon) {
+    __shared__ float scratch[HYB_CHUNK];
+    __shared__ int last;
+    const int rb = blockIdx.x;
+    const int assign = blockIdx.y;
+    const int expert = __ldg(ids + assign);
+    const size_t expert_stride = (size_t)(rows0 / HYB_TILE) * (cols / HYB_TILE) * HYB_WORDS;
+    const unsigned* x_assign = xr_h2 + (size_t)assign * (cols >> 1);
+    hyb_b1_core<false, true>(t0 + (size_t)expert * expert_stride, l0,
+                             reinterpret_cast<const float*>(x_assign), nullptr, nullptr, r0, y0,
+                             partials, rows0, rows0, cols, chunks_per_split, splits,
+                             __ldg(sc0 + expert), rb, rb, blockIdx.z, assign, used);
+
+    const int row = rb * HYB_CHUNK + threadIdx.x;
+    const size_t split_stride = (size_t)used * rows0;
+    if (x_res == nullptr) {
+        if (hyb_block_arrives_last(counters + rb * used + assign, splits, last)
+            && threadIdx.x < HYB_CHUNK) {
+            const size_t slot = (size_t)assign * rows0 + row;
+            y0[slot] = hyb_sum_splits(partials + slot, split_stride, splits);
+        }
+        return;
+    }
+    if (!hyb_block_arrives_last(counters + rb, splits * used, last)) {
+        return;
+    }
+    if (threadIdx.x < HYB_CHUNK) {
+        // Expert-major walk over [used][splits]: e sums one expert's splits in order from zero,
+        // c accumulates fma(weight, e, c) in rank order, as combine_unit_norm.
+        float c = 0.0f, e = 0.0f;
+        int load_s = 0, load_p = 0, s = 0, p = 0;
+        const int slots = used * splits;
+        for (int k = 0; k < slots; k += HYB_FUSED_LOADS) {
+            float v[HYB_FUSED_LOADS];
+#pragma unroll
+            for (int u = 0; u < HYB_FUSED_LOADS; ++u) {
+                v[u] = (k + u < slots)
+                    ? partials[(size_t)load_p * split_stride + (size_t)load_s * rows0 + row]
+                    : 0.0f;
+                if (++load_p == splits) {
+                    load_p = 0;
+                    ++load_s;
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < HYB_FUSED_LOADS; ++u) {
+                if (k + u < slots) {
+                    e += v[u];
+                    if (++p == splits) {
+                        c = fmaf(__ldg(weights + s), e, c);
+                        e = 0.0f;
+                        p = 0;
+                        ++s;
+                    }
+                }
+            }
+        }
+        x_res[row] += c;
+    }
+    if (hyb_block_arrives_last(counters + gridDim.x, gridDim.x, last)) {
+        hyb_unit_norm_tail(x_res, norm_out, rows0, epsilon, scratch);
+    }
+}
+
+// ============================================================================
 // Large-M PLT1 HYB Q=5 Tensor-Core Prefill Kernels (M > 16, zero reconversion)
 // - Direct in-register HYB Q=5 decode via warp-register LUT -> mma.m16n8k16.
 // - 16 warps/CTA = 256 rows = exact H_256 chunk size; fused output FWHT in

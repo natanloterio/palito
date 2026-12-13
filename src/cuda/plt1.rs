@@ -12,7 +12,8 @@ use crate::{
 };
 use cudarc::{
     driver::{
-        CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
+        CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, LaunchConfig,
+        PushKernelArg,
     },
     nvrtc::CompileOptions,
 };
@@ -87,7 +88,82 @@ pub struct Plt1Layer {
 
 const MOE_MAX_ASSIGNS: usize = 256;
 
+/// Device counters per B=1 fused kernel (see `hyb_block_arrives_last`): one per row-block or
+/// (row-block, expert) pair plus one for the launch. Split-K needs at most 255 pairs.
+const B1_FUSED_COUNTERS: usize = 256;
+/// Widest residual stream the fused unit norm covers: one `float4` per thread of a 512 block.
+const B1_FUSED_NORM_MAX_WIDTH: usize = 2048;
+
+/// `(splits, chunks_per_split)` of a B=1 split-K launch: as many column splits as fit in
+/// about 510 blocks (3 per SM), none of them empty.
+fn b1_splits(blocks_per_split: usize, total_chunks: usize) -> (usize, usize) {
+    let wanted = (510usize / blocks_per_split.max(1)).clamp(1, total_chunks);
+    let chunks_per_split = total_chunks.div_ceil(wanted);
+    (total_chunks.div_ceil(chunks_per_split), chunks_per_split)
+}
+
+/// Shapes of one MoE layer's two fused B=1 launches.
+#[derive(Debug, PartialEq, Eq)]
+struct MoeB1Plan {
+    gate_up_splits: (usize, usize),
+    down_splits: (usize, usize),
+}
+
+/// The fused path needs split-K in both launches (otherwise there is no reduction to fuse),
+/// Gate and Up of one shape feeding Down, and counters for every (row-block, expert) pair.
+fn plan_moe_b1(
+    gate: (usize, usize),
+    up: (usize, usize),
+    down: (usize, usize),
+    used: usize,
+) -> Option<MoeB1Plan> {
+    let aligned = [gate.0, gate.1, down.0, down.1]
+        .iter()
+        .all(|n| *n > 0 && n.is_multiple_of(256));
+    if !aligned || used == 0 || gate != up || gate.0 != down.1 {
+        return None;
+    }
+    let gate_up_splits = b1_splits(2 * (gate.0 / 256) * used, gate.1 / 256);
+    let down_splits = b1_splits((down.0 / 256) * used, down.1 / 256);
+    (gate_up_splits.0 > 1
+        && down_splits.0 > 1
+        && (gate.0 / 256) * used <= B1_FUSED_COUNTERS
+        && (down.0 / 256) * used < B1_FUSED_COUNTERS)
+        .then_some(MoeB1Plan { gate_up_splits, down_splits })
+}
+
+/// B=1 kernels whose last block also runs the following split-K reduction, SwiGLU prep or
+/// residual + norm, saving one or two launches each.
+struct B1FusedKernels {
+    prepacked: CudaFunction,
+    moe_gate_up_prep: CudaFunction,
+    moe_prepacked: CudaFunction,
+}
+
+impl B1FusedKernels {
+    fn load(module: &Arc<CudaModule>) -> Result<Self> {
+        let load = |name: &str| module.load_function(name).map_err(cuda_err);
+        Ok(Self {
+            prepacked: load("hyb_b1_prepacked_fused")?,
+            moe_gate_up_prep: load("hyb_moe_b1_gate_up_prep")?,
+            moe_prepacked: load("hyb_moe_b1_prepacked_fused")?,
+        })
+    }
+}
+
+/// Where a fused B=1 projection adds its result: `x += y`, `norm_out = x * rsqrt(mean(x^2) + eps)`.
+/// All-null (`Default`) stores the projection itself.
+#[derive(Clone, Copy, Default)]
+struct UnitNormSink {
+    x: u64,
+    /// Router weights of the selected experts (MoE Down only).
+    weights: u64,
+    norm_out: u64,
+    epsilon: f32,
+}
+
 struct Plt1KernelSet {
+    b1_fused: B1FusedKernels,
     b1_plain: CudaFunction,
     b1_swiglu: CudaFunction,
     b1_prepacked: CudaFunction,
@@ -141,6 +217,11 @@ pub struct Plt1HybRuntime {
     moe_group_offsets: CudaSlice<i32>,
     moe_group_assigns: CudaSlice<i32>,
     moe_num_groups: CudaSlice<i32>,
+    /// Arrival counters of the B=1 fused kernels, all zero between launches:
+    /// `[O, Gate+Up, Down][B1_FUSED_COUNTERS]`.
+    b1_fused_counters: CudaSlice<u32>,
+    /// False under `PALITO_NO_B1_FUSION=1` (separate reduction and prep launches).
+    b1_fusion: bool,
     /// Tracks `(ids_ptr, total_assigns)` grouped by `run_moe_gate_up` so the paired
     /// `run_moe_down` skips redundant re-grouping on the same layer.
     last_moe_group: (AtomicU64, AtomicUsize),
@@ -395,6 +476,7 @@ impl Plt1HybRuntime {
             splitk_reduce: CudaFunction,
         }
         struct ExtraKernels {
+            b1_fused: B1FusedKernels,
             b1_plain: CudaFunction,
             b1_swiglu: CudaFunction,
             b1_prepacked: CudaFunction,
@@ -464,6 +546,7 @@ impl Plt1HybRuntime {
                 };
                 let extra = if want_extra {
                     Some(ExtraKernels {
+                        b1_fused: B1FusedKernels::load(&module)?,
                         b1_plain: module.load_function("hyb_b1_multi").map_err(cuda_err)?,
                         b1_swiglu: module
                             .load_function("hyb_b1_multi_swiglu")
@@ -547,6 +630,7 @@ impl Plt1HybRuntime {
             kernels.insert(
                 (pair_bits, skip_in, skip_out),
                 Plt1KernelSet {
+                    b1_fused: extra.b1_fused,
                     b1_plain: extra.b1_plain,
                     b1_swiglu: extra.b1_swiglu,
                     b1_prepacked: extra.b1_prepacked,
@@ -645,6 +729,11 @@ impl Plt1HybRuntime {
             .map_err(cuda_err)?;
         let moe_group_assigns = stream.alloc_zeros::<i32>(MOE_MAX_ASSIGNS).map_err(cuda_err)?;
         let moe_num_groups = stream.alloc_zeros::<i32>(1).map_err(cuda_err)?;
+        let b1_fused_counters = stream
+            .alloc_zeros::<u32>(3 * B1_FUSED_COUNTERS)
+            .map_err(cuda_err)?;
+        let b1_fusion =
+            !std::env::var("PALITO_NO_B1_FUSION").is_ok_and(|v| !v.is_empty() && v != "0");
 
         Ok(Self {
             index,
@@ -666,6 +755,8 @@ impl Plt1HybRuntime {
             moe_group_offsets,
             moe_group_assigns,
             moe_num_groups,
+            b1_fused_counters,
+            b1_fusion,
             last_moe_group: (AtomicU64::new(0), AtomicUsize::new(0)),
             kernels,
         })
@@ -1229,6 +1320,10 @@ impl Plt1HybRuntime {
         y_out: &mut CudaSlice<f32>,
         xr_h2: &CudaSlice<f32>,
     ) -> Result<()> {
+        let y_ptr = y_out.device_ptr(&self.stream).0;
+        if self.launch_o_b1_fused(o, y_ptr, xr_h2, UnitNormSink::default())? {
+            return Ok(());
+        }
         let skip_in = (o.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
         let skip_out = (o.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
         let kset = &self.kernels[&(o.desc.pair_bits, skip_in, skip_out)];
@@ -1292,6 +1387,12 @@ impl Plt1HybRuntime {
         y_down: &mut CudaSlice<f32>,
         used: usize,
     ) -> Result<()> {
+        let x_ptr = x.device_ptr(&self.stream).0;
+        let y_ptr = y_down.device_ptr(&self.stream).0;
+        let sink = UnitNormSink::default();
+        if self.launch_moe_b1_fused(gate, up, down, x_ptr, ids, xr_or_gate, y_ptr, sink, used)? {
+            return Ok(());
+        }
         let gu_skip_in = (gate.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
         let gu_skip_out = (gate.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
         let gu_kset = &self.kernels[&(gate.desc.pair_bits, gu_skip_in, gu_skip_out)];
@@ -1451,6 +1552,225 @@ impl Plt1HybRuntime {
             self.launch_splitk_reduce(d_partials_ptr, dy0, 0, 0, d_rows_i, 0, 0, used, d_splits)?;
         }
         Ok(())
+    }
+
+    fn b1_fused_counters_ptr(&self, region: usize) -> u64 {
+        self.b1_fused_counters.device_ptr(&self.stream).0
+            + (region * B1_FUSED_COUNTERS * std::mem::size_of::<u32>()) as u64
+    }
+
+    /// `O` projection and its split-K reduction in one launch, writing `y_ptr` or, with a sink,
+    /// the residual stream and its unit norm. Returns false (nothing launched) if unsupported.
+    fn launch_o_b1_fused(
+        &self,
+        o: &Plt1GpuTensor,
+        y_ptr: u64,
+        xr_h2: &CudaSlice<f32>,
+        sink: UnitNormSink,
+    ) -> Result<bool> {
+        let (rows, cols) = (o.desc.rows as usize, o.desc.cols as usize);
+        let total_rb = rows / 256;
+        let (splits, cps) = b1_splits(total_rb, cols / 256);
+        if !self.b1_fusion
+            || splits <= 1
+            || total_rb >= B1_FUSED_COUNTERS
+            || (sink.x != 0 && rows > B1_FUSED_NORM_MAX_WIDTH)
+        {
+            return Ok(false);
+        }
+        let skip_in = (o.desc.flags & tensor_flags::SKIP_IN_RHT) != 0;
+        let skip_out = (o.desc.flags & tensor_flags::SKIP_OUT_RHT) != 0;
+        let kset = &self.kernels[&(o.desc.pair_bits, skip_in, skip_out)];
+        let partials_ptr = self.splitk_scratch.device_ptr(&self.stream).0;
+        let counters_ptr = self.b1_fused_counters_ptr(0);
+        let (rows_i, cols_i, cps_i) = (rows as i32, cols as i32, cps as i32);
+        let mut b = self.stream.launch_builder(&kset.b1_fused.prepacked);
+        b.arg(&o.tiles)
+            .arg(&o.lut)
+            .arg(&o.signs)
+            .arg(&y_ptr)
+            .arg(&o.desc.scale)
+            .arg(&rows_i)
+            .arg(xr_h2)
+            .arg(&cols_i)
+            .arg(&cps_i)
+            .arg(&partials_ptr)
+            .arg(&counters_ptr)
+            .arg(&sink.x)
+            .arg(&sink.norm_out)
+            .arg(&sink.epsilon);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (total_rb as u32, splits as u32, 1),
+                block_dim: (512, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(cuda_err)?;
+        Ok(true)
+    }
+
+    /// MoE B=1 MLP in two launches: `Gate + Up + SwiGLU prep`, then `Down + split-K reduction`,
+    /// writing `y_ptr` or, with a sink, the weighted expert sum into the residual stream and its
+    /// unit norm. Returns false (nothing launched) if unsupported.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_moe_b1_fused(
+        &self,
+        gate: &Plt1GpuTensor,
+        up: &Plt1GpuTensor,
+        down: &Plt1GpuTensor,
+        x_ptr: u64,
+        ids: &CudaSlice<i32>,
+        xr_h2: &mut CudaSlice<f32>,
+        y_ptr: u64,
+        sink: UnitNormSink,
+        used: usize,
+    ) -> Result<bool> {
+        let shape = |t: &Plt1GpuTensor| (t.desc.rows as usize, t.desc.cols as usize);
+        let Some(plan) = plan_moe_b1(shape(gate), shape(up), shape(down), used) else {
+            return Ok(false);
+        };
+        let (d_rows, d_ff) = shape(down);
+        if !self.b1_fusion || (sink.x != 0 && d_rows > B1_FUSED_NORM_MAX_WIDTH) {
+            return Ok(false);
+        }
+        let flag = |t: &Plt1GpuTensor, f| (t.desc.flags & f) != 0;
+        let kset = |t: &Plt1GpuTensor| {
+            &self.kernels[&(
+                t.desc.pair_bits,
+                flag(t, tensor_flags::SKIP_IN_RHT),
+                flag(t, tensor_flags::SKIP_OUT_RHT),
+            )]
+        };
+        let scales = |t: &Plt1GpuTensor| {
+            t.scales
+                .as_ref()
+                .map(|s| s.device_ptr(&self.stream).0)
+                .ok_or_else(|| Error::Invalid(format!("MoE tensor {} missing .scales", t.desc.name)))
+        };
+        // `signs` holds the row signs, then the column signs.
+        let signs = |t: &Plt1GpuTensor| {
+            let rows_ptr = t.signs.device_ptr(&self.stream).0;
+            (rows_ptr, rows_ptr + u64::from(t.desc.rows) * std::mem::size_of::<f32>() as u64)
+        };
+        let (gate_scales, up_scales, down_scales) = (scales(gate)?, scales(up)?, scales(down)?);
+        let ((gate_rs, gate_cs), (up_rs, up_cs)) = (signs(gate), signs(up));
+        let (down_rs, down_cs) = signs(down);
+        let partials_ptr = self.splitk_scratch.device_ptr(&self.stream).0;
+        let xr_ptr = xr_h2.device_ptr(&self.stream).0;
+        let (d_ff_i, used_i) = (d_ff as i32, used as i32);
+        {
+            let (splits, cps) = plan.gate_up_splits;
+            let (cols_i, cps_i, splits_i) = (gate.desc.cols as i32, cps as i32, splits as i32);
+            let skip_down_rht = i32::from(flag(down, tensor_flags::SKIP_IN_RHT));
+            let counters_ptr = self.b1_fused_counters_ptr(1);
+            let mut b = self
+                .stream
+                .launch_builder(&kset(gate).b1_fused.moe_gate_up_prep);
+            b.arg(&gate.tiles).arg(&up.tiles);
+            b.arg(&gate.lut).arg(&up.lut);
+            b.arg(&gate_scales).arg(&up_scales);
+            b.arg(&gate_cs).arg(&up_cs);
+            b.arg(&gate_rs).arg(&up_rs);
+            b.arg(&d_ff_i)
+                .arg(&x_ptr)
+                .arg(ids)
+                .arg(&cols_i)
+                .arg(&used_i)
+                .arg(&cps_i)
+                .arg(&splits_i)
+                .arg(&partials_ptr)
+                .arg(&down_cs)
+                .arg(&xr_ptr)
+                .arg(&skip_down_rht)
+                .arg(&counters_ptr);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: ((2 * d_ff / 256) as u32, used as u32, splits as u32),
+                    block_dim: (512, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+        let (splits, cps) = plan.down_splits;
+        let (rows_i, cps_i, splits_i) = (d_rows as i32, cps as i32, splits as i32);
+        let counters_ptr = self.b1_fused_counters_ptr(2);
+        let mut b = self.stream.launch_builder(&kset(down).b1_fused.moe_prepacked);
+        b.arg(&down.tiles)
+            .arg(&down.lut)
+            .arg(&down_scales)
+            .arg(&down_rs)
+            .arg(&y_ptr)
+            .arg(&rows_i)
+            .arg(&xr_ptr)
+            .arg(ids)
+            .arg(&d_ff_i)
+            .arg(&used_i)
+            .arg(&cps_i)
+            .arg(&splits_i)
+            .arg(&partials_ptr)
+            .arg(&counters_ptr)
+            .arg(&sink.x)
+            .arg(&sink.weights)
+            .arg(&sink.norm_out)
+            .arg(&sink.epsilon);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: ((d_rows / 256) as u32, used as u32, splits as u32),
+                block_dim: (512, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(cuda_err)?;
+        Ok(true)
+    }
+
+    /// [`Self::run_o_b1_prepacked`] fused with `residual_unit_norm`: adds the projection to `x`
+    /// and writes the unit-normalized stream to `norm_out`, one launch instead of three.
+    /// Returns false, having launched nothing, when the caller must use the separate kernels.
+    pub fn run_o_b1_prepacked_norm(
+        &self,
+        o: &Plt1GpuTensor,
+        xr_h2: &CudaSlice<f32>,
+        x: &mut CudaSlice<f32>,
+        norm_out: &mut CudaSlice<f32>,
+        epsilon: f32,
+    ) -> Result<bool> {
+        let sink = UnitNormSink {
+            x: x.device_ptr(&self.stream).0,
+            weights: 0,
+            norm_out: norm_out.device_ptr(&self.stream).0,
+            epsilon,
+        };
+        self.launch_o_b1_fused(o, 0, xr_h2, sink)
+    }
+
+    /// [`Self::run_moe_mlp_b1`] fused with `combine_unit_norm`: adds the `weights`-weighted
+    /// expert outputs to `x` and overwrites `normalized` (the MLP input) with the next layer's
+    /// unit-normalized input, two launches instead of five.
+    /// Returns false, having launched nothing, when the caller must use the separate kernels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_moe_mlp_b1_norm(
+        &self,
+        layer: &Plt1Layer,
+        normalized: &mut CudaSlice<f32>,
+        ids: &CudaSlice<i32>,
+        weights: &CudaSlice<f32>,
+        xr_h2: &mut CudaSlice<f32>,
+        x: &mut CudaSlice<f32>,
+        used: usize,
+        epsilon: f32,
+    ) -> Result<bool> {
+        let normalized_ptr = normalized.device_ptr(&self.stream).0;
+        let sink = UnitNormSink {
+            x: x.device_ptr(&self.stream).0,
+            weights: weights.device_ptr(&self.stream).0,
+            norm_out: normalized_ptr,
+            epsilon,
+        };
+        let Plt1Layer { gate, up, down, .. } = layer;
+        self.launch_moe_b1_fused(gate, up, down, normalized_ptr, ids, xr_h2, 0, sink, used)
     }
 
     fn group_moe_assignments(&self, ids: &CudaSlice<i32>, total_assigns: usize) -> Result<()> {
@@ -4192,5 +4512,245 @@ mod tests {
         }
         let cos = dot / (na.sqrt() * nb.sqrt());
         assert!(cos >= 0.9995, "MoE IMMA32 vs HMMA32 cos={cos:.6}");
+    }
+
+    #[test]
+    fn b1_split_plan_matches_qwen3_30b_and_bounds_counters() {
+        // Qwen3-30B-A3B: Gate/Up 768x2048, Down 2048x768, 8 experts per token; O 2048x4096.
+        let plan = plan_moe_b1((768, 2048), (768, 2048), (2048, 768), 8).unwrap();
+        assert_eq!(plan.gate_up_splits, (8, 1));
+        assert_eq!(plan.down_splits, (3, 1));
+        assert_eq!(b1_splits(2048 / 256, 4096 / 256), (16, 1));
+
+        for blocks in 1..=600 {
+            for chunks in 1..=64 {
+                let (splits, cps) = b1_splits(blocks, chunks);
+                // Every split owns a chunk and together they cover all of them.
+                assert!((splits - 1) * cps < chunks && splits * cps >= chunks);
+                assert!(splits == 1 || splits * blocks <= 510);
+            }
+        }
+        for d_model in [512, 1024, 2048, 4096] {
+            for d_ff in [256, 512, 768, 1024, 2048] {
+                for used in 1..=32 {
+                    let gate = (d_ff, d_model);
+                    if plan_moe_b1(gate, gate, (d_model, d_ff), used).is_some() {
+                        assert!((d_ff / 256) * used <= B1_FUSED_COUNTERS);
+                        assert!((d_model / 256) * used < B1_FUSED_COUNTERS);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn b1_fused_moe_plan_rejects_unsupported_shapes() {
+        let (gate, down) = ((768, 2048), (2048, 768));
+        assert!(plan_moe_b1(gate, gate, down, 0).is_none());
+        assert!(plan_moe_b1(gate, (512, 2048), down, 8).is_none());
+        assert!(plan_moe_b1(gate, gate, (2048, 512), 8).is_none());
+        assert!(plan_moe_b1((700, 2048), (700, 2048), (2048, 700), 8).is_none());
+        // One Down chunk: nothing to reduce, the separate launches already do this directly.
+        assert!(plan_moe_b1((256, 2048), (256, 2048), (2048, 256), 8).is_none());
+        // Too many experts for split-K.
+        assert!(plan_moe_b1(gate, gate, down, 64).is_none());
+    }
+
+    /// One MoE layer with Qwen3-30B-A3B shapes and random tiles, opened through the loader.
+    fn synthetic_moe_runtime(ctx: &Arc<CudaContext>, n_experts: usize) -> Plt1HybRuntime {
+        use crate::plt1::{PLT1_VERSION, Plt1Header, Plt1Writer, SectionKind};
+        let mut seed = 0x2545_f491_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let header = Plt1Header {
+            version: PLT1_VERSION,
+            target_sm: 1200,
+            flags: flags::FOLDED_RMSNORM | flags::FOLDED_RESIDUAL_RHT,
+            num_sections: 0,
+            section_dir_offset: 0,
+            n_layers: 1,
+            d_model: 2048,
+            d_ff: 768,
+            vocab_size: 256,
+        };
+        let lut = HybCodebook::gaussian_for_q(5).lut_f16x2.to_vec();
+        let mut writer = Plt1Writer::new(header);
+        writer.add_section(SectionKind::MetadataJson, 0, br#"{"state_bits":10}"#.to_vec());
+        let (skip_in, skip_out) = (tensor_flags::SKIP_IN_RHT, tensor_flags::SKIP_OUT_RHT);
+        for (name, rows, cols, skip, experts) in [
+            ("attn_q", 4096usize, 2048usize, skip_in, 1usize),
+            ("attn_k", 512, 2048, skip_in, 1),
+            ("attn_v", 512, 2048, skip_in, 1),
+            ("attn_output", 2048, 4096, skip_out, 1),
+            ("ffn_gate_exps", 768, 2048, skip_in, n_experts),
+            ("ffn_up_exps", 768, 2048, skip_in, n_experts),
+            ("ffn_down_exps", 2048, 768, skip_out, n_experts),
+        ] {
+            let desc = |name: String, codec, scale| TensorDesc {
+                name,
+                rows: rows as u32,
+                cols: cols as u32,
+                codec,
+                flags: skip | tensor_flags::MMA_SWIZZLED,
+                pair_bits: 6,
+                lut_bits: 5,
+                scale,
+                teal_thresholds: [0.0; 4],
+                data_offset: 0,
+                data_size: 0,
+                lut_offset: 0,
+            };
+            let words = experts * (rows / 16) * (cols / 16) * (128 * 6 / 32);
+            let tiles = (0..words).flat_map(|_| next().to_le_bytes()).collect();
+            let name = format!("blk.0.{name}.weight");
+            writer.add_tensor(
+                desc(name.clone(), Codec::QtipHybQ5, 0.0037),
+                tiles,
+                Some(lut.clone()),
+            );
+            let signs = (0..rows + cols)
+                .flat_map(|_| if next() & 1 == 0 { 1.0f32 } else { -1.0 }.to_le_bytes())
+                .collect();
+            writer.add_tensor(desc(format!("{name}.signs"), Codec::F16, 0.0), signs, None);
+            if experts > 1 {
+                let scales = (0..experts)
+                    .flat_map(|e| (0.002f32 + 0.0003 * e as f32).to_le_bytes())
+                    .collect();
+                writer.add_tensor(desc(format!("{name}.scales"), Codec::F16, 0.0), scales, None);
+            }
+        }
+        let path = std::env::temp_dir().join(format!("palito-b1-fused-{}.palito", std::process::id()));
+        writer.write_to(&mut File::create(&path).unwrap()).unwrap();
+        let runtime = Plt1HybRuntime::open(&path, ctx, ctx.default_stream(), (12, 0), None);
+        std::fs::remove_file(&path).unwrap();
+        runtime.unwrap()
+    }
+
+    /// The fused B=1 `O` and MoE MLP launches, with and without the residual + unit norm,
+    /// give the bytes of the separate launches, on every replay of the same counters.
+    #[test]
+    fn b1_fused_launches_match_separate_bits() {
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.default_stream();
+        let mut rt = synthetic_moe_runtime(&ctx, 12);
+        let norms = ctx
+            .load_module(
+                compile_ptx_with_opts(
+                    format!("#define CUDA_PACKED_DECODE 1\n{}", include_str!("kernels.cu")),
+                    CompileOptions {
+                        arch: Some("compute_120"),
+                        fmad: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let residual = norms.load_function("residual_unit_norm").unwrap();
+        let combine = norms.load_function("combine_unit_norm").unwrap();
+        let unit_norm = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (512, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (width, width_i, epsilon) = (2048usize, 2048i32, 1e-6f32);
+        let bits = |s: &CudaSlice<f32>| -> Vec<u32> {
+            stream.clone_dtoh(s).unwrap().iter().map(|v| v.to_bits()).collect()
+        };
+        let wave = |n: usize, m: usize, amp: f32| -> Vec<f32> {
+            (0..n).map(|i| ((i * m % 2003) as f32 - 1001.0) / 1001.0 * amp).collect()
+        };
+
+        for round in 0..4usize {
+            let x0 = wave(width, 37 + round, 3.0);
+            let xr: Vec<f32> = wave(4096, 61 + round, 2.0)
+                .chunks_exact(2)
+                .map(|p| {
+                    let pack = |v: f32| u32::from(half::f16::from_f32(v).to_bits());
+                    f32::from_bits(pack(p[0]) | (pack(p[1]) << 16))
+                })
+                .collect();
+            let d_xr = stream.clone_htod(&xr).unwrap();
+            let new = |n: usize| stream.alloc_zeros::<f32>(n).unwrap();
+
+            // O: separate reduction, fused reduction, fused reduction + residual + norm.
+            let (mut y_sep, mut y_fused) = (new(width), new(width));
+            rt.b1_fusion = false;
+            rt.run_o_b1_prepacked(&rt.layers[0].o, &mut y_sep, &d_xr).unwrap();
+            rt.b1_fusion = true;
+            rt.run_o_b1_prepacked(&rt.layers[0].o, &mut y_fused, &d_xr).unwrap();
+            let reference = bits(&y_sep);
+            assert!(reference.iter().any(|b| f32::from_bits(*b).abs() > 1e-3), "degenerate O");
+            assert_eq!(reference, bits(&y_fused), "round {round}: O");
+
+            let mut x_sep = stream.clone_htod(&x0).unwrap();
+            let mut x_fused = stream.clone_htod(&x0).unwrap();
+            let (mut n_sep, mut n_fused) = (new(width), new(width));
+            let mut b = stream.launch_builder(&residual);
+            b.arg(&mut x_sep).arg(&y_sep).arg(&mut n_sep).arg(&width_i).arg(&epsilon);
+            unsafe { b.launch(unit_norm) }.unwrap();
+            let o = &rt.layers[0].o;
+            assert!(
+                rt.run_o_b1_prepacked_norm(o, &d_xr, &mut x_fused, &mut n_fused, epsilon)
+                    .unwrap()
+            );
+            assert_eq!(bits(&x_sep), bits(&x_fused), "round {round}: O residual");
+            assert_eq!(bits(&n_sep), bits(&n_fused), "round {round}: O norm");
+
+            // MoE MLP on the normalized stream, for two expert counts.
+            for used in [8usize, 3] {
+                let ids: Vec<i32> = (0..used).map(|i| ((i * 5 + round) % 12) as i32).collect();
+                let weights: Vec<f32> = (0..used).map(|i| 0.31 / (1.0 + i as f32)).collect();
+                let d_ids = stream.clone_htod(&ids).unwrap();
+                let d_w = stream.clone_htod(&weights).unwrap();
+                let (mut y_sep, mut y_fused) = (new(used * width), new(used * width));
+                for (fusion, y) in [(false, &mut y_sep), (true, &mut y_fused)] {
+                    rt.b1_fusion = fusion;
+                    let l = &rt.layers[0];
+                    let (mut xr, mut up) = (new(used * 768), new(used * 768));
+                    rt.run_moe_mlp_b1(
+                        &l.gate, &l.up, &l.down, &n_sep, &d_ids, &mut xr, &mut up, y, used,
+                    )
+                    .unwrap();
+                }
+                let reference = bits(&y_sep);
+                assert!(
+                    reference.iter().any(|b| f32::from_bits(*b).abs() > 1e-6),
+                    "degenerate MLP"
+                );
+                assert_eq!(reference, bits(&y_fused), "round {round}, {used} experts: MLP");
+
+                let mut x_ref = stream.clone_htod(&stream.clone_dtoh(&x_sep).unwrap()).unwrap();
+                let mut x_new = stream.clone_htod(&stream.clone_dtoh(&x_sep).unwrap()).unwrap();
+                let mut n_ref = new(width);
+                // In place: the MLP input buffer receives the next layer's input.
+                let mut n_new = stream.clone_htod(&stream.clone_dtoh(&n_sep).unwrap()).unwrap();
+                let used_i = used as i32;
+                let mut b = stream.launch_builder(&combine);
+                b.arg(&mut x_ref)
+                    .arg(&y_sep)
+                    .arg(&d_w)
+                    .arg(&mut n_ref)
+                    .arg(&width_i)
+                    .arg(&used_i)
+                    .arg(&epsilon);
+                unsafe { b.launch(unit_norm) }.unwrap();
+                let mut xr = new(used * 768);
+                assert!(
+                    rt.run_moe_mlp_b1_norm(
+                        &rt.layers[0], &mut n_new, &d_ids, &d_w, &mut xr, &mut x_new, used, epsilon,
+                    )
+                    .unwrap()
+                );
+                assert_eq!(bits(&x_ref), bits(&x_new), "round {round}, {used} experts: residual");
+                assert_eq!(bits(&n_ref), bits(&n_new), "round {round}, {used} experts: norm");
+            }
+        }
+        let counters = stream.clone_dtoh(&rt.b1_fused_counters).unwrap();
+        assert!(counters.iter().all(|c| *c == 0), "counters must wrap to zero");
     }
 }

@@ -13,7 +13,10 @@ use super::{
 use palito::{
     Result,
     engine::{SlotEngine, SlotReply},
-    slots::{Advance, Round, Scheduler, SlotBackend, SlotRun, SlotTask},
+    slots::{
+        Advance, BatchOutput, Round, SampledBatchRow, SampledPromptChunk, Scheduler, SlotBackend,
+        SlotRun, SlotTask,
+    },
     tools::ToolEvent,
 };
 use std::{
@@ -111,9 +114,41 @@ impl SlotTask for ServerTask {
         }
     }
 
+    fn can_batch_sampled(&self) -> bool {
+        match self {
+            Self::Generate(task) => task.run.can_batch_sampled(),
+            Self::Embed(_) => false,
+        }
+    }
+
+    fn prepare_sampled_row(
+        &mut self,
+        slot: usize,
+        vocab_tokens: usize,
+    ) -> Result<SampledBatchRow<'_>> {
+        match self {
+            Self::Generate(task) => task.run.prepare_sampled_row(slot, vocab_tokens),
+            Self::Embed(_) => Err(palito::Error::Backend("embedding tasks are not batched".into())),
+        }
+    }
+
+    fn accept_sampled_batch(&mut self, output: BatchOutput) -> Result<Advance> {
+        match self {
+            Self::Generate(task) => task.run.accept_sampled_batch(output),
+            Self::Embed(_) => Err(palito::Error::Backend("embedding tasks are not batched".into())),
+        }
+    }
+
     fn wants_prompt_batch(&self) -> bool {
         match self {
             Self::Generate(task) => task.run.wants_prompt_batch(),
+            Self::Embed(_) => false,
+        }
+    }
+
+    fn prompt_batch_is_greedy(&self) -> bool {
+        match self {
+            Self::Generate(task) => task.run.prompt_batch_is_greedy(),
             Self::Embed(_) => false,
         }
     }
@@ -173,6 +208,37 @@ impl SlotTask for ServerTask {
             Self::Generate(task) => {
                 task.run
                     .accept_prompt_chunk(backend, slot, allow_intermediate, token)
+            }
+            Self::Embed(_) => Err(palito::Error::Backend("embedding tasks are not batched".into())),
+        }
+    }
+
+    fn prepare_sampled_prompt_chunk(
+        &mut self,
+        slot: usize,
+        allow_intermediate: bool,
+        vocab_tokens: usize,
+    ) -> Result<SampledPromptChunk<'_>> {
+        match self {
+            Self::Generate(task) => {
+                task.run
+                    .prepare_sampled_prompt_chunk(slot, allow_intermediate, vocab_tokens)
+            }
+            Self::Embed(_) => Err(palito::Error::Backend("embedding tasks are not batched".into())),
+        }
+    }
+
+    fn accept_sampled_prompt_chunk(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        slot: usize,
+        allow_intermediate: bool,
+        output: Option<BatchOutput>,
+    ) -> Result<Advance> {
+        match self {
+            Self::Generate(task) => {
+                task.run
+                    .accept_sampled_prompt_chunk(backend, slot, allow_intermediate, output)
             }
             Self::Embed(_) => Err(palito::Error::Backend("embedding tasks are not batched".into())),
         }

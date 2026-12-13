@@ -10,7 +10,7 @@
 use super::{CudaBackend, CudaMatmul, decode, failure, invalid, kv};
 use crate::{
     Result,
-    slots::{PromptChunk, PromptRow},
+    slots::{BatchOutput, PromptChunk, PromptRow, RowSample, SampledPromptChunk},
 };
 use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
 
@@ -196,6 +196,149 @@ impl CudaBackend {
             self.record_slot_live_prompt(row.slot, row.tokens, row.position as usize);
         }
         Ok(next)
+    }
+
+    /// Evaluates intermediate (`sample == None`) and/or final (`sample == Some(..)`) prompt
+    /// chunks across slots in one pass, sampling or returning host logits for final chunks.
+    pub(super) fn prefill_slot_chunks_sampled(
+        &mut self,
+        rows: &[SampledPromptChunk<'_>],
+    ) -> Result<Vec<Option<BatchOutput>>> {
+        if !self.slot_sample_supported() {
+            return Err(invalid("sampled slot batching disabled"));
+        }
+        let total: usize = rows.iter().map(|r| r.tokens.len()).sum();
+        if rows.is_empty() || total == 0 || total > self.slot_prefill_capacity() {
+            return Err(invalid("slot prompt batch size out of range"));
+        }
+        let mask_words = (self.weights.spec.info.vocab_tokens as usize).div_ceil(32);
+        for (i, row) in rows.iter().enumerate() {
+            if rows[..i].iter().any(|other| other.slot == row.slot) {
+                return Err(invalid("slot prompt batch repeats a slot"));
+            }
+            let open = if row.slot == self.active_slot {
+                self.prompt_open
+            } else {
+                self.parked
+                    .get(row.slot)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|p| p.prompt_open)
+            };
+            if !open {
+                return Err(invalid("slot prompt batch row is not a prompt"));
+            }
+            if let Some(RowSample::Device {
+                mask: Some(words), ..
+            }) = row.sample
+                && words.len() < mask_words
+            {
+                return Err(invalid("slot sample mask shorter than vocabulary"));
+            }
+        }
+        let any_sampled = rows.iter().any(|r| r.sample.is_some());
+        self.ensure_slot_prefill_workspace(total)?;
+        if any_sampled {
+            self.ensure_slot_batch_outputs()?;
+            self.ensure_slot_sample_runtime()?;
+        }
+        let info = self.weights.spec.info.clone();
+        self.stream.synchronize().map_err(failure)?;
+        for row in rows {
+            let (state, prefix, decode) = self.slot_parts(row.slot)?;
+            state.begin(row.tokens, row.position, &info)?;
+            if let Some(prefix) = prefix {
+                prefix.overwrite(row.position as usize);
+            }
+            if let Some(decode) = decode {
+                decode.sampled = None;
+            }
+        }
+        let plain_chunks: Vec<PromptChunk<'_>> = rows
+            .iter()
+            .map(|r| PromptChunk {
+                slot: r.slot,
+                position: r.position,
+                tokens: r.tokens,
+                sample: r.sample.is_some(),
+            })
+            .collect();
+        self.prepare_slot_prefill(&plain_chunks)?;
+        let tokens: Vec<i32> = rows.iter().flat_map(|r| r.tokens.iter().copied()).collect();
+        if self.q6k_slot_prefill_supported() {
+            self.q6k_slot_prefill_forward(&tokens)?;
+        } else if self.q8_0_slot_prefill_supported() {
+            self.q8_0_slot_prefill_forward(&tokens)?;
+        } else {
+            self.force_prefill_path = true;
+            let result = self.batched_prefill_inner(&tokens, 0, false, None, false, false);
+            self.force_prefill_path = false;
+            result?;
+        }
+
+        let mut sampled_positions: Vec<(usize, usize, RowSample<'_>)> = Vec::new();
+        let mut end_row = 0usize;
+        for (i, row) in rows.iter().enumerate() {
+            end_row += row.tokens.len();
+            if let Some(sample) = row.sample {
+                sampled_positions.push((i, end_row - 1, sample));
+            }
+        }
+
+        let out = if sampled_positions.is_empty() {
+            let mut status = [0i32];
+            self.stream
+                .memcpy_dtoh(&self.work.status, &mut status[..])
+                .map_err(failure)?;
+            self.stream.synchronize().map_err(failure)?;
+            if status[0] != 0 {
+                self.stream
+                    .memset_zeros(&mut self.work.status)
+                    .map_err(failure)?;
+                return Err(failure(
+                    "nonfinite router scores/logits or invalid device sample; request poisoned",
+                ));
+            }
+            vec![None; rows.len()]
+        } else {
+            let width = self.weights.spec.width;
+            let mut out: Vec<Option<BatchOutput>> = vec![None; rows.len()];
+            for chunk in sampled_positions.chunks(super::slot_batch::MAX_ROWS) {
+                // Gather this chunk's final hidden states into work.x[0 .. chunk.len() * width].
+                // Every prompt chunk has >= 1 token, so src_row >= offset + dst_idx >= dst_idx,
+                // and later chunks have src_row >= MAX_ROWS, so copies never clobber unread rows.
+                for (dst_idx, &(_, src_row, _)) in chunk.iter().enumerate() {
+                    if src_row != dst_idx {
+                        let (mut left, right) = self.work.x.split_at_mut(src_row * width);
+                        let src = right.slice(..width);
+                        let mut dst = left.slice_mut(dst_idx * width..(dst_idx + 1) * width);
+                        self.stream.memcpy_dtod(&src, &mut dst).map_err(failure)?;
+                    }
+                }
+                self.slot_batch_lm_head(chunk.len())?;
+                let chunk_samples: Vec<RowSample<'_>> =
+                    chunk.iter().map(|&(_, _, sample)| sample).collect();
+                let batch_out = self.sample_batch_logits(&chunk_samples)?;
+                for (&(seg_idx, _, _), output) in chunk.iter().zip(batch_out) {
+                    out[seg_idx] = Some(output);
+                }
+            }
+            out
+        };
+
+        for (row, output) in rows.iter().zip(&out) {
+            let (state, prefix, decode) = self.slot_parts(row.slot)?;
+            state.finish(row.tokens.len());
+            // No host logits: the slot's next turn evaluates or batches again.
+            state.valid = false;
+            if let Some(prefix) = prefix {
+                prefix.evaluated(row.tokens, row.position as usize);
+            }
+            if let (Some(decode), Some(BatchOutput::Token(tok))) = (decode, output) {
+                decode.sampled = Some(*tok);
+            }
+            self.record_slot_live_prompt(row.slot, row.tokens, row.position as usize);
+        }
+        Ok(out)
     }
 
     fn slot_parts(
@@ -502,6 +645,235 @@ impl CudaBackend {
             tiles,
         };
         self.slot_prefill = Some(prefill);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Config,
+        backend::Backend,
+        cuda::CudaOptions,
+        grammar::{JsonDecoder, JsonSchema},
+        sampling::{DeviceSampleParams, Sampler, Sampling},
+        slots::{SampledBatchRow, SlotBackend},
+    };
+    use std::{path::PathBuf, sync::Arc};
+
+    fn test_slot_model() -> PathBuf {
+        if let Some(p) = std::env::var_os("PALITO_SLOT_MODEL") {
+            return PathBuf::from(p);
+        }
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for rel in [
+            "models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf",
+            "../../models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf",
+            "models/compat-qwen3/Qwen3-0.6B-Q4_K_M.gguf",
+            "../../models/compat-qwen3/Qwen3-0.6B-Q4_K_M.gguf",
+        ] {
+            let p = manifest.join(rel);
+            if p.exists() {
+                return p;
+            }
+        }
+        manifest.join("models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf")
+    }
+
+    #[test]
+    #[ignore = "requires an sm_80+ GPU and a local Qwen3 GGUF; verifies prefill_chunks_sampled parity for intermediate + mixed greedy/sampled/masked/host-logits chunks"]
+    fn cuda_slot_prefill_sampled_matches_greedy_and_handles_intermediate_and_mixed() -> Result<()> {
+        let model = test_slot_model();
+        let tokenizer = Arc::new(crate::tokenizer::Tokenizer::open(&model)?);
+        let config = Config {
+            context_tokens: 512,
+            batch_tokens: 256,
+            prefill_chunk: 256,
+            threads: 4,
+        };
+        let mut backend = CudaBackend::open(
+            &model,
+            &config,
+            CudaOptions {
+                matmul: CudaMatmul::Int8Fast,
+                kv_cache: crate::cuda::KvCacheType::F16,
+                decode_graph: true,
+                prefix_cache: true,
+                slots: 4,
+                ..CudaOptions::default()
+            },
+        )?;
+        assert!(backend.supports_prompt_chunks());
+        assert!(backend.supports_sampled_batch());
+        let vocab = backend.info().vocab_tokens as usize;
+
+        let prompts: [Vec<i32>; 4] = [
+            tokenizer.tokenize("The capital of France is located on the river Seine, and it is called")?,
+            tokenizer.tokenize("Write a short poem about the ocean:")?,
+            tokenizer.tokenize("Return JSON with ok=true and n=7:")?,
+            tokenizer.tokenize("Count from one to five:")?,
+        ];
+        assert!(prompts[0].len() >= 4, "need >= 4 tokens to split intermediate chunk");
+
+        // 1. Greedy reference via existing prefill_chunks fast path.
+        for s in 0..4 {
+            backend.restore_slot_prompt(s, &prompts[s])?;
+        }
+        let greedy_ref: Vec<i32> = backend
+            .prefill_chunks(&[
+                PromptChunk { slot: 0, position: 0, tokens: &prompts[0], sample: true },
+                PromptChunk { slot: 1, position: 0, tokens: &prompts[1], sample: true },
+                PromptChunk { slot: 2, position: 0, tokens: &prompts[2], sample: true },
+                PromptChunk { slot: 3, position: 0, tokens: &prompts[3], sample: true },
+            ])?
+            .into_iter()
+            .map(|t| t.expect("final greedy chunk returns token"))
+            .collect();
+
+        // 2. Run prefill_chunks_sampled with intermediate chunk on slot 0, then mixed final pass.
+        let json_decoder =
+            JsonDecoder::with_tokenizer(vocab, tokenizer.clone(), |id| backend.is_eog(id))?;
+        let schema = JsonSchema::new(serde_json::json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" }, "n": { "type": "integer" } },
+            "required": ["ok", "n"],
+            "additionalProperties": false
+        }))?;
+
+        let run_once = |backend: &mut CudaBackend| -> Result<(i32, i32, i32, Vec<f32>)> {
+            for s in 0..4 {
+                backend.abandon_slot(s)?;
+                backend.restore_slot_prompt(s, &prompts[s])?;
+            }
+            let split = prompts[0].len() / 2;
+            let inter = backend.prefill_chunks_sampled(&[SampledPromptChunk {
+                slot: 0,
+                position: 0,
+                tokens: &prompts[0][..split],
+                sample: None,
+            }])?;
+            assert_eq!(inter, vec![None]);
+
+            let mut sampler1 = Sampler::new(Sampling {
+                temperature: 0.7,
+                top_p: 0.9,
+                top_k: 20,
+                seed: Some(42),
+                ..Sampling::GREEDY
+            })?;
+            let p1 = sampler1.next_device_params().expect("device sample params");
+
+            let mut grammar2 = json_decoder.constraint(&schema)?;
+            let mask2 = grammar2
+                .next_mask_words(vocab)?
+                .expect("json mask words")
+                .to_vec();
+            let p2 = DeviceSampleParams {
+                temperature: 0.0,
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                uniform: 0.0,
+            };
+
+            let out = backend.prefill_chunks_sampled(&[
+                SampledPromptChunk {
+                    slot: 0,
+                    position: split as u32,
+                    tokens: &prompts[0][split..],
+                    sample: Some(RowSample::Greedy),
+                },
+                SampledPromptChunk {
+                    slot: 1,
+                    position: 0,
+                    tokens: &prompts[1],
+                    sample: Some(RowSample::Device { params: p1, mask: None }),
+                },
+                SampledPromptChunk {
+                    slot: 2,
+                    position: 0,
+                    tokens: &prompts[2],
+                    sample: Some(RowSample::Device { params: p2, mask: Some(&mask2) }),
+                },
+                SampledPromptChunk {
+                    slot: 3,
+                    position: 0,
+                    tokens: &prompts[3],
+                    sample: Some(RowSample::HostLogits),
+                },
+            ])?;
+            assert_eq!(out.len(), 4);
+            let t0 = match out[0] {
+                Some(BatchOutput::Token(t)) => t,
+                _ => panic!("expected token for slot 0"),
+            };
+            let t1 = match out[1] {
+                Some(BatchOutput::Token(t)) => t,
+                _ => panic!("expected token for slot 1"),
+            };
+            let t2 = match out[2] {
+                Some(BatchOutput::Token(t)) => t,
+                _ => panic!("expected token for slot 2"),
+            };
+            let logits3 = match &out[3] {
+                Some(BatchOutput::Logits(l)) => l.clone(),
+                _ => panic!("expected host logits for slot 3"),
+            };
+            // Verify masked token is allowed by mask2.
+            let word = mask2[(t2 as usize) / 32];
+            assert_ne!(word & (1u32 << ((t2 as usize) % 32)), 0, "slot 2 token violates grammar mask");
+            Ok((t0, t1, t2, logits3))
+        };
+
+        let (a0, a1, a2, logits3) = run_once(&mut backend)?;
+        let (b0, b1, b2, _) = run_once(&mut backend)?;
+
+        assert_eq!(a0, greedy_ref[0], "slot 0 split-chunk greedy must match reference");
+        assert_eq!(a0, b0);
+        assert_eq!(a1, b1, "slot 1 seeded device sample must be deterministic");
+        assert_eq!(a2, b2, "slot 2 masked greedy must be deterministic");
+        assert_eq!(logits3.len(), vocab);
+        let argmax3 = logits3
+            .iter()
+            .enumerate()
+            .max_by(|(_, x), (_, y)| x.total_cmp(y))
+            .map(|(i, _)| i as i32)
+            .unwrap();
+        assert_eq!(argmax3, greedy_ref[3], "slot 3 host logits argmax must match reference");
+
+        // 3. Verify seamless transition into decode_batch_sampled on all 4 slots.
+        for s in 0..4 {
+            backend.finish_slot_prompt(s, &prompts[s])?;
+        }
+        let decode_out = backend.decode_batch_sampled(&[
+            SampledBatchRow {
+                slot: 0,
+                token: b0,
+                position: prompts[0].len() as u32,
+                sample: RowSample::Greedy,
+            },
+            SampledBatchRow {
+                slot: 1,
+                token: b1,
+                position: prompts[1].len() as u32,
+                sample: RowSample::Greedy,
+            },
+            SampledBatchRow {
+                slot: 2,
+                token: b2,
+                position: prompts[2].len() as u32,
+                sample: RowSample::Greedy,
+            },
+            SampledBatchRow {
+                slot: 3,
+                token: argmax3,
+                position: prompts[3].len() as u32,
+                sample: RowSample::Greedy,
+            },
+        ])?;
+        assert_eq!(decode_out.len(), 4);
+        assert!(decode_out.iter().all(|o| matches!(o, BatchOutput::Token(_))));
         Ok(())
     }
 }

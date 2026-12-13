@@ -285,6 +285,19 @@ pub trait LogitConstraint {
     fn forced_next(&mut self) -> Result<Option<i32>> {
         Ok(None)
     }
+
+    /// Packed `u32` bitmask over `0..vocab_tokens` (bit `i` = 1 means token `i` allowed),
+    /// or `None` when the constraint cannot provide a bitmask (caller falls back to host `sample`).
+    fn next_mask_words(&mut self, _vocab_tokens: usize) -> Result<Option<&[u32]>> {
+        Ok(None)
+    }
+
+    /// Advances the grammar state after `token` was selected on device.
+    fn accept_token(&mut self, _token: i32) -> Result<()> {
+        Err(Error::Backend(
+            "constraint does not support device token acceptance".into(),
+        ))
+    }
 }
 
 impl LogitConstraint for Constraint {
@@ -298,6 +311,14 @@ impl LogitConstraint for Constraint {
 
     fn forced_next(&mut self) -> Result<Option<i32>> {
         Constraint::forced_next(self)
+    }
+
+    fn next_mask_words(&mut self, vocab_tokens: usize) -> Result<Option<&[u32]>> {
+        Constraint::next_mask_words(self, vocab_tokens)
+    }
+
+    fn accept_token(&mut self, token: i32) -> Result<()> {
+        Constraint::accept_token(self, token)
     }
 }
 
@@ -352,6 +373,27 @@ impl Constraint {
         }
         self.cached_mask = Some(vob);
         Ok(None)
+    }
+
+    /// Packed `u32` bitmask over `0..vocab_tokens` (bit `i` = 1 means token `i` allowed),
+    /// or `None` when the grammar mask is narrower than `vocab_tokens`.
+    pub fn next_mask_words(&mut self, vocab_tokens: usize) -> Result<Option<&[u32]>> {
+        self.ff_queue.clear();
+        if self.cached_mask.is_none() {
+            self.cached_mask = Some(self.raw_mask()?);
+        }
+        let words = self.cached_mask.as_ref().expect("mask populated").as_slice();
+        let needed = vocab_tokens.div_ceil(32);
+        if words.len() < needed {
+            return Ok(None);
+        }
+        Ok(Some(&words[..needed]))
+    }
+
+    /// Advances the grammar state after `token` was selected on device.
+    pub fn accept_token(&mut self, token: i32) -> Result<()> {
+        self.cached_mask = None;
+        self.accept(token)
     }
 
     /// Like `forced_next` inside a tool call: also splices `close` once the

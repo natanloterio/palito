@@ -934,7 +934,8 @@ __device__ __noinline__ void slot_sample_bisect_fallback(
         tie_keep = eff_top_k - s_wi32[0];
         if (tie_keep < 0) tie_keep = 0;
         if (top_p < 1.0f) {
-            const double k_mass = s_wf64[0] + (double)tie_keep * (double)expf(thresh_t - max_logit);
+            const double k_gt_mass = s_wf64[0];
+            const double k_mass = k_gt_mass + (double)tie_keep * (double)expf(thresh_t - max_logit);
             const double p_limit = k_mass * (double)top_p;
             unsigned int pa = a, pb = hi;
             while (pa < pb) {
@@ -985,6 +986,11 @@ __device__ __noinline__ void slot_sample_bisect_fallback(
                 const double wt = (double)expf(thresh_t - max_logit);
                 const double rem = p_limit - s_wf64[0];
                 tie_keep = (wt > 0.0 && rem > 0.0) ? (int)ceil(rem / wt) : 0;
+            } else {
+                const double wt = (double)expf(thresh_t - max_logit);
+                const double rem = p_limit - k_gt_mass;
+                const int p_ties = (wt > 0.0 && rem > 0.0) ? (int)ceil(rem / wt) : 0;
+                if (p_ties < tie_keep) tie_keep = p_ties;
             }
         }
     } else {
@@ -1203,7 +1209,7 @@ slot_batch_mask_sample(
 
     const float *row_logits = logits + (u64)r * (u64)vocab;
     const float4 *row_logits4 = reinterpret_cast<const float4 *>(row_logits);
-    const int vocab4 = vocab >> 2;
+    const int vocab4 = ((((u64)row_logits) & 15ull) == 0ull) ? (vocab >> 2) : 0;
     const unsigned int *row_mask =
         (mask_row_idx >= 0) ? (masks + (u64)mask_row_idx * (u64)mask_words) : nullptr;
 
@@ -5446,6 +5452,118 @@ mod tests {
         assert_eq!(gpu_status[13], 0, "HostLogits row must be skipped with status 0");
         assert_eq!(gpu_status[14], 2, "NaN logit row must report status 2");
         assert_eq!(gpu_status[15], 1, "all-masked row must report status 1");
+
+        // Regression test for:
+        //  1) non-multiple-of-4 vocab (4099) where rows 1..3 have unaligned float4 addresses, and
+        //  2) flat-logits top_k=1500 + top_p=0.5 where bisect fallback hits pa == a.
+        {
+            let uv = 4099usize;
+            let umw = uv.div_ceil(32);
+            let un = 4usize;
+            let mut ulogits = vec![0.0f32; un * uv];
+            for r in 0..3usize {
+                for v in 0..uv {
+                    let x = ((v.wrapping_mul(2654435761) ^ r.wrapping_mul(19349663)) & 0xffff)
+                        as f32
+                        / 65535.0;
+                    ulogits[r * uv + v] = -10.0 + x * 8.0;
+                }
+                for k in 0..30usize {
+                    let idx = (r * 311 + k * 131) % uv;
+                    ulogits[r * uv + idx] = 10.0 - (k as f32) * 0.3;
+                }
+            }
+            // Row 3: completely flat logits -> top_k=1500, top_p=0.5 must cut tie_keep to 750.
+            for v in 0..uv {
+                ulogits[3 * uv + v] = 2.0;
+            }
+            let mut umask = vec![u32::MAX; umw];
+            for k in 0..5usize {
+                let idx = (2 * 311 + k * 131) % uv;
+                umask[idx >> 5] &= !(1u32 << (idx & 31));
+            }
+            let uconfigs: [(Sampling, Option<i32>, u32); 4] = [
+                (Sampling::GREEDY, None, 0),
+                (Sampling { temperature: 0.7, top_p: 0.9, top_k: 20, seed: Some(201), ..Sampling::GREEDY }, None, 1),
+                (Sampling { temperature: 0.8, top_p: 0.9, top_k: 0, seed: Some(202), ..Sampling::GREEDY }, Some(0), 1),
+                (Sampling { temperature: 1.0, top_p: 0.5, top_k: 1500, seed: Some(203), ..Sampling::GREEDY }, None, 1),
+            ];
+            let mut uparams = Vec::with_capacity(un * 8);
+            let mut uexpected = Vec::with_capacity(un);
+            let mut flat_uniform = 0.0f32;
+            for (r, (settings, mask_idx, mode)) in uconfigs.iter().enumerate() {
+                let mut sg = Sampler::new(settings.clone())?;
+                let dev = sg.next_device_params().unwrap();
+                if r == 3 {
+                    flat_uniform = dev.uniform;
+                }
+                uparams.extend_from_slice(&pack_sample_row_params(dev, mask_idx.unwrap_or(-1), *mode));
+                if mask_idx.is_some() {
+                    let mut sm = settings.clone();
+                    for v in 0..uv {
+                        if ((umask[v >> 5] >> (v & 31)) & 1) == 0 {
+                            sm.logit_bias.push((v as u32, f32::NEG_INFINITY));
+                        }
+                    }
+                    let mut sc = Sampler::new(sm)?;
+                    uexpected.push(sc.sample(&ulogits[r * uv..(r + 1) * uv])?);
+                } else {
+                    let mut sc = Sampler::new(settings.clone())?;
+                    uexpected.push(sc.sample(&ulogits[r * uv..(r + 1) * uv])?);
+                }
+            }
+            let d_ul = stream.clone_htod(&ulogits).map_err(failure)?;
+            let d_um = stream.clone_htod(&umask).map_err(failure)?;
+            let d_up = stream.clone_htod(&uparams).map_err(failure)?;
+            let mut d_ut = stream.alloc_zeros::<i32>(un).map_err(failure)?;
+            let mut d_us = stream.alloc_zeros::<i32>(un).map_err(failure)?;
+            let uv_i32 = uv as i32;
+            let umw_i32 = umw as i32;
+            {
+                let mut b = stream.launch_builder(&func);
+                b.arg(&d_ul)
+                    .arg(&d_um)
+                    .arg(&d_up)
+                    .arg(&uv_i32)
+                    .arg(&umw_i32)
+                    .arg(&mut d_ut)
+                    .arg(&mut d_us);
+                unsafe {
+                    b.launch(LaunchConfig {
+                        grid_dim: (un as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+            }
+            let ut = stream.clone_dtoh(&d_ut).map_err(failure)?;
+            let us = stream.clone_dtoh(&d_us).map_err(failure)?;
+            for r in 0..un {
+                assert_eq!(us[r], 0, "unaligned vocab={uv} row {r} status {}", us[r]);
+            }
+            for r in 0..3 {
+                assert_eq!(
+                    ut[r], uexpected[r],
+                    "unaligned vocab={uv} row {r} mismatch: gpu={} cpu={}",
+                    ut[r], uexpected[r]
+                );
+            }
+            // Row 3 has completely flat logits: CPU's `select_nth_unstable_by` does not tie-break
+            // equal weights by token ID, whereas the GPU kernel keeps the lowest 750 token IDs
+            // (top_k=1500 truncated by top_p=0.5 -> 750). Check exact lowest-ID analytical draw.
+            let expected_flat = ((flat_uniform as f64) * 750.0).floor() as i32;
+            assert_eq!(
+                ut[3], expected_flat,
+                "flat top_k=1500 top_p=0.5 must draw exact lowest-ID token from first 750: gpu={} expected={}",
+                ut[3], expected_flat
+            );
+            assert!(
+                ut[3] < 750,
+                "flat top_k=1500 top_p=0.5 must draw inside first 750 tokens, got {}",
+                ut[3]
+            );
+        }
 
         // Latency benchmark: 16 realistic LLM rows x 151,936 vocab (sharp softmax tail, 50 peaks).
         let mut bench_logits = vec![0.0f32; n * vocab];

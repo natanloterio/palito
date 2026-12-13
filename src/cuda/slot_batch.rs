@@ -1435,6 +1435,11 @@ impl CudaBackend {
         {
             return self.slot_batch_forward_plt1_prepacked(n, batch, prt);
         }
+        if let Some(q8_0) = &batch.q8_0
+            && self.q8_0_slot_decode_fused_supported()
+        {
+            return self.slot_batch_forward_q8_0(n, batch, q8_0);
+        }
 
         let (
             width_u,

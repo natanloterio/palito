@@ -31,6 +31,12 @@ __device__ __forceinline__ void mmq_ldmatrix4(unsigned int (&r)[4], const void *
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
         : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
 }
+
+// Exact IEEE-754 int-to-float on full-rate INT32/FP32 ALU pipes for |x| <= 4,194,303
+// (Q6_K m16n8k16 max dot is 16 * 32 * 127 = 65,024).
+__device__ __forceinline__ float mmq_s22_to_f32(int x) {
+    return __int_as_float(x + 0x4b400000) - 12582912.0f;
+}
 // Prefetch: load the next K tile into registers during the MMAs (more registers);
 // without it the block loads, stores and computes in turn and relies on occupancy.
 // SplitK (dense only): blockIdx.z covers width / gridDim.z columns (a multiple of
@@ -288,10 +294,10 @@ __device__ void mmq_tile(const u8 *weights, const signed char *values, const flo
                             for (int m = 0; m < 2; m++) {
                                 int dot[4] = {0, 0, 0, 0};
                                 residual_mma_group<Kind>(a_both[m][2 * half], a_both[m][2 * half + 1], 0u, 0u, b0, 0u, dot);
-                                acc[m][n + u][0] += coef[m][0][half] * ((float)dot[0] * s0);
-                                acc[m][n + u][1] += coef[m][0][half] * ((float)dot[1] * s1);
-                                acc[m][n + u][2] += coef[m][1][half] * ((float)dot[2] * s0);
-                                acc[m][n + u][3] += coef[m][1][half] * ((float)dot[3] * s1);
+                                acc[m][n + u][0] = fmaf(coef[m][0][half] * s0, mmq_s22_to_f32(dot[0]), acc[m][n + u][0]);
+                                acc[m][n + u][1] = fmaf(coef[m][0][half] * s1, mmq_s22_to_f32(dot[1]), acc[m][n + u][1]);
+                                acc[m][n + u][2] = fmaf(coef[m][1][half] * s0, mmq_s22_to_f32(dot[2]), acc[m][n + u][2]);
+                                acc[m][n + u][3] = fmaf(coef[m][1][half] * s1, mmq_s22_to_f32(dot[3]), acc[m][n + u][3]);
                             }
                         }
                     }

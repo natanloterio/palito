@@ -6,9 +6,10 @@
 //!   `slot_splitk_residual_unit_norm_prep`, `hyb_splitk_swiglu_prep_b1`) eliminating all
 //!   redundant CTA FWHT256 stages and intermediate split-K global roundtrips, captured
 //!   into a reusable CUDA Graph per `(rows, prefix_len, prefix_chunks, chunks)` shape.
-//! - GGUF `Q6_K` models: 256-thread (`128`-row/CTA + Split-K) FP16 `hi+lo` Tensor-Core
-//!   projections (`q6k_mma128_splitk`) for multi-slot decode, plus `BN = 32` FP16 `hi+lo`
-//!   Tensor-Core projections (`q6k_prefill_mma32`) for multi-slot prompt prefill.
+//! - GGUF `Q6_K` / `Q6_K SoA` models: canonical 8-segment zero-Split-K INT8 Tensor-Core
+//!   projections (`q6k_soa_slot_multi8/16`, `q6k_aos_slot_multi8/16`) for multi-slot decode,
+//!   LM head, and short prompt chunks (`<= 64` rows), plus `cp.async`-pipelined INT8 MMQ
+//!   (`mmq_q6k_soa_64/128`, `mmq_q6k_pipe32`) for long prompt chunks.
 //! - GGUF `Q8_0` models: INT8 Tensor-Core projections (`slot_q8_0`) for both.
 
 use super::{
@@ -72,14 +73,10 @@ struct Plt1SlotRuntime {
 }
 
 struct Q6kSlotKernels {
-    all_q6k: bool,
-    warp_multi4: CudaFunction,
-    mma128_splitk: CudaFunction,
-    splitk_reduce_multi: CudaFunction,
-    dequant_f16: CudaFunction,
-    prefill_small64: CudaFunction,
-    partials: CudaSlice<f32>,
-    f16_scratch: CudaSlice<u16>,
+    soa_multi8: CudaFunction,
+    soa_multi16: CudaFunction,
+    aos_multi8: CudaFunction,
+    aos_multi16: CudaFunction,
 }
 
 #[cfg(feature = "qtip-research")]
@@ -426,20 +423,11 @@ const Q6K_SLOT_CUDA_SRC: &str = r#"
 typedef unsigned char u8;
 typedef unsigned long long u64;
 
-#define Q6M_WARPS 8
-#define Q6M_XSTRIDE (256 + 8)
+#define Q6S_SEGMENTS 8
 
-__device__ __forceinline__ float q6s_half(const u8 *bytes) {
-    unsigned short bits = __ldg((const unsigned short *)bytes);
+__device__ __forceinline__ float q6s_half_bits(unsigned short bits) {
     float out;
     asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(bits));
-    return out;
-}
-
-#if __CUDA_ARCH__ >= 800
-__device__ __forceinline__ unsigned int q6s_pack(float lo, float hi) {
-    unsigned int out;
-    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(out) : "f"(hi), "f"(lo));
     return out;
 }
 
@@ -448,403 +436,302 @@ __device__ __forceinline__ unsigned int q6s_word(const u8 *p) {
     return (unsigned int)__ldg(&h[0]) | ((unsigned int)__ldg(&h[1]) << 16);
 }
 
-__device__ __forceinline__ unsigned int q6s_pair(unsigned int low, unsigned int high, int b,
-                                                 int lshift, int hshift) {
-    int q0 = ((low >> (8 * b + lshift)) & 15) | (((high >> (8 * b + hshift)) & 3) << 4);
-    int q1 = ((low >> (8 * b + 8 + lshift)) & 15) | (((high >> (8 * b + 8 + hshift)) & 3) << 4);
-    return q6s_pack((float)(q0 - 32), (float)(q1 - 32));
+__device__ __forceinline__ float q6s_s22_to_f32(int x) {
+    return __int_as_float(x + 0x4b400000) - 12582912.0f;
 }
 
-__device__ __forceinline__ void q6s_mma(float c[4], const unsigned int a[4], unsigned int b0,
-                                        unsigned int b1) {
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void q6s_imma16(int (&d)[4], unsigned int a0, unsigned int a1,
+                                           unsigned int b0) {
+    d[0] = d[1] = d[2] = d[3] = 0;
     asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a0), "r"(a1), "r"(b0));
 }
-#endif
 
-// Coalesced 1-warp-per-row Q6_K multi-vector kernel with shared-memory `x` staging:
-// - All 32 lanes of a warp read 2 contiguous 210-byte superblocks of ONE output row (100% coalesced!)
-// - `xs[MAX_T][516]` stages `x` (and optional SwiGLU) once per 8 rows in shared memory (zero L1/L2 re-reads!)
-// - Zero Split-K, zero partials buffer, exact FP32 accumulation!
-template<int MAX_T, bool F16Round = false>
-__device__ __forceinline__ void q6k_warp_multi_impl(
+// Canonical 8-segment zero-Split-K INT8 Tensor-Core projection for col-major 16B-aligned
+// Q6_K SoA (`kind == 140`) weights and `quantize32_q8` s8 activations.
+// One CTA (8 warps = 256 threads) owns 16 output rows x (8 * NT) tokens; the 8 warps split
+// superblocks into 8 contiguous segments and reduce once in 4/8 KB SMEM (zero K-loop barriers,
+// zero global partials, exact integer sub-block scale combining `sc0 * dot0 + sc1 * dot1`).
+// Up to three matrices sharing the same quantized input run in one fused launch.
+// Grid: (rb0 + rb1 + rb2, ceil(tokens / (8 * NT)), 1), block 256. Requires width % 256 == 0.
+template<int NT>
+__device__ __forceinline__ void q6k_soa_slot_multi_impl(
     const u8 *w0, const u8 *w1, const u8 *w2,
     float *y0, float *y1, float *y2,
     int rows0, int rows1, int rows2,
     int rb0, int rb1,
-    const float *x, const float *x_up,
-    int width, int tokens) {
-#if __CUDA_ARCH__ >= 800
-    __shared__ float xs[MAX_T][516];
+    const signed char *values, const float *scales,
+    int width, int tokens, int *status) {
+    constexpr int TOKENS = NT * 8;
+    __shared__ float part[Q6S_SEGMENTS][16][TOKENS];
 
-    const int blk = (int)blockIdx.x;
-    const u8 *w;
-    float *y;
-    int rows, local_blk;
-    if (blk < rb0) {
-        w = w0; y = y0; rows = rows0; local_blk = blk;
-    } else if (blk < rb0 + rb1) {
-        w = w1; y = y1; rows = rows1; local_blk = blk - rb0;
-    } else {
-        w = w2; y = y2; rows = rows2; local_blk = blk - rb0 - rb1;
+    const int tile = (int)blockIdx.x;
+    const u8 *w = w0;
+    float *y = y0;
+    int rows = rows0, local = tile;
+    if (tile >= rb0 + rb1) {
+        w = w2; y = y2; rows = rows2; local = tile - rb0 - rb1;
+    } else if (tile >= rb0) {
+        w = w1; y = y1; rows = rows1; local = tile - rb0;
     }
+    const int first_row = local * 16;
+    const int first_token = (int)blockIdx.y * TOKENS;
+    const int tid = (int)threadIdx.x, segment = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3, hsh = 2 * t;
 
-    const int tid = (int)threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int row = local_blk * 8 + warp;
-    const int safe_row = min(row, rows - 1);
-    const int superblocks = width / 256;
+    const int blocks = width >> 5;
+    const int num_sb = width >> 8;
+    const u64 total_sb = (u64)rows * (u64)num_sb;
+    const unsigned int *ql_u32 = reinterpret_cast<const unsigned int *>(w);
+    const uint2 *qh_plane = reinterpret_cast<const uint2 *>(w + total_sb * 128ull);
+    const unsigned short *sc_plane = reinterpret_cast<const unsigned short *>(w + total_sb * 192ull);
+    const unsigned short *d_plane = reinterpret_cast<const unsigned short *>(w + total_sb * 208ull);
 
-    const int sb_off = lane >> 4;
-    const int sub = lane & 15;
-    const int h = sub >> 3;
-    const int col = (sub & 7) * 4;
+    const int r0 = min(first_row + g, rows - 1);
+    const int r1 = min(first_row + 8 + g, rows - 1);
 
-    float acc[MAX_T];
+    const unsigned int *x_u32[NT];
+    const float *xs[NT][2];
     #pragma unroll
-    for (int t = 0; t < MAX_T; t++) acc[t] = 0.0f;
-
-    const int active_t = min(tokens, MAX_T);
-    for (int sb = 0; sb < superblocks; sb += 2) {
-        __syncthreads();
-        const int col_base = sb * 256;
-        const int rem_cols = min(512, width - col_base);
-        for (int idx = tid; idx < active_t * (rem_cols >> 2); idx += 256) {
-            const int c4 = rem_cols >> 2;
-            const int tok = idx / c4;
-            const int c = (idx % c4) * 4;
-            const u64 off = (u64)tok * width + col_base + c;
-            float4 xv = __ldg((const float4 *)(x + off));
-            if (x_up != nullptr) {
-                float4 uv = __ldg((const float4 *)(x_up + off));
-                xv.x = (xv.x / (1.0f + expf(-xv.x))) * uv.x;
-                xv.y = (xv.y / (1.0f + expf(-xv.y))) * uv.y;
-                xv.z = (xv.z / (1.0f + expf(-xv.z))) * uv.z;
-                xv.w = (xv.w / (1.0f + expf(-xv.w))) * uv.w;
-            }
-            if constexpr (F16Round) {
-                unsigned int p0 = q6s_pack(xv.x, xv.y);
-                unsigned int p1 = q6s_pack(xv.z, xv.w);
-                asm("{.reg .f16 a, b; mov.b32 {a, b}, %2; cvt.f32.f16 %0, a; cvt.f32.f16 %1, b;}"
-                    : "=f"(xv.x), "=f"(xv.y) : "r"(p0));
-                asm("{.reg .f16 a, b; mov.b32 {a, b}, %2; cvt.f32.f16 %0, a; cvt.f32.f16 %1, b;}"
-                    : "=f"(xv.z), "=f"(xv.w) : "r"(p1));
-            }
-            float *dst = &xs[tok][c];
-            dst[0] = xv.x;
-            dst[1] = xv.y;
-            dst[2] = xv.z;
-            dst[3] = xv.w;
-        }
-        __syncthreads();
-
-        if (row < rows && sb + sb_off < superblocks) {
-            const u8 *p = w + ((u64)safe_row * superblocks + sb + sb_off) * 210;
-            const float d = q6s_half(p + 208);
-            const unsigned int lo0 = q6s_word(p + h * 64 + col);
-            const unsigned int lo1 = q6s_word(p + h * 64 + 32 + col);
-            const unsigned int hi = q6s_word(p + 128 + h * 32 + col);
-
-            #pragma unroll
-            for (int quarter = 0; quarter < 4; quarter++) {
-                const unsigned int low = (quarter & 1) ? lo1 : lo0;
-                const int group = h * 8 + quarter * 2 + (col >> 4);
-                const float ds = d * (float)__ldg((const signed char *)p + 192 + group);
-                const int lshift = (quarter >> 1) * 4;
-                const int hshift = quarter * 2;
-                float wd[4];
-                #pragma unroll
-                for (int b = 0; b < 4; b++) {
-                    const int ql = (low >> (8 * b + lshift)) & 15;
-                    const int qh = (hi >> (8 * b + hshift)) & 3;
-                    float wv = ds * (float)((ql | (qh << 4)) - 32);
-                    if constexpr (F16Round) {
-                        unsigned short wh;
-                        asm("cvt.rn.f16.f32 %0, %1;" : "=h"(wh) : "f"(wv));
-                        asm("cvt.f32.f16 %0, %1;" : "=f"(wv) : "h"(wh));
-                    }
-                    wd[b] = wv;
-                }
-                const int xoff = sb_off * 256 + h * 128 + quarter * 32 + col;
-                #pragma unroll
-                for (int t = 0; t < MAX_T; t++) {
-                    if (t < tokens) {
-                        const float *xp = &xs[t][xoff];
-                        acc[t] = fmaf(wd[0], xp[0], acc[t]);
-                        acc[t] = fmaf(wd[1], xp[1], acc[t]);
-                        acc[t] = fmaf(wd[2], xp[2], acc[t]);
-                        acc[t] = fmaf(wd[3], xp[3], acc[t]);
-                    }
-                }
-            }
-        }
+    for (int n = 0; n < NT; n++) {
+        const int base = first_token + n * 8;
+        x_u32[n] = reinterpret_cast<const unsigned int *>(
+            values + (u64)min(base + g, tokens - 1) * width) + t;
+        xs[n][0] = scales + (u64)min(base + 2 * t, tokens - 1) * blocks;
+        xs[n][1] = scales + (u64)min(base + 2 * t + 1, tokens - 1) * blocks;
     }
 
-    if (row >= rows) return;
+    float acc[2][NT][2];
     #pragma unroll
-    for (int t = 0; t < MAX_T; t++) {
-        if (t < tokens) {
-            float sum = acc[t];
-            #pragma unroll
-            for (int s = 16; s > 0; s >>= 1) {
-                sum += __shfl_xor_sync(0xffffffffu, sum, s);
-            }
-            if (lane == 0) {
-                y[(u64)t * rows + row] = sum;
-            }
-        }
-    }
-#endif
-}
+    for (int h = 0; h < 2; h++)
+        #pragma unroll
+        for (int n = 0; n < NT; n++) acc[h][n][0] = acc[h][n][1] = 0.0f;
 
-extern "C" __global__ void __launch_bounds__(256)
-q6k_warp_multi4(
-    const u8 *w0, const u8 *w1, const u8 *w2,
-    float *y0, float *y1, float *y2,
-    int rows0, int rows1, int rows2,
-    int rb0, int rb1,
-    const float *x, const float *x_up,
-    int width, int tokens) {
-    q6k_warp_multi_impl<4, false>(w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, rb0, rb1, x, x_up, width, tokens);
-}
-
-// 128 rows/CTA (8 warps x 1 tile), 16.5 KB SMEM (xh + xl = 2e-6 FP32 accuracy) => 5 CTAs/SM for n >= 4!
-extern "C" __global__ void __launch_bounds__(256)
-q6k_mma128_splitk(
-    const u8 *w0, const u8 *w1, const u8 *w2,
-    float *y0, float *y1, float *y2,
-    float *partials,
-    int rows0, int rows1, int rows2,
-    int rb0, int rb1,
-    const float *x, const float *x_up,
-    int width, int tokens) {
-#if __CUDA_ARCH__ >= 800
-    __shared__ __align__(16) unsigned short xh[16 * Q6M_XSTRIDE];
-    __shared__ __align__(16) unsigned short xl[16 * Q6M_XSTRIDE];
-
-    const int blk = (int)blockIdx.x;
-    const u8 *w;
-    float *y;
-    int rows, local_blk, row_offset;
-    if (blk < rb0) {
-        w = w0; y = y0; rows = rows0; local_blk = blk; row_offset = 0;
-    } else if (blk < rb0 + rb1) {
-        w = w1; y = y1; rows = rows1; local_blk = blk - rb0; row_offset = rows0;
-    } else {
-        w = w2; y = y2; rows = rows2; local_blk = blk - rb0 - rb1; row_offset = rows0 + rows1;
-    }
-
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-    const int row_base = (local_blk * Q6M_WARPS + warp) * 16;
-    const int superblocks = width / 256;
-    const int splits = (int)gridDim.y;
-    const int sb_per = (superblocks + splits - 1) / splits;
-    const int sb_begin = (int)blockIdx.y * sb_per;
-    const int sb_end = min(superblocks, sb_begin + sb_per);
-    if (sb_begin >= sb_end) return;
-
-    const u8 *wr[2] = {
-        w + (u64)min(row_base + g, rows - 1) * superblocks * 210,
-        w + (u64)min(row_base + 8 + g, rows - 1) * superblocks * 210,
-    };
-    float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-
+    const int sb_begin = (segment * num_sb) >> 3;
+    const int sb_end = ((segment + 1) * num_sb) >> 3;
     for (int sb = sb_begin; sb < sb_end; sb++) {
-        __syncthreads();
-        for (int i = tid; i < 16 * 128; i += 256) {
-            int token = i >> 7, pair = i & 127;
-            float2 v = make_float2(0.0f, 0.0f);
-            if (token < tokens) {
-                u64 off = (u64)token * width + sb * 256 + 2 * pair;
-                v = __ldg((const float2 *)(x + off));
-                if (x_up != nullptr) {
-                    float2 u = __ldg((const float2 *)(x_up + off));
-                    v.x = (v.x / (1.0f + expf(-v.x))) * u.x;
-                    v.y = (v.y / (1.0f + expf(-v.y))) * u.y;
-                }
-            }
-            unsigned int hi = q6s_pack(v.x, v.y);
-            float l0, h0;
-            asm("{.reg .f16 l, h; mov.b32 {l, h}, %2; cvt.f32.f16 %0, l; cvt.f32.f16 %1, h;}"
-                : "=f"(l0), "=f"(h0) : "r"(hi));
-            *(unsigned int *)&xh[token * Q6M_XSTRIDE + 2 * pair] = hi;
-            *(unsigned int *)&xl[token * Q6M_XSTRIDE + 2 * pair] =
-                q6s_pack(v.x - l0, v.y - h0);
-        }
-        __syncthreads();
-        if (row_base >= rows) continue;
-        const u8 *p0 = wr[0] + (u64)sb * 210;
-        const u8 *p1 = wr[1] + (u64)sb * 210;
-        const float d0 = q6s_half(p0 + 208);
-        const float d1 = q6s_half(p1 + 208);
-        #pragma unroll
-        for (int hs = 0; hs < 4; hs++) {
-            int h = hs >> 1, l = (hs & 1) * 16 + 4 * t;
-            unsigned int low0[2] = {q6s_word(p0 + h * 64 + l), q6s_word(p1 + h * 64 + l)};
-            unsigned int low1[2] = {q6s_word(p0 + h * 64 + 32 + l), q6s_word(p1 + h * 64 + 32 + l)};
-            unsigned int high[2] = {q6s_word(p0 + 128 + h * 32 + l), q6s_word(p1 + 128 + h * 32 + l)};
+        const u64 sb_cm0 = (u64)sb * (u64)rows + (u64)r0;
+        const u64 sb_cm1 = (u64)sb * (u64)rows + (u64)r1;
+        const float d0 = q6s_half_bits(__ldg(d_plane + sb_cm0));
+        const float d1 = q6s_half_bits(__ldg(d_plane + sb_cm1));
+
+        #pragma unroll 1
+        for (int qg = 0; qg < 8; qg += 2) {
+            unsigned int ql0[2], ql1[2];
+            uint2 qh0[2], qh1[2];
+            unsigned short sc0[2], sc1[2];
+            unsigned int b0[2][NT], b1[2][NT];
             #pragma unroll
-            for (int qd = 0; qd < 4; qd++) {
-                int lshift = (qd >> 1) * 4, hshift = 2 * qd;
-                int column = h * 128 + qd * 32 + l;
-                unsigned int bh[2][2], bl[2][2];
+            for (int u = 0; u < 2; u++) {
+                const u64 g0 = sb_cm0 * 8ull + (u64)(qg + u);
+                const u64 g1 = sb_cm1 * 8ull + (u64)(qg + u);
+                ql0[u] = __ldg(ql_u32 + g0 * 4ull + t);
+                ql1[u] = __ldg(ql_u32 + g1 * 4ull + t);
+                qh0[u] = __ldg(qh_plane + g0);
+                qh1[u] = __ldg(qh_plane + g1);
+                sc0[u] = __ldg(sc_plane + g0);
+                sc1[u] = __ldg(sc_plane + g1);
+                const int x_col = sb * 64 + (qg + u) * 8;
                 #pragma unroll
-                for (int nt = 0; nt < 2; nt++) {
-                    const unsigned short *xr = &xh[(nt * 8 + g) * Q6M_XSTRIDE + column];
-                    const unsigned short *yr = &xl[(nt * 8 + g) * Q6M_XSTRIDE + column];
-                    bh[nt][0] = *(const unsigned int *)xr;
-                    bh[nt][1] = *(const unsigned int *)(xr + 2);
-                    bl[nt][0] = *(const unsigned int *)yr;
-                    bl[nt][1] = *(const unsigned int *)(yr + 2);
+                for (int n = 0; n < NT; n++) {
+                    b0[u][n] = __ldg(x_u32[n] + x_col);
+                    b1[u][n] = __ldg(x_u32[n] + x_col + 4);
                 }
-                int scale = 192 + h * 8 + (hs & 1) + 2 * qd;
-                unsigned int lo_0 = (qd & 1) ? low1[0] : low0[0];
-                unsigned int lo_1 = (qd & 1) ? low1[1] : low0[1];
-                unsigned int a[4] = {
-                    q6s_pair(lo_0, high[0], 0, lshift, hshift),
-                    q6s_pair(lo_1, high[1], 0, lshift, hshift),
-                    q6s_pair(lo_0, high[0], 2, lshift, hshift),
-                    q6s_pair(lo_1, high[1], 2, lshift, hshift),
-                };
-                float ds0 = d0 * (float)__ldg((const signed char *)p0 + scale);
-                float ds1 = d1 * (float)__ldg((const signed char *)p1 + scale);
+            }
+            #pragma unroll
+            for (int u = 0; u < 2; u++) {
+                const unsigned int a0_0 = (((ql0[u] & 0x0f0f0f0fu) | (((qh0[u].x >> hsh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                const unsigned int a0_1 = (((ql1[u] & 0x0f0f0f0fu) | (((qh1[u].x >> hsh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                const unsigned int a1_0 = ((((ql0[u] >> 4) & 0x0f0f0f0fu) | (((qh0[u].y >> hsh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                const unsigned int a1_1 = ((((ql1[u] >> 4) & 0x0f0f0f0fu) | (((qh1[u].y >> hsh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                const int isc0_0 = (int)(signed char)(sc0[u] & 0xffu);
+                const int isc0_1 = (int)(signed char)(sc0[u] >> 8);
+                const int isc1_0 = (int)(signed char)(sc1[u] & 0xffu);
+                const int isc1_1 = (int)(signed char)(sc1[u] >> 8);
+                const int sc_blk = sb * 8 + qg + u;
                 #pragma unroll
-                for (int nt = 0; nt < 2; nt++) {
-                    float step[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                    q6s_mma(step, a, bh[nt][0], bh[nt][1]);
-                    q6s_mma(step, a, bl[nt][0], bl[nt][1]);
-                    acc[nt][0] = fmaf(ds0, step[0], acc[nt][0]);
-                    acc[nt][1] = fmaf(ds0, step[1], acc[nt][1]);
-                    acc[nt][2] = fmaf(ds1, step[2], acc[nt][2]);
-                    acc[nt][3] = fmaf(ds1, step[3], acc[nt][3]);
+                for (int n = 0; n < NT; n++) {
+                    const float s0 = __ldg(xs[n][0] + sc_blk);
+                    const float s1 = __ldg(xs[n][1] + sc_blk);
+                    int dot0[4], dot1[4];
+                    q6s_imma16(dot0, a0_0, a0_1, b0[u][n]);
+                    q6s_imma16(dot1, a1_0, a1_1, b1[u][n]);
+                    const int c0 = isc0_0 * dot0[0] + isc0_1 * dot1[0];
+                    const int c1 = isc0_0 * dot0[1] + isc0_1 * dot1[1];
+                    const int c2 = isc1_0 * dot0[2] + isc1_1 * dot1[2];
+                    const int c3 = isc1_0 * dot0[3] + isc1_1 * dot1[3];
+                    acc[0][n][0] = fmaf(d0, (float)c0 * s0, acc[0][n][0]);
+                    acc[0][n][1] = fmaf(d0, (float)c1 * s1, acc[0][n][1]);
+                    acc[1][n][0] = fmaf(d1, (float)c2 * s0, acc[1][n][0]);
+                    acc[1][n][1] = fmaf(d1, (float)c3 * s1, acc[1][n][1]);
                 }
             }
         }
     }
-    const int total_rows = rows0 + rows1 + rows2;
+
     #pragma unroll
-    for (int nt = 0; nt < 2; nt++) {
+    for (int h = 0; h < 2; h++)
         #pragma unroll
-        for (int e = 0; e < 4; e++) {
-            int row = row_base + g + (e >> 1) * 8;
-            int token = nt * 8 + 2 * t + (e & 1);
-            if (row < rows && token < tokens) {
-                if (splits == 1) {
-                    y[(u64)token * rows + row] = acc[nt][e];
-                } else {
-                    partials[((u64)blockIdx.y * tokens + token) * total_rows + row_offset + row] =
-                        acc[nt][e];
-                }
-            }
+        for (int n = 0; n < NT; n++) {
+            part[segment][h * 8 + g][n * 8 + 2 * t] = acc[h][n][0];
+            part[segment][h * 8 + g][n * 8 + 2 * t + 1] = acc[h][n][1];
         }
-    }
-#endif
+    __syncthreads();
+    if (tid >= 16 * TOKENS) return;
+    const int r = tid / TOKENS, c = tid % TOKENS, token = first_token + c;
+    if (first_row + r >= rows || token >= tokens) return;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < Q6S_SEGMENTS; i++) sum += part[i][r][c];
+    if (!isfinite(sum)) atomicOr(status, 4);
+    y[(u64)token * rows + first_row + r] = sum;
 }
 
-extern "C" __global__ void __launch_bounds__(32)
-q6k_splitk_reduce_multi(
-    const float *partials,
-    float *y0, float *y1, float *y2,
-    int rows0, int rows1, int rows2,
-    int tokens, int splits) {
-    const int total_rows4 = (rows0 + rows1 + rows2) >> 2;
-    const int g4 = (int)blockIdx.x * 32 + (int)threadIdx.x;
-    const int tok = (int)blockIdx.y;
-    if (g4 >= total_rows4 || tok >= tokens) return;
-    const u64 split_stride4 = (u64)tokens * total_rows4;
-    const float4 *base = reinterpret_cast<const float4 *>(partials) + (u64)tok * total_rows4 + g4;
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int s = 0; s < splits; ++s) {
-        const float4 v = __ldg(base + (u64)s * split_stride4);
-        acc.x += v.x;
-        acc.y += v.y;
-        acc.z += v.z;
-        acc.w += v.w;
-    }
-    const int r0_4 = rows0 >> 2;
-    const int r1_4 = rows1 >> 2;
-    if (g4 < r0_4) {
-        reinterpret_cast<float4 *>(y0)[(u64)tok * r0_4 + g4] = acc;
-    } else if (g4 < r0_4 + r1_4) {
-        reinterpret_cast<float4 *>(y1)[(u64)tok * r1_4 + (g4 - r0_4)] = acc;
-    } else {
-        const int r2_4 = rows2 >> 2;
-        reinterpret_cast<float4 *>(y2)[(u64)tok * r2_4 + (g4 - r0_4 - r1_4)] = acc;
-    }
-}
-
-// Fast short-chunk Q6_K prefill (tokens <= 48, e.g. c=1..2 suffix with Prefix Cache ON):
-// Grid: (total_rb_8, ceil(tokens / 16), 1), Block: 256, 32.2 KB SMEM (3 CTAs/SM)!
-extern "C" __global__ void __launch_bounds__(256)
-q6k_prefill_small16(
+// Same canonical 8-segment INT8 Tensor-Core projection for packed AoS Q6_K (`kind == 14`).
+template<int NT>
+__device__ __forceinline__ void q6k_aos_slot_multi_impl(
     const u8 *w0, const u8 *w1, const u8 *w2,
     float *y0, float *y1, float *y2,
     int rows0, int rows1, int rows2,
     int rb0, int rb1,
-    const float *x, const float *x_up,
-    int width, int tokens) {
-    const int tok_off = (int)blockIdx.y * 16;
-    const int rem = min(16, tokens - tok_off);
-    if (rem <= 0) return;
-    q6k_warp_multi_impl<16, true>(
-        w0, w1, w2,
-        y0 + (u64)tok_off * rows0,
-        y1 + (u64)tok_off * rows1,
-        y2 + (u64)tok_off * rows2,
-        rows0, rows1, rows2, rb0, rb1,
-        x + (u64)tok_off * width,
-        x_up != nullptr ? (x_up + (u64)tok_off * width) : nullptr,
-        width, rem);
+    const signed char *values, const float *scales,
+    int width, int tokens, int *status) {
+    constexpr int TOKENS = NT * 8;
+    __shared__ float part[Q6S_SEGMENTS][16][TOKENS];
+
+    const int tile = (int)blockIdx.x;
+    const u8 *w = w0;
+    float *y = y0;
+    int rows = rows0, local = tile;
+    if (tile >= rb0 + rb1) {
+        w = w2; y = y2; rows = rows2; local = tile - rb0 - rb1;
+    } else if (tile >= rb0) {
+        w = w1; y = y1; rows = rows1; local = tile - rb0;
+    }
+    const int first_row = local * 16;
+    const int first_token = (int)blockIdx.y * TOKENS;
+    const int tid = (int)threadIdx.x, segment = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+
+    const int blocks = width >> 5;
+    const int num_sb = width >> 8;
+    const int r0 = min(first_row + g, rows - 1);
+    const int r1 = min(first_row + 8 + g, rows - 1);
+    const u8 *wr0 = w + (u64)r0 * num_sb * 210;
+    const u8 *wr1 = w + (u64)r1 * num_sb * 210;
+
+    const unsigned int *x_u32[NT];
+    const float *xs[NT][2];
+    #pragma unroll
+    for (int n = 0; n < NT; n++) {
+        const int base = first_token + n * 8;
+        x_u32[n] = reinterpret_cast<const unsigned int *>(
+            values + (u64)min(base + g, tokens - 1) * width) + t;
+        xs[n][0] = scales + (u64)min(base + 2 * t, tokens - 1) * blocks;
+        xs[n][1] = scales + (u64)min(base + 2 * t + 1, tokens - 1) * blocks;
+    }
+
+    float acc[2][NT][2];
+    #pragma unroll
+    for (int h = 0; h < 2; h++)
+        #pragma unroll
+        for (int n = 0; n < NT; n++) acc[h][n][0] = acc[h][n][1] = 0.0f;
+
+    const int sb_begin = (segment * num_sb) >> 3;
+    const int sb_end = ((segment + 1) * num_sb) >> 3;
+    for (int sb = sb_begin; sb < sb_end; sb++) {
+        const u8 *p0 = wr0 + (u64)sb * 210;
+        const u8 *p1 = wr1 + (u64)sb * 210;
+        const float d0 = q6s_half_bits(__ldg(reinterpret_cast<const unsigned short *>(p0 + 208)));
+        const float d1 = q6s_half_bits(__ldg(reinterpret_cast<const unsigned short *>(p1 + 208)));
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            #pragma unroll
+            for (int s = 0; s < 2; s++) {
+                const int l = s * 16 + 4 * t;
+                const unsigned int lo0_0 = q6s_word(p0 + h * 64 + l);
+                const unsigned int lo1_0 = q6s_word(p0 + h * 64 + 32 + l);
+                const unsigned int hi_0  = q6s_word(p0 + 128 + h * 32 + l);
+                const unsigned int lo0_1 = q6s_word(p1 + h * 64 + l);
+                const unsigned int lo1_1 = q6s_word(p1 + h * 64 + 32 + l);
+                const unsigned int hi_1  = q6s_word(p1 + 128 + h * 32 + l);
+                #pragma unroll
+                for (int qd = 0; qd < 4; qd++) {
+                    const int lshift = (qd >> 1) * 4, hshift = 2 * qd;
+                    const unsigned int lo_0 = (qd & 1) ? lo1_0 : lo0_0;
+                    const unsigned int lo_1 = (qd & 1) ? lo1_1 : lo0_1;
+                    const unsigned int a0 = ((((lo_0 >> lshift) & 0x0f0f0f0fu) | (((hi_0 >> hshift) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                    const unsigned int a1 = ((((lo_1 >> lshift) & 0x0f0f0f0fu) | (((hi_1 >> hshift) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                    const int sc_off = 192 + h * 8 + qd * 2 + s;
+                    const float ds0 = d0 * (float)__ldg(reinterpret_cast<const signed char *>(p0) + sc_off);
+                    const float ds1 = d1 * (float)__ldg(reinterpret_cast<const signed char *>(p1) + sc_off);
+                    const int x_col = sb * 64 + h * 32 + qd * 8 + s * 4;
+                    const int sc_blk = sb * 8 + h * 4 + qd;
+                    #pragma unroll
+                    for (int n = 0; n < NT; n++) {
+                        const unsigned int b0 = __ldg(x_u32[n] + x_col);
+                        const float s0 = __ldg(xs[n][0] + sc_blk);
+                        const float s1 = __ldg(xs[n][1] + sc_blk);
+                        int dot[4];
+                        q6s_imma16(dot, a0, a1, b0);
+                        acc[0][n][0] = fmaf(ds0 * s0, q6s_s22_to_f32(dot[0]), acc[0][n][0]);
+                        acc[0][n][1] = fmaf(ds0 * s1, q6s_s22_to_f32(dot[1]), acc[0][n][1]);
+                        acc[1][n][0] = fmaf(ds1 * s0, q6s_s22_to_f32(dot[2]), acc[1][n][0]);
+                        acc[1][n][1] = fmaf(ds1 * s1, q6s_s22_to_f32(dot[3]), acc[1][n][1]);
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int h = 0; h < 2; h++)
+        #pragma unroll
+        for (int n = 0; n < NT; n++) {
+            part[segment][h * 8 + g][n * 8 + 2 * t] = acc[h][n][0];
+            part[segment][h * 8 + g][n * 8 + 2 * t + 1] = acc[h][n][1];
+        }
+    __syncthreads();
+    if (tid >= 16 * TOKENS) return;
+    const int r = tid / TOKENS, c = tid % TOKENS, token = first_token + c;
+    if (first_row + r >= rows || token >= tokens) return;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < Q6S_SEGMENTS; i++) sum += part[i][r][c];
+    if (!isfinite(sum)) atomicOr(status, 4);
+    y[(u64)token * rows + first_row + r] = sum;
 }
-
-// Coalesced Q6_K -> FP16 dequantizer into reusable 1-tensor scratch for `gemm_f16`:
-// Grid: (ceil(total_superblocks / 8), 1, 1), Block: 256 (8 warps = 8 superblocks/CTA).
-// Each lane unpacks 8 consecutive weights (same scale!) and writes one coalesced uint4 (16B).
-extern "C" __global__ void __launch_bounds__(256)
-q6k_dequant_f16(const u8 *w, unsigned int *dst4, int total_superblocks) {
-#if __CUDA_ARCH__ >= 800
-    const int warp = (int)threadIdx.x >> 5;
-    const int lane = (int)threadIdx.x & 31;
-    const int sb = (int)blockIdx.x * 8 + warp;
-    if (sb >= total_superblocks) return;
-
-    const u8 *p = w + (u64)sb * 210;
-    const float d = q6s_half(p + 208);
-    const int h = lane >> 4;
-    const int qd = (lane >> 2) & 3;
-    const int sub = lane & 3;
-    const int scale_idx = 192 + h * 8 + qd * 2 + (sub >> 1);
-    const float ds = d * (float)__ldg((const signed char *)p + scale_idx);
-
-    const u8 *ql = p + h * 64 + (qd & 1) * 32 + 8 * sub;
-    const u8 *qh = p + 128 + h * 32 + 8 * sub;
-    const unsigned int ql0 = q6s_word(ql);
-    const unsigned int ql1 = q6s_word(ql + 4);
-    const unsigned int qh0 = q6s_word(qh);
-    const unsigned int qh1 = q6s_word(qh + 4);
-    const int lshift = (qd >> 1) * 4;
-    const int hshift = 2 * qd;
-
-    auto dec_pair = [&](unsigned int lo_w, unsigned int hi_w, int byte_off) -> unsigned int {
-        int q0 = ((lo_w >> (8 * byte_off + lshift)) & 15)
-               | (((hi_w >> (8 * byte_off + hshift)) & 3) << 4);
-        int q1 = ((lo_w >> (8 * (byte_off + 1) + lshift)) & 15)
-               | (((hi_w >> (8 * (byte_off + 1) + hshift)) & 3) << 4);
-        return q6s_pack(ds * (float)(q0 - 32), ds * (float)(q1 - 32));
-    };
-
-    uint4 out;
-    out.x = dec_pair(ql0, qh0, 0);
-    out.y = dec_pair(ql0, qh0, 2);
-    out.z = dec_pair(ql1, qh1, 0);
-    out.w = dec_pair(ql1, qh1, 2);
-    reinterpret_cast<uint4 *>(dst4)[(u64)sb * 32 + lane] = out;
 #endif
+
+#define Q6K_SLOT_MULTI_DEF(Name, Impl, NT, Blocks) \
+extern "C" __global__ void __launch_bounds__(256, Blocks) \
+Name(const u8 *w0, const u8 *w1, const u8 *w2, \
+     float *y0, float *y1, float *y2, \
+     int rows0, int rows1, int rows2, \
+     int rb0, int rb1, \
+     const signed char *values, const float *scales, \
+     int width, int tokens, int *status) { \
+    Q6K_SLOT_MULTI_BODY(Impl, NT) \
 }
+#if __CUDA_ARCH__ >= 800
+#define Q6K_SLOT_MULTI_BODY(Impl, NT) \
+    Impl<NT>(w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, rb0, rb1, values, scales, width, tokens, status);
+#else
+#define Q6K_SLOT_MULTI_BODY(Impl, NT) \
+    (void)w0; (void)w1; (void)w2; (void)y0; (void)y1; (void)y2; \
+    (void)rows0; (void)rows1; (void)rows2; (void)rb0; (void)rb1; \
+    (void)values; (void)scales; (void)width; (void)tokens; \
+    if (threadIdx.x == 0) atomicOr(status, 16);
+#endif
+
+Q6K_SLOT_MULTI_DEF(q6k_soa_slot_multi8, q6k_soa_slot_multi_impl, 1, 4)
+Q6K_SLOT_MULTI_DEF(q6k_soa_slot_multi16, q6k_soa_slot_multi_impl, 2, 3)
+Q6K_SLOT_MULTI_DEF(q6k_aos_slot_multi8, q6k_aos_slot_multi_impl, 1, 3)
+Q6K_SLOT_MULTI_DEF(q6k_aos_slot_multi16, q6k_aos_slot_multi_impl, 2, 2)
 "#;
 
 /// Device state of one multi-slot pass.
@@ -959,8 +846,11 @@ impl CudaBackend {
         }
         let s = &self.weights.spec;
         if self.slot_prefill_capacity() == 0
-            || !self.functions.contains_key("gemm_f16")
             || self.compute_cap.0 < 8
+            || self.work.residual_mma3.is_none()
+            || !["quantize32_q8", "swiglu_quantize32_q8"]
+                .iter()
+                .all(|name| self.functions.contains_key(name))
             || s.info.architecture == "olmo2"
             || s.residual_scale != 1.0
             || s.parallel_residual
@@ -978,12 +868,22 @@ impl CudaBackend {
                 && l.gate.as_ref().is_some_and(|g| {
                     [&l.q, &l.k, &l.v, &l.output, g, &l.up, &l.down]
                         .into_iter()
-                        .all(|t| t.kind == 14 && t.width % 256 == 0 && t.rows % 16 == 0)
+                        .all(|t| {
+                            let ok_kernel = match t.kind {
+                                140 => {
+                                    self.functions.contains_key("mmq_q6k_soa_128")
+                                        && self.functions.contains_key("mmq_q6k_soa_64")
+                                }
+                                14 => self.functions.contains_key("mmq_q6k_pipe32"),
+                                _ => false,
+                            };
+                            ok_kernel && t.width % 256 == 0 && t.rows % 16 == 0
+                        })
                 })
         })
     }
 
-    /// Whether all layer projections are `Q6_K` and `q6k_prefill_mma64` can run `prefill_slot_chunks`.
+    /// Whether all layer projections are `Q6_K` / `Q6_K SoA` and INT8 Tensor-Core kernels can run `prefill_slot_chunks`.
     pub(super) fn q6k_slot_prefill_supported(&mut self) -> bool {
         if !self.is_all_q6k_slot_prefill() {
             return false;
@@ -996,7 +896,72 @@ impl CudaBackend {
             .is_some_and(|sb| sb.q6k_kernels.is_some())
     }
 
-    /// Runs `prefill_slot_chunks` forward pass on FP16 `hi+lo` Tensor Cores (`q6k_prefill_mma32`).
+    /// Whether the LM head is `Q6_K` / `Q6_K SoA` and can run on `q6k_{soa,aos}_slot_multi{8,16}`.
+    pub(in crate::cuda) fn q6k_slot_head_supported(&self) -> bool {
+        #[cfg(feature = "qtip-research")]
+        if self.plt1_hyb.is_some() || self.qtip.is_some() {
+            return false;
+        }
+        let t = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.embedding);
+        self.compute_cap.0 >= 8
+            && self.work.residual_mma3.is_some()
+            && self.functions.contains_key("quantize32_q8")
+            && std::env::var_os("PALITO_NO_Q6K_MMA").is_none()
+            && matches!(t.kind, 14 | 140)
+            && t.width > 0
+            && t.width % 256 == 0
+            && t.rows > 0
+    }
+
+    /// Evaluates the `Q6_K` / `Q6_K SoA` LM head for `tokens <= MAX_ROWS` rows in
+    /// `work.normalized` into `work.batch_logits` using canonical 8-segment INT8 Tensor Cores.
+    pub(in crate::cuda) fn q6k_slot_head(&mut self, tokens: usize) -> Result<bool> {
+        if tokens == 0 || tokens > MAX_ROWS || !self.q6k_slot_head_supported() {
+            return Ok(false);
+        }
+        self.ensure_slot_batch_init()?;
+        let width = self.weights.spec.width;
+        self.quantize_slot_q8_from_normalized((tokens * width) as i32)?;
+        let q6k = self
+            .slot_batch
+            .as_ref()
+            .and_then(|b| b.q6k_kernels.as_ref())
+            .ok_or_else(|| failure("Q6_K slot kernels missing"))?;
+        let t = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.embedding);
+        let x = self
+            .work
+            .residual_mma3
+            .as_ref()
+            .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
+        let logits_ptr = self
+            .work
+            .batch_logits
+            .as_ref()
+            .ok_or_else(|| failure("slot batch logits missing"))?
+            .device_ptr(&self.stream)
+            .0;
+        Self::launch_q6k_slot_multi(
+            &self.stream,
+            q6k,
+            &[(t, logits_ptr)],
+            &x.values,
+            &x.scales,
+            tokens as i32,
+            &mut self.work.status,
+        )?;
+        Ok(true)
+    }
+
+    /// Runs `prefill_slot_chunks` forward pass on INT8 Tensor Cores (`q6k_soa_slot_multi16` for
+    /// short chunks `<= 64` rows, `mmq_q6k_soa_{64,128}` / `mmq_q6k_pipe32` for longer chunks).
     pub(super) fn q6k_slot_prefill_forward(&mut self, tokens: &[i32]) -> Result<()> {
         let slot_prefill = self
             .slot_prefill
@@ -1018,16 +983,18 @@ impl CudaBackend {
         p: &super::slot_prefill::SlotPrefill,
         batch: &SlotBatch,
     ) -> Result<()> {
+        const SMALL_Q6K_PROMPT_ROWS: usize = 64;
         let q6k = batch
             .q6k_kernels
             .as_ref()
             .ok_or_else(|| failure("Q6_K slot kernels missing"))?;
         let n = tokens.len();
         let n_i32 = n as i32;
-        let (w, heads, kv_heads, used, hidden_i32, embedding_scale, rope_base, neox, epsilon) = {
+        let (w, qw, heads, kv_heads, used, hidden_i32, embedding_scale, rope_base, neox, epsilon) = {
             let s = &self.weights.spec;
             (
                 s.width as i32,
+                (s.heads * s.dim) as i32,
                 s.heads as i32,
                 s.kv_heads as i32,
                 s.used as i32,
@@ -1039,7 +1006,6 @@ impl CudaBackend {
             )
         };
         let activated = hidden_i32 * used * n_i32;
-        let gemm_fn = self.functions["gemm_f16"].clone();
         let total_width = w * n_i32;
         let vector = |size: i32| ((size as u32).div_ceil(256), 1, 1);
         {
@@ -1089,50 +1055,13 @@ impl CudaBackend {
                     epsilon
                 );
             }
-            if n <= 48 {
-                let l = &self.weights.layers[index];
-                Self::launch_q6k_prefill_small24(
-                    &self.stream,
-                    &q6k.prefill_small64,
-                    (&l.q, &mut self.work.q),
-                    Some((&l.k, &mut self.work.k)),
-                    Some((&l.v, &mut self.work.v)),
-                    &self.work.normalized,
-                    None,
-                    n_i32,
-                )?;
+            self.quantize_slot_q8_from_normalized(total_width)?;
+            if n <= SMALL_Q6K_PROMPT_ROWS {
+                self.q6k_slot_project_multi(q6k, index, &[SlotProj::Q, SlotProj::K, SlotProj::V], n_i32)?;
             } else {
-                let l = &self.weights.layers[index];
-                Self::launch_q6k_dequant_gemm_f16(
-                    &self.stream,
-                    &q6k.dequant_f16,
-                    &gemm_fn,
-                    &q6k.f16_scratch,
-                    &l.q,
-                    &self.work.normalized,
-                    &mut self.work.q,
-                    n_i32,
-                )?;
-                Self::launch_q6k_dequant_gemm_f16(
-                    &self.stream,
-                    &q6k.dequant_f16,
-                    &gemm_fn,
-                    &q6k.f16_scratch,
-                    &l.k,
-                    &self.work.normalized,
-                    &mut self.work.k,
-                    n_i32,
-                )?;
-                Self::launch_q6k_dequant_gemm_f16(
-                    &self.stream,
-                    &q6k.dequant_f16,
-                    &gemm_fn,
-                    &q6k.f16_scratch,
-                    &l.v,
-                    &self.work.normalized,
-                    &mut self.work.v,
-                    n_i32,
-                )?;
+                self.launch_q6k_slot_prompt_mmq(index, SlotProj::Q, n_i32)?;
+                self.launch_q6k_slot_prompt_mmq(index, SlotProj::K, n_i32)?;
+                self.launch_q6k_slot_prompt_mmq(index, SlotProj::V, n_i32)?;
             }
             {
                 let l = &self.weights.layers[index];
@@ -1175,30 +1104,11 @@ impl CudaBackend {
                     &p.segments
                 );
             }
-            if n <= 48 {
-                let l = &self.weights.layers[index];
-                Self::launch_q6k_prefill_small24(
-                    &self.stream,
-                    &q6k.prefill_small64,
-                    (&l.output, &mut self.work.projected),
-                    None,
-                    None,
-                    &self.work.attended,
-                    None,
-                    n_i32,
-                )?;
+            self.q8_0_slot_quantize_attended(n_i32 * qw)?;
+            if n <= SMALL_Q6K_PROMPT_ROWS {
+                self.q6k_slot_project_multi(q6k, index, &[SlotProj::Output], n_i32)?;
             } else {
-                let l = &self.weights.layers[index];
-                Self::launch_q6k_dequant_gemm_f16(
-                    &self.stream,
-                    &q6k.dequant_f16,
-                    &gemm_fn,
-                    &q6k.f16_scratch,
-                    &l.output,
-                    &self.work.attended,
-                    &mut self.work.projected,
-                    n_i32,
-                )?;
+                self.launch_q6k_slot_prompt_mmq(index, SlotProj::Output, n_i32)?;
             }
             launch!(
                 self,
@@ -1220,75 +1130,18 @@ impl CudaBackend {
                     epsilon
                 );
             }
-            if n <= 48 {
-                let l = &self.weights.layers[index];
-                let gate = l.gate.as_ref().unwrap();
-                Self::launch_q6k_prefill_small24(
-                    &self.stream,
-                    &q6k.prefill_small64,
-                    (gate, &mut self.work.gate),
-                    Some((&l.up, &mut self.work.up)),
-                    None,
-                    &self.work.normalized,
-                    None,
-                    n_i32,
-                )?;
-                Self::launch_q6k_prefill_small24(
-                    &self.stream,
-                    &q6k.prefill_small64,
-                    (&l.down, &mut self.work.down),
-                    None,
-                    None,
-                    &self.work.gate,
-                    Some(&self.work.up),
-                    n_i32,
-                )?;
+            self.quantize_slot_q8_from_normalized(total_width)?;
+            if n <= SMALL_Q6K_PROMPT_ROWS {
+                self.q6k_slot_project_multi(q6k, index, &[SlotProj::Gate, SlotProj::Up], n_i32)?;
             } else {
-                {
-                    let l = &self.weights.layers[index];
-                    let gate = l.gate.as_ref().unwrap();
-                    Self::launch_q6k_dequant_gemm_f16(
-                        &self.stream,
-                        &q6k.dequant_f16,
-                        &gemm_fn,
-                        &q6k.f16_scratch,
-                        gate,
-                        &self.work.normalized,
-                        &mut self.work.gate,
-                        n_i32,
-                    )?;
-                    Self::launch_q6k_dequant_gemm_f16(
-                        &self.stream,
-                        &q6k.dequant_f16,
-                        &gemm_fn,
-                        &q6k.f16_scratch,
-                        &l.up,
-                        &self.work.normalized,
-                        &mut self.work.up,
-                        n_i32,
-                    )?;
-                }
-                launch!(
-                    self,
-                    "swiglu",
-                    vector(activated),
-                    &mut self.work.gate,
-                    &self.work.up,
-                    &activated
-                );
-                {
-                    let l = &self.weights.layers[index];
-                    Self::launch_q6k_dequant_gemm_f16(
-                        &self.stream,
-                        &q6k.dequant_f16,
-                        &gemm_fn,
-                        &q6k.f16_scratch,
-                        &l.down,
-                        &self.work.gate,
-                        &mut self.work.down,
-                        n_i32,
-                    )?;
-                }
+                self.launch_q6k_slot_prompt_mmq(index, SlotProj::Gate, n_i32)?;
+                self.launch_q6k_slot_prompt_mmq(index, SlotProj::Up, n_i32)?;
+            }
+            self.swiglu_quantize_slot_q8(activated)?;
+            if n <= SMALL_Q6K_PROMPT_ROWS {
+                self.q6k_slot_project_multi(q6k, index, &[SlotProj::Down], n_i32)?;
+            } else {
+                self.launch_q6k_slot_prompt_mmq(index, SlotProj::Down, n_i32)?;
             }
             launch!(
                 self,
@@ -1374,7 +1227,7 @@ impl CudaBackend {
                 [&l.q, &l.k, &l.v, &l.output, gate, &l.up, &l.down]
                     .into_iter()
                     .all(|t| {
-                        matches!(t.kind, 12 | 14 | 150) && t.width % 256 == 0
+                        matches!(t.kind, 12 | 14 | 140 | 150) && t.width % 256 == 0
                     })
             })
     }
@@ -1702,20 +1555,18 @@ impl CudaBackend {
             let ran_plt1_qkv = false;
 
             if !ran_plt1_qkv {
-                let l = &self.weights.layers[index];
+                let qkv_q6k = {
+                    let l = &self.weights.layers[index];
+                    matches!(l.q.kind, 14 | 140) && l.q.kind == l.k.kind && l.q.kind == l.v.kind
+                };
                 if let Some(q6k) = &batch.q6k_kernels
-                    && l.q.kind == 14
-                    && l.k.kind == 14
-                    && l.v.kind == 14
+                    && qkv_q6k
                 {
-                    Self::launch_q6k_decode(
-                        &self.stream,
+                    self.quantize_slot_q8_from_normalized(total_width)?;
+                    self.q6k_slot_project_multi(
                         q6k,
-                        (&l.q, &mut self.work.q),
-                        Some((&l.k, &mut self.work.k)),
-                        Some((&l.v, &mut self.work.v)),
-                        &self.work.normalized,
-                        None,
+                        index,
+                        &[SlotProj::Q, SlotProj::K, SlotProj::V],
                         n_i32,
                     )?;
                 } else if let Some(q8_0) = &batch.q8_0 {
@@ -1904,20 +1755,12 @@ impl CudaBackend {
             let ran_plt1_o = false;
 
             if !ran_plt1_o {
-                let t = &self.weights.layers[index].output;
+                let o_kind = self.weights.layers[index].output.kind;
                 if let Some(q6k) = &batch.q6k_kernels
-                    && t.kind == 14
+                    && matches!(o_kind, 14 | 140)
                 {
-                    Self::launch_q6k_decode(
-                        &self.stream,
-                        q6k,
-                        (t, &mut self.work.projected),
-                        None,
-                        None,
-                        &self.work.attended,
-                        None,
-                        n_i32,
-                    )?;
+                    self.q8_0_slot_quantize_attended(n_i32 * qw)?;
+                    self.q6k_slot_project_multi(q6k, index, &[SlotProj::Output], n_i32)?;
                 } else if let Some(q8_0) = &batch.q8_0 {
                     self.q8_0_slot_quantize_attended(n_i32 * qw)?;
                     self.q8_0_slot_project(q8_0, index, &[SlotProj::Output], n_i32)?;
@@ -1981,33 +1824,25 @@ impl CudaBackend {
             let ran_plt1_ffn = false;
 
             if !ran_plt1_ffn {
-                let l = &self.weights.layers[index];
-                let gate = l.gate.as_ref().unwrap();
+                let ffn_q6k = {
+                    let l = &self.weights.layers[index];
+                    let gate = l.gate.as_ref().unwrap();
+                    matches!(gate.kind, 14 | 140)
+                        && gate.kind == l.up.kind
+                        && matches!(l.down.kind, 14 | 140)
+                };
                 if let Some(q6k) = &batch.q6k_kernels
-                    && gate.kind == 14
-                    && l.up.kind == 14
-                    && l.down.kind == 14
+                    && ffn_q6k
                 {
-                    Self::launch_q6k_decode(
-                        &self.stream,
+                    self.quantize_slot_q8_from_normalized(total_width)?;
+                    self.q6k_slot_project_multi(
                         q6k,
-                        (gate, &mut self.work.gate),
-                        Some((&l.up, &mut self.work.up)),
-                        None,
-                        &self.work.normalized,
-                        None,
+                        index,
+                        &[SlotProj::Gate, SlotProj::Up],
                         n_i32,
                     )?;
-                    Self::launch_q6k_decode(
-                        &self.stream,
-                        q6k,
-                        (&l.down, &mut self.work.down),
-                        None,
-                        None,
-                        &self.work.gate,
-                        Some(&self.work.up),
-                        n_i32,
-                    )?;
+                    self.swiglu_quantize_slot_q8(activated)?;
+                    self.q6k_slot_project_multi(q6k, index, &[SlotProj::Down], n_i32)?;
                 } else if let Some(q8_0) = &batch.q8_0 {
                     self.q8_0_slot_ffn(q8_0, index, n_i32)?;
                 } else {
@@ -2481,7 +2316,7 @@ impl CudaBackend {
         Ok(splits)
     }
 
-    /// Output norm + batched LM head (`matvec_q6k_mma16` for all `n >= 2` on Q6_K!) + argmax.
+    /// Output norm + batched LM head (`q6k_{soa,aos}_slot_multi{8,16}` / `q8_0_slot_head` / `matvec_q6k_mma16`) + argmax.
     fn slot_batch_tail(&mut self, n: usize) -> Result<()> {
         let n_i32 = n as i32;
         let width_i32 = self.weights.spec.width as i32;
@@ -2497,13 +2332,13 @@ impl CudaBackend {
             self.weights.spec.epsilon
         );
 
-        let q8_0_head = self.q8_0_slot_head(n)?;
+        let fast_head = self.q8_0_slot_head(n)? || self.q6k_slot_head(n)?;
         let t = self
             .weights
             .output
             .as_ref()
             .unwrap_or(&self.weights.embedding);
-        if !q8_0_head {
+        if !fast_head {
             let batch_logits = self.work.batch_logits.as_mut().unwrap();
             let q6k_mma = self.functions.contains_key("matvec_q6k_mma16")
                 && std::env::var_os("PALITO_NO_Q6K_MMA").is_none();
@@ -2521,6 +2356,37 @@ impl CudaBackend {
                     &t.width,
                     &t.rows,
                     &n_i32
+                );
+            } else if t.kind == 140 && t.width % 256 == 0 {
+                let total_in = (n * t.width as usize) as i32;
+                self.quantize_slot_q8_from_normalized(total_in)?;
+                let t = self
+                    .weights
+                    .output
+                    .as_ref()
+                    .unwrap_or(&self.weights.embedding);
+                let batch_logits = self.work.batch_logits.as_mut().unwrap();
+                let work = self.work.residual_mma3.as_ref().unwrap();
+                let used = 1i32;
+                let zero = 0i32;
+                launch!(
+                    self,
+                    "mmq_q6k_soa_32",
+                    ((t.rows as u32).div_ceil(64), (n as u32).div_ceil(32), 1); 256,
+                    &t.bytes,
+                    &t.kind,
+                    &work.values,
+                    &work.scales,
+                    &work.sums,
+                    batch_logits,
+                    &t.width,
+                    &t.rows,
+                    &n_i32,
+                    &self.work.ids,
+                    &used,
+                    &zero,
+                    &zero,
+                    &mut self.work.status
                 );
             } else if t.kind == 14 && t.width % 256 == 0 && q6k_mma {
                 launch!(
@@ -2593,222 +2459,206 @@ impl CudaBackend {
         Ok(())
     }
 
-    fn launch_q6k_decode(
+    /// Up to three `Q6_K` (`14`) or `Q6_K SoA` (`140`) projections sharing pre-quantized
+    /// `quantize32_q8` activations (`values`, `scales`), run in one fused INT8 Tensor-Core launch.
+    fn launch_q6k_slot_multi(
         stream: &cudarc::driver::CudaStream,
         q6k: &Q6kSlotKernels,
-        m0: (&DeviceTensor, &mut CudaSlice<f32>),
-        m1: Option<(&DeviceTensor, &mut CudaSlice<f32>)>,
-        m2: Option<(&DeviceTensor, &mut CudaSlice<f32>)>,
-        x: &CudaSlice<f32>,
-        x_up: Option<&CudaSlice<f32>>,
+        targets: &[(&DeviceTensor, u64)],
+        values: &CudaSlice<i8>,
+        scales: &CudaSlice<f32>,
+        tokens: i32,
+        status: &mut CudaSlice<i32>,
+    ) -> Result<()> {
+        let &first = targets
+            .first()
+            .filter(|_| targets.len() <= 3)
+            .ok_or_else(|| failure("Q6_K slot launch takes one to three projections"))?;
+        let kind = first.0.kind;
+        let width = first.0.width;
+        let mut w_ptrs = [first.0.bytes.device_ptr(stream).0; 3];
+        let mut y_ptrs = [first.1; 3];
+        let mut rows = [0i32; 3];
+        let mut rbs = [0i32; 3];
+        for (i, (t, y_ptr)) in targets.iter().enumerate() {
+            if t.kind != kind || t.width != width || t.width % 256 != 0 {
+                return Err(failure("Q6_K slot projection shape/kind mismatch"));
+            }
+            w_ptrs[i] = t.bytes.device_ptr(stream).0;
+            y_ptrs[i] = *y_ptr;
+            rows[i] = t.rows;
+            rbs[i] = (t.rows + 15) / 16;
+        }
+        let total_rb = (rbs[0] + rbs[1] + rbs[2]) as u32;
+        let (func, tok_tile) = match (kind, tokens <= 8) {
+            (140, true) => (&q6k.soa_multi8, 8u32),
+            (140, false) => (&q6k.soa_multi16, 16u32),
+            (14, true) => (&q6k.aos_multi8, 8u32),
+            (14, false) => (&q6k.aos_multi16, 16u32),
+            _ => return Err(failure("unsupported Q6_K slot kind")),
+        };
+        let mut b = stream.launch_builder(func);
+        b.arg(&w_ptrs[0])
+            .arg(&w_ptrs[1])
+            .arg(&w_ptrs[2])
+            .arg(&y_ptrs[0])
+            .arg(&y_ptrs[1])
+            .arg(&y_ptrs[2])
+            .arg(&rows[0])
+            .arg(&rows[1])
+            .arg(&rows[2])
+            .arg(&rbs[0])
+            .arg(&rbs[1])
+            .arg(values)
+            .arg(scales)
+            .arg(&width)
+            .arg(&tokens)
+            .arg(status);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (total_rb, (tokens as u32).div_ceil(tok_tile), 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map(|_| ())
+        .map_err(failure)
+    }
+
+    fn q6k_slot_project_multi(
+        &mut self,
+        q6k: &Q6kSlotKernels,
+        layer: usize,
+        projs: &[SlotProj],
         tokens: i32,
     ) -> Result<()> {
-        let rows0 = m0.0.rows;
-        let rows1 = m1.as_ref().map_or(0, |m| m.0.rows);
-        let rows2 = m2.as_ref().map_or(0, |m| m.0.rows);
-        let w0_ptr = m0.0.bytes.device_ptr(stream).0;
-        let w1_ptr = m1.as_ref().map_or(w0_ptr, |m| m.0.bytes.device_ptr(stream).0);
-        let w2_ptr = m2.as_ref().map_or(w0_ptr, |m| m.0.bytes.device_ptr(stream).0);
-        let y0_ptr = m0.1.device_ptr(stream).0;
-        let y1_ptr = m1.as_ref().map_or(y0_ptr, |m| m.1.device_ptr(stream).0);
-        let y2_ptr = m2.as_ref().map_or(y0_ptr, |m| m.1.device_ptr(stream).0);
-        let up_ptr = x_up.map_or(0u64, |u| u.device_ptr(stream).0);
-
-        if tokens <= 3 || (tokens == 4 && q6k.all_q6k) {
-            let rb0 = (rows0 + 7) / 8;
-            let rb1 = (rows1 + 7) / 8;
-            let rb2 = (rows2 + 7) / 8;
-            let total_rb = (rb0 + rb1 + rb2) as u32;
-            let mut b = stream.launch_builder(&q6k.warp_multi4);
-            b.arg(&w0_ptr)
-                .arg(&w1_ptr)
-                .arg(&w2_ptr)
-                .arg(&y0_ptr)
-                .arg(&y1_ptr)
-                .arg(&y2_ptr)
-                .arg(&rows0)
-                .arg(&rows1)
-                .arg(&rows2)
-                .arg(&rb0)
-                .arg(&rb1)
-                .arg(x)
-                .arg(&up_ptr)
-                .arg(&m0.0.width)
-                .arg(&tokens);
-            return unsafe {
-                b.launch(LaunchConfig {
-                    grid_dim: (total_rb, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .map(|_| ())
-            .map_err(failure);
+        let l = &self.weights.layers[layer];
+        let mut targets: Vec<(&DeviceTensor, u64)> = Vec::with_capacity(projs.len());
+        for &proj in projs {
+            let (t, y_ptr) = match proj {
+                SlotProj::Q => (&l.q, self.work.q.device_ptr(&self.stream).0),
+                SlotProj::K => (&l.k, self.work.k.device_ptr(&self.stream).0),
+                SlotProj::V => (&l.v, self.work.v.device_ptr(&self.stream).0),
+                SlotProj::Output => (&l.output, self.work.projected.device_ptr(&self.stream).0),
+                SlotProj::Gate => (
+                    l.gate.as_ref().unwrap(),
+                    self.work.gate.device_ptr(&self.stream).0,
+                ),
+                SlotProj::Up => (&l.up, self.work.up.device_ptr(&self.stream).0),
+                SlotProj::Down => (&l.down, self.work.down.device_ptr(&self.stream).0),
+            };
+            targets.push((t, y_ptr));
         }
+        let x = self
+            .work
+            .residual_mma3
+            .as_ref()
+            .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
+        Self::launch_q6k_slot_multi(
+            &self.stream,
+            q6k,
+            &targets,
+            &x.values,
+            &x.scales,
+            tokens,
+            &mut self.work.status,
+        )
+    }
 
-        let rb0 = (rows0 + 127) / 128;
-        let rb1 = (rows1 + 127) / 128;
-        let rb2 = (rows2 + 127) / 128;
-        let total_rb = (rb0 + rb1 + rb2) as usize;
-        let superblocks = (m0.0.width / 256).max(1) as usize;
-        let splits = (510usize / total_rb.max(1)).clamp(1, superblocks);
-        let sb_per = superblocks.div_ceil(splits);
-        let splits = superblocks.div_ceil(sb_per) as u32;
-        let total_rb = total_rb as u32;
-        let partials_ptr = q6k.partials.device_ptr(stream).0;
-
-        {
-            let mut b = stream.launch_builder(&q6k.mma128_splitk);
-            b.arg(&w0_ptr)
-                .arg(&w1_ptr)
-                .arg(&w2_ptr)
-                .arg(&y0_ptr)
-                .arg(&y1_ptr)
-                .arg(&y2_ptr)
-                .arg(&partials_ptr)
-                .arg(&rows0)
-                .arg(&rows1)
-                .arg(&rows2)
-                .arg(&rb0)
-                .arg(&rb1)
-                .arg(x)
-                .arg(&up_ptr)
-                .arg(&m0.0.width)
-                .arg(&tokens);
-            unsafe {
-                b.launch(LaunchConfig {
-                    grid_dim: (total_rb, splits, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .map(|_| ())
-            .map_err(failure)?;
-        }
-
-        if splits > 1 {
-            let total_rows = (rows0 + rows1 + rows2) as u32;
-            let splits_i = splits as i32;
-            let mut rb = stream.launch_builder(&q6k.splitk_reduce_multi);
-            rb.arg(&partials_ptr)
-                .arg(&y0_ptr)
-                .arg(&y1_ptr)
-                .arg(&y2_ptr)
-                .arg(&rows0)
-                .arg(&rows1)
-                .arg(&rows2)
-                .arg(&tokens)
-                .arg(&splits_i);
-            unsafe {
-                rb.launch(LaunchConfig {
-                    grid_dim: (total_rows.div_ceil(128), tokens as u32, 1),
-                    block_dim: (32, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .map(|_| ())
-            .map_err(failure)?;
-        }
+    fn swiglu_quantize_slot_q8(&mut self, activated: i32) -> Result<()> {
+        let work = self
+            .work
+            .residual_mma3
+            .as_mut()
+            .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
+        work.format = ResidualFormat::Single;
+        launch!(
+            self,
+            "swiglu_quantize32_q8",
+            ((activated as u32).div_ceil(256), 1, 1),
+            &self.work.gate,
+            &self.work.up,
+            &mut work.values,
+            &mut work.scales,
+            &mut work.sums,
+            &activated,
+            &mut self.work.status
+        );
         Ok(())
     }
 
-    fn launch_q6k_prefill_small24(
-        stream: &cudarc::driver::CudaStream,
-        func: &CudaFunction,
-        m0: (&DeviceTensor, &mut CudaSlice<f32>),
-        m1: Option<(&DeviceTensor, &mut CudaSlice<f32>)>,
-        m2: Option<(&DeviceTensor, &mut CudaSlice<f32>)>,
-        x: &CudaSlice<f32>,
-        x_up: Option<&CudaSlice<f32>>,
+    /// Long-chunk (`n > 64`) Q6_K / Q6_K SoA prompt projection on INT8 Tensor Cores
+    /// (`mmq_q6k_soa_128` / `mmq_q6k_soa_64` for `kind == 140`, `mmq_q6k_pipe32` for `kind == 14`).
+    fn launch_q6k_slot_prompt_mmq(
+        &mut self,
+        layer: usize,
+        proj: SlotProj,
         tokens: i32,
     ) -> Result<()> {
-        let rows0 = m0.0.rows;
-        let rows1 = m1.as_ref().map_or(0, |m| m.0.rows);
-        let rows2 = m2.as_ref().map_or(0, |m| m.0.rows);
-        let rb0 = (rows0 + 7) / 8;
-        let rb1 = (rows1 + 7) / 8;
-        let rb2 = (rows2 + 7) / 8;
-        let total_rb = (rb0 + rb1 + rb2) as u32;
-        let tok_tiles = (tokens as u32).div_ceil(16);
-        let w0_ptr = m0.0.bytes.device_ptr(stream).0;
-        let w1_ptr = m1.as_ref().map_or(w0_ptr, |m| m.0.bytes.device_ptr(stream).0);
-        let w2_ptr = m2.as_ref().map_or(w0_ptr, |m| m.0.bytes.device_ptr(stream).0);
-        let y0_ptr = m0.1.device_ptr(stream).0;
-        let y1_ptr = m1.as_ref().map_or(y0_ptr, |m| m.1.device_ptr(stream).0);
-        let y2_ptr = m2.as_ref().map_or(y0_ptr, |m| m.1.device_ptr(stream).0);
-        let up_ptr = x_up.map_or(0u64, |u| u.device_ptr(stream).0);
-
-        let mut b = stream.launch_builder(func);
-        b.arg(&w0_ptr)
-            .arg(&w1_ptr)
-            .arg(&w2_ptr)
-            .arg(&y0_ptr)
-            .arg(&y1_ptr)
-            .arg(&y2_ptr)
-            .arg(&rows0)
-            .arg(&rows1)
-            .arg(&rows2)
-            .arg(&rb0)
-            .arg(&rb1)
-            .arg(x)
-            .arg(&up_ptr)
-            .arg(&m0.0.width)
-            .arg(&tokens);
-        unsafe {
-            b.launch(LaunchConfig {
-                grid_dim: (total_rb, tok_tiles, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            })
-        }
-        .map(|_| ())
-        .map_err(failure)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn launch_q6k_dequant_gemm_f16(
-        stream: &cudarc::driver::CudaStream,
-        dequant_fn: &CudaFunction,
-        gemm_fn: &CudaFunction,
-        f16_scratch: &CudaSlice<u16>,
-        t: &DeviceTensor,
-        x: &CudaSlice<f32>,
-        y: &mut CudaSlice<f32>,
-        tokens: i32,
-    ) -> Result<()> {
-        let total_sbs = (t.rows as usize * (t.width as usize / 256)) as i32;
-        let f16_ptr = f16_scratch.device_ptr(stream).0;
-        {
-            let mut db = stream.launch_builder(dequant_fn);
-            db.arg(&t.bytes).arg(&f16_ptr).arg(&total_sbs);
-            unsafe {
-                db.launch(LaunchConfig {
-                    grid_dim: ((total_sbs as u32).div_ceil(8), 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })
+        let l = &self.weights.layers[layer];
+        let t = match proj {
+            SlotProj::Q => &l.q,
+            SlotProj::K => &l.k,
+            SlotProj::V => &l.v,
+            SlotProj::Output => &l.output,
+            SlotProj::Gate => l.gate.as_ref().unwrap(),
+            SlotProj::Up => &l.up,
+            SlotProj::Down => &l.down,
+        };
+        let out = match proj {
+            SlotProj::Q => &mut self.work.q,
+            SlotProj::K => &mut self.work.k,
+            SlotProj::V => &mut self.work.v,
+            SlotProj::Output => &mut self.work.projected,
+            SlotProj::Gate => &mut self.work.gate,
+            SlotProj::Up => &mut self.work.up,
+            SlotProj::Down => &mut self.work.down,
+        };
+        let work = self
+            .work
+            .residual_mma3
+            .as_ref()
+            .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
+        let groups = self.work.groups.as_ref().unwrap_or(&self.work.ids);
+        let used = self.weights.spec.used as i32;
+        let zero = 0i32;
+        let major = i32::from(matches!(proj, SlotProj::Down));
+        let (kname, grid) = if t.kind == 140 {
+            let wide = ((t.rows as u32).div_ceil(128), (tokens as u32).div_ceil(128));
+            if tokens >= 128 && wide.0 * wide.1 >= 170 {
+                ("mmq_q6k_soa_128", (wide.0, wide.1, 1))
+            } else {
+                (
+                    "mmq_q6k_soa_64",
+                    ((t.rows as u32).div_ceil(64), (tokens as u32).div_ceil(64), 1),
+                )
             }
-            .map(|_| ())
-            .map_err(failure)?;
-        }
-        let kind_f16 = 1i32;
-        let mut gb = stream.launch_builder(gemm_fn);
-        gb.arg(&f16_ptr)
-            .arg(&kind_f16)
-            .arg(x)
-            .arg(y)
-            .arg(&t.width)
-            .arg(&t.rows)
-            .arg(&tokens);
-        unsafe {
-            gb.launch(LaunchConfig {
-                grid_dim: ((t.rows as u32).div_ceil(128), (tokens as u32).div_ceil(128), 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            })
-        }
-        .map(|_| ())
-        .map_err(failure)
+        } else {
+            (
+                "mmq_q6k_pipe32",
+                ((t.rows as u32).div_ceil(64), (tokens as u32).div_ceil(32), 1),
+            )
+        };
+        launch_shared!(
+            self,
+            kname,
+            grid; 256,
+            &t.bytes,
+            &t.kind,
+            &work.values,
+            &work.scales,
+            &work.sums,
+            out,
+            &t.width,
+            &t.rows,
+            &tokens,
+            groups,
+            &used,
+            &zero,
+            &major,
+            &mut self.work.status
+        );
+        Ok(())
     }
 
     fn gguf_slot_projections_qkv(
@@ -2821,9 +2671,7 @@ impl CudaBackend {
         let width = self.weights.layers[layer].q.width;
         let need_q8 = {
             let l = &self.weights.layers[layer];
-            [&l.q, &l.k, &l.v]
-                .into_iter()
-                .any(|t| t.kind != nvfp4 && (t.kind != 14 || q6k.is_none()))
+            [&l.q, &l.k, &l.v].into_iter().any(|t| t.kind != nvfp4)
         };
         if need_q8 {
             self.quantize_slot_q8_from_normalized(n * width)?;
@@ -2857,30 +2705,9 @@ impl CudaBackend {
                     &n
                 );
             } else if let Some(q6k) = q6k
-                && kind == 14
+                && matches!(kind, 14 | 140)
             {
-                let t = match proj {
-                    SlotProj::Q => &self.weights.layers[layer].q,
-                    SlotProj::K => &self.weights.layers[layer].k,
-                    SlotProj::V => &self.weights.layers[layer].v,
-                    _ => unreachable!(),
-                };
-                let out = match proj {
-                    SlotProj::Q => &mut self.work.q,
-                    SlotProj::K => &mut self.work.k,
-                    SlotProj::V => &mut self.work.v,
-                    _ => unreachable!(),
-                };
-                Self::launch_q6k_decode(
-                    &self.stream,
-                    q6k,
-                    (t, out),
-                    None,
-                    None,
-                    &self.work.normalized,
-                    None,
-                    n,
-                )?;
+                self.q6k_slot_project_multi(q6k, layer, &[proj], n)?;
             } else {
                 self.launch_mmq_pipe32_prequantized(layer, proj, n)?;
             }
@@ -2901,8 +2728,7 @@ impl CudaBackend {
             let l = &self.weights.layers[layer];
             (l.gate.as_ref().unwrap().kind, l.up.kind, l.down.kind)
         };
-        let need_q8 = (gate_kind != nvfp4 && (gate_kind != 14 || q6k.is_none()))
-            || (up_kind != nvfp4 && (up_kind != 14 || q6k.is_none()));
+        let need_q8 = gate_kind != nvfp4 || up_kind != nvfp4;
         if need_q8 {
             self.quantize_slot_q8_from_normalized(n * width)?;
         }
@@ -2923,21 +2749,9 @@ impl CudaBackend {
                 &n
             );
         } else if let Some(q6k) = q6k
-            && gate_kind == 14
+            && matches!(gate_kind, 14 | 140)
         {
-            Self::launch_q6k_decode(
-                &self.stream,
-                q6k,
-                (
-                    self.weights.layers[layer].gate.as_ref().unwrap(),
-                    &mut self.work.gate,
-                ),
-                None,
-                None,
-                &self.work.normalized,
-                None,
-                n,
-            )?;
+            self.q6k_slot_project_multi(q6k, layer, &[SlotProj::Gate], n)?;
         } else {
             self.launch_mmq_pipe32_prequantized(layer, SlotProj::Gate, n)?;
         }
@@ -2958,18 +2772,9 @@ impl CudaBackend {
                 &n
             );
         } else if let Some(q6k) = q6k
-            && up_kind == 14
+            && matches!(up_kind, 14 | 140)
         {
-            Self::launch_q6k_decode(
-                &self.stream,
-                q6k,
-                (&self.weights.layers[layer].up, &mut self.work.up),
-                None,
-                None,
-                &self.work.normalized,
-                None,
-                n,
-            )?;
+            self.q6k_slot_project_multi(q6k, layer, &[SlotProj::Up], n)?;
         } else {
             self.launch_mmq_pipe32_prequantized(layer, SlotProj::Up, n)?;
         }
@@ -2998,39 +2803,12 @@ impl CudaBackend {
                 &n
             );
         } else if let Some(q6k) = q6k
-            && down_kind == 14
+            && matches!(down_kind, 14 | 140)
         {
-            Self::launch_q6k_decode(
-                &self.stream,
-                q6k,
-                (&self.weights.layers[layer].down, &mut self.work.down),
-                None,
-                None,
-                &self.work.gate,
-                Some(&self.work.up),
-                n,
-            )?;
+            self.swiglu_quantize_slot_q8(activated)?;
+            self.q6k_slot_project_multi(q6k, layer, &[SlotProj::Down], n)?;
         } else {
-            {
-                let work = self
-                    .work
-                    .residual_mma3
-                    .as_mut()
-                    .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
-                work.format = ResidualFormat::Single;
-                launch!(
-                    self,
-                    "swiglu_quantize32_q8",
-                    ((activated as u32).div_ceil(256), 1, 1),
-                    &self.work.gate,
-                    &self.work.up,
-                    &mut work.values,
-                    &mut work.scales,
-                    &mut work.sums,
-                    &activated,
-                    &mut self.work.status
-                );
-            }
+            self.swiglu_quantize_slot_q8(activated)?;
             self.launch_mmq_pipe32_prequantized(layer, SlotProj::Down, n)?;
         }
         Ok(())
@@ -3130,14 +2908,18 @@ impl CudaBackend {
             .as_ref()
             .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
         let groups = self.work.groups.as_ref().unwrap_or(&self.work.ids);
-        let row_tiles = (t.rows as u32).div_ceil(128);
+        let (kname, row_tiles) = if t.kind == 140 {
+            ("mmq_q6k_soa_32", (t.rows as u32).div_ceil(64))
+        } else {
+            ("mmq_c1_pipe32", (t.rows as u32).div_ceil(128))
+        };
         let col_tiles = (tokens as u32).div_ceil(32);
         let used = self.weights.spec.used as i32;
         let zero = 0i32;
         let major = i32::from(matches!(proj, SlotProj::Down));
         launch_shared!(
             self,
-            "mmq_c1_pipe32",
+            kname,
             (row_tiles, col_tiles, 1); 256,
             &t.bytes,
             &t.kind,
@@ -3522,44 +3304,28 @@ slot_hyb_prepacked_coalesced(HYB_SMALL_K_MULTI_PARAMS) {
         if self.plt1_hyb.is_some() || self.qtip.is_some() {
             return Ok(None);
         }
-        if self.compute_cap.0 < 8 {
+        if self.compute_cap.0 < 8
+            || self.work.residual_mma3.is_none()
+            || !["quantize32_q8", "swiglu_quantize32_q8"]
+                .iter()
+                .all(|name| self.functions.contains_key(name))
+            || std::env::var_os("PALITO_NO_Q6K_MMA").is_some()
+        {
             return Ok(None);
         }
-        let mut max_split_elems = 1usize;
-        let mut max_f16_elems = 1usize;
-        let has_q6k = self.weights.layers.iter().any(|l| {
-            let gate_q6 = l.gate.as_ref().is_some_and(|g| g.kind == 14);
-            let qkv_rows = (l.q.rows + l.k.rows + l.v.rows) as usize;
-            let gu_rows = l.gate.as_ref().map_or(0, |g| (g.rows + l.up.rows) as usize);
-            for (rows, width) in [
-                (qkv_rows, l.q.width as usize),
-                (l.output.rows as usize, l.output.width as usize),
-                (gu_rows, l.up.width as usize),
-                (l.down.rows as usize, l.down.width as usize),
-            ] {
-                if rows > 0 && width >= 256 {
-                    let rb = rows.div_ceil(128);
-                    let sbs = width / 256;
-                    let sp = (510usize / rb.max(1)).clamp(1, sbs);
-                    max_split_elems = max_split_elems.max(sp * MAX_ROWS * rows);
-                }
-            }
-            for t in [&l.q, &l.k, &l.v, &l.output, &l.up, &l.down]
-                .into_iter()
-                .chain(l.gate.as_ref())
-            {
-                if t.kind == 14 {
-                    max_f16_elems = max_f16_elems.max(t.rows as usize * t.width as usize);
-                }
-            }
-            l.q.kind == 14
-                || l.k.kind == 14
-                || l.v.kind == 14
-                || l.output.kind == 14
-                || gate_q6
-                || l.up.kind == 14
-                || l.down.kind == 14
-        });
+        let is_q6k = |t: &DeviceTensor| matches!(t.kind, 14 | 140) && t.width % 256 == 0;
+        let head = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.embedding);
+        let has_q6k = is_q6k(head)
+            || self.weights.layers.iter().any(|l| {
+                [&l.q, &l.k, &l.v, &l.output, &l.up, &l.down]
+                    .into_iter()
+                    .chain(l.gate.as_ref())
+                    .any(is_q6k)
+            });
         if !has_q6k {
             return Ok(None);
         }
@@ -3569,40 +3335,17 @@ slot_hyb_prepacked_coalesced(HYB_SMALL_K_MULTI_PARAMS) {
             CompileOptions {
                 fmad: Some(false),
                 arch: None,
-                options: vec![format!(
-                    "--gpu-architecture=compute_{}{}",
-                    self.compute_cap.0, self.compute_cap.1
-                )],
+                options: vec![cache::nvrtc_arch_flag(self.compute_cap, false)],
                 ..Default::default()
             },
         )?;
         let module = self.stream.context().load_module(ptx).map_err(failure)?;
-        let partials = self
-            .stream
-            .alloc_zeros(max_split_elems)
-            .map_err(failure)?;
-        let f16_scratch = self
-            .stream
-            .alloc_zeros(max_f16_elems)
-            .map_err(failure)?;
-        let all_q6k = self.weights.layers.iter().all(|l| {
-            l.gate.as_ref().is_some_and(|g| {
-                [&l.q, &l.k, &l.v, &l.output, g, &l.up, &l.down]
-                    .into_iter()
-                    .all(|t| t.kind == 14)
-            })
-        });
+        let load = |name: &str| module.load_function(name).map_err(failure);
         Ok(Some(Q6kSlotKernels {
-            all_q6k,
-            warp_multi4: module.load_function("q6k_warp_multi4").map_err(failure)?,
-            mma128_splitk: module.load_function("q6k_mma128_splitk").map_err(failure)?,
-            splitk_reduce_multi: module
-                .load_function("q6k_splitk_reduce_multi")
-                .map_err(failure)?,
-            dequant_f16: module.load_function("q6k_dequant_f16").map_err(failure)?,
-            prefill_small64: module.load_function("q6k_prefill_small16").map_err(failure)?,
-            partials,
-            f16_scratch,
+            soa_multi8: load("q6k_soa_slot_multi8")?,
+            soa_multi16: load("q6k_soa_slot_multi16")?,
+            aos_multi8: load("q6k_aos_slot_multi8")?,
+            aos_multi16: load("q6k_aos_slot_multi16")?,
         }))
     }
 
@@ -3764,4 +3507,334 @@ enum SlotProj {
     Gate,
     Up,
     Down,
+}
+
+#[cfg(test)]
+mod q6k_slot_tests {
+    use super::*;
+    use crate::cuda::{shared, tests::packed_fixture};
+    use crate::gguf::Storage;
+    use cudarc::driver::CudaContext;
+
+    /// Exhaustive CPU proof that `mmq_q6k_soa_impl`'s fast integer `convert()`
+    /// (`sm = sc_my * mult`, `r = (s_i * sm + 32768)`, byte-2 extraction via `__byte_perm`)
+    /// never overflows `i32` or `[-127, 127]` for ANY valid Q6_K superblock values.
+    #[test]
+    fn q6k_soa_convert_fast_integer_math_is_overflow_free_and_exact() {
+        for amax in 1i32..=4096 {
+            // Simulate worst-case `rcp.approx.ftz.f32` (+2^-22 relative error, 2x hardware bound).
+            let rcp_hi = (1.0f32 / (amax as f32)) * (1.0f32 + 2.5e-7f32);
+            let mult = (8_323_070.0f32 * rcp_hi).trunc() as i32;
+            let mult = mult.min(8_323_070);
+            for &sc in &[-128i32, -127, -64, -1, 0, 1, 64, 127] {
+                let sm = sc.checked_mul(mult).expect("sc * mult must not overflow i32");
+                for s in -32i32..=31 {
+                    if s.abs() * sc.abs() > amax {
+                        continue;
+                    }
+                    let prod = s.checked_mul(sm).expect("s * sm must not overflow i32");
+                    let shifted = prod.checked_add(32768).expect("prod + 32768 must not overflow");
+                    let q_arith = shifted >> 16;
+                    let q_byte2 = ((shifted as u32 >> 16) & 0xff) as u8 as i8 as i32;
+                    assert_eq!(q_arith, q_byte2, "byte2 != arith shift for amax={amax} sc={sc} s={s}");
+                    assert!(
+                        (-127..=127).contains(&q_arith),
+                        "out of [-127,127]: q={q_arith} for amax={amax} sc={sc} s={s}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Verifies exact integer sub-block combining `sc0 * dot0 + sc1 * dot1` fits in 24-bit
+    /// exact IEEE-754 float32 mantissa (`<= 2^24`) for worst-case Q6_K x Q8_0 dot products.
+    #[test]
+    fn q6k_slot_integer_subblock_combine_is_exact_in_f32() {
+        let max_dot16: i64 = 16 * 32 * 127; // 65,024
+        let max_sc: i64 = 128;
+        let max_sum: i64 = 2 * max_sc * max_dot16; // 16,646,144
+        assert!(max_sum < (1i64 << 24), "max_sum {max_sum} exceeds 2^24 exact f32 range");
+        assert_eq!((max_sum as i32 as f32) as i64, max_sum);
+        assert_eq!(((-max_sum) as i32 as f32) as i64, -max_sum);
+    }
+
+    /// Verifies canonical 8-segment superblock partitioning covers `[0, num_sb)` disjointly
+    /// and completely for every `width % 256 == 0`.
+    #[test]
+    fn q6k_slot_canonical_8_segments_cover_all_superblocks() {
+        for num_sb in [1i32, 2, 3, 4, 7, 8, 10, 16, 24, 48, 64] {
+            let mut covered = Vec::new();
+            for seg in 0..8 {
+                let b = (seg * num_sb) >> 3;
+                let e = ((seg + 1) * num_sb) >> 3;
+                assert!(b <= e);
+                for sb in b..e {
+                    covered.push(sb);
+                }
+            }
+            let expected: Vec<i32> = (0..num_sb).collect();
+            assert_eq!(covered, expected, "num_sb={num_sb}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an sm_80+ GPU; verifies Q6_K SoA & AoS slot multi8/16 and KS=64 MMQ parity"]
+    fn q6k_slot_imma_and_mmq_ks64_match_cpu_reference() -> Result<()> {
+        let context = CudaContext::new(0).map_err(failure)?;
+        let major = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .unwrap_or(0);
+        let minor = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .unwrap_or(0);
+        if major < 8 {
+            return Ok(());
+        }
+        let arch_flag = cache::nvrtc_arch_flag((major, minor), false);
+        let main_src = format!(
+            "#define CUDA_PACKED_DECODE 1\n#define CUDA_NATIVE_HALF 1\n{}\n{}\n{}",
+            include_str!("kernels.cu"),
+            include_str!("prefill.cu"),
+            shared::mmq_projection_source()
+        );
+        let main_ptx = cache::compile(
+            None,
+            &main_src,
+            CompileOptions {
+                options: vec![arch_flag.clone()],
+                ..Default::default()
+            },
+        )?;
+        let slot_ptx = cache::compile(
+            None,
+            Q6K_SLOT_CUDA_SRC,
+            CompileOptions {
+                fmad: Some(false),
+                options: vec![arch_flag],
+                ..Default::default()
+            },
+        )?;
+        let main_mod = context.load_module(main_ptx).map_err(failure)?;
+        let slot_mod = context.load_module(slot_ptx).map_err(failure)?;
+        let stream = context.default_stream();
+
+        let fn_repack = main_mod.load_function("repack_q6k_soa_chunk").map_err(failure)?;
+        let fn_q32 = main_mod.load_function("quantize32_q8").map_err(failure)?;
+        let fn_soa32 = main_mod.load_function("mmq_q6k_soa_32").map_err(failure)?;
+        let fn_soa64 = main_mod.load_function("mmq_q6k_soa_64").map_err(failure)?;
+        let fn_soa128 = main_mod.load_function("mmq_q6k_soa_128").map_err(failure)?;
+        let fn_pipe32 = main_mod.load_function("mmq_q6k_pipe32").map_err(failure)?;
+        let fn_dyn = main_mod.load_function("mmq_q6k_dynamic_shared").map_err(failure)?;
+        let fn_soa_m8 = slot_mod.load_function("q6k_soa_slot_multi8").map_err(failure)?;
+        let fn_soa_m16 = slot_mod.load_function("q6k_soa_slot_multi16").map_err(failure)?;
+        let fn_aos_m8 = slot_mod.load_function("q6k_aos_slot_multi8").map_err(failure)?;
+        let fn_aos_m16 = slot_mod.load_function("q6k_aos_slot_multi16").map_err(failure)?;
+
+        let mut d_dyn = stream.alloc_zeros::<i32>(1).map_err(failure)?;
+        {
+            let mut da = stream.launch_builder(&fn_dyn);
+            da.arg(&mut d_dyn);
+            unsafe { da.launch(LaunchConfig::for_num_elems(1)) }.map_err(failure)?;
+        }
+        let dyn_bytes = stream.clone_dtoh(&d_dyn).map_err(failure)?[0];
+        assert!(dyn_bytes <= 98_304, "128x128 SMEM should fit <= 96 KiB (got {dyn_bytes})");
+        fn_soa128
+            .set_attribute(
+                sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                dyn_bytes,
+            )
+            .map_err(failure)?;
+
+        let (width, rows0, rows1, rows2, max_toks) = (2048usize, 130usize, 64usize, 48usize, 140usize);
+        let fixtures = [
+            packed_fixture(14, width, rows0, 1),
+            packed_fixture(14, width, rows1, 2),
+            packed_fixture(14, width, rows2, 3),
+        ];
+        let mut d_aos = Vec::new();
+        let mut d_soa = Vec::new();
+        for (fx, rows) in fixtures.iter().zip([rows0, rows1, rows2]) {
+            let raw = match &fx.storage {
+                Storage::Packed { bytes, .. } => bytes.clone(),
+                _ => unreachable!(),
+            };
+            let mut padded = raw.clone();
+            padded.resize(raw.len() + 16, 0u8);
+            let aos = stream.clone_htod(&padded).map_err(failure)?;
+            let mut soa = stream.alloc_zeros::<u8>(raw.len()).map_err(failure)?;
+            let num_sb = (width / 256) as u64;
+            let rows_u64 = rows as u64;
+            let sb_base = 0u64;
+            let chunk_sb = (rows * (width / 256)) as i32;
+            let mut ra = stream.launch_builder(&fn_repack);
+            ra.arg(&aos)
+                .arg(&mut soa)
+                .arg(&num_sb)
+                .arg(&rows_u64)
+                .arg(&sb_base)
+                .arg(&chunk_sb);
+            unsafe {
+                ra.launch(LaunchConfig {
+                    grid_dim: (((chunk_sb as u32) * 8).div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            d_aos.push(aos);
+            d_soa.push(soa);
+        }
+
+        let x_host: Vec<f32> = (0..max_toks * width)
+            .map(|i| ((i * 19 + 7) % 101) as f32 / 50.5 - 1.0)
+            .collect();
+        let d_x = stream.clone_htod(&x_host).map_err(failure)?;
+        let mut d_vals = stream.alloc_zeros::<i8>(max_toks * width).map_err(failure)?;
+        let mut d_sc = stream.alloc_zeros::<f32>(max_toks * width / 32).map_err(failure)?;
+        let mut d_sums = stream.alloc_zeros::<i32>(max_toks * width / 32).map_err(failure)?;
+        let mut d_status = stream.alloc_zeros::<i32>(1).map_err(failure)?;
+        let zero_ids = stream.alloc_zeros::<i32>(1).map_err(failure)?;
+
+        let total_in = (max_toks * width) as i32;
+        {
+            let mut qa = stream.launch_builder(&fn_q32);
+            qa.arg(&d_x)
+                .arg(&mut d_vals)
+                .arg(&mut d_sc)
+                .arg(&mut d_sums)
+                .arg(&total_in)
+                .arg(&mut d_status);
+            unsafe {
+                qa.launch(LaunchConfig {
+                    grid_dim: ((total_in as u32).div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        }
+
+        let cosine = |a: &[f32], b: &[f32]| -> f64 {
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(b) {
+                assert!(x.is_finite() && y.is_finite());
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+            }
+            dot / (na.sqrt() * nb.sqrt())
+        };
+
+        // 1. Fused 3-matrix Q6_K SoA & AoS slot multi8 / multi16 parity + bit-identity at c=8.
+        let mut soa_c8_m8 = Vec::new();
+        let mut soa_c8_m16 = Vec::new();
+        for &(toks, use_m16) in &[(1usize, false), (2, false), (4, false), (8, false), (8, true), (16, true), (25, true)] {
+            for is_soa in [true, false] {
+                let func = match (is_soa, use_m16) {
+                    (true, false) => &fn_soa_m8,
+                    (true, true) => &fn_soa_m16,
+                    (false, false) => &fn_aos_m8,
+                    (false, true) => &fn_aos_m16,
+                };
+                let ws = if is_soa { &d_soa } else { &d_aos };
+                let d_y0 = stream.alloc_zeros::<f32>(toks * rows0).map_err(failure)?;
+                let d_y1 = stream.alloc_zeros::<f32>(toks * rows1).map_err(failure)?;
+                let d_y2 = stream.alloc_zeros::<f32>(toks * rows2).map_err(failure)?;
+                let (w0, w1, w2) = (
+                    ws[0].device_ptr(&stream).0,
+                    ws[1].device_ptr(&stream).0,
+                    ws[2].device_ptr(&stream).0,
+                );
+                let (y0, y1, y2) = (
+                    d_y0.device_ptr(&stream).0,
+                    d_y1.device_ptr(&stream).0,
+                    d_y2.device_ptr(&stream).0,
+                );
+                let (r0, r1, r2) = (rows0 as i32, rows1 as i32, rows2 as i32);
+                let (rb0, rb1, rb2) = ((r0 + 15) / 16, (r1 + 15) / 16, (r2 + 15) / 16);
+                let (w_i32, t_i32) = (width as i32, toks as i32);
+                let tile = if use_m16 { 16u32 } else { 8u32 };
+                let mut b = stream.launch_builder(func);
+                b.arg(&w0).arg(&w1).arg(&w2).arg(&y0).arg(&y1).arg(&y2)
+                    .arg(&r0).arg(&r1).arg(&r2).arg(&rb0).arg(&rb1)
+                    .arg(&d_vals).arg(&d_sc).arg(&w_i32).arg(&t_i32).arg(&mut d_status);
+                unsafe {
+                    b.launch(LaunchConfig {
+                        grid_dim: ((rb0 + rb1 + rb2) as u32, (toks as u32).div_ceil(tile), 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+                let outs = [
+                    stream.clone_dtoh(&d_y0).map_err(failure)?,
+                    stream.clone_dtoh(&d_y1).map_err(failure)?,
+                    stream.clone_dtoh(&d_y2).map_err(failure)?,
+                ];
+                assert_eq!(stream.clone_dtoh(&d_status).map_err(failure)?[0], 0);
+                for (m_idx, (out, (&rows, fx))) in outs.iter().zip([rows0, rows1, rows2].iter().zip(&fixtures)).enumerate() {
+                    let mut cpu = vec![0.0f32; toks * rows];
+                    for t in 0..toks {
+                        fx.multiply_expert(0, &x_host[t * width..(t + 1) * width], &mut cpu[t * rows..(t + 1) * rows]);
+                    }
+                    let cos = cosine(out, &cpu);
+                    assert!(cos >= 0.9999, "is_soa={is_soa} m16={use_m16} toks={toks} mat={m_idx} cos={cos}");
+                }
+                if is_soa && toks == 8 {
+                    if use_m16 { soa_c8_m16 = outs[0].clone(); } else { soa_c8_m8 = outs[0].clone(); }
+                }
+            }
+        }
+        assert_eq!(
+            soa_c8_m8.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            soa_c8_m16.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "q6k_soa_slot_multi8 and multi16 must be bit-identical at tokens=8"
+        );
+
+        // 2. Prefill KS=64 mmq_q6k_soa_{64,128}, mmq_q6k_soa_32, and bug-fixed mmq_q6k_pipe32.
+        let mut cpu_140 = vec![0.0f32; max_toks * rows0];
+        for t in 0..max_toks {
+            fixtures[0].multiply_expert(0, &x_host[t * width..(t + 1) * width], &mut cpu_140[t * rows0..(t + 1) * rows0]);
+        }
+        let mut out_soa64 = Vec::new();
+        let mut out_soa128 = Vec::new();
+        for &(name, func, is_soa, bm, bn, shmem) in &[
+            ("mmq_q6k_soa_32", &fn_soa32, true, 64u32, 32u32, 0u32),
+            ("mmq_q6k_soa_64", &fn_soa64, true, 64u32, 64u32, 0u32),
+            ("mmq_q6k_soa_128", &fn_soa128, true, 128u32, 128u32, dyn_bytes as u32),
+            ("mmq_q6k_pipe32", &fn_pipe32, false, 64u32, 32u32, 0u32),
+        ] {
+            let mut d_y = stream.alloc_zeros::<f32>(max_toks * rows0).map_err(failure)?;
+            let kind = if is_soa { 140i32 } else { 14i32 };
+            let (w_i32, r_i32, t_i32, one, zero) = (width as i32, rows0 as i32, max_toks as i32, 1i32, 0i32);
+            let w_buf = if is_soa { &d_soa[0] } else { &d_aos[0] };
+            let mut pa = stream.launch_builder(func);
+            pa.arg(w_buf).arg(&kind).arg(&d_vals).arg(&d_sc).arg(&d_sums).arg(&mut d_y)
+                .arg(&w_i32).arg(&r_i32).arg(&t_i32).arg(&zero_ids)
+                .arg(&one).arg(&zero).arg(&zero).arg(&mut d_status);
+            unsafe {
+                pa.launch(LaunchConfig {
+                    grid_dim: ((rows0 as u32).div_ceil(bm), (max_toks as u32).div_ceil(bn), 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: shmem,
+                })
+            }
+            .map_err(failure)?;
+            let out = stream.clone_dtoh(&d_y).map_err(failure)?;
+            assert_eq!(stream.clone_dtoh(&d_status).map_err(failure)?[0], 0);
+            let cos = cosine(&out, &cpu_140);
+            assert!(cos >= 0.9998, "{name} cos={cos}");
+            if name == "mmq_q6k_soa_64" {
+                out_soa64 = out;
+            } else if name == "mmq_q6k_soa_128" {
+                out_soa128 = out;
+            }
+        }
+        assert_eq!(
+            out_soa64.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            out_soa128.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "mmq_q6k_soa_64 and mmq_q6k_soa_128 must be bit-identical (chunk-invariant)"
+        );
+        Ok(())
+    }
 }

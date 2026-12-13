@@ -3426,7 +3426,6 @@ impl CudaBackend {
             },
         )?;
         let repack_q6k_fn = (options.matmul == CudaMatmul::Int8Fast
-            && options.slots == 1
             && !is_plt1
             && s.experts == 0
             && weights.gemma.is_none()

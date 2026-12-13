@@ -6070,7 +6070,7 @@ impl Backend for CudaBackend {
         self.state.position = restored;
         self.quest_built_pages = 0;
         self.ensure_quest_bounds(restored)?;
-        if self.eagle3.is_some() && restored > 0 {
+        if (self.eagle3.is_some() || self.token_recycling_enabled()) && restored > 0 {
             self.prompt_history.clear();
             self.prompt_history.extend_from_slice(&prompt[..restored]);
             self.eagle3_pending_start = restored;
@@ -6277,12 +6277,18 @@ impl CudaBackend {
 
     pub(super) fn ensure_tree_attention_partials(&mut self) -> Result<()> {
         let s = &self.weights.spec;
+        let mut grew = false;
         if let Some(partials) = &mut self.work.attention_partials {
             let need = 16 * s.heads * (ATTENTION_ROW_CHUNKS as usize) * (s.dim + 2);
             if partials.len() < need {
+                self.stream.synchronize().map_err(failure)?;
                 *partials = self.stream.alloc_zeros(need).map_err(failure)?;
                 self.verify_graphs.clear();
+                grew = true;
             }
+        }
+        if grew && self.decode.as_ref().is_some_and(|d| d.has_graph()) {
+            self.capture_decode_graph()?;
         }
         Ok(())
     }
@@ -6359,6 +6365,7 @@ impl CudaBackend {
         let can_graph = self.plt1_hyb.is_some()
             && self.matmul.f32_tiled()
             && self.diagnostic.is_none()
+            && self.deferred_embedding.is_none()
             && self.weights.gemma.is_none()
             && self.weights.embedding_norm.is_none()
             && self.weights.position_embedding.is_none()
@@ -6863,8 +6870,9 @@ impl CudaBackend {
         if host_logits {
             self.finish_evaluation()?;
         } else {
-            // Batched prefill (or uncaptured PLT1 step) runs its final device reduction here.
-            if tokens.len() != 1 || !use_decode_graph {
+            // Batched prefill (including a 1-token invariant tail) or uncaptured PLT1 step
+            // runs its final device reduction here.
+            if invariant || tokens.len() != 1 || !use_decode_graph {
                 self.prepare_decode(0, position as usize + tokens.len() - 1, 0)?;
                 self.device_sample()?;
             }
@@ -6872,7 +6880,7 @@ impl CudaBackend {
             self.decode.as_mut().unwrap().sampled = Some(sampled);
         }
         self.state.finish(tokens.len());
-        if self.eagle3.is_some() {
+        if self.eagle3.is_some() || self.token_recycling_enabled() {
             let pos = position as usize;
             if pos < self.prompt_history.len() {
                 self.prompt_history.truncate(pos);

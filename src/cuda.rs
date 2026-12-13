@@ -1246,12 +1246,16 @@ fn prefill_capacity(spec: &Spec) -> usize {
         } else if spec.info.context_tokens <= 8192 {
             576
         } else {
-            1024
+            // 1008 = 16 * 63 -> 8 kv_heads * 63 = 504 <= 510 (avoids 512 vs 510 wave cliff on 170 SMs).
+            1008
         }
-    } else if spec.info.context_tokens > 16384 {
-        1024
+    } else if spec.info.context_tokens > 40960 {
+        // 1008 = 8 * 126 -> 4 kv_heads * 126 = 504 <= 510 (1 full wave on 170 SMs).
+        1008
     } else {
-        2048
+        // 2032 = 8 * 254 -> 4 kv_heads * 254 = 1016 <= 1020 (2 full waves on 170 SMs)
+        // and ~127 avg assignments/expert on 128-expert top-8 MoE (enables BN=128 tiles).
+        2032
     };
     (spec.info.batch_tokens as usize).min(cap)
 }
@@ -1326,6 +1330,13 @@ fn attention_chunks(spec: &Spec) -> usize {
 /// (partial buffer) and the combine's 1024 weights. Chunks hold a multiple of
 /// ATTENTION_ROW_BATCH (32) keys.
 const ATTENTION_ROW_CHUNKS: i32 = 64;
+
+/// Split count for 4-warp `attention_decode_mma_v2_f16`: targets one full wave of
+/// 3 CTAs/SM x 170 SMs = 510 CTAs (504 CTAs: 126 splits for 4 KV heads, 63 for 8),
+/// avoiding the 684-CTA wave cliff and halving partial-buffer combine traffic.
+fn decode_v2_row_chunks(kv_heads: usize) -> usize {
+    (504 / kv_heads.max(1)).clamp(32, 126)
+}
 
 fn attention_splits(spec: &Spec) -> usize {
     (spec.info.context_tokens as usize).div_ceil(ATTENTION_SPLIT)
@@ -2517,7 +2528,7 @@ impl CudaBackend {
                     // Expert C3 MMQ, Qwen3-30B 2.9k prompt: NVRTC 12.8 PTX is fastest with
                     // 2 blocks/SM (348 ms TTFT; 1 block 374 ms), NVRTC 13.3 spills 3.7x
                     // more at 128 registers (420 ms) and is fastest with 1 block (352 ms).
-                    "#define MMQ_C3_GROUPED_BLOCKS {}\n{source}\n{}\n{}\n{}\n{}\n{}\n{}",
+                    "#define MMQ_C3_GROUPED_BLOCKS {}\n{source}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
                     if cache::nvrtc_version()?.0 >= 13 {
                         1
                     } else {
@@ -2527,6 +2538,7 @@ impl CudaBackend {
                     include_str!("cuda/residual_precise.cu"),
                     include_str!("cuda/residual_mma.cu"),
                     include_str!("cuda/mmq.cu"),
+                    include_str!("cuda/moe_prefill.cu"),
                     include_str!("cuda/attention_mma.cu"),
                     include_str!("cuda/gemm_f16.cu")
                 )
@@ -2799,6 +2811,19 @@ impl CudaBackend {
                     "router_tf32_tiled",
                     "router_tf32_small",
                     "group_experts_mixed",
+                    "group_experts_mixed64",
+                    "moe_q4_v2_32",
+                    "moe_q4_v2_64",
+                    "moe_q4_v2_128",
+                    "moe_q4_v2_gate_up_32",
+                    "moe_q4_v2_gate_up_64",
+                    "moe_q4_v2_gate_up_128",
+                    "moe_q6_v2_32",
+                    "moe_q6_v2_64",
+                    "moe_q6_v2_128",
+                    "moe_q6_v2_gate_up_32",
+                    "moe_q6_v2_gate_up_64",
+                    "moe_q6_v2_gate_up_128",
                 ] {
                     functions.insert(name, module.load_function(name).map_err(failure)?);
                 }
@@ -2837,6 +2862,20 @@ impl CudaBackend {
                             (
                                 "attention_decode_mma_decode",
                                 "attention_decode_mma_fast_decode_f16",
+                            ),
+                            ("attention_decode_mma_v2_f16", "attention_decode_mma_v2_f16"),
+                            (
+                                "attention_decode_mma_v2_decode_f16",
+                                "attention_decode_mma_v2_decode_f16",
+                            ),
+                            ("attention_combine_rows_v2", "attention_combine_rows_v2"),
+                            (
+                                "attention_combine_rows_v2_decode",
+                                "attention_combine_rows_v2_decode",
+                            ),
+                            (
+                                "attention_combine_rows_v2_q8_1_decode",
+                                "attention_combine_rows_v2_q8_1_decode",
                             ),
                             (
                                 "attention_decode_mma_sparse",
@@ -4464,9 +4503,34 @@ impl CudaBackend {
                         ),
                     }
                 } else {
-                    let (split, combine, grid, blocks) = if rows && row_chunks >= 1 {
-                        // FP16 / Q8_0 cache: one warp per key range, the group's heads as MMA rows,
-                        // so each K/V row is read once per step (attention_decode_mma).
+                    #[cfg(feature = "qtip-research")]
+                    let plt1_o_prep =
+                        self.plt1_hyb.is_some() && dim == 128 && heads % 2 == 0;
+                    #[cfg(not(feature = "qtip-research"))]
+                    let plt1_o_prep = false;
+                    let use_decode_v2 =
+                        rows && self.kv_format == kv::KvFormat::F16 && !plt1_o_prep;
+                    let v2_chunks =
+                        splits.min(decode_v2_row_chunks(kv_heads as usize) as i32).min(chunks);
+                    let (split, combine, grid, blocks) = if use_decode_v2 && v2_chunks >= 1 {
+                        // 4-warp FP16 Tensor-Core GQA decode (12 warps/SM, 1 wave of ~504 CTAs
+                        // on 170 SMs) + 1024-thread (8x parallel) combine.
+                        threads = 128;
+                        combine_threads = 1024;
+                        (
+                            pick(
+                                "attention_decode_mma_v2_decode_f16",
+                                "attention_decode_mma_v2_f16",
+                            ),
+                            pick(
+                                "attention_combine_rows_v2_decode",
+                                "attention_combine_rows_v2",
+                            ),
+                            (kv_heads as u32, v2_chunks as u32, 1),
+                            v2_chunks,
+                        )
+                    } else if rows && row_chunks >= 1 {
+                        // FP16 (PLT1 o-prep) / Q8_0 / Q4_0 cache: one warp per key range.
                         threads = 32;
                         combine_threads = (dim as u32).max(32);
                         (
@@ -4548,17 +4612,22 @@ impl CudaBackend {
                                 );
                                 o_prepacked = true;
                             } else if rows
-                                && row_chunks >= 1
+                                && blocks >= 1
                                 && dim == 128
                                 && self.kv_format != kv::KvFormat::Q4
                                 && use_q8_decode
                                 && dense_dp4a_q8_kind_ok(l.output.kind, l.output.width)
                             {
                                 let q8_buf = self.work.decode_q8.as_mut().unwrap();
+                                let (q8_combine, q8_threads) = if use_decode_v2 {
+                                    ("attention_combine_rows_v2_q8_1_decode", 1024u32)
+                                } else {
+                                    ("attention_combine_rows_q8_1_decode", 128u32)
+                                };
                                 launch!(
                                     self,
-                                    "attention_combine_rows_q8_1_decode",
-                                    (heads as u32, 1, 1); 128,
+                                    q8_combine,
+                                    (heads as u32, 1, 1); q8_threads,
                                     &*partials,
                                     &mut self.work.attended,
                                     q8_buf,
@@ -4575,17 +4644,22 @@ impl CudaBackend {
                             }
                             #[cfg(not(feature = "qtip-research"))]
                             if rows
-                                && row_chunks >= 1
+                                && blocks >= 1
                                 && dim == 128
                                 && self.kv_format != kv::KvFormat::Q4
                                 && use_q8_decode
                                 && dense_dp4a_q8_kind_ok(l.output.kind, l.output.width)
                             {
                                 let q8_buf = self.work.decode_q8.as_mut().unwrap();
+                                let (q8_combine, q8_threads) = if use_decode_v2 {
+                                    ("attention_combine_rows_v2_q8_1_decode", 1024u32)
+                                } else {
+                                    ("attention_combine_rows_q8_1_decode", 128u32)
+                                };
                                 launch!(
                                     self,
-                                    "attention_combine_rows_q8_1_decode",
-                                    (heads as u32, 1, 1); 128,
+                                    q8_combine,
+                                    (heads as u32, 1, 1); q8_threads,
                                     &*partials,
                                     &mut self.work.attended,
                                     q8_buf,
@@ -8437,6 +8511,526 @@ mod tests {
             assert_eq!(st, 0);
             let cos = cosine(&out_n, &ref_n);
             assert!(cos >= 0.9999, "mmq_q6k_soa bn={bn} cos={cos}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decode_v2_row_chunks_wave_aligned() {
+        assert_eq!(decode_v2_row_chunks(4), 126);
+        assert_eq!(4 * decode_v2_row_chunks(4), 504);
+        assert!(4 * decode_v2_row_chunks(4) <= 510);
+        assert_eq!(decode_v2_row_chunks(8), 63);
+        assert_eq!(8 * decode_v2_row_chunks(8), 504);
+        assert!(8 * decode_v2_row_chunks(8) <= 510);
+        assert_eq!(decode_v2_row_chunks(2), 126);
+        assert_eq!(decode_v2_row_chunks(16), 32);
+    }
+
+    #[test]
+    fn prefill_capacity_wave_aligned_for_long_context() {
+        let mut spec = Spec {
+            info: ModelInfo {
+                backend: "test".into(),
+                revision: "test".into(),
+                architecture: "qwen3moe".into(),
+                tensor_types: vec!["Q4_K".into()],
+                weight_bytes: 0,
+                parameters: 0,
+                context_tokens: 36000,
+                batch_tokens: 4096,
+                vocab_tokens: 151936,
+                capabilities: crate::backend::Capabilities {
+                    token_step: true,
+                    chunked_prefill: true,
+                },
+            },
+            width: 2048,
+            hidden: 768,
+            heads: 32,
+            kv_heads: 4,
+            dim: 128,
+            rotary_dim: 128,
+            experts: 128,
+            used: 8,
+            epsilon: 1e-6,
+            rope_base: 1_000_000.0,
+            rope_attn_factor: 1.0,
+            neox: true,
+            parallel_residual: false,
+            embedding_scale: 1.0,
+            residual_scale: 1.0,
+            logit_scale: 1.0,
+            attention_scale: None,
+            multi_slot: false,
+            eog: vec![],
+            tokenizer: Err(invalid("tokenizer unused by capacity check")),
+        };
+        assert_eq!(prefill_capacity(&spec), 2032);
+        assert_eq!(4 * (2032 / 8), 1016);
+        assert!(4 * (2032 / 8) <= 1020);
+        assert!(2032 * 8 / 128 >= 120);
+
+        spec.info.context_tokens = 65535;
+        assert_eq!(prefill_capacity(&spec), 1008);
+        assert_eq!(4 * (1008 / 8), 504);
+
+        spec.experts = 0;
+        spec.used = 1;
+        spec.kv_heads = 8;
+        spec.info.context_tokens = 36000;
+        assert_eq!(prefill_capacity(&spec), 1008);
+        assert_eq!(8 * (1008 / 16), 504);
+    }
+
+    fn c3_cosine(a: &[f32], b: &[f32]) -> f32 {
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in a.iter().zip(b) {
+            dot += f64::from(x) * f64::from(y);
+            na += f64::from(x) * f64::from(x);
+            nb += f64::from(y) * f64::from(y);
+        }
+        (dot / (na.sqrt() * nb.sqrt()).max(1e-30)) as f32
+    }
+
+    #[test]
+    #[ignore = "requires CUDA GPU (RTX 5090 / sm_80+)"]
+    fn c3_attention_decode_v2_parity() -> Result<()> {
+        use half::f16;
+        let context = CudaContext::new(0).map_err(failure)?;
+        let stream = context.default_stream();
+        let major = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .map_err(failure)?;
+        let minor = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .map_err(failure)?;
+        let source = format!(
+            "#define CUDA_KV_F16 1\n#define CUDA_PACKED_DECODE 1\n#define CUDA_NATIVE_HALF 1\n{}\n{}\n{}\n{}",
+            include_str!("cuda/kernels.cu"),
+            include_str!("cuda/prefill.cu"),
+            include_str!("cuda/attention.cu"),
+            include_str!("cuda/attention_mma.cu"),
+        );
+        let ptx = compile_ptx_with_opts(
+            source,
+            CompileOptions {
+                fmad: Some(false),
+                options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+                ..Default::default()
+            },
+        )
+        .map_err(failure)?;
+        let module = context.load_module(ptx).map_err(failure)?;
+        let fn_v2 = module
+            .load_function("attention_decode_mma_v2_f16")
+            .map_err(failure)?;
+        let fn_comb = module
+            .load_function("attention_combine_rows_v2")
+            .map_err(failure)?;
+        let fn_v2_dec = module
+            .load_function("attention_decode_mma_v2_decode_f16")
+            .map_err(failure)?;
+        let fn_comb_q8 = module
+            .load_function("attention_combine_rows_v2_q8_1_decode")
+            .map_err(failure)?;
+
+        let (heads, kv_heads, dim) = (32usize, 4usize, 128usize);
+        let group = heads / kv_heads;
+        let max_count = 4097usize;
+        let q_host: Vec<f32> = (0..heads * dim)
+            .map(|i| (((i * 37 + 11) % 97) as f32 - 48.0) * 0.02)
+            .collect();
+        let k_f32: Vec<f32> = (0..max_count * kv_heads * dim)
+            .map(|i| (((i * 19 + 5) % 89) as f32 - 44.0) * 0.015)
+            .collect();
+        let v_f32: Vec<f32> = (0..max_count * kv_heads * dim)
+            .map(|i| (((i * 29 + 7) % 83) as f32 - 41.0) * 0.02)
+            .collect();
+        let k_f16: Vec<u16> = k_f32.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+        let v_f16: Vec<u16> = v_f32.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+        let k_ref: Vec<f32> = k_f16.iter().map(|&h| f16::from_bits(h).to_f32()).collect();
+        let v_ref: Vec<f32> = v_f16.iter().map(|&h| f16::from_bits(h).to_f32()).collect();
+
+        let d_q = stream.clone_htod(&q_host).map_err(failure)?;
+        let d_k = stream.clone_htod(&k_f16).map_err(failure)?;
+        let d_v = stream.clone_htod(&v_f16).map_err(failure)?;
+        let chunks = decode_v2_row_chunks(kv_heads) as i32;
+        let mut d_part = stream
+            .alloc_zeros::<f32>(heads * chunks as usize * (dim + 2))
+            .map_err(failure)?;
+        let mut d_out = stream.alloc_zeros::<f32>(heads * dim).map_err(failure)?;
+        let mut d_q8 = stream
+            .alloc_zeros::<u8>((heads * dim / 32) * 40)
+            .map_err(failure)?;
+        let mut d_status = stream.alloc_zeros::<i32>(1).map_err(failure)?;
+
+        let (dim_i, heads_i, kv_i) = (dim as i32, heads as i32, kv_heads as i32);
+        let scale = 1.0f32 / (dim as f32).sqrt();
+        for &count in &[1usize, 15, 16, 33, 257, 512, 4096, 4097] {
+            let mut ref_out = vec![0.0f32; heads * dim];
+            for h in 0..heads {
+                let kvh = h / group;
+                let qh = &q_host[h * dim..(h + 1) * dim];
+                let mut scores = vec![0.0f32; count];
+                let mut max_s = f32::NEG_INFINITY;
+                for pos in 0..count {
+                    let kh = &k_ref[(pos * kv_heads + kvh) * dim..][..dim];
+                    let s: f32 = qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    scores[pos] = s;
+                    max_s = max_s.max(s);
+                }
+                let mut denom = 0.0f32;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    denom += *s;
+                }
+                let out_h = &mut ref_out[h * dim..(h + 1) * dim];
+                for pos in 0..count {
+                    let w = scores[pos] / denom;
+                    let vh = &v_ref[(pos * kv_heads + kvh) * dim..][..dim];
+                    for d in 0..dim {
+                        out_h[d] += w * vh[d];
+                    }
+                }
+            }
+            let count_i = count as i32;
+            let mut b1 = stream.launch_builder(&fn_v2);
+            b1.arg(&d_q)
+                .arg(&d_k)
+                .arg(&d_v)
+                .arg(&mut d_part)
+                .arg(&dim_i)
+                .arg(&heads_i)
+                .arg(&kv_i)
+                .arg(&count_i);
+            unsafe {
+                b1.launch(LaunchConfig {
+                    grid_dim: (kv_heads as u32, chunks as u32, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let mut b2 = stream.launch_builder(&fn_comb);
+            b2.arg(&d_part)
+                .arg(&mut d_out)
+                .arg(&dim_i)
+                .arg(&chunks)
+                .arg(&count_i);
+            unsafe {
+                b2.launch(LaunchConfig {
+                    grid_dim: (heads as u32, 1, 1),
+                    block_dim: (1024, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let got = stream.clone_dtoh(&d_out).map_err(failure)?;
+            let cos = c3_cosine(&got, &ref_out);
+            let max_abs = got
+                .iter()
+                .zip(&ref_out)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                cos >= 0.99995 && max_abs <= 1e-2,
+                "v2 decode count={count}: cos={cos}, max_abs={max_abs}"
+            );
+
+            // Also verify decode-control + fused Q8_1 combine variant.
+            let d_ctrl = stream
+                .clone_htod(&[0i32, (count - 1) as i32])
+                .map_err(failure)?;
+            let mut b3 = stream.launch_builder(&fn_v2_dec);
+            b3.arg(&d_q)
+                .arg(&d_k)
+                .arg(&d_v)
+                .arg(&mut d_part)
+                .arg(&dim_i)
+                .arg(&heads_i)
+                .arg(&kv_i)
+                .arg(&d_ctrl);
+            unsafe {
+                b3.launch(LaunchConfig {
+                    grid_dim: (kv_heads as u32, chunks as u32, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let mut b4 = stream.launch_builder(&fn_comb_q8);
+            b4.arg(&d_part)
+                .arg(&mut d_out)
+                .arg(&mut d_q8)
+                .arg(&chunks)
+                .arg(&d_ctrl)
+                .arg(&mut d_status);
+            unsafe {
+                b4.launch(LaunchConfig {
+                    grid_dim: (heads as u32, 1, 1),
+                    block_dim: (1024, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let got_dec = stream.clone_dtoh(&d_out).map_err(failure)?;
+            assert_eq!(got_dec, got, "v2 decode-control mismatch at count={count}");
+            assert_eq!(stream.clone_dtoh(&d_status).map_err(failure)?[0], 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA GPU (RTX 5090 / sm_80+)"]
+    fn c3_moe_v2_grouped_and_fused_gate_up_parity() -> Result<()> {
+        let context = CudaContext::new(0).map_err(failure)?;
+        let stream = context.default_stream();
+        let major = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .map_err(failure)?;
+        let minor = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .map_err(failure)?;
+        let source = format!(
+            "#define CUDA_PACKED_DECODE 1\n#define CUDA_REGISTER_PREFILL 1\n#define CUDA_NATIVE_HALF 1\n#define MMQ_C3_GROUPED_BLOCKS 2\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            include_str!("cuda/kernels.cu"),
+            include_str!("cuda/prefill.cu"),
+            include_str!("cuda/residual.cu"),
+            include_str!("cuda/residual_precise.cu"),
+            include_str!("cuda/residual_mma.cu"),
+            include_str!("cuda/mmq.cu"),
+            include_str!("cuda/moe_prefill.cu"),
+            include_str!("cuda/gemm.cu"),
+        );
+        let ptx = compile_ptx_with_opts(
+            source,
+            CompileOptions {
+                fmad: Some(false),
+                options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+                ..Default::default()
+            },
+        )
+        .map_err(failure)?;
+        let module = context.load_module(ptx).map_err(failure)?;
+        let fn_q32 = module.load_function("quantize32_q8").map_err(failure)?;
+        let fn_grp64 = module
+            .load_function("group_experts_mixed64")
+            .map_err(failure)?;
+        let fn_grp128 = module
+            .load_function("group_experts_mixed")
+            .map_err(failure)?;
+
+        let (experts, used, tokens, width, rows) = (8usize, 2usize, 320usize, 512usize, 256usize);
+        let assignments = tokens * used;
+        let ids_host: Vec<i32> = (0..assignments)
+            .map(|a| {
+                // Skewed distribution covering <=32, 33..64, 65..96, >96 buckets.
+                let t = a / used;
+                let k = a % used;
+                if t < 110 && k == 0 {
+                    0
+                } else if t < 170 && k == 0 {
+                    1
+                } else if t < 210 && k == 0 {
+                    2
+                } else {
+                    ((a * 5 + 3) % experts) as i32
+                }
+            })
+            .collect();
+        let x_host: Vec<f32> = (0..tokens * width)
+            .map(|i| (((i * 23 + 7) % 101) as f32 - 50.0) * 0.015)
+            .collect();
+
+        let d_ids = stream.clone_htod(&ids_host).map_err(failure)?;
+        let d_x = stream.clone_htod(&x_host).map_err(failure)?;
+        let mut d_vals = stream.alloc_zeros::<i8>(tokens * width).map_err(failure)?;
+        let mut d_sc = stream
+            .alloc_zeros::<f32>(tokens * width / 32)
+            .map_err(failure)?;
+        let mut d_sums = stream
+            .alloc_zeros::<i32>(tokens * width / 32)
+            .map_err(failure)?;
+        let mut d_status = stream.alloc_zeros::<i32>(1).map_err(failure)?;
+        let total_in = (tokens * width) as i32;
+        let mut qb = stream.launch_builder(&fn_q32);
+        qb.arg(&d_x)
+            .arg(&mut d_vals)
+            .arg(&mut d_sc)
+            .arg(&mut d_sums)
+            .arg(&total_in)
+            .arg(&mut d_status);
+        unsafe {
+            qb.launch(LaunchConfig {
+                grid_dim: ((total_in as u32).div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+
+        for &kind in &[12u32, 14u32] {
+            let fg = packed_fixture(kind, width, rows, experts);
+            let fu = packed_fixture(kind, width, rows, experts);
+            let fg_bytes = match &fg.storage {
+                Storage::Packed { bytes, .. } => bytes.as_slice(),
+                _ => unreachable!(),
+            };
+            let fu_bytes = match &fu.storage {
+                Storage::Packed { bytes, .. } => bytes.as_slice(),
+                _ => unreachable!(),
+            };
+            let d_wg = stream.clone_htod(fg_bytes).map_err(failure)?;
+            let d_wu = stream.clone_htod(fu_bytes).map_err(failure)?;
+            let mut ref_g = vec![0.0f32; assignments * rows];
+            let mut ref_u = vec![0.0f32; assignments * rows];
+            for a in 0..assignments {
+                let tok = a / used;
+                let e = ids_host[a] as usize;
+                fg.multiply_expert(
+                    e,
+                    &x_host[tok * width..(tok + 1) * width],
+                    &mut ref_g[a * rows..(a + 1) * rows],
+                );
+                fu.multiply_expert(
+                    e,
+                    &x_host[tok * width..(tok + 1) * width],
+                    &mut ref_u[a * rows..(a + 1) * rows],
+                );
+            }
+
+            // Test both 2-region (64, 32) and 3-region (128, 64, 32) fused gate+up.
+            let (regions_128, elems_128) = mixed_group_regions(assignments, experts, 32, 96);
+            let slots64_2 = assignments / 33;
+            let slots32_2 = experts.min(assignments);
+            let regions_64 = [
+                (0u32, 0usize),
+                (slots64_2 as u32, 0usize),
+                (slots32_2 as u32, slots64_2 * 65),
+            ];
+            let elems_64 = slots64_2 * 65 + slots32_2 * 33;
+            let mut d_groups = stream
+                .alloc_zeros::<i32>(elems_128.max(elems_64))
+                .map_err(failure)?;
+
+            let (exp_i, used_i, tok_i, w_i, r_i, small_i, large_i, one_i, zero_i) = (
+                experts as i32,
+                used as i32,
+                tokens as i32,
+                width as i32,
+                rows as i32,
+                32i32,
+                96i32,
+                1i32,
+                0i32,
+            );
+            for (is_three, regions) in [(false, regions_64), (true, regions_128)] {
+                if is_three {
+                    let (s128, s64, s32) = (
+                        regions[0].0 as i32,
+                        regions[1].0 as i32,
+                        regions[2].0 as i32,
+                    );
+                    let mut gb = stream.launch_builder(&fn_grp128);
+                    gb.arg(&d_ids)
+                        .arg(&mut d_groups)
+                        .arg(&exp_i)
+                        .arg(&used_i)
+                        .arg(&tok_i)
+                        .arg(&s128)
+                        .arg(&s64)
+                        .arg(&s32)
+                        .arg(&small_i)
+                        .arg(&large_i);
+                    unsafe {
+                        gb.launch(LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (1024, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map_err(failure)?;
+                } else {
+                    let (s64, s32) = (regions[1].0 as i32, regions[2].0 as i32);
+                    let mut gb = stream.launch_builder(&fn_grp64);
+                    gb.arg(&d_ids)
+                        .arg(&mut d_groups)
+                        .arg(&exp_i)
+                        .arg(&used_i)
+                        .arg(&tok_i)
+                        .arg(&s64)
+                        .arg(&s32)
+                        .arg(&small_i);
+                    unsafe {
+                        gb.launch(LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (1024, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map_err(failure)?;
+                }
+                let mut d_og = stream
+                    .alloc_zeros::<f32>(assignments * rows)
+                    .map_err(failure)?;
+                let mut d_ou = stream
+                    .alloc_zeros::<f32>(assignments * rows)
+                    .map_err(failure)?;
+                let names = if kind == 12 {
+                    [
+                        "moe_q4_v2_gate_up_128",
+                        "moe_q4_v2_gate_up_64",
+                        "moe_q4_v2_gate_up_32",
+                    ]
+                } else {
+                    [
+                        "moe_q6_v2_gate_up_128",
+                        "moe_q6_v2_gate_up_64",
+                        "moe_q6_v2_gate_up_32",
+                    ]
+                };
+                let row_tiles = (rows as u32).div_ceil(128);
+                for (name, (slots, offset)) in names.into_iter().zip(regions) {
+                    if slots == 0 {
+                        continue;
+                    }
+                    let f = module.load_function(name).map_err(failure)?;
+                    let reg = d_groups.slice(offset..);
+                    let mut b = stream.launch_builder(&f);
+                    b.arg(&d_wg).arg(&d_wu).arg(&d_vals).arg(&d_sc);
+                    if kind == 12 {
+                        b.arg(&d_sums);
+                    }
+                    b.arg(&mut d_og)
+                        .arg(&mut d_ou)
+                        .arg(&w_i)
+                        .arg(&r_i)
+                        .arg(&tok_i)
+                        .arg(&reg)
+                        .arg(&used_i)
+                        .arg(&one_i)
+                        .arg(&zero_i)
+                        .arg(&mut d_status);
+                    unsafe {
+                        b.launch(LaunchConfig {
+                            grid_dim: (row_tiles * 2, slots, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map_err(failure)?;
+                }
+                let og = stream.clone_dtoh(&d_og).map_err(failure)?;
+                let ou = stream.clone_dtoh(&d_ou).map_err(failure)?;
+                assert_eq!(stream.clone_dtoh(&d_status).map_err(failure)?[0], 0);
+                let cos_g = c3_cosine(&og, &ref_g);
+                let cos_u = c3_cosine(&ou, &ref_u);
+                assert!(
+                    cos_g >= 0.9995 && cos_u >= 0.9995,
+                    "moe v2 kind={kind} three={is_three}: cos_g={cos_g}, cos_u={cos_u}"
+                );
+            }
         }
         Ok(())
     }

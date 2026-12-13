@@ -33,7 +33,7 @@ pub(crate) struct Spec {
     pub neox: bool,
     pub multi_slot: bool,
     pub eog: Vec<i32>,
-    pub tokenizer: Result<Tokenizer>,
+    pub tokenizer: Result<std::sync::Arc<Tokenizer>>,
 }
 
 pub(crate) struct Layer<T> {
@@ -648,7 +648,7 @@ impl Weights<Tensor> {
             if tokenizer.vocab_tokens() != vocab {
                 return Err(invalid("tokenizer vocabulary mismatch"));
             }
-            Ok(tokenizer)
+            Ok(std::sync::Arc::new(tokenizer))
         });
         let info = ModelInfo {
             backend: "rust-cpu-transformer-reference".into(),

@@ -188,6 +188,7 @@ struct Plt1KernelSet {
     prep_input_i8: CudaFunction,
     prep_input_i8_swiglu: CudaFunction,
     prefill_imma32: CudaFunction,
+    prefill_imma32_splitk: CudaFunction,
     prefill_imma64: CudaFunction,
     prefill_imma128: CudaFunction,
     moe_prefill_imma_gate_up: CudaFunction,
@@ -294,6 +295,18 @@ impl Plt1HybRuntime {
         compute_cap: (i32, i32),
         kernel_cache_dir: Option<&Path>,
     ) -> Result<Self> {
+        let mut uploader = super::DoublePinnedStaging::new(&stream);
+        Self::open_with_uploader(path, ctx, stream, compute_cap, kernel_cache_dir, &mut uploader)
+    }
+
+    pub(super) fn open_with_uploader(
+        path: &Path,
+        ctx: &Arc<CudaContext>,
+        stream: Arc<CudaStream>,
+        compute_cap: (i32, i32),
+        kernel_cache_dir: Option<&Path>,
+        uploader: &mut super::DoublePinnedStaging,
+    ) -> Result<Self> {
         let mut file = File::open(path)?;
         let index = Plt1Index::read_from(&mut file)?;
         let tensor_map: HashMap<&str, &TensorDesc> = index
@@ -302,7 +315,6 @@ impl Plt1HybRuntime {
             .map(|t| (t.name.as_str(), t))
             .collect();
 
-        let mut uploader = super::DoublePinnedStaging::new(&stream);
         let mut f32_staging: Vec<f32> = Vec::new();
 
         let read_f32_into = |file: &mut File,
@@ -458,7 +470,6 @@ impl Plt1HybRuntime {
 
         drop(load_hyb);
         drop(tensor_map);
-        drop(uploader);
         drop(f32_staging);
 
         let sm_count = ctx
@@ -494,6 +505,7 @@ impl Plt1HybRuntime {
             prep_input_i8: CudaFunction,
             prep_input_i8_swiglu: CudaFunction,
             prefill_imma32: CudaFunction,
+            prefill_imma32_splitk: CudaFunction,
             prefill_imma64: CudaFunction,
             prefill_imma128: CudaFunction,
             moe_prefill_imma_gate_up: CudaFunction,
@@ -510,8 +522,13 @@ impl Plt1HybRuntime {
                 Option<SharedR1Kernels>,
                 Option<ExtraKernels>,
             )> {
+                let only_small_k = if !want_r1 && !want_extra {
+                    "#define HYB_ONLY_SMALL_K 1\n"
+                } else {
+                    ""
+                };
                 let src = format!(
-                    "#define HYB_L {state_bits}\n#define HYB_B {pair_bits}\n#define HYB_Q 5\n#define HYB_UNROLL 4\n\
+                    "{only_small_k}#define HYB_L {state_bits}\n#define HYB_B {pair_bits}\n#define HYB_Q 5\n#define HYB_UNROLL 4\n\
                      #define HYB_SKIP_IN_RHT {}\n#define HYB_SKIP_OUT_RHT {}\n\
                      #define HYB_MAX_K {max_k}\n#define HYB_VEC_K 8\n{}",
                     usize::from(skip_in),
@@ -592,6 +609,9 @@ impl Plt1HybRuntime {
                         prefill_imma32: module
                             .load_function("hyb_matmul_imma32_multi")
                             .map_err(cuda_err)?,
+                        prefill_imma32_splitk: module
+                            .load_function("hyb_matmul_imma32_splitk_multi")
+                            .map_err(cuda_err)?,
                         prefill_imma64: module
                             .load_function("hyb_matmul_imma64_multi")
                             .map_err(cuda_err)?,
@@ -654,6 +674,7 @@ impl Plt1HybRuntime {
                     prep_input_i8: extra.prep_input_i8,
                     prep_input_i8_swiglu: extra.prep_input_i8_swiglu,
                     prefill_imma32: extra.prefill_imma32,
+                    prefill_imma32_splitk: extra.prefill_imma32_splitk,
                     prefill_imma64: extra.prefill_imma64,
                     prefill_imma128: extra.prefill_imma128,
                     moe_prefill_imma_gate_up: extra.moe_prefill_imma_gate_up,
@@ -2072,6 +2093,16 @@ impl Plt1HybRuntime {
         Ok(())
     }
 
+    fn ensure_splitk_scratch(&mut self, elements: usize) -> Result<u64> {
+        if self.splitk_scratch.len() < elements {
+            self.splitk_scratch = self
+                .stream
+                .alloc_zeros::<f32>(elements)
+                .map_err(cuda_err)?;
+        }
+        Ok(self.splitk_scratch.device_ptr(&self.stream).0)
+    }
+
     fn ensure_prefill_xr(&mut self, elements: usize) -> Result<u64> {
         if self.prefill_xr_f16.len() < elements {
             self.prefill_xr_f16 = self
@@ -2193,7 +2224,69 @@ impl Plt1HybRuntime {
                 .map_err(cuda_err)?;
             }
 
-            let (bn, func) = if tokens < 64 || total_rb * tokens.div_ceil(32) <= sm_count {
+            let gy32 = tokens.div_ceil(32);
+            let use_imma32 = tokens < 64 || total_rb * gy32 <= sm_count;
+            let imma32_splits = if use_imma32 {
+                let blocks = total_rb * gy32;
+                let steps = cols / 64;
+                let total_rows = (rows_arr[0] + rows_arr[1] + rows_arr[2]) as usize;
+                let max_mem_splits = if tokens * total_rows > 0 {
+                    (16_777_216usize / (tokens * total_rows)).max(1)
+                } else {
+                    1
+                };
+                if blocks < sm_count * 2 && steps >= 6 {
+                    let max_k_splits = (steps / 3).max(1);
+                    ((sm_count * 2) / blocks)
+                        .clamp(1, max_k_splits.min(max_mem_splits))
+                } else {
+                    1
+                }
+            } else {
+                1
+            };
+            if use_imma32 && imma32_splits > 1 {
+                let total_rows = (rows_arr[0] + rows_arr[1] + rows_arr[2]) as usize;
+                let partials_ptr =
+                    self.ensure_splitk_scratch(imma32_splits * tokens * total_rows)?;
+                let kset = &self.kernels[&(first.desc.pair_bits, skip_in, skip_out)];
+                let mut b = self.stream.launch_builder(&kset.prefill_imma32_splitk);
+                for g in [&tiles, &luts, &row_signs, &ys] {
+                    b.arg(&g[0]).arg(&g[1]).arg(&g[2]);
+                }
+                b.arg(&scales[0]).arg(&scales[1]).arg(&scales[2]);
+                b.arg(&rows_arr[0]).arg(&rows_arr[1]).arg(&rows_arr[2]);
+                b.arg(&rb0)
+                    .arg(&rb1)
+                    .arg(&xr_ptr)
+                    .arg(&xr_sc_ptr)
+                    .arg(&cols_i)
+                    .arg(&tokens_i)
+                    .arg(&partials_ptr);
+                unsafe {
+                    b.launch(LaunchConfig {
+                        grid_dim: (total_rb as u32, gy32 as u32, imma32_splits as u32),
+                        block_dim: (512, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(cuda_err)?;
+                self.launch_splitk_reduce(
+                    partials_ptr,
+                    ys[0],
+                    ys[1],
+                    ys[2],
+                    rows_arr[0],
+                    rows_arr[1],
+                    rows_arr[2],
+                    tokens,
+                    imma32_splits,
+                )?;
+                return Ok(());
+            }
+
+            let kset = &self.kernels[&(first.desc.pair_bits, skip_in, skip_out)];
+            let (bn, func) = if use_imma32 {
                 (32usize, &kset.prefill_imma32)
             } else if tokens < 128 || total_rb * tokens.div_ceil(64) <= sm_count {
                 (64usize, &kset.prefill_imma64)
@@ -4047,6 +4140,10 @@ mod tests {
                 let prep_i8 = module.load_function("hyb_prep_input_i8").unwrap();
                 let prep_i8_sw = module.load_function("hyb_prep_input_i8_swiglu").unwrap();
                 let imma32 = module.load_function("hyb_matmul_imma32_multi").unwrap();
+                let imma32_splitk = module
+                    .load_function("hyb_matmul_imma32_splitk_multi")
+                    .unwrap();
+                let splitk_reduce = module.load_function("hyb_splitk_reduce_multi").unwrap();
                 let imma64 = module.load_function("hyb_matmul_imma64_multi").unwrap();
                 let imma128 = module.load_function("hyb_matmul_imma128_multi").unwrap();
 
@@ -4198,6 +4295,69 @@ mod tests {
                             cos >= 0.9995 && rel < 0.03,
                             "IMMA vs HMMA mismatch (B={pair_bits}, skip_in={skip_in}, skip_out={skip_out}, swiglu={swiglu}, tokens={tokens}, BN={bn_i}): cos={cos:.6}, rel={rel:.4e}"
                         );
+                        if bn_i == 32 && tokens == 32 {
+                            let splits = 3usize;
+                            let d_part = stream
+                                .alloc_zeros::<f32>(splits * tokens * rows)
+                                .unwrap();
+                            let d_ys = stream
+                                .clone_htod(&vec![-777.0f32; tokens * rows])
+                                .unwrap();
+                            let part_ptr = d_part.device_ptr(&stream).0;
+                            let ys_ptr = d_ys.device_ptr(&stream).0;
+                            let zero_u64 = 0u64;
+                            let zero_i = 0i32;
+                            let splits_i = splits as i32;
+                            unsafe {
+                                let mut bs = stream.launch_builder(&imma32_splitk);
+                                bs.arg(&t_ptr).arg(&t_ptr).arg(&t_ptr);
+                                bs.arg(&li_ptr).arg(&li_ptr).arg(&li_ptr);
+                                bs.arg(&rs_ptr).arg(&rs_ptr).arg(&rs_ptr);
+                                bs.arg(&ys_ptr).arg(&zero_u64).arg(&zero_u64);
+                                bs.arg(&scale_i8).arg(&scale_i8).arg(&scale_i8);
+                                bs.arg(&rows_i).arg(&zero_i).arg(&zero_i);
+                                bs.arg(&rb0)
+                                    .arg(&rb0)
+                                    .arg(&xri_ptr)
+                                    .arg(&xrs_ptr)
+                                    .arg(&cols_i)
+                                    .arg(&tokens_i)
+                                    .arg(&part_ptr);
+                                bs.launch(LaunchConfig {
+                                    grid_dim: (
+                                        (rows / 256) as u32,
+                                        tokens.div_ceil(32) as u32,
+                                        splits as u32,
+                                    ),
+                                    block_dim: (512, 1, 1),
+                                    shared_mem_bytes: 0,
+                                })
+                                .unwrap();
+                                let mut br = stream.launch_builder(&splitk_reduce);
+                                br.arg(&part_ptr)
+                                    .arg(&ys_ptr)
+                                    .arg(&zero_u64)
+                                    .arg(&zero_u64)
+                                    .arg(&rows_i)
+                                    .arg(&zero_i)
+                                    .arg(&zero_i)
+                                    .arg(&tokens_i)
+                                    .arg(&splits_i);
+                                br.launch(LaunchConfig {
+                                    grid_dim: ((rows as u32).div_ceil(128), tokens as u32, 1),
+                                    block_dim: (32, 1, 1),
+                                    shared_mem_bytes: 0,
+                                })
+                                .unwrap();
+                            }
+                            let y_sk = stream.clone_dtoh(&d_ys).unwrap();
+                            for (i, (&a, &b)) in y_imma.iter().zip(&y_sk).enumerate() {
+                                assert!(
+                                    (a - b).abs() <= 1e-3 + a.abs() * 1e-4,
+                                    "IMMA32 splitk mismatch (B={pair_bits}, skip_in={skip_in}, skip_out={skip_out})[{i}]: imma32={a} splitk={b}"
+                                );
+                            }
+                        }
                     }
                 }
             }

@@ -790,6 +790,7 @@ hyb_small_k_multi_prepacked(HYB_SMALL_K_MULTI_PARAMS) {
     hyb_small_k_multi_body<false, true>(HYB_SMALL_K_MULTI_ARGS);
 }
 
+#ifndef HYB_ONLY_SMALL_K
 // Deterministic split-K reduction for both dense (hyb_small_k_multi) and MoE (hyb_moe_small_k).
 // Grid: (ceil(total_rows / 128), tokens, 1), Block: 32 threads (1 warp/block, float4 vectorized).
 // Spreading across 8x more SMs than 256-thread blocks avoids SM underutilization on small total_rows.
@@ -2716,7 +2717,7 @@ __device__ __forceinline__ void hyb_decode_tile_imma(unsigned word, unsigned reg
     a_r1 = hyb_pack_s8x4_pairs(reg_lut_i8, st1, st5);
 }
 
-template <int BN>
+template <int BN, bool SplitK = false>
 __device__ __forceinline__ void hyb_matmul_imma_multi_body(
     const unsigned* __restrict__ t0, const unsigned* __restrict__ t1, const unsigned* __restrict__ t2,
     const unsigned* __restrict__ l0, const unsigned* __restrict__ l1, const unsigned* __restrict__ l2,
@@ -2724,7 +2725,7 @@ __device__ __forceinline__ void hyb_matmul_imma_multi_body(
     float* __restrict__ y0, float* __restrict__ y1, float* __restrict__ y2,
     float s0, float s1, float s2, int rows0, int rows1, int rows2, int rb0, int rb1,
     const signed char* __restrict__ xr_i8, const float* __restrict__ xr_scales,
-    int cols, int tokens) {
+    int cols, int tokens, float* __restrict__ partials = nullptr) {
     constexpr int S = 4;       // 4 x 16 = 64 cols per step (2 x m16n8k32)
     constexpr int STRIDE = 80; // 64 bytes + 16B pad (bank-conflict-free bijection)
     constexpr int N_TILES = BN / 8;
@@ -2760,6 +2761,8 @@ __device__ __forceinline__ void hyb_matmul_imma_multi_body(
 
     const int col_tiles = cols / HYB_TILE;
     const int steps = col_tiles / S;
+    const int k_begin = SplitK ? (steps * (int)blockIdx.z) / (int)gridDim.z : 0;
+    const int k_end = SplitK ? (steps * ((int)blockIdx.z + 1)) / (int)gridDim.z : steps;
     const int num_sc_cols = cols >> 6;
     const int group = row_block * HYB_FUSED_WARPS + warp;
     const int token0 = blockIdx.y * BN;
@@ -2795,68 +2798,71 @@ __device__ __forceinline__ void hyb_matmul_imma_multi_body(
         c[n][0] = c[n][1] = c[n][2] = c[n][3] = 0.0f;
     }
 
-    const uint4 zero4 = make_uint4(0, 0, 0, 0);
-    const bool loads_w = lane < HYB_WORDS;
-    unsigned words[S];
+    if (k_begin < k_end) {
+        const uint4 zero4 = make_uint4(0, 0, 0, 0);
+        const bool loads_w = lane < HYB_WORDS;
+        unsigned words[S];
 #pragma unroll
-    for (int u = 0; u < S; ++u) {
-        words[u] = loads_w ? __ldg(base + (size_t)u * HYB_WORDS + lane) : 0u;
-    }
-    uint4 xv = x_valid ? x_src[0] : zero4;
-    float scv = sc_valid ? __ldg(sc_src) : 0.0f;
-
-    for (int k = 0; k < steps; ++k) {
-        const int buf = k & 1;
-        if (x_active) {
-            *reinterpret_cast<uint4*>(&smem.stage.xs[buf][x_tok][x_part * 16]) = xv;
+        for (int u = 0; u < S; ++u) {
+            const int tile = k_begin * S + u;
+            words[u] = loads_w ? __ldg(base + (size_t)tile * HYB_WORDS + lane) : 0u;
         }
-        if (sc_active) {
-            smem.stage.x_scale[buf][threadIdx.x] = scv;
-        }
-        unsigned cur[S];
-#pragma unroll
-        for (int u = 0; u < S; ++u) cur[u] = words[u];
+        uint4 xv = x_valid ? x_src[4 * k_begin] : zero4;
+        float scv = sc_valid ? __ldg(sc_src + k_begin) : 0.0f;
 
-        if (k + 1 < steps) {
-#pragma unroll
-            for (int u = 0; u < S; ++u) {
-                const int tile = (k + 1) * S + u;
-                words[u] = loads_w ? __ldg(base + (size_t)tile * HYB_WORDS + lane) : 0u;
+        for (int k = k_begin; k < k_end; ++k) {
+            const int buf = (k - k_begin) & 1;
+            if (x_active) {
+                *reinterpret_cast<uint4*>(&smem.stage.xs[buf][x_tok][x_part * 16]) = xv;
             }
-            if (x_valid) xv = x_src[4 * (k + 1)];
-            if (sc_valid) scv = __ldg(sc_src + (k + 1));
-        }
-        __syncthreads();
+            if (sc_active) {
+                smem.stage.x_scale[buf][threadIdx.x] = scv;
+            }
+            unsigned cur[S];
+#pragma unroll
+            for (int u = 0; u < S; ++u) cur[u] = words[u];
 
-        unsigned a0[4], a1[4];
-        hyb_decode_tile_imma(cur[0], reg_lut, w0_idx, w1_idx, w2_idx, shift, a0[0], a0[1]);
-        hyb_decode_tile_imma(cur[1], reg_lut, w0_idx, w1_idx, w2_idx, shift, a0[2], a0[3]);
-        hyb_decode_tile_imma(cur[2], reg_lut, w0_idx, w1_idx, w2_idx, shift, a1[0], a1[1]);
-        hyb_decode_tile_imma(cur[3], reg_lut, w0_idx, w1_idx, w2_idx, shift, a1[2], a1[3]);
+            if (k + 1 < k_end) {
+#pragma unroll
+                for (int u = 0; u < S; ++u) {
+                    const int tile = (k + 1) * S + u;
+                    words[u] = loads_w ? __ldg(base + (size_t)tile * HYB_WORDS + lane) : 0u;
+                }
+                if (x_valid) xv = x_src[4 * (k + 1)];
+                if (sc_valid) scv = __ldg(sc_src + (k + 1));
+            }
+            __syncthreads();
+
+            unsigned a0[4], a1[4];
+            hyb_decode_tile_imma(cur[0], reg_lut, w0_idx, w1_idx, w2_idx, shift, a0[0], a0[1]);
+            hyb_decode_tile_imma(cur[1], reg_lut, w0_idx, w1_idx, w2_idx, shift, a0[2], a0[3]);
+            hyb_decode_tile_imma(cur[2], reg_lut, w0_idx, w1_idx, w2_idx, shift, a1[0], a1[1]);
+            hyb_decode_tile_imma(cur[3], reg_lut, w0_idx, w1_idx, w2_idx, shift, a1[2], a1[3]);
 
 #pragma unroll
-        for (int n = 0; n < N_TILES; n += 2) {
-            unsigned bf[4];
-            int d0[4], d1[4];
-            hyb_ldmatrix4(bf, &smem.stage.xs[buf][n * 8 + b_tok][b_col]);
-            hyb_imma_m16n8k32_zero(d0, a0, bf[0], bf[1]);
-            hyb_imma_m16n8k32_zero(d1, a0, bf[2], bf[3]);
-            hyb_ldmatrix4(bf, &smem.stage.xs[buf][n * 8 + b_tok][32 + b_col]);
-            hyb_imma_m16n8k32(d0, a1, bf[0], bf[1]);
-            hyb_imma_m16n8k32(d1, a1, bf[2], bf[3]);
+            for (int n = 0; n < N_TILES; n += 2) {
+                unsigned bf[4];
+                int d0[4], d1[4];
+                hyb_ldmatrix4(bf, &smem.stage.xs[buf][n * 8 + b_tok][b_col]);
+                hyb_imma_m16n8k32_zero(d0, a0, bf[0], bf[1]);
+                hyb_imma_m16n8k32_zero(d1, a0, bf[2], bf[3]);
+                hyb_ldmatrix4(bf, &smem.stage.xs[buf][n * 8 + b_tok][32 + b_col]);
+                hyb_imma_m16n8k32(d0, a1, bf[0], bf[1]);
+                hyb_imma_m16n8k32(d1, a1, bf[2], bf[3]);
 
-            const float sc00 = smem.stage.x_scale[buf][n * 8 + 2 * tid];
-            const float sc01 = smem.stage.x_scale[buf][n * 8 + 2 * tid + 1];
-            const float sc10 = smem.stage.x_scale[buf][(n + 1) * 8 + 2 * tid];
-            const float sc11 = smem.stage.x_scale[buf][(n + 1) * 8 + 2 * tid + 1];
-            c[n][0] = fmaf((float)d0[0], sc00, c[n][0]);
-            c[n][1] = fmaf((float)d0[1], sc01, c[n][1]);
-            c[n][2] = fmaf((float)d0[2], sc00, c[n][2]);
-            c[n][3] = fmaf((float)d0[3], sc01, c[n][3]);
-            c[n + 1][0] = fmaf((float)d1[0], sc10, c[n + 1][0]);
-            c[n + 1][1] = fmaf((float)d1[1], sc11, c[n + 1][1]);
-            c[n + 1][2] = fmaf((float)d1[2], sc10, c[n + 1][2]);
-            c[n + 1][3] = fmaf((float)d1[3], sc11, c[n + 1][3]);
+                const float sc00 = smem.stage.x_scale[buf][n * 8 + 2 * tid];
+                const float sc01 = smem.stage.x_scale[buf][n * 8 + 2 * tid + 1];
+                const float sc10 = smem.stage.x_scale[buf][(n + 1) * 8 + 2 * tid];
+                const float sc11 = smem.stage.x_scale[buf][(n + 1) * 8 + 2 * tid + 1];
+                c[n][0] = fmaf((float)d0[0], sc00, c[n][0]);
+                c[n][1] = fmaf((float)d0[1], sc01, c[n][1]);
+                c[n][2] = fmaf((float)d0[2], sc00, c[n][2]);
+                c[n][3] = fmaf((float)d0[3], sc01, c[n][3]);
+                c[n + 1][0] = fmaf((float)d1[0], sc10, c[n + 1][0]);
+                c[n + 1][1] = fmaf((float)d1[1], sc11, c[n + 1][1]);
+                c[n + 1][2] = fmaf((float)d1[2], sc10, c[n + 1][2]);
+                c[n + 1][3] = fmaf((float)d1[3], sc11, c[n + 1][3]);
+            }
         }
     }
 
@@ -2867,20 +2873,27 @@ __device__ __forceinline__ void hyb_matmul_imma_multi_body(
     float* y = y0;
     float scale = s0;
     int rows = rows0;
+    int row_offset = 0;
     if (rb_out >= rb0) {
         rb_out -= rb0;
         row_signs = r1;
         y = y1;
         scale = s1;
         rows = rows1;
+        row_offset = rows0;
         if (rb_out >= rb1) {
             rb_out -= rb1;
             row_signs = r2;
             y = y2;
             scale = s2;
             rows = rows2;
+            row_offset = rows0 + rows1;
         }
     }
+    const int total_rows = rows0 + rows1 + rows2;
+    float* dst_base = SplitK ? (partials + (size_t)blockIdx.z * tokens * total_rows) : y;
+    const int dst_stride = SplitK ? total_rows : rows;
+    const int dst_row_off = SplitK ? row_offset : 0;
 
     const float eff_scale =
 #if !HYB_SKIP_IN_RHT
@@ -2895,12 +2908,12 @@ __device__ __forceinline__ void hyb_matmul_imma_multi_body(
     for (int n = 0; n < N_TILES; ++n) {
         const int t0_tok = token0 + n * 8 + 2 * tid;
         if (t0_tok < tokens) {
-            y[(size_t)t0_tok * rows + row0] = c[n][0] * eff_scale;
-            y[(size_t)t0_tok * rows + row1] = c[n][2] * eff_scale;
+            dst_base[(size_t)t0_tok * dst_stride + dst_row_off + row0] = c[n][0] * eff_scale;
+            dst_base[(size_t)t0_tok * dst_stride + dst_row_off + row1] = c[n][2] * eff_scale;
         }
         if (t0_tok + 1 < tokens) {
-            y[(size_t)(t0_tok + 1) * rows + row0] = c[n][1] * eff_scale;
-            y[(size_t)(t0_tok + 1) * rows + row1] = c[n][3] * eff_scale;
+            dst_base[(size_t)(t0_tok + 1) * dst_stride + dst_row_off + row0] = c[n][1] * eff_scale;
+            dst_base[(size_t)(t0_tok + 1) * dst_stride + dst_row_off + row1] = c[n][3] * eff_scale;
         }
     }
 #else
@@ -2925,7 +2938,7 @@ __device__ __forceinline__ void hyb_matmul_imma_multi_body(
                 v[e] = smem.out[warp][lane + 32 * e];
             }
             hyb_fwht256_warp(v);
-            float* yt = y + (size_t)tok * rows;
+            float* yt = dst_base + (size_t)tok * dst_stride + dst_row_off;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int row = rb_out * HYB_CHUNK + lane + 32 * e;
@@ -2945,8 +2958,22 @@ hyb_matmul_imma32_multi(
     float s0, float s1, float s2, int rows0, int rows1, int rows2, int rb0, int rb1,
     const signed char* __restrict__ xr_i8, const float* __restrict__ xr_scales,
     int cols, int tokens) {
-    hyb_matmul_imma_multi_body<32>(t0, t1, t2, l0, l1, l2, r0, r1, r2, y0, y1, y2, s0, s1, s2,
-                                   rows0, rows1, rows2, rb0, rb1, xr_i8, xr_scales, cols, tokens);
+    hyb_matmul_imma_multi_body<32, false>(t0, t1, t2, l0, l1, l2, r0, r1, r2, y0, y1, y2, s0, s1, s2,
+                                          rows0, rows1, rows2, rb0, rb1, xr_i8, xr_scales, cols, tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1)
+hyb_matmul_imma32_splitk_multi(
+    const unsigned* __restrict__ t0, const unsigned* __restrict__ t1, const unsigned* __restrict__ t2,
+    const unsigned* __restrict__ l0, const unsigned* __restrict__ l1, const unsigned* __restrict__ l2,
+    const float* __restrict__ r0, const float* __restrict__ r1, const float* __restrict__ r2,
+    float* __restrict__ y0, float* __restrict__ y1, float* __restrict__ y2,
+    float s0, float s1, float s2, int rows0, int rows1, int rows2, int rb0, int rb1,
+    const signed char* __restrict__ xr_i8, const float* __restrict__ xr_scales,
+    int cols, int tokens, float* __restrict__ partials) {
+    hyb_matmul_imma_multi_body<32, true>(t0, t1, t2, l0, l1, l2, r0, r1, r2, y0, y1, y2, s0, s1, s2,
+                                         rows0, rows1, rows2, rb0, rb1, xr_i8, xr_scales, cols, tokens,
+                                         partials);
 }
 
 extern "C" __global__ void __launch_bounds__(512, 1)
@@ -3195,4 +3222,5 @@ hyb_moe_imma32_down(
 }
 
 #endif // __CUDA_ARCH__ >= 800
+#endif // !HYB_ONLY_SMALL_K
 

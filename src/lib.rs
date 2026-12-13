@@ -83,7 +83,7 @@ impl Config {
 /// Trained context length from GGUF metadata (`<architecture>.context_length`),
 /// read from the file header only.
 pub fn model_context_tokens(path: &std::path::Path) -> Result<u32> {
-    let metadata = gguf::Gguf::read_metadata(path)?;
+    let metadata = gguf::Gguf::read_scalar_metadata(path)?;
     let arch = match metadata.get("general.architecture") {
         Some(gguf::Value::Text(arch)) => arch.clone(),
         _ => return Err(Error::Invalid("GGUF: missing general.architecture".into())),
@@ -195,6 +195,10 @@ impl<B: Backend> Executor<B> {
 
     pub fn detokenize(&self, tokens: &[i32]) -> Result<String> {
         self.backend.detokenize(tokens)
+    }
+
+    pub fn shared_tokenizer(&self) -> Option<std::sync::Arc<crate::tokenizer::Tokenizer>> {
+        self.backend.shared_tokenizer()
     }
 
     pub fn is_eog(&self, token: i32) -> bool {

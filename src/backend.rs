@@ -72,6 +72,11 @@ pub trait Backend {
     }
     fn tokenize(&self, text: &str) -> Result<Vec<i32>>;
     fn detokenize(&self, tokens: &[i32]) -> Result<String>;
+    /// Shared reference to the backend's already-constructed tokenizer, if any, so
+    /// high-level callers (`Engine`) avoid re-parsing the GGUF vocabulary & merges.
+    fn shared_tokenizer(&self) -> Option<std::sync::Arc<crate::tokenizer::Tokenizer>> {
+        None
+    }
     fn reset(&mut self) -> Result<()>;
     fn evaluate(&mut self, tokens: &[i32], position: u32) -> Result<()>;
     /// Complete evaluation for greedy generation. Full host logits need not be
@@ -162,6 +167,9 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
     }
     fn detokenize(&self, tokens: &[i32]) -> Result<String> {
         (**self).detokenize(tokens)
+    }
+    fn shared_tokenizer(&self) -> Option<std::sync::Arc<crate::tokenizer::Tokenizer>> {
+        (**self).shared_tokenizer()
     }
     fn reset(&mut self) -> Result<()> {
         (**self).reset()

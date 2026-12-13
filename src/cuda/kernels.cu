@@ -1608,25 +1608,330 @@ __device__ __forceinline__ float q8_0_row_part(const u8 *w, const float *x, u64 
     return warp_sum(acc);
 }
 
+__device__ __forceinline__ void f16_pair_to_f32(unsigned int pair, float &lo, float &hi) {
+    asm("{.reg .f16 l, h; mov.b32 {l, h}, %2; cvt.f32.f16 %0, l; cvt.f32.f16 %1, h;}"
+        : "=f"(lo), "=f"(hi) : "r"(pair));
+}
+
+__device__ __forceinline__ void f16_fma8(uint4 packed, float4 xa, float4 xb,
+                                         float &acc0, float &acc1) {
+    float w0, w1, w2, w3, w4, w5, w6, w7;
+    f16_pair_to_f32(packed.x, w0, w1);
+    f16_pair_to_f32(packed.y, w2, w3);
+    f16_pair_to_f32(packed.z, w4, w5);
+    f16_pair_to_f32(packed.w, w6, w7);
+    acc0 = fmaf(w0, xa.x, acc0);
+    acc1 = fmaf(w1, xa.y, acc1);
+    acc0 = fmaf(w2, xa.z, acc0);
+    acc1 = fmaf(w3, xa.w, acc1);
+    acc0 = fmaf(w4, xb.x, acc0);
+    acc1 = fmaf(w5, xb.y, acc1);
+    acc0 = fmaf(w6, xb.z, acc0);
+    acc1 = fmaf(w7, xb.w, acc1);
+}
+
 // F16 row part: each lane converts 8 consecutive halves from one 16-byte load
-// (exact in F32), so a warp step covers 256 values. width % 256 == 0.
+// (branchless cvt.f32.f16 + FFMA, exact in F32), so a warp step covers 256 values.
+// width % 256 == 0.
 __device__ __forceinline__ float f16_wide_row_part(const u8 *w, const float *x, u64 offset,
                                                    int width, int lane, int part, int warps) {
     const uint4 *row = (const uint4 *)(w + offset * 2);
-    float acc = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f;
     for (int i = part * 256 + lane * 8; i < width; i += warps * 256) {
-        uint4 packed = __ldg(row + i / 8);
-        float4 xa = *(const float4 *)(x + i);
-        float4 xb = *(const float4 *)(x + i + 4);
-        unsigned int words[4] = {packed.x, packed.y, packed.z, packed.w};
-        float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-            acc += half_value_bits(words[j] & 0xffff) * xs[2 * j];
-            acc += half_value_bits(words[j] >> 16) * xs[2 * j + 1];
+        uint4 packed = __ldg(row + (i >> 3));
+        float4 xa = __ldg((const float4 *)(x + i));
+        float4 xb = __ldg((const float4 *)(x + i + 4));
+        f16_fma8(packed, xa, xb, acc0, acc1);
+    }
+    return warp_sum(acc0 + acc1);
+}
+
+__device__ __forceinline__ int f16_warps_per_pair(int rows, int selections, int width) {
+    int blocks = width >> 8;
+    if (blocks < 1) blocks = 1;
+    int pairs = (rows + 1) >> 1;
+    int warps = 1;
+    while (warps < 8 && warps * 2 <= blocks && pairs * selections * warps < 8192) warps *= 2;
+    return warps;
+}
+
+__device__ __forceinline__ int f16_gate_up_warps(int rows, int selections, int width) {
+    int blocks = width >> 8;
+    if (blocks < 1) blocks = 1;
+    int warps = 1;
+    while (warps < 8 && warps * 2 <= blocks && rows * selections * warps < 8192) warps *= 2;
+    return warps;
+}
+
+__device__ __forceinline__ void f16_two_rows_part(
+    const u8 *w, const float *x, u64 offset0, bool has_second,
+    int width, int lane, int part, int warps, float &sum0, float &sum1) {
+    const uint4 *r0 = reinterpret_cast<const uint4 *>(w + offset0 * 2);
+    const uint4 *r1 = r0 + (width >> 3);
+    float a0 = 0.0f, b0 = 0.0f, a1 = 0.0f, b1 = 0.0f;
+    const int step = warps * 256;
+    const int step2 = step * 2;
+    int i = part * 256 + lane * 8;
+    if (has_second) {
+        for (; i + step < width; i += step2) {
+            int j = i + step;
+            uint4 w0a = __ldg(r0 + (i >> 3));
+            uint4 w1a = __ldg(r1 + (i >> 3));
+            uint4 w0b = __ldg(r0 + (j >> 3));
+            uint4 w1b = __ldg(r1 + (j >> 3));
+            float4 xa0 = *reinterpret_cast<const float4 *>(x + i);
+            float4 xb0 = *reinterpret_cast<const float4 *>(x + i + 4);
+            float4 xa1 = *reinterpret_cast<const float4 *>(x + j);
+            float4 xb1 = *reinterpret_cast<const float4 *>(x + j + 4);
+            f16_fma8(w0a, xa0, xb0, a0, b0);
+            f16_fma8(w1a, xa0, xb0, a1, b1);
+            f16_fma8(w0b, xa1, xb1, a0, b0);
+            f16_fma8(w1b, xa1, xb1, a1, b1);
+        }
+        for (; i < width; i += step) {
+            uint4 w0 = __ldg(r0 + (i >> 3));
+            uint4 w1 = __ldg(r1 + (i >> 3));
+            float4 xa = *reinterpret_cast<const float4 *>(x + i);
+            float4 xb = *reinterpret_cast<const float4 *>(x + i + 4);
+            f16_fma8(w0, xa, xb, a0, b0);
+            f16_fma8(w1, xa, xb, a1, b1);
+        }
+        sum0 = warp_sum(a0 + b0);
+        sum1 = warp_sum(a1 + b1);
+    } else {
+        for (; i < width; i += step) {
+            uint4 w0 = __ldg(r0 + (i >> 3));
+            float4 xa = *reinterpret_cast<const float4 *>(x + i);
+            float4 xb = *reinterpret_cast<const float4 *>(x + i + 4);
+            f16_fma8(w0, xa, xb, a0, b0);
+        }
+        sum0 = warp_sum(a0 + b0);
+        sum1 = 0.0f;
+    }
+}
+
+// High-bandwidth 2-row-per-warp F16 decode matvec with 16 KB SMEM x-staging (width <= 4096)
+// and 2x K-unroll (4 uint4 loads in flight per lane). Exact F32 accumulation. width % 256 == 0.
+extern "C" __global__ void __launch_bounds__(256)
+matvec_f16_rows(const u8 *w, const float *x, float *y,
+                int width, int rows, const int *ids, int moe, int batched) {
+    __shared__ __align__(16) float s_x[4096];
+    __shared__ float partial[2][8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, selected = blockIdx.y;
+    const int warps = f16_warps_per_pair(rows, gridDim.y, width);
+    const int part = warp % warps;
+    const int pair_idx = (int)blockIdx.x * (8 / warps) + warp / warps;
+    const int row0 = pair_idx * 2;
+    const float *in_x = x + (batched ? (u64)selected * width : 0ull);
+    if (width <= 4096) {
+        const float4 *src4 = reinterpret_cast<const float4 *>(in_x);
+        float4 *dst4 = reinterpret_cast<float4 *>(s_x);
+        const int n4 = width >> 2;
+        for (int i = threadIdx.x; i < n4; i += 256) dst4[i] = __ldg(src4 + i);
+        __syncthreads();
+        in_x = s_x;
+    }
+    float s0 = 0.0f, s1 = 0.0f;
+    if (row0 < rows) {
+        int expert = moe ? ids[selected] : 0;
+        u64 offset0 = ((u64)expert * rows + row0) * width;
+        f16_two_rows_part(w, in_x, offset0, row0 + 1 < rows, width, lane, part, warps, s0, s1);
+    }
+    if (warps > 1) {
+        if (lane == 0) {
+            partial[0][warp] = s0;
+            partial[1][warp] = s1;
+        }
+        __syncthreads();
+        if (part != 0) return;
+        for (int i = 1; i < warps; i++) {
+            s0 += partial[0][warp + i];
+            s1 += partial[1][warp + i];
         }
     }
-    return warp_sum(acc);
+    if (lane == 0 && row0 < rows) {
+        y[(u64)selected * rows + row0] = s0;
+        if (row0 + 1 < rows) y[(u64)selected * rows + row0 + 1] = s1;
+    }
+}
+
+// High-bandwidth fused Q+K+V F16 decode matvec: 2 rows/warp, SMEM-staged x (width <= 4096).
+// Requires q_rows, k_rows, v_rows even and width % 256 == 0.
+extern "C" __global__ void __launch_bounds__(256)
+matvec_f16_qkv(const u8 *wq, int q_rows, float *yq,
+               const u8 *wk, int k_rows, float *yk,
+               const u8 *wv, int v_rows, float *yv,
+               const float *x, int width) {
+    __shared__ __align__(16) float s_x[4096];
+    __shared__ float partial[2][8];
+    const int total = q_rows + k_rows + v_rows;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int warps = f16_warps_per_pair(total, 1, width);
+    const int part = warp % warps;
+    const int row0 = ((int)blockIdx.x * (8 / warps) + warp / warps) * 2;
+    const float *in_x = x;
+    if (width <= 4096) {
+        const float4 *src4 = reinterpret_cast<const float4 *>(x);
+        float4 *dst4 = reinterpret_cast<float4 *>(s_x);
+        const int n4 = width >> 2;
+        for (int i = threadIdx.x; i < n4; i += 256) dst4[i] = __ldg(src4 + i);
+        __syncthreads();
+        in_x = s_x;
+    }
+    const u8 *w = wq;
+    float *y = yq;
+    int local = row0;
+    if (row0 >= q_rows + k_rows) {
+        w = wv; y = yv; local = row0 - q_rows - k_rows;
+    } else if (row0 >= q_rows) {
+        w = wk; y = yk; local = row0 - q_rows;
+    }
+    float s0 = 0.0f, s1 = 0.0f;
+    if (row0 < total) {
+        f16_two_rows_part(w, in_x, (u64)local * width, true, width, lane, part, warps, s0, s1);
+    }
+    if (warps > 1) {
+        if (lane == 0) {
+            partial[0][warp] = s0;
+            partial[1][warp] = s1;
+        }
+        __syncthreads();
+        if (part != 0) return;
+        for (int i = 1; i < warps; i++) {
+            s0 += partial[0][warp + i];
+            s1 += partial[1][warp + i];
+        }
+    }
+    if (lane == 0 && row0 < total) {
+        y[local] = s0;
+        y[local + 1] = s1;
+    }
+}
+
+// High-bandwidth fused Gate+Up+SwiGLU F16 decode matvec: single-pass x read from 16 KB SMEM,
+// 2x K-unrolled interleaved gate/up loads (4 uint4 loads/lane in flight), warps=1 for rows>=8192
+// (zero reduction barrier). Exact F32 accumulation. width % 256 == 0.
+extern "C" __global__ void __launch_bounds__(256)
+matvec_f16_gate_up(const u8 *gate, const u8 *up, const float *x, float *y,
+                   int width, int rows, const int *ids, int moe) {
+    __shared__ __align__(16) float s_x[4096];
+    __shared__ float partial[2][8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, selected = blockIdx.y;
+    const int warps = f16_gate_up_warps(rows, gridDim.y, width);
+    const int part = warp % warps;
+    const int row = (int)blockIdx.x * (8 / warps) + warp / warps;
+    const float *in_x = x;
+    if (width <= 4096) {
+        const float4 *src4 = reinterpret_cast<const float4 *>(x);
+        float4 *dst4 = reinterpret_cast<float4 *>(s_x);
+        const int n4 = width >> 2;
+        for (int i = threadIdx.x; i < n4; i += 256) dst4[i] = __ldg(src4 + i);
+        __syncthreads();
+        in_x = s_x;
+    }
+    float g = 0.0f, u = 0.0f;
+    if (row < rows) {
+        int expert = moe ? ids[selected] : 0;
+        u64 offset = ((u64)expert * rows + row) * width;
+        const uint4 *gr = reinterpret_cast<const uint4 *>(gate + offset * 2);
+        const uint4 *ur = reinterpret_cast<const uint4 *>(up + offset * 2);
+        float ga = 0.0f, gb = 0.0f, ua = 0.0f, ub = 0.0f;
+        const int step = warps * 256;
+        const int step2 = step * 2;
+        int i = part * 256 + lane * 8;
+        for (; i + step < width; i += step2) {
+            int j = i + step;
+            uint4 g0 = __ldg(gr + (i >> 3));
+            uint4 u0 = __ldg(ur + (i >> 3));
+            uint4 g1 = __ldg(gr + (j >> 3));
+            uint4 u1 = __ldg(ur + (j >> 3));
+            float4 xa0 = *reinterpret_cast<const float4 *>(in_x + i);
+            float4 xb0 = *reinterpret_cast<const float4 *>(in_x + i + 4);
+            float4 xa1 = *reinterpret_cast<const float4 *>(in_x + j);
+            float4 xb1 = *reinterpret_cast<const float4 *>(in_x + j + 4);
+            f16_fma8(g0, xa0, xb0, ga, gb);
+            f16_fma8(u0, xa0, xb0, ua, ub);
+            f16_fma8(g1, xa1, xb1, ga, gb);
+            f16_fma8(u1, xa1, xb1, ua, ub);
+        }
+        for (; i < width; i += step) {
+            uint4 g0 = __ldg(gr + (i >> 3));
+            uint4 u0 = __ldg(ur + (i >> 3));
+            float4 xa = *reinterpret_cast<const float4 *>(in_x + i);
+            float4 xb = *reinterpret_cast<const float4 *>(in_x + i + 4);
+            f16_fma8(g0, xa, xb, ga, gb);
+            f16_fma8(u0, xa, xb, ua, ub);
+        }
+        g = warp_sum(ga + gb);
+        u = warp_sum(ua + ub);
+    }
+    if (warps > 1) {
+        if (lane == 0) {
+            partial[0][warp] = g;
+            partial[1][warp] = u;
+        }
+        __syncthreads();
+        if (part != 0) return;
+        for (int i = 1; i < warps; i++) {
+            g += partial[0][warp + i];
+            u += partial[1][warp + i];
+        }
+    }
+    if (lane == 0 && row < rows) y[(u64)selected * rows + row] = (g / (1.0f + expf(-g))) * u;
+}
+
+// High-bandwidth 4-row-per-warp (32 rows/CTA) F16 LM-head matvec with 16 KB SMEM x-staging
+// (`rows >= 32768`, `width <= 4096`, `width % 256 == 0`). Cuts x L2 reads 32x while issuing
+// 4 independent uint4 weight __ldg streams per warp. Exact F32 accumulation.
+extern "C" __global__ void __launch_bounds__(256)
+matvec_f16_lmhead(const u8 *w, const float *x, float *y, int width, int rows) {
+    __shared__ __align__(16) float s_x[4096];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float4 *src4 = reinterpret_cast<const float4 *>(x);
+    float4 *dst4 = reinterpret_cast<float4 *>(s_x);
+    const int n4 = width >> 2;
+    for (int i = threadIdx.x; i < n4; i += 256) dst4[i] = __ldg(src4 + i);
+    __syncthreads();
+
+    const int row_base = ((int)blockIdx.x * 8 + warp) * 4;
+    if (row_base >= rows) return;
+    const u64 stride = (u64)(width >> 3);
+    if (row_base + 4 <= rows) {
+        const uint4 *r0 = reinterpret_cast<const uint4 *>(w) + (u64)row_base * stride;
+        const uint4 *r1 = r0 + stride;
+        const uint4 *r2 = r1 + stride;
+        const uint4 *r3 = r2 + stride;
+        float a0 = 0.0f, b0 = 0.0f, a1 = 0.0f, b1 = 0.0f;
+        float a2 = 0.0f, b2 = 0.0f, a3 = 0.0f, b3 = 0.0f;
+        for (int i = lane * 8; i < width; i += 256) {
+            int col = i >> 3;
+            uint4 w0 = __ldg(r0 + col);
+            uint4 w1 = __ldg(r1 + col);
+            uint4 w2 = __ldg(r2 + col);
+            uint4 w3 = __ldg(r3 + col);
+            float4 xa = *reinterpret_cast<const float4 *>(s_x + i);
+            float4 xb = *reinterpret_cast<const float4 *>(s_x + i + 4);
+            f16_fma8(w0, xa, xb, a0, b0);
+            f16_fma8(w1, xa, xb, a1, b1);
+            f16_fma8(w2, xa, xb, a2, b2);
+            f16_fma8(w3, xa, xb, a3, b3);
+        }
+        float s0 = warp_sum(a0 + b0);
+        float s1 = warp_sum(a1 + b1);
+        float s2 = warp_sum(a2 + b2);
+        float s3 = warp_sum(a3 + b3);
+        if (lane == 0) {
+            y[row_base] = s0;
+            y[row_base + 1] = s1;
+            y[row_base + 2] = s2;
+            y[row_base + 3] = s3;
+        }
+    } else {
+        for (int r = 0; r < 4 && row_base + r < rows; r++) {
+            float s = f16_wide_row_part(w, x, (u64)(row_base + r) * width, width, lane, 0, 1);
+            if (lane == 0) y[row_base + r] = s;
+        }
+    }
 }
 
 // BF16 row part: each lane converts 8 consecutive BF16 values from one 16-byte load

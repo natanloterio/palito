@@ -331,6 +331,7 @@ __device__ __forceinline__ void attention_prefill_mma_impl(
 }
 #endif
 
+#ifdef CUDA_SPLIT_FP16_ATTN
 extern "C" __global__ void __launch_bounds__(128)
 attention_prefill_mma(const float *q, const float *keys, const float *values, float *output,
                       int heads, int kv_heads, int tokens, int count) {
@@ -389,6 +390,7 @@ attention_prefill_mma_half(const float *q, const unsigned short *halves, float *
                                               (const uint4 *)halves, stride);
 #endif
 }
+#endif
 
 #ifdef CUDA_KV_F16
 // Keys per pipeline stage of attention_prefill_mma_fast_f16 (64 keys x (DIM + 8) FP16:

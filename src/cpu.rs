@@ -215,7 +215,7 @@ pub struct CpuBackend {
     position: usize,
     logits: Vec<f32>,
     logits_valid: bool,
-    tokenizer: Result<Tokenizer>,
+    tokenizer: Result<std::sync::Arc<Tokenizer>>,
     options: CpuOptions,
     workspace: Workspace,
     memory: MemoryUsage,
@@ -2310,6 +2310,9 @@ impl Backend for CpuBackend {
             .as_ref()
             .map_err(|error| invalid(format!("text unavailable: {error}")))?
             .detokenize(tokens)
+    }
+    fn shared_tokenizer(&self) -> Option<std::sync::Arc<Tokenizer>> {
+        self.tokenizer.as_ref().ok().cloned()
     }
     fn reset(&mut self) -> Result<()> {
         self.position = 0;

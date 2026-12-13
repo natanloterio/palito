@@ -86,7 +86,9 @@ fn open_cuda_slots(
 }
 
 fn open_cpu(path: &Path, options: &EngineOptions, trained: u32) -> Result<Opened> {
-    let non_causal = crate::gguf::Gguf::read_metadata(path).ok().is_some_and(|m| {
+    let non_causal = crate::gguf::Gguf::read_scalar_metadata(path)
+        .ok()
+        .is_some_and(|m| {
         matches!(
             m.get("qwen35.attention.causal"),
             Some(crate::gguf::Value::Bool(false))
@@ -155,7 +157,7 @@ fn open_cuda_profiles<B: Backend + ?Sized>(
 ) -> Result<Opened<B>> {
     use crate::cuda::{CudaMatmul, CudaOptions};
     let is_hr = matches!(
-        crate::gguf::Gguf::read_metadata(path)
+        crate::gguf::Gguf::read_scalar_metadata(path)
             .ok()
             .and_then(|mut m| m.remove("general.architecture")),
         Some(crate::gguf::Value::Text(arch)) if arch == "hypersphere_resolvent"

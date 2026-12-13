@@ -1003,6 +1003,16 @@ impl DeviceTensor {
                         qtip: None,
                     });
                 }
+                if kind == crate::gguf::NVFP4_KIND {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let mut raw = vec![0u8; length];
+                    let mut reader = &*f;
+                    reader.seek(SeekFrom::Start(offset))?;
+                    reader.read_exact(&mut raw)?;
+                    drop(f);
+                    let storage = Storage::Packed { kind, bytes: raw };
+                    return Self::upload_in_memory(storage, width, rows, stream);
+                }
                 let dev_bytes = staging.upload_file_slice(
                     stream,
                     &f,
@@ -1058,6 +1068,11 @@ impl DeviceTensor {
                 })
             }
             Storage::Packed { kind, bytes } => {
+                let bytes = if kind == crate::gguf::NVFP4_KIND {
+                    crate::nvfp4::superblocks_to_planes(&bytes, width, rows)?
+                } else {
+                    bytes
+                };
                 #[cfg(feature = "qtip-research")]
                 let mut bytes = bytes;
                 #[cfg(feature = "qtip-research")]
@@ -2047,6 +2062,15 @@ fn matvec_warps_per_row(kind: i32, rows: u32, selections: u32, width: u32) -> u3
 /// Grid for a 256-thread `matvec` launch. The `f32-tiled` profile dispatches
 /// `matvec_packed_rows` (8 warps per block, 1-8 warps per row); `f32` keeps one
 /// block per row. Tensor shapes are validated positive when the model is uploaded.
+/// Row matvec for a tensor kind; both kernels take the same arguments.
+fn matvec_kernel(kind: i32) -> &'static str {
+    if kind == crate::gguf::NVFP4_KIND as i32 {
+        "nvfp4_matvec"
+    } else {
+        "matvec"
+    }
+}
+
 fn matvec_grid(
     matmul: CudaMatmul,
     kind: i32,
@@ -2058,7 +2082,11 @@ fn matvec_grid(
     if !matmul.f32_tiled() {
         return (rows, selections, 1);
     }
-    let warps = matvec_warps_per_row(kind, rows, selections, width as u32);
+    let warps = if kind == crate::gguf::NVFP4_KIND as i32 {
+        nvfp4::nvfp4_warps_per_row(rows, width as u32)
+    } else {
+        matvec_warps_per_row(kind, rows, selections, width as u32)
+    };
     ((rows * warps).div_ceil(8), selections, 1)
 }
 
@@ -2328,6 +2356,18 @@ impl CudaBackend {
                 "{} CUDA requires f32 matmul without a decode graph",
                 s.info.architecture
             )));
+        }
+        let has_nvfp4 = s.info.tensor_types.iter().any(|kind| kind == "NVFP4");
+        if has_nvfp4
+            && (s.experts != 0
+                || !matches!(
+                    options.matmul,
+                    CudaMatmul::F32Tiled | CudaMatmul::Int8Prefill | CudaMatmul::Int8Fast
+                ))
+        {
+            return Err(invalid(
+                "native NVFP4 CUDA requires a dense model and f32-tiled, int8-prefill or int8-fast matmul",
+            ));
         }
         if s.info.tensor_types.iter().any(|kind| kind == "Q5_K") && s.experts != 0 {
             return Err(invalid("Q5_K CUDA currently supports dense models only"));
@@ -2616,6 +2656,13 @@ impl CudaBackend {
                 _ => name,
             };
             functions.insert(name, module.load_function(entry).map_err(failure)?);
+        }
+        if has_nvfp4 {
+            functions.extend(nvfp4::projection_kernels(
+                &context,
+                (major, minor),
+                options.kernel_cache_dir.as_deref(),
+            )?);
         }
         if options.matmul.f32_tiled() {
             for name in [
@@ -3696,6 +3743,30 @@ impl CudaBackend {
             } else if self.matmul.f32_tiled()
                 && l.q.width == l.k.width
                 && l.k.width == l.v.width
+                && l.q.kind == crate::gguf::NVFP4_KIND as i32
+                && l.k.kind == crate::gguf::NVFP4_KIND as i32
+                && l.v.kind == crate::gguf::NVFP4_KIND as i32
+            {
+                let total_rows = (l.q.rows + l.k.rows + l.v.rows) as u32;
+                launch!(
+                    self,
+                    "nvfp4_matvec_qkv",
+                    (total_rows.div_ceil(8), 1, 1); 256,
+                    &l.q.bytes,
+                    &l.q.rows,
+                    &mut self.work.q,
+                    &l.k.bytes,
+                    &l.k.rows,
+                    &mut self.work.k,
+                    &l.v.bytes,
+                    &l.v.rows,
+                    &mut self.work.v,
+                    &self.work.normalized,
+                    &l.q.width
+                );
+            } else if self.matmul.f32_tiled()
+                && l.q.width == l.k.width
+                && l.k.width == l.v.width
                 && packed_decode_kind_ok(l.q.kind, l.q.width)
                 && packed_decode_kind_ok(l.k.kind, l.k.width)
                 && packed_decode_kind_ok(l.v.kind, l.v.width)
@@ -3861,7 +3932,7 @@ impl CudaBackend {
                     } else {
                         launch!(
                             self,
-                            "matvec",
+                            matvec_kernel(tensor.kind),
                             matvec_grid(self.matmul, tensor.kind, tensor.rows, 1, tensor.width),
                             &tensor.bytes,
                             &tensor.kind,
@@ -4693,7 +4764,7 @@ impl CudaBackend {
             } else {
                 launch!(
                     self,
-                    "matvec",
+                    matvec_kernel(t.kind),
                     matvec_grid(self.matmul, t.kind, t.rows, 1, t.width),
                     &t.bytes,
                     &t.kind,
@@ -4862,7 +4933,7 @@ impl CudaBackend {
             if let Some(t) = &l.router {
                 launch!(
                     self,
-                    "matvec",
+                    matvec_kernel(t.kind),
                     matvec_grid(self.matmul, t.kind, t.rows, 1, t.width),
                     &t.bytes,
                     &t.kind,
@@ -4984,6 +5055,25 @@ impl CudaBackend {
                     &mut self.work.gate,
                     &gate.rows,
                     &self.work.ids
+                );
+            } else if self.matmul.f32_tiled()
+                && gemma.is_none()
+                && moe == 0
+                && gate.width == l.up.width
+                && gate.rows == l.up.rows
+                && gate.kind == crate::gguf::NVFP4_KIND as i32
+                && l.up.kind == crate::gguf::NVFP4_KIND as i32
+            {
+                launch!(
+                    self,
+                    "nvfp4_matvec_gate_up_swiglu",
+                    ((gate.rows as u32).div_ceil(8), 1, 1); 256,
+                    &gate.bytes,
+                    &l.up.bytes,
+                    &self.work.normalized,
+                    &mut self.work.gate,
+                    &gate.width,
+                    &gate.rows
                 );
             } else if self.matmul.f32_tiled()
                 && gemma.is_none()
@@ -5126,7 +5216,7 @@ impl CudaBackend {
                     } else {
                         launch!(
                             self,
-                            "matvec",
+                            matvec_kernel(t.kind),
                             matvec_grid(self.matmul, t.kind, t.rows, used as u32, t.width),
                             &t.bytes,
                             &t.kind,
@@ -5260,7 +5350,7 @@ impl CudaBackend {
             } else {
                 launch!(
                     self,
-                    "matvec",
+                    matvec_kernel(t.kind),
                     matvec_grid(self.matmul, t.kind, t.rows, used as u32, t.width),
                     &t.bytes,
                     &t.kind,
@@ -5586,7 +5676,7 @@ impl CudaBackend {
             } else {
                 launch!(
                     self,
-                    "matvec",
+                    matvec_kernel(t.kind),
                     matvec_grid(self.matmul, t.kind, t.rows, 1, t.width),
                     &t.bytes,
                     &t.kind,
@@ -6143,7 +6233,22 @@ impl CudaBackend {
         let q6k_mma = n > 8
             && self.functions.contains_key("matvec_q6k_mma16")
             && std::env::var_os("PALITO_NO_Q6K_MMA").is_none();
-        if t.kind == 140 && t.width % 256 == 0 {
+        if t.kind == crate::gguf::NVFP4_KIND as i32 {
+            let (kname, grid, threads) =
+                nvfp4::nvfp4_matmul_launch(t.rows as u32, n as u32);
+            launch!(
+                self,
+                kname,
+                grid; threads,
+                &t.bytes,
+                &t.kind,
+                &self.work.normalized,
+                batch_logits,
+                &t.width,
+                &t.rows,
+                &n_i32
+            );
+        } else if t.kind == 140 && t.width % 256 == 0 {
             let total_in = (n * t.width as usize) as i32;
             let work = self
                 .work

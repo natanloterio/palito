@@ -79,7 +79,22 @@ macro_rules! launch_f16_small_or {
     ($backend:ident, $tensor:expr, $input:expr, $output:expr, $tokens:expr, $scratch:expr, $fallback:block) => {{
         let t = $tensor;
         let n_tok: i32 = $tokens;
-        if f16_small_tensor_shape($backend.matmul, t, n_tok) {
+        if t.kind == crate::gguf::NVFP4_KIND as i32 {
+            let (kname, grid, threads) =
+                super::nvfp4::nvfp4_matmul_launch(t.rows as u32, n_tok as u32);
+            launch!(
+                $backend,
+                kname,
+                grid; threads,
+                &t.bytes,
+                &t.kind,
+                $input,
+                $output,
+                &t.width,
+                &t.rows,
+                &n_tok
+            );
+        } else if f16_small_tensor_shape($backend.matmul, t, n_tok) {
             let gx = (t.rows as u32).div_ceil(64);
             let gy = (n_tok as u32).div_ceil(32);
             let scratch_opt: Option<&mut CudaSlice<f32>> = $scratch;

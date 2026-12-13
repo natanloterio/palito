@@ -255,7 +255,11 @@ impl CudaBackend {
             .as_ref()
             .unwrap_or(&self.weights.embedding);
         let k = sampled_positions.len();
-        let can_batch_mma = (2..=super::slot_batch::MAX_ROWS).contains(&k)
+        let can_batch_q6k =
+            (1..=super::slot_batch::MAX_ROWS).contains(&k) && self.q6k_slot_head_supported();
+
+        let can_batch_mma = !can_batch_q6k
+            && (2..=super::slot_batch::MAX_ROWS).contains(&k)
             && out_tensor.kind == 14
             && out_tensor.width % 256 == 0
             && self.functions.contains_key("matvec_q6k_mma16")
@@ -264,7 +268,7 @@ impl CudaBackend {
         let can_batch_q8_0 =
             (1..=super::slot_batch::MAX_ROWS).contains(&k) && self.q8_0_slot_head_supported();
 
-        if can_batch_mma || can_batch_q8_0 {
+        if can_batch_q6k || can_batch_mma || can_batch_q8_0 {
             self.ensure_slot_batch_outputs()?;
             // Gather the k final hidden states into work.x[0 .. k * width].
             // Since src_row >= dst_idx always (every chunk has >= 1 token), ascending
@@ -289,13 +293,14 @@ impl CudaBackend {
                 width_i32,
                 self.weights.spec.epsilon
             );
-            let q8_0_head = can_batch_q8_0 && self.q8_0_slot_head(k)?;
+            let fast_head = (can_batch_q8_0 && self.q8_0_slot_head(k)?)
+                || (can_batch_q6k && self.q6k_slot_head(k)?);
             let t = self
                 .weights
                 .output
                 .as_ref()
                 .unwrap_or(&self.weights.embedding);
-            if !q8_0_head {
+            if !fast_head {
                 let batch_logits = self.work.batch_logits.as_mut().unwrap();
                 launch!(
                     self,

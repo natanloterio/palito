@@ -13,11 +13,15 @@ Measures:
 import argparse
 import datetime
 import json
+import math
 import os
+import re
+import shutil
 import statistics
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -237,18 +241,29 @@ def run_suite2(args):
             out["llama31_8b"]["exllamav3_llama31_exl3_3bpw"] = res
         b5.save_json("suite2_pareto.json", out)
 
-    # --- Qwen3-8B Pareto points (strict context=8192 parity across Palito, llama.cpp, vLLM, SGLang) ---
+    out["date_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out["gpu"] = b5.query_gpu()
+    out["palito_git_sha"] = b5.repo_git_sha()
+    out["palito_version"] = b5.palito_version_str()
+    out["palito_bin"] = b5.PALITO_BIN
+    out["vllm_image"] = b5.VLLM_IMAGE
+    out["sglang_image"] = b5.SGLANG_IMAGE
+
+    # --- Qwen3-8B Pareto & 8-bit class points (strict context=8192 parity across Palito, llama.cpp, vLLM, SGLang) ---
     qwen_points = [
-        ("palito_qwen3_8b_plt1_3bpw", "palito", str(ROOT / "models/compat-qwen3-8b/qwen3-8b.palito"), 3.15),
-        ("palito_qwen3_8b_q6k", "palito", str(ROOT / "models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf"), 6.56),
-        ("llamacpp_qwen3_8b_q6k", "llama", str(ROOT / "models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf"), 6.56),
+        ("palito_qwen3_8b_plt1_3bpw", "palito", str(ROOT / "models/compat-qwen3-8b/qwen3-8b.palito")),
+        ("palito_qwen3_8b_q6k", "palito", str(ROOT / "models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf")),
+        ("palito_qwen3_8b_q8_0", "palito", str(ROOT / "models/compat-qwen3-8b/Qwen3-8B-Q8_0.gguf")),
+        ("llamacpp_qwen3_8b_q6k", "llama", str(ROOT / "models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf")),
+        ("llamacpp_qwen3_8b_q8_0", "llama", str(ROOT / "models/compat-qwen3-8b/Qwen3-8B-Q8_0.gguf")),
     ]
-    for name, eng, path, bpw in qwen_points:
+    for name, eng, path in qwen_points:
         if not b5.matches_only(only, name, "qwen3_8b"):
             continue
         p = Path(path)
         if not p.exists():
             continue
+        fstats = b5.file_size_stats(p)
         with b5.gpu_lock():
             b5.wait_thermal()
             b5.log(f"[Suite 2] {name}")
@@ -268,19 +283,32 @@ def run_suite2(args):
                     b5.stream_chat_sse(srv["url"], srv["model"], b5.cold_prefill_prompt(prompt, 1 + r_idx), args.tokens, extra=extra)
                     for r_idx in range(3)
                 ]
+                tel = srv["sampler"].stop()
+                mem_info = b5.parse_engine_log_memory(eng, srv["log_file"])
+                summ = b5.summarize_samples(samps)
+                prev_ppl = out["qwen3_8b"].get(name, {}).get("wikitext2_ppl")
                 out["qwen3_8b"][name] = {
-                    "bpw_approx": bpw,
-                    "file_gb": round(p.stat().st_size / 1e9, 2),
+                    **fstats,
+                    "bpw_approx": fstats["bpw_effective"],
                     "context": 8192,
+                    "max_concurrent_requests": 1,
                     "ready_s": srv["ready_s"],
-                    "summary": b5.summarize_samples(samps),
-                    "telemetry": srv["sampler"].stop(),
+                    "non_default_flags": srv["non_default_flags"],
+                    "memory_breakdown": mem_info,
+                    "prefix_cache_off_verified": {
+                        "max_cached_tokens_reported": summ["cached_tokens_max"],
+                        "zero_cached_tokens": (summ["cached_tokens_max"] == 0) if summ["cached_tokens_max"] is not None else None,
+                        "unique_prompt_nonces": True,
+                    },
+                    "wikitext2_ppl": prev_ppl,
+                    "summary": summ,
+                    "telemetry": tel,
                 }
         b5.save_json("suite2_pareto.json", out)
 
     qwen8b_fp8 = BIG5_MODELS / "Qwen3-8B-FP8"
-    if qwen8b_fp8.exists() and any(qwen8b_fp8.glob("*.safetensors")):
-        fp8_gb = round(sum(f.stat().st_size for f in qwen8b_fp8.rglob("*.safetensors")) / 1e9, 2)
+    if qwen8b_fp8.exists() and any(qwen8b_fp8.glob("*.safetensors")) and shutil.which("docker"):
+        fp8_stats = b5.file_size_stats(qwen8b_fp8)
         if b5.matches_only(only, "vllm_0.26_qwen3_8b_fp8", "vllm", "qwen3_8b"):
             with b5.gpu_lock():
                 b5.wait_thermal()
@@ -292,19 +320,36 @@ def run_suite2(args):
                             b5.stream_chat_sse(srv["url"], srv["model"], b5.cold_prefill_prompt(prompt, 1 + r_idx), args.tokens)
                             for r_idx in range(3)
                         ]
+                        tel = srv["sampler"].stop()
+                        mem_info = b5.parse_engine_log_memory("vllm", srv["log_file"])
+                        summ = b5.summarize_samples(samps)
+                        prev_ppl = out["qwen3_8b"].get("vllm_0.26_qwen3_8b_fp8", {}).get("wikitext2_ppl")
                         out["qwen3_8b"]["vllm_0.26_qwen3_8b_fp8"] = {
-                            "bpw_approx": 8.0,
-                            "file_gb": fp8_gb,
+                            **fp8_stats,
+                            "bpw_approx": fp8_stats["bpw_effective"],
                             "context": 8192,
+                            "max_concurrent_requests": 1,
                             "ready_s": srv["ready_s"],
-                            "summary": b5.summarize_samples(samps),
-                            "telemetry": srv["sampler"].stop(),
+                            "docker_image": srv["docker_image"],
+                            "docker_tag": srv["docker_tag"],
+                            "configured_gpu_mem_util": srv["gpu_mem_util"],
+                            "non_default_flags": srv["non_default_flags"],
+                            "memory_breakdown": mem_info,
+                            "prefix_cache_off_verified": {
+                                "max_cached_tokens_reported": summ["cached_tokens_max"],
+                                "zero_cached_tokens": (summ["cached_tokens_max"] == 0) if summ["cached_tokens_max"] is not None else None,
+                                "log_cache_disabled": mem_info.get("log_prefix_caching") is False,
+                                "unique_prompt_nonces": True,
+                            },
+                            "wikitext2_ppl": prev_ppl,
+                            "summary": summ,
+                            "telemetry": tel,
                         }
                 except Exception as e:
                     out["qwen3_8b"]["vllm_0.26_qwen3_8b_fp8"] = {"error": str(e)}
             b5.save_json("suite2_pareto.json", out)
 
-        if b5.matches_only(only, "sglang_qwen3_8b_fp8", "sglang", "qwen3_8b") and Path(b5.SGLANG_PY).exists():
+        if b5.matches_only(only, "sglang_qwen3_8b_fp8", "sglang", "qwen3_8b"):
             with b5.gpu_lock():
                 b5.wait_thermal()
                 b5.log("[Suite 2] sglang_qwen3_8b_fp8")
@@ -315,13 +360,30 @@ def run_suite2(args):
                             b5.stream_chat_sse(srv["url"], srv["model"], b5.cold_prefill_prompt(prompt, 1 + r_idx), args.tokens)
                             for r_idx in range(3)
                         ]
+                        tel = srv["sampler"].stop()
+                        mem_info = b5.parse_engine_log_memory("sglang", srv["log_file"])
+                        summ = b5.summarize_samples(samps)
+                        prev_ppl = out["qwen3_8b"].get("sglang_qwen3_8b_fp8", {}).get("wikitext2_ppl")
                         out["qwen3_8b"]["sglang_qwen3_8b_fp8"] = {
-                            "bpw_approx": 8.0,
-                            "file_gb": fp8_gb,
+                            **fp8_stats,
+                            "bpw_approx": fp8_stats["bpw_effective"],
                             "context": 8192,
+                            "max_concurrent_requests": 1,
                             "ready_s": srv["ready_s"],
-                            "summary": b5.summarize_samples(samps),
-                            "telemetry": srv["sampler"].stop(),
+                            "docker_image": srv["docker_image"],
+                            "docker_tag": srv["docker_tag"],
+                            "configured_mem_fraction_static": srv["mem_frac"],
+                            "non_default_flags": srv["non_default_flags"],
+                            "memory_breakdown": mem_info,
+                            "prefix_cache_off_verified": {
+                                "max_cached_tokens_reported": summ["cached_tokens_max"],
+                                "zero_cached_tokens": (summ["cached_tokens_max"] == 0) if summ["cached_tokens_max"] is not None else None,
+                                "log_cache_disabled": mem_info.get("log_radix_cache_disabled") is True,
+                                "unique_prompt_nonces": True,
+                            },
+                            "wikitext2_ppl": prev_ppl,
+                            "summary": summ,
+                            "telemetry": tel,
                         }
                 except Exception as e:
                     out["qwen3_8b"]["sglang_qwen3_8b_fp8"] = {"error": str(e)}
@@ -439,14 +501,145 @@ def run_ruler32k(args):
         b5.save_json("suite3b_ruler_32k.json", out)
 
 
+def run_ppl_qwen3_8b(args):
+    """Measure WikiText-2 PPL on Qwen3-8B (PLT1, Q6_K, Q8_0, and FP8) using identical token IDs,
+    chunking (50 x 512), BOS handling (none for Qwen3), and scored positions (window[257..512] = 12,750 tokens).
+    """
+    wiki_path = ROOT / "models/wikitext-2-raw/wiki.test.raw"
+    qwen8b_plt = ROOT / "models/compat-qwen3-8b/qwen3-8b.palito"
+    qwen8b_q6k = ROOT / "models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf"
+    qwen8b_q8 = ROOT / "models/compat-qwen3-8b/Qwen3-8B-Q8_0.gguf"
+    qwen8b_fp8 = BIG5_MODELS / "Qwen3-8B-FP8"
+    ppl_bin = os.environ.get("PALITO_PPL_BIN", str(Path(b5.PALITO_BIN).resolve().parent / "examples" / "perplexity"))
+    n_chunks = 50
+    ctx = 512
+
+    out = b5.load_existing_json("suite2_pareto.json", {"qwen3_8b": {}}, merge=True)
+    ppl_meta = {
+        "dataset": "wikitext-2-raw/wiki.test.raw",
+        "chunks": n_chunks,
+        "chunk_tokens": ctx,
+        "bos": None,
+        "scored_positions_per_chunk": "257..512 (255 tokens, second half after 256-token prefill)",
+        "total_scored_tokens": n_chunks * (ctx // 2 - 1),
+        "checkpoints": {},
+    }
+
+    # Extract canonical Qwen3 token IDs via palito tokenize (verified identical to Qwen3-8B-FP8 tokenizer.json on first 25,600 tokens)
+    tok_proc = subprocess.run(
+        [b5.PALITO_BIN, "tokenize", "--model", str(qwen8b_q8), "--prompt-file", str(wiki_path)],
+        capture_output=True, text=True, check=True,
+    )
+    all_ids = [
+        int(x) for x in tok_proc.stdout.replace(",", " ").replace("[", " ").replace("]", " ").split()
+        if x.lstrip("-").isdigit()
+    ]
+    assert len(all_ids) >= n_chunks * ctx, f"Expected >= {n_chunks * ctx} tokens, got {len(all_ids)}"
+
+    # 1. Palito PLT1, Q6_K, Q8_0 via compiled examples/perplexity (int8-fast, f16 KV, --prefill)
+    for key, model_path in [
+        ("palito_qwen3_8b_plt1_3bpw", qwen8b_plt),
+        ("palito_qwen3_8b_q6k", qwen8b_q6k),
+        ("palito_qwen3_8b_q8_0", qwen8b_q8),
+    ]:
+        if not model_path.exists():
+            continue
+        with b5.gpu_lock():
+            b5.wait_thermal()
+            b5.log(f"[PPL] {key} ({model_path.name})")
+            cmd = [
+                ppl_bin,
+                "--model", str(model_path),
+                "--text", str(wiki_path),
+                "--context", str(ctx),
+                "--chunks", str(n_chunks),
+                "--prefill",
+                "--cuda-matmul", "int8-fast",
+                "--kv-cache", "f16",
+            ]
+            t0 = time.perf_counter()
+            r = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            elapsed = round(time.perf_counter() - t0, 2)
+            m = re.search(r"perplexity\s+([0-9.]+)\s+over\s+(\d+)\s+tokens", r.stdout)
+            if not m:
+                raise RuntimeError(f"Could not parse perplexity output for {key}: {r.stdout}\n{r.stderr}")
+            ppl_val = round(float(m.group(1)), 4)
+            scored = int(m.group(2))
+            b5.log(f"  {key}: PPL={ppl_val:.4f} over {scored} tokens ({elapsed}s)")
+            ppl_meta["checkpoints"][key] = {
+                "wikitext2_ppl": ppl_val,
+                "scored_tokens": scored,
+                "elapsed_s": elapsed,
+                "method": "palito examples/perplexity --cuda-matmul int8-fast --kv-cache f16 --prefill",
+            }
+            if key in out.get("qwen3_8b", {}):
+                out["qwen3_8b"][key]["wikitext2_ppl"] = ppl_val
+
+    # 2. Qwen3-8B-FP8 via pinned vLLM Docker container on the EXACT same 50 x 512 token ID windows
+    if qwen8b_fp8.exists() and any(qwen8b_fp8.glob("*.safetensors")) and shutil.which("docker"):
+        with b5.gpu_lock():
+            b5.wait_thermal()
+            b5.log("[PPL] qwen3_8b_fp8 (via vLLM /v1/completions exact token IDs)")
+            t0 = time.perf_counter()
+            with b5.launch_vllm(str(qwen8b_fp8), max_model_len=2048, prefix_cache=False) as srv:
+                nll_sum = 0.0
+                scored = 0
+                for c_idx in range(n_chunks):
+                    window = all_ids[c_idx * ctx : (c_idx + 1) * ctx]
+                    body = json.dumps({
+                        "model": srv["model"],
+                        "prompt": window,
+                        "max_tokens": 1,
+                        "temperature": 0,
+                        "echo": True,
+                        "logprobs": 1,
+                    }).encode("utf-8")
+                    req = urllib.request.Request(
+                        f"{srv['url']}/v1/completions",
+                        data=body,
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with urllib.request.urlopen(req, timeout=120) as resp:
+                        ev = json.loads(resp.read().decode("utf-8"))
+                    lp = ev["choices"][0]["logprobs"]["token_logprobs"]
+                    if len(lp) < ctx:
+                        raise RuntimeError(f"vLLM returned {len(lp)} logprobs for {ctx}-token chunk {c_idx}")
+                    # Score window[257..512] -> 255 positions, matching examples/perplexity.rs exactly
+                    for pos in range(ctx // 2 + 1, ctx):
+                        val = lp[pos]
+                        if val is None or not math.isfinite(val):
+                            raise RuntimeError(f"Non-finite logprob at chunk {c_idx} pos {pos}: {val}")
+                        nll_sum += -float(val)
+                        scored += 1
+                elapsed = round(time.perf_counter() - t0, 2)
+                ppl_val = round(math.exp(nll_sum / scored), 4)
+                b5.log(f"  qwen3_8b_fp8: PPL={ppl_val:.4f} over {scored} tokens ({elapsed}s)")
+                ppl_meta["checkpoints"]["qwen3_8b_fp8"] = {
+                    "wikitext2_ppl": ppl_val,
+                    "scored_tokens": scored,
+                    "elapsed_s": elapsed,
+                    "method": f"vLLM ({b5.VLLM_IMAGE}) /v1/completions prompt=<exact_512_ids> echo=true logprobs=1",
+                }
+                if "vllm_0.26_qwen3_8b_fp8" in out.get("qwen3_8b", {}):
+                    out["qwen3_8b"]["vllm_0.26_qwen3_8b_fp8"]["wikitext2_ppl"] = ppl_val
+
+    out["qwen3_8b_ppl_audit"] = ppl_meta
+    b5.save_json("suite2_pareto.json", out)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("suite", choices=["suite2", "suite3b", "ruler32k"])
+    p.add_argument("suite", choices=["suite2", "suite3b", "ruler32k", "ppl_qwen3_8b"])
     p.add_argument("--tokens", type=int, default=256)
     p.add_argument("--only", nargs="*", help="Filter model/config labels (substring or exact match)")
     args = p.parse_args()
     RAW_DIR.mkdir(parents=True, exist_ok=True)
-    {"suite2": run_suite2, "suite3b": run_ruler32k, "ruler32k": run_ruler32k}[args.suite](args)
+    {
+        "suite2": run_suite2,
+        "suite3b": run_ruler32k,
+        "ruler32k": run_ruler32k,
+        "ppl_qwen3_8b": run_ppl_qwen3_8b,
+    }[args.suite](args)
 
 
 if __name__ == "__main__":

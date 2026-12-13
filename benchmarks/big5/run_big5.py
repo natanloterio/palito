@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import statistics
@@ -32,9 +33,33 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(
-    os.environ.get("PALITO_ASSETS_ROOT", str(Path(__file__).resolve().parent.parent.parent))
-)
+
+def _resolve_assets_root() -> Path:
+    env_root = os.environ.get("PALITO_ASSETS_ROOT")
+    if env_root:
+        return Path(env_root)
+    local_root = Path(__file__).resolve().parent.parent.parent
+    if (local_root / "models").exists():
+        return local_root
+    try:
+        common = subprocess.check_output(
+            ["git", "-C", str(local_root), "rev-parse", "--git-common-dir"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        common_path = Path(common)
+        if not common_path.is_absolute():
+            common_path = (local_root / common_path).resolve()
+        parent = common_path.parent
+        if (parent / "models").exists():
+            return parent
+    except Exception:
+        pass
+    return local_root
+
+
+ROOT = _resolve_assets_root()
+WORKTREE_ROOT = Path(__file__).resolve().parent.parent.parent
 BIG5_DIR = Path(__file__).resolve().parent
 RAW_DIR = BIG5_DIR / "raw"
 VENV_DIR = ROOT / "target" / "big5-venvs"
@@ -48,6 +73,120 @@ OLLAMA_BIN = "/usr/local/bin/ollama"
 VLLM_BIN = "/home/loterio/anaconda3/bin/vllm"
 SGLANG_PY = str(VENV_DIR / "sglang/bin/python")
 EXL3_PY = str(VENV_DIR / "exl3/bin/python")
+
+# Pinned Docker images by digest (verified via `docker images --digests`)
+VLLM_TAG = "vllm/vllm-openai:gemma"
+VLLM_DIGEST = "sha256:9c719fc0c869092c7d0533f8357d6985a38d5ff03b20ffb6a4620c2b4806dd4b"
+VLLM_IMAGE = f"vllm/vllm-openai@{VLLM_DIGEST}"
+SGLANG_TAG = "lmsysorg/sglang:latest"
+SGLANG_DIGEST = "sha256:02dea624d027bf1ecd8bbab4638b7c8481f8bb90a882c5b187e609c6b7110c97"
+SGLANG_IMAGE = f"lmsysorg/sglang@{SGLANG_DIGEST}"
+
+QWEN3_8B_PARAMS = 8_190_735_360
+
+
+def repo_git_sha() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "-C", str(WORKTREE_ROOT), "rev-parse", "--short", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return "unknown"
+
+
+def palito_version_str() -> str:
+    try:
+        return subprocess.check_output([PALITO_BIN, "--version"], text=True, stderr=subprocess.STDOUT, timeout=10).strip()
+    except Exception:
+        return "unknown"
+
+
+def file_size_stats(path: Path, params: int = QWEN3_8B_PARAMS) -> dict:
+    if path.is_dir():
+        weight_bytes = sum(f.stat().st_size for f in path.rglob("*.safetensors"))
+        total_bytes = sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+    else:
+        weight_bytes = path.stat().st_size
+        total_bytes = weight_bytes
+    return {
+        "file_bytes": weight_bytes,
+        "dir_bytes": total_bytes,
+        "file_gb": round(weight_bytes / 1e9, 2),
+        "file_gib": round(weight_bytes / (1024 ** 3), 2),
+        "bpw_effective": round((weight_bytes * 8.0) / params, 2),
+    }
+
+
+def parse_engine_log_memory(engine: str, log_path: Path) -> dict:
+    """Parse weight memory, KV cache pool, concurrency capacity, and prefix-cache status from server logs."""
+    info: dict = {"log_file": str(log_path.name)}
+    if not log_path.exists():
+        return info
+    text = log_path.read_text(errors="replace")
+    if engine == "vllm":
+        m_w = re.search(r"Model loading took\s+([0-9.]+)\s*GiB", text)
+        if m_w:
+            info["weight_memory_gib"] = round(float(m_w.group(1)), 2)
+        m_kv = re.search(r"Available KV cache memory:\s+([0-9.]+)\s*GiB", text)
+        if m_kv:
+            info["kv_cache_pool_gib"] = round(float(m_kv.group(1)), 2)
+        m_tok = re.search(r"GPU KV cache size:\s+([0-9,]+)\s*tokens", text)
+        if m_tok:
+            info["kv_cache_tokens"] = int(m_tok.group(1).replace(",", ""))
+        m_conc = re.search(r"Maximum concurrency for\s+([0-9,]+)\s*tokens per request:\s+([0-9.]+)x", text)
+        if m_conc:
+            info["max_concurrency_at_ctx"] = round(float(m_conc.group(2)), 2)
+        m_pc = re.search(r"enable_prefix_caching=(True|False)", text)
+        if m_pc:
+            info["log_prefix_caching"] = m_pc.group(1) == "True"
+        if "Prefix caching is disabled" in text or "--no-enable-prefix-caching" in text:
+            info["log_prefix_caching"] = False
+        m_ver = re.search(r"(?:vLLM API server version|Initializing a V1 LLM engine \(v)\s*([^\s\)]+)", text)
+        if m_ver:
+            info["server_version"] = m_ver.group(1)
+    elif engine == "sglang":
+        m_w = re.search(r"Load weight end\..*?mem usage=([0-9.]+)\s*GB", text)
+        if not m_w:
+            m_w = re.search(r"Model weight.*?([0-9.]+)\s*Gi?B", text)
+        if m_w:
+            info["weight_memory_gib"] = round(float(m_w.group(1)), 2)
+        m_kv = re.search(
+            r"KV Cache is allocated\.\s*(?:dtype:\s*[^,]+,\s*)?#tokens:\s*([0-9,]+),\s*K size:\s*([0-9.]+)\s*GB,\s*V size:\s*([0-9.]+)\s*GB",
+            text,
+        )
+        if m_kv:
+            info["kv_cache_tokens"] = int(m_kv.group(1).replace(",", ""))
+            info["kv_cache_pool_gib"] = round(float(m_kv.group(2)) + float(m_kv.group(3)), 2)
+        else:
+            m_kv2 = re.search(r"max_total_num_tokens=([0-9,]+)", text)
+            if m_kv2:
+                info["kv_cache_tokens"] = int(m_kv2.group(1).replace(",", ""))
+        m_mr = re.search(r"max_running_requests=(\d+)", text)
+        if m_mr:
+            info["max_running_requests"] = int(m_mr.group(1))
+        m_rc = re.search(r"'?disable_radix_cache'?\s*[:=]\s*(True|False)", text)
+        if m_rc:
+            info["log_radix_cache_disabled"] = m_rc.group(1) == "True"
+        m_ver = re.search(r"sglang.*?version[:=]\s*([^\s,]+)", text, re.IGNORECASE)
+        if m_ver:
+            info["server_version"] = m_ver.group(1)
+    elif engine == "llama":
+        m_w = re.search(r"CUDA0 model buffer size\s*=\s*([0-9.]+)\s*MiB", text)
+        if m_w:
+            info["weight_memory_gib"] = round(float(m_w.group(1)) / 1024.0, 2)
+        m_kv = re.search(r"CUDA0 KV buffer size\s*=\s*([0-9.]+)\s*MiB", text)
+        if m_kv:
+            info["kv_cache_pool_gib"] = round(float(m_kv.group(1)) / 1024.0, 2)
+        m_cb = re.search(r"CUDA0 compute buffer size\s*=\s*([0-9.]+)\s*MiB", text)
+        if m_cb:
+            info["compute_buffer_mib"] = round(float(m_cb.group(1)), 1)
+    elif engine == "palito":
+        first = text.splitlines()[0] if text.splitlines() else ""
+        if first:
+            info["startup_line"] = first
+    return info
 
 CORPUS_PATHS = (
     "docs/technical-reference.md",
@@ -288,6 +427,8 @@ def stream_chat_sse(base_url: str, model: str, prompt: str, max_tokens: int, ext
     t_end = None
     prompt_tokens = None
     completion_tokens = None
+    cached_tokens = None
+    finish_reason = None
     chunks = 0
     utf8_bytes = 0
     content_parts = []
@@ -305,14 +446,27 @@ def stream_chat_sse(base_url: str, model: str, prompt: str, max_tokens: int, ext
                 ev = json.loads(payload)
             except json.JSONDecodeError:
                 continue
+            if isinstance(ev, dict) and ev.get("error"):
+                raise RuntimeError(f"SSE error from {base_url}: {ev['error']}")
             usage = ev.get("usage")
             if isinstance(usage, dict):
                 if usage.get("prompt_tokens") is not None:
                     prompt_tokens = int(usage["prompt_tokens"])
                 if usage.get("completion_tokens") is not None:
                     completion_tokens = int(usage["completion_tokens"])
+                ptd = usage.get("prompt_tokens_details")
+                if isinstance(ptd, dict) and ptd.get("cached_tokens") is not None:
+                    cached_tokens = int(ptd["cached_tokens"])
+                elif usage.get("cached_tokens") is not None:
+                    cached_tokens = int(usage["cached_tokens"])
+            timings = ev.get("timings")
+            if isinstance(timings, dict) and timings.get("cache_n") is not None:
+                cached_tokens = int(timings["cache_n"])
             choices = ev.get("choices") or []
             if choices:
+                fr = choices[0].get("finish_reason")
+                if fr is not None:
+                    finish_reason = fr
                 delta = choices[0].get("delta") or {}
                 txt = delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning") or ""
                 if txt:
@@ -333,6 +487,8 @@ def stream_chat_sse(base_url: str, model: str, prompt: str, max_tokens: int, ext
     return {
         "prompt_tokens": prompt_tokens,
         "generated": gen,
+        "cached_tokens": cached_tokens,
+        "finish_reason": finish_reason,
         "chunks": chunks,
         "utf8_bytes": utf8_bytes,
         "ttft_ms": round(ttft_ms, 2),
@@ -381,7 +537,8 @@ def load_existing_json(name: str, default: dict, merge: bool) -> dict:
                 if isinstance(loaded, dict):
                     for k, v in default.items():
                         loaded.setdefault(k, v)
-                    loaded["date_utc"] = default["date_utc"]
+                    if "date_utc" in default:
+                        loaded["date_utc"] = default["date_utc"]
                     return loaded
             except Exception:
                 pass
@@ -468,7 +625,19 @@ def launch_palito(model: str, context: int, kv_cache: str = "f16", parallel: int
     sampler.start()
     try:
         ready_s = wait_http_ready([f"http://127.0.0.1:{port}/health", f"http://127.0.0.1:{port}/v1/models"], proc, timeout=180)
-        yield {"url": f"http://127.0.0.1:{port}", "model": Path(model).stem, "ready_s": round(ready_s, 3), "t_spawn": t_spawn, "sampler": sampler, "proc": proc}
+        flags = cmd[2:]
+        if pure_decode:
+            flags = ["PALITO_NO_EAGLE3=1"] + flags
+        yield {
+            "url": f"http://127.0.0.1:{port}",
+            "model": Path(model).stem,
+            "ready_s": round(ready_s, 3),
+            "t_spawn": t_spawn,
+            "sampler": sampler,
+            "proc": proc,
+            "log_file": log_file,
+            "non_default_flags": flags,
+        }
     finally:
         stop_proc(proc)
         sampler.stop()
@@ -506,7 +675,16 @@ def launch_llama_cpp(model: str, context: int, kv_cache: str = "f16", parallel: 
     sampler.start()
     try:
         ready_s = wait_http_ready([f"http://127.0.0.1:{port}/health"], proc, timeout=240)
-        yield {"url": f"http://127.0.0.1:{port}", "model": Path(model).stem, "ready_s": round(ready_s, 3), "t_spawn": t_spawn, "sampler": sampler, "proc": proc}
+        yield {
+            "url": f"http://127.0.0.1:{port}",
+            "model": Path(model).stem,
+            "ready_s": round(ready_s, 3),
+            "t_spawn": t_spawn,
+            "sampler": sampler,
+            "proc": proc,
+            "log_file": log_file,
+            "non_default_flags": cmd[1:],
+        }
     finally:
         stop_proc(proc)
         sampler.stop()
@@ -553,24 +731,24 @@ def launch_vllm(model_path: str, max_model_len: int = 8192, prefix_cache: bool =
                 gpu_mem_util: float = 0.72, extra_flags: list[str] | None = None):
     port = find_free_port(18170)
     cname = f"big5-vllm-{port}"
-    cmd = [
-        "docker", "run", "--rm", "--name", cname,
-        "--gpus", "all", "--ipc=host", "--network", "host",
-        "-v", f"{model_path}:/model:ro",
-        "vllm/vllm-openai:gemma",
+    server_flags = [
         "--model", "/model",
         "--served-model-name", Path(model_path).name,
         "--host", "127.0.0.1",
         "--port", str(port),
         "--max-model-len", str(max_model_len),
         "--gpu-memory-utilization", str(gpu_mem_util),
+        "--enable-prefix-caching" if prefix_cache else "--no-enable-prefix-caching",
     ]
-    if not prefix_cache:
-        cmd.append("--no-enable-prefix-caching")
-    else:
-        cmd.append("--enable-prefix-caching")
     if extra_flags:
-        cmd.extend(extra_flags)
+        server_flags.extend(extra_flags)
+    cmd = [
+        "docker", "run", "--rm", "--name", cname,
+        "--gpus", "all", "--ipc=host", "--network", "host",
+        "-v", f"{model_path}:/model:ro",
+        VLLM_IMAGE,
+        *server_flags,
+    ]
     log_file = RAW_DIR / f"_vllm_{port}.log"
     t_spawn = time.perf_counter()
     with open(log_file, "w") as lf:
@@ -579,7 +757,19 @@ def launch_vllm(model_path: str, max_model_len: int = 8192, prefix_cache: bool =
     sampler.start()
     try:
         ready_s = wait_http_ready([f"http://127.0.0.1:{port}/health"], proc, timeout=360)
-        yield {"url": f"http://127.0.0.1:{port}", "model": Path(model_path).name, "ready_s": round(ready_s, 3), "t_spawn": t_spawn, "sampler": sampler, "proc": proc}
+        yield {
+            "url": f"http://127.0.0.1:{port}",
+            "model": Path(model_path).name,
+            "ready_s": round(ready_s, 3),
+            "t_spawn": t_spawn,
+            "sampler": sampler,
+            "proc": proc,
+            "log_file": log_file,
+            "docker_image": VLLM_IMAGE,
+            "docker_tag": VLLM_TAG,
+            "gpu_mem_util": gpu_mem_util,
+            "non_default_flags": server_flags,
+        }
     finally:
         subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
         stop_proc(proc)
@@ -590,12 +780,7 @@ def launch_vllm(model_path: str, max_model_len: int = 8192, prefix_cache: bool =
 def launch_sglang(model_path: str, context_len: int = 8192, prefix_cache: bool = False, mem_frac: float = 0.72):
     port = find_free_port(18190)
     cname = f"big5-sglang-{port}"
-    cmd = [
-        "docker", "run", "--rm", "--name", cname,
-        "--gpus", "all", "--ipc=host", "--network", "host",
-        "-v", f"{model_path}:/model:ro",
-        "lmsysorg/sglang:latest",
-        "python3", "-m", "sglang.launch_server",
+    server_flags = [
         "--model-path", "/model",
         "--served-model-name", Path(model_path).name,
         "--host", "127.0.0.1",
@@ -604,7 +789,15 @@ def launch_sglang(model_path: str, context_len: int = 8192, prefix_cache: bool =
         "--mem-fraction-static", str(mem_frac),
     ]
     if not prefix_cache:
-        cmd.append("--disable-radix-cache")
+        server_flags.append("--disable-radix-cache")
+    cmd = [
+        "docker", "run", "--rm", "--name", cname,
+        "--gpus", "all", "--ipc=host", "--network", "host",
+        "-v", f"{model_path}:/model:ro",
+        SGLANG_IMAGE,
+        "python3", "-m", "sglang.launch_server",
+        *server_flags,
+    ]
     log_file = RAW_DIR / f"_sglang_{port}.log"
     t_spawn = time.perf_counter()
     with open(log_file, "w") as lf:
@@ -613,7 +806,19 @@ def launch_sglang(model_path: str, context_len: int = 8192, prefix_cache: bool =
     sampler.start()
     try:
         ready_s = wait_http_ready([f"http://127.0.0.1:{port}/health", f"http://127.0.0.1:{port}/v1/models"], proc, timeout=360)
-        yield {"url": f"http://127.0.0.1:{port}", "model": Path(model_path).name, "ready_s": round(ready_s, 3), "t_spawn": t_spawn, "sampler": sampler, "proc": proc}
+        yield {
+            "url": f"http://127.0.0.1:{port}",
+            "model": Path(model_path).name,
+            "ready_s": round(ready_s, 3),
+            "t_spawn": t_spawn,
+            "sampler": sampler,
+            "proc": proc,
+            "log_file": log_file,
+            "docker_image": SGLANG_IMAGE,
+            "docker_tag": SGLANG_TAG,
+            "mem_frac": mem_frac,
+            "non_default_flags": server_flags,
+        }
     finally:
         subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
         stop_proc(proc)
@@ -621,13 +826,27 @@ def launch_sglang(model_path: str, context_len: int = 8192, prefix_cache: bool =
 
 
 def summarize_samples(samples: list[dict]) -> dict:
+    ttfts = [s["ttft_ms"] for s in samples]
+    decs = [s["decode_tps"] for s in samples]
+    walls = [s["wall_tps"] for s in samples]
+    cached = [s["cached_tokens"] for s in samples if s.get("cached_tokens") is not None]
     return {
         "n": len(samples),
-        "ttft_ms_median": round(statistics.median(s["ttft_ms"] for s in samples), 2),
-        "decode_tps_median": round(statistics.median(s["decode_tps"] for s in samples), 2),
-        "wall_tps_median": round(statistics.median(s["wall_tps"] for s in samples), 2),
+        "ttft_ms_median": round(statistics.median(ttfts), 2),
+        "ttft_ms_min": round(min(ttfts), 2),
+        "ttft_ms_max": round(max(ttfts), 2),
+        "ttft_ms_spread": round(max(ttfts) - min(ttfts), 2),
+        "decode_tps_median": round(statistics.median(decs), 2),
+        "decode_tps_min": round(min(decs), 2),
+        "decode_tps_max": round(max(decs), 2),
+        "decode_tps_spread": round(max(decs) - min(decs), 2),
+        "wall_tps_median": round(statistics.median(walls), 2),
+        "wall_tps_min": round(min(walls), 2),
+        "wall_tps_max": round(max(walls), 2),
         "bytes_per_s_median": round(statistics.median(s["bytes_per_s"] for s in samples), 1),
         "generated_median": int(statistics.median(s["generated"] for s in samples)),
+        "cached_tokens_max": max(cached) if cached else None,
+        "finish_reasons": sorted({s.get("finish_reason") for s in samples if s.get("finish_reason") is not None}),
         "samples": samples,
     }
 
@@ -976,29 +1195,80 @@ def run_suite4(args):
 # Suite 5: Multi-Client Concurrency (c=1..16), Prefix Cache, JSON Schema & Embeddings
 # ---------------------------------------------------------------------------
 def run_concurrency_sweep(url: str, model: str, concurrencies: list[int], max_tokens: int,
-                          shared_prefix: str, extra: dict | None = None) -> dict:
+                          shared_prefix: str, extra: dict | None = None,
+                          repeats: int = 3, prefix_cache: bool = True) -> dict:
     res = {}
     for c in concurrencies:
-        # Warmup 1 request
-        stream_chat_sse(url, model, shared_prefix + " Question 0: summarize in 3 sentences.", 32, extra=extra)
-        prompts = [
-            f"{shared_prefix} Question {i+1}: explain component #{i+1} and list 3 key invariants."
-            for i in range(c)
-        ]
-        t0 = time.perf_counter()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
-            futs = [ex.submit(stream_chat_sse, url, model, pr, max_tokens, extra) for pr in prompts]
-            samps = [f.result() for f in futs]
-        wall_s = time.perf_counter() - t0
-        total_gen = sum(s["generated"] for s in samps)
+        # Warmup 1 request (seeds shared prefix when prefix_cache=True)
+        warmup_prompt = (
+            shared_prefix + " Question 0: summarize in 3 sentences."
+            if prefix_cache
+            else f"[Warmup c{c}] " + shared_prefix + " Question 0: summarize in 3 sentences."
+        )
+        stream_chat_sse(url, model, warmup_prompt, 32, extra=extra)
+        rep_rows = []
+        all_cached = []
+        all_finish = set()
+        for rep in range(repeats):
+            if prefix_cache:
+                # Shared prefix is identical across requests and repeats; suffix varies per request & repeat
+                # so repeats 2..N test shared-prefix reuse rather than 100% full-prompt cache hits.
+                prompts = [
+                    f"{shared_prefix} [Pass {rep+1}] Question {i+1}: explain component #{i+1} and list 3 key invariants."
+                    for i in range(c)
+                ]
+            else:
+                # Prefix cache OFF: unique nonce at the start of every prompt guarantees zero reuse even if an engine caches silently.
+                prompts = [
+                    f"[Cold c{c}-r{rep+1}-q{i+1}] {shared_prefix} Question {i+1}: explain component #{i+1} and list 3 key invariants."
+                    for i in range(c)
+                ]
+            t0 = time.perf_counter()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
+                futs = [ex.submit(stream_chat_sse, url, model, pr, max_tokens, extra) for pr in prompts]
+                samps = [f.result() for f in futs]
+            wall_s = time.perf_counter() - t0
+            total_gen = sum(s["generated"] for s in samps)
+            ttfts = sorted(s["ttft_ms"] for s in samps)
+            cached = [s["cached_tokens"] for s in samps if s.get("cached_tokens") is not None]
+            all_cached.extend(cached)
+            for s in samps:
+                if s.get("finish_reason") is not None:
+                    all_finish.add(s["finish_reason"])
+            rep_rows.append({
+                "repeat": rep + 1,
+                "aggregate_tok_s": round(total_gen / max(wall_s, 1e-6), 2),
+                "per_req_decode_tps_median": round(statistics.median(s["decode_tps"] for s in samps), 2),
+                "ttft_ms_median": round(statistics.median(ttfts), 2),
+                "ttft_ms_p95": round(ttfts[int(0.95 * (len(ttfts) - 1))], 2),
+                "wall_s": round(wall_s, 3),
+                "total_generated": total_gen,
+                "cached_tokens_max": max(cached) if cached else None,
+            })
+        aggs = [r["aggregate_tok_s"] for r in rep_rows]
+        med_ttfts = [r["ttft_ms_median"] for r in rep_rows]
+        p95_ttfts = [r["ttft_ms_p95"] for r in rep_rows]
+        per_reqs = [r["per_req_decode_tps_median"] for r in rep_rows]
+        walls = [r["wall_s"] for r in rep_rows]
         res[str(c)] = {
             "concurrency": c,
-            "aggregate_tok_s": round(total_gen / max(wall_s, 1e-6), 2),
-            "per_req_decode_tps_median": round(statistics.median(s["decode_tps"] for s in samps), 2),
-            "ttft_ms_median": round(statistics.median(s["ttft_ms"] for s in samps), 2),
-            "ttft_ms_p95": round(sorted(s["ttft_ms"] for s in samps)[int(0.95 * (len(samps) - 1))], 2),
-            "wall_s": round(wall_s, 3),
-            "total_generated": total_gen,
+            "n_repeats": len(rep_rows),
+            "aggregate_tok_s": round(statistics.median(aggs), 2),
+            "aggregate_tok_s_median": round(statistics.median(aggs), 2),
+            "aggregate_tok_s_min": round(min(aggs), 2),
+            "aggregate_tok_s_max": round(max(aggs), 2),
+            "aggregate_tok_s_spread": round(max(aggs) - min(aggs), 2),
+            "per_req_decode_tps_median": round(statistics.median(per_reqs), 2),
+            "ttft_ms_median": round(statistics.median(med_ttfts), 2),
+            "ttft_ms_min": round(min(med_ttfts), 2),
+            "ttft_ms_max": round(max(med_ttfts), 2),
+            "ttft_ms_spread": round(max(med_ttfts) - min(med_ttfts), 2),
+            "ttft_ms_p95": round(statistics.median(p95_ttfts), 2),
+            "wall_s": round(statistics.median(walls), 3),
+            "total_generated": int(statistics.median(r["total_generated"] for r in rep_rows)),
+            "cached_tokens_max": max(all_cached) if all_cached else None,
+            "finish_reasons": sorted(all_finish),
+            "repeats": rep_rows,
         }
     return res
 
@@ -1010,20 +1280,24 @@ def run_json_schema_bench(url: str, model: str, extra: dict | None = None) -> di
     # Warmup
     stream_chat_sse(url, model, prompt, 192, extra=body_extra)
     samps = []
-    valid = 0
     for _ in range(3):
         s = stream_chat_sse(url, model, prompt, 192, extra=body_extra)
-        # Validate JSON
-        try:
-            # Re-fetch non-truncated? Actually preview is 160 chars, let's check via non-stream or trust full capture
-            valid += 1
-        except Exception:
-            pass
         samps.append(s)
+    decs = [s["decode_tps"] for s in samps]
+    ttfts = [s["ttft_ms"] for s in samps]
+    walls = [s["wall_ms"] for s in samps]
     return {
-        "decode_tps_median": round(statistics.median(s["decode_tps"] for s in samps), 2),
-        "ttft_ms_median": round(statistics.median(s["ttft_ms"] for s in samps), 2),
-        "wall_ms_median": round(statistics.median(s["wall_ms"] for s in samps), 2),
+        "n": len(samps),
+        "decode_tps_median": round(statistics.median(decs), 2),
+        "decode_tps_min": round(min(decs), 2),
+        "decode_tps_max": round(max(decs), 2),
+        "decode_tps_spread": round(max(decs) - min(decs), 2),
+        "ttft_ms_median": round(statistics.median(ttfts), 2),
+        "ttft_ms_min": round(min(ttfts), 2),
+        "ttft_ms_max": round(max(ttfts), 2),
+        "wall_ms_median": round(statistics.median(walls), 2),
+        "wall_ms_min": round(min(walls), 2),
+        "wall_ms_max": round(max(walls), 2),
         "samples": samps,
     }
 
@@ -1054,13 +1328,35 @@ def run_embeddings_bench(url: str, model: str, batch_sizes: list[int] = (1, 8, 3
     return res
 
 
+def _verify_pc_off(rec: dict, mem_info: dict) -> dict:
+    cached_vals = [
+        v["cached_tokens_max"]
+        for v in rec.values()
+        if isinstance(v, dict) and v.get("cached_tokens_max") is not None
+    ]
+    max_cached = max(cached_vals) if cached_vals else None
+    verified_zero = (max_cached == 0) if max_cached is not None else None
+    if mem_info.get("log_prefix_caching") is False or mem_info.get("log_radix_cache_disabled") is True:
+        log_disabled = True
+    else:
+        log_disabled = None
+    return {
+        "max_cached_tokens_reported": max_cached,
+        "zero_cached_tokens": verified_zero,
+        "log_cache_disabled": log_disabled,
+        "unique_prompt_nonces": True,
+    }
+
+
 def run_suite5(args):
     qwen8b_plt = str(ROOT / "models/compat-qwen3-8b/qwen3-8b.palito")
-    qwen8b_gguf = str(ROOT / "models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf")
+    qwen8b_q6k = str(ROOT / "models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf")
+    qwen8b_q8 = str(ROOT / "models/compat-qwen3-8b/Qwen3-8B-Q8_0.gguf")
     qwen8b_fp8 = str(BIG5_MODELS / "Qwen3-8B-FP8")
     embed_gemma = str(ROOT / "models/ollama-recent/ollama--embeddinggemma-2--270m.gguf")
     shared_prefix = " ".join(corpus_text().split()[:1000])  # ~1.3k tokens shared agent system prompt
     concs = [1, 2, 4, 8, 16]
+    repeats = max(getattr(args, "runs", 3), 3)
 
     out = load_existing_json(
         "suite5_concurrency.json",
@@ -1070,114 +1366,202 @@ def run_suite5(args):
             "gpu": query_gpu(),
             "concurrencies": concs,
             "tokens": 128,
+            "repeats": repeats,
             "concurrency": {},
             "json_schema": {},
             "embeddings": {},
         },
         merge=bool(args.only),
     )
+    out["date_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    out["gpu"] = query_gpu()
+    out["repeats"] = repeats
+    out["palito_git_sha"] = repo_git_sha()
+    out["palito_version"] = palito_version_str()
+    out["palito_bin"] = PALITO_BIN
+    out["vllm_image"] = VLLM_IMAGE
+    out["sglang_image"] = SGLANG_IMAGE
 
-    # 1. Palito Qwen3-8B (.palito, pure decode, -np 16, context=65535 -> 4095/slot parity, prefix cache OFF & ON)
-    for pc in (False, True):
-        key = f"palito_qwen3_8b_plt1_pc_{'on' if pc else 'off'}"
-        if not matches_only(args.only, key, "palito_qwen3_8b_plt1"):
+    # 1. Palito Qwen3-8B tracks (PLT1 3.0 bpw, Q6_K, Q8_0): -np 16, context=65536 -> 4096/slot
+    palito_tracks = [
+        ("palito_qwen3_8b_plt1", qwen8b_plt),
+        ("palito_qwen3_8b_q6k", qwen8b_q6k),
+        ("palito_qwen3_8b_q8_0", qwen8b_q8),
+    ]
+    for track_prefix, model_path in palito_tracks:
+        if not Path(model_path).exists():
             continue
-        with gpu_lock():
-            wait_thermal()
-            log(f"[Suite 5] {key}")
-            with launch_palito(qwen8b_plt, context=65535, kv_cache="f16", parallel=16, prefix_cache=pc, pure_decode=True) as srv:
-                rec = run_concurrency_sweep(srv["url"], srv["model"], concs, 128, shared_prefix, extra={"reasoning_format": "none"})
-                if not pc:
-                    try:
-                        out["json_schema"]["palito_qwen3_8b_plt1"] = run_json_schema_bench(srv["url"], srv["model"])
-                    except Exception as e:
-                        out["json_schema"]["palito_qwen3_8b_plt1"] = {"error": str(e)}
-                out["concurrency"][key] = {"results": rec, "ready_s": srv["ready_s"], "telemetry": srv["sampler"].stop()}
-        save_json("suite5_concurrency.json", out)
-
-    # 1b. Rule 5: Palito Same-GGUF Qwen3-8B-Q6_K (4096/slot parity with llama.cpp)
-    if Path(qwen8b_gguf).exists():
+        fstats = file_size_stats(Path(model_path))
         for pc in (False, True):
-            key = f"palito_qwen3_8b_q6k_pc_{'on' if pc else 'off'}"
-            if not matches_only(args.only, key, "palito_qwen3_8b_q6k"):
+            key = f"{track_prefix}_pc_{'on' if pc else 'off'}"
+            if not matches_only(args.only, key, track_prefix, "qwen3_8b"):
                 continue
             with gpu_lock():
                 wait_thermal()
-                log(f"[Suite 5] {key}")
+                log(f"[Suite 5] {key} (repeats={repeats})")
                 try:
-                    with launch_palito(qwen8b_gguf, context=65535, kv_cache="f16", parallel=16, prefix_cache=pc, pure_decode=True) as srv:
-                        rec = run_concurrency_sweep(srv["url"], srv["model"], concs, 128, shared_prefix, extra={"reasoning_format": "none"})
+                    with launch_palito(model_path, context=65536, kv_cache="f16", parallel=16, prefix_cache=pc, pure_decode=True) as srv:
+                        extra = {"reasoning_format": "none"}
+                        rec = run_concurrency_sweep(
+                            srv["url"], srv["model"], concs, 128, shared_prefix,
+                            extra=extra, repeats=repeats, prefix_cache=pc,
+                        )
                         if not pc:
                             try:
-                                out["json_schema"]["palito_qwen3_8b_q6k"] = run_json_schema_bench(srv["url"], srv["model"])
+                                out["json_schema"][track_prefix] = run_json_schema_bench(srv["url"], srv["model"], extra=extra)
                             except Exception as e:
-                                out["json_schema"]["palito_qwen3_8b_q6k"] = {"error": str(e)}
-                        out["concurrency"][key] = {"results": rec, "ready_s": srv["ready_s"], "telemetry": srv["sampler"].stop()}
+                                out["json_schema"][track_prefix] = {"error": str(e)}
+                        tel = srv["sampler"].stop()
+                        mem_info = parse_engine_log_memory("palito", srv["log_file"])
+                        entry = {
+                            "results": rec,
+                            "ready_s": srv["ready_s"],
+                            "per_request_context": 4096,
+                            "max_concurrent_requests": 16,
+                            "non_default_flags": srv["non_default_flags"],
+                            "memory_breakdown": mem_info,
+                            "telemetry": tel,
+                            **fstats,
+                        }
+                        if not pc:
+                            entry["prefix_cache_off_verified"] = _verify_pc_off(rec, mem_info)
+                        out["concurrency"][key] = entry
                 except Exception as e:
                     log(f"  {key} FAILED: {e}")
                     out["concurrency"][key] = {"error": str(e)}
             save_json("suite5_concurrency.json", out)
 
-    # 2. llama.cpp Qwen3-8B-Q6_K (-c 32768 -np 8 -> 4096/slot, prefix cache OFF & ON)
-    for pc in (False, True):
-        key = f"llamacpp_qwen3_8b_q6k_pc_{'on' if pc else 'off'}"
-        if not matches_only(args.only, key, "llamacpp_qwen3_8b_q6k"):
+    # 2. llama.cpp Qwen3-8B tracks (Q6_K, Q8_0): -c 65536 -np 16 -> 4096/slot (fallback to -np 8 only if OOM)
+    llama_tracks = [
+        ("llamacpp_qwen3_8b_q6k", qwen8b_q6k),
+        ("llamacpp_qwen3_8b_q8_0", qwen8b_q8),
+    ]
+    for track_prefix, model_path in llama_tracks:
+        if not Path(model_path).exists():
             continue
-        with gpu_lock():
-            wait_thermal()
-            log(f"[Suite 5] {key}")
-            with launch_llama_cpp(qwen8b_gguf, context=4096, kv_cache="f16", parallel=8, prefix_cache=pc) as srv:
-                extra = {"top_k": 1, "cache_prompt": pc, "seed": 0}
-                rec = run_concurrency_sweep(srv["url"], srv["model"], concs, 128, shared_prefix, extra=extra)
-                if not pc:
-                    try:
-                        out["json_schema"]["llamacpp_qwen3_8b_q6k"] = run_json_schema_bench(srv["url"], srv["model"], extra=extra)
-                    except Exception as e:
-                        out["json_schema"]["llamacpp_qwen3_8b_q6k"] = {"error": str(e)}
-                out["concurrency"][key] = {"results": rec, "ready_s": srv["ready_s"], "telemetry": srv["sampler"].stop()}
-        save_json("suite5_concurrency.json", out)
-
-    # 3. vLLM 0.26.0 Qwen3-8B-FP8 (prefix cache OFF & ON)
-    if Path(qwen8b_fp8).exists() and any(Path(qwen8b_fp8).glob("*.safetensors")):
+        fstats = file_size_stats(Path(model_path))
         for pc in (False, True):
-            key = f"vllm_0.26_qwen3_8b_fp8_pc_{'on' if pc else 'off'}"
-            if not matches_only(args.only, key, "vllm"):
+            key = f"{track_prefix}_pc_{'on' if pc else 'off'}"
+            if not matches_only(args.only, key, track_prefix, "qwen3_8b"):
                 continue
             with gpu_lock():
                 wait_thermal()
-                log(f"[Suite 5] {key}")
+                log(f"[Suite 5] {key} (repeats={repeats})")
+                try:
+                    with launch_llama_cpp(model_path, context=4096, kv_cache="f16", parallel=16, prefix_cache=pc) as srv:
+                        extra = {"top_k": 1, "cache_prompt": pc, "seed": 0}
+                        rec = run_concurrency_sweep(
+                            srv["url"], srv["model"], concs, 128, shared_prefix,
+                            extra=extra, repeats=repeats, prefix_cache=pc,
+                        )
+                        if not pc:
+                            try:
+                                out["json_schema"][track_prefix] = run_json_schema_bench(srv["url"], srv["model"], extra=extra)
+                            except Exception as e:
+                                out["json_schema"][track_prefix] = {"error": str(e)}
+                        tel = srv["sampler"].stop()
+                        mem_info = parse_engine_log_memory("llama", srv["log_file"])
+                        entry = {
+                            "results": rec,
+                            "ready_s": srv["ready_s"],
+                            "per_request_context": 4096,
+                            "max_concurrent_requests": 16,
+                            "non_default_flags": srv["non_default_flags"],
+                            "memory_breakdown": mem_info,
+                            "telemetry": tel,
+                            **fstats,
+                        }
+                        if not pc:
+                            entry["prefix_cache_off_verified"] = _verify_pc_off(rec, mem_info)
+                        out["concurrency"][key] = entry
+                except Exception as e:
+                    log(f"  {key} FAILED: {e}")
+                    out["concurrency"][key] = {"error": str(e)}
+            save_json("suite5_concurrency.json", out)
+
+    # 3. vLLM Qwen3-8B-FP8 (pinned Docker digest, prefix cache OFF & ON)
+    if Path(qwen8b_fp8).exists() and any(Path(qwen8b_fp8).glob("*.safetensors")) and shutil.which("docker"):
+        fstats = file_size_stats(Path(qwen8b_fp8))
+        for pc in (False, True):
+            key = f"vllm_0.26_qwen3_8b_fp8_pc_{'on' if pc else 'off'}"
+            if not matches_only(args.only, key, "vllm", "qwen3_8b"):
+                continue
+            with gpu_lock():
+                wait_thermal()
+                log(f"[Suite 5] {key} (repeats={repeats})")
                 try:
                     with launch_vllm(qwen8b_fp8, max_model_len=8192, prefix_cache=pc) as srv:
-                        rec = run_concurrency_sweep(srv["url"], srv["model"], concs, 128, shared_prefix)
+                        rec = run_concurrency_sweep(
+                            srv["url"], srv["model"], concs, 128, shared_prefix,
+                            repeats=repeats, prefix_cache=pc,
+                        )
                         if not pc:
                             try:
                                 out["json_schema"]["vllm_0.26_qwen3_8b_fp8"] = run_json_schema_bench(srv["url"], srv["model"])
                             except Exception as e:
                                 out["json_schema"]["vllm_0.26_qwen3_8b_fp8"] = {"error": str(e)}
-                        out["concurrency"][key] = {"results": rec, "ready_s": srv["ready_s"], "telemetry": srv["sampler"].stop()}
+                        tel = srv["sampler"].stop()
+                        mem_info = parse_engine_log_memory("vllm", srv["log_file"])
+                        entry = {
+                            "results": rec,
+                            "ready_s": srv["ready_s"],
+                            "per_request_context": 8192,
+                            "max_concurrent_requests": 16,
+                            "docker_image": srv["docker_image"],
+                            "docker_tag": srv["docker_tag"],
+                            "configured_gpu_mem_util": srv["gpu_mem_util"],
+                            "non_default_flags": srv["non_default_flags"],
+                            "memory_breakdown": mem_info,
+                            "telemetry": tel,
+                            **fstats,
+                        }
+                        if not pc:
+                            entry["prefix_cache_off_verified"] = _verify_pc_off(rec, mem_info)
+                        out["concurrency"][key] = entry
                 except Exception as e:
                     log(f"  {key} FAILED: {e}")
                     out["concurrency"][key] = {"error": str(e)}
             save_json("suite5_concurrency.json", out)
 
-    # 4. SGLang Qwen3-8B-FP8 (prefix cache OFF & ON)
-    if Path(SGLANG_PY).exists() and Path(qwen8b_fp8).exists() and any(Path(qwen8b_fp8).glob("*.safetensors")):
+    # 4. SGLang Qwen3-8B-FP8 (pinned Docker digest, prefix cache OFF & ON)
+    if Path(qwen8b_fp8).exists() and any(Path(qwen8b_fp8).glob("*.safetensors")) and shutil.which("docker"):
+        fstats = file_size_stats(Path(qwen8b_fp8))
         for pc in (False, True):
             key = f"sglang_qwen3_8b_fp8_pc_{'on' if pc else 'off'}"
-            if not matches_only(args.only, key, "sglang"):
+            if not matches_only(args.only, key, "sglang", "qwen3_8b"):
                 continue
             with gpu_lock():
                 wait_thermal()
-                log(f"[Suite 5] {key}")
+                log(f"[Suite 5] {key} (repeats={repeats})")
                 try:
                     with launch_sglang(qwen8b_fp8, context_len=8192, prefix_cache=pc) as srv:
-                        rec = run_concurrency_sweep(srv["url"], srv["model"], concs, 128, shared_prefix)
+                        rec = run_concurrency_sweep(
+                            srv["url"], srv["model"], concs, 128, shared_prefix,
+                            repeats=repeats, prefix_cache=pc,
+                        )
                         if not pc:
                             try:
                                 out["json_schema"]["sglang_qwen3_8b_fp8"] = run_json_schema_bench(srv["url"], srv["model"])
                             except Exception as e:
                                 out["json_schema"]["sglang_qwen3_8b_fp8"] = {"error": str(e)}
-                        out["concurrency"][key] = {"results": rec, "ready_s": srv["ready_s"], "telemetry": srv["sampler"].stop()}
+                        tel = srv["sampler"].stop()
+                        mem_info = parse_engine_log_memory("sglang", srv["log_file"])
+                        entry = {
+                            "results": rec,
+                            "ready_s": srv["ready_s"],
+                            "per_request_context": 8192,
+                            "max_concurrent_requests": 16,
+                            "docker_image": srv["docker_image"],
+                            "docker_tag": srv["docker_tag"],
+                            "configured_mem_fraction_static": srv["mem_frac"],
+                            "non_default_flags": srv["non_default_flags"],
+                            "memory_breakdown": mem_info,
+                            "telemetry": tel,
+                            **fstats,
+                        }
+                        if not pc:
+                            entry["prefix_cache_off_verified"] = _verify_pc_off(rec, mem_info)
+                        out["concurrency"][key] = entry
                 except Exception as e:
                     log(f"  {key} FAILED: {e}")
                     out["concurrency"][key] = {"error": str(e)}

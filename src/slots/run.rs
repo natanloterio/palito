@@ -3,7 +3,8 @@
 //! `generate_constrained`, one turn at a time.
 
 use super::{
-    BatchOutput, PROMPT_TURN_TOKENS, RowSample, SOLO_BURST_TOKENS, SampledBatchRow, SlotBackend,
+    BatchOutput, PROMPT_TURN_TOKENS, RowSample, SOLO_BURST_TOKENS, SampledBatchRow,
+    SampledPromptChunk, SlotBackend,
 };
 use crate::{
     Error, GenerationMode, Result,
@@ -244,13 +245,18 @@ impl SlotRun {
         }
     }
 
-    /// Before a prompt chunk, a greedy run without a constraint can have its chunk
-    /// evaluated in a batch with other slots' (`SlotBackend::prefill_chunks`).
+    /// Before a prompt chunk, a text run can have its chunk evaluated in a batch
+    /// with other slots' (`SlotBackend::prefill_chunks` or `prefill_chunks_sampled`).
     pub fn wants_prompt_batch(&self) -> bool {
         self.multimodal.is_none()
             && matches!(self.phase, Phase::Prompt { .. })
-            && self.token_only()
             && !self.cancelled
+    }
+
+    /// Whether this prompt run is plain greedy and unconstrained, so it can use
+    /// the all-greedy `prefill_chunks` / `prefill_batch` fast path.
+    pub fn prompt_batch_is_greedy(&self) -> bool {
+        self.wants_prompt_batch() && self.token_only()
     }
 
     /// Consults the prefix cache once on `slot`, then returns the length of the next
@@ -337,6 +343,121 @@ impl SlotRun {
             return Err(Error::Backend("missing token for final prompt chunk".into()));
         };
         backend.finish_slot_prompt(slot, &self.prompt)?;
+        self.ttft_ns = self.start.elapsed().as_nanos() as u64;
+        self.decode_start = Some(Instant::now());
+        self.phase = Phase::Generate;
+        self.deliver(first)?;
+        self.after_tokens()
+    }
+
+    /// Prepares one prompt chunk for `SlotBackend::prefill_chunks_sampled`.
+    pub fn prepare_sampled_prompt_chunk(
+        &mut self,
+        slot: usize,
+        allow_intermediate: bool,
+        vocab_tokens: usize,
+    ) -> Result<SampledPromptChunk<'_>> {
+        let Some((position, chunk, last)) = self.prompt_chunk(allow_intermediate) else {
+            return Err(Error::Backend(
+                "sampled batched prompt for a task that is not batching".into(),
+            ));
+        };
+        let start = position as usize;
+        let end = start + chunk.len();
+        self.pending_forced = None;
+
+        if !last {
+            return Ok(SampledPromptChunk {
+                slot,
+                position,
+                tokens: &self.prompt[start..end],
+                sample: None,
+            });
+        }
+
+        if self.token_only() {
+            return Ok(SampledPromptChunk {
+                slot,
+                position,
+                tokens: &self.prompt[start..end],
+                sample: Some(RowSample::Greedy),
+            });
+        }
+
+        if let Some(forced) = self.forced_next()? {
+            self.pending_forced = Some(forced);
+            return Ok(SampledPromptChunk {
+                slot,
+                position,
+                tokens: &self.prompt[start..end],
+                sample: Some(RowSample::Greedy),
+            });
+        }
+
+        let sample = match &mut self.constraint {
+            None => match self.sampler.next_device_params() {
+                Some(params) => RowSample::Device { params, mask: None },
+                None => RowSample::HostLogits,
+            },
+            Some(constraint) => match constraint.next_mask_words(vocab_tokens)? {
+                Some(mask) => match self.sampler.next_device_params() {
+                    Some(params) => RowSample::Device { params, mask: Some(mask) },
+                    None => RowSample::HostLogits,
+                },
+                None => RowSample::HostLogits,
+            },
+        };
+        Ok(SampledPromptChunk {
+            slot,
+            position,
+            tokens: &self.prompt[start..end],
+            sample: Some(sample),
+        })
+    }
+
+    /// Accepts one output from `SlotBackend::prefill_chunks_sampled`.
+    pub fn accept_sampled_prompt_chunk(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        slot: usize,
+        allow_intermediate: bool,
+        output: Option<BatchOutput>,
+    ) -> Result<Advance> {
+        let Some((pos, chunk, last)) = self.prompt_chunk(allow_intermediate) else {
+            return Err(Error::Backend(
+                "sampled batched prompt for a task that is not batching".into(),
+            ));
+        };
+        let end = pos as usize + chunk.len();
+        if !last {
+            if output.is_some() {
+                return Err(Error::Backend("unexpected output for intermediate prompt chunk".into()));
+            }
+            self.phase = Phase::Prompt { next: Some(end) };
+            return Ok(Advance::Working);
+        }
+        let Some(output) = output else {
+            return Err(Error::Backend("missing output for final prompt chunk".into()));
+        };
+        backend.finish_slot_prompt(slot, &self.prompt)?;
+        let first = if let Some(forced) = self.pending_forced.take() {
+            // `forced_next()` already accepted `forced` into `self.constraint`.
+            self.sampler.accept(forced);
+            forced
+        } else {
+            match output {
+                BatchOutput::Token(token) => {
+                    if let Some(constraint) = &mut self.constraint {
+                        constraint.accept_token(token)?;
+                    }
+                    if !self.token_only() {
+                        self.sampler.accept(token);
+                    }
+                    token
+                }
+                BatchOutput::Logits(logits) => self.draw_from_logits(&logits)?,
+            }
+        };
         self.ttft_ns = self.start.elapsed().as_nanos() as u64;
         self.decode_start = Some(Instant::now());
         self.phase = Phase::Generate;

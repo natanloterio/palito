@@ -113,6 +113,14 @@ pub trait SlotBackend: Backend {
         }
         Err(Error::Invalid("this backend cannot batch intermediate prompt chunks".into()))
     }
+    /// Evaluates prompt chunks (intermediate or final) across slots in one pass,
+    /// sampling or returning host logits for final chunks (`sample == Some(..)`).
+    fn prefill_chunks_sampled(
+        &mut self,
+        _chunks: &[SampledPromptChunk<'_>],
+    ) -> Result<Vec<Option<BatchOutput>>> {
+        Err(Error::Invalid("this backend cannot batch sampled prompt chunks".into()))
+    }
 }
 
 /// One slot's last prompt tokens in a batched prompt step, evaluated at `position`.
@@ -130,6 +138,16 @@ pub struct PromptChunk<'a> {
     pub position: u32,
     pub tokens: &'a [i32],
     pub sample: bool,
+}
+
+/// One slot's prompt chunk in `SlotBackend::prefill_chunks_sampled`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SampledPromptChunk<'a> {
+    pub slot: usize,
+    pub position: u32,
+    pub tokens: &'a [i32],
+    /// `Some(sample)` for the final chunk of a prompt; `None` for intermediate chunks.
+    pub sample: Option<RowSample<'a>>,
 }
 
 /// One slot's next token in a batched decode step: `token` evaluated at `position`.

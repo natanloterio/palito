@@ -431,4 +431,11 @@ impl SlotBackend for CudaBackend {
     ) -> Result<Vec<Option<i32>>> {
         self.prefill_slot_chunks(chunks)
     }
+
+    fn prefill_chunks_sampled(
+        &mut self,
+        chunks: &[crate::slots::SampledPromptChunk<'_>],
+    ) -> Result<Vec<Option<crate::slots::BatchOutput>>> {
+        self.prefill_slot_chunks_sampled(chunks)
+    }
 }

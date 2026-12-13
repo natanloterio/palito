@@ -2,7 +2,7 @@
 
 use super::{
     Advance, BatchOutput, BatchRow, PromptChunk, PromptRow, RowSample, SampledBatchRow,
-    SlotBackend, SlotCandidate, pick_slot,
+    SampledPromptChunk, SlotBackend, SlotCandidate, pick_slot,
 };
 use crate::{Error, Result};
 
@@ -56,6 +56,11 @@ pub trait SlotTask {
     fn wants_prompt_batch(&self) -> bool {
         false
     }
+    /// Whether this prompt task is plain greedy and unconstrained (eligible for the
+    /// all-greedy `prefill_chunks` / `prefill_batch` fast path).
+    fn prompt_batch_is_greedy(&self) -> bool {
+        self.wants_prompt_batch()
+    }
     /// On its selected slot: prepares the prompt (prefix cache) and returns the
     /// length of its last chunk, when that is what remains.
     fn open_prompt(&mut self, _backend: &mut dyn SlotBackend) -> Result<Option<usize>> {
@@ -99,6 +104,40 @@ pub trait SlotTask {
         let token = token.ok_or_else(|| Error::Backend("missing batched prompt token".into()))?;
         backend.select_slot(slot)?;
         self.accept_prompt_batched(backend, token)
+    }
+    /// Prepares one prompt chunk for `SlotBackend::prefill_chunks_sampled`.
+    fn prepare_sampled_prompt_chunk(
+        &mut self,
+        slot: usize,
+        allow_intermediate: bool,
+        _vocab_tokens: usize,
+    ) -> Result<SampledPromptChunk<'_>> {
+        let Some((position, tokens, last)) = self.prompt_chunk(allow_intermediate) else {
+            return Err(Error::Backend("task cannot take sampled batched prompts".into()));
+        };
+        Ok(SampledPromptChunk {
+            slot,
+            position,
+            tokens,
+            sample: last.then_some(RowSample::Greedy),
+        })
+    }
+    /// Accepts the result of `SlotBackend::prefill_chunks_sampled` for `slot`.
+    fn accept_sampled_prompt_chunk(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        slot: usize,
+        allow_intermediate: bool,
+        output: Option<BatchOutput>,
+    ) -> Result<Advance> {
+        let token = match output {
+            None => None,
+            Some(BatchOutput::Token(tok)) => Some(tok),
+            Some(BatchOutput::Logits(_)) => {
+                return Err(Error::Backend("task cannot take sampled batched prompt logits".into()));
+            }
+        };
+        self.accept_prompt_chunk(backend, slot, allow_intermediate, token)
     }
     /// Remaining embedding inputs when this task is an embedding request.
     fn embed_inputs(&self) -> Option<&[Vec<i32>]> {
@@ -429,19 +468,26 @@ impl<T: SlotTask> Scheduler<T> {
         Some(done)
     }
 
-    /// Evaluates prompt chunks of waiting greedy tasks in batched passes of up to
+    /// Evaluates prompt chunks of waiting tasks in batched passes of up to
     /// `prompt_batch_capacity` tokens (intermediate chunks included when supported).
+    /// All-greedy unconstrained groups take the existing `prefill_chunks` / `prefill_batch`
+    /// fast path; mixed or non-greedy/constrained groups use `prefill_chunks_sampled`.
     /// Returns which slots had their turn, or None when the device is lost.
     fn prompt_batch_turn(&mut self, backend: &mut dyn SlotBackend) -> Option<Vec<bool>> {
         let mut done = vec![false; self.tasks.len()];
         let capacity = backend.prompt_batch_capacity();
         let allow_intermediate = backend.supports_prompt_chunks();
+        let supports_sampled = backend.supports_sampled_batch();
+        let eligible = |task: &T| {
+            !task.abandoned()
+                && if supports_sampled {
+                    task.wants_prompt_batch()
+                } else {
+                    task.prompt_batch_is_greedy()
+                }
+        };
         let waiting: Vec<usize> = (0..self.tasks.len())
-            .filter(|&slot| {
-                self.tasks[slot]
-                    .as_ref()
-                    .is_some_and(|task| !task.abandoned() && task.wants_prompt_batch())
-            })
+            .filter(|&slot| self.tasks[slot].as_ref().is_some_and(eligible))
             .collect();
         if capacity == 0 || waiting.is_empty() || (!allow_intermediate && waiting.len() < 2) {
             return Some(done);
@@ -484,72 +530,175 @@ impl<T: SlotTask> Scheduler<T> {
         if !current.is_empty() {
             groups.push(current);
         }
+        let vocab_tokens = backend.info().vocab_tokens as usize;
         let total_groups = groups.len();
         for (g_idx, group) in groups.into_iter().enumerate() {
             if !allow_intermediate && group.len() < 2 {
                 continue;
             }
-            let result: Result<Vec<Option<i32>>> = if allow_intermediate {
-                let chunks: Vec<PromptChunk> = group
-                    .iter()
-                    .map(|&slot| {
-                        let task = self.tasks[slot].as_ref().expect("ready slot has a task");
-                        let (position, tokens, sample) =
-                            task.prompt_chunk(true).expect("ready task has a chunk");
-                        PromptChunk { slot, position, tokens, sample }
-                    })
-                    .collect();
-                backend.prefill_chunks(&chunks)
-            } else {
-                let rows: Vec<PromptRow> = group
-                    .iter()
-                    .map(|&slot| {
-                        let task = self.tasks[slot].as_ref().expect("ready slot has a task");
-                        let (position, tokens) =
-                            task.prompt_rest().expect("ready task has a chunk");
-                        PromptRow { slot, position, tokens }
-                    })
-                    .collect();
-                backend
-                    .prefill_batch(&rows)
-                    .map(|tokens| tokens.into_iter().map(Some).collect())
-            };
-            for &slot in &group {
-                done[slot] = true;
-            }
-            let next = match result {
-                Ok(next) if next.len() == group.len() => next,
-                result => {
-                    let error = match result {
-                        Err(error) => error.to_string(),
-                        Ok(_) => "batched prompt returned the wrong number of tokens".into(),
-                    };
-                    for &slot in &group {
-                        if !self.drop_task(backend, slot, &error) {
+            let all_greedy = group.iter().all(|&slot| {
+                self.tasks[slot]
+                    .as_ref()
+                    .is_some_and(SlotTask::prompt_batch_is_greedy)
+            });
+            if all_greedy {
+                let result: Result<Vec<Option<i32>>> = if allow_intermediate {
+                    let chunks: Vec<PromptChunk> = group
+                        .iter()
+                        .map(|&slot| {
+                            let task = self.tasks[slot].as_ref().expect("ready slot has a task");
+                            let (position, tokens, sample) =
+                                task.prompt_chunk(true).expect("ready task has a chunk");
+                            PromptChunk { slot, position, tokens, sample }
+                        })
+                        .collect();
+                    backend.prefill_chunks(&chunks)
+                } else {
+                    let rows: Vec<PromptRow> = group
+                        .iter()
+                        .map(|&slot| {
+                            let task = self.tasks[slot].as_ref().expect("ready slot has a task");
+                            let (position, tokens) =
+                                task.prompt_rest().expect("ready task has a chunk");
+                            PromptRow { slot, position, tokens }
+                        })
+                        .collect();
+                    backend
+                        .prefill_batch(&rows)
+                        .map(|tokens| tokens.into_iter().map(Some).collect())
+                };
+                for &slot in &group {
+                    done[slot] = true;
+                }
+                let next = match result {
+                    Ok(next) if next.len() == group.len() => next,
+                    result => {
+                        let error = match result {
+                            Err(error) => error.to_string(),
+                            Ok(_) => "batched prompt returned the wrong number of tokens".into(),
+                        };
+                        for &slot in &group {
+                            if !self.drop_task(backend, slot, &error) {
+                                return None;
+                            }
+                        }
+                        if backend.device_alive().is_err() {
                             return None;
                         }
+                        continue;
                     }
-                    if backend.device_alive().is_err() {
+                };
+                for (&slot, token) in group.iter().zip(next) {
+                    let mut task = self.tasks[slot].take().expect("ready slot has a task");
+                    let accepted =
+                        task.accept_prompt_chunk(backend, slot, allow_intermediate, token);
+                    match accepted {
+                        Ok(Advance::Working) => self.tasks[slot] = Some(task),
+                        Ok(Advance::Finished) => {
+                            self.touch(slot);
+                            task.complete();
+                        }
+                        Err(error) => {
+                            self.tasks[slot] = Some(task);
+                            if !self.drop_task(backend, slot, &error.to_string()) {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut batch_tasks: Vec<(usize, T)> = group
+                    .iter()
+                    .map(|&slot| (slot, self.tasks[slot].take().expect("ready slot has a task")))
+                    .collect();
+                let mut ok_slots: Vec<usize> = Vec::with_capacity(batch_tasks.len());
+                let mut failed_prep: Vec<(usize, String)> = Vec::new();
+                let result = {
+                    let mut chunks: Vec<SampledPromptChunk<'_>> =
+                        Vec::with_capacity(batch_tasks.len());
+                    for (slot, task) in &mut batch_tasks {
+                        match task.prepare_sampled_prompt_chunk(
+                            *slot,
+                            allow_intermediate,
+                            vocab_tokens,
+                        ) {
+                            Ok(chunk) => {
+                                ok_slots.push(*slot);
+                                chunks.push(chunk);
+                            }
+                            Err(error) => failed_prep.push((*slot, error.to_string())),
+                        }
+                    }
+                    if chunks.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        backend.prefill_chunks_sampled(&chunks)
+                    }
+                };
+                for (slot, task) in batch_tasks {
+                    self.tasks[slot] = Some(task);
+                }
+                for (slot, error) in &failed_prep {
+                    done[*slot] = true;
+                    if !self.drop_task(backend, *slot, error) {
                         return None;
                     }
-                    continue;
                 }
-            };
-            for (&slot, token) in group.iter().zip(next) {
-                let mut task = self.tasks[slot].take().expect("ready slot has a task");
-                let accepted = task.accept_prompt_chunk(backend, slot, allow_intermediate, token);
-                match accepted {
-                    Ok(Advance::Working) => self.tasks[slot] = Some(task),
-                    Ok(Advance::Finished) => {
-                        self.touch(slot);
-                        task.complete();
-                    }
-                    Err(error) => {
-                        self.tasks[slot] = Some(task);
-                        if !self.drop_task(backend, slot, &error.to_string()) {
-                            return None;
+                for &slot in &ok_slots {
+                    done[slot] = true;
+                }
+                if !ok_slots.is_empty() {
+                    let next = match result {
+                        Ok(next) if next.len() == ok_slots.len() => next,
+                        result => {
+                            let error = match result {
+                                Err(error) => error.to_string(),
+                                Ok(_) => {
+                                    "sampled batched prompt returned the wrong number of outputs"
+                                        .into()
+                                }
+                            };
+                            for &slot in &ok_slots {
+                                if !self.drop_task(backend, slot, &error) {
+                                    return None;
+                                }
+                            }
+                            if backend.device_alive().is_err() {
+                                return None;
+                            }
+                            continue;
+                        }
+                    };
+                    for (slot, output) in ok_slots.into_iter().zip(next) {
+                        let mut task = self.tasks[slot].take().expect("ready slot has a task");
+                        let accepted = match &output {
+                            Some(BatchOutput::Logits(logits)) if logits.len() != vocab_tokens => {
+                                Err(Error::Backend("logits do not cover the vocabulary".into()))
+                            }
+                            _ => task.accept_sampled_prompt_chunk(
+                                backend,
+                                slot,
+                                allow_intermediate,
+                                output,
+                            ),
+                        };
+                        match accepted {
+                            Ok(Advance::Working) => self.tasks[slot] = Some(task),
+                            Ok(Advance::Finished) => {
+                                self.touch(slot);
+                                task.complete();
+                            }
+                            Err(error) => {
+                                self.tasks[slot] = Some(task);
+                                if !self.drop_task(backend, slot, &error.to_string()) {
+                                    return None;
+                                }
+                            }
                         }
                     }
+                }
+                if !failed_prep.is_empty() && backend.device_alive().is_err() {
+                    return None;
                 }
             }
             // When multiple multi-slot prompt groups remain, yield after one capacity-sized
@@ -558,19 +707,12 @@ impl<T: SlotTask> Scheduler<T> {
             if allow_intermediate && g_idx == 0 && total_groups > 1 {
                 let remaining_waiting = (0..self.tasks.len())
                     .filter(|&s| {
-                        !done[s]
-                            && self.tasks[s]
-                                .as_ref()
-                                .is_some_and(|t| !t.abandoned() && t.wants_prompt_batch())
+                        !done[s] && self.tasks[s].as_ref().is_some_and(eligible)
                     })
                     .count();
                 if remaining_waiting >= 2 {
                     for s in 0..self.tasks.len() {
-                        if !done[s]
-                            && self.tasks[s]
-                                .as_ref()
-                                .is_some_and(|t| !t.abandoned() && t.wants_prompt_batch())
-                        {
+                        if !done[s] && self.tasks[s].as_ref().is_some_and(eligible) {
                             done[s] = true;
                         }
                     }

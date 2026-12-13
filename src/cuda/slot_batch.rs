@@ -2458,7 +2458,7 @@ impl CudaBackend {
                 .is_ok_and(|v| !v.is_empty() && v != "0")
     }
 
-    fn ensure_slot_sample_runtime(&mut self) -> Result<()> {
+    pub(super) fn ensure_slot_sample_runtime(&mut self) -> Result<()> {
         self.ensure_slot_batch_init()?;
         let mask_words = (self.weights.spec.info.vocab_tokens as usize).div_ceil(32);
         if self
@@ -2610,6 +2610,30 @@ impl CudaBackend {
             self.slot_batch_lm_head(n)?;
         }
 
+        let samples: Vec<RowSample<'_>> = rows.iter().map(|row| row.sample).collect();
+        let outputs = self.sample_batch_logits(&samples)?;
+
+        for row in rows {
+            let state = self.slot_state_mut(row.slot)?;
+            state.finish(1);
+            state.valid = false;
+        }
+
+        Ok(outputs)
+    }
+
+    /// Samples or copies host logits from `self.work.batch_logits` (`[n, vocab_tokens]`)
+    /// for `samples` (`1 <= n <= MAX_ROWS`), checking `self.work.status` and per-row
+    /// `sample_status` without poisoning `self.work.status` on mask/sample errors.
+    pub(super) fn sample_batch_logits(
+        &mut self,
+        samples: &[RowSample<'_>],
+    ) -> Result<Vec<BatchOutput>> {
+        let n = samples.len();
+        let vocabulary = self.weights.spec.info.vocab_tokens;
+        let vocab_usize = vocabulary as usize;
+        let mask_words = vocab_usize.div_ceil(32);
+
         // Pack per-row params and contiguous grammar masks, upload in one pass, and launch kernel.
         let mut params_host = Vec::with_capacity(n * 8);
         let mut masks_host = Vec::new();
@@ -2623,8 +2647,8 @@ impl CudaBackend {
             min_p: 0.0,
             uniform: 0.0,
         };
-        for (r, row) in rows.iter().enumerate() {
-            match row.sample {
+        for (r, &sample) in samples.iter().enumerate() {
+            match sample {
                 RowSample::Greedy => {
                     any_device_sample = true;
                     params_host.extend_from_slice(&pack_sample_row_params(greedy_params, -1, 0));
@@ -2728,8 +2752,8 @@ impl CudaBackend {
         }
 
         // Check per-row sample_status without touching self.work.status so the device stays clean.
-        for (r, row) in rows.iter().enumerate() {
-            if matches!(row.sample, RowSample::HostLogits) {
+        for (r, &sample) in samples.iter().enumerate() {
+            if matches!(sample, RowSample::HostLogits) {
                 continue;
             }
             match sample_status[r] {
@@ -2743,15 +2767,9 @@ impl CudaBackend {
             }
         }
 
-        for row in rows {
-            let state = self.slot_state_mut(row.slot)?;
-            state.finish(1);
-            state.valid = false;
-        }
-
         let mut outputs = Vec::with_capacity(n);
-        for (r, row) in rows.iter().enumerate() {
-            match row.sample {
+        for (r, &sample) in samples.iter().enumerate() {
+            match sample {
                 RowSample::HostLogits => {
                     outputs.push(BatchOutput::Logits(
                         host_logits[r].take().expect("host logits copied"),
@@ -3671,7 +3689,7 @@ impl CudaBackend {
 
     /// Output norm + batched LM head (`q6k_{soa,aos}_slot_multi{8,16}` / `q8_0_slot_head` / `matvec_q6k_mma16`)
     /// writing full `[n, vocab_tokens]` logits into `self.work.batch_logits`.
-    fn slot_batch_lm_head(&mut self, n: usize) -> Result<()> {
+    pub(super) fn slot_batch_lm_head(&mut self, n: usize) -> Result<()> {
         let n_i32 = n as i32;
         let width_i32 = self.weights.spec.width as i32;
 

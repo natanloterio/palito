@@ -713,7 +713,11 @@ enum RecordedSampleKind {
 
 struct SampledDevice {
     inner: FakeBackend,
+    supports_sampled: bool,
+    supports_chunks: bool,
     sampled_batches: Vec<Vec<(usize, i32, u32, RecordedSampleKind)>>,
+    greedy_prompt_chunks: Vec<Vec<(usize, u32, usize, bool)>>,
+    sampled_prompt_chunks: Vec<Vec<(usize, u32, usize, Option<RecordedSampleKind>)>>,
 }
 
 impl SampledDevice {
@@ -722,8 +726,19 @@ impl SampledDevice {
         inner.device.batch_capacity = batch_capacity;
         Self {
             inner,
+            supports_sampled: true,
+            supports_chunks: false,
             sampled_batches: Vec::new(),
+            greedy_prompt_chunks: Vec::new(),
+            sampled_prompt_chunks: Vec::new(),
         }
+    }
+
+    fn with_prompt_chunks(slots: usize, batch_capacity: usize, prompt_capacity: usize) -> Self {
+        let mut dev = Self::new(slots, batch_capacity);
+        dev.inner.device.prompt_capacity = prompt_capacity;
+        dev.supports_chunks = true;
+        dev
     }
 }
 
@@ -777,7 +792,7 @@ impl SlotBackend for SampledDevice {
         self.inner.decode_batch(rows)
     }
     fn supports_sampled_batch(&self) -> bool {
-        true
+        self.supports_sampled
     }
     fn decode_batch_sampled(&mut self, rows: &[SampledBatchRow<'_>]) -> Result<Vec<BatchOutput>> {
         let mut recorded = Vec::with_capacity(rows.len());
@@ -804,6 +819,55 @@ impl SlotBackend for SampledDevice {
             }
         }
         self.sampled_batches.push(recorded);
+        Ok(outputs)
+    }
+    fn prompt_batch_capacity(&self) -> usize {
+        self.inner.prompt_batch_capacity()
+    }
+    fn supports_prompt_chunks(&self) -> bool {
+        self.supports_chunks
+    }
+    fn prefill_chunks(&mut self, chunks: &[PromptChunk]) -> Result<Vec<Option<i32>>> {
+        self.greedy_prompt_chunks.push(
+            chunks
+                .iter()
+                .map(|c| (c.slot, c.position, c.tokens.len(), c.sample))
+                .collect(),
+        );
+        Ok(chunks
+            .iter()
+            .map(|c| c.sample.then_some(*c.tokens.last().unwrap() + 1))
+            .collect())
+    }
+    fn prefill_chunks_sampled(
+        &mut self,
+        chunks: &[super::super::SampledPromptChunk<'_>],
+    ) -> Result<Vec<Option<BatchOutput>>> {
+        let mut recorded = Vec::with_capacity(chunks.len());
+        let mut outputs = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let kind = chunk.sample.map(|s| match s {
+                RowSample::Greedy => RecordedSampleKind::Greedy,
+                RowSample::Device { mask: None, .. } => RecordedSampleKind::DeviceNoMask,
+                RowSample::Device { mask: Some(m), .. } => {
+                    RecordedSampleKind::DeviceWithMask(m.to_vec())
+                }
+                RowSample::HostLogits => RecordedSampleKind::HostLogits,
+            });
+            recorded.push((chunk.slot, chunk.position, chunk.tokens.len(), kind));
+            match chunk.sample {
+                None => outputs.push(None),
+                Some(RowSample::HostLogits) => {
+                    let mut logits = vec![0.0f32; self.inner.info.vocab_tokens as usize];
+                    logits[11] = 10.0;
+                    outputs.push(Some(BatchOutput::Logits(logits)));
+                }
+                Some(RowSample::Greedy | RowSample::Device { .. }) => {
+                    outputs.push(Some(BatchOutput::Token(*chunk.tokens.last().unwrap() + 1)));
+                }
+            }
+        }
+        self.sampled_prompt_chunks.push(recorded);
         Ok(outputs)
     }
 }
@@ -850,6 +914,61 @@ impl SlotTask for RunTask {
         };
         self.log.borrow_mut().push(Seen::Batched(self.name, tok));
         self.run.accept_sampled_batch(output)
+    }
+    fn wants_prompt_batch(&self) -> bool {
+        self.run.wants_prompt_batch()
+    }
+    fn prompt_batch_is_greedy(&self) -> bool {
+        self.run.prompt_batch_is_greedy()
+    }
+    fn open_prompt_slot(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        slot: usize,
+        allow_intermediate: bool,
+    ) -> Result<Option<usize>> {
+        self.run.open_prompt_slot(backend, slot, allow_intermediate)
+    }
+    fn prompt_chunk(&self, allow_intermediate: bool) -> Option<(u32, &[i32], bool)> {
+        self.run.prompt_chunk(allow_intermediate)
+    }
+    fn accept_prompt_chunk(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        slot: usize,
+        allow_intermediate: bool,
+        token: Option<i32>,
+    ) -> Result<Advance> {
+        if let Some(t) = token {
+            self.log.borrow_mut().push(Seen::Prompted(self.name, t));
+        }
+        self.run.accept_prompt_chunk(backend, slot, allow_intermediate, token)
+    }
+    fn prepare_sampled_prompt_chunk(
+        &mut self,
+        slot: usize,
+        allow_intermediate: bool,
+        vocab_tokens: usize,
+    ) -> Result<SampledPromptChunk<'_>> {
+        self.run
+            .prepare_sampled_prompt_chunk(slot, allow_intermediate, vocab_tokens)
+    }
+    fn accept_sampled_prompt_chunk(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        slot: usize,
+        allow_intermediate: bool,
+        output: Option<BatchOutput>,
+    ) -> Result<Advance> {
+        if let Some(ref out) = output {
+            let tok = match out {
+                BatchOutput::Token(t) => *t,
+                BatchOutput::Logits(_) => -1,
+            };
+            self.log.borrow_mut().push(Seen::Prompted(self.name, tok));
+        }
+        self.run
+            .accept_sampled_prompt_chunk(backend, slot, allow_intermediate, output)
     }
     fn complete(self) {
         self.log.borrow_mut().push(Seen::Completed(self.name));
@@ -1146,4 +1265,248 @@ fn all_greedy_batch_keeps_decode_batch_fast_path_even_when_sampled_supported() {
     assert_eq!(scheduler.round(&mut device), Round::Ran);
     assert_eq!(device.inner.device.batches.len(), 1);
     assert!(device.sampled_batches.is_empty());
+}
+
+fn make_run_task_with_prompt(
+    name: &'static str,
+    prompt: Vec<i32>,
+    sampling: crate::sampling::Sampling,
+    constraint: Option<Box<dyn crate::grammar::LogitConstraint>>,
+    budget: u32,
+    log: &Log,
+) -> (RunTask, Rc<RefCell<Vec<i32>>>, Rc<RefCell<bool>>) {
+    let tokens = Rc::new(RefCell::new(Vec::new()));
+    let gone = Rc::new(RefCell::new(false));
+    let run = super::super::SlotRun::new(
+        prompt,
+        budget,
+        crate::sampling::Sampler::new(sampling).unwrap(),
+        constraint,
+        Box::new(TestReplyOutput { tokens: tokens.clone() }),
+        std::sync::Arc::from([1]),
+    );
+    (
+        RunTask { name, run, gone: gone.clone(), log: log.clone() },
+        tokens,
+        gone,
+    )
+}
+
+#[test]
+fn prompt_batch_turn_batches_non_greedy_and_constrained_prompts() {
+    use crate::sampling::Sampling;
+
+    let log = Log::default();
+    let mut device = SampledDevice::with_prompt_chunks(4, 4, 32);
+    let mut scheduler = Scheduler::new(4);
+
+    // Slot 0: temperature=0.7 sampled (DeviceNoMask)
+    let (t0, tok0, _) = make_run_task_with_prompt(
+        "sampled",
+        vec![2, 3, 4],
+        Sampling { temperature: 0.7, top_p: 0.9, top_k: 20, seed: Some(1), ..Sampling::GREEDY },
+        None,
+        4,
+        &log,
+    );
+    // Slot 1: temperature=0.7 + JSON grammar mask (DeviceWithMask)
+    let accepted1 = Rc::new(RefCell::new(Vec::new()));
+    let (t1, tok1, _) = make_run_task_with_prompt(
+        "json_masked",
+        vec![5, 6, 7],
+        Sampling { temperature: 0.7, seed: Some(2), ..Sampling::GREEDY },
+        Some(Box::new(FakeGrammarConstraint {
+            mask: vec![0x00ff_00ff],
+            forced: std::collections::VecDeque::new(),
+            accepted: accepted1.clone(),
+        })),
+        4,
+        &log,
+    );
+    // Slot 2: constrained with forced_next() == Some(19) on prompt completion (Greedy, zero mask compute)
+    let accepted2 = Rc::new(RefCell::new(Vec::new()));
+    let (t2, tok2, _) = make_run_task_with_prompt(
+        "json_forced",
+        vec![8, 9, 10],
+        Sampling { temperature: 0.7, seed: Some(3), ..Sampling::GREEDY },
+        Some(Box::new(FakeGrammarConstraint {
+            mask: vec![0x0000_ffff],
+            forced: [Some(19), None].into(),
+            accepted: accepted2.clone(),
+        })),
+        4,
+        &log,
+    );
+    // Slot 3: repeat_penalty -> HostLogits
+    let (t3, tok3, _) = make_run_task_with_prompt(
+        "penalized",
+        vec![12, 13, 14],
+        Sampling { repeat_penalty: 1.1, repeat_last_n: 8, ..Sampling::GREEDY },
+        None,
+        4,
+        &log,
+    );
+
+    scheduler.admit(&device, t0);
+    scheduler.admit(&device, t1);
+    scheduler.admit(&device, t2);
+    scheduler.admit(&device, t3);
+
+    // Round 1: all 4 prompts must be evaluated in a SINGLE prefill_chunks_sampled call.
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert_eq!(
+        device.sampled_prompt_chunks.len(),
+        1,
+        "all 4 non-greedy/constrained prompts must share one prefill_chunks_sampled call"
+    );
+    assert!(device.greedy_prompt_chunks.is_empty());
+    assert!(
+        !log.borrow().iter().any(|s| matches!(s, Seen::Advanced(..))),
+        "no prompt should fall back to serial prompt_turn"
+    );
+    assert_eq!(
+        device.sampled_prompt_chunks[0],
+        vec![
+            (0, 0, 3, Some(RecordedSampleKind::DeviceNoMask)),
+            (1, 0, 3, Some(RecordedSampleKind::DeviceWithMask(vec![0x00ff_00ff]))),
+            (2, 0, 3, Some(RecordedSampleKind::Greedy)),
+            (3, 0, 3, Some(RecordedSampleKind::HostLogits)),
+        ]
+    );
+    assert_eq!(*tok0.borrow(), vec![5]);
+    assert_eq!(*tok1.borrow(), vec![8]);
+    assert_eq!(*accepted1.borrow(), vec![8]);
+    assert_eq!(*tok2.borrow(), vec![19]);
+    assert!(
+        accepted2.borrow().is_empty(),
+        "forced prompt completion token must not be double-accepted"
+    );
+    assert_eq!(*tok3.borrow(), vec![11]);
+
+    // Round 2: all 4 slots seamlessly transition to decode_batch_sampled.
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert_eq!(device.sampled_batches.len(), 1);
+    assert_eq!(device.sampled_batches[0].len(), 4);
+    assert_eq!(device.sampled_batches[0][2].1, 19);
+    assert_eq!(device.sampled_batches[0][2].2, 3);
+}
+
+#[test]
+fn prompt_batch_turn_keeps_greedy_fast_path_for_all_greedy_prompts() {
+    use crate::sampling::Sampling;
+
+    let log = Log::default();
+    let mut device = SampledDevice::with_prompt_chunks(2, 4, 32);
+    let mut scheduler = Scheduler::new(2);
+
+    let (t0, tok0, _) =
+        make_run_task_with_prompt("g0", vec![2, 3, 4], Sampling::GREEDY, None, 3, &log);
+    let (t1, tok1, _) =
+        make_run_task_with_prompt("g1", vec![5, 6, 7], Sampling::GREEDY, None, 3, &log);
+    scheduler.admit(&device, t0);
+    scheduler.admit(&device, t1);
+
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert_eq!(device.greedy_prompt_chunks.len(), 1);
+    assert!(device.sampled_prompt_chunks.is_empty());
+    assert_eq!(*tok0.borrow(), vec![5]);
+    assert_eq!(*tok1.borrow(), vec![8]);
+}
+
+#[test]
+fn prompt_batch_turn_skips_sampling_on_intermediate_non_greedy_chunks() {
+    use crate::sampling::Sampling;
+
+    let log = Log::default();
+    // batch_tokens is 8 on FakeBackend, so a 12-token prompt splits into 8 (intermediate) + 4 (final).
+    let mut device = SampledDevice::with_prompt_chunks(2, 4, 32);
+    let mut scheduler = Scheduler::new(2);
+
+    let accepted = Rc::new(RefCell::new(Vec::new()));
+    let (t0, tok0, _) = make_run_task_with_prompt(
+        "long_sampled",
+        vec![2; 12],
+        Sampling { temperature: 0.7, seed: Some(1), ..Sampling::GREEDY },
+        None,
+        3,
+        &log,
+    );
+    let (t1, tok1, _) = make_run_task_with_prompt(
+        "long_forced",
+        vec![3; 12],
+        Sampling { temperature: 0.7, seed: Some(2), ..Sampling::GREEDY },
+        Some(Box::new(FakeGrammarConstraint {
+            mask: vec![0x00ff_00ff],
+            forced: [Some(21)].into(),
+            accepted: accepted.clone(),
+        })),
+        3,
+        &log,
+    );
+    scheduler.admit(&device, t0);
+    scheduler.admit(&device, t1);
+
+    // Round 1: both chunks are intermediate (len 8, sample = None); forced_next() NOT consumed yet!
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert_eq!(device.sampled_prompt_chunks.len(), 1);
+    assert_eq!(
+        device.sampled_prompt_chunks[0],
+        vec![(0, 0, 8, None), (1, 0, 8, None)]
+    );
+    assert!(tok0.borrow().is_empty());
+    assert!(tok1.borrow().is_empty());
+
+    // Round 2: both chunks are final (pos 8, len 4); slot 0 samples, slot 1 emits forced token 21.
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert_eq!(device.sampled_prompt_chunks.len(), 2);
+    assert_eq!(
+        device.sampled_prompt_chunks[1],
+        vec![
+            (0, 8, 4, Some(RecordedSampleKind::DeviceNoMask)),
+            (1, 8, 4, Some(RecordedSampleKind::Greedy)),
+        ]
+    );
+    assert_eq!(*tok0.borrow(), vec![3]);
+    assert_eq!(*tok1.borrow(), vec![21]);
+}
+
+#[test]
+fn prompt_batch_turn_falls_back_when_sampled_batch_disabled() {
+    use crate::sampling::Sampling;
+
+    let log = Log::default();
+    let mut device = SampledDevice::with_prompt_chunks(2, 4, 32);
+    device.supports_sampled = false;
+    let mut scheduler = Scheduler::new(2);
+
+    let (t0, _, _) = make_run_task_with_prompt(
+        "greedy",
+        vec![2, 3, 4],
+        Sampling::GREEDY,
+        None,
+        3,
+        &log,
+    );
+    let (t1, _, _) = make_run_task_with_prompt(
+        "sampled",
+        vec![5, 6, 7],
+        Sampling { temperature: 0.7, seed: Some(1), ..Sampling::GREEDY },
+        None,
+        3,
+        &log,
+    );
+    scheduler.admit(&device, t0);
+    scheduler.admit(&device, t1);
+
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert_eq!(device.greedy_prompt_chunks.len(), 1);
+    assert_eq!(device.greedy_prompt_chunks[0], vec![(0, 0, 3, true)]);
+    assert!(device.sampled_prompt_chunks.is_empty());
+    assert_eq!(
+        log.borrow()
+            .iter()
+            .filter(|s| matches!(s, Seen::Advanced("sampled", _)))
+            .count(),
+        1
+    );
 }

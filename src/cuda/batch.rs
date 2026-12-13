@@ -262,21 +262,49 @@ macro_rules! project_residual {
                 &tensor.bytes,&tensor.kind,$input,$output,&tensor.width,&tensor.rows,
                 &tokens,groups,&used,&grouped,&major,&mut $backend.work.status);
         } else if let (true, Some(mix)) = (grouped != 0, $backend.work.group_mix) {
-            // int8-fast mixed expert tiles: one MMQ per descriptor region.
+            // int8-fast mixed expert tiles: one high-occupancy v2 MMQ per descriptor region.
             let work = $backend.work.residual_mma3.as_ref()
                 .ok_or_else(||failure("residual MMA3 workspace missing"))?;
             let row_tiles = (tensor.rows as u32).div_ceil(128);
-            for (kernel, (slots, offset)) in
-                ["mmq_c1_pipe128", "mmq_c1_pipe64", "mmq_c1_pipe32"].into_iter().zip(mix)
-            {
-                if slots == 0 {
-                    continue;
+            if tensor.kind == 12 {
+                for (kernel, (slots, offset)) in
+                    ["moe_q4_v2_128", "moe_q4_v2_64", "moe_q4_v2_32"].into_iter().zip(mix)
+                {
+                    if slots == 0 {
+                        continue;
+                    }
+                    let region = groups.slice(offset..);
+                    launch!($backend,kernel,(row_tiles, slots, 1);256,
+                        &tensor.bytes,&work.values,&work.scales,&work.sums,
+                        $output,&tensor.width,&tensor.rows,&tokens,&region,&used,&grouped,&major,
+                        &mut $backend.work.status);
                 }
-                let region = groups.slice(offset..);
-                launch_shared!($backend,kernel,(row_tiles, slots, 1);256,
-                    &tensor.bytes,&tensor.kind,&work.values,&work.scales,&work.sums,
-                    $output,&tensor.width,&tensor.rows,&tokens,&region,&used,&grouped,&major,
-                    &mut $backend.work.status);
+            } else if tensor.kind == 14 {
+                for (kernel, (slots, offset)) in
+                    ["moe_q6_v2_128", "moe_q6_v2_64", "moe_q6_v2_32"].into_iter().zip(mix)
+                {
+                    if slots == 0 {
+                        continue;
+                    }
+                    let region = groups.slice(offset..);
+                    launch!($backend,kernel,(row_tiles, slots, 1);256,
+                        &tensor.bytes,&work.values,&work.scales,
+                        $output,&tensor.width,&tensor.rows,&tokens,&region,&used,&grouped,&major,
+                        &mut $backend.work.status);
+                }
+            } else {
+                for (kernel, (slots, offset)) in
+                    ["mmq_c1_pipe128", "mmq_c1_pipe64", "mmq_c1_pipe32"].into_iter().zip(mix)
+                {
+                    if slots == 0 {
+                        continue;
+                    }
+                    let region = groups.slice(offset..);
+                    launch_shared!($backend,kernel,(row_tiles, slots, 1);256,
+                        &tensor.bytes,&tensor.kind,&work.values,&work.scales,&work.sums,
+                        $output,&tensor.width,&tensor.rows,&tokens,&region,&used,&grouped,&major,
+                        &mut $backend.work.status);
+                }
             }
         } else if $backend.matmul.integer_mma() {
             let work = $backend.work.residual_mma3.as_ref()
@@ -303,6 +331,59 @@ macro_rules! project_residual {
                     &mut $backend.work.status);
                 launch!($backend,"residual_splitk_reduce",((count as u32).div_ceil(256), 1, 1);256,
                     &*partials,$output,&count_i32,&splits_i32,&mut $backend.work.status);
+            } else if $backend.matmul.tensor_prefill()
+                && work.format == ResidualFormat::Single
+                && matches!(tensor.kind, 12 | 14)
+            {
+                let row_tiles = (tensor.rows as u32).div_ceil(128);
+                let tiles = |bn: u32| (tokens as u32).div_ceil(bn);
+                let (v2_kernel, cols, use_wave) = if grouped != 0 {
+                    (if tensor.kind == 12 { "moe_q4_v2_32" } else { "moe_q6_v2_32" }, $slots, false)
+                } else if tokens >= 128 && row_tiles * tiles(128) >= 128 {
+                    (if tensor.kind == 12 { "moe_q4_v2_128" } else { "moe_q6_v2_128" }, tiles(128), true)
+                } else if tokens >= 48 {
+                    (if tensor.kind == 12 { "moe_q4_v2_64" } else { "moe_q6_v2_64" }, tiles(64), false)
+                } else {
+                    (if tensor.kind == 12 { "moe_q4_v2_32" } else { "moe_q6_v2_32" }, tiles(32), false)
+                };
+                let scratch_floats = scratch.as_ref().map_or(0, |buf| buf.len());
+                let v2_splits = if grouped != 0 {
+                    1
+                } else if use_wave {
+                    wave_splits(tensor.width, tensor.rows, tokens, row_tiles * cols, scratch_floats)
+                } else {
+                    fast_splits(tensor.width, tensor.rows, tokens, row_tiles * cols, scratch_floats)
+                };
+                if v2_splits > 1 {
+                    let partials = scratch.as_deref_mut()
+                        .ok_or_else(||failure("MMQ split-k scratch missing"))?;
+                    let splits_i32 = v2_splits as i32;
+                    let count = (tokens as usize) * (tensor.rows as usize);
+                    let count_i32 = count as i32;
+                    if tensor.kind == 12 {
+                        launch!($backend,v2_kernel,(row_tiles, cols, v2_splits);256,
+                            &tensor.bytes,&work.values,&work.scales,&work.sums,
+                            &mut *partials,&tensor.width,&tensor.rows,&tokens,groups,&used,&grouped,
+                            &major,&mut $backend.work.status);
+                    } else {
+                        launch!($backend,v2_kernel,(row_tiles, cols, v2_splits);256,
+                            &tensor.bytes,&work.values,&work.scales,
+                            &mut *partials,&tensor.width,&tensor.rows,&tokens,groups,&used,&grouped,
+                            &major,&mut $backend.work.status);
+                    }
+                    launch!($backend,"mmq_splitk_reduce",((count as u32).div_ceil(256), 1, 1);256,
+                        &*partials,$output,&count_i32,&splits_i32,&mut $backend.work.status);
+                } else if tensor.kind == 12 {
+                    launch!($backend,v2_kernel,(row_tiles, cols, 1);256,
+                        &tensor.bytes,&work.values,&work.scales,&work.sums,
+                        $output,&tensor.width,&tensor.rows,&tokens,groups,&used,&grouped,&major,
+                        &mut $backend.work.status);
+                } else {
+                    launch!($backend,v2_kernel,(row_tiles, cols, 1);256,
+                        &tensor.bytes,&work.values,&work.scales,
+                        $output,&tensor.width,&tensor.rows,&tokens,groups,&used,&grouped,&major,
+                        &mut $backend.work.status);
+                }
             } else {
                 let (kernel, grid, threads) = if $backend.matmul.tensor_prefill() {
                     let format = $backend
@@ -655,12 +736,18 @@ impl CudaBackend {
                 } else {
                     (grouped_projection, group_row_tile, matmul.group_tile(), 256)
                 };
-            // int8-fast: mixed 128/64/32 expert tiles (group_experts_mixed).
-            let group_mix = (!plt1_active
-                && integer_groups
-                && matmul == CudaMatmul::Int8Fast
-                && mixed_expert_tiles(s, n))
-            .then(|| super::mixed_group_regions(assignments, s.experts, MIX_SMALL, MIX_LARGE).0);
+            // int8-fast: mixed 128/64/32 (avg >= 60) or 64/32 (avg 24..59) expert tiles.
+            let group_mix = if !plt1_active && integer_groups && matmul == CudaMatmul::Int8Fast {
+                if mixed_expert_tiles(s, n) {
+                    Some(super::mixed_group_regions(assignments, s.experts, MIX_SMALL, MIX_LARGE).0)
+                } else if mixed_expert_tiles64(s, n) {
+                    Some(mixed_group_regions64(assignments, s.experts, MIX_SMALL).0)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let group_slots = if s.experts > 0 {
                 assignments.min(assignments.div_ceil(group_tile) + s.experts - 1) as u32
             } else {
@@ -2206,12 +2293,18 @@ impl CudaBackend {
                         launch!(self, "group_parallel_emit32", (experts as u32 + 1, 1, 1);32,
                             &self.work.ids, &*counts, &mut *groups, &assignments, &experts, &slots);
                     } else if let Some(mix) = group_mix {
-                        // GROUP_FAST_EXPERTS in gemm.cu bounds the parallel groupings.
+                        // GROUP_FAST_EXPERTS in gemm.cu / MOE_GROUP_MAX_EXPERTS in moe_prefill.cu.
                         let (small, large) = (MIX_SMALL as i32, MIX_LARGE as i32);
                         let (s128, s64, s32) = (mix[0].0 as i32, mix[1].0 as i32, mix[2].0 as i32);
-                        launch!(self, "group_experts_mixed", (1, 1, 1); 1024,
-                            &self.work.ids, &mut *groups, &experts, &used, &n,
-                            &s128, &s64, &s32, &small, &large);
+                        if s128 > 0 {
+                            launch!(self, "group_experts_mixed", (1, 1, 1); 1024,
+                                &self.work.ids, &mut *groups, &experts, &used, &n,
+                                &s128, &s64, &s32, &small, &large);
+                        } else {
+                            launch!(self, "group_experts_mixed64", (1, 1, 1); 1024,
+                                &self.work.ids, &mut *groups, &experts, &used, &n,
+                                &s64, &s32, &small);
+                        }
                     } else {
                         let (name, threads) = match group_tile {
                             32 if experts <= 256 => ("group_experts_fast32", 1024),
@@ -2364,6 +2457,132 @@ impl CudaBackend {
                     )?;
                 }
             } else {
+                let fused_moe_gate_up = integer_groups
+                    && matmul == CudaMatmul::Int8Fast
+                    && gate.kind == l.up.kind
+                    && matches!(gate.kind, 12 | 14)
+                    && gate.rows == l.up.rows
+                    && gate.width == l.up.width
+                    && self
+                        .work
+                        .residual_mma3
+                        .as_ref()
+                        .is_some_and(|w| w.format == ResidualFormat::Single);
+                if fused_moe_gate_up {
+                    let work = self
+                        .work
+                        .residual_mma3
+                        .as_ref()
+                        .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
+                    let groups = self.work.groups.as_ref().unwrap_or(&self.work.ids);
+                    let row_tiles = (gate.rows as u32).div_ceil(128);
+                    let grouped_i = 1i32;
+                    let major_i = 0i32;
+                    if let Some(mix) = self.work.group_mix {
+                        let names = if gate.kind == 12 {
+                            [
+                                "moe_q4_v2_gate_up_128",
+                                "moe_q4_v2_gate_up_64",
+                                "moe_q4_v2_gate_up_32",
+                            ]
+                        } else {
+                            [
+                                "moe_q6_v2_gate_up_128",
+                                "moe_q6_v2_gate_up_64",
+                                "moe_q6_v2_gate_up_32",
+                            ]
+                        };
+                        for (kernel, (slots, offset)) in names.into_iter().zip(mix) {
+                            if slots == 0 {
+                                continue;
+                            }
+                            let region = groups.slice(offset..);
+                            if gate.kind == 12 {
+                                launch!(
+                                    self,
+                                    kernel,
+                                    (row_tiles * 2, slots, 1); 256,
+                                    &gate.bytes,
+                                    &l.up.bytes,
+                                    &work.values,
+                                    &work.scales,
+                                    &work.sums,
+                                    &mut self.work.gate,
+                                    &mut self.work.up,
+                                    &gate.width,
+                                    &gate.rows,
+                                    &n,
+                                    &region,
+                                    &used,
+                                    &grouped_i,
+                                    &major_i,
+                                    &mut self.work.status
+                                );
+                            } else {
+                                launch!(
+                                    self,
+                                    kernel,
+                                    (row_tiles * 2, slots, 1); 256,
+                                    &gate.bytes,
+                                    &l.up.bytes,
+                                    &work.values,
+                                    &work.scales,
+                                    &mut self.work.gate,
+                                    &mut self.work.up,
+                                    &gate.width,
+                                    &gate.rows,
+                                    &n,
+                                    &region,
+                                    &used,
+                                    &grouped_i,
+                                    &major_i,
+                                    &mut self.work.status
+                                );
+                            }
+                        }
+                    } else if gate.kind == 12 {
+                        launch!(
+                            self,
+                            "moe_q4_v2_gate_up_32",
+                            (row_tiles * 2, group_slots, 1); 256,
+                            &gate.bytes,
+                            &l.up.bytes,
+                            &work.values,
+                            &work.scales,
+                            &work.sums,
+                            &mut self.work.gate,
+                            &mut self.work.up,
+                            &gate.width,
+                            &gate.rows,
+                            &n,
+                            groups,
+                            &used,
+                            &grouped_i,
+                            &major_i,
+                            &mut self.work.status
+                        );
+                    } else {
+                        launch!(
+                            self,
+                            "moe_q6_v2_gate_up_32",
+                            (row_tiles * 2, group_slots, 1); 256,
+                            &gate.bytes,
+                            &l.up.bytes,
+                            &work.values,
+                            &work.scales,
+                            &mut self.work.gate,
+                            &mut self.work.up,
+                            &gate.width,
+                            &gate.rows,
+                            &n,
+                            groups,
+                            &used,
+                            &grouped_i,
+                            &major_i,
+                            &mut self.work.status
+                        );
+                    }
+                } else {
                 for (t, out) in [(gate, &mut self.work.gate), (&l.up, &mut self.work.up)] {
                     if integer_groups || (s.experts == 0 && residual_projection(matmul, t, n)) {
                         project_residual!(
@@ -2428,6 +2647,7 @@ impl CudaBackend {
                             );
                         });
                     }
+                }
                 }
                 capture_projection!(
                     self,
@@ -2709,27 +2929,63 @@ mod tests {
             assert!(!reference_dense_shape(selected, 12, width, rows, 512));
         }
     }
+    #[test]
+    fn mixed_group_regions64_fits_reserved_workspace() {
+        for &experts in &[8usize, 64, 128, 256] {
+            for avg in 24..MIX_MIN_AVERAGE {
+                let assignments = avg * experts;
+                let (regions, elems64) = mixed_group_regions64(assignments, experts, MIX_SMALL);
+                let reserved = super::mixed_group_regions(assignments, experts, 0, 64).1;
+                assert_eq!(regions[0], (0, 0));
+                assert!(
+                    elems64 <= reserved,
+                    "experts={experts} avg={avg}: 64/32 elements {elems64} > reserved {reserved}"
+                );
+            }
+        }
+    }
 }
 
 /// int8-fast expert remainder tiles (group_experts_mixed): after whole 128-tiles, an
 /// expert's last r <= MIX_SMALL assignments take a 32-tile, r <= 64 a 64-tile, r <=
-/// MIX_LARGE a 64- and a 32-tile, more another 128-tile. Qwen3-30B (pipelined MMQ)
-/// within 1 ms for small 16..32, large 80..96; 0.55k / 1.4k / 2.9k prompt 44 / 90 /
-/// 162 ms against 64- or 128-tiles alone 49 / 102 / 178 ms (before pipelining).
+/// MIX_LARGE a 64- and a 32-tile, more another 128-tile.
 const MIX_SMALL: usize = 32;
 const MIX_LARGE: usize = 96;
 
 /// int8-fast router: 64x16-tile blocks below which router_tf32_small is used.
 const ROUTER_WIDE_BLOCKS: u32 = 512;
 
-/// Mixed expert tiles once experts average MIX_MIN_AVERAGE assignments; below,
-/// 32-tiles (128-wide Q4_K K steps). Qwen3-30B TTFT, 32-tiles / mixed: 0.5k 37 / 44,
-/// 1k 63 / 65, 1.5k 87 / 88, 2.9k 169 / 158 ms. GROUP_FAST_EXPERTS bounds
-/// group_experts_mixed.
-const MIX_MIN_AVERAGE: usize = 128;
+/// Mixed 128/64/32 expert tiles once experts average >= MIX_MIN_AVERAGE assignments
+/// (with static-SMEM 2-CTA/SM moe_q*_v2_128, this pays off starting at avg 60, i.e.
+/// n >= 960 on 128-expert top-8 MoE).
+const MIX_MIN_AVERAGE: usize = 60;
+
+/// 2-region (64, 32) expert tiles for medium batches (avg 24..59, e.g. n = 512 on
+/// Qwen3-30B-A3B where avg = 32): avoids a near-empty 128-tile launch while halving
+/// weight DRAM reads for hot experts (> 32 tokens) at 3 CTAs/SM.
+const MIX_MIN_AVERAGE_64: usize = 24;
 
 fn mixed_expert_tiles(s: &Spec, tokens: i32) -> bool {
     s.experts <= 256 && tokens as usize * s.used / s.experts.max(1) >= MIX_MIN_AVERAGE
+}
+
+fn mixed_expert_tiles64(s: &Spec, tokens: i32) -> bool {
+    let avg = tokens as usize * s.used / s.experts.max(1);
+    s.experts <= 256 && avg >= MIX_MIN_AVERAGE_64 && avg < MIX_MIN_AVERAGE
+}
+
+/// Slot bounds of group_experts_mixed64 for `assignments` routed to `experts`:
+/// each 64-tile holds > `small` assignments and each expert has at most one 32-tile.
+fn mixed_group_regions64(
+    assignments: usize,
+    experts: usize,
+    small: usize,
+) -> ([(u32, usize); 3], usize) {
+    let slots64 = assignments / (small + 1);
+    let slots32 = experts.min(assignments);
+    let offset32 = slots64 * 65;
+    let elements = offset32 + slots32 * 33;
+    ([(0, 0), (slots64 as u32, 0), (slots32 as u32, offset32)], elements)
 }
 
 /// K splits for int8-fast few-block dense MMQ (short prompts): double while the grid

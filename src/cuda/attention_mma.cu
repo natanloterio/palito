@@ -497,15 +497,18 @@ __device__ __forceinline__ void attention_prefill_fast_impl(
         asm volatile("cp.async.wait_group 0;\n" ::);
         __syncthreads();
         issue_plane(vs, (base + K <= shared_prefix) ? shared_values : values, base);
-        // Reuse sh[K/16][4] in-place for both S scores and packed P fragments (-16 regs!).
+        // Reuse sh[K/16][4] in-place for both Q*K^T FP16 accumulators and packed P fragments (-16 regs!).
         unsigned int sh[K / 16][4];
         float tile_alpha[2] = {0.0f, 0.0f};
         if (base < warp_limit) {
             constexpr int HALF_STEPS = (DIM / 16 >= 2) ? (DIM / 16 / 2) : 1;
-            float sf[K / 16][8] = {};
+            float sf[K / 16][8];
             #pragma unroll
             for (int h_step = 0; h_step < DIM / 16; h_step += HALF_STEPS) {
-                unsigned int th[K / 16][4] = {};
+                #pragma unroll
+                for (int m = 0; m < K / 16; m++) {
+                    sh[m][0] = sh[m][1] = sh[m][2] = sh[m][3] = 0u;
+                }
                 #pragma unroll
                 for (int u = 0; u < HALF_STEPS; u++) {
                     int ku = h_step + u;
@@ -515,16 +518,21 @@ __device__ __forceinline__ void attention_prefill_fast_impl(
                     for (int m = 0; m < K / 16; m++) {
                         unsigned int b[4];
                         fa_ldmatrix_x4(b, kp + 16 * m * K_STRIDE);
-                        fa_mma_h(&th[m][0], qf[ku], b[0], b[1]);
-                        fa_mma_h(&th[m][2], qf[ku], b[2], b[3]);
+                        fa_mma_h(&sh[m][0], qf[ku], b[0], b[1]);
+                        fa_mma_h(&sh[m][2], qf[ku], b[2], b[3]);
                     }
                 }
                 #pragma unroll
                 for (int m = 0; m < K / 16; m++) {
-                    float2 t0 = fa_unpack(th[m][0]), b0 = fa_unpack(th[m][1]);
-                    float2 t1 = fa_unpack(th[m][2]), b1 = fa_unpack(th[m][3]);
-                    sf[m][0] += t0.x; sf[m][1] += t0.y; sf[m][2] += b0.x; sf[m][3] += b0.y;
-                    sf[m][4] += t1.x; sf[m][5] += t1.y; sf[m][6] += b1.x; sf[m][7] += b1.y;
+                    float2 t0 = fa_unpack(sh[m][0]), b0 = fa_unpack(sh[m][1]);
+                    float2 t1 = fa_unpack(sh[m][2]), b1 = fa_unpack(sh[m][3]);
+                    if (h_step == 0) {
+                        sf[m][0] = t0.x; sf[m][1] = t0.y; sf[m][2] = b0.x; sf[m][3] = b0.y;
+                        sf[m][4] = t1.x; sf[m][5] = t1.y; sf[m][6] = b1.x; sf[m][7] = b1.y;
+                    } else {
+                        sf[m][0] += t0.x; sf[m][1] += t0.y; sf[m][2] += b0.x; sf[m][3] += b0.y;
+                        sf[m][4] += t1.x; sf[m][5] += t1.y; sf[m][6] += b1.x; sf[m][7] += b1.y;
+                    }
                 }
             }
             float step[2] = {FA_NEG_INF, FA_NEG_INF};
@@ -553,21 +561,31 @@ __device__ __forceinline__ void attention_prefill_fast_impl(
             for (int r = 0; r < 2; r++) {
                 step[r] = fmaxf(step[r], __shfl_xor_sync(0xffffffff, step[r], 1));
                 step[r] = fmaxf(step[r], __shfl_xor_sync(0xffffffff, step[r], 2));
-                float updated = fmaxf(maximum[r], step[r]);
-                // updated is finite: every row sees key 0 in the first tile.
-                rescale[r] = exp2f(maximum[r] - updated);
-                maximum[r] = updated;
-                total[r] *= rescale[r];
+                if (step[r] > maximum[r]) {
+                    rescale[r] = exp2f(maximum[r] - step[r]);
+                    maximum[r] = step[r];
+                    total[r] *= rescale[r];
+                } else {
+                    rescale[r] = 1.0f;
+                }
+                float updated = maximum[r];
                 float safe_step = (step[r] == FA_NEG_INF) ? updated : (step[r] + 1.0f);
                 local_bias[r] = safe_step;
                 tile_alpha[r] = (step[r] == FA_NEG_INF) ? 0.0f : exp2f(safe_step - updated);
             }
-            #pragma unroll
-            for (int j = 0; j < DIM / 8; j++) {
-                o[j][0] *= rescale[0];
-                o[j][1] *= rescale[0];
-                o[j][2] *= rescale[1];
-                o[j][3] *= rescale[1];
+            if (rescale[0] != 1.0f) {
+                #pragma unroll
+                for (int j = 0; j < DIM / 8; j++) {
+                    o[j][0] *= rescale[0];
+                    o[j][1] *= rescale[0];
+                }
+            }
+            if (rescale[1] != 1.0f) {
+                #pragma unroll
+                for (int j = 0; j < DIM / 8; j++) {
+                    o[j][2] *= rescale[1];
+                    o[j][3] *= rescale[1];
+                }
             }
             float tile_sum0 = 0.0f, tile_sum1 = 0.0f;
             if (base + K <= min_limit) {
@@ -921,6 +939,251 @@ attention_decode_mma_sparse_decode_f16(const float *q, const kv_f16 *keys, const
                                        int budget_tokens) {
     attention_decode_mma_impl(q, keys, values, partial, heads, kv_heads, control[1] + 1,
                               selected_pages, budget_tokens);
+}
+
+// ============================================================================
+// High-occupancy 4-warp Tensor-Core FP16 GQA decode attention (v2):
+// - Grid = (kv_heads, chunks), Block = 128 (4 warps), 32 KB static SMEM union ->
+//   3 CTAs/SM = 12 warps/SM on sm_120 (vs 4-5 warps/SM for 1-warp decode).
+// - Zero __syncthreads() inside the KV loop: each warp streams its own contiguous
+//   16-key tile sub-range into its own XOR-swizzled 4 KB K + 4 KB V plane.
+// - Uses ldmatrix.m8n8.x4 for K (eliminating 64 scalar LDS.32/step) and fa_mma_row0
+//   (freeing 32 dead row-8..15 accumulator registers -> zero spills at 3 CTAs/SM).
+// - Balanced 16-key tile partitioning across `active = min(chunks, ceil(count / 16))`
+//   CTAs eliminates wave cliffs at 16k/32k (e.g. 4 * 126 = 504 <= 510 CTAs in 1 wave).
+// - Final 4-warp SMEM reduction reuses the KV SMEM union and writes 1 coalesced
+//   partial per (head, split) for attention_combine_rows_v2*.
+// ============================================================================
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void fa_mma_row0(
+    float &c0, float &c1, unsigned int a0, unsigned int a2, unsigned int b0, unsigned int b1) {
+    float d2 = 0.0f, d3 = 0.0f;
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0), "r"(b1));
+}
+#endif
+
+__device__ __forceinline__ void attention_decode_mma_v2_f16_impl(
+    const float *q, const kv_f16 *keys, const kv_f16 *values, float *partial,
+    int heads, int kv_heads, int count) {
+#if __CUDA_ARCH__ >= 800
+    constexpr int WARPS = 4, B = 16, DIM = 128;
+    union SharedBuf {
+        struct {
+            unsigned short ks[WARPS][B * DIM]; // 16,384 B
+            unsigned short vs[WARPS][B * DIM]; // 16,384 B
+        } kv;
+        struct {
+            float o[WARPS][8][DIM];            // 16,384 B
+            float m[WARPS][8];                 // 128 B
+            float l[WARPS][8];                 // 128 B
+        } red;
+    };
+    __shared__ __align__(16) SharedBuf smem;
+
+    const int chunks = (int)gridDim.y, index = (int)blockIdx.y;
+    const int tiles16 = (count + 15) >> 4;
+    const int active = (chunks < tiles16) ? chunks : tiles16;
+    if (index >= active) return;
+
+    const int kv_head = (int)blockIdx.x, group = heads / kv_heads;
+    const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+
+    const int t0 = (int)(((u64)index * (u64)tiles16) / (u64)active);
+    const int t1 = (int)(((u64)(index + 1) * (u64)tiles16) / (u64)active);
+    const int cta_tiles = t1 - t0;
+    const int wt0 = t0 + (warp * cta_tiles) / WARPS;
+    const int wt1 = t0 + ((warp + 1) * cta_tiles) / WARPS;
+    const int w_begin = wt0 << 4;
+    const int w_end = min(count, wt1 << 4);
+
+    const bool row_ok = g < group;
+    float o[DIM / 8][2];
+    float maximum = FA_NEG_INF, total = 0.0f;
+
+    if (w_begin < w_end) {
+        const float qscale = 1.4426950408889634f * rsqrtf((float)DIM);
+        const float *query = q + (u64)(kv_head * group + (row_ok ? g : 0)) * DIM;
+        unsigned int qf[DIM / 16][2];
+        #pragma unroll
+        for (int s = 0; s < DIM / 16; s++) {
+            int d = 16 * s + 2 * t;
+            float2 x = row_ok ? *(const float2 *)(query + d) : make_float2(0.0f, 0.0f);
+            float2 y = row_ok ? *(const float2 *)(query + d + 8) : make_float2(0.0f, 0.0f);
+            qf[s][0] = fa_pack(x.x * qscale, x.y * qscale);
+            qf[s][1] = fa_pack(y.x * qscale, y.y * qscale);
+        }
+        #pragma unroll
+        for (int j = 0; j < DIM / 8; j++) {
+            o[j][0] = 0.0f;
+            o[j][1] = 0.0f;
+        }
+
+        unsigned short *w_ks = smem.kv.ks[warp];
+        unsigned short *w_vs = smem.kv.vs[warp];
+        const u64 stride = (u64)kv_heads * DIM;
+        const kv_f16 *key_base = keys + (u64)kv_head * DIM;
+        const kv_f16 *val_base = values + (u64)kv_head * DIM;
+
+        auto issue_plane = [&](unsigned short *dst_plane, const kv_f16 *src_base, int first) {
+            int n = min(B, w_end - first);
+            #pragma unroll
+            for (int s = 0; s < 8; s++) {
+                int i = lane + s * 32;
+                int key = i >> 4, c = i & 15;
+                int c_dst = c ^ (key & 7);
+                unsigned short *dst = &dst_plane[key * DIM + 8 * c_dst];
+                unsigned int addr = (unsigned int)__cvta_generic_to_shared(dst);
+                int sz = (key < n) ? 16 : 0;
+                const kv_f16 *src = src_base + (u64)(first + (key < n ? key : 0)) * stride + 8 * c;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                    :: "r"(addr), "l"(src), "r"(sz) : "memory");
+            }
+            asm volatile("cp.async.commit_group;\n" ::: "memory");
+        };
+
+        const int k_row_base = ((lane >> 4) << 3) | (lane & 7);
+        const int k_col_bit = (lane >> 3) & 1;
+        const int lane_swz = lane & 7;
+        const int v_row_base = lane & 15;
+        const int v_col_bit = lane >> 4;
+
+        issue_plane(w_ks, key_base, w_begin);
+        issue_plane(w_vs, val_base, w_begin);
+
+        for (int base = w_begin; base < w_end; base += B) {
+            const int n = min(B, w_end - base);
+            const bool more = (base + B) < w_end;
+            asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            __syncwarp();
+
+            float s00 = 0.0f, s01 = 0.0f, s10 = 0.0f, s11 = 0.0f;
+            #pragma unroll
+            for (int ku = 0; ku < DIM / 16; ku++) {
+                int c_k = (2 * ku + k_col_bit) ^ lane_swz;
+                unsigned int b[4];
+                fa_ldmatrix_x4(b, &w_ks[k_row_base * DIM + 8 * c_k]);
+                fa_mma_row0(s00, s01, qf[ku][0], qf[ku][1], b[0], b[1]);
+                fa_mma_row0(s10, s11, qf[ku][0], qf[ku][1], b[2], b[3]);
+            }
+            __syncwarp();
+            if (more) issue_plane(w_ks, key_base, base + B);
+
+            if (n < B) {
+                if (2 * t >= n) s00 = FA_NEG_INF;
+                if (2 * t + 1 >= n) s01 = FA_NEG_INF;
+                if (8 + 2 * t >= n) s10 = FA_NEG_INF;
+                if (8 + 2 * t + 1 >= n) s11 = FA_NEG_INF;
+            }
+            float step = fmaxf(fmaxf(s00, s01), fmaxf(s10, s11));
+            step = fmaxf(step, __shfl_xor_sync(0xffffffffu, step, 1));
+            step = fmaxf(step, __shfl_xor_sync(0xffffffffu, step, 2));
+            if (step > maximum) {
+                float rescale = exp2f(maximum - step);
+                maximum = step;
+                total *= rescale;
+                #pragma unroll
+                for (int j = 0; j < DIM / 8; j++) {
+                    o[j][0] *= rescale;
+                    o[j][1] *= rescale;
+                }
+            }
+            s00 = exp2f(s00 - maximum);
+            s01 = exp2f(s01 - maximum);
+            s10 = exp2f(s10 - maximum);
+            s11 = exp2f(s11 - maximum);
+            total += (s00 + s01) + (s10 + s11);
+
+            const unsigned int pa0 = fa_pack(s00, s01);
+            const unsigned int pa2 = fa_pack(s10, s11);
+
+            if (more) {
+                asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            } else {
+                asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            }
+            __syncwarp();
+
+            #pragma unroll
+            for (int j = 0; j < DIM / 8; j += 2) {
+                int c_v = (j + v_col_bit) ^ lane_swz;
+                unsigned int b[4];
+                fa_ldmatrix_x4_trans(b, &w_vs[v_row_base * DIM + 8 * c_v]);
+                fa_mma_row0(o[j][0], o[j][1], pa0, pa2, b[0], b[1]);
+                fa_mma_row0(o[j + 1][0], o[j + 1][1], pa0, pa2, b[2], b[3]);
+            }
+            __syncwarp();
+            if (more) issue_plane(w_vs, val_base, base + B);
+        }
+
+        total += __shfl_xor_sync(0xffffffffu, total, 1);
+        total += __shfl_xor_sync(0xffffffffu, total, 2);
+    }
+
+    __syncthreads();
+    if (row_ok) {
+        if (w_begin < w_end) {
+            #pragma unroll
+            for (int j = 0; j < DIM / 8; j++) {
+                smem.red.o[warp][g][8 * j + 2 * t] = o[j][0];
+                smem.red.o[warp][g][8 * j + 2 * t + 1] = o[j][1];
+            }
+            if (t == 0) {
+                smem.red.m[warp][g] = maximum;
+                smem.red.l[warp][g] = total;
+            }
+        } else if (t == 0) {
+            smem.red.m[warp][g] = FA_NEG_INF;
+            smem.red.l[warp][g] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    #pragma unroll 1
+    for (int h = 0; h < group; h++) {
+        float m0 = smem.red.m[0][h], l0 = smem.red.l[0][h];
+        float m1 = smem.red.m[1][h], l1 = smem.red.l[1][h];
+        float m2 = smem.red.m[2][h], l2 = smem.red.l[2][h];
+        float m3 = smem.red.m[3][h], l3 = smem.red.l[3][h];
+        float mg = fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
+        float w0 = (l0 > 0.0f) ? exp2f(m0 - mg) : 0.0f;
+        float w1 = (l1 > 0.0f) ? exp2f(m1 - mg) : 0.0f;
+        float w2 = (l2 > 0.0f) ? exp2f(m2 - mg) : 0.0f;
+        float w3 = (l3 > 0.0f) ? exp2f(m3 - mg) : 0.0f;
+        float val = 0.0f;
+        if (w0 > 0.0f) val = fmaf(w0, smem.red.o[0][h][tid], val);
+        if (w1 > 0.0f) val = fmaf(w1, smem.red.o[1][h][tid], val);
+        if (w2 > 0.0f) val = fmaf(w2, smem.red.o[2][h][tid], val);
+        if (w3 > 0.0f) val = fmaf(w3, smem.red.o[3][h][tid], val);
+        float *out = partial + ((u64)(kv_head * group + h) * chunks + index) * (DIM + 2);
+        out[tid] = val;
+        if (tid == 0) {
+            out[DIM] = mg * 0.6931471805599453f;
+            out[DIM + 1] = (w0 * l0 + w1 * l1) + (w2 * l2 + w3 * l3);
+        }
+    }
+#else
+    (void)q; (void)keys; (void)values; (void)partial; (void)heads; (void)kv_heads; (void)count;
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3)
+attention_decode_mma_v2_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
+                            float *partial, int dim, int heads, int kv_heads, int count) {
+    (void)dim;
+    attention_decode_mma_v2_f16_impl(q, keys, values, partial, heads, kv_heads, count);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3)
+attention_decode_mma_v2_decode_f16(const float *q, const kv_f16 *keys, const kv_f16 *values,
+                                   float *partial, int dim, int heads, int kv_heads,
+                                   const int *control) {
+    (void)dim;
+    attention_decode_mma_v2_f16_impl(q, keys, values, partial, heads, kv_heads, control[1] + 1);
 }
 
 // Shared-Prefix Split-KV Tensor-Core FlashAttention (Stage 1) over FP16 KV cache (sm_80+):

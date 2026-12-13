@@ -3717,4 +3717,80 @@ attention_combine_rows_sparse_decode_q4(const float *partial, float *output, int
                                       quest_effective_count(control[1] + 1, budget_tokens));
 }
 #endif
+
+#ifdef CUDA_KV_F16
+// 8x parallel split-K combine for attention_decode_mma_v2_f16 (dim == 128, block = 1024):
+// 8 sub-blocks x 128 threads (32 warps/SM) reduce `active = min(chunks, ceil(count / 16))`
+// partials in parallel with zero stride-32 serialization, then optionally fuse dp4a_q8_1.
+template<bool WriteQ8>
+__device__ __forceinline__ void attention_combine_rows_v2_impl(
+    const float *partial, float *output, dp4a_q8_1 *q8_out, int chunks, int count, int *status) {
+    __shared__ float weights[1024];
+    __shared__ float reduce[8][128];
+    __shared__ float denominator;
+    constexpr int dim = 128;
+    const int tiles16 = (count + 15) >> 4;
+    const int active = (chunks < tiles16) ? chunks : tiles16;
+    const int tid = (int)threadIdx.x;
+    const float *base = partial + (u64)blockIdx.x * (u64)chunks * (dim + 2);
+
+    if (tid < 32) {
+        float maximum = -__int_as_float(0x7f800000);
+        for (int j = tid; j < active; j += 32)
+            maximum = fmaxf(maximum, base[(u64)j * (dim + 2) + dim]);
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, offset));
+        float total = 0.0f;
+        for (int j = tid; j < active; j += 32) {
+            const float *stats = base + (u64)j * (dim + 2) + dim;
+            float w = expf(stats[0] - maximum);
+            weights[j] = w;
+            total += w * stats[1];
+        }
+        total = warp_sum(total);
+        if (tid == 0) denominator = total;
+    }
+    __syncthreads();
+
+    const int sub = tid >> 7;
+    const int d = tid & 127;
+    float acc = 0.0f;
+    for (int j = sub; j < active; j += 8) {
+        acc = fmaf(weights[j], base[(u64)j * (dim + 2) + d], acc);
+    }
+    reduce[sub][d] = acc;
+    __syncthreads();
+
+    if (tid < dim) {
+        float sum = ((reduce[0][d] + reduce[1][d]) + (reduce[2][d] + reduce[3][d]))
+                  + ((reduce[4][d] + reduce[5][d]) + (reduce[6][d] + reduce[7][d]));
+        float value = sum / denominator;
+        output[(u64)blockIdx.x * dim + d] = value;
+        if constexpr (WriteQ8) {
+            store_dp4a_q8_1_warp(q8_out, (u64)blockIdx.x * 4ull + (u64)(d >> 5), value, d & 31,
+                                 status);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+attention_combine_rows_v2(const float *partial, float *output, int dim, int chunks, int count) {
+    (void)dim;
+    attention_combine_rows_v2_impl<false>(partial, output, nullptr, chunks, count, nullptr);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+attention_combine_rows_v2_decode(const float *partial, float *output, int dim, int chunks,
+                                 const int *control) {
+    (void)dim;
+    attention_combine_rows_v2_impl<false>(partial, output, nullptr, chunks, control[1] + 1, nullptr);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+attention_combine_rows_v2_q8_1_decode(const float *partial, float *output, dp4a_q8_1 *q8_out,
+                                      int chunks, const int *control, int *status) {
+    attention_combine_rows_v2_impl<true>(partial, output, q8_out, chunks, control[1] + 1, status);
+}
+#endif
 #endif

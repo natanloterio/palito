@@ -207,3 +207,65 @@ fn rejects_bad_settings_and_nonfinite_logits() {
     assert!(biased.check_vocabulary(4).is_ok() && biased.check_vocabulary(3).is_err());
     assert!(sampler(1.0, 1.0, 0, 1).sample(&[0.0, f32::INFINITY]).is_err());
 }
+
+#[test]
+fn device_params_none_when_penalties_or_bias_active() {
+    let mut s1 = sampler(0.7, 0.9, 20, 42);
+    let mut s2 = sampler(0.7, 0.9, 20, 42);
+    let p1 = s1.next_device_params().expect("sampled params");
+    let p2 = s2.next_device_params().expect("reproducible sampled params");
+    assert_eq!(p1, p2);
+    assert_eq!(p1.temperature, 0.7);
+    assert_eq!(p1.top_p, 0.9);
+    assert_eq!(p1.top_k, 20);
+    assert_eq!(p1.min_p, 0.0);
+    assert!((0.0..1.0).contains(&p1.uniform));
+    let p1_next = s1.next_device_params().expect("second draw");
+    assert!((0.0..1.0).contains(&p1_next.uniform));
+    assert_ne!(p1.uniform, p1_next.uniform);
+
+    let mut greedy = with(Sampling::GREEDY);
+    let gp = greedy.next_device_params().expect("greedy params");
+    assert_eq!(
+        gp,
+        DeviceSampleParams {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            uniform: 0.0,
+        }
+    );
+
+    let mut top_k_1 = sampler(0.8, 0.9, 1, 7);
+    let tk1 = top_k_1.next_device_params().expect("top_k=1 is greedy");
+    assert_eq!(tk1.uniform, 0.0);
+    assert_eq!(tk1.top_k, 1);
+
+    // Penalties disabled when repeat_last_n == 0.
+    let mut no_window = with(Sampling {
+        temperature: 0.7,
+        repeat_penalty: 1.1,
+        repeat_last_n: 0,
+        seed: Some(9),
+        ..Sampling::GREEDY
+    });
+    assert!(no_window.next_device_params().is_some());
+
+    for host_only in [
+        Sampling { repeat_penalty: 1.1, ..Sampling::GREEDY },
+        Sampling { presence_penalty: 0.2, ..Sampling::GREEDY },
+        Sampling { frequency_penalty: 0.2, ..Sampling::GREEDY },
+        Sampling { logit_bias: vec![(0, -1.0)], ..Sampling::GREEDY },
+        Sampling {
+            temperature: 0.7,
+            top_p: 0.9,
+            top_k: 20,
+            repeat_penalty: 1.1,
+            ..Sampling::GREEDY
+        },
+    ] {
+        let mut s = with(host_only.clone());
+        assert!(s.next_device_params().is_none(), "{host_only:?}");
+    }
+}

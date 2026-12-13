@@ -247,9 +247,13 @@ impl<B: Backend + ?Sized> Engine<B> {
         executor.detokenize(&[])?;
         let vocabulary = executor.info().vocab_tokens as i32;
         let eog = (0..vocabulary).filter(|&id| executor.is_eog(id)).collect();
+        let tokenizer = match executor.shared_tokenizer() {
+            Some(tok) => tok,
+            None => Arc::new(Tokenizer::open(path)?),
+        };
         Ok(Self {
             executor,
-            tokenizer: Arc::new(Tokenizer::open(path)?),
+            tokenizer,
             eog,
             template,
             profile,

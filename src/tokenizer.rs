@@ -318,7 +318,7 @@ impl Tokenizer {
         if gemma4_bpe {
             return Gemma4Bpe::from_metadata(metadata, tokens, types, bos, eos, unused);
         }
-        let mut vocab = HashMap::new();
+        let mut vocab = HashMap::with_capacity(tokens.len());
         for (index, token) in tokens.iter().enumerate() {
             let id = i32::try_from(index).map_err(invalid)?;
             if token.is_empty() || vocab.insert(token.as_str(), id).is_some() {
@@ -368,7 +368,8 @@ impl Tokenizer {
             Some(Value::Strings(values)) => values,
             _ => return Err(invalid("missing BPE merges")),
         };
-        let mut merges = HashMap::new();
+        let mut merges = HashMap::with_capacity(merge_strings.len());
+        let mut merged_buf = String::with_capacity(64);
         for (rank, merge) in merge_strings.iter().enumerate() {
             let (left, right) = merge
                 .split_once(' ')
@@ -384,7 +385,10 @@ impl Tokenizer {
                     .ok_or_else(|| invalid(format!("merge references non-normal token {piece:?}")))
             };
             let pair = (id(left)?, id(right)?);
-            let merged = id(&format!("{left}{right}"))?;
+            merged_buf.clear();
+            merged_buf.push_str(left);
+            merged_buf.push_str(right);
+            let merged = id(&merged_buf)?;
             if merges.insert(pair, (rank, merged)).is_some() {
                 return Err(invalid("duplicate BPE merge"));
             }

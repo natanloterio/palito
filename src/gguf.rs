@@ -291,7 +291,89 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn skip_value(&mut self, kind: u64, depth: usize) -> Result<()> {
+        if depth > 4 {
+            return Err(invalid("metadata nesting exceeds limit"));
+        }
+        match kind {
+            0 | 1 => {
+                self.take(1)?;
+            }
+            7 => {
+                if self.integer(1)? > 1 {
+                    return Err(invalid("invalid boolean"));
+                }
+            }
+            2 | 3 => {
+                self.take(2)?;
+            }
+            4 | 5 | 6 => {
+                self.take(4)?;
+            }
+            8 => {
+                let size = self.count()?;
+                self.take(size)?;
+            }
+            9 => {
+                let element = self.integer(4)?;
+                let count = self.count()?;
+                if count > self.total_len {
+                    return Err(invalid("metadata array count exceeds file size"));
+                }
+                match element {
+                    0 | 1 | 7 => {
+                        self.take(count)?;
+                    }
+                    2 | 3 => {
+                        let bytes = count
+                            .checked_mul(2)
+                            .ok_or_else(|| invalid("offset overflow"))?;
+                        self.take(bytes)?;
+                    }
+                    4 | 5 | 6 => {
+                        let bytes = count
+                            .checked_mul(4)
+                            .ok_or_else(|| invalid("offset overflow"))?;
+                        self.take(bytes)?;
+                    }
+                    10 | 11 | 12 => {
+                        let bytes = count
+                            .checked_mul(8)
+                            .ok_or_else(|| invalid("offset overflow"))?;
+                        self.take(bytes)?;
+                    }
+                    8 => {
+                        if count > (self.bytes.len() - self.position) / 8 {
+                            return Err(invalid("truncated string array"));
+                        }
+                        for _ in 0..count {
+                            let size = self.count()?;
+                            self.take(size)?;
+                        }
+                    }
+                    _ => {
+                        for _ in 0..count {
+                            self.skip_value(element, depth + 1)?;
+                        }
+                    }
+                }
+            }
+            10 | 11 | 12 => {
+                self.take(8)?;
+            }
+            _ => return Err(invalid(format!("unsupported metadata type {kind}"))),
+        }
+        Ok(())
+    }
+
     fn header(&mut self) -> Result<(usize, HashMap<String, Value>)> {
+        self.header_filtered(|_, _| true)
+    }
+
+    fn header_filtered(
+        &mut self,
+        mut keep: impl FnMut(&str, u64) -> bool,
+    ) -> Result<(usize, HashMap<String, Value>)> {
         if self.take(4)? != b"GGUF" || self.integer(4)? != 3 {
             return Err(invalid("require little-endian GGUF v3"));
         }
@@ -308,6 +390,10 @@ impl<'a> Reader<'a> {
                 return Err(invalid("duplicate metadata key"));
             }
             let kind = self.integer(4)?;
+            if !keep(&key, kind) {
+                self.skip_value(kind, 0)?;
+                continue;
+            }
             if let Some(value) = self.value(
                 kind,
                 0,
@@ -1164,11 +1250,38 @@ impl Gguf {
         Self::read_prefix(path, |reader| Ok(reader.header()?.1))
     }
 
+    /// Scalar header metadata only (skips all GGUF array values such as 150K+ vocab
+    /// tokens and 280K+ BPE merge strings without allocating).
+    pub fn read_scalar_metadata(path: &Path) -> Result<HashMap<String, Value>> {
+        Self::read_prefix(path, |reader| {
+            Ok(reader.header_filtered(|_, kind| kind != 9)?.1)
+        })
+    }
+
+    /// Header metadata excluding the named keys (skips their bytes without allocating).
+    pub fn read_metadata_excluding(
+        path: &Path,
+        excluded: &[&str],
+    ) -> Result<HashMap<String, Value>> {
+        Self::read_prefix(path, |reader| {
+            Ok(reader
+                .header_filtered(|key, _| !excluded.contains(&key))?
+                .1)
+        })
+    }
+
     /// Header metadata and tensor names, without reading tensor data.
     pub fn read_layout(path: &Path) -> Result<(HashMap<String, Value>, Vec<String>)> {
+        Self::read_layout_filtered(path, |_, _| true)
+    }
+
+    fn read_layout_filtered(
+        path: &Path,
+        keep: impl Fn(&str, u64) -> bool,
+    ) -> Result<(HashMap<String, Value>, Vec<String>)> {
         Self::read_prefix(path, |reader| {
-            let (tensor_count, metadata) = reader.header()?;
-            let mut names = Vec::new();
+            let (tensor_count, metadata) = reader.header_filtered(|k, kind| keep(k, kind))?;
+            let mut names = Vec::with_capacity(tensor_count);
             for _ in 0..tensor_count {
                 names.push(reader.string()?);
                 let rank = reader.integer(4)?;
@@ -1343,7 +1456,7 @@ impl Gguf {
     }
 
     pub fn has_vision_encoder(path: &Path) -> bool {
-        let Ok((meta, names)) = Self::read_layout(path) else {
+        let Ok((meta, names)) = Self::read_layout_filtered(path, |_, kind| kind != 9) else {
             return false;
         };
         let has_proj_type = meta.contains_key("clip.projector_type")
@@ -1389,6 +1502,66 @@ mod tests {
             Some(Value::Integer(8192))
         ));
         assert!(truncated.is_err());
+    }
+
+    #[test]
+    fn scalar_and_excluded_metadata_skip_large_arrays_identically() {
+        fn text(bytes: &mut Vec<u8>, value: &str) {
+            bytes.extend((value.len() as u64).to_le_bytes());
+            bytes.extend(value.as_bytes());
+        }
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(5u64.to_le_bytes());
+        text(&mut bytes, "general.architecture");
+        bytes.extend(8u32.to_le_bytes());
+        text(&mut bytes, "qwen3");
+        // String array (merges)
+        text(&mut bytes, "tokenizer.ggml.merges");
+        bytes.extend(9u32.to_le_bytes());
+        bytes.extend(8u32.to_le_bytes());
+        bytes.extend(3u64.to_le_bytes());
+        text(&mut bytes, "a b");
+        text(&mut bytes, "c d");
+        text(&mut bytes, "e f");
+        // Float array (scores)
+        text(&mut bytes, "tokenizer.ggml.scores");
+        bytes.extend(9u32.to_le_bytes());
+        bytes.extend(6u32.to_le_bytes());
+        bytes.extend(2u64.to_le_bytes());
+        bytes.extend(1.0f32.to_le_bytes());
+        bytes.extend(2.0f32.to_le_bytes());
+        // String array (tokens)
+        text(&mut bytes, "tokenizer.ggml.tokens");
+        bytes.extend(9u32.to_le_bytes());
+        bytes.extend(8u32.to_le_bytes());
+        bytes.extend(2u64.to_le_bytes());
+        text(&mut bytes, "<bos>");
+        text(&mut bytes, "<eos>");
+        // Trailing scalar after arrays
+        text(&mut bytes, "qwen3.context_length");
+        bytes.extend(4u32.to_le_bytes());
+        bytes.extend(40960u32.to_le_bytes());
+
+        let path = std::env::temp_dir().join(format!("li-scalar-meta-{}.gguf", std::process::id()));
+        fs::write(&path, &bytes).unwrap();
+        let scalar = Gguf::read_scalar_metadata(&path).unwrap();
+        let chat = Gguf::read_metadata_excluding(
+            &path,
+            &["tokenizer.ggml.merges", "tokenizer.ggml.scores"],
+        )
+        .unwrap();
+        fs::remove_file(&path).unwrap();
+
+        assert!(matches!(scalar.get("general.architecture"), Some(Value::Text(s)) if s == "qwen3"));
+        assert!(matches!(scalar.get("qwen3.context_length"), Some(Value::Integer(40960))));
+        assert!(!scalar.contains_key("tokenizer.ggml.merges"));
+        assert!(!scalar.contains_key("tokenizer.ggml.tokens"));
+        assert!(!chat.contains_key("tokenizer.ggml.merges"));
+        assert!(!chat.contains_key("tokenizer.ggml.scores"));
+        assert!(matches!(chat.get("tokenizer.ggml.tokens"), Some(Value::Strings(v)) if v.len() == 2));
+        assert!(matches!(chat.get("qwen3.context_length"), Some(Value::Integer(40960))));
     }
 
     #[cfg(feature = "qtip-research")]

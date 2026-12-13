@@ -24,11 +24,16 @@ fn digest_raw(bytes: impl AsRef<[u8]>) -> [u8; 32] {
     Sha256::digest(bytes.as_ref()).into()
 }
 
+fn cargo_lock_digest() -> &'static str {
+    static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DIGEST.get_or_init(|| digest(include_str!("../../Cargo.lock")))
+}
+
 fn key(source: &str, options: &CompileOptions, version: (i32, i32)) -> String {
     digest(format!(
         "rust-cuda-ptx-cache-v1\n{version:?}\n{options:?}\n{}\n{}",
         digest(source),
-        digest(include_str!("../../Cargo.lock")),
+        cargo_lock_digest(),
     ))
 }
 
@@ -109,10 +114,17 @@ fn cubin_cli_flags(opts: &CompileOptions) -> Option<Vec<String>> {
 /// Attempts direct NVRTC -> SASS CUBIN compilation via `nvrtcGetCUBINSize` / `nvrtcGetCUBIN`.
 /// Returns `Ok(Some(cubin))` when supported, or `Ok(None)` if CUBIN generation is unavailable
 /// (so callers can transparently fall back to PTX).
+#[cfg(test)]
+pub(super) fn try_compile_cubin_for_test(source: &str, options: &CompileOptions) -> Option<Vec<u8>> {
+    try_compile_cubin(source, options)
+}
+
 fn try_compile_cubin(source: &str, options: &CompileOptions) -> Option<Vec<u8>> {
-    // `attention_mma.cu` declares 71.7 KB static `__shared__` (`> 0xc000`), which NVRTC's
-    // internal `ptxas` rejects in direct CUBIN mode (only driver JIT accepts > 48 KB static SMEM).
-    if source.contains("attention_prefill_mma_half") {
+    // `CUDA_SPLIT_FP16_ATTN` enables `attention_prefill_mma_half` (71.7 KB static `__shared__`
+    // `> 0xc000`), which NVRTC's internal `ptxas` rejects in direct CUBIN mode (only driver
+    // JIT accepts > 48 KB static SMEM). Default `Int8Fast` with F16/Q8/Q4 KV omits those
+    // kernels and compiles straight to ready-to-load SASS CUBIN.
+    if source.contains("#define CUDA_SPLIT_FP16_ATTN") {
         return None;
     }
     let flags = cubin_cli_flags(options)?;

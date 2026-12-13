@@ -806,3 +806,302 @@ gemm_q6k_f16_bk64_bn128(const u8 *w, const unsigned short *x_f16, const float *x
 #endif
 }
 
+// ============================================================================
+// High-bandwidth Small-M (2 <= tokens < 128) FP16 / BF16 Tensor-Core GEMM:
+// BM = 64, BN = 32, BK = 64, 128 threads (4 warps), 24 KB static XOR-swizzled
+// SMEM -> 4 CTAs/SM on sm_120 (680 resident CTAs), full 128-byte aligned cache-line
+// weight bursts via cp.async, 2x fewer barriers than BK=32, arbitrary Split-K,
+// plus fused QKV and fused Gate+Up(+SwiGLU) multi-matrix entry points.
+// ============================================================================
+#if __CUDA_ARCH__ >= 800
+template<bool IsBf16, bool SplitK>
+__device__ __forceinline__ void gemm_f16_small_bk64_impl(
+    const u8 *w, const float *x, float *y, int width, int rows, int tokens,
+    int row0, int token0,
+    unsigned short (&a_tile)[2][64][64],
+    unsigned short (&b_tile)[2][32][64]) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int group = lane >> 2, thread = lane & 3, l7 = lane & 7;
+    const int warp_row = (warp & 1) * 32, warp_token = (warp >> 1) * 16;
+    const unsigned short *weights = reinterpret_cast<const unsigned short *>(w);
+
+    const int chunks = width >> 6;
+    const int k_begin = SplitK ? (((chunks * (int)blockIdx.z) / (int)gridDim.z) << 6) : 0;
+    const int k_end = SplitK ? (((chunks * ((int)blockIdx.z + 1)) / (int)gridDim.z) << 6) : width;
+    if (SplitK) y += (u64)blockIdx.z * tokens * rows;
+
+    auto load_weights = [&](int k, int buf) {
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int chunk = tid + j * 128, row = chunk >> 3, c8 = chunk & 7;
+            bool valid = (row0 + row) < rows;
+            const unsigned short *src =
+                valid ? weights + (u64)(row0 + row) * width + k + (c8 << 3) : weights;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                :: "r"(gf16_shared(&a_tile[buf][row][(c8 ^ (row & 7)) << 3])),
+                   "l"(src), "r"(valid ? 16 : 0) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    float4 staged[4];
+    auto fetch_inputs = [&](int k) {
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int item = tid + j * 128, tok = item >> 4, col4 = item & 15;
+            staged[j] = (token0 + tok < tokens)
+                ? *reinterpret_cast<const float4 *>(x + (u64)(token0 + tok) * width + k + (col4 << 2))
+                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    };
+
+    auto store_inputs = [&](int buf) {
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int item = tid + j * 128, tok = item >> 4, col4 = item & 15;
+            int c8 = col4 >> 1, sub4 = (col4 & 1) << 2;
+            int scol = ((c8 ^ (tok & 7)) << 3) | sub4;
+            if constexpr (IsBf16) {
+                *reinterpret_cast<uint2 *>(&b_tile[buf][tok][scol]) = make_uint2(
+                    gbf16_pair(staged[j].x, staged[j].y), gbf16_pair(staged[j].z, staged[j].w));
+            } else {
+                *reinterpret_cast<uint2 *>(&b_tile[buf][tok][scol]) = make_uint2(
+                    gf16_pair(staged[j].x, staged[j].y), gf16_pair(staged[j].z, staged[j].w));
+            }
+        }
+    };
+
+    float acc[2][2][4];
+    #pragma unroll
+    for (int m = 0; m < 2; m++)
+        #pragma unroll
+        for (int n = 0; n < 2; n++)
+            acc[m][n][0] = acc[m][n][1] = acc[m][n][2] = acc[m][n][3] = 0.0f;
+
+    if (k_begin < k_end) {
+        load_weights(k_begin, 0);
+        fetch_inputs(k_begin);
+        store_inputs(0);
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+
+        for (int k = k_begin; k < k_end; k += 64) {
+            const int cur = ((k - k_begin) >> 6) & 1;
+            const bool more = (k + 64) < k_end;
+            if (more) {
+                load_weights(k + 64, cur ^ 1);
+                fetch_inputs(k + 64);
+            }
+            #pragma unroll
+            for (int kk = 0; kk < 64; kk += 16) {
+                unsigned int a[2][4], b[4];
+                int ac8 = (kk >> 3) + (lane >> 4);
+                int bc8 = (kk >> 3) + ((lane >> 3) & 1);
+                #pragma unroll
+                for (int m = 0; m < 2; m++)
+                    gf16_ldmatrix(a[m], &a_tile[cur][warp_row + m * 16 + (lane & 15)][(ac8 ^ l7) << 3]);
+                gf16_ldmatrix(b, &b_tile[cur][warp_token + (lane >> 4) * 8 + l7][(bc8 ^ l7) << 3]);
+                #pragma unroll
+                for (int m = 0; m < 2; m++)
+                    #pragma unroll
+                    for (int n = 0; n < 2; n++) {
+                        if constexpr (IsBf16) {
+                            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
+                                : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]),
+                                  "r"(b[n * 2]), "r"(b[n * 2 + 1]));
+                        } else {
+                            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
+                                : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]),
+                                  "r"(b[n * 2]), "r"(b[n * 2 + 1]));
+                        }
+                    }
+            }
+            if (more) store_inputs(cur ^ 1);
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < 2; m++) {
+        #pragma unroll
+        for (int n = 0; n < 2; n++) {
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                int row = row0 + warp_row + m * 16 + group + (i >> 1) * 8;
+                int tok = token0 + warp_token + n * 8 + thread * 2 + (i & 1);
+                if (row < rows && tok < tokens) y[(u64)tok * rows + row] = acc[m][n][i];
+            }
+        }
+    }
+}
+#endif
+
+extern "C" __global__ void __launch_bounds__(128, 4)
+gemm_f16_small_bk64(const u8 *w, int kind, const float *x, float *y,
+                    int width, int rows, int tokens) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) unsigned short a_tile[2][64][64];
+    __shared__ __align__(16) unsigned short b_tile[2][32][64];
+    const int row0 = (int)blockIdx.x * 64, token0 = (int)blockIdx.y * 32;
+    if (gridDim.z > 1) {
+        if (kind == 30) gemm_f16_small_bk64_impl<true, true>(w, x, y, width, rows, tokens, row0, token0, a_tile, b_tile);
+        else gemm_f16_small_bk64_impl<false, true>(w, x, y, width, rows, tokens, row0, token0, a_tile, b_tile);
+    } else {
+        if (kind == 30) gemm_f16_small_bk64_impl<true, false>(w, x, y, width, rows, tokens, row0, token0, a_tile, b_tile);
+        else gemm_f16_small_bk64_impl<false, false>(w, x, y, width, rows, tokens, row0, token0, a_tile, b_tile);
+    }
+#else
+    (void)w; (void)kind; (void)x; (void)y; (void)width; (void)rows; (void)tokens;
+#endif
+}
+
+// Fused Q + K + V Small-M FP16/BF16 GEMM (single launch sharing x).
+// Grid: (ceil(q_rows/64) + ceil(k_rows/64) + ceil(v_rows/64), ceil(tokens/32), splits).
+// When splits > 1, writes contiguous per-matrix split partials into `partials` (ignoring yq/yk/yv).
+extern "C" __global__ void __launch_bounds__(128, 4)
+gemm_f16_small_bk64_qkv(
+    const u8 *wq, int q_rows, float *yq,
+    const u8 *wk, int k_rows, float *yk,
+    const u8 *wv, int v_rows, float *yv,
+    float *partials, int kind, const float *x, int width, int tokens) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) unsigned short a_tile[2][64][64];
+    __shared__ __align__(16) unsigned short b_tile[2][32][64];
+    const int gx_q = (q_rows + 63) >> 6;
+    const int gx_k = (k_rows + 63) >> 6;
+    const int bx = (int)blockIdx.x;
+    const int token0 = (int)blockIdx.y * 32;
+    const bool splitk = gridDim.z > 1;
+    const u8 *w;
+    float *y;
+    int rows, row0;
+    if (bx < gx_q) {
+        w = wq; rows = q_rows; row0 = bx * 64;
+        y = splitk ? partials : yq;
+    } else if (bx < gx_q + gx_k) {
+        w = wk; rows = k_rows; row0 = (bx - gx_q) * 64;
+        y = splitk ? (partials + (u64)gridDim.z * tokens * q_rows) : yk;
+    } else {
+        w = wv; rows = v_rows; row0 = (bx - gx_q - gx_k) * 64;
+        y = splitk ? (partials + (u64)gridDim.z * tokens * (q_rows + k_rows)) : yv;
+    }
+    if (splitk) {
+        if (kind == 30) gemm_f16_small_bk64_impl<true, true>(w, x, y, width, rows, tokens, row0, token0, a_tile, b_tile);
+        else gemm_f16_small_bk64_impl<false, true>(w, x, y, width, rows, tokens, row0, token0, a_tile, b_tile);
+    } else {
+        if (kind == 30) gemm_f16_small_bk64_impl<true, false>(w, x, y, width, rows, tokens, row0, token0, a_tile, b_tile);
+        else gemm_f16_small_bk64_impl<false, false>(w, x, y, width, rows, tokens, row0, token0, a_tile, b_tile);
+    }
+#else
+    (void)wq; (void)q_rows; (void)yq; (void)wk; (void)k_rows; (void)yk;
+    (void)wv; (void)v_rows; (void)yv; (void)partials; (void)kind; (void)x; (void)width; (void)tokens;
+#endif
+}
+
+// Fused Gate + Up Small-M FP16/BF16 GEMM (single launch sharing x).
+// Grid: (2 * ceil(rows/64), ceil(tokens/32), splits).
+// When splits > 1, writes Gate partials to `partials[0..splits*tokens*rows]` and
+// Up partials to `partials[splits*tokens*rows..2*splits*tokens*rows]`.
+extern "C" __global__ void __launch_bounds__(128, 4)
+gemm_f16_small_bk64_gate_up(
+    const u8 *wg, const u8 *wu, int kind, const float *x,
+    float *yg, float *yu, float *partials, int width, int rows, int tokens) {
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) unsigned short a_tile[2][64][64];
+    __shared__ __align__(16) unsigned short b_tile[2][32][64];
+    const int gx = (rows + 63) >> 6;
+    const int bx = (int)blockIdx.x;
+    const int token0 = (int)blockIdx.y * 32;
+    const bool is_up = bx >= gx;
+    const bool splitk = gridDim.z > 1;
+    const u8 *w = is_up ? wu : wg;
+    const int row0 = (is_up ? (bx - gx) : bx) * 64;
+    float *y = splitk
+        ? (partials + (is_up ? (u64)gridDim.z * tokens * rows : 0ull))
+        : (is_up ? yu : yg);
+    if (splitk) {
+        if (kind == 30) gemm_f16_small_bk64_impl<true, true>(w, x, y, width, rows, tokens, row0, token0, a_tile, b_tile);
+        else gemm_f16_small_bk64_impl<false, true>(w, x, y, width, rows, tokens, row0, token0, a_tile, b_tile);
+    } else {
+        if (kind == 30) gemm_f16_small_bk64_impl<true, false>(w, x, y, width, rows, tokens, row0, token0, a_tile, b_tile);
+        else gemm_f16_small_bk64_impl<false, false>(w, x, y, width, rows, tokens, row0, token0, a_tile, b_tile);
+    }
+#else
+    (void)wg; (void)wu; (void)kind; (void)x; (void)yg; (void)yu; (void)partials;
+    (void)width; (void)rows; (void)tokens;
+#endif
+}
+
+// Single-launch Split-K reducer for fused Q+K+V partials produced by `gemm_f16_small_bk64_qkv`.
+extern "C" __global__ void __launch_bounds__(256)
+f16_splitk_reduce_qkv(const float *partials, float *yq, float *yk, float *yv,
+                      int q_count, int k_count, int v_count, int splits) {
+    const int total = q_count + k_count + v_count;
+    const int idx = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    if (idx >= total) return;
+    const float *base;
+    float *dst;
+    int local, stride;
+    if (idx < q_count) {
+        base = partials;
+        dst = yq;
+        local = idx;
+        stride = q_count;
+    } else if (idx < q_count + k_count) {
+        base = partials + (u64)splits * q_count;
+        dst = yk;
+        local = idx - q_count;
+        stride = k_count;
+    } else {
+        base = partials + (u64)splits * (q_count + k_count);
+        dst = yv;
+        local = idx - q_count - k_count;
+        stride = v_count;
+    }
+    float acc = 0.0f;
+    for (int s = 0; s < splits; s++) {
+        acc += __ldg(base + (u64)s * stride + local);
+    }
+    dst[local] = acc;
+}
+
+// Single-launch Split-K reducer + SwiGLU for `gemm_f16_small_bk64_gate_up`:
+// y[i] = silu(sum_s gate_partials[s, i]) * (sum_s up_partials[s, i]).
+extern "C" __global__ void __launch_bounds__(256)
+f16_splitk_reduce_swiglu(const float *partials, float *y, int count, int splits) {
+    if ((count & 3) == 0) {
+        const int n4 = count >> 2;
+        const int idx4 = (int)blockIdx.x * 256 + (int)threadIdx.x;
+        if (idx4 >= n4) return;
+        const float4 *gp = reinterpret_cast<const float4 *>(partials) + idx4;
+        const float4 *up = reinterpret_cast<const float4 *>(partials + (u64)splits * count) + idx4;
+        float4 g = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 u = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int s = 0; s < splits; s++) {
+            float4 gv = __ldg(gp + (u64)s * n4);
+            float4 uv = __ldg(up + (u64)s * n4);
+            g.x += gv.x; g.y += gv.y; g.z += gv.z; g.w += gv.w;
+            u.x += uv.x; u.y += uv.y; u.z += uv.z; u.w += uv.w;
+        }
+        auto silu = [](float v) { return v / (1.0f + expf(-v)); };
+        reinterpret_cast<float4 *>(y)[idx4] = make_float4(
+            silu(g.x) * u.x, silu(g.y) * u.y, silu(g.z) * u.z, silu(g.w) * u.w);
+        return;
+    }
+    const int idx = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    if (idx >= count) return;
+    const float *gp = partials + idx;
+    const float *up = partials + (u64)splits * count + idx;
+    float g = 0.0f, u = 0.0f;
+    for (int s = 0; s < splits; s++) {
+        g += __ldg(gp + (u64)s * count);
+        u += __ldg(up + (u64)s * count);
+    }
+    y[idx] = (g / (1.0f + expf(-g))) * u;
+}
+

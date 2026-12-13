@@ -187,7 +187,7 @@ impl Default for CudaOptions {
     }
 }
 
-const PINNED_STAGE_BYTES: usize = 32 << 20;
+const PINNED_STAGE_BYTES: usize = 16 << 20;
 
 struct PinnedStageSlot {
     ptr: *mut u8,
@@ -2146,6 +2146,38 @@ pub(in crate::cuda) fn q8_1_matvec_grid(
     ((rows * warps).div_ceil(8), selections, 1)
 }
 
+fn f16_warps_per_pair(rows: u32, selections: u32, width: u32) -> u32 {
+    let blocks = (width / 256).max(1);
+    let pairs = rows.div_ceil(2);
+    let mut warps = 1u32;
+    while warps < 8 && warps * 2 <= blocks && pairs * selections * warps < 8192 {
+        warps *= 2;
+    }
+    warps
+}
+
+fn f16_pair_matvec_grid(rows: i32, selections: u32, width: i32) -> (u32, u32, u32) {
+    let rows = rows as u32;
+    let warps = f16_warps_per_pair(rows, selections, width as u32);
+    let pairs = rows.div_ceil(2);
+    ((pairs * warps).div_ceil(8), selections, 1)
+}
+
+fn f16_gate_up_warps(rows: u32, selections: u32, width: u32) -> u32 {
+    let blocks = (width / 256).max(1);
+    let mut warps = 1u32;
+    while warps < 8 && warps * 2 <= blocks && rows * selections * warps < 8192 {
+        warps *= 2;
+    }
+    warps
+}
+
+fn f16_gate_up_matvec_grid(rows: i32, selections: u32, width: i32) -> (u32, u32, u32) {
+    let rows = rows as u32;
+    let warps = f16_gate_up_warps(rows, selections, width as u32);
+    ((rows * warps).div_ceil(8), selections, 1)
+}
+
 pub(in crate::cuda) fn packed_decode_kind_ok(kind: i32, width: i32) -> bool {
     match kind {
         8 => width % 32 == 0,
@@ -2196,7 +2228,7 @@ pub fn open_backend(
     if crate::plt1::is_plt2_file(path) {
         return plt2_runtime::open_backend(path, config, options);
     }
-    let metadata = crate::gguf::Gguf::read_metadata(path)?;
+    let metadata = crate::gguf::Gguf::read_scalar_metadata(path)?;
     match metadata.get("general.architecture") {
         Some(crate::gguf::Value::Text(arch))
             if matches!(arch.as_str(), "gemma4" | "gemma-embedding2") =>
@@ -2252,7 +2284,7 @@ pub fn open_slot_backend(
     if crate::plt1::is_plt2_file(path) {
         return plt2_runtime::open_slot_backend(path, config, options);
     }
-    let metadata = crate::gguf::Gguf::read_metadata(path)?;
+    let metadata = crate::gguf::Gguf::read_scalar_metadata(path)?;
     match metadata.get("general.architecture") {
         Some(crate::gguf::Value::Text(arch))
             if matches!(arch.as_str(), "gemma4" | "gemma-embedding2") =>
@@ -2571,6 +2603,13 @@ impl CudaBackend {
             kv::KvFormat::Q4 => format!("#define CUDA_KV_Q4 1\n{source}"),
             kv::KvFormat::F32 => source,
         };
+        let source = if options.matmul == CudaMatmul::Int8Prefill
+            || (options.matmul == CudaMatmul::Int8Fast && kv_format == kv::KvFormat::F32)
+        {
+            format!("#define CUDA_SPLIT_FP16_ATTN 1\n{source}")
+        } else {
+            source
+        };
         let source = if cfg!(feature = "cuda-mma3-wide-rows-research")
             && options.matmul == CudaMatmul::ResidualMma3Research
         {
@@ -2756,6 +2795,10 @@ impl CudaBackend {
                 "qkv_head_norm_rope_cache_batch",
                 "qkv_head_norm_rope_cache_batch_graph",
                 "matvec_packed_qkv_rows",
+                "matvec_f16_rows",
+                "matvec_f16_qkv",
+                "matvec_f16_gate_up",
+                "matvec_f16_lmhead",
                 "residual_rmsnorm",
                 "combine_rmsnorm",
             ] {
@@ -2767,7 +2810,16 @@ impl CudaBackend {
                 }
             }
             if options.matmul.tensor_prefill() {
-                for name in ["gemm_f16", "gemm_f16_small", "mmq_splitk_reduce"] {
+                for name in [
+                    "gemm_f16",
+                    "gemm_f16_small",
+                    "gemm_f16_small_bk64",
+                    "gemm_f16_small_bk64_qkv",
+                    "gemm_f16_small_bk64_gate_up",
+                    "f16_splitk_reduce_qkv",
+                    "f16_splitk_reduce_swiglu",
+                    "mmq_splitk_reduce",
+                ] {
                     functions.insert(name, module.load_function(name).map_err(failure)?);
                 }
             }
@@ -3386,7 +3438,6 @@ impl CudaBackend {
             let repack = repack_q6k_fn.map(|f| (f, &mut work.gate));
             DeviceTensor::upload_with_pinned(t, &stream, &mut upload_staging, repack)
         })?;
-        drop(upload_staging);
         if repack_q6k_fn.is_some() {
             stream.memset_zeros(&mut work.gate).map_err(failure)?;
         }
@@ -3395,8 +3446,6 @@ impl CudaBackend {
             options.device,
             context.name().map_err(failure)?
         );
-        stream.synchronize().map_err(failure)?;
-        trim_default_mempool(options.device);
         let mut backend = Self {
             decode,
             parked,
@@ -3470,24 +3519,13 @@ impl CudaBackend {
                 });
         }
         #[cfg(feature = "qtip-research")]
-        let is_plt1 = crate::plt1::is_plt1_file(path);
-        #[cfg(feature = "qtip-research")]
         if is_plt1 {
-            backend.load_plt1_projections(path)?;
-            let disable_eagle3 = options.slots > 1
-                || std::env::var("PALITO_NO_EAGLE3").is_ok_and(|v| !v.is_empty() && v != "0");
-            if !disable_eagle3 {
-                let mut f = std::fs::File::open(path)?;
-                let idx = crate::plt1::Plt1Index::read_from(&mut f)?;
-                if idx
-                    .sections
-                    .iter()
-                    .any(|s| s.kind == crate::plt1::SectionKind::Eagle3SpecHead)
-                {
-                    backend.load_eagle3(path)?;
-                }
+            backend.load_plt1_projections_with_uploader(path, &mut upload_staging)?;
+            if will_load_eagle3 {
+                backend.load_eagle3_with_uploader(path, &mut upload_staging)?;
             }
         }
+        drop(upload_staging);
         if options.decode_graph {
             backend.capture_decode_graph()?;
         }
@@ -3625,8 +3663,14 @@ impl CudaBackend {
         // attention RMSNorm into work.normalized.
         let mut attention_normalized = false;
         let mut norm_q8_ready = false;
-        let use_q8_decode =
-            self.matmul == CudaMatmul::Int8Fast && self.work.decode_q8.is_some();
+        let use_q8_decode = self.matmul == CudaMatmul::Int8Fast
+            && self.work.decode_q8.is_some()
+            && self.weights.layers.iter().any(|l| {
+                [&l.q, &l.k, &l.v, &l.output, &l.up, &l.down]
+                    .into_iter()
+                    .chain(l.gate.as_ref())
+                    .any(|t| dense_dp4a_q8_kind_ok(t.kind, t.width))
+            });
         for (index, l) in self.weights.layers.iter().enumerate() {
             if let Some(eagle) = &mut self.eagle3
                 && let Some(slot) = eagle.tap_layers.iter().position(|&tl| tl == index)
@@ -3885,6 +3929,29 @@ impl CudaBackend {
                             &l.q.width
                         );
                     }
+                } else if l.q.kind == 1
+                    && l.k.kind == 1
+                    && l.v.kind == 1
+                    && l.q.rows % 2 == 0
+                    && l.k.rows % 2 == 0
+                    && l.v.rows % 2 == 0
+                {
+                    launch!(
+                        self,
+                        "matvec_f16_qkv",
+                        f16_pair_matvec_grid(l.q.rows + l.k.rows + l.v.rows, 1, l.q.width),
+                        &l.q.bytes,
+                        &l.q.rows,
+                        &mut self.work.q,
+                        &l.k.bytes,
+                        &l.k.rows,
+                        &mut self.work.k,
+                        &l.v.bytes,
+                        &l.v.rows,
+                        &mut self.work.v,
+                        &self.work.normalized,
+                        &l.q.width
+                    );
                 } else {
                     launch!(
                         self,
@@ -4835,6 +4902,20 @@ impl CudaBackend {
                         &0i32
                     );
                 }
+            } else if self.matmul.f32_tiled() && t.kind == 1 && t.width % 256 == 0 {
+                launch!(
+                    self,
+                    "matvec_f16_rows",
+                    f16_pair_matvec_grid(t.rows, 1, t.width),
+                    &t.bytes,
+                    &self.work.attended,
+                    &mut self.work.projected,
+                    &t.width,
+                    &t.rows,
+                    &self.work.ids,
+                    &0i32,
+                    &0i32
+                );
             } else {
                 launch!(
                     self,
@@ -5218,6 +5299,20 @@ impl CudaBackend {
                             &moe
                         );
                     }
+                } else if gate.kind == 1 && l.up.kind == 1 {
+                    launch!(
+                        self,
+                        "matvec_f16_gate_up",
+                        f16_gate_up_matvec_grid(gate.rows, used as u32, gate.width),
+                        &gate.bytes,
+                        &l.up.bytes,
+                        &self.work.normalized,
+                        &mut self.work.gate,
+                        &gate.width,
+                        &gate.rows,
+                        &self.work.ids,
+                        &moe
+                    );
                 } else {
                     launch!(
                         self,
@@ -5421,6 +5516,20 @@ impl CudaBackend {
                         &1i32
                     );
                 }
+            } else if self.matmul.f32_tiled() && t.kind == 1 && t.width % 256 == 0 {
+                launch!(
+                    self,
+                    "matvec_f16_rows",
+                    f16_pair_matvec_grid(t.rows, used as u32, t.width),
+                    &t.bytes,
+                    &self.work.gate,
+                    &mut self.work.down,
+                    &t.width,
+                    &t.rows,
+                    &self.work.ids,
+                    &moe,
+                    &1i32
+                );
             } else {
                 launch!(
                     self,
@@ -5732,6 +5841,36 @@ impl CudaBackend {
                         &0i32
                     );
                 }
+            } else if self.matmul.f32_tiled()
+                && t.kind == 1
+                && t.rows >= 32768
+                && t.width <= 4096
+                && t.width % 256 == 0
+            {
+                launch!(
+                    self,
+                    "matvec_f16_lmhead",
+                    ((t.rows as u32).div_ceil(32), 1, 1),
+                    &t.bytes,
+                    &self.work.normalized,
+                    &mut self.work.logits,
+                    &t.width,
+                    &t.rows
+                );
+            } else if self.matmul.f32_tiled() && t.kind == 1 && t.width % 256 == 0 {
+                launch!(
+                    self,
+                    "matvec_f16_rows",
+                    f16_pair_matvec_grid(t.rows, 1, t.width),
+                    &t.bytes,
+                    &self.work.normalized,
+                    &mut self.work.logits,
+                    &t.width,
+                    &t.rows,
+                    &self.work.ids,
+                    &0i32,
+                    &0i32
+                );
             } else if self.matmul.f32_tiled()
                 && t.kind == 14
                 && t.rows >= 32768
@@ -6063,6 +6202,9 @@ impl Backend for CudaBackend {
             .as_ref()
             .map_err(failure)?
             .detokenize(tokens)
+    }
+    fn shared_tokenizer(&self) -> Option<std::sync::Arc<crate::tokenizer::Tokenizer>> {
+        self.weights.spec.tokenizer.as_ref().ok().cloned()
     }
     fn reset(&mut self) -> Result<()> {
         self.stream.synchronize().map_err(failure)?;
@@ -6844,6 +6986,16 @@ impl CudaBackend {
     /// mutated in-place on first load.
     #[cfg(feature = "qtip-research")]
     pub fn load_plt1_projections(&mut self, path: &Path) -> Result<()> {
+        let mut uploader = DoublePinnedStaging::new(&self.stream);
+        self.load_plt1_projections_with_uploader(path, &mut uploader)
+    }
+
+    #[cfg(feature = "qtip-research")]
+    fn load_plt1_projections_with_uploader(
+        &mut self,
+        path: &Path,
+        uploader: &mut DoublePinnedStaging,
+    ) -> Result<()> {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if self.plt1_hyb.is_some() {
             if self.plt1_path.as_ref() == Some(&canonical) {
@@ -6853,12 +7005,13 @@ impl CudaBackend {
                 "PLT1 projections are already loaded; cannot load a different PLT1 file",
             ));
         }
-        let rt = plt1::Plt1HybRuntime::open(
+        let rt = plt1::Plt1HybRuntime::open_with_uploader(
             path,
             self.stream.context(),
             self.stream.clone(),
             self.compute_cap,
             self.kernel_cache_dir.as_deref(),
+            uploader,
         )?;
         if rt.layers.len() != self.weights.layers.len() {
             return Err(invalid(format!(
@@ -9032,6 +9185,330 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn f16_decode_grid_helpers_fill_waves_for_llama_shapes() {
+        assert_eq!(f16_warps_per_pair(4096, 1, 4096), 4);
+        assert_eq!(f16_pair_matvec_grid(4096, 1, 4096), (1024, 1, 1));
+        assert_eq!(f16_warps_per_pair(4096, 1, 14336), 4);
+        assert_eq!(f16_pair_matvec_grid(4096, 1, 14336), (1024, 1, 1));
+        assert_eq!(f16_warps_per_pair(6144, 1, 4096), 4);
+        assert_eq!(f16_pair_matvec_grid(6144, 1, 4096), (1536, 1, 1));
+        assert_eq!(f16_gate_up_warps(14336, 1, 4096), 1);
+        assert_eq!(f16_gate_up_matvec_grid(14336, 1, 4096), (1792, 1, 1));
+    }
+
+    #[test]
+    #[ignore = "slow CPU-only NVRTC sm_120 CUBIN compile check (~65s)"]
+    fn int8_fast_main_module_compiles_directly_to_cubin_on_sm120() -> Result<()> {
+        if nvrtc::ensure_libraries().is_err() {
+            return Ok(());
+        }
+        let base_source = concat!(
+            include_str!("cuda/kernels.cu"),
+            "\n",
+            include_str!("cuda/prefill.cu"),
+            "\n",
+            include_str!("cuda/attention.cu"),
+            "\n",
+            include_str!("cuda/decode.cu"),
+        );
+        let source = format!(
+            "#define CUDA_KV_F16 1\n#define CUDA_PACKED_DECODE 1\n#define CUDA_REGISTER_PREFILL 1\n#define CUDA_NATIVE_HALF 1\n#define MMQ_C3_GROUPED_BLOCKS 1\n{base_source}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            include_str!("cuda/tensorcore.cu"),
+            include_str!("cuda/residual.cu"),
+            include_str!("cuda/residual_precise.cu"),
+            include_str!("cuda/residual_mma.cu"),
+            include_str!("cuda/mmq.cu"),
+            include_str!("cuda/attention_mma.cu"),
+            include_str!("cuda/gemm_f16.cu"),
+            include_str!("cuda/gemm.cu"),
+        );
+        let opts = CompileOptions {
+            fmad: Some(false),
+            options: vec!["--gpu-architecture=compute_120".into()],
+            ..Default::default()
+        };
+        // First confirm PTX compiles cleanly (gives full diagnostics if anything fails).
+        let _ptx = compile_ptx_with_opts(&source, opts.clone()).map_err(failure)?;
+        let cubin = cache::try_compile_cubin_for_test(&source, &opts);
+        assert!(
+            cubin.as_ref().is_some_and(|c| c.starts_with(b"\x7fELF")),
+            "expected direct SASS CUBIN for Int8Fast + F16 KV main module on sm_120"
+        );
+        #[cfg(feature = "qtip-research")]
+        {
+            let full_hyb = format!(
+                "#define HYB_L 12\n#define HYB_B 6\n#define HYB_Q 5\n#define HYB_UNROLL 4\n\
+                 #define HYB_SKIP_IN_RHT 0\n#define HYB_SKIP_OUT_RHT 0\n\
+                 #define HYB_MAX_K 8\n#define HYB_VEC_K 8\n{}",
+                include_str!("qtip/hyb_matvec.cu")
+            );
+            let small_hyb = format!(
+                "#define HYB_ONLY_SMALL_K 1\n#define HYB_L 12\n#define HYB_B 6\n#define HYB_Q 5\n#define HYB_UNROLL 4\n\
+                 #define HYB_SKIP_IN_RHT 0\n#define HYB_SKIP_OUT_RHT 0\n\
+                 #define HYB_MAX_K 16\n#define HYB_VEC_K 8\n{}",
+                include_str!("qtip/hyb_matvec.cu")
+            );
+            let hyb_opts = CompileOptions {
+                options: vec!["--gpu-architecture=compute_120".into()],
+                ..Default::default()
+            };
+            let full_cubin = cache::try_compile_cubin_for_test(&full_hyb, &hyb_opts)
+                .expect("full hyb_matvec.cu must compile to CUBIN");
+            let small_cubin = cache::try_compile_cubin_for_test(&small_hyb, &hyb_opts)
+                .expect("HYB_ONLY_SMALL_K hyb_matvec.cu must compile to CUBIN");
+            assert!(
+                small_cubin.len() * 2 < full_cubin.len(),
+                "expected HYB_ONLY_SMALL_K CUBIN ({}) to be < half of full ({})",
+                small_cubin.len(),
+                full_cubin.len()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an sm_80+ GPU"]
+    fn f16_decode_and_small_bk64_kernels_match_cpu_reference() -> Result<()> {
+        let context = CudaContext::new(0).map_err(failure)?;
+        let major = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .map_err(failure)?;
+        let minor = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .map_err(failure)?;
+        assert!(major >= 8);
+        let source = format!(
+            "#define CUDA_PACKED_DECODE 1\n#define CUDA_NATIVE_HALF 1\n{}\n{}\n{}",
+            include_str!("cuda/kernels.cu"),
+            include_str!("cuda/prefill.cu"),
+            include_str!("cuda/gemm_f16.cu"),
+        );
+        let ptx = cache::compile(
+            None,
+            &source,
+            CompileOptions {
+                fmad: Some(false),
+                options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+                ..Default::default()
+            },
+        )?;
+        let module = context.load_module(ptx).map_err(failure)?;
+        let stream = context.default_stream();
+
+        let make_f16 = |len: usize, seed: usize| -> (Vec<u8>, Vec<f32>) {
+            let mut bytes = Vec::with_capacity(len * 2);
+            let mut vals = Vec::with_capacity(len);
+            for i in 0..len {
+                let raw = (((i.wrapping_mul(37).wrapping_add(seed * 17)) % 201) as f32 - 100.0)
+                    * 0.015625;
+                let h = half::f16::from_f32(raw);
+                bytes.extend_from_slice(&h.to_le_bytes());
+                vals.push(h.to_f32());
+            }
+            (bytes, vals)
+        };
+        let make_x = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i.wrapping_mul(19).wrapping_add(seed * 23)) % 131) as f32 - 65.0) * 0.03)
+                .collect()
+        };
+        let matmul_ref = |w: &[f32], x: &[f32], rows: usize, width: usize, tokens: usize| {
+            let mut y = vec![0.0f32; tokens * rows];
+            for t in 0..tokens {
+                for r in 0..rows {
+                    let mut sum = 0.0f64;
+                    for k in 0..width {
+                        sum += (w[r * width + k] as f64) * (x[t * width + k] as f64);
+                    }
+                    y[t * rows + r] = sum as f32;
+                }
+            }
+            y
+        };
+        let assert_close = |actual: &[f32], expected: &[f32], tol: f32, tag: &str| {
+            assert_eq!(actual.len(), expected.len());
+            for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+                assert!(
+                    (a - e).abs() <= tol + e.abs() * 2e-3,
+                    "{tag}[{i}]: actual={a} expected={e}"
+                );
+            }
+        };
+
+        // 1. Decode kernels: matvec_f16_rows (SMEM <=4096 and global >4096), qkv, gate_up, lmhead.
+        let ids = stream.alloc_zeros::<i32>(1).map_err(failure)?;
+        for (width, rows) in [(512usize, 130usize), (4352usize, 65usize)] {
+            let (wb, wf) = make_f16(rows * width, 1);
+            let x = make_x(width, 2);
+            let expected = matmul_ref(&wf, &x, rows, width, 1);
+            let d_w = stream.clone_htod(&wb).map_err(failure)?;
+            let d_x = stream.clone_htod(&x).map_err(failure)?;
+            let mut d_y = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+            let f = module.load_function("matvec_f16_rows").map_err(failure)?;
+            let (wi, ri, zero) = (width as i32, rows as i32, 0i32);
+            let mut b = stream.launch_builder(&f);
+            b.arg(&d_w).arg(&d_x).arg(&mut d_y).arg(&wi).arg(&ri).arg(&ids).arg(&zero).arg(&zero);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: f16_pair_matvec_grid(ri, 1, wi),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let actual = stream.clone_dtoh(&d_y).map_err(failure)?;
+            assert_close(&actual, &expected, 1e-4, "matvec_f16_rows");
+        }
+        {
+            let (width, qr, kr, vr) = (512usize, 128usize, 64usize, 64usize);
+            let (wqb, wqf) = make_f16(qr * width, 3);
+            let (wkb, wkf) = make_f16(kr * width, 4);
+            let (wvb, wvf) = make_f16(vr * width, 5);
+            let x = make_x(width, 6);
+            let d_wq = stream.clone_htod(&wqb).map_err(failure)?;
+            let d_wk = stream.clone_htod(&wkb).map_err(failure)?;
+            let d_wv = stream.clone_htod(&wvb).map_err(failure)?;
+            let d_x = stream.clone_htod(&x).map_err(failure)?;
+            let mut d_yq = stream.alloc_zeros::<f32>(qr).map_err(failure)?;
+            let mut d_yk = stream.alloc_zeros::<f32>(kr).map_err(failure)?;
+            let mut d_yv = stream.alloc_zeros::<f32>(vr).map_err(failure)?;
+            let f = module.load_function("matvec_f16_qkv").map_err(failure)?;
+            let (wi, qi, ki, vi) = (width as i32, qr as i32, kr as i32, vr as i32);
+            let mut b = stream.launch_builder(&f);
+            b.arg(&d_wq).arg(&qi).arg(&mut d_yq)
+                .arg(&d_wk).arg(&ki).arg(&mut d_yk)
+                .arg(&d_wv).arg(&vi).arg(&mut d_yv)
+                .arg(&d_x).arg(&wi);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: f16_pair_matvec_grid(qi + ki + vi, 1, wi),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            assert_close(&stream.clone_dtoh(&d_yq).map_err(failure)?, &matmul_ref(&wqf, &x, qr, width, 1), 1e-4, "matvec_f16_qkv.q");
+            assert_close(&stream.clone_dtoh(&d_yk).map_err(failure)?, &matmul_ref(&wkf, &x, kr, width, 1), 1e-4, "matvec_f16_qkv.k");
+            assert_close(&stream.clone_dtoh(&d_yv).map_err(failure)?, &matmul_ref(&wvf, &x, vr, width, 1), 1e-4, "matvec_f16_qkv.v");
+        }
+        {
+            let (width, rows) = (512usize, 130usize);
+            let (wgb, wgf) = make_f16(rows * width, 7);
+            let (wub, wuf) = make_f16(rows * width, 8);
+            let x = make_x(width, 9);
+            let g_ref = matmul_ref(&wgf, &x, rows, width, 1);
+            let u_ref = matmul_ref(&wuf, &x, rows, width, 1);
+            let expected: Vec<f32> = g_ref
+                .iter()
+                .zip(&u_ref)
+                .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                .collect();
+            let d_wg = stream.clone_htod(&wgb).map_err(failure)?;
+            let d_wu = stream.clone_htod(&wub).map_err(failure)?;
+            let d_x = stream.clone_htod(&x).map_err(failure)?;
+            let mut d_y = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+            let f = module.load_function("matvec_f16_gate_up").map_err(failure)?;
+            let (wi, ri, zero) = (width as i32, rows as i32, 0i32);
+            let mut b = stream.launch_builder(&f);
+            b.arg(&d_wg).arg(&d_wu).arg(&d_x).arg(&mut d_y).arg(&wi).arg(&ri).arg(&ids).arg(&zero);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: f16_gate_up_matvec_grid(ri, 1, wi),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            assert_close(&stream.clone_dtoh(&d_y).map_err(failure)?, &expected, 1e-4, "matvec_f16_gate_up");
+
+            let f_lm = module.load_function("matvec_f16_lmhead").map_err(failure)?;
+            let mut d_lm = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+            let mut b = stream.launch_builder(&f_lm);
+            b.arg(&d_wg).arg(&d_x).arg(&mut d_lm).arg(&wi).arg(&ri);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: ((rows as u32).div_ceil(32), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            assert_close(&stream.clone_dtoh(&d_lm).map_err(failure)?, &g_ref, 1e-4, "matvec_f16_lmhead");
+        }
+
+        // 2. Small-M BK=64 GEMM + arbitrary Split-K + fused QKV + fused Gate+Up+SwiGLU.
+        let (width, rows, tokens) = (768usize, 130usize, 37usize);
+        let (wgb, wgf) = make_f16(rows * width, 11);
+        let (wub, wuf) = make_f16(rows * width, 12);
+        let x = make_x(tokens * width, 13);
+        let x_f16: Vec<f32> = x
+            .iter()
+            .map(|&v| half::f16::from_f32(v).to_f32())
+            .collect();
+        let g_ref = matmul_ref(&wgf, &x_f16, rows, width, tokens);
+        let u_ref = matmul_ref(&wuf, &x_f16, rows, width, tokens);
+        let swi_ref: Vec<f32> = g_ref
+            .iter()
+            .zip(&u_ref)
+            .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+            .collect();
+        let d_wg = stream.clone_htod(&wgb).map_err(failure)?;
+        let d_wu = stream.clone_htod(&wub).map_err(failure)?;
+        let d_x = stream.clone_htod(&x).map_err(failure)?;
+        let f_gu = module
+            .load_function("gemm_f16_small_bk64_gate_up")
+            .map_err(failure)?;
+        let f_red = module
+            .load_function("f16_splitk_reduce_swiglu")
+            .map_err(failure)?;
+        let splits = 3u32;
+        let gx = (rows as u32).div_ceil(64);
+        let gy = (tokens as u32).div_ceil(32);
+        let mut d_yg = stream.alloc_zeros::<f32>(tokens * rows).map_err(failure)?;
+        let mut d_dummy = stream.alloc_zeros::<f32>(1).map_err(failure)?;
+        let mut d_part = stream
+            .alloc_zeros::<f32>(2 * splits as usize * tokens * rows)
+            .map_err(failure)?;
+        let (kind, wi, ri, ti) = (1i32, width as i32, rows as i32, tokens as i32);
+        let mut b = stream.launch_builder(&f_gu);
+        b.arg(&d_wg).arg(&d_wu).arg(&kind).arg(&d_x)
+            .arg(&mut d_yg).arg(&mut d_dummy).arg(&mut d_part)
+            .arg(&wi).arg(&ri).arg(&ti);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (2 * gx, gy, splits),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        let count = (tokens * rows) as i32;
+        let splits_i = splits as i32;
+        let reduce_items = if count % 4 == 0 {
+            (count / 4) as u32
+        } else {
+            count as u32
+        };
+        let mut b = stream.launch_builder(&f_red);
+        b.arg(&d_part).arg(&mut d_yg).arg(&count).arg(&splits_i);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (reduce_items.div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        assert_close(
+            &stream.clone_dtoh(&d_yg).map_err(failure)?,
+            &swi_ref,
+            2e-2,
+            "gemm_f16_small_bk64_gate_up_splitk_swiglu",
+        );
         Ok(())
     }
 }

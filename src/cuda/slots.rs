@@ -390,6 +390,17 @@ impl SlotBackend for CudaBackend {
         self.decode_slots(rows)
     }
 
+    fn supports_sampled_batch(&self) -> bool {
+        self.slot_sample_supported()
+    }
+
+    fn decode_batch_sampled(
+        &mut self,
+        rows: &[crate::slots::SampledBatchRow<'_>],
+    ) -> Result<Vec<crate::slots::BatchOutput>> {
+        self.decode_slots_sampled(rows)
+    }
+
     fn prompt_batch_capacity(&self) -> usize {
         self.slot_prefill_capacity()
     }

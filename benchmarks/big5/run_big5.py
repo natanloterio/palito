@@ -249,6 +249,20 @@ def sha256_file(path: Path, head_mb: int = 0) -> str:
 
 @contextlib.contextmanager
 def gpu_lock():
+    # If a parent `flock /tmp/palito-gpu.lock ...` already holds the lock on an
+    # inherited fd, avoid re-opening LOCK_PATH (which would deadlock on flock(2)).
+    try:
+        for entry in os.listdir("/proc/self/fd"):
+            try:
+                fd = int(entry)
+                if os.readlink(f"/proc/self/fd/{entry}") == LOCK_PATH:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    yield
+                    return
+            except (OSError, ValueError):
+                continue
+    except OSError:
+        pass
     with open(LOCK_PATH, "a") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
@@ -406,7 +420,7 @@ def stop_proc(proc: subprocess.Popen):
     time.sleep(1.5)
 
 
-def stream_chat_sse(base_url: str, model: str, prompt: str, max_tokens: int, extra: dict | None = None, timeout: int = 600) -> dict:
+def stream_chat_sse(base_url: str, model: str, prompt: str, max_tokens: int, extra: dict | None = None, timeout: int = 600, return_text: bool = False) -> dict:
     body = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -484,7 +498,8 @@ def stream_chat_sse(base_url: str, model: str, prompt: str, max_tokens: int, ext
     decode_s = max(t_end - t_first, 1e-6)
     wall_s = max(t_end - t_start, 1e-6)
     decode_tps = max(gen - 1, 1) / decode_s
-    return {
+    full_text = "".join(content_parts)
+    result = {
         "prompt_tokens": prompt_tokens,
         "generated": gen,
         "cached_tokens": cached_tokens,
@@ -496,8 +511,11 @@ def stream_chat_sse(base_url: str, model: str, prompt: str, max_tokens: int, ext
         "wall_tps": round(gen / wall_s, 2),
         "bytes_per_s": round(utf8_bytes / decode_s, 1),
         "wall_ms": round(wall_s * 1000.0, 2),
-        "text_preview": "".join(content_parts)[:160],
+        "text_preview": full_text[:160],
     }
+    if return_text:
+        result["text"] = full_text
+    return result
 
 
 def corpus_text() -> str:
@@ -1273,6 +1291,141 @@ def run_concurrency_sweep(url: str, model: str, concurrencies: list[int], max_to
     return res
 
 
+def validate_json_schema(text: str, schema: dict) -> tuple[bool, str | None]:
+    """Strict, dependency-free validator for JSON_SCHEMA_SPEC-style object schemas."""
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError as e:
+        return False, f"json_decode_error: {e}"
+    if not isinstance(obj, dict):
+        return False, f"expected object, got {type(obj).__name__}"
+    props = schema.get("properties", {})
+    required = schema.get("required", [])
+    for key in required:
+        if key not in obj:
+            return False, f"missing required key: {key}"
+    if schema.get("additionalProperties") is False:
+        extra_keys = set(obj.keys()) - set(props.keys())
+        if extra_keys:
+            return False, f"unexpected keys: {sorted(extra_keys)}"
+    for key, spec in props.items():
+        if key not in obj:
+            continue
+        val = obj[key]
+        t = spec.get("type")
+        if t == "string":
+            if not isinstance(val, str):
+                return False, f"{key}: expected string, got {type(val).__name__}"
+            if "enum" in spec and val not in spec["enum"]:
+                return False, f"{key}: {val!r} not in enum {spec['enum']}"
+        elif t == "integer":
+            if not isinstance(val, int) or isinstance(val, bool):
+                return False, f"{key}: expected integer, got {type(val).__name__}"
+        elif t == "array":
+            if not isinstance(val, list):
+                return False, f"{key}: expected array, got {type(val).__name__}"
+            item_t = (spec.get("items") or {}).get("type")
+            if item_t == "string":
+                for idx, item in enumerate(val):
+                    if not isinstance(item, str):
+                        return False, f"{key}[{idx}]: expected string, got {type(item).__name__}"
+    return True, None
+
+
+def run_concurrent_json_schema_sweep(
+    url: str,
+    model: str,
+    concurrencies: list[int],
+    max_tokens: int = 256,
+    extra: dict | None = None,
+    repeats: int = 3,
+) -> dict:
+    body_extra = dict(extra or {})
+    body_extra["response_format"] = {"type": "json_schema", "json_schema": JSON_SCHEMA_SPEC}
+    schema = JSON_SCHEMA_SPEC["schema"]
+    res = {}
+    for c in concurrencies:
+        # Warmup 1 request
+        warmup_prompt = (
+            f"Generate a concise P1 production incident report JSON for warmup c={c}: "
+            "a CUDA KV-cache OOM outage in us-east-1 and eu-west-1."
+        )
+        stream_chat_sse(url, model, warmup_prompt, max_tokens, extra=body_extra)
+        rep_rows = []
+        valid_total = 0
+        requests_total = 0
+        sample_errors = []
+        all_finish = set()
+        for rep in range(repeats):
+            prompts = [
+                f"Generate a concise P1 production incident report JSON for incident #{rep * c + i + 1}: "
+                f"a CUDA KV-cache OOM outage affecting service-{i + 1} in us-east-1 and eu-west-1."
+                for i in range(c)
+            ]
+            t0 = time.perf_counter()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
+                futs = [
+                    ex.submit(stream_chat_sse, url, model, pr, max_tokens, body_extra, 600, True)
+                    for pr in prompts
+                ]
+                samps = [f.result() for f in futs]
+            wall_s = time.perf_counter() - t0
+            total_gen = sum(s["generated"] for s in samps)
+            ttfts = sorted(s["ttft_ms"] for s in samps)
+            rep_valid = 0
+            for idx, s in enumerate(samps):
+                if s.get("finish_reason") is not None:
+                    all_finish.add(s["finish_reason"])
+                ok, err = validate_json_schema(s.get("text", ""), schema)
+                if ok:
+                    rep_valid += 1
+                elif len(sample_errors) < 5:
+                    sample_errors.append({
+                        "repeat": rep + 1,
+                        "req": idx + 1,
+                        "finish_reason": s.get("finish_reason"),
+                        "error": err,
+                        "text_preview": s.get("text_preview", ""),
+                    })
+            valid_total += rep_valid
+            requests_total += len(samps)
+            rep_rows.append({
+                "repeat": rep + 1,
+                "aggregate_tok_s": round(total_gen / max(wall_s, 1e-6), 2),
+                "per_req_decode_tps_median": round(statistics.median(s["decode_tps"] for s in samps), 2),
+                "ttft_ms_median": round(statistics.median(ttfts), 2),
+                "ttft_ms_p95": round(ttfts[int(0.95 * (len(ttfts) - 1))], 2),
+                "wall_s": round(wall_s, 3),
+                "total_generated": total_gen,
+                "valid_json": rep_valid,
+                "total_requests": len(samps),
+            })
+        aggs = [r["aggregate_tok_s"] for r in rep_rows]
+        med_ttfts = [r["ttft_ms_median"] for r in rep_rows]
+        p95_ttfts = [r["ttft_ms_p95"] for r in rep_rows]
+        per_reqs = [r["per_req_decode_tps_median"] for r in rep_rows]
+        walls = [r["wall_s"] for r in rep_rows]
+        res[str(c)] = {
+            "concurrency": c,
+            "n_repeats": len(rep_rows),
+            "aggregate_tok_s": round(statistics.median(aggs), 2),
+            "aggregate_tok_s_min": round(min(aggs), 2),
+            "aggregate_tok_s_max": round(max(aggs), 2),
+            "per_req_decode_tps_median": round(statistics.median(per_reqs), 2),
+            "ttft_ms_median": round(statistics.median(med_ttfts), 2),
+            "ttft_ms_p95": round(statistics.median(p95_ttfts), 2),
+            "wall_s": round(statistics.median(walls), 3),
+            "total_generated": int(statistics.median(r["total_generated"] for r in rep_rows)),
+            "valid_json": valid_total,
+            "total_requests": requests_total,
+            "all_valid": valid_total == requests_total,
+            "finish_reasons": sorted(all_finish),
+            "errors": sample_errors,
+            "repeats": rep_rows,
+        }
+    return res
+
+
 def run_json_schema_bench(url: str, model: str, extra: dict | None = None) -> dict:
     prompt = "Generate a detailed P1 production incident report JSON for a CUDA KV-cache OOM outage in us-east-1 and eu-west-1."
     body_extra = dict(extra or {})
@@ -1411,6 +1564,48 @@ def run_suite5(args):
                                 out["json_schema"][track_prefix] = run_json_schema_bench(srv["url"], srv["model"], extra=extra)
                             except Exception as e:
                                 out["json_schema"][track_prefix] = {"error": str(e)}
+                        if getattr(args, "sampling_sweep", False):
+                            sweep_concs = [1, 4, 8, 16]
+                            sampled_extra = {**extra, "temperature": 0.7, "top_p": 0.9, "seed": 42}
+                            log(f"[Suite 5] {key} --sampling-sweep non-greedy (temp=0.7, top_p=0.9)")
+                            samp_rec = run_concurrency_sweep(
+                                srv["url"], srv["model"], sweep_concs, 128, shared_prefix,
+                                extra=sampled_extra, repeats=repeats, prefix_cache=pc,
+                            )
+                            samp_scale = round(
+                                samp_rec["16"]["aggregate_tok_s"] / max(samp_rec["1"]["aggregate_tok_s"], 1e-6), 2
+                            )
+                            out.setdefault("sampling_sweep", {})[key] = {
+                                "params": {"temperature": 0.7, "top_p": 0.9, "seed": 42},
+                                "scaling_c16_vs_c1": samp_scale,
+                                "results": samp_rec,
+                            }
+                            log(f"[Suite 5] {key} --sampling-sweep concurrent JSON schema (greedy)")
+                            json_greedy_rec = run_concurrent_json_schema_sweep(
+                                srv["url"], srv["model"], sweep_concs, max_tokens=256,
+                                extra=extra, repeats=repeats,
+                            )
+                            jg_scale = round(
+                                json_greedy_rec["16"]["aggregate_tok_s"] / max(json_greedy_rec["1"]["aggregate_tok_s"], 1e-6), 2
+                            )
+                            out.setdefault("concurrent_json_schema_greedy", {})[key] = {
+                                "params": {"temperature": 0, "strict": True},
+                                "scaling_c16_vs_c1": jg_scale,
+                                "results": json_greedy_rec,
+                            }
+                            log(f"[Suite 5] {key} --sampling-sweep concurrent JSON schema (sampled)")
+                            json_samp_rec = run_concurrent_json_schema_sweep(
+                                srv["url"], srv["model"], sweep_concs, max_tokens=256,
+                                extra=sampled_extra, repeats=repeats,
+                            )
+                            js_scale = round(
+                                json_samp_rec["16"]["aggregate_tok_s"] / max(json_samp_rec["1"]["aggregate_tok_s"], 1e-6), 2
+                            )
+                            out.setdefault("concurrent_json_schema_sampled", {})[key] = {
+                                "params": {"temperature": 0.7, "top_p": 0.9, "seed": 42, "strict": True},
+                                "scaling_c16_vs_c1": js_scale,
+                                "results": json_samp_rec,
+                            }
                         tel = srv["sampler"].stop()
                         mem_info = parse_engine_log_memory("palito", srv["log_file"])
                         entry = {
@@ -1711,13 +1906,22 @@ def _run_ruler32k_proxy(args):
 
 
 def main():
+    global PALITO_BIN
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("suite", choices=["suite1", "suite2", "suite3", "suite3b", "ruler32k", "suite4", "suite5", "suite6"])
     p.add_argument("--tokens", type=int, default=256)
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--warmups", type=int, default=1)
     p.add_argument("--only", nargs="*", help="Filter model/config labels (substring or exact match)")
+    p.add_argument("--palito-bin", default=None, help="Override path to palito binary (defaults to PALITO_BIN env or ~/.local/bin/palito)")
+    p.add_argument(
+        "--sampling-sweep",
+        action="store_true",
+        help="Suite 5: also run non-greedy (temp=0.7, top_p=0.9) and concurrent strict JSON Schema sweeps at c=1,4,8,16",
+    )
     args = p.parse_args()
+    if args.palito_bin:
+        PALITO_BIN = args.palito_bin
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     {
         "suite1": run_suite1,

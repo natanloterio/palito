@@ -1495,6 +1495,22 @@ __device__ __forceinline__ void load_q8_0_lane8(
     }
 }
 
+// As load_q8_0_lane8 for a whole warp: 8 consecutive blocks (272 bytes) in three coalesced
+// loads without lane-dependent branches. `gb` is the lane's own block; the first of the 8
+// must be even, so each even block is followed by one whose scale its last word carries.
+// All 32 lanes must call it together.
+__device__ __forceinline__ void load_q8_0_warp8(
+    const u8 *w, u64 gb, int lane, float &d_w, int &w_lo, int &w_hi) {
+    const int pair = lane & 3, odd = (lane >> 2) & 1;
+    const unsigned int *q = reinterpret_cast<const unsigned int *>(w + gb * 34 + 2 * odd + 8 * pair);
+    const unsigned int u0 = __ldg(q), u1 = __ldg(q + 1), u2 = __ldg(q + 2 - odd);
+    w_lo = (int)(odd ? u0 : __byte_perm(u0, u1, 0x5432));
+    w_hi = (int)(odd ? u1 : __byte_perm(u1, u2, 0x5432));
+    // Even blocks: lane 0 of the quad holds this block's scale, lane 3 the next block's.
+    const unsigned int scale = pair == 0 ? (u0 & 0xffffu) : (u2 >> 16);
+    d_w = half_value_bits(__shfl_sync(0xffffffffu, scale, (lane & ~3) - odd));
+}
+
 // Vectorized Q8_0 x Q8_1 row part using hardware dp4a.s32.s32:
 // 4 lanes cooperate on each 32-element (34-byte) Q8_0 block -> 8 blocks (256 elements) per warp step!
 __device__ __forceinline__ float q8_0_q8_1_row_part(
@@ -1506,6 +1522,31 @@ __device__ __forceinline__ float q8_0_q8_1_row_part(
     int pair = lane & 3;
     int elem = pair << 3;
     float acc = 0.0f;
+    if ((num_blocks & 7) == 0 && (base_gb & 1) == 0) {
+        // Same terms in the same order as below; the next step's weights load early.
+        int b = part * 8 + sub;
+        if (b >= num_blocks) return 0.0f;
+        float d_w;
+        int w_lo, w_hi;
+        load_q8_0_warp8(w, base_gb + (u64)b, lane, d_w, w_lo, w_hi);
+        while (true) {
+            const int next = b + warps * 8;
+            const bool more = next < num_blocks;
+            float d_next = 0.0f;
+            int lo_next = 0, hi_next = 0;
+            if (more) load_q8_0_warp8(w, base_gb + (u64)next, lane, d_next, lo_next, hi_next);
+            const dp4a_q8_1 &xb = x_q8[b];
+            int2 xv = *(const int2 *)&xb.qs4[2 * pair];
+            int dot = palito_dp4a_s8(w_hi, xv.y, palito_dp4a_s8(w_lo, xv.x, 0));
+            acc += (d_w * xb.d) * (float)dot;
+            if (!more) break;
+            b = next;
+            d_w = d_next;
+            w_lo = lo_next;
+            w_hi = hi_next;
+        }
+        return warp_sum(acc);
+    }
     for (int b = part * 8 + sub; b < num_blocks; b += warps * 8) {
         float d_w;
         int w_lo, w_hi;
@@ -2218,12 +2259,18 @@ matvec_gate_up_q8_1_rows(
             int num_blocks = width >> 5;
             u64 base_gb = offset >> 5;
             int sub = lane >> 2, pair = lane & 3, elem = pair << 3;
+            const bool whole = (num_blocks & 7) == 0 && (base_gb & 1) == 0;
             float g_acc = 0.0f, u_acc = 0.0f;
             for (int b = part * 8 + sub; b < num_blocks; b += warps * 8) {
                 float gd_w, ud_w;
                 int gw_lo, gw_hi, uw_lo, uw_hi;
-                load_q8_0_lane8(gate, base_gb + (u64)b, pair, elem, gd_w, gw_lo, gw_hi);
-                load_q8_0_lane8(up, base_gb + (u64)b, pair, elem, ud_w, uw_lo, uw_hi);
+                if (whole) {
+                    load_q8_0_warp8(gate, base_gb + (u64)b, lane, gd_w, gw_lo, gw_hi);
+                    load_q8_0_warp8(up, base_gb + (u64)b, lane, ud_w, uw_lo, uw_hi);
+                } else {
+                    load_q8_0_lane8(gate, base_gb + (u64)b, pair, elem, gd_w, gw_lo, gw_hi);
+                    load_q8_0_lane8(up, base_gb + (u64)b, pair, elem, ud_w, uw_lo, uw_hi);
+                }
                 const dp4a_q8_1 &xb = in_q8[b];
                 int2 xv = *(const int2 *)&xb.qs4[2 * pair];
                 float xd = xb.d;
@@ -2368,6 +2415,7 @@ matvec_q8_1_lmhead(const u8 *w, int kind, const dp4a_q8_1 *x_q8, float *y, int w
     } else {
         int num_blocks = width >> 5;
         int sub = lane >> 2, pair = lane & 3, elem = pair << 3;
+        const bool whole = (num_blocks & 7) == 0;
         if (row_base + 4 <= rows) {
             for (int b = sub; b < num_blocks; b += 8) {
                 const dp4a_q8_1 &xb = s_x[b];
@@ -2378,7 +2426,8 @@ matvec_q8_1_lmhead(const u8 *w, int kind, const dp4a_q8_1 *x_q8, float *y, int w
                     u64 gb = (u64)(row_base + r) * (u64)num_blocks + (u64)b;
                     float d_w;
                     int w_lo, w_hi;
-                    load_q8_0_lane8(w, gb, pair, elem, d_w, w_lo, w_hi);
+                    if (whole) load_q8_0_warp8(w, gb, lane, d_w, w_lo, w_hi);
+                    else load_q8_0_lane8(w, gb, pair, elem, d_w, w_lo, w_hi);
                     int dot = palito_dp4a_s8(w_hi, xv.y, palito_dp4a_s8(w_lo, xv.x, 0));
                     acc[r] += (d_w * xd) * (float)dot;
                 }

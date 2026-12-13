@@ -173,6 +173,8 @@ impl CudaBackend {
         let tokens: Vec<i32> = rows.iter().flat_map(|r| r.tokens.iter().copied()).collect();
         if self.q6k_slot_prefill_supported() {
             self.q6k_slot_prefill_forward(&tokens)?;
+        } else if self.q8_0_slot_prefill_supported() {
+            self.q8_0_slot_prefill_forward(&tokens)?;
         } else {
             self.force_prefill_path = true;
             let result = self.batched_prefill_inner(&tokens, 0, false, None, false, false);
@@ -216,7 +218,7 @@ impl CudaBackend {
     }
 
     /// Computes greedy next tokens for all segments with `sample == true` (skipping
-    /// intermediate chunks completely, and batching 2..=16 Q6_K LM head rows on Tensor Cores).
+    /// intermediate chunks completely, and batching Q6_K and Q8_0 LM head rows on Tensor Cores).
     fn greedy_segments_chunks(&mut self, rows: &[PromptChunk]) -> Result<Vec<Option<i32>>> {
         let vocabulary = self.weights.spec.info.vocab_tokens;
         let mut sampled_positions: Vec<(usize, usize, u32)> = Vec::new();
@@ -259,7 +261,10 @@ impl CudaBackend {
             && self.functions.contains_key("matvec_q6k_mma16")
             && std::env::var_os("PALITO_NO_Q6K_MMA").is_none();
 
-        if can_batch_mma {
+        let can_batch_q8_0 =
+            (1..=super::slot_batch::MAX_ROWS).contains(&k) && self.q8_0_slot_head_supported();
+
+        if can_batch_mma || can_batch_q8_0 {
             self.ensure_slot_batch_outputs()?;
             // Gather the k final hidden states into work.x[0 .. k * width].
             // Since src_row >= dst_idx always (every chunk has >= 1 token), ascending
@@ -284,12 +289,13 @@ impl CudaBackend {
                 width_i32,
                 self.weights.spec.epsilon
             );
+            let q8_0_head = can_batch_q8_0 && self.q8_0_slot_head(k)?;
             let t = self
                 .weights
                 .output
                 .as_ref()
                 .unwrap_or(&self.weights.embedding);
-            {
+            if !q8_0_head {
                 let batch_logits = self.work.batch_logits.as_mut().unwrap();
                 launch!(
                     self,

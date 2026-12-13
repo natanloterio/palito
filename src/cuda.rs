@@ -2121,9 +2121,24 @@ pub(in crate::cuda) fn dp4a_q8_kind_ok(kind: i32, width: i32) -> bool {
     (kind == 8 && width >= 256 && width % 32 == 0) || (kind == 42 && width % 64 == 0)
 }
 
+/// Dense B=1 projections that take per-32 s8 activations (`dp4a`) instead of f32 ones.
+/// Q8_0 then matches the activations of its own batched prefill; `PALITO_NO_Q8_0_DP4A=1`
+/// keeps f32.
 #[inline]
 fn dense_dp4a_q8_kind_ok(kind: i32, width: i32) -> bool {
-    (kind == 42 && width % 64 == 0) || (kind == 140 && width % 256 == 0)
+    static Q8_0: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    dense_dp4a_shape_ok(kind, width)
+        && (kind != 8
+            || *Q8_0.get_or_init(|| std::env::var_os("PALITO_NO_Q8_0_DP4A").is_none()))
+}
+
+/// Q8_0 needs whole 8-block steps: `load_q8_0_warp8` (kernels.cu) reads 8 blocks at a time.
+fn dense_dp4a_shape_ok(kind: i32, width: i32) -> bool {
+    match kind {
+        42 => width % 64 == 0,
+        8 | 140 => width >= 256 && width % 256 == 0,
+        _ => false,
+    }
 }
 
 /// Returns true when CUDA libraries and `device` can be initialized.

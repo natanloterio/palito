@@ -9,6 +9,7 @@
 //! - GGUF `Q6_K` models: 256-thread (`128`-row/CTA + Split-K) FP16 `hi+lo` Tensor-Core
 //!   projections (`q6k_mma128_splitk`) for multi-slot decode, plus `BN = 32` FP16 `hi+lo`
 //!   Tensor-Core projections (`q6k_prefill_mma32`) for multi-slot prompt prefill.
+//! - GGUF `Q8_0` models: INT8 Tensor-Core projections (`slot_q8_0`) for both.
 
 use super::{
     CompileOptions, CudaBackend, CudaMatmul, DeviceTensor, ResidualFormat, cache, failure, invalid,
@@ -19,6 +20,9 @@ use cudarc::driver::{
     CudaFunction, CudaGraph, CudaSlice, DevicePtr, LaunchConfig, PushKernelArg, sys,
 };
 use std::collections::HashMap;
+
+#[path = "slot_q8_0.rs"]
+mod slot_q8_0;
 
 #[cfg(feature = "qtip-research")]
 use super::plt1::Plt1GpuTensor;
@@ -851,6 +855,8 @@ pub(super) struct SlotBatch {
     #[cfg(feature = "qtip-research")]
     plt1_rt: Option<Plt1SlotRuntime>,
     q6k_kernels: Option<Q6kSlotKernels>,
+    /// Present when every layer projection is Q8_0 (`q8_0_slot_layers`).
+    q8_0: Option<slot_q8_0::Kernels>,
     /// Position of each row's token.
     pub positions: CudaSlice<i32>,
     /// Per layer, per row: the base address of the row's slot cache.
@@ -893,11 +899,13 @@ impl CudaBackend {
         #[cfg(feature = "qtip-research")]
         let plt1_rt = self.compile_plt1_slot_runtime()?;
         let q6k_kernels = self.compile_q6k_slot_kernels()?;
+        let q8_0 = self.compile_q8_0_slot_kernels()?;
         self.slot_batch = Some(SlotBatch {
             graphs: HashMap::new(),
             #[cfg(feature = "qtip-research")]
             plt1_rt,
             q6k_kernels,
+            q8_0,
             positions: self.stream.alloc_zeros(MAX_ROWS).map_err(failure)?,
             keys: self.stream.alloc_zeros(layers * MAX_ROWS).map_err(failure)?,
             values: self.stream.alloc_zeros(layers * MAX_ROWS).map_err(failure)?,
@@ -936,9 +944,12 @@ impl CudaBackend {
     }
 
     /// Pure `&self` check for whether slot prompt evaluation is chunk-invariant
-    /// (either PLT1 IMMA or all-Q6_K `q6k_prefill_mma64` slot prefill).
+    /// (PLT1 IMMA, or all-Q6_K `q6k_prefill_mma64` / all-Q8_0 `slot_q8_0` slot prefill).
     pub(super) fn exact_slot_prefix(&self) -> bool {
-        self.prompt_chunk_invariant() || self.is_all_q6k_slot_prefill()
+        self.prompt_chunk_invariant()
+            || self.is_all_q6k_slot_prefill()
+            || (std::env::var_os("PALITO_NO_EXACT_PREFIX").is_none()
+                && self.q8_0_slot_prefill_supported())
     }
 
     fn is_all_q6k_slot_prefill(&self) -> bool {
@@ -1354,6 +1365,9 @@ impl CudaBackend {
         if self.qtip.is_some() {
             return false;
         }
+        if self.q8_0_slot_layers() {
+            return true;
+        }
         self.compute_cap.0 >= 8
             && self.weights.layers.iter().all(|l| {
                 let gate = l.gate.as_ref().unwrap();
@@ -1702,6 +1716,10 @@ impl CudaBackend {
                         None,
                         n_i32,
                     )?;
+                } else if let Some(q8_0) = &batch.q8_0 {
+                    self.quantize_slot_q8_from_normalized(total_width)?;
+                    let qkv = [SlotProj::Q, SlotProj::K, SlotProj::V];
+                    self.q8_0_slot_project(q8_0, index, &qkv, n_i32)?;
                 } else {
                     self.gguf_slot_projections_qkv(index, n_i32, batch.q6k_kernels.as_ref())?;
                 }
@@ -1898,6 +1916,9 @@ impl CudaBackend {
                         None,
                         n_i32,
                     )?;
+                } else if let Some(q8_0) = &batch.q8_0 {
+                    self.q8_0_slot_quantize_attended(n_i32 * qw)?;
+                    self.q8_0_slot_project(q8_0, index, &[SlotProj::Output], n_i32)?;
                 } else {
                     self.gguf_slot_mmq_single(index, SlotProj::Output, n_i32)?;
                 }
@@ -1985,6 +2006,8 @@ impl CudaBackend {
                         Some(&self.work.up),
                         n_i32,
                     )?;
+                } else if let Some(q8_0) = &batch.q8_0 {
+                    self.q8_0_slot_ffn(q8_0, index, n_i32)?;
                 } else {
                     self.gguf_slot_ffn(index, n_i32, activated, batch.q6k_kernels.as_ref())?;
                 }
@@ -2472,12 +2495,13 @@ impl CudaBackend {
             self.weights.spec.epsilon
         );
 
+        let q8_0_head = self.q8_0_slot_head(n)?;
         let t = self
             .weights
             .output
             .as_ref()
             .unwrap_or(&self.weights.embedding);
-        {
+        if !q8_0_head {
             let batch_logits = self.work.batch_logits.as_mut().unwrap();
             let q6k_mma = self.functions.contains_key("matvec_q6k_mma16")
                 && std::env::var_os("PALITO_NO_Q6K_MMA").is_none();

@@ -18,8 +18,17 @@ use crate::{
     tokenizer::Tokenizer,
     transformer::invalid,
 };
-use cudarc::driver::PinnedHostSlice;
+use cudarc::driver::{CudaGraph, PinnedHostSlice};
 use std::{path::Path, sync::Arc};
+
+/// Keys up to which decode uses the single-pass attention kernel instead of split-K. The
+/// decode graph holds the split-K kernels, so earlier positions run eagerly.
+const SINGLE_PASS_KEYS: usize = 16;
+
+/// Split-K column count for a decode step at `pos` (`w4_decode_splits` in wave4.cu).
+fn decode_splits(pos: usize) -> usize {
+    (pos + 1).div_ceil(16).clamp(1, ATTN_MAX_SPLITS)
+}
 
 struct DevMamba2 {
     ssm_in: DeviceTensor,
@@ -89,10 +98,14 @@ struct SlotState {
     logits: Vec<f32>,
     sampled_token: Option<i32>,
     state: State,
+    /// Captured greedy decode step over this slot's KV and SSM buffers.
+    decode_graph: Option<CudaGraph>,
 }
 
 struct Work {
     tokens: CudaSlice<i32>,
+    /// Position of the decode step, read by the `*_graph` kernels.
+    decode_pos: CudaSlice<i32>,
     zero_ids: CudaSlice<i32>,
     x: CudaSlice<f32>,
     normed: CudaSlice<f32>,
@@ -141,11 +154,17 @@ pub(in crate::cuda) struct NemotronHCuda {
     work: Work,
     pinned_tok: PinnedHostSlice<i32>,
     capacity: usize,
+    /// False under `PALITO_NO_W4_GRAPH=1` (every decode step launched kernel by kernel).
+    use_decode_graph: bool,
 }
 
 impl Drop for NemotronHCuda {
     fn drop(&mut self) {
         self.stream.context().record_err(self.stream.synchronize());
+        // Graphs hold raw addresses of the buffers below.
+        for slot in &mut self.slots {
+            slot.decode_graph = None;
+        }
     }
 }
 
@@ -343,7 +362,14 @@ impl NemotronHCuda {
             options.kernel_cache_dir.as_deref(),
             kv_format,
         )?;
-        let stream = cuda.default_stream();
+        // Dedicated non-blocking stream with event tracking disabled enables CUDA Graph capture:
+        // `cuStreamBeginCapture` rejects the legacy default stream (`NULL`), and cudarc's per-slice
+        // event tracking would wait on pre-capture events inside the capture region.
+        // `NemotronHCuda` owns this single stream and never shares device buffers across streams.
+        unsafe {
+            cuda.disable_event_tracking();
+        }
+        let stream = cuda.new_stream().map_err(failure)?;
         let mut staging = Vec::new();
         let mut upload = |t: Tensor| DeviceTensor::upload_with_staging(t, &stream, &mut staging);
 
@@ -463,12 +489,14 @@ impl NemotronHCuda {
                 logits: vec![0.0; p.vocab],
                 sampled_token: None,
                 state: State::default(),
+                decode_graph: None,
             });
         }
 
         let has_moe = p.n_expert > 0;
         let work = Work {
             tokens: alloc_i32(capacity)?,
+            decode_pos: alloc_i32(1)?,
             zero_ids: alloc_i32(capacity.max(p.n_expert_used_max).max(4))?,
             x: alloc_f32(capacity * p.width)?,
             normed: alloc_f32(capacity * p.width)?,
@@ -591,6 +619,8 @@ impl NemotronHCuda {
             work,
             pinned_tok,
             capacity,
+            use_decode_graph: !std::env::var("PALITO_NO_W4_GRAPH")
+                .is_ok_and(|v| !v.is_empty() && v != "0"),
         })
     }
 
@@ -607,17 +637,22 @@ impl NemotronHCuda {
     }
 
     fn forward_chunk(&mut self, tokens: &[i32], start_pos: usize) -> Result<()> {
-        let count = tokens.len();
+        self.stream
+            .memcpy_htod(tokens, &mut self.work.tokens.slice_mut(0..tokens.len()))
+            .map_err(failure)?;
+        self.launch_layers(tokens.len(), start_pos, false)
+    }
+
+    /// Every layer for the `count` tokens in `work.tokens`. With `graph_mode` (one token) the
+    /// position comes from `work.decode_pos` on the device and `start_pos` is unused.
+    fn launch_layers(&mut self, count: usize, start_pos: usize, graph_mode: bool) -> Result<()> {
+        debug_assert!(!graph_mode || count == 1);
         let count_i32 = count as i32;
         let w = self.params.width;
         let w_i32 = w as i32;
         let eps = self.params.epsilon;
         let slot_idx = self.active_slot;
         let fast = self.matmul.f32_tiled();
-
-        self.stream
-            .memcpy_htod(tokens, &mut self.work.tokens.slice_mut(0..count))
-            .map_err(failure)?;
 
         w4_launch!(
             self,
@@ -789,23 +824,65 @@ impl NemotronHCuda {
                             block_dim: (256, 1, 1),
                             shared_mem_bytes: 0,
                         };
-                        let mut args =
-                            self.stream.launch_builder(&self.functions["w4_store_kv_nope"]);
+                        let kernel = if graph_mode {
+                            "w4_store_kv_nope_graph"
+                        } else {
+                            "w4_store_kv_nope"
+                        };
+                        let mut args = self.stream.launch_builder(&self.functions[kernel]);
                         args.arg(&self.work.k);
                         args.arg(&self.work.v);
                         args.arg(k_cache);
                         args.arg(v_cache);
                         args.arg(&kv_w_i32);
-                        args.arg(&start_pos_i32);
-                        args.arg(&count_i32);
+                        if graph_mode {
+                            args.arg(&self.work.decode_pos);
+                        } else {
+                            args.arg(&start_pos_i32);
+                            args.arg(&count_i32);
+                        }
                         unsafe { args.launch(cfg) }.map_err(failure)?;
                     }
 
                     {
                         let k_cache = &self.slots[slot_idx].keys[kv_idx];
                         let v_cache = &self.slots[slot_idx].values[kv_idx];
-                        if count == 1 && start_pos + 1 > 16 {
-                            let num_splits = (start_pos + 1).div_ceil(16).clamp(1, ATTN_MAX_SPLITS);
+                        if graph_mode {
+                            // Most splits any position of this context can use.
+                            let last_pos = (self.info.context_tokens as usize).max(1) - 1;
+                            let max_splits = decode_splits(last_pos);
+                            let max_splits_i32 = max_splits as i32;
+                            let cfg_s = LaunchConfig {
+                                grid_dim: (a.heads as u32, max_splits as u32, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            };
+                            let mut args_s = self
+                                .stream
+                                .launch_builder(&self.functions["w4_attend_split_decode_graph"]);
+                            args_s.arg(&self.work.q);
+                            args_s.arg(k_cache);
+                            args_s.arg(v_cache);
+                            args_s.arg(&mut self.work.attn_partials);
+                            args_s.arg(&heads_i32);
+                            args_s.arg(&kv_heads_i32);
+                            args_s.arg(&hd_i32);
+                            args_s.arg(&self.work.decode_pos);
+                            args_s.arg(&max_splits_i32);
+                            unsafe { args_s.launch(cfg_s) }.map_err(failure)?;
+
+                            w4_launch!(
+                                self,
+                                "w4_attend_combine_decode_graph",
+                                (a.heads as u32, 1, 1),
+                                &self.work.attn_partials,
+                                &mut self.work.attended,
+                                &hd_i32,
+                                &self.work.decode_pos,
+                                &max_splits_i32
+                            );
+                        } else if count == 1 && start_pos + 1 > SINGLE_PASS_KEYS {
+                            let num_splits = decode_splits(start_pos);
                             let num_splits_i32 = num_splits as i32;
                             let cfg_s = LaunchConfig {
                                 grid_dim: (a.heads as u32, num_splits as u32, 1),
@@ -1156,6 +1233,86 @@ impl NemotronHCuda {
         Ok(())
     }
 
+    /// Logits of row `row` of the last chunk.
+    fn launch_head(&mut self, row: usize) -> Result<()> {
+        let w = self.params.width;
+        let last_normed = self.work.normed.slice(row * w..(row + 1) * w);
+        let head = self.output.as_ref().unwrap_or(&self.embedding);
+        w4_project!(self, head, &last_normed, &mut self.work.logits, 1);
+        Ok(())
+    }
+
+    fn launch_argmax(&mut self) -> Result<()> {
+        let vocab_i32 = self.params.vocab as i32;
+        let n_parts = ARGMAX_BLOCKS as i32;
+        w4_launch!(
+            self,
+            "w4_argmax_stage1",
+            (ARGMAX_BLOCKS as u32, 1, 1),
+            &self.work.logits,
+            &vocab_i32,
+            &mut self.work.argmax_scores,
+            &mut self.work.argmax_ids
+        );
+        w4_launch!(
+            self,
+            "w4_argmax_stage2",
+            (1, 1, 1),
+            &self.work.argmax_scores,
+            &self.work.argmax_ids,
+            &n_parts,
+            &mut self.work.argmax_out
+        );
+        Ok(())
+    }
+
+    /// Captures one greedy decode step of the active slot. Nothing runs on the device.
+    fn capture_decode_graph(&mut self) -> Result<CudaGraph> {
+        if self.stream.cu_stream().is_null() || self.stream.context().is_event_tracking() {
+            return Err(failure(
+                "Nemotron-H decode graph capture requires a dedicated stream with event tracking disabled",
+            ));
+        }
+        self.stream.synchronize().map_err(failure)?;
+        self.stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+            .map_err(failure)?;
+        let launched = self
+            .launch_layers(1, 0, true)
+            .and_then(|()| self.launch_head(0))
+            .and_then(|()| self.launch_argmax());
+        // End the capture even after a failed launch, so the stream stays usable.
+        let captured = self
+            .stream
+            .end_capture(
+                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            )
+            .map_err(failure);
+        launched?;
+        captured?.ok_or_else(|| failure("Nemotron-H decode graph capture was empty"))
+    }
+
+    /// One greedy decode step through the slot's captured graph, up to `work.argmax_out`.
+    fn replay_decode(&mut self, token: i32, position: usize) -> Result<()> {
+        let slot_idx = self.active_slot;
+        if self.slots[slot_idx].decode_graph.is_none() {
+            let graph = self.capture_decode_graph()?;
+            self.slots[slot_idx].decode_graph = Some(graph);
+        }
+        self.stream
+            .memcpy_htod(&[token], &mut self.work.tokens.slice_mut(0..1))
+            .map_err(failure)?;
+        self.stream
+            .memcpy_htod(&[position as i32], &mut self.work.decode_pos)
+            .map_err(failure)?;
+        self.slots[slot_idx]
+            .decode_graph
+            .as_ref()
+            .ok_or_else(|| failure("Nemotron-H decode graph missing"))?
+            .launch()
+            .map_err(failure)
+    }
+
     fn run_eval(&mut self, tokens: &[i32], position: u32, copy_logits: bool) -> Result<()> {
         let slot_idx = self.active_slot;
         self.slots[slot_idx]
@@ -1163,21 +1320,37 @@ impl NemotronHCuda {
             .begin(tokens, position, &self.info)?;
         self.slots[slot_idx].sampled_token = None;
 
+        let replay = self.use_decode_graph
+            && !copy_logits
+            && tokens.len() == 1
+            && position as usize + 1 > SINGLE_PASS_KEYS;
+        if replay {
+            self.replay_decode(tokens[0], position as usize)?;
+        } else {
+            self.launch_eval(tokens, position as usize)?;
+            if !copy_logits {
+                self.launch_argmax()?;
+            }
+        }
+        self.finish_eval(tokens.len(), position as usize, copy_logits)
+    }
+
+    /// All chunks of `tokens`, then the logits of the last one.
+    fn launch_eval(&mut self, tokens: &[i32], position: usize) -> Result<()> {
         let mut offset = 0usize;
         let mut last_count = 0usize;
         while offset < tokens.len() {
             let take = (tokens.len() - offset).min(self.capacity);
-            self.forward_chunk(&tokens[offset..offset + take], position as usize + offset)?;
+            self.forward_chunk(&tokens[offset..offset + take], position + offset)?;
             offset += take;
             last_count = take;
         }
+        self.launch_head(last_count - 1)
+    }
 
-        let w = self.params.width;
-        let vocab_i32 = self.params.vocab as i32;
-        let last_normed = self.work.normed.slice((last_count - 1) * w..last_count * w);
-        let head = self.output.as_ref().unwrap_or(&self.embedding);
-        w4_project!(self, head, &last_normed, &mut self.work.logits, 1);
-
+    /// Reads back the logits or the sampled token and advances the slot.
+    fn finish_eval(&mut self, count: usize, position: usize, copy_logits: bool) -> Result<()> {
+        let slot_idx = self.active_slot;
         if copy_logits {
             let host_logits = &mut self.slots[slot_idx].logits;
             self.stream
@@ -1188,25 +1361,6 @@ impl NemotronHCuda {
                 return Err(Error::Backend("nonfinite Nemotron-H CUDA logits".into()));
             }
         } else {
-            let n_parts = ARGMAX_BLOCKS as i32;
-            w4_launch!(
-                self,
-                "w4_argmax_stage1",
-                (ARGMAX_BLOCKS as u32, 1, 1),
-                &self.work.logits,
-                &vocab_i32,
-                &mut self.work.argmax_scores,
-                &mut self.work.argmax_ids
-            );
-            w4_launch!(
-                self,
-                "w4_argmax_stage2",
-                (1, 1, 1),
-                &self.work.argmax_scores,
-                &self.work.argmax_ids,
-                &n_parts,
-                &mut self.work.argmax_out
-            );
             self.stream
                 .memcpy_dtoh(&self.work.argmax_out, &mut self.pinned_tok)
                 .map_err(failure)?;
@@ -1220,10 +1374,10 @@ impl NemotronHCuda {
             self.slots[slot_idx].sampled_token = Some(tok);
         }
 
-        let new_pos = position as usize + tokens.len();
+        let new_pos = position + count;
         self.memory.kv_live_bytes =
             (self.num_attn_layers * 2 * new_pos * self.kv_width_per_attn * 4) as u64;
-        self.slots[slot_idx].state.finish(tokens.len());
+        self.slots[slot_idx].state.finish(count);
         Ok(())
     }
 }
@@ -1357,5 +1511,138 @@ impl SlotBackend for NemotronHCuda {
 
     fn device_alive(&mut self) -> Result<()> {
         self.stream.synchronize().map_err(failure)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_splits_cover_keys_within_the_workspace() {
+        assert_eq!(decode_splits(0), 1);
+        assert_eq!(decode_splits(15), 1);
+        assert_eq!(decode_splits(16), 2);
+        assert_eq!(decode_splits(2047), ATTN_MAX_SPLITS);
+        assert_eq!(decode_splits(1 << 20), ATTN_MAX_SPLITS);
+        for pos in 0..4096 {
+            // Integer form used by `w4_decode_splits` on the device.
+            assert_eq!(decode_splits(pos), ((pos + 16) / 16).min(ATTN_MAX_SPLITS));
+            assert!(decode_splits(pos) <= decode_splits(pos + 1));
+        }
+    }
+
+    #[test]
+    fn decode_graph_kernels_are_preloaded_in_wave4() {
+        for kernel in [
+            "prefill_embedding",
+            "w4_rms_norm",
+            "w4_matvec_fast",
+            "matvec",
+            "w4_mamba2_conv_silu",
+            "w4_mamba2_scan",
+            "w4_grouped_rms_norm_inplace",
+            "w4_add_row_bias",
+            "w4_store_kv_nope_graph",
+            "w4_attend_split_decode_graph",
+            "w4_attend_combine_decode_graph",
+            "w4_moe_router_topk",
+            "w4_relu_sqr_inplace",
+            "w4_moe_combine",
+            "w4_add_inplace",
+            "w4_add_rms_norm",
+            "w4_argmax_stage1",
+            "w4_argmax_stage2",
+        ] {
+            assert!(
+                super::super::WAVE4_KERNELS.contains(&kernel),
+                "capture-path kernel {kernel} missing from WAVE4_KERNELS"
+            );
+        }
+    }
+
+    /// The position-from-memory kernels with a fixed grid give the bytes of the eager ones.
+    #[test]
+    fn graph_attention_kernels_match_eager_bits() {
+        let cuda = CudaContext::new(0).unwrap();
+        let stream = cuda.default_stream();
+        let f = compile_wave4_functions(&cuda, 12, 0, None, KvFormat::F32).unwrap();
+        let (heads, kv_heads, dim, context) = (8usize, 2usize, 128usize, 2304usize);
+        let kv_w = kv_heads * dim;
+        let wave = |n: usize, m: usize| -> Vec<f32> {
+            (0..n).map(|i| ((i * m % 2003) as f32 - 1001.0) / 700.0).collect()
+        };
+        let d_q = stream.clone_htod(&wave(heads * dim, 37)).unwrap();
+        let d_k = stream.clone_htod(&wave(kv_w, 61)).unwrap();
+        let d_v = stream.clone_htod(&wave(kv_w, 83)).unwrap();
+        let keys = wave(context * kv_w, 101);
+        let values = wave(context * kv_w, 113);
+        let (heads_i, kv_heads_i, dim_i, kv_w_i) =
+            (heads as i32, kv_heads as i32, dim as i32, kv_w as i32);
+        let max_splits = decode_splits(context - 1);
+        let grid = |x: usize, y: usize| LaunchConfig {
+            grid_dim: (x as u32, y as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        for pos in [16usize, 31, 32, 700, 2047, 2048, 2303] {
+            let mut outputs = Vec::new();
+            for graph in [false, true] {
+                let mut d_keys = stream.clone_htod(&keys).unwrap();
+                let mut d_values = stream.clone_htod(&values).unwrap();
+                let mut partials = stream
+                    .alloc_zeros::<f32>(heads * ATTN_MAX_SPLITS * (dim + 2))
+                    .unwrap();
+                let mut out = stream.alloc_zeros::<f32>(heads * dim).unwrap();
+                let pos_i = pos as i32;
+                let d_pos = stream.clone_htod(&[pos_i]).unwrap();
+                let splits = if graph { max_splits } else { decode_splits(pos) };
+                let splits_i = splits as i32;
+                let name = |eager, replay| &f[if graph { replay } else { eager }];
+
+                let mut b =
+                    stream.launch_builder(name("w4_store_kv_nope", "w4_store_kv_nope_graph"));
+                b.arg(&d_k).arg(&d_v).arg(&mut d_keys).arg(&mut d_values).arg(&kv_w_i);
+                if graph {
+                    b.arg(&d_pos);
+                } else {
+                    b.arg(&pos_i).arg(&1i32);
+                }
+                unsafe { b.launch(grid(kv_w.div_ceil(256), 1)) }.unwrap();
+
+                let mut b = stream.launch_builder(name(
+                    "w4_attend_split_decode",
+                    "w4_attend_split_decode_graph",
+                ));
+                b.arg(&d_q).arg(&d_keys).arg(&d_values).arg(&mut partials);
+                b.arg(&heads_i).arg(&kv_heads_i).arg(&dim_i);
+                if graph {
+                    b.arg(&d_pos);
+                } else {
+                    b.arg(&pos_i);
+                }
+                b.arg(&splits_i);
+                unsafe { b.launch(grid(heads, splits)) }.unwrap();
+
+                let mut b = stream.launch_builder(name(
+                    "w4_attend_combine_decode",
+                    "w4_attend_combine_decode_graph",
+                ));
+                b.arg(&partials).arg(&mut out).arg(&dim_i);
+                if graph {
+                    b.arg(&d_pos).arg(&splits_i);
+                } else {
+                    b.arg(&splits_i).arg(&0i32);
+                }
+                unsafe { b.launch(grid(heads, 1)) }.unwrap();
+                let bits: Vec<u32> = [&out, &d_keys, &d_values]
+                    .into_iter()
+                    .flat_map(|s| stream.clone_dtoh(s).unwrap())
+                    .map(f32::to_bits)
+                    .collect();
+                outputs.push(bits);
+            }
+            assert!(outputs[0] == outputs[1], "position {pos}: graph kernels differ");
+        }
     }
 }

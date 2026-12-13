@@ -1,39 +1,95 @@
 # Palito vs The Big 5 (RTX 5090 + Core i9-14900K)
 
-Reproducible, end-to-end HTTP streaming benchmarks comparing **Palito (`perf/big5-integrated`)** against the **5 most important LLM inference engines** on a single workstation (**NVIDIA GeForce RTX 5090 32 GiB**, driver `620.70.10`, CUDA 13 + **Intel Core i9-14900K** 24C/32T, DDR5):
+Reproducible, end-to-end HTTP streaming benchmarks comparing **Palito (`0.21.0`, commit `6146c64` + `sm_120` CUBIN arch fix)** against the **5 most important LLM inference engines** on a single workstation (**NVIDIA GeForce RTX 5090 32 GiB**, driver `620.70.10`, CUDA UMD `13.5` + **Intel Core i9-14900K** 24C/32T, DDR5):
 
-| # | Engine | Version Pinned (`versions.lock.json`) | Runtime Configuration |
+| # | Engine | Version / Digest Pinned (`versions.lock.json`) | Non-Default Runtime Flags |
 | :-: | :--- | :--- | :--- |
-| **0** | **Palito** | `0.20.0+` (`32.4 MB` single Rust binary) | `palito serve --backend cuda` — **Pure Decode (`PALITO_NO_EAGLE3=1`)** and **Speculative (`EAGLE-3 + SuffixDecoding`)** strictly separated |
+| **0** | **Palito** | `0.21.0` (`6146c64`, `--features cuda,qtip-research`) | `PALITO_NO_EAGLE3=1` (Pure) · `--backend cuda --kv-cache f16 --threads 4` (`--context 8192 --parallel 1 --no-prefix-cache` in Suite 2; `--context 65536 --parallel 16` in Suite 5, `--no-prefix-cache` for PC OFF) |
 | **1** | **Ollama** | `0.30.7` | `ollama serve` with `OLLAMA_FLASH_ATTENTION=1`, importing identical-SHA256 `.gguf` files via `FROM <path>` |
-| **2** | **`llama.cpp`** | `1.0.0-dev` (build `12434`, commit `6b01a4767`, CUDA 13) | `llama-server -ngl 99 -fa on -np 1..8 --jinja --reasoning-format none` |
+| **2** | **`llama.cpp`** | `1.0.0-dev` (build `12434`, commit `6b01a4767`, CUDA 13) | `llama-server -ngl 99 -fa on --jinja --reasoning-format none` (`-c 8192 -np 1 --cache-ram 0` in Suite 2; `-c 65536 -np 16` in Suite 5, `--cache-ram 0` for PC OFF; request `top_k=1, seed=0`) |
 | **3** | **ExLlamaV3** | `1.7.2` (`EXL3`) | Native PyTorch `cu130` + `turboderp/Llama-3.1-8B-Instruct-exl3` (`3.0 bpw`) |
-| **4** | **SGLang** | `lmsysorg/sglang:latest` (`FlashInfer`) | `python3 -m sglang.launch_server` on `Qwen/Qwen3-8B-FP8` (RadixAttention OFF & ON) |
-| **5** | **vLLM** | `vllm/vllm-openai:gemma` (`v1` engine) | `vllm serve` on `Qwen/Qwen3-8B-FP8` (Prefix Caching OFF & ON) |
+| **4** | **SGLang** | `1.0.0` (`torch 2.14.1+cu130`), Docker `lmsysorg/sglang:latest` (`sha256:02dea624d027...`) | `python3 -m sglang.launch_server --context-length 8192 --mem-fraction-static 0.72` (`--disable-radix-cache` for PC OFF) on `Qwen/Qwen3-8B-FP8` |
+| **5** | **vLLM** | `0.22.1rc1.dev357+g74b5964f0` (`torch 2.11.0+cu130`), Docker `vllm/vllm-openai:gemma` (`sha256:9c719fc0c869...`) | `--max-model-len 8192 --gpu-memory-utilization 0.72` (`--no-enable-prefix-caching` / `--enable-prefix-caching`) on `Qwen/Qwen3-8B-FP8` |
 
-All raw telemetry, per-request samples, hardware clocks/temperatures, and version hashes are committed in [`./raw/`](./raw/) and [`./versions.lock.json`](./versions.lock.json).
+All raw telemetry, per-request samples, hardware clocks/temperatures, and pinned version hashes/digests are committed in [`./raw/`](./raw/) and [`./versions.lock.json`](./versions.lock.json).
 
 ---
 
 ## Key Findings & Honest Crossover Guide
 
-1. **Identical-Bytes GGUF Sweep (`Suite 1`, Symmetric Cold Prefill):** Loading the **exact same `.gguf` file on disk** with a symmetric per-run prefix nonce defeating internal KV caching:
-   - **`gemma4:e2b`:** Palito beats `llama.cpp` and Ollama at every prompt size — **`464.2 tok/s` (`12.3 ms` TTFT)** @512, **`444.0 tok/s` (`60.2 ms`)** @4k, and **`425.8 tok/s` (`263.6 ms`)** @16k (vs `llama.cpp` `338.0 tok/s` / `335.0 ms`) with lower VRAM (**`+2.37 GiB`** vs `+2.46 GiB`) and **`-78%` Host RSS**.
-   - **`qwen3.5:4b`:** Palito beats `llama.cpp` and Ollama at every prompt size — **`354.9 tok/s` (`37.0 ms` TTFT)** @512, **`341.7 tok/s` (`203.6 ms`)** @4k, and **`314.1 tok/s` (`846.8 ms`)** @16k (vs `llama.cpp` `288.6 tok/s` / `913.7 ms`) with lower VRAM (**`+4.24 GiB`** vs `+4.30 GiB`).
-   - **`Qwen3-8B Q6_K`:** Palito leads pure decode (**`214.6 tok/s`** @512, **`189.3 tok/s`** @4k, **`122.4 tok/s`** @32k vs `llama.cpp` `199.6 / 183.8 / 122.0`), cold ready (**`0.90 s`** vs `1.25 s`), VRAM (**`+11.41 GiB`** vs `+11.45 GiB`), and Host RSS (**`431 MiB`** vs `6,852 MiB`, **`-93.7%`**).
-   - **`Qwen3-30B-A3B Q4_K_M` (18.56 GB):** Palito leads @512 (**`350.2 tok/s`**), @4k (**`292.4 tok/s`**), cold ready (**`1.69 s`** vs `2.05 s`), VRAM (**`+21.06 GiB`** vs `+21.20 GiB`), and Host RSS (**`472 MiB`** vs `18,137 MiB`, **`-97.4%`**).
-2. **8B Single-User & Sub-4-Bit Pareto (`Suite 2`):**
-   - **`Llama-3.1-8B` (`ctx=4096`):** Palito `PLT1 3.0 bpw` hits **`361.5 tok/s`**, **`0.95 s` ready**, **`+4,035 MiB` VRAM**, and **`8.25` WikiText-2 PPL** — beating `llama.cpp IQ3_XXS` (`341.2 tok/s`, `+4,167 MiB`, `9.09` PPL) and `ExLlamaV3 3.0 bpw` (`216.8 tok/s`, `10.25 s`, `+5,011 MiB` delta, `9.86` PPL). On `F16` (15 GB), Palito loads in **`1.64 s`** (`+15,393 MiB` VRAM) vs `llama.cpp` `2.07 s` (`+15,623 MiB`).
-   - **`Qwen3-8B` (`ctx=8192`):** Palito `PLT1 3.0 bpw` hits **`341.7 tok/s`** in **`1.34 s`** (`+4,771 MiB` VRAM) — **`2.28×` faster** than SGLang FP8 (`150.0 tok/s`, `112.7 s`, `+22,004 MiB`) and **`2.35×` faster** than vLLM FP8 (`145.1 tok/s`, `101.1 s`, `+22,992 MiB`).
-3. **Multi-Client Concurrency (`Suite 5`, `c = 1..16`):** With CUDA-graphed prepacked `PLT1` multi-slot decode, L2 shared-prefix slot prefill, arrival coalescing, and token-exact prefix reuse, **Palito leads SGLang, vLLM, and `llama.cpp` at every concurrency level `c = 1..16`**:
-   - **Prefix Cache ON:** **`279.6 -> 3,166.6 tok/s`** with **`36.7 ms`** median TTFT at `c = 16` (**`1.62×` faster** than SGLang `1,951.0 tok/s` / `92.8 ms` and **`1.92×` faster** than vLLM `1,651.1 tok/s` / `102.4 ms`).
-   - **Prefix Cache OFF:** **`232.9 -> 943.6 tok/s`** at `c = 1..16` (ahead of SGLang `813.9` and vLLM `770.0`).
-   - **Same-GGUF `Q6_K` (`c = 16`, PC ON):** Palito **`1,147.1 tok/s` (`80.6 ms` TTFT)** vs `llama.cpp` `812.5 tok/s` (`770.3 ms` TTFT — **`9.6×` lower TTFT**).
-4. **Batched Embeddings & Zero-Overhead JSON Schema (`Suite 5`):**
-   - **Embeddings (`embeddinggemma-2:270m`):** Packed varlen INT8 MMQ hits **`3.37 ms` (`297 doc/s`)** @ `b=1`, **`7.41 ms` (`1,080 doc/s`)** @ `b=8`, and **`13.93 ms` (`2,297 doc/s`)** @ `b=32` — **`3.21×` faster** than `llama.cpp` (`44.67 ms`, `716 doc/s`).
-   - **JSON Schema (`strict: true`):** Palito `PLT1` runs at **`344.1 tok/s` (`375.8 ms` wall)** and `Q6_K` at **`190.2 tok/s` (`727.7 ms` wall)** vs `llama.cpp` `186.0 tok/s` (`856.3 ms`) and SGLang `150.2 tok/s` (`987.8 ms`).
-5. **Speculative Decoding (`Suite 4`, Strictly Separated Track):** Against direct `llama.cpp` speculative (`ngram` + `draft`) rows on Spec-Bench, Palito `EAGLE-3 + SuffixDecoding` hits **`572.2 tok/s`** (median `611.0`) on `Llama-3.1-8B` (**`1.66×`** vs `llama.cpp` `345.5`), **`432.2 tok/s`** on `Qwen3-8B` (**`2.09×`** vs `207.0`), and **`427.9 tok/s`** on `Qwen3-30B-A3B` (**`1.21×`** vs `355.0`).
-6. **32.4 MB Single Binary & Fastest 24-Thread CPU (`Suite 6`, `AVX-VNNI`):** Palito beats `llama.cpp` on both decode and TTFT across dense (`Phi-3-mini`: **`20.4 tok/s` / `97.3 ms`** vs `19.5 / 127.0 ms`) and MoE (`OLMoE-1B-7B`: **`59.1 tok/s` / `72.1 ms`** vs `48.3 / 98.0 ms`).
+1. **8-Bit Class Engine Comparison (`Qwen3-8B`: `Q8_0` vs `FP8` — Primary Comparison with SGLang & vLLM):**
+   - `Q8_0` (`8.71 GB`, `8.51 bpw`) is block-scaled INT8 and `FP8` (`9.44 GB` safetensors, `9.22 bpw`) is E4M3 float — these are **8-bit class** checkpoints with near-identical WikiText-2 perplexity (**`9.4788`** vs **`9.4870`** over 12,750 identical scored tokens), not identical weight formats.
+   - **Single-user (`B = 1`, `ctx = 8192`):** `llama.cpp Q8_0` leads decode at **`168.5 tok/s`** (`10.9 ms` TTFT), followed by `SGLang FP8` at **`148.1 tok/s`** (`11.6 ms`), while **Palito `Q8_0`** (**`143.4 tok/s`**, `19.8 ms` TTFT) **ties `vLLM FP8`** (**`143.4 tok/s`**, `12.8 ms` TTFT) while starting **100×–109× faster** (**`1.01 s`** vs `100.88–110.17 s`) and using **-94.9% less Host RSS** than `llama.cpp Q8_0` (**`448 MiB`** vs `8,746 MiB`).
+   - **Multi-client concurrency (`c = 1..16`):** In the 8-bit class, **SGLang `FP8`** (**`2,035.0 tok/s`** PC ON / **`822.5 tok/s`** PC OFF at `c = 16`) and **vLLM `FP8`** (**`1,696.5`** / **`759.0 tok/s`**) lead decisively, followed by **`llama.cpp Q8_0`** (`-np 16`: **`840.8`** / **`522.2 tok/s`**) and **Palito `Q8_0`** (**`641.4`** / **`338.6 tok/s`**). Palito `Q8_0` currently falls back to un-graphed `batched_prefill_inner` without shared-prefix cascade attention in multi-slot mode (see fallback audit below).
+   - **JSON Schema (`strict: true`, 8-bit class):** `SGLang FP8` (`149.6 tok/s`, `991.2 ms` wall), **Palito `Q8_0`** (`146.8 tok/s`, `1,065.0 ms` wall), and `llama.cpp Q8_0` (`156.5 tok/s`, `1,084.4 ms` wall) are within ~9% wall time; `vLLM FP8` failed with HTTP 500 `EngineCore` error.
+2. **Smaller-Format Track (`Qwen3-8B`: `PLT1 3.78 bpw` & `Q6_K 6.57 bpw` — Separate from 8-Bit Class):**
+   - Lower-bit weights require less memory bandwidth per token at a measurable quality cost (`PLT1`: **`11.0362`** WikiText-2 PPL vs **`9.4959`** `Q6_K`, **`9.4788`** `Q8_0`, **`9.4870`** `FP8`).
+   - Trading `+1.55` WikiText-2 PPL for `2.4×` smaller weights, **Palito `PLT1` (`3.87 GB`, `3.78 bpw`)** reaches **`336.6 tok/s`** at `B = 1` (`0.72 s` ready, `+4,874 MiB` VRAM) and **`3,156.4 tok/s`** (`35.6 ms` TTFT) at `c = 16` with Prefix Cache ON (**`830.5 tok/s`** PC OFF).
+   - On identical-bytes **`Qwen3-8B Q6_K`** (`6.73 GB`, `6.57 bpw`, PPL `9.4959`), Palito leads `llama.cpp Q6_K` at `B = 1` (**`214.8`** vs `202.0 tok/s`) and at `c = 16` PC ON (**`1,179.2 tok/s` / `76.5 ms` TTFT** vs `876.6 tok/s` / `813.9 ms` TTFT), while `llama.cpp Q6_K` (`-np 16`) leads at `c = 1..8` PC ON and `c = 1..16` PC OFF.
+3. **Identical-Bytes GGUF Sweep (`Suite 1`, Symmetric Cold Prefill):** Loading the **exact same `.gguf` file on disk** with a symmetric per-run prefix nonce defeating internal KV caching:
+   - **`gemma4:e2b`:** Palito beats `llama.cpp` and Ollama at every prompt size — **`464.2 tok/s` (`12.3 ms` TTFT)** @512, **`444.0 tok/s` (`60.2 ms`)** @4k, and **`425.8 tok/s` (`263.6 ms`)** @16k (vs `llama.cpp` `338.0 tok/s` / `335.0 ms`) with lower VRAM (**`+2,429 MiB`** vs `+2,515 MiB`) and **`-77.8%` Host RSS**.
+   - **`qwen3.5:4b`:** Palito beats `llama.cpp` and Ollama at every prompt size — **`354.9 tok/s` (`37.0 ms` TTFT)** @512, **`341.7 tok/s` (`203.6 ms`)** @4k, and **`314.1 tok/s` (`846.8 ms`)** @16k (vs `llama.cpp` `288.6 tok/s` / `913.7 ms`) with lower VRAM (**`+4,345 MiB`** vs `+4,405 MiB`).
+   - **`Qwen3-8B Q6_K`:** Palito leads pure decode @512 (**`214.6 tok/s`**), @4k (**`189.3 tok/s`**), and @32k (**`122.4 tok/s`**) vs `llama.cpp` (`199.6 / 183.8 / 122.0`), cold ready (**`0.90 s`** vs `1.25 s`), VRAM (**`+11,681 MiB`** vs `+11,725 MiB`), and Host RSS (**`431 MiB`** vs `6,852 MiB`, **`-93.7%`**).
+   - **`Qwen3-30B-A3B Q4_K_M` (18.56 GB):** Palito leads @512 (**`350.2 tok/s`**), @4k (**`292.4 tok/s`**), cold ready (**`1.69 s`** vs `2.05 s`), VRAM (**`+21,569 MiB`** vs `+21,713 MiB`), and Host RSS (**`472 MiB`** vs `18,137 MiB`, **`-97.4%`**).
+4. **Llama-3.1-8B Sub-4-Bit Pareto (`Suite 2`, `ctx = 4096`):** Palito `PLT1 3.0 bpw` hits **`361.5 tok/s`**, **`0.95 s` ready**, **`+4,035 MiB` VRAM**, and **`8.2534` WikiText-2 PPL** — beating `llama.cpp IQ3_XXS` (`341.2 tok/s`, `+4,167 MiB`, `9.0877` PPL) and `ExLlamaV3 3.0 bpw` (`216.8 tok/s`, `10.25 s`, `+5,011 MiB` delta, `9.8579` PPL).
+5. **Batched Embeddings (`Suite 5`, `embeddinggemma-2:270m`):** Packed varlen INT8 MMQ hits **`3.37 ms` (`297.2 doc/s`)** @ `b=1`, **`7.41 ms` (`1,079.8 doc/s`)** @ `b=8`, and **`13.93 ms` (`2,297.0 doc/s`)** @ `b=32` — **`3.21×` faster** than `llama.cpp` (`44.67 ms`, `716.3 doc/s`).
+6. **Speculative Decoding (`Suite 4`, Strictly Separated Track):** Against direct `llama.cpp` speculative (`ngram` + `draft`) rows on Spec-Bench, Palito `EAGLE-3 + SuffixDecoding` hits **`572.2 tok/s`** (median `611.0`) on `Llama-3.1-8B` (**`1.66×`** vs `llama.cpp` `345.5`), **`432.2 tok/s`** on `Qwen3-8B` (**`2.09×`** vs `207.0`), and **`427.9 tok/s`** on `Qwen3-30B-A3B` (**`1.21×`** vs `355.0`).
+7. **Single Binary & 24-Thread CPU (`Suite 6`, `AVX-VNNI`):** Palito beats `llama.cpp` on both decode and TTFT across dense (`Phi-3-mini`: **`20.4 tok/s` / `97.3 ms`** vs `19.5 / 127.0 ms`) and MoE (`OLMoE-1B-7B`: **`59.1 tok/s` / `72.1 ms`** vs `48.3 / 98.0 ms`).
+
+---
+
+## 8-Bit Class: Palito Q8_0 vs llama.cpp Q8_0 vs SGLang FP8 vs vLLM FP8
+
+Raw samples: [`raw/suite2_pareto.json`](./raw/suite2_pareto.json) and [`raw/suite5_concurrency.json`](./raw/suite5_concurrency.json), all measured in one continuous session on driver `620.70.10` (`>= 3` measured runs/repeats after warmup; median and `[min–max]` spread reported; differences within spread treated as ties).
+
+> **Format disclosure:** `Qwen3-8B-Q8_0.gguf` (`8.71 GB`, `8.51` effective bpw; 254 `Q8_0` tensors including embeddings & LM head + 145 `F32` norms) uses block-scaled INT8, while `Qwen3-8B-FP8` (`9.44 GB` safetensors, `9.22` effective bpw; `e4m3` block `128×128` linear layers + `BF16` embeddings/LM head/norms) uses FP8. This is an **8-bit class** comparison (not identical weights or precision). Palito and `llama.cpp` run the exact same `Qwen3-8B-Q8_0.gguf` file on disk as a same-bytes control.
+
+### 8-Bit Class — Single-User (`B = 1`, `context = 8192`, `256` tokens, greedy, `PALITO_NO_EAGLE3=1`)
+
+| Engine & Format | File Size (Eff. bpw) | Pure Decode (`tok/s`, med `[min–max]`) | TTFT (`ms`, med `[min–max]`) | Cold Ready (`s`) | Weight / KV Pool Memory | Total VRAM Δ (`MiB`)* | Host RSS (`MiB`) | WikiText-2 PPL (12.75k tok)† |
+| :--- | :---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |
+| **Palito `Q8_0`** | 8.71 GB (`8.51`) | 143.4 `[143.4–143.5]` | 19.8 `[19.8–20.0]` | **1.01 s** | dynamic (weights + 8k F16 KV) | **+9,441** | **448** | **9.4788** |
+| **`llama.cpp` `Q8_0`** (same file) | 8.71 GB (`8.51`) | **168.5** `[168.3–168.6]` | **10.9** `[10.8–11.1]` | 1.14 s | dynamic (weights + 8k F16 KV) | +9,505 | 8,746 | *(same GGUF)* |
+| **SGLang `1.0.0` `FP8`** | 9.44 GB (`9.22`) | 148.1 `[147.8–149.1]` | 11.6 `[11.3–12.1]` | 110.17 s | `8.81 GB` weights + `12.06 GB` KV (`87,822` tok) | +24,232* | container | *(same FP8)* |
+| **vLLM `0.22.1rc1` `FP8`** | 9.44 GB (`9.22`) | 143.4 `[143.0–143.4]` | 12.8 `[12.4–13.5]` | 100.88 s | `8.80 GiB` weights + `11.79 GiB` KV (`85,824` tok) | +22,982* | container | 9.4870 |
+
+*\*SGLang (`--mem-fraction-static 0.72`) and vLLM (`--gpu-memory-utilization 0.72`) preallocate a static KV pool at startup; Total VRAM Δ reflects that configured reservation, not minimum single-request memory. Weight and KV pool sizes are parsed directly from each container's startup log.*
+*†WikiText-2 perplexity measured on identical `50 × 512` token IDs from `wiki.test.raw` (no BOS for Qwen3; scoring second-half positions `257..512` = `12,750` scored tokens). `Qwen3-8B-FP8` was scored on those exact token IDs via vLLM `/v1/completions` (`echo=true, logprobs=1`); `Palito Q8_0`, `Q6_K`, and `PLT1` were scored with `examples/perplexity --cuda-matmul int8-fast --kv-cache f16 --prefill`.*
+
+### 8-Bit Class — Multi-Client Concurrency (`c = 1..16`, `128` output tokens, median of 3 repeats)
+
+<p align="center">
+  <img src="./charts/suite5-8bit-concurrency.svg" alt="Suite 5 8-Bit Class Multi-Client Concurrency Scaling (Palito Q8_0 vs llama.cpp Q8_0 vs SGLang FP8 vs vLLM FP8)" width="740">
+</p>
+
+All four engines were configured to serve **16 concurrent requests simultaneously** (`Palito`: `--context 65536 --parallel 16` = `4,096/req`; `llama.cpp`: `-c 65536 -np 16` = `4,096/req`; `SGLang`: `--context-length 8192 --mem-fraction-static 0.72`, `89,856`-token KV pool; `vLLM`: `--max-model-len 8192 --gpu-memory-utilization 0.72`, `85,760`-token KV pool).
+
+#### Prefix Cache ON (`~1.3k`-token shared prefix, fresh suffix per request & repeat)
+
+| Engine & Format | Ctx / Max Req | Ready (`s`) | VRAM Δ (`MiB`) | `c = 1` | `c = 2` | `c = 4` | `c = 8` | `c = 16` (`[min–max]`) |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Palito `Q8_0`** | 4,096 / 16 | **1.1 s** | +18,977 | 125.6 (74.7 ms) | 131.7 (104.8 ms) | 245.2 (187.8 ms) | 427.3 (355.5 ms) | 641.4 `[557–641]` (448.3 ms) |
+| **`llama.cpp` `Q8_0`** | 4,096 / 16 | 1.3 s | **+17,581** | **158.9** (**14.6 ms**) | 273.8 (70.2 ms) | 454.5 (160.9 ms) | 700.8 (311.8 ms) | 840.8 `[827–1,055]` (804.1 ms) |
+| **SGLang `1.0.0` `FP8`** | 8,192 / 16+ | 108.7 s | +24,502* | 144.6 (16.3 ms) | **279.2** (32.6 ms) | **563.6** (36.5 ms) | **1,091.8** (**42.5 ms**) | **2,035.0** `[1,944–2,036]` (**45.8 ms**) |
+| **vLLM `0.22.1rc1` `FP8`** | 8,192 / 16+ | 100.4 s | +22,991* | 141.1 (17.5 ms) | 273.5 (**22.6 ms**) | 533.0 (**29.5 ms**) | 972.9 (52.2 ms) | 1,696.5 `[1,642–1,701]` (67.1 ms) |
+
+#### Prefix Cache OFF (Verified zero reuse: unique per-request nonces + cache-disable flags + `cached_tokens = 0` / log check)
+
+| Engine & Format | Ctx / Max Req | `c = 1` | `c = 2` | `c = 4` | `c = 8` | `c = 16` (`[min–max]`) |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: |
+| **Palito `Q8_0`** | 4,096 / 16 | 104.3 (282.1 ms) | 112.3 (452.6 ms) | 183.6 (861.0 ms) | 270.8 (1,650.3 ms) | 338.6 `[338–339]` (2,379.4 ms) |
+| **`llama.cpp` `Q8_0`** | 4,096 / 16 | **138.5** (131.5 ms) | 225.8 (199.5 ms) | 333.7 (372.4 ms) | 329.5 (677.1 ms) | 522.2 `[520–523]` (1,294.3 ms) |
+| **SGLang `1.0.0` `FP8`** | 8,192 / 16+ | 133.7 (**87.7 ms**) | **238.7** (**130.9 ms**) | **409.1** (253.3 ms) | **614.7** (**417.6 ms**) | **822.5** `[822–824]` (**745.9 ms**) |
+| **vLLM `0.22.1rc1` `FP8`** | 8,192 / 16+ | 128.3 (106.8 ms) | 219.7 (203.1 ms) | 385.3 (**245.8 ms**) | 572.1 (433.8 ms) | 759.0 `[754–760]` (795.8 ms) |
+
+*\*SGLang Suite 5 logs report `8.81 GB` weights + `12.34 GB` KV pool (`89,856` tokens); vLLM Suite 5 logs report `8.80 GiB` weights + `11.78 GiB` KV pool (`85,760` tokens).*
+
+### Palito `Q8_0` Execution Path & Fallback Audit (`6146c64`, unoptimized)
+
+Inspecting `src/cuda/` on commit `6146c64` explains why Palito `Q8_0` trails `llama.cpp Q8_0`, SGLang, and vLLM here:
+1. **Prefill:** Uses Tensor-Core INT8 MMQ (`mma.sync.aligned.m16n8k32` via `mmq_tile<8>` in `src/cuda/mmq.cu:595`). No scalar fallback.
+2. **Single-stream decode (`B = 1`):** Uses CUDA Graph, but `dense_dp4a_q8_kind_ok()` (`src/cuda.rs:2124`) only matches `kind == 42 | 140`, so `Q8_0` (`kind == 8`) falls back to F32 warp-reduced `q8_0_row_part` (`src/cuda/kernels.cu:1548`) instead of `dp4a` / fused `Q8_1` (`143.4` vs `llama.cpp` `168.5 tok/s`).
+3. **Multi-slot batched decode (`Suite 5`):** `slot_batch_fast_supported()` (`src/cuda/slot_batch.rs:1357`) restricts fast graphed batched decode to `kind == 12 | 14` (`Q4_K`/`Q6_K`), so `Q8_0` (`kind == 8`) **silently falls back to un-graphed `batched_prefill_inner`** with a `stream.synchronize()` per decode step (`src/cuda/slot_batch.rs:1518-1522`). Furthermore, `exact_slot_prefix()` (`src/cuda/slot_batch.rs:940`) is `false` for `Q8_0`, disabling shared-prefix cascade attention (`shared_slot_prefix() == 0`) and token-exact prefix reuse.
 
 ---
 
@@ -68,13 +124,23 @@ Raw samples: [`raw/suite1_same_bytes_gguf.json`](./raw/suite1_same_bytes_gguf.js
 
 ---
 
-## Suite 2 — Sub-4-Bit Quality-vs-Speed Pareto (`PLT1` vs `EXL3` vs `GGUF` vs `FP8`)
+## Suite 2 — Sub-8-Bit Quality-vs-Speed Pareto (`PLT1` vs `EXL3` vs `GGUF`)
 
 Raw samples: [`raw/suite2_pareto.json`](./raw/suite2_pareto.json). Strictly `B = 1` pure decode (`PALITO_NO_EAGLE3=1`), matching context (`4096` for Llama-3.1-8B, `8192` for Qwen3-8B).
 
 <p align="center">
-  <img src="./charts/suite2-pareto-8b.svg" alt="Suite 2 8B Pure Decode Across Formats and Engines" width="740">
+  <img src="./charts/suite2-pareto-8b.svg" alt="Suite 2 8B Pure Decode — 8-Bit Class and Smaller Formats on RTX 5090" width="740">
 </p>
+
+### Qwen3-8B Smaller Formats (Separate from 8-Bit Class, `context = 8192`)
+
+| Engine & Format | Eff. bpw | Disk Size | Pure Decode (`tok/s`, med `[min–max]`) | TTFT (`ms`, med `[min–max]`) | Cold Ready (`s`) | VRAM Δ (`MiB`) | Host RSS (`MiB`) | WikiText-2 PPL (12.75k tok) |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Palito `PLT1` (`3.0 bpw` layers + `Q6_K` head)** | 3.78 | **3.87 GB** | **336.6** `[325.7–336.6]` | 12.8 `[12.7–13.0]` | **0.72 s** | **+4,874** | **443** | 11.0362 |
+| **Palito `Q6_K` (same GGUF)** | 6.57 | 6.73 GB | **214.8** `[214.8–214.8]` | **10.5** `[10.4–10.7]` | **0.85 s** | **+7,681** | **433** | **9.4959** |
+| **`llama.cpp` CUDA 13 `Q6_K` (same GGUF)** | 6.57 | 6.73 GB | 202.0 `[201.2–205.3]` | 10.8 `[10.6–10.8]` | 1.10 s | +7,757 | 6,854 | *(same GGUF)* |
+
+*(For engine-vs-engine comparison at ~8 bpw against SGLang FP8 and vLLM FP8, see the primary [8-Bit Class](#8-bit-class-palito-q8_0-vs-llamacpp-q8_0-vs-sglang-fp8-vs-vllm-fp8) table above. Palito `PLT1` at `3.78 bpw` achieves `2.27×` SGLang `FP8`'s and `2.35×` vLLM `FP8`'s `B = 1` speed primarily because its weights are `2.44×` smaller on disk, at a WikiText-2 PPL cost of `11.0362` vs `9.4870`.)*
 
 ### Llama-3.1-8B-Instruct (Sub-4-Bit Pareto, `context = 4096`)
 
@@ -87,16 +153,6 @@ Raw samples: [`raw/suite2_pareto.json`](./raw/suite2_pareto.json). Strictly `B =
 | **`llama.cpp` `F16` Reference** | 16.0 | 15.0 GB | **101.6** | **14.4** | 2.07 s | +15,623 | 15,776 | 7.6957 |
 
 *†EXL3 PPL evaluated over 50×512 chunks of `wiki.test.raw` without BOS prefix.*
-
-### Qwen3-8B (All Engines Head-to-Head, `B = 1` Pure Decode, `context = 8192`)
-
-| Engine & Format | Disk Size | Pure Decode (`tok/s`) | TTFT (`ms`) | Cold Ready (`s`) | VRAM Δ (`MiB`) | Host RSS (`MiB`) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Palito `PLT1 3.0 bpw`** | **3.7 GB** | **341.7** | 12.8 | 1.34 s | **+4,771** | **439** |
-| **Palito `Q6_K` (same GGUF)** | 6.7 GB | **214.4** | 10.8 | 1.82 s | **+7,681** | **428** |
-| **`llama.cpp` CUDA 13 `Q6_K`** | 6.7 GB | 203.8 | **10.5** | **1.30 s** | +7,757 | 6,854 |
-| **SGLang (`FlashInfer`) `FP8`** | 8.5 GB | 150.0 | 12.0 | 112.7 s | +22,004 | container |
-| **vLLM (`v1`) `FP8`** | 8.5 GB | 145.1 | 12.5 | 101.1 s | +22,992 | container |
 
 ---
 
@@ -135,33 +191,38 @@ Raw samples: [`raw/suite4_speculative.json`](./raw/suite4_speculative.json). Mea
 
 ---
 
-## Suite 5 — Concurrency (`c = 1..16`), Prefix Caching, JSON Schema & Embeddings
+## Suite 5 — Smaller-Format Concurrency (`PLT1` & `Q6_K`), JSON Schema & Embeddings
 
-Raw samples: [`raw/suite5_concurrency.json`](./raw/suite5_concurrency.json). Model: **Qwen3-8B** (`~1.3k`-token shared agent system prompt, `128` output tokens/request).
+Raw samples: [`raw/suite5_concurrency.json`](./raw/suite5_concurrency.json). Model: **Qwen3-8B** (`~1.3k`-token shared agent system prompt, `128` output tokens/request, median of 3 repeats after warmup). For the primary 8-bit class (`Q8_0` vs `FP8`) concurrency tables, see [8-Bit Class](#8-bit-class-palito-q8_0-vs-llamacpp-q8_0-vs-sglang-fp8-vs-vllm-fp8) above.
 
 <p align="center">
-  <img src="./charts/suite5-concurrency.svg" alt="Suite 5 Multi-Client Concurrency Scaling" width="740">
+  <img src="./charts/suite5-concurrency.svg" alt="Suite 5 Multi-Client Concurrency Scaling Across 8-Bit Class and Smaller Formats" width="740">
 </p>
 
-### Concurrency Scaling (Aggregate `tok/s` & Median TTFT `ms`)
+### Smaller-Format Concurrency Scaling (Aggregate `tok/s` & Median TTFT `ms`)
 
-| Engine & Mode | Ready (`s`) | `c = 1` | `c = 2` | `c = 4` | `c = 8` | `c = 16` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Palito `PLT1` (Prefix Cache ON)** | **0.69 s** | **279.6** (**16.7 ms**) | **500.7** (**22.1 ms**) | **961.3** (35.5 ms) | **1,849.8** (**37.3 ms**) | **3,166.6** (**36.7 ms**) |
-| **Palito `PLT1` (Prefix Cache OFF)** | **0.72 s** | **232.9** (103.8 ms) | **375.4** (191.9 ms) | **576.9** (294.2 ms) | **794.6** (484.7 ms) | **943.6** (883.2 ms) |
-| **Palito `Q6_K` GGUF (PC ON)** | **0.89 s** | 167.4 (41.6 ms) | 267.8 (66.9 ms) | 439.1 (62.0 ms) | 626.0 (79.5 ms) | **1,147.1** (**80.6 ms**) |
-| **`llama.cpp` `Q6_K` `-np 8` (PC ON)** | 1.00 s | 187.7 (**15.1 ms**) | 281.3 (174.1 ms) | 473.8 (221.3 ms) | 802.1 (212.9 ms) | 812.5 (770.3 ms) |
-| **vLLM `FP8` (Prefix Cache ON)** | 99.6 s | 141.5 (19.5 ms) | 276.3 (**21.6 ms**) | 528.8 (**35.3 ms**) | 974.0 (52.0 ms) | 1,651.1 (102.4 ms) |
-| **SGLang `FP8` (RadixCache ON)** | 108.9 s | 141.6 (35.7 ms) | 263.4 (63.3 ms) | 564.0 (36.3 ms) | 1,095.5 (39.9 ms) | 1,951.0 (92.8 ms) |
+| Engine & Format (Mode) | Ctx / Max Req | Ready (`s`) | PPL | `c = 1` | `c = 2` | `c = 4` | `c = 8` | `c = 16` (`[min–max]`) |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Palito `PLT1` (`3.78 bpw`, PC ON)** | 4,096 / 16 | **0.7 s** | 11.0362 | **282.0** (16.1 ms) | **505.6** (**18.6 ms**) | **989.4** (**22.6 ms**) | **1,893.1** (**27.6 ms**) | **3,156.4** `[3,049–3,157]` (**35.6 ms**) |
+| **Palito `PLT1` (`3.78 bpw`, PC OFF)** | 4,096 / 16 | 0.7 s | 11.0362 | 234.9 (103.8 ms) | 378.5 (183.5 ms) | 556.6 (280.0 ms) | 722.6 (474.9 ms) | 830.5 `[827–831]` (866.1 ms) |
+| **Palito `Q6_K` (`6.57 bpw`, PC ON)** | 4,096 / 16 | 0.9 s | 9.4959 | 167.3 (45.4 ms) | 280.0 (68.4 ms) | 460.8 (59.6 ms) | 618.2 (68.9 ms) | **1,179.2** `[1,162–1,181]` (**76.5 ms**) |
+| **Palito `Q6_K` (`6.57 bpw`, PC OFF)** | 4,096 / 16 | 0.9 s | 9.4959 | 136.7 (218.8 ms) | 205.5 (394.7 ms) | 269.6 (597.5 ms) | 308.6 (998.2 ms) | 393.8 `[393–394]` (1,828.5 ms) |
+| **`llama.cpp` `Q6_K` (`6.57 bpw`, PC ON)** | 4,096 / 16 | 1.0 s | *(same)* | **190.3** (**14.2 ms**) | **318.5** (68.9 ms) | **504.1** (165.4 ms) | **743.4** (331.8 ms) | 876.6 `[844–1,119]` (813.9 ms) |
+| **`llama.cpp` `Q6_K` (`6.57 bpw`, PC OFF)** | 4,096 / 16 | 1.0 s | *(same)* | 154.9 (166.2 ms) | 237.1 (252.2 ms) | 329.7 (460.2 ms) | 325.9 (833.0 ms) | 467.1 `[466–468]` (1,584.2 ms) |
 
-### Constrained JSON Schema (`strict: true`, 6-field incident report)
+*(At `c = 16` PC ON, Palito `PLT1` at `3.78 bpw` reaches `1.55×` SGLang `FP8` and `1.86×` vLLM `FP8`, combining CUDA-graphed batched `PLT1` decode with `2.44×` smaller weights and `+1.55` higher WikiText-2 PPL.)*
 
-| Engine | Decode (`tok/s`) | TTFT (`ms`) | Wall Time (`ms`) | Relative Speed |
-| :--- | ---: | ---: | ---: | :---: |
-| **Palito `PLT1` (`llguidance` jump-forward)** | **344.1** | **15.5 ms** | **375.8 ms** | **1.00× (baseline)** |
-| **Palito `Q6_K` (`llguidance` jump-forward)** | 190.2 | 23.5 ms | 727.7 ms | 1.94× slower |
-| **`llama.cpp` CUDA 13 (`GBNF`)** | 186.0 | 57.7 ms | 856.3 ms | 2.28× slower |
-| **SGLang (`XGrammar`)** | 150.2 | 15.6 ms | 987.8 ms | 2.63× slower |
+### Constrained JSON Schema (`strict: true`, 6-field incident report, median of 3 runs)
+
+| Track | Engine & Format | Decode (`tok/s`, med `[min–max]`) | TTFT (`ms`) | Wall Time (`ms`) | Notes |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| **8-bit class** | **SGLang `1.0.0` `FP8` (`XGrammar`)** | 149.6 `[149.6–149.7]` | **15.4 ms** | **991.2 ms** | Fastest 8-bit wall time |
+| **8-bit class** | **Palito `Q8_0` (`llguidance` jump-forward)** | 146.8 `[146.7–146.9]` | 22.9 ms | 1,065.0 ms | `1.8%` faster wall than `llama.cpp Q8_0` |
+| **8-bit class** | **`llama.cpp` `Q8_0` (`GBNF`)** | **156.5** `[156.4–156.8]` | 22.9 ms | 1,084.4 ms | Same GGUF as Palito `Q8_0` |
+| **8-bit class** | **vLLM `0.22.1rc1` `FP8`** | — | — | — | Failed (`HTTP 500 EngineCore error`) |
+| **Smaller** | **Palito `PLT1` (`3.78 bpw`, `llguidance`)** | **346.0** `[345.8–346.3]` | 15.6 ms | **373.8 ms** | `3.78 bpw` (`11.04` PPL) |
+| **Smaller** | **Palito `Q6_K` (`6.57 bpw`, `llguidance`)** | 190.2 `[190.1–190.2]` | 23.3 ms | 727.9 ms | `15.1%` faster wall than `llama.cpp Q6_K` |
+| **Smaller** | **`llama.cpp` `Q6_K` (`6.57 bpw`, `GBNF`)** | 185.4 `[185.1–187.4]` | 56.7 ms | 857.3 ms | Same GGUF as Palito `Q6_K` |
 
 ### Embeddings (`/v1/embeddings` on `embeddinggemma-2:270m`)
 
@@ -176,70 +237,62 @@ Raw samples: [`raw/suite5_concurrency.json`](./raw/suite5_concurrency.json). Mod
 
 Raw samples: [`raw/suite6_footprint_cpu.json`](./raw/suite6_footprint_cpu.json). CPU host: **Intel Core i9-14900K** (`--threads 24`, `-ngl 0`).
 
-| Engine | Install / Image Footprint | Cold Start to Ready (8B) | Host RAM on 30B MoE | `Phi-3-mini` CPU 24T (`tok/s` / TTFT) | `OLMoE-1B-7B` CPU 24T (`tok/s` / TTFT) |
+| Engine | Install / Image Footprint | Cold Start to Ready (Qwen3-8B) | Host RAM on 30B MoE | `Phi-3-mini` CPU 24T (`tok/s` / TTFT) | `OLMoE-1B-7B` CPU 24T (`tok/s` / TTFT) |
 | :--- | ---: | ---: | ---: | :---: | :---: |
-| **Palito** | **32.4 MB** (single binary) | **0.69–1.34 s** | **472 MiB** | **20.4 tok/s** (**97.3 ms**) | **59.1 tok/s** (**72.1 ms**) |
+| **Palito** | **32.4 MB** (single binary) | **0.72–1.10 s** | **472 MiB** | **20.4 tok/s** (**97.3 ms**) | **59.1 tok/s** (**72.1 ms**) |
 | **Ollama `0.30.7`** | 36.3 MB (+ GPU libs) | 1.6 s | 18,128 MiB | — | — |
 | **`llama.cpp` CUDA 13** | 101.0 MB (`bin/` + `.so`) | 1.0–1.3 s | 18,137 MiB | 19.5 tok/s (127.0 ms) | 48.3 tok/s (98.0 ms) |
 | **ExLlamaV3 `1.7.2`** | 98 MB (+ PyTorch cu130) | 10.2 s | — | — | — |
-| **SGLang `1.0.0`** | 9,434 MB venv / Docker | 108.9–112.7 s | container | — | — |
-| **vLLM `0.26.0`** | 20,100 MB Docker image | 99.6–103.1 s | container | — | — |
+| **SGLang `1.0.0`** | 39.2 GB Docker image | 108.7–110.2 s | container | — | — |
+| **vLLM `0.22.1rc1`** | 20.1 GB Docker image | 100.4–102.4 s | container | — | — |
 
 ---
 
 ## How to Replicate This Report on Your Own Computer
 
-Everything needed to reproduce all 6 suites, raw JSON logs, and SVG charts from scratch on any Linux machine with an NVIDIA GPU (24–32 GiB VRAM recommended for the 30B MoE and 65k long-context tests; 8–16 GiB VRAM is enough for the 8B & edge suites) is checked into this directory.
+Everything needed to reproduce all 6 suites, WikiText-2 PPL, raw JSON logs, and SVG charts from scratch on any Linux machine with an NVIDIA GPU (24–32 GiB VRAM recommended for the 30B MoE, 16-slot Q8_0, and 65k long-context tests) is checked into this directory.
 
 ### 1. Prerequisites
 
 - **OS & GPU:** Linux x86_64 with an NVIDIA GPU (Ampere `sm_80` or newer; Blackwell `sm_120` for exact parity), NVIDIA driver + Docker with NVIDIA Container Toolkit (`docker run --rm --gpus all nvidia/cuda:12.8.0-base-ubuntu24.04 nvidia-smi`).
 - **Python 3.10+** and [`uv`](https://docs.astral.sh/uv/) (for the isolated ExLlamaV3 venv) + `huggingface_hub`.
 - **Engines:**
-  - **Palito:** `curl -fsSL https://raw.githubusercontent.com/natanloterio/palito/master/install.sh | sh`
+  - **Palito:** `cargo build --release --features cuda,qtip-research --bin palito --example perplexity` and export `PALITO_BIN=$PWD/target/release/palito`
   - **Ollama:** `curl -fsSL https://ollama.com/install.sh | sh`
   - **`llama.cpp` CUDA:** build `llama-server` with `-DGGML_CUDA=ON` (or point `LLAMA_SERVER_BIN` in [`run_big5.py`](./run_big5.py) to your binary).
-  - **vLLM & SGLang (Docker — zero host `nvcc` / glibc conflicts):**
+  - **vLLM & SGLang (Docker, pinned by digest in `run_big5.py` & `versions.lock.json`):**
     ```sh
-    docker pull vllm/vllm-openai:latest
-    docker pull lmsysorg/sglang:latest
+    docker pull vllm/vllm-openai@sha256:9c719fc0c869092c7d0533f8357d6985a38d5ff03b20ffb6a4620c2b4806dd4b
+    docker pull lmsysorg/sglang@sha256:02dea624d027bf1ecd8bbab4638b7c8481f8bb90a882c5b187e609c6b7110c97
     ```
 
 ### 2. Stage Environments & Checkpoints
 
-Run the setup script to create the isolated ExLlamaV3 virtual environment and download the open HuggingFace checkpoints (`turboderp/Llama-3.1-8B-Instruct-exl3` `3.0bpw` and `Qwen/Qwen3-8B-FP8`):
-
 ```sh
 bash benchmarks/big5/env/setup.sh
-```
-
-Stage the GGUF / `.palito` checkpoints (or adjust paths at the top of [`run_big5.py`](./run_big5.py)):
-
-```sh
-# Pull the curated .palito models (Qwen3-8B, Llama-3.1-8B) and Ollama GGUFs
 palito pull qwen3-8b
 palito pull llama3.1
 palito pull ollama:gemma4:e2b
 palito pull ollama:qwen3.5:4b
 palito pull ollama:embeddinggemma-2:270m
 palito pull unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M
-
-# Optional: convert Qwen3-30B-A3B to .palito (PLT1 3.0 bpw, 11.1 GiB)
-palito convert -i <path/to/Qwen3-30B-A3B.gguf> -o models/compat-qwen3-30b-2507/qwen3-30b-a3b.palito
 ```
 
-> **Important:** Make sure no background `ollama` systemd service or `palito serve` process is holding GPU memory before starting (`nvidia-smi` should show no compute processes). Every script acquires `flock /tmp/palito-gpu.lock` and waits for GPU core temperature `< 50 °C` between runs.
+Ensure `models/compat-qwen3-8b/Qwen3-8B-Q8_0.gguf`, `models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf`, `models/compat-qwen3-8b/qwen3-8b.palito`, `target/big5-models/Qwen3-8B-FP8`, and `models/wikitext-2-raw/wiki.test.raw` are present (or set `PALITO_ASSETS_ROOT` when running from a git worktree).
 
-### 3. Run the 6 Suites
+> **Important:** Make sure no background `ollama` systemd service or other GPU compute workload is holding VRAM before starting (`nvidia-smi` should show no compute processes). Every script acquires `flock /tmp/palito-gpu.lock` and waits for GPU core temperature `< 50 °C` between runs.
 
-Each suite writes atomic raw JSON telemetry (including GPU clocks, peak VRAM, peak Host RSS `VmHWM`, and per-sample latencies) into `benchmarks/big5/raw/`:
+### 3. Run the Suites & WikiText-2 PPL
 
 ```sh
 # Suite 1: Same-Bytes GGUF Shootout (Palito vs llama.cpp vs Ollama)
 python3 benchmarks/big5/run_big5.py suite1 --tokens 256 --runs 3 --warmups 1
 
-# Suite 2: Sub-4-Bit Quality-vs-Speed Pareto (PLT1 vs EXL3 vs GGUF vs vLLM/SGLang FP8)
+# Suite 2: 8-Bit Class & Sub-8-Bit Quality-vs-Speed Pareto (all Qwen3-8B rows + Llama-3.1-8B)
 python3 benchmarks/big5/run_quality_and_ruler.py suite2 --tokens 256
+
+# WikiText-2 Perplexity on Qwen3-8B (PLT1, Q6_K, Q8_0, and FP8 on identical 50x512 token IDs)
+python3 benchmarks/big5/run_quality_and_ruler.py ppl_qwen3_8b
 
 # Suite 3: Long-Context Scaling (8k -> 65k) & Suite 3B: RULER 32k Accuracy Gate
 python3 benchmarks/big5/run_big5.py suite3 --tokens 256 --runs 2
@@ -248,14 +301,12 @@ python3 benchmarks/big5/run_quality_and_ruler.py ruler32k
 # Suite 4: Speculative Decoding (strictly separated EAGLE-3 + SuffixDecoding track)
 python3 benchmarks/big5/run_big5.py suite4 --tokens 256
 
-# Suite 5: Multi-Client Concurrency (c=1..16), Prefix Cache ON/OFF, JSON Schema & Embeddings
-python3 benchmarks/big5/run_big5.py suite5
+# Suite 5: Multi-Client Concurrency (c=1..16, 3 repeats), Prefix Cache ON/OFF, JSON Schema & Embeddings
+python3 benchmarks/big5/run_big5.py suite5 --runs 3
 
 # Suite 6: Disk Footprint & 24-Thread CPU (AVX-VNNI)
 python3 benchmarks/big5/run_big5.py suite6
 ```
-
-*(On GPUs with 16–24 GiB VRAM, pass `--only qwen3-8b-q6k gemma4-e2b qwen3.5-4b` to `suite1` and lower `gpu_mem_util` / `mem_frac` in `run_big5.py` if desktop apps share the GPU.)*
 
 ### 4. Regenerate All SVG Charts
 

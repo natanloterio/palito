@@ -3342,7 +3342,11 @@ slot_hyb_prepacked_coalesced(HYB_SMALL_K_MULTI_PARAMS) {
             PLT1_FUSED_SLOT_CUDA_SRC,
             CompileOptions {
                 fmad: Some(false),
-                arch: Some("compute_80"),
+                arch: None,
+                options: vec![format!(
+                    "--gpu-architecture=compute_{}{}",
+                    self.compute_cap.0, self.compute_cap.1
+                )],
                 ..Default::default()
             },
         )?;
@@ -3424,7 +3428,11 @@ slot_hyb_prepacked_coalesced(HYB_SMALL_K_MULTI_PARAMS) {
             Q6K_SLOT_CUDA_SRC,
             CompileOptions {
                 fmad: Some(false),
-                arch: Some("compute_80"),
+                arch: None,
+                options: vec![format!(
+                    "--gpu-architecture=compute_{}{}",
+                    self.compute_cap.0, self.compute_cap.1
+                )],
                 ..Default::default()
             },
         )?;

@@ -147,7 +147,9 @@ struct Plt1SlotRuntime {
     swiglu_prep_fn: CudaFunction,
     prep_f16x2_fn: CudaFunction,
     splitk_qkv_rope_fn: CudaFunction,
+    splitk_qkv_rope_paged_fn: CudaFunction,
     combine_o_prep_fn: CudaFunction,
+    paged_combine_o_prep_fn: CudaFunction,
     splitk_res_norm_prep_fn: CudaFunction,
     partials: CudaSlice<f32>,
     xr_h2: CudaSlice<u32>,
@@ -339,6 +341,192 @@ slot_splitk_qkv_rope_cache_f16(
         }
         kv_f16 *vd = (kv_f16 *)values[tok] + ((u64)position * kv_heads + head) * 128;
         vd[i] = slot_f32_to_f16(v_val);
+    }
+}
+
+// Fused Q+K+V split-K reduction + Q/K per-head RMSNorm + RoPE + paged FP16 KV pool write.
+// Grid: (heads + kv_heads, tokens, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256)
+slot_splitk_qkv_rope_paged_f16(
+    const float *partials,
+    float *q_out, const float *k_direct, const float *v_direct,
+    const u8 *q_norm, int heads,
+    const u8 *k_norm, u8 *pool, const int *block_tables, int max_blocks_per_seq,
+    int kv_heads, float epsilon, const int *positions, float base, int neox,
+    int tokens, int splits) {
+    __shared__ float normed[128];
+    const int b = (int)blockIdx.x;
+    const int tok = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    const bool is_q = b < heads;
+    const int head = is_q ? b : (b - heads);
+    if (!is_q && head >= kv_heads) return;
+
+    const int q_rows = heads * 128;
+    const int k_rows = kv_heads * 128;
+    const int total_rows = q_rows + 2 * k_rows;
+    const u64 split_stride = (u64)tokens * total_rows;
+    const int position = positions[tok];
+
+    float val = 0.0f;
+    if (tid < 128) {
+        if (splits > 1) {
+            const int col = (is_q ? (head * 128) : (q_rows + head * 128)) + tid;
+            const float *p = partials + (u64)tok * total_rows + col;
+            float acc = 0.0f;
+            for (int s = 0; s < splits; ++s) {
+                acc += __ldg(p + (u64)s * split_stride);
+            }
+            val = acc;
+        } else {
+            const float *src = is_q
+                ? (q_out + ((u64)tok * heads + head) * 128)
+                : (k_direct + ((u64)tok * kv_heads + head) * 128);
+            val = src[tid];
+        }
+    }
+    const float sq = tid < 128 ? (val * val) : 0.0f;
+    const float inverse = 1.0f / sqrtf(slot_sum_block256(sq) / 128.0f + epsilon);
+    const float *nw = (const float *)(is_q ? q_norm : k_norm);
+    if (tid < 128) {
+        normed[tid] = val * (inverse * nw[tid]);
+    }
+    __syncthreads();
+
+    kv_f16 *blk_u16 = nullptr;
+    int page_slot = 0;
+    if (!is_q) {
+        const int logical_page = position >> 4;
+        page_slot = position & 15;
+        const int phys_page =
+            block_tables[(u64)tok * (u64)max_blocks_per_seq + (u64)logical_page];
+        // KvPageFormat::Fp16 stride_bytes = 64 * 128 = 8192 bytes per (page, kv_head).
+        blk_u16 = (kv_f16 *)(pool + ((u64)phys_page * (u64)kv_heads + (u64)head) * 8192ULL);
+    }
+
+    if (tid < 64) {
+        const int pair = tid;
+        const int a = neox ? pair : (2 * pair);
+        const int b_idx = neox ? (a + 64) : (a + 1);
+        const float angle = (float)position * powf(base, -(float)(2 * pair) / 128.0f);
+        const float sine = sinf(angle), cosine = cosf(angle);
+        const float u = normed[a], w_val = normed[b_idx];
+        const float ra = u * cosine - w_val * sine;
+        const float rb = u * sine + w_val * cosine;
+        if (is_q) {
+            float *qd = q_out + ((u64)tok * heads + head) * 128;
+            qd[a] = ra;
+            qd[b_idx] = rb;
+        } else {
+            kv_f16 *kd = blk_u16 + (u64)page_slot * 128ULL;
+            kd[a] = slot_f32_to_f16(ra);
+            kd[b_idx] = slot_f32_to_f16(rb);
+        }
+    }
+    if (!is_q && tid >= 128) {
+        const int i = tid - 128;
+        float v_val = 0.0f;
+        if (splits > 1) {
+            const int col = q_rows + k_rows + head * 128 + i;
+            const float *p = partials + (u64)tok * total_rows + col;
+            for (int s = 0; s < splits; ++s) {
+                v_val += __ldg(p + (u64)s * split_stride);
+            }
+        } else {
+            v_val = v_direct[((u64)tok * kv_heads + head) * 128 + i];
+        }
+        kv_f16 *vd = blk_u16 + (u64)(16 + page_slot) * 128ULL;
+        vd[i] = slot_f32_to_f16(v_val);
+    }
+}
+
+// Fused paged FP16 split-KV LSE reduction + O input RHT + f16x2 pack -> xr_h2.
+// Mirrors pkv_fp16_active_splits so only active splits are read from DRAM.
+// Grid: (heads / 2, tokens, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256)
+slot_paged_combine_o_prep(
+    const float *part_o, const float *part_m, const float *part_l,
+    unsigned int *xr_h2, const float *o_col_signs,
+    int heads, int num_splits, const int *positions, int skip_in_rht) {
+    __shared__ float weights[2][64];
+    __shared__ float denom[2];
+    __shared__ float smem_att[256];
+
+    const int r = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    const int sub = tid >> 7;
+    const int local_tid = tid & 127;
+    const int lane = tid & 31;
+    const int head = (int)blockIdx.x * 2 + sub;
+
+    const int count = positions[r] + 1;
+    const int num_blocks = (count > 0) ? ((count + 15) >> 4) : 0;
+    int active = (num_blocks > 0) ? ((num_blocks + 7) >> 3) : 0;
+    if (active > num_splits) active = num_splits;
+
+    const u64 row_meta_base = (u64)r * (u64)num_splits * (u64)heads + (u64)head;
+
+    if (local_tid < 32) {
+        float m_max = -1.0e30f;
+        for (int s = lane; s < active; s += 32) {
+            const u64 idx = row_meta_base + (u64)s * (u64)heads;
+            if (part_l[idx] > 0.0f) {
+                m_max = fmaxf(m_max, part_m[idx]);
+            }
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            m_max = fmaxf(m_max, __shfl_xor_sync(0xffffffffu, m_max, offset));
+        }
+        float total = 0.0f;
+        for (int s = lane; s < active; s += 32) {
+            const u64 idx = row_meta_base + (u64)s * (u64)heads;
+            const float ls = part_l[idx];
+            const float w = (ls > 0.0f && m_max > -1.0e29f) ? expf(part_m[idx] - m_max) : 0.0f;
+            weights[sub][s] = w;
+            total += w * ls;
+        }
+        total = slot_warp_sum(total);
+        if (lane == 0) denom[sub] = total;
+    }
+    __syncthreads();
+
+    float value = 0.0f;
+    for (int s = 0; s < active; ++s) {
+        const float w = weights[sub][s];
+        if (w > 0.0f) {
+            const u64 idx = row_meta_base + (u64)s * (u64)heads;
+            value = fmaf(w, part_o[idx * 128ULL + (u64)local_tid], value);
+        }
+    }
+    smem_att[sub * 128 + local_tid] = (denom[sub] > 0.0f) ? (value / denom[sub]) : 0.0f;
+    __syncthreads();
+
+    if (tid < 32) {
+        const int c = (int)blockIdx.x * 256;
+        float v[8];
+        if (!skip_in_rht) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int idx = lane + 32 * e;
+                v[e] = smem_att[idx] * __ldg(o_col_signs + c + idx);
+            }
+            slot_fwht256_warp(v);
+        } else {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) v[e] = smem_att[lane + 32 * e];
+        }
+        const int pair_lane = lane & ~1;
+        unsigned int *dst = xr_h2 + (u64)r * (heads * 64) + (c >> 1) + (lane >> 1);
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float partner = __shfl_xor_sync(0xffffffffu, v[e], 1);
+            if (lane == pair_lane) {
+                unsigned int packed;
+                asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(packed) : "f"(v[e]), "f"(partner));
+                dst[16 * e] = packed;
+            }
+        }
     }
 }
 
@@ -1972,11 +2160,7 @@ impl CudaBackend {
             (MAX_ROWS * s.heads * MAX_CHUNKS * (s.dim + 2), None)
         };
         #[cfg(feature = "qtip-research")]
-        let plt1_rt = if paged.is_some() {
-            None
-        } else {
-            self.compile_plt1_slot_runtime()?
-        };
+        let plt1_rt = self.compile_plt1_slot_runtime()?;
         let q6k_kernels = self.compile_q6k_slot_kernels()?;
         let q8_0 = self.compile_q8_0_slot_kernels()?;
         let kv_table_len = if paged.is_some() { 1 } else { layers * MAX_ROWS };
@@ -3362,11 +3546,8 @@ impl CudaBackend {
 
     fn slot_batch_forward_inner(&mut self, n: usize, batch: &mut SlotBatch) -> Result<()> {
         #[cfg(feature = "qtip-research")]
-        if batch.paged.is_none()
-            && let Some(prt) = &batch.plt1_rt
-            && std::env::var_os("PALITO_NO_FUSED_SLOT_PLT1").is_none()
-        {
-            return self.slot_batch_forward_plt1_prepacked(n, batch, prt);
+        if batch.plt1_rt.is_some() && std::env::var_os("PALITO_NO_FUSED_SLOT_PLT1").is_none() {
+            return self.slot_batch_forward_plt1_prepacked(n, batch);
         }
         if batch.paged.is_none()
             && let Some(q8_0) = &batch.q8_0
@@ -3911,9 +4092,9 @@ impl CudaBackend {
     fn slot_batch_forward_plt1_prepacked(
         &mut self,
         n: usize,
-        batch: &SlotBatch,
-        prt: &Plt1SlotRuntime,
+        batch: &mut SlotBatch,
     ) -> Result<()> {
+        let prt = batch.plt1_rt.as_ref().expect("checked plt1_rt");
         let (width_u, w, heads, kv_heads, neox, embedding_scale, rope_base, epsilon) = {
             let s = &self.weights.spec;
             (
@@ -4000,8 +4181,6 @@ impl CudaBackend {
         for index in 0..n_layers {
             let pl = &plt1.layers[index];
             let l = &self.weights.layers[index];
-            let key_table = batch.keys.slice(index * n..(index + 1) * n);
-            let value_table = batch.values.slice(index * n..(index + 1) * n);
 
             // 1. Prepacked Q+K+V projection -> prt.partials
             let qkv_splits = Self::launch_plt1_prepacked(
@@ -4016,114 +4195,197 @@ impl CudaBackend {
                 n,
             )?;
 
-            // 2. Fused Q+K+V split-K reduce + Q/K RMSNorm + RoPE + slot KV cache write
-            {
-                let qn = l.q_norm.as_ref().unwrap();
-                let kn = l.k_norm.as_ref().unwrap();
-                let splits_i = qkv_splits as i32;
-                let mut b = self.stream.launch_builder(&prt.splitk_qkv_rope_fn);
-                b.arg(&prt.partials)
-                    .arg(&mut self.work.q)
-                    .arg(&self.work.k)
-                    .arg(&self.work.v)
-                    .arg(&qn.bytes)
-                    .arg(&heads)
-                    .arg(&kn.bytes)
-                    .arg(&key_table)
-                    .arg(&value_table)
-                    .arg(&kv_heads)
-                    .arg(&epsilon)
-                    .arg(&batch.positions)
-                    .arg(&rope_base)
-                    .arg(&neox)
-                    .arg(&n_i32)
-                    .arg(&splits_i);
-                unsafe {
-                    b.launch(LaunchConfig {
-                        grid_dim: ((heads + kv_heads) as u32, n as u32, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })
-                }
-                .map(|_| ())
-                .map_err(failure)?;
-            }
+            if let Some(paged) = batch.paged.as_mut() {
+                let arena = self
+                    .paged_kv
+                    .as_ref()
+                    .ok_or_else(|| failure("paged KV arena missing"))?;
+                let max_blocks = arena.config().max_blocks_per_seq() as i32;
 
-            // 3. Multi-slot attention + fused combine + O input RHT + f16x2 pack -> xr_h2
-            if batch.prefix_len > 0 {
-                let group = (heads / kv_heads) as u32;
-                let stride = batch.prefix_chunks + batch.chunks;
-                launch!(
-                    self,
-                    "attention_slots_prefix",
-                    (
-                        kv_heads as u32,
-                        batch.prefix_chunks as u32,
-                        (n as u32 * group).div_ceil(64)
-                    ); 128,
+                // 2. Fused Q+K+V split-K reduce + Q/K RMSNorm + RoPE + paged FP16 KV pool write
+                {
+                    let qn = l.q_norm.as_ref().unwrap();
+                    let kn = l.k_norm.as_ref().unwrap();
+                    let splits_i = qkv_splits as i32;
+                    let mut b = self.stream.launch_builder(&prt.splitk_qkv_rope_paged_fn);
+                    b.arg(&prt.partials)
+                        .arg(&mut self.work.q)
+                        .arg(&self.work.k)
+                        .arg(&self.work.v)
+                        .arg(&qn.bytes)
+                        .arg(&heads)
+                        .arg(&kn.bytes)
+                        .arg(arena.layer_pool(index))
+                        .arg(&paged.block_tables)
+                        .arg(&max_blocks)
+                        .arg(&kv_heads)
+                        .arg(&epsilon)
+                        .arg(&batch.positions)
+                        .arg(&rope_base)
+                        .arg(&neox)
+                        .arg(&n_i32)
+                        .arg(&splits_i);
+                    unsafe {
+                        b.launch(LaunchConfig {
+                            grid_dim: ((heads + kv_heads) as u32, n as u32, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map(|_| ())
+                    .map_err(failure)?;
+                }
+
+                // 3. Paged split-KV decode attention partials + fused LSE combine & O-input RHT/f16x2 pack
+                arena.attention_decode_slots_fp16_partials(
+                    index,
                     &self.work.q,
-                    &key_table,
-                    &value_table,
-                    &batch.partials,
-                    &heads,
-                    &kv_heads,
-                    &n_i32,
-                    &batch.prefix_len,
-                    &stride
-                );
-                launch!(
-                    self,
-                    "attention_slots_suffix",
-                    (kv_heads as u32, batch.chunks as u32, n as u32); 32,
-                    &self.work.q,
-                    &key_table,
-                    &value_table,
-                    &batch.partials,
-                    &heads,
-                    &kv_heads,
+                    &paged.block_tables,
                     &batch.positions,
-                    &batch.prefix_len,
-                    &batch.prefix_chunks
-                );
+                    &mut paged.part_o,
+                    &mut paged.part_m,
+                    &mut paged.part_l,
+                    n,
+                    PAGED_DECODE_SPLITS,
+                )?;
+                {
+                    let (o_col_signs, o_skip) = plt1.o_col_signs_ptr_and_skip(&pl.o);
+                    let num_splits_i = PAGED_DECODE_SPLITS as i32;
+                    let mut cb = self.stream.launch_builder(&prt.paged_combine_o_prep_fn);
+                    cb.arg(&paged.part_o)
+                        .arg(&paged.part_m)
+                        .arg(&paged.part_l)
+                        .arg(&prt.xr_h2)
+                        .arg(&o_col_signs)
+                        .arg(&heads)
+                        .arg(&num_splits_i)
+                        .arg(&batch.positions)
+                        .arg(&o_skip);
+                    unsafe {
+                        cb.launch(LaunchConfig {
+                            grid_dim: ((heads / 2) as u32, n as u32, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map(|_| ())
+                    .map_err(failure)?;
+                }
             } else {
-                let chunks = batch.chunks;
-                launch!(
-                    self,
-                    "attention_decode_mma_slots",
-                    (kv_heads as u32, chunks as u32, n as u32); 32,
-                    &self.work.q,
-                    &key_table,
-                    &value_table,
-                    &batch.partials,
-                    &heads,
-                    &kv_heads,
-                    &batch.positions
-                );
+                let key_table = batch.keys.slice(index * n..(index + 1) * n);
+                let value_table = batch.values.slice(index * n..(index + 1) * n);
+
+                // 2. Fused Q+K+V split-K reduce + Q/K RMSNorm + RoPE + slot KV cache write
+                {
+                    let qn = l.q_norm.as_ref().unwrap();
+                    let kn = l.k_norm.as_ref().unwrap();
+                    let splits_i = qkv_splits as i32;
+                    let mut b = self.stream.launch_builder(&prt.splitk_qkv_rope_fn);
+                    b.arg(&prt.partials)
+                        .arg(&mut self.work.q)
+                        .arg(&self.work.k)
+                        .arg(&self.work.v)
+                        .arg(&qn.bytes)
+                        .arg(&heads)
+                        .arg(&kn.bytes)
+                        .arg(&key_table)
+                        .arg(&value_table)
+                        .arg(&kv_heads)
+                        .arg(&epsilon)
+                        .arg(&batch.positions)
+                        .arg(&rope_base)
+                        .arg(&neox)
+                        .arg(&n_i32)
+                        .arg(&splits_i);
+                    unsafe {
+                        b.launch(LaunchConfig {
+                            grid_dim: ((heads + kv_heads) as u32, n as u32, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map(|_| ())
+                    .map_err(failure)?;
+                }
+
+                // 3. Multi-slot attention + fused combine + O input RHT + f16x2 pack -> xr_h2
+                if batch.prefix_len > 0 {
+                    let group = (heads / kv_heads) as u32;
+                    let stride = batch.prefix_chunks + batch.chunks;
+                    launch!(
+                        self,
+                        "attention_slots_prefix",
+                        (
+                            kv_heads as u32,
+                            batch.prefix_chunks as u32,
+                            (n as u32 * group).div_ceil(64)
+                        ); 128,
+                        &self.work.q,
+                        &key_table,
+                        &value_table,
+                        &batch.partials,
+                        &heads,
+                        &kv_heads,
+                        &n_i32,
+                        &batch.prefix_len,
+                        &stride
+                    );
+                    launch!(
+                        self,
+                        "attention_slots_suffix",
+                        (kv_heads as u32, batch.chunks as u32, n as u32); 32,
+                        &self.work.q,
+                        &key_table,
+                        &value_table,
+                        &batch.partials,
+                        &heads,
+                        &kv_heads,
+                        &batch.positions,
+                        &batch.prefix_len,
+                        &batch.prefix_chunks
+                    );
+                } else {
+                    let chunks = batch.chunks;
+                    launch!(
+                        self,
+                        "attention_decode_mma_slots",
+                        (kv_heads as u32, chunks as u32, n as u32); 32,
+                        &self.work.q,
+                        &key_table,
+                        &value_table,
+                        &batch.partials,
+                        &heads,
+                        &kv_heads,
+                        &batch.positions
+                    );
+                }
+                let plt1 = self.plt1_hyb.as_ref().expect("checked plt1_rt");
+                let pl = &plt1.layers[index];
+                {
+                    let (o_col_signs, o_skip) = plt1.o_col_signs_ptr_and_skip(&pl.o);
+                    let mut cb = self.stream.launch_builder(&prt.combine_o_prep_fn);
+                    cb.arg(&batch.partials)
+                        .arg(&prt.xr_h2)
+                        .arg(&o_col_signs)
+                        .arg(&heads)
+                        .arg(&batch.prefix_chunks)
+                        .arg(&batch.chunks)
+                        .arg(&batch.prefix_len)
+                        .arg(&batch.positions)
+                        .arg(&o_skip);
+                    unsafe {
+                        cb.launch(LaunchConfig {
+                            grid_dim: ((heads / 2) as u32, n as u32, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map(|_| ())
+                    .map_err(failure)?;
+                }
             }
             let plt1 = self.plt1_hyb.as_ref().expect("checked plt1_rt");
             let pl = &plt1.layers[index];
-            {
-                let (o_col_signs, o_skip) = plt1.o_col_signs_ptr_and_skip(&pl.o);
-                let mut cb = self.stream.launch_builder(&prt.combine_o_prep_fn);
-                cb.arg(&batch.partials)
-                    .arg(&prt.xr_h2)
-                    .arg(&o_col_signs)
-                    .arg(&heads)
-                    .arg(&batch.prefix_chunks)
-                    .arg(&batch.chunks)
-                    .arg(&batch.prefix_len)
-                    .arg(&batch.positions)
-                    .arg(&o_skip);
-                unsafe {
-                    cb.launch(LaunchConfig {
-                        grid_dim: ((heads / 2) as u32, n as u32, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })
-                }
-                .map(|_| ())
-                .map_err(failure)?;
-            }
 
             // 4. Prepacked O projection -> prt.partials
             let o_splits = Self::launch_plt1_prepacked(
@@ -5309,8 +5571,14 @@ slot_hyb_prepacked_coalesced(HYB_SMALL_K_MULTI_PARAMS) {
             splitk_qkv_rope_fn: fused_mod
                 .load_function("slot_splitk_qkv_rope_cache_f16")
                 .map_err(failure)?,
+            splitk_qkv_rope_paged_fn: fused_mod
+                .load_function("slot_splitk_qkv_rope_paged_f16")
+                .map_err(failure)?,
             combine_o_prep_fn: fused_mod
                 .load_function("slot_combine_rows_o_prep")
+                .map_err(failure)?,
+            paged_combine_o_prep_fn: fused_mod
+                .load_function("slot_paged_combine_o_prep")
                 .map_err(failure)?,
             splitk_res_norm_prep_fn: fused_mod
                 .load_function("slot_splitk_residual_unit_norm_prep")

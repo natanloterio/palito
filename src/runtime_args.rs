@@ -389,6 +389,7 @@ impl RuntimeArgs {
             chat_template: None,
             mmproj: None,
             prefix_cache: !self.no_prefix_cache,
+            ..palito::engine::EngineOptions::default()
         })
     }
 

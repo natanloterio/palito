@@ -80,6 +80,14 @@ pub struct EngineOptions {
     /// CUDA: reuse the previous prompt's K/V when the next prompt starts with it
     /// (a chat resent with one more turn). Greedy output is unchanged.
     pub prefix_cache: bool,
+    /// CUDA: enable shared 16-token paged FP16 KV arena + zero-copy radix prefix
+    /// sharing across `--parallel > 1` server slots (`PALITO_NO_PAGED_KV=1` disables).
+    #[cfg(feature = "cuda")]
+    pub paged_kv: bool,
+    /// CUDA: optional VRAM fraction (`0.1..=0.9`) dedicated to the shared paged KV pool
+    /// (implicitly enables `paged_kv`; default sizes the pool from `--context`).
+    #[cfg(feature = "cuda")]
+    pub kv_pool_fraction: Option<f32>,
 }
 
 impl Default for EngineOptions {
@@ -110,6 +118,10 @@ impl Default for EngineOptions {
             chat_template: None,
             mmproj: None,
             prefix_cache: true,
+            #[cfg(feature = "cuda")]
+            paged_kv: false,
+            #[cfg(feature = "cuda")]
+            kv_pool_fraction: None,
         }
     }
 }

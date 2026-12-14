@@ -284,6 +284,7 @@ fn default_cuda_opts(matmul: CudaMatmul) -> CudaOptions {
         fit_context: true,
         prefix_cache: false,
         slots: 1,
+        ..CudaOptions::default()
     }
 }
 

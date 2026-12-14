@@ -567,7 +567,8 @@ impl CudaBackend {
     /// Whether `q8_0_slot_prefill_forward` can run `prefill_slot_chunks`.
     pub(in crate::cuda) fn q8_0_slot_prefill_supported(&self) -> bool {
         let s = &self.weights.spec;
-        self.slot_prefill_capacity() > 0
+        self.paged_kv.is_none()
+            && self.slot_prefill_capacity() > 0
             && s.info.architecture != "olmo2"
             && s.width % 256 == 0
             && s.residual_scale == 1.0

@@ -118,6 +118,21 @@ pub(crate) struct ServeArgs {
         help_heading = "Backend"
     )]
     sparse_kv: Option<u32>,
+    /// Enable shared 16-token paged FP16 KV arena + zero-copy radix prefix sharing
+    /// across --parallel > 1 slots (CUDA).
+    #[cfg(feature = "cuda")]
+    #[arg(long, env = "PALITO_PAGED_KV", help_heading = "Backend")]
+    paged_kv: bool,
+    /// Fraction of available VRAM (0.1..0.9) to reserve for the shared paged KV pool
+    /// (implicitly enables --paged-kv; default sizes the pool from --context).
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        value_name = "FRACTION",
+        env = "PALITO_KV_POOL_FRACTION",
+        help_heading = "Backend"
+    )]
+    kv_pool_fraction: Option<f32>,
     /// Require `Authorization: Bearer <key>` or `x-api-key: <key>` on /v1 routes.
     #[arg(long, env = "PALITO_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
@@ -180,6 +195,13 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
         kv_cache: args.kv_cache.unwrap_or_default(),
         #[cfg(feature = "cuda")]
         sparse_kv_tokens: args.sparse_kv,
+        #[cfg(feature = "cuda")]
+        paged_kv: args.paged_kv || args.kv_pool_fraction.is_some(),
+        #[cfg(feature = "cuda")]
+        kv_pool_fraction: args
+            .kv_pool_fraction
+            .map(palito::cuda::paged_kv::validate_kv_pool_fraction)
+            .transpose()?,
         mmproj: args.mmproj.clone(),
         prefix_cache: !args.no_prefix_cache,
         ..EngineOptions::default()

@@ -1719,7 +1719,10 @@ def run_suite5(args):
     shared_prefix = " ".join(corpus.split()[:1000])  # ~1.3k tokens shared agent system prompt
     concs_spec = getattr(args, "suite5_concurrencies", None)
     concs = parse_concurrencies(concs_spec, default=[1, 2, 4, 8, 16])
-    palito_parallel, palito_context, per_req_ctx = size_palito_suite5_server(concs)
+    req_ctx = getattr(args, "suite5_per_req_context", None)
+    if req_ctx is None:
+        req_ctx = 2048 if max(concs) > 32 else 4096
+    palito_parallel, palito_context, per_req_ctx = size_palito_suite5_server(concs, per_req_context=req_ctx)
     max_conc = max(16, max(concs))
     paged_kv = bool(getattr(args, "suite5_paged_kv", False))
     kv_pool_fraction = getattr(args, "suite5_kv_pool_fraction", None)
@@ -2205,6 +2208,12 @@ def main():
         type=int,
         default=40,
         help="Suite 5 --sampling-sweep: top_k alongside temp=0.7, top_p=0.9 (default: 40; <=0 omits top_k)",
+    )
+    p.add_argument(
+        "--suite5-per-req-context",
+        type=int,
+        default=None,
+        help="Suite 5: per-slot context tokens for Palito (default: 4096 for c<=32, 2048 for c>32 to fit 32 GiB VRAM)",
     )
     args = p.parse_args()
     if args.palito_bin:

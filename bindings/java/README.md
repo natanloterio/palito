@@ -8,7 +8,7 @@ From Maven Central:
 <dependency>
   <groupId>io.github.natanloterio</groupId>
   <artifactId>palito</artifactId>
-  <version>0.26.2</version>
+  <version>0.27.0</version>
 </dependency>
 ```
 

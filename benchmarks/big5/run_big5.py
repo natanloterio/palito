@@ -1766,11 +1766,12 @@ def run_suite5(args):
     out["vllm_image"] = VLLM_IMAGE
     out["sglang_image"] = SGLANG_IMAGE
 
-    # 1. Palito Qwen3-8B tracks (PLT1 3.0 bpw, Q6_K, Q8_0): auto-sized -np & --context (4096/slot)
+    # 1. Palito Qwen3-8B tracks (PLT1 3.0 bpw, Q6_K, Q8_0, Native FP8): auto-sized -np & --context (4096/slot)
     palito_tracks = [
         ("palito_qwen3_8b_plt1", qwen8b_plt),
         ("palito_qwen3_8b_q6k", qwen8b_q6k),
         ("palito_qwen3_8b_q8_0", qwen8b_q8),
+        ("palito_qwen3_8b_fp8", qwen8b_fp8),
     ]
     for track_prefix, model_path in palito_tracks:
         if not Path(model_path).exists():

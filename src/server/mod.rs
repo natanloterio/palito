@@ -213,9 +213,10 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
             "--parallel above 1 requires the CUDA backend".into(),
         ));
     }
-    // A local file is checked before binding, as before; a model name may need
-    // a download, which happens after binding so a busy port fails first.
-    let local = args.model.exists();
+    // A local file is checked before binding, as before; a model name or local
+    // Hugging Face safetensors directory is resolved/assembled after binding so
+    // a busy port fails first.
+    let local = args.model.is_file();
     if local {
         crate::cli_ui::check_model(&args.model)?;
     }

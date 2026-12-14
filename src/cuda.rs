@@ -1951,6 +1951,7 @@ mod decode;
 mod eagle3;
 pub mod eb_mtp;
 pub mod engram;
+pub(super) mod fp8;
 #[cfg(test)]
 mod grouped_bench;
 mod kv;

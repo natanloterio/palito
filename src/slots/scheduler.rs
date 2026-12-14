@@ -197,7 +197,7 @@ const MAX_OVERLAP_BATCH_ROWS: usize = 16;
 
 /// Default maximum prefill tokens evaluated per scheduler round while at least one
 /// slot is actively decoding (`PALITO_PREFILL_INTERLEAVE_BUDGET`; `0` disables capping).
-pub const DEFAULT_PREFILL_INTERLEAVE_BUDGET: usize = 1024;
+pub const DEFAULT_PREFILL_INTERLEAVE_BUDGET: usize = 4096;
 
 pub struct Scheduler<T: SlotTask> {
     tasks: Vec<Option<T>>,

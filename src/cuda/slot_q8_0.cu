@@ -1226,42 +1226,56 @@ q8_0_splitk4_qkv_rope_cache_f16(
     }
 }
 
-// Fast SwiGLU + quantize32_q8 (drops unused sums write, 1 warp = 1 block of 32).
-// Bit-exact with swiglu_quantize32_q8. Grid: (ceil(count / 256), 1, 1), block 256.
+// Vectorized float4 SwiGLU + quantize32_q8 (8 threads = 32 elements, 1024 elements/CTA).
+// Grid: (ceil(count / 1024), 1, 1), block 256. Requires count % 32 == 0.
 extern "C" __global__ void __launch_bounds__(256)
 q8_0_swiglu_quant(const float *gate, const float *up, signed char *q, float *scales,
                   int count, int *status) {
-    const int i = (int)blockIdx.x * 256 + (int)threadIdx.x;
-    const int lane = (int)threadIdx.x & 31;
-    if (i >= count) return;
-    const float g = __ldg(gate + i);
-    const float x = g / (1.0f + expf(-g)) * __ldg(up + i);
-    if (__any_sync(0xffffffffu, !isfinite(x))) {
-        atomicOr(status, 1);
-        return;
+    const int i4 = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    const bool active = i4 * 4 < count;
+    const float4 gv = active
+        ? __ldg(reinterpret_cast<const float4 *>(gate) + i4)
+        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 uv = active
+        ? __ldg(reinterpret_cast<const float4 *>(up) + i4)
+        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float f0 = __fdividef(gv.x, 1.0f + __expf(-gv.x)) * uv.x;
+    const float f1 = __fdividef(gv.y, 1.0f + __expf(-gv.y)) * uv.y;
+    const float f2 = __fdividef(gv.z, 1.0f + __expf(-gv.z)) * uv.z;
+    const float f3 = __fdividef(gv.w, 1.0f + __expf(-gv.w)) * uv.w;
+    float amax = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    if (active) {
+        if (!isfinite(amax)) atomicOr(status, 1);
+        const float d = amax / 127.0f;
+        const float inv_d = (d > 0.0f) ? (127.0f / amax) : 0.0f;
+        reinterpret_cast<unsigned int *>(q)[i4] = q8s_pack4_i8(f0, f1, f2, f3, inv_d);
+        if ((i4 & 7) == 0) scales[i4 >> 3] = d;
     }
-    float maximum = fabsf(x);
-    #pragma unroll
-    for (int stride = 16; stride > 0; stride >>= 1)
-        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, stride));
-    const float d = maximum == 0.0f
-        ? 0.0f
-        : fmaxf(__fdiv_rn(maximum, 127.0f), __uint_as_float(1));
-    const int value = d == 0.0f
-        ? 0
-        : max(-127, min(127, __float2int_rn(__fdiv_rn(x, d))));
-    q[i] = (signed char)value;
-    if (lane == 0) scales[i >> 5] = d;
 }
 
-// Fast quantize32_q8 (drops unused sums write). Bit-exact with quantize32_q8.
-// Grid: (ceil(count / 256), 1, 1), block 256.
+// Vectorized float4 quantize32_q8 (8 threads = 32 elements, 1024 elements/CTA).
+// Grid: (ceil(count / 1024), 1, 1), block 256. Requires count % 32 == 0.
 extern "C" __global__ void __launch_bounds__(256)
 q8_0_quantize32(const float *x, signed char *q, float *scales, int count, int *status) {
-    const int i = (int)blockIdx.x * 256 + (int)threadIdx.x;
-    if (i >= count) return;
-    const int block_base = i & ~31;
-    q8s_quantize_warp32(__ldg(x + i), q + block_base, scales + (block_base >> 5), status);
+    const int i4 = (int)blockIdx.x * 256 + (int)threadIdx.x;
+    const bool active = i4 * 4 < count;
+    const float4 xv = active
+        ? __ldg(reinterpret_cast<const float4 *>(x) + i4)
+        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float amax = fmaxf(fmaxf(fabsf(xv.x), fabsf(xv.y)), fmaxf(fabsf(xv.z), fabsf(xv.w)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    if (active) {
+        if (!isfinite(amax)) atomicOr(status, 1);
+        const float d = amax / 127.0f;
+        const float inv_d = (d > 0.0f) ? (127.0f / amax) : 0.0f;
+        reinterpret_cast<unsigned int *>(q)[i4] = q8s_pack4_i8(xv.x, xv.y, xv.z, xv.w, inv_d);
+        if ((i4 & 7) == 0) scales[i4 >> 3] = d;
+    }
 }
 
 // ============================================================================

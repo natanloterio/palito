@@ -477,7 +477,7 @@ impl Kernels {
             .arg(status);
         unsafe {
             args.launch(LaunchConfig {
-                grid_dim: ((count as u32).div_ceil(256), 1, 1),
+                grid_dim: ((count as u32).div_ceil(1024), 1, 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             })
@@ -503,7 +503,7 @@ impl Kernels {
             .arg(status);
         unsafe {
             args.launch(LaunchConfig {
-                grid_dim: ((count as u32).div_ceil(256), 1, 1),
+                grid_dim: ((count as u32).div_ceil(1024), 1, 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             })

@@ -2195,6 +2195,38 @@ fn f16_gate_up_matvec_grid(rows: i32, selections: u32, width: i32) -> (u32, u32,
     ((rows * warps).div_ceil(8), selections, 1)
 }
 
+fn q8_0_pair_warps(rows: u32, selections: u32, width: u32) -> u32 {
+    let blocks = (width / 256).max(1);
+    let pairs = rows.div_ceil(2);
+    let mut warps = 1u32;
+    while warps < 8 && warps * 2 <= blocks && pairs * selections * warps < 8192 {
+        warps *= 2;
+    }
+    warps
+}
+
+fn q8_0_pair_matvec_grid(rows: i32, selections: u32, width: i32) -> (u32, u32, u32) {
+    let rows = rows as u32;
+    let warps = q8_0_pair_warps(rows, selections, width as u32);
+    let pairs = rows.div_ceil(2);
+    ((pairs * warps).div_ceil(8), selections, 1)
+}
+
+fn q8_0_gate_up_warps(rows: u32, selections: u32, width: u32) -> u32 {
+    let blocks = (width / 256).max(1);
+    let mut warps = 1u32;
+    while warps < 8 && warps * 2 <= blocks && rows * selections * warps < 8192 {
+        warps *= 2;
+    }
+    warps
+}
+
+fn q8_0_gate_up_matvec_grid(rows: i32, selections: u32, width: i32) -> (u32, u32, u32) {
+    let rows = rows as u32;
+    let warps = q8_0_gate_up_warps(rows, selections, width as u32);
+    ((rows * warps).div_ceil(8), selections, 1)
+}
+
 pub(in crate::cuda) fn packed_decode_kind_ok(kind: i32, width: i32) -> bool {
     match kind {
         8 => width % 32 == 0,
@@ -2858,6 +2890,17 @@ impl CudaBackend {
                     "matvec_q6k_q8_1_fast",
                     "matvec_qkv_q6k_q8_1_fast",
                     "matvec_gate_up_q6k_q8_1_fast",
+                    "matvec_q8_0_fast",
+                    "matvec_qkv_q8_0_fast",
+                    "matvec_gate_up_q8_0_fast",
+                    "matvec_q8_0_lmhead_fast",
+                    "gemm_q8_0_small_32",
+                    "gemm_q8_0_small_64",
+                    "gemm_q8_0_small_qkv_32",
+                    "gemm_q8_0_small_qkv_64",
+                    "gemm_q8_0_small_gate_up_32",
+                    "gemm_q8_0_small_gate_up_64",
+                    "q8_splitk_reduce_swiglu_q8",
                     "normalize_warp_q8_1",
                     "residual_rmsnorm_q8_1",
                     "combine_rmsnorm_q8_1",
@@ -3977,6 +4020,23 @@ impl CudaBackend {
                             q8_buf,
                             &l.q.width
                         );
+                    } else if l.q.kind == 8 && l.k.kind == 8 && l.v.kind == 8 {
+                        launch!(
+                            self,
+                            "matvec_qkv_q8_0_fast",
+                            q8_0_pair_matvec_grid(l.q.rows + l.k.rows + l.v.rows, 1, l.q.width),
+                            &l.q.bytes,
+                            &l.q.rows,
+                            &mut self.work.q,
+                            &l.k.bytes,
+                            &l.k.rows,
+                            &mut self.work.k,
+                            &l.v.bytes,
+                            &l.v.rows,
+                            &mut self.work.v,
+                            q8_buf,
+                            &l.q.width
+                        );
                     } else {
                         launch!(
                             self,
@@ -4087,6 +4147,20 @@ impl CudaBackend {
                                 output,
                                 &tensor.width,
                                 &tensor.rows
+                            );
+                        } else if tensor.kind == 8 {
+                            launch!(
+                                self,
+                                "matvec_q8_0_fast",
+                                q8_0_pair_matvec_grid(tensor.rows, 1, tensor.width),
+                                &tensor.bytes,
+                                q8_buf,
+                                output,
+                                &tensor.width,
+                                &tensor.rows,
+                                &self.work.ids,
+                                &0i32,
+                                &0i32
                             );
                         } else {
                             launch!(
@@ -4955,6 +5029,20 @@ impl CudaBackend {
                         &0i32,
                         &0i32
                     );
+                } else if t.kind == 8 {
+                    launch!(
+                        self,
+                        "matvec_q8_0_fast",
+                        q8_0_pair_matvec_grid(t.rows, 1, t.width),
+                        &t.bytes,
+                        q8_buf,
+                        &mut self.work.projected,
+                        &t.width,
+                        &t.rows,
+                        &self.work.ids,
+                        &0i32,
+                        &0i32
+                    );
                 } else {
                     launch!(
                         self,
@@ -5351,6 +5439,20 @@ impl CudaBackend {
                             &self.work.ids,
                             &moe
                         );
+                    } else if gate.kind == 8 && l.up.kind == 8 {
+                        launch!(
+                            self,
+                            "matvec_gate_up_q8_0_fast",
+                            q8_0_gate_up_matvec_grid(gate.rows, used as u32, gate.width),
+                            &gate.bytes,
+                            &l.up.bytes,
+                            q8_buf,
+                            &mut self.work.gate,
+                            &gate.width,
+                            &gate.rows,
+                            &self.work.ids,
+                            &moe
+                        );
                     } else {
                         launch!(
                             self,
@@ -5434,6 +5536,20 @@ impl CudaBackend {
                                 out,
                                 &t.width,
                                 &t.rows
+                            );
+                        } else if t.kind == 8 {
+                            launch!(
+                                self,
+                                "matvec_q8_0_fast",
+                                q8_0_pair_matvec_grid(t.rows, used as u32, t.width),
+                                &t.bytes,
+                                q8_buf,
+                                out,
+                                &t.width,
+                                &t.rows,
+                                &self.work.ids,
+                                &moe,
+                                &0i32
                             );
                         } else {
                             launch!(
@@ -5560,6 +5676,20 @@ impl CudaBackend {
                         self,
                         "matvec_q6k_q8_1_fast",
                         q8_1_matvec_grid(14, t.rows, used as u32, t.width),
+                        &t.bytes,
+                        q8_buf,
+                        &mut self.work.down,
+                        &t.width,
+                        &t.rows,
+                        &self.work.ids,
+                        &moe,
+                        &1i32
+                    );
+                } else if t.kind == 8 {
+                    launch!(
+                        self,
+                        "matvec_q8_0_fast",
+                        q8_0_pair_matvec_grid(t.rows, used as u32, t.width),
                         &t.bytes,
                         q8_buf,
                         &mut self.work.down,
@@ -5807,6 +5937,33 @@ impl CudaBackend {
                     &0i32,
                     &0i32
                 );
+            } else if t.kind == 8 {
+                if t.rows >= 32768 {
+                    launch!(
+                        self,
+                        "matvec_q8_0_lmhead_fast",
+                        ((t.rows as u32).div_ceil(32), 1, 1),
+                        &t.bytes,
+                        q8_buf,
+                        &mut self.work.logits,
+                        &t.width,
+                        &t.rows
+                    );
+                } else {
+                    launch!(
+                        self,
+                        "matvec_q8_0_fast",
+                        q8_0_pair_matvec_grid(t.rows, 1, t.width),
+                        &t.bytes,
+                        q8_buf,
+                        &mut self.work.logits,
+                        &t.width,
+                        &t.rows,
+                        &self.work.ids,
+                        &0i32,
+                        &0i32
+                    );
+                }
             } else if t.rows >= 32768 && t.width <= 12288 && t.width % 64 == 0 {
                 launch!(
                     self,
@@ -5880,6 +6037,33 @@ impl CudaBackend {
                             &mut self.work.logits,
                             &t.width,
                             &t.rows
+                        );
+                    }
+                } else if t.kind == 8 {
+                    if t.rows >= 32768 {
+                        launch!(
+                            self,
+                            "matvec_q8_0_lmhead_fast",
+                            ((t.rows as u32).div_ceil(32), 1, 1),
+                            &t.bytes,
+                            q8_buf,
+                            &mut self.work.logits,
+                            &t.width,
+                            &t.rows
+                        );
+                    } else {
+                        launch!(
+                            self,
+                            "matvec_q8_0_fast",
+                            q8_0_pair_matvec_grid(t.rows, 1, t.width),
+                            &t.bytes,
+                            q8_buf,
+                            &mut self.work.logits,
+                            &t.width,
+                            &t.rows,
+                            &self.work.ids,
+                            &0i32,
+                            &0i32
                         );
                     }
                 } else if t.rows >= 32768 && t.width <= 10240 && t.width % 64 == 0 {
@@ -8570,6 +8754,435 @@ mod tests {
         assert!(close(&y));
         let (y_gen, _) = run_pair("quantize32_residual_pair", x_value)?;
         assert!(!close(&y_gen));
+        Ok(())
+    }
+
+    #[test]
+    fn q8_0_fast_grid_shapes_saturate_sm120() {
+        // Qwen3-8B Q8_0 B=1 shapes: O(4096x4096), Down(4096x12288), QKV(6144x4096), Gate+Up(12288x4096)
+        assert_eq!(q8_0_pair_warps(4096, 1, 4096), 4);
+        assert_eq!(q8_0_pair_matvec_grid(4096, 1, 4096), (1024, 1, 1));
+        assert_eq!(q8_0_pair_warps(4096, 1, 12288), 4);
+        assert_eq!(q8_0_pair_matvec_grid(4096, 1, 12288), (1024, 1, 1));
+        assert_eq!(q8_0_pair_warps(6144, 1, 4096), 4);
+        assert_eq!(q8_0_pair_matvec_grid(6144, 1, 4096), (1536, 1, 1));
+        assert_eq!(q8_0_gate_up_warps(12288, 1, 4096), 1);
+        assert_eq!(q8_0_gate_up_matvec_grid(12288, 1, 4096), (1536, 1, 1));
+        // Odd row count rounds pairs up cleanly: pairs=66, blocks=2 -> warps=2 -> ceil(132/8)=17.
+        assert_eq!(q8_0_pair_matvec_grid(131, 1, 512), (17, 1, 1));
+    }
+
+    #[test]
+    #[ignore = "GPU parity + microbenchmark for Q8_0 fast B=1 decode and small-M (2..64) prefill kernels"]
+    fn q8_0_fast_decode_and_small_m_prefill_parity() -> Result<()> {
+        let context = CudaContext::new(0).map_err(failure)?;
+        let major = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .unwrap_or(0);
+        let minor = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .unwrap_or(0);
+        assert!(major >= 8, "requires sm_80+ for mma.m16n8k32.s8");
+        let source = format!(
+            "#define CUDA_PACKED_DECODE 1\n#define CUDA_NATIVE_HALF 1\n{}\n{}\n{}",
+            include_str!("cuda/kernels.cu"),
+            include_str!("cuda/gemm_f16.cu"),
+            shared::mmq_projection_source()
+        );
+        let ptx = cache::compile(
+            None,
+            &source,
+            CompileOptions {
+                options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+                ..Default::default()
+            },
+        )?;
+        let module = context.load_module(ptx).map_err(failure)?;
+        let stream = context.default_stream();
+
+        let fn_q8_1 = module.load_function("quantize_dp4a_q8_1").map_err(failure)?;
+        let fn_mv = module.load_function("matvec_q8_0_fast").map_err(failure)?;
+        let fn_qkv = module.load_function("matvec_qkv_q8_0_fast").map_err(failure)?;
+        let fn_gu = module.load_function("matvec_gate_up_q8_0_fast").map_err(failure)?;
+        let fn_lm = module.load_function("matvec_q8_0_lmhead_fast").map_err(failure)?;
+        let fn_q32 = module.load_function("quantize32_q8").map_err(failure)?;
+        let fn_sm32 = module.load_function("gemm_q8_0_small_32").map_err(failure)?;
+        let fn_sm64 = module.load_function("gemm_q8_0_small_64").map_err(failure)?;
+        let fn_sm_qkv32 = module.load_function("gemm_q8_0_small_qkv_32").map_err(failure)?;
+        let fn_sm_gu64 = module.load_function("gemm_q8_0_small_gate_up_64").map_err(failure)?;
+        let fn_red = module.load_function("mmq_splitk_reduce").map_err(failure)?;
+        let fn_red_qkv = module.load_function("f16_splitk_reduce_qkv").map_err(failure)?;
+        let fn_red_swiglu = module.load_function("q8_splitk_reduce_swiglu_q8").map_err(failure)?;
+
+        let cosine = |a: &[f32], b: &[f32]| -> f64 {
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(b) {
+                assert!(x.is_finite() && y.is_finite());
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+            }
+            dot / (na.sqrt() * nb.sqrt())
+        };
+        let rel_max = |a: &[f32], b: &[f32]| -> f32 {
+            let scale = b.iter().fold(0.0f32, |m, &v| m.max(v.abs())).max(1e-6);
+            a.iter()
+                .zip(b)
+                .fold(0.0f32, |m, (&x, &y)| m.max((x - y).abs()))
+                / scale
+        };
+
+        let (width, rows, max_toks) = (1024usize, 131usize, 64usize);
+        let fixture = packed_fixture(8, width, rows, 1);
+        let raw_bytes = match &fixture.storage {
+            Storage::Packed { bytes, .. } => bytes.clone(),
+            _ => unreachable!(),
+        };
+        let d_w = stream.clone_htod(&raw_bytes).map_err(failure)?;
+        let x_host: Vec<f32> = (0..max_toks * width)
+            .map(|i| ((i * 19 + 7) % 101) as f32 / 50.5 - 1.0)
+            .collect();
+        let d_x = stream.clone_htod(&x_host).map_err(failure)?;
+        let mut d_status = stream.alloc_zeros::<i32>(1).map_err(failure)?;
+        let d_ids = stream.alloc_zeros::<i32>(1).map_err(failure)?;
+
+        // CPU F32 reference for all tokens
+        let mut cpu_ref = vec![0.0f32; max_toks * rows];
+        for t in 0..max_toks {
+            let mut row_out = vec![0.0f32; rows];
+            fixture.multiply_expert(0, &x_host[t * width..(t + 1) * width], &mut row_out);
+            cpu_ref[t * rows..(t + 1) * rows].copy_from_slice(&row_out);
+        }
+
+        // 1. Decode `matvec_q8_0_fast`, `matvec_qkv_q8_0_fast`, `matvec_gate_up_q8_0_fast`, `matvec_q8_0_lmhead_fast`
+        let mut d_q8_1 = stream.alloc_zeros::<u8>((width / 32) * 40).map_err(failure)?;
+        let width_i32 = width as i32;
+        let rows_i32 = rows as i32;
+        let zero = 0i32;
+        let mut qargs = stream.launch_builder(&fn_q8_1);
+        qargs.arg(&d_x).arg(&mut d_q8_1).arg(&width_i32).arg(&mut d_status);
+        unsafe { qargs.launch(LaunchConfig::for_num_elems(width as u32)) }.map_err(failure)?;
+
+        let mut d_y = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+        let mut margs = stream.launch_builder(&fn_mv);
+        margs
+            .arg(&d_w)
+            .arg(&d_q8_1)
+            .arg(&mut d_y)
+            .arg(&width_i32)
+            .arg(&rows_i32)
+            .arg(&d_ids)
+            .arg(&zero)
+            .arg(&zero);
+        unsafe {
+            margs.launch(LaunchConfig {
+                grid_dim: q8_0_pair_matvec_grid(rows_i32, 1, width_i32),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        let out_mv = stream.clone_dtoh(&d_y).map_err(failure)?;
+        let ref_t0 = &cpu_ref[..rows];
+        assert!(cosine(&out_mv, ref_t0) >= 0.9999, "matvec_q8_0_fast cos < 0.9999");
+        assert!(rel_max(&out_mv, ref_t0) < 1e-2, "matvec_q8_0_fast rel err >= 1e-2");
+
+        // LM-head 4-row-per-warp parity
+        let mut d_ylm = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+        let mut lmargs = stream.launch_builder(&fn_lm);
+        lmargs
+            .arg(&d_w)
+            .arg(&d_q8_1)
+            .arg(&mut d_ylm)
+            .arg(&width_i32)
+            .arg(&rows_i32);
+        unsafe {
+            lmargs.launch(LaunchConfig {
+                grid_dim: ((rows as u32).div_ceil(32), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        let out_lm = stream.clone_dtoh(&d_ylm).map_err(failure)?;
+        assert!(cosine(&out_lm, ref_t0) >= 0.9999, "matvec_q8_0_lmhead_fast cos < 0.9999");
+
+        // Fused QKV parity (q=rows, k=rows, v=rows)
+        let mut d_yq = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+        let mut d_yk = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+        let mut d_yv = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+        let mut qkv_args = stream.launch_builder(&fn_qkv);
+        qkv_args
+            .arg(&d_w)
+            .arg(&rows_i32)
+            .arg(&mut d_yq)
+            .arg(&d_w)
+            .arg(&rows_i32)
+            .arg(&mut d_yk)
+            .arg(&d_w)
+            .arg(&rows_i32)
+            .arg(&mut d_yv)
+            .arg(&d_q8_1)
+            .arg(&width_i32);
+        unsafe {
+            qkv_args.launch(LaunchConfig {
+                grid_dim: q8_0_pair_matvec_grid(rows_i32 * 3, 1, width_i32),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        for out in [&d_yq, &d_yk, &d_yv] {
+            let v = stream.clone_dtoh(out).map_err(failure)?;
+            assert!(cosine(&v, ref_t0) >= 0.9999, "matvec_qkv_q8_0_fast cos < 0.9999");
+        }
+
+        // Fused Gate+Up+SwiGLU parity
+        let mut d_ygu = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+        let mut gu_args = stream.launch_builder(&fn_gu);
+        gu_args
+            .arg(&d_w)
+            .arg(&d_w)
+            .arg(&d_q8_1)
+            .arg(&mut d_ygu)
+            .arg(&width_i32)
+            .arg(&rows_i32)
+            .arg(&d_ids)
+            .arg(&zero);
+        unsafe {
+            gu_args.launch(LaunchConfig {
+                grid_dim: q8_0_gate_up_matvec_grid(rows_i32, 1, width_i32),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        let out_gu = stream.clone_dtoh(&d_ygu).map_err(failure)?;
+        let ref_swiglu: Vec<f32> = ref_t0
+            .iter()
+            .map(|&g| g / (1.0 + (-g).exp()) * g)
+            .collect();
+        assert!(cosine(&out_gu, &ref_swiglu) >= 0.9999, "matvec_gate_up_q8_0_fast cos < 0.9999");
+
+        // 2. Small-M (M = 18, 32, 49, 64) INT8 Tensor-Core prefill parity (splits = 1 and splits = 4)
+        let mut d_vals = stream.alloc_zeros::<i8>(max_toks * width).map_err(failure)?;
+        let mut d_scales = stream.alloc_zeros::<f32>(max_toks * (width / 32)).map_err(failure)?;
+        let mut d_sums = stream.alloc_zeros::<i32>(max_toks * (width / 32)).map_err(failure)?;
+        let total_in = (max_toks * width) as i32;
+        let mut q32_args = stream.launch_builder(&fn_q32);
+        q32_args
+            .arg(&d_x)
+            .arg(&mut d_vals)
+            .arg(&mut d_scales)
+            .arg(&mut d_sums)
+            .arg(&total_in)
+            .arg(&mut d_status);
+        unsafe {
+            q32_args.launch(LaunchConfig {
+                grid_dim: ((total_in as u32).div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+
+        for &(toks, splits) in &[(18usize, 1u32), (18, 4), (32, 3), (49, 1), (49, 4), (64, 4)] {
+            let fn_gemm = if toks <= 32 { &fn_sm32 } else { &fn_sm64 };
+            let toks_i32 = toks as i32;
+            let count = toks * rows;
+            let count_i32 = count as i32;
+            let splits_i32 = splits as i32;
+            let mut d_out = stream.alloc_zeros::<f32>(count).map_err(failure)?;
+            let mut d_part = stream
+                .alloc_zeros::<f32>(count * splits as usize)
+                .map_err(failure)?;
+            let gx = (rows as u32).div_ceil(64);
+            let mut gargs = stream.launch_builder(fn_gemm);
+            gargs
+                .arg(&d_w)
+                .arg(&d_vals)
+                .arg(&d_scales)
+                .arg(if splits > 1 { &mut d_part } else { &mut d_out })
+                .arg(&width_i32)
+                .arg(&rows_i32)
+                .arg(&toks_i32);
+            unsafe {
+                gargs.launch(LaunchConfig {
+                    grid_dim: (gx, 1, splits),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            if splits > 1 {
+                let mut rargs = stream.launch_builder(&fn_red);
+                rargs
+                    .arg(&d_part)
+                    .arg(&mut d_out)
+                    .arg(&count_i32)
+                    .arg(&splits_i32)
+                    .arg(&mut d_status);
+                unsafe {
+                    rargs.launch(LaunchConfig {
+                        grid_dim: ((count as u32).div_ceil(256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+            }
+            let got = stream.clone_dtoh(&d_out).map_err(failure)?;
+            let expected = &cpu_ref[..count];
+            let cos = cosine(&got, expected);
+            let rerr = rel_max(&got, expected);
+            assert!(
+                cos >= 0.9999 && rerr < 1e-2,
+                "gemm_q8_0_small M={toks} splits={splits}: cos={cos:.6} rel_err={rerr:.6}"
+            );
+        }
+
+        // Fused QKV small-M (M=18, splits=3)
+        {
+            let (toks, splits) = (18usize, 3u32);
+            let toks_i32 = toks as i32;
+            let splits_i32 = splits as i32;
+            let c = (toks * rows) as i32;
+            let mut d_q = stream.alloc_zeros::<f32>(toks * rows).map_err(failure)?;
+            let mut d_k = stream.alloc_zeros::<f32>(toks * rows).map_err(failure)?;
+            let mut d_v = stream.alloc_zeros::<f32>(toks * rows).map_err(failure)?;
+            let mut d_p = stream
+                .alloc_zeros::<f32>(3 * toks * rows * splits as usize)
+                .map_err(failure)?;
+            let gx = (rows as u32).div_ceil(64) * 3;
+            let mut args = stream.launch_builder(&fn_sm_qkv32);
+            args.arg(&d_w)
+                .arg(&rows_i32)
+                .arg(&mut d_q)
+                .arg(&d_w)
+                .arg(&rows_i32)
+                .arg(&mut d_k)
+                .arg(&d_w)
+                .arg(&rows_i32)
+                .arg(&mut d_v)
+                .arg(&mut d_p)
+                .arg(&d_vals)
+                .arg(&d_scales)
+                .arg(&width_i32)
+                .arg(&toks_i32);
+            unsafe {
+                args.launch(LaunchConfig {
+                    grid_dim: (gx, 1, splits),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let mut rargs = stream.launch_builder(&fn_red_qkv);
+            rargs
+                .arg(&d_p)
+                .arg(&mut d_q)
+                .arg(&mut d_k)
+                .arg(&mut d_v)
+                .arg(&c)
+                .arg(&c)
+                .arg(&c)
+                .arg(&splits_i32);
+            unsafe {
+                rargs.launch(LaunchConfig {
+                    grid_dim: (((3 * c) as u32).div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let expected = &cpu_ref[..toks * rows];
+            for out in [&d_q, &d_k, &d_v] {
+                let got = stream.clone_dtoh(out).map_err(failure)?;
+                assert!(cosine(&got, expected) >= 0.9999, "gemm_q8_0_small_qkv_32 cos < 0.9999");
+            }
+        }
+
+        // Fused Gate+Up small-M + q8_splitk_reduce_swiglu_q8 (M=49, rows=128, splits=4)
+        {
+            let (toks, g_rows, splits) = (49usize, 128usize, 4u32);
+            let g_fix = packed_fixture(8, width, g_rows, 1);
+            let g_bytes = match &g_fix.storage {
+                Storage::Packed { bytes, .. } => bytes.clone(),
+                _ => unreachable!(),
+            };
+            let d_gw = stream.clone_htod(&g_bytes).map_err(failure)?;
+            let g_rows_i32 = g_rows as i32;
+            let toks_i32 = toks as i32;
+            let splits_i32 = splits as i32;
+            let count = toks * g_rows;
+            let count_i32 = count as i32;
+            let mut d_yg = stream.alloc_zeros::<f32>(count).map_err(failure)?;
+            let mut d_yu = stream.alloc_zeros::<f32>(count).map_err(failure)?;
+            let mut d_p = stream
+                .alloc_zeros::<f32>(2 * count * splits as usize)
+                .map_err(failure)?;
+            let gx = (g_rows as u32).div_ceil(64);
+            let mut args = stream.launch_builder(&fn_sm_gu64);
+            args.arg(&d_gw)
+                .arg(&d_gw)
+                .arg(&d_vals)
+                .arg(&d_scales)
+                .arg(&mut d_yg)
+                .arg(&mut d_yu)
+                .arg(&mut d_p)
+                .arg(&width_i32)
+                .arg(&g_rows_i32)
+                .arg(&toks_i32);
+            unsafe {
+                args.launch(LaunchConfig {
+                    grid_dim: (2 * gx, 1, splits),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let mut d_qout = stream.alloc_zeros::<i8>(count).map_err(failure)?;
+            let mut d_sout = stream.alloc_zeros::<f32>(count / 32).map_err(failure)?;
+            let mut d_sumout = stream.alloc_zeros::<i32>(count / 32).map_err(failure)?;
+            let mut rargs = stream.launch_builder(&fn_red_swiglu);
+            rargs
+                .arg(&d_p)
+                .arg(&mut d_qout)
+                .arg(&mut d_sout)
+                .arg(&mut d_sumout)
+                .arg(&count_i32)
+                .arg(&splits_i32)
+                .arg(&mut d_status);
+            unsafe {
+                rargs.launch(LaunchConfig {
+                    grid_dim: ((count as u32).div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let qout = stream.clone_dtoh(&d_qout).map_err(failure)?;
+            let sout = stream.clone_dtoh(&d_sout).map_err(failure)?;
+            let got: Vec<f32> = (0..count)
+                .map(|i| (qout[i] as f32) * sout[i / 32])
+                .collect();
+            let mut expected = vec![0.0f32; count];
+            for t in 0..toks {
+                let mut r = vec![0.0f32; g_rows];
+                g_fix.multiply_expert(0, &x_host[t * width..(t + 1) * width], &mut r);
+                for j in 0..g_rows {
+                    let g = r[j];
+                    expected[t * g_rows + j] = g / (1.0 + (-g).exp()) * g;
+                }
+            }
+            assert!(
+                cosine(&got, &expected) >= 0.9998,
+                "gemm_q8_0_small_gate_up_64 + q8_splitk_reduce_swiglu_q8 cos < 0.9998"
+            );
+        }
+
+        let status = stream.clone_dtoh(&d_status).map_err(failure)?[0];
+        assert_eq!(status, 0, "device status != 0");
         Ok(())
     }
 

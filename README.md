@@ -67,7 +67,7 @@ palito pull unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M
 palito chat --model unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M
 ```
 
-Without a tag, `palito pull user/repo` takes the repo's `.palito` file, its only GGUF, or its `Q4_K_M` one; an unknown tag lists the quantizations the repo has. `user/repo:file.gguf` names a file exactly, and a local path works too: `palito chat --model models/model.gguf`.
+Without a tag, `palito pull user/repo` takes the repo's `.palito` file, its only GGUF, or its `Q4_K_M` one; an unknown tag lists the quantizations the repo has. `user/repo:file.gguf` names a file exactly, and a local path works too (including multi-shard split GGUFs like `model-00001-of-00002.gguf`): `palito chat --model models/model.gguf`.
 
 No GPU? Try a 105 MB model that runs on any CPU:
 

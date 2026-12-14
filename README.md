@@ -166,6 +166,8 @@ Key findings:
 - **65k Long-Context & 100% RULER 32k:** Quest `--sparse-kv 2048` hits **295.0 tok/s @ 32k** / **193.5 tok/s @ 65k** with **100.0% (6/6)** RULER 32k recall, while Walsh-Hadamard `Q4_0` KV saves **-4.22 GiB VRAM** with zero recall drop vs `FP16`.
 - **32.4 MB binary & 24T CPU AVX-VNNI:** Palito beats `llama.cpp` on CPU (`OLMoE-1B-7B`: **59.1** vs `48.3 tok/s`, `72.1` vs `98.0 ms` TTFT; `Phi-3-mini`: **20.4** vs `19.5 tok/s`, `97.3` vs `127.0 ms` TTFT).
 
+- **Hybrid 3-tier offloading (VRAM → Pinned RAM → SSD) & LRU MoE Expert Cache:** Models larger than VRAM automatically stay on CUDA via double-buffered async PCIe streaming (`--gpu-layers <N>` / `PALITO_GPU_LAYERS`), with an adaptive LRU `MoeExpertCache` for MoE layers. On an RTX 5090 (32 GiB), **`Qwen4-35B-A3B Q8_0` (55.9 GB)** runs at **97.8 tok/s** (`199.6 ms` TTFT) with 100% bit-exact greedy parity, and **`Qwen3.8-27B Q8_0` (27.1 GB)** runs in a `12G` VRAM budget without CPU fallback.
+
 Full tables and methodology: [Big 5 Benchmark Report](benchmarks/big5/README.md) · [Performance Summary](docs/performance.md) · [Identical-GGUF vs llama.cpp](benchmarks/vs-llama-cpp/README.md).
 
 ## Supported models

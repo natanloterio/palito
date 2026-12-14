@@ -118,6 +118,15 @@ pub(crate) struct ServeArgs {
         help_heading = "Backend"
     )]
     sparse_kv: Option<u32>,
+    /// Force number of resident GPU layers for dense layer-by-layer offloading
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        value_name = "LAYERS",
+        env = "PALITO_GPU_LAYERS",
+        help_heading = "Backend"
+    )]
+    gpu_layers: Option<usize>,
     /// Enable shared 16-token paged FP16 KV arena + zero-copy radix prefix sharing
     /// across --parallel > 1 slots (CUDA).
     #[cfg(feature = "cuda")]
@@ -195,6 +204,8 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
         kv_cache: args.kv_cache.unwrap_or_default(),
         #[cfg(feature = "cuda")]
         sparse_kv_tokens: args.sparse_kv,
+        #[cfg(feature = "cuda")]
+        gpu_layers: args.gpu_layers,
         #[cfg(feature = "cuda")]
         paged_kv: args.paged_kv || args.kv_pool_fraction.is_some(),
         #[cfg(feature = "cuda")]

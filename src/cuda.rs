@@ -174,6 +174,9 @@ pub struct CudaOptions {
     /// Optional VRAM fraction (`0.1..=0.9`) dedicated to the shared paged KV pool
     /// (implicitly enables `paged_kv`; default sizes the pool from `--context`).
     pub kv_pool_fraction: Option<f32>,
+    /// Optional forced number of resident GPU layers (`None` = auto-fit all layers
+    /// or auto-offload overflow layers across RAM/SSD via double-buffered PCIe streaming).
+    pub gpu_layers: Option<usize>,
 }
 
 impl Default for CudaOptions {
@@ -191,6 +194,7 @@ impl Default for CudaOptions {
             slots: 1,
             paged_kv: false,
             kv_pool_fraction: None,
+            gpu_layers: None,
         }
     }
 }
@@ -1119,6 +1123,398 @@ impl DeviceTensor {
     /// Whether this projection is QTIP3 or QTIP2 (always false without the feature).
     fn is_qtip(&self) -> bool {
         cfg!(feature = "qtip-research") && matches!(self.kind, 200 | 201)
+    }
+}
+
+fn tensor_packed_bytes(t: &Tensor) -> u64 {
+    match &t.storage {
+        Storage::F32(v) => (v.len() * 4) as u64,
+        Storage::Packed { bytes, .. } => bytes.len() as u64,
+        Storage::DeferredPacked { length, .. } => *length as u64,
+    }
+}
+
+fn layer_matrix_bytes(layer: &crate::transformer::Layer<Tensor>) -> u64 {
+    tensor_packed_bytes(&layer.q)
+        + tensor_packed_bytes(&layer.k)
+        + tensor_packed_bytes(&layer.v)
+        + tensor_packed_bytes(&layer.output)
+        + layer.gate.as_ref().map_or(0, tensor_packed_bytes)
+        + tensor_packed_bytes(&layer.up)
+        + tensor_packed_bytes(&layer.down)
+}
+
+fn extract_tensor_bytes(t: &Tensor) -> Result<(u32, Vec<u8>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    match &t.storage {
+        Storage::F32(v) => {
+            let mut out = Vec::with_capacity(v.len() * 4);
+            for &x in v {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+            Ok((0, out))
+        }
+        Storage::Packed { kind, bytes } => Ok((*kind, bytes.clone())),
+        Storage::DeferredPacked {
+            file,
+            kind,
+            offset,
+            length,
+            ..
+        } => {
+            let mut out = vec![0u8; *length];
+            let mut f = file
+                .lock()
+                .map_err(|_| failure("poisoned GGUF stream file lock"))?;
+            f.seek(SeekFrom::Start(*offset))?;
+            f.read_exact(&mut out)?;
+            Ok((*kind, out))
+        }
+    }
+}
+
+struct OffloadedLayerNorms {
+    norm: Option<DeviceTensor>,
+    qkv_bias: Option<[DeviceTensor; 3]>,
+    q_norm: Option<DeviceTensor>,
+    k_norm: Option<DeviceTensor>,
+    ffn_norm: Option<DeviceTensor>,
+    post_norms: Option<[DeviceTensor; 2]>,
+    affine: Option<crate::transformer::AffineLayer<DeviceTensor>>,
+}
+
+/// Double-buffered PCIe dense layer streamer (VRAM resident `0..gpu_layers`,
+/// Pinned/Pageable RAM or SSD for `gpu_layers..total_layers`).
+struct DenseLayerOffload {
+    gpu_layers: usize,
+    total_layers: usize,
+    staging: [crate::transformer::Layer<DeviceTensor>; 2],
+    slabs: Vec<layer_offload::OffloadedLayerSlab>,
+    norms: Vec<Option<OffloadedLayerNorms>>,
+    bound_rel: [Option<usize>; 2],
+    dma_stream: Arc<CudaStream>,
+    dma_done: [cudarc::driver::CudaEvent; 2],
+    compute_done: [cudarc::driver::CudaEvent; 2],
+    slot_used: [bool; 2],
+    bounce_host: [layer_offload::HostSlabBacking; 2],
+}
+
+impl DenseLayerOffload {
+    fn new(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        gpu_layers: usize,
+        ram_layers: usize,
+        offloaded: Vec<crate::transformer::Layer<Tensor>>,
+    ) -> Result<Self> {
+        let total_layers = gpu_layers + offloaded.len();
+        let first = offloaded
+            .first()
+            .ok_or_else(|| invalid("DenseLayerOffload requires at least one offloaded layer"))?;
+
+        let max_mat_bytes = |f: fn(&crate::transformer::Layer<Tensor>) -> &Tensor| -> usize {
+            offloaded
+                .iter()
+                .map(|l| tensor_packed_bytes(f(l)) as usize)
+                .max()
+                .unwrap_or(1)
+        };
+        let alloc_max = |t: &Tensor, max_len: usize| -> Result<DeviceTensor> {
+            let width = t.dims[0];
+            let rows = t.dims.get(1).copied().unwrap_or(1);
+            let kind = match &t.storage {
+                Storage::F32(_) => 0i32,
+                Storage::Packed { kind, .. } | Storage::DeferredPacked { kind, .. } => *kind as i32,
+            };
+            Ok(DeviceTensor {
+                bytes: stream.alloc_zeros::<u8>(max_len.max(1)).map_err(failure)?,
+                kind,
+                width: width as i32,
+                rows: rows as i32,
+                #[cfg(feature = "qtip-research")]
+                qtip: None,
+            })
+        };
+        let max_q = max_mat_bytes(|l| &l.q);
+        let max_k = max_mat_bytes(|l| &l.k);
+        let max_v = max_mat_bytes(|l| &l.v);
+        let max_o = max_mat_bytes(|l| &l.output);
+        let max_g = offloaded
+            .iter()
+            .filter_map(|l| l.gate.as_ref().map(|g| tensor_packed_bytes(g) as usize))
+            .max()
+            .unwrap_or(1);
+        let max_u = max_mat_bytes(|l| &l.up);
+        let max_d = max_mat_bytes(|l| &l.down);
+
+        let alloc_layer_slot = || -> Result<crate::transformer::Layer<DeviceTensor>> {
+            Ok(crate::transformer::Layer {
+                norm: None,
+                q: alloc_max(&first.q, max_q)?,
+                k: alloc_max(&first.k, max_k)?,
+                v: alloc_max(&first.v, max_v)?,
+                qkv_bias: None,
+                output: alloc_max(&first.output, max_o)?,
+                q_norm: None,
+                k_norm: None,
+                ffn_norm: None,
+                router: None,
+                gate: first
+                    .gate
+                    .as_ref()
+                    .map(|g| alloc_max(g, max_g))
+                    .transpose()?,
+                up: alloc_max(&first.up, max_u)?,
+                down: alloc_max(&first.down, max_d)?,
+                post_norms: None,
+                affine: None,
+            })
+        };
+        let staging = [alloc_layer_slot()?, alloc_layer_slot()?];
+
+        let mut slabs = Vec::with_capacity(offloaded.len());
+        let mut norms = Vec::with_capacity(offloaded.len());
+        let mut max_slab_bytes = 0usize;
+
+        for (i, layer) in offloaded.into_iter().enumerate() {
+            let up_small = |t: Tensor| DeviceTensor::upload(t, stream);
+            let small = OffloadedLayerNorms {
+                norm: layer.norm.map(&up_small).transpose()?,
+                qkv_bias: match layer.qkv_bias {
+                    Some([a, b, c]) => Some([up_small(a)?, up_small(b)?, up_small(c)?]),
+                    None => None,
+                },
+                q_norm: layer.q_norm.map(&up_small).transpose()?,
+                k_norm: layer.k_norm.map(&up_small).transpose()?,
+                ffn_norm: layer.ffn_norm.map(&up_small).transpose()?,
+                post_norms: match layer.post_norms {
+                    Some([a, b]) => Some([up_small(a)?, up_small(b)?]),
+                    None => None,
+                },
+                affine: match layer.affine {
+                    Some(a) => Some(crate::transformer::AffineLayer {
+                        norm: up_small(a.norm)?,
+                        attention: up_small(a.attention)?,
+                        ffn_norm: up_small(a.ffn_norm)?,
+                        up: up_small(a.up)?,
+                        down: up_small(a.down)?,
+                    }),
+                    None => None,
+                },
+            };
+            norms.push(Some(small));
+
+            let mut mats: Vec<Tensor> = Vec::with_capacity(7);
+            mats.push(layer.q);
+            mats.push(layer.k);
+            mats.push(layer.v);
+            mats.push(layer.output);
+            if let Some(g) = layer.gate {
+                mats.push(g);
+            }
+            mats.push(layer.up);
+            mats.push(layer.down);
+
+            let dims_kinds: Vec<(usize, u32)> = mats
+                .iter()
+                .map(|t| {
+                    let kind = match &t.storage {
+                        Storage::F32(_) => 0,
+                        Storage::Packed { kind, .. } | Storage::DeferredPacked { kind, .. } => {
+                            *kind
+                        }
+                    };
+                    (tensor_packed_bytes(t) as usize, kind)
+                })
+                .collect();
+            let layout = layer_offload::build_layer_slab_layout(&dims_kinds, 256);
+            max_slab_bytes = max_slab_bytes.max(layout.total_bytes);
+
+            let all_deferred = mats
+                .iter()
+                .all(|t| matches!(t.storage, Storage::DeferredPacked { .. }));
+            let slab = if i >= ram_layers && all_deferred {
+                let sources = mats
+                    .into_iter()
+                    .map(|t| match t.storage {
+                        Storage::DeferredPacked {
+                            file,
+                            offset,
+                            length,
+                            ..
+                        } => layer_offload::SsdMatrixSource {
+                            file,
+                            file_offset: offset,
+                            len: length,
+                        },
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                layer_offload::OffloadedLayerSlab::from_ssd(layout, sources)
+            } else {
+                let mut buf = vec![0u8; layout.total_bytes];
+                for (span, t) in layout.spans.iter().zip(mats.into_iter()) {
+                    let (_, bytes) = extract_tensor_bytes(&t)?;
+                    buf[span.offset..span.offset + span.len].copy_from_slice(&bytes);
+                }
+                layer_offload::OffloadedLayerSlab::from_ram_bytes(layout, buf, i < ram_layers)
+            };
+            slabs.push(slab);
+        }
+
+        let dma_stream = ctx
+            .new_stream()
+            .map_err(|e| Error::Backend(format!("layer_offload dma_stream: {e}")))?;
+        let flags = Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING);
+        let mk_ev = || -> Result<cudarc::driver::CudaEvent> {
+            ctx.new_event(flags)
+                .map_err(|e| Error::Backend(format!("layer_offload event: {e}")))
+        };
+        let dma_done = [mk_ev()?, mk_ev()?];
+        let compute_done = [mk_ev()?, mk_ev()?];
+        let needs_bounce = slabs
+            .iter()
+            .any(|s| matches!(s.backing, layer_offload::HostSlabBacking::Ssd { .. }));
+        let bounce_len = if needs_bounce { max_slab_bytes } else { 0 };
+        let bounce_host = [
+            layer_offload::HostSlabBacking::alloc_host(bounce_len, true),
+            layer_offload::HostSlabBacking::alloc_host(bounce_len, true),
+        ];
+
+        Ok(Self {
+            gpu_layers,
+            total_layers,
+            staging,
+            slabs,
+            norms,
+            bound_rel: [None, None],
+            dma_stream,
+            dma_done,
+            compute_done,
+            slot_used: [false, false],
+            bounce_host,
+        })
+    }
+
+    fn prefetch_layer(&mut self, layer_idx: usize) -> Result<()> {
+        let rel = layer_idx
+            .checked_sub(self.gpu_layers)
+            .ok_or_else(|| invalid("prefetch_layer called for resident layer"))?;
+        let slab = &self.slabs[rel];
+        let slot = rel % 2;
+
+        if self.slot_used[slot] {
+            self.dma_stream
+                .wait(&self.compute_done[slot])
+                .map_err(failure)?;
+        }
+
+        let base_ptr: *const u8 = match &slab.backing {
+            layer_offload::HostSlabBacking::Pinned { ptr, .. } => *ptr,
+            layer_offload::HostSlabBacking::Pageable(v) => v.as_ptr(),
+            layer_offload::HostSlabBacking::Ssd { .. } => {
+                if self.slot_used[slot] {
+                    self.dma_done[slot].synchronize().map_err(failure)?;
+                }
+                let dst = self.bounce_host[slot]
+                    .as_mut_slice()
+                    .ok_or_else(|| invalid("bounce buffer missing"))?;
+                slab.copy_into_host_buf(dst)?;
+                dst.as_ptr()
+            }
+        };
+
+        let st = &self.staging[slot];
+        let mut dsts: Vec<&CudaSlice<u8>> = Vec::with_capacity(7);
+        dsts.push(&st.q.bytes);
+        dsts.push(&st.k.bytes);
+        dsts.push(&st.v.bytes);
+        dsts.push(&st.output.bytes);
+        if let Some(g) = &st.gate {
+            dsts.push(&g.bytes);
+        }
+        dsts.push(&st.up.bytes);
+        dsts.push(&st.down.bytes);
+
+        use cudarc::driver::DevicePtr;
+        for (span, dst_slice) in slab.layout.spans.iter().zip(dsts.into_iter()) {
+            let (dst_ptr, _g) = dst_slice.device_ptr(&self.dma_stream);
+            let src_ptr = unsafe { base_ptr.add(span.offset) }.cast::<std::ffi::c_void>();
+            let status = unsafe {
+                sys::cuMemcpyHtoDAsync_v2(
+                    dst_ptr,
+                    src_ptr,
+                    span.len,
+                    self.dma_stream.cu_stream(),
+                )
+            };
+            if status != sys::cudaError_enum::CUDA_SUCCESS {
+                return Err(Error::Backend(format!(
+                    "layer_offload H2D failed: {status:?}"
+                )));
+            }
+        }
+        self.dma_done[slot].record(&self.dma_stream).map_err(failure)?;
+        Ok(())
+    }
+
+    fn bind_layer(&mut self, layer_idx: usize, compute_stream: &CudaStream) -> Result<()> {
+        let rel = layer_idx - self.gpu_layers;
+        let slot = rel % 2;
+        compute_stream.wait(&self.dma_done[slot]).map_err(failure)?;
+        if self.bound_rel[slot] != Some(rel) {
+            if let Some(prev) = self.bound_rel[slot].take() {
+                let st = &mut self.staging[slot];
+                self.norms[prev] = Some(OffloadedLayerNorms {
+                    norm: st.norm.take(),
+                    qkv_bias: st.qkv_bias.take(),
+                    q_norm: st.q_norm.take(),
+                    k_norm: st.k_norm.take(),
+                    ffn_norm: st.ffn_norm.take(),
+                    post_norms: st.post_norms.take(),
+                    affine: st.affine.take(),
+                });
+            }
+            if let Some(small) = self.norms[rel].take() {
+                let st = &mut self.staging[slot];
+                st.norm = small.norm;
+                st.qkv_bias = small.qkv_bias;
+                st.q_norm = small.q_norm;
+                st.k_norm = small.k_norm;
+                st.ffn_norm = small.ffn_norm;
+                st.post_norms = small.post_norms;
+                st.affine = small.affine;
+            }
+            // Update per-matrix quant kind for layers with mixed quants (e.g. Q4_K + Q6_K).
+            let spans = &self.slabs[rel].layout.spans;
+            let st = &mut self.staging[slot];
+            let mut si = 0usize;
+            st.q.kind = spans[si].kind as i32; si += 1;
+            st.k.kind = spans[si].kind as i32; si += 1;
+            st.v.kind = spans[si].kind as i32; si += 1;
+            st.output.kind = spans[si].kind as i32; si += 1;
+            if let Some(g) = &mut st.gate {
+                g.kind = spans[si].kind as i32; si += 1;
+            }
+            st.up.kind = spans[si].kind as i32; si += 1;
+            st.down.kind = spans[si].kind as i32;
+            self.bound_rel[slot] = Some(rel);
+        }
+        Ok(())
+    }
+
+    fn bound_layer(&self, layer_idx: usize) -> &crate::transformer::Layer<DeviceTensor> {
+        let slot = (layer_idx - self.gpu_layers) % 2;
+        &self.staging[slot]
+    }
+
+    fn mark_layer_done(&mut self, layer_idx: usize, compute_stream: &CudaStream) -> Result<()> {
+        let slot = (layer_idx - self.gpu_layers) % 2;
+        self.compute_done[slot]
+            .record(compute_stream)
+            .map_err(failure)?;
+        self.slot_used[slot] = true;
+        Ok(())
     }
 }
 
@@ -2058,6 +2454,7 @@ pub mod paged_kv;
 #[cfg(feature = "qtip-research")]
 pub mod plt1;
 pub mod plt2_runtime;
+pub mod layer_offload;
 pub mod split_memory;
 #[cfg(test)]
 mod prefill;
@@ -2088,6 +2485,7 @@ pub struct CudaBackend {
     parked: Vec<Option<slots::ParkedSlot>>,
     active_slot: usize,
     weights: Weights<DeviceTensor>,
+    dense_offload: Option<DenseLayerOffload>,
     stream: Arc<CudaStream>,
     functions: HashMap<&'static str, CudaFunction>,
     /// Dynamic shared bytes per kernel (shared::configure); absent means none.
@@ -3488,16 +3886,48 @@ impl CudaBackend {
             logits_bytes,
             reservation,
         } = device_reservation(path, &weights, &options, kv_format)?;
-        admit(reservation, options.memory_limit_bytes, free_u64).map_err(|error| {
-            if options.slots > 1 {
-                invalid(format!(
-                    "--parallel {} with {} context tokens per slot does not fit: {error}",
-                    options.slots, s.info.context_tokens
-                ))
+        let is_plt1_check = crate::plt1::is_plt1_file(path);
+        let can_dense_offload = s.experts == 0 && !is_plt1_check && options.slots == 1;
+        let dense_offload_plan = if can_dense_offload
+            && (options.gpu_layers.is_some()
+                || admit(reservation, options.memory_limit_bytes, free_u64).is_err())
+        {
+            let layer_bytes: Vec<u64> = weights.layers.iter().map(layer_matrix_bytes).collect();
+            let total_layer_bytes: u64 = layer_bytes.iter().copied().sum();
+            let fixed_bytes = reservation.saturating_sub(total_layer_bytes);
+            let headroom = 2u64 << 30;
+            let vram_budget = options
+                .memory_limit_bytes
+                .min(free_u64.saturating_sub(headroom));
+            let vram_for_layers = vram_budget.saturating_sub(fixed_bytes);
+            let ram_avail = layer_offload::available_host_ram_bytes(4u64 << 30);
+            let plan = layer_offload::plan_layer_tiers(
+                &layer_bytes,
+                vram_for_layers,
+                ram_avail,
+                options.gpu_layers,
+            )?;
+            if !plan.is_all_gpu() {
+                options.decode_graph = false;
+                Some(plan)
             } else {
-                error
+                None
             }
-        })?;
+        } else {
+            None
+        };
+        if dense_offload_plan.is_none() {
+            admit(reservation, options.memory_limit_bytes, free_u64).map_err(|error| {
+                if options.slots > 1 {
+                    invalid(format!(
+                        "--parallel {} with {} context tokens per slot does not fit: {error}",
+                        options.slots, s.info.context_tokens
+                    ))
+                } else {
+                    error
+                }
+            })?;
+        }
         let memory = MemoryUsage {
             allocation_domain: "cuda",
             weights_allocated_bytes: weight_bytes,
@@ -3655,11 +4085,20 @@ impl CudaBackend {
             && work.gate.len() * 4 >= 210)
         .then(|| functions.get("repack_q6k_soa_chunk"))
         .flatten();
+        let offloaded_host_layers = dense_offload_plan
+            .as_ref()
+            .map(|plan| weights.layers.split_off(plan.gpu_layers));
         let mut upload_staging = DoublePinnedStaging::new(&stream);
         let mut weights = weights.map(|t| {
             let repack = repack_q6k_fn.map(|f| (f, &mut work.gate));
             DeviceTensor::upload_with_pinned(t, &stream, &mut upload_staging, repack)
         })?;
+        let dense_offload = match (dense_offload_plan, offloaded_host_layers) {
+            (Some(plan), Some(offloaded)) if !offloaded.is_empty() => Some(
+                DenseLayerOffload::new(&context, &stream, plan.gpu_layers, plan.ram_layers, offloaded)?,
+            ),
+            _ => None,
+        };
         if repack_q6k_fn.is_some() {
             stream.memset_zeros(&mut work.gate).map_err(failure)?;
         }
@@ -3673,6 +4112,7 @@ impl CudaBackend {
             parked,
             active_slot: 0,
             weights,
+            dense_offload,
             stream,
             functions,
             dynamic_shared,
@@ -3898,7 +4338,31 @@ impl CudaBackend {
                     .chain(l.gate.as_ref())
                     .any(|t| dense_dp4a_q8_kind_ok(t.kind, t.width))
             });
-        for (index, l) in self.weights.layers.iter().enumerate() {
+        let n_layers = self
+            .dense_offload
+            .as_ref()
+            .map_or(self.weights.layers.len(), |o| o.total_layers);
+        if let Some(off) = &mut self.dense_offload
+            && off.gpu_layers == 0
+        {
+            off.prefetch_layer(0)?;
+        }
+        for index in 0..n_layers {
+            if let Some(off) = &mut self.dense_offload {
+                if index + 1 == off.gpu_layers {
+                    off.prefetch_layer(off.gpu_layers)?;
+                } else if index >= off.gpu_layers {
+                    off.bind_layer(index, &self.stream)?;
+                    if index + 1 < n_layers {
+                        off.prefetch_layer(index + 1)?;
+                    }
+                }
+            }
+            let l = if index < self.weights.layers.len() {
+                &self.weights.layers[index]
+            } else {
+                self.dense_offload.as_ref().unwrap().bound_layer(index)
+            };
             if let Some(eagle) = &mut self.eagle3
                 && let Some(slot) = eagle.tap_layers.iter().position(|&tl| tl == index)
             {
@@ -6057,6 +6521,11 @@ impl CudaBackend {
                     &w,
                     &used
                 );
+            }
+            if let Some(off) = &mut self.dense_offload
+                && index >= off.gpu_layers
+            {
+                off.mark_layer_done(index, &self.stream)?;
             }
         }
         #[cfg(feature = "qtip-research")]

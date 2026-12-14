@@ -162,6 +162,15 @@ pub(crate) struct RuntimeArgs {
         help_heading = "CUDA"
     )]
     sparse_kv: Option<u32>,
+    /// Force number of resident GPU layers for dense layer-by-layer offloading
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        value_name = "LAYERS",
+        env = "PALITO_GPU_LAYERS",
+        help_heading = "CUDA"
+    )]
+    gpu_layers: Option<usize>,
     /// Captured decode with token-only greedy output (f32: context <= 1024). On by
     /// default for chat with f32-tiled, int8-prefill and int8-fast.
     #[cfg(feature = "cuda")]
@@ -379,6 +388,7 @@ impl RuntimeArgs {
             cuda_matmul: self.cuda_matmul,
             kv_cache: self.kv_cache.unwrap_or_default(),
             sparse_kv_tokens: self.sparse_kv,
+            gpu_layers: self.gpu_layers,
             decode_graph: if self.cuda_decode_graph {
                 Some(true)
             } else if self.no_cuda_decode_graph {

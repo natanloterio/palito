@@ -164,15 +164,23 @@ __device__ __forceinline__ void moe_q4_v2_impl(
         for (int g = 0; g < 2; g++) {
             const int gi = ((k & 255) >> 5) + g;
             const int shift = g * 4, sh8 = 8 * (gi & 3);
-            unsigned int a[WM][4];
-            float coef[WM][2], mins[WM][2];
+            unsigned int bx[WN / 2][4];
+            #pragma unroll
+            for (int nh = 0; nh < WN / 2; nh++) {
+                int tb = warp_token + nh * 16;
+                int t_ld = tb + (lane >> 4) * 8 + (lane & 7);
+                int x_c16 = (g * 2 + ((lane >> 3) & 1)) ^ ((t_ld >> 1) & 3);
+                mmq_ldmatrix4(bx[nh], &sh.x[stage][t_ld][x_c16 * 4]);
+            }
             #pragma unroll
             for (int m = 0; m < WM; m++) {
+                unsigned int a[4];
                 int r_ld = warp_row + m * 16 + (lane & 15);
                 int swz = (lane >> 4) ^ ((r_ld >> 2) & 1);
-                mmq_ldmatrix4(a[m], &sh.w[stage][r_ld][swz * 4]);
+                mmq_ldmatrix4(a, &sh.w[stage][r_ld][swz * 4]);
                 #pragma unroll
-                for (int i = 0; i < 4; i++) a[m][i] = (a[m][i] >> shift) & 0x0f0f0f0fu;
+                for (int i = 0; i < 4; i++) a[i] = (a[i] >> shift) & 0x0f0f0f0fu;
+                float coef[2], mins[2];
                 #pragma unroll
                 for (int h = 0; h < 2; h++) {
                     uint4 hdr = sh.header[stage][warp_row + m * 16 + h * 8 + group];
@@ -181,31 +189,24 @@ __device__ __forceinline__ void moe_q4_v2_impl(
                     int b_hi = (int)((hdr.w >> sh8) & 255u);
                     int sc = gi < 4 ? (b_lo & 63) : ((b_hi & 15) | ((b_lo >> 6) << 4));
                     int mn = gi < 4 ? (b_mi & 63) : ((b_hi >> 4) | ((b_mi >> 6) << 4));
-                    coef[m][h] = half_value_bits(hdr.x & 0xffffu) * (float)sc;
-                    mins[m][h] = -half_value_bits(hdr.x >> 16) * (float)mn;
+                    coef[h] = half_value_bits(hdr.x & 0xffffu) * (float)sc;
+                    mins[h] = -half_value_bits(hdr.x >> 16) * (float)mn;
                 }
-            }
-            #pragma unroll
-            for (int n = 0; n < WN; n += 2) {
-                int tb = warp_token + n * 8;
-                int t_ld = tb + (lane >> 4) * 8 + (lane & 7);
-                int x_c16 = (g * 2 + ((lane >> 3) & 1)) ^ ((t_ld >> 1) & 3);
-                unsigned int bx[4];
-                mmq_ldmatrix4(bx, &sh.x[stage][t_ld][x_c16 * 4]);
                 #pragma unroll
-                for (int u = 0; u < 2; u++) {
-                    int t0 = tb + u * 8 + thread * 2;
-                    float2 ds0 = sh.xds[stage][t0][g];
-                    float2 ds1 = sh.xds[stage][t0 + 1][g];
-                    unsigned int b0 = bx[2 * u], b1 = bx[2 * u + 1];
+                for (int nh = 0; nh < WN / 2; nh++) {
+                    int tb = warp_token + nh * 16;
                     #pragma unroll
-                    for (int m = 0; m < WM; m++) {
+                    for (int u = 0; u < 2; u++) {
+                        int n = nh * 2 + u;
+                        int t0 = tb + u * 8 + thread * 2;
+                        float2 ds0 = sh.xds[stage][t0][g];
+                        float2 ds1 = sh.xds[stage][t0 + 1][g];
                         int dot[4] = {0, 0, 0, 0};
-                        residual_mma_group<12>(a[m][0], a[m][1], a[m][2], a[m][3], b0, b1, dot);
-                        acc[m][n + u][0] = fmaf(coef[m][0], (float)dot[0] * ds0.x, fmaf(mins[m][0], ds0.y, acc[m][n + u][0]));
-                        acc[m][n + u][1] = fmaf(coef[m][0], (float)dot[1] * ds1.x, fmaf(mins[m][0], ds1.y, acc[m][n + u][1]));
-                        acc[m][n + u][2] = fmaf(coef[m][1], (float)dot[2] * ds0.x, fmaf(mins[m][1], ds0.y, acc[m][n + u][2]));
-                        acc[m][n + u][3] = fmaf(coef[m][1], (float)dot[3] * ds1.x, fmaf(mins[m][1], ds1.y, acc[m][n + u][3]));
+                        residual_mma_group<12>(a[0], a[1], a[2], a[3], bx[nh][2 * u], bx[nh][2 * u + 1], dot);
+                        acc[m][n][0] = fmaf(coef[0], (float)dot[0] * ds0.x, fmaf(mins[0], ds0.y, acc[m][n][0]));
+                        acc[m][n][1] = fmaf(coef[0], (float)dot[1] * ds1.x, fmaf(mins[0], ds1.y, acc[m][n][1]));
+                        acc[m][n][2] = fmaf(coef[1], (float)dot[2] * ds0.x, fmaf(mins[1], ds0.y, acc[m][n][2]));
+                        acc[m][n][3] = fmaf(coef[1], (float)dot[3] * ds1.x, fmaf(mins[1], ds1.y, acc[m][n][3]));
                     }
                 }
             }
@@ -347,17 +348,6 @@ __device__ __forceinline__ void moe_q6_v2_impl(
     };
 
     auto fetch_and_store_w = [&](int stage, int k) {
-        uint4 w_lo0 = make_uint4(0u, 0u, 0u, 0u), w_lo1 = w_lo0, w_hi = w_lo0;
-        unsigned int praw = 0u;
-        if (first_row + w_row < rows) {
-            const u8 *p = weights + ((((u64)expert * (u64)rows + (u64)(first_row + w_row)) * (u64)width + (u64)k) >> 8) * 210;
-            int sub = k & 255, ph = sub >> 7, col0 = w_half * 16;
-            w_lo0 = mmq_load_u4_align2(p + ph * 64 + col0);
-            w_lo1 = mmq_load_u4_align2(p + ph * 64 + 32 + col0);
-            w_hi  = mmq_load_u4_align2(p + 128 + ph * 32 + col0);
-            praw = (unsigned int)(*(const unsigned short *)(p + 208))
-                 | ((unsigned int)(*(const unsigned short *)(p + 192 + (sub >> 4) + 2 * w_half)) << 16);
-        }
         int pq0 = (k & 127) >> 5;
         int lsh = 4 * (pq0 >> 1), hsh0 = 2 * pq0, hsh1 = hsh0 + 2;
         auto pack4 = [](uint4 lo, uint4 hi, int ls, int hs) {
@@ -371,9 +361,22 @@ __device__ __forceinline__ void moe_q6_v2_impl(
                               (r3 + 0x60606060u) ^ 0x80808080u);
         };
         int rswz = (w_row >> 1) & 3;
-        *reinterpret_cast<uint4 *>(&sh.wq[stage][w_row][(w_half ^ rswz) * 4]) = pack4(w_lo0, w_hi, lsh, hsh0);
-        *reinterpret_cast<uint4 *>(&sh.wq[stage][w_row][((2 + w_half) ^ rswz) * 4]) = pack4(w_lo1, w_hi, lsh, hsh1);
-        sh.hdr[stage][w_row][w_half] = praw;
+        if (first_row + w_row < rows) {
+            const u8 *p = weights + ((((u64)expert * (u64)rows + (u64)(first_row + w_row)) * (u64)width + (u64)k) >> 8) * 210;
+            int sub = k & 255, ph = sub >> 7, col0 = w_half * 16;
+            uint4 w_hi = mmq_load_u4_align2(p + 128 + ph * 32 + col0);
+            uint4 w_lo0 = mmq_load_u4_align2(p + ph * 64 + col0);
+            *reinterpret_cast<uint4 *>(&sh.wq[stage][w_row][(w_half ^ rswz) * 4]) = pack4(w_lo0, w_hi, lsh, hsh0);
+            uint4 w_lo1 = mmq_load_u4_align2(p + ph * 64 + 32 + col0);
+            *reinterpret_cast<uint4 *>(&sh.wq[stage][w_row][((2 + w_half) ^ rswz) * 4]) = pack4(w_lo1, w_hi, lsh, hsh1);
+            sh.hdr[stage][w_row][w_half] = (unsigned int)(*(const unsigned short *)(p + 208))
+                 | ((unsigned int)(*(const unsigned short *)(p + 192 + (sub >> 4) + 2 * w_half)) << 16);
+        } else {
+            uint4 z = make_uint4(0xe0e0e0e0u, 0xe0e0e0e0u, 0xe0e0e0e0u, 0xe0e0e0e0u);
+            *reinterpret_cast<uint4 *>(&sh.wq[stage][w_row][(w_half ^ rswz) * 4]) = z;
+            *reinterpret_cast<uint4 *>(&sh.wq[stage][w_row][((2 + w_half) ^ rswz) * 4]) = z;
+            sh.hdr[stage][w_row][w_half] = 0u;
+        }
     };
 
     const int k_span = width / (int)gridDim.z;
@@ -398,29 +401,34 @@ __device__ __forceinline__ void moe_q6_v2_impl(
 
         #pragma unroll 1
         for (int g = 0; g < 2; g++) {
+            unsigned int bx[WN / 2][4];
             #pragma unroll
-            for (int n = 0; n < WN; n += 2) {
-                int tb = warp_token + n * 8;
+            for (int nh = 0; nh < WN / 2; nh++) {
+                int tb = warp_token + nh * 16;
                 int t_ld = tb + (lane >> 4) * 8 + (lane & 7);
                 int x_c16 = (g * 2 + ((lane >> 3) & 1)) ^ ((t_ld >> 1) & 3);
-                unsigned int bx[4];
-                mmq_ldmatrix4(bx, &sh.xq[stage][t_ld][x_c16 * 4]);
+                mmq_ldmatrix4(bx[nh], &sh.xq[stage][t_ld][x_c16 * 4]);
+            }
+            #pragma unroll
+            for (int m = 0; m < WM; m++) {
+                int r_ld = warp_row + m * 16 + (lane & 15);
+                int w_c16 = (g * 2 + (lane >> 4)) ^ ((r_ld >> 1) & 3);
+                unsigned int a_both[4];
+                mmq_ldmatrix4(a_both, &sh.wq[stage][r_ld][w_c16 * 4]);
+                int r = warp_row + m * 16 + group;
+                unsigned int h0 = sh.hdr[stage][r][g], h1 = sh.hdr[stage][r + 8][g];
+                float d0 = half_value_bits(h0 & 0xffffu), d1 = half_value_bits(h1 & 0xffffu);
+                int sc00 = (int)(signed char)((h0 >> 16) & 255u), sc01 = (int)(signed char)(h0 >> 24);
+                int sc10 = (int)(signed char)((h1 >> 16) & 255u), sc11 = (int)(signed char)(h1 >> 24);
                 #pragma unroll
-                for (int m = 0; m < WM; m++) {
-                    int r_ld = warp_row + m * 16 + (lane & 15);
-                    int w_c16 = (g * 2 + (lane >> 4)) ^ ((r_ld >> 1) & 3);
-                    unsigned int a_both[4];
-                    mmq_ldmatrix4(a_both, &sh.wq[stage][r_ld][w_c16 * 4]);
-                    int r = warp_row + m * 16 + group;
-                    unsigned int h0 = sh.hdr[stage][r][g], h1 = sh.hdr[stage][r + 8][g];
-                    float d0 = half_value_bits(h0 & 0xffffu), d1 = half_value_bits(h1 & 0xffffu);
-                    int sc00 = (int)(signed char)((h0 >> 16) & 255u), sc01 = (int)(signed char)(h0 >> 24);
-                    int sc10 = (int)(signed char)((h1 >> 16) & 255u), sc11 = (int)(signed char)(h1 >> 24);
+                for (int nh = 0; nh < WN / 2; nh++) {
+                    int tb = warp_token + nh * 16;
                     #pragma unroll
                     for (int u = 0; u < 2; u++) {
+                        int n = nh * 2 + u;
                         int t0 = tb + u * 8 + thread * 2;
                         float s0 = sh.xs[stage][t0][g], s1 = sh.xs[stage][t0 + 1][g];
-                        unsigned int b0 = bx[2 * u], b1 = bx[2 * u + 1];
+                        unsigned int b0 = bx[nh][2 * u], b1 = bx[nh][2 * u + 1];
                         int dot0[4] = {0, 0, 0, 0}, dot1[4] = {0, 0, 0, 0};
                         residual_mma_group<14>(a_both[0], a_both[1], 0u, 0u, b0, 0u, dot0);
                         residual_mma_group<14>(a_both[2], a_both[3], 0u, 0u, b1, 0u, dot1);
@@ -428,10 +436,10 @@ __device__ __forceinline__ void moe_q6_v2_impl(
                         int id1 = sc00 * dot0[1] + sc01 * dot1[1];
                         int id2 = sc10 * dot0[2] + sc11 * dot1[2];
                         int id3 = sc10 * dot0[3] + sc11 * dot1[3];
-                        acc[m][n + u][0] = fmaf(d0, (float)id0 * s0, acc[m][n + u][0]);
-                        acc[m][n + u][1] = fmaf(d0, (float)id1 * s1, acc[m][n + u][1]);
-                        acc[m][n + u][2] = fmaf(d1, (float)id2 * s0, acc[m][n + u][2]);
-                        acc[m][n + u][3] = fmaf(d1, (float)id3 * s1, acc[m][n + u][3]);
+                        acc[m][n][0] = fmaf(d0, (float)id0 * s0, acc[m][n][0]);
+                        acc[m][n][1] = fmaf(d0, (float)id1 * s1, acc[m][n][1]);
+                        acc[m][n][2] = fmaf(d1, (float)id2 * s0, acc[m][n][2]);
+                        acc[m][n][3] = fmaf(d1, (float)id3 * s1, acc[m][n][3]);
                     }
                 }
             }

@@ -1063,6 +1063,41 @@ fn parse_directory(
     })
 }
 
+/// Detects standard `llama.cpp` split-GGUF naming (`<prefix>-00001-of-0000N.gguf`)
+/// and returns all shard paths in order `1..=N` when `N > 1`.
+fn split_gguf_paths(path: &Path, metadata: &HashMap<String, Value>) -> Option<Vec<std::path::PathBuf>> {
+    let file_name = path.file_name()?.to_str()?;
+    let stem = file_name.strip_suffix(".gguf")?;
+    let (prefix_and_idx, total_str) = stem.rsplit_once("-of-")?;
+    let (prefix, idx_str) = prefix_and_idx.rsplit_once('-')?;
+    if idx_str.is_empty()
+        || total_str.is_empty()
+        || !idx_str.bytes().all(|b| b.is_ascii_digit())
+        || !total_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let idx: usize = idx_str.parse().ok()?;
+    let mut total: usize = total_str.parse().ok()?;
+    if let Some(meta_count) = metadata.get("split.count").and_then(|v| match *v {
+        Value::Integer(n) => usize::try_from(n).ok(),
+        _ => None,
+    }) {
+        if meta_count > total {
+            total = meta_count;
+        }
+    }
+    if total <= 1 || idx == 0 || idx > total {
+        return None;
+    }
+    let width = total_str.len();
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let paths = (1..=total)
+        .map(|i| parent.join(format!("{prefix}-{i:0width$}-of-{total:0width$}.gguf")))
+        .collect();
+    Some(paths)
+}
+
 impl Gguf {
     /// Whether any tensor is QTIP3 or QTIP2, which only the CUDA backend executes.
     pub fn has_qtip3(&self) -> bool {
@@ -1098,14 +1133,14 @@ impl Gguf {
         mut defer_packed: bool,
         defer_ple: bool,
     ) -> Result<Self> {
-        use std::io::{Read, Seek, SeekFrom};
-        let total_file_bytes = fs::metadata(path)?.len();
-        let (base_offset, section_len_u64) = if crate::plt1::is_plt1_file(path) {
+        let is_plt1 = crate::plt1::is_plt1_file(path);
+        let first_file_bytes = fs::metadata(path)?.len();
+        let (base_offset, section_len_u64) = if is_plt1 {
             let (offset, size) = crate::plt1::base_gguf_range(path)?;
             let end = offset
                 .checked_add(size)
                 .ok_or_else(|| invalid("offset overflow"))?;
-            if end > total_file_bytes {
+            if end > first_file_bytes {
                 return Err(Error::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "truncated BaseGguf section",
@@ -1113,22 +1148,127 @@ impl Gguf {
             }
             (offset, size)
         } else {
-            (0, total_file_bytes)
+            (0, first_file_bytes)
         };
         let section_len = usize::try_from(section_len_u64)
             .map_err(|_| invalid("count exceeds address space"))?;
-        let dir = Self::read_prefix_range(path, base_offset, section_len_u64, |reader| {
+        let first_dir = Self::read_prefix_range(path, base_offset, section_len_u64, |reader| {
             parse_directory(reader, section_len, expand)
         })?;
+
+        // Multi-shard split GGUF (`<prefix>-00001-of-0000N.gguf`): if the caller passed
+        // a non-primary shard, redirect to shard 1 so metadata comes from shard 1.
+        let extra_shard_paths: Vec<std::path::PathBuf> = if !is_plt1 {
+            if let Some(shard_paths) = split_gguf_paths(path, &first_dir.metadata) {
+                if shard_paths[0] != path {
+                    if !shard_paths[0].exists() {
+                        return Err(invalid(format!(
+                            "missing split GGUF shard: {}",
+                            shard_paths[0].display()
+                        )));
+                    }
+                    return Self::open_inner(&shard_paths[0], expand, defer_packed, defer_ple);
+                }
+                shard_paths.into_iter().skip(1).collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let mut total_file_bytes = first_file_bytes;
+        let mut total_parameters = first_dir.parameters;
+        let mut shards: Vec<(std::path::PathBuf, u64, usize, Vec<ParsedTensorEntry>)> =
+            Vec::with_capacity(1 + extra_shard_paths.len());
+        shards.push((
+            path.to_path_buf(),
+            base_offset,
+            first_dir.start,
+            first_dir.entries,
+        ));
+
+        for shard_path in extra_shard_paths {
+            let shard_len_u64 = fs::metadata(&shard_path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    invalid(format!(
+                        "missing split GGUF shard: {}",
+                        shard_path.display()
+                    ))
+                } else {
+                    Error::Io(e)
+                }
+            })?.len();
+            let shard_len = usize::try_from(shard_len_u64)
+                .map_err(|_| invalid("count exceeds address space"))?;
+            let shard_dir = Self::read_prefix_range(&shard_path, 0, shard_len_u64, |reader| {
+                parse_directory(reader, shard_len, expand)
+            })?;
+            total_file_bytes = total_file_bytes.saturating_add(shard_len_u64);
+            total_parameters = total_parameters.saturating_add(shard_dir.parameters);
+            shards.push((shard_path, 0, shard_dir.start, shard_dir.entries));
+        }
+
         if defer_packed
-            && dir
-                .entries
-                .iter()
-                .any(|e| qtip_symbol_bits(e.kind).is_some() || e.name.ends_with(QTIP3_COMPANION))
+            && shards.iter().any(|(_, _, _, entries)| {
+                entries.iter().any(|e| {
+                    qtip_symbol_bits(e.kind).is_some() || e.name.ends_with(QTIP3_COMPANION)
+                })
+            })
         {
             defer_packed = false;
         }
 
+        let total_entries: usize = shards.iter().map(|(_, _, _, e)| e.len()).sum();
+        let mut decode_buf: Vec<u8> = Vec::new();
+        let mut tensors = HashMap::with_capacity(total_entries);
+        let mut tensor_types = Vec::with_capacity(total_entries);
+        let mut data_locations = HashMap::with_capacity(total_entries);
+
+        for (shard_path, shard_base_offset, shard_start, entries) in shards {
+            Self::load_shard_entries(
+                &shard_path,
+                shard_base_offset,
+                shard_start,
+                entries,
+                expand,
+                defer_packed,
+                defer_ple,
+                &mut decode_buf,
+                &mut tensors,
+                &mut tensor_types,
+                &mut data_locations,
+            )?;
+        }
+        drop(decode_buf);
+        fold_qtip3_companions(&mut tensors)?;
+        tensor_types.sort();
+        tensor_types.dedup();
+        Ok(Self {
+            metadata: first_dir.metadata,
+            tensors,
+            tensor_types,
+            file_bytes: total_file_bytes,
+            parameters: total_parameters,
+            data_locations,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_shard_entries(
+        path: &Path,
+        base_offset: u64,
+        dir_start: usize,
+        entries: Vec<ParsedTensorEntry>,
+        expand: bool,
+        defer_packed: bool,
+        defer_ple: bool,
+        decode_buf: &mut Vec<u8>,
+        tensors: &mut HashMap<String, Tensor>,
+        tensor_types: &mut Vec<String>,
+        data_locations: &mut HashMap<String, (usize, u32)>,
+    ) -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
         let mut file = fs::File::open(path)?;
         let shared_file = if defer_packed || defer_ple {
             Some(std::sync::Arc::new(std::sync::Mutex::new(fs::File::open(
@@ -1137,12 +1277,8 @@ impl Gguf {
         } else {
             None
         };
-        let mut decode_buf: Vec<u8> = Vec::new();
-        let mut tensors = HashMap::with_capacity(dir.entries.len());
-        let mut tensor_types = Vec::with_capacity(dir.entries.len());
-        let mut data_locations = HashMap::with_capacity(dir.entries.len());
 
-        for entry in dir.entries {
+        for entry in entries {
             let ParsedTensorEntry {
                 name,
                 dims,
@@ -1152,8 +1288,8 @@ impl Gguf {
                 length,
                 label,
             } = entry;
-            data_locations.insert(name.clone(), (dir.start + offset, kind));
-            let abs_offset = base_offset + (dir.start + offset) as u64;
+            data_locations.insert(name.clone(), (dir_start + offset, kind));
+            let abs_offset = base_offset + (dir_start + offset) as u64;
             let (block, size, _) = layout(kind)?;
 
             let storage = if expand || kind == 0 || dims.len() == 1 {
@@ -1247,18 +1383,7 @@ impl Gguf {
                 },
             );
         }
-        drop(decode_buf);
-        fold_qtip3_companions(&mut tensors)?;
-        tensor_types.sort();
-        tensor_types.dedup();
-        Ok(Self {
-            metadata: dir.metadata,
-            tensors,
-            tensor_types,
-            file_bytes: total_file_bytes,
-            parameters: dir.parameters,
-            data_locations,
-        })
+        Ok(())
     }
 
     /// Header metadata only: reads a growing file prefix (16 MiB first) instead of
@@ -2052,6 +2177,82 @@ mod tests {
             Gguf::open(&path, false).err().unwrap().to_string()
         );
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn split_gguf_loads_all_shards_including_deferred_ple() {
+        let make_shard = |meta_arch: Option<&str>, tensor_name: &str, kind: u32, dims: &[u64], payload: &[u8]| {
+            let mut raw = b"GGUF".to_vec();
+            raw.extend(3u32.to_le_bytes());
+            raw.extend(1u64.to_le_bytes()); // 1 tensor
+            raw.extend((meta_arch.is_some() as u64).to_le_bytes());
+            if let Some(arch) = meta_arch {
+                let k = "general.architecture";
+                raw.extend((k.len() as u64).to_le_bytes());
+                raw.extend(k.as_bytes());
+                raw.extend(8u32.to_le_bytes()); // GGUF_TYPE_STRING
+                raw.extend((arch.len() as u64).to_le_bytes());
+                raw.extend(arch.as_bytes());
+            }
+            raw.extend((tensor_name.len() as u64).to_le_bytes());
+            raw.extend(tensor_name.as_bytes());
+            raw.extend((dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                raw.extend(d.to_le_bytes());
+            }
+            raw.extend(kind.to_le_bytes());
+            raw.extend(0u64.to_le_bytes());
+            let aligned = (raw.len() + 31) & !31;
+            raw.resize(aligned, 0);
+            raw.extend_from_slice(payload);
+            raw
+        };
+
+        let mut norm_bytes = Vec::new();
+        for i in 0..32u32 {
+            norm_bytes.extend(((i as f32) + 1.0).to_le_bytes());
+        }
+        let mut q8_bytes = Vec::new();
+        for r in 0..2u8 {
+            let mut block = [0u8; 34];
+            block[..2].copy_from_slice(&f16::from_f32(0.5 * f32::from(r + 1)).to_bits().to_le_bytes());
+            for (j, b) in block[2..].iter_mut().enumerate() {
+                *b = ((j as i8) - 4 + (r as i8)) as u8;
+            }
+            q8_bytes.extend_from_slice(&block);
+        }
+
+        let shard1_raw = make_shard(Some("qwen4exp"), "output_norm.weight", 0, &[32], &norm_bytes);
+        let shard2_raw = make_shard(None, "per_layer_token_embd.weight", 8, &[32, 2], &q8_bytes);
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let p1 = dir.join(format!("li-split-{pid}-00001-of-00002.gguf"));
+        let p2 = dir.join(format!("li-split-{pid}-00002-of-00002.gguf"));
+        fs::write(&p1, &shard1_raw).unwrap();
+        fs::write(&p2, &shard2_raw).unwrap();
+
+        // Opening shard 1 via open_lazy_ple loads shard 1's tensor and keeps shard 2's PLE deferred.
+        let g1 = Gguf::open_lazy_ple(&p1).unwrap();
+        assert_eq!(g1.text("general.architecture").unwrap(), "qwen4exp");
+        assert!(g1.tensors.contains_key("output_norm.weight"));
+        assert!(matches!(
+            g1.tensors["per_layer_token_embd.weight"].storage,
+            Storage::DeferredPacked { .. }
+        ));
+        assert_eq!(g1.file_bytes, (shard1_raw.len() + shard2_raw.len()) as u64);
+
+        // Opening shard 2 directly redirects to shard 1 and preserves metadata + both tensors.
+        let g2 = Gguf::open(&p2, false).unwrap();
+        assert_eq!(g2.text("general.architecture").unwrap(), "qwen4exp");
+        assert!(g2.tensors.contains_key("output_norm.weight"));
+        assert!(g2.tensors.contains_key("per_layer_token_embd.weight"));
+
+        // Missing shard 2 returns a clear error.
+        fs::remove_file(&p2).unwrap();
+        let err = Gguf::open(&p1, false).err().unwrap().to_string();
+        assert!(err.contains("missing split GGUF shard"), "unexpected err: {err}");
+        let _ = fs::remove_file(&p1);
     }
 
     #[test]

@@ -876,10 +876,33 @@ impl CudaBackend {
         if let Some(plt1) = &self.plt1_hyb {
             plt1.r1_enter(&mut self.work.x, s.width, tokens.len())?;
         }
-        let n_layers = self.weights.layers.len();
+        let n_layers = self
+            .dense_offload
+            .as_ref()
+            .map_or(self.weights.layers.len(), |o| o.total_layers);
         let alias_attn = tokens.len() > 16 && super::can_alias_attn_into_ffn(s);
         let mut plt1_attn_normed = false;
-        for (index, l) in self.weights.layers.iter().enumerate() {
+        if let Some(off) = &mut self.dense_offload
+            && off.gpu_layers == 0
+        {
+            off.prefetch_layer(0)?;
+        }
+        for index in 0..n_layers {
+            if let Some(off) = &mut self.dense_offload {
+                if index + 1 == off.gpu_layers {
+                    off.prefetch_layer(off.gpu_layers)?;
+                } else if index >= off.gpu_layers {
+                    off.bind_layer(index, &self.stream)?;
+                    if index + 1 < n_layers {
+                        off.prefetch_layer(index + 1)?;
+                    }
+                }
+            }
+            let l = if index < self.weights.layers.len() {
+                &self.weights.layers[index]
+            } else {
+                self.dense_offload.as_ref().unwrap().bound_layer(index)
+            };
             if alias_attn {
                 std::mem::swap(&mut self.work.q, &mut self.work.gate);
                 std::mem::swap(&mut self.work.attended, &mut self.work.up);
@@ -3731,6 +3754,11 @@ impl CudaBackend {
             );
             if swapped_down {
                 std::mem::swap(&mut self.work.down, &mut self.work.up);
+            }
+            if let Some(off) = &mut self.dense_offload
+                && index >= off.gpu_layers
+            {
+                off.mark_layer_done(index, &self.stream)?;
             }
         }
         #[cfg(feature = "qtip-research")]

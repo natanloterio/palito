@@ -57,9 +57,9 @@ pub const fn fp8_splitk4_shape_ok(width: i32, rows: i32) -> bool {
 /// Prompt GEMM tile selection (`fp8_prompt_multi64` vs `fp8_prompt_multi128`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fp8PromptTile {
-    /// `BM=64, BN=64, BK=64`, 256 threads, 16.5 KB SMEM, 3 CTAs/SM.
+    /// `BM=64, BN=64, BK=64`, 128 threads, 16.5 KB SMEM, 4 CTAs/SM (`16` warps/SM).
     Tile64,
-    /// `BM=128, BN=128, BK=64`, 512 threads, 33.0 KB SMEM, 16 warps/SM.
+    /// `BM=128, BN=128, BK=64`, 256 threads, 33.0 KB SMEM, 2 CTAs/SM (`16` warps/SM).
     Tile128,
 }
 
@@ -327,8 +327,8 @@ impl Fp8Kernels {
             None => fp8_prompt_plan(active_rows, tokens),
         };
         let (kernel, block_x) = match tile {
-            Fp8PromptTile::Tile128 => (&self.prompt_multi128, 512u32),
-            Fp8PromptTile::Tile64 => (&self.prompt_multi64, 256u32),
+            Fp8PromptTile::Tile128 => (&self.prompt_multi128, 256u32),
+            Fp8PromptTile::Tile64 => (&self.prompt_multi64, 128u32),
         };
         let mut args = stream.launch_builder(kernel);
         for w in &weights {

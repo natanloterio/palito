@@ -114,6 +114,9 @@ fn dequant_fp8_b128_cpu(packed: &[u8], rows: usize, width: usize) -> Vec<f64> {
     out
 }
 
+/// Matches `FP8_ACT_MAX = 1.0f` in `fp8.cu` (`128 * 448.0 * 1.0 = 57,344 < 65,504 = FP16_MAX`).
+const FP8_ACT_MAX: f32 = 1.0;
+
 fn quantize_128_cpu(x: &[f32]) -> (Vec<u8>, Vec<f32>) {
     assert_eq!(x.len() % 128, 0);
     let blocks = x.len() / 128;
@@ -123,7 +126,7 @@ fn quantize_128_cpu(x: &[f32]) -> (Vec<u8>, Vec<f32>) {
         let slice = &x[b * 128..(b + 1) * 128];
         let amax = slice.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
         let scale = if amax > 0.0 {
-            (amax * (1.0 / 448.0)).max(1e-12)
+            (amax * (1.0 / FP8_ACT_MAX)).max(1e-12)
         } else {
             0.0
         };
@@ -244,6 +247,116 @@ fn fp8_cpu_e4m3_codec_roundtrip() {
         let v = decode_e4m3_cpu(code);
         assert_eq!(encode_e4m3_cpu(v), code, "roundtrip mismatch for code 0x{code:02X} ({v})");
     }
+}
+
+/// IEEE-754 binary16 round-to-nearest-even helper for offline CPU verification of f16 inner accum.
+fn f32_to_f16_roundtrip(x: f32) -> f32 {
+    if !x.is_finite() {
+        return x;
+    }
+    let sign = if x.is_sign_negative() { -1.0f32 } else { 1.0f32 };
+    let ax = x.abs();
+    if ax > 65504.0 {
+        return sign * f32::INFINITY;
+    }
+    if ax < 2.0f32.powi(-24) {
+        return sign * 0.0;
+    }
+    if ax < 2.0f32.powi(-14) {
+        let q = (ax * 2.0f32.powi(24)).round_ties_even();
+        return sign * q * 2.0f32.powi(-24);
+    }
+    let exp = ax.log2().floor() as i32;
+    let step = 2.0f32.powi(exp - 10);
+    let q = (ax / step).round_ties_even() * step;
+    sign * if q > 65504.0 { f32::INFINITY } else { q }
+}
+
+#[test]
+fn fp8_act_max_overflow_free_and_f16_accum_parity() {
+    // 1. Verify |x_q| <= FP8_ACT_MAX (1.0) across normal, huge, tiny (< 1e-12), and zero inputs.
+    let mut x = lcg_vec(512, 777, 10.0);
+    for v in &mut x[128..256] {
+        *v *= 1e-15; // tiny block hits 1e-12 floor
+    }
+    for v in &mut x[256..384] {
+        *v = 0.0; // all-zero block
+    }
+    let (xq, xs) = quantize_128_cpu(&x);
+    for &code in &xq {
+        let v = decode_e4m3_cpu(code);
+        assert!(
+            v.is_finite() && v.abs() <= FP8_ACT_MAX,
+            "activation code 0x{code:02X} decoded to {v} > {FP8_ACT_MAX}"
+        );
+    }
+    assert_eq!(xs[2], 0.0);
+
+    // 2. Worst-case adversarial 128-K dot product (every w_q = 448.0, every x_q = 1.0) stays finite in f16.
+    let mut h_acc = 0.0f32;
+    for _ in 0..4 {
+        let mut k32 = 0.0f32;
+        for _ in 0..32 {
+            k32 += decode_e4m3_cpu(0x7E) * decode_e4m3_cpu(encode_e4m3_cpu(FP8_ACT_MAX));
+        }
+        h_acc = f32_to_f16_roundtrip(h_acc + k32);
+    }
+    assert_eq!(h_acc, 57344.0);
+    assert!(h_acc.is_finite() && h_acc < 65504.0);
+
+    // 3. Simulated f16 inner-accum over 128-K blocks achieves cos > 0.99999 and max_abs_err < 5e-3.
+    let (rows, width, tokens) = (32usize, 512usize, 16usize);
+    let w_f32 = lcg_vec(rows * width, 101, 0.5);
+    let x_f32 = lcg_vec(tokens * width, 102, 0.5);
+    let w_packed = pack_fp8_b128_cpu(&w_f32, rows, width);
+    let w_deq = dequant_fp8_b128_cpu(&w_packed, rows, width);
+    let (x_q, x_s) = quantize_128_cpu(&x_f32);
+    let x_deq: Vec<f64> = (0..tokens * width)
+        .map(|i| (decode_e4m3_cpu(x_q[i]) as f64) * (x_s[i / 128] as f64))
+        .collect();
+    let scales_off = fp8_scales_offset(rows, width);
+    let num_k128 = width / 128;
+
+    let mut expected = vec![0.0f64; tokens * rows];
+    let mut got = vec![0.0f32; tokens * rows];
+    for tok in 0..tokens {
+        for r in 0..rows {
+            let mut ref_acc = 0.0f64;
+            for k in 0..width {
+                ref_acc += w_deq[r * width + k] * x_deq[tok * width + k];
+            }
+            expected[tok * rows + r] = ref_acc;
+
+            let mut acc = 0.0f32;
+            for k128 in 0..num_k128 {
+                let mut sub = 0.0f32;
+                for b in 0..4 {
+                    let k0 = k128 * 128 + b * 32;
+                    let mut p = 0.0f32;
+                    for kk in 0..32 {
+                        let wv = decode_e4m3_cpu(w_packed[r * width + k0 + kk]);
+                        let xv = decode_e4m3_cpu(x_q[tok * width + k0 + kk]);
+                        p += wv * xv;
+                    }
+                    sub = f32_to_f16_roundtrip(sub + p);
+                }
+                let s_idx = (r >> 7) * num_k128 + k128;
+                let ws = f32::from_le_bytes(
+                    w_packed[scales_off + s_idx * 4..scales_off + (s_idx + 1) * 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                let xs_val = x_s[tok * num_k128 + k128];
+                acc = sub.mul_add(ws * xs_val, acc);
+            }
+            got[tok * rows + r] = acc;
+        }
+    }
+    let (cos, max_err) = cosine_and_max_err(&got, &expected);
+    assert!(
+        cos > 0.99999 && max_err < 5e-3,
+        "f16 inner-accum parity failed: cos={cos} max_err={max_err}"
+    );
 }
 
 /// Full GPU parity + TFLOPS / GB/s microbenchmark across all 4 kernel families.

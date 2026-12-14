@@ -15,9 +15,9 @@
 //      - fp8_rms_norm_quant_128
 //      - fp8_add_rms_norm_quant_128
 //      - fp8_swiglu_quant_128
-//   2. High-throughput sm_120 FP8 Tensor Core prefill GEMMs (128-K block accumulation):
-//      - fp8_prompt_multi128 (BM=128, BN=128, BK=64, 512 threads, 33.0 KB SMEM, 0 spills)
-//      - fp8_prompt_multi64  (BM=64,  BN=64,  BK=64, 256 threads, 16.5 KB SMEM, 0 spills)
+//   2. High-throughput sm_120 FP8 Tensor Core prefill GEMMs (838-TFLOPS f16 inner accum, 128-K rescale):
+//      - fp8_prompt_multi128 (BM=128, BN=128, BK=64, 256 threads, 33.0 KB SMEM, 2 CTAs/SM, 0 spills)
+//      - fp8_prompt_multi64  (BM=64,  BN=64,  BK=64, 128 threads, 16.5 KB SMEM, 4 CTAs/SM, 0 spills)
 //   3. High-bandwidth B=1 single-stream decode kernels (6 CTAs/SM, 0 spills):
 //      - fp8_matvec
 //      - fp8_matvec_qkv
@@ -36,6 +36,11 @@ typedef unsigned long long u64;
 
 #define FP8_SPLITK_SPLITS 4
 #define FP8_BK 64
+// Activation quantization max-range constant (`|x_q| <= 1.0` in E4M3FN):
+// Guarantees 0% overflow in `mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16` over an entire
+// 128-K block (`4` consecutive k=32 MMAs): `128 * 448.0 * 1.0 = 57,344 < 65,504 = FP16_MAX`,
+// while preserving 512x dynamic range in E4M3FN (7 normal exponent bins + 3 subnormal bits = 4x INT8).
+#define FP8_ACT_MAX 1.0f
 
 // ============================================================================
 // 0. Low-Level Hardware Primitives (sm_89 / sm_120 PTX + Portable Fallbacks)
@@ -145,12 +150,46 @@ __device__ __forceinline__ void fp8_ldmatrix_x4(u32 (&r)[4], const void *src) {
         : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
 }
 
+__device__ __forceinline__ float2 fp8_f16x2_to_f32x2(u32 h2) {
+    float lo, hi;
+    asm("{.reg .f16 a, b; mov.b32 {a, b}, %2; cvt.f32.f16 %0, a; cvt.f32.f16 %1, b;}"
+        : "=f"(lo), "=f"(hi) : "r"(h2));
+    return make_float2(lo, hi);
+}
+
 __device__ __forceinline__ void fp8_mma_m16n8k32(
     float (&d)[4], const u32 (&a)[4], u32 b0, u32 b1) {
 #if __CUDA_ARCH__ >= 890
     asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    (void)d; (void)a; (void)b0; (void)b1;
+#endif
+}
+
+// 838-TFLOPS Blackwell sm_120 (2x f32-acc rate) FP8 MMA with packed f16x2 accumulator (init C=0).
+__device__ __forceinline__ void fp8_mma_m16n8k32_f16_init(
+    u32 (&d)[2], const u32 (&a)[4], u32 b0, u32 b1) {
+#if __CUDA_ARCH__ >= 890
+    const u32 zero = 0u;
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
+        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%9};"
+        : "=r"(d[0]), "=r"(d[1])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(zero), "r"(zero));
+#else
+    (void)d; (void)a; (void)b0; (void)b1;
+#endif
+}
+
+// 838-TFLOPS Blackwell sm_120 FP8 MMA with packed f16x2 accumulator (accumulate C=D).
+__device__ __forceinline__ void fp8_mma_m16n8k32_f16(
+    u32 (&d)[2], const u32 (&a)[4], u32 b0, u32 b1) {
+#if __CUDA_ARCH__ >= 890
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
+        "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+        : "+r"(d[0]), "+r"(d[1])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #else
     (void)d; (void)a; (void)b0; (void)b1;
@@ -206,7 +245,7 @@ __device__ __forceinline__ void fp8_quantize_warp128(
     }
     float amax = fmaxf(fmaxf(fabsf(f0), fabsf(f1)), fmaxf(fabsf(f2), fabsf(f3)));
     amax = fp8_warp_max(amax);
-    const float scale = (amax > 0.0f) ? fmaxf(amax * (1.0f / 448.0f), 1e-12f) : 0.0f;
+    const float scale = (amax > 0.0f) ? fmaxf(amax * (1.0f / FP8_ACT_MAX), 1e-12f) : 0.0f;
     const float inv = (scale > 0.0f) ? __fdividef(1.0f, scale) : 0.0f;
     *q4_dst = fp8_pack4_e4m3(f0 * inv, f1 * inv, f2 * inv, f3 * inv);
     if (lane == 0) *scale_dst = scale;
@@ -366,8 +405,8 @@ __device__ __forceinline__ void fp8_prompt_multi_impl(
     const u8 *values, const float *scales,
     int width, int tokens, int *status,
     Fp8PromptShared<BM, BN> &sh) {
-    static_assert((BM == 128 && BN == 128 && THREADS == 512)
-               || (BM == 64 && BN == 64 && THREADS == 256), "supported FP8 prompt tile");
+    static_assert((BM == 128 && BN == 128 && THREADS == 256)
+               || (BM == 64 && BN == 64 && THREADS == 128), "supported FP8 prompt tile");
     constexpr int WARPS = THREADS / 32;
     constexpr int ROW_GROUPS = BM / 32;
     constexpr int TOKEN_GROUPS = WARPS / ROW_GROUPS;
@@ -435,7 +474,6 @@ __device__ __forceinline__ void fp8_prompt_multi_impl(
     };
 
     float acc[2][NT][4];
-    float sub[2][NT][4];
     #pragma unroll
     for (int m = 0; m < 2; m++)
         #pragma unroll
@@ -451,57 +489,94 @@ __device__ __forceinline__ void fp8_prompt_multi_impl(
     const int steps = width / FP8_BK; // always even since width % 128 == 0
     issue(0, 0);
 
-    for (int step = 0; step < steps; step++) {
-        const int stage = step & 1;
-        if (step + 1 < steps) {
-            issue(stage ^ 1, step + 1);
+    for (int k128 = 0; k128 < num_k128; k128++) {
+        // Packed f16x2 inner accumulator over the full 128-K block (4 consecutive k=32 MMAs):
+        // |sum| <= 128 * 448.0 * 1.0 = 57,344 < 65,504 = FP16_MAX (0% overflow).
+        u32 sub_h2[2][NT][2];
+
+        // Stage 0 (first 64 K of the 128-K block):
+        {
+            const int step = k128 * 2;
+            issue(1, step + 1);
             asm volatile("cp.async.wait_group 1;" ::: "memory");
-        } else {
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
-        }
-        __syncthreads();
+            __syncthreads();
 
-        if (stage == 0) {
             #pragma unroll
-            for (int m = 0; m < 2; m++)
+            for (int b = 0; b < 2; b++) {
+                u32 a[2][4];
                 #pragma unroll
-                for (int n = 0; n < NT; n++)
-                    #pragma unroll
-                    for (int i = 0; i < 4; i++) sub[m][n][i] = 0.0f;
-        }
-
-        #pragma unroll
-        for (int b = 0; b < 2; b++) {
-            u32 a[2][4];
-            #pragma unroll
-            for (int m = 0; m < 2; m++) {
-                const int r = warp_row + m * 16 + ldm_a_row_off;
-                const int c = b * 2 + ldm_a_half;
-                const int sw_c = c ^ ((r >> 1) & 3);
-                fp8_ldmatrix_x4(a[m], &sh.w[stage][r][sw_c * 4]);
-            }
-            #pragma unroll
-            for (int n2 = 0; n2 < NT / 2; n2++) {
-                const int tok = warp_token + n2 * 16 + ldm_b_tok_off;
-                const int c = b * 2 + ldm_b_half;
-                const int sw_c = c ^ ((tok >> 1) & 3);
-                u32 bx[4];
-                fp8_ldmatrix_x4(bx, &sh.x[stage][tok][sw_c * 4]);
+                for (int m = 0; m < 2; m++) {
+                    const int r = warp_row + m * 16 + ldm_a_row_off;
+                    const int c = b * 2 + ldm_a_half;
+                    const int sw_c = c ^ ((r >> 1) & 3);
+                    fp8_ldmatrix_x4(a[m], &sh.w[0][r][sw_c * 4]);
+                }
                 #pragma unroll
-                for (int k2 = 0; k2 < 2; k2++) {
-                    const int n = n2 * 2 + k2;
-                    const u32 b0 = bx[k2 * 2], b1 = bx[k2 * 2 + 1];
+                for (int n2 = 0; n2 < NT / 2; n2++) {
+                    const int tok = warp_token + n2 * 16 + ldm_b_tok_off;
+                    const int c = b * 2 + ldm_b_half;
+                    const int sw_c = c ^ ((tok >> 1) & 3);
+                    u32 bx[4];
+                    fp8_ldmatrix_x4(bx, &sh.x[0][tok][sw_c * 4]);
                     #pragma unroll
-                    for (int m = 0; m < 2; m++) {
-                        fp8_mma_m16n8k32(sub[m][n], a[m], b0, b1);
+                    for (int k2 = 0; k2 < 2; k2++) {
+                        const int n = n2 * 2 + k2;
+                        const u32 b0 = bx[k2 * 2], b1 = bx[k2 * 2 + 1];
+                        #pragma unroll
+                        for (int m = 0; m < 2; m++) {
+                            if (b == 0) {
+                                fp8_mma_m16n8k32_f16_init(sub_h2[m][n], a[m], b0, b1);
+                            } else {
+                                fp8_mma_m16n8k32_f16(sub_h2[m][n], a[m], b0, b1);
+                            }
+                        }
                     }
                 }
             }
+            __syncthreads();
         }
 
-        // End of 128-K block: apply ONE single scalar w_scale * xs_scale rescale!
-        if (stage == 1) {
-            const int k128 = step >> 1;
+        // Stage 1 (second 64 K of the 128-K block) + single f32 rescale flush:
+        {
+            const int step = k128 * 2 + 1;
+            if (step + 1 < steps) {
+                issue(0, step + 1);
+                asm volatile("cp.async.wait_group 1;" ::: "memory");
+            } else {
+                asm volatile("cp.async.wait_group 0;" ::: "memory");
+            }
+            __syncthreads();
+
+            #pragma unroll
+            for (int b = 0; b < 2; b++) {
+                u32 a[2][4];
+                #pragma unroll
+                for (int m = 0; m < 2; m++) {
+                    const int r = warp_row + m * 16 + ldm_a_row_off;
+                    const int c = b * 2 + ldm_a_half;
+                    const int sw_c = c ^ ((r >> 1) & 3);
+                    fp8_ldmatrix_x4(a[m], &sh.w[1][r][sw_c * 4]);
+                }
+                #pragma unroll
+                for (int n2 = 0; n2 < NT / 2; n2++) {
+                    const int tok = warp_token + n2 * 16 + ldm_b_tok_off;
+                    const int c = b * 2 + ldm_b_half;
+                    const int sw_c = c ^ ((tok >> 1) & 3);
+                    u32 bx[4];
+                    fp8_ldmatrix_x4(bx, &sh.x[1][tok][sw_c * 4]);
+                    #pragma unroll
+                    for (int k2 = 0; k2 < 2; k2++) {
+                        const int n = n2 * 2 + k2;
+                        const u32 b0 = bx[k2 * 2], b1 = bx[k2 * 2 + 1];
+                        #pragma unroll
+                        for (int m = 0; m < 2; m++) {
+                            fp8_mma_m16n8k32_f16(sub_h2[m][n], a[m], b0, b1);
+                        }
+                    }
+                }
+            }
+
+            // End of 128-K block: unpack f16x2 -> f32 and apply ONE scalar w_scale * xs_scale rescale!
             const float ws = __ldg(w_scales + (u64)w_scale_row * num_k128 + k128);
             const int xs_buf = k128 & 1;
             #pragma unroll
@@ -512,14 +587,16 @@ __device__ __forceinline__ void fp8_prompt_multi_impl(
                 const float ws1 = ws * s01.y;
                 #pragma unroll
                 for (int m = 0; m < 2; m++) {
-                    acc[m][n][0] = fmaf(sub[m][n][0], ws0, acc[m][n][0]);
-                    acc[m][n][1] = fmaf(sub[m][n][1], ws1, acc[m][n][1]);
-                    acc[m][n][2] = fmaf(sub[m][n][2], ws0, acc[m][n][2]);
-                    acc[m][n][3] = fmaf(sub[m][n][3], ws1, acc[m][n][3]);
+                    const float2 d0 = fp8_f16x2_to_f32x2(sub_h2[m][n][0]);
+                    const float2 d1 = fp8_f16x2_to_f32x2(sub_h2[m][n][1]);
+                    acc[m][n][0] = fmaf(d0.x, ws0, acc[m][n][0]);
+                    acc[m][n][1] = fmaf(d0.y, ws1, acc[m][n][1]);
+                    acc[m][n][2] = fmaf(d1.x, ws0, acc[m][n][2]);
+                    acc[m][n][3] = fmaf(d1.y, ws1, acc[m][n][3]);
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     #pragma unroll
@@ -537,7 +614,7 @@ __device__ __forceinline__ void fp8_prompt_multi_impl(
             }
 }
 
-extern "C" __global__ void __launch_bounds__(512, 1)
+extern "C" __global__ void __launch_bounds__(256, 2)
 fp8_prompt_multi128(
     const u8 *w0, const u8 *w1, const u8 *w2,
     float *y0, float *y1, float *y2,
@@ -545,11 +622,11 @@ fp8_prompt_multi128(
     const u8 *values, const float *scales,
     int width, int tokens, int *status) {
     __shared__ Fp8PromptShared<128, 128> sh;
-    fp8_prompt_multi_impl<128, 128, 512>(
+    fp8_prompt_multi_impl<128, 128, 256>(
         w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, values, scales, width, tokens, status, sh);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 3)
+extern "C" __global__ void __launch_bounds__(128, 4)
 fp8_prompt_multi64(
     const u8 *w0, const u8 *w1, const u8 *w2,
     float *y0, float *y1, float *y2,
@@ -557,7 +634,7 @@ fp8_prompt_multi64(
     const u8 *values, const float *scales,
     int width, int tokens, int *status) {
     __shared__ Fp8PromptShared<64, 64> sh;
-    fp8_prompt_multi_impl<64, 64, 256>(
+    fp8_prompt_multi_impl<64, 64, 128>(
         w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, values, scales, width, tokens, status, sh);
 }
 

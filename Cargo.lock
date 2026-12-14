@@ -928,7 +928,7 @@ dependencies = [
 
 [[package]]
 name = "hyper-rustls"
-version = "0.27.20"
+version = "0.27.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa8e654703247911e29c23fbeaa261834bd9bb74efba2f9acddc37bfb127f53"
 dependencies = [
@@ -1518,7 +1518,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
 name = "palito"
-version = "0.27.1"
+version = "0.27.2"
 dependencies = [
  "ash",
  "axum",

@@ -18,6 +18,7 @@ import datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -424,6 +425,134 @@ def stop_proc(proc: subprocess.Popen):
     time.sleep(1.5)
 
 
+def percentile(sorted_vals: list[float], p: float) -> float | None:
+    """Linear-interpolation percentile (p in [0, 100]) on an already-sorted sequence."""
+    if not sorted_vals:
+        return None
+    if p < 0.0 or p > 100.0:
+        raise ValueError(f"percentile p must be in [0, 100], got {p}")
+    n = len(sorted_vals)
+    if n == 1:
+        return float(sorted_vals[0])
+    pos = (p / 100.0) * (n - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    frac = pos - lo
+    return float(sorted_vals[lo]) * (1.0 - frac) + float(sorted_vals[hi]) * frac
+
+
+def summarize_latency_metrics(samples: list[dict]) -> dict:
+    """Aggregate TTFT and inter-token latency (ITL) p50/p95 across SSE request samples."""
+    ttfts = sorted(float(s["ttft_ms"]) for s in samples if s.get("ttft_ms") is not None)
+    itl_p50s = sorted(float(s["itl_ms_p50"]) for s in samples if s.get("itl_ms_p50") is not None)
+    itl_p95s = sorted(float(s["itl_ms_p95"]) for s in samples if s.get("itl_ms_p95") is not None)
+    ttft_p50 = percentile(ttfts, 50.0)
+    ttft_p95 = percentile(ttfts, 95.0)
+    itl_p50 = percentile(itl_p50s, 50.0)
+    itl_p95 = percentile(itl_p95s, 95.0)
+    return {
+        "ttft_ms_median": round(ttft_p50, 2) if ttft_p50 is not None else None,
+        "ttft_ms_p50": round(ttft_p50, 2) if ttft_p50 is not None else None,
+        "ttft_ms_p95": round(ttft_p95, 2) if ttft_p95 is not None else None,
+        "itl_ms_p50": round(itl_p50, 2) if itl_p50 is not None else None,
+        "itl_ms_p95": round(itl_p95, 2) if itl_p95 is not None else None,
+    }
+
+
+def parse_concurrencies(spec: str | None, default: list[int] | None = None) -> list[int]:
+    """Parse a comma-separated concurrency list (e.g. '1,4,8,16,32,64') into sorted unique ints."""
+    if spec is None:
+        return list(default) if default is not None else [1, 2, 4, 8, 16]
+    vals = []
+    for part in spec.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        try:
+            v = int(tok)
+        except ValueError as e:
+            raise ValueError(f"Invalid concurrency value {tok!r} in {spec!r}") from e
+        if v < 1:
+            raise ValueError(f"Concurrency must be >= 1, got {v}")
+        vals.append(v)
+    if not vals:
+        raise ValueError(f"Empty concurrency list: {spec!r}")
+    return sorted(set(vals))
+
+
+def size_palito_suite5_server(
+    concurrencies: list[int],
+    per_req_context: int = 4096,
+    max_slots: int = 64,
+) -> tuple[int, int, int]:
+    """Return (parallel, total_context, per_req_context) for Palito Suite 5 runs."""
+    if not concurrencies:
+        raise ValueError("concurrencies must be non-empty")
+    max_c = max(concurrencies)
+    parallel = min(max(16, max_c), max_slots)
+    total_context = per_req_context * parallel
+    return parallel, total_context, per_req_context
+
+
+def build_multi_tenant_prefixes(
+    corpus: str,
+    num_tenants: int = 4,
+    words_per_tenant: int = 1000,
+) -> list[str]:
+    """Build distinct long system prefixes for multi-tenant LPM + RadixPrefixTable testing."""
+    if num_tenants < 1:
+        raise ValueError("num_tenants must be >= 1")
+    if words_per_tenant < 1:
+        raise ValueError("words_per_tenant must be >= 1")
+    words = corpus.split()
+    if not words:
+        raise ValueError("corpus must be non-empty")
+    need = num_tenants * words_per_tenant
+    while len(words) < need:
+        words = words + words
+    prefixes = []
+    for t in range(num_tenants):
+        start = t * words_per_tenant
+        chunk = " ".join(words[start : start + words_per_tenant])
+        prefixes.append(f"[Tenant {t + 1} System Prompt — Domain {chr(65 + (t % 26))}] {chunk}")
+    return prefixes
+
+
+def build_sweep_prompts(
+    concurrency: int,
+    repeat_idx: int,
+    shared_prefix: str,
+    prefix_cache: bool,
+    tenant_prefixes: list[str] | None = None,
+) -> list[str]:
+    """Build per-client prompts for a concurrency sweep repeat (single- or multi-tenant)."""
+    if tenant_prefixes:
+        n_tenants = len(tenant_prefixes)
+        if prefix_cache:
+            return [
+                f"{tenant_prefixes[i % n_tenants]} [Pass {repeat_idx+1} Tenant {(i % n_tenants)+1}] "
+                f"Question {i+1}: explain component #{i+1} and list 3 key invariants."
+                for i in range(concurrency)
+            ]
+        return [
+            f"[Cold c{concurrency}-r{repeat_idx+1}-t{(i % n_tenants)+1}-q{i+1}] "
+            f"{tenant_prefixes[i % n_tenants]} Question {i+1}: explain component #{i+1} and list 3 key invariants."
+            for i in range(concurrency)
+        ]
+    if prefix_cache:
+        # Shared prefix is identical across requests and repeats; suffix varies per request & repeat
+        # so repeats 2..N test shared-prefix reuse rather than 100% full-prompt cache hits.
+        return [
+            f"{shared_prefix} [Pass {repeat_idx+1}] Question {i+1}: explain component #{i+1} and list 3 key invariants."
+            for i in range(concurrency)
+        ]
+    # Prefix cache OFF: unique nonce at the start of every prompt guarantees zero reuse even if an engine caches silently.
+    return [
+        f"[Cold c{concurrency}-r{repeat_idx+1}-q{i+1}] {shared_prefix} Question {i+1}: explain component #{i+1} and list 3 key invariants."
+        for i in range(concurrency)
+    ]
+
+
 def stream_chat_sse(base_url: str, model: str, prompt: str, max_tokens: int, extra: dict | None = None, timeout: int = 600, return_text: bool = False) -> dict:
     body = {
         "model": model,
@@ -442,6 +571,7 @@ def stream_chat_sse(base_url: str, model: str, prompt: str, max_tokens: int, ext
     )
     t_start = time.perf_counter()
     t_first = None
+    t_prev = None
     t_end = None
     prompt_tokens = None
     completion_tokens = None
@@ -450,6 +580,7 @@ def stream_chat_sse(base_url: str, model: str, prompt: str, max_tokens: int, ext
     chunks = 0
     utf8_bytes = 0
     content_parts = []
+    itl_ms_samples = []
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         for raw_line in resp:
             now = time.perf_counter()
@@ -490,6 +621,9 @@ def stream_chat_sse(base_url: str, model: str, prompt: str, max_tokens: int, ext
                 if txt:
                     if t_first is None:
                         t_first = now
+                    elif t_prev is not None:
+                        itl_ms_samples.append((now - t_prev) * 1000.0)
+                    t_prev = now
                     chunks += 1
                     utf8_bytes += len(txt.encode("utf-8"))
                     content_parts.append(txt)
@@ -502,6 +636,9 @@ def stream_chat_sse(base_url: str, model: str, prompt: str, max_tokens: int, ext
     decode_s = max(t_end - t_first, 1e-6)
     wall_s = max(t_end - t_start, 1e-6)
     decode_tps = max(gen - 1, 1) / decode_s
+    itl_sorted = sorted(itl_ms_samples)
+    itl_p50 = percentile(itl_sorted, 50.0)
+    itl_p95 = percentile(itl_sorted, 95.0)
     full_text = "".join(content_parts)
     result = {
         "prompt_tokens": prompt_tokens,
@@ -511,6 +648,8 @@ def stream_chat_sse(base_url: str, model: str, prompt: str, max_tokens: int, ext
         "chunks": chunks,
         "utf8_bytes": utf8_bytes,
         "ttft_ms": round(ttft_ms, 2),
+        "itl_ms_p50": round(itl_p50, 2) if itl_p50 is not None else None,
+        "itl_ms_p95": round(itl_p95, 2) if itl_p95 is not None else None,
         "decode_tps": round(decode_tps, 2),
         "wall_tps": round(gen / wall_s, 2),
         "bytes_per_s": round(utf8_bytes / decode_s, 1),
@@ -615,7 +754,8 @@ def build_prompts(model_path: str, sizes: list[int], reserve_cold_prefix: bool =
 @contextlib.contextmanager
 def launch_palito(model: str, context: int, kv_cache: str = "f16", parallel: int = 1,
                   prefix_cache: bool = False, pure_decode: bool = True,
-                  sparse_kv: int | None = None, backend: str = "cuda", threads: int = 4):
+                  sparse_kv: int | None = None, backend: str = "cuda", threads: int = 4,
+                  paged_kv: bool = False, kv_pool_fraction: float | None = None):
     port = find_free_port(18110)
     cmd = [
         PALITO_BIN, "serve",
@@ -628,6 +768,10 @@ def launch_palito(model: str, context: int, kv_cache: str = "f16", parallel: int
     ]
     if backend == "cuda":
         cmd += ["--kv-cache", kv_cache]
+        if paged_kv:
+            cmd.append("--paged-kv")
+        if kv_pool_fraction is not None:
+            cmd += ["--kv-pool-fraction", str(kv_pool_fraction)]
     if sparse_kv is not None:
         cmd += ["--sparse-kv", str(sparse_kv)]
     if not prefix_cache:
@@ -1214,64 +1358,88 @@ def run_suite4(args):
 
 
 # ---------------------------------------------------------------------------
-# Suite 5: Multi-Client Concurrency (c=1..16), Prefix Cache, JSON Schema & Embeddings
+# Suite 5: Multi-Client Concurrency (c=1..64), Prefix Cache, JSON Schema & Embeddings
 # ---------------------------------------------------------------------------
 def run_concurrency_sweep(url: str, model: str, concurrencies: list[int], max_tokens: int,
                           shared_prefix: str, extra: dict | None = None,
-                          repeats: int = 3, prefix_cache: bool = True) -> dict:
+                          repeats: int = 3, prefix_cache: bool = True,
+                          tenant_prefixes: list[str] | None = None) -> dict:
     res = {}
     for c in concurrencies:
-        # Warmup 1 request (seeds shared prefix when prefix_cache=True)
-        warmup_prompt = (
-            shared_prefix + " Question 0: summarize in 3 sentences."
-            if prefix_cache
-            else f"[Warmup c{c}] " + shared_prefix + " Question 0: summarize in 3 sentences."
-        )
-        stream_chat_sse(url, model, warmup_prompt, 32, extra=extra)
+        # Warmup (seeds shared prefix or all multi-tenant prefixes when prefix_cache=True)
+        if tenant_prefixes:
+            if prefix_cache:
+                for t_pref in tenant_prefixes:
+                    stream_chat_sse(url, model, f"{t_pref} Question 0: summarize in 3 sentences.", 32, extra=extra)
+            else:
+                stream_chat_sse(
+                    url, model,
+                    f"[Warmup c{c}] {tenant_prefixes[0]} Question 0: summarize in 3 sentences.",
+                    32, extra=extra,
+                )
+        else:
+            warmup_prompt = (
+                shared_prefix + " Question 0: summarize in 3 sentences."
+                if prefix_cache
+                else f"[Warmup c{c}] " + shared_prefix + " Question 0: summarize in 3 sentences."
+            )
+            stream_chat_sse(url, model, warmup_prompt, 32, extra=extra)
         rep_rows = []
         all_cached = []
+        all_cached_ratios = []
         all_finish = set()
         for rep in range(repeats):
-            if prefix_cache:
-                # Shared prefix is identical across requests and repeats; suffix varies per request & repeat
-                # so repeats 2..N test shared-prefix reuse rather than 100% full-prompt cache hits.
-                prompts = [
-                    f"{shared_prefix} [Pass {rep+1}] Question {i+1}: explain component #{i+1} and list 3 key invariants."
-                    for i in range(c)
-                ]
-            else:
-                # Prefix cache OFF: unique nonce at the start of every prompt guarantees zero reuse even if an engine caches silently.
-                prompts = [
-                    f"[Cold c{c}-r{rep+1}-q{i+1}] {shared_prefix} Question {i+1}: explain component #{i+1} and list 3 key invariants."
-                    for i in range(c)
-                ]
+            prompts = build_sweep_prompts(
+                concurrency=c,
+                repeat_idx=rep,
+                shared_prefix=shared_prefix,
+                prefix_cache=prefix_cache,
+                tenant_prefixes=tenant_prefixes,
+            )
             t0 = time.perf_counter()
             with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
-                futs = [ex.submit(stream_chat_sse, url, model, pr, max_tokens, extra) for pr in prompts]
+                futs = [ex.submit(stream_chat_sse, url, model, pr, max_tokens, extra=extra) for pr in prompts]
                 samps = [f.result() for f in futs]
             wall_s = time.perf_counter() - t0
             total_gen = sum(s["generated"] for s in samps)
-            ttfts = sorted(s["ttft_ms"] for s in samps)
+            lat = summarize_latency_metrics(samps)
             cached = [s["cached_tokens"] for s in samps if s.get("cached_tokens") is not None]
+            cached_ratios = [
+                s["cached_tokens"] / s["prompt_tokens"]
+                for s in samps
+                if s.get("cached_tokens") is not None and s.get("prompt_tokens")
+            ]
             all_cached.extend(cached)
+            all_cached_ratios.extend(cached_ratios)
             for s in samps:
                 if s.get("finish_reason") is not None:
                     all_finish.add(s["finish_reason"])
+            rep_hit_rate = round(sum(1 for v in cached if v > 0) / len(cached), 4) if cached else None
+            rep_ratio_med = round(statistics.median(cached_ratios), 4) if cached_ratios else None
             rep_rows.append({
                 "repeat": rep + 1,
                 "aggregate_tok_s": round(total_gen / max(wall_s, 1e-6), 2),
                 "per_req_decode_tps_median": round(statistics.median(s["decode_tps"] for s in samps), 2),
-                "ttft_ms_median": round(statistics.median(ttfts), 2),
-                "ttft_ms_p95": round(ttfts[int(0.95 * (len(ttfts) - 1))], 2),
+                "ttft_ms_median": lat["ttft_ms_median"],
+                "ttft_ms_p50": lat["ttft_ms_p50"],
+                "ttft_ms_p95": lat["ttft_ms_p95"],
+                "itl_ms_p50": lat["itl_ms_p50"],
+                "itl_ms_p95": lat["itl_ms_p95"],
                 "wall_s": round(wall_s, 3),
                 "total_generated": total_gen,
                 "cached_tokens_max": max(cached) if cached else None,
+                "cached_tokens_mean": round(statistics.mean(cached), 1) if cached else None,
+                "prefix_cache_hit_rate": rep_hit_rate,
+                "cached_token_ratio_median": rep_ratio_med,
             })
         aggs = [r["aggregate_tok_s"] for r in rep_rows]
-        med_ttfts = [r["ttft_ms_median"] for r in rep_rows]
-        p95_ttfts = [r["ttft_ms_p95"] for r in rep_rows]
+        med_ttfts = [r["ttft_ms_median"] for r in rep_rows if r["ttft_ms_median"] is not None]
+        p95_ttfts = [r["ttft_ms_p95"] for r in rep_rows if r["ttft_ms_p95"] is not None]
+        p50_itls = [r["itl_ms_p50"] for r in rep_rows if r["itl_ms_p50"] is not None]
+        p95_itls = [r["itl_ms_p95"] for r in rep_rows if r["itl_ms_p95"] is not None]
         per_reqs = [r["per_req_decode_tps_median"] for r in rep_rows]
         walls = [r["wall_s"] for r in rep_rows]
+        ttft_p50_med = round(statistics.median(med_ttfts), 2) if med_ttfts else None
         res[str(c)] = {
             "concurrency": c,
             "n_repeats": len(rep_rows),
@@ -1281,14 +1449,20 @@ def run_concurrency_sweep(url: str, model: str, concurrencies: list[int], max_to
             "aggregate_tok_s_max": round(max(aggs), 2),
             "aggregate_tok_s_spread": round(max(aggs) - min(aggs), 2),
             "per_req_decode_tps_median": round(statistics.median(per_reqs), 2),
-            "ttft_ms_median": round(statistics.median(med_ttfts), 2),
-            "ttft_ms_min": round(min(med_ttfts), 2),
-            "ttft_ms_max": round(max(med_ttfts), 2),
-            "ttft_ms_spread": round(max(med_ttfts) - min(med_ttfts), 2),
-            "ttft_ms_p95": round(statistics.median(p95_ttfts), 2),
+            "ttft_ms_median": ttft_p50_med,
+            "ttft_ms_p50": ttft_p50_med,
+            "ttft_ms_min": round(min(med_ttfts), 2) if med_ttfts else None,
+            "ttft_ms_max": round(max(med_ttfts), 2) if med_ttfts else None,
+            "ttft_ms_spread": round(max(med_ttfts) - min(med_ttfts), 2) if med_ttfts else None,
+            "ttft_ms_p95": round(statistics.median(p95_ttfts), 2) if p95_ttfts else None,
+            "itl_ms_p50": round(statistics.median(p50_itls), 2) if p50_itls else None,
+            "itl_ms_p95": round(statistics.median(p95_itls), 2) if p95_itls else None,
             "wall_s": round(statistics.median(walls), 3),
             "total_generated": int(statistics.median(r["total_generated"] for r in rep_rows)),
             "cached_tokens_max": max(all_cached) if all_cached else None,
+            "cached_tokens_mean": round(statistics.mean(all_cached), 1) if all_cached else None,
+            "prefix_cache_hit_rate": round(sum(1 for v in all_cached if v > 0) / len(all_cached), 4) if all_cached else None,
+            "cached_token_ratio_median": round(statistics.median(all_cached_ratios), 4) if all_cached_ratios else None,
             "finish_reasons": sorted(all_finish),
             "repeats": rep_rows,
         }
@@ -1369,13 +1543,22 @@ def run_concurrent_json_schema_sweep(
             t0 = time.perf_counter()
             with concurrent.futures.ThreadPoolExecutor(max_workers=c) as ex:
                 futs = [
-                    ex.submit(stream_chat_sse, url, model, pr, max_tokens, body_extra, 600, True)
+                    ex.submit(
+                        stream_chat_sse,
+                        url,
+                        model,
+                        pr,
+                        max_tokens,
+                        extra=body_extra,
+                        timeout=600,
+                        return_text=True,
+                    )
                     for pr in prompts
                 ]
                 samps = [f.result() for f in futs]
             wall_s = time.perf_counter() - t0
             total_gen = sum(s["generated"] for s in samps)
-            ttfts = sorted(s["ttft_ms"] for s in samps)
+            lat = summarize_latency_metrics(samps)
             rep_valid = 0
             for idx, s in enumerate(samps):
                 if s.get("finish_reason") is not None:
@@ -1397,18 +1580,24 @@ def run_concurrent_json_schema_sweep(
                 "repeat": rep + 1,
                 "aggregate_tok_s": round(total_gen / max(wall_s, 1e-6), 2),
                 "per_req_decode_tps_median": round(statistics.median(s["decode_tps"] for s in samps), 2),
-                "ttft_ms_median": round(statistics.median(ttfts), 2),
-                "ttft_ms_p95": round(ttfts[int(0.95 * (len(ttfts) - 1))], 2),
+                "ttft_ms_median": lat["ttft_ms_median"],
+                "ttft_ms_p50": lat["ttft_ms_p50"],
+                "ttft_ms_p95": lat["ttft_ms_p95"],
+                "itl_ms_p50": lat["itl_ms_p50"],
+                "itl_ms_p95": lat["itl_ms_p95"],
                 "wall_s": round(wall_s, 3),
                 "total_generated": total_gen,
                 "valid_json": rep_valid,
                 "total_requests": len(samps),
             })
         aggs = [r["aggregate_tok_s"] for r in rep_rows]
-        med_ttfts = [r["ttft_ms_median"] for r in rep_rows]
-        p95_ttfts = [r["ttft_ms_p95"] for r in rep_rows]
+        med_ttfts = [r["ttft_ms_median"] for r in rep_rows if r["ttft_ms_median"] is not None]
+        p95_ttfts = [r["ttft_ms_p95"] for r in rep_rows if r["ttft_ms_p95"] is not None]
+        p50_itls = [r["itl_ms_p50"] for r in rep_rows if r["itl_ms_p50"] is not None]
+        p95_itls = [r["itl_ms_p95"] for r in rep_rows if r["itl_ms_p95"] is not None]
         per_reqs = [r["per_req_decode_tps_median"] for r in rep_rows]
         walls = [r["wall_s"] for r in rep_rows]
+        ttft_p50_med = round(statistics.median(med_ttfts), 2) if med_ttfts else None
         res[str(c)] = {
             "concurrency": c,
             "n_repeats": len(rep_rows),
@@ -1416,8 +1605,11 @@ def run_concurrent_json_schema_sweep(
             "aggregate_tok_s_min": round(min(aggs), 2),
             "aggregate_tok_s_max": round(max(aggs), 2),
             "per_req_decode_tps_median": round(statistics.median(per_reqs), 2),
-            "ttft_ms_median": round(statistics.median(med_ttfts), 2),
-            "ttft_ms_p95": round(statistics.median(p95_ttfts), 2),
+            "ttft_ms_median": ttft_p50_med,
+            "ttft_ms_p50": ttft_p50_med,
+            "ttft_ms_p95": round(statistics.median(p95_ttfts), 2) if p95_ttfts else None,
+            "itl_ms_p50": round(statistics.median(p50_itls), 2) if p50_itls else None,
+            "itl_ms_p95": round(statistics.median(p95_itls), 2) if p95_itls else None,
             "wall_s": round(statistics.median(walls), 3),
             "total_generated": int(statistics.median(r["total_generated"] for r in rep_rows)),
             "valid_json": valid_total,
@@ -1443,6 +1635,7 @@ def run_json_schema_bench(url: str, model: str, extra: dict | None = None) -> di
     decs = [s["decode_tps"] for s in samps]
     ttfts = [s["ttft_ms"] for s in samps]
     walls = [s["wall_ms"] for s in samps]
+    lat = summarize_latency_metrics(samps)
     return {
         "n": len(samps),
         "decode_tps_median": round(statistics.median(decs), 2),
@@ -1450,8 +1643,12 @@ def run_json_schema_bench(url: str, model: str, extra: dict | None = None) -> di
         "decode_tps_max": round(max(decs), 2),
         "decode_tps_spread": round(max(decs) - min(decs), 2),
         "ttft_ms_median": round(statistics.median(ttfts), 2),
+        "ttft_ms_p50": lat["ttft_ms_p50"],
+        "ttft_ms_p95": lat["ttft_ms_p95"],
         "ttft_ms_min": round(min(ttfts), 2),
         "ttft_ms_max": round(max(ttfts), 2),
+        "itl_ms_p50": lat["itl_ms_p50"],
+        "itl_ms_p95": lat["itl_ms_p95"],
         "wall_ms_median": round(statistics.median(walls), 2),
         "wall_ms_min": round(min(walls), 2),
         "wall_ms_max": round(max(walls), 2),
@@ -1505,14 +1702,36 @@ def _verify_pc_off(rec: dict, mem_info: dict) -> dict:
     }
 
 
+def _scaling_ratio(rec: dict, hi: int, lo: int) -> float | None:
+    hi_k, lo_k = str(hi), str(lo)
+    if hi_k not in rec or lo_k not in rec:
+        return None
+    return round(rec[hi_k]["aggregate_tok_s"] / max(rec[lo_k]["aggregate_tok_s"], 1e-6), 2)
+
+
 def run_suite5(args):
     qwen8b_plt = str(ROOT / "models/compat-qwen3-8b/qwen3-8b.palito")
     qwen8b_q6k = str(ROOT / "models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf")
     qwen8b_q8 = str(ROOT / "models/compat-qwen3-8b/Qwen3-8B-Q8_0.gguf")
     qwen8b_fp8 = str(BIG5_MODELS / "Qwen3-8B-FP8")
     embed_gemma = str(ROOT / "models/ollama-recent/ollama--embeddinggemma-2--270m.gguf")
-    shared_prefix = " ".join(corpus_text().split()[:1000])  # ~1.3k tokens shared agent system prompt
-    concs = [1, 2, 4, 8, 16]
+    corpus = corpus_text()
+    shared_prefix = " ".join(corpus.split()[:1000])  # ~1.3k tokens shared agent system prompt
+    concs_spec = getattr(args, "suite5_concurrencies", None)
+    concs = parse_concurrencies(concs_spec, default=[1, 2, 4, 8, 16])
+    palito_parallel, palito_context, per_req_ctx = size_palito_suite5_server(concs)
+    max_conc = max(16, max(concs))
+    paged_kv = bool(getattr(args, "suite5_paged_kv", False))
+    kv_pool_fraction = getattr(args, "suite5_kv_pool_fraction", None)
+    if kv_pool_fraction is not None and not (0.1 <= kv_pool_fraction <= 0.9):
+        raise ValueError(f"--suite5-kv-pool-fraction must be in [0.1, 0.9], got {kv_pool_fraction}")
+    multi_tenant = bool(getattr(args, "suite5_multi_tenant", False))
+    tenant_prefixes = (
+        build_multi_tenant_prefixes(corpus, num_tenants=4, words_per_tenant=1000)
+        if multi_tenant
+        else None
+    )
+    top_k = getattr(args, "suite5_top_k", 40)
     repeats = max(getattr(args, "runs", 3), 3)
 
     out = load_existing_json(
@@ -1532,14 +1751,19 @@ def run_suite5(args):
     )
     out["date_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     out["gpu"] = query_gpu()
+    out["concurrencies"] = concs
     out["repeats"] = repeats
+    out["paged_kv"] = bool(paged_kv or kv_pool_fraction is not None)
+    out["kv_pool_fraction"] = kv_pool_fraction
+    out["multi_tenant"] = multi_tenant
+    out["num_tenants"] = len(tenant_prefixes) if tenant_prefixes else 1
     out["palito_git_sha"] = repo_git_sha()
     out["palito_version"] = palito_version_str()
     out["palito_bin"] = PALITO_BIN
     out["vllm_image"] = VLLM_IMAGE
     out["sglang_image"] = SGLANG_IMAGE
 
-    # 1. Palito Qwen3-8B tracks (PLT1 3.0 bpw, Q6_K, Q8_0): -np 16, context=65536 -> 4096/slot
+    # 1. Palito Qwen3-8B tracks (PLT1 3.0 bpw, Q6_K, Q8_0): auto-sized -np & --context (4096/slot)
     palito_tracks = [
         ("palito_qwen3_8b_plt1", qwen8b_plt),
         ("palito_qwen3_8b_q6k", qwen8b_q6k),
@@ -1555,13 +1779,28 @@ def run_suite5(args):
                 continue
             with gpu_lock():
                 wait_thermal()
-                log(f"[Suite 5] {key} (repeats={repeats})")
+                log(
+                    f"[Suite 5] {key} (repeats={repeats}, concs={concs}, "
+                    f"parallel={palito_parallel}, context={palito_context}, "
+                    f"paged_kv={bool(paged_kv or kv_pool_fraction is not None)}, "
+                    f"multi_tenant={multi_tenant})"
+                )
                 try:
-                    with launch_palito(model_path, context=65536, kv_cache="f16", parallel=16, prefix_cache=pc, pure_decode=True) as srv:
+                    with launch_palito(
+                        model_path,
+                        context=palito_context,
+                        kv_cache="f16",
+                        parallel=palito_parallel,
+                        prefix_cache=pc,
+                        pure_decode=True,
+                        paged_kv=paged_kv,
+                        kv_pool_fraction=kv_pool_fraction,
+                    ) as srv:
                         extra = {"reasoning_format": "none"}
                         rec = run_concurrency_sweep(
                             srv["url"], srv["model"], concs, 128, shared_prefix,
                             extra=extra, repeats=repeats, prefix_cache=pc,
+                            tenant_prefixes=tenant_prefixes,
                         )
                         if not pc:
                             try:
@@ -1569,54 +1808,65 @@ def run_suite5(args):
                             except Exception as e:
                                 out["json_schema"][track_prefix] = {"error": str(e)}
                         if getattr(args, "sampling_sweep", False):
-                            sweep_concs = [1, 4, 8, 16]
-                            sampled_extra = {**extra, "temperature": 0.7, "top_p": 0.9, "seed": 42}
-                            log(f"[Suite 5] {key} --sampling-sweep non-greedy (temp=0.7, top_p=0.9)")
+                            sweep_concs = concs if concs_spec else [1, 4, 8, 16]
+                            sampled_params = {"temperature": 0.7, "top_p": 0.9, "seed": 42}
+                            if top_k is not None and top_k > 0:
+                                sampled_params["top_k"] = top_k
+                            sampled_extra = {**extra, **sampled_params}
+                            tk_label = f", top_k={sampled_params['top_k']}" if "top_k" in sampled_params else ""
+                            log(f"[Suite 5] {key} --sampling-sweep non-greedy (temp=0.7, top_p=0.9{tk_label})")
                             samp_rec = run_concurrency_sweep(
                                 srv["url"], srv["model"], sweep_concs, 128, shared_prefix,
                                 extra=sampled_extra, repeats=repeats, prefix_cache=pc,
+                                tenant_prefixes=tenant_prefixes,
                             )
-                            samp_scale = round(
-                                samp_rec["16"]["aggregate_tok_s"] / max(samp_rec["1"]["aggregate_tok_s"], 1e-6), 2
-                            )
-                            out.setdefault("sampling_sweep", {})[key] = {
-                                "params": {"temperature": 0.7, "top_p": 0.9, "seed": 42},
-                                "scaling_c16_vs_c1": samp_scale,
+                            samp_entry = {
+                                "params": dict(sampled_params),
+                                "scaling_max_vs_min": _scaling_ratio(samp_rec, max(sweep_concs), min(sweep_concs)),
                                 "results": samp_rec,
                             }
+                            samp_c16 = _scaling_ratio(samp_rec, 16, 1)
+                            if samp_c16 is not None:
+                                samp_entry["scaling_c16_vs_c1"] = samp_c16
+                            out.setdefault("sampling_sweep", {})[key] = samp_entry
                             log(f"[Suite 5] {key} --sampling-sweep concurrent JSON schema (greedy)")
                             json_greedy_rec = run_concurrent_json_schema_sweep(
                                 srv["url"], srv["model"], sweep_concs, max_tokens=256,
                                 extra=extra, repeats=repeats,
                             )
-                            jg_scale = round(
-                                json_greedy_rec["16"]["aggregate_tok_s"] / max(json_greedy_rec["1"]["aggregate_tok_s"], 1e-6), 2
-                            )
-                            out.setdefault("concurrent_json_schema_greedy", {})[key] = {
+                            jg_entry = {
                                 "params": {"temperature": 0, "strict": True},
-                                "scaling_c16_vs_c1": jg_scale,
+                                "scaling_max_vs_min": _scaling_ratio(json_greedy_rec, max(sweep_concs), min(sweep_concs)),
                                 "results": json_greedy_rec,
                             }
-                            log(f"[Suite 5] {key} --sampling-sweep concurrent JSON schema (sampled)")
+                            jg_c16 = _scaling_ratio(json_greedy_rec, 16, 1)
+                            if jg_c16 is not None:
+                                jg_entry["scaling_c16_vs_c1"] = jg_c16
+                            out.setdefault("concurrent_json_schema_greedy", {})[key] = jg_entry
+                            log(f"[Suite 5] {key} --sampling-sweep concurrent JSON schema (sampled{tk_label})")
                             json_samp_rec = run_concurrent_json_schema_sweep(
                                 srv["url"], srv["model"], sweep_concs, max_tokens=256,
                                 extra=sampled_extra, repeats=repeats,
                             )
-                            js_scale = round(
-                                json_samp_rec["16"]["aggregate_tok_s"] / max(json_samp_rec["1"]["aggregate_tok_s"], 1e-6), 2
-                            )
-                            out.setdefault("concurrent_json_schema_sampled", {})[key] = {
-                                "params": {"temperature": 0.7, "top_p": 0.9, "seed": 42, "strict": True},
-                                "scaling_c16_vs_c1": js_scale,
+                            js_entry = {
+                                "params": {**sampled_params, "strict": True},
+                                "scaling_max_vs_min": _scaling_ratio(json_samp_rec, max(sweep_concs), min(sweep_concs)),
                                 "results": json_samp_rec,
                             }
+                            js_c16 = _scaling_ratio(json_samp_rec, 16, 1)
+                            if js_c16 is not None:
+                                js_entry["scaling_c16_vs_c1"] = js_c16
+                            out.setdefault("concurrent_json_schema_sampled", {})[key] = js_entry
                         tel = srv["sampler"].stop()
                         mem_info = parse_engine_log_memory("palito", srv["log_file"])
                         entry = {
                             "results": rec,
                             "ready_s": srv["ready_s"],
-                            "per_request_context": 4096,
-                            "max_concurrent_requests": 16,
+                            "per_request_context": per_req_ctx,
+                            "max_concurrent_requests": palito_parallel,
+                            "paged_kv": bool(paged_kv or kv_pool_fraction is not None),
+                            "kv_pool_fraction": kv_pool_fraction,
+                            "multi_tenant": multi_tenant,
                             "non_default_flags": srv["non_default_flags"],
                             "memory_breakdown": mem_info,
                             "telemetry": tel,
@@ -1630,7 +1880,7 @@ def run_suite5(args):
                     out["concurrency"][key] = {"error": str(e)}
             save_json("suite5_concurrency.json", out)
 
-    # 2. llama.cpp Qwen3-8B tracks (Q6_K, Q8_0): -c 65536 -np 16 -> 4096/slot (fallback to -np 8 only if OOM)
+    # 2. llama.cpp Qwen3-8B tracks (Q6_K, Q8_0): -c (4096 * max_conc) -np max_conc -> 4096/slot
     llama_tracks = [
         ("llamacpp_qwen3_8b_q6k", qwen8b_q6k),
         ("llamacpp_qwen3_8b_q8_0", qwen8b_q8),
@@ -1645,13 +1895,14 @@ def run_suite5(args):
                 continue
             with gpu_lock():
                 wait_thermal()
-                log(f"[Suite 5] {key} (repeats={repeats})")
+                log(f"[Suite 5] {key} (repeats={repeats}, concs={concs}, multi_tenant={multi_tenant})")
                 try:
-                    with launch_llama_cpp(model_path, context=4096, kv_cache="f16", parallel=16, prefix_cache=pc) as srv:
+                    with launch_llama_cpp(model_path, context=per_req_ctx, kv_cache="f16", parallel=max_conc, prefix_cache=pc) as srv:
                         extra = {"top_k": 1, "cache_prompt": pc, "seed": 0}
                         rec = run_concurrency_sweep(
                             srv["url"], srv["model"], concs, 128, shared_prefix,
                             extra=extra, repeats=repeats, prefix_cache=pc,
+                            tenant_prefixes=tenant_prefixes,
                         )
                         if not pc:
                             try:
@@ -1663,8 +1914,9 @@ def run_suite5(args):
                         entry = {
                             "results": rec,
                             "ready_s": srv["ready_s"],
-                            "per_request_context": 4096,
-                            "max_concurrent_requests": 16,
+                            "per_request_context": per_req_ctx,
+                            "max_concurrent_requests": max_conc,
+                            "multi_tenant": multi_tenant,
                             "non_default_flags": srv["non_default_flags"],
                             "memory_breakdown": mem_info,
                             "telemetry": tel,
@@ -1687,12 +1939,13 @@ def run_suite5(args):
                 continue
             with gpu_lock():
                 wait_thermal()
-                log(f"[Suite 5] {key} (repeats={repeats})")
+                log(f"[Suite 5] {key} (repeats={repeats}, concs={concs}, multi_tenant={multi_tenant})")
                 try:
                     with launch_vllm(qwen8b_fp8, max_model_len=8192, prefix_cache=pc) as srv:
                         rec = run_concurrency_sweep(
                             srv["url"], srv["model"], concs, 128, shared_prefix,
                             repeats=repeats, prefix_cache=pc,
+                            tenant_prefixes=tenant_prefixes,
                         )
                         if not pc:
                             try:
@@ -1705,7 +1958,8 @@ def run_suite5(args):
                             "results": rec,
                             "ready_s": srv["ready_s"],
                             "per_request_context": 8192,
-                            "max_concurrent_requests": 16,
+                            "max_concurrent_requests": max_conc,
+                            "multi_tenant": multi_tenant,
                             "docker_image": srv["docker_image"],
                             "docker_tag": srv["docker_tag"],
                             "configured_gpu_mem_util": srv["gpu_mem_util"],
@@ -1731,12 +1985,13 @@ def run_suite5(args):
                 continue
             with gpu_lock():
                 wait_thermal()
-                log(f"[Suite 5] {key} (repeats={repeats})")
+                log(f"[Suite 5] {key} (repeats={repeats}, concs={concs}, multi_tenant={multi_tenant})")
                 try:
                     with launch_sglang(qwen8b_fp8, context_len=8192, prefix_cache=pc) as srv:
                         rec = run_concurrency_sweep(
                             srv["url"], srv["model"], concs, 128, shared_prefix,
                             repeats=repeats, prefix_cache=pc,
+                            tenant_prefixes=tenant_prefixes,
                         )
                         if not pc:
                             try:
@@ -1749,7 +2004,8 @@ def run_suite5(args):
                             "results": rec,
                             "ready_s": srv["ready_s"],
                             "per_request_context": 8192,
-                            "max_concurrent_requests": 16,
+                            "max_concurrent_requests": max_conc,
+                            "multi_tenant": multi_tenant,
                             "docker_image": srv["docker_image"],
                             "docker_tag": srv["docker_tag"],
                             "configured_mem_fraction_static": srv["mem_frac"],
@@ -1921,7 +2177,34 @@ def main():
     p.add_argument(
         "--sampling-sweep",
         action="store_true",
-        help="Suite 5: also run non-greedy (temp=0.7, top_p=0.9) and concurrent strict JSON Schema sweeps at c=1,4,8,16",
+        help="Suite 5: also run non-greedy (temp=0.7, top_p=0.9, top_k=40) and concurrent strict JSON Schema sweeps",
+    )
+    p.add_argument(
+        "--suite5-concurrencies",
+        default=None,
+        help="Suite 5: comma-separated concurrency levels (e.g. 1,4,8,16,32,64); auto-sizes Palito --parallel and --context",
+    )
+    p.add_argument(
+        "--suite5-paged-kv",
+        action="store_true",
+        help="Suite 5: pass --paged-kv to Palito for contiguous vs paged-KV comparison",
+    )
+    p.add_argument(
+        "--suite5-kv-pool-fraction",
+        type=float,
+        default=None,
+        help="Suite 5: pass --kv-pool-fraction <0.1..0.9> to Palito (implicitly enables --paged-kv)",
+    )
+    p.add_argument(
+        "--suite5-multi-tenant",
+        action="store_true",
+        help="Suite 5: interleave 4 distinct long system prompts across concurrent clients (tests LPM + RadixPrefixTable)",
+    )
+    p.add_argument(
+        "--suite5-top-k",
+        type=int,
+        default=40,
+        help="Suite 5 --sampling-sweep: top_k alongside temp=0.7, top_p=0.9 (default: 40; <=0 omits top_k)",
     )
     args = p.parse_args()
     if args.palito_bin:

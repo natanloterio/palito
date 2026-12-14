@@ -622,7 +622,7 @@ impl Qwen4ExpCuda {
                 capacity = (capacity / 2).max(16);
                 work_bytes_gpu = calc_work_bytes(capacity, context);
             }
-            if options.fit_context {
+            if options.fit_context && options.gpu_layers.is_none() && weight_bytes_gpu < budget {
                 while context > 256
                     && weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes
                         > budget
@@ -631,6 +631,10 @@ impl Qwen4ExpCuda {
                     slot_kv_bytes = calc_slot_bytes(context, kv_format);
                     work_bytes_gpu = calc_work_bytes(capacity, context);
                 }
+            } else if options.fit_context && context > 16384 {
+                context = 16384;
+                slot_kv_bytes = calc_slot_bytes(context, kv_format);
+                work_bytes_gpu = calc_work_bytes(capacity, context);
             }
             let total_needed = weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes;
             let plan_opt = if options.gpu_layers.is_some() || total_needed > budget {

@@ -1208,17 +1208,24 @@ pub(in crate::cuda) fn open(
         }
     }
 
-    if options.fit_context {
-        while context > 64 && calc_required(context, kv_format).2 > headroom_budget {
-            context = (context / 2).max(64);
-        }
-        model.info.context_tokens = context as u32;
-        model.info.batch_tokens = model.info.batch_tokens.min(context as u32);
-    }
     let is_dense_only = model
         .layers
         .iter()
         .all(|l| matches!(l.ffn, LayerFfn::Dense { .. }));
+    if options.fit_context {
+        let min_req = calc_required(64, kv_format).2;
+        if is_dense_only && (options.gpu_layers.is_some() || min_req > headroom_budget) {
+            if context > 16384 {
+                context = 16384;
+            }
+        } else {
+            while context > 64 && calc_required(context, kv_format).2 > headroom_budget {
+                context = (context / 2).max(64);
+            }
+        }
+        model.info.context_tokens = context as u32;
+        model.info.batch_tokens = model.info.batch_tokens.min(context as u32);
+    }
     let (capacity, dense_kv_bytes, required) = calc_required(context, kv_format);
     let qwen35_offload_plan = if is_dense_only
         && (options.gpu_layers.is_some() || required > hard_budget)

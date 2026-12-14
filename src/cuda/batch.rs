@@ -1,5 +1,5 @@
 use super::*;
-use cudarc::driver::DevicePtr;
+use cudarc::driver::{DevicePtr, DevicePtrMut};
 
 /// Runs `$fallback` unless `$t` is QTIP3, which takes the batched tensor-core
 /// path (`qtip::QtipKernel::matmul`) instead: int8 under int8-fast, exact
@@ -128,7 +128,54 @@ macro_rules! launch_f16_small_or {
     ($backend:ident, $tensor:expr, $input:expr, $output:expr, $tokens:expr, $scratch:expr, $fallback:block) => {{
         let t = $tensor;
         let n_tok: i32 = $tokens;
-        if t.kind == crate::gguf::NVFP4_KIND as i32 {
+        if t.kind == crate::gguf::FP8_BLOCK128_KIND as i32 {
+            let fp8 = $backend
+                .fp8
+                .as_ref()
+                .ok_or_else(|| failure("FP8 kernels missing"))?;
+            if n_tok == 1 {
+                fp8.launch_matvec(
+                    &$backend.stream,
+                    &t.bytes,
+                    $input,
+                    $output,
+                    t.rows,
+                    t.width,
+                    &mut $backend.work.status,
+                )?;
+            } else {
+                let fp8_q = $backend
+                    .work
+                    .fp8_q
+                    .as_mut()
+                    .ok_or_else(|| failure("FP8 activation workspace missing"))?;
+                let fp8_scales = $backend
+                    .work
+                    .fp8_scales
+                    .as_mut()
+                    .ok_or_else(|| failure("FP8 scale workspace missing"))?;
+                fp8.launch_quantize_128(
+                    &$backend.stream,
+                    $input,
+                    fp8_q,
+                    fp8_scales,
+                    n_tok * t.width,
+                    &mut $backend.work.status,
+                )?;
+                let w_ptr = t.bytes.device_ptr(&$backend.stream).0;
+                let y_ptr = ($output).device_ptr_mut(&$backend.stream).0;
+                fp8.launch_prompt_multi(
+                    &$backend.stream,
+                    &[(w_ptr, y_ptr, t.rows)],
+                    fp8_q,
+                    fp8_scales,
+                    t.width,
+                    n_tok,
+                    None,
+                    &mut $backend.work.status,
+                )?;
+            }
+        } else if t.kind == crate::gguf::NVFP4_KIND as i32 {
             let (kname, grid, threads) =
                 super::nvfp4::nvfp4_matmul_launch(t.rows as u32, n_tok as u32);
             launch!(
@@ -995,9 +1042,24 @@ impl CudaBackend {
                 && l.q.width == l.k.width
                 && l.k.width == l.v.width
                 && f16_small_bk64_shape(matmul, &l.q, n);
+            let fused_fp8_qkv = !ran_plt1_qkv
+                && !fused_small_qkv
+                && !fused_f16_qkv
+                && l.qkv_bias.is_none()
+                && self.diagnostic.is_none()
+                && self.fp8.is_some()
+                && l.q.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && l.k.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && l.v.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && l.q.width == l.k.width
+                && l.k.width == l.v.width
+                && fp8::fp8_shape_ok(l.q.width, l.q.rows)
+                && fp8::fp8_shape_ok(l.k.width, l.k.rows)
+                && fp8::fp8_shape_ok(l.v.width, l.v.rows);
             let fused_q8_0_qkv = !ran_plt1_qkv
                 && !fused_small_qkv
                 && !fused_f16_qkv
+                && !fused_fp8_qkv
                 && l.qkv_bias.is_none()
                 && self.diagnostic.is_none()
                 && l.q.kind == 8
@@ -1007,6 +1069,71 @@ impl CudaBackend {
                 && l.k.width == l.v.width
                 && q8_0_small_shape(matmul, &l.q, n);
             if ran_plt1_qkv {
+            } else if fused_fp8_qkv {
+                let fp8 = self.fp8.as_ref().unwrap();
+                if n == 1 {
+                    fp8.launch_matvec_qkv(
+                        &self.stream,
+                        &l.q.bytes,
+                        &l.k.bytes,
+                        &l.v.bytes,
+                        &self.work.normalized,
+                        &mut self.work.q,
+                        &mut self.work.k,
+                        &mut self.work.v,
+                        l.q.rows,
+                        l.k.rows,
+                        l.v.rows,
+                        l.q.width,
+                        &mut self.work.status,
+                    )?;
+                } else {
+                    let fp8_q = self
+                        .work
+                        .fp8_q
+                        .as_mut()
+                        .ok_or_else(|| failure("FP8 activation workspace missing"))?;
+                    let fp8_scales = self
+                        .work
+                        .fp8_scales
+                        .as_mut()
+                        .ok_or_else(|| failure("FP8 scale workspace missing"))?;
+                    fp8.launch_quantize_128(
+                        &self.stream,
+                        &self.work.normalized,
+                        fp8_q,
+                        fp8_scales,
+                        n * l.q.width,
+                        &mut self.work.status,
+                    )?;
+                    let targets = [
+                        (
+                            l.q.bytes.device_ptr(&self.stream).0,
+                            self.work.q.device_ptr_mut(&self.stream).0,
+                            l.q.rows,
+                        ),
+                        (
+                            l.k.bytes.device_ptr(&self.stream).0,
+                            self.work.k.device_ptr_mut(&self.stream).0,
+                            l.k.rows,
+                        ),
+                        (
+                            l.v.bytes.device_ptr(&self.stream).0,
+                            self.work.v.device_ptr_mut(&self.stream).0,
+                            l.v.rows,
+                        ),
+                    ];
+                    fp8.launch_prompt_multi(
+                        &self.stream,
+                        &targets,
+                        fp8_q,
+                        fp8_scales,
+                        l.q.width,
+                        n,
+                        None,
+                        &mut self.work.status,
+                    )?;
+                }
             } else if fused_small_qkv {
                 #[cfg(feature = "qtip-research")]
                 self.qtip.as_ref().unwrap().matmul_small_k_multi(
@@ -2864,9 +2991,23 @@ impl CudaBackend {
                 && gate.width == l.up.width
                 && gate.rows == l.up.rows
                 && f16_small_bk64_shape(matmul, gate, n);
+            let fused_fp8_gate_up = !ran_plt1_ffn
+                && !fused_small_ffn
+                && !fused_f16_gate_up
+                && s.experts == 0
+                && gemma.is_none()
+                && self.diagnostic.is_none()
+                && self.work.groups.is_none()
+                && self.fp8.is_some()
+                && gate.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && l.up.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && gate.width == l.up.width
+                && gate.rows == l.up.rows
+                && fp8::fp8_shape_ok(gate.width, gate.rows);
             let fused_q8_0_gate_up = !ran_plt1_ffn
                 && !fused_small_ffn
                 && !fused_f16_gate_up
+                && !fused_fp8_gate_up
                 && s.experts == 0
                 && gemma.is_none()
                 && self.diagnostic.is_none()
@@ -3024,6 +3165,62 @@ impl CudaBackend {
                             &major_i,
                             &mut self.work.status
                         );
+                    }
+                } else if fused_fp8_gate_up {
+                    let fp8 = self.fp8.as_ref().unwrap();
+                    if n == 1 {
+                        fp8.launch_matvec_gate_up_swiglu(
+                            &self.stream,
+                            &gate.bytes,
+                            &l.up.bytes,
+                            &self.work.normalized,
+                            &mut self.work.gate,
+                            gate.rows,
+                            gate.width,
+                            &mut self.work.status,
+                        )?;
+                        f16_swiglu_done = true;
+                    } else {
+                        let fp8_q = self
+                            .work
+                            .fp8_q
+                            .as_mut()
+                            .ok_or_else(|| failure("FP8 activation workspace missing"))?;
+                        let fp8_scales = self
+                            .work
+                            .fp8_scales
+                            .as_mut()
+                            .ok_or_else(|| failure("FP8 scale workspace missing"))?;
+                        fp8.launch_quantize_128(
+                            &self.stream,
+                            &self.work.normalized,
+                            fp8_q,
+                            fp8_scales,
+                            n * gate.width,
+                            &mut self.work.status,
+                        )?;
+                        let targets = [
+                            (
+                                gate.bytes.device_ptr(&self.stream).0,
+                                self.work.gate.device_ptr_mut(&self.stream).0,
+                                gate.rows,
+                            ),
+                            (
+                                l.up.bytes.device_ptr(&self.stream).0,
+                                self.work.up.device_ptr_mut(&self.stream).0,
+                                l.up.rows,
+                            ),
+                        ];
+                        fp8.launch_prompt_multi(
+                            &self.stream,
+                            &targets,
+                            fp8_q,
+                            fp8_scales,
+                            gate.width,
+                            n,
+                            None,
+                            &mut self.work.status,
+                        )?;
                     }
                 } else if fused_q8_0_gate_up {
                     let gx = (gate.rows as u32).div_ceil(64);
@@ -3275,7 +3472,38 @@ impl CudaBackend {
                     && gemma.is_none()
                     && self.diagnostic.is_none()
                     && activated % 32 == 0;
+                let fp8_swiglu_quantized = !f16_swiglu_done
+                    && !fused_down
+                    && s.experts == 0
+                    && gemma.is_none()
+                    && self.diagnostic.is_none()
+                    && self.fp8.is_some()
+                    && t.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                    && n >= 2
+                    && activated % 128 == 0
+                    && fp8::fp8_shape_ok(t.width, t.rows);
                 if f16_swiglu_done {
+                } else if fp8_swiglu_quantized {
+                    let fp8 = self.fp8.as_ref().unwrap();
+                    let fp8_q = self
+                        .work
+                        .fp8_q
+                        .as_mut()
+                        .ok_or_else(|| failure("FP8 activation workspace missing"))?;
+                    let fp8_scales = self
+                        .work
+                        .fp8_scales
+                        .as_mut()
+                        .ok_or_else(|| failure("FP8 scale workspace missing"))?;
+                    fp8.launch_swiglu_quant_128(
+                        &self.stream,
+                        &self.work.gate,
+                        &self.work.up,
+                        fp8_q,
+                        fp8_scales,
+                        activated,
+                        &mut self.work.status,
+                    )?;
                 } else if fused_down {
                     let work = self
                         .work
@@ -3326,7 +3554,31 @@ impl CudaBackend {
                     std::mem::swap(&mut self.work.down, &mut self.work.up);
                     swapped_down = true;
                 }
-                if quantized_down {
+                if fp8_swiglu_quantized {
+                    let fp8 = self.fp8.as_ref().unwrap();
+                    let fp8_q = self
+                        .work
+                        .fp8_q
+                        .as_ref()
+                        .ok_or_else(|| failure("FP8 activation workspace missing"))?;
+                    let fp8_scales = self
+                        .work
+                        .fp8_scales
+                        .as_ref()
+                        .ok_or_else(|| failure("FP8 scale workspace missing"))?;
+                    let w_ptr = t.bytes.device_ptr(&self.stream).0;
+                    let y_ptr = self.work.down.device_ptr_mut(&self.stream).0;
+                    fp8.launch_prompt_multi(
+                        &self.stream,
+                        &[(w_ptr, y_ptr, t.rows)],
+                        fp8_q,
+                        fp8_scales,
+                        t.width,
+                        n,
+                        None,
+                        &mut self.work.status,
+                    )?;
+                } else if quantized_down {
                     if !fused_down && !q8_swiglu_quantized {
                         prepare_residual!(
                             self,

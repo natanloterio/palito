@@ -12,7 +12,9 @@ use crate::{
     Result,
     slots::{BatchOutput, PromptChunk, PromptRow, RowSample, SampledPromptChunk},
 };
-use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{
+    CudaFunction, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg,
+};
 use std::{collections::HashMap, sync::Arc};
 
 /// Projects `[n, t.width] -> [n, t.rows]` using the fastest valid dense prefill kernel
@@ -23,6 +25,10 @@ fn launch_generic_slot_proj(
     functions: &HashMap<&'static str, CudaFunction>,
     matmul: CudaMatmul,
     #[cfg(feature = "qtip-research")] qtip: Option<&mut super::qtip::QtipKernel>,
+    fp8: Option<&super::fp8::Fp8Kernels>,
+    fp8_q: Option<&mut CudaSlice<u8>>,
+    fp8_scales: Option<&mut CudaSlice<f32>>,
+    status: &mut CudaSlice<i32>,
     t: &DeviceTensor,
     input: &CudaSlice<f32>,
     output: &mut CudaSlice<f32>,
@@ -31,6 +37,27 @@ fn launch_generic_slot_proj(
     #[cfg(feature = "qtip-research")]
     if let Some(qtip) = qtip {
         return qtip.matmul(stream, t, input, output, n as usize, matmul.tensor_prefill());
+    }
+    if t.kind == crate::gguf::FP8_BLOCK128_KIND as i32 {
+        let fp8 = fp8.ok_or_else(|| failure("FP8 kernels missing"))?;
+        if n == 1 {
+            return fp8.launch_matvec(stream, &t.bytes, input, output, t.rows, t.width, status);
+        }
+        let fp8_q = fp8_q.ok_or_else(|| failure("FP8 activation workspace missing"))?;
+        let fp8_scales = fp8_scales.ok_or_else(|| failure("FP8 scale workspace missing"))?;
+        fp8.launch_quantize_128(stream, input, fp8_q, fp8_scales, n * t.width, status)?;
+        let w_ptr = t.bytes.device_ptr(stream).0;
+        let y_ptr = output.device_ptr_mut(stream).0;
+        return fp8.launch_prompt_multi(
+            stream,
+            &[(w_ptr, y_ptr, t.rows)],
+            fp8_q,
+            fp8_scales,
+            t.width,
+            n,
+            None,
+            status,
+        );
     }
     let (name, row_tile, token_tile) =
         if matmul.tensor_prefill()
@@ -570,6 +597,9 @@ impl CudaBackend {
     ///   optional `q_norm`/`k_norm`, optional `rope_factors`, contiguous & paged FP16 KV).
     fn run_slot_prefill_forward(&mut self, rows: &[PromptChunk], tokens: &[i32]) -> Result<()> {
         if self.legacy_qwen_slot_prefill_eligible() {
+            if self.fp8_slot_prefill_supported() {
+                return self.fp8_slot_prefill_forward(tokens);
+            }
             if self.q6k_slot_prefill_supported() {
                 return self.q6k_slot_prefill_forward(tokens);
             }
@@ -716,6 +746,10 @@ impl CudaBackend {
                         self.matmul,
                         #[cfg(feature = "qtip-research")]
                         self.qtip.as_mut(),
+                        self.fp8.as_ref(),
+                        self.work.fp8_q.as_mut(),
+                        self.work.fp8_scales.as_mut(),
+                        &mut self.work.status,
                         tensor,
                         &self.work.normalized,
                         output,
@@ -1016,6 +1050,10 @@ impl CudaBackend {
                     self.matmul,
                     #[cfg(feature = "qtip-research")]
                     self.qtip.as_mut(),
+                    self.fp8.as_ref(),
+                    self.work.fp8_q.as_mut(),
+                    self.work.fp8_scales.as_mut(),
+                    &mut self.work.status,
                     &self.weights.layers[index].output,
                     &self.work.attended,
                     &mut self.work.projected,
@@ -1087,6 +1125,10 @@ impl CudaBackend {
                     self.matmul,
                     #[cfg(feature = "qtip-research")]
                     self.qtip.as_mut(),
+                    self.fp8.as_ref(),
+                    self.work.fp8_q.as_mut(),
+                    self.work.fp8_scales.as_mut(),
+                    &mut self.work.status,
                     gate,
                     &self.work.normalized,
                     &mut self.work.gate,
@@ -1098,6 +1140,10 @@ impl CudaBackend {
                     self.matmul,
                     #[cfg(feature = "qtip-research")]
                     self.qtip.as_mut(),
+                    self.fp8.as_ref(),
+                    self.work.fp8_q.as_mut(),
+                    self.work.fp8_scales.as_mut(),
+                    &mut self.work.status,
                     &l.up,
                     &self.work.normalized,
                     &mut self.work.up,
@@ -1117,6 +1163,10 @@ impl CudaBackend {
                     self.matmul,
                     #[cfg(feature = "qtip-research")]
                     self.qtip.as_mut(),
+                    self.fp8.as_ref(),
+                    self.work.fp8_q.as_mut(),
+                    self.work.fp8_scales.as_mut(),
+                    &mut self.work.status,
                     &self.weights.layers[index].down,
                     &self.work.gate,
                     &mut self.work.down,
@@ -1219,7 +1269,10 @@ impl CudaBackend {
         let can_batch_q8_0 =
             (1..=super::slot_batch::MAX_ROWS).contains(&k) && self.q8_0_slot_head_supported();
 
-        if can_batch_q6k || can_batch_mma || can_batch_q8_0 {
+        let can_batch_fp8 =
+            (1..=super::slot_batch::MAX_ROWS).contains(&k) && self.fp8_slot_head_supported();
+
+        if can_batch_q6k || can_batch_mma || can_batch_q8_0 || can_batch_fp8 {
             self.ensure_slot_batch_outputs()?;
             // Gather the k final hidden states into work.x[0 .. k * width].
             // Since src_row >= dst_idx always (every chunk has >= 1 token), ascending
@@ -1244,7 +1297,8 @@ impl CudaBackend {
                 width_i32,
                 self.weights.spec.epsilon
             );
-            let fast_head = (can_batch_q8_0 && self.q8_0_slot_head(k)?)
+            let fast_head = (can_batch_fp8 && self.fp8_slot_head(k)?)
+                || (can_batch_q8_0 && self.q8_0_slot_head(k)?)
                 || (can_batch_q6k && self.q6k_slot_head(k)?);
             let t = self
                 .weights

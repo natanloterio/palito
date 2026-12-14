@@ -931,6 +931,21 @@ impl DeviceTensor {
                 length,
                 name,
             } => {
+                if kind == crate::gguf::NVFP4_KIND || kind == crate::gguf::FP8_BLOCK128_KIND {
+                    let mut raw = vec![0u8; length];
+                    let mut f = file
+                        .lock()
+                        .map_err(|_| failure("poisoned GGUF stream file lock"))?;
+                    f.seek(SeekFrom::Start(offset))?;
+                    f.read_exact(&mut raw)?;
+                    drop(f);
+                    return Self::upload_in_memory(
+                        Storage::Packed { kind, bytes: raw },
+                        width,
+                        rows,
+                        stream,
+                    );
+                }
                 let (_, block_bytes, _) = crate::gguf::layout(kind)?;
                 let blocks_per_chunk = ((8usize << 20) / block_bytes).max(1);
                 let chunk_cap = (blocks_per_chunk * block_bytes).min(length.max(1));
@@ -1011,7 +1026,7 @@ impl DeviceTensor {
                         qtip: None,
                     });
                 }
-                if kind == crate::gguf::NVFP4_KIND {
+                if kind == crate::gguf::NVFP4_KIND || kind == crate::gguf::FP8_BLOCK128_KIND {
                     use std::io::{Read, Seek, SeekFrom};
                     let mut raw = vec![0u8; length];
                     let mut reader = &*f;
@@ -1078,6 +1093,8 @@ impl DeviceTensor {
             Storage::Packed { kind, bytes } => {
                 let bytes = if kind == crate::gguf::NVFP4_KIND {
                     crate::nvfp4::superblocks_to_planes(&bytes, width, rows)?
+                } else if kind == crate::gguf::FP8_BLOCK128_KIND {
+                    crate::fp8::superblocks_to_planes(&bytes, width, rows)?
                 } else {
                     bytes
                 };
@@ -1143,6 +1160,12 @@ struct Workspace {
     quest_scores: Option<CudaSlice<f32>>,
     /// 40-byte-per-32-element Q8_1 activation buffer for Int8Fast dp4a Q8_0/Q2_0 decode.
     decode_q8: Option<CudaSlice<u8>>,
+    /// Native FP8 E4M3FN online 1x128 activation codes `[batch * max_in_width]` (allocated only when `has_fp8`).
+    fp8_q: Option<CudaSlice<u8>>,
+    /// Native FP8 E4M3FN online 1x128 activation scales `[batch * max_in_width / 128]` (allocated only when `has_fp8`).
+    fp8_scales: Option<CudaSlice<f32>>,
+    /// 4-way Split-K partials `[4 * MAX_ROWS * max_splitk_rows]` for multi-slot FP8 decode (allocated only when `has_fp8`).
+    fp8_splitk_partials: Option<CudaSlice<f32>>,
 }
 
 const QUEST_PAGE_TOKENS: u32 = 64;
@@ -1238,6 +1261,60 @@ fn decode_q8_bytes(spec: &Spec, matmul: CudaMatmul) -> Result<u64> {
     (max_elems.div_ceil(32) as u64)
         .checked_mul(40)
         .ok_or_else(|| invalid("decode Q8 workspace byte overflow"))
+}
+
+fn spec_has_fp8(spec: &Spec) -> bool {
+    spec.info.tensor_types.iter().any(|kind| kind == "FP8_B128")
+}
+
+/// Returns `(q_elems, scale_elems, splitk_partial_elems)` for native `FP8_B128` scratch buffers,
+/// or `(0, 0, 0)` when the model has no `FP8_B128` tensors (zero extra VRAM for non-FP8 models).
+fn fp8_workspace_dims(spec: &Spec) -> Result<(usize, usize, usize)> {
+    if !spec_has_fp8(spec) {
+        return Ok((0, 0, 0));
+    }
+    let attn_elems = spec
+        .heads
+        .checked_mul(spec.dim)
+        .ok_or_else(|| invalid("FP8 workspace attention overflow"))?;
+    let kv_elems = spec
+        .kv_heads
+        .checked_mul(spec.dim)
+        .ok_or_else(|| invalid("FP8 workspace KV overflow"))?;
+    let max_in_width = spec
+        .width
+        .max(attn_elems)
+        .max(spec.hidden)
+        .next_multiple_of(fp8::FP8_BLOCK_SIZE);
+    let batch = prefill_capacity(spec).max(slot_batch::MAX_ROWS);
+    let q_elems = batch
+        .checked_mul(max_in_width)
+        .ok_or_else(|| invalid("FP8 activation workspace overflow"))?;
+    let scale_elems = (q_elems / fp8::FP8_BLOCK_SIZE).max(1);
+    let qkv_rows = attn_elems
+        .checked_add(kv_elems.saturating_mul(2))
+        .ok_or_else(|| invalid("FP8 Split-K QKV rows overflow"))?;
+    let gate_up_rows = spec
+        .hidden
+        .checked_mul(2)
+        .ok_or_else(|| invalid("FP8 Split-K Gate+Up rows overflow"))?;
+    let max_splitk_rows = qkv_rows.max(spec.width).max(gate_up_rows).max(1);
+    let splitk_elems = fp8::FP8_SPLITK_SPLITS
+        .checked_mul(slot_batch::MAX_ROWS)
+        .and_then(|n| n.checked_mul(max_splitk_rows))
+        .ok_or_else(|| invalid("FP8 Split-K partials workspace overflow"))?;
+    Ok((q_elems, scale_elems, splitk_elems))
+}
+
+fn fp8_workspace_bytes(spec: &Spec) -> Result<u64> {
+    let (q_elems, scale_elems, splitk_elems) = fp8_workspace_dims(spec)?;
+    if q_elems == 0 {
+        return Ok(0);
+    }
+    (q_elems as u64)
+        .checked_add((scale_elems as u64).saturating_mul(4))
+        .and_then(|n| n.checked_add((splitk_elems as u64).saturating_mul(4)))
+        .ok_or_else(|| invalid("FP8 workspace byte overflow"))
 }
 
 /// Largest prefill batch the CUDA workspaces are sized for. Above 512 tokens only
@@ -1660,6 +1737,18 @@ impl Workspace {
                 0 => None,
                 bytes => Some(stream.alloc_zeros(bytes as usize).map_err(failure)?),
             },
+            fp8_q: match fp8_workspace_dims(spec)? {
+                (0, _, _) => None,
+                (q, _, _) => Some(stream.alloc_zeros(q).map_err(failure)?),
+            },
+            fp8_scales: match fp8_workspace_dims(spec)? {
+                (_, 0, _) => None,
+                (_, s, _) => Some(alloc(s)?),
+            },
+            fp8_splitk_partials: match fp8_workspace_dims(spec)? {
+                (_, _, 0) => None,
+                (_, _, p) => Some(alloc(p)?),
+            },
         })
     }
 }
@@ -1951,6 +2040,7 @@ mod decode;
 mod eagle3;
 pub mod eb_mtp;
 pub mod engram;
+pub(super) mod fp8;
 #[cfg(test)]
 mod grouped_bench;
 mod kv;
@@ -2030,6 +2120,8 @@ pub struct CudaBackend {
     qtip_chain: bool,
     /// Optional embedded EAGLE-3 speculative draft head (loaded from PLT1).
     eagle3: Option<eagle3::Eagle3State>,
+    /// Native Blackwell/Ada FP8 E4M3FN + BF16 LM-head kernels (compiled only when `has_fp8`).
+    fp8: Option<fp8::Fp8Kernels>,
     slot_batch: Option<slot_batch::SlotBatch>,
     /// Set only during `prefill_slots`: batched last prompt chunks of several slots.
     slot_prefill: Option<slot_prefill::SlotPrefill>,
@@ -2461,6 +2553,12 @@ impl CudaBackend {
                 "native NVFP4 CUDA requires a dense model and f32-tiled, int8-prefill or int8-fast matmul",
             ));
         }
+        let has_fp8 = spec_has_fp8(s);
+        if has_fp8 && s.experts != 0 {
+            return Err(invalid(
+                "native FP8_B128 CUDA currently supports dense models only",
+            ));
+        }
         if s.info.tensor_types.iter().any(|kind| kind == "Q5_K") && s.experts != 0 {
             return Err(invalid("Q5_K CUDA currently supports dense models only"));
         }
@@ -2764,6 +2862,15 @@ impl CudaBackend {
                 options.kernel_cache_dir.as_deref(),
             )?);
         }
+        let fp8_kernels = if has_fp8 {
+            Some(fp8::Fp8Kernels::compile(
+                &context,
+                (major, minor),
+                options.kernel_cache_dir.as_deref(),
+            )?)
+        } else {
+            None
+        };
         if options.matmul.f32_tiled() {
             for name in [
                 "matvec_q6k_multi8",
@@ -3582,6 +3689,7 @@ impl CudaBackend {
             qtip: None,
             qtip_chain: false,
             eagle3: None,
+            fp8: fp8_kernels,
             slot_batch: None,
             slot_prefill: None,
             #[cfg(feature = "qtip-research")]
@@ -3936,6 +4044,28 @@ impl CudaBackend {
                     &self.work.normalized,
                     &l.q.width
                 );
+            } else if l.q.width == l.k.width
+                && l.k.width == l.v.width
+                && l.q.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && l.k.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && l.v.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && let Some(fp8) = &self.fp8
+            {
+                fp8.launch_matvec_qkv(
+                    &self.stream,
+                    &l.q.bytes,
+                    &l.k.bytes,
+                    &l.v.bytes,
+                    &self.work.normalized,
+                    &mut self.work.q,
+                    &mut self.work.k,
+                    &mut self.work.v,
+                    l.q.rows,
+                    l.k.rows,
+                    l.v.rows,
+                    l.q.width,
+                    &mut self.work.status,
+                )?;
             } else if self.matmul.f32_tiled()
                 && l.q.width == l.k.width
                 && l.k.width == l.v.width
@@ -4133,6 +4263,20 @@ impl CudaBackend {
                 ] {
                     if tensor.is_qtip() {
                         qtip_matvec!(self, tensor, &self.work.normalized, output);
+                        continue;
+                    }
+                    if tensor.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                        && let Some(fp8) = &self.fp8
+                    {
+                        fp8.launch_matvec(
+                            &self.stream,
+                            &tensor.bytes,
+                            &self.work.normalized,
+                            output,
+                            tensor.rows,
+                            tensor.width,
+                            &mut self.work.status,
+                        )?;
                         continue;
                     }
                     if use_q8_decode && dense_dp4a_q8_kind_ok(tensor.kind, tensor.width) {
@@ -4990,6 +5134,18 @@ impl CudaBackend {
                 );
             } else if t.is_qtip() {
                 qtip_matvec!(self, t, &self.work.attended, &mut self.work.projected);
+            } else if t.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && let Some(fp8) = &self.fp8
+            {
+                fp8.launch_matvec(
+                    &self.stream,
+                    &t.bytes,
+                    &self.work.attended,
+                    &mut self.work.projected,
+                    t.rows,
+                    t.width,
+                    &mut self.work.status,
+                )?;
             } else if use_q8_decode && dense_dp4a_q8_kind_ok(t.kind, t.width) {
                 if !o_q8_ready {
                     let q8_buf = self.work.decode_q8.as_mut().unwrap();
@@ -5369,6 +5525,24 @@ impl CudaBackend {
                     &gate.rows,
                     &self.work.ids
                 );
+            } else if gemma.is_none()
+                && moe == 0
+                && gate.width == l.up.width
+                && gate.rows == l.up.rows
+                && gate.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && l.up.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && let Some(fp8) = &self.fp8
+            {
+                fp8.launch_matvec_gate_up_swiglu(
+                    &self.stream,
+                    &gate.bytes,
+                    &l.up.bytes,
+                    &self.work.normalized,
+                    &mut self.work.gate,
+                    gate.rows,
+                    gate.width,
+                    &mut self.work.status,
+                )?;
             } else if self.matmul.f32_tiled()
                 && gemma.is_none()
                 && moe == 0
@@ -5524,6 +5698,21 @@ impl CudaBackend {
                         qtip_matvec!(self, t, &self.work.normalized, out);
                         continue;
                     }
+                    if t.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                        && moe == 0
+                        && let Some(fp8) = &self.fp8
+                    {
+                        fp8.launch_matvec(
+                            &self.stream,
+                            &t.bytes,
+                            &self.work.normalized,
+                            out,
+                            t.rows,
+                            t.width,
+                            &mut self.work.status,
+                        )?;
+                        continue;
+                    }
                     if use_q8_decode && dense_dp4a_q8_kind_ok(t.kind, t.width) {
                         let q8_buf = self.work.decode_q8.as_ref().unwrap();
                         if t.kind == 140 && moe == 0 {
@@ -5647,6 +5836,19 @@ impl CudaBackend {
                 }
             } else if t.is_qtip() && moe == 0 {
                 qtip_matvec!(self, t, &self.work.gate, &mut self.work.down);
+            } else if t.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && moe == 0
+                && let Some(fp8) = &self.fp8
+            {
+                fp8.launch_matvec(
+                    &self.stream,
+                    &t.bytes,
+                    &self.work.gate,
+                    &mut self.work.down,
+                    t.rows,
+                    t.width,
+                    &mut self.work.status,
+                )?;
             } else if use_q8_decode && dense_dp4a_q8_kind_ok(t.kind, t.width) {
                 let act_elems = t.width * used;
                 let q8_buf = self.work.decode_q8.as_mut().unwrap();
@@ -6140,6 +6342,18 @@ impl CudaBackend {
                     &t.width,
                     &t.rows
                 );
+            } else if t.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && let Some(fp8) = &self.fp8
+            {
+                fp8.launch_matvec(
+                    &self.stream,
+                    &t.bytes,
+                    &self.work.normalized,
+                    &mut self.work.logits,
+                    t.rows,
+                    t.width,
+                    &mut self.work.status,
+                )?;
             } else {
                 launch!(
                     self,
@@ -6263,6 +6477,41 @@ fn device_reservation(
         .bytes()
         .checked_add(plt1_extra_bytes(path, s, kv_format, options.slots))
         .ok_or_else(|| invalid("weight byte overflow"))?;
+    // FP8_B128 tensors repack from 132-byte/128-elem GGUF superblocks into ~1.0003x planar device
+    // buffers (`codes_bytes + 16B align + scales`), slightly smaller than `weights.bytes()`.
+    let fp8_planar_savings: u64 = if spec_has_fp8(s) {
+        let tensor_savings = |t: &Tensor| -> u64 {
+            let (kind, raw_len) = match &t.storage {
+                Storage::Packed { kind, bytes } => (*kind, bytes.len()),
+                Storage::DeferredPacked { kind, length, .. } => (*kind, *length),
+                Storage::F32(_) => return 0,
+            };
+            if kind != crate::gguf::FP8_BLOCK128_KIND || t.dims.len() < 2 {
+                return 0;
+            }
+            let width = t.dims[0];
+            let rows = t.dims[1];
+            crate::fp8::fp8_planes_layout(width, rows)
+                .map(|(_, _, planar)| raw_len.saturating_sub(planar) as u64)
+                .unwrap_or(0)
+        };
+        weights
+            .layers
+            .iter()
+            .map(|l| {
+                tensor_savings(&l.q)
+                    + tensor_savings(&l.k)
+                    + tensor_savings(&l.v)
+                    + tensor_savings(&l.output)
+                    + l.gate.as_ref().map_or(0, tensor_savings)
+                    + tensor_savings(&l.up)
+                    + tensor_savings(&l.down)
+            })
+            .sum()
+    } else {
+        0
+    };
+    let weight_bytes = weight_bytes.saturating_sub(fp8_planar_savings);
     let kv_elements = (s.kv_heads as u64)
         .checked_mul(s.dim as u64)
         .and_then(|n| n.checked_mul(u64::from(s.info.context_tokens)))
@@ -6316,6 +6565,7 @@ fn device_reservation(
     let workspace_bytes = workspace_bytes
         .checked_add(residual_workspace_bytes(s, options.matmul)?)
         .and_then(|n| decode_q8_bytes(s, options.matmul).ok().and_then(|q| n.checked_add(q)))
+        .and_then(|n| fp8_workspace_bytes(s).ok().and_then(|f| n.checked_add(f)))
         .and_then(|n| {
             n.checked_add(attention_half_elements(s, options.matmul, kv_format) as u64 * 2)
         })
@@ -6726,7 +6976,67 @@ impl CudaBackend {
         let q6k_mma = n > 8
             && self.functions.contains_key("matvec_q6k_mma16")
             && std::env::var_os("PALITO_NO_Q6K_MMA").is_none();
-        if t.kind == crate::gguf::NVFP4_KIND as i32 {
+        if t.kind == 30
+            && t.width % 64 == 0
+            && let Some(fp8) = &self.fp8
+        {
+            fp8.launch_bf16_slot_lmhead(
+                &self.stream,
+                &t.bytes,
+                &self.work.normalized,
+                batch_logits,
+                t.rows,
+                t.width,
+                n_i32,
+                &mut self.work.status,
+            )?;
+        } else if t.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+            && let Some(fp8) = &self.fp8
+        {
+            if n == 1 {
+                fp8.launch_matvec(
+                    &self.stream,
+                    &t.bytes,
+                    &self.work.normalized,
+                    batch_logits,
+                    t.rows,
+                    t.width,
+                    &mut self.work.status,
+                )?;
+            } else {
+                let fp8_q = self
+                    .work
+                    .fp8_q
+                    .as_mut()
+                    .ok_or_else(|| failure("FP8 activation workspace missing"))?;
+                let fp8_scales = self
+                    .work
+                    .fp8_scales
+                    .as_mut()
+                    .ok_or_else(|| failure("FP8 scale workspace missing"))?;
+                fp8.launch_quantize_128(
+                    &self.stream,
+                    &self.work.normalized,
+                    fp8_q,
+                    fp8_scales,
+                    n_i32 * t.width,
+                    &mut self.work.status,
+                )?;
+                let w_ptr = cudarc::driver::DevicePtr::device_ptr(&t.bytes, &self.stream).0;
+                let y_ptr =
+                    cudarc::driver::DevicePtrMut::device_ptr_mut(batch_logits, &self.stream).0;
+                fp8.launch_prompt_multi(
+                    &self.stream,
+                    &[(w_ptr, y_ptr, t.rows)],
+                    fp8_q,
+                    fp8_scales,
+                    t.width,
+                    n_i32,
+                    None,
+                    &mut self.work.status,
+                )?;
+            }
+        } else if t.kind == crate::gguf::NVFP4_KIND as i32 {
             let (kname, grid, threads) =
                 nvfp4::nvfp4_matmul_launch(t.rows as u32, n as u32);
             launch!(

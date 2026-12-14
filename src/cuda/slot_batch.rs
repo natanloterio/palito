@@ -27,6 +27,8 @@ use cudarc::driver::{
 };
 use std::{collections::HashMap, sync::Arc};
 
+#[path = "slot_fp8.rs"]
+mod slot_fp8;
 #[path = "slot_q8_0.rs"]
 mod slot_q8_0;
 
@@ -2216,7 +2218,7 @@ impl CudaBackend {
         self.prompt_chunk_invariant()
             || self.is_all_q6k_slot_prefill()
             || (std::env::var_os("PALITO_NO_EXACT_PREFIX").is_none()
-                && self.q8_0_slot_prefill_supported())
+                && (self.q8_0_slot_prefill_supported() || self.fp8_slot_prefill_supported()))
     }
 
     fn is_all_q6k_slot_prefill(&self) -> bool {
@@ -2654,7 +2656,7 @@ impl CudaBackend {
         if self.qtip.is_some() {
             return false;
         }
-        if self.q8_0_slot_layers() {
+        if self.q8_0_slot_layers() || self.fp8_slot_decode_fused_supported() {
             return true;
         }
         self.compute_cap.0 >= 8
@@ -3548,6 +3550,9 @@ impl CudaBackend {
         #[cfg(feature = "qtip-research")]
         if batch.plt1_rt.is_some() && std::env::var_os("PALITO_NO_FUSED_SLOT_PLT1").is_none() {
             return self.slot_batch_forward_plt1_prepacked(n, batch);
+        }
+        if batch.paged.is_none() && self.fp8_slot_decode_fused_supported() {
+            return self.slot_batch_forward_fp8(n, batch);
         }
         if batch.paged.is_none()
             && let Some(q8_0) = &batch.q8_0
@@ -4608,7 +4613,8 @@ impl CudaBackend {
             self.weights.spec.epsilon
         );
 
-        let fast_head = self.q8_0_slot_head(n)? || self.q6k_slot_head(n)?;
+        let fast_head =
+            self.fp8_slot_head(n)? || self.q8_0_slot_head(n)? || self.q6k_slot_head(n)?;
         let t = self
             .weights
             .output

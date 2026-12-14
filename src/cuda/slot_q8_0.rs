@@ -22,34 +22,27 @@ use super::{MAX_ROWS, SlotBatch, SlotProj};
 use crate::Result;
 use cudarc::driver::{
     CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, LaunchConfig,
-    PushKernelArg, sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+    PushKernelArg,
 };
 use std::sync::Arc;
 
 const SOURCE: &str = include_str!("slot_q8_0.cu");
 /// GGML type id of Q8_0.
 const KIND_Q8_0: i32 = 8;
-/// `sizeof(Q8Prompt128Shared<128, 128>)`; asserted in `slot_q8_0.cu`.
-const PROMPT_128_SHARED: u32 = 73_728;
+/// `q8_0_prompt_multi128` uses 36 KB static SMEM (`Q8Prompt64Shared<128, 128>`), 0 dynamic SMEM.
+const PROMPT_128_SHARED: u32 = 0;
 /// Cross-CTA Split-K count for QKV / O / Down decode; matches `Q8S_SPLITK_SPLITS`.
 const SPLITK_SPLITS: usize = 4;
 /// Most prompt rows evaluated as 16-token decode tiles.
 const SMALL_PROMPT_ROWS: i32 = 64;
-/// Blocks that fill an RTX 5090 (170 SMs) before switching from 64x64 (2 CTAs/SM) to 128x128.
+/// Blocks that fill an RTX 5090 (170 SMs) before switching from 64x64 (3 CTAs/SM) to 128x128 (2 CTAs/SM).
 const FULL_WIDE_WAVE_BLOCKS: u32 = 170;
 
-/// Loads `q8_0_prompt_multi128`, whose dynamic shared memory exceeds the 48 KB default limit.
+/// Loads `q8_0_prompt_multi128` (36 KB static SMEM, 2 CTAs/SM).
 fn load_prompt_multi128(module: &Arc<CudaModule>) -> Result<CudaFunction> {
-    let kernel = module
+    module
         .load_function("q8_0_prompt_multi128")
-        .map_err(failure)?;
-    kernel
-        .set_attribute(
-            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-            PROMPT_128_SHARED as i32,
-        )
-        .map_err(failure)?;
-    Ok(kernel)
+        .map_err(failure)
 }
 
 /// Shapes covered by the 128-bit streaming decode & prompt kernels: whole 256-value

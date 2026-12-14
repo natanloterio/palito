@@ -788,22 +788,23 @@ Q8_0_SLOT_SPLITK4(q8_0_slot_splitk4_16, 2, 10)
 // 2. Full 64x64 & 128x128 Async 8-Byte cp.async Prompt GEMMs (Q8P_STEP = 128)
 // ============================================================================
 //
-// Q8P_STEP = 128 (4 Q8_0 blocks = 136 B = 17 aligned 8-byte cp.async.ca transfers/row):
-// - q8_0_prompt_multi64 (MR=64, BN=64): 38.9 KB static SMEM -> 2 CTAs/SM (16 warps/SM).
-// - q8_0_prompt_multi128 (MR=128, BN=128): 77.8 KB dynamic SMEM, NO duplicate total[] array
-//   (~116 regs vs master's 231 regs), 8-wide M-group L2 CTA swizzle, multi-matrix QKV/Gate+Up.
-#define Q8P_STEP 128
-#define Q8P_W_STRIDE 36
+// Q8P_STEP = 64 (2 Q8_0 blocks = 68 B; aligned down to 8 B -> 72 B = 9 x 8 B cp.async.ca/row):
+// - q8_0_prompt_multi64 (MR=64, BN=64): 18.0 KB static SMEM -> 4 CTAs/SM (32 warps/SM).
+// - q8_0_prompt_multi128 (MR=128, BN=128): 36.0 KB static SMEM -> 2 CTAs/SM (16 warps/SM),
+//   <= 128 regs/thread, 0 spills, XOR-swizzled ldmatrix.m8n8.x4 on X, LDS.64 on scales,
+//   8-wide M-group L2 CTA swizzle, multi-matrix QKV/Gate+Up.
+#define Q8P_STEP 64
+#define Q8P_W_STRIDE 18
 
 template<int MR, int BN>
-struct __align__(16) Q8Prompt128Shared {
+struct __align__(16) Q8Prompt64Shared {
     unsigned int w[2][MR][Q8P_W_STRIDE];
     unsigned int x[2][BN][Q8P_STEP / 4];
-    float xs[2][BN][Q8P_STEP / 32];
+    float xs[2][2][BN];
 };
 
-static_assert(sizeof(Q8Prompt128Shared<128, 128>) == 73728, "Q8Prompt128Shared<128,128>");
-static_assert(sizeof(Q8Prompt128Shared<64, 64>) == 36864, "Q8Prompt128Shared<64,64>");
+static_assert(sizeof(Q8Prompt64Shared<128, 128>) == 36864, "Q8Prompt64Shared<128,128>");
+static_assert(sizeof(Q8Prompt64Shared<64, 64>) == 18432, "Q8Prompt64Shared<64,64>");
 
 template<int MR, int BN>
 __device__ __forceinline__ void q8_0_prompt_multi_impl(
@@ -812,7 +813,7 @@ __device__ __forceinline__ void q8_0_prompt_multi_impl(
     int rows0, int rows1, int rows2,
     const signed char *values, const float *scales,
     int width, int tokens, int *status,
-    Q8Prompt128Shared<MR, BN> &sh) {
+    Q8Prompt64Shared<MR, BN> &sh) {
     static_assert((MR == 64 && BN == 64) || (MR == 128 && BN == 128), "supported prompt tile");
     constexpr int ROW_GROUPS = MR / 32, TOKEN_GROUPS = 8 / ROW_GROUPS;
     constexpr int NT = BN / TOKEN_GROUPS / 8;
@@ -848,24 +849,35 @@ __device__ __forceinline__ void q8_0_prompt_multi_impl(
     const u64 row_bytes = (u64)blocks * 34;
 
     auto issue = [&](int stage, int step) {
-        for (int i = tid; i < MR * 17; i += 256) {
-            const int row = i / 17, c = i - row * 17;
+        // Even step: offset = step * 68 (8B-aligned), 68 B live at words [0..16].
+        // Odd  step: offset = step * 68 - 4 (8B-aligned), 68 B live at words [1..17].
+        // Since width % 1024 == 0, steps = width / 64 is even, so both are strictly in-bounds.
+        const u64 w_step_off = ((u64)step * 68ull) & ~7ull;
+        #pragma unroll 1
+        for (int i = tid; i < MR * 9; i += 256) {
+            const int row = i / 9, c = i - row * 9;
             const bool valid = first_row + row < rows;
             const u8 *src = weights + (u64)(valid ? first_row + row : 0) * row_bytes
-                + (u64)step * (Q8P_STEP / 32 * 34) + c * 8;
+                + w_step_off + c * 8;
             q8p_copy8(&sh.w[stage][row][c * 2], src, valid);
         }
-        for (int i = tid; i < BN * 8; i += 256) {
-            const int token = i >> 3, c = i & 7;
+        #pragma unroll
+        for (int i = tid; i < BN * 4; i += 256) {
+            const int token = i >> 2, c = i & 3;
+            const int sw_c = c ^ ((token >> 1) & 3);
             const bool valid = first_token + token < tokens;
             const signed char *src = values + (u64)(valid ? first_token + token : 0) * width
                 + (u64)step * Q8P_STEP + c * 16;
-            q8p_copy16(&sh.x[stage][token][c * 4], src, valid);
+            q8p_copy16(&sh.x[stage][token][sw_c * 4], src, valid);
         }
         if (tid < BN) {
             const bool valid = first_token + tid < tokens;
-            q8p_copy16(sh.xs[stage][tid],
-                scales + (u64)(valid ? first_token + tid : 0) * blocks + step * (Q8P_STEP / 32), valid);
+            const float2 s01 = valid
+                ? __ldg(reinterpret_cast<const float2 *>(
+                    scales + (u64)(first_token + tid) * blocks + step * 2))
+                : make_float2(0.0f, 0.0f);
+            sh.xs[stage][0][tid] = s01.x;
+            sh.xs[stage][1][tid] = s01.y;
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
@@ -877,6 +889,9 @@ __device__ __forceinline__ void q8_0_prompt_multi_impl(
         for (int n = 0; n < NT; n++)
             #pragma unroll
             for (int i = 0; i < 4; i++) acc[m][n][i] = 0.0f;
+
+    const int ldm_tok_base = warp_token + (lane >> 4) * 8 + (lane & 7);
+    const int ldm_half = (lane >> 3) & 1;
 
     const int steps = width / Q8P_STEP;
     issue(0, 0);
@@ -890,42 +905,53 @@ __device__ __forceinline__ void q8_0_prompt_multi_impl(
         }
         __syncthreads();
 
+        const int w_off = step & 1;
+
         #pragma unroll 1
-        for (int b = 0; b < Q8P_STEP / 32; b++) {
+        for (int b = 0; b < 2; b++) {
             unsigned int a[2][4];
             float d[2][2];
             #pragma unroll
             for (int m = 0; m < 2; m++) {
                 #pragma unroll
                 for (int h = 0; h < 2; h++) {
-                    const unsigned int *q = sh.w[stage][warp_row + m * 16 + h * 8 + g]
-                        + (b >> 1) * Q8S_PAIR_WORDS;
-                    if (b & 1) {
+                    const unsigned int *q = sh.w[stage][warp_row + m * 16 + h * 8 + g] + w_off;
+                    if (b == 0) {
+                        const unsigned int qt = q[t];
+                        const unsigned int qt1 = q[t + 1];
+                        const unsigned int q4t = q[4 + t];
+                        const unsigned int q5t = q[5 + t];
+                        a[m][h] = __byte_perm(qt, qt1, 0x5432);
+                        a[m][h + 2] = __byte_perm(q4t, q5t, 0x5432);
+                        d[m][h] = q8s_half(__shfl_sync(0xffffffffu, qt, g * 4) & 0xffffu);
+                    } else {
                         a[m][h] = q[9 + t];
                         a[m][h + 2] = q[13 + t];
                         d[m][h] = q8s_half(q[8] >> 16);
-                    } else {
-                        a[m][h] = __byte_perm(q[t], q[t + 1], 0x5432);
-                        a[m][h + 2] = __byte_perm(q[4 + t], q[5 + t], 0x5432);
-                        d[m][h] = q8s_half(q[0] & 0xffffu);
                     }
                 }
             }
+            const int c_base = b * 2 + ldm_half;
             #pragma unroll
-            for (int n = 0; n < NT; n++) {
-                const int tb = warp_token + n * 8;
-                const unsigned int b0 = sh.x[stage][tb + g][b * 8 + t];
-                const unsigned int b1 = sh.x[stage][tb + g][b * 8 + 4 + t];
-                const float s0 = sh.xs[stage][tb + 2 * t][b];
-                const float s1 = sh.xs[stage][tb + 2 * t + 1][b];
+            for (int n2 = 0; n2 < NT / 2; n2++) {
+                const int ldm_tok = ldm_tok_base + n2 * 16;
+                unsigned int bx[4];
+                q8p_ldmatrix_x4(bx, &sh.x[stage][ldm_tok][(c_base ^ ((ldm_tok >> 1) & 3)) * 4]);
                 #pragma unroll
-                for (int m = 0; m < 2; m++) {
-                    int dot[4];
-                    q8s_mma(dot, a[m], b0, b1);
-                    acc[m][n][0] = fmaf(d[m][0], (float)dot[0] * s0, acc[m][n][0]);
-                    acc[m][n][1] = fmaf(d[m][0], (float)dot[1] * s1, acc[m][n][1]);
-                    acc[m][n][2] = fmaf(d[m][1], (float)dot[2] * s0, acc[m][n][2]);
-                    acc[m][n][3] = fmaf(d[m][1], (float)dot[3] * s1, acc[m][n][3]);
+                for (int k2 = 0; k2 < 2; k2++) {
+                    const int n = n2 * 2 + k2;
+                    const int tb = warp_token + n * 8;
+                    const float2 s01 = *reinterpret_cast<const float2 *>(&sh.xs[stage][b][tb + 2 * t]);
+                    const unsigned int b0 = bx[k2 * 2], b1 = bx[k2 * 2 + 1];
+                    #pragma unroll
+                    for (int m = 0; m < 2; m++) {
+                        int dot[4];
+                        q8s_mma(dot, a[m], b0, b1);
+                        acc[m][n][0] = fmaf(d[m][0], (float)dot[0] * s01.x, acc[m][n][0]);
+                        acc[m][n][1] = fmaf(d[m][0], (float)dot[1] * s01.y, acc[m][n][1]);
+                        acc[m][n][2] = fmaf(d[m][1], (float)dot[2] * s01.x, acc[m][n][2]);
+                        acc[m][n][3] = fmaf(d[m][1], (float)dot[3] * s01.y, acc[m][n][3]);
+                    }
                 }
             }
         }
@@ -947,29 +973,28 @@ __device__ __forceinline__ void q8_0_prompt_multi_impl(
             }
 }
 
-extern "C" __global__ void __launch_bounds__(256, 2)
+extern "C" __global__ void __launch_bounds__(256, 3)
 q8_0_prompt_multi64(
     const u8 *w0, const u8 *w1, const u8 *w2,
     float *y0, float *y1, float *y2,
     int rows0, int rows1, int rows2,
     const signed char *values, const float *scales,
     int width, int tokens, int *status) {
-    __shared__ Q8Prompt128Shared<64, 64> sh;
+    __shared__ Q8Prompt64Shared<64, 64> sh;
     q8_0_prompt_multi_impl<64, 64>(
         w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, values, scales, width, tokens, status, sh);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 1)
+extern "C" __global__ void __launch_bounds__(256, 2)
 q8_0_prompt_multi128(
     const u8 *w0, const u8 *w1, const u8 *w2,
     float *y0, float *y1, float *y2,
     int rows0, int rows1, int rows2,
     const signed char *values, const float *scales,
     int width, int tokens, int *status) {
-    extern __shared__ u8 smem[];
+    __shared__ Q8Prompt64Shared<128, 128> sh;
     q8_0_prompt_multi_impl<128, 128>(
-        w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, values, scales, width, tokens, status,
-        *reinterpret_cast<Q8Prompt128Shared<128, 128> *>(smem));
+        w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, values, scales, width, tokens, status, sh);
 }
 
 // ============================================================================

@@ -1913,3 +1913,210 @@ fn overlap_scheduler_falls_back_to_sync_when_any_row_needs_host_logits() {
     assert_eq!(tok0.borrow().len(), 4);
     assert_eq!(tok1.borrow().len(), 4);
 }
+
+#[test]
+fn overlap_scheduler_guards_high_concurrency_batches_above_16_rows() {
+    use crate::sampling::Sampling;
+
+    let log = Log::default();
+    let mut device = OverlapDevice::new(20, 32);
+    let mut scheduler = Scheduler::with_overlap(20, true);
+    let mut outputs = Vec::new();
+    for _ in 0..20 {
+        let (task, toks, _) = make_run_task_with_prompt(
+            "hi_c",
+            vec![2, 3, 4],
+            Sampling::GREEDY,
+            None,
+            4,
+            &log,
+        );
+        scheduler.admit(&device, task);
+        outputs.push(toks);
+    }
+
+    // Round 1: prompts for all 20 slots.
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    // Remaining rounds: 20 active decode slots (> MAX_OVERLAP_BATCH_ROWS = 16) MUST NOT
+    // call launch_decode_batch_overlap; they run synchronously via decode_batch.
+    while !scheduler.is_idle() {
+        assert_eq!(scheduler.round(&mut device), Round::Ran);
+    }
+    assert_eq!(
+        device.overlap_launches, 0,
+        "batches > 16 rows must bypass 16-row overlap ring and use tiled sync decode"
+    );
+    assert_eq!(device.inner.inner.device.batches.len(), 3);
+    assert!(device.inner.inner.device.batches.iter().all(|b| b.len() == 20));
+    for toks in outputs {
+        assert_eq!(toks.borrow().len(), 4);
+    }
+}
+
+#[test]
+fn bounded_prefill_interleaves_with_active_decode_and_matches_uncapped_tokens() {
+    use crate::sampling::Sampling;
+
+    let run_scenario = |budget: usize| -> (Vec<Vec<i32>>, Vec<usize>, Vec<usize>) {
+        let log = Log::default();
+        // batch_tokens = 8 -> each 24-token prompt splits into three 8-token chunks.
+        // prompt_capacity = 64 -> uncapped would evaluate all 4 arriving prompts (32 tokens) at once.
+        let mut device = SampledDevice::with_prompt_chunks(6, 16, 64);
+        let mut scheduler = Scheduler::with_overlap(6, false)
+            .with_prefill_interleave_budget(budget);
+
+        // Admit 2 decode slots with short 3-token prompts and 8-token output budgets.
+        let (d0, tok_d0, _) = make_run_task_with_prompt(
+            "dec0",
+            vec![2, 3, 4],
+            Sampling::GREEDY,
+            None,
+            8,
+            &log,
+        );
+        let (d1, tok_d1, _) = make_run_task_with_prompt(
+            "dec1",
+            vec![5, 6, 7],
+            Sampling::GREEDY,
+            None,
+            8,
+            &log,
+        );
+        scheduler.admit(&device, d0);
+        scheduler.admit(&device, d1);
+
+        // Round 1: finish short prompts so slots 0 and 1 are actively decoding.
+        assert_eq!(scheduler.round(&mut device), Round::Ran);
+        assert_eq!(tok_d0.borrow().len(), 1);
+        assert_eq!(tok_d1.borrow().len(), 1);
+
+        // Now admit 4 long arriving prompts (24 tokens each = 3 chunks of 8 tokens each).
+        let mut prompt_toks = Vec::new();
+        for i in 0..4 {
+            let (p, toks, _) = make_run_task_with_prompt(
+                "arriving",
+                vec![10 + i as i32; 24],
+                Sampling::GREEDY,
+                None,
+                4,
+                &log,
+            );
+            scheduler.admit(&device, p);
+            prompt_toks.push(toks);
+        }
+
+        let mut prefill_tokens_per_round = Vec::new();
+        let mut decode_batches_per_round = Vec::new();
+        while !scheduler.is_idle() {
+            let pre_p = device.greedy_prompt_chunks.len();
+            let pre_d = device.inner.device.batches.len();
+            assert_eq!(scheduler.round(&mut device), Round::Ran);
+            let round_prefill_tokens: usize = device.greedy_prompt_chunks[pre_p..]
+                .iter()
+                .flat_map(|g| g.iter())
+                .map(|&(_, _, len, _)| len)
+                .sum();
+            let round_decode_batches = device.inner.device.batches.len() - pre_d;
+            prefill_tokens_per_round.push(round_prefill_tokens);
+            decode_batches_per_round.push(round_decode_batches);
+        }
+
+        let mut all_tokens = vec![tok_d0.borrow().clone(), tok_d1.borrow().clone()];
+        for t in prompt_toks {
+            all_tokens.push(t.borrow().clone());
+        }
+        (all_tokens, prefill_tokens_per_round, decode_batches_per_round)
+    };
+
+    // Budget = 16 tokens: while decode slots are active, at most 16 prefill tokens (2 chunks of 8)
+    // run per round, and decode slots get a step on EVERY round!
+    let (capped_tokens, capped_prefill, capped_decode) = run_scenario(16);
+    let (uncapped_tokens, uncapped_prefill, _) = run_scenario(0);
+
+    // Bit-for-bit identical output tokens across all 6 requests.
+    assert_eq!(
+        capped_tokens, uncapped_tokens,
+        "bounded prefill-decode interleaving must produce bit-for-bit identical tokens"
+    );
+    // Every round with active decode evaluated <= 16 prefill tokens.
+    assert!(
+        capped_prefill.iter().all(|&toks| toks <= 16),
+        "capped prefill exceeded budget 16: {capped_prefill:?}"
+    );
+    // Uncapped ran 32 prefill tokens in a single round.
+    assert!(
+        uncapped_prefill.iter().any(|&toks| toks == 32),
+        "uncapped prefill should pack all 32 tokens in one round: {uncapped_prefill:?}"
+    );
+    // While prompts were prefilling, decode interleaved on every single round.
+    for (r, (&p_toks, &d_cnt)) in capped_prefill.iter().zip(&capped_decode).enumerate() {
+        if p_toks > 0 {
+            assert_eq!(
+                d_cnt, 1,
+                "round {r} prefilled {p_toks} tokens without interleaving active decode"
+            );
+        }
+    }
+}
+
+#[test]
+fn prefill_runs_uncapped_when_no_decode_slots_are_active() {
+    use crate::sampling::Sampling;
+
+    let log = Log::default();
+    let mut device = SampledDevice::with_prompt_chunks(4, 16, 64);
+    // Small interleave budget (8), but NO decode slots are active -> must run uncapped!
+    let mut scheduler = Scheduler::with_overlap(4, false).with_prefill_interleave_budget(8);
+    for i in 0..4 {
+        let (p, _, _) = make_run_task_with_prompt(
+            "cold_burst",
+            vec![2 + i as i32; 8],
+            Sampling::GREEDY,
+            None,
+            2,
+            &log,
+        );
+        scheduler.admit(&device, p);
+    }
+
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+    assert_eq!(
+        device.greedy_prompt_chunks.len(),
+        1,
+        "cold burst with no active decode must batch all 4 prompts (32 tokens) in one pass"
+    );
+    let total_tokens: usize = device.greedy_prompt_chunks[0]
+        .iter()
+        .map(|&(_, _, len, _)| len)
+        .sum();
+    assert_eq!(total_tokens, 32);
+}
+
+#[test]
+fn bounded_prefill_guarantees_forward_progress_when_single_chunk_exceeds_budget() {
+    use crate::sampling::Sampling;
+
+    let log = Log::default();
+    // batch_tokens = 8 -> prompt chunk is 8 tokens, which exceeds budget = 4.
+    let mut device = SampledDevice::with_prompt_chunks(3, 16, 64);
+    let mut scheduler = Scheduler::with_overlap(3, false).with_prefill_interleave_budget(4);
+
+    let (d0, _, _) = make_run_task_with_prompt("d0", vec![2, 3], Sampling::GREEDY, None, 6, &log);
+    let (d1, _, _) = make_run_task_with_prompt("d1", vec![4, 5], Sampling::GREEDY, None, 6, &log);
+    scheduler.admit(&device, d0);
+    scheduler.admit(&device, d1);
+    assert_eq!(scheduler.round(&mut device), Round::Ran);
+
+    // Admit an 8-token prompt (chunk size 8 > budget 4) while d0 & d1 are decoding.
+    let (p, tok_p, _) =
+        make_run_task_with_prompt("big_chunk", vec![9; 8], Sampling::GREEDY, None, 3, &log);
+    scheduler.admit(&device, p);
+
+    let mut rounds = 0;
+    while !scheduler.is_idle() {
+        assert_eq!(scheduler.round(&mut device), Round::Ran);
+        rounds += 1;
+        assert!(rounds < 32, "scheduler deadlocked on chunk > interleave budget");
+    }
+    assert_eq!(tok_p.borrow().len(), 3);
+}

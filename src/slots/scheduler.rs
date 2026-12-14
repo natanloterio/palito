@@ -191,16 +191,35 @@ struct PendingOverlap {
     step: OverlapStep,
 }
 
+/// Maximum decode batch size supported by the 2-slot overlap ring buffer (`slot_batch::MAX_ROWS`).
+/// Larger tiled decode batches (`17..=64` rows) run synchronously via tiled `decode_batch*`.
+const MAX_OVERLAP_BATCH_ROWS: usize = 16;
+
+/// Default maximum prefill tokens evaluated per scheduler round while at least one
+/// slot is actively decoding (`PALITO_PREFILL_INTERLEAVE_BUDGET`; `0` disables capping).
+pub const DEFAULT_PREFILL_INTERLEAVE_BUDGET: usize = 1024;
+
 pub struct Scheduler<T: SlotTask> {
     tasks: Vec<Option<T>>,
     last_used: Vec<u64>,
     clock: u64,
     overlap: Option<PendingOverlap>,
     overlap_allowed: bool,
+    prefill_interleave_budget: usize,
 }
 
 fn overlap_env_enabled() -> bool {
     !std::env::var("PALITO_NO_OVERLAP_SCHED").is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+fn prefill_interleave_budget_env() -> usize {
+    match std::env::var("PALITO_PREFILL_INTERLEAVE_BUDGET") {
+        Ok(val) => val
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(DEFAULT_PREFILL_INTERLEAVE_BUDGET),
+        Err(_) => DEFAULT_PREFILL_INTERLEAVE_BUDGET,
+    }
 }
 
 impl<T: SlotTask> Scheduler<T> {
@@ -215,7 +234,15 @@ impl<T: SlotTask> Scheduler<T> {
             clock: 0,
             overlap: None,
             overlap_allowed,
+            prefill_interleave_budget: prefill_interleave_budget_env(),
         }
+    }
+
+    /// Sets the maximum prefill tokens evaluated per round while decode slots are active
+    /// (`0` disables capping).
+    pub fn with_prefill_interleave_budget(mut self, budget: usize) -> Self {
+        self.prefill_interleave_budget = budget;
+        self
     }
 
     pub fn has_free_slot(&self) -> bool {
@@ -269,7 +296,9 @@ impl<T: SlotTask> Scheduler<T> {
         let Some(batched) = self.batch_turn(backend, &overlap_done) else {
             return Round::DeviceLost;
         };
-        let Some(prompted) = self.prompt_batch_turn(backend, &overlap_done) else {
+        let has_active_decode = self.has_active_decode(&overlap_done, &batched);
+        let Some(prompted) = self.prompt_batch_turn(backend, &overlap_done, has_active_decode)
+        else {
             return Round::DeviceLost;
         };
         for slot in 0..self.tasks.len() {
@@ -288,6 +317,15 @@ impl<T: SlotTask> Scheduler<T> {
     fn all_active_in_slots(&self, slots: &[usize]) -> bool {
         let active = self.tasks.iter().filter(|t| t.is_some()).count();
         active == slots.len() && slots.iter().all(|&s| self.tasks[s].is_some())
+    }
+
+    fn has_active_decode(&self, overlap_done: &[bool], batched: &[bool]) -> bool {
+        if overlap_done.iter().any(|&d| d) || batched.iter().any(|&d| d) {
+            return true;
+        }
+        self.tasks.iter().flatten().any(|t| {
+            !t.abandoned() && (t.can_batch_sampled() || t.batch_token().is_some())
+        })
     }
 
     fn deliver_overlap_token(
@@ -347,6 +385,7 @@ impl<T: SlotTask> Scheduler<T> {
         let pending_slots: Vec<usize> = pending.rows.iter().map(|&(s, _)| s).collect();
         let can_continue = self.overlap_allowed
             && backend.supports_overlap_decode()
+            && pending.rows.len() <= MAX_OVERLAP_BATCH_ROWS
             && self.all_active_in_slots(&pending_slots)
             && pending.rows.iter().all(|&(slot, pos)| {
                 (pos as usize) + 2 <= context
@@ -615,6 +654,7 @@ impl<T: SlotTask> Scheduler<T> {
         for chunk in ready.chunks(capacity).filter(|chunk| chunk.len() >= 2) {
             let can_start_overlap = can_overlap_backend
                 && self.overlap.is_none()
+                && chunk.len() <= MAX_OVERLAP_BATCH_ROWS
                 && self.all_active_in_slots(chunk)
                 && chunk.iter().all(|&slot| {
                     self.tasks[slot].as_ref().is_some_and(|task| {
@@ -905,11 +945,14 @@ impl<T: SlotTask> Scheduler<T> {
         &mut self,
         backend: &mut dyn SlotBackend,
         already_done: &[bool],
+        has_active_decode: bool,
     ) -> Option<Vec<bool>> {
         let mut done = vec![false; self.tasks.len()];
         let capacity = backend.prompt_batch_capacity();
         let allow_intermediate = backend.supports_prompt_chunks();
         let supports_sampled = backend.supports_sampled_batch();
+        let interleave_cap = (has_active_decode && self.prefill_interleave_budget > 0)
+            .then_some(self.prefill_interleave_budget);
         let eligible = |task: &T| {
             !task.abandoned()
                 && if supports_sampled {
@@ -950,26 +993,53 @@ impl<T: SlotTask> Scheduler<T> {
         if opened.is_empty() || (!allow_intermediate && opened.len() < 2) {
             return Some(done);
         }
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        let mut current: Vec<usize> = Vec::new();
-        let mut total = 0usize;
-        for (slot, rest) in opened {
-            if !current.is_empty() && total + rest > capacity {
-                groups.push(std::mem::take(&mut current));
-                total = 0;
+        let groups: Vec<Vec<usize>> = if let Some(budget) = interleave_cap {
+            // Bounded chunked prefill-decode interleaving: cap prefill tokens per round
+            // while decode slots are active, always allowing at least 1 chunk for forward
+            // progress so a single chunk > budget never deadlocks.
+            let limit = capacity.min(budget);
+            let mut group = Vec::new();
+            let mut total = 0usize;
+            for (slot, rest) in opened {
+                if !group.is_empty() && total + rest > limit {
+                    break;
+                }
+                group.push(slot);
+                total += rest;
+                if total >= limit {
+                    break;
+                }
             }
-            current.push(slot);
-            total += rest;
-        }
-        if !current.is_empty() {
-            groups.push(current);
-        }
+            if group.is_empty() { Vec::new() } else { vec![group] }
+        } else {
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            let mut current: Vec<usize> = Vec::new();
+            let mut total = 0usize;
+            for (slot, rest) in opened {
+                if !current.is_empty() && total + rest > capacity {
+                    groups.push(std::mem::take(&mut current));
+                    total = 0;
+                }
+                current.push(slot);
+                total += rest;
+            }
+            if !current.is_empty() {
+                groups.push(current);
+            }
+            groups
+        };
         let vocab_tokens = backend.info().vocab_tokens as usize;
         let total_groups = groups.len();
+        let mut ran_any_group = false;
+        let mut skipped_singleton: Option<usize> = None;
         for (g_idx, group) in groups.into_iter().enumerate() {
             if !allow_intermediate && group.len() < 2 {
+                if interleave_cap.is_some() && group.len() == 1 {
+                    skipped_singleton = Some(group[0]);
+                }
                 continue;
             }
+            ran_any_group = true;
             let all_greedy = group.iter().all(|&slot| {
                 self.tasks[slot]
                     .as_ref()
@@ -1138,7 +1208,7 @@ impl<T: SlotTask> Scheduler<T> {
             // When multiple multi-slot prompt groups remain, yield after one capacity-sized
             // group (unless only a 1-slot tail group is left) so already-prefilled slots can
             // take a ~4 ms batched decode step and stream their first SSE tokens immediately.
-            if allow_intermediate && g_idx == 0 && total_groups > 1 {
+            if interleave_cap.is_none() && allow_intermediate && g_idx == 0 && total_groups > 1 {
                 let remaining_waiting = (0..self.tasks.len())
                     .filter(|&s| {
                         !done[s] && self.tasks[s].as_ref().is_some_and(eligible)
@@ -1151,6 +1221,18 @@ impl<T: SlotTask> Scheduler<T> {
                         }
                     }
                     break;
+                }
+            }
+        }
+        if interleave_cap.is_some() && (ran_any_group || skipped_singleton.is_some()) {
+            // Defer remaining waiting prompt slots to the next round so active decode slots
+            // interleave without stalling behind an uncapped burst of prefill chunks.
+            for s in 0..self.tasks.len() {
+                if Some(s) == skipped_singleton {
+                    continue;
+                }
+                if !done[s] && self.tasks[s].as_ref().is_some_and(eligible) {
+                    done[s] = true;
                 }
             }
         }

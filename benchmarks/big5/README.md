@@ -62,7 +62,7 @@ Raw samples: [`raw/suite2_pareto.json`](./raw/suite2_pareto.json) and [`raw/suit
 ### 8-Bit Class — Multi-Client Concurrency (`c = 1..16`, `128` output tokens, median of 3 repeats)
 
 <p align="center">
-  <img src="./charts/suite5-8bit-concurrency.svg" alt="Suite 5 8-Bit Class Multi-Client Concurrency Scaling (Palito Q8_0 vs llama.cpp Q8_0 vs SGLang FP8 vs vLLM FP8)" width="740">
+  <img src="./charts/suite5-8bit-concurrency.svg" alt="Suite 5 8-Bit Class Multi-Client Concurrency Scaling (Palito 0.26.0 Native FP8 & Q8_0 vs SGLang FP8 vs vLLM FP8 vs llama.cpp Q8_0)" width="740">
 </p>
 
 All four engines were configured to serve **16 concurrent requests simultaneously** (`Palito`: `--context 65536 --parallel 16` = `4,096/req`; `llama.cpp`: `-c 65536 -np 16` = `4,096/req`; `SGLang`: `--context-length 8192 --mem-fraction-static 0.72`, `89,856`-token KV pool; `vLLM`: `--max-model-len 8192 --gpu-memory-utilization 0.72`, `85,760`-token KV pool).

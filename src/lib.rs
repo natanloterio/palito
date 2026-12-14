@@ -16,6 +16,7 @@ pub mod vulkan;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;
 mod gguf;
+pub mod offload;
 mod kernels;
 #[cfg(feature = "ktransformers")]
 pub mod ktransformers;

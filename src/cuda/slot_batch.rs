@@ -771,6 +771,7 @@ typedef unsigned long long u64;
 
 #define SAMPLE_MAX_CANDS 1024
 #define SAMPLE_DELTA_CUTOFF 16.0f
+#define SAMPLE_DELTA_WIDE 128.0f
 
 __device__ __forceinline__ unsigned int sample_float_to_ordered(float x) {
     if (x == 0.0f) x = 0.0f;
@@ -819,6 +820,80 @@ __device__ __forceinline__ void sample_track_top3(
     } else if (x > m3) {
         m3 = x;
     }
+}
+
+__device__ __forceinline__ void sample_bitonic_sort(
+    float *s_cand_val,
+    int *s_cand_idx,
+    int cand_n,
+    int tid) {
+    int sort_n = 2;
+    while (sort_n < cand_n) sort_n <<= 1;
+    for (int i = cand_n + tid; i < sort_n; i += 256) {
+        s_cand_val[i] = -__int_as_float(0x7f800000);
+        s_cand_idx[i] = 0x7fffffff;
+    }
+    __syncthreads();
+
+    // Parallel bitonic sort descending by val, ascending by idx on ties.
+    for (int size = 2; size <= sort_n; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int pair = tid; pair < (sort_n >> 1); pair += 256) {
+                const int pos = (pair / stride) * (stride << 1) + (pair % stride);
+                const int other = pos + stride;
+                const bool desc = ((pos & size) == 0);
+                const float va = s_cand_val[pos];
+                const int ia = s_cand_idx[pos];
+                const float vb = s_cand_val[other];
+                const int ib = s_cand_idx[other];
+                const bool a_before_b = (va > vb) || (va == vb && ia < ib);
+                const bool swap_em = desc ? !a_before_b : a_before_b;
+                if (swap_em) {
+                    s_cand_val[pos] = vb;
+                    s_cand_idx[pos] = ib;
+                    s_cand_val[other] = va;
+                    s_cand_idx[other] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__device__ __forceinline__ int sample_draw_sorted_prefix(
+    float *s_cand_val,
+    int *s_cand_idx,
+    int keep,
+    float max_logit,
+    int best_idx,
+    float min_p,
+    float inv_temp,
+    float uniform) {
+    // Apply min_p on untempered weight, then temperature for final draw.
+    double kept_sum = 0.0;
+    int out_k = 0;
+    for (int i = 0; i < keep; ++i) {
+        const float d = s_cand_val[i] - max_logit;
+        if (min_p > 0.0f && expf(d) < min_p) continue;
+        const float tw = expf(d * inv_temp);
+        s_cand_val[out_k] = tw;
+        s_cand_idx[out_k] = s_cand_idx[i];
+        kept_sum += (double)tw;
+        out_k += 1;
+    }
+    if (out_k == 0) {
+        return best_idx;
+    }
+    double target = (double)uniform * kept_sum;
+    int chosen = s_cand_idx[out_k - 1];
+    for (int i = 0; i < out_k; ++i) {
+        target -= (double)s_cand_val[i];
+        if (target < 0.0) {
+            chosen = s_cand_idx[i];
+            break;
+        }
+    }
+    return chosen;
 }
 
 // Exact ordered-u32 bisection fallback for flat distributions or top_k > 1024.
@@ -1468,31 +1543,9 @@ slot_batch_mask_sample(
                         }
                     }
                 }
-                double kept_sum = 0.0;
-                int out_k = 0;
-                for (int i = 0; i < keep; ++i) {
-                    const float d = s_cand_val[i] - max_logit;
-                    if (min_p > 0.0f && expf(d) < min_p) continue;
-                    const float tw = expf(d * inv_temp);
-                    s_cand_val[out_k] = tw;
-                    s_cand_idx[out_k] = s_cand_idx[i];
-                    kept_sum += (double)tw;
-                    out_k += 1;
-                }
-                if (out_k == 0) {
-                    out_tokens[r] = best_idx;
-                } else {
-                    double target = (double)uniform * kept_sum;
-                    int chosen = s_cand_idx[out_k - 1];
-                    for (int i = 0; i < out_k; ++i) {
-                        target -= (double)s_cand_val[i];
-                        if (target < 0.0) {
-                            chosen = s_cand_idx[i];
-                            break;
-                        }
-                    }
-                    out_tokens[r] = chosen;
-                }
+                out_tokens[r] = sample_draw_sorted_prefix(
+                    s_cand_val, s_cand_idx, keep,
+                    max_logit, best_idx, min_p, inv_temp, uniform);
             }
             return;
         }
@@ -1592,17 +1645,87 @@ slot_batch_mask_sample(
     bool enough_p = (top_p >= 1.0f) || (eff_top_k > 0) || (coll_mass >= total_mass * (double)top_p);
     bool collected_ok = (cand_n <= SAMPLE_MAX_CANDS) && enough_k && enough_p;
 
-    // If optimistic collect overflowed 1024, build histogram over delta < 16 to see if a tighter prefix fits in <= 1024.
-    if (!collected_ok && cand_n > SAMPLE_MAX_CANDS) {
+    // Sharp-distribution exact early-exit when Pass 2 collected 1 <= cand_n < eff_top_k tokens
+    // (all tokens with x > cutoff_thresh = max_logit - SAMPLE_DELTA_CUTOFF):
+    // 1) If top_p >= 1.0 and min_p > expf(cutoff_thresh - max_logit), every uncollected token is
+    //    guaranteed to be discarded by min_p, so s_cand[0..cand_n] already holds all survivors.
+    // 2) If top_p < 1.0, sandwich the true top-k mass W_k in [w_lo, w_hi] where w_lo = sum(s_cand)
+    //    and w_hi = w_lo + (eff_top_k - cand_n) * expf(cutoff_thresh - max_logit). If both limits
+    //    select the exact same nucleus index j_lo == j_hi < cand_n, then the exact top-k -> top-p
+    //    cutoff is mathematically guaranteed to be keep = j_lo + 1 (ZERO extra vocab passes!).
+    if (!collected_ok && cand_n > 0 && cand_n <= SAMPLE_MAX_CANDS && eff_top_k > 0 && cand_n < eff_top_k) {
+        const float max_tail_w_f = expf(cutoff_thresh - max_logit);
+        if (top_p >= 1.0f && min_p > 0.0f && max_tail_w_f < min_p) {
+            collected_ok = true;
+        } else if (top_p < 1.0f) {
+            sample_bitonic_sort(s_cand_val, s_cand_idx, cand_n, tid);
+            if (tid == 0) {
+                s_found = 0;
+                double w_lo = 0.0;
+                for (int i = 0; i < cand_n; ++i) {
+                    w_lo += (double)expf(s_cand_val[i] - max_logit);
+                }
+                const double max_tail_w = (double)max_tail_w_f * (1.0 + 1e-6);
+                const double w_hi = w_lo + (double)(eff_top_k - cand_n) * max_tail_w;
+                const double limit_lo = w_lo * (double)top_p;
+                const double limit_hi = w_hi * (double)top_p;
+                int j_lo = -1;
+                int j_hi = -1;
+                double acc = 0.0;
+                for (int i = 0; i < cand_n; ++i) {
+                    acc += (double)expf(s_cand_val[i] - max_logit);
+                    if (j_lo < 0 && acc >= limit_lo) j_lo = i;
+                    if (j_hi < 0 && acc >= limit_hi) {
+                        j_hi = i;
+                        break;
+                    }
+                }
+                if (j_lo >= 0 && j_lo == j_hi) {
+                    out_tokens[r] = sample_draw_sorted_prefix(
+                        s_cand_val, s_cand_idx, j_lo + 1,
+                        max_logit, best_idx, min_p, inv_temp, uniform);
+                    s_found = 1;
+                }
+            }
+            __syncthreads();
+            if (s_found > 0) return;
+        }
+    }
+
+    // If still not collected:
+    // - If total_unmasked <= SAMPLE_MAX_CANDS (e.g. grammar-constrained mask), collect all unmasked tokens in 1 pass.
+    // - Else if overflowed (> 1024) -> tighten within delta < 16 via 255-bin histogram.
+    // - Else if eff_top_k <= SAMPLE_MAX_CANDS -> widen to delta < 128 via 255-bin histogram.
+    if (!collected_ok && total_unmasked <= SAMPLE_MAX_CANDS) {
+        if (tid == 0) s_cand_count = 0;
+        __syncthreads();
+        for (int v = tid; v < vocab; v += 256) {
+            if (sample_is_allowed(row_mask, v)) {
+                const int pos = atomicAdd(&s_cand_count, 1);
+                if (pos < SAMPLE_MAX_CANDS) {
+                    s_cand_val[pos] = __ldg(row_logits + v);
+                    s_cand_idx[pos] = v;
+                }
+            }
+        }
+        __syncthreads();
+        cand_n = s_cand_count;
+        collected_ok = (cand_n > 0 && cand_n <= SAMPLE_MAX_CANDS);
+    } else if (!collected_ok && (cand_n > SAMPLE_MAX_CANDS || eff_top_k <= SAMPLE_MAX_CANDS)) {
+        const float hist_cutoff = (cand_n > SAMPLE_MAX_CANDS) ? SAMPLE_DELTA_CUTOFF : SAMPLE_DELTA_WIDE;
         s_hist_count[tid] = 0;
         s_hist_mass[tid] = 0.0f;
+        if (tid == 0) {
+            s_cutoff_bin = -1;
+            s_bin_total_count = 0;
+        }
         __syncthreads();
         for (int v = tid; v < vocab; v += 256) {
             if (sample_is_allowed(row_mask, v)) {
                 const float x = __ldg(row_logits + v);
                 const float delta = max_logit - x;
-                if (delta < SAMPLE_DELTA_CUTOFF) {
-                    int bin = (delta <= 0.0f) ? 0 : (1 + (int)(delta * (254.0f / SAMPLE_DELTA_CUTOFF)));
+                if (delta < hist_cutoff) {
+                    int bin = (delta <= 0.0f) ? 0 : (1 + (int)(delta * (254.0f / hist_cutoff)));
                     if (bin > 254) bin = 254;
                     atomicAdd(&s_hist_count[bin], 1);
                     if (need_total_mass) {
@@ -1636,8 +1759,8 @@ slot_batch_mask_sample(
                 if (sample_is_allowed(row_mask, v)) {
                     const float x = __ldg(row_logits + v);
                     const float delta = max_logit - x;
-                    if (delta < SAMPLE_DELTA_CUTOFF) {
-                        int bin = (delta <= 0.0f) ? 0 : (1 + (int)(delta * (254.0f / SAMPLE_DELTA_CUTOFF)));
+                    if (delta < hist_cutoff) {
+                        int bin = (delta <= 0.0f) ? 0 : (1 + (int)(delta * (254.0f / hist_cutoff)));
                         if (bin > 254) bin = 254;
                         if (bin <= cb) {
                             const int pos = atomicAdd(&s_cand_count, 1);
@@ -1651,42 +1774,13 @@ slot_batch_mask_sample(
             }
             __syncthreads();
             cand_n = s_cand_count;
-            collected_ok = (cand_n <= SAMPLE_MAX_CANDS);
+            collected_ok = (cand_n > 0 && cand_n <= SAMPLE_MAX_CANDS)
+                && (eff_top_k == 0 || cand_n >= eff_top_k);
         }
     }
 
     if (collected_ok && cand_n > 0) {
-        int sort_n = 2;
-        while (sort_n < cand_n) sort_n <<= 1;
-        for (int i = cand_n + tid; i < sort_n; i += 256) {
-            s_cand_val[i] = -__int_as_float(0x7f800000);
-            s_cand_idx[i] = 0x7fffffff;
-        }
-        __syncthreads();
-
-        // Parallel bitonic sort descending by val, ascending by idx on ties.
-        for (int size = 2; size <= sort_n; size <<= 1) {
-            for (int stride = size >> 1; stride > 0; stride >>= 1) {
-                for (int pair = tid; pair < (sort_n >> 1); pair += 256) {
-                    const int pos = (pair / stride) * (stride << 1) + (pair % stride);
-                    const int other = pos + stride;
-                    const bool desc = ((pos & size) == 0);
-                    const float va = s_cand_val[pos];
-                    const int ia = s_cand_idx[pos];
-                    const float vb = s_cand_val[other];
-                    const int ib = s_cand_idx[other];
-                    const bool a_before_b = (va > vb) || (va == vb && ia < ib);
-                    const bool swap_em = desc ? !a_before_b : a_before_b;
-                    if (swap_em) {
-                        s_cand_val[pos] = vb;
-                        s_cand_idx[pos] = ib;
-                        s_cand_val[other] = va;
-                        s_cand_idx[other] = ia;
-                    }
-                }
-                __syncthreads();
-            }
-        }
+        sample_bitonic_sort(s_cand_val, s_cand_idx, cand_n, tid);
 
         if (tid == 0) {
             int keep = (eff_top_k > 0 && eff_top_k < cand_n) ? eff_top_k : cand_n;
@@ -1708,34 +1802,9 @@ slot_batch_mask_sample(
                     }
                 }
             }
-            // Apply min_p on untempered weight, then temperature for final draw.
-            double kept_sum = 0.0;
-            int out_k = 0;
-            for (int i = 0; i < keep; ++i) {
-                const float d = s_cand_val[i] - max_logit;
-                if (min_p > 0.0f && expf(d) < min_p) {
-                    continue;
-                }
-                const float tw = expf(d * inv_temp);
-                s_cand_val[out_k] = tw;
-                s_cand_idx[out_k] = s_cand_idx[i];
-                kept_sum += (double)tw;
-                out_k += 1;
-            }
-            if (out_k == 0) {
-                out_tokens[r] = best_idx;
-            } else {
-                double target = (double)uniform * kept_sum;
-                int chosen = s_cand_idx[out_k - 1];
-                for (int i = 0; i < out_k; ++i) {
-                    target -= (double)s_cand_val[i];
-                    if (target < 0.0) {
-                        chosen = s_cand_idx[i];
-                        break;
-                    }
-                }
-                out_tokens[r] = chosen;
-            }
+            out_tokens[r] = sample_draw_sorted_prefix(
+                s_cand_val, s_cand_idx, keep,
+                max_logit, best_idx, min_p, inv_temp, uniform);
         }
         return;
     }
@@ -5654,6 +5723,275 @@ mod tests {
         let avg_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
         eprintln!("slot_batch_mask_sample (n=16, vocab=151936): {avg_us:.1} us/batch");
         assert!(avg_us < 250.0, "kernel too slow: {avg_us:.1} us/batch");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an sm_80+ GPU; verifies top_k=40 sharp-distribution & grammar-mask parity and <150us fast-path latency"]
+    fn cuda_slot_batch_mask_sample_topk_cliff_regression() -> Result<()> {
+        let context = CudaContext::new(0).map_err(failure)?;
+        let major = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .unwrap_or(0);
+        let minor = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .unwrap_or(0);
+        let arch_flag = cache::nvrtc_arch_flag((major, minor), false);
+        let ptx = cache::compile(
+            None,
+            SLOT_SAMPLE_CUDA_SRC,
+            CompileOptions {
+                fmad: Some(false),
+                options: vec![arch_flag],
+                ..Default::default()
+            },
+        )?;
+        let module = context.load_module(ptx).map_err(failure)?;
+        let func = module
+            .load_function("slot_batch_mask_sample")
+            .map_err(failure)?;
+        let stream = context.default_stream();
+
+        let vocab = 151_936usize;
+        let mask_words = vocab.div_ceil(32);
+        let n = 16usize;
+
+        // Sharp Qwen3-like logits: max = 28.0, only 12 tokens within delta < 16.0 (cand_n = 12 < top_k = 40),
+        // background in [-8.0, 8.0] (delta in [20, 36]). Place 4 peaks in the same float4 so Pass 1's
+        // want_top3 certificate is guaranteed to fail and exercise Pass 2's sharp-distribution fast paths.
+        let mut logits_host = vec![0.0f32; n * vocab];
+        for r in 0..n {
+            for v in 0..vocab {
+                let x = ((v.wrapping_mul(2654435761) ^ r.wrapping_mul(19349663)) & 0xffff) as f32
+                    / 65535.0;
+                logits_host[r * vocab + v] = -8.0 + x * 16.0;
+            }
+            // 4 consecutive peaks in one float4 (forces local_m3 into top-40 so want_top3 fails).
+            let cluster = ((r * 1024 + 64) & !3usize) % (vocab - 4);
+            logits_host[r * vocab + cluster] = 28.0;
+            logits_host[r * vocab + cluster + 1] = 26.8;
+            logits_host[r * vocab + cluster + 2] = 25.5;
+            logits_host[r * vocab + cluster + 3] = 24.0;
+            // 8 more peaks within delta < 16.0 (total cand_n = 12 < 40).
+            for k in 0..8usize {
+                let idx = (r * 997 + (k + 1) * 4099) % vocab;
+                logits_host[r * vocab + idx] = 22.5 - (k as f32) * 1.1;
+            }
+            // 40 secondary tokens in delta in [17, 25] so top_k=40 without top_p has distinct ranks.
+            for k in 0..40usize {
+                let idx = (r * 1301 + (k + 1) * 2311 + 17) % vocab;
+                logits_host[r * vocab + idx] = 10.5 - (k as f32) * 0.15;
+            }
+        }
+
+        // Separate per-row masks for rows 10..12 (7 allowed tokens < top_k=40)
+        // and rows 12..14 (50 allowed tokens > top_k=40, total_unmasked <= 1024).
+        let mut mask_small = vec![0u32; mask_words];
+        {
+            let cluster = ((10 * 1024 + 64) & !3usize) % (vocab - 4);
+            for d in 0..4usize {
+                let idx = cluster + d;
+                mask_small[idx >> 5] |= 1u32 << (idx & 31);
+            }
+            for k in 0..3usize {
+                let idx = (k * 10007 + 99) % vocab;
+                mask_small[idx >> 5] |= 1u32 << (idx & 31);
+            }
+        }
+        let mut mask_small2 = vec![0u32; mask_words];
+        {
+            let cluster = ((11 * 1024 + 64) & !3usize) % (vocab - 4);
+            for d in 0..4usize {
+                let idx = cluster + d;
+                mask_small2[idx >> 5] |= 1u32 << (idx & 31);
+            }
+            for k in 0..3usize {
+                let idx = (k * 10007 + 199) % vocab;
+                mask_small2[idx >> 5] |= 1u32 << (idx & 31);
+            }
+        }
+        // Mask allowing 50 tokens (> top_k = 40) where only 4 are within delta < 16.0.
+        let mut mask_med = vec![0u32; mask_words];
+        {
+            let cluster = ((12 * 1024 + 64) & !3usize) % (vocab - 4);
+            for d in 0..4usize {
+                let idx = cluster + d;
+                mask_med[idx >> 5] |= 1u32 << (idx & 31);
+            }
+            for k in 0..46usize {
+                let idx = (k * 2903 + 31) % vocab;
+                mask_med[idx >> 5] |= 1u32 << (idx & 31);
+            }
+        }
+        let mut mask_med2 = vec![0u32; mask_words];
+        {
+            let cluster = ((13 * 1024 + 64) & !3usize) % (vocab - 4);
+            for d in 0..4usize {
+                let idx = cluster + d;
+                mask_med2[idx >> 5] |= 1u32 << (idx & 31);
+            }
+            for k in 0..46usize {
+                let idx = (k * 2903 + 47) % vocab;
+                mask_med2[idx >> 5] |= 1u32 << (idx & 31);
+            }
+        }
+        let mut masks_host = Vec::with_capacity(4 * mask_words);
+        masks_host.extend_from_slice(&mask_small);
+        masks_host.extend_from_slice(&mask_small2);
+        masks_host.extend_from_slice(&mask_med);
+        masks_host.extend_from_slice(&mask_med2);
+
+        let configs: [(Sampling, Option<usize>); 16] = [
+            // Sharp Qwen3-like temp=0.7, top_p=0.9, top_k=40 (exact top_p sandwich early-exit)
+            (Sampling { temperature: 0.7, top_p: 0.9, top_k: 40, seed: Some(301), ..Sampling::GREEDY }, None),
+            (Sampling { temperature: 0.7, top_p: 0.9, top_k: 40, seed: Some(302), ..Sampling::GREEDY }, None),
+            (Sampling { temperature: 0.7, top_p: 0.9, top_k: 40, seed: Some(303), ..Sampling::GREEDY }, None),
+            (Sampling { temperature: 0.7, top_p: 0.9, top_k: 40, seed: Some(304), ..Sampling::GREEDY }, None),
+            // Sharp + min_p + top_p + top_k=40
+            (Sampling { temperature: 0.7, top_p: 0.9, top_k: 40, min_p: 0.05, seed: Some(305), ..Sampling::GREEDY }, None),
+            (Sampling { temperature: 0.8, top_p: 0.95, top_k: 40, min_p: 0.05, seed: Some(306), ..Sampling::GREEDY }, None),
+            // Sharp + top_p=1.0 + min_p + top_k=40 (min_p early-exit)
+            (Sampling { temperature: 0.7, top_p: 1.0, top_k: 40, min_p: 0.05, seed: Some(307), ..Sampling::GREEDY }, None),
+            (Sampling { temperature: 0.7, top_p: 1.0, top_k: 40, min_p: 0.01, seed: Some(308), ..Sampling::GREEDY }, None),
+            // Sharp + top_p=1.0 + min_p=0.0 + top_k=40 (wide histogram delta < 128)
+            (Sampling { temperature: 0.7, top_p: 1.0, top_k: 40, seed: Some(309), ..Sampling::GREEDY }, None),
+            (Sampling { temperature: 1.0, top_p: 1.0, top_k: 40, seed: Some(310), ..Sampling::GREEDY }, None),
+            // Grammar mask with 7 valid tokens (< top_k=40)
+            (Sampling { temperature: 0.7, top_p: 0.9, top_k: 40, seed: Some(311), ..Sampling::GREEDY }, Some(0)),
+            (Sampling { temperature: 0.7, top_p: 1.0, top_k: 40, seed: Some(312), ..Sampling::GREEDY }, Some(1)),
+            // Grammar mask with 50 valid tokens (> top_k=40, total_unmasked <= 1024)
+            (Sampling { temperature: 0.7, top_p: 0.9, top_k: 40, seed: Some(313), ..Sampling::GREEDY }, Some(2)),
+            (Sampling { temperature: 0.7, top_p: 1.0, top_k: 40, seed: Some(314), ..Sampling::GREEDY }, Some(3)),
+            // Tight top_p near 1.0 where sandwich may fall through to wide histogram
+            (Sampling { temperature: 0.7, top_p: 0.999999, top_k: 40, seed: Some(315), ..Sampling::GREEDY }, None),
+            (Sampling { temperature: 0.7, top_p: 0.99999, top_k: 40, seed: Some(316), ..Sampling::GREEDY }, None),
+        ];
+
+        let mut params_host = Vec::with_capacity(n * 8);
+        let mut expected = Vec::with_capacity(n);
+        for (r, (settings, mask_idx)) in configs.iter().enumerate() {
+            let mut sg = Sampler::new(settings.clone())?;
+            let dev = sg.next_device_params().unwrap();
+            params_host.extend_from_slice(&pack_sample_row_params(
+                dev,
+                mask_idx.map(|i| i as i32).unwrap_or(-1),
+                1,
+            ));
+            if let Some(m_idx) = mask_idx {
+                let mut sm = settings.clone();
+                let m = &masks_host[m_idx * mask_words..(m_idx + 1) * mask_words];
+                for v in 0..vocab {
+                    if ((m[v >> 5] >> (v & 31)) & 1) == 0 {
+                        sm.logit_bias.push((v as u32, f32::NEG_INFINITY));
+                    }
+                }
+                let mut sc = Sampler::new(sm)?;
+                expected.push(sc.sample(&logits_host[r * vocab..(r + 1) * vocab])?);
+            } else {
+                let mut sc = Sampler::new(settings.clone())?;
+                expected.push(sc.sample(&logits_host[r * vocab..(r + 1) * vocab])?);
+            }
+        }
+
+        let d_logits = stream.clone_htod(&logits_host).map_err(failure)?;
+        let d_masks = stream.clone_htod(&masks_host).map_err(failure)?;
+        let d_params = stream.clone_htod(&params_host).map_err(failure)?;
+        let mut d_tokens = stream.alloc_zeros::<i32>(n).map_err(failure)?;
+        let mut d_status = stream.alloc_zeros::<i32>(n).map_err(failure)?;
+        let vocab_i32 = vocab as i32;
+        let mw_i32 = mask_words as i32;
+
+        {
+            let mut b = stream.launch_builder(&func);
+            b.arg(&d_logits)
+                .arg(&d_masks)
+                .arg(&d_params)
+                .arg(&vocab_i32)
+                .arg(&mw_i32)
+                .arg(&mut d_tokens)
+                .arg(&mut d_status);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (n as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        }
+        let gpu_tokens = stream.clone_dtoh(&d_tokens).map_err(failure)?;
+        let gpu_status = stream.clone_dtoh(&d_status).map_err(failure)?;
+        for r in 0..n {
+            assert_eq!(gpu_status[r], 0, "row {r} unexpected status {}", gpu_status[r]);
+            assert_eq!(
+                gpu_tokens[r], expected[r],
+                "top_k=40 cliff regression row {r} mismatch: gpu={} cpu={}",
+                gpu_tokens[r], expected[r]
+            );
+        }
+
+        // Fast-path latency regression: all 16 rows on sharp Qwen3-like logits with
+        // temp=0.7, top_p=0.9, top_k=40 (want_top3 forced to fail, cand_n=12 < 40).
+        // Before the fix this hit 68-pass bisection (~3,800 us); fast path must stay < 150 us.
+        let bench_params: Vec<u32> = (0..n)
+            .flat_map(|r| {
+                let p = DeviceSampleParams {
+                    temperature: 0.7,
+                    top_k: 40,
+                    top_p: 0.9,
+                    min_p: 0.0,
+                    uniform: (r as f32 + 0.5) / (n as f32),
+                };
+                pack_sample_row_params(p, -1, 1)
+            })
+            .collect();
+        let d_bench_params = stream.clone_htod(&bench_params).map_err(failure)?;
+        for _ in 0..10 {
+            let mut b = stream.launch_builder(&func);
+            b.arg(&d_logits)
+                .arg(&d_masks)
+                .arg(&d_bench_params)
+                .arg(&vocab_i32)
+                .arg(&mw_i32)
+                .arg(&mut d_tokens)
+                .arg(&mut d_status);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (n as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        }
+        stream.synchronize().map_err(failure)?;
+        let iters = 100u32;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let mut b = stream.launch_builder(&func);
+            b.arg(&d_logits)
+                .arg(&d_masks)
+                .arg(&d_bench_params)
+                .arg(&vocab_i32)
+                .arg(&mw_i32)
+                .arg(&mut d_tokens)
+                .arg(&mut d_status);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (n as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        }
+        stream.synchronize().map_err(failure)?;
+        let avg_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+        eprintln!("slot_batch_mask_sample top_k=40 sharp (n=16, vocab=151936): {avg_us:.1} us/batch");
+        assert!(
+            avg_us < 150.0,
+            "top_k=40 sharp fast path regressed into fallback: {avg_us:.1} us/batch"
+        );
         Ok(())
     }
 

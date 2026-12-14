@@ -170,11 +170,11 @@ impl Fp8Kernels {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn launch_rms_norm_quant_128(
+    pub fn launch_rms_norm_quant_128<W>(
         &self,
         stream: &CudaStream,
         x: &CudaSlice<f32>,
-        weight: &CudaSlice<f32>,
+        weight: &CudaSlice<W>,
         eps: f32,
         q: &mut CudaSlice<u8>,
         scales: &mut CudaSlice<f32>,
@@ -207,12 +207,12 @@ impl Fp8Kernels {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn launch_add_rms_norm_quant_128(
+    pub fn launch_add_rms_norm_quant_128<W>(
         &self,
         stream: &CudaStream,
         residual: &mut CudaSlice<f32>,
         x: &CudaSlice<f32>,
-        weight: &CudaSlice<f32>,
+        weight: &CudaSlice<W>,
         eps: f32,
         q: &mut CudaSlice<u8>,
         scales: &mut CudaSlice<f32>,
@@ -535,12 +535,12 @@ impl Fp8Kernels {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn launch_slot_splitk4_reduce_add_norm_quant(
+    pub fn launch_slot_splitk4_reduce_add_norm_quant<W>(
         &self,
         stream: &CudaStream,
         residual: &mut CudaSlice<f32>,
         partials: &CudaSlice<f32>,
-        norm_w: &CudaSlice<f32>,
+        norm_w: &CudaSlice<W>,
         eps: f32,
         q_out: &mut CudaSlice<u8>,
         scales_out: &mut CudaSlice<f32>,
@@ -610,16 +610,16 @@ impl Fp8Kernels {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn launch_slot_splitk4_qkv_rope_cache_f16(
+    pub fn launch_slot_splitk4_qkv_rope_cache_f16<W, K>(
         &self,
         stream: &CudaStream,
         partials: &CudaSlice<f32>,
         q_out: &mut CudaSlice<f32>,
-        q_norm: &CudaSlice<f32>,
+        q_norm: &CudaSlice<W>,
         heads: i32,
-        k_norm: &CudaSlice<f32>,
-        keys: &CudaSlice<u64>,
-        values: &CudaSlice<u64>,
+        k_norm: &CudaSlice<W>,
+        keys: &K,
+        values: &K,
         kv_heads: i32,
         eps: f32,
         positions: &CudaSlice<i32>,
@@ -627,15 +627,20 @@ impl Fp8Kernels {
         neox: i32,
         tokens: i32,
         status: &mut CudaSlice<i32>,
-    ) -> Result<()> {
+    ) -> Result<()>
+    where
+        K: cudarc::driver::DevicePtr<u64>,
+    {
+        let (keys_ptr, _keys_guard) = keys.device_ptr(stream);
+        let (values_ptr, _values_guard) = values.device_ptr(stream);
         let mut args = stream.launch_builder(&self.slot_splitk4_qkv_rope_cache_f16);
         args.arg(partials)
             .arg(q_out)
             .arg(q_norm)
             .arg(&heads)
             .arg(k_norm)
-            .arg(keys)
-            .arg(values)
+            .arg(&keys_ptr)
+            .arg(&values_ptr)
             .arg(&kv_heads)
             .arg(&eps)
             .arg(positions)
@@ -655,10 +660,10 @@ impl Fp8Kernels {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn launch_bf16_slot_lmhead(
+    pub fn launch_bf16_slot_lmhead<W>(
         &self,
         stream: &CudaStream,
-        w_bf16: &CudaSlice<u16>,
+        w_bf16: &CudaSlice<W>,
         x_f32: &CudaSlice<f32>,
         logits: &mut CudaSlice<f32>,
         rows: i32,

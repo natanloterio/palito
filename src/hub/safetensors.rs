@@ -4218,7 +4218,6 @@ fn parse_safetensor_header_from_file(file: &File, file_size: u64, label: &str) -
 ///
 /// The cache filename includes the FP8 storage suffix (`-fp8-b128`, `-q8_0`, `-bf16`) so native
 /// `FP8_B128` caches never collide with `q8_0` or `bf16` caches.
-#[allow(dead_code)] // Wired from `src/hub/commands.rs::resolve_model` in Stage 2.
 pub(crate) fn assemble_local_hf_safetensors(
     src_dir: &Path,
     cache_dir: &Path,

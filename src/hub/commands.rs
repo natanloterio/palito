@@ -623,6 +623,25 @@ fn current_downloads(store: &Store, reference: &ModelRef) -> Vec<super::store::I
 /// known but missing model is downloaded (asking first on a terminal,
 /// without asking with `--pull`).
 pub(crate) fn resolve_model(model: &mut PathBuf, pull: bool) -> Result<()> {
+    if model.is_dir()
+        && model.join("config.json").is_file()
+        && (model.join("model.safetensors.index.json").is_file()
+            || model.join("model.safetensors").is_file())
+    {
+        #[cfg(feature = "hub")]
+        {
+            let cache_dir = Store::from_env().root().join("local-hf");
+            *model = super::safetensors::assemble_local_hf_safetensors(model, &cache_dir, false)?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "hub"))]
+        {
+            return Err(Error::Invalid(
+                "loading local Hugging Face safetensors directories requires --features hub"
+                    .into(),
+            ));
+        }
+    }
     if model.exists() {
         return Ok(());
     }

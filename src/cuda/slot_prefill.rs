@@ -7,7 +7,7 @@
 //! each slot's rows attend its own cache through the same attention tile code as a
 //! one-slot prefill, so every row gets the bytes a one-slot prompt chunk gives it.
 
-use super::{CudaBackend, CudaMatmul, DeviceTensor, decode, failure, invalid, kv};
+use super::{CudaBackend, CudaMatmul, DeviceTensor, PreciseWorkspace, decode, failure, invalid, kv};
 use crate::{
     Result,
     slots::{BatchOutput, PromptChunk, PromptRow, RowSample, SampledPromptChunk},
@@ -28,6 +28,8 @@ fn launch_generic_slot_proj(
     fp8: Option<&super::fp8::Fp8Kernels>,
     fp8_q: Option<&mut CudaSlice<u8>>,
     fp8_scales: Option<&mut CudaSlice<f32>>,
+    q8: Option<&mut PreciseWorkspace>,
+    ids: &CudaSlice<i32>,
     status: &mut CudaSlice<i32>,
     t: &DeviceTensor,
     input: &CudaSlice<f32>,
@@ -59,6 +61,46 @@ fn launch_generic_slot_proj(
             status,
         );
     }
+    if t.kind == 140 {
+        // Q6_K SoA: s8 activations, then the dense MMQ (rows / 64, tokens / 32 tiles).
+        let q8 = q8.ok_or_else(|| failure("residual MMA3 workspace missing"))?;
+        let kernel = |name: &str| {
+            functions
+                .get(name)
+                .ok_or_else(|| failure(format!("missing CUDA kernel {name}")))
+        };
+        let config = |grid_dim| LaunchConfig { grid_dim, block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        let count = n * t.width;
+        let mut quantize = stream.launch_builder(kernel("quantize32_q8")?);
+        quantize
+            .arg(input)
+            .arg(&mut q8.values)
+            .arg(&mut q8.scales)
+            .arg(&mut q8.sums)
+            .arg(&count)
+            .arg(&mut *status);
+        unsafe { quantize.launch(config(((count as u32).div_ceil(256), 1, 1))) }.map_err(failure)?;
+        let (used, zero) = (1i32, 0i32);
+        let mut project = stream.launch_builder(kernel("mmq_q6k_soa_32")?);
+        project
+            .arg(&t.bytes)
+            .arg(&t.kind)
+            .arg(&q8.values)
+            .arg(&q8.scales)
+            .arg(&q8.sums)
+            .arg(output)
+            .arg(&t.width)
+            .arg(&t.rows)
+            .arg(&n)
+            .arg(ids)
+            .arg(&used)
+            .arg(&zero)
+            .arg(&zero)
+            .arg(&mut *status);
+        let grid = ((t.rows as u32).div_ceil(64), (n as u32).div_ceil(32), 1);
+        unsafe { project.launch(config(grid)) }.map_err(failure)?;
+        return Ok(());
+    }
     let (name, row_tile, token_tile) =
         if matmul.tensor_prefill()
             && n >= 128
@@ -75,7 +117,7 @@ fn launch_generic_slot_proj(
         {
             ("gemm_packed_dense", 64u32, 64u32)
         } else {
-            ("prefill_matmul", 4u32, 32u32)
+            ("prefill_matmul", 1u32, 4u32)
         };
     let func = functions
         .get(name)
@@ -100,6 +142,12 @@ fn launch_generic_slot_proj(
         .arg(&n);
     unsafe { builder.launch(cfg) }.map_err(failure)?;
     Ok(())
+}
+
+/// Kinds `launch_generic_slot_proj` projects; `prefill_matmul` writes nothing for others.
+fn generic_slot_kind_ok(kind: i32) -> bool {
+    matches!(kind, 0..=3 | 6..=8 | 10..=14 | 20 | 23 | 30 | 39 | 42 | 140)
+        || kind == crate::gguf::FP8_BLOCK128_KIND as i32
 }
 
 /// Most rows (prompt tokens over all slots) in one pass.
@@ -255,6 +303,17 @@ impl CudaBackend {
                 .layers
                 .iter()
                 .all(|l| l.affine.is_none() && l.post_norms.is_none() && l.gate.is_some());
+        #[cfg(feature = "qtip-research")]
+        let own_kernels = self.plt1_hyb.is_some() || self.qtip.is_some();
+        #[cfg(not(feature = "qtip-research"))]
+        let own_kernels = false;
+        let known_kinds = own_kernels
+            || self.weights.layers.iter().all(|l| {
+                [&l.q, &l.k, &l.v, &l.output, &l.up, &l.down]
+                    .into_iter()
+                    .chain(l.gate.as_ref())
+                    .all(|t| generic_slot_kind_ok(t.kind))
+            });
         let has_fused_slot_kernels = ["attention_prefill_slots", "qkv_rope_cache_slots"]
             .iter()
             .all(|name| self.functions.contains_key(name));
@@ -307,7 +366,7 @@ impl CudaBackend {
             is_olmo2: s.info.architecture == "olmo2",
             parallel_residual: s.parallel_residual,
             unit_residual_scale: s.residual_scale == 1.0,
-            clean_dense_layers,
+            clean_dense_layers: clean_dense_layers && known_kinds,
             has_fused_slot_kernels,
             has_generic_slot_kernels: has_base_generic && has_attn_generic,
             env_disabled: std::env::var_os("PALITO_NO_SLOT_PREFILL").is_some(),
@@ -749,6 +808,8 @@ impl CudaBackend {
                         self.fp8.as_ref(),
                         self.work.fp8_q.as_mut(),
                         self.work.fp8_scales.as_mut(),
+                        self.work.residual_mma3.as_mut(),
+                        &self.work.ids,
                         &mut self.work.status,
                         tensor,
                         &self.work.normalized,
@@ -1053,6 +1114,8 @@ impl CudaBackend {
                     self.fp8.as_ref(),
                     self.work.fp8_q.as_mut(),
                     self.work.fp8_scales.as_mut(),
+                    self.work.residual_mma3.as_mut(),
+                    &self.work.ids,
                     &mut self.work.status,
                     &self.weights.layers[index].output,
                     &self.work.attended,
@@ -1128,6 +1191,8 @@ impl CudaBackend {
                     self.fp8.as_ref(),
                     self.work.fp8_q.as_mut(),
                     self.work.fp8_scales.as_mut(),
+                    self.work.residual_mma3.as_mut(),
+                    &self.work.ids,
                     &mut self.work.status,
                     gate,
                     &self.work.normalized,
@@ -1143,6 +1208,8 @@ impl CudaBackend {
                     self.fp8.as_ref(),
                     self.work.fp8_q.as_mut(),
                     self.work.fp8_scales.as_mut(),
+                    self.work.residual_mma3.as_mut(),
+                    &self.work.ids,
                     &mut self.work.status,
                     &l.up,
                     &self.work.normalized,
@@ -1166,6 +1233,8 @@ impl CudaBackend {
                     self.fp8.as_ref(),
                     self.work.fp8_q.as_mut(),
                     self.work.fp8_scales.as_mut(),
+                    self.work.residual_mma3.as_mut(),
+                    &self.work.ids,
                     &mut self.work.status,
                     &self.weights.layers[index].down,
                     &self.work.gate,

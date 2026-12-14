@@ -4,7 +4,8 @@ use palito::{
     Config,
     backend::Backend,
     cpu::{CpuBackend, CpuOptions},
-    cuda::{CudaMatmul, CudaOptions, open_backend},
+    cuda::{CudaBackend, CudaMatmul, CudaOptions, KvCacheType, open_backend},
+    slots::{BatchOutput, RowSample, SampledPromptChunk, SlotBackend},
 };
 use std::{fs, path::PathBuf};
 
@@ -327,8 +328,8 @@ fn det_q4_k(seed: u64, elems: usize) -> Vec<u8> {
         out.extend_from_slice(&[20u8; 4]); // scales 0-3
         out.extend_from_slice(&[20u8; 4]); // mins 0-3
         out.extend_from_slice(&[0x44u8; 4]); // low nibbles of scales and mins 4-7
-        out.extend_from_slice(&half_bits(0.0002).to_le_bytes());
-        out.extend_from_slice(&half_bits(0.0015).to_le_bytes());
+        out.extend_from_slice(&half_bits(0.0008).to_le_bytes());
+        out.extend_from_slice(&half_bits(0.006).to_le_bytes());
         for _ in 0..128 {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
             out.push((s >> 56) as u8);
@@ -348,77 +349,104 @@ fn det_q6_k(seed: u64, elems: usize) -> Vec<u8> {
             out.push((s >> 56) as u8);
         }
         out.extend_from_slice(&[20u8; 16]);
-        out.extend_from_slice(&half_bits(0.00005).to_le_bytes());
+        out.extend_from_slice(&half_bits(0.0005).to_le_bytes());
     }
     out
 }
 
-/// Q4_K_M files mix Q4_K and Q6_K inside one layer's Q/K/V and gate/up. Int8Fast stores
-/// Q6_K as SoA on the device, which the fused mixed-kind kernels cannot read.
-#[test]
-fn int8_fast_decode_of_mixed_q4_k_and_q6_k_layers_matches_cpu() {
+fn det_f16(seed: u64, elems: usize) -> Vec<u8> {
+    let mut s = seed ^ 0x0f16_0f16;
+    (0..elems)
+        .flat_map(|_| {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            half_bits(((s >> 40) as i32 % 200 - 100) as f32 * 0.0004).to_le_bytes()
+        })
+        .collect()
+}
+
+/// Two-layer Qwen3 with the given kinds for `[q, k, v, output, gate, up, down]`.
+fn write_qwen3(label: &str, kinds: [u32; 7]) -> PathBuf {
     let (width, hidden, vocab) = (1024usize, 1024usize, 32usize);
     let (heads, kv_heads, head_dim) = (8usize, 4usize, 128usize);
     let (q_w, kv_w) = (heads * head_dim, kv_heads * head_dim);
     let packed = |kind: u32, seed: u64, elems: usize| match kind {
         12 => det_q4_k(seed, elems),
         14 => det_q6_k(seed, elems),
+        1 => det_f16(seed, elems),
         _ => unreachable!(),
     };
+    let kvs = vec![
+        ("general.architecture", Kv::Str("qwen3")),
+        ("qwen3.context_length", Kv::U32(256)),
+        ("qwen3.embedding_length", Kv::U32(width as u32)),
+        ("qwen3.feed_forward_length", Kv::U32(hidden as u32)),
+        ("qwen3.block_count", Kv::U32(2)),
+        ("qwen3.attention.head_count", Kv::U32(heads as u32)),
+        ("qwen3.attention.head_count_kv", Kv::U32(kv_heads as u32)),
+        ("qwen3.attention.key_length", Kv::U32(head_dim as u32)),
+        ("qwen3.attention.value_length", Kv::U32(head_dim as u32)),
+        ("qwen3.attention.layer_norm_rms_epsilon", Kv::F32(1e-6)),
+        ("qwen3.rope.freq_base", Kv::F32(1_000_000.0)),
+        ("tokenizer.ggml.model", Kv::Str("gpt2")),
+        ("tokenizer.ggml.pre", Kv::Str("qwen2")),
+        ("tokenizer.ggml.eos_token_id", Kv::U32((vocab - 1) as u32)),
+        ("tokenizer.ggml.tokens", Kv::StrArr((0..vocab).map(|i| format!("t{i}")).collect())),
+        ("tokenizer.ggml.token_type", Kv::I32Arr(vec![1; vocab])),
+        ("tokenizer.ggml.merges", Kv::StrArr(vec![])),
+    ];
+    let norm = |name: String, n: usize| TDef { name, dims: vec![n as u64], kind: 0, bytes: det_f32_ones(n) };
+    let matrix = |name: String, kind: u32, seed: u64, w: usize, rows: usize| TDef {
+        name,
+        dims: vec![w as u64, rows as u64],
+        kind,
+        bytes: packed(kind, seed, w * rows),
+    };
+    let mut tensors = vec![
+        matrix("token_embd.weight".into(), 14, 1, width, vocab),
+        norm("output_norm.weight".into(), width),
+    ];
+    for il in 0..2u64 {
+        let blk = |suffix: &str| format!("blk.{il}.{suffix}.weight");
+        let seed = (il + 1) * 100;
+        tensors.extend([
+            norm(blk("attn_norm"), width),
+            norm(blk("attn_q_norm"), head_dim),
+            norm(blk("attn_k_norm"), head_dim),
+            norm(blk("ffn_norm"), width),
+            matrix(blk("attn_q"), kinds[0], seed + 1, width, q_w),
+            matrix(blk("attn_k"), kinds[1], seed + 2, width, kv_w),
+            matrix(blk("attn_v"), kinds[2], seed + 3, width, kv_w),
+            matrix(blk("attn_output"), kinds[3], seed + 4, q_w, width),
+            matrix(blk("ffn_gate"), kinds[4], seed + 5, width, hidden),
+            matrix(blk("ffn_up"), kinds[5], seed + 6, width, hidden),
+            matrix(blk("ffn_down"), kinds[6], seed + 7, hidden, width),
+        ]);
+    }
+    write_gguf(label, &kvs, &tensors)
+}
+
+fn assert_cosine(cpu: &[f32], gpu: &[f32], label: &str) {
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for (&a, &b) in cpu.iter().zip(gpu) {
+        dot += a as f64 * b as f64;
+        na += a as f64 * a as f64;
+        nb += b as f64 * b as f64;
+    }
+    let cos = dot / (na.sqrt() * nb.sqrt());
+    assert!(cos >= 0.999, "{label}: cos={cos}");
+}
+
+/// Q4_K_M files mix Q4_K and Q6_K inside one layer's Q/K/V and gate/up. Int8Fast stores
+/// Q6_K as SoA on the device, which the fused mixed-kind kernels cannot read.
+#[test]
+fn int8_fast_decode_of_mixed_q4_k_and_q6_k_layers_matches_cpu() {
     // [q, k, v, output, gate, up, down]
     for (label, kinds) in [
         ("qwen3-q4_k_m", [12, 12, 14, 12, 12, 12, 14]),
         ("q6-first", [14, 12, 12, 12, 14, 12, 12]),
         ("mixed-up", [12, 14, 12, 14, 12, 14, 12]),
     ] {
-        let kvs = vec![
-            ("general.architecture", Kv::Str("qwen3")),
-            ("qwen3.context_length", Kv::U32(128)),
-            ("qwen3.embedding_length", Kv::U32(width as u32)),
-            ("qwen3.feed_forward_length", Kv::U32(hidden as u32)),
-            ("qwen3.block_count", Kv::U32(2)),
-            ("qwen3.attention.head_count", Kv::U32(heads as u32)),
-            ("qwen3.attention.head_count_kv", Kv::U32(kv_heads as u32)),
-            ("qwen3.attention.key_length", Kv::U32(head_dim as u32)),
-            ("qwen3.attention.value_length", Kv::U32(head_dim as u32)),
-            ("qwen3.attention.layer_norm_rms_epsilon", Kv::F32(1e-6)),
-            ("qwen3.rope.freq_base", Kv::F32(1_000_000.0)),
-            ("tokenizer.ggml.model", Kv::Str("gpt2")),
-            ("tokenizer.ggml.pre", Kv::Str("qwen2")),
-            ("tokenizer.ggml.eos_token_id", Kv::U32((vocab - 1) as u32)),
-            ("tokenizer.ggml.tokens", Kv::StrArr((0..vocab).map(|i| format!("t{i}")).collect())),
-            ("tokenizer.ggml.token_type", Kv::I32Arr(vec![1; vocab])),
-            ("tokenizer.ggml.merges", Kv::StrArr(vec![])),
-        ];
-        let norm = |name: String, n: usize| TDef { name, dims: vec![n as u64], kind: 0, bytes: det_f32_ones(n) };
-        let matrix = |name: String, kind: u32, seed: u64, w: usize, rows: usize| TDef {
-            name,
-            dims: vec![w as u64, rows as u64],
-            kind,
-            bytes: packed(kind, seed, w * rows),
-        };
-        let mut tensors = vec![
-            matrix("token_embd.weight".into(), 14, 1, width, vocab),
-            norm("output_norm.weight".into(), width),
-        ];
-        for il in 0..2u64 {
-            let blk = |suffix: &str| format!("blk.{il}.{suffix}.weight");
-            let seed = (il + 1) * 100;
-            tensors.extend([
-                norm(blk("attn_norm"), width),
-                norm(blk("attn_q_norm"), head_dim),
-                norm(blk("attn_k_norm"), head_dim),
-                norm(blk("ffn_norm"), width),
-                matrix(blk("attn_q"), kinds[0], seed + 1, width, q_w),
-                matrix(blk("attn_k"), kinds[1], seed + 2, width, kv_w),
-                matrix(blk("attn_v"), kinds[2], seed + 3, width, kv_w),
-                matrix(blk("attn_output"), kinds[3], seed + 4, q_w, width),
-                matrix(blk("ffn_gate"), kinds[4], seed + 5, width, hidden),
-                matrix(blk("ffn_up"), kinds[5], seed + 6, width, hidden),
-                matrix(blk("ffn_down"), kinds[6], seed + 7, hidden, width),
-            ]);
-        }
-        let path = write_gguf(label, &kvs, &tensors);
+        let path = write_qwen3(label, kinds);
         let cfg = Config { context_tokens: 64, batch_tokens: 32, prefill_chunk: 32, threads: 2 };
         let mut cpu = CpuBackend::open_with_options(&path, &cfg, CpuOptions::default()).unwrap();
         let mut gpu = open_backend(&path, &cfg, CudaOptions { matmul: CudaMatmul::Int8Fast, ..Default::default() }).unwrap();
@@ -427,14 +455,62 @@ fn int8_fast_decode_of_mixed_q4_k_and_q6_k_layers_matches_cpu() {
         for (position, token) in [(7, 8), (8, 9)] {
             cpu.evaluate(&[token], position).unwrap();
             gpu.evaluate(&[token], position).unwrap_or_else(|e| panic!("{label}: {e}"));
-            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
-            for (&a, &b) in cpu.logits().unwrap().iter().zip(gpu.logits().unwrap()) {
-                dot += a as f64 * b as f64;
-                na += a as f64 * a as f64;
-                nb += b as f64 * b as f64;
+            assert_cosine(cpu.logits().unwrap(), gpu.logits().unwrap(), &format!("{label} position {position}"));
+        }
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+/// `serve --parallel N` evaluates prompts with the generic slot prefill whenever the model
+/// is not 4:1 GQA with 128-dim heads.
+#[test]
+fn generic_slot_prefill_matches_cpu() {
+    for (label, kinds) in [
+        ("slots-f16", [1; 7]),
+        ("slots-q4_k", [12; 7]),
+        ("slots-q4_k_m", [12, 12, 14, 12, 12, 12, 14]),
+    ] {
+        let path = write_qwen3(label, kinds);
+        let cfg = Config { context_tokens: 256, batch_tokens: 256, prefill_chunk: 256, threads: 2 };
+        let options = CudaOptions {
+            matmul: CudaMatmul::Int8Fast,
+            kv_cache: KvCacheType::F16,
+            slots: 2,
+            decode_graph: true,
+            ..Default::default()
+        };
+        let mut gpu = CudaBackend::open(&path, &cfg, options).unwrap();
+        assert!(gpu.prompt_batch_capacity() > 0, "{label}: slot prefill unsupported");
+        // Row counts on both sides of every kernel's token tile.
+        for lens in [[7usize, 3], [40, 33], [70, 60]] {
+            let prompts = lens.map(|n| (0..n).map(|i| (i * 7 + n) as i32 % 31).collect::<Vec<i32>>());
+            for (slot, prompt) in prompts.iter().enumerate() {
+                gpu.restore_slot_prompt(slot, prompt).unwrap();
             }
-            let cos = dot / (na.sqrt() * nb.sqrt());
-            assert!(cos >= 0.999, "{label} position {position}: cos={cos}");
+            let chunks = [0, 1].map(|slot| SampledPromptChunk {
+                slot,
+                position: 0,
+                tokens: &prompts[slot],
+                sample: Some(RowSample::HostLogits),
+            });
+            let out = gpu.prefill_chunks_sampled(&chunks).unwrap_or_else(|e| panic!("{label} {lens:?}: {e}"));
+            for (slot, prompt) in prompts.iter().enumerate() {
+                let what = format!("{label} {lens:?} slot {slot}");
+                let Some(BatchOutput::Logits(prefill)) = &out[slot] else {
+                    panic!("{what}: no logits");
+                };
+                let mut cpu = CpuBackend::open_with_options(&path, &cfg, CpuOptions::default()).unwrap();
+                cpu.evaluate(prompt, 0).unwrap();
+                assert_cosine(cpu.logits().unwrap(), prefill, &format!("{what} prefill"));
+                // The next token reads the K/V the prefill wrote.
+                cpu.evaluate(&[5], prompt.len() as u32).unwrap();
+                gpu.select_slot(slot).unwrap();
+                gpu.evaluate(&[5], prompt.len() as u32).unwrap();
+                assert_cosine(cpu.logits().unwrap(), gpu.logits().unwrap(), &format!("{what} decode"));
+            }
+            for slot in 0..2 {
+                gpu.abandon_slot(slot).unwrap();
+            }
         }
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

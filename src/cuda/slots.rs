@@ -8,6 +8,38 @@ use crate::{Result, slots::SlotBackend};
 use cudarc::driver::{CudaSlice, CudaStream};
 use std::{mem::swap, sync::Arc};
 
+/// Partition `n` decode rows into chunks of size `<= cap` (with `cap >= 2`).
+///
+/// - For `n <= cap`: single chunk `[n]` (zero-overhead pass-through).
+/// - For `n > cap`: splits into chunks of at most `cap` while avoiding a 1-row tail
+///   (since `decode_slots` / `decode_slots_sampled` require `chunk.len() >= 2`).
+///   When `n % cap == 1` and `cap >= 3`, the final two chunks become `[cap - 1, 2]`
+///   (e.g. `17 -> [15, 2]`, `32 -> [16, 16]`, `33 -> [16, 15, 2]`, `64 -> [16, 16, 16, 16]`).
+pub(super) fn tile_decode_batch_lens(n: usize, cap: usize) -> Vec<usize> {
+    if n == 0 || cap == 0 {
+        return Vec::new();
+    }
+    if n <= cap {
+        return vec![n];
+    }
+    let full = n / cap;
+    let rem = n % cap;
+    if rem == 0 {
+        return vec![cap; full];
+    }
+    if rem == 1 && cap >= 3 {
+        let mut out = Vec::with_capacity(full + 1);
+        out.resize(full - 1, cap);
+        out.push(cap - 1);
+        out.push(2);
+        return out;
+    }
+    let mut out = Vec::with_capacity(full + 1);
+    out.resize(full, cap);
+    out.push(rem);
+    out
+}
+
 /// The state of a slot that is not active.
 pub(super) struct ParkedSlot {
     // First: its graph holds raw addresses of the buffers below.
@@ -225,7 +257,7 @@ impl CudaBackend {
             crate::backend::Backend::reset(self)?;
             return crate::backend::Backend::restore_prefix(self, prompt);
         }
-        let exact = self.exact_slot_prefix();
+        let exact = self.slot_prefix_is_exact();
         if slot == self.active_slot {
             self.stream
                 .memset_zeros(&mut self.work.status)
@@ -425,7 +457,7 @@ impl SlotBackend for CudaBackend {
                 .and_then(Option::as_ref)
                 .and_then(|parked| parked.prefix.as_ref())
         };
-        let exact = self.exact_slot_prefix();
+        let exact = self.slot_prefix_is_exact();
         cache.map_or(0, |cache| cache.restorable(prompt, exact))
     }
 
@@ -444,11 +476,26 @@ impl SlotBackend for CudaBackend {
     }
 
     fn batch_capacity(&self) -> usize {
-        self.slot_batch_capacity()
+        let cap = self.slot_batch_capacity();
+        if cap >= 2 {
+            self.parked.len().min(crate::slots::MAX_SLOTS as usize)
+        } else {
+            cap
+        }
     }
 
     fn decode_batch(&mut self, rows: &[crate::slots::BatchRow]) -> Result<Vec<i32>> {
-        self.decode_slots(rows)
+        let cap = self.slot_batch_capacity();
+        if cap < 2 || rows.len() <= cap {
+            return self.decode_slots(rows);
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        let mut offset = 0;
+        for len in tile_decode_batch_lens(rows.len(), cap) {
+            out.extend(self.decode_slots(&rows[offset..offset + len])?);
+            offset += len;
+        }
+        Ok(out)
     }
 
     fn supports_sampled_batch(&self) -> bool {
@@ -459,7 +506,17 @@ impl SlotBackend for CudaBackend {
         &mut self,
         rows: &[crate::slots::SampledBatchRow<'_>],
     ) -> Result<Vec<crate::slots::BatchOutput>> {
-        self.decode_slots_sampled(rows)
+        let cap = self.slot_batch_capacity();
+        if cap < 2 || rows.len() <= cap {
+            return self.decode_slots_sampled(rows);
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        let mut offset = 0;
+        for len in tile_decode_batch_lens(rows.len(), cap) {
+            out.extend(self.decode_slots_sampled(&rows[offset..offset + len])?);
+            offset += len;
+        }
+        Ok(out)
     }
 
     fn prompt_batch_capacity(&self) -> usize {
@@ -479,7 +536,7 @@ impl SlotBackend for CudaBackend {
     }
 
     fn prompt_chunk_invariant_slots(&self) -> bool {
-        self.exact_slot_prefix()
+        self.slot_prefix_is_exact()
     }
 
     fn supports_prompt_chunks(&self) -> bool {
@@ -508,7 +565,7 @@ impl SlotBackend for CudaBackend {
                 0
             };
         }
-        let exact = self.exact_slot_prefix();
+        let exact = self.slot_prefix_is_exact();
         let mut best = self
             .prefix
             .as_ref()
@@ -542,5 +599,33 @@ impl SlotBackend for CudaBackend {
 
     fn rollback_slot_position(&mut self, slot: usize, steps: usize) -> Result<()> {
         self.rollback_slot_pos(slot, steps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tile_decode_batch_lens;
+
+    #[test]
+    fn tile_decode_batch_lens_covers_2_to_64_without_singleton_tails() {
+        for n in 2..=64 {
+            let chunks = tile_decode_batch_lens(n, 16);
+            assert!(!chunks.is_empty(), "n={n}");
+            assert_eq!(chunks.iter().sum::<usize>(), n, "n={n}, chunks={chunks:?}");
+            for &len in &chunks {
+                assert!(
+                    (2..=16).contains(&len),
+                    "n={n} produced invalid chunk len {len} in {chunks:?}"
+                );
+            }
+            if n <= 16 {
+                assert_eq!(chunks, vec![n], "n={n} must be single pass-through chunk");
+            }
+        }
+        assert_eq!(tile_decode_batch_lens(17, 16), vec![15, 2]);
+        assert_eq!(tile_decode_batch_lens(32, 16), vec![16, 16]);
+        assert_eq!(tile_decode_batch_lens(33, 16), vec![16, 15, 2]);
+        assert_eq!(tile_decode_batch_lens(49, 16), vec![16, 16, 15, 2]);
+        assert_eq!(tile_decode_batch_lens(64, 16), vec![16, 16, 16, 16]);
     }
 }

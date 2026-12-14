@@ -7,15 +7,176 @@
 //! each slot's rows attend its own cache through the same attention tile code as a
 //! one-slot prefill, so every row gets the bytes a one-slot prompt chunk gives it.
 
-use super::{CudaBackend, CudaMatmul, decode, failure, invalid, kv};
+use super::{CudaBackend, CudaMatmul, DeviceTensor, decode, failure, invalid, kv};
 use crate::{
     Result,
     slots::{BatchOutput, PromptChunk, PromptRow, RowSample, SampledPromptChunk},
 };
-use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use std::{collections::HashMap, sync::Arc};
+
+/// Projects `[n, t.width] -> [n, t.rows]` using the fastest valid dense prefill kernel
+/// for `t` (QTIP, FP16/BF16 Tensor-Core GEMM, packed K-quant GEMM, or universal `prefill_matmul`).
+#[allow(clippy::too_many_arguments)]
+fn launch_generic_slot_proj(
+    stream: &Arc<CudaStream>,
+    functions: &HashMap<&'static str, CudaFunction>,
+    matmul: CudaMatmul,
+    #[cfg(feature = "qtip-research")] qtip: Option<&mut super::qtip::QtipKernel>,
+    t: &DeviceTensor,
+    input: &CudaSlice<f32>,
+    output: &mut CudaSlice<f32>,
+    n: i32,
+) -> Result<()> {
+    #[cfg(feature = "qtip-research")]
+    if let Some(qtip) = qtip {
+        return qtip.matmul(stream, t, input, output, n as usize, matmul.tensor_prefill());
+    }
+    let (name, row_tile, token_tile) =
+        if matmul.tensor_prefill()
+            && n >= 128
+            && matches!(t.kind, 1 | 30)
+            && t.width % 32 == 0
+            && functions.contains_key("gemm_f16")
+        {
+            ("gemm_f16", 128u32, 128u32)
+        } else if matmul.f32_tiled()
+            && n >= 64
+            && matches!(t.kind, 12 | 14)
+            && t.width % 256 == 0
+            && functions.contains_key("gemm_packed_dense")
+        {
+            ("gemm_packed_dense", 64u32, 64u32)
+        } else {
+            ("prefill_matmul", 4u32, 32u32)
+        };
+    let func = functions
+        .get(name)
+        .ok_or_else(|| failure(format!("missing CUDA kernel {name}")))?;
+    let cfg = LaunchConfig {
+        grid_dim: (
+            (t.rows as u32).div_ceil(row_tile),
+            (n as u32).div_ceil(token_tile),
+            1,
+        ),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut builder = stream.launch_builder(func);
+    builder
+        .arg(&t.bytes)
+        .arg(&t.kind)
+        .arg(input)
+        .arg(output)
+        .arg(&t.width)
+        .arg(&t.rows)
+        .arg(&n);
+    unsafe { builder.launch(cfg) }.map_err(failure)?;
+    Ok(())
+}
 
 /// Most rows (prompt tokens over all slots) in one pass.
 const MAX_ROWS: usize = 4096;
+
+/// Pure model/runtime capability inputs for [`CudaBackend::slot_prefill_capacity`].
+///
+/// Extracted as a plain value type so multi-slot prefill eligibility across model
+/// families (Qwen3, Llama-3.1, Mistral, Qwen2.5, Llama-3.2, MoE, Gemma, quantized KV)
+/// is verified deterministically in CPU unit tests without requiring a GPU.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SlotPrefillEligibility {
+    pub slots: usize,
+    pub matmul_int8_fast: bool,
+    pub kv_f16: bool,
+    pub has_decode: bool,
+    pub paged_kv: bool,
+    pub dim: usize,
+    pub rotary_dim: usize,
+    pub experts: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub all_q_k_norm: bool,
+    pub has_rope_factors: bool,
+    pub has_attention_scale: bool,
+    pub has_embedding_norm: bool,
+    pub has_position_embedding: bool,
+    pub has_gemma: bool,
+    pub has_eagle3: bool,
+    pub has_sparse_kv: bool,
+    pub has_k_bounds: bool,
+    pub has_diagnostic: bool,
+    pub is_olmo2: bool,
+    pub parallel_residual: bool,
+    pub unit_residual_scale: bool,
+    pub clean_dense_layers: bool,
+    pub has_fused_slot_kernels: bool,
+    pub has_generic_slot_kernels: bool,
+    pub env_disabled: bool,
+}
+
+impl SlotPrefillEligibility {
+    fn common_ok(&self) -> bool {
+        self.slots > 1
+            && self.matmul_int8_fast
+            && self.kv_f16
+            && self.has_decode
+            && self.rotary_dim == self.dim
+            // MoE routing + grouped expert GEMMs require separate multi-slot kernel work.
+            && self.experts == 0
+            && self.kv_heads > 0
+            && self.heads > 0
+            && self.heads % self.kv_heads == 0
+            && !self.has_attention_scale
+            && !self.has_embedding_norm
+            && !self.has_position_embedding
+            // Gemma uses sliding-window / softcap / extra norms not in slot prefill kernels.
+            && !self.has_gemma
+            && !self.has_eagle3
+            && !self.has_sparse_kv
+            && !self.has_k_bounds
+            && !self.has_diagnostic
+            && !self.env_disabled
+    }
+
+    /// True when the legacy Qwen3 fast paths (`q6k_slot_prefill_forward`,
+    /// `q8_0_slot_prefill_forward`, and `batched_prefill_inner`'s fused Q/K-norm RoPE
+    /// slot path) are 100% sound for this model.
+    pub(super) fn is_legacy_qwen_fast_path(&self) -> bool {
+        self.common_ok()
+            && self.dim == 128
+            && self.all_q_k_norm
+            && !self.has_rope_factors
+            && self.heads == 4 * self.kv_heads
+            && self.has_fused_slot_kernels
+    }
+
+    /// True when `generic_slot_prefill_forward` can safely evaluate multi-slot
+    /// prompt chunks for this dense GQA model (e.g. Llama-3.1-8B F16/PLT1/GGUF,
+    /// Mistral, Qwen2.5, Llama-3.2, with optional `q_norm`/`k_norm`, optional
+    /// `rope_factors`, and arbitrary `heads % kv_heads == 0`).
+    pub(super) fn is_generic_dense_path(&self) -> bool {
+        let dim_ok = if self.paged_kv {
+            matches!(self.dim, 64 | 128 | 256)
+        } else {
+            self.dim > 0 && self.dim <= 128 && self.dim % 4 == 0
+        };
+        self.common_ok()
+            && dim_ok
+            && !self.is_olmo2
+            && !self.parallel_residual
+            && self.unit_residual_scale
+            && self.clean_dense_layers
+            && self.has_generic_slot_kernels
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        if self.is_legacy_qwen_fast_path() || self.is_generic_dense_path() {
+            MAX_ROWS
+        } else {
+            0
+        }
+    }
+}
 
 /// Paged FP16 device tables for one multi-slot prompt pass when `PagedKvArena` is active.
 pub(super) struct PagedSlotPrefill {
@@ -47,38 +208,103 @@ pub(super) struct SlotPrefill {
 }
 
 impl CudaBackend {
-    /// Most prompt rows `prefill_slots` / `prefill_slot_chunks` takes in one pass; 0 when unsupported.
-    pub(super) fn slot_prefill_capacity(&self) -> usize {
+    fn slot_prefill_eligibility(&self) -> SlotPrefillEligibility {
         let s = &self.weights.spec;
-        let layer_norms = self
+        let all_q_k_norm = !self.weights.layers.is_empty()
+            && self
+                .weights
+                .layers
+                .iter()
+                .all(|l| l.q_norm.is_some() && l.k_norm.is_some());
+        let any_q_k_norm = self
             .weights
             .layers
             .iter()
-            .all(|l| l.q_norm.is_some() && l.k_norm.is_some());
-        let supported = self.parked.len() > 1
-            && self.matmul == CudaMatmul::Int8Fast
-            && self.kv_format == kv::KvFormat::F16
-            && self.decode.is_some()
-            && s.dim == 128
-            && s.rotary_dim == s.dim
-            && s.experts == 0
-            && s.kv_heads > 0
-            && s.heads == 4 * s.kv_heads
-            && layer_norms
-            && s.attention_scale.is_none()
-            && self.weights.rope_factors.is_none()
-            && self.weights.embedding_norm.is_none()
-            && self.weights.position_embedding.is_none()
-            && self.weights.gemma.is_none()
-            && self.eagle3.is_none()
-            && self.sparse_kv_tokens.is_none()
-            && self.k_bounds.is_empty()
-            && self.diagnostic.is_none()
-            && ["attention_prefill_slots", "qkv_rope_cache_slots"]
+            .any(|l| l.q_norm.is_some() || l.k_norm.is_some());
+        let any_qkv_bias = self.weights.layers.iter().any(|l| l.qkv_bias.is_some());
+        let clean_dense_layers = !self.weights.layers.is_empty()
+            && self
+                .weights
+                .layers
                 .iter()
-                .all(|name| self.functions.contains_key(name))
-            && std::env::var_os("PALITO_NO_SLOT_PREFILL").is_none();
-        if supported { MAX_ROWS } else { 0 }
+                .all(|l| l.affine.is_none() && l.post_norms.is_none() && l.gate.is_some());
+        let has_fused_slot_kernels = ["attention_prefill_slots", "qkv_rope_cache_slots"]
+            .iter()
+            .all(|name| self.functions.contains_key(name));
+
+        let rope_kernel = if self.weights.rope_factors.is_some() {
+            "rotary_factored_tree"
+        } else {
+            "rotary_tree"
+        };
+        let has_base_generic = ["prefill_embedding", "residual", "swiglu", "check_finite", rope_kernel]
+            .iter()
+            .all(|name| self.functions.contains_key(name))
+            && (!any_q_k_norm || self.functions.contains_key("head_norm"))
+            && (!any_qkv_bias || self.functions.contains_key("add_row_bias"))
+            && (s.embedding_scale == 1.0 || self.functions.contains_key("gemma_embedding_scale"));
+        let has_attn_generic = if self.paged_kv.is_some() {
+            true
+        } else if !self.functions.contains_key("cache_kv_slots") {
+            false
+        } else if s.dim == 128 && s.kv_heads > 0 && s.heads == 4 * s.kv_heads {
+            self.functions.contains_key("attention_prefill_slots")
+                || self.functions.contains_key("attention_prefill_flash4")
+        } else if s.dim == 128 {
+            self.functions.contains_key("attention_prefill_flash4")
+        } else {
+            self.functions.contains_key("attention_prefill_flash4_dim")
+        };
+
+        SlotPrefillEligibility {
+            slots: self.parked.len(),
+            matmul_int8_fast: self.matmul == CudaMatmul::Int8Fast,
+            kv_f16: self.kv_format == kv::KvFormat::F16,
+            has_decode: self.decode.is_some(),
+            paged_kv: self.paged_kv.is_some(),
+            dim: s.dim,
+            rotary_dim: s.rotary_dim,
+            experts: s.experts,
+            heads: s.heads,
+            kv_heads: s.kv_heads,
+            all_q_k_norm,
+            has_rope_factors: self.weights.rope_factors.is_some(),
+            has_attention_scale: s.attention_scale.is_some(),
+            has_embedding_norm: self.weights.embedding_norm.is_some(),
+            has_position_embedding: self.weights.position_embedding.is_some(),
+            has_gemma: self.weights.gemma.is_some(),
+            has_eagle3: self.eagle3.is_some(),
+            has_sparse_kv: self.sparse_kv_tokens.is_some(),
+            has_k_bounds: !self.k_bounds.is_empty(),
+            has_diagnostic: self.diagnostic.is_some(),
+            is_olmo2: s.info.architecture == "olmo2",
+            parallel_residual: s.parallel_residual,
+            unit_residual_scale: s.residual_scale == 1.0,
+            clean_dense_layers,
+            has_fused_slot_kernels,
+            has_generic_slot_kernels: has_base_generic && has_attn_generic,
+            env_disabled: std::env::var_os("PALITO_NO_SLOT_PREFILL").is_some(),
+        }
+    }
+
+    pub(super) fn legacy_qwen_slot_prefill_eligible(&self) -> bool {
+        self.slot_prefill_eligibility().is_legacy_qwen_fast_path()
+    }
+
+    /// Whether slot prompt evaluation is chunk-invariant across split boundaries.
+    /// Restricts `exact_slot_prefix()`'s Q6_K/Q8_0 slot-prefill fast paths to models
+    /// that actually take those legacy fast paths (while keeping `prompt_chunk_invariant()`
+    /// true for all PLT1 dense models, including Llama-3.1-8B PLT1).
+    pub(super) fn slot_prefix_is_exact(&self) -> bool {
+        if self.prompt_chunk_invariant() {
+            return true;
+        }
+        self.legacy_qwen_slot_prefill_eligible() && self.exact_slot_prefix()
+    }
+
+    /// Most prompt rows `prefill_slots` / `prefill_slot_chunks` takes in one pass; 0 when unsupported.
+    pub(super) fn slot_prefill_capacity(&self) -> usize {
+        self.slot_prefill_eligibility().capacity()
     }
 
     /// Lazily grows the shared activation workspace up to `MAX_ROWS` when a multi-slot
@@ -183,16 +409,7 @@ impl CudaBackend {
         }
         self.prepare_slot_prefill(rows)?;
         let tokens: Vec<i32> = rows.iter().flat_map(|r| r.tokens.iter().copied()).collect();
-        if self.q6k_slot_prefill_supported() {
-            self.q6k_slot_prefill_forward(&tokens)?;
-        } else if self.q8_0_slot_prefill_supported() {
-            self.q8_0_slot_prefill_forward(&tokens)?;
-        } else {
-            self.force_prefill_path = true;
-            let result = self.batched_prefill_inner(&tokens, 0, false, None, false, false);
-            self.force_prefill_path = false;
-            result?;
-        }
+        self.run_slot_prefill_forward(rows, &tokens)?;
         let next = self.greedy_segments_chunks(rows)?;
         for (row, &token) in rows.iter().zip(&next) {
             let (state, prefix, decode) = self.slot_parts(row.slot)?;
@@ -276,16 +493,7 @@ impl CudaBackend {
             .collect();
         self.prepare_slot_prefill(&plain_chunks)?;
         let tokens: Vec<i32> = rows.iter().flat_map(|r| r.tokens.iter().copied()).collect();
-        if self.q6k_slot_prefill_supported() {
-            self.q6k_slot_prefill_forward(&tokens)?;
-        } else if self.q8_0_slot_prefill_supported() {
-            self.q8_0_slot_prefill_forward(&tokens)?;
-        } else {
-            self.force_prefill_path = true;
-            let result = self.batched_prefill_inner(&tokens, 0, false, None, false, false);
-            self.force_prefill_path = false;
-            result?;
-        }
+        self.run_slot_prefill_forward(&plain_chunks, &tokens)?;
 
         let mut sampled_positions: Vec<(usize, usize, RowSample<'_>)> = Vec::new();
         let mut end_row = 0usize;
@@ -351,6 +559,594 @@ impl CudaBackend {
             self.record_slot_live_prompt(row.slot, row.tokens, row.position as usize);
         }
         Ok(out)
+    }
+
+    /// Dispatches multi-slot prefill forward pass:
+    /// - Legacy Qwen3 fast paths (`q6k_slot_prefill_forward`, `q8_0_slot_prefill_forward`,
+    ///   `batched_prefill_inner`) for models with `q_norm && k_norm && rope_factors.is_none()
+    ///   && dim == 128 && heads == 4 * kv_heads`.
+    /// - `generic_slot_prefill_forward` for all other eligible dense GQA models (Llama-3.1-8B
+    ///   F16/PLT1/GGUF, Mistral, Qwen2.5, Llama-3.2, arbitrary `heads % kv_heads == 0`,
+    ///   optional `q_norm`/`k_norm`, optional `rope_factors`, contiguous & paged FP16 KV).
+    fn run_slot_prefill_forward(&mut self, rows: &[PromptChunk], tokens: &[i32]) -> Result<()> {
+        if self.legacy_qwen_slot_prefill_eligible() {
+            if self.q6k_slot_prefill_supported() {
+                return self.q6k_slot_prefill_forward(tokens);
+            }
+            if self.q8_0_slot_prefill_supported() {
+                return self.q8_0_slot_prefill_forward(tokens);
+            }
+            self.force_prefill_path = true;
+            let result = self.batched_prefill_inner(tokens, 0, false, None, false, false);
+            self.force_prefill_path = false;
+            return result;
+        }
+        self.generic_slot_prefill_forward(rows, tokens)
+    }
+
+    /// Generalized multi-slot dense GQA prefill forward pass supporting optional
+    /// `q_norm`/`k_norm`, optional `rope_factors` (Llama-3.1 scaling), optional `qkv_bias`
+    /// (Qwen2.5), arbitrary `heads % kv_heads == 0`, PLT1/F16/GGUF weights, and both
+    /// contiguous and paged FP16 KV caches.
+    fn generic_slot_prefill_forward(
+        &mut self,
+        rows: &[PromptChunk],
+        tokens: &[i32],
+    ) -> Result<()> {
+        let p = self
+            .slot_prefill
+            .take()
+            .ok_or_else(|| failure("slot prefill tables missing"))?;
+        if p.rows != tokens.len() {
+            return Err(failure("slot prompt batch size mismatch"));
+        }
+
+        let s = &self.weights.spec;
+        let nt = tokens.len();
+        let n = nt as i32;
+        let w = s.width as i32;
+        let dim = s.dim as i32;
+        let heads = s.heads as i32;
+        let kv_heads = s.kv_heads as i32;
+        let qw = heads * dim;
+        let kw = kv_heads * dim;
+        let neox = i32::from(s.neox);
+        let epsilon = s.epsilon;
+        let rope_base = s.rope_base;
+        let rope_attn_factor = s.rope_attn_factor;
+        let embedding_scale = s.embedding_scale;
+        let total_width = w * n;
+        let activated = s.hidden as i32 * n;
+        let n_layers = self.weights.layers.len();
+        let vector = |size: i32| ((size as u32).div_ceil(256), 1, 1);
+
+        // 1. Embedding lookup across all prompt tokens.
+        if let Some(def) = self.deferred_embedding.as_mut() {
+            def.upload_batch(&self.stream, tokens, &mut self.work.x)?;
+        } else {
+            let ids = self
+                .work
+                .tokens
+                .as_mut()
+                .ok_or_else(|| failure("batched prefill token workspace missing"))?;
+            self.stream.memcpy_htod(tokens, ids).map_err(failure)?;
+            let t = &self.weights.embedding;
+            launch!(
+                self,
+                "prefill_embedding",
+                ((w as u32).div_ceil(256), n as u32, 1),
+                &t.bytes,
+                &t.kind,
+                self.work.tokens.as_ref().unwrap(),
+                &mut self.work.x,
+                &w
+            );
+        }
+        if embedding_scale != 1.0 {
+            launch!(
+                self,
+                "gemma_embedding_scale",
+                vector(total_width),
+                &mut self.work.x,
+                &total_width,
+                &embedding_scale
+            );
+        }
+        #[cfg(feature = "qtip-research")]
+        if let Some(plt1) = &self.plt1_hyb {
+            plt1.r1_enter(&mut self.work.x, s.width, nt)?;
+        }
+
+        #[cfg(feature = "qtip-research")]
+        let use_imma = self.matmul.tensor_prefill();
+        let mma_fast = self.matmul.tensor_prefill() && self.functions.contains_key("attention_prefill_mma_fast");
+
+        for index in 0..n_layers {
+            // 2a. Attention RMSNorm.
+            {
+                let l = &self.weights.layers[index];
+                transformer_norm!(
+                    self,
+                    &self.work.x,
+                    l.norm.as_ref(),
+                    None::<&DeviceTensor>,
+                    n,
+                    w,
+                    epsilon
+                );
+            }
+
+            // 2b. Batched Q, K, V projections.
+            #[cfg(feature = "qtip-research")]
+            let ran_plt1_qkv = if let Some(plt1) = &mut self.plt1_hyb {
+                let (q_ptr, k_ptr, v_ptr) = {
+                    let pl = &plt1.layers[index];
+                    (&pl.q as *const _, &pl.k as *const _, &pl.v as *const _)
+                };
+                unsafe {
+                    plt1.run_dense_prefill_multi(
+                        &[
+                            (&*q_ptr, &mut self.work.q),
+                            (&*k_ptr, &mut self.work.k),
+                            (&*v_ptr, &mut self.work.v),
+                        ],
+                        &self.work.normalized,
+                        None,
+                        nt,
+                        use_imma,
+                    )?;
+                }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "qtip-research"))]
+            let ran_plt1_qkv = false;
+
+            if !ran_plt1_qkv {
+                let l = &self.weights.layers[index];
+                for (tensor, output) in [
+                    (&l.q, &mut self.work.q),
+                    (&l.k, &mut self.work.k),
+                    (&l.v, &mut self.work.v),
+                ] {
+                    launch_generic_slot_proj(
+                        &self.stream,
+                        &self.functions,
+                        self.matmul,
+                        #[cfg(feature = "qtip-research")]
+                        self.qtip.as_mut(),
+                        tensor,
+                        &self.work.normalized,
+                        output,
+                        n,
+                    )?;
+                }
+            }
+            if let Some(biases) = &self.weights.layers[index].qkv_bias {
+                for (bias, output) in [
+                    (&biases[0], &mut self.work.q),
+                    (&biases[1], &mut self.work.k),
+                    (&biases[2], &mut self.work.v),
+                ] {
+                    launch!(
+                        self,
+                        "add_row_bias",
+                        ((bias.width as u32).div_ceil(256), n as u32, 1),
+                        &mut *output,
+                        &bias.bytes,
+                        &bias.width
+                    );
+                }
+            }
+
+            // 2c. Optional Q/K head norm + RoPE (with optional rope_factors) + KV cache store.
+            {
+                let l = &self.weights.layers[index];
+                let use_fused_qkv_rope = p.paged.is_none()
+                    && l.q_norm.is_some()
+                    && l.k_norm.is_some()
+                    && self.weights.rope_factors.is_none()
+                    && dim == 128
+                    && self.functions.contains_key("qkv_rope_cache_slots");
+                if use_fused_qkv_rope {
+                    let qn = l.q_norm.as_ref().unwrap();
+                    let kn = l.k_norm.as_ref().unwrap();
+                    let key_table = p.row_keys.slice(index * nt..(index + 1) * nt);
+                    let value_table = p.row_values.slice(index * nt..(index + 1) * nt);
+                    launch!(
+                        self,
+                        "qkv_rope_cache_slots",
+                        ((heads + kv_heads) as u32, n as u32, 1),
+                        &mut self.work.q,
+                        &qn.bytes,
+                        &heads,
+                        &mut self.work.k,
+                        &kn.bytes,
+                        &self.work.v,
+                        &key_table,
+                        &value_table,
+                        &kv_heads,
+                        &epsilon,
+                        &p.positions,
+                        &rope_base,
+                        &neox
+                    );
+                } else {
+                    for (norm, values, size) in [
+                        (&l.q_norm, &mut self.work.q, qw),
+                        (&l.k_norm, &mut self.work.k, kw),
+                    ] {
+                        if let Some(norm) = norm {
+                            launch!(
+                                self,
+                                "head_norm",
+                                ((size / dim * n) as u32, 1, 1),
+                                &mut *values,
+                                &norm.bytes,
+                                &dim,
+                                &epsilon
+                            );
+                        }
+                        let grid = (((size / 2) as u32).div_ceil(256), n as u32, 1);
+                        if let Some(factors) = &self.weights.rope_factors {
+                            launch!(
+                                self,
+                                "rotary_factored_tree",
+                                grid; 256,
+                                values,
+                                &size,
+                                &dim,
+                                &p.positions,
+                                &rope_base,
+                                &neox,
+                                &factors.bytes,
+                                &rope_attn_factor
+                            );
+                        } else {
+                            launch!(
+                                self,
+                                "rotary_tree",
+                                grid,
+                                values,
+                                &size,
+                                &dim,
+                                &p.positions,
+                                &rope_base,
+                                &neox
+                            );
+                        }
+                    }
+                    if let Some(paged_p) = &p.paged {
+                        let arena = self
+                            .paged_kv
+                            .as_ref()
+                            .ok_or_else(|| failure("paged KV arena missing"))?;
+                        arena.append_slots_fp16(
+                            index,
+                            &self.work.k,
+                            &self.work.v,
+                            &paged_p.block_tables,
+                            &paged_p.row_slot_idx,
+                            &p.positions,
+                            nt,
+                        )?;
+                    } else {
+                        let key_table = p.row_keys.slice(index * nt..(index + 1) * nt);
+                        let value_table = p.row_values.slice(index * nt..(index + 1) * nt);
+                        launch!(
+                            self,
+                            "cache_kv_slots",
+                            ((kw as u32).div_ceil(256), n as u32, 1),
+                            &self.work.k,
+                            &self.work.v,
+                            &key_table,
+                            &value_table,
+                            &kw,
+                            &p.positions
+                        );
+                    }
+                }
+            }
+
+            // 2d. Multi-slot prefill attention.
+            if let Some(paged_p) = &p.paged {
+                let arena = self
+                    .paged_kv
+                    .as_ref()
+                    .ok_or_else(|| failure("paged KV arena missing"))?;
+                arena.attention_prefill_slots_fp16(
+                    index,
+                    &self.work.q,
+                    &paged_p.block_tables,
+                    &p.segments,
+                    &mut self.work.attended,
+                    p.count,
+                    paged_p.max_q_tiles_8,
+                )?;
+            } else if dim == 128
+                && heads == 4 * kv_heads
+                && self.functions.contains_key("attention_prefill_slots")
+            {
+                let segments = p.count;
+                let key_table = p.segment_keys.slice(index * segments..(index + 1) * segments);
+                let value_table = p.segment_values.slice(index * segments..(index + 1) * segments);
+                launch!(
+                    self,
+                    "attention_prefill_slots",
+                    (kv_heads as u32, p.tiles, segments as u32); 128,
+                    &self.work.q,
+                    &key_table,
+                    &value_table,
+                    &mut self.work.attended,
+                    &heads,
+                    &kv_heads,
+                    &p.segments
+                );
+            } else {
+                // Arbitrary GQA ratio or head_dim <= 128 on contiguous FP16 KV: evaluate each
+                // segment's attention against its own slot's KV cache while keeping all GEMMs batched.
+                let qw_usize = qw as usize;
+                let mut first = 0usize;
+                for row in rows {
+                    let seg_n = row.tokens.len();
+                    let seg_n_i32 = seg_n as i32;
+                    let count = row.position as i32 + 1;
+                    let (k_buf, v_buf) = if row.slot == self.active_slot {
+                        (&self.keys[index], &self.values[index])
+                    } else {
+                        let parked = self.parked[row.slot]
+                            .as_ref()
+                            .ok_or_else(|| invalid("slot out of range"))?;
+                        (&parked.keys[index], &parked.values[index])
+                    };
+                    let q_slice = self.work.q.slice(first * qw_usize..(first + seg_n) * qw_usize);
+                    let mut out_slice = self
+                        .work
+                        .attended
+                        .slice_mut(first * qw_usize..(first + seg_n) * qw_usize);
+                    if dim == 128 {
+                        let (name, grid_y, threads) =
+                            if mma_fast
+                                && heads == 8 * kv_heads
+                                && self.functions.contains_key("attention_prefill_mma_fast")
+                            {
+                                ("attention_prefill_mma_fast", (seg_n as u32).div_ceil(8), 128)
+                            } else if mma_fast
+                                && heads == kv_heads
+                                && self.functions.contains_key("attention_prefill_mma_fast_mha")
+                            {
+                                ("attention_prefill_mma_fast_mha", (seg_n as u32).div_ceil(64), 128)
+                            } else {
+                                ("attention_prefill_flash4", (seg_n as u32).div_ceil(4), 512)
+                            };
+                        launch!(
+                            self,
+                            name,
+                            (kv_heads as u32, grid_y, 1); threads,
+                            &q_slice,
+                            k_buf,
+                            v_buf,
+                            &mut out_slice,
+                            &heads,
+                            &kv_heads,
+                            &seg_n_i32,
+                            &count
+                        );
+                    } else if mma_fast
+                        && dim == 64
+                        && heads == 4 * kv_heads
+                        && self.functions.contains_key("attention_prefill_mma_fast_g4d64")
+                    {
+                        launch!(
+                            self,
+                            "attention_prefill_mma_fast_g4d64",
+                            (kv_heads as u32, (seg_n as u32).div_ceil(16), 1); 128,
+                            &q_slice,
+                            k_buf,
+                            v_buf,
+                            &mut out_slice,
+                            &heads,
+                            &kv_heads,
+                            &seg_n_i32,
+                            &count
+                        );
+                    } else if mma_fast
+                        && dim == 96
+                        && heads == kv_heads
+                        && self.functions.contains_key("attention_prefill_mma_fast_mha96")
+                    {
+                        launch!(
+                            self,
+                            "attention_prefill_mma_fast_mha96",
+                            (kv_heads as u32, (seg_n as u32).div_ceil(64), 1); 128,
+                            &q_slice,
+                            k_buf,
+                            v_buf,
+                            &mut out_slice,
+                            &heads,
+                            &kv_heads,
+                            &seg_n_i32,
+                            &count
+                        );
+                    } else {
+                        launch!(
+                            self,
+                            "attention_prefill_flash4_dim",
+                            (kv_heads as u32, (seg_n as u32).div_ceil(4), 1); 512,
+                            &q_slice,
+                            k_buf,
+                            v_buf,
+                            &mut out_slice,
+                            &dim,
+                            &heads,
+                            &kv_heads,
+                            &seg_n_i32,
+                            &count
+                        );
+                    }
+                    first += seg_n;
+                }
+            }
+
+            // 2e. Output projection + residual add.
+            #[cfg(feature = "qtip-research")]
+            let ran_plt1_o = if let Some(plt1) = &mut self.plt1_hyb {
+                let o_ptr = &plt1.layers[index].o as *const _;
+                unsafe {
+                    plt1.run_dense_prefill_multi(
+                        &[(&*o_ptr, &mut self.work.projected)],
+                        &self.work.attended,
+                        None,
+                        nt,
+                        use_imma,
+                    )?;
+                }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "qtip-research"))]
+            let ran_plt1_o = false;
+
+            if !ran_plt1_o {
+                launch_generic_slot_proj(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    #[cfg(feature = "qtip-research")]
+                    self.qtip.as_mut(),
+                    &self.weights.layers[index].output,
+                    &self.work.attended,
+                    &mut self.work.projected,
+                    n,
+                )?;
+            }
+            launch!(
+                self,
+                "residual",
+                vector(total_width),
+                &mut self.work.x,
+                &self.work.projected,
+                &total_width
+            );
+
+            // 2f. FFN RMSNorm.
+            {
+                let l = &self.weights.layers[index];
+                transformer_norm!(
+                    self,
+                    &self.work.x,
+                    l.ffn_norm.as_ref(),
+                    None::<&DeviceTensor>,
+                    n,
+                    w,
+                    epsilon
+                );
+            }
+
+            // 2g. Batched SwiGLU FFN + residual add.
+            #[cfg(feature = "qtip-research")]
+            let ran_plt1_ffn = if let Some(plt1) = &mut self.plt1_hyb {
+                let (g_ptr, u_ptr, d_ptr) = {
+                    let pl = &plt1.layers[index];
+                    (&pl.gate as *const _, &pl.up as *const _, &pl.down as *const _)
+                };
+                unsafe {
+                    plt1.run_dense_prefill_multi(
+                        &[(&*g_ptr, &mut self.work.gate), (&*u_ptr, &mut self.work.up)],
+                        &self.work.normalized,
+                        None,
+                        nt,
+                        use_imma,
+                    )?;
+                    plt1.run_dense_prefill_multi(
+                        &[(&*d_ptr, &mut self.work.down)],
+                        &self.work.gate,
+                        Some(&self.work.up),
+                        nt,
+                        use_imma,
+                    )?;
+                }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(feature = "qtip-research"))]
+            let ran_plt1_ffn = false;
+
+            if !ran_plt1_ffn {
+                let l = &self.weights.layers[index];
+                let gate = l
+                    .gate
+                    .as_ref()
+                    .ok_or_else(|| failure("slot prefill requires gated SwiGLU FFN"))?;
+                launch_generic_slot_proj(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    #[cfg(feature = "qtip-research")]
+                    self.qtip.as_mut(),
+                    gate,
+                    &self.work.normalized,
+                    &mut self.work.gate,
+                    n,
+                )?;
+                launch_generic_slot_proj(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    #[cfg(feature = "qtip-research")]
+                    self.qtip.as_mut(),
+                    &l.up,
+                    &self.work.normalized,
+                    &mut self.work.up,
+                    n,
+                )?;
+                launch!(
+                    self,
+                    "swiglu",
+                    vector(activated),
+                    &mut self.work.gate,
+                    &self.work.up,
+                    &activated
+                );
+                launch_generic_slot_proj(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    #[cfg(feature = "qtip-research")]
+                    self.qtip.as_mut(),
+                    &self.weights.layers[index].down,
+                    &self.work.gate,
+                    &mut self.work.down,
+                    n,
+                )?;
+            }
+            launch!(
+                self,
+                "residual",
+                vector(total_width),
+                &mut self.work.x,
+                &self.work.down,
+                &total_width
+            );
+        }
+
+        #[cfg(feature = "qtip-research")]
+        if let Some(plt1) = &self.plt1_hyb {
+            plt1.r1_exit(&mut self.work.x, s.width, nt)?;
+        }
+        launch!(
+            self,
+            "check_finite",
+            vector(total_width),
+            &self.work.x,
+            &total_width,
+            &mut self.work.status
+        );
+        drop(p);
+        Ok(())
     }
 
     fn slot_parts(
@@ -583,7 +1379,7 @@ impl CudaBackend {
                     .and_then(|p| p.prefix.as_ref())
             }
         };
-        let exact = self.exact_slot_prefix();
+        let exact = self.slot_prefix_is_exact();
         let Some(first) = cache(rows[0].slot) else {
             return 0;
         };
@@ -951,5 +1747,110 @@ mod tests {
         assert_eq!(decode_out.len(), 4);
         assert!(decode_out.iter().all(|o| matches!(o, BatchOutput::Token(_))));
         Ok(())
+    }
+
+    fn base_eligibility() -> SlotPrefillEligibility {
+        SlotPrefillEligibility {
+            slots: 8,
+            matmul_int8_fast: true,
+            kv_f16: true,
+            has_decode: true,
+            paged_kv: false,
+            dim: 128,
+            rotary_dim: 128,
+            experts: 0,
+            heads: 32,
+            kv_heads: 8,
+            all_q_k_norm: true,
+            has_rope_factors: false,
+            has_attention_scale: false,
+            has_embedding_norm: false,
+            has_position_embedding: false,
+            has_gemma: false,
+            has_eagle3: false,
+            has_sparse_kv: false,
+            has_k_bounds: false,
+            has_diagnostic: false,
+            is_olmo2: false,
+            parallel_residual: false,
+            unit_residual_scale: true,
+            clean_dense_layers: true,
+            has_fused_slot_kernels: true,
+            has_generic_slot_kernels: true,
+            env_disabled: false,
+        }
+    }
+
+    #[test]
+    fn slot_prefill_eligibility_supports_qwen3_llama31_and_general_dense_gqa() {
+        // 1. Qwen3-8B (heads=32, kv_heads=8, dim=128, q_norm+k_norm, no rope_factors).
+        let qwen3 = base_eligibility();
+        assert!(qwen3.is_legacy_qwen_fast_path());
+        assert_eq!(qwen3.capacity(), MAX_ROWS);
+
+        // 2. Llama-3.1-8B F16/PLT1/GGUF (no q_norm/k_norm, with Llama-3.1 rope_factors).
+        let llama31 = SlotPrefillEligibility {
+            all_q_k_norm: false,
+            has_rope_factors: true,
+            ..base_eligibility()
+        };
+        assert!(!llama31.is_legacy_qwen_fast_path());
+        assert!(llama31.is_generic_dense_path());
+        assert_eq!(llama31.capacity(), MAX_ROWS);
+
+        // 3. Llama-3.1-8B with --paged-kv FP16.
+        let llama31_paged = SlotPrefillEligibility { paged_kv: true, ..llama31 };
+        assert_eq!(llama31_paged.capacity(), MAX_ROWS);
+
+        // 4. Mistral-7B / Llama-3-8B (no q_norm/k_norm, no rope_factors).
+        let mistral = SlotPrefillEligibility {
+            all_q_k_norm: false,
+            has_rope_factors: false,
+            ..base_eligibility()
+        };
+        assert_eq!(mistral.capacity(), MAX_ROWS);
+
+        // 5. Qwen2.5-7B (arbitrary GQA ratio 7: heads=28, kv_heads=4, qkv_bias supported).
+        let qwen25 = SlotPrefillEligibility {
+            heads: 28,
+            kv_heads: 4,
+            all_q_k_norm: false,
+            ..base_eligibility()
+        };
+        assert!(!qwen25.is_legacy_qwen_fast_path());
+        assert!(qwen25.is_generic_dense_path());
+        assert_eq!(qwen25.capacity(), MAX_ROWS);
+
+        // 6. Llama-3.2-1B (dim=64, heads=32, kv_heads=8, rope_factors=true).
+        let llama32_1b = SlotPrefillEligibility {
+            dim: 64,
+            rotary_dim: 64,
+            all_q_k_norm: false,
+            has_rope_factors: true,
+            ..base_eligibility()
+        };
+        assert_eq!(llama32_1b.capacity(), MAX_ROWS);
+
+        // 7. Paged KV supports dim=256 too; contiguous rejects dim=256.
+        let dim256_paged = SlotPrefillEligibility {
+            dim: 256,
+            rotary_dim: 256,
+            paged_kv: true,
+            all_q_k_norm: false,
+            ..base_eligibility()
+        };
+        assert_eq!(dim256_paged.capacity(), MAX_ROWS);
+        assert_eq!(
+            SlotPrefillEligibility { paged_kv: false, ..dim256_paged }.capacity(),
+            0
+        );
+
+        // 8. Unsupported cases remain cleanly rejected.
+        assert_eq!(SlotPrefillEligibility { experts: 128, ..base_eligibility() }.capacity(), 0);
+        assert_eq!(SlotPrefillEligibility { has_gemma: true, ..base_eligibility() }.capacity(), 0);
+        assert_eq!(SlotPrefillEligibility { kv_f16: false, ..base_eligibility() }.capacity(), 0);
+        assert_eq!(SlotPrefillEligibility { heads: 30, kv_heads: 8, ..base_eligibility() }.capacity(), 0);
+        assert_eq!(SlotPrefillEligibility { env_disabled: true, ..base_eligibility() }.capacity(), 0);
+        assert_eq!(SlotPrefillEligibility { slots: 1, ..base_eligibility() }.capacity(), 0);
     }
 }

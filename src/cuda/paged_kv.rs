@@ -35,6 +35,9 @@ pub enum KvPageFormat {
     /// Inline warp `FWHT` rotated `K` + `FP8 E4M3` (`amax/448` FP16 scale) and unrotated
     /// `FP8 E4M3` `V` (`1,088 B/tok/layer` @ `4KV, d=128`, `1.88x` compression).
     Fp8E4M3Hadamard,
+    /// Unrotated exact `FP16` `K` and `V` (`2,048 B/tok/layer` @ `4KV, d=128`, `1.0x` vs FP16),
+    /// matching `KvFormat::F16` precision for zero-copy multi-slot paged server KV pooling.
+    Fp16,
 }
 
 impl KvPageFormat {
@@ -44,6 +47,7 @@ impl KvPageFormat {
         match self {
             Self::K4V4Hadamard => PAGE_TOKENS * head_dim + 128,
             Self::Fp8E4M3Hadamard => 2 * PAGE_TOKENS * head_dim + 256,
+            Self::Fp16 => 4 * PAGE_TOKENS * head_dim,
         }
     }
 
@@ -63,8 +67,73 @@ impl KvPageFormat {
     #[inline]
     const fn is_fp8(self) -> i32 {
         match self {
-            Self::K4V4Hadamard => 0,
+            Self::K4V4Hadamard | Self::Fp16 => 0,
             Self::Fp8E4M3Hadamard => 1,
+        }
+    }
+}
+
+/// Maximum 16-token-aligned prefix tokens that may be restored for a prompt of length
+/// `prompt_len`, leaving at least 1 final token to evaluate for next-token logits.
+#[inline]
+pub const fn clamp_prefix_tokens(prompt_len: usize) -> usize {
+    (prompt_len.saturating_sub(1) / PAGE_TOKENS) * PAGE_TOKENS
+}
+
+/// Validates `--kv-pool-fraction` (must be finite and in `0.1..=0.9`).
+pub fn validate_kv_pool_fraction(fraction: f32) -> Result<f32> {
+    if !fraction.is_finite() || !(0.1..=0.9).contains(&fraction) {
+        return Err(invalid(
+            "--kv-pool-fraction must be between 0.1 and 0.9",
+        ));
+    }
+    Ok(fraction)
+}
+
+/// Computes the physical page budget (`max_pages`) for a shared `PagedKvArena`.
+///
+/// - `kv_pool_fraction == None` (default): bounded by `slots * ceil(context_tokens / 16)`
+///   so desktop/workstation users never get an unconditional 72% VRAM lockup.
+/// - `kv_pool_fraction == Some(frac)` (`0.1..=0.9`): allocates `floor(available_kv_bytes * frac)`
+///   bytes worth of pages across all layers (at least `ceil(context_tokens / 16)` pages when
+///   `available_kv_bytes` permits, otherwise fails cleanly).
+pub fn compute_paged_kv_max_pages(
+    slots: usize,
+    context_tokens: usize,
+    n_layers: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    format: KvPageFormat,
+    kv_pool_fraction: Option<f32>,
+    available_kv_bytes: u64,
+) -> Result<usize> {
+    if slots == 0 || context_tokens == 0 || n_layers == 0 || n_kv_heads == 0 || head_dim == 0 {
+        return Err(invalid("paged KV sizing requires positive dimensions"));
+    }
+    let pages_per_slot = context_tokens.div_ceil(PAGE_TOKENS);
+    let bytes_per_page = (n_layers as u64)
+        .checked_mul(n_kv_heads as u64)
+        .and_then(|n| n.checked_mul(format.page_head_bytes(head_dim) as u64))
+        .ok_or_else(|| invalid("paged KV page size overflow"))?;
+    if bytes_per_page == 0 {
+        return Err(invalid("paged KV page size must be positive"));
+    }
+    match kv_pool_fraction {
+        None => slots
+            .checked_mul(pages_per_slot)
+            .ok_or_else(|| invalid("paged KV page count overflow")),
+        Some(frac) => {
+            let frac = validate_kv_pool_fraction(frac)?;
+            let budget_bytes = ((available_kv_bytes as f64) * f64::from(frac)).floor() as u64;
+            let pages = (budget_bytes / bytes_per_page) as usize;
+            if pages < pages_per_slot {
+                return Err(invalid(format!(
+                    "--kv-pool-fraction {frac} yields only {pages} KV pages ({} tokens), \
+                     below one {context_tokens}-token context ({pages_per_slot} pages)",
+                    pages * PAGE_TOKENS
+                )));
+            }
+            Ok(pages)
         }
     }
 }
@@ -104,6 +173,11 @@ impl PagedKvConfig {
         }
         if self.default_splits == 0 {
             return Err(invalid("PagedKvConfig requires default_splits >= 1"));
+        }
+        if self.format == KvPageFormat::Fp16 && self.hot_tail_enabled {
+            return Err(invalid(
+                "KvPageFormat::Fp16 is already exact FP16; hot_tail_enabled must be false",
+            ));
         }
         Ok(())
     }
@@ -451,14 +525,43 @@ impl RadixPrefixTable {
         (block_hash, page_id)
     }
 
-    /// Matches the longest 16-token-aligned prefix of `prompt_tokens`, bumps `ref_count`
+    /// Read-only probe returning how many leading tokens of `prompt_tokens` are
+    /// cached in `RadixPrefixTable` (clamped to `clamp_prefix_tokens(prompt_tokens.len())`
+    /// so at least 1 final token always remains to evaluate for logits).
+    /// Never mutates `clock`, `last_access_tick`, or allocator refcounts.
+    pub fn restorable_prefix_len(&self, prompt_tokens: &[i32]) -> usize {
+        let max_tokens = clamp_prefix_tokens(prompt_tokens.len());
+        if max_tokens == 0 || self.entries.is_empty() {
+            return 0;
+        }
+        let mut parent_hash = Self::ROOT_HASH;
+        let mut matched_pages = 0usize;
+        for chunk in prompt_tokens[..max_tokens].chunks_exact(PAGE_TOKENS) {
+            let page_toks: &[i32; PAGE_TOKENS] = chunk.try_into().expect("16-token exact chunk");
+            let h = Self::hash_page(parent_hash, page_toks);
+            let Some(entry) = self.entries.get(&h) else {
+                break;
+            };
+            if entry.parent_hash != parent_hash || &entry.tokens != page_toks {
+                break;
+            }
+            matched_pages += 1;
+            parent_hash = h;
+        }
+        matched_pages * PAGE_TOKENS
+    }
+
+    /// Matches the longest 16-token-aligned prefix of `prompt_tokens` (clamped to
+    /// `(prompt_tokens.len().saturating_sub(1) / PAGE_TOKENS) * PAGE_TOKENS` so exact
+    /// multiples of 16 still leave at least 1 final token for logits), bumps `ref_count`
     /// on every matched physical page in `O(S/16)` CPU time, and returns `(restored_tokens, block_table)`.
     pub fn match_and_acquire_prefix(
         &mut self,
         prompt_tokens: &[i32],
         allocator: &mut PagePoolAllocator,
     ) -> (usize, Vec<i32>) {
-        let max_full_pages = prompt_tokens.len() / PAGE_TOKENS;
+        let max_tokens = clamp_prefix_tokens(prompt_tokens.len());
+        let max_full_pages = max_tokens / PAGE_TOKENS;
         if max_full_pages == 0 || self.entries.is_empty() {
             return (0, Vec::new());
         }
@@ -468,7 +571,7 @@ impl RadixPrefixTable {
         let mut parent_hash = Self::ROOT_HASH;
         let mut block_table = Vec::with_capacity(max_full_pages);
 
-        for chunk in prompt_tokens.chunks_exact(PAGE_TOKENS) {
+        for chunk in prompt_tokens[..max_tokens].chunks_exact(PAGE_TOKENS) {
             let page_toks: &[i32; PAGE_TOKENS] = chunk.try_into().expect("16-token exact chunk");
             let h = Self::hash_page(parent_hash, page_toks);
             let Some(entry) = self.entries.get_mut(&h) else {
@@ -618,10 +721,15 @@ pub struct PagedKvArena {
     dummy_i32: CudaSlice<i32>,
     fn_append_k4v4: CudaFunction,
     fn_append_fp8: CudaFunction,
+    fn_append_fp16: CudaFunction,
+    fn_append_slots_fp16: CudaFunction,
     fn_append_hot_f16: CudaFunction,
     fn_seal_hot_ring: CudaFunction,
     fn_k4v4_flash_decode: CudaFunction,
     fn_fp8_flash_decode: CudaFunction,
+    fn_fp16_flash_decode: CudaFunction,
+    fn_attention_decode_slots_fp16: CudaFunction,
+    fn_attention_prefill_slots_fp16: CudaFunction,
     fn_flash_decode_general: CudaFunction,
     fn_flash_reduce: CudaFunction,
     fn_write_i32: CudaFunction,
@@ -675,10 +783,15 @@ impl PagedKvArena {
 
         let fn_append_k4v4 = load("paged_kv_append_k4v4")?;
         let fn_append_fp8 = load("paged_kv_append_fp8")?;
+        let fn_append_fp16 = load("paged_kv_append_fp16")?;
+        let fn_append_slots_fp16 = load("paged_kv_append_slots_fp16")?;
         let fn_append_hot_f16 = load("paged_kv_append_hot_f16")?;
         let fn_seal_hot_ring = load("paged_kv_seal_hot_ring")?;
         let fn_k4v4_flash_decode = load("paged_k4v4_flash_decode")?;
         let fn_fp8_flash_decode = load("paged_fp8_flash_decode")?;
+        let fn_fp16_flash_decode = load("paged_fp16_flash_decode")?;
+        let fn_attention_decode_slots_fp16 = load("paged_attention_decode_slots_fp16")?;
+        let fn_attention_prefill_slots_fp16 = load("paged_attention_prefill_slots_fp16")?;
         let fn_flash_decode_general = load("paged_kv_flash_decode_general")?;
         let fn_flash_reduce = load("paged_k4v4_flash_reduce")?;
         let fn_write_i32 = load("paged_kv_write_i32")?;
@@ -713,10 +826,15 @@ impl PagedKvArena {
             dummy_i32,
             fn_append_k4v4,
             fn_append_fp8,
+            fn_append_fp16,
+            fn_append_slots_fp16,
             fn_append_hot_f16,
             fn_seal_hot_ring,
             fn_k4v4_flash_decode,
             fn_fp8_flash_decode,
+            fn_fp16_flash_decode,
+            fn_attention_decode_slots_fp16,
+            fn_attention_prefill_slots_fp16,
             fn_flash_decode_general,
             fn_flash_reduce,
             fn_write_i32,
@@ -787,14 +905,27 @@ impl PagedKvArena {
             .match_and_acquire_prefix(prompt_tokens, &mut self.allocator)
     }
 
-    /// Creates a `SequenceKvState` pre-populated with the longest cached 16-token prefix
-    /// of `prompt_tokens` (`zero` GPU KV recomputation for the restored prefix!).
-    pub fn restore_sequence_from_prefix(
+    /// Resets `seq` in-place (releasing its previous physical page refs without
+    /// reallocating its device indirection buffers) and populates it with the longest
+    /// cached 16-token prefix of `prompt_tokens` (`zero` GPU KV copies!).
+    pub fn restore_sequence_from_prefix_into(
         &mut self,
+        seq: &mut SequenceKvState,
         prompt_tokens: &[i32],
-    ) -> Result<(usize, SequenceKvState)> {
+        use_radix: bool,
+    ) -> Result<usize> {
+        for pid in seq.block_table.drain(..) {
+            self.allocator.release(pid);
+        }
+        seq.seq_len = 0;
+        seq.paged_len = 0;
+        seq.tokens.clear();
+        seq.page_hashes.clear();
+        if !use_radix {
+            self.sync_lengths(seq)?;
+            return Ok(0);
+        }
         let (restored, block_table) = self.match_and_acquire_prefix(prompt_tokens);
-        let mut seq = self.new_sequence()?;
         if restored > 0 {
             let mut parent = RadixPrefixTable::ROOT_HASH;
             for chunk in prompt_tokens[..restored].chunks_exact(PAGE_TOKENS) {
@@ -806,10 +937,21 @@ impl PagedKvArena {
             seq.tokens.extend_from_slice(&prompt_tokens[..restored]);
             seq.seq_len = restored;
             seq.paged_len = restored;
-            self.sync_block_table_slice(&mut seq, 0, &block_table)?;
+            self.sync_block_table_slice(seq, 0, &block_table)?;
             seq.block_table = block_table;
-            self.sync_lengths(&mut seq)?;
         }
+        self.sync_lengths(seq)?;
+        Ok(restored)
+    }
+
+    /// Creates a `SequenceKvState` pre-populated with the longest cached 16-token prefix
+    /// of `prompt_tokens` (`zero` GPU KV recomputation for the restored prefix!).
+    pub fn restore_sequence_from_prefix(
+        &mut self,
+        prompt_tokens: &[i32],
+    ) -> Result<(usize, SequenceKvState)> {
+        let mut seq = self.new_sequence()?;
+        let restored = self.restore_sequence_from_prefix_into(&mut seq, prompt_tokens, true)?;
         Ok((restored, seq))
     }
 
@@ -916,6 +1058,17 @@ impl PagedKvArena {
         seq: &mut SequenceKvState,
         new_tokens: &[i32],
     ) -> Result<AppendBatch> {
+        self.begin_append_with_radix(seq, new_tokens, true)
+    }
+
+    /// Like `begin_append`, but allows callers to disable `RadixPrefixTable` registration
+    /// (for generated decode tokens or when `--no-prefix-cache` is active).
+    pub fn begin_append_with_radix(
+        &mut self,
+        seq: &mut SequenceKvState,
+        new_tokens: &[i32],
+        register_radix: bool,
+    ) -> Result<AppendBatch> {
         if new_tokens.is_empty() {
             return Ok(AppendBatch { ops: Vec::new() });
         }
@@ -965,7 +1118,7 @@ impl PagedKvArena {
             seq.seq_len = new_total;
             seq.paged_len = new_total;
             let new_full_end = (new_total / PAGE_TOKENS) * PAGE_TOKENS;
-            if new_full_end > prev_full_end {
+            if register_radix && new_full_end > prev_full_end {
                 self.register_sealed_pages(seq, prev_full_end, new_full_end);
             }
             self.sync_lengths(seq)?;
@@ -1021,7 +1174,7 @@ impl PagedKvArena {
             seq.tokens.extend_from_slice(new_tokens);
             seq.seq_len = new_total;
             seq.paged_len = old_len + direct_paged_count;
-            if seq.paged_len > old_len {
+            if register_radix && seq.paged_len > old_len {
                 self.register_sealed_pages(seq, old_len, seq.paged_len);
             }
             self.sync_lengths(seq)?;
@@ -1054,7 +1207,9 @@ impl PagedKvArena {
                 seq.block_table.extend_from_slice(&new_pids);
                 self.sync_block_table_slice(seq, old_blocks, &new_pids)?;
                 seal_ring_before = Some((seq.paged_len, seal_count));
-                self.register_sealed_pages(seq, seq.paged_len, req_paged);
+                if register_radix {
+                    self.register_sealed_pages(seq, seq.paged_len, req_paged);
+                }
                 seq.paged_len = req_paged;
             }
 
@@ -1122,6 +1277,7 @@ impl PagedKvArena {
                 let func = match self.config.format {
                     KvPageFormat::K4V4Hadamard => &self.fn_append_k4v4,
                     KvPageFormat::Fp8E4M3Hadamard => &self.fn_append_fp8,
+                    KvPageFormat::Fp16 => &self.fn_append_fp16,
                 };
                 let start_i32 = op.dst_start_pos as i32;
                 let use_dev = 0i32;
@@ -1207,6 +1363,7 @@ impl PagedKvArena {
                 let func = match self.config.format {
                     KvPageFormat::K4V4Hadamard => &self.fn_append_k4v4,
                     KvPageFormat::Fp8E4M3Hadamard => &self.fn_append_fp8,
+                    KvPageFormat::Fp16 => &self.fn_append_fp16,
                 };
                 let start_i32 = op.dst_start_pos as i32;
                 let use_dev = 0i32;
@@ -1326,13 +1483,42 @@ impl PagedKvArena {
             (&self.dummy_u16, &self.dummy_u16)
         };
 
-        if self.config.head_dim == 128 {
+        if self.config.format == KvPageFormat::Fp16 {
+            let mut b = self.stream.launch_builder(&self.fn_fp16_flash_decode);
+            b.arg(q_d)
+                .arg(&self.layer_pools[layer])
+                .arg(&seq.block_table_d)
+                .arg(&seq.seq_len_d)
+                .arg(&seq.tree_attn_mask_d)
+                .arg(&mut self.scratch.part_o)
+                .arg(&mut self.scratch.part_m)
+                .arg(&mut self.scratch.part_l)
+                .arg(&n_qh)
+                .arg(&n_kvh)
+                .arg(&hdim)
+                .arg(&splits_i32)
+                .arg(&m_i32)
+                .arg(&mask_flag);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (
+                        num_splits as u32,
+                        self.config.n_q_heads as u32,
+                        m_tokens as u32,
+                    ),
+                    block_dim: (32, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        } else if self.config.head_dim == 128 {
             let gqa_group = self.config.n_q_heads / self.config.n_kv_heads;
             let q_tiles = gqa_group.div_ceil(8);
             let grid_y = (self.config.n_kv_heads * q_tiles) as u32;
             let func = match self.config.format {
                 KvPageFormat::K4V4Hadamard => &self.fn_k4v4_flash_decode,
                 KvPageFormat::Fp8E4M3Hadamard => &self.fn_fp8_flash_decode,
+                KvPageFormat::Fp16 => unreachable!("handled above"),
             };
             let mut b = self.stream.launch_builder(func);
             b.arg(q_d)
@@ -1408,6 +1594,186 @@ impl PagedKvArena {
             rb.launch(LaunchConfig {
                 grid_dim: (self.config.n_q_heads as u32, m_tokens as u32, 1),
                 block_dim: (self.config.head_dim as u32, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        Ok(())
+    }
+
+    /// Multi-slot batched FP16 paged KV store (`KvPageFormat::Fp16`), 100% CUDA-Graph capturable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_slots_fp16(
+        &self,
+        layer: usize,
+        k_new_d: &CudaSlice<f32>,
+        v_new_d: &CudaSlice<f32>,
+        block_tables_d: &CudaSlice<i32>,
+        row_slot_idx_d: &CudaSlice<i32>,
+        positions_d: &CudaSlice<i32>,
+        total_rows: usize,
+    ) -> Result<()> {
+        if self.config.format != KvPageFormat::Fp16 {
+            return Err(invalid("append_slots_fp16 requires KvPageFormat::Fp16"));
+        }
+        if total_rows == 0 {
+            return Ok(());
+        }
+        let max_blocks = self.config.max_blocks_per_seq() as i32;
+        let rows_i32 = total_rows as i32;
+        let n_kvh = self.config.n_kv_heads as i32;
+        let hdim = self.config.head_dim as i32;
+        let mut b = self.stream.launch_builder(&self.fn_append_slots_fp16);
+        b.arg(k_new_d)
+            .arg(v_new_d)
+            .arg(&self.layer_pools[layer])
+            .arg(block_tables_d)
+            .arg(row_slot_idx_d)
+            .arg(positions_d)
+            .arg(&max_blocks)
+            .arg(&rows_i32)
+            .arg(&n_kvh)
+            .arg(&hdim);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (
+                    (total_rows as u32).div_ceil(4),
+                    self.config.n_kv_heads as u32,
+                    1,
+                ),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        Ok(())
+    }
+
+    /// Multi-slot split-KV paged decode attention + online LSE reduction (`KvPageFormat::Fp16`).
+    /// Reads per-row `seq_len = positions_d[row] + 1` and `block_tables_d` from fixed-shape device
+    /// buffers with constant `num_splits`, so 1 CUDA Graph per `(rows, logits_only)` covers all
+    /// sequence lengths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_decode_slots_fp16(
+        &self,
+        layer: usize,
+        q_d: &CudaSlice<f32>,
+        block_tables_d: &CudaSlice<i32>,
+        positions_d: &CudaSlice<i32>,
+        part_o_d: &mut CudaSlice<f32>,
+        part_m_d: &mut CudaSlice<f32>,
+        part_l_d: &mut CudaSlice<f32>,
+        out_d: &mut CudaSlice<f32>,
+        n_rows: usize,
+        num_splits: usize,
+    ) -> Result<()> {
+        if self.config.format != KvPageFormat::Fp16 {
+            return Err(invalid(
+                "attention_decode_slots_fp16 requires KvPageFormat::Fp16",
+            ));
+        }
+        if n_rows == 0 || num_splits == 0 {
+            return Err(invalid(
+                "attention_decode_slots_fp16 requires n_rows > 0 and num_splits > 0",
+            ));
+        }
+        let n_qh = self.config.n_q_heads as i32;
+        let n_kvh = self.config.n_kv_heads as i32;
+        let hdim = self.config.head_dim as i32;
+        let max_blocks = self.config.max_blocks_per_seq() as i32;
+        let splits_i32 = num_splits as i32;
+        let gqa_group = self.config.n_q_heads / self.config.n_kv_heads;
+        let q_tiles = gqa_group.div_ceil(8);
+        let grid_y = (self.config.n_kv_heads * q_tiles) as u32;
+
+        let mut b = self
+            .stream
+            .launch_builder(&self.fn_attention_decode_slots_fp16);
+        b.arg(q_d)
+            .arg(&self.layer_pools[layer])
+            .arg(block_tables_d)
+            .arg(positions_d)
+            .arg(&mut *part_o_d)
+            .arg(&mut *part_m_d)
+            .arg(&mut *part_l_d)
+            .arg(&n_qh)
+            .arg(&n_kvh)
+            .arg(&hdim)
+            .arg(&max_blocks)
+            .arg(&splits_i32);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (num_splits as u32, grid_y, n_rows as u32),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+
+        let mut rb = self.stream.launch_builder(&self.fn_flash_reduce);
+        rb.arg(&*part_o_d)
+            .arg(&*part_m_d)
+            .arg(&*part_l_d)
+            .arg(out_d)
+            .arg(&n_qh)
+            .arg(&hdim)
+            .arg(&splits_i32);
+        unsafe {
+            rb.launch(LaunchConfig {
+                grid_dim: (self.config.n_q_heads as u32, n_rows as u32, 1),
+                block_dim: (self.config.head_dim as u32, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        Ok(())
+    }
+
+    /// Multi-slot (and single-slot) causal prefill attention over `KvPageFormat::Fp16` pages.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_prefill_slots_fp16(
+        &self,
+        layer: usize,
+        q_d: &CudaSlice<f32>,
+        block_tables_d: &CudaSlice<i32>,
+        segments_d: &CudaSlice<i32>,
+        out_d: &mut CudaSlice<f32>,
+        num_segments: usize,
+        max_q_tiles_8: u32,
+    ) -> Result<()> {
+        if self.config.format != KvPageFormat::Fp16 {
+            return Err(invalid(
+                "attention_prefill_slots_fp16 requires KvPageFormat::Fp16",
+            ));
+        }
+        if num_segments == 0 || max_q_tiles_8 == 0 {
+            return Ok(());
+        }
+        let n_qh = self.config.n_q_heads as i32;
+        let n_kvh = self.config.n_kv_heads as i32;
+        let hdim = self.config.head_dim as i32;
+        let max_blocks = self.config.max_blocks_per_seq() as i32;
+
+        let mut b = self
+            .stream
+            .launch_builder(&self.fn_attention_prefill_slots_fp16);
+        b.arg(q_d)
+            .arg(&self.layer_pools[layer])
+            .arg(block_tables_d)
+            .arg(segments_d)
+            .arg(out_d)
+            .arg(&n_qh)
+            .arg(&n_kvh)
+            .arg(&hdim)
+            .arg(&max_blocks);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (
+                    self.config.n_q_heads as u32,
+                    max_q_tiles_8,
+                    num_segments as u32,
+                ),
+                block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             })
         }
@@ -2495,6 +2861,369 @@ mod tests {
                 "[Test 5] head_dim={head_dim} F16-append + sliding HotTail64->K4V4: cos_hot={cos_hot:.6}, cos_sealed={cos_sealed:.6}"
             );
         }
+    }
+
+    #[test]
+    fn radix_prefix_boundary_clamping_exact_multiples_of_16() {
+        assert_eq!(clamp_prefix_tokens(0), 0);
+        assert_eq!(clamp_prefix_tokens(1), 0);
+        assert_eq!(clamp_prefix_tokens(15), 0);
+        assert_eq!(clamp_prefix_tokens(16), 0);
+        assert_eq!(clamp_prefix_tokens(17), 16);
+        assert_eq!(clamp_prefix_tokens(31), 16);
+        assert_eq!(clamp_prefix_tokens(32), 16);
+        assert_eq!(clamp_prefix_tokens(33), 32);
+        assert_eq!(clamp_prefix_tokens(48), 32);
+        assert_eq!(clamp_prefix_tokens(49), 48);
+
+        let mut alloc = PagePoolAllocator::new(16);
+        let mut radix = RadixPrefixTable::new();
+        let pids = alloc.alloc_extent(3).unwrap();
+        let full_prompt: Vec<i32> = (100..148).collect(); // 48 tokens = 3 full pages
+        let mut parent = RadixPrefixTable::ROOT_HASH;
+        for (idx, chunk) in full_prompt.chunks_exact(PAGE_TOKENS).enumerate() {
+            let arr: &[i32; PAGE_TOKENS] = chunk.try_into().unwrap();
+            let (h, _) = radix.insert_sealed_page(parent, arr, pids[idx], &mut alloc);
+            parent = h;
+        }
+        // Release initial owner references so radix holds ref_count == 1 on each page.
+        for &pid in &pids {
+            assert!(!alloc.release(pid));
+            assert_eq!(alloc.ref_count(pid), 1);
+        }
+
+        for &(len, expected) in &[
+            (1usize, 0usize),
+            (15, 0),
+            (16, 0),
+            (17, 16),
+            (32, 16),
+            (33, 32),
+            (48, 32),
+        ] {
+            let slice = &full_prompt[..len];
+            assert_eq!(
+                radix.restorable_prefix_len(slice),
+                expected,
+                "read-only restorable_prefix_len mismatch for len={len}"
+            );
+            let (restored, bt) = radix.match_and_acquire_prefix(slice, &mut alloc);
+            assert_eq!(restored, expected, "match_and_acquire_prefix mismatch for len={len}");
+            assert_eq!(bt.len(), expected / PAGE_TOKENS);
+            assert!(
+                len - restored >= 1,
+                "must always leave >= 1 final token for logits (len={len}, restored={restored})"
+            );
+            for pid in bt {
+                alloc.release(pid);
+            }
+        }
+        // Extended 49-token prompt with matching 48-token prefix restores all 3 pages (48 tokens).
+        let mut extended = full_prompt.clone();
+        extended.push(999);
+        assert_eq!(radix.restorable_prefix_len(&extended), 48);
+        let (restored, bt) = radix.match_and_acquire_prefix(&extended, &mut alloc);
+        assert_eq!(restored, 48);
+        assert_eq!(bt, pids);
+        for pid in bt {
+            alloc.release(pid);
+        }
+    }
+
+    #[test]
+    fn radix_cow_refcount_concurrent_adoption_and_eviction() {
+        let mut alloc = PagePoolAllocator::new(8);
+        let mut radix = RadixPrefixTable::new();
+        let prompt_a: Vec<i32> = (0..33).collect(); // 2 full pages + 1 tail token
+        let p_a = alloc.alloc_extent(2).unwrap();
+        let mut parent = RadixPrefixTable::ROOT_HASH;
+        for (i, chunk) in prompt_a[..32].chunks_exact(PAGE_TOKENS).enumerate() {
+            let arr: &[i32; PAGE_TOKENS] = chunk.try_into().unwrap();
+            let (h, _) = radix.insert_sealed_page(parent, arr, p_a[i], &mut alloc);
+            parent = h;
+        }
+        // Each page has ref_count == 2 (slot 0 + radix).
+        assert_eq!(alloc.ref_count(p_a[0]), 2);
+        assert_eq!(alloc.ref_count(p_a[1]), 2);
+
+        // Slots 1, 2, 3 concurrently adopt the same 32-token prefix -> zero new pages!
+        let mut acquired = Vec::new();
+        for _ in 0..3 {
+            let (restored, bt) = radix.match_and_acquire_prefix(&prompt_a, &mut alloc);
+            assert_eq!(restored, 32);
+            assert_eq!(bt, p_a);
+            acquired.push(bt);
+        }
+        assert_eq!(alloc.used_pages(), 2);
+        assert_eq!(alloc.ref_count(p_a[0]), 5); // slot0 + radix + 3 adopters
+        assert_eq!(alloc.ref_count(p_a[1]), 5);
+
+        // LRU eviction must NOT evict pinned pages (ref_count > 1).
+        assert_eq!(radix.evict_lru_leaves(&mut alloc, 4), 0);
+
+        // CoW fork on p_a[1] for slot 0: allocates 1 fresh page and decrements shared ref_count.
+        let (cow_pid, copied) = alloc.ensure_unique_cow(p_a[1], Some(p_a[0])).unwrap();
+        assert!(copied);
+        assert_ne!(cow_pid, p_a[1]);
+        assert_eq!(alloc.ref_count(cow_pid), 1);
+        assert_eq!(alloc.ref_count(p_a[1]), 4);
+        // Slot 0 now owns [p_a[0], cow_pid]; releasing slot 0 frees cow_pid and decrements p_a[0].
+        assert!(alloc.release(cow_pid));
+        assert!(!alloc.release(p_a[0]));
+
+        // Release all 3 adopters -> radix holds ref_count == 1 on both pages, now evictable leaf-first!
+        for bt in acquired {
+            for pid in bt {
+                assert!(!alloc.release(pid));
+            }
+        }
+        assert_eq!(alloc.ref_count(p_a[0]), 1);
+        assert_eq!(alloc.ref_count(p_a[1]), 1);
+        assert_eq!(radix.evict_lru_leaves(&mut alloc, 2), 2);
+        assert_eq!(radix.cached_pages(), 0);
+        assert_eq!(alloc.used_pages(), 0);
+        assert_eq!(alloc.free_pages(), 8);
+    }
+
+    #[test]
+    fn kv_pool_fraction_sizing_math_and_validation() {
+        // Default (None): bounded by slots * ceil(context / 16)
+        let default_pages = compute_paged_kv_max_pages(
+            16,
+            2048,
+            36,
+            8,
+            128,
+            KvPageFormat::Fp16,
+            None,
+            20 * (1u64 << 30),
+        )
+        .unwrap();
+        assert_eq!(default_pages, 16 * 128);
+
+        // Opt-in fraction 0.5 of 16 GiB = 8 GiB; 1 page across 36 layers, 8 kv_heads, d=128 FP16:
+        // 36 * 8 * 8192 = 2,359,296 B -> floor(8 GiB / 2,359,296) = 3640 pages.
+        let frac_pages = compute_paged_kv_max_pages(
+            16,
+            2048,
+            36,
+            8,
+            128,
+            KvPageFormat::Fp16,
+            Some(0.5),
+            16 * (1u64 << 30),
+        )
+        .unwrap();
+        let expected = ((8u64 << 30) / (36 * 8 * 8192)) as usize;
+        assert_eq!(frac_pages, expected);
+
+        // Invalid fractions rejected.
+        assert!(validate_kv_pool_fraction(0.05).is_err());
+        assert!(validate_kv_pool_fraction(0.95).is_err());
+        assert!(validate_kv_pool_fraction(f32::NAN).is_err());
+        assert!(validate_kv_pool_fraction(0.1).is_ok());
+        assert!(validate_kv_pool_fraction(0.9).is_ok());
+
+        // Fraction too small for even 1 full context is rejected cleanly.
+        assert!(
+            compute_paged_kv_max_pages(
+                4,
+                2048,
+                36,
+                8,
+                128,
+                KvPageFormat::Fp16,
+                Some(0.1),
+                100 * (1u64 << 20), // 10 MiB budget < 128 pages (~302 MiB)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fp16_page_format_geometry_and_validation() {
+        assert_eq!(KvPageFormat::Fp16.page_head_bytes(64), 4096);
+        assert_eq!(KvPageFormat::Fp16.page_head_bytes(128), 8192);
+        assert_eq!(KvPageFormat::Fp16.page_head_bytes(256), 16384);
+        assert_eq!(KvPageFormat::Fp16.bytes_per_token_per_layer(8, 128), 4096);
+        assert!((KvPageFormat::Fp16.compression_ratio_vs_fp16(8, 128) - 1.0).abs() < 1e-12);
+
+        let bad_cfg = PagedKvConfig {
+            n_layers: 1,
+            n_q_heads: 32,
+            n_kv_heads: 8,
+            head_dim: 128,
+            max_pages: 64,
+            max_seq_len: 512,
+            format: KvPageFormat::Fp16,
+            hot_tail_enabled: true,
+            default_splits: 16,
+        };
+        assert!(bad_cfg.validate().is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an sm_80+ GPU; verifies KvPageFormat::Fp16 paged store + multi-slot decode & prefill attention parity (< 1e-3 max abs error)"]
+    fn cuda_paged_kv_fp16_store_decode_prefill_parity() {
+        let mut rng = DetRng::new(0xF16_BA5E_2026);
+        let n_q_heads = 32usize;
+        let n_kv_heads = 8usize;
+        let head_dim = 128usize;
+        let elem_kv = n_kv_heads * head_dim;
+        let elem_q = n_q_heads * head_dim;
+
+        let cfg = PagedKvConfig {
+            n_layers: 1,
+            n_q_heads,
+            n_kv_heads,
+            head_dim,
+            max_pages: 128,
+            max_seq_len: 512,
+            format: KvPageFormat::Fp16,
+            hot_tail_enabled: false,
+            default_splits: 16,
+        };
+        let mut arena = PagedKvArena::open_on_device(0, cfg.clone(), None).expect("open fp16 arena");
+        let max_blocks = cfg.max_blocks_per_seq();
+
+        // 3 slots with varying sequence lengths crossing page boundaries (19, 48, 73).
+        let lens = [19usize, 48usize, 73usize];
+        let mut seqs = Vec::new();
+        let mut ks = Vec::new();
+        let mut vs = Vec::new();
+        let mut qs = Vec::new();
+
+        for (s, &len) in lens.iter().enumerate() {
+            let mut seq = arena.new_sequence().expect("new_sequence");
+            let k_raw: Vec<f32> = (0..len * elem_kv).map(|_| rng.next_normal() * 0.6).collect();
+            let v_raw: Vec<f32> = (0..len * elem_kv).map(|_| rng.next_normal() * 0.6).collect();
+            let q_raw: Vec<f32> = (0..len * elem_q).map(|_| rng.next_normal() * 0.8).collect();
+            // Round K/V to FP16 for exact contiguous-F16 reference comparison.
+            let k_f16_ref: Vec<f32> = k_raw.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect();
+            let v_f16_ref: Vec<f32> = v_raw.iter().map(|&x| half::f16::from_f32(x).to_f32()).collect();
+
+            let toks: Vec<i32> = (0..len as i32).map(|t| (s as i32) * 1000 + t).collect();
+            arena.begin_append(&mut seq, &toks).expect("begin_append");
+            seqs.push(seq);
+            ks.push((k_raw, k_f16_ref));
+            vs.push((v_raw, v_f16_ref));
+            qs.push(q_raw);
+        }
+
+        // Pack all 3 slots into one multi-slot prefill batch and write via append_slots_fp16.
+        let total_rows: usize = lens.iter().sum();
+        let mut k_cat = Vec::with_capacity(total_rows * elem_kv);
+        let mut v_cat = Vec::with_capacity(total_rows * elem_kv);
+        let mut q_cat = Vec::with_capacity(total_rows * elem_q);
+        let mut row_slot_idx = Vec::with_capacity(total_rows);
+        let mut positions = Vec::with_capacity(total_rows);
+        let mut bt_host = vec![0i32; lens.len() * max_blocks];
+        let mut segments = Vec::with_capacity(lens.len() * 4);
+        let mut first = 0usize;
+        let mut max_q_tiles = 1u32;
+        for (s, &len) in lens.iter().enumerate() {
+            k_cat.extend_from_slice(&ks[s].0);
+            v_cat.extend_from_slice(&vs[s].0);
+            q_cat.extend_from_slice(&qs[s]);
+            row_slot_idx.extend(std::iter::repeat_n(s as i32, len));
+            positions.extend(0..len as i32);
+            bt_host[s * max_blocks..s * max_blocks + seqs[s].block_table.len()]
+                .copy_from_slice(&seqs[s].block_table);
+            segments.extend_from_slice(&[first as i32, len as i32, 1, 0]);
+            max_q_tiles = max_q_tiles.max((len as u32).div_ceil(8));
+            first += len;
+        }
+
+        let k_d = arena.stream().clone_htod(&k_cat).expect("k_d");
+        let v_d = arena.stream().clone_htod(&v_cat).expect("v_d");
+        let q_d = arena.stream().clone_htod(&q_cat).expect("q_d");
+        let bt_d = arena.stream().clone_htod(&bt_host).expect("bt_d");
+        let ridx_d = arena.stream().clone_htod(&row_slot_idx).expect("ridx_d");
+        let pos_d = arena.stream().clone_htod(&positions).expect("pos_d");
+        let seg_d = arena.stream().clone_htod(&segments).expect("seg_d");
+        let mut prefill_out_d = arena.stream().alloc_zeros::<f32>(total_rows * elem_q).expect("out");
+
+        arena
+            .append_slots_fp16(0, &k_d, &v_d, &bt_d, &ridx_d, &pos_d, total_rows)
+            .expect("append_slots_fp16");
+        arena
+            .attention_prefill_slots_fp16(0, &q_d, &bt_d, &seg_d, &mut prefill_out_d, lens.len(), max_q_tiles)
+            .expect("attention_prefill_slots_fp16");
+        let prefill_out = arena.stream().clone_dtoh(&prefill_out_d).expect("dtoh prefill");
+
+        let mut worst_prefill = 0.0f32;
+        let mut row_off = 0usize;
+        for (s, &len) in lens.iter().enumerate() {
+            for t in [0usize, len / 2, len - 1] {
+                let (ref_t, _) = exact_f32_attention_cpu(
+                    &qs[s][t * elem_q..(t + 1) * elem_q],
+                    &ks[s].1,
+                    &vs[s].1,
+                    n_q_heads,
+                    n_kv_heads,
+                    head_dim,
+                    t + 1,
+                );
+                let got_t = &prefill_out[(row_off + t) * elem_q..(row_off + t + 1) * elem_q];
+                worst_prefill = worst_prefill.max(max_abs_diff(got_t, &ref_t));
+            }
+            row_off += len;
+        }
+        assert!(
+            worst_prefill < 1.0e-3,
+            "paged_attention_prefill_slots_fp16 max_abs_err={worst_prefill} >= 1e-3"
+        );
+
+        // Multi-slot decode attention for the last token of each slot.
+        let mut q_dec = Vec::with_capacity(lens.len() * elem_q);
+        let mut dec_pos = Vec::with_capacity(lens.len());
+        for (s, &len) in lens.iter().enumerate() {
+            q_dec.extend_from_slice(&qs[s][(len - 1) * elem_q..len * elem_q]);
+            dec_pos.push((len - 1) as i32);
+        }
+        let q_dec_d = arena.stream().clone_htod(&q_dec).expect("q_dec_d");
+        let dec_pos_d = arena.stream().clone_htod(&dec_pos).expect("dec_pos_d");
+        let num_splits = 16usize;
+        let meta = lens.len() * num_splits * n_q_heads;
+        let mut part_o_d = arena.stream().alloc_zeros::<f32>(meta * head_dim).expect("part_o");
+        let mut part_m_d = arena.stream().alloc_zeros::<f32>(meta).expect("part_m");
+        let mut part_l_d = arena.stream().alloc_zeros::<f32>(meta).expect("part_l");
+        let mut dec_out_d = arena.stream().alloc_zeros::<f32>(lens.len() * elem_q).expect("dec_out");
+
+        arena
+            .attention_decode_slots_fp16(
+                0,
+                &q_dec_d,
+                &bt_d,
+                &dec_pos_d,
+                &mut part_o_d,
+                &mut part_m_d,
+                &mut part_l_d,
+                &mut dec_out_d,
+                lens.len(),
+                num_splits,
+            )
+            .expect("attention_decode_slots_fp16");
+        let dec_out = arena.stream().clone_dtoh(&dec_out_d).expect("dtoh dec");
+
+        let mut worst_decode = 0.0f32;
+        for (s, &len) in lens.iter().enumerate() {
+            let (ref_last, _) = exact_f32_attention_cpu(
+                &qs[s][(len - 1) * elem_q..len * elem_q],
+                &ks[s].1,
+                &vs[s].1,
+                n_q_heads,
+                n_kv_heads,
+                head_dim,
+                len,
+            );
+            let got_last = &dec_out[s * elem_q..(s + 1) * elem_q];
+            worst_decode = worst_decode.max(max_abs_diff(got_last, &ref_last));
+        }
+        assert!(
+            worst_decode < 1.0e-3,
+            "paged_attention_decode_slots_fp16 max_abs_err={worst_decode} >= 1e-3"
+        );
     }
 }
 

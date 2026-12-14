@@ -193,6 +193,8 @@ fn open_cuda_profiles<B: Backend + ?Sized>(
             fit_context: fit,
             prefix_cache: options.prefix_cache,
             slots,
+            paged_kv: options.paged_kv,
+            kv_pool_fraction: options.kv_pool_fraction,
         };
         let error = match open_backend(path, &config, cuda) {
             Ok(backend) => {

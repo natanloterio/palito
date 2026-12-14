@@ -3,7 +3,7 @@
 //! graph. The active slot's state lives in the backend's own fields, so the
 //! numerical code does not know slots exist.
 
-use super::{CudaBackend, State, decode, failure, invalid, kv, prefix};
+use super::{CudaBackend, State, decode, failure, invalid, kv, paged_kv, prefix};
 use crate::{Result, slots::SlotBackend};
 use cudarc::driver::{CudaSlice, CudaStream};
 use std::{mem::swap, sync::Arc};
@@ -14,6 +14,7 @@ pub(super) struct ParkedSlot {
     pub(super) decode: Option<decode::DecodeState>,
     pub(super) keys: Vec<kv::KvBuffer>,
     pub(super) values: Vec<kv::KvBuffer>,
+    pub(super) paged_seq: Option<paged_kv::SequenceKvState>,
     k_bounds: Vec<CudaSlice<u16>>,
     quest_built_pages: usize,
     logits: Vec<f32>,
@@ -38,20 +39,30 @@ pub(super) struct SlotShape {
 pub(super) fn park_slots(
     stream: &Arc<CudaStream>,
     shape: &SlotShape,
+    paged_arena: Option<&paged_kv::PagedKvArena>,
 ) -> Result<Vec<Option<ParkedSlot>>> {
     let mut parked = vec![];
     parked.push(None);
     for _ in 1..shape.slots {
-        parked.push(Some(new_slot(stream, shape)?));
+        parked.push(Some(new_slot(stream, shape, paged_arena)?));
     }
     Ok(parked)
 }
 
-fn new_slot(stream: &Arc<CudaStream>, shape: &SlotShape) -> Result<ParkedSlot> {
-    let buffers = || {
-        (0..shape.layers)
-            .map(|_| kv::KvBuffer::zeros(stream, shape.kv_elements, shape.kv_format))
-            .collect::<Result<Vec<_>>>()
+fn new_slot(
+    stream: &Arc<CudaStream>,
+    shape: &SlotShape,
+    paged_arena: Option<&paged_kv::PagedKvArena>,
+) -> Result<ParkedSlot> {
+    let (keys, values, paged_seq) = if let Some(arena) = paged_arena {
+        (Vec::new(), Vec::new(), Some(arena.new_sequence()?))
+    } else {
+        let buffers = || {
+            (0..shape.layers)
+                .map(|_| kv::KvBuffer::zeros(stream, shape.kv_elements, shape.kv_format))
+                .collect::<Result<Vec<_>>>()
+        };
+        (buffers()?, buffers()?, None)
     };
     let k_bounds = if shape.k_bounds_elements > 0 {
         (0..shape.layers)
@@ -65,13 +76,14 @@ fn new_slot(stream: &Arc<CudaStream>, shape: &SlotShape) -> Result<ParkedSlot> {
             .decode_graph
             .then(|| decode::DecodeState::new(stream, shape.vocabulary))
             .transpose()?,
-        keys: buffers()?,
-        values: buffers()?,
+        keys,
+        values,
+        paged_seq,
         k_bounds,
         quest_built_pages: 0,
         logits: vec![0.0; shape.vocabulary],
         state: State::default(),
-        prefix: shape.prefix_cache.then(prefix::PrefixCache::default),
+        prefix: (shape.prefix_cache && paged_arena.is_none()).then(prefix::PrefixCache::default),
         prompt_open: false,
     })
 }
@@ -105,6 +117,7 @@ impl CudaBackend {
         swap(&mut self.decode, &mut next.decode);
         swap(&mut self.keys, &mut next.keys);
         swap(&mut self.values, &mut next.values);
+        swap(&mut self.paged_seq, &mut next.paged_seq);
         swap(&mut self.k_bounds, &mut next.k_bounds);
         swap(&mut self.quest_built_pages, &mut next.quest_built_pages);
         swap(&mut self.logits, &mut next.logits);
@@ -165,6 +178,48 @@ impl CudaBackend {
             return Err(invalid("slot out of range"));
         }
         self.clear_slot_live_prompt(slot);
+        if self.paged_kv.is_some() {
+            let use_radix = self.paged_prefix_cache;
+            if slot == self.active_slot {
+                self.stream
+                    .memset_zeros(&mut self.work.status)
+                    .map_err(failure)?;
+                self.state = State::default();
+                self.diagnostic = None;
+                if let Some(decode) = &mut self.decode {
+                    decode.sampled = None;
+                }
+                self.quest_built_pages = 0;
+                self.prompt_history.clear();
+                self.eagle3_pending_start = 0;
+                self.prompt_open = true;
+                let arena = self.paged_kv.as_mut().unwrap();
+                let seq = self
+                    .paged_seq
+                    .as_mut()
+                    .ok_or_else(|| failure("active slot paged KV state missing"))?;
+                let restored = arena.restore_sequence_from_prefix_into(seq, prompt, use_radix)?;
+                self.state.position = restored;
+                return Ok(restored);
+            }
+            let arena = self.paged_kv.as_mut().unwrap();
+            let parked = self.parked[slot]
+                .as_mut()
+                .ok_or_else(|| failure("slot state missing"))?;
+            parked.state = State::default();
+            if let Some(decode) = &mut parked.decode {
+                decode.sampled = None;
+            }
+            parked.quest_built_pages = 0;
+            parked.prompt_open = true;
+            let seq = parked
+                .paged_seq
+                .as_mut()
+                .ok_or_else(|| failure("parked slot paged KV state missing"))?;
+            let restored = arena.restore_sequence_from_prefix_into(seq, prompt, use_radix)?;
+            parked.state.position = restored;
+            return Ok(restored);
+        }
         if !self.k_bounds.is_empty() || self.eagle3.is_some() {
             self.activate(slot)?;
             crate::backend::Backend::reset(self)?;
@@ -347,14 +402,21 @@ impl SlotBackend for CudaBackend {
             self.ensure_slot_batch_outputs()?;
         }
         self.activate(slot)?;
-        // Slot 0's graph is captured at open, the others on first use.
-        if self.decode.as_ref().is_some_and(|d| !d.has_graph()) {
+        // Slot 0's graph is captured at open, the others on first use (skipped in paged-KV mode).
+        if self.paged_kv.is_none() && self.decode.as_ref().is_some_and(|d| !d.has_graph()) {
             self.capture_decode_graph()?;
         }
         Ok(())
     }
 
     fn restorable(&self, slot: usize, prompt: &[i32]) -> usize {
+        if let Some(arena) = &self.paged_kv {
+            return if self.paged_prefix_cache {
+                arena.radix.restorable_prefix_len(prompt)
+            } else {
+                0
+            };
+        }
         let cache = if slot == self.active_slot {
             self.prefix.as_ref()
         } else {
@@ -439,6 +501,13 @@ impl SlotBackend for CudaBackend {
     }
 
     fn peek_prefix_len(&self, prompt: &[i32]) -> usize {
+        if let Some(arena) = &self.paged_kv {
+            return if self.paged_prefix_cache {
+                arena.peek_prefix_len(prompt)
+            } else {
+                0
+            };
+        }
         let exact = self.exact_slot_prefix();
         let mut best = self
             .prefix

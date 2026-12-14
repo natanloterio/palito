@@ -633,7 +633,7 @@ impl CudaBackend {
     ) -> Result<()> {
         // Multi-slot decode (`decode_slots`): row r is the next token of its own slot,
         // at its own position, with its own K/V cache (pointer tables in `slot_batch`).
-        let slot_batch = if slots {
+        let mut slot_batch = if slots {
             Some(
                 self.slot_batch
                     .take()
@@ -648,8 +648,17 @@ impl CudaBackend {
         if slot_prefill.as_ref().is_some_and(|p| p.rows != tokens.len()) {
             return Err(failure("slot prompt batch rows do not match the tokens"));
         }
-        let row_positions = tree.map(|(p, _)| p).or(slot_batch.as_ref().map(|b| &b.positions));
-        let per_row = row_positions.is_some();
+        let solo_paged_seg = if self.paged_kv.is_some()
+            && slot_prefill.is_none()
+            && slot_batch.is_none()
+            && tokens.len() > 1
+        {
+            let seg = [0i32, tokens.len() as i32, position as i32 + 1, 0];
+            Some(self.stream.clone_htod(&seg).map_err(failure)?)
+        } else {
+            None
+        };
+        let per_row = tree.is_some() || slot_batch.is_some();
         let s = &self.weights.spec;
         let n = tokens.len() as i32;
         let (projection, grouped_projection, row_tile, token_tile, group_row_tile) = match self
@@ -1095,6 +1104,7 @@ impl CudaBackend {
                 }
             }
             let fused_rope_kv = !per_row
+                && self.paged_kv.is_none()
                 && self.diagnostic.is_none()
                 && l.q_norm.is_none()
                 && l.k_norm.is_none()
@@ -1102,6 +1112,7 @@ impl CudaBackend {
                 && embedding_norm.is_none()
                 && s.rotary_dim == s.dim;
             let fused_qwen_head_rope_kv = !per_row
+                && self.paged_kv.is_none()
                 && self.diagnostic.is_none()
                 && !olmo2
                 && !olmoe
@@ -1116,34 +1127,78 @@ impl CudaBackend {
                     .functions
                     .contains_key("qkv_head_norm_rope_cache_batch");
             if let Some(p) = &slot_prefill {
-                if !fused_qwen_head_rope_kv {
-                    return Err(failure("slot prompt batch needs the fused Q/K norm RoPE path"));
+                if let Some(paged_p) = &p.paged {
+                    let qn = l.q_norm.as_ref().unwrap();
+                    let kn = l.k_norm.as_ref().unwrap();
+                    for (norm, values, size) in [
+                        (qn, &mut self.work.q, qw),
+                        (kn, &mut self.work.k, kw),
+                    ] {
+                        launch!(
+                            self,
+                            "head_norm",
+                            ((size / dim * n) as u32, 1, 1),
+                            &mut *values,
+                            &norm.bytes,
+                            &dim,
+                            &s.epsilon
+                        );
+                        let grid = (((size / 2) as u32).div_ceil(256), n as u32, 1);
+                        launch!(
+                            self,
+                            "rotary_tree",
+                            grid,
+                            values,
+                            &size,
+                            &dim,
+                            &p.positions,
+                            &rope_base,
+                            &neox
+                        );
+                    }
+                    let arena = self
+                        .paged_kv
+                        .as_ref()
+                        .ok_or_else(|| failure("paged KV arena missing"))?;
+                    arena.append_slots_fp16(
+                        index,
+                        &self.work.k,
+                        &self.work.v,
+                        &paged_p.block_tables,
+                        &paged_p.row_slot_idx,
+                        &p.positions,
+                        n as usize,
+                    )?;
+                } else {
+                    if !fused_qwen_head_rope_kv {
+                        return Err(failure("slot prompt batch needs the fused Q/K norm RoPE path"));
+                    }
+                    let qn = l.q_norm.as_ref().unwrap();
+                    let kn = l.k_norm.as_ref().unwrap();
+                    let rows = n as usize;
+                    let (key_table, value_table) = (
+                        p.row_keys.slice(index * rows..(index + 1) * rows),
+                        p.row_values.slice(index * rows..(index + 1) * rows),
+                    );
+                    launch!(
+                        self,
+                        "qkv_rope_cache_slots",
+                        ((heads + kv_heads) as u32, n as u32, 1),
+                        &mut self.work.q,
+                        &qn.bytes,
+                        &heads,
+                        &mut self.work.k,
+                        &kn.bytes,
+                        &self.work.v,
+                        &key_table,
+                        &value_table,
+                        &kv_heads,
+                        &s.epsilon,
+                        &p.positions,
+                        &rope_base,
+                        &neox
+                    );
                 }
-                let qn = l.q_norm.as_ref().unwrap();
-                let kn = l.k_norm.as_ref().unwrap();
-                let rows = n as usize;
-                let (key_table, value_table) = (
-                    p.row_keys.slice(index * rows..(index + 1) * rows),
-                    p.row_values.slice(index * rows..(index + 1) * rows),
-                );
-                launch!(
-                    self,
-                    "qkv_rope_cache_slots",
-                    ((heads + kv_heads) as u32, n as u32, 1),
-                    &mut self.work.q,
-                    &qn.bytes,
-                    &heads,
-                    &mut self.work.k,
-                    &kn.bytes,
-                    &self.work.v,
-                    &key_table,
-                    &value_table,
-                    &kv_heads,
-                    &s.epsilon,
-                    &p.positions,
-                    &rope_base,
-                    &neox
-                );
             } else if fused_rope_kv {
                 let k_threads = if self.kv_format.is_block_quantized() {
                     kw as u32
@@ -1325,7 +1380,9 @@ impl CudaBackend {
                         continue;
                     }
                     let grid = (((size / 2) as u32).div_ceil(256), n as u32, 1);
-                    if let Some(tree_pos) = row_positions {
+                    if let Some(tree_pos) =
+                        tree.map(|(p, _)| p).or(slot_batch.as_ref().map(|b| &b.positions))
+                    {
                         if let Some(factors) = &self.weights.rope_factors {
                             launch!(self, "rotary_factored_tree", grid;
                             256, values, &size, &dim, tree_pos, &rope_base, &neox, &factors.bytes, &s.rope_attn_factor);
@@ -1396,22 +1453,44 @@ impl CudaBackend {
                     kw as usize
                 );
                 if let Some(b) = &slot_batch {
-                    let rows = n as usize;
-                    let (key_table, value_table) = (
-                        b.keys.slice(index * rows..(index + 1) * rows),
-                        b.values.slice(index * rows..(index + 1) * rows),
-                    );
-                    launch!(
-                        self,
-                        "cache_kv_slots",
-                        ((kw as u32).div_ceil(256), n as u32, 1),
-                        &self.work.k,
-                        &self.work.v,
-                        &key_table,
-                        &value_table,
-                        &kw,
-                        &b.positions
-                    );
+                    if let Some(paged) = &b.paged {
+                        let arena = self
+                            .paged_kv
+                            .as_ref()
+                            .ok_or_else(|| failure("paged KV arena missing"))?;
+                        arena.append_slots_fp16(
+                            index,
+                            &self.work.k,
+                            &self.work.v,
+                            &paged.block_tables,
+                            &paged.row_slot_idx,
+                            &b.positions,
+                            n as usize,
+                        )?;
+                    } else {
+                        let rows = n as usize;
+                        let (key_table, value_table) = (
+                            b.keys.slice(index * rows..(index + 1) * rows),
+                            b.values.slice(index * rows..(index + 1) * rows),
+                        );
+                        launch!(
+                            self,
+                            "cache_kv_slots",
+                            ((kw as u32).div_ceil(256), n as u32, 1),
+                            &self.work.k,
+                            &self.work.v,
+                            &key_table,
+                            &value_table,
+                            &kw,
+                            &b.positions
+                        );
+                    }
+                } else if let (Some(arena), Some(seq), Some(plan)) = (
+                    &self.paged_kv,
+                    &self.paged_seq,
+                    &self.active_paged_append,
+                ) {
+                    arena.append_layer_f32(index, seq, plan, &self.work.k, &self.work.v)?;
                 } else if device_pos {
                     let control = &self.verify_control;
                     launch!(
@@ -1475,23 +1554,84 @@ impl CudaBackend {
                 && heads % kv_heads == 0
                 && (1..=8).contains(&(heads / kv_heads));
             if let Some(p) = &slot_prefill {
-                let segments = p.count;
-                let (key_table, value_table) = (
-                    p.segment_keys.slice(index * segments..(index + 1) * segments),
-                    p.segment_values.slice(index * segments..(index + 1) * segments),
-                );
-                launch!(
-                    self,
-                    "attention_prefill_slots",
-                    (kv_heads as u32, p.tiles, segments as u32); 128,
+                if let Some(paged_p) = &p.paged {
+                    let arena = self
+                        .paged_kv
+                        .as_ref()
+                        .ok_or_else(|| failure("paged KV arena missing"))?;
+                    arena.attention_prefill_slots_fp16(
+                        index,
+                        &self.work.q,
+                        &paged_p.block_tables,
+                        &p.segments,
+                        &mut self.work.attended,
+                        p.count,
+                        paged_p.max_q_tiles_8,
+                    )?;
+                } else {
+                    let segments = p.count;
+                    let (key_table, value_table) = (
+                        p.segment_keys.slice(index * segments..(index + 1) * segments),
+                        p.segment_values.slice(index * segments..(index + 1) * segments),
+                    );
+                    launch!(
+                        self,
+                        "attention_prefill_slots",
+                        (kv_heads as u32, p.tiles, segments as u32); 128,
+                        &self.work.q,
+                        &key_table,
+                        &value_table,
+                        &mut self.work.attended,
+                        &heads,
+                        &kv_heads,
+                        &p.segments
+                    );
+                }
+            } else if slot_batch.as_ref().is_some_and(|b| b.paged.is_some()) {
+                let b = slot_batch.as_mut().unwrap();
+                let paged = b.paged.as_mut().unwrap();
+                let arena = self
+                    .paged_kv
+                    .as_ref()
+                    .ok_or_else(|| failure("paged KV arena missing"))?;
+                arena.attention_decode_slots_fp16(
+                    index,
                     &self.work.q,
-                    &key_table,
-                    &value_table,
+                    &paged.block_tables,
+                    &b.positions,
+                    &mut paged.part_o,
+                    &mut paged.part_m,
+                    &mut paged.part_l,
                     &mut self.work.attended,
-                    &heads,
-                    &kv_heads,
-                    &p.segments
-                );
+                    n as usize,
+                    b.chunks as usize,
+                )?;
+            } else if self.paged_kv.is_some() && slot_batch.is_none() {
+                let arena = self.paged_kv.as_mut().unwrap();
+                let seq = self
+                    .paged_seq
+                    .as_ref()
+                    .ok_or_else(|| failure("active slot paged KV state missing"))?;
+                if let Some(seg_d) = &solo_paged_seg {
+                    arena.attention_prefill_slots_fp16(
+                        index,
+                        &self.work.q,
+                        &seq.block_table_d,
+                        seg_d,
+                        &mut self.work.attended,
+                        1,
+                        (n as u32).div_ceil(8),
+                    )?;
+                } else {
+                    arena.flash_decode_layer(
+                        index,
+                        seq,
+                        &self.work.q,
+                        &mut self.work.attended,
+                        n as usize,
+                        false,
+                    )?;
+                }
             } else if let Some(b) = slot_batch.as_ref().filter(|b| b.prefix_len > 0) {
                 // Cascade: the shared prefix once for all rows (row 0's cache), then
                 // each row's own suffix, merged per row.

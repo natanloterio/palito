@@ -168,6 +168,12 @@ pub struct CudaOptions {
     pub prefix_cache: bool,
     /// Sequences held at once, each with the full context (see `slots`).
     pub slots: u32,
+    /// Enable shared 16-token paged FP16 KV arena + zero-copy radix prefix sharing
+    /// across `slots > 1` (`PALITO_NO_PAGED_KV=1` disables).
+    pub paged_kv: bool,
+    /// Optional VRAM fraction (`0.1..=0.9`) dedicated to the shared paged KV pool
+    /// (implicitly enables `paged_kv`; default sizes the pool from `--context`).
+    pub kv_pool_fraction: Option<f32>,
 }
 
 impl Default for CudaOptions {
@@ -183,6 +189,8 @@ impl Default for CudaOptions {
             fit_context: false,
             prefix_cache: false,
             slots: 1,
+            paged_kv: false,
+            kv_pool_fraction: None,
         }
     }
 }
@@ -2045,6 +2053,15 @@ pub struct CudaBackend {
     eagle3_pending_start: usize,
     /// Optional zero-VRAM host-deferred `token_embd.weight` gatherer for untied models.
     deferred_embedding: Option<DeferredEmbedding>,
+    /// Shared 16-token paged FP16 KV arena + radix prefix table when `--paged-kv` is active
+    /// for `--parallel > 1` server slots (`None` on single-slot or contiguous legacy mode).
+    paged_kv: Option<paged_kv::PagedKvArena>,
+    /// Active slot's logical-to-physical page state when `paged_kv` is `Some`.
+    paged_seq: Option<paged_kv::SequenceKvState>,
+    /// Whether cross-request radix prefix caching is enabled for `paged_kv` (`!no_prefix_cache`).
+    paged_prefix_cache: bool,
+    /// Prepared append plan for single-slot `batched_prefill_inner` calls when `paged_kv` is active.
+    active_paged_append: Option<paged_kv::AppendBatch>,
 }
 
 /// Warps sharing one output row in `matvec_packed_rows` (mirrors the device
@@ -3383,6 +3400,17 @@ impl CudaBackend {
             sparse_kv_tokens,
             is_plt1 || has_affine,
         )?;
+        if let Some(frac) = options.kv_pool_fraction {
+            paged_kv::validate_kv_pool_fraction(frac)?;
+        }
+        let use_paged_kv = options.slots > 1
+            && (options.paged_kv || options.kv_pool_fraction.is_some())
+            && std::env::var_os("PALITO_NO_PAGED_KV").is_none()
+            && kv_format == kv::KvFormat::F16
+            && matches!(s.dim, 64 | 128 | 256)
+            && sparse_kv_tokens.is_none()
+            && s.kv_heads > 0
+            && s.heads.is_multiple_of(s.kv_heads);
         let max_pages = s.info.context_tokens.div_ceil(QUEST_PAGE_TOKENS) as usize;
         let k_bounds_elements = if sparse_kv_tokens.is_some() {
             max_pages * s.kv_heads * 2 * s.dim
@@ -3392,25 +3420,63 @@ impl CudaBackend {
         let mut keys = Vec::new();
         let mut values = Vec::new();
         let mut k_bounds = Vec::new();
-        for _ in &weights.layers {
-            keys.push(kv::KvBuffer::zeros(
-                &stream,
-                kv_elements as usize,
-                kv_format,
-            )?);
-            values.push(kv::KvBuffer::zeros(
-                &stream,
-                kv_elements as usize,
-                kv_format,
-            )?);
-            if k_bounds_elements > 0 {
-                k_bounds.push(
-                    stream
-                        .alloc_zeros::<u16>(k_bounds_elements)
-                        .map_err(failure)?,
-                );
+        let (paged_kv_arena, paged_seq) = if use_paged_kv {
+            let headroom = 2 * 1024 * 1024 * 1024u64;
+            let non_kv_bytes = reservation.saturating_sub(kv_bytes);
+            let limit_budget = options.memory_limit_bytes.saturating_sub(non_kv_bytes);
+            let vram_budget = free_u64.saturating_sub(headroom).saturating_sub(non_kv_bytes);
+            let available_kv_bytes = limit_budget.min(vram_budget);
+            let pool_pages = paged_kv::compute_paged_kv_max_pages(
+                options.slots as usize,
+                s.info.context_tokens as usize,
+                weights.layers.len(),
+                s.kv_heads,
+                s.dim,
+                paged_kv::KvPageFormat::Fp16,
+                options.kv_pool_fraction,
+                available_kv_bytes,
+            )?;
+            let paged_cfg = paged_kv::PagedKvConfig {
+                n_layers: weights.layers.len(),
+                n_q_heads: s.heads,
+                n_kv_heads: s.kv_heads,
+                head_dim: s.dim,
+                max_pages: pool_pages,
+                max_seq_len: s.info.context_tokens as usize,
+                format: paged_kv::KvPageFormat::Fp16,
+                hot_tail_enabled: false,
+                default_splits: 16,
+            };
+            let arena = paged_kv::PagedKvArena::new(
+                context.clone(),
+                stream.clone(),
+                paged_cfg,
+                options.kernel_cache_dir.as_deref(),
+            )?;
+            let seq0 = arena.new_sequence()?;
+            (Some(arena), Some(seq0))
+        } else {
+            for _ in &weights.layers {
+                keys.push(kv::KvBuffer::zeros(
+                    &stream,
+                    kv_elements as usize,
+                    kv_format,
+                )?);
+                values.push(kv::KvBuffer::zeros(
+                    &stream,
+                    kv_elements as usize,
+                    kv_format,
+                )?);
+                if k_bounds_elements > 0 {
+                    k_bounds.push(
+                        stream
+                            .alloc_zeros::<u16>(k_bounds_elements)
+                            .map_err(failure)?,
+                    );
+                }
             }
-        }
+            (None, None)
+        };
         let logits = vec![0.0; s.info.vocab_tokens as usize];
         let parked = slots::park_slots(
             &stream,
@@ -3424,6 +3490,7 @@ impl CudaBackend {
                 decode_graph: options.decode_graph,
                 prefix_cache: options.prefix_cache,
             },
+            paged_kv_arena.as_ref(),
         )?;
         let repack_q6k_fn = (options.matmul == CudaMatmul::Int8Fast
             && !is_plt1
@@ -3485,6 +3552,10 @@ impl CudaBackend {
             prompt_history: Vec::new(),
             eagle3_pending_start: 0,
             deferred_embedding,
+            paged_kv: paged_kv_arena,
+            paged_seq,
+            paged_prefix_cache: options.prefix_cache,
+            active_paged_append: None,
         };
         #[cfg(feature = "qtip-research")]
         if has_qtip {
@@ -3525,7 +3596,7 @@ impl CudaBackend {
             }
         }
         drop(upload_staging);
-        if options.decode_graph {
+        if options.decode_graph && backend.paged_kv.is_none() {
             backend.capture_decode_graph()?;
         }
         backend.stream.synchronize().map_err(failure)?;
@@ -6220,6 +6291,10 @@ impl Backend for CudaBackend {
         self.prompt_history.clear();
         self.eagle3_pending_start = 0;
         self.prompt_open = false;
+        self.active_paged_append = None;
+        if let (Some(arena), Some(seq)) = (&mut self.paged_kv, &mut self.paged_seq) {
+            arena.free_sequence(seq)?;
+        }
         Ok(())
     }
     fn evaluate(&mut self, tokens: &[i32], position: u32) -> Result<()> {
@@ -6265,6 +6340,13 @@ impl Backend for CudaBackend {
     }
     fn memory_usage(&self) -> Option<MemoryUsage> {
         let mut usage = self.memory.clone();
+        if let Some(arena) = &self.paged_kv {
+            let cfg = arena.config();
+            let page_bytes = cfg.n_layers * cfg.n_kv_heads * cfg.format.page_head_bytes(cfg.head_dim);
+            usage.kv_allocated_bytes = (cfg.max_pages * page_bytes) as u64;
+            usage.kv_live_bytes = (arena.allocator.used_pages() * page_bytes) as u64;
+            return Some(usage);
+        }
         let live_elems = self.state.position as u64
             * self.weights.spec.kv_heads as u64
             * self.weights.spec.dim as u64
@@ -6360,6 +6442,18 @@ impl Backend for CudaBackend {
         // Called before every prompt, cache or not: the chunks up to
         // `store_prefix` are prompt chunks.
         self.prompt_open = true;
+        if let (Some(arena), Some(seq)) = (&mut self.paged_kv, &mut self.paged_seq) {
+            if self.state.position != 0 || self.state.valid || self.state.failed {
+                return Err(invalid("prefix restoration requires a reset backend"));
+            }
+            let restored = arena.restore_sequence_from_prefix_into(
+                seq,
+                prompt,
+                self.paged_prefix_cache,
+            )?;
+            self.state.position = restored;
+            return Ok(restored);
+        }
         if self.prefix.is_none() {
             return Ok(0);
         }
@@ -7160,7 +7254,25 @@ impl CudaBackend {
         for (index, chunk) in tokens.chunks(capacity).enumerate() {
             let offset = index * capacity;
             let output_logits = offset + chunk.len() == tokens.len();
-            if invariant {
+            if self.paged_kv.is_some() {
+                let chunk_pos = position as usize + offset;
+                let register_radix = self.prompt_open && self.paged_prefix_cache;
+                let batch_plan = {
+                    let arena = self.paged_kv.as_mut().unwrap();
+                    let seq = self
+                        .paged_seq
+                        .as_mut()
+                        .ok_or_else(|| failure("active slot paged KV state missing"))?;
+                    if chunk_pos < seq.seq_len {
+                        arena.rewind_to(seq, chunk_pos)?;
+                    }
+                    arena.begin_append_with_radix(seq, chunk, register_radix)?
+                };
+                self.active_paged_append = Some(batch_plan);
+                let result = self.batched_prefill(chunk, chunk_pos, output_logits);
+                self.active_paged_append = None;
+                result?;
+            } else if invariant {
                 self.force_prefill_path = true;
                 let result = self.batched_prefill(chunk, position as usize + offset, output_logits);
                 self.force_prefill_path = false;

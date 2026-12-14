@@ -17,6 +17,16 @@ use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
 /// Most rows (prompt tokens over all slots) in one pass.
 const MAX_ROWS: usize = 4096;
 
+/// Paged FP16 device tables for one multi-slot prompt pass when `PagedKvArena` is active.
+pub(super) struct PagedSlotPrefill {
+    /// Per segment: `[segments, max_blocks_per_seq]` physical page IDs.
+    pub block_tables: CudaSlice<i32>,
+    /// Per row: segment index `0..segments` into `block_tables`.
+    pub row_slot_idx: CudaSlice<i32>,
+    /// `max(ceil(seg_tokens / 8))` across segments for `paged_attention_prefill_slots_fp16`.
+    pub max_q_tiles_8: u32,
+}
+
 /// Device tables of one multi-slot prompt pass.
 pub(super) struct SlotPrefill {
     /// Per row: its position.
@@ -32,6 +42,8 @@ pub(super) struct SlotPrefill {
     pub rows: usize,
     pub count: usize,
     pub tiles: u32,
+    /// Present when `CudaBackend::paged_kv` is active (replaces contiguous `row_keys`/`segment_keys`).
+    pub paged: Option<PagedSlotPrefill>,
 }
 
 impl CudaBackend {
@@ -585,11 +597,74 @@ impl CudaBackend {
         (shared / 64) * 64
     }
 
-    /// Uploads row positions, per-row and per-segment cache tables.
+    /// Uploads row positions, per-row and per-segment cache tables (or paged block tables).
     fn prepare_slot_prefill(&mut self, rows: &[PromptChunk]) -> Result<()> {
-        let layers = self.keys.len();
         let total: usize = rows.iter().map(|r| r.tokens.len()).sum();
         let segments = rows.len();
+        if self.paged_kv.is_some() {
+            let max_blocks = self
+                .paged_kv
+                .as_ref()
+                .unwrap()
+                .config()
+                .max_blocks_per_seq();
+            let register_radix = self.paged_prefix_cache;
+            let mut positions = Vec::with_capacity(total);
+            let mut row_slot_idx = Vec::with_capacity(total);
+            let mut block_tables = vec![0i32; segments * max_blocks];
+            let mut table = Vec::with_capacity(4 * segments);
+            let mut first = 0usize;
+            let mut tiles = 1u32;
+            let mut max_q_tiles_8 = 1u32;
+            for (s, row) in rows.iter().enumerate() {
+                let arena = self.paged_kv.as_mut().unwrap();
+                let seq = if row.slot == self.active_slot {
+                    self.paged_seq
+                        .as_mut()
+                        .ok_or_else(|| failure("active slot paged KV state missing"))?
+                } else {
+                    self.parked[row.slot]
+                        .as_mut()
+                        .and_then(|p| p.paged_seq.as_mut())
+                        .ok_or_else(|| invalid("slot out of range"))?
+                };
+                let pos = row.position as usize;
+                if pos < seq.seq_len {
+                    arena.rewind_to(seq, pos)?;
+                }
+                arena.begin_append_with_radix(seq, row.tokens, register_radix)?;
+                block_tables[s * max_blocks..s * max_blocks + seq.block_table.len()]
+                    .copy_from_slice(&seq.block_table);
+                let n = row.tokens.len();
+                positions.extend((0..n).map(|i| row.position as i32 + i as i32));
+                row_slot_idx.extend(std::iter::repeat_n(s as i32, n));
+                table.extend([first as i32, n as i32, row.position as i32 + 1, 0]);
+                tiles = tiles.max((n as u32).div_ceil(16));
+                max_q_tiles_8 = max_q_tiles_8.max((n as u32).div_ceil(8));
+                first += n;
+            }
+            let paged = PagedSlotPrefill {
+                block_tables: self.stream.clone_htod(&block_tables).map_err(failure)?,
+                row_slot_idx: self.stream.clone_htod(&row_slot_idx).map_err(failure)?,
+                max_q_tiles_8,
+            };
+            let prefill = SlotPrefill {
+                row_keys: self.stream.alloc_zeros(1).map_err(failure)?,
+                row_values: self.stream.alloc_zeros(1).map_err(failure)?,
+                segment_keys: self.stream.alloc_zeros(1).map_err(failure)?,
+                segment_values: self.stream.alloc_zeros(1).map_err(failure)?,
+                positions: self.stream.clone_htod(&positions).map_err(failure)?,
+                segments: self.stream.clone_htod(&table).map_err(failure)?,
+                rows: total,
+                count: segments,
+                tiles,
+                paged: Some(paged),
+            };
+            self.slot_prefill = Some(prefill);
+            return Ok(());
+        }
+
+        let layers = self.weights.layers.len();
         let shared_prefix = self.shared_prefill_prefix(rows) as i32;
         let mut positions = Vec::with_capacity(total);
         let mut row_keys = vec![0u64; layers * total];
@@ -643,6 +718,7 @@ impl CudaBackend {
             rows: total,
             count: segments,
             tiles,
+            paged: None,
         };
         self.slot_prefill = Some(prefill);
         Ok(())

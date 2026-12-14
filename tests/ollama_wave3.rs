@@ -358,6 +358,7 @@ fn assert_cpu_cuda_parity(
         fit_context: true,
         prefix_cache: false,
         slots: 1,
+        ..CudaOptions::default()
     };
 
     let mut cpu = ReferenceBackend::open(path, &config).expect("open CPU reference");
@@ -1598,6 +1599,7 @@ fn measure_single_real_wave3_model() {
         fit_context: false,
         prefix_cache: false,
         slots: 1,
+        ..CudaOptions::default()
     };
 
     // Phase 1: Open ONLY CUDA (`Gguf::open_deferred`) to measure true streaming Host RSS (<600 MiB!),

@@ -50,6 +50,10 @@ const MIN_SHARED_PREFIX: usize = 256;
 const PREFIX_CHUNK_KEYS: usize = 64;
 const MAX_PREFIX_CHUNKS: usize = 24;
 
+/// Fixed split-KV parallelism for paged FP16 multi-slot decode attention so
+/// 1 CUDA Graph per `(rows, logits_only)` covers all sequence lengths.
+const PAGED_DECODE_SPLITS: usize = 16;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct SlotGraphKey {
     rows: usize,
@@ -57,6 +61,34 @@ struct SlotGraphKey {
     prefix_chunks: i32,
     chunks: i32,
     logits_only: bool,
+}
+
+#[inline]
+fn make_slot_graph_key(
+    rows: usize,
+    prefix_len: i32,
+    prefix_chunks: i32,
+    chunks: i32,
+    paged: bool,
+    logits_only: bool,
+) -> SlotGraphKey {
+    if paged {
+        SlotGraphKey {
+            rows,
+            prefix_len: 0,
+            prefix_chunks: 0,
+            chunks: PAGED_DECODE_SPLITS as i32,
+            logits_only,
+        }
+    } else {
+        SlotGraphKey {
+            rows,
+            prefix_len,
+            prefix_chunks,
+            chunks,
+            logits_only,
+        }
+    }
 }
 
 struct SlotSampleRuntime {
@@ -1851,6 +1883,20 @@ slot_batch_mask_sample(
 }
 "#;
 
+/// Fixed-shape device indirection & split-KV scratch buffers for paged FP16 multi-slot decode.
+pub(super) struct PagedSlotBatch {
+    /// `[MAX_ROWS, max_blocks_per_seq]` physical page IDs updated via `htod` before graph replay.
+    pub block_tables: CudaSlice<i32>,
+    /// `[MAX_ROWS]` identity map `[0, 1, ..., MAX_ROWS - 1]` for `paged_kv_append_slots_fp16`.
+    pub row_slot_idx: CudaSlice<i32>,
+    /// Split-KV partials `[MAX_ROWS, PAGED_DECODE_SPLITS, n_q_heads, head_dim]`.
+    pub part_o: CudaSlice<f32>,
+    /// Split-KV max `[MAX_ROWS, PAGED_DECODE_SPLITS, n_q_heads]`.
+    pub part_m: CudaSlice<f32>,
+    /// Split-KV sum-exp `[MAX_ROWS, PAGED_DECODE_SPLITS, n_q_heads]`.
+    pub part_l: CudaSlice<f32>,
+}
+
 /// Device state of one multi-slot pass.
 pub(super) struct SlotBatch {
     /// Captured CUDA Graphs keyed by `(rows, prefix_len, prefix_chunks, chunks)` — first so
@@ -1865,6 +1911,8 @@ pub(super) struct SlotBatch {
     sample_rt: Option<SlotSampleRuntime>,
     /// Lazily allocated 2-slot ring buffer & copy stream for 1-step overlap decode.
     overlap_rt: Option<SlotOverlapRuntime>,
+    /// Present when `CudaBackend::paged_kv` is active (replaces contiguous `keys`/`values`).
+    pub paged: Option<PagedSlotBatch>,
     /// Position of each row's token.
     pub positions: CudaSlice<i32>,
     /// Per layer, per row: the base address of the row's slot cache.
@@ -1898,16 +1946,40 @@ impl CudaBackend {
         if self.slot_batch.is_some() {
             return Ok(());
         }
-        let layers = self.keys.len();
+        let layers = self.weights.layers.len();
         let slots = self.parked.len();
-        let partials = {
+        let (partials, paged) = if let Some(arena) = &self.paged_kv {
+            let cfg = arena.config();
+            let max_blocks = cfg.max_blocks_per_seq();
+            let meta = MAX_ROWS * PAGED_DECODE_SPLITS * cfg.n_q_heads;
+            let row_ids: Vec<i32> = (0..MAX_ROWS as i32).collect();
+            let paged = PagedSlotBatch {
+                block_tables: self
+                    .stream
+                    .alloc_zeros(MAX_ROWS * max_blocks)
+                    .map_err(failure)?,
+                row_slot_idx: self.stream.clone_htod(&row_ids).map_err(failure)?,
+                part_o: self
+                    .stream
+                    .alloc_zeros(meta * cfg.head_dim)
+                    .map_err(failure)?,
+                part_m: self.stream.alloc_zeros(meta).map_err(failure)?,
+                part_l: self.stream.alloc_zeros(meta).map_err(failure)?,
+            };
+            (1usize, Some(paged))
+        } else {
             let s = &self.weights.spec;
-            MAX_ROWS * s.heads * MAX_CHUNKS * (s.dim + 2)
+            (MAX_ROWS * s.heads * MAX_CHUNKS * (s.dim + 2), None)
         };
         #[cfg(feature = "qtip-research")]
-        let plt1_rt = self.compile_plt1_slot_runtime()?;
+        let plt1_rt = if paged.is_some() {
+            None
+        } else {
+            self.compile_plt1_slot_runtime()?
+        };
         let q6k_kernels = self.compile_q6k_slot_kernels()?;
         let q8_0 = self.compile_q8_0_slot_kernels()?;
+        let kv_table_len = if paged.is_some() { 1 } else { layers * MAX_ROWS };
         self.slot_batch = Some(SlotBatch {
             graphs: HashMap::new(),
             #[cfg(feature = "qtip-research")]
@@ -1916,9 +1988,10 @@ impl CudaBackend {
             q8_0,
             sample_rt: None,
             overlap_rt: None,
+            paged,
             positions: self.stream.alloc_zeros(MAX_ROWS).map_err(failure)?,
-            keys: self.stream.alloc_zeros(layers * MAX_ROWS).map_err(failure)?,
-            values: self.stream.alloc_zeros(layers * MAX_ROWS).map_err(failure)?,
+            keys: self.stream.alloc_zeros(kv_table_len).map_err(failure)?,
+            values: self.stream.alloc_zeros(kv_table_len).map_err(failure)?,
             partials: self.stream.alloc_zeros(partials).map_err(failure)?,
             chunks: 1,
             prefix_len: 0,
@@ -2186,46 +2259,102 @@ impl CudaBackend {
                 self.launch_q6k_slot_prompt_mmq(index, SlotProj::K, n_i32)?;
                 self.launch_q6k_slot_prompt_mmq(index, SlotProj::V, n_i32)?;
             }
-            {
+            if let Some(paged_p) = &p.paged {
                 let l = &self.weights.layers[index];
                 let qn = l.q_norm.as_ref().unwrap();
                 let kn = l.k_norm.as_ref().unwrap();
-                let row_keys = p.row_keys.slice(index * n..(index + 1) * n);
-                let row_values = p.row_values.slice(index * n..(index + 1) * n);
-                launch!(
-                    self,
-                    "qkv_rope_cache_slots",
-                    ((heads + kv_heads) as u32, n as u32, 1),
-                    &mut self.work.q,
-                    &qn.bytes,
-                    &heads,
-                    &mut self.work.k,
-                    &kn.bytes,
+                let dim = self.weights.spec.dim as i32;
+                let kw = kv_heads * dim;
+                for (norm, values, size) in [
+                    (qn, &mut self.work.q, qw),
+                    (kn, &mut self.work.k, kw),
+                ] {
+                    launch!(
+                        self,
+                        "head_norm",
+                        ((size / dim * n_i32) as u32, 1, 1),
+                        &mut *values,
+                        &norm.bytes,
+                        &dim,
+                        &epsilon
+                    );
+                    let grid = (((size / 2) as u32).div_ceil(256), n as u32, 1);
+                    launch!(
+                        self,
+                        "rotary_tree",
+                        grid,
+                        values,
+                        &size,
+                        &dim,
+                        &p.positions,
+                        &rope_base,
+                        &neox
+                    );
+                }
+                let arena = self
+                    .paged_kv
+                    .as_ref()
+                    .ok_or_else(|| failure("paged KV arena missing"))?;
+                arena.append_slots_fp16(
+                    index,
+                    &self.work.k,
                     &self.work.v,
-                    &row_keys,
-                    &row_values,
-                    &kv_heads,
-                    &epsilon,
+                    &paged_p.block_tables,
+                    &paged_p.row_slot_idx,
                     &p.positions,
-                    &rope_base,
-                    &neox
-                );
-            }
-            {
-                let seg_keys = p.segment_keys.slice(index * segments..(index + 1) * segments);
-                let seg_values = p.segment_values.slice(index * segments..(index + 1) * segments);
-                launch!(
-                    self,
-                    "attention_prefill_slots",
-                    (kv_heads as u32, p.tiles, segments as u32); 128,
+                    n,
+                )?;
+                arena.attention_prefill_slots_fp16(
+                    index,
                     &self.work.q,
-                    &seg_keys,
-                    &seg_values,
+                    &paged_p.block_tables,
+                    &p.segments,
                     &mut self.work.attended,
-                    &heads,
-                    &kv_heads,
-                    &p.segments
-                );
+                    segments,
+                    paged_p.max_q_tiles_8,
+                )?;
+            } else {
+                {
+                    let l = &self.weights.layers[index];
+                    let qn = l.q_norm.as_ref().unwrap();
+                    let kn = l.k_norm.as_ref().unwrap();
+                    let row_keys = p.row_keys.slice(index * n..(index + 1) * n);
+                    let row_values = p.row_values.slice(index * n..(index + 1) * n);
+                    launch!(
+                        self,
+                        "qkv_rope_cache_slots",
+                        ((heads + kv_heads) as u32, n as u32, 1),
+                        &mut self.work.q,
+                        &qn.bytes,
+                        &heads,
+                        &mut self.work.k,
+                        &kn.bytes,
+                        &self.work.v,
+                        &row_keys,
+                        &row_values,
+                        &kv_heads,
+                        &epsilon,
+                        &p.positions,
+                        &rope_base,
+                        &neox
+                    );
+                }
+                {
+                    let seg_keys = p.segment_keys.slice(index * segments..(index + 1) * segments);
+                    let seg_values = p.segment_values.slice(index * segments..(index + 1) * segments);
+                    launch!(
+                        self,
+                        "attention_prefill_slots",
+                        (kv_heads as u32, p.tiles, segments as u32); 128,
+                        &self.work.q,
+                        &seg_keys,
+                        &seg_values,
+                        &mut self.work.attended,
+                        &heads,
+                        &kv_heads,
+                        &p.segments
+                    );
+                }
             }
             self.q8_0_slot_quantize_attended(n_i32 * qw)?;
             if n <= SMALL_Q6K_PROMPT_ROWS {
@@ -2470,13 +2599,14 @@ impl CudaBackend {
             }
             let key = {
                 let b = self.slot_batch.as_ref().unwrap();
-                SlotGraphKey {
-                    rows: n,
-                    prefix_len: b.prefix_len,
-                    prefix_chunks: b.prefix_chunks,
-                    chunks: b.chunks,
-                    logits_only: false,
-                }
+                make_slot_graph_key(
+                    n,
+                    b.prefix_len,
+                    b.prefix_chunks,
+                    b.chunks,
+                    b.paged.is_some(),
+                    false,
+                )
             };
             let use_graph = std::env::var_os("PALITO_NO_SLOT_GRAPH").is_none();
             if use_graph {
@@ -2656,13 +2786,14 @@ impl CudaBackend {
             }
             let key = {
                 let b = self.slot_batch.as_ref().unwrap();
-                SlotGraphKey {
-                    rows: n,
-                    prefix_len: b.prefix_len,
-                    prefix_chunks: b.prefix_chunks,
-                    chunks: b.chunks,
-                    logits_only: true,
-                }
+                make_slot_graph_key(
+                    n,
+                    b.prefix_len,
+                    b.prefix_chunks,
+                    b.chunks,
+                    b.paged.is_some(),
+                    true,
+                )
             };
             let use_graph = std::env::var_os("PALITO_NO_SLOT_GRAPH").is_none();
             if use_graph {
@@ -2716,6 +2847,7 @@ impl CudaBackend {
     pub(super) fn slot_overlap_supported(&self) -> bool {
         self.slot_batch_capacity() >= 2
             && self.slot_batch_fast_supported()
+            && self.paged_kv.is_none()
             && !std::env::var("PALITO_NO_OVERLAP_SCHED")
                 .is_ok_and(|v| !v.is_empty() && v != "0")
     }
@@ -3219,23 +3351,25 @@ impl CudaBackend {
 
     /// Streamlined graph-capturable multi-slot forward pass (`2 <= n <= 16`).
     fn slot_batch_forward_device(&mut self, n: usize) -> Result<()> {
-        let batch = self
+        let mut batch = self
             .slot_batch
             .take()
             .ok_or_else(|| failure("slot batch state missing"))?;
-        let res = self.slot_batch_forward_inner(n, &batch);
+        let res = self.slot_batch_forward_inner(n, &mut batch);
         self.slot_batch = Some(batch);
         res
     }
 
-    fn slot_batch_forward_inner(&mut self, n: usize, batch: &SlotBatch) -> Result<()> {
+    fn slot_batch_forward_inner(&mut self, n: usize, batch: &mut SlotBatch) -> Result<()> {
         #[cfg(feature = "qtip-research")]
-        if let Some(prt) = &batch.plt1_rt
+        if batch.paged.is_none()
+            && let Some(prt) = &batch.plt1_rt
             && std::env::var_os("PALITO_NO_FUSED_SLOT_PLT1").is_none()
         {
             return self.slot_batch_forward_plt1_prepacked(n, batch, prt);
         }
-        if let Some(q8_0) = &batch.q8_0
+        if batch.paged.is_none()
+            && let Some(q8_0) = &batch.q8_0
             && self.q8_0_slot_decode_fused_supported()
         {
             return self.slot_batch_forward_q8_0(n, batch, q8_0);
@@ -3383,32 +3517,9 @@ impl CudaBackend {
                 }
             }
 
-            // 2. Fused Q/K head norm + RoPE + per-slot KV cache write
-            let l = &self.weights.layers[index];
-            let key_table = batch.keys.slice(index * n..(index + 1) * n);
-            let value_table = batch.values.slice(index * n..(index + 1) * n);
-            if has_fused_qkv_rope && l.q_norm.is_some() && l.k_norm.is_some() {
-                let qn = l.q_norm.as_ref().unwrap();
-                let kn = l.k_norm.as_ref().unwrap();
-                launch!(
-                    self,
-                    "qkv_rope_cache_slots",
-                    ((heads + kv_heads) as u32, n as u32, 1),
-                    &mut self.work.q,
-                    &qn.bytes,
-                    &heads,
-                    &mut self.work.k,
-                    &kn.bytes,
-                    &self.work.v,
-                    &key_table,
-                    &value_table,
-                    &kv_heads,
-                    &epsilon,
-                    &batch.positions,
-                    &rope_base,
-                    &neox
-                );
-            } else {
+            // 2. Fused Q/K head norm + RoPE + per-slot KV cache write (paged or contiguous)
+            if let Some(paged) = batch.paged.as_mut() {
+                let l = &self.weights.layers[index];
                 for (norm, values, size) in [
                     (&l.q_norm, &mut self.work.q, qw),
                     (&l.k_norm, &mut self.work.k, kw),
@@ -3453,91 +3564,189 @@ impl CudaBackend {
                         );
                     }
                 }
-                launch!(
-                    self,
-                    "cache_kv_slots",
-                    ((kw as u32).div_ceil(256), n as u32, 1),
+                let arena = self
+                    .paged_kv
+                    .as_ref()
+                    .ok_or_else(|| failure("paged KV arena missing"))?;
+                arena.append_slots_fp16(
+                    index,
                     &self.work.k,
                     &self.work.v,
-                    &key_table,
-                    &value_table,
-                    &kw,
-                    &batch.positions
-                );
-            }
-
-            // 3. Multi-slot attention (cascade when shared prefix >= 256, else per-slot MMA)
-            if batch.prefix_len > 0 {
-                let group = (heads / kv_heads) as u32;
-                let stride = batch.prefix_chunks + batch.chunks;
-                launch!(
-                    self,
-                    "attention_slots_prefix",
-                    (
-                        kv_heads as u32,
-                        batch.prefix_chunks as u32,
-                        (n as u32 * group).div_ceil(64)
-                    ); 128,
-                    &self.work.q,
-                    &key_table,
-                    &value_table,
-                    &batch.partials,
-                    &heads,
-                    &kv_heads,
-                    &n_i32,
-                    &batch.prefix_len,
-                    &stride
-                );
-                launch!(
-                    self,
-                    "attention_slots_suffix",
-                    (kv_heads as u32, batch.chunks as u32, n as u32); 32,
-                    &self.work.q,
-                    &key_table,
-                    &value_table,
-                    &batch.partials,
-                    &heads,
-                    &kv_heads,
+                    &paged.block_tables,
+                    &paged.row_slot_idx,
                     &batch.positions,
-                    &batch.prefix_len,
-                    &batch.prefix_chunks
-                );
-                launch!(
-                    self,
-                    "attention_combine_rows_slots_cascade",
-                    (heads as u32, n as u32, 1); (dim as u32).max(32),
-                    &batch.partials,
-                    &mut self.work.attended,
-                    &heads,
-                    &batch.prefix_chunks,
-                    &batch.chunks,
-                    &batch.prefix_len,
-                    &batch.positions
-                );
-            } else {
-                let chunks = batch.chunks;
-                launch!(
-                    self,
-                    "attention_decode_mma_slots",
-                    (kv_heads as u32, chunks as u32, n as u32); 32,
+                    n,
+                )?;
+
+                // 3. Paged split-KV multi-slot decode attention (sequence-length-independent graph)
+                arena.attention_decode_slots_fp16(
+                    index,
                     &self.work.q,
-                    &key_table,
-                    &value_table,
-                    &batch.partials,
-                    &heads,
-                    &kv_heads,
-                    &batch.positions
-                );
-                launch!(
-                    self,
-                    "attention_combine_rows_slots",
-                    (heads as u32, n as u32, 1); (dim as u32).max(32),
-                    &batch.partials,
+                    &paged.block_tables,
+                    &batch.positions,
+                    &mut paged.part_o,
+                    &mut paged.part_m,
+                    &mut paged.part_l,
                     &mut self.work.attended,
-                    &heads,
-                    &chunks,
-                    &batch.positions
-                );
+                    n,
+                    PAGED_DECODE_SPLITS,
+                )?;
+            } else {
+                let l = &self.weights.layers[index];
+                let key_table = batch.keys.slice(index * n..(index + 1) * n);
+                let value_table = batch.values.slice(index * n..(index + 1) * n);
+                if has_fused_qkv_rope && l.q_norm.is_some() && l.k_norm.is_some() {
+                    let qn = l.q_norm.as_ref().unwrap();
+                    let kn = l.k_norm.as_ref().unwrap();
+                    launch!(
+                        self,
+                        "qkv_rope_cache_slots",
+                        ((heads + kv_heads) as u32, n as u32, 1),
+                        &mut self.work.q,
+                        &qn.bytes,
+                        &heads,
+                        &mut self.work.k,
+                        &kn.bytes,
+                        &self.work.v,
+                        &key_table,
+                        &value_table,
+                        &kv_heads,
+                        &epsilon,
+                        &batch.positions,
+                        &rope_base,
+                        &neox
+                    );
+                } else {
+                    for (norm, values, size) in [
+                        (&l.q_norm, &mut self.work.q, qw),
+                        (&l.k_norm, &mut self.work.k, kw),
+                    ] {
+                        if let Some(norm) = norm {
+                            launch!(
+                                self,
+                                "head_norm",
+                                ((size / dim * n_i32) as u32, 1, 1),
+                                &mut *values,
+                                &norm.bytes,
+                                &dim,
+                                &epsilon
+                            );
+                        }
+                        let grid = (((size / 2) as u32).div_ceil(256), n as u32, 1);
+                        if let Some(factors) = &self.weights.rope_factors {
+                            launch!(
+                                self,
+                                "rotary_factored_tree",
+                                grid; 256,
+                                values,
+                                &size,
+                                &dim,
+                                &batch.positions,
+                                &rope_base,
+                                &neox,
+                                &factors.bytes,
+                                &rope_attn_factor
+                            );
+                        } else {
+                            launch!(
+                                self,
+                                "rotary_tree",
+                                grid,
+                                values,
+                                &size,
+                                &dim,
+                                &batch.positions,
+                                &rope_base,
+                                &neox
+                            );
+                        }
+                    }
+                    launch!(
+                        self,
+                        "cache_kv_slots",
+                        ((kw as u32).div_ceil(256), n as u32, 1),
+                        &self.work.k,
+                        &self.work.v,
+                        &key_table,
+                        &value_table,
+                        &kw,
+                        &batch.positions
+                    );
+                }
+
+                // 3. Multi-slot attention (cascade when shared prefix >= 256, else per-slot MMA)
+                if batch.prefix_len > 0 {
+                    let group = (heads / kv_heads) as u32;
+                    let stride = batch.prefix_chunks + batch.chunks;
+                    launch!(
+                        self,
+                        "attention_slots_prefix",
+                        (
+                            kv_heads as u32,
+                            batch.prefix_chunks as u32,
+                            (n as u32 * group).div_ceil(64)
+                        ); 128,
+                        &self.work.q,
+                        &key_table,
+                        &value_table,
+                        &batch.partials,
+                        &heads,
+                        &kv_heads,
+                        &n_i32,
+                        &batch.prefix_len,
+                        &stride
+                    );
+                    launch!(
+                        self,
+                        "attention_slots_suffix",
+                        (kv_heads as u32, batch.chunks as u32, n as u32); 32,
+                        &self.work.q,
+                        &key_table,
+                        &value_table,
+                        &batch.partials,
+                        &heads,
+                        &kv_heads,
+                        &batch.positions,
+                        &batch.prefix_len,
+                        &batch.prefix_chunks
+                    );
+                    launch!(
+                        self,
+                        "attention_combine_rows_slots_cascade",
+                        (heads as u32, n as u32, 1); (dim as u32).max(32),
+                        &batch.partials,
+                        &mut self.work.attended,
+                        &heads,
+                        &batch.prefix_chunks,
+                        &batch.chunks,
+                        &batch.prefix_len,
+                        &batch.positions
+                    );
+                } else {
+                    let chunks = batch.chunks;
+                    launch!(
+                        self,
+                        "attention_decode_mma_slots",
+                        (kv_heads as u32, chunks as u32, n as u32); 32,
+                        &self.work.q,
+                        &key_table,
+                        &value_table,
+                        &batch.partials,
+                        &heads,
+                        &kv_heads,
+                        &batch.positions
+                    );
+                    launch!(
+                        self,
+                        "attention_combine_rows_slots",
+                        (heads as u32, n as u32, 1); (dim as u32).max(32),
+                        &batch.partials,
+                        &mut self.work.attended,
+                        &heads,
+                        &chunks,
+                        &batch.positions
+                    );
+                }
             }
 
             // 4. Output projection
@@ -5214,11 +5423,58 @@ slot_hyb_prepacked_coalesced(HYB_SMALL_K_MULTI_PARAMS) {
         Ok(())
     }
 
-    /// Uploads positions and (when the slot list changed) per-layer cache address tables.
+    /// Uploads positions and (when the slot list changed) per-layer cache address tables
+    /// (or fixed-shape device block tables when `PagedKvArena` is active).
     fn prepare_slot_batch(&mut self, rows: &[SlotToken], bucket_chunks: bool) -> Result<()> {
         self.ensure_slot_batch_init()?;
         let n = rows.len();
-        let layers = self.keys.len();
+        if self.paged_kv.is_some() {
+            let max_blocks = self
+                .paged_kv
+                .as_ref()
+                .unwrap()
+                .config()
+                .max_blocks_per_seq();
+            let mut bt_host = vec![0i32; n * max_blocks];
+            for (r, row) in rows.iter().enumerate() {
+                let arena = self.paged_kv.as_mut().unwrap();
+                let seq = if row.slot == self.active_slot {
+                    self.paged_seq
+                        .as_mut()
+                        .ok_or_else(|| failure("active slot paged KV state missing"))?
+                } else {
+                    self.parked[row.slot]
+                        .as_mut()
+                        .and_then(|p| p.paged_seq.as_mut())
+                        .ok_or_else(|| invalid("slot out of range"))?
+                };
+                let pos = row.position as usize;
+                if pos < seq.seq_len {
+                    arena.rewind_to(seq, pos)?;
+                }
+                arena.begin_append_with_radix(seq, &[row.token], false)?;
+                bt_host[r * max_blocks..r * max_blocks + seq.block_table.len()]
+                    .copy_from_slice(&seq.block_table);
+            }
+            let positions: Vec<i32> = rows.iter().map(|r| r.position as i32).collect();
+            let batch = self.slot_batch.as_mut().unwrap();
+            batch.chunks = PAGED_DECODE_SPLITS as i32;
+            batch.prefix_len = 0;
+            batch.prefix_chunks = 0;
+            self.stream
+                .memcpy_htod(&positions, &mut batch.positions.slice_mut(..n))
+                .map_err(failure)?;
+            let paged = batch
+                .paged
+                .as_mut()
+                .ok_or_else(|| failure("paged slot batch buffers missing"))?;
+            self.stream
+                .memcpy_htod(&bt_host, &mut paged.block_tables.slice_mut(..n * max_blocks))
+                .map_err(failure)?;
+            return Ok(());
+        }
+
+        let layers = self.weights.layers.len();
         let longest = rows.iter().map(|r| r.position as usize + 1).max().unwrap_or(1);
         let prefix_len = self.shared_slot_prefix(rows);
         let prefix_chunks = if prefix_len > 0 {
@@ -5331,6 +5587,26 @@ mod q6k_slot_tests {
     use crate::cuda::{shared, tests::packed_fixture};
     use crate::gguf::Storage;
     use cudarc::driver::CudaContext;
+
+    #[test]
+    fn slot_graph_key_is_sequence_length_independent_under_paged_kv() {
+        let k_short = make_slot_graph_key(4, 0, 0, 4, true, false);
+        let k_med = make_slot_graph_key(4, 512, 8, 12, true, false);
+        let k_long = make_slot_graph_key(4, 2048, 24, 32, true, false);
+        assert_eq!(k_short, k_med);
+        assert_eq!(k_med, k_long);
+        assert_eq!(k_short.prefix_len, 0);
+        assert_eq!(k_short.chunks, PAGED_DECODE_SPLITS as i32);
+
+        // Distinct row counts and logits_only modes still produce distinct keys.
+        assert_ne!(k_short, make_slot_graph_key(8, 0, 0, 4, true, false));
+        assert_ne!(k_short, make_slot_graph_key(4, 0, 0, 4, true, true));
+
+        // Legacy contiguous path preserves prefix_len/chunks sensitivity.
+        let c1 = make_slot_graph_key(4, 0, 0, 4, false, false);
+        let c2 = make_slot_graph_key(4, 512, 8, 12, false, false);
+        assert_ne!(c1, c2);
+    }
 
     /// Exhaustive CPU proof that `mmq_q6k_soa_impl`'s fast integer `convert()`
     /// (`sm = sc_my * mult`, `r = (s_i * sm + 32768)`, byte-2 extraction via `__byte_perm`)

@@ -915,6 +915,15 @@ impl SlotTask for RunTask {
         self.log.borrow_mut().push(Seen::Batched(self.name, tok));
         self.run.accept_sampled_batch(output)
     }
+    fn can_overlap_decode(&self) -> bool {
+        self.run.can_overlap_decode()
+    }
+    fn overlap_token(&self) -> Option<(i32, u32)> {
+        self.run.overlap_token()
+    }
+    fn prepare_overlap_row(&mut self, slot: usize, position: u32) -> Result<SampledBatchRow<'_>> {
+        self.run.prepare_overlap_row(slot, position)
+    }
     fn wants_prompt_batch(&self) -> bool {
         self.run.wants_prompt_batch()
     }
@@ -1509,4 +1518,398 @@ fn prompt_batch_turn_falls_back_when_sampled_batch_disabled() {
             .count(),
         1
     );
+}
+
+/// Mock `SlotBackend` implementing the 2-slot device ring buffer overlap protocol
+/// and tracking exact per-slot KV positions + rollbacks.
+struct OverlapDevice {
+    inner: SampledDevice,
+    active_slot: usize,
+    slot_positions: Vec<usize>,
+    last_eval_tokens: Vec<i32>,
+    ring_tokens: [Vec<i32>; 2],
+    next_ring: usize,
+    overlap_launches: usize,
+    overlap_from_device: usize,
+    overlap_collects: usize,
+    rollbacks: Vec<(usize, usize)>,
+    /// Optional EOS trigger: if `(slot, pos)` matches, emit token 0 (EOG).
+    eos_at: Vec<(usize, u32)>,
+}
+
+impl OverlapDevice {
+    fn new(slots: usize, batch_capacity: usize) -> Self {
+        Self {
+            inner: SampledDevice::with_prompt_chunks(slots, batch_capacity, 64),
+            active_slot: 0,
+            slot_positions: vec![0; slots],
+            last_eval_tokens: vec![1; slots],
+            ring_tokens: [Vec::new(), Vec::new()],
+            next_ring: 0,
+            overlap_launches: 0,
+            overlap_from_device: 0,
+            overlap_collects: 0,
+            rollbacks: Vec::new(),
+            eos_at: Vec::new(),
+        }
+    }
+
+    fn next_token_for(&self, slot: usize, input_tok: i32, pos: u32) -> i32 {
+        if self.eos_at.contains(&(slot, pos)) {
+            return 0; // EOG
+        }
+        let vocab = self.inner.inner.info.vocab_tokens as i32;
+        ((input_tok + 1) % (vocab - 1)).max(1)
+    }
+}
+
+impl Backend for OverlapDevice {
+    fn info(&self) -> &ModelInfo {
+        self.inner.info()
+    }
+    fn tokenize(&self, s: &str) -> Result<Vec<i32>> {
+        self.inner.tokenize(s)
+    }
+    fn detokenize(&self, ts: &[i32]) -> Result<String> {
+        self.inner.detokenize(ts)
+    }
+    fn is_eog(&self, id: i32) -> bool {
+        id == 0
+    }
+    fn reset(&mut self) -> Result<()> {
+        self.slot_positions[self.active_slot] = 0;
+        self.inner.reset()
+    }
+    fn evaluate(&mut self, tokens: &[i32], position: u32) -> Result<()> {
+        self.slot_positions[self.active_slot] = position as usize + tokens.len();
+        if let Some(&t) = tokens.last() {
+            self.last_eval_tokens[self.active_slot] = t;
+        }
+        self.inner.evaluate(tokens, position)
+    }
+    fn evaluate_for_sampling(&mut self, tokens: &[i32], position: u32) -> Result<()> {
+        self.slot_positions[self.active_slot] = position as usize + tokens.len();
+        if let Some(&t) = tokens.last() {
+            self.last_eval_tokens[self.active_slot] = t;
+        }
+        self.inner.evaluate_for_sampling(tokens, position)
+    }
+    fn logits(&self) -> Result<&[f32]> {
+        self.inner.logits()
+    }
+    fn sample_greedy(&mut self) -> Result<i32> {
+        let slot = self.active_slot;
+        let pos = self.slot_positions[slot].saturating_sub(1) as u32;
+        let tok = self.next_token_for(slot, self.last_eval_tokens[slot], pos);
+        self.last_eval_tokens[slot] = tok;
+        Ok(tok)
+    }
+}
+
+impl SlotBackend for OverlapDevice {
+    fn slot_count(&self) -> usize {
+        self.inner.slot_count()
+    }
+    fn select_slot(&mut self, slot: usize) -> Result<()> {
+        self.active_slot = slot;
+        self.inner.select_slot(slot)
+    }
+    fn restorable(&self, slot: usize, prompt: &[i32]) -> usize {
+        self.inner.restorable(slot, prompt)
+    }
+    fn abandon_slot(&mut self, slot: usize) -> Result<()> {
+        self.slot_positions[slot] = 0;
+        self.inner.abandon_slot(slot)
+    }
+    fn device_alive(&mut self) -> Result<()> {
+        self.inner.device_alive()
+    }
+    fn batch_capacity(&self) -> usize {
+        self.inner.batch_capacity()
+    }
+    fn decode_batch(&mut self, rows: &[BatchRow]) -> Result<Vec<i32>> {
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            assert_eq!(self.slot_positions[row.slot], row.position as usize);
+            self.slot_positions[row.slot] += 1;
+            out.push(self.next_token_for(row.slot, row.token, row.position));
+        }
+        self.inner.inner.device.batches.push(rows.to_vec());
+        Ok(out)
+    }
+    fn supports_sampled_batch(&self) -> bool {
+        true
+    }
+    fn decode_batch_sampled(&mut self, rows: &[SampledBatchRow<'_>]) -> Result<Vec<BatchOutput>> {
+        for row in rows {
+            assert_eq!(self.slot_positions[row.slot], row.position as usize);
+            self.slot_positions[row.slot] += 1;
+        }
+        let mut outputs = self.inner.decode_batch_sampled(rows)?;
+        for (row, out) in rows.iter().zip(&mut outputs) {
+            if let BatchOutput::Token(tok) = out {
+                *tok = self.next_token_for(row.slot, row.token, row.position);
+            }
+        }
+        Ok(outputs)
+    }
+    fn prompt_batch_capacity(&self) -> usize {
+        self.inner.prompt_batch_capacity()
+    }
+    fn supports_prompt_chunks(&self) -> bool {
+        self.inner.supports_prompt_chunks()
+    }
+    fn restore_slot_prompt(&mut self, slot: usize, prompt: &[i32]) -> Result<usize> {
+        self.slot_positions[slot] = 0;
+        self.inner.restore_slot_prompt(slot, prompt)
+    }
+    fn finish_slot_prompt(&mut self, slot: usize, prompt: &[i32]) -> Result<()> {
+        self.inner.finish_slot_prompt(slot, prompt)
+    }
+    fn prefill_chunks(&mut self, chunks: &[PromptChunk]) -> Result<Vec<Option<i32>>> {
+        for c in chunks {
+            self.slot_positions[c.slot] = c.position as usize + c.tokens.len();
+        }
+        self.inner.prefill_chunks(chunks)
+    }
+    fn prefill_chunks_sampled(
+        &mut self,
+        chunks: &[super::super::SampledPromptChunk<'_>],
+    ) -> Result<Vec<Option<BatchOutput>>> {
+        for c in chunks {
+            self.slot_positions[c.slot] = c.position as usize + c.tokens.len();
+        }
+        self.inner.prefill_chunks_sampled(chunks)
+    }
+    fn supports_overlap_decode(&self) -> bool {
+        true
+    }
+    fn launch_decode_batch_overlap(
+        &mut self,
+        rows: &[SampledBatchRow<'_>],
+        from_prev_ring: Option<usize>,
+    ) -> Result<super::super::OverlapStep> {
+        self.overlap_launches += 1;
+        let ring = match from_prev_ring {
+            Some(prev) => {
+                self.overlap_from_device += 1;
+                (prev & 1) ^ 1
+            }
+            None => self.next_ring & 1,
+        };
+        self.next_ring = ring ^ 1;
+        let mut out = Vec::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(
+                self.slot_positions[row.slot], row.position as usize,
+                "overlap launch slot {} position mismatch",
+                row.slot
+            );
+            assert!(
+                matches!(row.sample, RowSample::Greedy | RowSample::Device { mask: None, .. }),
+                "overlap launch must only receive unconstrained rows"
+            );
+            let input_tok = match from_prev_ring {
+                Some(prev) => self.ring_tokens[prev & 1][i],
+                None => row.token,
+            };
+            self.slot_positions[row.slot] += 1;
+            out.push(self.next_token_for(row.slot, input_tok, row.position));
+        }
+        self.ring_tokens[ring] = out;
+        Ok(super::super::OverlapStep { ring, rows: rows.len() })
+    }
+    fn collect_decode_batch_overlap(
+        &mut self,
+        step: super::super::OverlapStep,
+    ) -> Result<Vec<i32>> {
+        self.overlap_collects += 1;
+        Ok(self.ring_tokens[step.ring & 1][..step.rows].to_vec())
+    }
+    fn rollback_slot_position(&mut self, slot: usize, steps: usize) -> Result<()> {
+        self.rollbacks.push((slot, steps));
+        self.slot_positions[slot] = self.slot_positions[slot].saturating_sub(steps);
+        Ok(())
+    }
+}
+
+#[test]
+fn overlap_scheduler_matches_sync_tokens_for_greedy_and_device_sampled() {
+    use crate::sampling::Sampling;
+
+    let run_all = |overlap_enabled: bool| -> (Vec<i32>, Vec<i32>, Vec<usize>, usize, usize) {
+        let log = Log::default();
+        let mut device = OverlapDevice::new(2, 4);
+        let mut scheduler = Scheduler::with_overlap(2, overlap_enabled);
+        let (t0, tok0, _) = make_run_task_with_prompt(
+            "g0",
+            vec![2, 3, 4],
+            Sampling::GREEDY,
+            None,
+            6,
+            &log,
+        );
+        let (t1, tok1, _) = make_run_task_with_prompt(
+            "s1",
+            vec![5, 6, 7],
+            Sampling { temperature: 0.7, seed: Some(42), ..Sampling::GREEDY },
+            None,
+            6,
+            &log,
+        );
+        scheduler.admit(&device, t0);
+        scheduler.admit(&device, t1);
+        while !scheduler.is_idle() {
+            assert_eq!(scheduler.round(&mut device), Round::Ran);
+        }
+        assert_eq!(scheduler.round(&mut device), Round::Idle);
+        (
+            tok0.borrow().clone(),
+            tok1.borrow().clone(),
+            device.slot_positions,
+            device.overlap_launches,
+            device.overlap_from_device,
+        )
+    };
+
+    let (sync0, sync1, sync_pos, sync_launches, _) = run_all(false);
+    let (ov0, ov1, ov_pos, ov_launches, ov_from_dev) = run_all(true);
+
+    assert_eq!(sync_launches, 0, "sync mode must never call overlap launch");
+    assert!(ov_launches >= 4, "overlap mode must launch overlapped steps");
+    assert!(ov_from_dev >= 2, "overlap mode must chain device-to-device tokens");
+    assert_eq!(ov0, sync0, "slot 0 tokens must match sync bit-for-bit");
+    assert_eq!(ov1, sync1, "slot 1 tokens must match sync bit-for-bit");
+    assert_eq!(ov_pos, sync_pos, "final KV positions must match sync after rollback");
+}
+
+#[test]
+fn overlap_scheduler_discards_speculative_token_and_rolls_back_kv_on_eos() {
+    use crate::sampling::Sampling;
+
+    let run_with_eos = |overlap_enabled: bool| -> (Vec<i32>, Vec<i32>, Vec<usize>, Vec<(usize, usize)>) {
+        let log = Log::default();
+        let mut device = OverlapDevice::new(2, 4);
+        // Slot 0 hits EOG at position 4 (2nd generated token), while slot 1 runs to budget 6!
+        device.eos_at.push((0, 4));
+        let mut scheduler = Scheduler::with_overlap(2, overlap_enabled);
+        let (t0, tok0, _) = make_run_task_with_prompt(
+            "short_eos",
+            vec![2, 3, 4],
+            Sampling::GREEDY,
+            None,
+            6,
+            &log,
+        );
+        let (t1, tok1, _) = make_run_task_with_prompt(
+            "long_peer",
+            vec![5, 6, 7],
+            Sampling::GREEDY,
+            None,
+            6,
+            &log,
+        );
+        scheduler.admit(&device, t0);
+        scheduler.admit(&device, t1);
+        while !scheduler.is_idle() {
+            assert_eq!(scheduler.round(&mut device), Round::Ran);
+        }
+        (
+            tok0.borrow().clone(),
+            tok1.borrow().clone(),
+            device.slot_positions,
+            device.rollbacks,
+        )
+    };
+
+    let (sync0, sync1, sync_pos, _) = run_with_eos(false);
+    let (ov0, ov1, ov_pos, rollbacks) = run_with_eos(true);
+
+    assert_eq!(ov0, sync0, "EOS slot must not receive discarded speculative token");
+    assert_eq!(ov1, sync1, "peer slot must continue cleanly after EOS slot exits");
+    assert_eq!(ov_pos, sync_pos, "KV position must roll back cleanly on EOS discard");
+    assert!(
+        rollbacks.contains(&(0, 1)),
+        "expected 1-step KV rollback for slot 0 after EOS, got {rollbacks:?}"
+    );
+}
+
+#[test]
+fn overlap_scheduler_falls_back_to_sync_when_any_row_is_constrained() {
+    use crate::sampling::Sampling;
+
+    let log = Log::default();
+    let mut device = OverlapDevice::new(2, 4);
+    let mut scheduler = Scheduler::with_overlap(2, true);
+
+    let (t0, tok0, _) = make_run_task_with_prompt(
+        "constrained",
+        vec![2, 3, 4],
+        Sampling { temperature: 0.7, seed: Some(1), ..Sampling::GREEDY },
+        Some(Box::new(FakeGrammarConstraint {
+            mask: vec![0x00ff_ffff],
+            forced: std::collections::VecDeque::new(),
+            accepted: Rc::new(RefCell::new(Vec::new())),
+        })),
+        5,
+        &log,
+    );
+    let (t1, tok1, _) = make_run_task_with_prompt(
+        "unconstrained",
+        vec![5, 6, 7],
+        Sampling::GREEDY,
+        None,
+        5,
+        &log,
+    );
+    scheduler.admit(&device, t0);
+    scheduler.admit(&device, t1);
+    while !scheduler.is_idle() {
+        assert_eq!(scheduler.round(&mut device), Round::Ran);
+    }
+
+    assert_eq!(
+        device.overlap_launches, 0,
+        "mixed constrained batch MUST fall back to synchronous stepping"
+    );
+    assert_eq!(tok0.borrow().len(), 5);
+    assert_eq!(tok1.borrow().len(), 5);
+}
+
+#[test]
+fn overlap_scheduler_falls_back_to_sync_when_any_row_needs_host_logits() {
+    use crate::sampling::Sampling;
+
+    let log = Log::default();
+    let mut device = OverlapDevice::new(2, 4);
+    let mut scheduler = Scheduler::with_overlap(2, true);
+
+    let (t0, tok0, _) = make_run_task_with_prompt(
+        "penalized",
+        vec![2, 3, 4],
+        Sampling { repeat_penalty: 1.15, repeat_last_n: 8, ..Sampling::GREEDY },
+        None,
+        4,
+        &log,
+    );
+    let (t1, tok1, _) = make_run_task_with_prompt(
+        "greedy",
+        vec![5, 6, 7],
+        Sampling::GREEDY,
+        None,
+        4,
+        &log,
+    );
+    scheduler.admit(&device, t0);
+    scheduler.admit(&device, t1);
+    while !scheduler.is_idle() {
+        assert_eq!(scheduler.round(&mut device), Round::Ran);
+    }
+
+    assert_eq!(
+        device.overlap_launches, 0,
+        "batch with HostLogits row MUST fall back to synchronous stepping"
+    );
+    assert_eq!(tok0.borrow().len(), 4);
+    assert_eq!(tok1.borrow().len(), 4);
 }

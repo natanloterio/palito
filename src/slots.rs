@@ -121,6 +121,49 @@ pub trait SlotBackend: Backend {
     ) -> Result<Vec<Option<BatchOutput>>> {
         Err(Error::Invalid("this backend cannot batch sampled prompt chunks".into()))
     }
+    /// Read-only longest cached prefix length for `prompt` across all slots / radix cache.
+    /// Used by the LPM admission queue; must never mutate LRU ticks or refcounts.
+    fn peek_prefix_len(&self, _prompt: &[i32]) -> usize {
+        0
+    }
+    /// Whether this backend supports 1-step-ahead overlapped batched decode
+    /// (launching GPU step `t+1` from device tokens while CPU processes step `t`).
+    fn supports_overlap_decode(&self) -> bool {
+        false
+    }
+    /// Launches an unconstrained greedy or device-sampled decode batch asynchronously.
+    ///
+    /// When `from_prev_ring` is `None`, each row's `token` is uploaded from host.
+    /// When `from_prev_ring` is `Some(prev_ring)`, each row's input token is read
+    /// directly on device from `prev_ring`'s output buffer.
+    /// Every row must be `RowSample::Greedy` or `RowSample::Device { mask: None, .. }`.
+    fn launch_decode_batch_overlap(
+        &mut self,
+        _rows: &[SampledBatchRow<'_>],
+        _from_prev_ring: Option<usize>,
+    ) -> Result<OverlapStep> {
+        Err(Error::Invalid("this backend cannot overlap batched decode".into()))
+    }
+    /// Waits for `step`'s async DtoH copy to finish and returns its sampled tokens,
+    /// without synchronizing subsequent overlapped steps already in flight.
+    fn collect_decode_batch_overlap(&mut self, _step: OverlapStep) -> Result<Vec<i32>> {
+        Err(Error::Invalid("this backend cannot overlap batched decode".into()))
+    }
+    /// Rolls back `slot`'s KV sequence position by `steps` when a speculative
+    /// overlapped token is discarded because `slot` finished or was abandoned on
+    /// the preceding step.
+    fn rollback_slot_position(&mut self, _slot: usize, _steps: usize) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Handle for an in-flight overlapped batched decode step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlapStep {
+    /// Device/host ring buffer index (`0` or `1`).
+    pub ring: usize,
+    /// Number of rows in the launched batch.
+    pub rows: usize,
 }
 
 /// One slot's last prompt tokens in a batched prompt step, evaluated at `position`.

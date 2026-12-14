@@ -2058,6 +2058,7 @@ pub mod paged_kv;
 #[cfg(feature = "qtip-research")]
 pub mod plt1;
 pub mod plt2_runtime;
+pub mod layer_offload;
 pub mod split_memory;
 #[cfg(test)]
 mod prefill;

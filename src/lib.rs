@@ -20,6 +20,7 @@ mod kernels;
 #[cfg(feature = "ktransformers")]
 pub mod ktransformers;
 pub mod tokenizer;
+pub mod fp8;
 pub mod nvfp4;
 pub mod plt1;
 pub mod plt2;

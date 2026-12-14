@@ -441,6 +441,11 @@ pub(crate) fn qtip_tile_bytes(kind: u32) -> Option<usize> {
 /// superblocks of 256 `E2M1` nibbles, 16 `UE4M3` scales and the tensor's `f32` global scale.
 pub(crate) const NVFP4_KIND: u32 = 150;
 
+/// Native 128×128 block-`FP8` (`E4M3FN`) projections written by the safetensors loader (`palito`
+/// only, not ggml): row superblocks of 128 raw `E4M3FN` bytes followed by a 4-byte LE `f32`
+/// `weight_scale_inv`.
+pub(crate) const FP8_BLOCK128_KIND: u32 = 151;
+
 /// Suffix of the companion vector of a QTIP3 tensor.
 pub(crate) const QTIP3_COMPANION: &str = ".qtip";
 
@@ -470,6 +475,11 @@ pub(crate) fn layout(kind: u32) -> Result<(usize, usize, &'static str)> {
         QTIP3_KIND if cfg!(feature = "qtip-research") => Ok((256, QTIP3_TILE_BYTES, "QTIP3")),
         QTIP2_KIND if cfg!(feature = "qtip-research") => Ok((256, QTIP2_TILE_BYTES, "QTIP2")),
         NVFP4_KIND => Ok((256, crate::nvfp4::NVFP4_SUPERBLOCK_BYTES, "NVFP4")),
+        FP8_BLOCK128_KIND => Ok((
+            crate::fp8::FP8_BLOCK,
+            crate::fp8::FP8_BLOCK_BYTES,
+            "FP8_B128",
+        )),
         0 => Ok((1, 4, "F32")),
         1 => Ok((1, 2, "F16")),
         2 => Ok((32, 18, "Q4_0")),
@@ -515,6 +525,9 @@ pub(crate) fn finite_packed(kind: u32, bytes: &[u8]) -> bool {
     }
     if kind == NVFP4_KIND {
         return crate::nvfp4::superblock_finite(bytes);
+    }
+    if kind == FP8_BLOCK128_KIND {
+        return crate::fp8::block_finite(bytes);
     }
     // Integer quants/scales are bounded: finite F16 scales cannot overflow F32 products.
     half_bits_finite(
@@ -575,6 +588,7 @@ pub(crate) fn all_finite_packed(kind: u32, bytes: &[u8], block_bytes: usize) -> 
             .all(|b| half_bits_finite(b, 0) && half_bits_finite(b, 2)),
         14 => bytes.chunks_exact(210).all(|b| half_bits_finite(b, 208)),
         39 => bytes.chunks_exact(17).all(|b| b[0] != 0xff),
+        FP8_BLOCK128_KIND => crate::fp8::validate_fp8_bytes(bytes).is_ok(),
         _ => bytes
             .chunks_exact(block_bytes)
             .all(|b| finite_packed(kind, b)),
@@ -593,6 +607,9 @@ pub(crate) fn decode(kind: u32, bytes: &[u8], output: &mut [f32]) {
         1 => output[0] = half(bytes, 0),
         30 => output[0] = bf16(bytes),
         NVFP4_KIND => crate::nvfp4::decode_superblock(bytes, output),
+        FP8_BLOCK128_KIND => {
+            crate::fp8::decode_block(bytes, output).expect("validated FP8_B128 block")
+        }
         2 => {
             let scale = half(bytes, 0);
             for (i, value) in output.iter_mut().enumerate() {
@@ -2062,5 +2079,33 @@ mod tests {
                 assert_eq!(all_finite_packed(30, &pad, 2), bf16(&b).is_finite());
             }
         }
+    }
+
+    #[test]
+    fn fp8_block128_layout_validation_and_decode() {
+        assert_eq!(layout(FP8_BLOCK128_KIND).unwrap(), (128, 132, "FP8_B128"));
+        let codes: Vec<u8> = (0..128u8)
+            .map(|i| if (i & 0x7f) == 0x7f { 0x7e } else { i })
+            .collect();
+        let mut blk = vec![0u8; crate::fp8::FP8_BLOCK_BYTES];
+        crate::fp8::encode_row_from_raw(&codes, &[0.5f32], &mut blk).unwrap();
+        assert!(finite_packed(FP8_BLOCK128_KIND, &blk));
+        assert!(all_finite_packed(FP8_BLOCK128_KIND, &blk, 132));
+
+        let mut out = vec![0.0f32; 128];
+        decode(FP8_BLOCK128_KIND, &blk, &mut out);
+        for (i, &v) in out.iter().enumerate() {
+            assert_eq!(v.to_bits(), (crate::fp8::e4m3_to_f32(codes[i]) * 0.5).to_bits());
+        }
+
+        let mut bad_nan = blk.clone();
+        bad_nan[7] = 0x7f;
+        assert!(!finite_packed(FP8_BLOCK128_KIND, &bad_nan));
+        assert!(!all_finite_packed(FP8_BLOCK128_KIND, &bad_nan, 132));
+
+        let mut bad_scale = blk;
+        bad_scale[128..132].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert!(!finite_packed(FP8_BLOCK128_KIND, &bad_scale));
+        assert!(!all_finite_packed(FP8_BLOCK128_KIND, &bad_scale, 132));
     }
 }

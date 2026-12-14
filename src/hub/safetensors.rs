@@ -17,6 +17,7 @@ use crate::cli_ui::fail;
 use half::f16;
 use palito::{
     Error, Result,
+    fp8::{FP8_BLOCK, FP8_BLOCK_BYTES, e4m3_to_f32, encode_row_from_raw},
     nvfp4::{
         NVFP4_SUPERBLOCK_BYTES, Q6K_SUPERBLOCK, Q6K_SUPERBLOCK_BYTES, nvfp4_row_to_q6k,
         nvfp4_row_to_superblocks,
@@ -49,10 +50,16 @@ const GGUF_TYPE_Q6_K: u32 = 14;
 const GGUF_TYPE_BF16: u32 = 30;
 /// `gguf::NVFP4_KIND`: the checkpoint's codes, untouched.
 const GGUF_TYPE_NVFP4: u32 = 150;
+/// `gguf::FP8_BLOCK128_KIND`: 128×128 block-FP8 (`E4M3FN` + per-block `f32` `weight_scale_inv`), untouched.
+const GGUF_TYPE_FP8_B128: u32 = 151;
 
 /// How `NVFP4` projections are stored in the assembled GGUF: `q8_0` (default), `q6_k` or
 /// `nvfp4` (native; dense CUDA and CPU only).
 const NVFP4_STORAGE_ENV: &str = "PALITO_NVFP4_STORAGE";
+
+/// How 128×128 block-`FP8` dense projections are stored in the assembled GGUF:
+/// `fp8` (default, native `FP8_B128 = 151`), `q8_0`, or `bf16`.
+const FP8_STORAGE_ENV: &str = "PALITO_FP8_STORAGE";
 
 const FP4_E2M1_LUT: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
@@ -315,6 +322,7 @@ struct ShardTask {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FamilyHint {
     Molmo3,
+    Qwen3,
     Qwen35,
     PplxDecider,
     AutoTrustDecision,
@@ -322,10 +330,7 @@ enum FamilyHint {
 
 #[inline]
 fn decode_e4m3fn(x: u8) -> f32 {
-    let v = u16::from(x & 0x7f);
-    let sign_bit = u16::from((x >> 7) & 1) << 15;
-    let u = (v << 7) | (((v + 1) >> 7) << 14) | sign_bit;
-    f16::from_bits(u).to_f32() * 256.0
+    e4m3_to_f32(x)
 }
 
 #[inline]
@@ -396,12 +401,97 @@ fn choose_nvfp4_kind(cols: usize, storage: Option<u32>) -> u32 {
         .unwrap_or_else(|| choose_matrix_kind(cols))
 }
 
+/// The GGUF kind `PALITO_FP8_STORAGE` asks for on a 128×128 block-FP8 dense model.
+/// Defaults to native `GGUF_TYPE_FP8_B128` (`151`).
+fn fp8_storage_requested(value: Option<&str>) -> Result<u32> {
+    match value.map(|v| v.to_ascii_lowercase()).as_deref() {
+        None | Some("" | "fp8" | "fp8_b128") => Ok(GGUF_TYPE_FP8_B128),
+        Some("q8_0") => Ok(GGUF_TYPE_Q8_0),
+        Some("bf16") => Ok(GGUF_TYPE_BF16),
+        Some(other) => Err(Error::Invalid(format!(
+            "{FP8_STORAGE_ENV}={other} is not supported (expected fp8, q8_0 or bf16)"
+        ))),
+    }
+}
+
+/// Cache filename / header tag suffix for FP8 storage mode so native `fp8` caches
+/// never collide with `q8_0` or `bf16` caches.
+fn fp8_storage_cache_suffix(kind: u32) -> &'static str {
+    match kind {
+        GGUF_TYPE_FP8_B128 => "fp8-b128",
+        GGUF_TYPE_Q8_0 => "q8_0",
+        GGUF_TYPE_BF16 => "bf16",
+        _ => "default",
+    }
+}
+
+/// Storage of a projection that the checkpoint holds as 128×128 block-`FP8`.
+fn choose_fp8_kind(cols: usize, storage: Option<u32>) -> u32 {
+    match storage {
+        Some(GGUF_TYPE_FP8_B128) if cols >= FP8_BLOCK && cols.is_multiple_of(FP8_BLOCK) => {
+            GGUF_TYPE_FP8_B128
+        }
+        Some(GGUF_TYPE_BF16) => GGUF_TYPE_BF16,
+        _ => choose_matrix_kind(cols),
+    }
+}
+
+/// Returns `true` when `config.json` declares Hugging Face 128×128 block-FP8 (`e4m3`).
+fn config_has_block128_fp8(top_cfg: &Json) -> bool {
+    let qcfg = top_cfg
+        .get("quantization_config")
+        .or_else(|| top_cfg.get("text_config").and_then(|t| t.get("quantization_config")));
+    let Some(qcfg) = qcfg else {
+        return false;
+    };
+    let is_fp8 = qcfg["quant_method"]
+        .as_str()
+        .is_some_and(|m| m.eq_ignore_ascii_case("fp8"));
+    let fmt_ok = qcfg["fmt"]
+        .as_str()
+        .is_none_or(|f| f.eq_ignore_ascii_case("e4m3") || f.eq_ignore_ascii_case("e4m3fn"));
+    let blk_ok = qcfg["weight_block_size"]
+        .as_array()
+        .is_some_and(|a| a.len() == 2 && a[0].as_u64() == Some(128) && a[1].as_u64() == Some(128));
+    is_fp8 && fmt_ok && blk_ok
+}
+
+/// Returns `true` when `hdr` holds `tensor_key` as a 128×128 `BlockFp8` tensor (`F8_E4M3` + block scale).
+fn header_has_block128_fp8(hdr: &SafetensorHeader, tensor_key: &str) -> bool {
+    let Some(weight) = hdr.tensors.get(tensor_key) else {
+        return false;
+    };
+    let Some(scale) = hdr
+        .tensors
+        .get(&format!("{tensor_key}_scale_inv"))
+        .or_else(|| hdr.tensors.get(&format!("{tensor_key}.scale_inv")))
+        .or_else(|| hdr.tensors.get(&format!("{tensor_key}.scale")))
+        .or_else(|| hdr.tensors.get(&format!("{tensor_key}.scales")))
+    else {
+        return false;
+    };
+    if !matches!(
+        weight.dtype.to_ascii_uppercase().as_str(),
+        "F8_E4M3" | "F8_E4M3FN" | "U8"
+    ) || weight.shape.len() < 2
+        || scale.shape.len() != weight.shape.len()
+    {
+        return false;
+    }
+    let rank = weight.shape.len();
+    let rows = weight.shape[rank - 2];
+    let cols = weight.shape[rank - 1];
+    scale.shape[rank - 2] == rows.div_ceil(FP8_BLOCK)
+        && scale.shape[rank - 1] == cols.div_ceil(FP8_BLOCK)
+}
+
 #[inline]
 fn gguf_row_bytes(cols: usize, kind: u32) -> u64 {
     match kind {
         GGUF_TYPE_F32 => (cols as u64) * 4,
         GGUF_TYPE_Q8_0 => ((cols / 32) as u64) * 34,
         GGUF_TYPE_NVFP4 => ((cols / Q6K_SUPERBLOCK) * NVFP4_SUPERBLOCK_BYTES) as u64,
+        GGUF_TYPE_FP8_B128 => ((cols / FP8_BLOCK) * FP8_BLOCK_BYTES) as u64,
         GGUF_TYPE_Q6_K => ((cols / Q6K_SUPERBLOCK) * Q6K_SUPERBLOCK_BYTES) as u64,
         GGUF_TYPE_BF16 => (cols as u64) * 2,
         _ => unreachable!("unsupported output GGUF kind {kind}"),
@@ -739,7 +829,8 @@ impl<'a> RowDecoder<'a> {
             .tensors
             .get(&format!("{tensor_key}.scale"))
             .or_else(|| hdr.tensors.get(&format!("{tensor_key}.scales")))
-            .or_else(|| hdr.tensors.get(&format!("{tensor_key}.scale_inv")));
+            .or_else(|| hdr.tensors.get(&format!("{tensor_key}.scale_inv")))
+            .or_else(|| hdr.tensors.get(&format!("{tensor_key}_scale_inv")));
 
         if qtype.is_empty() && scale_entry.is_none() {
             let elem_elems: usize = weight.shape.iter().product();
@@ -1011,8 +1102,38 @@ impl<'a> RowDecoder<'a> {
         })
     }
 
-    /// Writes row `row_idx` as GGUF `kind`: `Q6_K` straight from the `NVFP4` codes, any other
-    /// kind through `f32_row`.
+    /// Writes row `row_idx` of a 128×128 `BlockFp8` tensor directly into `GGUF_TYPE_FP8_B128`
+    /// superblocks (`[e4m3_128, scale_f32_le]`) with zero float dequant/requant.
+    fn encode_block_fp8_row(&mut self, row_idx: usize, out: &mut [u8]) -> Result<()> {
+        let RowDecodeMode::BlockFp8 {
+            w_start,
+            w_row_bytes,
+            scales,
+            expert_rows,
+            sr,
+            sc,
+        } = &self.mode
+        else {
+            return Err(Error::Invalid(
+                "FP8_B128 storage requires a 128x128 BlockFp8 source tensor".into(),
+            ));
+        };
+        self.backing.read_range(
+            self.data_start,
+            w_start + (row_idx as u64) * (*w_row_bytes as u64),
+            *w_row_bytes,
+            &mut self.w_buf,
+        )?;
+        let exp_idx = row_idx / *expert_rows;
+        let local_r = row_idx % *expert_rows;
+        let br = local_r / FP8_BLOCK;
+        let base_sc = (exp_idx * *sr + br) * *sc;
+        let row_scales = &scales[base_sc..base_sc + *sc];
+        encode_row_from_raw(&self.w_buf, row_scales, out)
+    }
+
+    /// Writes row `row_idx` as GGUF `kind`: `Q6_K`/`NVFP4` straight from `NVFP4` codes,
+    /// `FP8_B128` straight from `BlockFp8` codes, any other kind through `f32_row`.
     fn encode_row(
         &mut self,
         row_idx: usize,
@@ -1030,6 +1151,9 @@ impl<'a> RowDecoder<'a> {
                 nvfp4_row_to_superblocks
             };
             return repack(&self.w_buf, &self.s_buf, gs, out);
+        }
+        if kind == GGUF_TYPE_FP8_B128 {
+            return self.encode_block_fp8_row(row_idx, out);
         }
         self.decode_row(row_idx, e4m3_lut, e8m0_lut, f32_row)?;
         encode_row_from_f32(f32_row, kind, out);
@@ -1909,7 +2033,10 @@ fn convert_hf_tokenizer(
             )
         {
             "qwen35"
-        } else if cfg_re.contains("'s|'t|'re") || tok_pre.contains("'s|'t|'re") || family == FamilyHint::Molmo3 {
+        } else if cfg_re.contains("'s|'t|'re")
+            || tok_pre.contains("'s|'t|'re")
+            || matches!(family, FamilyHint::Molmo3 | FamilyHint::Qwen3)
+        {
             "qwen2"
         } else if tok_pre.contains(r"\p{N}{1,3}") && tok_pre.contains(r"\p{Lu}") {
             "llama4"
@@ -2389,6 +2516,251 @@ fn plan_molmo3(
                 dest_offset: off_of(&format!("blk.{i}.ffn_down.weight")),
             },
         });
+    }
+
+    Ok(ConversionPlan {
+        metadata,
+        tensors,
+        tasks,
+    })
+}
+
+/// Plans conversion of a standard Hugging Face dense `Qwen3ForCausalLM` safetensors checkpoint
+/// (including 128×128 block-`FP8` checkpoints like `Qwen/Qwen3-8B-FP8`).
+///
+/// When `fp8_storage` is `Some(kind)` (defaults to `GGUF_TYPE_FP8_B128 = 151` on detected
+/// 128×128 block-FP8 dense models), layer projections use `choose_fp8_kind(cols, fp8_storage)`
+/// while `embed_tokens` and `lm_head` stay in `BF16` (`30`) and norms stay in `F32` (`0`).
+#[allow(clippy::too_many_arguments)]
+fn plan_qwen3(
+    top_cfg: &Json,
+    tok_json: &Json,
+    tok_cfg: Option<&Json>,
+    gen_cfg: Option<&Json>,
+    tpl_str: Option<&str>,
+    renderer_hint: &str,
+    by_name: &HashMap<String, OllamaLayer>,
+    fp8_storage: Option<u32>,
+) -> Result<ConversionPlan> {
+    let tcfg = top_cfg.get("text_config").unwrap_or(top_cfg);
+    let num_experts = tcfg["num_experts"]
+        .as_u64()
+        .or_else(|| tcfg["num_local_experts"].as_u64())
+        .unwrap_or(0) as usize;
+    if num_experts > 0 {
+        return Err(Error::Invalid(format!(
+            "plan_qwen3 only supports dense Qwen3 models (got num_experts={num_experts})"
+        )));
+    }
+    let width = json_usize(tcfg, "hidden_size")?;
+    let n_layers = json_usize(tcfg, "num_hidden_layers")?;
+    let hidden = json_usize(tcfg, "intermediate_size")?;
+    let heads = json_usize(tcfg, "num_attention_heads")?;
+    let kv_heads = json_usize(tcfg, "num_key_value_heads")?;
+    let head_dim = tcfg["head_dim"]
+        .as_u64()
+        .map(|v| v as usize)
+        .unwrap_or(width / heads);
+    let vocab_size = json_usize(tcfg, "vocab_size")?;
+    let context_len = tcfg["max_position_embeddings"].as_u64().unwrap_or(40960) as u32;
+    let eps = tcfg["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32;
+    let rope_theta = tcfg
+        .get("rope_parameters")
+        .and_then(|r| r["rope_theta"].as_f64())
+        .or_else(|| tcfg["rope_theta"].as_f64())
+        .unwrap_or(1_000_000.0) as f32;
+    let tie_emb = tcfg["tie_word_embeddings"]
+        .as_bool()
+        .or_else(|| top_cfg["tie_word_embeddings"].as_bool())
+        .unwrap_or(false);
+
+    let tok = convert_hf_tokenizer(
+        tok_json,
+        tok_cfg,
+        gen_cfg,
+        tpl_str,
+        None,
+        vocab_size,
+        FamilyHint::Qwen3,
+        renderer_hint,
+    )?;
+
+    let mut metadata = vec![
+        ("general.architecture".into(), MetaVal::Str("qwen3".into())),
+        ("general.type".into(), MetaVal::Str("model".into())),
+        ("qwen3.block_count".into(), MetaVal::U32(n_layers as u32)),
+        ("qwen3.context_length".into(), MetaVal::U32(context_len)),
+        ("qwen3.embedding_length".into(), MetaVal::U32(width as u32)),
+        ("qwen3.feed_forward_length".into(), MetaVal::U32(hidden as u32)),
+        ("qwen3.attention.head_count".into(), MetaVal::U32(heads as u32)),
+        ("qwen3.attention.head_count_kv".into(), MetaVal::U32(kv_heads as u32)),
+        ("qwen3.attention.key_length".into(), MetaVal::U32(head_dim as u32)),
+        ("qwen3.attention.value_length".into(), MetaVal::U32(head_dim as u32)),
+        ("qwen3.attention.layer_norm_rms_epsilon".into(), MetaVal::F32(eps)),
+        ("qwen3.rope.dimension_count".into(), MetaVal::U32(head_dim as u32)),
+        ("qwen3.rope.freq_base".into(), MetaVal::F32(rope_theta)),
+    ];
+    append_tokenizer_metadata(&mut metadata, &tok);
+
+    let q_size = heads * head_dim;
+    let kv_size = kv_heads * head_dim;
+    // Enable FP8 storage only when all projection input dimensions are divisible by 128.
+    let active_fp8 = fp8_storage.filter(|_| {
+        width >= FP8_BLOCK
+            && width.is_multiple_of(FP8_BLOCK)
+            && q_size >= FP8_BLOCK
+            && q_size.is_multiple_of(FP8_BLOCK)
+            && hidden >= FP8_BLOCK
+            && hidden.is_multiple_of(FP8_BLOCK)
+    });
+    // Keep embed_tokens and lm_head in BF16 on FP8 checkpoints so there is zero requant loss.
+    let emb_kind = if active_fp8.is_some() {
+        GGUF_TYPE_BF16
+    } else {
+        choose_matrix_kind(width)
+    };
+    let proj_kind = choose_fp8_kind(width, active_fp8);
+    let out_mat_kind = choose_fp8_kind(q_size, active_fp8);
+    let down_mat_kind = choose_fp8_kind(hidden, active_fp8);
+
+    let mut tensors = Vec::new();
+    let mut tensor_idx_by_name = HashMap::new();
+    let mut add_tensor = |name: String, dims: Vec<u64>, kind: u32| -> usize {
+        let cols = dims[0] as usize;
+        let rows: u64 = dims[1..].iter().product::<u64>().max(1);
+        let byte_len = rows * gguf_row_bytes(cols, kind);
+        let idx = tensors.len();
+        tensor_idx_by_name.insert(name.clone(), idx);
+        tensors.push(PlannedTensor {
+            name,
+            dims,
+            kind,
+            byte_len,
+            data_offset: 0,
+        });
+        idx
+    };
+
+    let has_lm_head = !tie_emb && by_name.contains_key("lm_head.weight");
+    add_tensor("token_embd.weight".into(), vec![width as u64, vocab_size as u64], emb_kind);
+    add_tensor("output_norm.weight".into(), vec![width as u64], GGUF_TYPE_F32);
+    if has_lm_head {
+        add_tensor("output.weight".into(), vec![width as u64, vocab_size as u64], emb_kind);
+    }
+
+    for i in 0..n_layers {
+        add_tensor(format!("blk.{i}.attn_norm.weight"), vec![width as u64], GGUF_TYPE_F32);
+        add_tensor(format!("blk.{i}.attn_q.weight"), vec![width as u64, q_size as u64], proj_kind);
+        add_tensor(format!("blk.{i}.attn_k.weight"), vec![width as u64, kv_size as u64], proj_kind);
+        add_tensor(format!("blk.{i}.attn_v.weight"), vec![width as u64, kv_size as u64], proj_kind);
+        if by_name.contains_key(&format!("model.layers.{i}.self_attn.q_norm.weight")) {
+            add_tensor(format!("blk.{i}.attn_q_norm.weight"), vec![head_dim as u64], GGUF_TYPE_F32);
+        }
+        if by_name.contains_key(&format!("model.layers.{i}.self_attn.k_norm.weight")) {
+            add_tensor(format!("blk.{i}.attn_k_norm.weight"), vec![head_dim as u64], GGUF_TYPE_F32);
+        }
+        add_tensor(format!("blk.{i}.attn_output.weight"), vec![q_size as u64, width as u64], out_mat_kind);
+        add_tensor(format!("blk.{i}.ffn_norm.weight"), vec![width as u64], GGUF_TYPE_F32);
+        add_tensor(format!("blk.{i}.ffn_gate.weight"), vec![width as u64, hidden as u64], proj_kind);
+        add_tensor(format!("blk.{i}.ffn_up.weight"), vec![width as u64, hidden as u64], proj_kind);
+        add_tensor(format!("blk.{i}.ffn_down.weight"), vec![hidden as u64, width as u64], down_mat_kind);
+    }
+
+    let req = |name: &str| -> Result<OllamaLayer> {
+        by_name
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Error::Invalid(format!("Qwen3 manifest missing required tensor '{name}'")))
+    };
+
+    let (_hdr_preview, _) = build_gguf_header(&metadata, &mut tensors);
+    let data_base = _hdr_preview.len() as u64;
+    let off_of = |tname: &str| -> u64 { data_base + tensors[tensor_idx_by_name[tname]].data_offset };
+
+    let mut tasks = Vec::new();
+    tasks.push(ShardTask {
+        layer: req("model.embed_tokens.weight")?,
+        tensor_key: "model.embed_tokens.weight".into(),
+        op: ShardOp::Matrix {
+            total_rows: vocab_size,
+            cols: width,
+            out_kind: emb_kind,
+            dest_offset: off_of("token_embd.weight"),
+        },
+    });
+    tasks.push(ShardTask {
+        layer: req("model.norm.weight")?,
+        tensor_key: "model.norm.weight".into(),
+        op: ShardOp::Vector {
+            len: width,
+            op: VecOp::Identity,
+            dest_offset: off_of("output_norm.weight"),
+        },
+    });
+    if has_lm_head {
+        tasks.push(ShardTask {
+            layer: req("lm_head.weight")?,
+            tensor_key: "lm_head.weight".into(),
+            op: ShardOp::Matrix {
+                total_rows: vocab_size,
+                cols: width,
+                out_kind: emb_kind,
+                dest_offset: off_of("output.weight"),
+            },
+        });
+    }
+
+    for i in 0..n_layers {
+        let pfx = format!("model.layers.{i}");
+        let push_vec = |tasks: &mut Vec<ShardTask>, src: String, dst: String, len: usize| -> Result<()> {
+            tasks.push(ShardTask {
+                layer: req(&src)?,
+                tensor_key: src,
+                op: ShardOp::Vector {
+                    len,
+                    op: VecOp::Identity,
+                    dest_offset: off_of(&dst),
+                },
+            });
+            Ok(())
+        };
+        let push_mat = |tasks: &mut Vec<ShardTask>,
+                        src: String,
+                        dst: String,
+                        total_rows: usize,
+                        cols: usize,
+                        out_kind: u32|
+         -> Result<()> {
+            tasks.push(ShardTask {
+                layer: req(&src)?,
+                tensor_key: src,
+                op: ShardOp::Matrix {
+                    total_rows,
+                    cols,
+                    out_kind,
+                    dest_offset: off_of(&dst),
+                },
+            });
+            Ok(())
+        };
+
+        push_vec(&mut tasks, format!("{pfx}.input_layernorm.weight"), format!("blk.{i}.attn_norm.weight"), width)?;
+        push_mat(&mut tasks, format!("{pfx}.self_attn.q_proj.weight"), format!("blk.{i}.attn_q.weight"), q_size, width, proj_kind)?;
+        push_mat(&mut tasks, format!("{pfx}.self_attn.k_proj.weight"), format!("blk.{i}.attn_k.weight"), kv_size, width, proj_kind)?;
+        push_mat(&mut tasks, format!("{pfx}.self_attn.v_proj.weight"), format!("blk.{i}.attn_v.weight"), kv_size, width, proj_kind)?;
+        let qn = format!("{pfx}.self_attn.q_norm.weight");
+        if by_name.contains_key(&qn) {
+            push_vec(&mut tasks, qn, format!("blk.{i}.attn_q_norm.weight"), head_dim)?;
+        }
+        let kn = format!("{pfx}.self_attn.k_norm.weight");
+        if by_name.contains_key(&kn) {
+            push_vec(&mut tasks, kn, format!("blk.{i}.attn_k_norm.weight"), head_dim)?;
+        }
+        push_mat(&mut tasks, format!("{pfx}.self_attn.o_proj.weight"), format!("blk.{i}.attn_output.weight"), width, q_size, out_mat_kind)?;
+        push_vec(&mut tasks, format!("{pfx}.post_attention_layernorm.weight"), format!("blk.{i}.ffn_norm.weight"), width)?;
+        push_mat(&mut tasks, format!("{pfx}.mlp.gate_proj.weight"), format!("blk.{i}.ffn_gate.weight"), hidden, width, proj_kind)?;
+        push_mat(&mut tasks, format!("{pfx}.mlp.up_proj.weight"), format!("blk.{i}.ffn_up.weight"), hidden, width, proj_kind)?;
+        push_mat(&mut tasks, format!("{pfx}.mlp.down_proj.weight"), format!("blk.{i}.ffn_down.weight"), width, hidden, down_mat_kind)?;
     }
 
     Ok(ConversionPlan {
@@ -3394,6 +3766,9 @@ pub(crate) fn assemble_ollama_safetensors(
         nvfp4_storage = None;
     }
 
+    let fp8_requested = fp8_storage_requested(std::env::var(FP8_STORAGE_ENV).ok().as_deref())?;
+    let fp8_storage = config_has_block128_fp8(&top_cfg).then_some(fp8_requested);
+
     let mut plan = if arch_name == "Molmo3ForConditionalGeneration"
         || model_type.starts_with("molmo3")
         || renderer_hint == "molmo3"
@@ -3407,6 +3782,17 @@ pub(crate) fn assemble_ollama_safetensors(
             &renderer_hint,
             &by_name,
             nvfp4_storage,
+        )?
+    } else if arch_name == "Qwen3ForCausalLM" || model_type == "qwen3" {
+        plan_qwen3(
+            &top_cfg,
+            &tok_json,
+            tok_cfg.as_ref(),
+            gen_cfg.as_ref(),
+            tpl_str.as_deref(),
+            &renderer_hint,
+            &by_name,
+            fp8_storage,
         )?
     } else if matches!(
         arch_name,
@@ -3462,8 +3848,22 @@ pub(crate) fn assemble_ollama_safetensors(
         );
     }
 
-    // Check for resumable shard state matching this exact manifest_digest + file size!
-    let expected_header_tag = format!("manifest:{}:{total_gguf_bytes}", manifest.manifest_digest);
+    // Check for resumable shard state matching this exact manifest_digest + storage mode + file size!
+    let storage_tag = if let Some(k) = fp8_storage {
+        fp8_storage_cache_suffix(k)
+    } else if let Some(k) = nvfp4_storage {
+        match k {
+            GGUF_TYPE_NVFP4 => "nvfp4",
+            GGUF_TYPE_Q6_K => "q6_k",
+            _ => "q8_0",
+        }
+    } else {
+        "default"
+    };
+    let expected_header_tag = format!(
+        "manifest:{}:{total_gguf_bytes}:{storage_tag}",
+        manifest.manifest_digest
+    );
     let mut completed_shas: HashSet<String> = HashSet::new();
     let can_resume = part_path.is_file()
         && done_path.is_file()
@@ -3791,6 +4191,266 @@ fn process_one_blob(
     Ok(())
 }
 
+fn parse_safetensor_header_from_file(file: &File, file_size: u64, label: &str) -> Result<SafetensorHeader> {
+    if file_size < 8 {
+        return Err(Error::Invalid(format!("safetensors shard {label} too small")));
+    }
+    let mut len_buf = [0u8; 8];
+    read_at_exact(file, 0, &mut len_buf)?;
+    let hdr_len = u64::from_le_bytes(len_buf);
+    let data_start = 8 + hdr_len;
+    if hdr_len > (64 << 20) || data_start > file_size {
+        return Err(Error::Invalid(format!("invalid safetensors header in {label}")));
+    }
+    let mut hdr_bytes = vec![0u8; hdr_len as usize];
+    read_at_exact(file, 8, &mut hdr_bytes)?;
+    parse_safetensor_header_bytes(&hdr_bytes, data_start, file_size - data_start)
+}
+
+/// Assembles a local Hugging Face safetensors checkpoint directory (containing `config.json`,
+/// `tokenizer.json`, and `model.safetensors.index.json` or `model.safetensors`) into a cached
+/// GGUF v3 file inside `cache_dir` and returns its path.
+///
+/// Automatically detects 128×128 block-`FP8` dense models (via `config.json` `quantization_config`
+/// or inspecting layer 0 projections in the shard header) and stores projections as native
+/// `FP8_B128` (`151`) by default (overridable via `PALITO_FP8_STORAGE=fp8|q8_0|bf16`), while
+/// keeping `embed_tokens` and `lm_head` in `BF16` (`30`) and norms in `F32` (`0`).
+///
+/// The cache filename includes the FP8 storage suffix (`-fp8-b128`, `-q8_0`, `-bf16`) so native
+/// `FP8_B128` caches never collide with `q8_0` or `bf16` caches.
+#[allow(dead_code)] // Wired from `src/hub/commands.rs::resolve_model` in Stage 2.
+pub(crate) fn assemble_local_hf_safetensors(
+    src_dir: &Path,
+    cache_dir: &Path,
+    quiet: bool,
+) -> Result<PathBuf> {
+    let fp8_override = std::env::var(FP8_STORAGE_ENV).ok();
+    assemble_local_hf_safetensors_with_storage(src_dir, cache_dir, fp8_override.as_deref(), quiet)
+}
+
+fn assemble_local_hf_safetensors_with_storage(
+    src_dir: &Path,
+    cache_dir: &Path,
+    fp8_storage_env: Option<&str>,
+    quiet: bool,
+) -> Result<PathBuf> {
+    let read_json = |name: &str| -> Result<Json> {
+        let p = src_dir.join(name);
+        let bytes = fs::read(&p)?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Invalid(format!("invalid JSON in {}: {e}", p.display())))
+    };
+    let read_opt_json = |name: &str| -> Result<Option<Json>> {
+        let p = src_dir.join(name);
+        if !p.is_file() {
+            return Ok(None);
+        }
+        read_json(name).map(Some)
+    };
+
+    let top_cfg = read_json("config.json")?;
+    let tok_json = read_json("tokenizer.json")?;
+    let tok_cfg = read_opt_json("tokenizer_config.json")?;
+    let gen_cfg = read_opt_json("generation_config.json")?;
+
+    // Build tensor_name -> shard_filename map from model.safetensors.index.json or model.safetensors.
+    let mut shard_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut by_name: HashMap<String, OllamaLayer> = HashMap::new();
+    let index_path = src_dir.join("model.safetensors.index.json");
+    if index_path.is_file() {
+        let idx = read_json("model.safetensors.index.json")?;
+        let weight_map = idx["weight_map"].as_object().ok_or_else(|| {
+            Error::Invalid("model.safetensors.index.json missing weight_map object".into())
+        })?;
+        for (tensor_name, shard_val) in weight_map {
+            let shard_rel = shard_val.as_str().ok_or_else(|| {
+                Error::Invalid(format!(
+                    "model.safetensors.index.json non-string shard for '{tensor_name}'"
+                ))
+            })?;
+            let shard_path = src_dir.join(shard_rel);
+            let meta = fs::metadata(&shard_path)?;
+            shard_files.entry(shard_rel.to_owned()).or_insert(shard_path);
+            by_name.insert(
+                tensor_name.clone(),
+                OllamaLayer {
+                    media_type: "local.safetensors".into(),
+                    sha256: shard_rel.to_owned(),
+                    size: meta.len(),
+                    name: Some(tensor_name.clone()),
+                },
+            );
+        }
+    } else {
+        let single = src_dir.join("model.safetensors");
+        if !single.is_file() {
+            return Err(Error::Invalid(format!(
+                "{} contains neither model.safetensors.index.json nor model.safetensors",
+                src_dir.display()
+            )));
+        }
+        let meta = fs::metadata(&single)?;
+        let f = File::open(&single)?;
+        let hdr = parse_safetensor_header_from_file(&f, meta.len(), "model.safetensors")?;
+        shard_files.insert("model.safetensors".into(), single);
+        for tensor_name in hdr.tensors.keys() {
+            by_name.insert(
+                tensor_name.clone(),
+                OllamaLayer {
+                    media_type: "local.safetensors".into(),
+                    sha256: "model.safetensors".into(),
+                    size: meta.len(),
+                    name: Some(tensor_name.clone()),
+                },
+            );
+        }
+    }
+
+    let arch_name = top_cfg["architectures"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    let model_type = top_cfg["model_type"]
+        .as_str()
+        .or_else(|| top_cfg["text_config"]["model_type"].as_str())
+        .unwrap_or("");
+
+    let fp8_requested = fp8_storage_requested(fp8_storage_env)?;
+    let mut is_block128_fp8 = config_has_block128_fp8(&top_cfg);
+    if !is_block128_fp8
+        && let Some(layer0) = by_name.get("model.layers.0.self_attn.q_proj.weight")
+        && let Some(shard_path) = shard_files.get(&layer0.sha256)
+    {
+        let f = File::open(shard_path)?;
+        let hdr = parse_safetensor_header_from_file(&f, layer0.size, &layer0.sha256)?;
+        is_block128_fp8 = header_has_block128_fp8(&hdr, "model.layers.0.self_attn.q_proj.weight");
+    }
+    let fp8_storage = is_block128_fp8.then_some(fp8_requested);
+
+    let mut plan = if arch_name == "Qwen3ForCausalLM" || model_type == "qwen3" {
+        plan_qwen3(
+            &top_cfg,
+            &tok_json,
+            tok_cfg.as_ref(),
+            gen_cfg.as_ref(),
+            None,
+            "",
+            &by_name,
+            fp8_storage,
+        )?
+    } else {
+        return Err(Error::Invalid(format!(
+            "local safetensors directory {} uses unsupported architecture (architectures={arch_name:?}, model_type={model_type:?})",
+            src_dir.display()
+        )));
+    };
+
+    // Hash source directory identity, config, shard sizes, and storage mode into cache filename.
+    let storage_suffix = fp8_storage
+        .map(fp8_storage_cache_suffix)
+        .unwrap_or("default");
+    let mut hasher = Sha256::new();
+    hasher.update(b"palito-local-hf-safetensors-v1\n");
+    hasher.update(storage_suffix.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(fs::read(src_dir.join("config.json"))?);
+    for (rel, path) in &shard_files {
+        let meta = fs::metadata(path)?;
+        hasher.update(format!("{rel}:{}\n", meta.len()).as_bytes());
+    }
+    let digest = hasher.finalize();
+    let hash16: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    let dir_stem = src_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("model");
+    let sanitized_stem: String = dir_stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cache_file = format!("{sanitized_stem}-{hash16}-{storage_suffix}.gguf");
+    let final_path = cache_dir.join(&cache_file);
+    if final_path.is_file() && fs::metadata(&final_path).is_ok_and(|m| m.len() > 0) {
+        return Ok(final_path);
+    }
+
+    fs::create_dir_all(cache_dir)?;
+    let _lock = Lock::acquire(&cache_dir.join(lock_name(&cache_file)), &cache_file)?;
+    if final_path.is_file() && fs::metadata(&final_path).is_ok_and(|m| m.len() > 0) {
+        return Ok(final_path);
+    }
+
+    let (header_bytes, total_gguf_bytes) = build_gguf_header(&plan.metadata, &mut plan.tensors);
+    let part_path = cache_dir.join(partial_name(&cache_file));
+    let mut cleanup = PartCleanup {
+        paths: vec![part_path.clone()],
+        armed: true,
+    };
+    let part_file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .read(true)
+        .open(&part_path)?;
+    part_file.set_len(total_gguf_bytes)?;
+    let write_lock = Mutex::new(());
+    write_at_all(&part_file, 0, &header_bytes, &write_lock)?;
+
+    // Group ops by shard filename so each local safetensors file is opened once.
+    let mut grouped: BTreeMap<String, Vec<(String, ShardOp)>> = BTreeMap::new();
+    for task in plan.tasks {
+        grouped
+            .entry(task.layer.sha256)
+            .or_default()
+            .push((task.tensor_key, task.op));
+    }
+
+    if !quiet {
+        eprintln!(
+            "  Assembling local safetensors {} ({} shards, storage={storage_suffix}) -> {}",
+            src_dir.display(),
+            grouped.len(),
+            final_path.display()
+        );
+    }
+
+    let e4m3_lut = build_e4m3_lut();
+    let e8m0_lut = build_e8m0_lut();
+    for (shard_rel, ops) in &grouped {
+        let shard_path = shard_files
+            .get(shard_rel)
+            .ok_or_else(|| Error::Invalid(format!("missing local shard '{shard_rel}'")))?;
+        let meta = fs::metadata(shard_path)?;
+        let shard_file = File::open(shard_path)?;
+        let hdr = parse_safetensor_header_from_file(&shard_file, meta.len(), shard_rel)?;
+        for (tkey, op) in ops {
+            execute_shard_op(
+                &hdr,
+                ShardBacking::File(&shard_file),
+                tkey,
+                op,
+                &part_file,
+                &write_lock,
+                &e4m3_lut,
+                &e8m0_lut,
+            )?;
+        }
+    }
+    part_file.sync_all()?;
+    drop(part_file);
+    fs::rename(&part_path, &final_path)?;
+    cleanup.armed = false;
+    Ok(final_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3936,5 +4596,364 @@ mod tests {
             assert_eq!(f64::from(decode_e8m0(code)), 2f64.powi(i32::from(code) - 127));
         }
         assert!(decode_e8m0(255).is_nan());
+    }
+
+    #[test]
+    fn fp8_storage_defaults_to_native_fp8_b128() {
+        assert_eq!(fp8_storage_requested(None).unwrap(), GGUF_TYPE_FP8_B128);
+        assert_eq!(fp8_storage_requested(Some("")).unwrap(), GGUF_TYPE_FP8_B128);
+        assert_eq!(fp8_storage_requested(Some("FP8")).unwrap(), GGUF_TYPE_FP8_B128);
+        assert_eq!(fp8_storage_requested(Some("q8_0")).unwrap(), GGUF_TYPE_Q8_0);
+        assert_eq!(fp8_storage_requested(Some("BF16")).unwrap(), GGUF_TYPE_BF16);
+        assert!(fp8_storage_requested(Some("fp4")).is_err());
+
+        assert_eq!(choose_fp8_kind(4096, Some(GGUF_TYPE_FP8_B128)), GGUF_TYPE_FP8_B128);
+        assert_eq!(choose_fp8_kind(160, Some(GGUF_TYPE_FP8_B128)), GGUF_TYPE_Q8_0);
+        assert_eq!(choose_fp8_kind(4096, Some(GGUF_TYPE_Q8_0)), GGUF_TYPE_Q8_0);
+        assert_eq!(choose_fp8_kind(4096, Some(GGUF_TYPE_BF16)), GGUF_TYPE_BF16);
+        assert_eq!(fp8_storage_cache_suffix(GGUF_TYPE_FP8_B128), "fp8-b128");
+        assert_eq!(fp8_storage_cache_suffix(GGUF_TYPE_Q8_0), "q8_0");
+        assert_eq!(fp8_storage_cache_suffix(GGUF_TYPE_BF16), "bf16");
+
+        let cfg = serde_json::json!({
+            "quantization_config": {
+                "quant_method": "fp8",
+                "fmt": "e4m3",
+                "weight_block_size": [128, 128]
+            }
+        });
+        assert!(config_has_block128_fp8(&cfg));
+        let non_fp8 = serde_json::json!({
+            "quantization_config": { "quant_method": "awq", "weight_block_size": [128, 128] }
+        });
+        assert!(!config_has_block128_fp8(&non_fp8));
+    }
+
+    /// Writes a safetensors shard containing `(name, dtype, shape, raw_bytes)` entries.
+    fn write_test_safetensors(path: &Path, entries: &[(&str, &str, Vec<usize>, Vec<u8>)]) {
+        let mut hdr = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for (name, dtype, shape, raw) in entries {
+            let start = payload.len();
+            payload.extend_from_slice(raw);
+            let end = payload.len();
+            hdr.insert(
+                (*name).to_owned(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let hdr_bytes = serde_json::to_vec(&Json::Object(hdr)).unwrap();
+        let mut file_bytes = (hdr_bytes.len() as u64).to_le_bytes().to_vec();
+        file_bytes.extend_from_slice(&hdr_bytes);
+        file_bytes.extend_from_slice(&payload);
+        fs::write(path, file_bytes).unwrap();
+    }
+
+    fn bf16_vec(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            out.extend_from_slice(&f32_to_bf16_bytes(v));
+        }
+        out
+    }
+
+    /// Minimal GGUF v3 tensor index parser for round-trip verification.
+    fn parse_gguf_tensors(bytes: &[u8]) -> (HashMap<String, (u32, Vec<u64>, u64)>, u64) {
+        assert_eq!(&bytes[0..4], b"GGUF");
+        let mut pos = 4usize;
+        let read_u32 = |pos: &mut usize| -> u32 {
+            let v = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap());
+            *pos += 4;
+            v
+        };
+        let read_u64 = |pos: &mut usize| -> u64 {
+            let v = u64::from_le_bytes(bytes[*pos..*pos + 8].try_into().unwrap());
+            *pos += 8;
+            v
+        };
+        let read_str = |pos: &mut usize| -> String {
+            let len = read_u64(pos) as usize;
+            let s = String::from_utf8(bytes[*pos..*pos + len].to_vec()).unwrap();
+            *pos += len;
+            s
+        };
+        fn skip_val(bytes: &[u8], pos: &mut usize, vtype: u32) {
+            match vtype {
+                0 | 1 | 7 => *pos += 1,
+                2 | 3 => *pos += 2,
+                4 | 5 | 6 => *pos += 4,
+                8 => {
+                    let len = u64::from_le_bytes(bytes[*pos..*pos + 8].try_into().unwrap()) as usize;
+                    *pos += 8 + len;
+                }
+                9 => {
+                    let elem = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap());
+                    let count = u64::from_le_bytes(bytes[*pos + 4..*pos + 12].try_into().unwrap()) as usize;
+                    *pos += 12;
+                    for _ in 0..count {
+                        skip_val(bytes, pos, elem);
+                    }
+                }
+                10 | 11 | 12 => *pos += 8,
+                other => panic!("unexpected gguf meta type {other}"),
+            }
+        }
+        assert_eq!(read_u32(&mut pos), 3);
+        let n_tensors = read_u64(&mut pos) as usize;
+        let n_kv = read_u64(&mut pos) as usize;
+        for _ in 0..n_kv {
+            let _k = read_str(&mut pos);
+            let vt = read_u32(&mut pos);
+            skip_val(bytes, &mut pos, vt);
+        }
+        let mut map = HashMap::new();
+        for _ in 0..n_tensors {
+            let name = read_str(&mut pos);
+            let nd = read_u32(&mut pos) as usize;
+            let mut dims = Vec::with_capacity(nd);
+            for _ in 0..nd {
+                dims.push(read_u64(&mut pos));
+            }
+            let kind = read_u32(&mut pos);
+            let off = read_u64(&mut pos);
+            map.insert(name, (kind, dims, off));
+        }
+        let data_base = (pos as u64).next_multiple_of(32);
+        (map, data_base)
+    }
+
+    #[test]
+    fn synthetic_sharded_block_fp8_safetensors_roundtrip_to_gguf() {
+        let tmp = std::env::temp_dir().join(format!(
+            "palito-fp8-roundtrip-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let src_dir = tmp.join("Qwen3-Synthetic-FP8");
+        let cache_dir = tmp.join("cache");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let (width, hidden, heads, kv_heads, head_dim, vocab) = (128usize, 256usize, 2usize, 2usize, 64usize, 16usize);
+        let q_size = heads * head_dim;
+        let kv_size = kv_heads * head_dim;
+
+        // config.json matching Qwen/Qwen3-8B-FP8 schema
+        fs::write(
+            src_dir.join("config.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "architectures": ["Qwen3ForCausalLM"],
+                "model_type": "qwen3",
+                "hidden_size": width,
+                "intermediate_size": hidden,
+                "num_hidden_layers": 1,
+                "num_attention_heads": heads,
+                "num_key_value_heads": kv_heads,
+                "head_dim": head_dim,
+                "vocab_size": vocab,
+                "max_position_embeddings": 1024,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 1_000_000.0,
+                "tie_word_embeddings": false,
+                "torch_dtype": "bfloat16",
+                "quantization_config": {
+                    "activation_scheme": "dynamic",
+                    "fmt": "e4m3",
+                    "quant_method": "fp8",
+                    "weight_block_size": [128, 128]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut vocab_map = serde_json::Map::new();
+        for i in 0..vocab {
+            vocab_map.insert(format!("t{i}"), Json::from(i as u64));
+        }
+        fs::write(
+            src_dir.join("tokenizer.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "model": { "vocab": vocab_map, "merges": [] },
+                "added_tokens": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Deterministic BlockFp8 generator: returns (e4m3_bytes, scale_bf16_bytes, scale_f32_exact)
+        let make_fp8 = |rows: usize, cols: usize, seed: u8| -> (Vec<u8>, Vec<u8>, Vec<f32>) {
+            let mut codes = vec![0u8; rows * cols];
+            for (idx, b) in codes.iter_mut().enumerate() {
+                let v = ((idx as u8).wrapping_mul(5).wrapping_add(seed)) & 0xff;
+                *b = if (v & 0x7f) == 0x7f { v ^ 0x01 } else { v };
+            }
+            let (sr, sc) = (rows.div_ceil(128), cols.div_ceil(128));
+            let scales_f32: Vec<f32> = (0..sr * sc)
+                .map(|i| {
+                    // Exact BF16-representable powers/fractions so bf16 round-trip is bit-exact.
+                    let raw = 0.0625f32 * ((i + 1) as f32) + 0.015_625f32 * f32::from(seed & 3);
+                    let b = f32_to_bf16_bytes(raw);
+                    bf16_bytes_to_f32(b[0], b[1])
+                })
+                .collect();
+            let scales_bf16 = bf16_vec(&scales_f32);
+            (codes, scales_bf16, scales_f32)
+        };
+
+        let (q_w, q_s, q_sf) = make_fp8(q_size, width, 1);
+        let (k_w, k_s, _) = make_fp8(kv_size, width, 2);
+        let (v_w, v_s, _) = make_fp8(kv_size, width, 3);
+        let (o_w, o_s, _) = make_fp8(width, q_size, 4);
+        let (g_w, g_s, g_sf) = make_fp8(hidden, width, 5);
+        let (u_w, u_s, _) = make_fp8(hidden, width, 6);
+        let (d_w, d_s, d_sf) = make_fp8(width, hidden, 7);
+
+        let shard1 = "model-00001-of-00002.safetensors";
+        let shard2 = "model-00002-of-00002.safetensors";
+        write_test_safetensors(
+            &src_dir.join(shard1),
+            &[
+                ("model.embed_tokens.weight", "BF16", vec![vocab, width], bf16_vec(&vec![0.25f32; vocab * width])),
+                ("model.layers.0.input_layernorm.weight", "BF16", vec![width], bf16_vec(&vec![1.0f32; width])),
+                ("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", vec![q_size, width], q_w.clone()),
+                ("model.layers.0.self_attn.q_proj.weight_scale_inv", "BF16", vec![1, 1], q_s),
+                ("model.layers.0.self_attn.k_proj.weight", "F8_E4M3", vec![kv_size, width], k_w),
+                ("model.layers.0.self_attn.k_proj.weight_scale_inv", "BF16", vec![1, 1], k_s),
+                ("model.layers.0.self_attn.v_proj.weight", "F8_E4M3", vec![kv_size, width], v_w),
+                ("model.layers.0.self_attn.v_proj.weight_scale_inv", "BF16", vec![1, 1], v_s),
+                ("model.layers.0.self_attn.q_norm.weight", "BF16", vec![head_dim], bf16_vec(&vec![1.0f32; head_dim])),
+                ("model.layers.0.self_attn.k_norm.weight", "BF16", vec![head_dim], bf16_vec(&vec![1.0f32; head_dim])),
+                ("model.layers.0.self_attn.o_proj.weight", "F8_E4M3", vec![width, q_size], o_w),
+                ("model.layers.0.self_attn.o_proj.weight_scale_inv", "BF16", vec![1, 1], o_s),
+            ],
+        );
+        write_test_safetensors(
+            &src_dir.join(shard2),
+            &[
+                ("model.layers.0.post_attention_layernorm.weight", "BF16", vec![width], bf16_vec(&vec![1.0f32; width])),
+                ("model.layers.0.mlp.gate_proj.weight", "F8_E4M3", vec![hidden, width], g_w.clone()),
+                ("model.layers.0.mlp.gate_proj.weight_scale_inv", "BF16", vec![2, 1], g_s),
+                ("model.layers.0.mlp.up_proj.weight", "F8_E4M3", vec![hidden, width], u_w),
+                ("model.layers.0.mlp.up_proj.weight_scale_inv", "BF16", vec![2, 1], u_s),
+                ("model.layers.0.mlp.down_proj.weight", "F8_E4M3", vec![width, hidden], d_w.clone()),
+                ("model.layers.0.mlp.down_proj.weight_scale_inv", "BF16", vec![1, 2], d_s),
+                ("model.norm.weight", "BF16", vec![width], bf16_vec(&vec![1.0f32; width])),
+                ("lm_head.weight", "BF16", vec![vocab, width], bf16_vec(&vec![0.5f32; vocab * width])),
+            ],
+        );
+
+        let weight_map = serde_json::json!({
+            "model.embed_tokens.weight": shard1,
+            "model.layers.0.input_layernorm.weight": shard1,
+            "model.layers.0.self_attn.q_proj.weight": shard1,
+            "model.layers.0.self_attn.q_proj.weight_scale_inv": shard1,
+            "model.layers.0.self_attn.k_proj.weight": shard1,
+            "model.layers.0.self_attn.k_proj.weight_scale_inv": shard1,
+            "model.layers.0.self_attn.v_proj.weight": shard1,
+            "model.layers.0.self_attn.v_proj.weight_scale_inv": shard1,
+            "model.layers.0.self_attn.q_norm.weight": shard1,
+            "model.layers.0.self_attn.k_norm.weight": shard1,
+            "model.layers.0.self_attn.o_proj.weight": shard1,
+            "model.layers.0.self_attn.o_proj.weight_scale_inv": shard1,
+            "model.layers.0.post_attention_layernorm.weight": shard2,
+            "model.layers.0.mlp.gate_proj.weight": shard2,
+            "model.layers.0.mlp.gate_proj.weight_scale_inv": shard2,
+            "model.layers.0.mlp.up_proj.weight": shard2,
+            "model.layers.0.mlp.up_proj.weight_scale_inv": shard2,
+            "model.layers.0.mlp.down_proj.weight": shard2,
+            "model.layers.0.mlp.down_proj.weight_scale_inv": shard2,
+            "model.norm.weight": shard2,
+            "lm_head.weight": shard2,
+        });
+        fs::write(
+            src_dir.join("model.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+        )
+        .unwrap();
+
+        // 1. Default assembly -> native FP8_B128 (kind == 151)
+        let gguf_fp8 =
+            assemble_local_hf_safetensors_with_storage(&src_dir, &cache_dir, None, true).unwrap();
+        assert!(
+            gguf_fp8
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .ends_with("-fp8-b128.gguf"),
+            "unexpected cache filename: {}",
+            gguf_fp8.display()
+        );
+
+        let gguf_bytes = fs::read(&gguf_fp8).unwrap();
+        let (tensors, data_base) = parse_gguf_tensors(&gguf_bytes);
+        assert_eq!(tensors["token_embd.weight"].0, GGUF_TYPE_BF16);
+        assert_eq!(tensors["output.weight"].0, GGUF_TYPE_BF16);
+        for proj in [
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.attn_v.weight",
+            "blk.0.attn_output.weight",
+            "blk.0.ffn_gate.weight",
+            "blk.0.ffn_up.weight",
+            "blk.0.ffn_down.weight",
+        ] {
+            assert_eq!(tensors[proj].0, GGUF_TYPE_FP8_B128, "proj {proj} kind");
+        }
+
+        // Verify exact bit-for-bit decoded floats on q_proj ([128,128]), gate_proj ([256,128]), down_proj ([128,256])
+        let verify_tensor = |name: &str, rows: usize, cols: usize, codes: &[u8], scales: &[f32]| {
+            let (kind, dims, off) = &tensors[name];
+            assert_eq!(*kind, GGUF_TYPE_FP8_B128);
+            assert_eq!(dims, &vec![cols as u64, rows as u64]);
+            let sc = cols / FP8_BLOCK;
+            let nbytes = rows * sc * FP8_BLOCK_BYTES;
+            let raw = &gguf_bytes[(data_base + off) as usize..(data_base + off) as usize + nbytes];
+            // Also verify GPU planar repacking succeeds on the assembled GGUF tensor!
+            palito::fp8::superblocks_to_planes(raw, cols, rows).unwrap();
+            let mut blk_out = [0.0f32; FP8_BLOCK];
+            for r in 0..rows {
+                for kb in 0..sc {
+                    let b_idx = r * sc + kb;
+                    palito::fp8::decode_block(
+                        &raw[b_idx * FP8_BLOCK_BYTES..(b_idx + 1) * FP8_BLOCK_BYTES],
+                        &mut blk_out,
+                    )
+                    .unwrap();
+                    let s = scales[(r / FP8_BLOCK) * sc + kb];
+                    for k in 0..FP8_BLOCK {
+                        let q = codes[r * cols + kb * FP8_BLOCK + k];
+                        let want = e4m3_to_f32(q) * s;
+                        assert_eq!(blk_out[k].to_bits(), want.to_bits(), "{name} r={r} kb={kb} k={k}");
+                    }
+                }
+            }
+        };
+        verify_tensor("blk.0.attn_q.weight", q_size, width, &q_w, &q_sf);
+        verify_tensor("blk.0.ffn_gate.weight", hidden, width, &g_w, &g_sf);
+        verify_tensor("blk.0.ffn_down.weight", width, hidden, &d_w, &d_sf);
+
+        // 2. PALITO_FP8_STORAGE=q8_0 produces a distinct cache file with Q8_0 projections (no collision!)
+        let gguf_q8 =
+            assemble_local_hf_safetensors_with_storage(&src_dir, &cache_dir, Some("q8_0"), true)
+                .unwrap();
+        assert_ne!(gguf_fp8, gguf_q8);
+        assert!(
+            gguf_q8
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .ends_with("-q8_0.gguf")
+        );
+        let (q8_tensors, _) = parse_gguf_tensors(&fs::read(&gguf_q8).unwrap());
+        assert_eq!(q8_tensors["blk.0.attn_q.weight"].0, GGUF_TYPE_Q8_0);
+        assert_eq!(q8_tensors["token_embd.weight"].0, GGUF_TYPE_BF16);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

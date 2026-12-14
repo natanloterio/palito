@@ -143,11 +143,60 @@ struct Workspace {
     batch_cap: usize,
 }
 
+#[allow(dead_code)]
+struct MetalMoeLayerCache {
+    cache: crate::offload::MoeExpertCache,
+    /// `[gate, up, down]` expert byte sizes
+    expert_bytes: [usize; 3],
+    /// `[gate, up, down]` SSD deferred sources (Apple Silicon Unified RAM ↔ SSD)
+    sources: [Option<crate::offload::SsdMatrixSource>; 3],
+    host_bytes: [Vec<u8>; 3],
+}
+
+#[allow(dead_code)]
+impl MetalMoeLayerCache {
+    fn resolve_and_load(
+        &mut self,
+        expert_ids: &[i32],
+        gate_buf: &Buffer,
+        up_buf: &Buffer,
+        down_buf: &Buffer,
+    ) -> Result<Vec<i32>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let (slot_ids, uploads) = self.cache.resolve_token(expert_ids);
+        if uploads.is_empty() {
+            return Ok(slot_ids);
+        }
+        let bufs = [gate_buf, up_buf, down_buf];
+        for (eid, slot) in uploads {
+            for mi in 0..3 {
+                let eb = self.expert_bytes[mi];
+                let dst_ptr = unsafe { (bufs[mi].contents() as *mut u8).add(slot * eb) };
+                let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr, eb) };
+                if let Some(src) = &self.sources[mi] {
+                    let mut f = src
+                        .file
+                        .lock()
+                        .map_err(|_| failure("poisoned Metal SSD expert cache lock"))?;
+                    f.seek(SeekFrom::Start(src.file_offset + (eid * eb) as u64))?;
+                    f.read_exact(dst_slice)?;
+                } else {
+                    let start = eid * eb;
+                    dst_slice.copy_from_slice(&self.host_bytes[mi][start..start + eb]);
+                }
+            }
+        }
+        Ok(slot_ids)
+    }
+}
+
 pub struct MetalBackend {
     _device: MtlDevice,
     queue: CommandQueue,
     pipelines: HashMap<&'static str, ComputePipelineState>,
     weights: Weights<DeviceTensor>,
+    #[allow(dead_code)]
+    moe_caches: Vec<Option<MetalMoeLayerCache>>,
     keys: Vec<Buffer>,
     values: Vec<Buffer>,
     work: Workspace,
@@ -367,11 +416,13 @@ impl MetalBackend {
             numerical_reservation_bytes: reservation,
         };
         let vocab = weights.spec.info.vocab_tokens as usize;
+        let moe_caches = (0..weights.layers.len()).map(|_| None).collect();
         Ok(Self {
             _device: device,
             queue,
             pipelines,
             weights,
+            moe_caches,
             keys,
             values,
             work,

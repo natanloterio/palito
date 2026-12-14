@@ -195,6 +195,11 @@ fn open_cuda_profiles<B: Backend + ?Sized>(
             slots,
             paged_kv: options.paged_kv,
             kv_pool_fraction: options.kv_pool_fraction,
+            gpu_layers: options.gpu_layers.or_else(|| {
+                std::env::var("PALITO_GPU_LAYERS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+            }),
         };
         let error = match open_backend(path, &config, cuda) {
             Ok(backend) => {

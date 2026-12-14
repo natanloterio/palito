@@ -70,6 +70,9 @@ pub struct EngineOptions {
     /// Optional Quest 64-token page-sparse KV token budget (`>= 256`, default: `None` = dense).
     #[cfg(feature = "cuda")]
     pub sparse_kv_tokens: Option<u32>,
+    /// Optional forced resident GPU layer count for dense layer-by-layer offloading (`None` = auto).
+    #[cfg(feature = "cuda")]
+    pub gpu_layers: Option<usize>,
     /// None: on for the tiled profiles, dropped if it cannot be captured.
     #[cfg(feature = "cuda")]
     pub decode_graph: Option<bool>,
@@ -113,6 +116,8 @@ impl Default for EngineOptions {
             kv_cache: crate::cuda::KvCacheType::Auto,
             #[cfg(feature = "cuda")]
             sparse_kv_tokens: None,
+            #[cfg(feature = "cuda")]
+            gpu_layers: None,
             #[cfg(feature = "cuda")]
             decode_graph: None,
             chat_template: None,

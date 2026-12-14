@@ -174,6 +174,9 @@ pub struct CudaOptions {
     /// Optional VRAM fraction (`0.1..=0.9`) dedicated to the shared paged KV pool
     /// (implicitly enables `paged_kv`; default sizes the pool from `--context`).
     pub kv_pool_fraction: Option<f32>,
+    /// Optional forced number of resident GPU layers (`None` = auto-fit all layers
+    /// or auto-offload overflow layers across RAM/SSD via double-buffered PCIe streaming).
+    pub gpu_layers: Option<usize>,
 }
 
 impl Default for CudaOptions {
@@ -191,6 +194,7 @@ impl Default for CudaOptions {
             slots: 1,
             paged_kv: false,
             kv_pool_fraction: None,
+            gpu_layers: None,
         }
     }
 }

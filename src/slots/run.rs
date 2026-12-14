@@ -151,6 +151,55 @@ impl SlotRun {
         matches!(self.phase, Phase::Generate) && !self.cancelled
     }
 
+    /// Whether this run is generating without any `LogitConstraint` or `HostLogits`
+    /// dependency, so GPU step `t+1` can launch speculatively while CPU processes step `t`.
+    pub fn can_overlap_decode(&self) -> bool {
+        matches!(self.phase, Phase::Generate)
+            && !self.cancelled
+            && self.constraint.is_none()
+            && self.sampler.supports_device_sample()
+    }
+
+    /// Current `(last_token, position)` when `can_overlap_decode()` is true.
+    pub fn overlap_token(&self) -> Option<(i32, u32)> {
+        self.can_overlap_decode()
+            .then(|| (self.last, (self.prompt_len + self.generated - 1) as u32))
+    }
+
+    /// Prepares an unconstrained greedy or device-sampled row at `position` for
+    /// `SlotBackend::launch_decode_batch_overlap`.
+    pub fn prepare_overlap_row(
+        &mut self,
+        slot: usize,
+        position: u32,
+    ) -> Result<SampledBatchRow<'_>> {
+        if !self.can_overlap_decode() {
+            return Err(Error::Backend(
+                "overlap batch row for a constrained or host-logits task".into(),
+            ));
+        }
+        let token = self.last;
+        if self.token_only() {
+            return Ok(SampledBatchRow {
+                slot,
+                token,
+                position,
+                sample: RowSample::Greedy,
+            });
+        }
+        let Some(params) = self.sampler.next_device_params() else {
+            return Err(Error::Backend(
+                "overlap batch row requires host logits".into(),
+            ));
+        };
+        Ok(SampledBatchRow {
+            slot,
+            token,
+            position,
+            sample: RowSample::Device { params, mask: None },
+        })
+    }
+
     /// Prepares one row for `SlotBackend::decode_batch_sampled`.
     pub fn prepare_sampled_row(
         &mut self,

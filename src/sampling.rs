@@ -188,6 +188,11 @@ impl Sampler {
         self.settings.needs_host_logits()
     }
 
+    /// True when this sampler can run on device (no penalties, no `logit_bias`).
+    pub fn supports_device_sample(&self) -> bool {
+        !self.settings.penalizes() && self.settings.logit_bias.is_empty()
+    }
+
     pub fn check_vocabulary(&self, vocab_tokens: u32) -> Result<()> {
         self.settings.check_vocabulary(vocab_tokens)
     }

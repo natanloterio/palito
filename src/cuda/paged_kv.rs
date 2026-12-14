@@ -487,6 +487,29 @@ impl RadixPrefixTable {
         (restored_tokens, block_table)
     }
 
+    /// Read-only longest 16-token-aligned cached prefix length for `prompt_tokens`.
+    /// Pure read: never mutates `clock`, `last_access_tick`, or `PagePoolAllocator` refcounts.
+    pub fn peek_prefix_len(&self, prompt_tokens: &[i32]) -> usize {
+        if prompt_tokens.len() < PAGE_TOKENS || self.entries.is_empty() {
+            return 0;
+        }
+        let mut parent_hash = Self::ROOT_HASH;
+        let mut matched_pages = 0usize;
+        for chunk in prompt_tokens.chunks_exact(PAGE_TOKENS) {
+            let page_toks: &[i32; PAGE_TOKENS] = chunk.try_into().expect("16-token exact chunk");
+            let h = Self::hash_page(parent_hash, page_toks);
+            let Some(entry) = self.entries.get(&h) else {
+                break;
+            };
+            if entry.parent_hash != parent_hash || &entry.tokens != page_toks {
+                break;
+            }
+            matched_pages += 1;
+            parent_hash = h;
+        }
+        matched_pages * PAGE_TOKENS
+    }
+
     /// Evicts up to `needed_pages` unpinned (`ref_count == 1`, leaf `children_count == 0`)
     /// cached pages in LRU order when `PagePoolAllocator` runs low on VRAM pages.
     pub fn evict_lru_leaves(
@@ -746,6 +769,13 @@ impl PagedKvArena {
             hot_k_f16,
             hot_v_f16,
         })
+    }
+
+    /// Read-only longest cached 16-token-aligned prefix length for `prompt_tokens`.
+    /// Never mutates LRU ticks or page refcounts; intended for LPM queue scoring.
+    #[inline]
+    pub fn peek_prefix_len(&self, prompt_tokens: &[i32]) -> usize {
+        self.radix.peek_prefix_len(prompt_tokens)
     }
 
     /// Finds the longest cached 16-token-aligned prefix in `RadixPrefixTable`, bumps
@@ -1521,6 +1551,53 @@ impl PagedKvArena {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn radix_peek_prefix_len_is_pure_read_only() {
+        let mut alloc = PagePoolAllocator::new(16);
+        let mut radix = RadixPrefixTable::new();
+
+        // Empty table returns 0 without mutating clock.
+        let p0: Vec<i32> = (0..40).collect();
+        assert_eq!(radix.peek_prefix_len(&p0), 0);
+        assert_eq!(radix.clock, 0);
+
+        // Insert 2 sealed pages (32 tokens).
+        let page0: [i32; PAGE_TOKENS] = p0[0..PAGE_TOKENS].try_into().unwrap();
+        let page1: [i32; PAGE_TOKENS] = p0[PAGE_TOKENS..2 * PAGE_TOKENS].try_into().unwrap();
+        let id0 = alloc.alloc_page_after(None).unwrap();
+        let id1 = alloc.alloc_page_after(Some(id0)).unwrap();
+        let (h0, pid0) = radix.insert_sealed_page(RadixPrefixTable::ROOT_HASH, &page0, id0, &mut alloc);
+        let (h1, pid1) = radix.insert_sealed_page(h0, &page1, id1, &mut alloc);
+        assert_eq!(pid0, id0);
+        assert_eq!(pid1, id1);
+
+        let clock_before = radix.clock;
+        let tick0_before = radix.entries.get(&h0).unwrap().last_access_tick;
+        let tick1_before = radix.entries.get(&h1).unwrap().last_access_tick;
+        let ref0_before = alloc.ref_count(id0);
+        let ref1_before = alloc.ref_count(id1);
+
+        // Full 2-page match + 8 unaligned tail tokens => 32.
+        assert_eq!(radix.peek_prefix_len(&p0), 2 * PAGE_TOKENS);
+        // Short prompt (< 16 tokens) => 0.
+        assert_eq!(radix.peek_prefix_len(&p0[..PAGE_TOKENS - 1]), 0);
+        // Diverges in page 1 => 16.
+        let mut diverge = p0.clone();
+        diverge[PAGE_TOKENS + 3] = 9999;
+        assert_eq!(radix.peek_prefix_len(&diverge), PAGE_TOKENS);
+        // Diverges in page 0 => 0.
+        let mut miss = p0.clone();
+        miss[0] = 7777;
+        assert_eq!(radix.peek_prefix_len(&miss), 0);
+
+        // Assert strict purity: clock, last_access_tick, and allocator refcounts untouched!
+        assert_eq!(radix.clock, clock_before);
+        assert_eq!(radix.entries.get(&h0).unwrap().last_access_tick, tick0_before);
+        assert_eq!(radix.entries.get(&h1).unwrap().last_access_tick, tick1_before);
+        assert_eq!(alloc.ref_count(id0), ref0_before);
+        assert_eq!(alloc.ref_count(id1), ref1_before);
+    }
 
     /// Deterministic SplitMix64 PRNG + Box-Muller normal generator for reproducible tests.
     struct DetRng(u64);

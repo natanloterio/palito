@@ -19,12 +19,13 @@ use super::{
 use crate::{
     Result,
     sampling::DeviceSampleParams,
-    slots::{BatchOutput, BatchRow as SlotToken, RowSample, SampledBatchRow},
+    slots::{BatchOutput, BatchRow as SlotToken, OverlapStep, RowSample, SampledBatchRow},
 };
 use cudarc::driver::{
-    CudaFunction, CudaGraph, CudaSlice, DevicePtr, LaunchConfig, PushKernelArg, sys,
+    CudaEvent, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig,
+    PinnedHostSlice, PushKernelArg, sys,
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 #[path = "slot_q8_0.rs"]
 mod slot_q8_0;
@@ -64,6 +65,23 @@ struct SlotSampleRuntime {
     params: CudaSlice<u32>,
     sample_status: CudaSlice<i32>,
     mask_words: usize,
+}
+
+/// 2-slot device + pinned-host ring buffer and async copy stream for 1-step-ahead
+/// overlapped batched decode (launching GPU step `t+1` from `tokens_d[prev]` while
+/// CPU reads step `t` from `tokens_h[prev]`).
+struct SlotOverlapRuntime {
+    copy_stream: Arc<CudaStream>,
+    tokens_d: [CudaSlice<i32>; 2],
+    status_d: [CudaSlice<i32>; 2],
+    sample_status_d: [CudaSlice<i32>; 2],
+    tokens_h: [PinnedHostSlice<i32>; 2],
+    status_h: [PinnedHostSlice<i32>; 2],
+    sample_status_h: [PinnedHostSlice<i32>; 2],
+    compute_done: [CudaEvent; 2],
+    copy_done: [CudaEvent; 2],
+    next_ring: usize,
+    ring_sampled: [bool; 2],
 }
 
 /// Packs per-row sampling parameters into 8 `u32` words for `slot_batch_mask_sample`.
@@ -1845,6 +1863,8 @@ pub(super) struct SlotBatch {
     q8_0: Option<slot_q8_0::Kernels>,
     /// Lazily compiled batched mask+sampling runtime for `decode_slots_sampled`.
     sample_rt: Option<SlotSampleRuntime>,
+    /// Lazily allocated 2-slot ring buffer & copy stream for 1-step overlap decode.
+    overlap_rt: Option<SlotOverlapRuntime>,
     /// Position of each row's token.
     pub positions: CudaSlice<i32>,
     /// Per layer, per row: the base address of the row's slot cache.
@@ -1895,6 +1915,7 @@ impl CudaBackend {
             q6k_kernels,
             q8_0,
             sample_rt: None,
+            overlap_rt: None,
             positions: self.stream.alloc_zeros(MAX_ROWS).map_err(failure)?,
             keys: self.stream.alloc_zeros(layers * MAX_ROWS).map_err(failure)?,
             values: self.stream.alloc_zeros(layers * MAX_ROWS).map_err(failure)?,
@@ -2689,6 +2710,350 @@ impl CudaBackend {
         }
 
         Ok(outputs)
+    }
+
+    /// Whether 1-step-ahead overlapped batched decode is enabled on this backend.
+    pub(super) fn slot_overlap_supported(&self) -> bool {
+        self.slot_batch_capacity() >= 2
+            && self.slot_batch_fast_supported()
+            && !std::env::var("PALITO_NO_OVERLAP_SCHED")
+                .is_ok_and(|v| !v.is_empty() && v != "0")
+    }
+
+    fn ensure_slot_overlap_runtime(&mut self) -> Result<()> {
+        self.ensure_slot_batch_init()?;
+        if self
+            .slot_batch
+            .as_ref()
+            .and_then(|b| b.overlap_rt.as_ref())
+            .is_some()
+        {
+            return Ok(());
+        }
+        let ctx = self.stream.context();
+        let copy_stream = ctx.new_stream().map_err(failure)?;
+        let flags = Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING);
+        let rt = SlotOverlapRuntime {
+            copy_stream,
+            tokens_d: [
+                self.stream.alloc_zeros(MAX_ROWS).map_err(failure)?,
+                self.stream.alloc_zeros(MAX_ROWS).map_err(failure)?,
+            ],
+            status_d: [
+                self.stream.alloc_zeros(1).map_err(failure)?,
+                self.stream.alloc_zeros(1).map_err(failure)?,
+            ],
+            sample_status_d: [
+                self.stream.alloc_zeros(MAX_ROWS).map_err(failure)?,
+                self.stream.alloc_zeros(MAX_ROWS).map_err(failure)?,
+            ],
+            tokens_h: [
+                unsafe { ctx.alloc_pinned::<i32>(MAX_ROWS) }.map_err(failure)?,
+                unsafe { ctx.alloc_pinned::<i32>(MAX_ROWS) }.map_err(failure)?,
+            ],
+            status_h: [
+                unsafe { ctx.alloc_pinned::<i32>(1) }.map_err(failure)?,
+                unsafe { ctx.alloc_pinned::<i32>(1) }.map_err(failure)?,
+            ],
+            sample_status_h: [
+                unsafe { ctx.alloc_pinned::<i32>(MAX_ROWS) }.map_err(failure)?,
+                unsafe { ctx.alloc_pinned::<i32>(MAX_ROWS) }.map_err(failure)?,
+            ],
+            compute_done: [
+                ctx.new_event(flags).map_err(failure)?,
+                ctx.new_event(flags).map_err(failure)?,
+            ],
+            copy_done: [
+                ctx.new_event(flags).map_err(failure)?,
+                ctx.new_event(flags).map_err(failure)?,
+            ],
+            next_ring: 0,
+            ring_sampled: [false; 2],
+        };
+        self.slot_batch.as_mut().unwrap().overlap_rt = Some(rt);
+        Ok(())
+    }
+
+    /// Launches an unconstrained greedy or device-sampled decode batch asynchronously
+    /// into a 2-slot device/pinned-host ring buffer on `self.stream` + `copy_stream`.
+    pub(super) fn launch_decode_slots_overlap(
+        &mut self,
+        rows: &[SampledBatchRow<'_>],
+        from_prev_ring: Option<usize>,
+    ) -> Result<OverlapStep> {
+        if !self.slot_overlap_supported() {
+            return Err(invalid("overlapped slot batching disabled"));
+        }
+        let n = rows.len();
+        if n < 2 || n > self.slot_batch_capacity() {
+            return Err(invalid("slot batch size out of range"));
+        }
+        let context = self.weights.spec.info.context_tokens as usize;
+        let vocabulary = self.weights.spec.info.vocab_tokens;
+        let mut all_greedy = true;
+        for (i, row) in rows.iter().enumerate() {
+            if rows[..i].iter().any(|other| other.slot == row.slot) {
+                return Err(invalid("slot batch repeats a slot"));
+            }
+            let state = self.slot_state(row.slot)?;
+            if state.failed
+                || state.position != row.position as usize
+                || row.position as usize + 1 > context
+            {
+                return Err(invalid("slot batch row does not continue its slot"));
+            }
+            if from_prev_ring.is_none() && (row.token < 0 || row.token as u32 >= vocabulary) {
+                return Err(invalid("slot batch token out of vocabulary"));
+            }
+            match row.sample {
+                RowSample::Greedy => {}
+                RowSample::Device { mask: None, .. } => all_greedy = false,
+                RowSample::Device { mask: Some(_), .. } | RowSample::HostLogits => {
+                    return Err(invalid(
+                        "overlapped slot batch requires unconstrained device-sampled rows",
+                    ));
+                }
+            }
+        }
+        if !all_greedy && !self.slot_sample_supported() {
+            return Err(invalid("sampled slot batching disabled"));
+        }
+
+        let slot_tokens: Vec<SlotToken> = rows
+            .iter()
+            .map(|r| SlotToken {
+                slot: r.slot,
+                token: r.token,
+                position: r.position,
+            })
+            .collect();
+        self.prepare_slot_batch(&slot_tokens, true)?;
+        for row in rows {
+            self.mark_slot_evaluating(row.slot, row.position as usize)?;
+        }
+        self.ensure_slot_batch_outputs()?;
+        self.ensure_slot_overlap_runtime()?;
+        if !all_greedy {
+            self.ensure_slot_sample_runtime()?;
+        }
+
+        let ring = {
+            let rt = self.slot_batch.as_mut().unwrap().overlap_rt.as_mut().unwrap();
+            let ring = match from_prev_ring {
+                Some(prev) => (prev & 1) ^ 1,
+                None => rt.next_ring & 1,
+            };
+            rt.next_ring = ring ^ 1;
+            rt.ring_sampled[ring] = !all_greedy;
+            ring
+        };
+
+        // Populate device input token IDs: either D2D from previous step's ring or H2D from host.
+        if let Some(prev_ring) = from_prev_ring {
+            let prev = prev_ring & 1;
+            let ids = self
+                .work
+                .tokens
+                .as_mut()
+                .ok_or_else(|| failure("batched prefill token workspace missing"))?;
+            let prev_tokens = &self.slot_batch.as_ref().unwrap().overlap_rt.as_ref().unwrap().tokens_d[prev];
+            self.stream
+                .memcpy_dtod(&prev_tokens.slice(..n), &mut ids.slice_mut(..n))
+                .map_err(failure)?;
+        } else {
+            let tokens: Vec<i32> = rows.iter().map(|row| row.token).collect();
+            let ids = self
+                .work
+                .tokens
+                .as_mut()
+                .ok_or_else(|| failure("batched prefill token workspace missing"))?;
+            self.stream
+                .memcpy_htod(&tokens, &mut ids.slice_mut(..n))
+                .map_err(failure)?;
+        }
+
+        // Launch forward pass (+ greedy tail or unconstrained device sampling).
+        let key = {
+            let b = self.slot_batch.as_ref().unwrap();
+            SlotGraphKey {
+                rows: n,
+                prefix_len: b.prefix_len,
+                prefix_chunks: b.prefix_chunks,
+                chunks: b.chunks,
+                logits_only: !all_greedy,
+            }
+        };
+        let use_graph = std::env::var_os("PALITO_NO_SLOT_GRAPH").is_none();
+        if use_graph {
+            let has_graph = self.slot_batch.as_ref().unwrap().graphs.contains_key(&key);
+            if !has_graph {
+                if self.slot_batch.as_ref().unwrap().graphs.len() >= 16 {
+                    self.slot_batch.as_mut().unwrap().graphs.clear();
+                }
+                self.stream.synchronize().map_err(failure)?;
+                self.stream
+                    .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                    .map_err(failure)?;
+                let submitted = if all_greedy {
+                    self.slot_batch_forward_device(n)
+                        .and_then(|()| self.slot_batch_tail(n))
+                } else {
+                    self.slot_batch_forward_device(n)
+                        .and_then(|()| self.slot_batch_lm_head(n))
+                };
+                let captured = self.stream.end_capture(
+                    sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+                );
+                submitted?;
+                let graph = captured
+                    .map_err(failure)?
+                    .ok_or_else(|| failure("slot batch overlap graph capture was empty"))?;
+                self.slot_batch.as_mut().unwrap().graphs.insert(key, graph);
+            }
+            self.slot_batch.as_ref().unwrap().graphs[&key]
+                .launch()
+                .map_err(failure)?;
+        } else if all_greedy {
+            self.slot_batch_forward_device(n)?;
+            self.slot_batch_tail(n)?;
+        } else {
+            self.slot_batch_forward_device(n)?;
+            self.slot_batch_lm_head(n)?;
+        }
+
+        if !all_greedy {
+            let greedy_params = DeviceSampleParams {
+                temperature: 0.0,
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                uniform: 0.0,
+            };
+            let mut params_host = Vec::with_capacity(n * 8);
+            for row in rows {
+                match row.sample {
+                    RowSample::Greedy => {
+                        params_host.extend_from_slice(&pack_sample_row_params(greedy_params, -1, 0));
+                    }
+                    RowSample::Device { params, mask: None } => {
+                        params_host.extend_from_slice(&pack_sample_row_params(params, -1, 1));
+                    }
+                    _ => unreachable!("validated above"),
+                }
+            }
+            let vocab_i32 = vocabulary as i32;
+            let mw_i32 = (vocabulary as usize).div_ceil(32) as i32;
+            let rt = self
+                .slot_batch
+                .as_mut()
+                .and_then(|b| b.sample_rt.as_mut())
+                .ok_or_else(|| failure("slot sample runtime missing"))?;
+            self.stream
+                .memcpy_htod(&params_host, &mut rt.params.slice_mut(..n * 8))
+                .map_err(failure)?;
+            let batch_logits_ref = self.work.batch_logits.as_ref().unwrap();
+            let batch_tokens = self.work.batch_tokens.as_mut().unwrap();
+            let mut b = self.stream.launch_builder(&rt.mask_sample_fn);
+            b.arg(batch_logits_ref)
+                .arg(&rt.masks)
+                .arg(&rt.params)
+                .arg(&vocab_i32)
+                .arg(&mw_i32)
+                .arg(&mut *batch_tokens)
+                .arg(&mut rt.sample_status);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (n as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        }
+
+        // Snapshot outputs into ring[ring] on `self.stream`, then async DtoH on `copy_stream`.
+        let batch_tokens_ref = self.work.batch_tokens.as_ref().unwrap();
+        {
+            let sb = self.slot_batch.as_mut().unwrap();
+            let rt = sb.overlap_rt.as_mut().unwrap();
+            self.stream
+                .memcpy_dtod(&batch_tokens_ref.slice(..n), &mut rt.tokens_d[ring].slice_mut(..n))
+                .map_err(failure)?;
+            self.stream
+                .memcpy_dtod(&self.work.status, &mut rt.status_d[ring])
+                .map_err(failure)?;
+            if !all_greedy {
+                let sample_status = &sb.sample_rt.as_ref().unwrap().sample_status;
+                self.stream
+                    .memcpy_dtod(&sample_status.slice(..n), &mut rt.sample_status_d[ring].slice_mut(..n))
+                    .map_err(failure)?;
+            }
+            rt.compute_done[ring].record(&self.stream).map_err(failure)?;
+            rt.copy_stream.wait(&rt.compute_done[ring]).map_err(failure)?;
+            rt.copy_stream
+                .memcpy_dtoh(&rt.tokens_d[ring], &mut rt.tokens_h[ring])
+                .map_err(failure)?;
+            rt.copy_stream
+                .memcpy_dtoh(&rt.status_d[ring], &mut rt.status_h[ring])
+                .map_err(failure)?;
+            if !all_greedy {
+                rt.copy_stream
+                    .memcpy_dtoh(&rt.sample_status_d[ring], &mut rt.sample_status_h[ring])
+                    .map_err(failure)?;
+            }
+            rt.copy_done[ring].record(&rt.copy_stream).map_err(failure)?;
+        }
+
+        // Advance slot positions immediately so step t+1 can be launched right away.
+        for row in rows {
+            let state = self.slot_state_mut(row.slot)?;
+            state.finish(1);
+            state.valid = false;
+        }
+
+        Ok(OverlapStep { ring, rows: n })
+    }
+
+    /// Waits ONLY for `step`'s copy-stream event and returns its sampled tokens.
+    pub(super) fn collect_decode_slots_overlap(&mut self, step: OverlapStep) -> Result<Vec<i32>> {
+        let vocabulary = self.weights.spec.info.vocab_tokens;
+        let ring = step.ring & 1;
+        let n = step.rows;
+        let (tokens, work_err, sample_err) = {
+            let rt = self
+                .slot_batch
+                .as_ref()
+                .and_then(|b| b.overlap_rt.as_ref())
+                .ok_or_else(|| failure("slot overlap runtime missing"))?;
+            rt.copy_done[ring].synchronize().map_err(failure)?;
+            let status_slice = rt.status_h[ring].as_slice().map_err(failure)?;
+            let tokens_slice = rt.tokens_h[ring].as_slice().map_err(failure)?;
+            let work_err = status_slice[0] != 0;
+            let sample_err = if rt.ring_sampled[ring] {
+                let ss = rt.sample_status_h[ring].as_slice().map_err(failure)?;
+                ss[..n].iter().any(|&s| s != 0)
+            } else {
+                false
+            };
+            (tokens_slice[..n].to_vec(), work_err, sample_err)
+        };
+        if work_err || sample_err || tokens.iter().any(|&t| t < 0 || t as u32 >= vocabulary) {
+            let _ = self.stream.synchronize();
+            let _ = self.stream.memset_zeros(&mut self.work.status);
+            return Err(failure(
+                "nonfinite router scores/logits or invalid device sample; request poisoned",
+            ));
+        }
+        Ok(tokens)
+    }
+
+    /// Rolls back `slot`'s KV sequence position by `steps` when a speculative overlap
+    /// token is discarded after `slot` ended on the preceding step.
+    pub(super) fn rollback_slot_pos(&mut self, slot: usize, steps: usize) -> Result<()> {
+        let state = self.slot_state_mut(slot)?;
+        state.position = state.position.saturating_sub(steps);
+        state.valid = false;
+        Ok(())
     }
 
     /// Samples or copies host logits from `self.work.batch_logits` (`[n, vocab_tokens]`)

@@ -77,17 +77,17 @@ fn new_slot(stream: &Arc<CudaStream>, shape: &SlotShape) -> Result<ParkedSlot> {
 }
 
 impl CudaBackend {
-    /// Waits for the device and makes `slot` the active one.
+    /// Makes `slot` the active one, latching any unread status failure on actual switches.
     fn activate(&mut self, slot: usize) -> Result<()> {
         if slot >= self.parked.len() {
             return Err(invalid("slot out of range"));
         }
-        self.stream.synchronize().map_err(failure)?;
         if slot == self.active_slot {
             return Ok(());
         }
         // An unread speculative replay may have set the shared status word after the
         // outgoing slot's last turn; latch it onto that slot and clear before switching.
+        // The DtoH + synchronize below orders all prior work on `self.stream`.
         let mut status = [0i32];
         self.stream
             .memcpy_dtoh(&self.work.status, &mut status[..])
@@ -98,7 +98,6 @@ impl CudaBackend {
             self.stream
                 .memset_zeros(&mut self.work.status)
                 .map_err(failure)?;
-            self.stream.synchronize().map_err(failure)?;
         }
         let mut next = self.parked[slot]
             .take()
@@ -437,5 +436,42 @@ impl SlotBackend for CudaBackend {
         chunks: &[crate::slots::SampledPromptChunk<'_>],
     ) -> Result<Vec<Option<crate::slots::BatchOutput>>> {
         self.prefill_slot_chunks_sampled(chunks)
+    }
+
+    fn peek_prefix_len(&self, prompt: &[i32]) -> usize {
+        let exact = self.exact_slot_prefix();
+        let mut best = self
+            .prefix
+            .as_ref()
+            .map_or(0, |cache| cache.restorable(prompt, exact));
+        for parked in self.parked.iter().flatten() {
+            if let Some(cache) = &parked.prefix {
+                best = best.max(cache.restorable(prompt, exact));
+            }
+        }
+        best
+    }
+
+    fn supports_overlap_decode(&self) -> bool {
+        self.slot_overlap_supported()
+    }
+
+    fn launch_decode_batch_overlap(
+        &mut self,
+        rows: &[crate::slots::SampledBatchRow<'_>],
+        from_prev_ring: Option<usize>,
+    ) -> Result<crate::slots::OverlapStep> {
+        self.launch_decode_slots_overlap(rows, from_prev_ring)
+    }
+
+    fn collect_decode_batch_overlap(
+        &mut self,
+        step: crate::slots::OverlapStep,
+    ) -> Result<Vec<i32>> {
+        self.collect_decode_slots_overlap(step)
+    }
+
+    fn rollback_slot_position(&mut self, slot: usize, steps: usize) -> Result<()> {
+        self.rollback_slot_pos(slot, steps)
     }
 }

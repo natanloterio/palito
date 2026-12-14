@@ -6,7 +6,7 @@ use super::{
     openai,
     reasoning::ReasoningSplitter,
     worker::{
-        EmbedJob, Event, Job, Prompt, ReplyCall, WorkerItem, build_reply, flush_text,
+        EmbedJob, Event, Job, PreparedJob, Prompt, ReplyCall, WorkerItem, build_reply, flush_text,
         opens_reasoning, send_text,
     },
 };
@@ -21,6 +21,7 @@ use palito::{
 };
 use std::{
     cell::RefCell,
+    cmp::Reverse,
     rc::Rc,
     sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError},
     time::{Duration, Instant},
@@ -28,6 +29,10 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, mpsc::UnboundedSender};
 
 const DEVICE_LOST: &str = "the GPU stopped responding; restart the server";
+/// Maximum time a request may wait behind higher-prefix requests before LPM
+/// promotes it ahead of non-starved arrivals (anti-starvation aging cap).
+pub(super) const MAX_LPM_WAIT_MS: u64 = 250;
+const MAX_LPM_WAIT: Duration = Duration::from_millis(MAX_LPM_WAIT_MS);
 
 /// Streaming state shared between a run's callback and its completion.
 struct JobEvents {
@@ -135,6 +140,31 @@ impl SlotTask for ServerTask {
     fn accept_sampled_batch(&mut self, output: BatchOutput) -> Result<Advance> {
         match self {
             Self::Generate(task) => task.run.accept_sampled_batch(output),
+            Self::Embed(_) => Err(palito::Error::Backend("embedding tasks are not batched".into())),
+        }
+    }
+
+    fn can_overlap_decode(&self) -> bool {
+        match self {
+            Self::Generate(task) => task.run.can_overlap_decode(),
+            Self::Embed(_) => false,
+        }
+    }
+
+    fn overlap_token(&self) -> Option<(i32, u32)> {
+        match self {
+            Self::Generate(task) => task.run.overlap_token(),
+            Self::Embed(_) => None,
+        }
+    }
+
+    fn prepare_overlap_row(
+        &mut self,
+        slot: usize,
+        position: u32,
+    ) -> Result<SampledBatchRow<'_>> {
+        match self {
+            Self::Generate(task) => task.run.prepare_overlap_row(slot, position),
             Self::Embed(_) => Err(palito::Error::Backend("embedding tasks are not batched".into())),
         }
     }
@@ -349,9 +379,26 @@ fn tool_callback(shared: &Rc<RefCell<JobEvents>>) -> Box<dyn FnMut(ToolEvent) ->
     })
 }
 
+/// Attaches streaming callbacks to an off-thread `PreparedJob` in O(1) on the GPU thread.
+fn attach_prepared(job: PreparedJob) -> ServerTask {
+    let PreparedJob { prepared, opened, events, permit } = job;
+    let shared = Rc::new(RefCell::new(JobEvents {
+        events: events.clone(),
+        splitter: opened.map(ReasoningSplitter::with_open_close),
+        ids: Vec::new(),
+    }));
+    let run = if prepared.is_tools() {
+        prepared.into_tool_run(tool_callback(&shared))
+    } else {
+        prepared.into_text_run(text_callback(&shared))
+    };
+    ServerTask::Generate(GenerateTask { run, shared, events, opened, permit })
+}
+
 /// Builds the request's run. A request error is answered here, without a slot.
 fn prepare(engine: &mut SlotEngine, item: WorkerItem) -> Option<ServerTask> {
     let job = match item {
+        WorkerItem::Prepared(prepared) => return Some(attach_prepared(prepared)),
         WorkerItem::Generate(job) => job,
         WorkerItem::Embed(EmbedJob { inputs, reply, permit }) => {
             let cap = inputs.len();
@@ -403,6 +450,14 @@ enum Next {
     Closed,
 }
 
+fn item_is_closed(item: &WorkerItem) -> bool {
+    match item {
+        WorkerItem::Generate(job) => job.events.is_closed(),
+        WorkerItem::Prepared(job) => job.events.is_closed(),
+        WorkerItem::Embed(job) => job.reply.is_closed(),
+    }
+}
+
 /// The next waiting request whose client is still there.
 fn next_job(inbox: &Receiver<WorkerItem>, block: bool) -> Next {
     loop {
@@ -418,11 +473,7 @@ fn next_job(inbox: &Receiver<WorkerItem>, block: bool) -> Next {
                 Err(TryRecvError::Disconnected) => return Next::Closed,
             }
         };
-        let closed = match &item {
-            WorkerItem::Generate(job) => job.events.is_closed(),
-            WorkerItem::Embed(job) => job.reply.is_closed(),
-        };
-        if !closed {
+        if !item_is_closed(&item) {
             return Next::Job(Box::new(item));
         }
     }
@@ -440,12 +491,73 @@ fn next_job_timeout(inbox: &Receiver<WorkerItem>, deadline: Instant) -> Next {
             Err(RecvTimeoutError::Timeout) => return Next::Empty,
             Err(RecvTimeoutError::Disconnected) => return Next::Closed,
         };
-        let closed = match &item {
-            WorkerItem::Generate(job) => job.events.is_closed(),
-            WorkerItem::Embed(job) => job.reply.is_closed(),
-        };
-        if !closed {
+        if !item_is_closed(&item) {
             return Next::Job(Box::new(item));
+        }
+    }
+}
+
+struct PendingTask<T> {
+    task: T,
+    enqueued_at: Instant,
+    seq: u64,
+}
+
+/// Bounded Longest-Prefix-Match (LPM) admission buffer with anti-starvation aging.
+///
+/// Requests waiting `>= MAX_LPM_WAIT_MS` are promoted ahead of newer high-prefix
+/// arrivals (oldest first). Non-starved requests are ordered by read-only
+/// `backend.peek_prefix_len(prompt)` descending, breaking ties in FIFO arrival order.
+struct LpmQueue<T: SlotTask> {
+    pending: Vec<PendingTask<T>>,
+    next_seq: u64,
+}
+
+impl<T: SlotTask> LpmQueue<T> {
+    fn new() -> Self {
+        Self { pending: Vec::new(), next_seq: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    fn push(&mut self, task: T, now: Instant) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.pending.push(PendingTask { task, enqueued_at: now, seq });
+    }
+
+    fn pop_best(&mut self, backend: &dyn SlotBackend, now: Instant) -> Option<T> {
+        self.pending.retain(|entry| !entry.task.abandoned());
+        if self.pending.is_empty() {
+            return None;
+        }
+        let best_idx = self
+            .pending
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, entry)| {
+                let wait = now.saturating_duration_since(entry.enqueued_at);
+                let starved = wait >= MAX_LPM_WAIT;
+                let prefix = if starved {
+                    0
+                } else {
+                    backend.peek_prefix_len(entry.task.prompt())
+                };
+                (starved, prefix, Reverse(entry.seq))
+            })
+            .map(|(idx, _)| idx)?;
+        Some(self.pending.swap_remove(best_idx).task)
+    }
+
+    fn fail_all(&mut self, error: &str) {
+        for entry in self.pending.drain(..) {
+            entry.task.fail(error.to_owned());
         }
     }
 }
@@ -456,20 +568,58 @@ pub(super) fn serve_slots(mut engine: SlotEngine, inbox: Receiver<WorkerItem>) {
     const MAX_COALESCE: Duration = Duration::from_millis(20);
 
     let coalesce_enabled = std::env::var_os("PALITO_NO_SLOT_COALESCE").is_none();
-    let mut scheduler = Scheduler::new(engine.slots());
+    let max_slots = engine.slots();
+    let mut scheduler = Scheduler::new(max_slots);
+    let mut pending: LpmQueue<ServerTask> = LpmQueue::new();
+    let mut inbox_closed = false;
+
     loop {
-        let woke_from_idle = scheduler.is_idle();
-        let mut admitted = 0usize;
-        let mut burst_cap: Option<Instant> = None;
-        while scheduler.has_free_slot() {
-            let next = if scheduler.is_idle() {
-                next_job(&inbox, true)
-            } else if woke_from_idle && coalesce_enabled && admitted > 0 {
-                // Fast path: check non-blocking first before computing deadlines.
+        let woke_from_idle = scheduler.is_idle() && pending.is_empty();
+
+        // If completely idle and nothing is pending, block for the first live request.
+        if scheduler.is_idle() && pending.is_empty() {
+            if inbox_closed {
+                return;
+            }
+            match next_job(&inbox, true) {
+                Next::Job(item) => {
+                    if let Some(task) = prepare(&mut engine, *item) {
+                        pending.push(task, Instant::now());
+                    }
+                }
+                Next::Empty => continue,
+                Next::Closed => return,
+            }
+        }
+
+        // Drain all immediately available items from `inbox` into `pending` so LPM
+        // scores across the full waiting queue rather than strict FIFO head.
+        if !inbox_closed {
+            loop {
                 match next_job(&inbox, false) {
+                    Next::Job(item) => {
+                        if let Some(task) = prepare(&mut engine, *item) {
+                            pending.push(task, Instant::now());
+                        }
+                    }
+                    Next::Empty => break,
+                    Next::Closed => {
+                        inbox_closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Arrival coalescing on idle wakeup: wait briefly for burst peers (including
+        // bursts sharing an uncached prefix) so they enter the same batched prefill round.
+        if woke_from_idle && coalesce_enabled && !inbox_closed && !pending.is_empty() {
+            let mut burst_cap: Option<Instant> = None;
+            while pending.len() < max_slots {
+                let next = match next_job(&inbox, false) {
                     Next::Empty => {
                         let cap = *burst_cap.get_or_insert_with(|| Instant::now() + MAX_COALESCE);
-                        let gap = if admitted == 1 {
+                        let gap = if pending.len() == 1 {
                             FIRST_COALESCE
                         } else {
                             BURST_COALESCE
@@ -478,27 +628,48 @@ pub(super) fn serve_slots(mut engine: SlotEngine, inbox: Receiver<WorkerItem>) {
                         next_job_timeout(&inbox, deadline)
                     }
                     other => other,
-                }
-            } else {
-                next_job(&inbox, false)
-            };
-            match next {
-                Next::Job(item) => {
-                    if let Some(task) = prepare(&mut engine, *item) {
-                        scheduler.admit(engine.backend_mut(), task);
-                        admitted += 1;
+                };
+                match next {
+                    Next::Job(item) => {
+                        if let Some(task) = prepare(&mut engine, *item) {
+                            pending.push(task, Instant::now());
+                        }
+                    }
+                    Next::Empty => break,
+                    Next::Closed => {
+                        inbox_closed = true;
+                        break;
                     }
                 }
-                Next::Empty => break,
-                Next::Closed if scheduler.is_idle() => return,
-                Next::Closed => break,
             }
         }
+
+        // Admit into free slots in LPM + aging order.
+        let admit_now = Instant::now();
+        while scheduler.has_free_slot() {
+            let Some(task) = pending.pop_best(engine.backend_mut(), admit_now) else {
+                break;
+            };
+            scheduler.admit(engine.backend_mut(), task);
+        }
+
+        if scheduler.is_idle() {
+            if inbox_closed && pending.is_empty() {
+                return;
+            }
+            continue;
+        }
+
         if scheduler.round(engine.backend_mut()) == Round::DeviceLost {
             scheduler.fail_all(DEVICE_LOST);
+            pending.fail_all(DEVICE_LOST);
             for item in inbox {
                 match item {
                     WorkerItem::Generate(job) => {
+                        drop(job.permit);
+                        let _ = job.events.send(Event::Done(Err(DEVICE_LOST.into())));
+                    }
+                    WorkerItem::Prepared(job) => {
                         drop(job.permit);
                         let _ = job.events.send(Event::Done(Err(DEVICE_LOST.into())));
                     }
@@ -550,5 +721,164 @@ mod tests {
         assert!(matches!(next_job(&inbox, false), Next::Empty));
         drop(sender);
         assert!(matches!(next_job(&inbox, true), Next::Closed));
+    }
+
+    struct MockPrefixBackend {
+        prefixes: Vec<(Vec<i32>, usize)>,
+        info: palito::backend::ModelInfo,
+    }
+
+    impl MockPrefixBackend {
+        fn new(prefixes: Vec<(Vec<i32>, usize)>) -> Self {
+            Self {
+                prefixes,
+                info: palito::backend::ModelInfo {
+                    backend: "mock".into(),
+                    revision: "0".into(),
+                    architecture: "mock".into(),
+                    tensor_types: Vec::new(),
+                    weight_bytes: 0,
+                    parameters: 0,
+                    context_tokens: 1024,
+                    batch_tokens: 256,
+                    vocab_tokens: 128,
+                    capabilities: palito::backend::Capabilities {
+                        token_step: true,
+                        chunked_prefill: true,
+                    },
+                },
+            }
+        }
+    }
+
+    impl palito::backend::Backend for MockPrefixBackend {
+        fn info(&self) -> &palito::backend::ModelInfo {
+            &self.info
+        }
+        fn tokenize(&self, _: &str) -> Result<Vec<i32>> {
+            Ok(Vec::new())
+        }
+        fn detokenize(&self, _: &[i32]) -> Result<String> {
+            Ok(String::new())
+        }
+        fn is_eog(&self, id: i32) -> bool {
+            id == 0
+        }
+        fn reset(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn evaluate(&mut self, _: &[i32], _: u32) -> Result<()> {
+            Ok(())
+        }
+        fn logits(&self) -> Result<&[f32]> {
+            Ok(&[])
+        }
+        fn sample_greedy(&mut self) -> Result<i32> {
+            Ok(0)
+        }
+    }
+
+    impl SlotBackend for MockPrefixBackend {
+        fn slot_count(&self) -> usize {
+            2
+        }
+        fn select_slot(&mut self, _: usize) -> Result<()> {
+            Ok(())
+        }
+        fn restorable(&self, _: usize, _: &[i32]) -> usize {
+            0
+        }
+        fn abandon_slot(&mut self, _: usize) -> Result<()> {
+            Ok(())
+        }
+        fn device_alive(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn peek_prefix_len(&self, prompt: &[i32]) -> usize {
+            self.prefixes
+                .iter()
+                .filter_map(|(prefix, score)| prompt.starts_with(prefix).then_some(*score))
+                .max()
+                .unwrap_or(0)
+        }
+    }
+
+    struct DummyLpmTask {
+        id: &'static str,
+        prompt: Vec<i32>,
+        gone: bool,
+    }
+
+    impl SlotTask for DummyLpmTask {
+        fn prompt(&self) -> &[i32] {
+            &self.prompt
+        }
+        fn abandoned(&self) -> bool {
+            self.gone
+        }
+        fn advance(&mut self, _: &mut dyn SlotBackend, _: bool) -> Result<Advance> {
+            Ok(Advance::Finished)
+        }
+        fn complete(self) {}
+        fn fail(self, _: String) {}
+    }
+
+    #[test]
+    fn lpm_queue_orders_by_longest_prefix_with_fifo_tiebreak() {
+        let backend = MockPrefixBackend::new(vec![
+            (vec![10, 11], 32),
+            (vec![20, 21], 128),
+            (vec![30, 31], 64),
+        ]);
+        let mut queue = LpmQueue::new();
+        let t0 = Instant::now();
+        queue.push(DummyLpmTask { id: "miss_a", prompt: vec![99, 1], gone: false }, t0);
+        queue.push(DummyLpmTask { id: "p32", prompt: vec![10, 11, 12], gone: false }, t0);
+        queue.push(DummyLpmTask { id: "p128_first", prompt: vec![20, 21, 1], gone: false }, t0);
+        queue.push(DummyLpmTask { id: "p64", prompt: vec![30, 31, 1], gone: false }, t0);
+        queue.push(DummyLpmTask { id: "p128_second", prompt: vec![20, 21, 2], gone: false }, t0);
+        queue.push(DummyLpmTask { id: "gone", prompt: vec![20, 21, 3], gone: true }, t0);
+        queue.push(DummyLpmTask { id: "miss_b", prompt: vec![99, 2], gone: false }, t0);
+
+        let now = t0 + Duration::from_millis(10);
+        let mut order = Vec::new();
+        while let Some(task) = queue.pop_best(&backend, now) {
+            order.push(task.id);
+        }
+        assert_eq!(
+            order,
+            ["p128_first", "p128_second", "p64", "p32", "miss_a", "miss_b"]
+        );
+    }
+
+    #[test]
+    fn lpm_queue_promotes_starved_requests_after_max_lpm_wait_ms() {
+        let backend = MockPrefixBackend::new(vec![(vec![20, 21], 512)]);
+        let mut queue = LpmQueue::new();
+        let t0 = Instant::now();
+        // Low-prefix task arrives at t0.
+        queue.push(DummyLpmTask { id: "old_miss", prompt: vec![1, 2, 3], gone: false }, t0);
+        // Second low-prefix task arrives 10ms later.
+        queue.push(
+            DummyLpmTask { id: "second_old_miss", prompt: vec![4, 5, 6], gone: false },
+            t0 + Duration::from_millis(10),
+        );
+        // Fresh high-prefix task arrives at t0 + 240ms.
+        queue.push(
+            DummyLpmTask { id: "fresh_hit", prompt: vec![20, 21, 22], gone: false },
+            t0 + Duration::from_millis(240),
+        );
+
+        // At t0 + 200ms (< 250ms), fresh_hit has not arrived yet or if checked at 245ms it wins.
+        let before_cap = t0 + Duration::from_millis(MAX_LPM_WAIT_MS - 1);
+        // Peek behavior at 249ms: fresh_hit would win. Let's test exact promotion at 250ms!
+        let at_cap = t0 + Duration::from_millis(MAX_LPM_WAIT_MS);
+        // old_miss has waited 250ms (>= MAX_LPM_WAIT_MS) -> promoted ahead of fresh_hit (512)!
+        assert_eq!(queue.pop_best(&backend, at_cap).unwrap().id, "old_miss");
+        // second_old_miss has waited only 240ms (< 250ms) -> fresh_hit (512) wins next!
+        assert_eq!(queue.pop_best(&backend, at_cap).unwrap().id, "fresh_hit");
+        // Finally second_old_miss is popped.
+        assert_eq!(queue.pop_best(&backend, before_cap).unwrap().id, "second_old_miss");
+        assert!(queue.pop_best(&backend, at_cap).is_none());
     }
 }

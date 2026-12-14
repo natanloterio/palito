@@ -1,8 +1,8 @@
 //! Gives each active slot one turn at a time on the device.
 
 use super::{
-    Advance, BatchOutput, BatchRow, PromptChunk, PromptRow, RowSample, SampledBatchRow,
-    SampledPromptChunk, SlotBackend, SlotCandidate, pick_slot,
+    Advance, BatchOutput, BatchRow, OverlapStep, PromptChunk, PromptRow, RowSample,
+    SampledBatchRow, SampledPromptChunk, SlotBackend, SlotCandidate, pick_slot,
 };
 use crate::{Error, Result};
 
@@ -51,6 +51,28 @@ pub trait SlotTask {
                 Err(Error::Backend("task cannot take sampled batched logits".into()))
             }
         }
+    }
+    /// Whether this task is generating without a `LogitConstraint` or `HostLogits`
+    /// dependency, so GPU step `t+1` can be launched before CPU inspects step `t`'s token.
+    fn can_overlap_decode(&self) -> bool {
+        self.batch_token().is_some()
+    }
+    /// Current `(last_token, position)` when `can_overlap_decode()` is true.
+    fn overlap_token(&self) -> Option<(i32, u32)> {
+        self.batch_token()
+    }
+    /// Prepares an unconstrained greedy or device-sampled row at `position` for
+    /// `SlotBackend::launch_decode_batch_overlap`.
+    fn prepare_overlap_row(&mut self, slot: usize, position: u32) -> Result<SampledBatchRow<'_>> {
+        let Some((token, _)) = self.batch_token() else {
+            return Err(Error::Backend("task cannot overlap batched decode".into()));
+        };
+        Ok(SampledBatchRow {
+            slot,
+            token,
+            position,
+            sample: RowSample::Greedy,
+        })
     }
     /// Whether the task's prompt chunk may join a batched prompt step.
     fn wants_prompt_batch(&self) -> bool {
@@ -158,18 +180,41 @@ pub enum Round {
     DeviceLost,
 }
 
+enum OverlapRoundResult {
+    Continued,
+    Drained(Vec<bool>),
+    DeviceLost,
+}
+
+struct PendingOverlap {
+    rows: Vec<(usize, u32)>,
+    step: OverlapStep,
+}
+
 pub struct Scheduler<T: SlotTask> {
     tasks: Vec<Option<T>>,
     last_used: Vec<u64>,
     clock: u64,
+    overlap: Option<PendingOverlap>,
+    overlap_allowed: bool,
+}
+
+fn overlap_env_enabled() -> bool {
+    !std::env::var("PALITO_NO_OVERLAP_SCHED").is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
 impl<T: SlotTask> Scheduler<T> {
     pub fn new(slots: usize) -> Self {
+        Self::with_overlap(slots, overlap_env_enabled())
+    }
+
+    pub fn with_overlap(slots: usize, overlap_allowed: bool) -> Self {
         Self {
             tasks: (0..slots).map(|_| None).collect(),
             last_used: vec![0; slots],
             clock: 0,
+            overlap: None,
+            overlap_allowed,
         }
     }
 
@@ -203,34 +248,268 @@ impl<T: SlotTask> Scheduler<T> {
     /// One turn for each active slot, in slot order. Slots that are generating
     /// greedily share their turn: one batched decode step when the backend can.
     pub fn round(&mut self, backend: &mut dyn SlotBackend) -> Round {
-        if self.is_idle() {
+        if self.is_idle() && self.overlap.is_none() {
             return Round::Idle;
         }
-        let Some(embedded) = self.embed_batch_turn(backend) else {
+        let overlap_done = if let Some(pending) = self.overlap.take() {
+            match self.step_pending_overlap(backend, pending) {
+                OverlapRoundResult::Continued => return Round::Ran,
+                OverlapRoundResult::Drained(done) => done,
+                OverlapRoundResult::DeviceLost => return Round::DeviceLost,
+            }
+        } else {
+            vec![false; self.tasks.len()]
+        };
+        if self.is_idle() {
+            return Round::Ran;
+        }
+        let Some(embedded) = self.embed_batch_turn(backend, &overlap_done) else {
             return Round::DeviceLost;
         };
-        let Some(batched) = self.batch_turn(backend) else {
+        let Some(batched) = self.batch_turn(backend, &overlap_done) else {
             return Round::DeviceLost;
         };
-        let Some(prompted) = self.prompt_batch_turn(backend) else {
+        let Some(prompted) = self.prompt_batch_turn(backend, &overlap_done) else {
             return Round::DeviceLost;
         };
         for slot in 0..self.tasks.len() {
-            if !embedded[slot] && !batched[slot] && !prompted[slot] && !self.turn(backend, slot) {
+            if !overlap_done[slot]
+                && !embedded[slot]
+                && !batched[slot]
+                && !prompted[slot]
+                && !self.turn(backend, slot)
+            {
                 return Round::DeviceLost;
             }
         }
         Round::Ran
     }
 
+    fn all_active_in_slots(&self, slots: &[usize]) -> bool {
+        let active = self.tasks.iter().filter(|t| t.is_some()).count();
+        active == slots.len() && slots.iter().all(|&s| self.tasks[s].is_some())
+    }
+
+    fn deliver_overlap_token(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        slot: usize,
+        token: i32,
+    ) -> Result<bool> {
+        let mut task = self.tasks[slot].take().expect("overlap slot has a task");
+        let accepted = if task.batch_token().is_some() {
+            task.accept_batched(token)
+        } else {
+            task.accept_sampled_batch(BatchOutput::Token(token))
+        };
+        match accepted {
+            Ok(Advance::Working) => {
+                self.tasks[slot] = Some(task);
+                Ok(true)
+            }
+            Ok(Advance::Finished) => {
+                self.touch(slot);
+                task.complete();
+                Ok(true)
+            }
+            Err(error) => {
+                self.tasks[slot] = Some(task);
+                if !self.drop_task(backend, slot, &error.to_string()) {
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// Collects an in-flight speculative step and discards/rolls back every row.
+    /// Used when all rows finished on the preceding step or an error occurred.
+    fn discard_pending_overlap(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        pending: PendingOverlap,
+    ) -> bool {
+        let _ = backend.collect_decode_batch_overlap(pending.step);
+        for (slot, _) in pending.rows {
+            if backend.rollback_slot_position(slot, 1).is_err() {
+                return false;
+            }
+        }
+        backend.device_alive().is_ok()
+    }
+
+    fn step_pending_overlap(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        pending: PendingOverlap,
+    ) -> OverlapRoundResult {
+        let context = backend.info().context_tokens as usize;
+        let pending_slots: Vec<usize> = pending.rows.iter().map(|&(s, _)| s).collect();
+        let can_continue = self.overlap_allowed
+            && backend.supports_overlap_decode()
+            && self.all_active_in_slots(&pending_slots)
+            && pending.rows.iter().all(|&(slot, pos)| {
+                (pos as usize) + 2 <= context
+                    && self.tasks[slot]
+                        .as_ref()
+                        .is_some_and(|t| !t.abandoned() && t.can_overlap_decode())
+            });
+
+        if can_continue {
+            // Launch GPU step t+2 BEFORE waiting on step t+1's DtoH copy.
+            let mut next_meta = Vec::with_capacity(pending.rows.len());
+            let mut prep_err: Option<(usize, String)> = None;
+            let mut batch_tasks: Vec<(usize, u32, T)> = pending
+                .rows
+                .iter()
+                .map(|&(slot, pos)| {
+                    (
+                        slot,
+                        pos + 1,
+                        self.tasks[slot].take().expect("pending slot has a task"),
+                    )
+                })
+                .collect();
+            let launch_res = {
+                let mut rows = Vec::with_capacity(batch_tasks.len());
+                for (slot, next_pos, task) in &mut batch_tasks {
+                    match task.prepare_overlap_row(*slot, *next_pos) {
+                        Ok(row) => {
+                            next_meta.push((*slot, *next_pos));
+                            rows.push(row);
+                        }
+                        Err(err) => {
+                            prep_err = Some((*slot, err.to_string()));
+                            break;
+                        }
+                    }
+                }
+                if prep_err.is_some() {
+                    Err(Error::Backend("overlap prep failed".into()))
+                } else {
+                    backend.launch_decode_batch_overlap(&rows, Some(pending.step.ring))
+                }
+            };
+            for (slot, _, task) in batch_tasks {
+                self.tasks[slot] = Some(task);
+            }
+
+            if let Ok(next_step) = launch_res {
+                let next_pending = PendingOverlap { rows: next_meta, step: next_step };
+                let tokens = match backend.collect_decode_batch_overlap(pending.step) {
+                    Ok(tokens) if tokens.len() == pending.rows.len() => tokens,
+                    result => {
+                        let error = match result {
+                            Err(err) => err.to_string(),
+                            Ok(_) => "overlapped decode returned the wrong number of tokens".into(),
+                        };
+                        let _ = self.discard_pending_overlap(backend, next_pending);
+                        for &(slot, _) in &pending.rows {
+                            if !self.drop_task(backend, slot, &error) {
+                                return OverlapRoundResult::DeviceLost;
+                            }
+                        }
+                        return if backend.device_alive().is_ok() {
+                            OverlapRoundResult::Continued
+                        } else {
+                            OverlapRoundResult::DeviceLost
+                        };
+                    }
+                };
+                for ((slot, _), token) in pending.rows.into_iter().zip(tokens) {
+                    match self.deliver_overlap_token(backend, slot, token) {
+                        Ok(true) => {}
+                        _ => {
+                            let _ = self.discard_pending_overlap(backend, next_pending);
+                            return OverlapRoundResult::DeviceLost;
+                        }
+                    }
+                }
+                if self.is_idle() {
+                    if !self.discard_pending_overlap(backend, next_pending) {
+                        return OverlapRoundResult::DeviceLost;
+                    }
+                } else {
+                    self.overlap = Some(next_pending);
+                }
+                return OverlapRoundResult::Continued;
+            }
+            // Fall through to drain `pending` if launching step t+2 failed.
+            if let Some((slot, msg)) = prep_err {
+                let _ = self.discard_pending_overlap(backend, pending);
+                if !self.drop_task(backend, slot, &msg) || backend.device_alive().is_err() {
+                    return OverlapRoundResult::DeviceLost;
+                }
+                return OverlapRoundResult::Drained(vec![false; self.tasks.len()]);
+            }
+        }
+
+        // Drain path: collect step t+1, deliver to still-active rows, discard & rollback finished/abandoned rows.
+        let mut done = vec![false; self.tasks.len()];
+        let tokens = match backend.collect_decode_batch_overlap(pending.step) {
+            Ok(tokens) if tokens.len() == pending.rows.len() => tokens,
+            result => {
+                let error = match result {
+                    Err(err) => err.to_string(),
+                    Ok(_) => "overlapped decode returned the wrong number of tokens".into(),
+                };
+                for &(slot, _) in &pending.rows {
+                    done[slot] = true;
+                    if self.tasks[slot].is_some() {
+                        if !self.drop_task(backend, slot, &error) {
+                            return OverlapRoundResult::DeviceLost;
+                        }
+                    } else if backend.abandon_slot(slot).is_err() {
+                        return OverlapRoundResult::DeviceLost;
+                    }
+                }
+                return if backend.device_alive().is_ok() {
+                    OverlapRoundResult::Drained(done)
+                } else {
+                    OverlapRoundResult::DeviceLost
+                };
+            }
+        };
+
+        for ((slot, _), token) in pending.rows.into_iter().zip(tokens) {
+            let keep = self.tasks[slot]
+                .as_ref()
+                .is_some_and(|t| !t.abandoned() && t.can_overlap_decode());
+            if !keep {
+                // Speculative token discarded: roll back the 1 extra KV step so slot position stays exact.
+                if let Some(task) = self.tasks[slot].as_ref()
+                    && task.abandoned()
+                {
+                    self.tasks[slot] = None;
+                    self.touch(slot);
+                }
+                if backend.rollback_slot_position(slot, 1).is_err() {
+                    return OverlapRoundResult::DeviceLost;
+                }
+                continue;
+            }
+            done[slot] = true;
+            match self.deliver_overlap_token(backend, slot, token) {
+                Ok(true) => {}
+                _ => return OverlapRoundResult::DeviceLost,
+            }
+        }
+        OverlapRoundResult::Drained(done)
+    }
+
     /// Evaluates active embedding requests together in a single `embed_batch` pass.
-    fn embed_batch_turn(&mut self, backend: &mut dyn SlotBackend) -> Option<Vec<bool>> {
+    fn embed_batch_turn(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        already_done: &[bool],
+    ) -> Option<Vec<bool>> {
         let mut done = vec![false; self.tasks.len()];
         let ready: Vec<usize> = (0..self.tasks.len())
             .filter(|&slot| {
-                self.tasks[slot]
-                    .as_ref()
-                    .is_some_and(|t| !t.abandoned() && t.embed_inputs().is_some())
+                !already_done[slot]
+                    && self.tasks[slot]
+                        .as_ref()
+                        .is_some_and(|t| !t.abandoned() && t.embed_inputs().is_some())
             })
             .collect();
         if ready.is_empty() {
@@ -301,7 +580,11 @@ impl<T: SlotTask> Scheduler<T> {
 
     /// Runs the batchable tasks in steps of at most the backend's capacity (at least
     /// two each). Returns which slots had their turn, or None when the device is lost.
-    fn batch_turn(&mut self, backend: &mut dyn SlotBackend) -> Option<Vec<bool>> {
+    fn batch_turn(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        already_done: &[bool],
+    ) -> Option<Vec<bool>> {
         let mut done = vec![false; self.tasks.len()];
         let capacity = backend.batch_capacity();
         if capacity < 2 {
@@ -310,6 +593,9 @@ impl<T: SlotTask> Scheduler<T> {
         let supports_sampled = backend.supports_sampled_batch();
         let ready: Vec<usize> = (0..self.tasks.len())
             .filter(|&slot| {
+                if already_done[slot] {
+                    return false;
+                }
                 let Some(task) = self.tasks[slot].as_ref() else {
                     return false;
                 };
@@ -324,7 +610,29 @@ impl<T: SlotTask> Scheduler<T> {
             })
             .collect();
         let vocab_tokens = backend.info().vocab_tokens as usize;
+        let context = backend.info().context_tokens as usize;
+        let can_overlap_backend = self.overlap_allowed && backend.supports_overlap_decode();
         for chunk in ready.chunks(capacity).filter(|chunk| chunk.len() >= 2) {
+            let can_start_overlap = can_overlap_backend
+                && self.overlap.is_none()
+                && self.all_active_in_slots(chunk)
+                && chunk.iter().all(|&slot| {
+                    self.tasks[slot].as_ref().is_some_and(|task| {
+                        task.can_overlap_decode()
+                            && task
+                                .overlap_token()
+                                .is_some_and(|(_, pos)| (pos as usize) + 2 <= context)
+                    })
+                });
+            if can_start_overlap {
+                for &slot in chunk {
+                    done[slot] = true;
+                }
+                if !self.start_overlap_batch(backend, chunk) {
+                    return None;
+                }
+                continue;
+            }
             let all_greedy = chunk.iter().all(|&slot| {
                 self.tasks[slot]
                     .as_ref()
@@ -468,12 +776,136 @@ impl<T: SlotTask> Scheduler<T> {
         Some(done)
     }
 
+    fn start_overlap_batch(&mut self, backend: &mut dyn SlotBackend, chunk: &[usize]) -> bool {
+        let mut batch_tasks: Vec<(usize, u32, T)> = chunk
+            .iter()
+            .map(|&slot| {
+                let task = self.tasks[slot].take().expect("ready overlap slot has a task");
+                let (_, pos) = task.overlap_token().expect("overlap task has token/pos");
+                (slot, pos, task)
+            })
+            .collect();
+
+        // Launch step t from host tokens.
+        let mut prep_err: Option<(usize, String)> = None;
+        let step0_res = {
+            let mut rows0 = Vec::with_capacity(batch_tasks.len());
+            for (slot, pos, task) in &mut batch_tasks {
+                match task.prepare_overlap_row(*slot, *pos) {
+                    Ok(row) => rows0.push(row),
+                    Err(err) => {
+                        prep_err = Some((*slot, err.to_string()));
+                        break;
+                    }
+                }
+            }
+            if prep_err.is_some() {
+                Err(Error::Backend("overlap step 0 prep failed".into()))
+            } else {
+                backend.launch_decode_batch_overlap(&rows0, None)
+            }
+        };
+
+        let step0 = match step0_res {
+            Ok(step) => step,
+            Err(err) => {
+                for (slot, _, task) in batch_tasks {
+                    self.tasks[slot] = Some(task);
+                }
+                if let Some((slot, msg)) = prep_err {
+                    return self.drop_task(backend, slot, &msg) && backend.device_alive().is_ok();
+                }
+                let msg = err.to_string();
+                for &slot in chunk {
+                    if !self.drop_task(backend, slot, &msg) {
+                        return false;
+                    }
+                }
+                return backend.device_alive().is_ok();
+            }
+        };
+
+        // Launch speculative step t+1 directly from step t's device tokens!
+        let mut meta1 = Vec::with_capacity(batch_tasks.len());
+        let step1_res = {
+            let mut rows1 = Vec::with_capacity(batch_tasks.len());
+            for (slot, pos, task) in &mut batch_tasks {
+                match task.prepare_overlap_row(*slot, *pos + 1) {
+                    Ok(row) => {
+                        meta1.push((*slot, *pos + 1));
+                        rows1.push(row);
+                    }
+                    Err(err) => {
+                        prep_err = Some((*slot, err.to_string()));
+                        break;
+                    }
+                }
+            }
+            if prep_err.is_some() {
+                Err(Error::Backend("overlap step 1 prep failed".into()))
+            } else {
+                backend.launch_decode_batch_overlap(&rows1, Some(step0.ring))
+            }
+        };
+
+        let rows0_slots: Vec<usize> = batch_tasks.iter().map(|(s, _, _)| *s).collect();
+        for (slot, _, task) in batch_tasks {
+            self.tasks[slot] = Some(task);
+        }
+
+        let step1 = step1_res.ok().map(|step| PendingOverlap { rows: meta1, step });
+
+        // Wait ONLY for step t's DtoH copy while GPU executes step t+1.
+        let tokens0 = match backend.collect_decode_batch_overlap(step0) {
+            Ok(tokens) if tokens.len() == rows0_slots.len() => tokens,
+            result => {
+                let error = match result {
+                    Err(err) => err.to_string(),
+                    Ok(_) => "overlapped decode returned the wrong number of tokens".into(),
+                };
+                if let Some(p) = step1 {
+                    let _ = self.discard_pending_overlap(backend, p);
+                }
+                for &slot in &rows0_slots {
+                    if !self.drop_task(backend, slot, &error) {
+                        return false;
+                    }
+                }
+                return backend.device_alive().is_ok();
+            }
+        };
+
+        for (slot, token) in rows0_slots.into_iter().zip(tokens0) {
+            match self.deliver_overlap_token(backend, slot, token) {
+                Ok(true) => {}
+                _ => {
+                    if let Some(p) = step1 {
+                        let _ = self.discard_pending_overlap(backend, p);
+                    }
+                    return false;
+                }
+            }
+        }
+
+        if let Some(p) = step1 {
+            if self.is_idle() {
+                return self.discard_pending_overlap(backend, p);
+            }
+            self.overlap = Some(p);
+        }
+        true
+    }
+
     /// Evaluates prompt chunks of waiting tasks in batched passes of up to
     /// `prompt_batch_capacity` tokens (intermediate chunks included when supported).
     /// All-greedy unconstrained groups take the existing `prefill_chunks` / `prefill_batch`
     /// fast path; mixed or non-greedy/constrained groups use `prefill_chunks_sampled`.
     /// Returns which slots had their turn, or None when the device is lost.
-    fn prompt_batch_turn(&mut self, backend: &mut dyn SlotBackend) -> Option<Vec<bool>> {
+    fn prompt_batch_turn(
+        &mut self,
+        backend: &mut dyn SlotBackend,
+        already_done: &[bool],
+    ) -> Option<Vec<bool>> {
         let mut done = vec![false; self.tasks.len()];
         let capacity = backend.prompt_batch_capacity();
         let allow_intermediate = backend.supports_prompt_chunks();
@@ -487,7 +919,9 @@ impl<T: SlotTask> Scheduler<T> {
                 }
         };
         let waiting: Vec<usize> = (0..self.tasks.len())
-            .filter(|&slot| self.tasks[slot].as_ref().is_some_and(eligible))
+            .filter(|&slot| {
+                !already_done[slot] && self.tasks[slot].as_ref().is_some_and(eligible)
+            })
             .collect();
         if capacity == 0 || waiting.is_empty() || (!allow_intermediate && waiting.len() < 2) {
             return Some(done);
@@ -734,6 +1168,7 @@ impl<T: SlotTask> Scheduler<T> {
 
     /// Ends every active task with `error`.
     pub fn fail_all(&mut self, error: &str) {
+        self.overlap = None;
         for task in self.tasks.iter_mut().filter_map(Option::take) {
             task.fail(error.to_owned());
         }

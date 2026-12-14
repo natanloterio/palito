@@ -80,6 +80,26 @@ pub const fn clamp_prefix_tokens(prompt_len: usize) -> usize {
     (prompt_len.saturating_sub(1) / PAGE_TOKENS) * PAGE_TOKENS
 }
 
+/// Adaptive active split count for `paged_attention_decode_slots_fp16` (mirrors
+/// `pkv_fp16_active_splits` in `paged_kv.cu`). Enforces at least 8 pages (128 tokens)
+/// per active split while keeping the CUDA Graph launch grid (`max_splits`) constant.
+#[inline]
+pub const fn fp16_decode_active_splits(seq_len: usize, max_splits: usize) -> usize {
+    if seq_len == 0 || max_splits == 0 {
+        return 0;
+    }
+    if max_splits == 1 {
+        return 1;
+    }
+    let num_blocks = seq_len.div_ceil(PAGE_TOKENS);
+    let wanted = num_blocks.div_ceil(8);
+    if wanted < max_splits {
+        wanted
+    } else {
+        max_splits
+    }
+}
+
 /// Validates `--kv-pool-fraction` (must be finite and in `0.1..=0.9`).
 pub fn validate_kv_pool_fraction(fraction: f32) -> Result<f32> {
     if !fraction.is_finite() || !(0.1..=0.9).contains(&fraction) {
@@ -854,6 +874,11 @@ impl PagedKvArena {
     #[inline]
     pub fn config(&self) -> &PagedKvConfig {
         &self.config
+    }
+
+    #[inline]
+    pub fn layer_pool(&self, layer: usize) -> &CudaSlice<u8> {
+        &self.layer_pools[layer]
     }
 
     /// Allocates device indirection buffers (and optional 64-token FP16 hot-tail rings)
@@ -1649,12 +1674,11 @@ impl PagedKvArena {
         Ok(())
     }
 
-    /// Multi-slot split-KV paged decode attention + online LSE reduction (`KvPageFormat::Fp16`).
-    /// Reads per-row `seq_len = positions_d[row] + 1` and `block_tables_d` from fixed-shape device
-    /// buffers with constant `num_splits`, so 1 CUDA Graph per `(rows, logits_only)` covers all
-    /// sequence lengths.
+    /// Multi-slot split-KV paged decode attention partials only (`KvPageFormat::Fp16`),
+    /// leaving online LSE reduction to either `paged_k4v4_flash_reduce` or fused
+    /// `slot_paged_combine_o_prep` (PLT1 prepacked fast path).
     #[allow(clippy::too_many_arguments)]
-    pub fn attention_decode_slots_fp16(
+    pub fn attention_decode_slots_fp16_partials(
         &self,
         layer: usize,
         q_d: &CudaSlice<f32>,
@@ -1663,7 +1687,6 @@ impl PagedKvArena {
         part_o_d: &mut CudaSlice<f32>,
         part_m_d: &mut CudaSlice<f32>,
         part_l_d: &mut CudaSlice<f32>,
-        out_d: &mut CudaSlice<f32>,
         n_rows: usize,
         num_splits: usize,
     ) -> Result<()> {
@@ -1709,6 +1732,41 @@ impl PagedKvArena {
             })
         }
         .map_err(failure)?;
+        Ok(())
+    }
+
+    /// Multi-slot split-KV paged decode attention + online LSE reduction (`KvPageFormat::Fp16`).
+    /// Reads per-row `seq_len = positions_d[row] + 1` and `block_tables_d` from fixed-shape device
+    /// buffers with constant `num_splits`, so 1 CUDA Graph per `(rows, logits_only)` covers all
+    /// sequence lengths.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_decode_slots_fp16(
+        &self,
+        layer: usize,
+        q_d: &CudaSlice<f32>,
+        block_tables_d: &CudaSlice<i32>,
+        positions_d: &CudaSlice<i32>,
+        part_o_d: &mut CudaSlice<f32>,
+        part_m_d: &mut CudaSlice<f32>,
+        part_l_d: &mut CudaSlice<f32>,
+        out_d: &mut CudaSlice<f32>,
+        n_rows: usize,
+        num_splits: usize,
+    ) -> Result<()> {
+        self.attention_decode_slots_fp16_partials(
+            layer,
+            q_d,
+            block_tables_d,
+            positions_d,
+            part_o_d,
+            part_m_d,
+            part_l_d,
+            n_rows,
+            num_splits,
+        )?;
+        let n_qh = self.config.n_q_heads as i32;
+        let hdim = self.config.head_dim as i32;
+        let splits_i32 = num_splits as i32;
 
         let mut rb = self.stream.launch_builder(&self.fn_flash_reduce);
         rb.arg(&*part_o_d)
@@ -3224,6 +3282,138 @@ mod tests {
             worst_decode < 1.0e-3,
             "paged_attention_decode_slots_fp16 max_abs_err={worst_decode} >= 1e-3"
         );
+    }
+
+    #[test]
+    fn fp16_decode_active_splits_scales_with_seq_len() {
+        assert_eq!(fp16_decode_active_splits(0, 16), 0);
+        assert_eq!(fp16_decode_active_splits(1, 16), 1);
+        assert_eq!(fp16_decode_active_splits(16, 16), 1);
+        assert_eq!(fp16_decode_active_splits(128, 16), 1);
+        assert_eq!(fp16_decode_active_splits(129, 16), 2);
+        assert_eq!(fp16_decode_active_splits(256, 16), 2);
+        assert_eq!(fp16_decode_active_splits(257, 16), 3);
+        assert_eq!(fp16_decode_active_splits(500, 16), 4);
+        assert_eq!(fp16_decode_active_splits(1024, 16), 8);
+        assert_eq!(fp16_decode_active_splits(2048, 16), 16);
+        assert_eq!(fp16_decode_active_splits(4096, 16), 16);
+        // Never exceeds max_splits.
+        assert_eq!(fp16_decode_active_splits(4096, 4), 4);
+        assert_eq!(fp16_decode_active_splits(500, 1), 1);
+    }
+
+    #[test]
+    #[ignore = "requires an sm_80+ GPU; verifies paged_attention_decode_slots_fp16 < 1e-3 max abs error across seq_lens 1..4096 and GQA ratios 1, 4, 8"]
+    fn cuda_paged_kv_fp16_decode_slots_adaptive_splits_and_gqa_parity() {
+        let head_dim = 128usize;
+        let num_splits = 16usize;
+        let seq_lens = [1usize, 15, 16, 17, 128, 129, 255, 256, 500, 1024, 2048, 4096];
+
+        for &(n_q_heads, n_kv_heads) in &[(8usize, 8usize), (32, 8), (32, 4)] {
+            let mut rng = DetRng::new(0xF5A_0000 ^ ((n_q_heads as u64) << 16) ^ (n_kv_heads as u64));
+            let elem_kv = n_kv_heads * head_dim;
+            let elem_q = n_q_heads * head_dim;
+            let max_len = *seq_lens.iter().max().unwrap();
+
+            let cfg = PagedKvConfig {
+                n_layers: 1,
+                n_q_heads,
+                n_kv_heads,
+                head_dim,
+                max_pages: (max_len.div_ceil(PAGE_TOKENS)) + 16,
+                max_seq_len: max_len,
+                format: KvPageFormat::Fp16,
+                hot_tail_enabled: false,
+                default_splits: num_splits,
+            };
+            let mut arena = PagedKvArena::open_on_device(0, cfg.clone(), None)
+                .expect("open fp16 arena for gqa parity");
+            let max_blocks = cfg.max_blocks_per_seq();
+
+            let k_raw: Vec<f32> = (0..max_len * elem_kv)
+                .map(|_| rng.next_normal() * 0.5)
+                .collect();
+            let v_raw: Vec<f32> = (0..max_len * elem_kv)
+                .map(|_| rng.next_normal() * 0.5)
+                .collect();
+            let k_f16_ref: Vec<f32> = k_raw
+                .iter()
+                .map(|&x| half::f16::from_f32(x).to_f32())
+                .collect();
+            let v_f16_ref: Vec<f32> = v_raw
+                .iter()
+                .map(|&x| half::f16::from_f32(x).to_f32())
+                .collect();
+
+            let mut seq = arena.new_sequence().expect("new_sequence");
+            let toks: Vec<i32> = (0..max_len as i32).collect();
+            let k_d = arena.stream().clone_htod(&k_raw).expect("k_d");
+            let v_d = arena.stream().clone_htod(&v_raw).expect("v_d");
+            arena
+                .append_single_layer_f32(&mut seq, &toks, &k_d, &v_d)
+                .expect("append max_len");
+
+            // Test multi-row batches of 4 distinct seq_lens at a time (including 1, 17, 500, 4096).
+            for chunk in seq_lens.chunks(4) {
+                let n_rows = chunk.len();
+                let mut q_batch = Vec::with_capacity(n_rows * elem_q);
+                let mut pos_batch = Vec::with_capacity(n_rows);
+                let mut bt_host = vec![0i32; n_rows * max_blocks];
+                for (r, &len) in chunk.iter().enumerate() {
+                    for _ in 0..elem_q {
+                        q_batch.push(rng.next_normal() * 0.7);
+                    }
+                    pos_batch.push((len - 1) as i32);
+                    let blocks = len.div_ceil(PAGE_TOKENS);
+                    bt_host[r * max_blocks..r * max_blocks + blocks]
+                        .copy_from_slice(&seq.block_table[..blocks]);
+                }
+
+                let q_d = arena.stream().clone_htod(&q_batch).expect("q_d");
+                let pos_d = arena.stream().clone_htod(&pos_batch).expect("pos_d");
+                let bt_d = arena.stream().clone_htod(&bt_host).expect("bt_d");
+                let meta = n_rows * num_splits * n_q_heads;
+                let mut part_o_d = arena.stream().alloc_zeros::<f32>(meta * head_dim).expect("part_o");
+                let mut part_m_d = arena.stream().alloc_zeros::<f32>(meta).expect("part_m");
+                let mut part_l_d = arena.stream().alloc_zeros::<f32>(meta).expect("part_l");
+                let mut out_d = arena.stream().alloc_zeros::<f32>(n_rows * elem_q).expect("out");
+
+                arena
+                    .attention_decode_slots_fp16(
+                        0,
+                        &q_d,
+                        &bt_d,
+                        &pos_d,
+                        &mut part_o_d,
+                        &mut part_m_d,
+                        &mut part_l_d,
+                        &mut out_d,
+                        n_rows,
+                        num_splits,
+                    )
+                    .expect("attention_decode_slots_fp16");
+                let got = arena.stream().clone_dtoh(&out_d).expect("dtoh out");
+
+                for (r, &len) in chunk.iter().enumerate() {
+                    let (ref_row, _) = exact_f32_attention_cpu(
+                        &q_batch[r * elem_q..(r + 1) * elem_q],
+                        &k_f16_ref[..len * elem_kv],
+                        &v_f16_ref[..len * elem_kv],
+                        n_q_heads,
+                        n_kv_heads,
+                        head_dim,
+                        len,
+                    );
+                    let got_row = &got[r * elem_q..(r + 1) * elem_q];
+                    let err = max_abs_diff(got_row, &ref_row);
+                    assert!(
+                        err < 1.0e-3,
+                        "gqa={} seq_len={len} max_abs_err={err} >= 1e-3",
+                        n_q_heads / n_kv_heads
+                    );
+                }
+            }
+        }
     }
 }
 

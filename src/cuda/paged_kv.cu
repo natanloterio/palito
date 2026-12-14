@@ -1837,13 +1837,23 @@ paged_fp16_flash_decode(
     }
 }
 
+// Adaptive active split count for paged FP16 multi-slot decode attention.
+// Enforces >= 8 pages (128 tokens) per active split so short/medium contexts avoid
+// launching 16 tiny splits and reading/writing 16x split-KV partials, while keeping
+// the host launch grid (`num_splits`) constant for sequence-length-independent CUDA Graphs.
+__device__ __forceinline__ int pkv_fp16_active_splits(int num_blocks, int max_splits) {
+    if (num_blocks <= 0 || max_splits <= 1) return (num_blocks > 0) ? 1 : 0;
+    int wanted = (num_blocks + 7) >> 3;
+    return (wanted < max_splits) ? wanted : max_splits;
+}
+
 // Multi-slot split-KV paged decode attention for unrotated KvPageFormat::Fp16.
 // Reads per-row seq_len = positions[row] + 1 and per-row block_tables[row * max_blocks_per_seq + lb]
 // from fixed-shape device buffers (100% CUDA-Graph capturable with constant num_splits!).
-// Paired with paged_k4v4_flash_reduce(part_o, part_m, part_l, out, n_q_heads, head_dim, num_splits).
+// Paired with paged_k4v4_flash_reduce or slot_paged_combine_o_prep.
 //
 // Grid:  (num_splits, n_kv_heads * ceil(gqa_group / 8), n_rows)
-// Block: (256, 1, 1) [8 warps cooperatively stage each 16-token FP16 K/V page into SMEM]
+// Block: (256, 1, 1) [8 warps cooperatively stage 16-token FP16 K/V pages into SMEM]
 extern "C" __global__ void __launch_bounds__(256)
 paged_attention_decode_slots_fp16(
     const float *__restrict__ q_in,          // [n_rows, n_q_heads, head_dim]
@@ -1877,11 +1887,12 @@ paged_attention_decode_slots_fp16(
     const pkv_u64 meta_idx = ((pkv_u64)row * (pkv_u64)num_splits + (pkv_u64)split_id) * (pkv_u64)n_q_heads + (pkv_u64)q_h;
 
     const int num_blocks = (S > 0) ? ((S + PKV_PAGE_SIZE - 1) >> 4) : 0;
-    const int blocks_per_split = (num_splits > 0) ? ((num_blocks + num_splits - 1) / num_splits) : 0;
+    const int active_splits = pkv_fp16_active_splits(num_blocks, num_splits);
+    const int blocks_per_split = (active_splits > 0) ? ((num_blocks + active_splits - 1) / active_splits) : 0;
     const int b_start = split_id * blocks_per_split;
     const int b_end = (b_start + blocks_per_split < num_blocks) ? (b_start + blocks_per_split) : num_blocks;
 
-    if (b_start >= b_end) {
+    if (split_id >= active_splits || b_start >= b_end) {
         if (active_q && lane == 0) {
             part_m[meta_idx] = PKV_NEG_INF;
             part_l[meta_idx] = 0.0f;
@@ -1909,33 +1920,85 @@ paged_attention_decode_slots_fp16(
         float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
         float m_i = PKV_NEG_INF, l_i = 0.0f;
 
-        for (int lb = b_start; lb < b_end; ++lb) {
-            const int pb = bt_row[lb];
-            const pkv_u8 *blk_ptr = pool + ((pkv_u64)pb * (pkv_u64)n_kv_heads + (pkv_u64)kv_h) * stride_bytes;
+        // Stage up to 2 pages (32 tokens) per barrier into the 16 KiB SMEM slabs.
+        for (int lb0 = b_start; lb0 < b_end; lb0 += 2) {
+            const int nb = (lb0 + 1 < b_end) ? 2 : 1;
+            const int pb0 = bt_row[lb0];
+            const pkv_u8 *blk0 = pool + ((pkv_u64)pb0 * (pkv_u64)n_kv_heads + (pkv_u64)kv_h) * stride_bytes;
             // 256 threads * 16B = 4096B = full 16x128 FP16 K slab and V slab!
-            ((uint4 *)smem_k)[tid] = ((const uint4 *)blk_ptr)[tid];
-            ((uint4 *)smem_v)[tid] = ((const uint4 *)(blk_ptr + 4096ULL))[tid];
+            ((uint4 *)smem_k)[tid] = ((const uint4 *)blk0)[tid];
+            ((uint4 *)smem_v)[tid] = ((const uint4 *)(blk0 + 4096ULL))[tid];
+            if (nb == 2) {
+                const int pb1 = bt_row[lb0 + 1];
+                const pkv_u8 *blk1 = pool + ((pkv_u64)pb1 * (pkv_u64)n_kv_heads + (pkv_u64)kv_h) * stride_bytes;
+                ((uint4 *)smem_k)[tid + 256] = ((const uint4 *)blk1)[tid];
+                ((uint4 *)smem_v)[tid + 256] = ((const uint4 *)(blk1 + 4096ULL))[tid];
+            }
             __syncthreads();
 
             if (active_q) {
-                const int tile_len = (S - (lb << 4) < PKV_PAGE_SIZE) ? (S - (lb << 4)) : PKV_PAGE_SIZE;
-                for (int j = 0; j < tile_len; ++j) {
-                    const uint2 kb = ((const uint2 *)(smem_k + j * 128))[lane];
-                    const float2 k01 = pkv_f16x2_to_f32x2(kb.x);
-                    const float2 k23 = pkv_f16x2_to_f32x2(kb.y);
-                    const float score = pkv_warp_sum(q0 * k01.x + q1 * k01.y + q2 * k23.x + q3 * k23.y);
-                    const float m_new = fmaxf(m_i, score);
-                    const float alpha = (m_i > -1.0e29f) ? expf(m_i - m_new) : 0.0f;
-                    const float p = expf(score - m_new);
-                    const uint2 vb = ((const uint2 *)(smem_v + j * 128))[lane];
-                    const float2 v01 = pkv_f16x2_to_f32x2(vb.x);
-                    const float2 v23 = pkv_f16x2_to_f32x2(vb.y);
-                    o0 = o0 * alpha + p * v01.x;
-                    o1 = o1 * alpha + p * v01.y;
-                    o2 = o2 * alpha + p * v23.x;
-                    o3 = o3 * alpha + p * v23.y;
-                    l_i = l_i * alpha + p;
-                    m_i = m_new;
+                for (int p_idx = 0; p_idx < nb; ++p_idx) {
+                    const int lb = lb0 + p_idx;
+                    const pkv_u16 *page_k = smem_k + p_idx * (PKV_PAGE_SIZE * 128);
+                    const pkv_u16 *page_v = smem_v + p_idx * (PKV_PAGE_SIZE * 128);
+                    const int tile_len = (S - (lb << 4) < PKV_PAGE_SIZE) ? (S - (lb << 4)) : PKV_PAGE_SIZE;
+                    int j = 0;
+                    for (; j + 4 <= tile_len; j += 4) {
+                        const uint2 k0 = ((const uint2 *)(page_k + (j + 0) * 128))[lane];
+                        const uint2 k1 = ((const uint2 *)(page_k + (j + 1) * 128))[lane];
+                        const uint2 k2 = ((const uint2 *)(page_k + (j + 2) * 128))[lane];
+                        const uint2 k3 = ((const uint2 *)(page_k + (j + 3) * 128))[lane];
+                        const float2 k0_01 = pkv_f16x2_to_f32x2(k0.x), k0_23 = pkv_f16x2_to_f32x2(k0.y);
+                        const float2 k1_01 = pkv_f16x2_to_f32x2(k1.x), k1_23 = pkv_f16x2_to_f32x2(k1.y);
+                        const float2 k2_01 = pkv_f16x2_to_f32x2(k2.x), k2_23 = pkv_f16x2_to_f32x2(k2.y);
+                        const float2 k3_01 = pkv_f16x2_to_f32x2(k3.x), k3_23 = pkv_f16x2_to_f32x2(k3.y);
+                        const float s0 = pkv_warp_sum(q0 * k0_01.x + q1 * k0_01.y + q2 * k0_23.x + q3 * k0_23.y);
+                        const float s1 = pkv_warp_sum(q0 * k1_01.x + q1 * k1_01.y + q2 * k1_23.x + q3 * k1_23.y);
+                        const float s2 = pkv_warp_sum(q0 * k2_01.x + q1 * k2_01.y + q2 * k2_23.x + q3 * k2_23.y);
+                        const float s3 = pkv_warp_sum(q0 * k3_01.x + q1 * k3_01.y + q2 * k3_23.x + q3 * k3_23.y);
+
+                        const float m_step = fmaxf(fmaxf(s0, s1), fmaxf(s2, s3));
+                        const float m_new = fmaxf(m_i, m_step);
+                        const float alpha = (m_i > -1.0e29f) ? expf(m_i - m_new) : 0.0f;
+                        const float p0 = expf(s0 - m_new);
+                        const float p1 = expf(s1 - m_new);
+                        const float p2 = expf(s2 - m_new);
+                        const float p3 = expf(s3 - m_new);
+
+                        const uint2 v0 = ((const uint2 *)(page_v + (j + 0) * 128))[lane];
+                        const uint2 v1 = ((const uint2 *)(page_v + (j + 1) * 128))[lane];
+                        const uint2 v2 = ((const uint2 *)(page_v + (j + 2) * 128))[lane];
+                        const uint2 v3 = ((const uint2 *)(page_v + (j + 3) * 128))[lane];
+                        const float2 v0_01 = pkv_f16x2_to_f32x2(v0.x), v0_23 = pkv_f16x2_to_f32x2(v0.y);
+                        const float2 v1_01 = pkv_f16x2_to_f32x2(v1.x), v1_23 = pkv_f16x2_to_f32x2(v1.y);
+                        const float2 v2_01 = pkv_f16x2_to_f32x2(v2.x), v2_23 = pkv_f16x2_to_f32x2(v2.y);
+                        const float2 v3_01 = pkv_f16x2_to_f32x2(v3.x), v3_23 = pkv_f16x2_to_f32x2(v3.y);
+
+                        o0 = o0 * alpha + p0 * v0_01.x + p1 * v1_01.x + p2 * v2_01.x + p3 * v3_01.x;
+                        o1 = o1 * alpha + p0 * v0_01.y + p1 * v1_01.y + p2 * v2_01.y + p3 * v3_01.y;
+                        o2 = o2 * alpha + p0 * v0_23.x + p1 * v1_23.x + p2 * v2_23.x + p3 * v3_23.x;
+                        o3 = o3 * alpha + p0 * v0_23.y + p1 * v1_23.y + p2 * v2_23.y + p3 * v3_23.y;
+                        l_i = l_i * alpha + (p0 + p1 + p2 + p3);
+                        m_i = m_new;
+                    }
+                    for (; j < tile_len; ++j) {
+                        const uint2 kb = ((const uint2 *)(page_k + j * 128))[lane];
+                        const float2 k01 = pkv_f16x2_to_f32x2(kb.x);
+                        const float2 k23 = pkv_f16x2_to_f32x2(kb.y);
+                        const float score = pkv_warp_sum(q0 * k01.x + q1 * k01.y + q2 * k23.x + q3 * k23.y);
+                        const float m_new = fmaxf(m_i, score);
+                        const float alpha = (m_i > -1.0e29f) ? expf(m_i - m_new) : 0.0f;
+                        const float p = expf(score - m_new);
+                        const uint2 vb = ((const uint2 *)(page_v + j * 128))[lane];
+                        const float2 v01 = pkv_f16x2_to_f32x2(vb.x);
+                        const float2 v23 = pkv_f16x2_to_f32x2(vb.y);
+                        o0 = o0 * alpha + p * v01.x;
+                        o1 = o1 * alpha + p * v01.y;
+                        o2 = o2 * alpha + p * v23.x;
+                        o3 = o3 * alpha + p * v23.y;
+                        l_i = l_i * alpha + p;
+                        m_i = m_new;
+                    }
                 }
             }
             __syncthreads();

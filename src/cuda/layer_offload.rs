@@ -472,6 +472,97 @@ impl LayerStreamRuntime {
     }
 }
 
+/// Adaptive LRU expert cache table mapping `expert_id -> vram_slot`.
+/// Used by MoE backends to keep hot experts resident in VRAM and stream
+/// only cache-miss experts over PCIe instead of entire MoE layers.
+pub struct MoeExpertCache {
+    capacity: usize,
+    /// `slot_of_expert[e] = Some(slot)` when expert `e` is resident in VRAM.
+    slot_of_expert: Vec<Option<usize>>,
+    /// `expert_in_slot[slot] = Some(e)` for the expert currently occupying `slot`.
+    expert_in_slot: Vec<Option<usize>>,
+    /// Monotonic last-used timestamp per slot for LRU eviction.
+    last_used: Vec<u64>,
+    clock: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl MoeExpertCache {
+    pub fn new(num_experts: usize, capacity: usize) -> Self {
+        let cap = capacity.clamp(1, num_experts.max(1));
+        Self {
+            capacity: cap,
+            slot_of_expert: vec![None; num_experts],
+            expert_in_slot: vec![None; cap],
+            last_used: vec![0; cap],
+            clock: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Resolves a batch of `k` expert IDs (for one token) into VRAM cache slot indices.
+    /// Ensures none of the experts needed by the same token evict each other,
+    /// returning `(slot_ids, misses_to_upload: Vec<(expert_id, slot)>)`.
+    pub fn resolve_token(&mut self, expert_ids: &[i32]) -> (Vec<i32>, Vec<(usize, usize)>) {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+
+        // First pass: mark all hits with the current tick so they are protected from eviction.
+        let mut slot_ids = vec![-1i32; expert_ids.len()];
+        for (i, &eid_i32) in expert_ids.iter().enumerate() {
+            let eid = eid_i32 as usize;
+            if let Some(slot) = self.slot_of_expert.get(eid).copied().flatten() {
+                self.last_used[slot] = tick;
+                slot_ids[i] = slot as i32;
+                self.hits += 1;
+            }
+        }
+
+        // Second pass: allocate LRU slots for misses (skipping slots pinned at `tick`).
+        let mut uploads = Vec::new();
+        for (i, &eid_i32) in expert_ids.iter().enumerate() {
+            if slot_ids[i] >= 0 {
+                continue;
+            }
+            let eid = eid_i32 as usize;
+            // Handle duplicate expert IDs within the same token gracefully.
+            if let Some(slot) = self.slot_of_expert.get(eid).copied().flatten() {
+                slot_ids[i] = slot as i32;
+                continue;
+            }
+            self.misses += 1;
+            let victim = self
+                .expert_in_slot
+                .iter()
+                .position(|e| e.is_none())
+                .unwrap_or_else(|| {
+                    self.last_used
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|&(_, &ts)| ts)
+                        .map(|(s, _)| s)
+                        .unwrap_or(0)
+                });
+            if let Some(old_eid) = self.expert_in_slot[victim].take() {
+                self.slot_of_expert[old_eid] = None;
+            }
+            self.expert_in_slot[victim] = Some(eid);
+            self.slot_of_expert[eid] = Some(victim);
+            self.last_used[victim] = tick;
+            slot_ids[i] = victim as i32;
+            uploads.push((eid, victim));
+        }
+
+        (slot_ids, uploads)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,5 +677,25 @@ mod tests {
         assert_eq!(LayerStreamRuntime::slot_for_layer(0, 1), 1);
         assert_eq!(LayerStreamRuntime::slot_for_layer(0, 2), 0);
         assert_eq!(LayerStreamRuntime::slot_for_layer(3, 3), 0);
+    }
+
+    #[test]
+    fn moe_expert_cache_lru_hits_misses_and_no_self_eviction() {
+        let mut cache = MoeExpertCache::new(16, 4);
+        let (slots1, up1) = cache.resolve_token(&[2, 5, 9]);
+        assert_eq!(slots1, vec![0, 1, 2]);
+        assert_eq!(up1, vec![(2, 0), (5, 1), (9, 2)]);
+        assert_eq!((cache.hits, cache.misses), (0, 3));
+
+        // Second token hits 2 and 9, misses 11 -> goes to free slot 3.
+        let (slots2, up2) = cache.resolve_token(&[9, 2, 11]);
+        assert_eq!(slots2, vec![2, 0, 3]);
+        assert_eq!(up2, vec![(11, 3)]);
+        assert_eq!((cache.hits, cache.misses), (2, 4));
+
+        // Third token misses 15 -> evicts LRU slot 1 (expert 5), not 0/2/3.
+        let (slots3, up3) = cache.resolve_token(&[2, 15]);
+        assert_eq!(slots3, vec![0, 1]);
+        assert_eq!(up3, vec![(15, 1)]);
     }
 }

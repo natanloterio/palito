@@ -204,178 +204,144 @@ struct Work {
     dummy_f32: CudaSlice<f32>,
 }
 
-struct Qwen4ExpStagingSlot {
-    /// 2 tensors for FusedGateUp + down_exps, or 3 tensors for Split(gate, up) + down_exps / Dense(gate, up, down)
+struct Qwen4ExpCacheLayer {
+    cache: crate::cuda::layer_offload::MoeExpertCache,
+    /// Per-matrix VRAM cache buffers: each holds `cache_slots * expert_bytes` bytes.
     mats: Vec<CudaSlice<u8>>,
+    /// Byte size of a single expert in each matrix.
+    expert_bytes: Vec<usize>,
+    /// Host backing for all `n_experts` of this layer (Pinned RAM / Pageable / SSD).
+    slab: crate::cuda::layer_offload::OffloadedLayerSlab,
 }
 
 struct Qwen4ExpLayerOffload {
     gpu_layers: usize,
-    slabs: Vec<crate::cuda::layer_offload::OffloadedLayerSlab>,
-    staging: [Qwen4ExpStagingSlot; 2],
-    dma_stream: Arc<CudaStream>,
-    dma_done: [cudarc::driver::CudaEvent; 2],
-    compute_done: [cudarc::driver::CudaEvent; 2],
-    slot_used: [bool; 2],
-    bounce_host: [crate::cuda::layer_offload::HostSlabBacking; 2],
+    layers: Vec<Qwen4ExpCacheLayer>,
+    bounce_host: crate::cuda::layer_offload::HostSlabBacking,
 }
 
 impl Qwen4ExpLayerOffload {
     fn new(
-        ctx: &Arc<CudaContext>,
         stream: &Arc<CudaStream>,
         gpu_layers: usize,
         slabs: Vec<crate::cuda::layer_offload::OffloadedLayerSlab>,
-        max_mat_sizes: &[usize],
+        n_experts: usize,
+        cache_slots: usize,
     ) -> Result<Self> {
-        let mk_slot = || -> Result<Qwen4ExpStagingSlot> {
-            let mut mats = Vec::with_capacity(max_mat_sizes.len());
-            for &sz in max_mat_sizes {
-                mats.push(stream.alloc_zeros::<u8>(sz.max(1)).map_err(failure)?);
-            }
-            Ok(Qwen4ExpStagingSlot { mats })
-        };
-        let staging = [mk_slot()?, mk_slot()?];
-        let dma_stream = ctx.new_stream().map_err(failure)?;
-        let flags = Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING);
-        let mk_ev = || ctx.new_event(flags).map_err(failure);
-        let dma_done = [mk_ev()?, mk_ev()?];
-        let compute_done = [mk_ev()?, mk_ev()?];
-        let max_slab = slabs
-            .iter()
-            .map(|s| s.layout.total_bytes)
-            .max()
-            .unwrap_or(0);
-        let needs_bounce = slabs.iter().any(|s| {
-            matches!(
-                s.backing,
+        let mut layers = Vec::with_capacity(slabs.len());
+        let mut max_slab = 0usize;
+        let mut needs_bounce = false;
+        for slab in slabs {
+            if matches!(
+                slab.backing,
                 crate::cuda::layer_offload::HostSlabBacking::Ssd { .. }
-            )
-        });
-        let bounce_len = if needs_bounce { max_slab } else { 0 };
-        let bounce_host = [
-            crate::cuda::layer_offload::HostSlabBacking::alloc_host(bounce_len, true),
-            crate::cuda::layer_offload::HostSlabBacking::alloc_host(bounce_len, true),
-        ];
+            ) {
+                needs_bounce = true;
+                max_slab = max_slab.max(slab.layout.total_bytes);
+            }
+            let mut mats = Vec::with_capacity(slab.layout.spans.len());
+            let mut expert_bytes = Vec::with_capacity(slab.layout.spans.len());
+            for span in &slab.layout.spans {
+                let eb = span.len / n_experts.max(1);
+                expert_bytes.push(eb);
+                mats.push(
+                    stream
+                        .alloc_zeros::<u8>((eb * cache_slots).max(1))
+                        .map_err(failure)?,
+                );
+            }
+            layers.push(Qwen4ExpCacheLayer {
+                cache: crate::cuda::layer_offload::MoeExpertCache::new(n_experts, cache_slots),
+                mats,
+                expert_bytes,
+                slab,
+            });
+        }
+        let bounce_host = crate::cuda::layer_offload::HostSlabBacking::alloc_host(
+            if needs_bounce { max_slab } else { 0 },
+            true,
+        );
         Ok(Self {
             gpu_layers,
-            slabs,
-            staging,
-            dma_stream,
-            dma_done,
-            compute_done,
-            slot_used: [false, false],
+            layers,
             bounce_host,
         })
     }
 
-    fn prefetch_layer(&mut self, il: usize) -> Result<()> {
+    /// Resolves `expert_ids` for one token through the LRU VRAM cache of layer `il`,
+    /// streaming ONLY cache-miss experts over PCIe, and returns remapped cache slot IDs.
+    fn prepare_token_experts(
+        &mut self,
+        il: usize,
+        expert_ids: &[i32],
+        stream: &CudaStream,
+    ) -> Result<Vec<i32>> {
         use cudarc::driver::DevicePtr;
-        let rel = il
-            .checked_sub(self.gpu_layers)
-            .ok_or_else(|| invalid("qwen4exp prefetch_layer for resident layer"))?;
-        let slab = &self.slabs[rel];
-        let slot = rel % 2;
-        if self.slot_used[slot] {
-            self.dma_stream
-                .wait(&self.compute_done[slot])
-                .map_err(failure)?;
-        }
-        let base_ptr: *const u8 = match &slab.backing {
-            crate::cuda::layer_offload::HostSlabBacking::Pinned { ptr, .. } => *ptr,
-            crate::cuda::layer_offload::HostSlabBacking::Pageable(v) => v.as_ptr(),
-            crate::cuda::layer_offload::HostSlabBacking::Ssd { .. } => {
-                if self.slot_used[slot] {
-                    self.dma_done[slot].synchronize().map_err(failure)?;
+        let rel = il - self.gpu_layers;
+        let layer = &mut self.layers[rel];
+        let (slot_ids, uploads) = layer.cache.resolve_token(expert_ids);
+        if !uploads.is_empty() {
+            let base_ptr: *const u8 = match &layer.slab.backing {
+                crate::cuda::layer_offload::HostSlabBacking::Pinned { ptr, .. } => *ptr,
+                crate::cuda::layer_offload::HostSlabBacking::Pageable(v) => v.as_ptr(),
+                crate::cuda::layer_offload::HostSlabBacking::Ssd { .. } => {
+                    let dst = self
+                        .bounce_host
+                        .as_mut_slice()
+                        .ok_or_else(|| invalid("qwen4exp bounce buffer missing"))?;
+                    layer.slab.copy_into_host_buf(dst)?;
+                    dst.as_ptr()
                 }
-                let dst = self.bounce_host[slot]
-                    .as_mut_slice()
-                    .ok_or_else(|| invalid("qwen4exp bounce buffer missing"))?;
-                slab.copy_into_host_buf(dst)?;
-                dst.as_ptr()
-            }
-        };
-        let st = &self.staging[slot];
-        for (span, dst_slice) in slab.layout.spans.iter().zip(st.mats.iter()) {
-            let (dst_ptr, _g) = dst_slice.device_ptr(&self.dma_stream);
-            let src_ptr = unsafe { base_ptr.add(span.offset) }.cast::<std::ffi::c_void>();
-            let status = unsafe {
-                sys::cuMemcpyHtoDAsync_v2(
-                    dst_ptr,
-                    src_ptr,
-                    span.len,
-                    self.dma_stream.cu_stream(),
-                )
             };
-            if status != sys::cudaError_enum::CUDA_SUCCESS {
-                return Err(Error::Backend(format!(
-                    "qwen4exp layer_offload H2D failed: {status:?}"
-                )));
+            for (eid, slot) in uploads {
+                for (mi, span) in layer.slab.layout.spans.iter().enumerate() {
+                    let eb = layer.expert_bytes[mi];
+                    let src_off = span.offset + eid * eb;
+                    let dst_off = slot * eb;
+                    let (dst_base, _g) = layer.mats[mi].device_ptr(stream);
+                    let src_ptr = unsafe { base_ptr.add(src_off) }.cast::<std::ffi::c_void>();
+                    let status = unsafe {
+                        sys::cuMemcpyHtoDAsync_v2(
+                            dst_base + dst_off as u64,
+                            src_ptr,
+                            eb,
+                            stream.cu_stream(),
+                        )
+                    };
+                    if status != sys::cudaError_enum::CUDA_SUCCESS {
+                        return Err(Error::Backend(format!(
+                            "qwen4exp expert cache H2D failed: {status:?}"
+                        )));
+                    }
+                }
             }
         }
-        self.dma_done[slot].record(&self.dma_stream).map_err(failure)?;
-        Ok(())
+        Ok(slot_ids)
     }
 
-    fn swap_into_layer(&mut self, slot: usize, layer: &mut DevLayer) {
-        let st = &mut self.staging[slot];
+    fn swap_into_layer(&mut self, il: usize, layer: &mut DevLayer) {
+        let rel = il - self.gpu_layers;
+        let mats = &mut self.layers[rel].mats;
         match &mut layer.ffn {
             DevFfn::Dense { gate, up, down } => {
-                std::mem::swap(&mut gate.bytes, &mut st.mats[0]);
-                std::mem::swap(&mut up.bytes, &mut st.mats[1]);
-                std::mem::swap(&mut down.bytes, &mut st.mats[2]);
+                std::mem::swap(&mut gate.bytes, &mut mats[0]);
+                std::mem::swap(&mut up.bytes, &mut mats[1]);
+                std::mem::swap(&mut down.bytes, &mut mats[2]);
             }
             DevFfn::Moe {
                 experts, down_exps, ..
             } => match experts {
                 DevMoeExperts::FusedGateUp(gu) => {
-                    std::mem::swap(&mut gu.bytes, &mut st.mats[0]);
-                    std::mem::swap(&mut down_exps.bytes, &mut st.mats[1]);
+                    std::mem::swap(&mut gu.bytes, &mut mats[0]);
+                    std::mem::swap(&mut down_exps.bytes, &mut mats[1]);
                 }
                 DevMoeExperts::Split { gate, up } => {
-                    std::mem::swap(&mut gate.bytes, &mut st.mats[0]);
-                    std::mem::swap(&mut up.bytes, &mut st.mats[1]);
-                    std::mem::swap(&mut down_exps.bytes, &mut st.mats[2]);
+                    std::mem::swap(&mut gate.bytes, &mut mats[0]);
+                    std::mem::swap(&mut up.bytes, &mut mats[1]);
+                    std::mem::swap(&mut down_exps.bytes, &mut mats[2]);
                 }
             },
         }
-    }
-
-    fn begin_layer(
-        &mut self,
-        il: usize,
-        n_layers: usize,
-        layer: &mut DevLayer,
-        compute_stream: &CudaStream,
-    ) -> Result<()> {
-        if il + 1 == self.gpu_layers {
-            self.prefetch_layer(self.gpu_layers)?;
-        } else if il >= self.gpu_layers {
-            let slot = (il - self.gpu_layers) % 2;
-            compute_stream.wait(&self.dma_done[slot]).map_err(failure)?;
-            self.swap_into_layer(slot, layer);
-            if il + 1 < n_layers {
-                self.prefetch_layer(il + 1)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn end_layer(
-        &mut self,
-        il: usize,
-        layer: &mut DevLayer,
-        compute_stream: &CudaStream,
-    ) -> Result<()> {
-        if il >= self.gpu_layers {
-            let slot = (il - self.gpu_layers) % 2;
-            self.swap_into_layer(slot, layer);
-            self.compute_done[slot]
-                .record(compute_stream)
-                .map_err(failure)?;
-            self.slot_used[slot] = true;
-        }
-        Ok(())
     }
 }
 
@@ -1236,12 +1202,14 @@ impl Qwen4ExpCuda {
 
         stream.synchronize().map_err(failure)?;
         let layer_offload = if !offload_slabs.is_empty() {
+            let n_exp = model.params.n_expert.max(1);
+            let cache_slots = (model.params.n_expert_used * 4).clamp(16, n_exp);
             Some(Qwen4ExpLayerOffload::new(
-                &cuda,
                 &stream,
                 offload_gpu_layers,
                 offload_slabs,
-                &max_mat_sizes,
+                n_exp,
+                cache_slots,
             )?)
         } else {
             None
@@ -1510,15 +1478,7 @@ impl Qwen4ExpCuda {
         );
 
         let n_layers = self.params.layers;
-        if let Some(off) = &mut self.layer_offload
-            && off.gpu_layers == 0
-        {
-            off.prefetch_layer(0)?;
-        }
         for il in 0..n_layers {
-            if let Some(off) = &mut self.layer_offload {
-                off.begin_layer(il, n_layers, &mut self.layers[il], &self.stream)?;
-            }
             // Optional PLE block on `ple.layers` (`il == 1`)
             if let (Some(ple_l), Some(ps)) = (&self.layers[il].ple, &self.params.ple) {
                 w4_project!(
@@ -2254,13 +2214,54 @@ impl Qwen4ExpCuda {
                         );
                     }
 
+                    let is_offloaded_moe = self
+                        .layer_offload
+                        .as_ref()
+                        .is_some_and(|off| il >= off.gpu_layers);
+                    let mut host_selected_ids: Vec<i32> = Vec::new();
+                    if is_offloaded_moe {
+                        let total_ids = count * k_used;
+                        host_selected_ids = vec![0i32; total_ids];
+                        self.stream
+                            .memcpy_dtoh(
+                                &self.work.selected_ids.slice(0..total_ids),
+                                &mut host_selected_ids,
+                            )
+                            .map_err(failure)?;
+                    }
+
                     for t in 0..count {
+                        if is_offloaded_moe {
+                            let tok_eids = &host_selected_ids[t * k_used..(t + 1) * k_used];
+                            let slot_ids = self
+                                .layer_offload
+                                .as_mut()
+                                .unwrap()
+                                .prepare_token_experts(il, tok_eids, &self.stream)?;
+                            let mut dst_ids =
+                                self.work.selected_ids.slice_mut(t * k_used..(t + 1) * k_used);
+                            self.stream
+                                .memcpy_htod(&slot_ids, &mut dst_ids)
+                                .map_err(failure)?;
+                        }
+                        if is_offloaded_moe {
+                            self.layer_offload
+                                .as_mut()
+                                .unwrap()
+                                .swap_into_layer(il, &mut self.layers[il]);
+                        }
                         let in_t = self.work.mixed.slice(t * w..(t + 1) * w);
                         let ids_t = self.work.selected_ids.slice(t * k_used..(t + 1) * k_used);
                         let w_t = self
                             .work
                             .selected_weights
                             .slice(t * k_used..(t + 1) * k_used);
+                        let (experts, down_exps) = match &self.layers[il].ffn {
+                            DevFfn::Moe {
+                                experts, down_exps, ..
+                            } => (experts, down_exps),
+                            _ => unreachable!(),
+                        };
 
                         match experts {
                             DevMoeExperts::FusedGateUp(gu) => {
@@ -2429,6 +2430,12 @@ impl Qwen4ExpCuda {
                             &w_i32,
                             &k_used_i32
                         );
+                        if is_offloaded_moe {
+                            self.layer_offload
+                                .as_mut()
+                                .unwrap()
+                                .swap_into_layer(il, &mut self.layers[il]);
+                        }
                     }
                 }
             }
@@ -2443,9 +2450,6 @@ impl Qwen4ExpCuda {
                 &w_i32,
                 &hc_i32
             );
-            if let Some(off) = &mut self.layer_offload {
-                off.end_layer(il, &mut self.layers[il], &self.stream)?;
-            }
         }
         Ok(())
     }

@@ -317,3 +317,125 @@ fn wordpiece_and_nomic_bert_and_bert_bidirectional_embeddings() {
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }
+
+/// Q4_K (`kind = 12`) super-blocks: 12 scale bytes, f16 `d` and `dmin`, 128 bytes of nibbles.
+fn det_q4_k(seed: u64, elems: usize) -> Vec<u8> {
+    assert_eq!(elems % 256, 0);
+    let mut s = seed ^ 0x1212_4321;
+    let mut out = Vec::with_capacity((elems / 256) * 144);
+    for _ in 0..(elems / 256) {
+        out.extend_from_slice(&[20u8; 4]); // scales 0-3
+        out.extend_from_slice(&[20u8; 4]); // mins 0-3
+        out.extend_from_slice(&[0x44u8; 4]); // low nibbles of scales and mins 4-7
+        out.extend_from_slice(&half_bits(0.0002).to_le_bytes());
+        out.extend_from_slice(&half_bits(0.0015).to_le_bytes());
+        for _ in 0..128 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            out.push((s >> 56) as u8);
+        }
+    }
+    out
+}
+
+/// Q6_K (`kind = 14`) super-blocks: 192 bytes of codes, 16 scales, f16 `d`.
+fn det_q6_k(seed: u64, elems: usize) -> Vec<u8> {
+    assert_eq!(elems % 256, 0);
+    let mut s = seed ^ 0x1414_8765;
+    let mut out = Vec::with_capacity((elems / 256) * 210);
+    for _ in 0..(elems / 256) {
+        for _ in 0..192 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            out.push((s >> 56) as u8);
+        }
+        out.extend_from_slice(&[20u8; 16]);
+        out.extend_from_slice(&half_bits(0.00005).to_le_bytes());
+    }
+    out
+}
+
+/// Q4_K_M files mix Q4_K and Q6_K inside one layer's Q/K/V and gate/up. Int8Fast stores
+/// Q6_K as SoA on the device, which the fused mixed-kind kernels cannot read.
+#[test]
+fn int8_fast_decode_of_mixed_q4_k_and_q6_k_layers_matches_cpu() {
+    let (width, hidden, vocab) = (1024usize, 1024usize, 32usize);
+    let (heads, kv_heads, head_dim) = (8usize, 4usize, 128usize);
+    let (q_w, kv_w) = (heads * head_dim, kv_heads * head_dim);
+    let packed = |kind: u32, seed: u64, elems: usize| match kind {
+        12 => det_q4_k(seed, elems),
+        14 => det_q6_k(seed, elems),
+        _ => unreachable!(),
+    };
+    // [q, k, v, output, gate, up, down]
+    for (label, kinds) in [
+        ("qwen3-q4_k_m", [12, 12, 14, 12, 12, 12, 14]),
+        ("q6-first", [14, 12, 12, 12, 14, 12, 12]),
+        ("mixed-up", [12, 14, 12, 14, 12, 14, 12]),
+    ] {
+        let kvs = vec![
+            ("general.architecture", Kv::Str("qwen3")),
+            ("qwen3.context_length", Kv::U32(128)),
+            ("qwen3.embedding_length", Kv::U32(width as u32)),
+            ("qwen3.feed_forward_length", Kv::U32(hidden as u32)),
+            ("qwen3.block_count", Kv::U32(2)),
+            ("qwen3.attention.head_count", Kv::U32(heads as u32)),
+            ("qwen3.attention.head_count_kv", Kv::U32(kv_heads as u32)),
+            ("qwen3.attention.key_length", Kv::U32(head_dim as u32)),
+            ("qwen3.attention.value_length", Kv::U32(head_dim as u32)),
+            ("qwen3.attention.layer_norm_rms_epsilon", Kv::F32(1e-6)),
+            ("qwen3.rope.freq_base", Kv::F32(1_000_000.0)),
+            ("tokenizer.ggml.model", Kv::Str("gpt2")),
+            ("tokenizer.ggml.pre", Kv::Str("qwen2")),
+            ("tokenizer.ggml.eos_token_id", Kv::U32((vocab - 1) as u32)),
+            ("tokenizer.ggml.tokens", Kv::StrArr((0..vocab).map(|i| format!("t{i}")).collect())),
+            ("tokenizer.ggml.token_type", Kv::I32Arr(vec![1; vocab])),
+            ("tokenizer.ggml.merges", Kv::StrArr(vec![])),
+        ];
+        let norm = |name: String, n: usize| TDef { name, dims: vec![n as u64], kind: 0, bytes: det_f32_ones(n) };
+        let matrix = |name: String, kind: u32, seed: u64, w: usize, rows: usize| TDef {
+            name,
+            dims: vec![w as u64, rows as u64],
+            kind,
+            bytes: packed(kind, seed, w * rows),
+        };
+        let mut tensors = vec![
+            matrix("token_embd.weight".into(), 14, 1, width, vocab),
+            norm("output_norm.weight".into(), width),
+        ];
+        for il in 0..2u64 {
+            let blk = |suffix: &str| format!("blk.{il}.{suffix}.weight");
+            let seed = (il + 1) * 100;
+            tensors.extend([
+                norm(blk("attn_norm"), width),
+                norm(blk("attn_q_norm"), head_dim),
+                norm(blk("attn_k_norm"), head_dim),
+                norm(blk("ffn_norm"), width),
+                matrix(blk("attn_q"), kinds[0], seed + 1, width, q_w),
+                matrix(blk("attn_k"), kinds[1], seed + 2, width, kv_w),
+                matrix(blk("attn_v"), kinds[2], seed + 3, width, kv_w),
+                matrix(blk("attn_output"), kinds[3], seed + 4, q_w, width),
+                matrix(blk("ffn_gate"), kinds[4], seed + 5, width, hidden),
+                matrix(blk("ffn_up"), kinds[5], seed + 6, width, hidden),
+                matrix(blk("ffn_down"), kinds[6], seed + 7, hidden, width),
+            ]);
+        }
+        let path = write_gguf(label, &kvs, &tensors);
+        let cfg = Config { context_tokens: 64, batch_tokens: 32, prefill_chunk: 32, threads: 2 };
+        let mut cpu = CpuBackend::open_with_options(&path, &cfg, CpuOptions::default()).unwrap();
+        let mut gpu = open_backend(&path, &cfg, CudaOptions { matmul: CudaMatmul::Int8Fast, ..Default::default() }).unwrap();
+        cpu.evaluate(&[1, 2, 3, 4, 5, 6, 7], 0).unwrap();
+        gpu.evaluate(&[1, 2, 3, 4, 5, 6, 7], 0).unwrap();
+        for (position, token) in [(7, 8), (8, 9)] {
+            cpu.evaluate(&[token], position).unwrap();
+            gpu.evaluate(&[token], position).unwrap_or_else(|e| panic!("{label}: {e}"));
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&a, &b) in cpu.logits().unwrap().iter().zip(gpu.logits().unwrap()) {
+                dot += a as f64 * b as f64;
+                na += a as f64 * a as f64;
+                nb += b as f64 * b as f64;
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt());
+            assert!(cos >= 0.999, "{label} position {position}: cos={cos}");
+        }
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+}

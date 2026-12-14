@@ -2329,6 +2329,12 @@ pub(in crate::cuda) fn packed_decode_kind_ok(kind: i32, width: i32) -> bool {
     }
 }
 
+/// The fused mixed-kind Q/K/V and gate/up kernels address rows of interleaved blocks, so
+/// they cannot read `Q6_K SoA` (`140`): it is fused only with itself, by its own kernels.
+fn fused_kinds_ok(kinds: &[i32]) -> bool {
+    !kinds.contains(&140) || kinds.iter().all(|&kind| kind == 140)
+}
+
 pub(in crate::cuda) fn dp4a_q8_kind_ok(kind: i32, width: i32) -> bool {
     (kind == 8 && width >= 256 && width % 32 == 0) || (kind == 42 && width % 64 == 0)
 }
@@ -4096,6 +4102,7 @@ impl CudaBackend {
                 && packed_decode_kind_ok(l.q.kind, l.q.width)
                 && packed_decode_kind_ok(l.k.kind, l.k.width)
                 && packed_decode_kind_ok(l.v.kind, l.v.width)
+                && fused_kinds_ok(&[l.q.kind, l.k.kind, l.v.kind])
             {
                 let qkv_wants_q8 = use_q8_decode
                     && [&l.q, &l.k, &l.v]
@@ -5568,6 +5575,7 @@ impl CudaBackend {
                 && gate.rows == l.up.rows
                 && packed_decode_kind_ok(gate.kind, gate.width)
                 && packed_decode_kind_ok(l.up.kind, l.up.width)
+                && fused_kinds_ok(&[gate.kind, l.up.kind])
             {
                 let mlp_wants_q8 = use_q8_decode
                     && (dense_dp4a_q8_kind_ok(gate.kind, gate.width)

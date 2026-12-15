@@ -1,3 +1,4 @@
+pub mod bit1;
 pub mod telemetry;
 
 use crate::Result;

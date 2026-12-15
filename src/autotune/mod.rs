@@ -1,6 +1,11 @@
 pub mod bit1;
 pub mod overlay;
 pub mod telemetry;
+pub mod tuner;
+
+pub use tuner::{
+    ResetReport, TunePolicy, TuneReport, reset_model, select_cold_indices, tune_model,
+};
 
 use crate::Result;
 use std::fs::{self, File};

@@ -24,7 +24,7 @@ curl -fsSL https://raw.githubusercontent.com/natanloterio/palito/master/install.
 irm https://raw.githubusercontent.com/natanloterio/palito/master/install.ps1 | iex
 ```
 
-The installer downloads the right binary for your machine from the [latest release](https://github.com/natanloterio/palito/releases/latest), verifies its SHA-256 checksum, and adds `palito` to your `PATH`. Run it again anytime to upgrade (or set `PALITO_VERSION=0.27.4` for a specific version).
+The installer downloads the right binary for your machine from the [latest release](https://github.com/natanloterio/palito/releases/latest), verifies its SHA-256 checksum, and adds `palito` to your `PATH`. Run it again anytime to upgrade (or set `PALITO_VERSION=0.28.0` for a specific version).
 
 | Platform | GPU Support | Requirements |
 |---|---|---|

@@ -150,7 +150,7 @@ impl Plt1MtlRuntime {
             .iter()
             .map(Plt1MtlLayer::allocated_bytes)
             .sum::<u64>()
-            + self.r1_signs.as_ref().map_or(0, Buffer::length)
+            + self.r1_signs.as_ref().map_or(0, |b| b.length())
     }
 }
 
@@ -715,7 +715,7 @@ impl MetalBackend {
                         && let Storage::F32(w_f32) = &mut router.storage
                     {
                         crate::cpu::plt1::fold_router_rmsnorm_r1(
-                            w_f32,
+                            w_f32.as_mut_slice(),
                             ffn_norm.floats(),
                             r1,
                             width,

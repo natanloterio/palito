@@ -6,7 +6,7 @@
 //! that opens for the model, and prefill chunks of up to 4096 tokens. `palito
 //! chat`, `palito serve` and the C API (`crate::ffi`) all build on this type.
 
-mod open;
+pub(crate) mod open;
 mod output;
 mod slots;
 mod text;

@@ -1327,7 +1327,14 @@ impl Gguf {
     /// Opens a GGUF or `.palito` `BaseGguf` keeping 2D/3D packed matrices as
     /// zero-RAM `Storage::DeferredPacked` file slices so GPU backends can stream
     /// them directly to VRAM through a bounded L3-resident staging buffer.
-    #[cfg_attr(not(any(feature = "cuda", feature = "vulkan")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            feature = "cuda",
+            feature = "vulkan",
+            all(feature = "metal", target_os = "macos")
+        )),
+        allow(dead_code)
+    )]
     pub fn open_deferred(path: &Path) -> Result<Self> {
         Self::open_inner(path, false, true, true)
     }

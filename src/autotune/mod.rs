@@ -1,3 +1,4 @@
+pub(crate) mod adaptive;
 pub mod bit1;
 pub mod overlay;
 pub mod telemetry;
@@ -8,9 +9,26 @@ pub use tuner::{
 };
 
 use crate::Result;
+use serde::Serialize;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// Runtime configuration for live telemetry, idle 1-bit auto-tuning, and Vault auto-healing.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AutoTuneConfig {
+    pub policy: TunePolicy,
+    pub auto_tune_on_idle: bool,
+}
+
+impl Default for AutoTuneConfig {
+    fn default() -> Self {
+        Self {
+            policy: TunePolicy::default(),
+            auto_tune_on_idle: true,
+        }
+    }
+}
 
 /// Column granularity for 1-bit dense block quantization.
 pub const BIT1_BLOCK_COLS: usize = 256;

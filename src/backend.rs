@@ -153,6 +153,10 @@ pub trait Backend {
     ) -> Result<()> {
         self.evaluate_embeddings(embeddings, position)
     }
+    /// Hook invoked at request completion boundaries for idle maintenance (e.g., auto-tune flush/demote).
+    fn on_request_complete(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl<B: Backend + ?Sized> Backend for Box<B> {
@@ -230,6 +234,9 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
         position: u32,
     ) -> Result<()> {
         (**self).evaluate_embeddings_for_sampling(embeddings, position)
+    }
+    fn on_request_complete(&mut self) -> Result<()> {
+        (**self).on_request_complete()
     }
 }
 

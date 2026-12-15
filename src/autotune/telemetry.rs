@@ -331,6 +331,10 @@ impl TelemetryStore {
         self.heal_window_tokens
     }
 
+    pub fn set_heal_window_tokens(&mut self, heal_window_tokens: u32) {
+        self.heal_window_tokens = heal_window_tokens;
+    }
+
     pub fn domain_energy(&self, layer: usize, domain: InputDomain) -> &[f64] {
         &self.layers[layer].domain_energy[domain as usize]
     }

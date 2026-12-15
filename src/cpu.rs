@@ -7,6 +7,13 @@ pub mod vnni_moe;
 
 use crate::{
     Config, Error, GenerationMode, Result,
+    autotune::{
+        AutoTuneConfig, BIT1_BLOCK_COLS, SidecarPaths, VaultFingerprint,
+        adaptive::{AdaptiveDense, AdaptiveMoe},
+        overlay::{OverlayEntry, OverlayFile, VaultReader},
+        select_cold_indices, sidecar_paths,
+        telemetry::{AsyncTelemetrySink, InputDomain, LayerTelemetrySpec, TelemetryStore},
+    },
     backend::{Backend, MemoryUsage, ModelInfo, SpeculationStats},
     gguf::{Gguf, Storage, Tensor},
     tokenizer::Tokenizer,
@@ -25,6 +32,7 @@ pub struct CpuOptions {
     pub speculative_window: u32,
     pub scalar_kernels: bool,
     pub int8_kernels: bool,
+    pub auto_tune: Option<AutoTuneConfig>,
 }
 
 struct Workspace {
@@ -140,23 +148,100 @@ impl Workspace {
     }
 }
 
+enum LayerFfn {
+    Dense {
+        gate: AdaptiveDense,
+        up: AdaptiveDense,
+        down: AdaptiveDense,
+    },
+    Moe {
+        gate: AdaptiveMoe,
+        up: AdaptiveMoe,
+        down: AdaptiveMoe,
+    },
+}
+
 struct Layer {
     attention_norm: Option<Tensor>,
-    query: Tensor,
-    key: Tensor,
-    value: Tensor,
+    query: AdaptiveDense,
+    key: AdaptiveDense,
+    value: AdaptiveDense,
     qkv_bias: Option<[Tensor; 3]>,
     q_norm: Option<Tensor>,
     k_norm: Option<Tensor>,
-    attention_output: Tensor,
+    attention_output: AdaptiveDense,
     ffn_norm: Option<Tensor>,
     router: Option<Tensor>,
-    gate: Tensor,
-    up: Tensor,
-    down: Tensor,
+    ffn: LayerFfn,
     post_norms: Option<[Tensor; 2]>,
     keys: Vec<f32>,
     values: Vec<f32>,
+}
+
+impl Layer {
+    fn hidden_dim(&self) -> usize {
+        match &self.ffn {
+            LayerFfn::Dense { gate, .. } => gate.dims().1,
+            LayerFfn::Moe { gate, .. } => gate.dims().1,
+        }
+    }
+
+    fn is_moe(&self) -> bool {
+        matches!(self.ffn, LayerFfn::Moe { .. })
+    }
+
+    fn weights_allocated_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        if let Some(t) = &self.attention_norm {
+            total += t.allocated_bytes();
+        }
+        total += self.query.allocated_bytes();
+        total += self.key.allocated_bytes();
+        total += self.value.allocated_bytes();
+        if let Some(biases) = &self.qkv_bias {
+            for b in biases {
+                total += b.allocated_bytes();
+            }
+        }
+        if let Some(t) = &self.q_norm {
+            total += t.allocated_bytes();
+        }
+        if let Some(t) = &self.k_norm {
+            total += t.allocated_bytes();
+        }
+        total += self.attention_output.allocated_bytes();
+        if let Some(t) = &self.ffn_norm {
+            total += t.allocated_bytes();
+        }
+        if let Some(t) = &self.router {
+            total += t.allocated_bytes();
+        }
+        match &self.ffn {
+            LayerFfn::Dense { gate, up, down } => {
+                total += gate.allocated_bytes() + up.allocated_bytes() + down.allocated_bytes();
+            }
+            LayerFfn::Moe { gate, up, down } => {
+                total += gate.allocated_bytes() + up.allocated_bytes() + down.allocated_bytes();
+            }
+        }
+        if let Some(norms) = &self.post_norms {
+            for n in norms {
+                total += n.allocated_bytes();
+            }
+        }
+        total
+    }
+}
+
+struct AutoTuneState {
+    config: AutoTuneConfig,
+    fingerprint: VaultFingerprint,
+    sidecars: SidecarPaths,
+    telemetry: TelemetryStore,
+    sink: AsyncTelemetrySink,
+    vault: VaultReader,
+    overlay_applied: bool,
+    overlay_dirty: bool,
 }
 
 struct Prefix {
@@ -226,6 +311,7 @@ pub struct CpuBackend {
     transaction_serial: u64,
     speculation: SpeculationStats,
     failed: bool,
+    autotune: Option<AutoTuneState>,
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -886,6 +972,19 @@ impl CpuBackend {
             return Err(invalid("speculative window exceeds batch capacity"));
         }
         let is_plt1 = crate::plt1::is_plt1_file(path);
+        if let Some(at_cfg) = &options.auto_tune {
+            if is_plt1 {
+                return Err(invalid(
+                    "auto-tune is not supported for .palito (PLT1/PLT2) models; use a base .gguf Vault",
+                ));
+            }
+            if !(1..=90).contains(&at_cfg.policy.bottom_percentile) {
+                return Err(invalid(format!(
+                    "TunePolicy::bottom_percentile must be in 1..=90, got {}",
+                    at_cfg.policy.bottom_percentile
+                )));
+            }
+        }
         let mut model = Gguf::open(path, options.expand_weights)?;
         let use_int8 = options.int8_kernels
             && !options.scalar_kernels
@@ -1115,23 +1214,37 @@ impl CpuBackend {
         let mut layers: Vec<Layer> = weights
             .layers
             .into_iter()
-            .map(|l| Layer {
-                attention_norm: l.norm,
-                query: l.q,
-                key: l.k,
-                value: l.v,
-                qkv_bias: l.qkv_bias,
-                q_norm: l.q_norm,
-                k_norm: l.k_norm,
-                attention_output: l.output,
-                ffn_norm: l.ffn_norm,
-                router: l.router,
-                gate: l.gate.expect("dense gated layer"),
-                up: l.up,
-                down: l.down,
-                post_norms: l.post_norms,
-                keys: vec![0.0; cache_elements],
-                values: vec![0.0; cache_elements],
+            .map(|l| {
+                let gate = l.gate.expect("dense gated layer");
+                let ffn = if l.router.is_some() {
+                    LayerFfn::Moe {
+                        gate: AdaptiveMoe::from_tensor(gate),
+                        up: AdaptiveMoe::from_tensor(l.up),
+                        down: AdaptiveMoe::from_tensor(l.down),
+                    }
+                } else {
+                    LayerFfn::Dense {
+                        gate: AdaptiveDense::from_tensor(gate),
+                        up: AdaptiveDense::from_tensor(l.up),
+                        down: AdaptiveDense::from_tensor(l.down),
+                    }
+                };
+                Layer {
+                    attention_norm: l.norm,
+                    query: AdaptiveDense::from_tensor(l.q),
+                    key: AdaptiveDense::from_tensor(l.k),
+                    value: AdaptiveDense::from_tensor(l.v),
+                    qkv_bias: l.qkv_bias,
+                    q_norm: l.q_norm,
+                    k_norm: l.k_norm,
+                    attention_output: AdaptiveDense::from_tensor(l.output),
+                    ffn_norm: l.ffn_norm,
+                    router: l.router,
+                    ffn,
+                    post_norms: l.post_norms,
+                    keys: vec![0.0; cache_elements],
+                    values: vec![0.0; cache_elements],
+                }
             })
             .collect();
         if let Some(rt) = &plt1
@@ -1193,7 +1306,7 @@ impl CpuBackend {
         );
         let workspace_allocated_bytes = workspace.allocated_bytes();
         debug_assert_eq!(workspace_allocated_bytes, workspace_bytes);
-        Ok(Self {
+        let mut backend = Self {
             info,
             pool: Arc::new(pool),
             embedding: weights.embedding,
@@ -1244,7 +1357,55 @@ impl CpuBackend {
             transaction_serial: 0,
             speculation: SpeculationStats::default(),
             failed: false,
-        })
+            autotune: None,
+        };
+        if let Some(at_cfg) = backend.options.auto_tune.clone() {
+            let vault = VaultReader::open(path)?;
+            let fingerprint = vault.fingerprint();
+            let sidecars = sidecar_paths(path)?;
+            let specs: Vec<LayerTelemetrySpec> = backend
+                .layers
+                .iter()
+                .map(|l| LayerTelemetrySpec {
+                    attn_norm_cols: width,
+                    attn_out_cols: q_width,
+                    ffn_norm_cols: width,
+                    ffn_down_cols: if l.is_moe() { 0 } else { l.hidden_dim() },
+                    experts: if l.is_moe() { experts } else { 0 },
+                })
+                .collect();
+            let telemetry = if sidecars.stats.exists() {
+                match TelemetryStore::load_verified(&sidecars.stats, &fingerprint) {
+                    Ok(mut loaded) if loaded.layer_count() == specs.len() => {
+                        loaded.set_heal_window_tokens(at_cfg.policy.heal_window_tokens);
+                        loaded
+                    }
+                    _ => TelemetryStore::new(fingerprint, &specs, at_cfg.policy.heal_window_tokens),
+                }
+            } else {
+                TelemetryStore::new(fingerprint, &specs, at_cfg.policy.heal_window_tokens)
+            };
+            let mut overlay_applied = false;
+            if sidecars.overlay.exists()
+                && let Ok(overlay) = OverlayFile::load_verified(&sidecars.overlay, &fingerprint)
+                && backend.apply_overlay(overlay)
+            {
+                overlay_applied = true;
+                backend.recompute_weight_memory();
+            }
+            let sink = AsyncTelemetrySink::spawn(sidecars.stats.clone());
+            backend.autotune = Some(AutoTuneState {
+                config: at_cfg,
+                fingerprint,
+                sidecars,
+                telemetry,
+                sink,
+                vault,
+                overlay_applied,
+                overlay_dirty: false,
+            });
+        }
+        Ok(backend)
     }
 
     fn forward(&mut self, tokens: &[i32], verify: bool) -> Result<()> {
@@ -1288,13 +1449,15 @@ impl CpuBackend {
         let width = self.width;
         let q_width = self.heads * self.head_dim;
         let kv_width = self.kv_heads * self.head_dim;
-        let hidden = self.layers[0].gate.dims[1];
+        let hidden = self.layers[0].hidden_dim();
         let olmo2 = self.info.architecture == "olmo2";
         let olmoe = self.info.architecture == "olmoe";
         let gemma_arch = self.info.architecture == "gemma3";
         let factors = self.rope_factors.as_ref().map(Tensor::floats);
         let plt1 = self.plt1.as_ref();
         let w = &mut self.workspace;
+        let autotune = &mut self.autotune;
+        let record_telemetry = !verify && autotune.is_some();
         if let Some(plt1) = plt1 {
             plt1.r1_enter(&mut w.state[..count * width], width, count);
         }
@@ -1333,6 +1496,17 @@ impl CpuBackend {
                 }
                 &w.normalized[..count * width]
             };
+            if record_telemetry
+                && let Some(at) = autotune.as_mut()
+            {
+                at.telemetry.record_domain_batch(
+                    layer_idx,
+                    InputDomain::AttnNorm,
+                    attn_input,
+                    width,
+                    count,
+                );
+            }
             if let Some(plt1) = plt1 {
                 let pl = &plt1.layers[layer_idx];
                 plt1.matmul_qkv(
@@ -1345,16 +1519,39 @@ impl CpuBackend {
                     &mut w.key[..count * kv_width],
                     &mut w.value[..count * kv_width],
                 );
-            } else {
+            } else if let (Some(q), Some(k), Some(v)) = (
+                layer.query.as_untuned(),
+                layer.key.as_untuned(),
+                layer.value.as_untuned(),
+            ) {
                 Tensor::multiply_qkv(
-                    &layer.query,
-                    &layer.key,
-                    &layer.value,
+                    q,
+                    k,
+                    v,
                     attn_input,
                     count,
                     &mut w.query[..count * q_width],
                     &mut w.key[..count * kv_width],
                     &mut w.value[..count * kv_width],
+                );
+            } else {
+                layer.query.multiply(
+                    attn_input,
+                    count,
+                    &mut w.query[..count * q_width],
+                    &mut w.columns,
+                );
+                layer.key.multiply(
+                    attn_input,
+                    count,
+                    &mut w.key[..count * kv_width],
+                    &mut w.columns,
+                );
+                layer.value.multiply(
+                    attn_input,
+                    count,
+                    &mut w.value[..count * kv_width],
+                    &mut w.columns,
                 );
             }
             if let Some([qb, kb, vb]) = &layer.qkv_bias {
@@ -1595,6 +1792,17 @@ impl CpuBackend {
                     }
                 }
             }
+            if record_telemetry
+                && let Some(at) = autotune.as_mut()
+            {
+                at.telemetry.record_domain_batch(
+                    layer_idx,
+                    InputDomain::AttnOut,
+                    &w.attention[..count * q_width],
+                    q_width,
+                    count,
+                );
+            }
             if let Some(plt1) = plt1 {
                 let pl = &plt1.layers[layer_idx];
                 plt1.matmul(
@@ -1603,11 +1811,18 @@ impl CpuBackend {
                     count,
                     &mut w.projected[..count * width],
                 );
-            } else {
-                layer.attention_output.multiply_direct(
+            } else if let Some(attn_out) = layer.attention_output.as_untuned() {
+                attn_out.multiply_direct(
                     &w.attention[..count * q_width],
                     count,
                     &mut w.projected[..count * width],
+                );
+            } else {
+                layer.attention_output.multiply(
+                    &w.attention[..count * q_width],
+                    count,
+                    &mut w.projected[..count * width],
+                    &mut w.columns,
                 );
             }
             if let Some([post_attn, _]) = &layer.post_norms {
@@ -1670,6 +1885,17 @@ impl CpuBackend {
                 }
                 &w.normalized[..count * width]
             };
+            if record_telemetry
+                && let Some(at) = autotune.as_mut()
+            {
+                at.telemetry.record_domain_batch(
+                    layer_idx,
+                    InputDomain::FfnNorm,
+                    ffn_input,
+                    width,
+                    count,
+                );
+            }
             if let Some(plt1) = plt1 {
                 let pl = &plt1.layers[layer_idx];
                 if pl.moe_ffn {
@@ -1768,90 +1994,131 @@ impl CpuBackend {
                         &mut w.projected[..count * width],
                     );
                 }
-            } else if let Some(router) = &layer.router {
-                if count > 1 && w.moe_batch > 0 && self.used > 0 {
-                    let moe_batch = w.moe_batch;
-                    let max_assign = w.moe_max_assign;
-                    let experts = self.experts;
-                    let used = self.used;
-                    let is_gemma = self.gemma.is_some();
+            } else if let (
+                Some(router),
+                LayerFfn::Moe {
+                    gate: moe_gate,
+                    up: moe_up,
+                    down: moe_down,
+                },
+            ) = (&layer.router, &layer.ffn)
+            {
+                if let (Some(g_untuned), Some(u_untuned), Some(d_untuned)) = (
+                    moe_gate.as_untuned(),
+                    moe_up.as_untuned(),
+                    moe_down.as_untuned(),
+                ) {
+                    if count > 1 && w.moe_batch > 0 && self.used > 0 {
+                        let moe_batch = w.moe_batch;
+                        let max_assign = w.moe_max_assign;
+                        let experts = self.experts;
+                        let used = self.used;
+                        let is_gemma = self.gemma.is_some();
 
-                    for chunk_start in (0..count).step_by(moe_batch) {
-                        let c = (count - chunk_start).min(moe_batch);
-                        let x_chunk = &ffn_input[chunk_start * width..(chunk_start + c) * width];
-                        router.multiply_direct(x_chunk, c, &mut w.routed[..c * experts]);
+                        for chunk_start in (0..count).step_by(moe_batch) {
+                            let c = (count - chunk_start).min(moe_batch);
+                            let x_chunk =
+                                &ffn_input[chunk_start * width..(chunk_start + c) * width];
+                            router.multiply_direct(x_chunk, c, &mut w.routed[..c * experts]);
 
-                        let (u32_tok_exp, u32_rest) = w.moe_u32.split_at_mut(max_assign);
-                        let (u32_assign_tok, u32_rest2) = u32_rest.split_at_mut(max_assign);
-                        let (u32_slot_assign, u32_tok_k) = u32_rest2.split_at_mut(max_assign);
-                        let (expert_offsets, usize_rest) = w.moe_usize.split_at_mut(experts + 1);
-                        let (expert_counts, active_experts) = usize_rest.split_at_mut(experts);
+                            let (u32_tok_exp, u32_rest) = w.moe_u32.split_at_mut(max_assign);
+                            let (u32_assign_tok, u32_rest2) = u32_rest.split_at_mut(max_assign);
+                            let (u32_slot_assign, u32_tok_k) = u32_rest2.split_at_mut(max_assign);
+                            let (expert_offsets, usize_rest) =
+                                w.moe_usize.split_at_mut(experts + 1);
+                            let (expert_counts, active_experts) = usize_rest.split_at_mut(experts);
 
-                        expert_counts.fill(0);
-                        for t in 0..c {
-                            let selected = if olmoe {
-                                route_softmax(&w.routed[t * experts..(t + 1) * experts], used, false)?
+                            expert_counts.fill(0);
+                            for t in 0..c {
+                                let selected = if olmoe {
+                                    route_softmax(
+                                        &w.routed[t * experts..(t + 1) * experts],
+                                        used,
+                                        false,
+                                    )?
+                                } else {
+                                    route(&w.routed[t * experts..(t + 1) * experts], used)?
+                                };
+                                if record_telemetry
+                                    && let Some(at) = autotune.as_mut()
+                                {
+                                    let routed_ids: Vec<usize> =
+                                        selected.iter().map(|&(e, _)| e).collect();
+                                    at.telemetry.record_moe_hits(layer_idx, &routed_ids);
+                                }
+                                let k_sel = selected.len();
+                                u32_tok_k[t] = k_sel as u32;
+                                for (s, &(e, prob)) in selected.iter().enumerate() {
+                                    u32_tok_exp[t * used + s] = e as u32;
+                                    w.moe_token_probs[t * used + s] = prob;
+                                    expert_counts[e] += 1;
+                                }
+                            }
+
+                            expert_offsets[0] = 0;
+                            let mut n_active = 0usize;
+                            for e in 0..experts {
+                                let cnt = expert_counts[e];
+                                expert_offsets[e + 1] = expert_offsets[e] + cnt;
+                                if cnt > 0 {
+                                    active_experts[n_active] = e;
+                                    n_active += 1;
+                                }
+                            }
+                            let total_assign = expert_offsets[experts];
+                            expert_counts.copy_from_slice(&expert_offsets[..experts]);
+                            for t in 0..c {
+                                let k_sel = u32_tok_k[t] as usize;
+                                for s in 0..k_sel {
+                                    let e = u32_tok_exp[t * used + s] as usize;
+                                    let a_idx = expert_counts[e];
+                                    expert_counts[e] = a_idx + 1;
+                                    u32_assign_tok[a_idx] = t as u32;
+                                    u32_slot_assign[t * used + s] = a_idx as u32;
+                                }
+                            }
+
+                            Tensor::multiply_experts_grouped(
+                                g_untuned,
+                                u_untuned,
+                                d_untuned,
+                                x_chunk,
+                                c,
+                                &active_experts[..n_active],
+                                expert_offsets,
+                                &u32_assign_tok[..total_assign],
+                                is_gemma,
+                                &mut w.moe_inter[..total_assign * hidden],
+                                &mut w.moe_down[..total_assign * width],
+                                &mut w.moe_q8,
+                            );
+
+                            let out_chunk =
+                                &mut w.projected[chunk_start * width..(chunk_start + c) * width];
+                            let probs_ref = &w.moe_token_probs;
+                            let down_ref = &w.moe_down[..total_assign * width];
+                            let slot_assign_ref = &u32_slot_assign[..c * used];
+                            let tok_k_ref = &u32_tok_k[..c];
+                            if c >= 8 {
+                                out_chunk
+                                    .par_chunks_exact_mut(width)
+                                    .enumerate()
+                                    .for_each(|(t, out_tok)| {
+                                        out_tok.fill(0.0);
+                                        let k_sel = tok_k_ref[t] as usize;
+                                        for s in 0..k_sel {
+                                            let prob = probs_ref[t * used + s];
+                                            let a_idx = slot_assign_ref[t * used + s] as usize;
+                                            for (dst, &val) in out_tok
+                                                .iter_mut()
+                                                .zip(&down_ref[a_idx * width..(a_idx + 1) * width])
+                                            {
+                                                *dst += prob * val;
+                                            }
+                                        }
+                                    });
                             } else {
-                                route(&w.routed[t * experts..(t + 1) * experts], used)?
-                            };
-                            let k_sel = selected.len();
-                            u32_tok_k[t] = k_sel as u32;
-                            for (s, &(e, prob)) in selected.iter().enumerate() {
-                                u32_tok_exp[t * used + s] = e as u32;
-                                w.moe_token_probs[t * used + s] = prob;
-                                expert_counts[e] += 1;
-                            }
-                        }
-
-                        expert_offsets[0] = 0;
-                        let mut n_active = 0usize;
-                        for e in 0..experts {
-                            let cnt = expert_counts[e];
-                            expert_offsets[e + 1] = expert_offsets[e] + cnt;
-                            if cnt > 0 {
-                                active_experts[n_active] = e;
-                                n_active += 1;
-                            }
-                        }
-                        let total_assign = expert_offsets[experts];
-                        expert_counts.copy_from_slice(&expert_offsets[..experts]);
-                        for t in 0..c {
-                            let k_sel = u32_tok_k[t] as usize;
-                            for s in 0..k_sel {
-                                let e = u32_tok_exp[t * used + s] as usize;
-                                let a_idx = expert_counts[e];
-                                expert_counts[e] = a_idx + 1;
-                                u32_assign_tok[a_idx] = t as u32;
-                                u32_slot_assign[t * used + s] = a_idx as u32;
-                            }
-                        }
-
-                        Tensor::multiply_experts_grouped(
-                            &layer.gate,
-                            &layer.up,
-                            &layer.down,
-                            x_chunk,
-                            c,
-                            &active_experts[..n_active],
-                            expert_offsets,
-                            &u32_assign_tok[..total_assign],
-                            is_gemma,
-                            &mut w.moe_inter[..total_assign * hidden],
-                            &mut w.moe_down[..total_assign * width],
-                            &mut w.moe_q8,
-                        );
-
-                        let out_chunk =
-                            &mut w.projected[chunk_start * width..(chunk_start + c) * width];
-                        let probs_ref = &w.moe_token_probs;
-                        let down_ref = &w.moe_down[..total_assign * width];
-                        let slot_assign_ref = &u32_slot_assign[..c * used];
-                        let tok_k_ref = &u32_tok_k[..c];
-                        if c >= 8 {
-                            out_chunk
-                                .par_chunks_exact_mut(width)
-                                .enumerate()
-                                .for_each(|(t, out_tok)| {
+                                for (t, out_tok) in out_chunk.chunks_exact_mut(width).enumerate() {
                                     out_tok.fill(0.0);
                                     let k_sel = tok_k_ref[t] as usize;
                                     for s in 0..k_sel {
@@ -1864,85 +2131,146 @@ impl CpuBackend {
                                             *dst += prob * val;
                                         }
                                     }
-                                });
-                        } else {
-                            for (t, out_tok) in out_chunk.chunks_exact_mut(width).enumerate() {
-                                out_tok.fill(0.0);
-                                let k_sel = tok_k_ref[t] as usize;
-                                for s in 0..k_sel {
-                                    let prob = probs_ref[t * used + s];
-                                    let a_idx = slot_assign_ref[t * used + s] as usize;
+                                }
+                            }
+                        }
+                    } else {
+                        for t in 0..count {
+                            let x_tok = &ffn_input[t * width..(t + 1) * width];
+                            router.multiply_direct(x_tok, 1, &mut w.routed[..self.experts]);
+                            let selected = if olmoe {
+                                route_softmax(&w.routed[..self.experts], self.used, false)?
+                            } else {
+                                route(&w.routed[..self.experts], self.used)?
+                            };
+                            if record_telemetry
+                                && let Some(at) = autotune.as_mut()
+                            {
+                                let routed_ids: Vec<usize> =
+                                    selected.iter().map(|&(e, _)| e).collect();
+                                at.telemetry.record_moe_hits(layer_idx, &routed_ids);
+                            }
+                            let out_tok = &mut w.projected[t * width..(t + 1) * width];
+                            out_tok.fill(0.0);
+                            let k_sel = selected.len();
+                            if w.gate.len() >= k_sel * hidden
+                                && w.up.len() >= k_sel * hidden
+                                && w.columns.len() >= k_sel * width
+                            {
+                                Tensor::multiply_experts_gate_up(
+                                    g_untuned,
+                                    u_untuned,
+                                    &selected,
+                                    x_tok,
+                                    &mut w.gate[..k_sel * hidden],
+                                    &mut w.up[..k_sel * hidden],
+                                );
+                                if self.gemma.is_some() {
+                                    for (g, u) in w.gate[..k_sel * hidden]
+                                        .iter_mut()
+                                        .zip(&w.up[..k_sel * hidden])
+                                    {
+                                        let gelu = 0.5
+                                            * *g
+                                            * (1.0
+                                                + (0.797_884_6
+                                                    * *g
+                                                    * (1.0 + 0.044715 * *g * *g))
+                                                    .tanh());
+                                        *g = gelu * u;
+                                    }
+                                } else {
+                                    for (g, u) in w.gate[..k_sel * hidden]
+                                        .iter_mut()
+                                        .zip(&w.up[..k_sel * hidden])
+                                    {
+                                        *g = *g / (1.0 + (-*g).exp()) * u;
+                                    }
+                                }
+                                Tensor::multiply_experts_down(
+                                    d_untuned,
+                                    &selected,
+                                    &w.gate[..k_sel * hidden],
+                                    &mut w.columns[..k_sel * width],
+                                );
+                                for (slot, &(_, probability)) in selected.iter().enumerate() {
                                     for (dst, &val) in out_tok
                                         .iter_mut()
-                                        .zip(&down_ref[a_idx * width..(a_idx + 1) * width])
+                                        .zip(&w.columns[slot * width..(slot + 1) * width])
                                     {
-                                        *dst += prob * val;
+                                        *dst += probability * val;
+                                    }
+                                }
+                            } else {
+                                for (expert, probability) in selected {
+                                    rayon::join(
+                                        || {
+                                            g_untuned.multiply_expert(
+                                                expert,
+                                                x_tok,
+                                                &mut w.gate[..hidden],
+                                            )
+                                        },
+                                        || {
+                                            u_untuned.multiply_expert(
+                                                expert,
+                                                x_tok,
+                                                &mut w.up[..hidden],
+                                            )
+                                        },
+                                    );
+                                    if self.gemma.is_some() {
+                                        for (g, u) in w.gate.iter_mut().zip(&w.up).take(hidden) {
+                                            let gelu = 0.5
+                                                * *g
+                                                * (1.0
+                                                    + (0.797_884_6
+                                                        * *g
+                                                        * (1.0 + 0.044715 * *g * *g))
+                                                        .tanh());
+                                            *g = gelu * u;
+                                        }
+                                    } else {
+                                        for (g, u) in w.gate.iter_mut().zip(&w.up).take(hidden) {
+                                            *g = *g / (1.0 + (-*g).exp()) * u;
+                                        }
+                                    }
+                                    d_untuned.multiply_expert(
+                                        expert,
+                                        &w.gate[..hidden],
+                                        &mut w.moe_expert[..width],
+                                    );
+                                    for (dst, &val) in
+                                        out_tok.iter_mut().zip(&w.moe_expert[..width])
+                                    {
+                                        *dst += probability * val;
                                     }
                                 }
                             }
                         }
                     }
                 } else {
-                for t in 0..count {
-                    let x_tok = &ffn_input[t * width..(t + 1) * width];
-                    router.multiply_direct(x_tok, 1, &mut w.routed[..self.experts]);
-                    let selected = if olmoe {
-                        route_softmax(&w.routed[..self.experts], self.used, false)?
-                    } else {
-                        route(&w.routed[..self.experts], self.used)?
-                    };
-                    let out_tok = &mut w.projected[t * width..(t + 1) * width];
-                    out_tok.fill(0.0);
-                    let k_sel = selected.len();
-                    if w.gate.len() >= k_sel * hidden
-                        && w.up.len() >= k_sel * hidden
-                        && w.columns.len() >= k_sel * width
-                    {
-                        Tensor::multiply_experts_gate_up(
-                            &layer.gate,
-                            &layer.up,
-                            &selected,
-                            x_tok,
-                            &mut w.gate[..k_sel * hidden],
-                            &mut w.up[..k_sel * hidden],
-                        );
-                        if self.gemma.is_some() {
-                            for (g, u) in w.gate[..k_sel * hidden]
-                                .iter_mut()
-                                .zip(&w.up[..k_sel * hidden])
-                            {
-                                let gelu = 0.5
-                                    * *g
-                                    * (1.0 + (0.797_884_6 * *g * (1.0 + 0.044715 * *g * *g)).tanh());
-                                *g = gelu * u;
-                            }
+                    for t in 0..count {
+                        let x_tok = &ffn_input[t * width..(t + 1) * width];
+                        router.multiply_direct(x_tok, 1, &mut w.routed[..self.experts]);
+                        let selected = if olmoe {
+                            route_softmax(&w.routed[..self.experts], self.used, false)?
                         } else {
-                            for (g, u) in w.gate[..k_sel * hidden]
-                                .iter_mut()
-                                .zip(&w.up[..k_sel * hidden])
-                            {
-                                *g = *g / (1.0 + (-*g).exp()) * u;
-                            }
+                            route(&w.routed[..self.experts], self.used)?
+                        };
+                        if record_telemetry
+                            && let Some(at) = autotune.as_mut()
+                        {
+                            let routed_ids: Vec<usize> =
+                                selected.iter().map(|&(e, _)| e).collect();
+                            at.telemetry.record_moe_hits(layer_idx, &routed_ids);
                         }
-                        Tensor::multiply_experts_down(
-                            &layer.down,
-                            &selected,
-                            &w.gate[..k_sel * hidden],
-                            &mut w.columns[..k_sel * width],
-                        );
-                        for (slot, &(_, probability)) in selected.iter().enumerate() {
-                            for (dst, &val) in out_tok
-                                .iter_mut()
-                                .zip(&w.columns[slot * width..(slot + 1) * width])
-                            {
-                                *dst += probability * val;
-                            }
-                        }
-                    } else {
+                        let out_tok = &mut w.projected[t * width..(t + 1) * width];
+                        out_tok.fill(0.0);
                         for (expert, probability) in selected {
                             rayon::join(
-                                || layer.gate.multiply_expert(expert, x_tok, &mut w.gate[..hidden]),
-                                || layer.up.multiply_expert(expert, x_tok, &mut w.up[..hidden]),
+                                || moe_gate.multiply_expert(expert, x_tok, &mut w.gate[..hidden]),
+                                || moe_up.multiply_expert(expert, x_tok, &mut w.up[..hidden]),
                             );
                             if self.gemma.is_some() {
                                 for (g, u) in w.gate.iter_mut().zip(&w.up).take(hidden) {
@@ -1958,7 +2286,7 @@ impl CpuBackend {
                                     *g = *g / (1.0 + (-*g).exp()) * u;
                                 }
                             }
-                            layer.down.multiply_expert(
+                            moe_down.multiply_expert(
                                 expert,
                                 &w.gate[..hidden],
                                 &mut w.moe_expert[..width],
@@ -1969,16 +2297,30 @@ impl CpuBackend {
                         }
                     }
                 }
+            } else if let LayerFfn::Dense { gate, up, down } = &layer.ffn {
+                if let (Some(g_untuned), Some(u_untuned)) = (gate.as_untuned(), up.as_untuned()) {
+                    Tensor::multiply_pair(
+                        g_untuned,
+                        u_untuned,
+                        ffn_input,
+                        count,
+                        &mut w.gate[..count * hidden],
+                        &mut w.up[..count * hidden],
+                    );
+                } else {
+                    gate.multiply(
+                        ffn_input,
+                        count,
+                        &mut w.gate[..count * hidden],
+                        &mut w.columns,
+                    );
+                    up.multiply(
+                        ffn_input,
+                        count,
+                        &mut w.up[..count * hidden],
+                        &mut w.columns,
+                    );
                 }
-            } else {
-                Tensor::multiply_pair(
-                    &layer.gate,
-                    &layer.up,
-                    ffn_input,
-                    count,
-                    &mut w.gate[..count * hidden],
-                    &mut w.up[..count * hidden],
-                );
                 if self.gemma.is_some() {
                     if count >= 4 {
                         w.gate[..count * hidden]
@@ -2016,11 +2358,31 @@ impl CpuBackend {
                         *g = *g / (1.0 + (-*g).exp()) * u;
                     }
                 }
-                layer.down.multiply_direct(
-                    &w.gate[..count * hidden],
-                    count,
-                    &mut w.projected[..count * width],
-                );
+                if record_telemetry
+                    && let Some(at) = autotune.as_mut()
+                {
+                    at.telemetry.record_domain_batch(
+                        layer_idx,
+                        InputDomain::FfnDown,
+                        &w.gate[..count * hidden],
+                        hidden,
+                        count,
+                    );
+                }
+                if let Some(d_untuned) = down.as_untuned() {
+                    d_untuned.multiply_direct(
+                        &w.gate[..count * hidden],
+                        count,
+                        &mut w.projected[..count * width],
+                    );
+                } else {
+                    down.multiply(
+                        &w.gate[..count * hidden],
+                        count,
+                        &mut w.projected[..count * width],
+                        &mut w.columns,
+                    );
+                }
             }
             if let Some([_, post_ffn]) = &layer.post_norms {
                 if count == 1 {
@@ -2090,6 +2452,9 @@ impl CpuBackend {
             if let Some(tokens) = tokens {
                 self.history.extend_from_slice(tokens);
             }
+            if record_telemetry {
+                self.finish_autotune_tokens(count);
+            }
             return Ok(());
         }
         let output = self.output.as_ref().unwrap_or(&self.embedding);
@@ -2142,7 +2507,354 @@ impl CpuBackend {
         if let Some(tokens) = tokens {
             self.history.extend_from_slice(tokens);
         }
+        if record_telemetry {
+            self.finish_autotune_tokens(count);
+        }
         Ok(())
+    }
+
+    fn finish_autotune_tokens(&mut self, count: usize) {
+        let should_heal = match self.autotune.as_mut() {
+            Some(at) => at.telemetry.finish_tokens(count),
+            None => return,
+        };
+        if should_heal {
+            self.heal_spiked_regions();
+            if let Some(at) = self.autotune.as_mut() {
+                at.telemetry.reset_recent_window();
+            }
+        }
+    }
+
+    fn recompute_weight_memory(&mut self) {
+        let mut total = self.embedding.allocated_bytes();
+        if let Some(t) = &self.output_norm {
+            total += t.allocated_bytes();
+        }
+        if let Some(t) = &self.output {
+            total += t.allocated_bytes();
+        }
+        if let Some(t) = &self.rope_factors {
+            total += t.allocated_bytes();
+        }
+        if let Some(rt) = &self.plt1 {
+            total += rt.allocated_bytes();
+        }
+        for layer in &self.layers {
+            total += layer.weights_allocated_bytes();
+        }
+        self.memory.weights_allocated_bytes = total;
+        self.memory.numerical_reservation_bytes = self
+            .memory
+            .weights_allocated_bytes
+            .saturating_add(self.memory.workspace_allocated_bytes)
+            .saturating_add(self.memory.kv_allocated_bytes)
+            .saturating_add(self.memory.logits_allocated_bytes)
+            .saturating_add(self.memory.token_state_allocated_bytes)
+            .saturating_add(self.memory.prefix_capacity_bytes)
+            .saturating_add(self.memory.worker_scratch_bound_bytes);
+    }
+
+    fn apply_overlay(&mut self, overlay: OverlayFile) -> bool {
+        let mut applied_any = false;
+        for entry in overlay.entries {
+            match entry {
+                OverlayEntry::DenseBlocks {
+                    tensor_name,
+                    cold_blocks,
+                    bit1,
+                    ..
+                } => {
+                    let Some((layer_idx, suffix)) = parse_block_tensor(&tensor_name) else {
+                        continue;
+                    };
+                    let Some(layer) = self.layers.get_mut(layer_idx) else {
+                        continue;
+                    };
+                    let target = match suffix {
+                        "attn_q.weight" => Some(&mut layer.query),
+                        "attn_k.weight" => Some(&mut layer.key),
+                        "attn_v.weight" => Some(&mut layer.value),
+                        "attn_output.weight" => Some(&mut layer.attention_output),
+                        "ffn_gate.weight" => match &mut layer.ffn {
+                            LayerFfn::Dense { gate, .. } => Some(gate),
+                            LayerFfn::Moe { .. } => None,
+                        },
+                        "ffn_up.weight" => match &mut layer.ffn {
+                            LayerFfn::Dense { up, .. } => Some(up),
+                            LayerFfn::Moe { .. } => None,
+                        },
+                        "ffn_down.weight" => match &mut layer.ffn {
+                            LayerFfn::Dense { down, .. } => Some(down),
+                            LayerFfn::Moe { .. } => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(proj) = target
+                        && proj.apply_cold_blocks(cold_blocks, bit1).is_ok()
+                    {
+                        applied_any = true;
+                    }
+                }
+                OverlayEntry::MoeExperts {
+                    tensor_name,
+                    cold_experts,
+                    ..
+                } => {
+                    let Some((layer_idx, suffix)) = parse_block_tensor(&tensor_name) else {
+                        continue;
+                    };
+                    let Some(layer) = self.layers.get_mut(layer_idx) else {
+                        continue;
+                    };
+                    let LayerFfn::Moe { gate, up, down } = &mut layer.ffn else {
+                        continue;
+                    };
+                    let target = match suffix {
+                        "ffn_gate_exps.weight" => Some(gate),
+                        "ffn_up_exps.weight" => Some(up),
+                        "ffn_down_exps.weight" => Some(down),
+                        _ => None,
+                    };
+                    if let Some(proj) = target
+                        && proj.apply_cold_experts(cold_experts).is_ok()
+                    {
+                        applied_any = true;
+                    }
+                }
+            }
+        }
+        applied_any
+    }
+
+    fn build_overlay_file(
+        &self,
+        fingerprint: VaultFingerprint,
+        tuned_after_tokens: u64,
+    ) -> OverlayFile {
+        let mut entries = Vec::new();
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            for (proj, suffix) in [
+                (&layer.query, "attn_q.weight"),
+                (&layer.key, "attn_k.weight"),
+                (&layer.value, "attn_v.weight"),
+                (&layer.attention_output, "attn_output.weight"),
+            ] {
+                if let Some(e) = proj.to_overlay_entry(&format!("blk.{layer_idx}.{suffix}")) {
+                    entries.push(e);
+                }
+            }
+            match &layer.ffn {
+                LayerFfn::Dense { gate, up, down } => {
+                    for (proj, suffix) in [
+                        (gate, "ffn_gate.weight"),
+                        (up, "ffn_up.weight"),
+                        (down, "ffn_down.weight"),
+                    ] {
+                        if let Some(e) =
+                            proj.to_overlay_entry(&format!("blk.{layer_idx}.{suffix}"))
+                        {
+                            entries.push(e);
+                        }
+                    }
+                }
+                LayerFfn::Moe { gate, up, down } => {
+                    for (proj, suffix) in [
+                        (gate, "ffn_gate_exps.weight"),
+                        (up, "ffn_up_exps.weight"),
+                        (down, "ffn_down_exps.weight"),
+                    ] {
+                        if let Some(e) =
+                            proj.to_overlay_entry(&format!("blk.{layer_idx}.{suffix}"))
+                        {
+                            entries.push(e);
+                        }
+                    }
+                }
+            }
+        }
+        OverlayFile {
+            fingerprint,
+            tuned_after_tokens,
+            entries,
+        }
+    }
+
+    fn heal_spiked_regions(&mut self) {
+        let Some(at) = self.autotune.as_mut() else {
+            return;
+        };
+        let spike_ratio = at.config.policy.heal_spike_ratio;
+        let mut any_healed = false;
+
+        for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
+            // 1. Dense attention projections
+            for (proj, suffix, domain) in [
+                (&mut layer.query, "attn_q.weight", InputDomain::AttnNorm),
+                (&mut layer.key, "attn_k.weight", InputDomain::AttnNorm),
+                (&mut layer.value, "attn_v.weight", InputDomain::AttnNorm),
+                (
+                    &mut layer.attention_output,
+                    "attn_output.weight",
+                    InputDomain::AttnOut,
+                ),
+            ] {
+                if heal_dense_if_spiked(
+                    proj,
+                    layer_idx,
+                    suffix,
+                    domain,
+                    spike_ratio,
+                    &at.telemetry,
+                    &at.vault,
+                ) {
+                    any_healed = true;
+                }
+            }
+
+            // 2. Dense or MoE FFN projections
+            match &mut layer.ffn {
+                LayerFfn::Dense { gate, up, down } => {
+                    for (proj, suffix, domain) in [
+                        (gate, "ffn_gate.weight", InputDomain::FfnNorm),
+                        (up, "ffn_up.weight", InputDomain::FfnNorm),
+                        (down, "ffn_down.weight", InputDomain::FfnDown),
+                    ] {
+                        if heal_dense_if_spiked(
+                            proj,
+                            layer_idx,
+                            suffix,
+                            domain,
+                            spike_ratio,
+                            &at.telemetry,
+                            &at.vault,
+                        ) {
+                            any_healed = true;
+                        }
+                    }
+                }
+                LayerFfn::Moe { gate, up, down } => {
+                    if gate.has_cold_experts() || up.has_cold_experts() || down.has_cold_experts() {
+                        let recent = at.telemetry.recent_expert_hits(layer_idx);
+                        if !recent.is_empty() {
+                            let recent_f32: Vec<f32> = recent.iter().map(|&h| h as f32).collect();
+                            let median = median_f32(&recent_f32).max(1.0);
+                            let threshold = spike_ratio * median;
+                            let to_heal: Vec<usize> = recent
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(e, &hits)| {
+                                    (hits > 0 && (hits as f32) >= threshold).then_some(e)
+                                })
+                                .collect();
+                            if !to_heal.is_empty() {
+                                for (proj, suffix) in [
+                                    (gate, "ffn_gate_exps.weight"),
+                                    (up, "ffn_up_exps.weight"),
+                                    (down, "ffn_down_exps.weight"),
+                                ] {
+                                    let tensor_name = format!("blk.{layer_idx}.{suffix}");
+                                    if let Ok(n) =
+                                        proj.heal_experts(&to_heal, &at.vault, &tensor_name)
+                                        && n > 0
+                                    {
+                                        any_healed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if any_healed {
+            at.overlay_dirty = true;
+            self.recompute_weight_memory();
+        }
+    }
+
+    fn run_idle_tune(&mut self) -> Result<bool> {
+        let Some(at) = self.autotune.as_mut() else {
+            return Ok(false);
+        };
+        let bottom_percentile = at.config.policy.bottom_percentile;
+        let mut demoted_any = false;
+
+        for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
+            for (proj, domain) in [
+                (&mut layer.query, InputDomain::AttnNorm),
+                (&mut layer.key, InputDomain::AttnNorm),
+                (&mut layer.value, InputDomain::AttnNorm),
+                (&mut layer.attention_output, InputDomain::AttnOut),
+            ] {
+                if demote_dense_if_eligible(proj, layer_idx, domain, bottom_percentile, &at.telemetry)? {
+                    demoted_any = true;
+                }
+            }
+
+            match &mut layer.ffn {
+                LayerFfn::Dense { gate, up, down } => {
+                    for (proj, domain) in [
+                        (gate, InputDomain::FfnNorm),
+                        (up, InputDomain::FfnNorm),
+                        (down, InputDomain::FfnDown),
+                    ] {
+                        if demote_dense_if_eligible(
+                            proj,
+                            layer_idx,
+                            domain,
+                            bottom_percentile,
+                            &at.telemetry,
+                        )? {
+                            demoted_any = true;
+                        }
+                    }
+                }
+                LayerFfn::Moe { gate, up, down } => {
+                    let hits = at.telemetry.expert_hits(layer_idx);
+                    if hits.len() >= 2 {
+                        let scores: Vec<f64> = hits.iter().map(|&h| h as f64).collect();
+                        let cold = select_cold_indices(&scores, bottom_percentile);
+                        if !cold.is_empty() {
+                            let ffn_norm_energy =
+                                at.telemetry.domain_energy(layer_idx, InputDomain::FfnNorm);
+                            for (proj, use_ffn_norm) in
+                                [(gate, true), (up, true), (down, false)]
+                            {
+                                let (w, rows, exps) = proj.dims();
+                                if proj.as_untuned().is_none()
+                                    || w == 0
+                                    || !w.is_multiple_of(BIT1_BLOCK_COLS)
+                                    || rows == 0
+                                    || exps != hits.len()
+                                {
+                                    continue;
+                                }
+                                let uniform;
+                                let energy: &[f64] =
+                                    if use_ffn_norm && ffn_norm_energy.len() == w {
+                                        ffn_norm_energy
+                                    } else {
+                                        uniform = vec![1.0f64; w];
+                                        &uniform
+                                    };
+                                if !proj.demote_experts(&cold, energy)?.is_empty() {
+                                    demoted_any = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        at.overlay_applied = true;
+        if demoted_any {
+            at.overlay_dirty = true;
+            self.recompute_weight_memory();
+        }
+        Ok(demoted_any)
     }
 
     pub fn logits(&self) -> Result<&[f32]> {
@@ -2539,6 +3251,154 @@ impl Backend for CpuBackend {
     fn speculation_stats(&self) -> Option<SpeculationStats> {
         (self.options.speculative_window > 0).then(|| self.speculation.clone())
     }
+    fn on_request_complete(&mut self) -> Result<()> {
+        let should_idle_tune = match self.autotune.as_ref() {
+            Some(at) => {
+                at.sink.flush_sync(&at.telemetry)?;
+                at.config.auto_tune_on_idle
+                    && !at.overlay_applied
+                    && at.telemetry.total_tokens() >= at.config.policy.min_tokens
+            }
+            None => return Ok(()),
+        };
+        if should_idle_tune {
+            self.run_idle_tune()?;
+        }
+        let save_info = self.autotune.as_ref().and_then(|at| {
+            at.overlay_dirty.then(|| {
+                (
+                    at.fingerprint,
+                    at.telemetry.total_tokens(),
+                    at.sidecars.overlay.clone(),
+                )
+            })
+        });
+        if let Some((fingerprint, tuned_after_tokens, overlay_path)) = save_info {
+            let overlay = self.build_overlay_file(fingerprint, tuned_after_tokens);
+            overlay.save_atomic(&overlay_path)?;
+            if let Some(at) = self.autotune.as_mut() {
+                at.overlay_dirty = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CpuBackend {
+    fn drop(&mut self) {
+        if let Some(at) = &self.autotune {
+            let _ = at.sink.flush_sync(&at.telemetry);
+        }
+    }
+}
+
+fn parse_block_tensor(name: &str) -> Option<(usize, &str)> {
+    let rest = name.strip_prefix("blk.")?;
+    let (layer_str, suffix) = rest.split_once('.')?;
+    let layer = layer_str.parse::<usize>().ok()?;
+    Some((layer, suffix))
+}
+
+fn median_f32(values: &[f32]) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable_by(f32::total_cmp);
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        0.5 * (sorted[mid - 1] + sorted[mid])
+    }
+}
+
+fn heal_dense_if_spiked(
+    proj: &mut AdaptiveDense,
+    layer_idx: usize,
+    suffix: &str,
+    domain: InputDomain,
+    spike_ratio: f32,
+    telemetry: &TelemetryStore,
+    vault: &VaultReader,
+) -> bool {
+    if proj.cold_blocks().is_empty() {
+        return false;
+    }
+    let (width, _) = proj.dims();
+    if width < 512 || !width.is_multiple_of(BIT1_BLOCK_COLS) {
+        return false;
+    }
+    let recent = telemetry.recent_domain_energy(layer_idx, domain);
+    if recent.len() != width {
+        return false;
+    }
+    let n_blocks = width / BIT1_BLOCK_COLS;
+    let mut block_e = Vec::with_capacity(n_blocks);
+    for b in 0..n_blocks {
+        let start = b * BIT1_BLOCK_COLS;
+        let sum: f32 = recent[start..start + BIT1_BLOCK_COLS].iter().sum();
+        block_e.push(sum);
+    }
+    let median = median_f32(&block_e);
+    if median <= 0.0 {
+        return false;
+    }
+    let threshold = spike_ratio * median;
+    let to_heal: Vec<u16> = proj
+        .cold_blocks()
+        .iter()
+        .copied()
+        .filter(|&b| (b as usize) < block_e.len() && block_e[b as usize] >= threshold)
+        .collect();
+    if to_heal.is_empty() {
+        return false;
+    }
+    let tensor_name = format!("blk.{layer_idx}.{suffix}");
+    match proj.heal_blocks(&to_heal, vault, &tensor_name) {
+        Ok(n) => n > 0,
+        Err(_) => false,
+    }
+}
+
+fn demote_dense_if_eligible(
+    proj: &mut AdaptiveDense,
+    layer_idx: usize,
+    domain: InputDomain,
+    bottom_percentile: u8,
+    telemetry: &TelemetryStore,
+) -> Result<bool> {
+    if proj.as_untuned().is_none() {
+        return Ok(false);
+    }
+    let (width, rows) = proj.dims();
+    if width < 512 || !width.is_multiple_of(BIT1_BLOCK_COLS) || rows == 0 {
+        return Ok(false);
+    }
+    let energy = telemetry.domain_energy(layer_idx, domain);
+    if energy.len() != width {
+        return Ok(false);
+    }
+    let n_blocks = width / BIT1_BLOCK_COLS;
+    let mut block_scores = Vec::with_capacity(n_blocks);
+    for b in 0..n_blocks {
+        let start = b * BIT1_BLOCK_COLS;
+        let sum: f64 = energy[start..start + BIT1_BLOCK_COLS].iter().sum();
+        block_scores.push(sum);
+    }
+    let cold_indices = select_cold_indices(&block_scores, bottom_percentile);
+    if cold_indices.is_empty() {
+        return Ok(false);
+    }
+    let cold_blocks: Vec<u16> = cold_indices
+        .iter()
+        .map(|&b| {
+            u16::try_from(b)
+                .map_err(|_| invalid(format!("block index {b} exceeds u16::MAX")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    proj.demote_blocks(&cold_blocks, energy)?;
+    Ok(true)
 }
 
 #[cfg(test)]

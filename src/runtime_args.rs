@@ -213,6 +213,7 @@ impl RuntimeArgs {
             speculative_window: self.speculative_window,
             scalar_kernels: self.scalar_kernels,
             int8_kernels: !self.f32_weights && !self.scalar_kernels,
+            auto_tune: None,
         }
     }
 

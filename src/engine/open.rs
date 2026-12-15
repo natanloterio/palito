@@ -30,6 +30,13 @@ pub(super) fn open(path: &Path, options: &EngineOptions) -> Result<Opened> {
     if options.threads == 0 {
         return Err(Error::Invalid("threads must be positive".into()));
     }
+    if options.auto_tune.is_some()
+        && (options.device != Device::Cpu || crate::plt1::is_plt1_file(path))
+    {
+        return Err(Error::Invalid(
+            "--auto-tune currently supports GGUF models on --backend cpu".into(),
+        ));
+    }
     let trained = crate::model_context_tokens(path)?;
     match options.device {
         Device::Cpu => open_cpu(path, options, trained),
@@ -45,6 +52,11 @@ pub(super) fn open_slots(
     options: &EngineOptions,
     slots: u32,
 ) -> Result<Opened<dyn SlotBackend>> {
+    if options.auto_tune.is_some() {
+        return Err(Error::Invalid(
+            "--auto-tune currently supports GGUF models on --backend cpu".into(),
+        ));
+    }
     if options.device != Device::Cuda {
         return Err(Error::Invalid("--parallel above 1 requires the CUDA backend".into()));
     }
@@ -114,10 +126,16 @@ fn open_cpu(path: &Path, options: &EngineOptions, trained: u32) -> Result<Opened
             &config,
             CpuOptions {
                 int8_kernels: true,
+                auto_tune: options.auto_tune.clone(),
                 ..CpuOptions::default()
             },
         )?)
     } else {
+        if options.auto_tune.is_some() {
+            return Err(Error::Invalid(
+                "--auto-tune is not supported for this model architecture".into(),
+            ));
+        }
         Box::new(crate::reference::ReferenceBackend::open(path, &config)?)
     };
     Ok(Opened {

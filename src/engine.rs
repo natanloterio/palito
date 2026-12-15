@@ -91,6 +91,8 @@ pub struct EngineOptions {
     /// (implicitly enables `paged_kv`; default sizes the pool from `--context`).
     #[cfg(feature = "cuda")]
     pub kv_pool_fraction: Option<f32>,
+    /// CPU GGUF: enable usage-driven 1-bit auto-tuning, telemetry, and auto-healing.
+    pub auto_tune: Option<crate::autotune::AutoTuneConfig>,
 }
 
 impl Default for EngineOptions {
@@ -127,6 +129,7 @@ impl Default for EngineOptions {
             paged_kv: false,
             #[cfg(feature = "cuda")]
             kv_pool_fraction: None,
+            auto_tune: None,
         }
     }
 }

@@ -63,6 +63,9 @@ pub(crate) struct RuntimeArgs {
     /// CPU threads for host-side work.
     #[arg(long, default_value_t = 4, value_name = "N", help_heading = "Backend")]
     threads: u32,
+    /// Usage-driven 1-bit auto-tuning, telemetry, and auto-healing (CPU GGUF).
+    #[arg(long, help_heading = "Backend")]
+    pub(crate) auto_tune: bool,
     /// Prefill batch capacity [default: 128; chat on CUDA: 4096, capped by --context].
     #[arg(
         long,
@@ -213,13 +216,16 @@ impl RuntimeArgs {
             speculative_window: self.speculative_window,
             scalar_kernels: self.scalar_kernels,
             int8_kernels: !self.f32_weights && !self.scalar_kernels,
-            auto_tune: None,
+            auto_tune: self.auto_tune.then(palito::autotune::AutoTuneConfig::default),
         }
     }
 
     fn resolved_backend(&self) -> LocalBackend {
         if let Some(backend) = self.backend {
             return backend;
+        }
+        if self.auto_tune && !palito::plt1::is_plt1_file(&self.model) {
+            return LocalBackend::Cpu;
         }
         #[cfg(feature = "cuda")]
         if palito::plt1::is_plt1_file(&self.model) {
@@ -233,7 +239,20 @@ impl RuntimeArgs {
         LocalBackend::Cpu
     }
 
+    fn check_auto_tune(&self) -> Result<()> {
+        if self.auto_tune
+            && (self.resolved_backend() != LocalBackend::Cpu
+                || palito::plt1::is_plt1_file(&self.model))
+        {
+            return Err(palito::Error::Invalid(
+                "--auto-tune currently supports GGUF models on --backend cpu".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn open(&self) -> Result<Box<dyn Backend>> {
+        self.check_auto_tune()?;
         #[allow(unused_variables)]
         let backend = self.resolved_backend();
         #[cfg(feature = "cuda")]
@@ -305,6 +324,11 @@ impl RuntimeArgs {
     /// Layouts without the fast path run on the reference backend, which has
     /// none of the fast path's policy options.
     fn open_cpu_reference(&self) -> Result<Box<dyn Backend>> {
+        if self.auto_tune {
+            return Err(palito::Error::Invalid(
+                "--auto-tune is not supported for this model architecture".into(),
+            ));
+        }
         if self.f32_weights
             || self.sequential_prefill
             || self.memory_limit_bytes.is_some()
@@ -376,6 +400,7 @@ impl RuntimeArgs {
     /// context, fastest profile that opens, decode graph, 4096-token prefill).
     #[cfg(feature = "cuda")]
     pub(crate) fn cuda_engine_options(&self) -> Result<palito::engine::EngineOptions> {
+        self.check_auto_tune()?;
         self.check_cpu_policy()?;
         Ok(palito::engine::EngineOptions {
             device: palito::engine::Device::Cuda,

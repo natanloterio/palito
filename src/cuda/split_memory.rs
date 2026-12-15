@@ -1203,6 +1203,35 @@ impl SplitMoeLayerRuntime {
                 cpu_stats: None,
             });
         }
+        if router_ids_d.len() != router_w_d.len() || !router_ids_d.len().is_multiple_of(m) {
+            return Err(Error::Invalid(format!(
+                "SplitMoeLayerRuntime::forward_batched router length mismatch: ids={}, weights={}, m={m}",
+                router_ids_d.len(),
+                router_w_d.len()
+            )));
+        }
+        let top_k = router_ids_d.len() / m;
+        self.forward_batched_with_topk(m, top_k, x_d, router_ids_d, router_w_d, out_d)
+    }
+
+    /// Zero-allocation variant of [`Self::forward_batched`] accepting caller-owned scratch
+    /// buffers `router_ids_d` / `router_w_d` with capacity `>= m * top_k`.
+    pub fn forward_batched_with_topk(
+        &self,
+        m: usize,
+        top_k: usize,
+        x_d: &CudaSlice<f32>,
+        router_ids_d: &CudaSlice<i32>,
+        router_w_d: &CudaSlice<f32>,
+        out_d: &mut CudaSlice<f32>,
+    ) -> Result<SplitMoeStepStats> {
+        if m == 0 {
+            return Ok(SplitMoeStepStats {
+                hot_routed: 0,
+                cold_routed: 0,
+                cpu_stats: None,
+            });
+        }
         let total_elems = m
             .checked_mul(self.d_model)
             .ok_or_else(|| Error::Invalid("SplitMoeLayerRuntime::forward_batched elem overflow".into()))?;
@@ -1213,15 +1242,16 @@ impl SplitMoeLayerRuntime {
                 out_d.len()
             )));
         }
-        if router_ids_d.len() != router_w_d.len() || !router_ids_d.len().is_multiple_of(m) {
+        let total_assigns = m
+            .checked_mul(top_k)
+            .ok_or_else(|| Error::Invalid("SplitMoeLayerRuntime::forward_batched assign overflow".into()))?;
+        if router_ids_d.len() < total_assigns || router_w_d.len() < total_assigns {
             return Err(Error::Invalid(format!(
-                "SplitMoeLayerRuntime::forward_batched router length mismatch: ids={}, weights={}, m={m}",
+                "SplitMoeLayerRuntime::forward_batched router buffer too small: ids={}, weights={}, need {total_assigns}",
                 router_ids_d.len(),
                 router_w_d.len()
             )));
         }
-        let total_assigns = router_ids_d.len();
-        let top_k = total_assigns / m;
         self.ctx.bind_to_thread().map_err(split_err)?;
         if top_k == 0 {
             self.launch_zero_f32(out_d, total_elems)?;

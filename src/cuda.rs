@@ -2436,6 +2436,7 @@ mod decode;
 mod eagle3;
 pub mod eb_mtp;
 pub mod engram;
+pub mod engram_store;
 pub(super) mod fp8;
 #[cfg(test)]
 mod grouped_bench;

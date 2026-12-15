@@ -678,15 +678,24 @@ impl SplitMoeScratch {
         &mut self,
         ctx: &Arc<CudaContext>,
         gpu_stream: &Arc<CudaStream>,
+        dma_stream: &Arc<CudaStream>,
         elems: usize,
         assigns: usize,
     ) -> Result<()> {
-        if self.h_x_pinned.len() < elems {
+        let grow_elems = self.h_x_pinned.len() < elems;
+        let grow_assigns = self.h_routed_ids.len() < assigns;
+        if grow_elems || grow_assigns {
+            // Drain any in-flight async H2D/D2H or GPU kernels referencing the previous scratch
+            // buffers before reallocating and dropping them.
+            dma_stream.synchronize().map_err(split_err)?;
+            gpu_stream.synchronize().map_err(split_err)?;
+        }
+        if grow_elems {
             self.h_x_pinned = MappedHostBuffer::alloc_zeroed(ctx, elems)?;
             self.h_y_cold_pinned = MappedHostBuffer::alloc_zeroed(ctx, elems)?;
             self.d_y_cold = gpu_stream.alloc_zeros::<f32>(elems).map_err(split_err)?;
         }
-        if self.h_routed_ids.len() < assigns {
+        if grow_assigns {
             self.h_routed_ids = MappedHostBuffer::alloc_zeroed(ctx, assigns)?;
             self.h_routed_weights = MappedHostBuffer::alloc_zeroed(ctx, assigns)?;
             self.d_hot_ids = gpu_stream.alloc_zeros::<i32>(assigns).map_err(split_err)?;
@@ -1213,6 +1222,7 @@ impl SplitMoeLayerRuntime {
         }
         let total_assigns = router_ids_d.len();
         let top_k = total_assigns / m;
+        self.ctx.bind_to_thread().map_err(split_err)?;
         if top_k == 0 {
             self.launch_zero_f32(out_d, total_elems)?;
             return Ok(SplitMoeStepStats {
@@ -1222,10 +1232,15 @@ impl SplitMoeLayerRuntime {
             });
         }
 
-        self.ctx.bind_to_thread().map_err(split_err)?;
         let gpu_stream = self.nvfp4_rt.stream();
         let mut scratch = self.scratch.lock().unwrap();
-        scratch.ensure_batch_capacity(&self.ctx, gpu_stream, total_elems, total_assigns)?;
+        scratch.ensure_batch_capacity(
+            &self.ctx,
+            gpu_stream,
+            &self.dma_stream,
+            total_elems,
+            total_assigns,
+        )?;
 
         let x_ptr = {
             let (p, _g) = x_d.device_ptr(gpu_stream);

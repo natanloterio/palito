@@ -2455,6 +2455,7 @@ pub mod paged_kv;
 pub mod plt1;
 pub mod plt2_runtime;
 pub mod layer_offload;
+pub mod moe_cache;
 pub mod split_memory;
 #[cfg(test)]
 mod prefill;

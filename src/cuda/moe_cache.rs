@@ -346,6 +346,7 @@ impl IndirectExpertTable {
     /// so all prior `update_slot_after_event` weight + descriptor copies are visible before
     /// subsequent kernels or `CudaGraph` launches execute.
     pub fn wait_dma_on_stream(&self, compute_stream: sys::CUstream) -> Result<()> {
+        self.ctx.bind_to_thread().map_err(moe_cache_err)?;
         let res = unsafe { sys::cuStreamWaitEvent(compute_stream, self.dma_ready_event, 0) };
         if res != sys::cudaError_enum::CUDA_SUCCESS {
             return Err(drv_err("cuStreamWaitEvent", res));

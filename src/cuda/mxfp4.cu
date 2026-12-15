@@ -127,6 +127,7 @@ mxfp4_moe_grouped_indirect_gate_up_swiglu(
     __shared__ int s_raw_exp[MXFP4_MAX_GROUPS];
     __shared__ int s_raw_cnt[MXFP4_MAX_GROUPS];
     __shared__ int s_raw_assign[MXFP4_MAX_GROUPS][MXFP4_MAX_GROUP_M];
+    __shared__ ExpertSlotDesc s_raw_desc[MXFP4_MAX_GROUPS];
     __shared__ int s_order[MXFP4_MAX_GROUPS];
     __shared__ int s_num_u;
 
@@ -136,10 +137,6 @@ mxfp4_moe_grouped_indirect_gate_up_swiglu(
         for (int a = 0; a < total_assigns; ++a) {
             int e = expert_ids[a];
             if (e < 0) continue;
-            const ExpertSlotDesc d = slot_table[e];
-            if (d.tier_flag == TIER_CPU_COLD || d.gate_q == 0ull || d.up_q == 0ull) {
-                continue;
-            }
             int found = -1;
             for (int u = 0; u < raw_nu; ++u) {
                 if (s_raw_exp[u] == e && s_raw_cnt[u] < MXFP4_MAX_GROUP_M) {
@@ -147,27 +144,36 @@ mxfp4_moe_grouped_indirect_gate_up_swiglu(
                     break;
                 }
             }
-            if (found < 0 && raw_nu < MXFP4_MAX_GROUPS) {
+            if (found < 0) {
+                if (raw_nu >= MXFP4_MAX_GROUPS) continue;
+                const ExpertSlotDesc d = slot_table[e];
+                if (d.tier_flag == TIER_CPU_COLD
+                    || d.gate_q == 0ull
+                    || d.up_q == 0ull
+                    || d.gate_sf == 0ull
+                    || d.up_sf == 0ull)
+                {
+                    continue;
+                }
                 found = raw_nu++;
                 s_raw_exp[found] = e;
                 s_raw_cnt[found] = 0;
+                s_raw_desc[found] = d;
             }
-            if (found >= 0) {
-                int c = s_raw_cnt[found];
-                s_raw_assign[found][c] = a;
-                s_raw_cnt[found] = c + 1;
-            }
+            int c = s_raw_cnt[found];
+            s_raw_assign[found][c] = a;
+            s_raw_cnt[found] = c + 1;
         }
         // Schedule TIER_UVA_PINNED CTAs first in blockIdx.y to overlap PCIe 5.0 latency
-        // with GDDR7 hot-expert warps.
+        // with GDDR7 hot-expert warps (using SMEM-cached descriptors, zero TOCTOU).
         int out_idx = 0;
         for (int u = 0; u < raw_nu; ++u) {
-            if (slot_table[s_raw_exp[u]].tier_flag == TIER_UVA_PINNED) {
+            if (s_raw_desc[u].tier_flag == TIER_UVA_PINNED) {
                 s_order[out_idx++] = u;
             }
         }
         for (int u = 0; u < raw_nu; ++u) {
-            if (slot_table[s_raw_exp[u]].tier_flag != TIER_UVA_PINNED) {
+            if (s_raw_desc[u].tier_flag != TIER_UVA_PINNED) {
                 s_order[out_idx++] = u;
             }
         }
@@ -184,9 +190,8 @@ mxfp4_moe_grouped_indirect_gate_up_swiglu(
     if (row >= inter_dim) return;
 
     const int u = s_order[ord];
-    const int e = s_raw_exp[u];
     const int cnt = s_raw_cnt[u];
-    const ExpertSlotDesc desc = slot_table[e];
+    const ExpertSlotDesc desc = s_raw_desc[u];
 
     float g_acc[MXFP4_MAX_GROUP_M];
     float u_acc[MXFP4_MAX_GROUP_M];
@@ -255,6 +260,7 @@ mxfp4_moe_grouped_indirect_down_accum(
     __shared__ int s_raw_exp[MXFP4_MAX_GROUPS];
     __shared__ int s_raw_cnt[MXFP4_MAX_GROUPS];
     __shared__ int s_raw_assign[MXFP4_MAX_GROUPS][MXFP4_MAX_GROUP_M];
+    __shared__ ExpertSlotDesc s_raw_desc[MXFP4_MAX_GROUPS];
     __shared__ int s_order[MXFP4_MAX_GROUPS];
     __shared__ int s_num_u;
 
@@ -264,10 +270,6 @@ mxfp4_moe_grouped_indirect_down_accum(
         for (int a = 0; a < total_assigns; ++a) {
             int e = expert_ids[a];
             if (e < 0) continue;
-            const ExpertSlotDesc d = slot_table[e];
-            if (d.tier_flag == TIER_CPU_COLD || d.down_q == 0ull) {
-                continue;
-            }
             int found = -1;
             for (int u = 0; u < raw_nu; ++u) {
                 if (s_raw_exp[u] == e && s_raw_cnt[u] < MXFP4_MAX_GROUP_M) {
@@ -275,25 +277,29 @@ mxfp4_moe_grouped_indirect_down_accum(
                     break;
                 }
             }
-            if (found < 0 && raw_nu < MXFP4_MAX_GROUPS) {
+            if (found < 0) {
+                if (raw_nu >= MXFP4_MAX_GROUPS) continue;
+                const ExpertSlotDesc d = slot_table[e];
+                if (d.tier_flag == TIER_CPU_COLD || d.down_q == 0ull || d.down_sf == 0ull) {
+                    continue;
+                }
                 found = raw_nu++;
                 s_raw_exp[found] = e;
                 s_raw_cnt[found] = 0;
+                s_raw_desc[found] = d;
             }
-            if (found >= 0) {
-                int c = s_raw_cnt[found];
-                s_raw_assign[found][c] = a;
-                s_raw_cnt[found] = c + 1;
-            }
+            int c = s_raw_cnt[found];
+            s_raw_assign[found][c] = a;
+            s_raw_cnt[found] = c + 1;
         }
         int out_idx = 0;
         for (int u = 0; u < raw_nu; ++u) {
-            if (slot_table[s_raw_exp[u]].tier_flag == TIER_UVA_PINNED) {
+            if (s_raw_desc[u].tier_flag == TIER_UVA_PINNED) {
                 s_order[out_idx++] = u;
             }
         }
         for (int u = 0; u < raw_nu; ++u) {
-            if (slot_table[s_raw_exp[u]].tier_flag != TIER_UVA_PINNED) {
+            if (s_raw_desc[u].tier_flag != TIER_UVA_PINNED) {
                 s_order[out_idx++] = u;
             }
         }
@@ -310,9 +316,8 @@ mxfp4_moe_grouped_indirect_down_accum(
     if (row >= d_model) return;
 
     const int u = s_order[ord];
-    const int e = s_raw_exp[u];
     const int cnt = s_raw_cnt[u];
-    const ExpertSlotDesc desc = slot_table[e];
+    const ExpertSlotDesc desc = s_raw_desc[u];
 
     float d_acc[MXFP4_MAX_GROUP_M];
     #pragma unroll

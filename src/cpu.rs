@@ -2823,7 +2823,7 @@ impl CpuBackend {
                                 [(gate, true), (up, true), (down, false)]
                             {
                                 let (w, rows, exps) = proj.dims();
-                                if proj.as_untuned().is_none()
+                                if !proj.supports_autotune()
                                     || w == 0
                                     || !w.is_multiple_of(BIT1_BLOCK_COLS)
                                     || rows == 0
@@ -3254,7 +3254,7 @@ impl Backend for CpuBackend {
     fn on_request_complete(&mut self) -> Result<()> {
         let should_idle_tune = match self.autotune.as_ref() {
             Some(at) => {
-                at.sink.flush_sync(&at.telemetry)?;
+                at.sink.submit_snapshot(&at.telemetry);
                 at.config.auto_tune_on_idle
                     && !at.overlay_applied
                     && at.telemetry.total_tokens() >= at.config.policy.min_tokens
@@ -3275,8 +3275,9 @@ impl Backend for CpuBackend {
         });
         if let Some((fingerprint, tuned_after_tokens, overlay_path)) = save_info {
             let overlay = self.build_overlay_file(fingerprint, tuned_after_tokens);
-            overlay.save_atomic(&overlay_path)?;
-            if let Some(at) = self.autotune.as_mut() {
+            if overlay.save_atomic(&overlay_path).is_ok()
+                && let Some(at) = self.autotune.as_mut()
+            {
                 at.overlay_dirty = false;
             }
         }
@@ -3377,7 +3378,7 @@ fn demote_dense_if_eligible(
     bottom_percentile: u8,
     telemetry: &TelemetryStore,
 ) -> Result<bool> {
-    if proj.as_untuned().is_none() {
+    if !proj.supports_autotune() {
         return Ok(false);
     }
     let (width, rows) = proj.dims();

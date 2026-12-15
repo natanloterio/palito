@@ -30,6 +30,13 @@ impl AdaptiveDense {
         }
     }
 
+    pub(crate) fn supports_autotune(&self) -> bool {
+        match self {
+            Self::Untuned(t) => t.supports_autotune(),
+            Self::Tuned { .. } => false,
+        }
+    }
+
     pub(crate) fn dims(&self) -> (usize, usize) {
         match self {
             Self::Untuned(t) => (t.dims[0], t.dims[1]),
@@ -346,6 +353,13 @@ impl AdaptiveMoe {
         }
     }
 
+    pub(crate) fn supports_autotune(&self) -> bool {
+        match self {
+            Self::Untuned(t) => t.supports_autotune(),
+            Self::Tuned { .. } => false,
+        }
+    }
+
     pub(crate) fn dims(&self) -> (usize, usize, usize) {
         match self {
             Self::Untuned(t) => (t.dims[0], t.dims[1], t.dims[2]),
@@ -612,5 +626,90 @@ fn gather_col_blocks(
             dst_row[dst_start..dst_start + BIT1_BLOCK_COLS]
                 .copy_from_slice(&src_row[src_start..src_start + BIT1_BLOCK_COLS]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::{QTIP2_KIND, QTIP3_KIND, Storage};
+    use std::sync::{Arc, Mutex};
+
+    fn dummy_tensor(dims: Vec<usize>, storage: Storage) -> Tensor {
+        Tensor {
+            dims,
+            storage,
+            accelerated: false,
+            int8_kernels: false,
+            block_elements: 32,
+        }
+    }
+
+    #[test]
+    fn supports_autotune_accepts_f32_and_q4_0_and_rejects_qtip_and_deferred() {
+        let f32_dense = AdaptiveDense::from_tensor(dummy_tensor(
+            vec![512, 4],
+            Storage::F32(vec![0.0; 512 * 4]),
+        ));
+        assert!(f32_dense.supports_autotune());
+
+        let q4_0_dense = AdaptiveDense::from_tensor(dummy_tensor(
+            vec![512, 4],
+            Storage::Packed {
+                kind: 2, // GGML_TYPE_Q4_0
+                bytes: vec![0u8; 64],
+            },
+        ));
+        assert!(q4_0_dense.supports_autotune());
+
+        let qtip3_dense = AdaptiveDense::from_tensor(dummy_tensor(
+            vec![512, 4],
+            Storage::Packed {
+                kind: QTIP3_KIND,
+                bytes: vec![0u8; 64],
+            },
+        ));
+        assert!(!qtip3_dense.supports_autotune());
+
+        let qtip2_moe = AdaptiveMoe::from_tensor(dummy_tensor(
+            vec![256, 4, 2],
+            Storage::Packed {
+                kind: QTIP2_KIND,
+                bytes: vec![0u8; 64],
+            },
+        ));
+        assert!(!qtip2_moe.supports_autotune());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "palito-adaptive-deferred-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, [0u8; 16]).unwrap();
+        let file = Arc::new(Mutex::new(std::fs::File::open(&tmp).unwrap()));
+        let deferred_dense = AdaptiveDense::from_tensor(dummy_tensor(
+            vec![512, 4],
+            Storage::DeferredPacked {
+                file: Arc::clone(&file),
+                kind: 2,
+                offset: 0,
+                length: 16,
+                name: "blk.0.attn_q.weight".into(),
+            },
+        ));
+        assert!(!deferred_dense.supports_autotune());
+
+        let deferred_moe = AdaptiveMoe::from_tensor(dummy_tensor(
+            vec![256, 4, 2],
+            Storage::DeferredPacked {
+                file,
+                kind: 2,
+                offset: 0,
+                length: 16,
+                name: "blk.0.ffn_gate_exps.weight".into(),
+            },
+        ));
+        assert!(!deferred_moe.supports_autotune());
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

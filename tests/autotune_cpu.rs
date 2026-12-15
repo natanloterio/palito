@@ -445,3 +445,67 @@ fn moe_idle_tune_and_expert_auto_heal_roundtrip() {
     let _ = reset_model(&model, false);
     let _ = fs::remove_file(&model);
 }
+
+#[test]
+fn survives_sidecar_write_failure_during_generation_and_idle_tune() {
+    let model = std::env::temp_dir().join(format!(
+        "palito-sidecar-fail-{}.gguf",
+        std::process::id()
+    ));
+    write_dense_512_fixture(&model, 0.0);
+    let paths = sidecar_paths(&model).unwrap();
+    let _ = fs::remove_dir_all(&paths.stats);
+    let _ = fs::remove_dir_all(&paths.overlay);
+    let _ = reset_model(&model, false);
+
+    // Baseline Vault weight memory
+    let vault_weight_bytes = CpuBackend::open_with_options(&model, &cfg(), CpuOptions::default())
+        .unwrap()
+        .memory_usage()
+        .unwrap()
+        .weights_allocated_bytes;
+
+    // Pre-create directories at stats and overlay paths so atomic rename fails with EISDIR
+    fs::create_dir_all(&paths.stats).unwrap();
+    fs::create_dir_all(&paths.overlay).unwrap();
+
+    let opts = CpuOptions {
+        auto_tune: Some(AutoTuneConfig {
+            policy: TunePolicy {
+                bottom_percentile: 50,
+                min_tokens: 4,
+                ..TunePolicy::default()
+            },
+            auto_tune_on_idle: true,
+        }),
+        ..CpuOptions::default()
+    };
+    let backend = CpuBackend::open_with_options(&model, &cfg(), opts).unwrap();
+    let mut exec = Executor::new(backend, cfg()).unwrap();
+
+    // First generate crosses min_tokens=4 and triggers idle tune + sidecar writes (both fail with EISDIR)
+    let sample = exec
+        .generate(&[1, 1, 1, 1], 2, GenerationMode::FixedLength)
+        .unwrap();
+    assert_eq!(sample.generated_tokens.len(), 2);
+    assert!(sample.generated_tokens.iter().all(|&t| (0..8).contains(&t)));
+
+    // In-memory demotion still succeeded and shrank active weight RAM despite overlay save failure
+    let tuned_weight_bytes = exec.memory_usage().unwrap().weights_allocated_bytes;
+    assert!(
+        tuned_weight_bytes < vault_weight_bytes,
+        "expected tuned_weight_bytes ({tuned_weight_bytes}) < vault_weight_bytes ({vault_weight_bytes})"
+    );
+
+    // Subsequent turn still succeeds without crashing even with overlay_dirty remaining true
+    let sample2 = exec
+        .generate(&[1, 1, 1, 1], 2, GenerationMode::FixedLength)
+        .unwrap();
+    assert_eq!(sample2.generated_tokens.len(), 2);
+    assert!(sample2.generated_tokens.iter().all(|&t| (0..8).contains(&t)));
+
+    drop(exec);
+    let _ = fs::remove_dir_all(&paths.stats);
+    let _ = fs::remove_dir_all(&paths.overlay);
+    let _ = fs::remove_file(&model);
+}

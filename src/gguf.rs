@@ -75,6 +75,14 @@ impl Tensor {
         Ok((self, right))
     }
 
+    pub(crate) fn supports_autotune(&self) -> bool {
+        match &self.storage {
+            Storage::F32(_) => true,
+            Storage::Packed { kind, .. } => qtip_symbol_bits(*kind).is_none(),
+            Storage::DeferredPacked { .. } => false,
+        }
+    }
+
     pub(crate) fn to_f32_vec(&self) -> Result<Vec<f32>> {
         let elements: usize = self.dims.iter().product();
         match &self.storage {

@@ -3340,17 +3340,26 @@ fn heal_dense_if_spiked(
         let sum: f32 = recent[start..start + BIT1_BLOCK_COLS].iter().sum();
         block_e.push(sum);
     }
-    let median = median_f32(&block_e);
-    if median <= 0.0 {
-        return false;
-    }
-    let threshold = spike_ratio * median;
-    let to_heal: Vec<u16> = proj
-        .cold_blocks()
-        .iter()
-        .copied()
-        .filter(|&b| (b as usize) < block_e.len() && block_e[b as usize] >= threshold)
+    let cold_blocks = proj.cold_blocks();
+    let hot_positive: Vec<f32> = (0..n_blocks)
+        .filter(|&b| !cold_blocks.contains(&(b as u16)) && block_e[b] > 0.0)
+        .map(|b| block_e[b])
         .collect();
+    let to_heal: Vec<u16> = if hot_positive.is_empty() {
+        cold_blocks
+            .iter()
+            .copied()
+            .filter(|&b| (b as usize) < block_e.len() && block_e[b as usize] > 0.0)
+            .collect()
+    } else {
+        let reference_energy = median_f32(&hot_positive);
+        let threshold = spike_ratio * reference_energy;
+        cold_blocks
+            .iter()
+            .copied()
+            .filter(|&b| (b as usize) < block_e.len() && block_e[b as usize] >= threshold)
+            .collect()
+    };
     if to_heal.is_empty() {
         return false;
     }

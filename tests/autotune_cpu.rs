@@ -280,13 +280,13 @@ fn idle_tune_shrinks_ram_auto_heal_restores_spiked_blocks_and_reset_matches_vaul
     let vault_logits = base.logits().unwrap().to_vec();
     drop(base);
 
-    // 2. Open with auto-tune (min_tokens=8, heal_window_tokens=4) and feed domain-A tokens (token 1 -> cols 0..256 hot, cols 256..512 cold)
+    // 2. Open with auto-tune (min_tokens=8, heal_window_tokens=4, default heal_spike_ratio=2.0) and feed domain-A tokens (token 1 -> cols 0..256 hot, cols 256..512 cold)
     let opts = CpuOptions {
         auto_tune: Some(AutoTuneConfig {
             policy: TunePolicy {
                 bottom_percentile: 50,
                 min_tokens: 8,
-                heal_spike_ratio: 1.5,
+                heal_spike_ratio: TunePolicy::default().heal_spike_ratio,
                 heal_window_tokens: 4,
             },
             auto_tune_on_idle: true,

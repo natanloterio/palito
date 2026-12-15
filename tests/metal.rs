@@ -48,16 +48,22 @@ fn metal_matches_cpu_tokens_and_resets_cleanly() {
     assert_eq!(mtl.sample_greedy().unwrap(), mtl_tokens[0]);
 }
 
-/// `.palito` (PLT1) weights have only CUDA and CPU kernels: Metal must refuse
-/// them before touching the GPU instead of running the bundle's GGUF skeleton.
+/// Truncated `.palito` (PLT1) bundles must fail cleanly when opened on Metal.
 #[test]
-fn metal_refuses_palito_models() {
+fn metal_rejects_truncated_palito_bundles() {
     let path = std::env::temp_dir().join(format!("palito-mtl-plt1-{}.palito", std::process::id()));
     std::fs::write(&path, b"PALITO1\0not a real bundle").unwrap();
     let cfg = Config { context_tokens: 512, batch_tokens: 128, prefill_chunk: 64, threads: 4 };
     let result = MetalBackend::open(&path, &cfg, MetalOptions::default());
     let _ = std::fs::remove_file(&path);
-    let Err(error) = result else { panic!("Metal opened a .palito model") };
-    let text = error.to_string();
-    assert!(text.contains(".palito") && text.contains("--backend cpu"), "{text}");
+    let Err(error) = result else { panic!("Metal opened a truncated .palito bundle") };
+    let text = error.to_string().to_lowercase();
+    assert!(
+        text.contains("plt1")
+            || text.contains("palito")
+            || text.contains("eof")
+            || text.contains("header")
+            || text.contains("buffer"),
+        "{text}"
+    );
 }

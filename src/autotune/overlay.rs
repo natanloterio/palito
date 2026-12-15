@@ -3,7 +3,7 @@ use crate::autotune::{BIT1_BLOCK_COLS, VaultFingerprint};
 use crate::gguf::{Gguf, Storage, Tensor, VaultTensorLoc};
 use crate::plt1::PAYLOAD_ALIGN;
 use crate::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -150,13 +150,25 @@ impl OverlayFile {
                             "DenseBlocks entry {tensor_name} has zero cold blocks"
                         )));
                     }
+                    if cold_count > total_blocks {
+                        return Err(Error::Invalid(format!(
+                            "DenseBlocks entry {tensor_name} cold_blocks count ({cold_count}) exceeds total blocks ({total_blocks})"
+                        )));
+                    }
                     let cold_blocks = cursor.read_u16_vec(cold_count)?;
+                    let mut seen_blocks = vec![false; total_blocks];
                     for &b in &cold_blocks {
                         if (b as usize) >= total_blocks {
                             return Err(Error::Invalid(format!(
                                 "DenseBlocks entry {tensor_name} block {b} out of bounds (total={total_blocks})"
                             )));
                         }
+                        if seen_blocks[b as usize] {
+                            return Err(Error::Invalid(format!(
+                                "DenseBlocks entry {tensor_name} contains duplicate cold block index {b}"
+                            )));
+                        }
+                        seen_blocks[b as usize] = true;
                     }
                     cursor.align_to(PAYLOAD_ALIGN)?;
                     let bit1_cols = cold_blocks
@@ -187,15 +199,26 @@ impl OverlayFile {
                     }
                     let total_experts = cursor.read_u32()?;
                     let cold_count = cursor.read_u32()? as usize;
+                    if cold_count > total_experts as usize {
+                        return Err(Error::Invalid(format!(
+                            "MoeExperts entry {tensor_name} cold_experts count ({cold_count}) exceeds total experts ({total_experts})"
+                        )));
+                    }
                     if (cold_count as u64).saturating_mul(2) > cursor.remaining() as u64 {
                         return Err(Error::Invalid("overlay sidecar is truncated".into()));
                     }
                     let mut cold_experts = Vec::with_capacity(cold_count);
+                    let mut seen_experts = HashSet::with_capacity(cold_count);
                     for _ in 0..cold_count {
                         let expert_idx = cursor.read_u16()?;
                         if u32::from(expert_idx) >= total_experts {
                             return Err(Error::Invalid(format!(
                                 "MoeExperts entry {tensor_name} expert {expert_idx} out of bounds (total={total_experts})"
+                            )));
+                        }
+                        if !seen_experts.insert(expert_idx) {
+                            return Err(Error::Invalid(format!(
+                                "MoeExperts entry {tensor_name} contains duplicate cold expert index {expert_idx}"
                             )));
                         }
                         cursor.align_to(PAYLOAD_ALIGN)?;
@@ -271,12 +294,25 @@ impl OverlayFile {
                         )));
                     }
                     let total_blocks = width_usize / BIT1_BLOCK_COLS;
+                    if cold_blocks.len() > total_blocks {
+                        return Err(Error::Invalid(format!(
+                            "DenseBlocks entry {tensor_name} cold_blocks count ({}) exceeds total blocks ({total_blocks})",
+                            cold_blocks.len()
+                        )));
+                    }
+                    let mut seen_blocks = vec![false; total_blocks];
                     for &b in cold_blocks {
                         if (b as usize) >= total_blocks {
                             return Err(Error::Invalid(format!(
                                 "DenseBlocks entry {tensor_name} block {b} out of bounds (total={total_blocks})"
                             )));
                         }
+                        if seen_blocks[b as usize] {
+                            return Err(Error::Invalid(format!(
+                                "DenseBlocks entry {tensor_name} contains duplicate cold block index {b}"
+                            )));
+                        }
+                        seen_blocks[b as usize] = true;
                     }
                     let expected_cols = cold_blocks.len() * BIT1_BLOCK_COLS;
                     if bit1.cols() != expected_cols || bit1.rows() != rows_usize {
@@ -334,10 +370,22 @@ impl OverlayFile {
                     out.extend_from_slice(&total_experts.to_le_bytes());
                     out.extend_from_slice(&cold_count.to_le_bytes());
 
+                    if cold_experts.len() > *total_experts as usize {
+                        return Err(Error::Invalid(format!(
+                            "MoeExperts entry {tensor_name} cold_experts count ({}) exceeds total experts ({total_experts})",
+                            cold_experts.len()
+                        )));
+                    }
+                    let mut seen_experts = HashSet::with_capacity(cold_experts.len());
                     for (expert_idx, bit1) in cold_experts {
                         if u32::from(*expert_idx) >= *total_experts {
                             return Err(Error::Invalid(format!(
                                 "MoeExperts entry {tensor_name} expert {expert_idx} out of bounds (total={total_experts})"
+                            )));
+                        }
+                        if !seen_experts.insert(*expert_idx) {
+                            return Err(Error::Invalid(format!(
+                                "MoeExperts entry {tensor_name} contains duplicate cold expert index {expert_idx}"
                             )));
                         }
                         if bit1.cols() != width_usize || bit1.rows() != rows_usize {
@@ -1107,6 +1155,153 @@ mod tests {
         };
         let err = OverlayFile::load_verified(&ovl_path, &wrong_fp).unwrap_err();
         assert!(err.to_string().contains("Vault fingerprint mismatch"), "{err}");
+
+        let _ = fs::remove_file(&vault_path);
+        let _ = fs::remove_file(&ovl_path);
+    }
+
+    #[test]
+    fn rejects_non_finite_f16_scales_in_overlay() {
+        let vault_path =
+            std::env::temp_dir().join(format!("palito-ovl-nan-{}.gguf", std::process::id()));
+        let ovl_path = vault_path.with_extension("gguf.autotune.overlay");
+        write_synthetic_gguf(&vault_path);
+        let fp = VaultFingerprint::from_file(&vault_path).unwrap();
+
+        let b1 = Bit1Matrix::quantize(&vec![0.25f32; 256 * 4], 256, 4, &[1.0; 256]).unwrap();
+        let overlay = OverlayFile {
+            fingerprint: fp,
+            tuned_after_tokens: 512,
+            entries: vec![OverlayEntry::DenseBlocks {
+                tensor_name: "blk.0.attn_q.weight".into(),
+                width: 512,
+                rows: 4,
+                cold_blocks: vec![1],
+                bit1: b1.clone(),
+            }],
+        };
+        overlay.save_atomic(&ovl_path).unwrap();
+
+        let raw = fs::read(&ovl_path).unwrap();
+        let mut encoded_bit1 = Vec::new();
+        b1.encode(&mut encoded_bit1);
+        let payload_offset = raw.len() - encoded_bit1.len();
+
+        // Corrupt col_scales[0] to +Inf (0x7c00).
+        let mut inf_raw = raw.clone();
+        inf_raw[payload_offset..payload_offset + 2].copy_from_slice(&0x7c00u16.to_le_bytes());
+        fs::write(&ovl_path, &inf_raw).unwrap();
+        let err = OverlayFile::load_verified(&ovl_path, &fp).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "expected Invalid, got {err}");
+        assert!(err.to_string().contains("non-finite"), "{err}");
+
+        // Corrupt row_block_scales[0] (at offset 256 * 2 = 512) to NaN (0x7e00).
+        let mut nan_raw = raw.clone();
+        nan_raw[payload_offset + 512..payload_offset + 514]
+            .copy_from_slice(&0x7e00u16.to_le_bytes());
+        fs::write(&ovl_path, &nan_raw).unwrap();
+        let err = OverlayFile::load_verified(&ovl_path, &fp).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "expected Invalid, got {err}");
+        assert!(err.to_string().contains("non-finite"), "{err}");
+
+        let _ = fs::remove_file(&vault_path);
+        let _ = fs::remove_file(&ovl_path);
+    }
+
+    #[test]
+    fn rejects_duplicate_cold_blocks_and_cold_experts() {
+        let vault_path =
+            std::env::temp_dir().join(format!("palito-ovl-dup-{}.gguf", std::process::id()));
+        let ovl_path = vault_path.with_extension("gguf.autotune.overlay");
+        write_synthetic_gguf(&vault_path);
+        let fp = VaultFingerprint::from_file(&vault_path).unwrap();
+
+        let b2 = Bit1Matrix::quantize(&vec![0.25f32; 512 * 4], 512, 4, &[1.0; 512]).unwrap();
+        let dup_dense = OverlayFile {
+            fingerprint: fp,
+            tuned_after_tokens: 100,
+            entries: vec![OverlayEntry::DenseBlocks {
+                tensor_name: "blk.0.attn_q.weight".into(),
+                width: 512,
+                rows: 4,
+                cold_blocks: vec![0, 0],
+                bit1: b2.clone(),
+            }],
+        };
+        let err = dup_dense.save_atomic(&ovl_path).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+
+        // Also test load_verified rejecting duplicate cold_blocks from a patched file on disk.
+        let valid_dense = OverlayFile {
+            fingerprint: fp,
+            tuned_after_tokens: 100,
+            entries: vec![OverlayEntry::DenseBlocks {
+                tensor_name: "blk.0.attn_q.weight".into(),
+                width: 512,
+                rows: 4,
+                cold_blocks: vec![0, 1],
+                bit1: b2,
+            }],
+        };
+        valid_dense.save_atomic(&ovl_path).unwrap();
+        let mut raw = fs::read(&ovl_path).unwrap();
+        // Locate the [0u16, 1u16] cold_blocks sequence right after cold_count=2u32.
+        let needle = [2u8, 0, 0, 0, 0, 0, 1, 0];
+        let pos = raw
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("cold_blocks header");
+        raw[pos + 6..pos + 8].copy_from_slice(&0u16.to_le_bytes()); // [0, 0]
+        fs::write(&ovl_path, &raw).unwrap();
+        let err = OverlayFile::load_verified(&ovl_path, &fp).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+
+        // Duplicate cold_experts on serialize and load_verified.
+        let e1 = Bit1Matrix::quantize(&vec![0.25f32; 256 * 4], 256, 4, &[1.0; 256]).unwrap();
+        let dup_moe = OverlayFile {
+            fingerprint: fp,
+            tuned_after_tokens: 100,
+            entries: vec![OverlayEntry::MoeExperts {
+                tensor_name: "blk.0.ffn_up_exps.weight".into(),
+                width: 256,
+                rows: 4,
+                total_experts: 3,
+                cold_experts: vec![(1, e1.clone()), (1, e1.clone())],
+            }],
+        };
+        let err = dup_moe.save_atomic(&ovl_path).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+
+        let valid_moe = OverlayFile {
+            fingerprint: fp,
+            tuned_after_tokens: 100,
+            entries: vec![OverlayEntry::MoeExperts {
+                tensor_name: "blk.0.ffn_up_exps.weight".into(),
+                width: 256,
+                rows: 4,
+                total_experts: 3,
+                cold_experts: vec![(1, e1.clone()), (2, e1.clone())],
+            }],
+        };
+        valid_moe.save_atomic(&ovl_path).unwrap();
+        let mut raw_moe = fs::read(&ovl_path).unwrap();
+        let mut encoded_e1 = Vec::new();
+        e1.encode(&mut encoded_e1);
+        // Second expert_idx (2u16) sits immediately before the alignment padding for the second Bit1Matrix.
+        // Specifically: first Bit1Matrix ends right before the second expert_idx.
+        let first_payload_pos = raw_moe
+            .windows(encoded_e1.len())
+            .position(|w| w == encoded_e1.as_slice())
+            .expect("first expert payload");
+        let second_idx_pos = first_payload_pos + encoded_e1.len();
+        assert_eq!(
+            u16::from_le_bytes([raw_moe[second_idx_pos], raw_moe[second_idx_pos + 1]]),
+            2
+        );
+        raw_moe[second_idx_pos..second_idx_pos + 2].copy_from_slice(&1u16.to_le_bytes());
+        fs::write(&ovl_path, &raw_moe).unwrap();
+        let err = OverlayFile::load_verified(&ovl_path, &fp).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
 
         let _ = fs::remove_file(&vault_path);
         let _ = fs::remove_file(&ovl_path);

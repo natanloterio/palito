@@ -419,13 +419,25 @@ impl Bit1Matrix {
         let mut offset = 0usize;
         let mut col_scales = Vec::with_capacity(cols);
         for chunk in bytes[offset..offset + col_scale_bytes].chunks_exact(2) {
-            col_scales.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if (bits & 0x7c00) == 0x7c00 {
+                return Err(Error::Invalid(
+                    "Bit1Matrix::decode encountered non-finite f16 column scale".into(),
+                ));
+            }
+            col_scales.push(bits);
         }
         offset += col_scale_bytes;
 
         let mut row_block_scales = Vec::with_capacity(row_scale_count);
         for chunk in bytes[offset..offset + row_scale_bytes].chunks_exact(2) {
-            row_block_scales.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if (bits & 0x7c00) == 0x7c00 {
+                return Err(Error::Invalid(
+                    "Bit1Matrix::decode encountered non-finite f16 row-block scale".into(),
+                ));
+            }
+            row_block_scales.push(bits);
         }
         offset += row_scale_bytes;
 
@@ -644,5 +656,30 @@ mod tests {
         bit1.encode(&mut buf);
         assert!(Bit1Matrix::decode(&buf[..buf.len() - 1], 256, 2).is_err());
         assert!(Bit1Matrix::decode(&buf, 128, 2).is_err());
+    }
+
+    #[test]
+    fn rejects_non_finite_f16_scales_in_decode() {
+        let bit1 = Bit1Matrix::quantize(&vec![0.5f32; 256 * 2], 256, 2, &vec![1.0; 256]).unwrap();
+        let mut buf = Vec::new();
+        bit1.encode(&mut buf);
+
+        // Corrupt a col_scale to +Inf (0x7c00) and NaN (0x7e00).
+        for bad_bits in [0x7c00u16, 0xfc00u16, 0x7e00u16] {
+            let mut corrupted = buf.clone();
+            corrupted[0..2].copy_from_slice(&bad_bits.to_le_bytes());
+            let err = Bit1Matrix::decode(&corrupted, 256, 2).unwrap_err();
+            assert!(matches!(err, Error::Invalid(_)), "expected Invalid, got {err}");
+            assert!(err.to_string().contains("non-finite"), "{err}");
+        }
+
+        // Corrupt a row_block_scale (immediately after 256 * 2 = 512 bytes of col_scales).
+        for bad_bits in [0x7c00u16, 0x7e00u16] {
+            let mut corrupted = buf.clone();
+            corrupted[512..514].copy_from_slice(&bad_bits.to_le_bytes());
+            let err = Bit1Matrix::decode(&corrupted, 256, 2).unwrap_err();
+            assert!(matches!(err, Error::Invalid(_)), "expected Invalid, got {err}");
+            assert!(err.to_string().contains("non-finite"), "{err}");
+        }
     }
 }

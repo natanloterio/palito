@@ -30,9 +30,7 @@ use std::time::Instant;
 
 const DEFAULT_MODEL_CANDIDATES: &[&str] = &[
     "models/compat-qwen3/Qwen3-0.6B-f16.gguf",
-    "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/compat-qwen3/Qwen3-0.6B-f16.gguf",
     "models/compat-qwen3/Qwen3-0.6B-Q4_K_M.gguf",
-    "/media/loterio/workspace/workspace/gaia/local_inference_rust/palito/models/compat-qwen3/Qwen3-0.6B-Q4_K_M.gguf",
 ];
 
 const DOMAIN_A_PROMPTS: &[&str] = &[
@@ -503,7 +501,7 @@ fn run_trace(args: &Args) -> Result<TraceReport> {
     let model_path = if let Some(p) = resolved_path {
         p
     } else {
-        let synth_path = PathBuf::from(format!("/tmp/opencode/autotune-synthetic-{pid}.gguf"));
+        let synth_path = std::env::temp_dir().join(format!("autotune-synthetic-{pid}.gguf"));
         let synth_ctx = ((args.tokens as u32).saturating_add(128)).max(256);
         write_synthetic_fixture(&synth_path, synth_ctx)?;
         guard.track_file(synth_path.clone());
@@ -511,7 +509,7 @@ fn run_trace(args: &Args) -> Result<TraceReport> {
     };
 
     if !args.keep_sidecars {
-        let sidecar_dir = PathBuf::from(format!("/tmp/opencode/autotune-trace-sidecars-{pid}"));
+        let sidecar_dir = std::env::temp_dir().join(format!("autotune-trace-sidecars-{pid}"));
         guard.isolate_sidecars(sidecar_dir)?;
     }
 
@@ -807,8 +805,7 @@ pub fn render_memory_timeline_svg(samples: &[TraceSample], title: &str) -> Strin
     let style = r#"<style>
 text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;fill:#1F2328}
 .muted{fill:#59636E}.grid{stroke:#D1D9E0}.axis{stroke:#8C959F}
-.callout-bg{fill:#FFFFFF;fill-opacity:0.86;stroke:#D1D9E0;stroke-width:0.8}
-@media (prefers-color-scheme:dark){text{fill:#F0F6FC}.muted{fill:#9198A1}.grid{stroke:#3D444D}.axis{stroke:#6E7681}.callout-bg{fill:#0D1117;fill-opacity:0.86;stroke:#3D444D}}
+@media (prefers-color-scheme:dark){text{fill:#F0F6FC}.muted{fill:#9198A1}.grid{stroke:#3D444D}.axis{stroke:#6E7681}}
 </style>"#;
 
     let mut svg = String::with_capacity(8192);
@@ -1216,17 +1213,17 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
     );
     for (i, s) in samples.iter().enumerate() {
         let x = x_for(i);
-        let short = if s.label.len() > 14 {
-            &s.label[..14]
+        let short = if s.label.chars().count() > 15 {
+            format!("{}..", s.label.chars().take(14).collect::<String>())
         } else {
-            &s.label
+            s.label.clone()
         };
         let _ = write!(
             svg,
             r#"<text x="{x:.1}" y="{:.1}" transform="rotate(-28 {x:.1} {:.1})" text-anchor="end" font-size="9.5" class="muted">{}</text>"#,
             SUB_BOT + 14.0,
             SUB_BOT + 14.0,
-            escape_xml(short)
+            escape_xml(&short)
         );
     }
 
@@ -1370,7 +1367,7 @@ mod tests {
     fn render_svg_escapes_xml_and_renders_dual_series() {
         let samples = vec![
             sample(0, 0, "Initial <Load> & \"Base\"", 100.0, Some(150.0), 0.0, None),
-            sample(1, 1, "Warmup 1", 100.0, Some(152.0), 0.0, Some(42.5)),
+            sample(1, 1, "Domínio A → 1-bit — teste", 100.0, Some(152.0), 0.0, Some(42.5)),
             sample(2, 2, "Tune 25% Cold -> 1-bit", 78.0, Some(130.0), 25.0, None),
             sample(3, 2, "Tune 50% Cold -> 1-bit", 56.0, Some(108.0), 50.0, None),
             sample(4, 4, "Shift & Heal", 72.0, Some(124.0), 30.0, Some(39.0)),
@@ -1380,6 +1377,7 @@ mod tests {
         assert!(svg.starts_with("<svg "));
         assert!(svg.trim_end().ends_with("</svg>"));
         assert!(svg.contains("Model &lt;A&amp;B&gt; &quot;Test&quot;"));
+        assert!(svg.contains("Domínio A → 1-.."));
         assert!(!svg.contains("<Load>"));
         assert!(svg.contains("#E8762B"));
         assert!(svg.contains("#2563EB"));
@@ -1420,8 +1418,8 @@ mod tests {
 
     #[test]
     fn synthetic_five_phase_trace_runs_end_to_end() {
-        let out_dir = PathBuf::from(format!(
-            "/tmp/opencode/autotune-trace-unit-{}",
+        let out_dir = std::env::temp_dir().join(format!(
+            "autotune-trace-unit-{}",
             std::process::id()
         ));
         let args = Args {
@@ -1437,6 +1435,50 @@ mod tests {
         assert!(report.synthetic);
         assert_eq!(report.samples.len(), 17);
         assert!(report.reset_logit_max_abs_diff < 1e-5);
+
+        let w_init = report.samples[0].weights_mib;
+        let w_25 = report
+            .samples
+            .iter()
+            .find(|s| s.label == "Tune 25% Cold -> 1-bit")
+            .expect("missing 25% tune sample")
+            .weights_mib;
+        let w_50 = report
+            .samples
+            .iter()
+            .find(|s| s.label == "Tune 50% Cold -> 1-bit")
+            .expect("missing 50% tune sample")
+            .weights_mib;
+        let w_heal = report
+            .samples
+            .iter()
+            .filter(|s| s.phase_name == "Domain Shift & Heal")
+            .map(|s| s.weights_mib)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let w_reset = report
+            .samples
+            .iter()
+            .find(|s| s.label == "Vault Reset (100%)")
+            .expect("missing Vault Reset sample")
+            .weights_mib;
+
+        assert!(
+            w_25 < w_init,
+            "expected 25% tune weight RAM ({w_25:.2} MiB) < initial ({w_init:.2} MiB)"
+        );
+        assert!(
+            w_50 < w_25,
+            "expected 50% tune weight RAM ({w_50:.2} MiB) < 25% tune ({w_25:.2} MiB)"
+        );
+        assert!(
+            w_heal > w_50,
+            "expected auto-heal peak weight RAM ({w_heal:.2} MiB) > 50% tune ({w_50:.2} MiB)"
+        );
+        assert!(
+            (w_reset - w_init).abs() < 1e-3,
+            "expected Vault Reset weight RAM ({w_reset:.2} MiB) == initial ({w_init:.2} MiB)"
+        );
+
         assert!(out_dir.join("unit_trace.svg").exists());
         assert!(out_dir.join("unit_trace.json").exists());
         let _ = fs::remove_dir_all(&out_dir);

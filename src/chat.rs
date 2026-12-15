@@ -185,11 +185,7 @@ impl ChatTemplate {
     ) -> Result<Self> {
         let metadata = Gguf::read_metadata_excluding(
             path,
-            &[
-                "tokenizer.ggml.merges",
-                "tokenizer.ggml.scores",
-                "tokenizer.ggml.token_type",
-            ],
+            &["tokenizer.ggml.merges", "tokenizer.ggml.scores"],
         )?;
         let source = match (override_source, metadata.get(TEMPLATE_KEY)) {
             (Some(source), _) => source.to_owned(),

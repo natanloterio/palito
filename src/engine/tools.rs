@@ -173,7 +173,10 @@ impl<B: Backend + ?Sized> Engine<B> {
         };
         let sample = match result {
             Ok(sample) => Some(sample),
-            Err(Error::Cancelled) => None,
+            Err(Error::Cancelled) => {
+                self.executor.on_request_complete()?;
+                None
+            }
             Err(error) => return Err(error),
         };
         if sample.is_some() {

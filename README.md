@@ -76,6 +76,8 @@ Palito works with models from four sources out of the box:
 | `palito rm <model>` | Delete a local model (`--yes` skips confirmation) |
 | `palito serve --model <model>` | Start the OpenAI & Anthropic-compatible API server |
 | `palito convert -i in.gguf -o out.palito` | Convert a GGUF model to the faster, smaller `.palito` format |
+| `palito tune <model>` | Compress rarely used GGUF weights/experts to 1-bit in an active overlay |
+| `palito reset <model>` | Remove the active 1-bit overlay and restore original Vault weights |
 
 <details>
 <summary>Storage location, resume, and gated Hugging Face repos</summary>
@@ -147,6 +149,7 @@ Embed Palito directly in your own applications:
 - **Fast out of the box:** Beats `llama.cpp` on pure decode, time-to-first-token, and long-context workloads on RTX 5090 — and starts in **~1 second** (100× faster than vLLM/SGLang).
 - **Tiny memory footprint:** Streams weights straight to VRAM with **<500 MiB of host RAM** (up to **98% less RAM** than `llama.cpp` on 30B–40B models).
 - **Runs models larger than your GPU:** Automatic 3-tier offloading (VRAM → Pinned RAM → SSD) with an adaptive MoE expert cache runs 56 GB models like `Qwen4-35B-A3B Q8_0` at **97.8 tok/s** on a single 32 GiB GPU.
+- **Living Model 1-bit auto-tuning (`--auto-tune`):** Monitors which MoE experts and 256-column blocks fire during your workload, shrinks cold paths to ~1.07 bits/weight in RAM (**-37.5% / -1.5 GiB** on `OLMoE-1B-7B`), and surgically auto-heals from the untouched `.gguf` Vault when you switch topics — see the [Living Model report & charts](docs/living-model-autotune.md).
 - **Optional `.palito` format:** Convert any GGUF into a GPU-native `.palito` file to shrink weights (~3.7 GiB for 8B, ~11.1 GiB for 30B-A3B) and unlock even higher speeds.
 
 ```sh
@@ -226,6 +229,7 @@ See the full [compatibility matrix](docs/technical-reference.md) for architectur
 
 - [`.palito` (`PLT1`) format, CLI and server reference](docs/plt1-format.md)
 - [`.palito v2` (`PLT2`) Blackwell `NVFP4`, Paged `K4V4` & `LayerGraphIr` architecture](docs/plt2-architecture.md)
+- [Living Model 1-bit auto-tuning, Vault auto-healing & memory lifecycle charts](docs/living-model-autotune.md)
 - [Performance](docs/performance.md) and [benchmarks vs `llama.cpp`](benchmarks/vs-llama-cpp/README.md)
 - [Language bindings](bindings/README.md)
 - [Building from source](docs/building.md)

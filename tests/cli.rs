@@ -237,6 +237,10 @@ fn help_fits_80_columns() {
         &["run", "-h"][..],
         &["serve", "--help"][..],
         &["serve", "-h"][..],
+        &["tune", "--help"][..],
+        &["tune", "-h"][..],
+        &["reset", "--help"][..],
+        &["reset", "-h"][..],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_palito"))
             .args(args)
@@ -449,5 +453,268 @@ fn run_subcommand_executes_one_shot_and_piped_repl() {
     );
     assert!(repl.status.success(), "{}", stderr(&repl));
     assert!(stderr(&repl).contains("/reset"));
+}
+
+fn write_cli_tunable_gguf(path: &std::path::Path) {
+    let ints = [
+        ("llama.embedding_length", 512u32),
+        ("llama.attention.head_count", 4),
+        ("llama.attention.head_count_kv", 4),
+        ("llama.block_count", 1),
+        ("llama.feed_forward_length", 512),
+        ("llama.context_length", 512),
+        ("llama.rope.dimension_count", 128),
+        ("tokenizer.ggml.eos_token_id", 7),
+    ];
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    bytes.extend_from_slice(&12u64.to_le_bytes()); // 12 tensors
+    bytes.extend_from_slice(&16u64.to_le_bytes()); // 16 metadata entries
+    let push_str = |b: &mut Vec<u8>, s: &str| {
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    };
+    push_str(&mut bytes, "general.architecture");
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut bytes, "llama");
+    push_str(&mut bytes, "tokenizer.ggml.model");
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut bytes, "gpt2");
+    push_str(&mut bytes, "tokenizer.ggml.pre");
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut bytes, "gpt-2");
+    push_str(&mut bytes, "tokenizer.ggml.tokens");
+    bytes.extend_from_slice(&9u32.to_le_bytes());
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    bytes.extend_from_slice(&8u64.to_le_bytes());
+    for tok in ["a", "b", "\u{0120}", "c", "d", "e", "f", "<eos>"] {
+        push_str(&mut bytes, tok);
+    }
+    push_str(&mut bytes, "tokenizer.ggml.token_type");
+    bytes.extend_from_slice(&9u32.to_le_bytes());
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&8u64.to_le_bytes());
+    for kind in [1u32, 1, 1, 1, 1, 1, 1, 3] {
+        bytes.extend_from_slice(&kind.to_le_bytes());
+    }
+    push_str(&mut bytes, "tokenizer.ggml.merges");
+    bytes.extend_from_slice(&9u32.to_le_bytes());
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    for (k, v) in ints {
+        push_str(&mut bytes, k);
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for (k, v) in [
+        ("llama.attention.layer_norm_rms_epsilon", 1e-5f32),
+        ("llama.rope.freq_base", 10000.0),
+    ] {
+        push_str(&mut bytes, k);
+        bytes.extend_from_slice(&6u32.to_le_bytes());
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let tensors: &[(&str, &[u64])] = &[
+        ("token_embd.weight", &[512, 8]),
+        ("output_norm.weight", &[512]),
+        ("output.weight", &[512, 8]),
+        ("blk.0.attn_norm.weight", &[512]),
+        ("blk.0.attn_q.weight", &[512, 512]),
+        ("blk.0.attn_k.weight", &[512, 512]),
+        ("blk.0.attn_v.weight", &[512, 512]),
+        ("blk.0.attn_output.weight", &[512, 512]),
+        ("blk.0.ffn_norm.weight", &[512]),
+        ("blk.0.ffn_gate.weight", &[512, 512]),
+        ("blk.0.ffn_up.weight", &[512, 512]),
+        ("blk.0.ffn_down.weight", &[512, 512]),
+    ];
+    let mut data = Vec::new();
+    for &(name, dims) in tensors {
+        while !data.len().is_multiple_of(32) {
+            data.push(0);
+        }
+        push_str(&mut bytes, name);
+        bytes.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            bytes.extend_from_slice(&d.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        let elems: usize = dims.iter().map(|&d| d as usize).product();
+        for idx in 0..elems {
+            let v = if dims.len() == 1 {
+                1.0
+            } else if name == "token_embd.weight" {
+                let col = idx % 512;
+                if col < 256 { 2.0 } else { 0.001 }
+            } else {
+                (((idx * 7 + 3) % 29) as f32 - 14.0) * 0.01
+            };
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    while !bytes.len().is_multiple_of(32) {
+        bytes.push(0);
+    }
+    bytes.extend_from_slice(&data);
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn tune_and_reset_cli_roundtrip_on_synthetic_model() {
+    let model = std::env::temp_dir().join(format!("palito-cli-tune-{}.gguf", std::process::id()));
+    write_cli_tunable_gguf(&model);
+    let _ = palito::autotune::reset_model(&model, false);
+
+    // 1. Running `palito tune` before telemetry exists fails with a clear hint
+    let early = palito(&["tune", model.to_str().unwrap(), "--min-tokens", "4"], None);
+    assert_eq!(early.status.code(), Some(1));
+    let early_err = stderr(&early);
+    assert!(early_err.contains("error:"), "{early_err}");
+    assert!(early_err.contains("hint:"), "{early_err}");
+
+    // 2. Run `palito generate --auto-tune` to collect telemetry
+    let gen1 = palito(
+        &[
+            "generate",
+            "--backend",
+            "cpu",
+            "--model",
+            model.to_str().unwrap(),
+            "--prompt",
+            "a b a b",
+            "--tokens",
+            "4",
+            "--auto-tune",
+            "--json",
+        ],
+        None,
+    );
+    assert!(gen1.status.success(), "{}", stderr(&gen1));
+    let j1: serde_json::Value = serde_json::from_slice(&gen1.stdout).unwrap();
+    let baseline_bytes = j1["memory"]["weights_allocated_bytes"].as_u64().unwrap();
+
+    // 3. Explicit `palito tune <model> --min-tokens 2 --percentile 50 --json`
+    let tuned = palito(
+        &[
+            "tune",
+            model.to_str().unwrap(),
+            "--min-tokens",
+            "2",
+            "--percentile",
+            "50",
+            "--json",
+        ],
+        None,
+    );
+    assert!(tuned.status.success(), "{}", stderr(&tuned));
+    let tj: serde_json::Value = serde_json::from_slice(&tuned.stdout).unwrap();
+    assert!(tj["cold_dense_blocks"].as_u64().unwrap() > 0);
+
+    // 4. Subsequent `palito generate --auto-tune` uses lower weight memory
+    let gen2 = palito(
+        &[
+            "generate",
+            "--backend",
+            "cpu",
+            "--model",
+            model.to_str().unwrap(),
+            "--prompt",
+            "a b",
+            "--tokens",
+            "2",
+            "--auto-tune",
+            "--json",
+        ],
+        None,
+    );
+    assert!(gen2.status.success(), "{}", stderr(&gen2));
+    let j2: serde_json::Value = serde_json::from_slice(&gen2.stdout).unwrap();
+    assert!(j2["memory"]["weights_allocated_bytes"].as_u64().unwrap() < baseline_bytes);
+
+    // 5. `palito reset <model> --json` restores baseline
+    let rst = palito(&["reset", model.to_str().unwrap(), "--json"], None);
+    assert!(rst.status.success(), "{}", stderr(&rst));
+    let rj: serde_json::Value = serde_json::from_slice(&rst.stdout).unwrap();
+    assert_eq!(rj["removed_overlay"], true);
+    assert_eq!(rj["removed_stats"], true);
+
+    let _ = std::fs::remove_file(&model);
+}
+
+#[test]
+fn auto_tune_rejects_plt1_invalid_percentile_and_non_cpu_backends() {
+    let dir = std::env::temp_dir().join(format!("palito-cli-reject-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf = dir.join("tiny.gguf");
+    write_cli_tunable_gguf(&gguf);
+    let plt1 = dir.join("fake.palito");
+    std::fs::write(&plt1, b"PALITO1\0\0\0\0\0\0\0\0\0").unwrap();
+
+    // Invalid percentiles rejected by clap
+    let bad_zero = palito(&["tune", gguf.to_str().unwrap(), "--percentile", "0"], None);
+    assert_eq!(bad_zero.status.code(), Some(2));
+    let bad_high = palito(&["tune", gguf.to_str().unwrap(), "--percentile", "95"], None);
+    assert_eq!(bad_high.status.code(), Some(2));
+
+    // .palito file rejected for `generate --auto-tune`
+    let plt1_gen = palito(
+        &[
+            "generate",
+            "--backend",
+            "cpu",
+            "--model",
+            plt1.to_str().unwrap(),
+            "--prompt",
+            "a",
+            "--auto-tune",
+        ],
+        None,
+    );
+    assert_eq!(plt1_gen.status.code(), Some(1));
+    assert!(
+        stderr(&plt1_gen).contains("--auto-tune currently supports GGUF models on --backend cpu"),
+        "{}",
+        stderr(&plt1_gen)
+    );
+
+    // .palito file rejected for `run --auto-tune`
+    let plt1_run = palito(
+        &["run", plt1.to_str().unwrap(), "--auto-tune", "a"],
+        None,
+    );
+    assert_eq!(plt1_run.status.code(), Some(1));
+    assert!(
+        stderr(&plt1_run).contains("--auto-tune currently supports GGUF models on --backend cpu"),
+        "{}",
+        stderr(&plt1_run)
+    );
+
+    // Non-CPU backends rejected when compiled in
+    #[cfg(feature = "cuda")]
+    for backend in ["cuda", "reference"] {
+        let out = palito(
+            &[
+                "generate",
+                "--backend",
+                backend,
+                "--model",
+                gguf.to_str().unwrap(),
+                "--prompt",
+                "a",
+                "--auto-tune",
+            ],
+            None,
+        );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            stderr(&out).contains("--auto-tune currently supports GGUF models on --backend cpu"),
+            "backend={backend}: {}",
+            stderr(&out)
+        );
+    }
+
+    let _ = palito::autotune::reset_model(&gguf, false);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 

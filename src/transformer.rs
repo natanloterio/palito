@@ -167,7 +167,11 @@ impl Weights<Tensor> {
         Self::from_gguf_inner(Gguf::open(path, false)?, config, crate::plt1::is_plt1_file(path))
     }
 
-    #[cfg(any(feature = "cuda", feature = "vulkan"))]
+    #[cfg(any(
+        feature = "cuda",
+        feature = "vulkan",
+        all(feature = "metal", target_os = "macos")
+    ))]
     #[cfg_attr(
         all(feature = "cuda", feature = "qtip-research", not(feature = "vulkan")),
         allow(dead_code)

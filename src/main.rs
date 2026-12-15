@@ -17,6 +17,7 @@ mod hub;
 mod jit_cache;
 mod runtime_args;
 mod server;
+mod tune_cmd;
 
 use help_text::*;
 pub(crate) use runtime_args::RuntimeArgs;
@@ -84,6 +85,18 @@ enum Command {
     Convert {
         #[command(flatten)]
         args: convert::ConvertArgs,
+    },
+    /// Compress cold dense blocks and MoE experts to 1-bit using usage telemetry.
+    #[command(after_help = TUNE_EXAMPLES)]
+    Tune {
+        #[command(flatten)]
+        args: tune_cmd::TuneArgs,
+    },
+    /// Remove auto-tune overlay (and optionally telemetry) to restore the Vault.
+    #[command(after_help = RESET_EXAMPLES)]
+    Reset {
+        #[command(flatten)]
+        args: tune_cmd::ResetArgs,
     },
     /// Greedy completion, stopping at EOG. No chat template is applied.
     #[command(after_help = GENERATE_EXAMPLES)]
@@ -346,6 +359,8 @@ fn execute() -> Result<()> {
         Command::Chat { args } => chat_repl::run(args)?,
         Command::Serve { args } => server::run(args)?,
         Command::Convert { args } => convert::run(args)?,
+        Command::Tune { args } => tune_cmd::tune(args)?,
+        Command::Reset { args } => tune_cmd::reset(args)?,
         Command::Pull { args } => hub::commands::pull(args)?,
         Command::List { args } => hub::commands::list(args)?,
         Command::Rm { args } => hub::commands::rm(args)?,

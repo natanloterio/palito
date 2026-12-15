@@ -100,4 +100,14 @@ Paired HTTP SSE / `/v1/embeddings` benchmark on a single 32 GiB NVIDIA RTX 5090 
   - **256-Bit `AVX-VNNI` (`vpdpbusd`) + `BlockQ8K` CPU GGUF & MoE Kernels:** `Phi-3-mini Q4_K_M` CPU pure decode `+16.0%` (`13.45 -> 15.60 tok/s`) & 256-tok prefill **`1.87×`** (`7,066 -> 3,772 ms`); `OLMoE-1B-7B Q4_K_M` CPU pure decode **`+14.5%`** (`42.8 -> 49.0 tok/s`) & TTFT **`1.32×`**.
   - **Multi-Dialect Streaming `ReasoningSplitter`:** Splits Gemma 4 (`<|channel>thought…<channel|>`), `<thought>…</thought>`, `<|thought|>…<|/thought|>`, and `<think>…</think>` into `reasoning_content` / Anthropic `thinking` blocks across `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`.
 
+## 7. Living Model 1-Bit Auto-Tuning & Vault Auto-Healing (`--auto-tune`)
+
+Progressive rank-1 scaled 1-bit (`~1.07 bpw`) compression of cold MoE experts and 256-column dense blocks with surgical Vault auto-healing (full lifecycle charts and step tables in [docs/living-model-autotune.md](living-model-autotune.md), raw JSON traces in `benchmarks/autotune/`):
+
+| Model | Baseline Weights / `VmRSS` | 50% Cold 1-Bit Weights / `VmRSS` | Peak Savings & Runtime Behavior |
+| :--- | :---: | :---: | :--- |
+| **`OLMoE-1B-7B` (`Q4_K_M`, 64 experts)** | `4,016.6 MiB` / `4,071.4 MiB` | **`2,510.6 MiB` / `2,977.1 MiB`** | **`-1,506 MiB` (`-37.5%`)** weights, **`-1,094 MiB`** OS `VmRSS`; auto-heals step-by-step on domain shift |
+| **`Qwen3-0.6B` (`F16`, dense)** | `1,433.8 MiB` / `1,526.5 MiB` | **`1,041.9 MiB` / `1,129.0 MiB`** | **`-391.8 MiB` (`-27.3%`)** weights, **`+9.8%` CPU decode** (`42.8 -> 47.0 tok/s`), `0.00` reset diff |
+
+
 

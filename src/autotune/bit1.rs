@@ -372,6 +372,130 @@ impl Bit1Matrix {
         }
     }
 
+    /// Merges two disjoint sorted ascending 256-column block sets (`existing_blocks` backed by
+    /// `existing` and `added_blocks` backed by `added`, with identical `rows`) into a single
+    /// ascending `(merged_blocks, merged_bit1)` without re-quantizing.
+    pub fn merge_sorted_blocks(
+        existing_blocks: &[u16],
+        existing: &Self,
+        added_blocks: &[u16],
+        added: &Self,
+    ) -> Result<(Vec<u16>, Self)> {
+        if existing.rows == 0 || existing.rows != added.rows {
+            return Err(Error::Invalid(format!(
+                "Bit1Matrix::merge_sorted_blocks row mismatch: existing={}, added={}",
+                existing.rows, added.rows
+            )));
+        }
+        if existing_blocks.len() * BIT1_BLOCK_COLS != existing.cols {
+            return Err(Error::Invalid(format!(
+                "Bit1Matrix::merge_sorted_blocks existing block count ({}) does not match cols ({})",
+                existing_blocks.len(),
+                existing.cols
+            )));
+        }
+        if added_blocks.len() * BIT1_BLOCK_COLS != added.cols {
+            return Err(Error::Invalid(format!(
+                "Bit1Matrix::merge_sorted_blocks added block count ({}) does not match cols ({})",
+                added_blocks.len(),
+                added.cols
+            )));
+        }
+        if existing_blocks.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::Invalid(
+                "Bit1Matrix::merge_sorted_blocks existing_blocks must be strictly ascending".into(),
+            ));
+        }
+        if added_blocks.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::Invalid(
+                "Bit1Matrix::merge_sorted_blocks added_blocks must be strictly ascending".into(),
+            ));
+        }
+
+        let merged_n_blocks = existing_blocks.len() + added_blocks.len();
+        if merged_n_blocks == 0 {
+            return Err(Error::Invalid(
+                "Bit1Matrix::merge_sorted_blocks requires at least one block".into(),
+            ));
+        }
+
+        let mut merged_blocks = Vec::with_capacity(merged_n_blocks);
+        // (from_added, source_block_pos)
+        let mut sources: Vec<(bool, usize)> = Vec::with_capacity(merged_n_blocks);
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < existing_blocks.len() && j < added_blocks.len() {
+            match existing_blocks[i].cmp(&added_blocks[j]) {
+                std::cmp::Ordering::Less => {
+                    merged_blocks.push(existing_blocks[i]);
+                    sources.push((false, i));
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    merged_blocks.push(added_blocks[j]);
+                    sources.push((true, j));
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    return Err(Error::Invalid(format!(
+                        "Bit1Matrix::merge_sorted_blocks duplicate block index {}",
+                        existing_blocks[i]
+                    )));
+                }
+            }
+        }
+        while i < existing_blocks.len() {
+            merged_blocks.push(existing_blocks[i]);
+            sources.push((false, i));
+            i += 1;
+        }
+        while j < added_blocks.len() {
+            merged_blocks.push(added_blocks[j]);
+            sources.push((true, j));
+            j += 1;
+        }
+
+        let rows = existing.rows;
+        let merged_cols = merged_n_blocks * BIT1_BLOCK_COLS;
+        let mut col_scales = Vec::with_capacity(merged_cols);
+        for &(from_added, pos) in &sources {
+            let src = if from_added { added } else { existing };
+            let start = pos * BIT1_BLOCK_COLS;
+            col_scales.extend_from_slice(&src.col_scales[start..start + BIT1_BLOCK_COLS]);
+        }
+
+        let existing_n_blocks = existing_blocks.len();
+        let added_n_blocks = added_blocks.len();
+        let existing_row_bytes = existing.cols / 8;
+        let added_row_bytes = added.cols / 8;
+
+        let mut row_block_scales = Vec::with_capacity(rows * merged_n_blocks);
+        let mut signs = Vec::with_capacity(rows * merged_n_blocks * BLOCK_SIGN_BYTES);
+        for r in 0..rows {
+            for &(from_added, pos) in &sources {
+                if from_added {
+                    row_block_scales.push(added.row_block_scales[r * added_n_blocks + pos]);
+                    let s_start = r * added_row_bytes + pos * BLOCK_SIGN_BYTES;
+                    signs.extend_from_slice(&added.signs[s_start..s_start + BLOCK_SIGN_BYTES]);
+                } else {
+                    row_block_scales.push(existing.row_block_scales[r * existing_n_blocks + pos]);
+                    let s_start = r * existing_row_bytes + pos * BLOCK_SIGN_BYTES;
+                    signs.extend_from_slice(&existing.signs[s_start..s_start + BLOCK_SIGN_BYTES]);
+                }
+            }
+        }
+
+        Ok((
+            merged_blocks,
+            Self {
+                cols: merged_cols,
+                rows,
+                col_scales,
+                row_block_scales,
+                signs,
+            },
+        ))
+    }
+
     /// Appends the binary payload (`col_scales`, `row_block_scales`, `signs`) to `out`.
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.reserve(self.allocated_bytes() as usize);
@@ -681,5 +805,31 @@ mod tests {
             assert!(matches!(err, Error::Invalid(_)), "expected Invalid, got {err}");
             assert!(err.to_string().contains("non-finite"), "{err}");
         }
+    }
+
+    #[test]
+    fn merge_sorted_blocks_interleaves_without_requantizing() {
+        let cols = 1024usize; // 4 blocks: 0, 1, 2, 3
+        let rows = 8usize;
+        let weights: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32) * 0.037).sin() * 0.5)
+            .collect();
+        let energy: Vec<f64> = (0..cols).map(|c| 0.25 + ((c % 13) as f64) * 0.1).collect();
+
+        let full = Bit1Matrix::quantize(&weights, cols, rows, &energy).unwrap();
+        let b_13 = full.extract_subblocks(&[1, 3]);
+        let b_02 = full.extract_subblocks(&[0, 2]);
+
+        let (merged_blocks, merged) =
+            Bit1Matrix::merge_sorted_blocks(&[1, 3], &b_13, &[0, 2], &b_02).unwrap();
+        assert_eq!(merged_blocks, vec![0, 1, 2, 3]);
+        assert_eq!(merged, full);
+
+        // Reject duplicate block indices, unsorted blocks, and mismatched rows.
+        assert!(Bit1Matrix::merge_sorted_blocks(&[1, 3], &b_13, &[1, 2], &b_02).is_err());
+        assert!(Bit1Matrix::merge_sorted_blocks(&[3, 1], &b_13, &[0, 2], &b_02).is_err());
+        let wrong_rows =
+            Bit1Matrix::quantize(&vec![0.1f32; 256 * 2], 256, 2, &vec![1.0; 256]).unwrap();
+        assert!(Bit1Matrix::merge_sorted_blocks(&[1, 3], &b_13, &[0], &wrong_rows).is_err());
     }
 }

@@ -509,3 +509,283 @@ fn survives_sidecar_write_failure_during_generation_and_idle_tune() {
     let _ = fs::remove_dir_all(&paths.overlay);
     let _ = fs::remove_file(&model);
 }
+
+fn write_dense_1024_fixture(path: &Path) {
+    // Valid 1-layer llama GGUF with width=1024, heads=4, kv_heads=4, hidden=1024, context=32, vocab=8
+    // so Q/K/V/O/gate/up/down all have width=1024 (4 x 256-col blocks) and F32 storage.
+    let ints = [
+        ("llama.embedding_length", 1024u32),
+        ("llama.attention.head_count", 4),
+        ("llama.attention.head_count_kv", 4),
+        ("llama.block_count", 1),
+        ("llama.feed_forward_length", 1024),
+        ("llama.context_length", 32),
+        ("llama.rope.dimension_count", 256),
+        ("tokenizer.ggml.eos_token_id", 7),
+    ];
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    bytes.extend_from_slice(&12u64.to_le_bytes()); // 12 tensors
+    bytes.extend_from_slice(&14u64.to_le_bytes()); // 14 metadata entries
+    let push_str = |b: &mut Vec<u8>, s: &str| {
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    };
+    push_str(&mut bytes, "general.architecture");
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut bytes, "llama");
+    push_str(&mut bytes, "tokenizer.ggml.model");
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut bytes, "gpt2");
+    push_str(&mut bytes, "tokenizer.ggml.tokens");
+    bytes.extend_from_slice(&9u32.to_le_bytes());
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    bytes.extend_from_slice(&8u64.to_le_bytes());
+    for tok in ["a", "b", "c", "d", "e", "f", "g", "<eos>"] {
+        push_str(&mut bytes, tok);
+    }
+    push_str(&mut bytes, "tokenizer.ggml.token_type");
+    bytes.extend_from_slice(&9u32.to_le_bytes());
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&8u64.to_le_bytes());
+    for _ in 0..8 {
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+    }
+    for (k, v) in ints {
+        push_str(&mut bytes, k);
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for (k, v) in [
+        ("llama.attention.layer_norm_rms_epsilon", 1e-5f32),
+        ("llama.rope.freq_base", 10000.0),
+    ] {
+        push_str(&mut bytes, k);
+        bytes.extend_from_slice(&6u32.to_le_bytes());
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let tensors: &[(&str, &[u64])] = &[
+        ("token_embd.weight", &[1024, 8]),
+        ("output_norm.weight", &[1024]),
+        ("output.weight", &[1024, 8]),
+        ("blk.0.attn_norm.weight", &[1024]),
+        ("blk.0.attn_q.weight", &[1024, 1024]),
+        ("blk.0.attn_k.weight", &[1024, 1024]),
+        ("blk.0.attn_v.weight", &[1024, 1024]),
+        ("blk.0.attn_output.weight", &[1024, 1024]),
+        ("blk.0.ffn_norm.weight", &[1024]),
+        ("blk.0.ffn_gate.weight", &[1024, 1024]),
+        ("blk.0.ffn_up.weight", &[1024, 1024]),
+        ("blk.0.ffn_down.weight", &[1024, 1024]),
+    ];
+    let mut data = Vec::new();
+    for &(name, dims) in tensors {
+        while !data.len().is_multiple_of(32) {
+            data.push(0);
+        }
+        push_str(&mut bytes, name);
+        bytes.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            bytes.extend_from_slice(&d.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        let elems: usize = dims.iter().map(|&d| d as usize).product();
+        for idx in 0..elems {
+            let v = if dims.len() == 1 {
+                1.0
+            } else if name == "token_embd.weight" {
+                let tok = idx / 1024;
+                let col = idx % 1024;
+                if tok == 1 {
+                    if col < 256 {
+                        4.0
+                    } else if col < 512 {
+                        1.5
+                    } else if col < 768 {
+                        0.3
+                    } else {
+                        0.001
+                    }
+                } else {
+                    0.001
+                }
+            } else {
+                (((idx * 7 + 3) % 29) as f32 - 14.0) * 0.01
+            };
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    while !bytes.len().is_multiple_of(32) {
+        bytes.push(0);
+    }
+    bytes.extend_from_slice(&data);
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn progressive_tune_25_to_50_and_in_place_vault_reset_staircase() {
+    let model = std::env::temp_dir().join(format!(
+        "palito-staircase-1024-{}.gguf",
+        std::process::id()
+    ));
+    write_dense_1024_fixture(&model);
+    let _ = reset_model(&model, false);
+
+    // Baseline Vault logits without auto-tune
+    let mut base = CpuBackend::open_with_options(&model, &cfg(), CpuOptions::default()).unwrap();
+    assert_eq!(base.autotune_stats(), None);
+    assert!(base.tune_now(25).is_err());
+    assert!(base.reset_to_vault_in_place().is_err());
+    let vault_b0 = base.memory_usage().unwrap().weights_allocated_bytes;
+    base.evaluate(&[1, 1, 1, 1], 0).unwrap();
+    let vault_logits = base.logits().unwrap().to_vec();
+    drop(base);
+
+    let opts = CpuOptions {
+        auto_tune: Some(AutoTuneConfig {
+            policy: TunePolicy {
+                bottom_percentile: 25,
+                min_tokens: 1024,
+                ..TunePolicy::default()
+            },
+            auto_tune_on_idle: false,
+        }),
+        ..CpuOptions::default()
+    };
+    let mut backend = CpuBackend::open_with_options(&model, &cfg(), opts).unwrap();
+
+    // Untuned baseline
+    let b0 = backend.memory_usage().unwrap().weights_allocated_bytes;
+    assert_eq!(b0, vault_b0);
+    let stats0 = backend.autotune_stats().unwrap();
+    assert_eq!(stats0.cold_dense_blocks, 0);
+    assert_eq!(stats0.total_dense_blocks, 28);
+    assert_eq!(stats0.total_tokens, 0);
+
+    // Warmup telemetry
+    backend.evaluate(&[1, 1, 1, 1], 0).unwrap();
+    assert_eq!(backend.autotune_stats().unwrap().total_tokens, 4);
+
+    // Step 1: tune_now(25)
+    assert!(backend.tune_now(0).is_err());
+    assert!(backend.tune_now(91).is_err());
+    let demoted25 = backend.tune_now(25).unwrap();
+    assert!(demoted25 > 0);
+    let stats25 = backend.autotune_stats().unwrap();
+    let b25 = backend.memory_usage().unwrap().weights_allocated_bytes;
+    assert_eq!(stats25.cold_dense_blocks, demoted25);
+    assert!(stats25.cold_dense_blocks > 0);
+    assert!(
+        b25 < b0,
+        "expected b25 ({b25}) < b0 ({b0})"
+    );
+    // Ensure tuned forward pass produces finite logits
+    backend.reset().unwrap();
+    backend.evaluate(&[1, 1, 1, 1], 0).unwrap();
+    assert!(backend.logits().unwrap().iter().all(|v| v.is_finite()));
+
+    // Step 2: progressive tune_now(50)
+    let demoted50 = backend.tune_now(50).unwrap();
+    assert!(demoted50 > 0);
+    let stats50 = backend.autotune_stats().unwrap();
+    let b50 = backend.memory_usage().unwrap().weights_allocated_bytes;
+    assert_eq!(stats50.cold_dense_blocks, stats25.cold_dense_blocks * 2);
+    assert!(
+        b50 < b25,
+        "expected b50 ({b50}) < b25 ({b25})"
+    );
+    backend.reset().unwrap();
+    backend.evaluate(&[1, 1, 1, 1], 0).unwrap();
+    assert!(backend.logits().unwrap().iter().all(|v| v.is_finite()));
+
+    // Step 3: calling tune_now(25) after tune_now(50) is a no-op (returns Ok(0), keeps b50 intact)
+    let demoted_noop = backend.tune_now(25).unwrap();
+    assert_eq!(demoted_noop, 0);
+    assert_eq!(
+        backend.memory_usage().unwrap().weights_allocated_bytes,
+        b50
+    );
+    assert_eq!(
+        backend.autotune_stats().unwrap().cold_dense_blocks,
+        stats50.cold_dense_blocks
+    );
+
+    // Step 4: reset_to_vault_in_place() heals all cold blocks and restores exact Vault logits & RAM
+    let healed = backend.reset_to_vault_in_place().unwrap();
+    assert_eq!(healed, stats50.cold_dense_blocks);
+    assert_eq!(backend.autotune_stats().unwrap().cold_dense_blocks, 0);
+    assert_eq!(
+        backend.memory_usage().unwrap().weights_allocated_bytes,
+        b0
+    );
+    assert!(!sidecar_paths(&model).unwrap().overlay.exists());
+    backend.reset().unwrap();
+    backend.evaluate(&[1, 1, 1, 1], 0).unwrap();
+    assert_eq!(backend.logits().unwrap(), vault_logits.as_slice());
+
+    drop(backend);
+    let _ = reset_model(&model, false);
+    let _ = fs::remove_file(&model);
+}
+
+#[test]
+fn moe_progressive_tune_25_to_50_and_in_place_vault_reset() {
+    let model: PathBuf = std::env::temp_dir().join(format!(
+        "palito-moe-staircase-{}.gguf",
+        std::process::id()
+    ));
+    write_moe_256_fixture(&model);
+    let _ = reset_model(&model, false);
+
+    let mut base = CpuBackend::open_with_options(&model, &cfg(), CpuOptions::default()).unwrap();
+    let b0 = base.memory_usage().unwrap().weights_allocated_bytes;
+    base.evaluate(&[1, 1, 1, 1], 0).unwrap();
+    let vault_logits = base.logits().unwrap().to_vec();
+    drop(base);
+
+    let opts = CpuOptions {
+        auto_tune: Some(AutoTuneConfig {
+            policy: TunePolicy {
+                bottom_percentile: 25,
+                min_tokens: 1024,
+                ..TunePolicy::default()
+            },
+            auto_tune_on_idle: false,
+        }),
+        ..CpuOptions::default()
+    };
+    let mut b = CpuBackend::open_with_options(&model, &cfg(), opts).unwrap();
+    assert_eq!(b.autotune_stats().unwrap().total_moe_experts, 4);
+    assert_eq!(b.autotune_stats().unwrap().cold_moe_experts, 0);
+
+    b.evaluate(&[1, 1, 1, 1], 0).unwrap();
+
+    // 25% of 4 experts = 1 unique cold expert
+    assert_eq!(b.tune_now(25).unwrap(), 1);
+    assert_eq!(b.autotune_stats().unwrap().cold_moe_experts, 1);
+    let b25 = b.memory_usage().unwrap().weights_allocated_bytes;
+    assert!(b25 < b0);
+
+    // 50% of 4 experts = 2 unique cold experts (1 newly demoted)
+    assert_eq!(b.tune_now(50).unwrap(), 1);
+    assert_eq!(b.autotune_stats().unwrap().cold_moe_experts, 2);
+    let b50 = b.memory_usage().unwrap().weights_allocated_bytes;
+    assert!(b50 < b25);
+
+    // Lower percentile is a no-op
+    assert_eq!(b.tune_now(25).unwrap(), 0);
+    assert_eq!(b.memory_usage().unwrap().weights_allocated_bytes, b50);
+
+    // In-place Vault reset heals both experts and restores exact logits
+    assert_eq!(b.reset_to_vault_in_place().unwrap(), 2);
+    assert_eq!(b.autotune_stats().unwrap().cold_moe_experts, 0);
+    assert_eq!(b.memory_usage().unwrap().weights_allocated_bytes, b0);
+    b.reset().unwrap();
+    b.evaluate(&[1, 1, 1, 1], 0).unwrap();
+    assert_eq!(b.logits().unwrap(), vault_logits.as_slice());
+
+    drop(b);
+    let _ = reset_model(&model, false);
+    let _ = fs::remove_file(&model);
+}

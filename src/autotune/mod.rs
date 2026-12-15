@@ -21,6 +21,16 @@ pub struct AutoTuneConfig {
     pub auto_tune_on_idle: bool,
 }
 
+/// Live runtime statistics for an active auto-tuning session on `CpuBackend`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AutoTuneLiveStats {
+    pub total_tokens: u64,
+    pub cold_dense_blocks: usize,
+    pub total_dense_blocks: usize,
+    pub cold_moe_experts: usize,
+    pub total_moe_experts: usize,
+}
+
 impl Default for AutoTuneConfig {
     fn default() -> Self {
         Self {

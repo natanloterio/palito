@@ -8,7 +8,7 @@ pub mod vnni_moe;
 use crate::{
     Config, Error, GenerationMode, Result,
     autotune::{
-        AutoTuneConfig, BIT1_BLOCK_COLS, SidecarPaths, VaultFingerprint,
+        AutoTuneConfig, AutoTuneLiveStats, BIT1_BLOCK_COLS, SidecarPaths, VaultFingerprint,
         adaptive::{AdaptiveDense, AdaptiveMoe},
         overlay::{OverlayEntry, OverlayFile, VaultReader},
         select_cold_indices, sidecar_paths,
@@ -2624,6 +2624,9 @@ impl CpuBackend {
                 }
             }
         }
+        if applied_any {
+            trim_unused_heap();
+        }
         applied_any
     }
 
@@ -2852,9 +2855,235 @@ impl CpuBackend {
         at.overlay_applied = true;
         if demoted_any {
             at.overlay_dirty = true;
+            trim_unused_heap();
             self.recompute_weight_memory();
         }
         Ok(demoted_any)
+    }
+
+    pub fn autotune_stats(&self) -> Option<AutoTuneLiveStats> {
+        let at = self.autotune.as_ref()?;
+        let mut total_dense_blocks = 0usize;
+        let mut cold_dense_blocks = 0usize;
+        let mut total_moe_experts = 0usize;
+        let mut cold_moe_experts = 0usize;
+
+        let mut count_dense = |proj: &AdaptiveDense| {
+            let (width, rows) = proj.dims();
+            if width >= 512
+                && width.is_multiple_of(BIT1_BLOCK_COLS)
+                && rows > 0
+                && proj.supports_autotune_or_tuned()
+            {
+                total_dense_blocks += width / BIT1_BLOCK_COLS;
+                cold_dense_blocks += proj.cold_blocks().len();
+            }
+        };
+
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            count_dense(&layer.query);
+            count_dense(&layer.key);
+            count_dense(&layer.value);
+            count_dense(&layer.attention_output);
+            match &layer.ffn {
+                LayerFfn::Dense { gate, up, down } => {
+                    count_dense(gate);
+                    count_dense(up);
+                    count_dense(down);
+                }
+                LayerFfn::Moe { gate, up, down } => {
+                    let expected_experts = at.telemetry.expert_hits(layer_idx).len();
+                    let eligible: Vec<&AdaptiveMoe> = [gate, up, down]
+                        .into_iter()
+                        .filter(|proj| {
+                            let (w, rows, exps) = proj.dims();
+                            proj.supports_autotune_or_tuned()
+                                && w > 0
+                                && w.is_multiple_of(BIT1_BLOCK_COLS)
+                                && rows > 0
+                                && exps >= 2
+                                && exps == expected_experts
+                        })
+                        .collect();
+                    if !eligible.is_empty() {
+                        total_moe_experts += expected_experts;
+                        for e in 0..expected_experts {
+                            if eligible.iter().any(|proj| proj.is_expert_cold(e)) {
+                                cold_moe_experts += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(AutoTuneLiveStats {
+            total_tokens: at.telemetry.total_tokens(),
+            cold_dense_blocks,
+            total_dense_blocks,
+            cold_moe_experts,
+            total_moe_experts,
+        })
+    }
+
+    pub fn tune_now(&mut self, bottom_percentile: u8) -> Result<usize> {
+        if !(1..=90).contains(&bottom_percentile) {
+            return Err(invalid(format!(
+                "bottom_percentile must be in 1..=90, got {bottom_percentile}"
+            )));
+        }
+        let Some(at) = self.autotune.as_mut() else {
+            return Err(invalid("auto-tune is not enabled on this CpuBackend"));
+        };
+
+        let mut newly_demoted = 0usize;
+        for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
+            for (proj, domain) in [
+                (&mut layer.query, InputDomain::AttnNorm),
+                (&mut layer.key, InputDomain::AttnNorm),
+                (&mut layer.value, InputDomain::AttnNorm),
+                (&mut layer.attention_output, InputDomain::AttnOut),
+            ] {
+                newly_demoted += demote_dense_additional(
+                    proj,
+                    layer_idx,
+                    domain,
+                    bottom_percentile,
+                    &at.telemetry,
+                )?;
+            }
+
+            match &mut layer.ffn {
+                LayerFfn::Dense { gate, up, down } => {
+                    for (proj, domain) in [
+                        (gate, InputDomain::FfnNorm),
+                        (up, InputDomain::FfnNorm),
+                        (down, InputDomain::FfnDown),
+                    ] {
+                        newly_demoted += demote_dense_additional(
+                            proj,
+                            layer_idx,
+                            domain,
+                            bottom_percentile,
+                            &at.telemetry,
+                        )?;
+                    }
+                }
+                LayerFfn::Moe { gate, up, down } => {
+                    let hits = at.telemetry.expert_hits(layer_idx);
+                    if hits.len() >= 2 {
+                        let scores: Vec<f64> = hits.iter().map(|&h| h as f64).collect();
+                        let target_cold = select_cold_indices(&scores, bottom_percentile);
+                        if !target_cold.is_empty() {
+                            let ffn_norm_energy =
+                                at.telemetry.domain_energy(layer_idx, InputDomain::FfnNorm);
+                            let mut layer_newly_demoted = vec![false; hits.len()];
+                            for (proj, use_ffn_norm) in
+                                [(gate, true), (up, true), (down, false)]
+                            {
+                                let (w, rows, exps) = proj.dims();
+                                if !proj.supports_autotune_or_tuned()
+                                    || w == 0
+                                    || !w.is_multiple_of(BIT1_BLOCK_COLS)
+                                    || rows == 0
+                                    || exps != hits.len()
+                                {
+                                    continue;
+                                }
+                                let uniform;
+                                let energy: &[f64] =
+                                    if use_ffn_norm && ffn_norm_energy.len() == w {
+                                        ffn_norm_energy
+                                    } else {
+                                        uniform = vec![1.0f64; w];
+                                        &uniform
+                                    };
+                                for e in proj.demote_additional_experts(&target_cold, energy)? {
+                                    layer_newly_demoted[e] = true;
+                                }
+                            }
+                            newly_demoted +=
+                                layer_newly_demoted.into_iter().filter(|&v| v).count();
+                        }
+                    }
+                }
+            }
+        }
+
+        at.overlay_applied = true;
+        let save_info = if newly_demoted > 0 {
+            at.overlay_dirty = true;
+            Some((
+                at.fingerprint,
+                at.telemetry.total_tokens(),
+                at.sidecars.overlay.clone(),
+            ))
+        } else {
+            None
+        };
+
+        if let Some((fingerprint, tuned_after_tokens, overlay_path)) = save_info {
+            let overlay = self.build_overlay_file(fingerprint, tuned_after_tokens);
+            if overlay.save_atomic(&overlay_path).is_ok()
+                && let Some(at) = self.autotune.as_mut()
+            {
+                at.overlay_dirty = false;
+            }
+            trim_unused_heap();
+            self.recompute_weight_memory();
+        }
+
+        Ok(newly_demoted)
+    }
+
+    pub fn reset_to_vault_in_place(&mut self) -> Result<usize> {
+        let Some(at) = self.autotune.as_mut() else {
+            return Err(invalid("auto-tune is not enabled on this CpuBackend"));
+        };
+
+        let mut healed = 0usize;
+        for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
+            for (proj, suffix) in [
+                (&mut layer.query, "attn_q.weight"),
+                (&mut layer.key, "attn_k.weight"),
+                (&mut layer.value, "attn_v.weight"),
+                (&mut layer.attention_output, "attn_output.weight"),
+            ] {
+                healed += proj.heal_all(&at.vault, &format!("blk.{layer_idx}.{suffix}"))?;
+            }
+
+            match &mut layer.ffn {
+                LayerFfn::Dense { gate, up, down } => {
+                    for (proj, suffix) in [
+                        (gate, "ffn_gate.weight"),
+                        (up, "ffn_up.weight"),
+                        (down, "ffn_down.weight"),
+                    ] {
+                        healed += proj.heal_all(&at.vault, &format!("blk.{layer_idx}.{suffix}"))?;
+                    }
+                }
+                LayerFfn::Moe { gate, up, down } => {
+                    let mut layer_healed = std::collections::BTreeSet::new();
+                    for (proj, suffix) in [
+                        (gate, "ffn_gate_exps.weight"),
+                        (up, "ffn_up_exps.weight"),
+                        (down, "ffn_down_exps.weight"),
+                    ] {
+                        for e in proj.heal_all(&at.vault, &format!("blk.{layer_idx}.{suffix}"))? {
+                            layer_healed.insert(e);
+                        }
+                    }
+                    healed += layer_healed.len();
+                }
+            }
+        }
+
+        let _ = std::fs::remove_file(&at.sidecars.overlay);
+        at.overlay_applied = false;
+        at.overlay_dirty = false;
+        trim_unused_heap();
+        self.recompute_weight_memory();
+        Ok(healed)
     }
 
     pub fn logits(&self) -> Result<&[f32]> {
@@ -3409,6 +3638,58 @@ fn demote_dense_if_eligible(
         .collect::<Result<Vec<_>>>()?;
     proj.demote_blocks(&cold_blocks, energy)?;
     Ok(true)
+}
+
+fn demote_dense_additional(
+    proj: &mut AdaptiveDense,
+    layer_idx: usize,
+    domain: InputDomain,
+    bottom_percentile: u8,
+    telemetry: &TelemetryStore,
+) -> Result<usize> {
+    if !proj.supports_autotune_or_tuned() {
+        return Ok(0);
+    }
+    let (width, rows) = proj.dims();
+    if width < 512 || !width.is_multiple_of(BIT1_BLOCK_COLS) || rows == 0 {
+        return Ok(0);
+    }
+    let energy = telemetry.domain_energy(layer_idx, domain);
+    if energy.len() != width {
+        return Ok(0);
+    }
+    let n_blocks = width / BIT1_BLOCK_COLS;
+    let mut block_scores = Vec::with_capacity(n_blocks);
+    for b in 0..n_blocks {
+        let start = b * BIT1_BLOCK_COLS;
+        let sum: f64 = energy[start..start + BIT1_BLOCK_COLS].iter().sum();
+        block_scores.push(sum);
+    }
+    let cold_indices = select_cold_indices(&block_scores, bottom_percentile);
+    if cold_indices.is_empty() {
+        return Ok(0);
+    }
+    let cold_blocks: Vec<u16> = cold_indices
+        .iter()
+        .map(|&b| {
+            u16::try_from(b)
+                .map_err(|_| invalid(format!("block index {b} exceeds u16::MAX")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    proj.demote_additional_blocks(&cold_blocks, energy)
+}
+
+fn trim_unused_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: glibc `malloc_trim(0)` is thread-safe and returns unused heap pages to the OS.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
 }
 
 #[cfg(test)]

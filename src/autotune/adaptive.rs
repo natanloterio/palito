@@ -37,6 +37,13 @@ impl AdaptiveDense {
         }
     }
 
+    pub(crate) fn supports_autotune_or_tuned(&self) -> bool {
+        match self {
+            Self::Untuned(t) => t.supports_autotune(),
+            Self::Tuned { .. } => true,
+        }
+    }
+
     pub(crate) fn dims(&self) -> (usize, usize) {
         match self {
             Self::Untuned(t) => (t.dims[0], t.dims[1]),
@@ -228,6 +235,136 @@ impl AdaptiveDense {
         Ok((cold_vec, bit1))
     }
 
+    /// Progressively demotes any blocks in `target_cold` that are not already cold.
+    /// When `self` is `Untuned`, transitions to `Tuned`. When `self` is already `Tuned`,
+    /// extracts only the newly cold blocks from `hot`, quantizes them, merges with the
+    /// existing `cold` `Bit1Matrix` without re-quantizing, and shrinks `hot` to fit.
+    /// Returns the number of newly demoted blocks (`0` if all targets are already cold).
+    pub(crate) fn demote_additional_blocks(
+        &mut self,
+        target_cold: &[u16],
+        col_energy: &[f64],
+    ) -> Result<usize> {
+        if target_cold.is_empty() {
+            return Ok(0);
+        }
+        let mut sorted_target = target_cold.to_vec();
+        sorted_target.sort_unstable();
+        sorted_target.dedup();
+
+        match self {
+            Self::Untuned(_) => {
+                self.demote_blocks(&sorted_target, col_energy)?;
+                Ok(sorted_target.len())
+            }
+            Self::Tuned {
+                hot,
+                hot_blocks,
+                cold,
+                cold_blocks,
+                width,
+                rows,
+            } => {
+                if col_energy.len() != *width {
+                    return Err(Error::Invalid(format!(
+                        "AdaptiveDense::demote_additional_blocks col_energy length ({}) != width ({width})",
+                        col_energy.len()
+                    )));
+                }
+                let total_blocks = *width / BIT1_BLOCK_COLS;
+                let mut newly_cold = Vec::new();
+                for &b in &sorted_target {
+                    if (b as usize) >= total_blocks {
+                        return Err(Error::Invalid(format!(
+                            "cold block {b} out of bounds (total_blocks={total_blocks})"
+                        )));
+                    }
+                    if !cold_blocks.contains(&b) {
+                        newly_cold.push(b);
+                    }
+                }
+                if newly_cold.is_empty() {
+                    return Ok(0);
+                }
+
+                let hot_tensor = hot.as_ref().ok_or_else(|| {
+                    Error::Invalid(
+                        "AdaptiveDense::demote_additional_blocks missing hot tensor".into(),
+                    )
+                })?;
+
+                let mut added_local_blocks = Vec::with_capacity(newly_cold.len());
+                for &b in &newly_cold {
+                    let pos = hot_blocks.iter().position(|&hb| hb == b).ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "AdaptiveDense::demote_additional_blocks block {b} not present in hot_blocks"
+                        ))
+                    })?;
+                    let pos_u16 = u16::try_from(pos).map_err(|_| {
+                        Error::Invalid(format!("hot block position {pos} exceeds u16::MAX"))
+                    })?;
+                    added_local_blocks.push(pos_u16);
+                }
+
+                let added_tensor =
+                    hot_tensor.extract_col_blocks(&added_local_blocks, BIT1_BLOCK_COLS)?;
+                let weights_f32 = added_tensor.to_f32_vec()?;
+                drop(added_tensor);
+
+                let mut added_energy = Vec::with_capacity(newly_cold.len() * BIT1_BLOCK_COLS);
+                for &b in &newly_cold {
+                    let start = (b as usize) * BIT1_BLOCK_COLS;
+                    added_energy.extend_from_slice(&col_energy[start..start + BIT1_BLOCK_COLS]);
+                }
+                let added_bit1 = Bit1Matrix::quantize(
+                    &weights_f32,
+                    newly_cold.len() * BIT1_BLOCK_COLS,
+                    *rows,
+                    &added_energy,
+                )?;
+
+                let (merged_cold_blocks, merged_cold) =
+                    Bit1Matrix::merge_sorted_blocks(cold_blocks, cold, &newly_cold, &added_bit1)?;
+
+                let mut remaining_hot_local =
+                    Vec::with_capacity(hot_blocks.len().saturating_sub(newly_cold.len()));
+                let mut remaining_hot_blocks =
+                    Vec::with_capacity(hot_blocks.len().saturating_sub(newly_cold.len()));
+                for (pos, &hb) in hot_blocks.iter().enumerate() {
+                    if !newly_cold.contains(&hb) {
+                        remaining_hot_local.push(pos as u16);
+                        remaining_hot_blocks.push(hb);
+                    }
+                }
+                let new_hot = if remaining_hot_local.is_empty() {
+                    None
+                } else {
+                    Some(hot_tensor.extract_col_blocks(&remaining_hot_local, BIT1_BLOCK_COLS)?)
+                };
+
+                *hot = new_hot;
+                *hot_blocks = remaining_hot_blocks;
+                *cold = merged_cold;
+                *cold_blocks = merged_cold_blocks;
+                Ok(newly_cold.len())
+            }
+        }
+    }
+
+    /// Surgically heals every currently cold block from `vault`, restoring `Untuned` state.
+    pub(crate) fn heal_all(&mut self, vault: &VaultReader, tensor_name: &str) -> Result<usize> {
+        let all_cold = match self {
+            Self::Untuned(_) => return Ok(0),
+            Self::Tuned { cold_blocks, .. } => {
+                if cold_blocks.is_empty() {
+                    return Ok(0);
+                }
+                cold_blocks.clone()
+            }
+        };
+        self.heal_blocks(&all_cold, vault, tensor_name)
+    }
+
     pub(crate) fn heal_blocks(
         &mut self,
         heal: &[u16],
@@ -360,6 +497,13 @@ impl AdaptiveMoe {
         }
     }
 
+    pub(crate) fn supports_autotune_or_tuned(&self) -> bool {
+        match self {
+            Self::Untuned(t) => t.supports_autotune(),
+            Self::Tuned { .. } => true,
+        }
+    }
+
     pub(crate) fn dims(&self) -> (usize, usize, usize) {
         match self {
             Self::Untuned(t) => (t.dims[0], t.dims[1], t.dims[2]),
@@ -377,6 +521,13 @@ impl AdaptiveMoe {
             Self::Tuned { experts, .. } => {
                 experts.iter().any(|s| matches!(s, ExpertSlot::Cold(_)))
             }
+        }
+    }
+
+    pub(crate) fn is_expert_cold(&self, idx: usize) -> bool {
+        match self {
+            Self::Untuned(_) => false,
+            Self::Tuned { experts, .. } => matches!(experts.get(idx), Some(ExpertSlot::Cold(_))),
         }
     }
 
@@ -519,6 +670,86 @@ impl AdaptiveMoe {
             rows,
         };
         Ok(cold_entries)
+    }
+
+    /// Progressively demotes any experts in `target_cold` that are not already `Cold`.
+    /// Returns the indices of newly demoted experts.
+    pub(crate) fn demote_additional_experts(
+        &mut self,
+        target_cold: &[usize],
+        col_energy: &[f64],
+    ) -> Result<Vec<usize>> {
+        if target_cold.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sorted_target = target_cold.to_vec();
+        sorted_target.sort_unstable();
+        sorted_target.dedup();
+
+        match self {
+            Self::Untuned(_) => {
+                let entries = self.demote_experts(&sorted_target, col_energy)?;
+                Ok(entries.into_iter().map(|(idx, _)| idx as usize).collect())
+            }
+            Self::Tuned {
+                experts,
+                width,
+                rows,
+            } => {
+                if col_energy.len() != *width {
+                    return Err(Error::Invalid(format!(
+                        "AdaptiveMoe::demote_additional_experts col_energy length ({}) != width ({width})",
+                        col_energy.len()
+                    )));
+                }
+                let mut newly_cold = Vec::new();
+                for &e in &sorted_target {
+                    if e >= experts.len() {
+                        return Err(Error::Invalid(format!(
+                            "cold expert {e} out of bounds (total_experts={})",
+                            experts.len()
+                        )));
+                    }
+                    if matches!(experts[e], ExpertSlot::Hot(_)) {
+                        newly_cold.push(e);
+                    }
+                }
+                if newly_cold.is_empty() {
+                    return Ok(Vec::new());
+                }
+
+                let mut quantized = Vec::with_capacity(newly_cold.len());
+                for &e in &newly_cold {
+                    let ExpertSlot::Hot(exp_tensor) = &experts[e] else {
+                        continue;
+                    };
+                    let weights_f32 = exp_tensor.to_f32_vec()?;
+                    let bit1 = Bit1Matrix::quantize(&weights_f32, *width, *rows, col_energy)?;
+                    quantized.push((e, bit1));
+                }
+                for (e, bit1) in quantized {
+                    experts[e] = ExpertSlot::Cold(bit1);
+                }
+                Ok(newly_cold)
+            }
+        }
+    }
+
+    /// Surgically heals every currently cold expert from `vault`, returning the healed indices.
+    pub(crate) fn heal_all(&mut self, vault: &VaultReader, tensor_name: &str) -> Result<Vec<usize>> {
+        let cold_indices: Vec<usize> = match self {
+            Self::Untuned(_) => return Ok(Vec::new()),
+            Self::Tuned { experts, .. } => experts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| matches!(s, ExpertSlot::Cold(_)).then_some(i))
+                .collect(),
+        };
+        if cold_indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.heal_experts(&cold_indices, vault, tensor_name)?;
+        Ok(cold_indices)
     }
 
     pub(crate) fn heal_experts(
@@ -711,5 +942,55 @@ mod tests {
         assert!(!deferred_moe.supports_autotune());
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn adaptive_dense_progressive_demotion_preserves_existing_cold_and_shrinks_hot() {
+        let width = 1024usize;
+        let rows = 8usize;
+        let weights: Vec<f32> = (0..rows * width)
+            .map(|i| ((i as f32) * 0.023).sin() * 0.4)
+            .collect();
+        let energy1: Vec<f64> = (0..width).map(|c| 1.0 + (c % 11) as f64).collect();
+        let mut dense = AdaptiveDense::from_tensor(dummy_tensor(
+            vec![width, rows],
+            Storage::F32(weights),
+        ));
+        let b0 = dense.allocated_bytes();
+
+        // Demote block 3 first.
+        assert_eq!(dense.demote_additional_blocks(&[3], &energy1).unwrap(), 1);
+        assert_eq!(dense.cold_blocks(), &[3]);
+        let b25 = dense.allocated_bytes();
+        assert!(b25 < b0);
+        let cold_after_step1 = match &dense {
+            AdaptiveDense::Tuned { cold, .. } => cold.clone(),
+            AdaptiveDense::Untuned(_) => panic!("expected Tuned"),
+        };
+
+        // Demote [1, 3] with different energy; block 3 must NOT be re-quantized.
+        let energy2: Vec<f64> = (0..width).map(|c| 10.0 + (c % 7) as f64).collect();
+        assert_eq!(dense.demote_additional_blocks(&[1, 3], &energy2).unwrap(), 1);
+        assert_eq!(dense.cold_blocks(), &[1, 3]);
+        let b50 = dense.allocated_bytes();
+        assert!(b50 < b25);
+        match &dense {
+            AdaptiveDense::Tuned {
+                cold,
+                hot_blocks,
+                cold_blocks,
+                ..
+            } => {
+                assert_eq!(cold_blocks, &[1, 3]);
+                assert_eq!(hot_blocks, &[0, 2]);
+                // Position 1 in merged cold is block 3, which must match cold_after_step1 verbatim.
+                assert_eq!(cold.extract_subblocks(&[1]), cold_after_step1);
+            }
+            AdaptiveDense::Untuned(_) => panic!("expected Tuned"),
+        }
+
+        // Calling with subset [3] is a no-op.
+        assert_eq!(dense.demote_additional_blocks(&[3], &energy2).unwrap(), 0);
+        assert_eq!(dense.allocated_bytes(), b50);
     }
 }

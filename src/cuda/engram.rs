@@ -591,6 +591,19 @@ impl CudaEngramMemory {
                 store.row_bytes()
             )));
         }
+        if desc.n_heads > u16::MAX as u32 {
+            return Err(Error::Invalid(format!(
+                "CudaEngramMemory::new_tiered desc.n_heads {} exceeds u16::MAX",
+                desc.n_heads
+            )));
+        }
+        if u32::from(store.n_heads()) != desc.n_heads {
+            return Err(Error::Invalid(format!(
+                "CudaEngramMemory::new_tiered store n_heads {} != desc.n_heads {}",
+                store.n_heads(),
+                desc.n_heads
+            )));
+        }
         Self::from_source(
             ctx,
             upload_stream,

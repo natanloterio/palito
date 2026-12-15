@@ -259,6 +259,7 @@ mod linux_uring {
 
     const EINTR: i32 = 4;
     const EAGAIN: i32 = 11;
+    const EBUSY: i32 = 16;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -364,6 +365,7 @@ mod linux_uring {
         cq_tail_off: usize,
         cq_mask: u32,
         cq_cqes_off: usize,
+        desynced: bool,
     }
 
     // SAFETY: `IoUringBatcher` owns its ring file descriptor and private mmap mappings;
@@ -486,7 +488,13 @@ mod linux_uring {
                 cq_tail_off: params.cq_off.tail as usize,
                 cq_mask,
                 cq_cqes_off: params.cq_off.cqes as usize,
+                desynced: false,
             })
+        }
+
+        #[inline]
+        pub(super) fn is_desynced(&self) -> bool {
+            self.desynced
         }
 
         /// Submits all missed reads in as few batched `io_uring_enter` calls as possible
@@ -499,6 +507,11 @@ mod linux_uring {
             file_fd: i32,
             ops: &mut [MissOp],
         ) -> Result<(usize, usize)> {
+            if self.desynced {
+                return Err(Error::Backend(
+                    "io_uring ring is desynchronized and cannot be reused".into(),
+                ));
+            }
             if ops.is_empty() {
                 return Ok((0, 0));
             }
@@ -580,9 +593,11 @@ mod linux_uring {
                         }
                         if ret < 0 {
                             let err = std::io::Error::last_os_error();
-                            if err.raw_os_error() == Some(EINTR) {
-                                // Signal interrupted wait; reap any already-completed CQEs and continue.
+                            if matches!(err.raw_os_error(), Some(EINTR | EAGAIN | EBUSY)) {
+                                // Interrupted or transient ring pressure; drain available CQEs and retry.
                             } else {
+                                // SQEs were already published to sq_tail; mark ring unusable so it is dropped.
+                                self.desynced = true;
                                 return Err(Error::Io(err));
                             }
                         }
@@ -629,6 +644,9 @@ mod linux_uring {
                     }
 
                     cursor = chunk_end;
+                    if first_err.is_some() {
+                        break;
+                    }
                 }
 
                 if let Some(err) = first_err {
@@ -775,6 +793,11 @@ impl EngramBackingStore {
     }
 
     #[inline]
+    pub fn n_heads(&self) -> u16 {
+        self.n_heads
+    }
+
+    #[inline]
     pub fn l1_budget_bytes(&self) -> usize {
         self.l1_budget_bytes
     }
@@ -910,10 +933,19 @@ impl EngramBackingStore {
         {
             use std::os::fd::AsRawFd;
             if let Some(uring) = &mut self.uring {
-                let (submits, retries) = uring.read_batch(self.file.as_raw_fd(), &mut misses)?;
-                stats.io_uring_submits = submits;
-                stats.short_read_retries = retries;
-                used_uring = true;
+                match uring.read_batch(self.file.as_raw_fd(), &mut misses) {
+                    Ok((submits, retries)) => {
+                        stats.io_uring_submits = submits;
+                        stats.short_read_retries = retries;
+                        used_uring = true;
+                    }
+                    Err(err) => {
+                        if uring.is_desynced() {
+                            self.uring = None;
+                        }
+                        return Err(err);
+                    }
+                }
             }
         }
 

@@ -146,6 +146,203 @@ impl Tensor {
         self.dims[1] = rows;
         Ok((self, right))
     }
+
+    /// Extracts the specified contiguous `block_cols`-wide column blocks along `dims[0]`
+    /// from a 2D `F32` or `Packed` tensor without unpacking or requantizing packed blocks.
+    #[allow(dead_code)]
+    pub(crate) fn extract_col_blocks(&self, blocks: &[u16], block_cols: usize) -> Result<Self> {
+        let [width, rows] = self.dims[..] else {
+            return Err(invalid("extract_col_blocks requires a 2D matrix"));
+        };
+        if block_cols == 0 || !width.is_multiple_of(block_cols) {
+            return Err(invalid(format!(
+                "extract_col_blocks requires width ({width}) divisible by block_cols ({block_cols})"
+            )));
+        }
+        if blocks.is_empty() {
+            return Err(invalid("extract_col_blocks requires at least one block"));
+        }
+        let total_blocks = width / block_cols;
+        for &b in blocks {
+            if (b as usize) >= total_blocks {
+                return Err(invalid(format!(
+                    "column block index {b} out of bounds (total_blocks={total_blocks})"
+                )));
+            }
+        }
+        let new_width = blocks
+            .len()
+            .checked_mul(block_cols)
+            .ok_or_else(|| invalid("extract_col_blocks width overflow"))?;
+
+        match &self.storage {
+            Storage::F32(values) => {
+                let expected = width
+                    .checked_mul(rows)
+                    .ok_or_else(|| invalid("extract_col_blocks size overflow"))?;
+                if values.len() != expected {
+                    return Err(invalid("F32 tensor storage length mismatch"));
+                }
+                let out_elems = new_width
+                    .checked_mul(rows)
+                    .ok_or_else(|| invalid("extract_col_blocks output size overflow"))?;
+                let mut out = Vec::with_capacity(out_elems);
+                for r in 0..rows {
+                    let row = &values[r * width..(r + 1) * width];
+                    for &b in blocks {
+                        let start = (b as usize) * block_cols;
+                        out.extend_from_slice(&row[start..start + block_cols]);
+                    }
+                }
+                out.shrink_to_fit();
+                Ok(Self {
+                    dims: vec![new_width, rows],
+                    storage: Storage::F32(out),
+                    accelerated: self.accelerated,
+                    int8_kernels: self.int8_kernels,
+                    block_elements: out_elems,
+                })
+            }
+            Storage::Packed { kind, bytes } => {
+                if qtip_symbol_bits(*kind).is_some() {
+                    return Err(invalid("extract_col_blocks does not support QTIP tensors"));
+                }
+                let (gguf_block, gguf_size, _) = layout(*kind)?;
+                if !block_cols.is_multiple_of(gguf_block) {
+                    return Err(invalid(format!(
+                        "block_cols ({block_cols}) must be a multiple of GGUF block size ({gguf_block})"
+                    )));
+                }
+                let bytes_per_col_block = (block_cols / gguf_block)
+                    .checked_mul(gguf_size)
+                    .ok_or_else(|| invalid("extract_col_blocks block byte size overflow"))?;
+                let row_bytes = (width / gguf_block)
+                    .checked_mul(gguf_size)
+                    .ok_or_else(|| invalid("extract_col_blocks row byte size overflow"))?;
+                let expected = row_bytes
+                    .checked_mul(rows)
+                    .ok_or_else(|| invalid("extract_col_blocks size overflow"))?;
+                if bytes.len() != expected {
+                    return Err(invalid("packed tensor storage length mismatch"));
+                }
+                let new_row_bytes = blocks
+                    .len()
+                    .checked_mul(bytes_per_col_block)
+                    .ok_or_else(|| invalid("extract_col_blocks output row size overflow"))?;
+                let out_bytes = new_row_bytes
+                    .checked_mul(rows)
+                    .ok_or_else(|| invalid("extract_col_blocks output size overflow"))?;
+                let mut out = Vec::with_capacity(out_bytes);
+                for r in 0..rows {
+                    let row = &bytes[r * row_bytes..(r + 1) * row_bytes];
+                    for &b in blocks {
+                        let start = (b as usize) * bytes_per_col_block;
+                        out.extend_from_slice(&row[start..start + bytes_per_col_block]);
+                    }
+                }
+                out.shrink_to_fit();
+                Ok(Self {
+                    dims: vec![new_width, rows],
+                    storage: Storage::Packed {
+                        kind: *kind,
+                        bytes: out,
+                    },
+                    accelerated: self.accelerated,
+                    int8_kernels: self.int8_kernels,
+                    block_elements: gguf_block,
+                })
+            }
+            Storage::DeferredPacked { .. } => Err(invalid(
+                "cannot extract column blocks from deferred packed tensor",
+            )),
+        }
+    }
+
+    /// Extracts a single MoE expert slice `expert` from a 3D `[width, rows, experts]`
+    /// `F32` or `Packed` tensor as a 2D `[width, rows]` tensor.
+    #[allow(dead_code)]
+    pub(crate) fn slice_expert(&self, expert: usize) -> Result<Self> {
+        let [width, rows, experts] = self.dims[..] else {
+            return Err(invalid("slice_expert requires a 3D [width, rows, experts] tensor"));
+        };
+        if expert >= experts {
+            return Err(invalid(format!(
+                "expert index {expert} out of bounds (experts={experts})"
+            )));
+        }
+        let expert_elems = width
+            .checked_mul(rows)
+            .ok_or_else(|| invalid("slice_expert size overflow"))?;
+
+        match &self.storage {
+            Storage::F32(values) => {
+                let total_elems = expert_elems
+                    .checked_mul(experts)
+                    .ok_or_else(|| invalid("slice_expert total size overflow"))?;
+                if values.len() != total_elems {
+                    return Err(invalid("F32 MoE tensor storage length mismatch"));
+                }
+                let start = expert * expert_elems;
+                let mut out = Vec::with_capacity(expert_elems);
+                out.extend_from_slice(&values[start..start + expert_elems]);
+                out.shrink_to_fit();
+                Ok(Self {
+                    dims: vec![width, rows],
+                    storage: Storage::F32(out),
+                    accelerated: self.accelerated,
+                    int8_kernels: self.int8_kernels,
+                    block_elements: expert_elems,
+                })
+            }
+            Storage::Packed { kind, bytes } => {
+                if qtip_symbol_bits(*kind).is_some() {
+                    return Err(invalid("slice_expert does not support QTIP tensors"));
+                }
+                let (gguf_block, gguf_size, _) = layout(*kind)?;
+                if !width.is_multiple_of(gguf_block) {
+                    return Err(invalid(format!(
+                        "MoE tensor width ({width}) is not divisible by GGUF block size ({gguf_block})"
+                    )));
+                }
+                let expert_bytes = (expert_elems / gguf_block)
+                    .checked_mul(gguf_size)
+                    .ok_or_else(|| invalid("slice_expert byte size overflow"))?;
+                let total_bytes = expert_bytes
+                    .checked_mul(experts)
+                    .ok_or_else(|| invalid("slice_expert total byte size overflow"))?;
+                if bytes.len() != total_bytes {
+                    return Err(invalid("packed MoE tensor storage length mismatch"));
+                }
+                let start = expert * expert_bytes;
+                let mut out = Vec::with_capacity(expert_bytes);
+                out.extend_from_slice(&bytes[start..start + expert_bytes]);
+                out.shrink_to_fit();
+                Ok(Self {
+                    dims: vec![width, rows],
+                    storage: Storage::Packed {
+                        kind: *kind,
+                        bytes: out,
+                    },
+                    accelerated: self.accelerated,
+                    int8_kernels: self.int8_kernels,
+                    block_elements: gguf_block,
+                })
+            }
+            Storage::DeferredPacked { .. } => Err(invalid(
+                "cannot slice expert from deferred packed tensor",
+            )),
+        }
+    }
+}
+
+/// Absolute file location and layout of a single tensor in a read-only GGUF Vault.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct VaultTensorLoc {
+    pub file_offset: u64,
+    pub byte_len: usize,
+    pub kind: u32,
+    pub dims: Vec<usize>,
 }
 
 pub(crate) struct Gguf {
@@ -1384,6 +1581,54 @@ impl Gguf {
             );
         }
         Ok(())
+    }
+
+    /// Parses only the GGUF directory without reading tensor weights and returns
+    /// each tensor's absolute file offset, byte length, GGUF type, and dimensions.
+    #[allow(dead_code)]
+    pub(crate) fn read_vault_locations(path: &Path) -> Result<HashMap<String, VaultTensorLoc>> {
+        let total_file_bytes = fs::metadata(path)?.len();
+        let (base_offset, section_len_u64) = if crate::plt1::is_plt1_file(path) {
+            let (offset, size) = crate::plt1::base_gguf_range(path)?;
+            let end = offset
+                .checked_add(size)
+                .ok_or_else(|| invalid("offset overflow"))?;
+            if end > total_file_bytes {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated BaseGguf section",
+                )));
+            }
+            (offset, size)
+        } else {
+            (0, total_file_bytes)
+        };
+        let section_len = usize::try_from(section_len_u64)
+            .map_err(|_| invalid("count exceeds address space"))?;
+        let dir = Self::read_prefix_range(path, base_offset, section_len_u64, |reader| {
+            parse_directory(reader, section_len, false)
+        })?;
+
+        let mut locations = HashMap::with_capacity(dir.entries.len());
+        for entry in dir.entries {
+            let rel_offset = dir
+                .start
+                .checked_add(entry.offset)
+                .ok_or_else(|| invalid("tensor offset overflow"))?;
+            let file_offset = base_offset
+                .checked_add(rel_offset as u64)
+                .ok_or_else(|| invalid("tensor file offset overflow"))?;
+            locations.insert(
+                entry.name,
+                VaultTensorLoc {
+                    file_offset,
+                    byte_len: entry.length,
+                    kind: entry.kind,
+                    dims: entry.dims,
+                },
+            );
+        }
+        Ok(locations)
     }
 
     /// Header metadata only: reads a growing file prefix (16 MiB first) instead of

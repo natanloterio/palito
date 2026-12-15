@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="docs/palito_logo.png" alt="Palito: fast local LLM inference" width="480">
+  <img src="docs/palito_logo.png" alt="Palito: Fast local AI Inference" width="480">
 </p>
 
 # Palito
 
-Run LLMs locally from a single fast Rust binary — no Python, no `llama.cpp`, no setup headaches.
+Fast local AI Inference from a single Rust binary — no Python, no `llama.cpp`, no setup headaches.
 
 Palito runs **GGUF**, **Ollama**, and its own GPU-native **`.palito`** models on **NVIDIA (CUDA)**, **Apple Silicon (Metal)**, **AMD / Intel (Vulkan)**, or **CPU**, and includes a built-in **OpenAI & Anthropic-compatible API server**.
 
@@ -126,21 +126,13 @@ print(reply.choices[0].message.content)
 ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=unused claude
 ```
 
-### Supported Endpoints & Integrations
+### Supported Endpoints
 
 - **OpenAI API:** `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `GET /v1/models`, `GET /health`
 - **Anthropic API:** `POST /v1/messages`, `/v1/messages/count_tokens`
 - **Features:** Streaming, universal tool calling across all chat families, strict JSON schemas (`1.46×` faster via jump-forward decoding), and `--log-file <path.jsonl>` audit logging.
 
-<details>
-<summary>Compatible apps, editors, and frameworks</summary>
-
-- **Chat UIs:** [Open WebUI](https://github.com/open-webui/open-webui), [LibreChat](https://github.com/danny-avila/LibreChat), [Lobe Chat](https://github.com/lobehub/lobe-chat), [NextChat](https://github.com/ChatGPTNextWeb/ChatGPT-Next-Web), [big-AGI](https://github.com/enricoros/big-AGI), [AnythingLLM](https://github.com/Mintplex-Labs/anything-llm), [Chatbox](https://github.com/Bin-Huang/Chatbox), [Cherry Studio](https://github.com/kangfenmao/cherry-studio), [Dify](https://github.com/langgenius/dify), [Perplexica](https://github.com/ItzCrazyKns/Perplexica)
-- **Code editors & agents:** Claude Code, Codex CLI, OpenCode, [Continue](https://github.com/continuedev/continue), [Cline](https://github.com/cline/cline), [Void](https://github.com/voideditor/void), [gptel](https://github.com/karthink/gptel), [Open Interpreter](https://github.com/OpenInterpreter/open-interpreter)
-- **Frameworks:** [LangChain](https://python.langchain.com/docs/integrations/chat/openai/) / [LangChain.js](https://js.langchain.com/docs/integrations/chat/openai/), [LlamaIndex](https://docs.llamaindex.ai/en/stable/examples/llm/openai_like/), [LiteLLM](https://github.com/BerriAI/litellm), [Haystack](https://github.com/deepset-ai/haystack), [Semantic Kernel](https://github.com/microsoft/semantic-kernel), [Spring AI](https://github.com/spring-projects/spring-ai), [LangChain4j](https://github.com/langchain4j/langchain4j), [crewAI](https://github.com/crewAIInc/crewAI)
-- **Terminal & observability:** [aichat](https://github.com/sigoden/aichat), [llm](https://github.com/simonw/llm), [Langfuse](https://github.com/langfuse/langfuse), [OpenLIT](https://github.com/openlit/openlit)
-
-</details>
+See [Works with OpenAI & Anthropic-compatible apps](#works-with-openai--anthropic-compatible-apps) below for the full list of supported UIs, editors, and frameworks.
 
 ### Language Bindings
 
@@ -239,6 +231,56 @@ See the full [compatibility matrix](docs/technical-reference.md) for architectur
 - [Building from source](docs/building.md)
 - [Technical reference](docs/technical-reference.md) and [architecture](docs/architecture.md)
 - [Releasing](docs/releasing.md)
+
+---
+
+## Works with OpenAI & Anthropic-compatible apps
+
+`palito serve` natively speaks both the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`) and the Anthropic Messages API (`/v1/messages`, `/v1/messages/count_tokens`). Set `OPENAI_BASE_URL=http://127.0.0.1:8080/v1` or `ANTHROPIC_BASE_URL=http://127.0.0.1:8080` and accept either `Authorization: Bearer <key>` or `x-api-key: <key>`.
+
+Universal grammar-constrained tool calling works out of the box across **all** supported chat families (Llama 3.1 / 3.2, Qwen 2.5 / 3 / 3.5, Mistral, Gemma 2 / 3, Phi-3, SmolLM2, OLMo-2), accelerated by deterministic jump-forward token splicing (`1.46×` faster structured JSON / tool calls).
+
+### Chat interfaces
+
+- [Open WebUI](https://github.com/open-webui/open-webui)
+- [LibreChat](https://github.com/danny-avila/LibreChat)
+- [Lobe Chat](https://github.com/lobehub/lobe-chat)
+- [NextChat](https://github.com/ChatGPTNextWeb/ChatGPT-Next-Web)
+- [big-AGI](https://github.com/enricoros/big-AGI)
+- [AnythingLLM](https://github.com/Mintplex-Labs/anything-llm)
+- [Chatbox](https://github.com/Bin-Huang/Chatbox)
+- [Cherry Studio](https://github.com/kangfenmao/cherry-studio)
+- [Dify](https://github.com/langgenius/dify)
+- [Perplexica](https://github.com/ItzCrazyKns/Perplexica)
+
+### Code editors
+
+- [Continue](https://github.com/continuedev/continue)
+- [Cline](https://github.com/cline/cline)
+- [Void](https://github.com/voideditor/void)
+- [gptel](https://github.com/karthink/gptel) (Emacs)
+- [Open Interpreter](https://github.com/OpenInterpreter/open-interpreter)
+
+### Libraries and frameworks
+
+- [LangChain](https://python.langchain.com/docs/integrations/chat/openai/) and [LangChain.js](https://js.langchain.com/docs/integrations/chat/openai/)
+- [LlamaIndex](https://docs.llamaindex.ai/en/stable/examples/llm/openai_like/) (`OpenAILike`)
+- [LiteLLM](https://github.com/BerriAI/litellm)
+- [Haystack](https://github.com/deepset-ai/haystack)
+- [Semantic Kernel](https://github.com/microsoft/semantic-kernel)
+- [Spring AI](https://github.com/spring-projects/spring-ai)
+- [LangChain4j](https://github.com/langchain4j/langchain4j)
+- [crewAI](https://github.com/crewAIInc/crewAI)
+
+### Terminal
+
+- [aichat](https://github.com/sigoden/aichat)
+- [llm](https://github.com/simonw/llm)
+
+### Observability
+
+- [Langfuse](https://github.com/langfuse/langfuse)
+- [OpenLIT](https://github.com/openlit/openlit)
 
 ---
 

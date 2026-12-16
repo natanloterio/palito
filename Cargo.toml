@@ -22,6 +22,7 @@ ktransformers = ["dep:reqwest"]
 cuda = ["dep:cudarc", "dep:libloading", "dep:sha2"]
 vulkan = ["dep:ash", "dep:naga"]
 metal = ["dep:metal"]
+wayland = ["dep:ashpd", "dep:pipewire", "dep:reis"]
 cuda-parallel-grouping-research = ["cuda"]
 cuda-packed-reduction-research = ["cuda"]
 cuda-packed-down-research = ["cuda-packed-reduction-research"]
@@ -156,3 +157,8 @@ jsonschema = { version = "0.29", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 metal = { version = "0.32", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["tokio"], optional = true }
+pipewire = { version = "0.10", optional = true }
+reis = { version = "0.7", optional = true }

@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod chat;
+pub mod dive;
 pub mod engine;
 pub mod grammar;
 pub mod ffi;

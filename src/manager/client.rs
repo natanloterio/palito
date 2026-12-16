@@ -1,21 +1,89 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::chat::Message;
-use crate::engine::{Device, Engine, EngineOptions, FinishReason, GenerationOptions};
-use crate::grammar::JsonSchema;
+use crate::backend::Backend;
+use crate::chat::{ChatTemplate, Message};
+use crate::cpu::{CpuBackend, CpuOptions};
+use crate::engine::{Completion, Device, Engine, EngineOptions, FinishReason, GenerationOptions};
+#[cfg(feature = "cuda")]
+use crate::engine::{ReplyOutput, RunStats, SlotEngine, SlotReply};
+use crate::grammar::{JsonDecoder, JsonSchema, LogitConstraint};
 use crate::manager::{
     EvictableModel, ManagerError, ManagerResult, ModelCapabilities, ModelId, ModelKind,
     ModelManager, ModelSpec, Priority, ResidencyPolicy, RoleBinding, Target,
 };
-use crate::sampling::Sampling;
+use crate::sampling::{Sampler, Sampling};
+#[cfg(feature = "cuda")]
+use crate::slots::{Advance, SlotRun};
 use crate::slots::{CancelFlag, INTERACTIVE_PREFILL_CHUNK};
-use crate::vision::PromptChunk;
+use crate::stop::{self, StopFilter};
+use crate::stream::TextStream;
+use crate::tokenizer::Tokenizer;
+use crate::vision::{ImageData, PromptChunk, VisionArch, VisionProjector};
+use crate::{Config, Executor, GenerationMode};
 
 /// Default bounded capacity for per-request LLM token streams (backpressure guard).
 pub const DEFAULT_STREAM_CHANNEL_CAPACITY: usize = 64;
+
+/// Zero-copy image payload passed through [`LlmClient`] and [`LlmRequest`].
+///
+/// Uses `Arc<[u8]>` so PipeWire / screenshot frames and encoded image bytes can be
+/// forwarded across scheduler queues and engine worker threads without copying pixel data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageInput {
+    /// Raw row-major 8-bit RGB pixel buffer (`width * height * 3` bytes).
+    RawRgb {
+        width: u32,
+        height: u32,
+        data: Arc<[u8]>,
+    },
+    /// Encoded image bytes (PNG, JPEG, WebP, BMP, GIF).
+    Encoded(Arc<[u8]>),
+}
+
+impl ImageInput {
+    /// Validates image dimensions and payload bounds without decoding or copying.
+    pub fn validate(&self) -> crate::Result<()> {
+        match self {
+            Self::RawRgb {
+                width,
+                height,
+                data,
+            } => {
+                if *width == 0 || *height == 0 {
+                    return Err(crate::Error::Invalid(
+                        "ImageInput::RawRgb dimensions must be non-zero".into(),
+                    ));
+                }
+                let expected = (*width as usize)
+                    .checked_mul(*height as usize)
+                    .and_then(|p| p.checked_mul(3))
+                    .ok_or_else(|| {
+                        crate::Error::Invalid(
+                            "ImageInput::RawRgb dimensions overflow byte size".into(),
+                        )
+                    })?;
+                if data.len() != expected {
+                    return Err(crate::Error::Invalid(format!(
+                        "ImageInput::RawRgb expected {expected} bytes for {width}x{height}x3, got {}",
+                        data.len()
+                    )));
+                }
+                Ok(())
+            }
+            Self::Encoded(data) => {
+                if data.is_empty() {
+                    return Err(crate::Error::Invalid(
+                        "ImageInput::Encoded payload must not be empty".into(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
 
 /// Input payload for an LLM/VLM generation request routed through [`LlmClient`].
 #[derive(Clone, Debug)]
@@ -39,6 +107,8 @@ pub struct LlmRequest {
     pub enable_thinking: bool,
     /// Optional pre-encoded multimodal chunks (requires `capabilities.vision == true`).
     pub multimodal: Option<Vec<PromptChunk>>,
+    /// Zero-copy image inputs (raw RGB frames or encoded image bytes; requires `capabilities.vision == true`).
+    pub images: Vec<ImageInput>,
 }
 
 impl Default for LlmRequest {
@@ -53,6 +123,7 @@ impl Default for LlmRequest {
             stop: Vec::new(),
             enable_thinking: false,
             multimodal: None,
+            images: Vec::new(),
         }
     }
 }
@@ -107,9 +178,21 @@ impl LlmRequest {
         self
     }
 
+    pub fn with_image(mut self, image: ImageInput) -> Self {
+        self.images.push(image);
+        self
+    }
+
+    pub fn with_images(mut self, images: Vec<ImageInput>) -> Self {
+        self.images = images;
+        self
+    }
+
     /// Returns whether this request requires vision capabilities.
     pub fn requires_vision(&self) -> bool {
-        self.multimodal.is_some() || self.messages.iter().any(|m| !m.images.is_empty())
+        self.multimodal.is_some()
+            || !self.images.is_empty()
+            || self.messages.iter().any(|m| !m.images.is_empty())
     }
 
     /// Returns the interactive prefill chunk cap when running on an interactive lane.
@@ -430,6 +513,10 @@ impl LlmClient {
             });
         }
 
+        for image in &request.images {
+            image.validate()?;
+        }
+
         if let Some(binding) = &self.role_binding {
             request.apply_role_binding(binding);
         }
@@ -515,10 +602,10 @@ impl RealLlmEngine {
         let worker = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                let mut engine = match Engine::open(Path::new(&path), &options) {
-                    Ok(engine) => {
+                let mut state = match WorkerState::open(Path::new(&path), &options) {
+                    Ok(state) => {
                         let _ = init_tx.send(Ok(()));
-                        Some(engine)
+                        Some(state)
                     }
                     Err(err) => {
                         let _ = init_tx.send(Err(err));
@@ -529,14 +616,14 @@ impl RealLlmEngine {
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
                         EngineCommand::Evict(reply) => {
-                            engine = None;
+                            state = None;
                             let _ = reply.send(Ok(()));
                         }
                         EngineCommand::Reload(reply) => {
-                            let res = if engine.is_none() {
-                                match Engine::open(Path::new(&path), &options) {
-                                    Ok(e) => {
-                                        engine = Some(e);
+                            let res = if state.is_none() {
+                                match WorkerState::open(Path::new(&path), &options) {
+                                    Ok(s) => {
+                                        state = Some(s);
                                         Ok(())
                                     }
                                     Err(err) => Err(err),
@@ -552,17 +639,17 @@ impl RealLlmEngine {
                             tx,
                             done,
                         } => {
-                            if engine.is_none() {
-                                match Engine::open(Path::new(&path), &options) {
-                                    Ok(e) => engine = Some(e),
+                            if state.is_none() {
+                                match WorkerState::open(Path::new(&path), &options) {
+                                    Ok(s) => state = Some(s),
                                     Err(err) => {
                                         let _ = done.send(Err(err));
                                         continue;
                                     }
                                 }
                             }
-                            let eng = engine.as_mut().expect("engine initialized above");
-                            let res = run_engine_request(eng, request, cancel, &tx);
+                            let worker_state = state.as_mut().expect("worker initialized above");
+                            let res = run_worker_request(worker_state, request, cancel, &tx);
                             let _ = done.send(res);
                         }
                     }
@@ -614,15 +701,926 @@ impl Drop for RealLlmEngine {
     }
 }
 
-fn run_engine_request(
+enum VisionEncoderBackend {
+    #[cfg(feature = "cuda")]
+    Cuda {
+        encoder: crate::vision::CudaVitEncoder,
+        arch: VisionArch,
+    },
+    Cpu(VisionProjector),
+}
+
+impl VisionEncoderBackend {
+    fn open(model_path: &Path, options: &EngineOptions) -> crate::Result<Option<Self>> {
+        let vision_path = match options.mmproj.as_deref() {
+            Some(p) => Some(p),
+            None if crate::gguf::Gguf::has_vision_encoder(model_path) => Some(model_path),
+            None => None,
+        };
+        let Some(path) = vision_path else {
+            return Ok(None);
+        };
+        let projector = VisionProjector::open(path)?;
+
+        #[cfg(feature = "cuda")]
+        if options.device == Device::Cuda
+            && let Ok(weights) = projector.extract_qwen_vl_weights()
+            && let Ok(runtime) = crate::manager::GpuRuntime::new(options.gpu_device, None)
+            && let Ok(encoder) = crate::vision::CudaVitEncoder::new(Arc::new(runtime), &weights)
+        {
+            return Ok(Some(Self::Cuda {
+                encoder,
+                arch: projector.arch(),
+            }));
+        }
+
+        Ok(Some(Self::Cpu(projector)))
+    }
+
+    fn arch(&self) -> VisionArch {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda { arch, .. } => *arch,
+            Self::Cpu(projector) => projector.arch(),
+        }
+    }
+
+    fn encode_image_input(
+        &self,
+        input: &ImageInput,
+        cancel: &CancelFlag,
+    ) -> crate::Result<(Vec<f32>, usize)> {
+        if cancel.is_cancelled() {
+            return Err(crate::Error::Cancelled);
+        }
+        input.validate()?;
+        match (self, input) {
+            #[cfg(feature = "cuda")]
+            (
+                Self::Cuda { encoder, .. },
+                ImageInput::RawRgb {
+                    width,
+                    height,
+                    data,
+                },
+            ) => {
+                // Zero-copy host slice directly from Arc<[u8]> to CUDA HtoD upload.
+                let embeddings = encoder.encode_rgb(data, *width, *height, cancel)?;
+                let proj_dim = encoder.metadata().projection_dim.max(1);
+                let n_tokens = embeddings.len() / proj_dim;
+                Ok((embeddings, n_tokens))
+            }
+            #[cfg(feature = "cuda")]
+            (Self::Cuda { encoder, .. }, ImageInput::Encoded(bytes)) => {
+                let img = crate::vision::preproc::decode_image_bytes(bytes)?;
+                if cancel.is_cancelled() {
+                    return Err(crate::Error::Cancelled);
+                }
+                let encoded = encoder.encode_image(&img, cancel)?;
+                Ok((encoded.embeddings, encoded.n_tokens))
+            }
+            (
+                Self::Cpu(projector),
+                ImageInput::RawRgb {
+                    width,
+                    height,
+                    data,
+                },
+            ) => {
+                let img = ImageData {
+                    width: *width,
+                    height: *height,
+                    rgb: data.to_vec(),
+                };
+                let encoded = projector.encode_image(&img)?;
+                if cancel.is_cancelled() {
+                    return Err(crate::Error::Cancelled);
+                }
+                Ok((encoded.embeddings, encoded.n_tokens))
+            }
+            (Self::Cpu(projector), ImageInput::Encoded(bytes)) => {
+                let img = crate::vision::preproc::decode_image_bytes(bytes)?;
+                if cancel.is_cancelled() {
+                    return Err(crate::Error::Cancelled);
+                }
+                let encoded = projector.encode_image(&img)?;
+                if cancel.is_cancelled() {
+                    return Err(crate::Error::Cancelled);
+                }
+                Ok((encoded.embeddings, encoded.n_tokens))
+            }
+        }
+    }
+
+    fn encode_legacy_input(
+        &self,
+        input: &crate::vision::ImageInput,
+        cancel: &CancelFlag,
+    ) -> crate::Result<(Vec<f32>, usize)> {
+        if cancel.is_cancelled() {
+            return Err(crate::Error::Cancelled);
+        }
+        let img = input.decode()?;
+        if cancel.is_cancelled() {
+            return Err(crate::Error::Cancelled);
+        }
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda { encoder, .. } => {
+                let encoded = encoder.encode_image(&img, cancel)?;
+                Ok((encoded.embeddings, encoded.n_tokens))
+            }
+            Self::Cpu(projector) => {
+                let encoded = projector.encode_image(&img)?;
+                if cancel.is_cancelled() {
+                    return Err(crate::Error::Cancelled);
+                }
+                Ok((encoded.embeddings, encoded.n_tokens))
+            }
+        }
+    }
+}
+
+struct CpuWorker {
+    executor: Executor<Box<dyn Backend>>,
+    tokenizer: Arc<Tokenizer>,
+    eog: Arc<[i32]>,
+    template: Option<Arc<ChatTemplate>>,
+    json_decoder: Option<JsonDecoder>,
+}
+
+impl CpuWorker {
+    fn open(path: &Path, options: &EngineOptions) -> crate::Result<Self> {
+        let trained = crate::model_context_tokens(path)?;
+        let context = options.context_tokens.unwrap_or(trained);
+        let batch = options.batch_tokens.unwrap_or(512.min(context));
+        let config = Config {
+            context_tokens: context,
+            batch_tokens: batch,
+            prefill_chunk: options.prefill_chunk.unwrap_or(512.min(batch)),
+            threads: options.threads,
+        };
+        let backend: Box<dyn Backend> = if crate::cpu::has_fast_path(path)? {
+            Box::new(CpuBackend::open_with_options(
+                path,
+                &config,
+                CpuOptions {
+                    int8_kernels: true,
+                    auto_tune: options.auto_tune.clone(),
+                    ..CpuOptions::default()
+                },
+            )?)
+        } else {
+            Box::new(crate::reference::ReferenceBackend::open(path, &config)?)
+        };
+        let tokenizer_adds_bos = !backend.tokenize("")?.is_empty();
+        let template = match options.chat_template.as_deref() {
+            Some(source) => Some(Arc::new(ChatTemplate::from_model(
+                path,
+                Some(source),
+                tokenizer_adds_bos,
+            )?)),
+            None => ChatTemplate::from_model(path, None, tokenizer_adds_bos)
+                .ok()
+                .map(Arc::new),
+        };
+        let executor = Executor::new(backend, config)?;
+        executor.detokenize(&[])?;
+        let vocab = executor.info().vocab_tokens as i32;
+        let eog: Arc<[i32]> = (0..vocab).filter(|&id| executor.is_eog(id)).collect();
+        let tokenizer = match executor.shared_tokenizer() {
+            Some(tok) => tok,
+            None => Arc::new(Tokenizer::open(path)?),
+        };
+        Ok(Self {
+            executor,
+            tokenizer,
+            eog,
+            template,
+            json_decoder: None,
+        })
+    }
+
+    fn json_decoder(&mut self) -> crate::Result<&JsonDecoder> {
+        if self.json_decoder.is_none() {
+            let vocab = self.executor.info().vocab_tokens as usize;
+            let executor = &self.executor;
+            let decoder = JsonDecoder::with_tokenizer(vocab, self.tokenizer.clone(), |id| {
+                executor.is_eog(id)
+            })?;
+            self.json_decoder = Some(decoder);
+        }
+        self.json_decoder
+            .as_ref()
+            .ok_or_else(|| crate::Error::Backend("JSON decoder missing".into()))
+    }
+}
+
+enum WorkerBackend {
+    #[cfg(feature = "cuda")]
+    CudaSlots {
+        engine: SlotEngine,
+        eog: Arc<[i32]>,
+        json_decoder: Option<JsonDecoder>,
+    },
+    Cpu(CpuWorker),
+    Engine(Engine),
+}
+
+struct WorkerState {
+    backend: WorkerBackend,
+    vision: Option<VisionEncoderBackend>,
+}
+
+impl WorkerState {
+    fn open(path: &Path, options: &EngineOptions) -> crate::Result<Self> {
+        let vision = VisionEncoderBackend::open(path, options)?;
+
+        #[cfg(feature = "cuda")]
+        if options.device == Device::Cuda
+            && let Ok(mut engine) = SlotEngine::open_slots(path, options, 1)
+        {
+            let vocab = engine.vocab_tokens() as i32;
+            let eog: Arc<[i32]> = {
+                let backend = engine.backend_mut();
+                (0..vocab).filter(|&id| backend.is_eog(id)).collect()
+            };
+            return Ok(Self {
+                backend: WorkerBackend::CudaSlots {
+                    engine,
+                    eog,
+                    json_decoder: None,
+                },
+                vision,
+            });
+        }
+
+        if options.device == Device::Cpu {
+            let cpu = CpuWorker::open(path, options)?;
+            return Ok(Self {
+                backend: WorkerBackend::Cpu(cpu),
+                vision,
+            });
+        }
+
+        let engine = Engine::open(path, options)?;
+        Ok(Self {
+            backend: WorkerBackend::Engine(engine),
+            vision,
+        })
+    }
+}
+
+#[cfg(feature = "cuda")]
+struct StreamReplyOutput {
+    tokenizer: Arc<Tokenizer>,
+    eog: Arc<[i32]>,
+    prompt_tokens: usize,
+    budget: u32,
+    room: u32,
+    text_stream: TextStream,
+    stops: StopFilter,
+    tx: LlmStreamSender,
+    cancel: CancelFlag,
+    text: String,
+    generated: usize,
+    ended_eog: bool,
+    cancelled: bool,
+    start: Instant,
+    first_tok: Option<Instant>,
+    last_tok: Option<Instant>,
+}
+
+#[cfg(feature = "cuda")]
+impl StreamReplyOutput {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        tokenizer: Arc<Tokenizer>,
+        eog: Arc<[i32]>,
+        prompt_tokens: usize,
+        budget: u32,
+        room: u32,
+        stops: &[String],
+        tx: LlmStreamSender,
+        cancel: CancelFlag,
+    ) -> Self {
+        Self {
+            tokenizer,
+            eog,
+            prompt_tokens,
+            budget,
+            room,
+            text_stream: TextStream::new(),
+            stops: StopFilter::new(stops),
+            tx,
+            cancel,
+            text: String::new(),
+            generated: 0,
+            ended_eog: false,
+            cancelled: false,
+            start: Instant::now(),
+            first_tok: None,
+            last_tok: None,
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl ReplyOutput for StreamReplyOutput {
+    fn token(&mut self, token: i32) -> crate::Result<()> {
+        if self.cancel.is_cancelled() {
+            self.cancelled = true;
+            return Err(crate::Error::Cancelled);
+        }
+        let now = Instant::now();
+        self.first_tok.get_or_insert(now);
+        self.last_tok = Some(now);
+        self.generated += 1;
+
+        if self.eog.contains(&token) {
+            self.ended_eog = true;
+            return Ok(());
+        }
+
+        let piece = self
+            .text_stream
+            .push(token, |ts| self.tokenizer.detokenize(ts))?;
+        let emitted = self.stops.push(&piece);
+        if !emitted.is_empty() {
+            self.text.push_str(&emitted);
+            if self
+                .tx
+                .send_chunk(LlmChunk {
+                    text: emitted,
+                    token_id: Some(token),
+                })
+                .is_err()
+            {
+                self.cancelled = true;
+                return Err(crate::Error::Cancelled);
+            }
+        }
+        if self.stops.stopped() {
+            return Err(crate::Error::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self) -> crate::Result<()> {
+        let tail = self
+            .text_stream
+            .finish(|ts| self.tokenizer.detokenize(ts))?;
+        let mut emitted = self.stops.push(&tail);
+        emitted.push_str(&self.stops.finish());
+        if !emitted.is_empty() {
+            self.text.push_str(&emitted);
+            let _ = self.tx.send_text(emitted);
+        }
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>, stats: Option<RunStats>) -> crate::Result<SlotReply> {
+        let finish_reason = if self.cancelled || self.cancel.is_cancelled() {
+            FinishReason::Cancelled
+        } else if self.stops.stopped() || self.ended_eog {
+            FinishReason::Stop
+        } else if self.budget < self.room {
+            FinishReason::Length
+        } else {
+            FinishReason::ContextFull
+        };
+        let (ttft_ns, tokens_per_second) = match stats {
+            Some(s) => (s.ttft_ns, s.tokens_per_second),
+            None => match (self.first_tok, self.last_tok) {
+                (Some(first), Some(last)) => {
+                    let ttft = (first - self.start).as_nanos() as u64;
+                    let decode = (last - first).as_secs_f64();
+                    let tps = if self.generated > 1 && decode > 0.0 {
+                        (self.generated - 1) as f64 / decode
+                    } else {
+                        0.0
+                    };
+                    (ttft, tps)
+                }
+                _ => (0, 0.0),
+            },
+        };
+        Ok(SlotReply::Text(Completion {
+            text: self.text,
+            finish_reason,
+            stop_sequence: self.stops.matched_stop().map(str::to_owned),
+            prompt_tokens: self.prompt_tokens,
+            cached_tokens: stats.map_or(0, |s| s.cached_tokens),
+            generated_tokens: self.generated,
+            ttft_ns,
+            tokens_per_second,
+        }))
+    }
+}
+
+fn build_multimodal_chunks_from_images(
+    vision: &VisionEncoderBackend,
+    tokenizer: &Tokenizer,
+    template: Option<&ChatTemplate>,
+    request: &LlmRequest,
+    cancel: &CancelFlag,
+) -> crate::Result<(Vec<PromptChunk>, usize)> {
+    let use_request_images = !request.images.is_empty();
+    let legacy_images: Vec<&crate::vision::ImageInput> = if use_request_images {
+        Vec::new()
+    } else {
+        request
+            .messages
+            .iter()
+            .flat_map(|m| m.images.iter())
+            .collect()
+    };
+    let n_images = if use_request_images {
+        request.images.len()
+    } else {
+        legacy_images.len()
+    };
+
+    let rendered = if !request.messages.is_empty() {
+        let tmpl = template.ok_or_else(|| {
+            crate::Error::Invalid("model has no chat template; use plain completion".into())
+        })?;
+        let mut msgs = request.messages.clone();
+        let has_placeholders = msgs
+            .iter()
+            .any(|m| !crate::vision::split_prompt_placeholders(&m.content).1.is_empty());
+        if !has_placeholders && n_images > 0 {
+            let prefix: String = (0..n_images)
+                .map(crate::vision::image_placeholder)
+                .collect();
+            if let Some(last_user) = msgs.iter_mut().rev().find(|m| m.role == "user") {
+                last_user.content = format!("{prefix}{}", last_user.content);
+            } else if let Some(last) = msgs.last_mut() {
+                last.content = format!("{prefix}{}", last.content);
+            }
+        }
+        tmpl.render_thinking(&msgs, true, request.enable_thinking)?
+    } else if !crate::vision::split_prompt_placeholders(&request.prompt)
+        .1
+        .is_empty()
+    {
+        request.prompt.clone()
+    } else {
+        let prefix: String = (0..n_images)
+            .map(crate::vision::image_placeholder)
+            .collect();
+        format!("{prefix}{}", request.prompt)
+    };
+
+    let (texts, indices) = crate::vision::split_prompt_placeholders(&rendered);
+    let (img_beg, img_end) = vision.arch().image_markers();
+    let beg_id = tokenizer.special_token_id(img_beg);
+    let end_id = tokenizer.special_token_id(img_end);
+
+    let mut chunks: Vec<PromptChunk> = Vec::new();
+    let mut total_tokens = 0usize;
+    let mut first_text = true;
+
+    for (seg_idx, text) in texts.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(crate::Error::Cancelled);
+        }
+        let mut seg_tokens = if !text.is_empty() || first_text {
+            if first_text {
+                first_text = false;
+                tokenizer.tokenize(text)?
+            } else {
+                tokenizer.tokenize_without_bos(text)?
+            }
+        } else {
+            Vec::new()
+        };
+        if seg_idx < indices.len() {
+            if let Some(id) = beg_id {
+                seg_tokens.push(id);
+            }
+            if !seg_tokens.is_empty() {
+                total_tokens += seg_tokens.len();
+                chunks.push(PromptChunk::Tokens(seg_tokens));
+            }
+            let img_idx = indices[seg_idx];
+            let (embeddings, count) = if use_request_images {
+                let input = request.images.get(img_idx).ok_or_else(|| {
+                    crate::Error::Invalid(format!("image placeholder index {img_idx} out of range"))
+                })?;
+                vision.encode_image_input(input, cancel)?
+            } else {
+                let input = legacy_images.get(img_idx).ok_or_else(|| {
+                    crate::Error::Invalid(format!("image placeholder index {img_idx} out of range"))
+                })?;
+                vision.encode_legacy_input(input, cancel)?
+            };
+            total_tokens += count;
+            chunks.push(PromptChunk::Embeddings {
+                data: embeddings,
+                count,
+            });
+            if let Some(id) = end_id {
+                total_tokens += 1;
+                chunks.push(PromptChunk::Tokens(vec![id]));
+            }
+        } else if !seg_tokens.is_empty() {
+            total_tokens += seg_tokens.len();
+            chunks.push(PromptChunk::Tokens(seg_tokens));
+        }
+    }
+
+    // Merge adjacent Token chunks for cleaner prefill batches and prefix cache matching.
+    let mut merged: Vec<PromptChunk> = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        match (merged.last_mut(), chunk) {
+            (Some(PromptChunk::Tokens(prev)), PromptChunk::Tokens(next)) => prev.extend(next),
+            (_, chunk) => merged.push(chunk),
+        }
+    }
+
+    Ok((merged, total_tokens))
+}
+
+fn completion_to_finish(completion: Completion, cancel: &CancelFlag) -> crate::Result<LlmFinish> {
+    if cancel.is_cancelled() || completion.finish_reason == FinishReason::Cancelled {
+        return Err(crate::Error::Cancelled);
+    }
+    Ok(LlmFinish {
+        finish_reason: completion.finish_reason,
+        prompt_tokens: completion.prompt_tokens,
+        cached_tokens: completion.cached_tokens,
+        generated_tokens: completion.generated_tokens,
+        ttft_ns: completion.ttft_ns,
+        tokens_per_second: completion.tokens_per_second,
+    })
+}
+
+fn run_cpu_worker_request(
+    cpu: &mut CpuWorker,
+    vision: Option<&VisionEncoderBackend>,
+    mut request: LlmRequest,
+    cancel: CancelFlag,
+    tx: &LlmStreamSender,
+) -> crate::Result<LlmFinish> {
+    if cancel.is_cancelled() {
+        return Err(crate::Error::Cancelled);
+    }
+    stop::validate(&request.stop)?;
+    let mut sampler = Sampler::new(request.sampling.clone().unwrap_or_default())?;
+    let mut constraint = match &request.json_schema {
+        Some(schema) => Some(cpu.json_decoder()?.constraint(schema)?),
+        None => None,
+    };
+
+    let has_legacy_images = request.messages.iter().any(|m| !m.images.is_empty());
+    let multimodal_chunks = if let Some(chunks) = request.multimodal.take() {
+        let total = chunks.iter().map(PromptChunk::token_count).sum();
+        Some((chunks, total))
+    } else if !request.images.is_empty() || has_legacy_images {
+        let vis = vision.ok_or_else(|| {
+            crate::Error::Invalid(
+                "this model has no vision projector loaded; pass --mmproj <path>".into(),
+            )
+        })?;
+        Some(build_multimodal_chunks_from_images(
+            vis,
+            &cpu.tokenizer,
+            cpu.template.as_deref(),
+            &request,
+            &cancel,
+        )?)
+    } else {
+        None
+    };
+
+    let context = cpu.executor.info().context_tokens as usize;
+    let mut text_stream = TextStream::new();
+    let mut stops = StopFilter::new(&request.stop);
+    let mut generated = 0usize;
+    let mut ended_eog = false;
+    let mut cancelled_in_cb = false;
+    let tokenizer = Arc::clone(&cpu.tokenizer);
+    let eog = Arc::clone(&cpu.eog);
+    let start = Instant::now();
+    let mut first_tok: Option<Instant> = None;
+    let mut last_tok: Option<Instant> = None;
+
+    let mut on_token = |token: i32| -> crate::Result<()> {
+        if cancel.is_cancelled() {
+            cancelled_in_cb = true;
+            return Err(crate::Error::Cancelled);
+        }
+        let now = Instant::now();
+        first_tok.get_or_insert(now);
+        last_tok = Some(now);
+        generated += 1;
+
+        if eog.contains(&token) {
+            ended_eog = true;
+            return Ok(());
+        }
+        let piece = text_stream.push(token, |ts| tokenizer.detokenize(ts))?;
+        let emitted = stops.push(&piece);
+        if !emitted.is_empty()
+            && tx
+                .send_chunk(LlmChunk {
+                    text: emitted,
+                    token_id: Some(token),
+                })
+                .is_err()
+        {
+            cancelled_in_cb = true;
+            return Err(crate::Error::Cancelled);
+        }
+        if stops.stopped() {
+            return Err(crate::Error::Cancelled);
+        }
+        Ok(())
+    };
+
+    let (prompt_tokens, budget, room, result) = if let Some((chunks, prompt_tokens)) =
+        multimodal_chunks
+    {
+        if prompt_tokens == 0 || prompt_tokens >= context {
+            return Err(crate::Error::Invalid(format!(
+                "multimodal prompt of {prompt_tokens} tokens does not fit in the {context}-token context"
+            )));
+        }
+        let room = (context + 1 - prompt_tokens) as u32;
+        let budget = request.max_tokens.map_or(room, |max| max.min(room));
+        if budget == 0 {
+            return Err(crate::Error::Invalid("max_tokens must be positive".into()));
+        }
+        let res = if !sampler.needs_host_logits() && constraint.is_none() {
+            cpu.executor.generate_multimodal_streaming(
+                &chunks,
+                budget,
+                GenerationMode::UntilEog,
+                &mut on_token,
+            )
+        } else {
+            cpu.executor.generate_multimodal_constrained(
+                &chunks,
+                budget,
+                GenerationMode::UntilEog,
+                &mut sampler,
+                constraint.as_mut().map(|c| c as &mut dyn LogitConstraint),
+                &mut on_token,
+            )
+        };
+        (prompt_tokens, budget, room, res)
+    } else {
+        let rendered = if !request.messages.is_empty() {
+            let tmpl = cpu.template.as_deref().ok_or_else(|| {
+                crate::Error::Invalid("model has no chat template; use plain completion".into())
+            })?;
+            tmpl.render_thinking(&request.messages, true, request.enable_thinking)?
+        } else {
+            request.prompt.clone()
+        };
+        let tokens = cpu.executor.tokenize(&rendered)?;
+        let prompt_tokens = tokens.len();
+        if prompt_tokens == 0 || prompt_tokens >= context {
+            return Err(crate::Error::Invalid(format!(
+                "prompt of {prompt_tokens} tokens does not fit in the {context}-token context"
+            )));
+        }
+        let room = (context + 1 - prompt_tokens) as u32;
+        let budget = request.max_tokens.map_or(room, |max| max.min(room));
+        if budget == 0 {
+            return Err(crate::Error::Invalid("max_tokens must be positive".into()));
+        }
+        let res = if !sampler.needs_host_logits() && constraint.is_none() {
+            cpu.executor
+                .generate_streaming(&tokens, budget, GenerationMode::UntilEog, &mut on_token)
+        } else {
+            cpu.executor.generate_constrained(
+                &tokens,
+                budget,
+                GenerationMode::UntilEog,
+                &mut sampler,
+                constraint.as_mut().map(|c| c as &mut dyn LogitConstraint),
+                &mut on_token,
+            )
+        };
+        (prompt_tokens, budget, room, res)
+    };
+
+    let sample = match result {
+        Ok(sample) => Some(sample),
+        Err(crate::Error::Cancelled) => {
+            cpu.executor.on_request_complete()?;
+            None
+        }
+        Err(err) => return Err(err),
+    };
+
+    if cancelled_in_cb || cancel.is_cancelled() {
+        return Err(crate::Error::Cancelled);
+    }
+
+    if sample.is_some() {
+        let tail = text_stream.finish(|ts| tokenizer.detokenize(ts))?;
+        let mut emitted = stops.push(&tail);
+        emitted.push_str(&stops.finish());
+        if !emitted.is_empty() {
+            let _ = tx.send_text(emitted);
+        }
+    }
+
+    let finish_reason = if stops.stopped() || ended_eog {
+        FinishReason::Stop
+    } else if budget < room {
+        FinishReason::Length
+    } else {
+        FinishReason::ContextFull
+    };
+
+    let (cached_tokens, ttft_ns, tokens_per_second) = match sample {
+        Some(s) => {
+            let tps = if s.decode_ns == 0 {
+                0.0
+            } else {
+                s.decode_steps as f64 * 1e9 / s.decode_ns as f64
+            };
+            (s.cached_prompt_tokens, s.ttft_ns, tps)
+        }
+        None => match (first_tok, last_tok) {
+            (Some(first), Some(last)) => {
+                let ttft = (first - start).as_nanos() as u64;
+                let decode = (last - first).as_secs_f64();
+                let tps = if generated > 1 && decode > 0.0 {
+                    (generated - 1) as f64 / decode
+                } else {
+                    0.0
+                };
+                (0, ttft, tps)
+            }
+            _ => (0, 0, 0.0),
+        },
+    };
+
+    Ok(LlmFinish {
+        finish_reason,
+        prompt_tokens,
+        cached_tokens,
+        generated_tokens: generated,
+        ttft_ns,
+        tokens_per_second,
+    })
+}
+
+#[cfg(feature = "cuda")]
+fn run_cuda_slot_request(
+    engine: &mut SlotEngine,
+    eog: &Arc<[i32]>,
+    json_decoder: &mut Option<JsonDecoder>,
+    vision: Option<&VisionEncoderBackend>,
+    mut request: LlmRequest,
+    cancel: CancelFlag,
+    tx: &LlmStreamSender,
+) -> crate::Result<LlmFinish> {
+    if cancel.is_cancelled() {
+        return Err(crate::Error::Cancelled);
+    }
+
+    let is_interactive = request
+        .priority
+        .unwrap_or(Priority::Standard)
+        .is_interactive();
+    let has_legacy_images = request.messages.iter().any(|m| !m.images.is_empty());
+
+    let mut run = if request.multimodal.is_some() || !request.images.is_empty() || has_legacy_images
+    {
+        stop::validate(&request.stop)?;
+        let sampler = Sampler::new(request.sampling.clone().unwrap_or_default())?;
+        let constraint = match &request.json_schema {
+            Some(schema) => {
+                if json_decoder.is_none() {
+                    let vocab = engine.vocab_tokens() as usize;
+                    let tok = engine.shared_tokenizer();
+                    let eog_ids = Arc::clone(eog);
+                    *json_decoder = Some(JsonDecoder::with_tokenizer(vocab, tok, move |id| {
+                        eog_ids.contains(&id)
+                    })?);
+                }
+                let dec = json_decoder
+                    .as_ref()
+                    .ok_or_else(|| crate::Error::Backend("JSON decoder missing".into()))?;
+                Some(Box::new(dec.constraint(schema)?) as Box<dyn LogitConstraint>)
+            }
+            None => None,
+        };
+
+        let (chunks, prompt_tokens) = if let Some(chunks) = request.multimodal.take() {
+            let total = chunks.iter().map(PromptChunk::token_count).sum();
+            (chunks, total)
+        } else {
+            let vis = vision.ok_or_else(|| {
+                crate::Error::Invalid(
+                    "this model has no vision projector loaded; pass --mmproj <path>".into(),
+                )
+            })?;
+            build_multimodal_chunks_from_images(
+                vis,
+                &engine.shared_tokenizer(),
+                engine.shared_chat_template().as_deref(),
+                &request,
+                &cancel,
+            )?
+        };
+
+        let context = engine.context_tokens() as usize;
+        if prompt_tokens == 0 || prompt_tokens >= context {
+            return Err(crate::Error::Invalid(format!(
+                "multimodal prompt of {prompt_tokens} tokens does not fit in the {context}-token context"
+            )));
+        }
+        let room = (context + 1 - prompt_tokens) as u32;
+        let budget = request.max_tokens.map_or(room, |max| max.min(room));
+        if budget == 0 {
+            return Err(crate::Error::Invalid("max_tokens must be positive".into()));
+        }
+
+        let output: Box<dyn ReplyOutput> = Box::new(StreamReplyOutput::new(
+            engine.shared_tokenizer(),
+            Arc::clone(eog),
+            prompt_tokens,
+            budget,
+            room,
+            &request.stop,
+            tx.clone(),
+            cancel.clone(),
+        ));
+        SlotRun::new_multimodal(
+            chunks,
+            prompt_tokens,
+            budget,
+            sampler,
+            constraint,
+            output,
+            Arc::clone(eog),
+        )
+    } else {
+        let gen_opts = GenerationOptions {
+            max_tokens: request.max_tokens,
+            enable_thinking: request.enable_thinking,
+            sampling: request.sampling.unwrap_or_default(),
+            stop: request.stop,
+            json_schema: request.json_schema,
+        };
+        let tx_cb = tx.clone();
+        let cancel_cb = cancel.clone();
+        let on_text: Box<dyn FnMut(&str) -> bool> = Box::new(move |piece: &str| -> bool {
+            if cancel_cb.is_cancelled() {
+                return false;
+            }
+            if !piece.is_empty() && tx_cb.send_text(piece).is_err() {
+                return false;
+            }
+            true
+        });
+        if !request.messages.is_empty() {
+            engine.prepare_chat(&request.messages, &gen_opts, on_text)?
+        } else {
+            engine.prepare_complete(&request.prompt, &gen_opts, on_text)?
+        }
+    };
+
+    run = run
+        .with_cancel_flag(cancel.clone())
+        .with_interactive(is_interactive);
+
+    let backend = engine.backend_mut();
+    backend.select_slot(0)?;
+    loop {
+        match run.advance(backend, true)? {
+            Advance::Working | Advance::PausedBackpressure => continue,
+            Advance::Finished => break,
+        }
+    }
+    let reply = run.into_reply()?;
+    match reply {
+        SlotReply::Text(completion) => completion_to_finish(completion, &cancel),
+        SlotReply::Tools(tool_completion) => {
+            completion_to_finish(tool_completion.completion, &cancel)
+        }
+    }
+}
+
+fn run_engine_fallback_request(
     engine: &mut Engine,
     request: LlmRequest,
     cancel: CancelFlag,
     tx: &LlmStreamSender,
 ) -> crate::Result<LlmFinish> {
-    if request.multimodal.is_some() {
+    if cancel.is_cancelled() {
+        return Err(crate::Error::Cancelled);
+    }
+    if request.multimodal.is_some() || !request.images.is_empty() {
         return Err(crate::Error::Invalid(
-            "multimodal pre-encoded inputs are not yet wired in Phase 1".into(),
+            "multimodal LlmRequest inputs require the CPU or CUDA backend".into(),
         ));
     }
 
@@ -653,21 +1651,38 @@ fn run_engine_request(
         engine.complete(&request.prompt, &gen_opts, on_text)?
     };
 
-    if cancelled_in_cb
-        || cancel.is_cancelled()
-        || completion.finish_reason == FinishReason::Cancelled
-    {
+    if cancelled_in_cb {
         return Err(crate::Error::Cancelled);
     }
+    completion_to_finish(completion, &cancel)
+}
 
-    Ok(LlmFinish {
-        finish_reason: completion.finish_reason,
-        prompt_tokens: completion.prompt_tokens,
-        cached_tokens: completion.cached_tokens,
-        generated_tokens: completion.generated_tokens,
-        ttft_ns: completion.ttft_ns,
-        tokens_per_second: completion.tokens_per_second,
-    })
+fn run_worker_request(
+    state: &mut WorkerState,
+    request: LlmRequest,
+    cancel: CancelFlag,
+    tx: &LlmStreamSender,
+) -> crate::Result<LlmFinish> {
+    match &mut state.backend {
+        #[cfg(feature = "cuda")]
+        WorkerBackend::CudaSlots {
+            engine,
+            eog,
+            json_decoder,
+        } => run_cuda_slot_request(
+            engine,
+            eog,
+            json_decoder,
+            state.vision.as_ref(),
+            request,
+            cancel,
+            tx,
+        ),
+        WorkerBackend::Cpu(cpu) => {
+            run_cpu_worker_request(cpu, state.vision.as_ref(), request, cancel, tx)
+        }
+        WorkerBackend::Engine(engine) => run_engine_fallback_request(engine, request, cancel, tx),
+    }
 }
 
 impl EvictableModel for RealLlmEngine {

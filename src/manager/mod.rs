@@ -10,8 +10,8 @@ pub use arbiter::{
     ResidencyState, VramArbiter, default_wayland_reserve,
 };
 pub use client::{
-    DEFAULT_STREAM_CHANNEL_CAPACITY, LlmChunk, LlmClient, LlmFinish, LlmRequest, LlmStream,
-    LlmStreamEvent, LlmStreamSender, ManagedEngine, RealLlmEngine,
+    DEFAULT_STREAM_CHANNEL_CAPACITY, ImageInput, LlmChunk, LlmClient, LlmFinish, LlmRequest,
+    LlmStream, LlmStreamEvent, LlmStreamSender, ManagedEngine, RealLlmEngine,
 };
 pub use manifest::{
     ArtifactAuthMode, HardwareProbe, Manifest, ModelCapabilities, ModelId, ModelKind, ModelSpec,

@@ -6,7 +6,7 @@ use std::time::Duration;
 use palito::engine::FinishReason;
 use palito::grammar::JsonSchema;
 use palito::manager::{
-    EngineFactory, EvictableModel, LlmChunk, LlmFinish, LlmRequest, LlmStreamSender,
+    EngineFactory, EvictableModel, ImageInput, LlmChunk, LlmFinish, LlmRequest, LlmStreamSender,
     ManagedEngine, ManagerError, ModelCapabilities, ModelId, ModelKind, ModelManager,
     ModelSpec, Priority, ResidencyPolicy, ResolvedManifest, RoleBinding, RoleId,
     RuntimeConfig, Target, VramArbiter,
@@ -14,12 +14,28 @@ use palito::manager::{
 use palito::sampling::Sampling;
 use palito::slots::CancelFlag;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RecordedImage {
+    RawRgb {
+        width: u32,
+        height: u32,
+        ptr: usize,
+        len: usize,
+    },
+    Encoded {
+        ptr: usize,
+        len: usize,
+    },
+}
+
 struct MockLlmEngine {
     model_id: ModelId,
     kind: ModelKind,
     capabilities: ModelCapabilities,
     /// Optional execution log recording `(tag, priority, sampling, max_tokens)`.
     log: Arc<Mutex<Vec<(String, Priority, Sampling, Option<u32>)>>>,
+    /// Optional image log recording zero-copy pointer metadata for received `LlmRequest::images`.
+    image_log: Arc<Mutex<Vec<RecordedImage>>>,
     /// Optional gate `(entered, release)` to pause the first request so tests can queue multiple priorities.
     gate: Option<Arc<(Barrier, Barrier)>>,
     /// If true, streams tokens slowly until `cancel` is set.
@@ -35,6 +51,7 @@ impl MockLlmEngine {
             kind,
             capabilities,
             log: Arc::new(Mutex::new(Vec::new())),
+            image_log: Arc::new(Mutex::new(Vec::new())),
             gate: None,
             slow_stream: false,
             flood_chunks: 0,
@@ -75,6 +92,27 @@ impl ManagedEngine for MockLlmEngine {
             sampling,
             request.max_tokens,
         ));
+        if !request.images.is_empty() {
+            let mut img_log = self.image_log.lock().unwrap();
+            for img in &request.images {
+                match img {
+                    ImageInput::RawRgb {
+                        width,
+                        height,
+                        data,
+                    } => img_log.push(RecordedImage::RawRgb {
+                        width: *width,
+                        height: *height,
+                        ptr: data.as_ptr() as usize,
+                        len: data.len(),
+                    }),
+                    ImageInput::Encoded(data) => img_log.push(RecordedImage::Encoded {
+                        ptr: data.as_ptr() as usize,
+                        len: data.len(),
+                    }),
+                }
+            }
+        }
 
         if request.prompt == "__GATE__"
             && let Some(gate) = &self.gate
@@ -730,4 +768,218 @@ fn test_reload_roles_drains_inflight_request_without_dropping() {
 
     let planner_after = manager.llm(Target::Role("planner".into())).unwrap();
     assert_eq!(planner_after.model_id(), &ModelId::from("planner_14b"));
+}
+
+#[test]
+fn test_zero_copy_raw_rgb_and_encoded_forwarding() {
+    let manifest = single_model_manifest();
+    let image_log = Arc::new(Mutex::new(Vec::new()));
+    let image_log_clone = Arc::clone(&image_log);
+
+    let factory: EngineFactory = Arc::new(move |id, spec| {
+        let mut engine = MockLlmEngine::new(id.clone(), spec.kind, spec.effective_capabilities());
+        engine.image_log = Arc::clone(&image_log_clone);
+        Ok(Arc::new(engine))
+    });
+
+    let arbiter = Arc::new(VramArbiter::new(8 * 1024 * 1024 * 1024, 768 * 1024 * 1024));
+    let manager = ModelManager::from_manifest_with_factory(manifest, arbiter, factory).unwrap();
+    let grounder = manager.llm(Target::Role("grounder".into())).unwrap();
+
+    // 4x4 RGB frame (48 bytes) held in an Arc<[u8]> for zero-copy forwarding.
+    let rgb_buf: Arc<[u8]> = Arc::from(vec![128u8; 4 * 4 * 3].into_boxed_slice());
+    let rgb_ptr = rgb_buf.as_ptr() as usize;
+
+    let raw_req = LlmRequest::from_prompt("click submit").with_image(ImageInput::RawRgb {
+        width: 4,
+        height: 4,
+        data: Arc::clone(&rgb_buf),
+    });
+    assert!(raw_req.requires_vision());
+
+    let (text, _) = grounder
+        .generate_stream(raw_req, CancelFlag::new())
+        .unwrap()
+        .collect_text()
+        .unwrap();
+    assert_eq!(text, "reply:click submit");
+
+    // Encoded PNG/JPEG payload held in an Arc<[u8]> for zero-copy forwarding.
+    let encoded_buf: Arc<[u8]> = Arc::from(vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A].into_boxed_slice());
+    let encoded_ptr = encoded_buf.as_ptr() as usize;
+
+    let enc_req = LlmRequest::from_prompt("describe screenshot")
+        .with_image(ImageInput::Encoded(Arc::clone(&encoded_buf)));
+    assert!(enc_req.requires_vision());
+
+    let (text2, _) = grounder
+        .generate_stream(enc_req, CancelFlag::new())
+        .unwrap()
+        .collect_text()
+        .unwrap();
+    assert_eq!(text2, "reply:describe screenshot");
+
+    let recorded = image_log.lock().unwrap();
+    assert_eq!(
+        *recorded,
+        vec![
+            RecordedImage::RawRgb {
+                width: 4,
+                height: 4,
+                ptr: rgb_ptr,
+                len: 48,
+            },
+            RecordedImage::Encoded {
+                ptr: encoded_ptr,
+                len: 6,
+            },
+        ],
+        "ImageInput buffers must be forwarded zero-copy with identical Arc<[u8]> backing pointers"
+    );
+
+    // Ensure no leaked Arc references remain inside the scheduler/engine.
+    assert_eq!(Arc::strong_count(&rgb_buf), 1);
+    assert_eq!(Arc::strong_count(&encoded_buf), 1);
+}
+
+#[test]
+fn test_raw_rgb_and_encoded_vision_capability_enforcement_and_validation() {
+    let manifest = single_model_manifest();
+    let factory: EngineFactory = Arc::new(move |id, spec| {
+        Ok(Arc::new(MockLlmEngine::new(
+            id.clone(),
+            spec.kind,
+            spec.effective_capabilities(),
+        )))
+    });
+    let arbiter = Arc::new(VramArbiter::new(8 * 1024 * 1024 * 1024, 768 * 1024 * 1024));
+    let manager = ModelManager::from_manifest_with_factory(manifest, arbiter, factory).unwrap();
+
+    let chat = manager.llm(Target::Role("chat".into())).unwrap();
+    let rgb_buf: Arc<[u8]> = Arc::from(vec![0u8; 2 * 2 * 3].into_boxed_slice());
+
+    // Text-only model must reject RawRgb with CapabilityMismatch.
+    let err_raw = chat
+        .generate_stream(
+            LlmRequest::from_prompt("look").with_image(ImageInput::RawRgb {
+                width: 2,
+                height: 2,
+                data: Arc::clone(&rgb_buf),
+            }),
+            CancelFlag::new(),
+        )
+        .expect_err("text-only model must reject ImageInput::RawRgb");
+    assert!(matches!(
+        err_raw,
+        ManagerError::CapabilityMismatch {
+            required: "vision",
+            ..
+        }
+    ));
+
+    // Text-only model must reject Encoded with CapabilityMismatch.
+    let err_enc = chat
+        .generate_stream(
+            LlmRequest::from_prompt("look").with_image(ImageInput::Encoded(Arc::from(
+                vec![1u8, 2, 3, 4].into_boxed_slice(),
+            ))),
+            CancelFlag::new(),
+        )
+        .expect_err("text-only model must reject ImageInput::Encoded");
+    assert!(matches!(
+        err_enc,
+        ManagerError::CapabilityMismatch {
+            required: "vision",
+            ..
+        }
+    ));
+
+    // Vision-capable model must still fail fast on malformed RawRgb / empty Encoded payloads.
+    let grounder = manager.llm(Target::Role("grounder".into())).unwrap();
+    let bad_len = grounder
+        .generate_stream(
+            LlmRequest::from_prompt("bad").with_image(ImageInput::RawRgb {
+                width: 4,
+                height: 4,
+                data: Arc::from(vec![0u8; 10].into_boxed_slice()),
+            }),
+            CancelFlag::new(),
+        )
+        .expect_err("mismatched RawRgb byte length must fail fast");
+    assert!(matches!(bad_len, ManagerError::Core(palito::Error::Invalid(_))));
+
+    let zero_dim = grounder
+        .generate_stream(
+            LlmRequest::from_prompt("zero").with_image(ImageInput::RawRgb {
+                width: 0,
+                height: 4,
+                data: Arc::from(Vec::<u8>::new().into_boxed_slice()),
+            }),
+            CancelFlag::new(),
+        )
+        .expect_err("zero-dimension RawRgb must fail fast");
+    assert!(matches!(zero_dim, ManagerError::Core(palito::Error::Invalid(_))));
+
+    let empty_enc = grounder
+        .generate_stream(
+            LlmRequest::from_prompt("empty").with_image(ImageInput::Encoded(Arc::from(
+                Vec::<u8>::new().into_boxed_slice(),
+            ))),
+            CancelFlag::new(),
+        )
+        .expect_err("empty Encoded image must fail fast");
+    assert!(matches!(empty_enc, ManagerError::Core(palito::Error::Invalid(_))));
+}
+
+#[test]
+fn test_raw_rgb_multimodal_cancellation() {
+    let manifest = single_model_manifest();
+    let factory: EngineFactory = Arc::new(move |id, spec| {
+        let mut engine = MockLlmEngine::new(id.clone(), spec.kind, spec.effective_capabilities());
+        engine.slow_stream = true;
+        Ok(Arc::new(engine))
+    });
+    let arbiter = Arc::new(VramArbiter::new(8 * 1024 * 1024 * 1024, 768 * 1024 * 1024));
+    let manager = ModelManager::from_manifest_with_factory(manifest, arbiter, factory).unwrap();
+    let grounder = manager.llm(Target::Role("grounder".into())).unwrap();
+
+    let rgb_buf: Arc<[u8]> = Arc::from(vec![42u8; 4 * 4 * 3].into_boxed_slice());
+
+    // Pre-cancelled flag must abort immediately before scheduling.
+    let pre_cancel = CancelFlag::new();
+    pre_cancel.cancel();
+    let pre_err = grounder
+        .generate_stream(
+            LlmRequest::from_prompt("pre").with_image(ImageInput::RawRgb {
+                width: 4,
+                height: 4,
+                data: Arc::clone(&rgb_buf),
+            }),
+            pre_cancel,
+        )
+        .expect_err("pre-cancelled RawRgb request must return Cancelled");
+    assert!(matches!(pre_err, ManagerError::Cancelled));
+
+    // Mid-stream cancellation via CancelFlag must abort cleanly.
+    let mid_cancel = CancelFlag::new();
+    let mut stream = grounder
+        .generate_stream(
+            LlmRequest::from_prompt("mid").with_image(ImageInput::RawRgb {
+                width: 4,
+                height: 4,
+                data: Arc::clone(&rgb_buf),
+            }),
+            mid_cancel.clone(),
+        )
+        .unwrap();
+
+    let first = stream.next().expect("first chunk").expect("ok chunk");
+    assert_eq!(first.text, "tok0 ");
+
+    mid_cancel.cancel();
+    let res = stream.collect_text();
+    assert!(
+        matches!(res, Err(ManagerError::Cancelled)),
+        "expected Cancelled after mid-stream cancel, got {res:?}"
+    );
 }

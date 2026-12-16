@@ -1456,6 +1456,14 @@ impl RealLlmEngine {
         {
             options.context_tokens = Some(ctx);
         }
+        if let Some(mmproj) = &spec.mmproj {
+            let mmproj_path = resolve_model_source(&model_id, mmproj).map_err(|err| match err {
+                ManagerError::Core(core_err) => core_err,
+                ManagerError::EngineLoad { source, .. } => source,
+                other => crate::Error::Invalid(other.to_string()),
+            })?;
+            options.mmproj = Some(mmproj_path);
+        }
 
         #[cfg(feature = "cuda")]
         let gpu_runtime = if options.device == Device::Cpu {

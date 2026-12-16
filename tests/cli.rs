@@ -643,7 +643,7 @@ fn tune_and_reset_cli_roundtrip_on_synthetic_model() {
 }
 
 #[test]
-fn auto_tune_rejects_plt1_invalid_percentile_and_non_cpu_backends() {
+fn auto_tune_rejects_plt1_invalid_percentile_parallel_and_unsupported_backends() {
     let dir = std::env::temp_dir().join(format!("palito-cli-reject-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let gguf = dir.join("tiny.gguf");
@@ -673,7 +673,7 @@ fn auto_tune_rejects_plt1_invalid_percentile_and_non_cpu_backends() {
     );
     assert_eq!(plt1_gen.status.code(), Some(1));
     assert!(
-        stderr(&plt1_gen).contains("--auto-tune currently supports GGUF models on --backend cpu"),
+        stderr(&plt1_gen).contains("--auto-tune currently supports GGUF models"),
         "{}",
         stderr(&plt1_gen)
     );
@@ -685,19 +685,38 @@ fn auto_tune_rejects_plt1_invalid_percentile_and_non_cpu_backends() {
     );
     assert_eq!(plt1_run.status.code(), Some(1));
     assert!(
-        stderr(&plt1_run).contains("--auto-tune currently supports GGUF models on --backend cpu"),
+        stderr(&plt1_run).contains("--auto-tune currently supports GGUF models"),
         "{}",
         stderr(&plt1_run)
     );
 
-    // Non-CPU backends rejected when compiled in
+    // `serve --parallel 2 --auto-tune` rejected cleanly
+    let parallel_serve = palito(
+        &[
+            "serve",
+            "--model",
+            gguf.to_str().unwrap(),
+            "--parallel",
+            "2",
+            "--auto-tune",
+        ],
+        None,
+    );
+    assert_eq!(parallel_serve.status.code(), Some(1));
+    assert!(
+        stderr(&parallel_serve).contains("error:"),
+        "{}",
+        stderr(&parallel_serve)
+    );
+
+    // Unsupported backends rejected when compiled in
     #[cfg(feature = "cuda")]
-    for backend in ["cuda", "reference"] {
+    {
         let out = palito(
             &[
                 "generate",
                 "--backend",
-                backend,
+                "reference",
                 "--model",
                 gguf.to_str().unwrap(),
                 "--prompt",
@@ -707,15 +726,115 @@ fn auto_tune_rejects_plt1_invalid_percentile_and_non_cpu_backends() {
             None,
         );
         assert_eq!(out.status.code(), Some(1));
-        assert!(
-            stderr(&out).contains("--auto-tune currently supports GGUF models on --backend cpu"),
-            "backend={backend}: {}",
-            stderr(&out)
+        assert!(stderr(&out).contains("error:"), "{}", stderr(&out));
+    }
+
+    #[cfg(feature = "vulkan")]
+    {
+        let out = palito(
+            &[
+                "generate",
+                "--backend",
+                "vulkan",
+                "--model",
+                gguf.to_str().unwrap(),
+                "--prompt",
+                "a",
+                "--auto-tune",
+            ],
+            None,
         );
+        assert_eq!(out.status.code(), Some(1));
+        assert!(stderr(&out).contains("error:"), "{}", stderr(&out));
     }
 
     let _ = palito::autotune::reset_model(&gguf, false);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn tune_and_reset_cli_roundtrip_on_cuda_synthetic_model() {
+    if !palito::cuda::is_available(0) {
+        return;
+    }
+    let model = std::env::temp_dir().join(format!(
+        "palito-cli-tune-cuda-{}.gguf",
+        std::process::id()
+    ));
+    write_cli_tunable_gguf(&model);
+    let _ = palito::autotune::reset_model(&model, false);
+
+    // 1. Run `palito generate --backend cuda --auto-tune` to collect GPU telemetry
+    let gen1 = palito(
+        &[
+            "generate",
+            "--backend",
+            "cuda",
+            "--model",
+            model.to_str().unwrap(),
+            "--prompt",
+            "a b a b",
+            "--tokens",
+            "4",
+            "--auto-tune",
+            "--json",
+        ],
+        None,
+    );
+    assert!(gen1.status.success(), "{}", stderr(&gen1));
+    let j1: serde_json::Value = serde_json::from_slice(&gen1.stdout).unwrap();
+    assert_eq!(j1["memory"]["allocation_domain"].as_str(), Some("cuda"));
+    let baseline_bytes = j1["memory"]["weights_allocated_bytes"].as_u64().unwrap();
+
+    // 2. Explicit `palito tune <model> --min-tokens 2 --percentile 50 --json`
+    let tuned = palito(
+        &[
+            "tune",
+            model.to_str().unwrap(),
+            "--min-tokens",
+            "2",
+            "--percentile",
+            "50",
+            "--json",
+        ],
+        None,
+    );
+    assert!(tuned.status.success(), "{}", stderr(&tuned));
+    let tj: serde_json::Value = serde_json::from_slice(&tuned.stdout).unwrap();
+    assert!(tj["cold_dense_blocks"].as_u64().unwrap() > 0);
+
+    // 3. Subsequent `palito generate --backend cuda --auto-tune` loads overlay with lower VRAM
+    let gen2 = palito(
+        &[
+            "generate",
+            "--backend",
+            "cuda",
+            "--model",
+            model.to_str().unwrap(),
+            "--prompt",
+            "a b",
+            "--tokens",
+            "2",
+            "--auto-tune",
+            "--json",
+        ],
+        None,
+    );
+    assert!(gen2.status.success(), "{}", stderr(&gen2));
+    let j2: serde_json::Value = serde_json::from_slice(&gen2.stdout).unwrap();
+    assert_eq!(j2["memory"]["allocation_domain"].as_str(), Some("cuda"));
+    let tuned_bytes = j2["memory"]["weights_allocated_bytes"].as_u64().unwrap();
+    assert!(
+        tuned_bytes < baseline_bytes,
+        "expected CUDA weights_allocated_bytes ({tuned_bytes}) < baseline ({baseline_bytes})"
+    );
+
+    // 4. `palito reset <model> --json` restores baseline
+    let rst = palito(&["reset", model.to_str().unwrap(), "--json"], None);
+    assert!(rst.status.success(), "{}", stderr(&rst));
+
+    let _ = std::fs::remove_file(&model);
 }
 
 #[test]

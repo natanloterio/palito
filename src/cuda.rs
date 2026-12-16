@@ -2789,6 +2789,9 @@ pub fn open_backend(
     options: CudaOptions,
 ) -> Result<Box<dyn Backend>> {
     if crate::plt1::is_plt2_file(path) {
+        if options.auto_tune.is_some() {
+            return Err(invalid("--auto-tune currently supports GGUF models only"));
+        }
         return plt2_runtime::open_backend(path, config, options);
     }
     let metadata = crate::gguf::Gguf::read_scalar_metadata(path)?;
@@ -2796,14 +2799,29 @@ pub fn open_backend(
         Some(crate::gguf::Value::Text(arch))
             if matches!(arch.as_str(), "gemma4" | "gemma-embedding2") =>
         {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             return gemma4_device::open(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch)) if arch == "lfm3" => {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             return lfm3_device::open(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch))
             if matches!(arch.as_str(), "muse-glimmer" | "ricursive" | "flint") =>
         {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             return wave3_device::open(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch))
@@ -2816,11 +2834,21 @@ pub fn open_backend(
                     | "qwen4exp"
             ) =>
         {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             return wave4_device::open(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch))
             if matches!(arch.as_str(), "qwen35" | "qwen35moe") =>
         {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             if options.sparse_kv_tokens.is_some() {
                 return Err(invalid(
                     "--sparse-kv is not supported for hybrid qwen35/qwen35moe models",
@@ -2829,6 +2857,11 @@ pub fn open_backend(
             return qwen35_device::open(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch)) if arch == "hypersphere_resolvent" => {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             return hypersphere_resolvent_device::open(path, config, options);
         }
         _ => {}
@@ -2844,6 +2877,9 @@ pub fn open_slot_backend(
     config: &Config,
     options: CudaOptions,
 ) -> Result<Box<dyn crate::slots::SlotBackend>> {
+    if options.auto_tune.is_some() {
+        return Err(invalid("CUDA --auto-tune currently requires --parallel 1"));
+    }
     if crate::plt1::is_plt2_file(path) {
         return plt2_runtime::open_slot_backend(path, config, options);
     }

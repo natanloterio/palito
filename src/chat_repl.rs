@@ -75,7 +75,7 @@ pub(crate) struct RunArgs {
     /// CPU threads for host-side work.
     #[arg(long, default_value_t = 4, value_name = "N", help_heading = "Backend")]
     threads: u32,
-    /// Usage-driven 1-bit auto-tuning, telemetry, and auto-healing (CPU GGUF).
+    /// Usage-driven 1-bit auto-tuning, telemetry, and auto-healing (CPU/CUDA GGUF).
     #[arg(long, help_heading = "Backend")]
     auto_tune: bool,
     /// GPU index to run on.
@@ -431,9 +431,11 @@ fn open_run_engine(args: &RunArgs, template: Option<String>) -> Result<Engine> {
     #[cfg(not(feature = "cuda"))]
     let (gpu_device, gpu_memory_limit_bytes) = (0usize, None);
 
-    if args.auto_tune && palito::plt1::is_plt1_file(&args.model) {
+    if args.auto_tune
+        && (palito::plt1::is_plt1_file(&args.model) || palito::plt1::is_plt2_file(&args.model))
+    {
         return Err(palito::Error::Invalid(
-            "--auto-tune currently supports GGUF models on --backend cpu".into(),
+            "--auto-tune currently supports GGUF models on --backend cpu or --backend cuda".into(),
         ));
     }
 
@@ -464,7 +466,8 @@ fn open_run_engine(args: &RunArgs, template: Option<String>) -> Result<Engine> {
             LocalBackend::Reference => {
                 if args.auto_tune {
                     return Err(palito::Error::Invalid(
-                        "--auto-tune currently supports GGUF models on --backend cpu".into(),
+                        "--auto-tune currently supports GGUF models on --backend cpu or --backend cuda"
+                            .into(),
                     ));
                 }
                 let trained = palito::model_context_tokens(&args.model)?;
@@ -494,10 +497,6 @@ fn open_run_engine(args: &RunArgs, template: Option<String>) -> Result<Engine> {
         };
     }
 
-    if args.auto_tune {
-        return Engine::open(&args.model, &make_opts(Device::Cpu));
-    }
-
     #[cfg(feature = "cuda")]
     if palito::cuda::is_available(gpu_device) {
         match Engine::open(&args.model, &make_opts(Device::Cuda)) {
@@ -513,7 +512,7 @@ fn open_run_engine(args: &RunArgs, template: Option<String>) -> Result<Engine> {
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    if !palito::plt1::is_plt1_file(&args.model) {
+    if !args.auto_tune && !palito::plt1::is_plt1_file(&args.model) {
         match Engine::open(&args.model, &make_opts(Device::Metal)) {
             Ok(engine) => return Ok(engine),
             Err(err @ palito::Error::Io(_)) => return Err(err),

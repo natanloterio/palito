@@ -82,7 +82,7 @@ pub(crate) struct ServeArgs {
     /// CPU threads for host-side work.
     #[arg(long, default_value_t = 4, value_name = "N", help_heading = "Backend")]
     threads: u32,
-    /// Usage-driven 1-bit auto-tuning, telemetry, and auto-healing (CPU GGUF).
+    /// Usage-driven 1-bit auto-tuning, telemetry, and auto-healing (CPU/CUDA GGUF, --parallel 1).
     #[arg(long, help_heading = "Backend")]
     auto_tune: bool,
     /// GPU index to run on.
@@ -196,7 +196,16 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
             Some(ServeBackend::Vulkan) => Device::Vulkan,
             #[cfg(all(feature = "metal", target_os = "macos"))]
             Some(ServeBackend::Metal) => Device::Metal,
-            None if args.auto_tune => Device::Cpu,
+            None if args.auto_tune => {
+                #[cfg(feature = "cuda")]
+                {
+                    Device::Cuda
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    Device::Cpu
+                }
+            }
             None => EngineOptions::default().device,
         },
         context_tokens: args.context,
@@ -222,10 +231,23 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
         auto_tune: args.auto_tune.then(palito::autotune::AutoTuneConfig::default),
         ..EngineOptions::default()
     };
-    if options.auto_tune.is_some() && options.device != Device::Cpu {
-        return Err(palito::Error::Invalid(
-            "--auto-tune currently supports GGUF models on --backend cpu".into(),
-        ));
+    if options.auto_tune.is_some() {
+        let supported_device = match options.device {
+            Device::Cpu => true,
+            Device::Cuda => cfg!(feature = "cuda"),
+            Device::Vulkan | Device::Metal => false,
+        };
+        if !supported_device {
+            return Err(palito::Error::Invalid(
+                "--auto-tune currently supports GGUF models on --backend cpu or --backend cuda"
+                    .into(),
+            ));
+        }
+        if args.parallel > 1 {
+            return Err(palito::Error::Invalid(
+                "--auto-tune currently requires --parallel 1".into(),
+            ));
+        }
     }
     let sampling = args.sampling.sampling(&Sampling::GREEDY);
     sampling.validate()?;

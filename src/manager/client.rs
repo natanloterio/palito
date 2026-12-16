@@ -538,6 +538,12 @@ pub trait ManagedEngine: EvictableModel + Send + Sync {
     fn tts_sample_rate_hz(&self) -> u32 {
         24_000
     }
+
+    /// Returns the shared [`crate::manager::GpuRuntime`] used by this engine, if CUDA-backed.
+    #[cfg(feature = "cuda")]
+    fn gpu_runtime(&self) -> Option<&Arc<crate::manager::GpuRuntime>> {
+        None
+    }
 }
 
 /// Typed client for LLM/VLM inference routed through [`ModelManager`].
@@ -584,6 +590,11 @@ impl LlmClient {
 
     pub fn capabilities(&self) -> &ModelCapabilities {
         &self.capabilities
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn gpu_runtime(&self) -> Option<&Arc<crate::manager::GpuRuntime>> {
+        self.engine.gpu_runtime()
     }
 
     pub fn effective_priority(&self, request: &LlmRequest) -> Priority {
@@ -684,6 +695,11 @@ impl SttClient {
 
     pub fn capabilities(&self) -> &ModelCapabilities {
         &self.capabilities
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn gpu_runtime(&self) -> Option<&Arc<crate::manager::GpuRuntime>> {
+        self.engine.gpu_runtime()
     }
 
     pub fn effective_priority(&self) -> Priority {
@@ -787,6 +803,11 @@ impl TtsClient {
 
     pub fn capabilities(&self) -> &ModelCapabilities {
         &self.capabilities
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn gpu_runtime(&self) -> Option<&Arc<crate::manager::GpuRuntime>> {
+        self.engine.gpu_runtime()
     }
 
     pub fn sample_rate_hz(&self) -> u32 {
@@ -919,6 +940,27 @@ impl SttEngine {
         })
     }
 
+    /// Constructs a managed STT engine according to `spec`'s residency policy and backend,
+    /// reusing the supplied shared [`crate::manager::GpuRuntime`] when provided.
+    #[cfg(feature = "cuda")]
+    pub fn from_weights_with_runtime(
+        model_id: ModelId,
+        spec: &ModelSpec,
+        weights: SttWeights,
+        runtime: Option<Arc<crate::manager::GpuRuntime>>,
+    ) -> crate::Result<Self> {
+        let force_cpu = spec.residency == ResidencyPolicy::CpuOnly
+            || spec
+                .backend
+                .as_deref()
+                .is_some_and(|b| b.eq_ignore_ascii_case("cpu"));
+        if !force_cpu && let Some(runtime) = runtime {
+            let eager = spec.residency == ResidencyPolicy::PinnedGpu;
+            return Self::new_cuda(model_id, runtime, weights, eager);
+        }
+        Self::new_cpu(model_id, weights)
+    }
+
     /// Constructs a managed STT engine according to `spec`'s residency policy and backend.
     pub fn from_weights(
         model_id: ModelId,
@@ -933,19 +975,22 @@ impl SttEngine {
                 .is_some_and(|b| b.eq_ignore_ascii_case("cpu"));
         #[cfg(feature = "cuda")]
         if !force_cpu {
-            let eager = spec.residency == ResidencyPolicy::PinnedGpu;
-            match crate::manager::GpuRuntime::new(gpu_device, None) {
-                Ok(runtime) => {
-                    return Self::new_cuda(model_id, Arc::new(runtime), weights, eager);
-                }
-                Err(_) if spec.cpu_fallback => {}
+            let runtime = match crate::manager::GpuRuntime::new(gpu_device, None) {
+                Ok(rt) => Some(Arc::new(rt)),
+                Err(_) if spec.cpu_fallback => None,
                 Err(err) => return Err(err),
-            }
+            };
+            return Self::from_weights_with_runtime(model_id, spec, weights, runtime);
         }
         #[cfg(not(feature = "cuda"))]
         let _ = (force_cpu, gpu_device);
 
         Self::new_cpu(model_id, weights)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn gpu_runtime(&self) -> Option<&Arc<crate::manager::GpuRuntime>> {
+        self.gpu_runtime.as_ref()
     }
 
     pub fn is_gpu_resident(&self) -> bool {
@@ -997,6 +1042,11 @@ impl ManagedEngine for SttEngine {
 
     fn capabilities(&self) -> &ModelCapabilities {
         &self.capabilities
+    }
+
+    #[cfg(feature = "cuda")]
+    fn gpu_runtime(&self) -> Option<&Arc<crate::manager::GpuRuntime>> {
+        self.gpu_runtime.as_ref()
     }
 
     fn transcribe_stt(
@@ -1091,6 +1141,27 @@ impl TtsEngine {
         })
     }
 
+    /// Constructs a managed TTS engine according to `spec`'s residency policy and backend,
+    /// reusing the supplied shared [`crate::manager::GpuRuntime`] when provided.
+    #[cfg(feature = "cuda")]
+    pub fn from_weights_with_runtime(
+        model_id: ModelId,
+        spec: &ModelSpec,
+        weights: TtsWeights,
+        runtime: Option<Arc<crate::manager::GpuRuntime>>,
+    ) -> crate::Result<Self> {
+        let force_cpu = spec.residency == ResidencyPolicy::CpuOnly
+            || spec
+                .backend
+                .as_deref()
+                .is_some_and(|b| b.eq_ignore_ascii_case("cpu"));
+        if !force_cpu && let Some(runtime) = runtime {
+            let eager = spec.residency == ResidencyPolicy::PinnedGpu;
+            return Self::new_cuda(model_id, runtime, weights, eager);
+        }
+        Self::new_cpu(model_id, weights)
+    }
+
     /// Constructs a managed TTS engine according to `spec`'s residency policy and backend.
     pub fn from_weights(
         model_id: ModelId,
@@ -1105,19 +1176,22 @@ impl TtsEngine {
                 .is_some_and(|b| b.eq_ignore_ascii_case("cpu"));
         #[cfg(feature = "cuda")]
         if !force_cpu {
-            let eager = spec.residency == ResidencyPolicy::PinnedGpu;
-            match crate::manager::GpuRuntime::new(gpu_device, None) {
-                Ok(runtime) => {
-                    return Self::new_cuda(model_id, Arc::new(runtime), weights, eager);
-                }
-                Err(_) if spec.cpu_fallback => {}
+            let runtime = match crate::manager::GpuRuntime::new(gpu_device, None) {
+                Ok(rt) => Some(Arc::new(rt)),
+                Err(_) if spec.cpu_fallback => None,
                 Err(err) => return Err(err),
-            }
+            };
+            return Self::from_weights_with_runtime(model_id, spec, weights, runtime);
         }
         #[cfg(not(feature = "cuda"))]
         let _ = (force_cpu, gpu_device);
 
         Self::new_cpu(model_id, weights)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn gpu_runtime(&self) -> Option<&Arc<crate::manager::GpuRuntime>> {
+        self.gpu_runtime.as_ref()
     }
 
     pub fn is_gpu_resident(&self) -> bool {
@@ -1169,6 +1243,11 @@ impl ManagedEngine for TtsEngine {
 
     fn capabilities(&self) -> &ModelCapabilities {
         &self.capabilities
+    }
+
+    #[cfg(feature = "cuda")]
+    fn gpu_runtime(&self) -> Option<&Arc<crate::manager::GpuRuntime>> {
+        self.gpu_runtime.as_ref()
     }
 
     fn tts_sample_rate_hz(&self) -> u32 {
@@ -1242,12 +1321,39 @@ pub struct RealLlmEngine {
     model_id: ModelId,
     kind: ModelKind,
     capabilities: ModelCapabilities,
+    #[cfg(feature = "cuda")]
+    gpu_runtime: Option<Arc<crate::manager::GpuRuntime>>,
     cmd_tx: Mutex<Option<std::sync::mpsc::Sender<EngineCommand>>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl RealLlmEngine {
     pub fn open(model_id: ModelId, spec: &ModelSpec, gpu_device: usize) -> crate::Result<Self> {
+        Self::open_inner(
+            model_id,
+            spec,
+            gpu_device,
+            #[cfg(feature = "cuda")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn open_with_runtime(
+        model_id: ModelId,
+        spec: &ModelSpec,
+        gpu_device: usize,
+        gpu_runtime: Option<Arc<crate::manager::GpuRuntime>>,
+    ) -> crate::Result<Self> {
+        Self::open_inner(model_id, spec, gpu_device, gpu_runtime)
+    }
+
+    fn open_inner(
+        model_id: ModelId,
+        spec: &ModelSpec,
+        gpu_device: usize,
+        #[cfg(feature = "cuda")] gpu_runtime: Option<Arc<crate::manager::GpuRuntime>>,
+    ) -> crate::Result<Self> {
         let source = spec
             .source
             .strip_prefix("file://")
@@ -1278,13 +1384,27 @@ impl RealLlmEngine {
             options.context_tokens = Some(ctx);
         }
 
+        #[cfg(feature = "cuda")]
+        let gpu_runtime = if options.device == Device::Cpu {
+            None
+        } else {
+            gpu_runtime
+        };
+        #[cfg(feature = "cuda")]
+        let worker_gpu_runtime = gpu_runtime.clone();
+
         let (init_tx, init_rx) = std::sync::mpsc::channel::<crate::Result<()>>();
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<EngineCommand>();
         let thread_name = format!("palito-engine-{}", model_id.as_str());
         let worker = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                let mut state = match WorkerState::open(Path::new(&path), &options) {
+                let mut state = match WorkerState::open(
+                    Path::new(&path),
+                    &options,
+                    #[cfg(feature = "cuda")]
+                    worker_gpu_runtime.as_ref(),
+                ) {
                     Ok(state) => {
                         let _ = init_tx.send(Ok(()));
                         Some(state)
@@ -1303,7 +1423,12 @@ impl RealLlmEngine {
                         }
                         EngineCommand::Reload(reply) => {
                             let res = if state.is_none() {
-                                match WorkerState::open(Path::new(&path), &options) {
+                                match WorkerState::open(
+                                    Path::new(&path),
+                                    &options,
+                                    #[cfg(feature = "cuda")]
+                                    worker_gpu_runtime.as_ref(),
+                                ) {
                                     Ok(s) => {
                                         state = Some(s);
                                         Ok(())
@@ -1322,7 +1447,12 @@ impl RealLlmEngine {
                             done,
                         } => {
                             if state.is_none() {
-                                match WorkerState::open(Path::new(&path), &options) {
+                                match WorkerState::open(
+                                    Path::new(&path),
+                                    &options,
+                                    #[cfg(feature = "cuda")]
+                                    worker_gpu_runtime.as_ref(),
+                                ) {
                                     Ok(s) => state = Some(s),
                                     Err(err) => {
                                         let _ = done.send(Err(err));
@@ -1344,6 +1474,8 @@ impl RealLlmEngine {
                 model_id,
                 kind: spec.kind,
                 capabilities: spec.effective_capabilities(),
+                #[cfg(feature = "cuda")]
+                gpu_runtime,
                 cmd_tx: Mutex::new(Some(cmd_tx)),
                 worker: Mutex::new(Some(worker)),
             }),
@@ -1358,6 +1490,11 @@ impl RealLlmEngine {
                 ))
             }
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn gpu_runtime(&self) -> Option<&Arc<crate::manager::GpuRuntime>> {
+        self.gpu_runtime.as_ref()
     }
 
     fn send_command(&self, cmd: EngineCommand) -> crate::Result<()> {
@@ -1393,7 +1530,11 @@ enum VisionEncoderBackend {
 }
 
 impl VisionEncoderBackend {
-    fn open(model_path: &Path, options: &EngineOptions) -> crate::Result<Option<Self>> {
+    fn open(
+        model_path: &Path,
+        options: &EngineOptions,
+        #[cfg(feature = "cuda")] gpu_runtime: Option<&Arc<crate::manager::GpuRuntime>>,
+    ) -> crate::Result<Option<Self>> {
         let vision_path = match options.mmproj.as_deref() {
             Some(p) => Some(p),
             None if crate::gguf::Gguf::has_vision_encoder(model_path) => Some(model_path),
@@ -1407,13 +1548,19 @@ impl VisionEncoderBackend {
         #[cfg(feature = "cuda")]
         if options.device == Device::Cuda
             && let Ok(weights) = projector.extract_qwen_vl_weights()
-            && let Ok(runtime) = crate::manager::GpuRuntime::new(options.gpu_device, None)
-            && let Ok(encoder) = crate::vision::CudaVitEncoder::new(Arc::new(runtime), &weights)
         {
-            return Ok(Some(Self::Cuda {
-                encoder,
-                arch: projector.arch(),
-            }));
+            let runtime = match gpu_runtime {
+                Some(rt) => Ok(Arc::clone(rt)),
+                None => crate::manager::GpuRuntime::new(options.gpu_device, None).map(Arc::new),
+            };
+            if let Ok(runtime) = runtime
+                && let Ok(encoder) = crate::vision::CudaVitEncoder::new(runtime, &weights)
+            {
+                return Ok(Some(Self::Cuda {
+                    encoder,
+                    arch: projector.arch(),
+                }));
+            }
         }
 
         Ok(Some(Self::Cpu(projector)))
@@ -1615,8 +1762,17 @@ struct WorkerState {
 }
 
 impl WorkerState {
-    fn open(path: &Path, options: &EngineOptions) -> crate::Result<Self> {
-        let vision = VisionEncoderBackend::open(path, options)?;
+    fn open(
+        path: &Path,
+        options: &EngineOptions,
+        #[cfg(feature = "cuda")] gpu_runtime: Option<&Arc<crate::manager::GpuRuntime>>,
+    ) -> crate::Result<Self> {
+        let vision = VisionEncoderBackend::open(
+            path,
+            options,
+            #[cfg(feature = "cuda")]
+            gpu_runtime,
+        )?;
 
         #[cfg(feature = "cuda")]
         if options.device == Device::Cuda
@@ -2396,6 +2552,11 @@ impl ManagedEngine for RealLlmEngine {
 
     fn capabilities(&self) -> &ModelCapabilities {
         &self.capabilities
+    }
+
+    #[cfg(feature = "cuda")]
+    fn gpu_runtime(&self) -> Option<&Arc<crate::manager::GpuRuntime>> {
+        self.gpu_runtime.as_ref()
     }
 
     fn generate_llm_stream(

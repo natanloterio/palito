@@ -1163,6 +1163,10 @@ impl CudaSttEngine {
         &self.config
     }
 
+    pub fn runtime(&self) -> &Arc<GpuRuntime> {
+        &self.runtime
+    }
+
     /// Encodes a precomputed log-mel spectrogram `[n_mels, n_frames]` on GPU and copies back to host.
     pub fn encode_mel(
         &self,

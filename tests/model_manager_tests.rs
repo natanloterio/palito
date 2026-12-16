@@ -1719,3 +1719,90 @@ fn test_cuda_stt_and_tts_engines_gpu_and_cpu_fallback_via_model_manager() {
     assert_eq!(tts_engine.cpu_fallback_count(), 0);
     assert!(tts_engine.is_gpu_resident());
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_shared_gpu_runtime_ptr_eq_across_engines() {
+    let mut manifest = voice_manifest(
+        ResidencyPolicy::EvictableGpu,
+        ResidencyPolicy::EvictableGpu,
+        true,
+    );
+    manifest.runtime.backend = Some("cuda".into());
+    for spec in manifest.models.values_mut() {
+        spec.backend = None;
+    }
+
+    let manager = ModelManager::from_manifest(manifest.clone()).unwrap();
+    let Some(shared_rt) = manager.shared_gpu_runtime() else {
+        // Skip gracefully if no CUDA GPU is available in this test environment.
+        return;
+    };
+
+    // Repeated calls to ModelManager::shared_gpu_runtime() return the exact same Arc<GpuRuntime>
+    // and share the manager's VramArbiter and single CudaContext.
+    let shared_rt_again = manager
+        .shared_gpu_runtime()
+        .expect("shared_gpu_runtime must stay initialized");
+    assert!(Arc::ptr_eq(&shared_rt, &shared_rt_again));
+    assert!(Arc::ptr_eq(shared_rt.context(), shared_rt_again.context()));
+    assert!(Arc::ptr_eq(shared_rt.arbiter(), manager.arbiter()));
+
+    // Register STT and TTS engines backed by the manager's shared Arc<GpuRuntime>.
+    let stt_spec = manifest.models.get(&ModelId::from("stt_small")).unwrap();
+    let tts_spec = manifest.models.get(&ModelId::from("tts_kokoro")).unwrap();
+
+    let stt_engine = Arc::new(
+        SttEngine::from_weights_with_runtime(
+            ModelId::from("stt_small"),
+            stt_spec,
+            tiny_stt_weights(),
+            manager.shared_gpu_runtime(),
+        )
+        .expect("init SttEngine with shared GpuRuntime"),
+    );
+    let tts_engine = Arc::new(
+        TtsEngine::from_weights_with_runtime(
+            ModelId::from("tts_kokoro"),
+            tts_spec,
+            tiny_tts_weights(),
+            manager.shared_gpu_runtime(),
+        )
+        .expect("init TtsEngine with shared GpuRuntime"),
+    );
+
+    manager
+        .register_engine(ModelId::from("stt_small"), Arc::clone(&stt_engine) as Arc<dyn ManagedEngine>)
+        .unwrap();
+    manager
+        .register_engine(ModelId::from("tts_kokoro"), Arc::clone(&tts_engine) as Arc<dyn ManagedEngine>)
+        .unwrap();
+
+    let stt_client = manager.stt(Target::Role("stt".into())).unwrap();
+    let tts_client = manager.tts(Target::Role("tts".into())).unwrap();
+
+    let stt_rt = stt_client
+        .gpu_runtime()
+        .expect("SttClient must hold shared GpuRuntime");
+    let tts_rt = tts_client
+        .gpu_runtime()
+        .expect("TtsClient must hold shared GpuRuntime");
+
+    // Verify exact Arc<GpuRuntime> and Arc<CudaContext> pointer identity across engines.
+    assert!(Arc::ptr_eq(&shared_rt, stt_rt));
+    assert!(Arc::ptr_eq(&shared_rt, tts_rt));
+    assert!(Arc::ptr_eq(stt_rt, tts_rt));
+    assert!(Arc::ptr_eq(stt_rt.context(), tts_rt.context()));
+    assert!(Arc::ptr_eq(shared_rt.context(), stt_rt.context()));
+
+    // Verify CudaSttEngine and CudaTtsEngine execute cleanly on the shared context.
+    let pcm: Vec<f32> = (0..1600).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
+    let transcript = stt_client.transcribe(&pcm, CancelFlag::new()).unwrap();
+    assert!(transcript.encoder_frames > 0);
+
+    let tts_pcm = tts_client
+        .synthesize_pcm(TtsRequest::new("shared cuda context"), CancelFlag::new())
+        .unwrap();
+    assert!(!tts_pcm.is_empty());
+    assert!(tts_pcm.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+}

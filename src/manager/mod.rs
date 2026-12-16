@@ -25,6 +25,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
+#[cfg(feature = "cuda")]
+use std::sync::OnceLock;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -624,21 +626,134 @@ fn resolve_local_model_path(id: &ModelId, spec: &ModelSpec) -> crate::Result<std
     Ok(path)
 }
 
-fn default_engine_factory(gpu_device: usize) -> EngineFactory {
+#[cfg(feature = "cuda")]
+struct SharedGpuRuntime {
+    device: usize,
+    arbiter: Arc<VramArbiter>,
+    wire_arbiter_probe: bool,
+    runtime: OnceLock<Arc<GpuRuntime>>,
+    init_lock: Mutex<()>,
+}
+
+#[cfg(feature = "cuda")]
+impl SharedGpuRuntime {
+    fn new(device: usize, arbiter: Arc<VramArbiter>, wire_arbiter_probe: bool) -> Self {
+        Self {
+            device,
+            arbiter,
+            wire_arbiter_probe,
+            runtime: OnceLock::new(),
+            init_lock: Mutex::new(()),
+        }
+    }
+
+    fn get_or_init(&self) -> crate::Result<Arc<GpuRuntime>> {
+        if let Some(rt) = self.runtime.get() {
+            return Ok(Arc::clone(rt));
+        }
+        let _guard = self
+            .init_lock
+            .lock()
+            .expect("SharedGpuRuntime init_lock poisoned");
+        if let Some(rt) = self.runtime.get() {
+            return Ok(Arc::clone(rt));
+        }
+        let context = cudarc::driver::CudaContext::new(self.device).map_err(|e| {
+            crate::Error::Backend(format!("CUDA: failed to create shared context: {e}"))
+        })?;
+        context.bind_to_thread().map_err(|e| {
+            crate::Error::Backend(format!("CUDA: failed to bind shared context: {e}"))
+        })?;
+        if self.wire_arbiter_probe {
+            let probe_ctx = Arc::clone(&context);
+            self.arbiter.set_driver_free_probe(Arc::new(move || {
+                probe_ctx.bind_to_thread().ok()?;
+                cudarc::driver::result::mem_get_info()
+                    .ok()
+                    .map(|(free, _)| free as u64)
+            }));
+        }
+        let rt = Arc::new(GpuRuntime::with_arbiter(
+            self.device,
+            context,
+            Arc::clone(&self.arbiter),
+        ));
+        let _ = self.runtime.set(Arc::clone(&rt));
+        Ok(rt)
+    }
+}
+
+fn default_engine_factory(
+    gpu_device: usize,
+    #[cfg(feature = "cuda")] shared_gpu: Arc<SharedGpuRuntime>,
+) -> EngineFactory {
     Arc::new(move |id, spec| match spec.kind {
         ModelKind::Llm | ModelKind::Vlm => {
+            #[cfg(feature = "cuda")]
+            let engine = {
+                let wants_gpu = spec.residency != ResidencyPolicy::CpuOnly
+                    && !spec
+                        .backend
+                        .as_deref()
+                        .is_some_and(|b| b.eq_ignore_ascii_case("cpu"));
+                let runtime = if wants_gpu {
+                    shared_gpu.get_or_init().ok()
+                } else {
+                    None
+                };
+                RealLlmEngine::open_with_runtime(id.clone(), spec, gpu_device, runtime)?
+            };
+            #[cfg(not(feature = "cuda"))]
             let engine = RealLlmEngine::open(id.clone(), spec, gpu_device)?;
             Ok(Arc::new(engine))
         }
         ModelKind::Stt => {
             let path = resolve_local_model_path(id, spec)?;
             let weights = crate::audio::load_stt_weights_from_gguf(&path)?;
+            #[cfg(feature = "cuda")]
+            let engine = {
+                let wants_gpu = spec.residency != ResidencyPolicy::CpuOnly
+                    && !spec
+                        .backend
+                        .as_deref()
+                        .is_some_and(|b| b.eq_ignore_ascii_case("cpu"));
+                let runtime = if wants_gpu {
+                    match shared_gpu.get_or_init() {
+                        Ok(rt) => Some(rt),
+                        Err(_) if spec.cpu_fallback => None,
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    None
+                };
+                SttEngine::from_weights_with_runtime(id.clone(), spec, weights, runtime)?
+            };
+            #[cfg(not(feature = "cuda"))]
             let engine = SttEngine::from_weights(id.clone(), spec, weights, gpu_device)?;
             Ok(Arc::new(engine))
         }
         ModelKind::Tts => {
             let path = resolve_local_model_path(id, spec)?;
             let weights = crate::audio::load_tts_weights_from_gguf(&path)?;
+            #[cfg(feature = "cuda")]
+            let engine = {
+                let wants_gpu = spec.residency != ResidencyPolicy::CpuOnly
+                    && !spec
+                        .backend
+                        .as_deref()
+                        .is_some_and(|b| b.eq_ignore_ascii_case("cpu"));
+                let runtime = if wants_gpu {
+                    match shared_gpu.get_or_init() {
+                        Ok(rt) => Some(rt),
+                        Err(_) if spec.cpu_fallback => None,
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    None
+                };
+                TtsEngine::from_weights_with_runtime(id.clone(), spec, weights, runtime)?
+            };
+            #[cfg(not(feature = "cuda"))]
             let engine = TtsEngine::from_weights(id.clone(), spec, weights, gpu_device)?;
             Ok(Arc::new(engine))
         }
@@ -680,6 +795,8 @@ pub struct ModelManager {
     table: RwLock<RoleTable>,
     reload_lock: Mutex<()>,
     arbiter: Arc<VramArbiter>,
+    #[cfg(feature = "cuda")]
+    gpu_runtime: Arc<SharedGpuRuntime>,
     factory: EngineFactory,
     cancel_tree: Arc<CancelTree>,
     scheduler: Arc<PriorityScheduler>,
@@ -700,7 +817,20 @@ impl ModelManager {
         )
         .saturating_mul(MIB);
         let arbiter = Arc::new(VramArbiter::new(total_vram, wayland_reserve));
-        Self::from_manifest_with_factory(resolved, arbiter, default_engine_factory(device))
+        #[cfg(feature = "cuda")]
+        let shared_gpu = Arc::new(SharedGpuRuntime::new(device, Arc::clone(&arbiter), true));
+        let factory = default_engine_factory(
+            device,
+            #[cfg(feature = "cuda")]
+            Arc::clone(&shared_gpu),
+        );
+        Self::from_manifest_inner(
+            resolved,
+            arbiter,
+            factory,
+            #[cfg(feature = "cuda")]
+            shared_gpu,
+        )
     }
 
     /// Constructs a [`ModelManager`] with an explicit [`VramArbiter`] and [`EngineFactory`].
@@ -708,6 +838,27 @@ impl ModelManager {
         resolved: ResolvedManifest,
         arbiter: Arc<VramArbiter>,
         factory: EngineFactory,
+    ) -> ManagerResult<Arc<Self>> {
+        #[cfg(feature = "cuda")]
+        let shared_gpu = Arc::new(SharedGpuRuntime::new(
+            resolved.runtime.device.unwrap_or(0),
+            Arc::clone(&arbiter),
+            false,
+        ));
+        Self::from_manifest_inner(
+            resolved,
+            arbiter,
+            factory,
+            #[cfg(feature = "cuda")]
+            shared_gpu,
+        )
+    }
+
+    fn from_manifest_inner(
+        resolved: ResolvedManifest,
+        arbiter: Arc<VramArbiter>,
+        factory: EngineFactory,
+        #[cfg(feature = "cuda")] gpu_runtime: Arc<SharedGpuRuntime>,
     ) -> ManagerResult<Arc<Self>> {
         let mut roles = BTreeMap::new();
         for (role_id, model_id) in &resolved.roles {
@@ -743,6 +894,8 @@ impl ModelManager {
             }),
             reload_lock: Mutex::new(()),
             arbiter,
+            #[cfg(feature = "cuda")]
+            gpu_runtime,
             factory,
             cancel_tree: Arc::new(CancelTree::new()),
             scheduler,
@@ -762,6 +915,13 @@ impl ModelManager {
 
     pub fn arbiter(&self) -> &Arc<VramArbiter> {
         &self.arbiter
+    }
+
+    /// Returns the shared per-device [`GpuRuntime`] owned by this [`ModelManager`],
+    /// lazily initializing the CUDA context at most once.
+    #[cfg(feature = "cuda")]
+    pub fn shared_gpu_runtime(&self) -> Option<Arc<GpuRuntime>> {
+        self.gpu_runtime.get_or_init().ok()
     }
 
     /// Atomically warm-reloads role bindings and active models from a new [`ResolvedManifest`].

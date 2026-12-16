@@ -532,3 +532,50 @@ fn cuda_survives_missing_vault_and_sidecar_write_errors() {
     let _ = fs::remove_dir_all(&paths.stats);
     let _ = fs::remove_dir_all(&paths.overlay);
 }
+
+#[test]
+fn cuda_pending_telemetry_flushes_on_drop_below_heal_window() {
+    let model = std::env::temp_dir().join(format!(
+        "palito-cuda-drop-flush-{}.gguf",
+        std::process::id()
+    ));
+    write_dense_512_fixture(&model, 0.0);
+    let _ = reset_model(&model, false);
+
+    let policy = TunePolicy {
+        bottom_percentile: 50,
+        min_tokens: 4,
+        heal_window_tokens: 64,
+        ..TunePolicy::default()
+    };
+    let opts = CudaOptions {
+        auto_tune: Some(AutoTuneConfig {
+            policy: policy.clone(),
+            auto_tune_on_idle: false,
+        }),
+        ..base_cuda_opts()
+    };
+
+    {
+        let mut b = CudaBackend::open(&model, &cfg(), opts).unwrap();
+        // Evaluate 4 tokens (< heal_window_tokens=64) without calling on_request_complete().
+        b.evaluate(&[1, 1], 0).unwrap();
+        b.evaluate(&[1], 2).unwrap();
+        b.evaluate(&[1], 3).unwrap();
+        assert_eq!(
+            b.autotune_stats().unwrap().total_tokens,
+            4,
+            "live autotune_stats must include unflushed pending_tokens"
+        );
+    } // Drop must sync device telemetry into TelemetryStore and flush .autotune.stats
+
+    let report = tune_model(&model, &policy).unwrap();
+    assert_eq!(
+        report.tokens_observed, 4,
+        "dropped CUDA session below heal_window_tokens must persist all 4 tokens"
+    );
+    assert!(report.cold_dense_blocks > 0);
+
+    let _ = reset_model(&model, false);
+    let _ = fs::remove_file(&model);
+}

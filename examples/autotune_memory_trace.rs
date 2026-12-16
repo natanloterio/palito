@@ -83,12 +83,17 @@ impl TraceBackendKind {
 }
 
 trait TraceBackend: Backend {
+    fn backend_kind(&self) -> TraceBackendKind;
     fn autotune_stats(&self) -> Option<AutoTuneLiveStats>;
     fn tune_now_split(&mut self, dense_pct: u8, moe_pct: u8) -> Result<usize>;
     fn reset_to_vault_in_place(&mut self) -> Result<usize>;
 }
 
 impl TraceBackend for CpuBackend {
+    fn backend_kind(&self) -> TraceBackendKind {
+        TraceBackendKind::Cpu
+    }
+
     fn autotune_stats(&self) -> Option<AutoTuneLiveStats> {
         CpuBackend::autotune_stats(self)
     }
@@ -104,6 +109,10 @@ impl TraceBackend for CpuBackend {
 
 #[cfg(feature = "cuda")]
 impl TraceBackend for palito::cuda::CudaBackend {
+    fn backend_kind(&self) -> TraceBackendKind {
+        TraceBackendKind::Cuda
+    }
+
     fn autotune_stats(&self) -> Option<AutoTuneLiveStats> {
         palito::cuda::CudaBackend::autotune_stats(self)
     }
@@ -207,6 +216,8 @@ pub struct TraceSample {
     pub weights_mib: f64,
     pub vm_rss_bytes: Option<u64>,
     pub vm_rss_mib: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_vram_mib: Option<f64>,
     pub cold_dense_blocks: usize,
     pub total_dense_blocks: usize,
     pub cold_moe_experts: usize,
@@ -319,6 +330,25 @@ pub fn read_vm_rss_bytes() -> Option<u64> {
     #[cfg(not(target_os = "linux"))]
     {
         None
+    }
+}
+
+/// Reads physical CUDA device used VRAM in bytes when running on `--backend cuda`.
+fn read_cuda_vram_bytes(backend_kind: TraceBackendKind) -> Option<u64> {
+    match backend_kind {
+        TraceBackendKind::Cpu => None,
+        TraceBackendKind::Cuda => {
+            #[cfg(feature = "cuda")]
+            {
+                cudarc::driver::result::mem_get_info()
+                    .ok()
+                    .map(|(free, total)| total.saturating_sub(free) as u64)
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                None
+            }
+        }
     }
 }
 
@@ -581,6 +611,7 @@ fn record_sample_ext(
         .map(|m| m.weights_allocated_bytes)
         .unwrap_or(0);
     let vm_rss_bytes = read_vm_rss_bytes();
+    let cuda_vram_mib = read_cuda_vram_bytes(backend.backend_kind()).map(|b| b as f64 / MIB);
     let stats = backend.autotune_stats().unwrap_or_default();
     let step = samples.len();
     samples.push(TraceSample {
@@ -593,6 +624,7 @@ fn record_sample_ext(
         weights_mib: weights_bytes as f64 / MIB,
         vm_rss_bytes,
         vm_rss_mib: vm_rss_bytes.map(|b| b as f64 / MIB),
+        cuda_vram_mib,
         cold_dense_blocks: stats.cold_dense_blocks,
         total_dense_blocks: stats.total_dense_blocks,
         cold_moe_experts: stats.cold_moe_experts,
@@ -1818,12 +1850,30 @@ fn render_ascii_summary(report: &TraceReport) -> String {
     }
 
     // Aligned step table
-    let _ = writeln!(
-        out,
-        "{:>4} | {:<19} | {:<23} | {:>11} | {:>11} | {:>9} | {:>9} | {}",
-        "Step", "Phase", "Label", "Weights MiB", "VmRSS MiB", "Cold 1-Bit", "tok/s", "Note"
-    );
-    let _ = writeln!(out, "{}", "-".repeat(114));
+    let has_vram = report.samples.iter().any(|s| s.cuda_vram_mib.is_some());
+    if has_vram {
+        let _ = writeln!(
+            out,
+            "{:>4} | {:<19} | {:<23} | {:>11} | {:>11} | {:>10} | {:>9} | {:>9} | {}",
+            "Step",
+            "Phase",
+            "Label",
+            "Weights MiB",
+            "VmRSS MiB",
+            "VRAM MiB",
+            "Cold 1-Bit",
+            "tok/s",
+            "Note"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(127));
+    } else {
+        let _ = writeln!(
+            out,
+            "{:>4} | {:<19} | {:<23} | {:>11} | {:>11} | {:>9} | {:>9} | {}",
+            "Step", "Phase", "Label", "Weights MiB", "VmRSS MiB", "Cold 1-Bit", "tok/s", "Note"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(114));
+    }
     for s in &report.samples {
         let rss = s
             .vm_rss_mib
@@ -1834,11 +1884,23 @@ fn render_ascii_summary(report: &TraceReport) -> String {
             .map(|v| format!("{v:9.1}"))
             .unwrap_or_else(|| format!("{:>9}", "-"));
         let note = s.note.as_deref().unwrap_or("");
-        let _ = writeln!(
-            out,
-            "{:>4} | {:<19} | {:<23} | {:>11.2} | {} | {:>8.1}% | {} | {}",
-            s.step, s.phase_name, s.label, s.weights_mib, rss, s.cold_pct, tok_s, note
-        );
+        if has_vram {
+            let vram = s
+                .cuda_vram_mib
+                .map(|v| format!("{v:10.1}"))
+                .unwrap_or_else(|| format!("{:>10}", "n/a"));
+            let _ = writeln!(
+                out,
+                "{:>4} | {:<19} | {:<23} | {:>11.2} | {} | {} | {:>8.1}% | {} | {}",
+                s.step, s.phase_name, s.label, s.weights_mib, rss, vram, s.cold_pct, tok_s, note
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{:>4} | {:<19} | {:<23} | {:>11.2} | {} | {:>8.1}% | {} | {}",
+                s.step, s.phase_name, s.label, s.weights_mib, rss, s.cold_pct, tok_s, note
+            );
+        }
     }
 
     out
@@ -1891,6 +1953,7 @@ mod tests {
             weights_mib: weights,
             vm_rss_bytes: rss.map(|v| (v * MIB) as u64),
             vm_rss_mib: rss,
+            cuda_vram_mib: None,
             cold_dense_blocks: (cold_pct as usize) / 10,
             total_dense_blocks: 10,
             cold_moe_experts: 0,
@@ -2103,6 +2166,10 @@ mod tests {
         assert!(
             (w_reset - w_init).abs() < 1e-3,
             "CUDA reset ({w_reset:.2}) should equal init ({w_init:.2})"
+        );
+        assert!(
+            report.samples[0].cuda_vram_mib.is_some_and(|v| v > 0.0),
+            "CUDA trace should record real device VRAM in cuda_vram_mib"
         );
         let _ = fs::remove_dir_all(&out_dir);
     }

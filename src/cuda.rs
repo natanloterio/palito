@@ -7725,6 +7725,7 @@ impl Backend for CudaBackend {
         Ok(())
     }
     fn on_request_complete(&mut self) -> Result<()> {
+        self.flush_pending_autotune_telemetry()?;
         let should_idle_tune = match self.autotune.as_ref() {
             Some(at) => {
                 at.sink.submit_snapshot(&at.telemetry);
@@ -8340,6 +8341,8 @@ fn upload_weights_with_autotune(
         vault,
         kernels,
         dev_telemetry,
+        stream: Arc::clone(stream),
+        pending_tokens: 0,
         layers: at_layers,
         scratch_hot,
         scratch_cold,
@@ -8398,10 +8401,30 @@ impl CudaBackend {
     }
 
     fn finish_autotune_tokens(&mut self, count: usize) -> Result<()> {
+        let should_sync = match self.autotune.as_mut() {
+            Some(at) => {
+                at.pending_tokens = at.pending_tokens.saturating_add(count);
+                let heal_window = at.config.policy.heal_window_tokens as usize;
+                heal_window > 0 && at.pending_tokens >= heal_window
+            }
+            None => return Ok(()),
+        };
+        if should_sync {
+            self.flush_pending_autotune_telemetry()?;
+        }
+        Ok(())
+    }
+
+    fn flush_pending_autotune_telemetry(&mut self) -> Result<()> {
         let should_heal = match self.autotune.as_mut() {
-            Some(at) => at
-                .dev_telemetry
-                .sync_into_store(&self.stream, &mut at.telemetry, count)?,
+            Some(at) => {
+                if at.pending_tokens == 0 {
+                    return Ok(());
+                }
+                let pending = std::mem::take(&mut at.pending_tokens);
+                at.dev_telemetry
+                    .sync_into_store(&self.stream, &mut at.telemetry, pending)?
+            }
             None => return Ok(()),
         };
         if should_heal {
@@ -8745,7 +8768,7 @@ impl CudaBackend {
         }
 
         Some(AutoTuneLiveStats {
-            total_tokens: at.telemetry.total_tokens(),
+            total_tokens: at.telemetry.total_tokens() + at.pending_tokens as u64,
             cold_dense_blocks,
             total_dense_blocks,
             cold_moe_experts,
@@ -8771,6 +8794,7 @@ impl CudaBackend {
                 "dense_percentile ({dense_percentile}) and moe_percentile ({moe_percentile}) must be in 0..=90 with at least one >= 1"
             )));
         }
+        self.flush_pending_autotune_telemetry()?;
         self.tune_now_split_inner(dense_percentile, moe_percentile, true)
     }
 
@@ -8996,6 +9020,7 @@ impl CudaBackend {
     }
 
     pub fn reset_to_vault_in_place(&mut self) -> Result<usize> {
+        self.flush_pending_autotune_telemetry()?;
         let Some(at) = self.autotune.as_mut() else {
             return Err(invalid("auto-tune is not enabled on this CudaBackend"));
         };
@@ -10039,6 +10064,9 @@ impl CudaBackend {
             self.decode.as_mut().unwrap().sampled = Some(sampled);
         }
         self.state.finish(count);
+        if self.autotune.is_some() {
+            self.finish_autotune_tokens(count)?;
+        }
         Ok(())
     }
 }

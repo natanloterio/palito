@@ -59,9 +59,9 @@ pub(crate) struct ResetArgs {
 pub(crate) fn tune(mut args: TuneArgs) -> Result<()> {
     crate::hub::commands::resolve_model(&mut args.model, false)?;
     cli_ui::check_model(&args.model)?;
-    if palito::plt1::is_plt1_file(&args.model) {
+    if palito::plt1::is_plt1_file(&args.model) || palito::plt1::is_plt2_file(&args.model) {
         return Err(Error::Invalid(
-            "--auto-tune currently supports GGUF models on --backend cpu".into(),
+            "--auto-tune currently supports GGUF models on --backend cpu or --backend cuda".into(),
         ));
     }
     let policy = TunePolicy {

@@ -1199,6 +1199,8 @@ pub(super) struct CudaAutoTuneState {
     pub vault: VaultReader,
     pub kernels: CudaAutoTuneKernels,
     pub dev_telemetry: CudaTelemetryBuffers,
+    pub(crate) stream: Arc<CudaStream>,
+    pub(crate) pending_tokens: usize,
     pub layers: Vec<CudaLayerAutoTune>,
     pub scratch_hot: CudaSlice<f32>,
     pub scratch_cold: CudaSlice<f32>,
@@ -1214,6 +1216,12 @@ impl CudaAutoTuneState {
 
 impl Drop for CudaAutoTuneState {
     fn drop(&mut self) {
+        if self.pending_tokens > 0 {
+            let pending = std::mem::take(&mut self.pending_tokens);
+            let _ = self
+                .dev_telemetry
+                .sync_into_store(&self.stream, &mut self.telemetry, pending);
+        }
         let _ = self.sink.flush_sync(&self.telemetry);
     }
 }

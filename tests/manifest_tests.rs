@@ -1,6 +1,8 @@
 use palito::manager::manifest::{
-    HardwareProbe, Manifest, ModelId, ModelKind, ResidencyPolicy, RoleId,
+    HardwareProbe, Manifest, MetadataResolver, ModelId, ModelKind, ModelMemoryEstimate, ModelSpec,
+    PreflightStatus, ResidencyPolicy, RoleId, estimate_vram,
 };
+use std::collections::HashMap;
 
 #[test]
 fn test_parse_manifest_v1_and_alias_roles() {
@@ -157,4 +159,220 @@ planner = "vlm"
         Manifest::from_toml_str(pinned_gpu_with_cpu).is_err(),
         "pinned_gpu residency with cpu backend must be rejected"
     );
+}
+
+struct MockMetadataResolver {
+    estimates: HashMap<ModelId, ModelMemoryEstimate>,
+}
+
+impl MockMetadataResolver {
+    fn new(entries: impl IntoIterator<Item = (&'static str, ModelMemoryEstimate)>) -> Self {
+        Self {
+            estimates: entries
+                .into_iter()
+                .map(|(id, est)| (ModelId::new(id), est))
+                .collect(),
+        }
+    }
+}
+
+impl MetadataResolver for MockMetadataResolver {
+    fn estimate_model(
+        &self,
+        id: &ModelId,
+        _spec: &ModelSpec,
+    ) -> palito::Result<ModelMemoryEstimate> {
+        self.estimates
+            .get(id)
+            .cloned()
+            .ok_or_else(|| palito::Error::Invalid(format!("missing mock estimate for '{id}'")))
+    }
+}
+
+#[test]
+fn test_preflight_fails_on_8gb_oom_with_remediation_hint() {
+    let toml_str = r#"
+manifest_version = 1
+
+[runtime]
+backend = "cuda"
+desktop_vram_reserve_mb = 1200
+
+[models.planner_14b]
+kind = "llm"
+source = "registry:qwen3-14b"
+residency = "pinned_gpu"
+
+[roles]
+planner = "planner_14b"
+"#;
+
+    let manifest = Manifest::from_toml_str(toml_str).expect("manifest should parse");
+    let hw = HardwareProbe {
+        vram_mb: 8192,
+        backend: "cuda".into(),
+    };
+    let resolved = manifest
+        .resolve_profile(&hw, None)
+        .expect("manifest should resolve");
+    let resolver = MockMetadataResolver::new([(
+        "planner_14b",
+        ModelMemoryEstimate {
+            weights_mb: 9000,
+            kv_mb: 1024,
+            vision_mb: 0,
+            overhead_mb: 0,
+        },
+    )]);
+
+    let report = estimate_vram(&resolved, &hw, &resolver);
+    assert_eq!(report.status, PreflightStatus::Fail);
+    assert_eq!(report.desktop_reserve_mb, 1200);
+    assert_eq!(report.usable_vram_mb, 8192 - 1200);
+    assert!(report.required_vram_mb > report.usable_vram_mb);
+    assert!(report.headroom_mb < 0);
+    assert!(
+        !report.hints.is_empty(),
+        "OOM preflight report must include actionable remediation hints"
+    );
+}
+
+#[test]
+fn test_preflight_passes_compact_8gb_profile() {
+    let manifest = Manifest::embedded_default();
+    let hw = HardwareProbe {
+        vram_mb: 8192,
+        backend: "cuda".into(),
+    };
+    let resolved = manifest
+        .resolve_profile(&hw, Some("compact_8gb"))
+        .expect("compact_8gb should resolve on 8GB GPU");
+
+    let resolver = MockMetadataResolver::new([
+        (
+            "vlm_4b",
+            ModelMemoryEstimate {
+                weights_mb: 3200,
+                kv_mb: 900,
+                vision_mb: 0,
+                overhead_mb: 0,
+            },
+        ),
+        (
+            "stt",
+            ModelMemoryEstimate {
+                weights_mb: 500,
+                kv_mb: 0,
+                vision_mb: 0,
+                overhead_mb: 0,
+            },
+        ),
+        (
+            "tts",
+            ModelMemoryEstimate {
+                weights_mb: 350,
+                kv_mb: 0,
+                vision_mb: 0,
+                overhead_mb: 0,
+            },
+        ),
+    ]);
+
+    let report = estimate_vram(&resolved, &hw, &resolver);
+    assert_eq!(report.status, PreflightStatus::Pass);
+    // Dynamic Wayland reserve: clamp(12% of 8192 = 983, 768, 2048) == 983
+    assert_eq!(report.desktop_reserve_mb, 983);
+    assert_eq!(report.pinned_vram_mb, 4100);
+    assert_eq!(report.max_evictable_vram_mb, 0);
+    assert_eq!(report.cpu_ram_mb, 850);
+    assert!(report.headroom_mb > 0);
+}
+
+#[test]
+fn test_preflight_dynamic_reserve_clamp_and_evictable_max() {
+    let toml_str = r#"
+manifest_version = 1
+
+[runtime]
+backend = "cuda"
+scratch_arena_mb = 512
+
+[models.base]
+kind = "vlm"
+source = "registry:qwen3-vl-4b"
+residency = "pinned_gpu"
+
+[models.evict_small]
+kind = "stt"
+source = "registry:whisper-small"
+residency = "evictable_gpu"
+
+[models.evict_large]
+kind = "tts"
+source = "registry:kokoro-82m"
+residency = "evictable_gpu"
+
+[roles]
+planner = "base"
+stt = "evict_small"
+tts = "evict_large"
+"#;
+
+    let manifest = Manifest::from_toml_str(toml_str).expect("manifest should parse");
+    let resolver = MockMetadataResolver::new([
+        (
+            "base",
+            ModelMemoryEstimate {
+                weights_mb: 2000,
+                kv_mb: 500,
+                vision_mb: 200,
+                overhead_mb: 0,
+            },
+        ),
+        (
+            "evict_small",
+            ModelMemoryEstimate {
+                weights_mb: 400,
+                kv_mb: 0,
+                vision_mb: 0,
+                overhead_mb: 0,
+            },
+        ),
+        (
+            "evict_large",
+            ModelMemoryEstimate {
+                weights_mb: 900,
+                kv_mb: 0,
+                vision_mb: 0,
+                overhead_mb: 0,
+            },
+        ),
+    ]);
+
+    // 4096 MiB GPU -> 12% is 491 MiB, clamped up to 768 MiB
+    let hw_4g = HardwareProbe {
+        vram_mb: 4096,
+        backend: "cuda".into(),
+    };
+    let resolved_4g = manifest.resolve_profile(&hw_4g, None).unwrap();
+    let report_4g = estimate_vram(&resolved_4g, &hw_4g, &resolver);
+    assert_eq!(report_4g.desktop_reserve_mb, 768);
+    assert_eq!(report_4g.pinned_vram_mb, 2700);
+    // Evictable models take max(400, 900) = 900, NOT sum (1300)
+    assert_eq!(report_4g.max_evictable_vram_mb, 900);
+    assert_eq!(report_4g.scratch_arena_mb, 512);
+    assert_eq!(report_4g.required_vram_mb, 2700 + 900 + 512);
+    // Usable = 4096 - 768 = 3328 < 4112 -> Fail
+    assert_eq!(report_4g.status, PreflightStatus::Fail);
+
+    // 24576 MiB GPU -> 12% is 2949 MiB, clamped down to 2048 MiB
+    let hw_24g = HardwareProbe {
+        vram_mb: 24576,
+        backend: "cuda".into(),
+    };
+    let resolved_24g = manifest.resolve_profile(&hw_24g, None).unwrap();
+    let report_24g = estimate_vram(&resolved_24g, &hw_24g, &resolver);
+    assert_eq!(report_24g.desktop_reserve_mb, 2048);
+    assert_eq!(report_24g.status, PreflightStatus::Pass);
+    assert!(report_24g.format_table().contains("base"));
 }

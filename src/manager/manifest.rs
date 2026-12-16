@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -7,6 +8,17 @@ use crate::{Error, Result};
 
 /// Supported declarative manifest schema version.
 pub const SUPPORTED_MANIFEST_VERSION: u32 = 1;
+
+/// Minimum dynamic desktop/Wayland VRAM reserve in MiB.
+pub const DEFAULT_DESKTOP_RESERVE_MIN_MB: u64 = 768;
+/// Maximum dynamic desktop/Wayland VRAM reserve in MiB.
+pub const DEFAULT_DESKTOP_RESERVE_MAX_MB: u64 = 2048;
+/// Percentage of total VRAM reserved for the desktop compositor when not overridden.
+pub const DEFAULT_DESKTOP_RESERVE_PCT: u64 = 12;
+/// Default GPU scratch arena size in MiB when GPU-resident models are active.
+pub const DEFAULT_SCRATCH_ARENA_MB: u64 = 512;
+/// Minimum comfortable VRAM headroom in MiB before emitting a pre-flight warning.
+const LOW_HEADROOM_WARN_MB: u64 = 512;
 
 const GPU_BACKENDS: &[&str] = &["cuda", "vulkan", "metal"];
 
@@ -735,4 +747,517 @@ fn validate_model_consistency(
     }
 
     Ok(())
+}
+
+/// Per-model memory footprint estimate (in MiB) without loading weights into GPU memory.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelMemoryEstimate {
+    pub weights_mb: u64,
+    pub kv_mb: u64,
+    pub vision_mb: u64,
+    pub overhead_mb: u64,
+}
+
+impl ModelMemoryEstimate {
+    pub fn total_mb(&self) -> u64 {
+        self.weights_mb
+            .saturating_add(self.kv_mb)
+            .saturating_add(self.vision_mb)
+            .saturating_add(self.overhead_mb)
+    }
+}
+
+/// Resolves per-model memory estimates from local file headers, registry metadata,
+/// or test mocks without allocating GPU memory.
+pub trait MetadataResolver {
+    fn estimate_model(&self, id: &ModelId, spec: &ModelSpec) -> Result<ModelMemoryEstimate>;
+}
+
+/// Default metadata resolver that inspects local `.gguf`/`.palito` file sizes when
+/// present on disk and falls back to model-name/modality heuristics for registry sources.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultMetadataResolver;
+
+impl MetadataResolver for DefaultMetadataResolver {
+    fn estimate_model(&self, _id: &ModelId, spec: &ModelSpec) -> Result<ModelMemoryEstimate> {
+        let local_path = Path::new(&spec.source);
+        let weights_mb = if local_path.is_file() {
+            let len = std::fs::metadata(local_path)?.len();
+            len.div_ceil(1024 * 1024)
+        } else {
+            heuristic_weights_mb(spec)
+        };
+
+        let kv_mb = spec
+            .kv
+            .as_ref()
+            .and_then(|kv| kv.min_mb)
+            .unwrap_or_else(|| heuristic_kv_mb(spec, weights_mb));
+
+        let vision_mb = spec
+            .vision
+            .as_ref()
+            .and_then(|v| v.vram_mb)
+            .unwrap_or_else(|| {
+                if spec.effective_capabilities().vision {
+                    512
+                } else {
+                    0
+                }
+            });
+
+        Ok(ModelMemoryEstimate {
+            weights_mb,
+            kv_mb,
+            vision_mb,
+            overhead_mb: 0,
+        })
+    }
+}
+
+fn heuristic_weights_mb(spec: &ModelSpec) -> u64 {
+    let lower = spec.source.to_ascii_lowercase();
+    match spec.kind {
+        ModelKind::Stt => {
+            if lower.contains("large") {
+                1600
+            } else if lower.contains("medium") {
+                800
+            } else if lower.contains("tiny") || lower.contains("base") {
+                200
+            } else {
+                500
+            }
+        }
+        ModelKind::Tts => {
+            if lower.contains("kokoro") {
+                350
+            } else {
+                500
+            }
+        }
+        ModelKind::Embed => 300,
+        ModelKind::Llm | ModelKind::Vlm => {
+            if lower.contains("70b") || lower.contains("72b") {
+                42_000
+            } else if lower.contains("32b") || lower.contains("30b") {
+                19_500
+            } else if lower.contains("14b") {
+                9000
+            } else if lower.contains("8b") || lower.contains("7b") || lower.contains("9b") {
+                5200
+            } else if lower.contains("4b") || lower.contains("3b") {
+                3200
+            } else if lower.contains("1.5b") || lower.contains("1b") || lower.contains("2b") {
+                1400
+            } else {
+                4096
+            }
+        }
+    }
+}
+
+fn heuristic_kv_mb(spec: &ModelSpec, weights_mb: u64) -> u64 {
+    match spec.kind {
+        ModelKind::Stt | ModelKind::Tts | ModelKind::Embed => 0,
+        ModelKind::Llm | ModelKind::Vlm => {
+            let ctx = spec
+                .kv
+                .as_ref()
+                .and_then(|kv| kv.context_tokens)
+                .unwrap_or(4096) as u64;
+            let base_4k_mb: u64 = if weights_mb >= 16_000 {
+                2048
+            } else if weights_mb >= 8000 {
+                1024
+            } else if weights_mb >= 4500 {
+                768
+            } else {
+                900
+            };
+            let scaled = base_4k_mb.saturating_mul(ctx).div_ceil(4096);
+            match spec.kv.as_ref().and_then(|kv| kv.quant.as_deref()) {
+                Some(q) if q.eq_ignore_ascii_case("q4_0") || q.eq_ignore_ascii_case("q4") => {
+                    scaled.div_ceil(4)
+                }
+                Some(q) if q.eq_ignore_ascii_case("q8_0") || q.eq_ignore_ascii_case("q8") => {
+                    scaled.div_ceil(2)
+                }
+                _ => scaled,
+            }
+        }
+    }
+}
+
+/// Overall outcome of a pre-flight VRAM dry-run check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+
+impl fmt::Display for PreflightStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PreflightStatus::Pass => f.write_str("PASS"),
+            PreflightStatus::Warn => f.write_str("WARN"),
+            PreflightStatus::Fail => f.write_str("FAIL"),
+        }
+    }
+}
+
+/// Per-model row in the pre-flight VRAM ledger.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelVramLedgerEntry {
+    pub model_id: ModelId,
+    pub roles: Vec<RoleId>,
+    pub kind: ModelKind,
+    pub residency: ResidencyPolicy,
+    pub weights_mb: u64,
+    pub kv_mb: u64,
+    pub vision_mb: u64,
+    pub overhead_mb: u64,
+    pub total_mb: u64,
+    pub on_gpu: bool,
+}
+
+/// Full pre-flight VRAM budget report returned by [`estimate_vram`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightReport {
+    pub status: PreflightStatus,
+    pub profile: Option<String>,
+    pub backend: String,
+    pub total_vram_mb: u64,
+    pub desktop_reserve_mb: u64,
+    pub usable_vram_mb: u64,
+    pub pinned_vram_mb: u64,
+    pub max_evictable_vram_mb: u64,
+    pub scratch_arena_mb: u64,
+    pub required_vram_mb: u64,
+    pub headroom_mb: i64,
+    pub cpu_ram_mb: u64,
+    pub entries: Vec<ModelVramLedgerEntry>,
+    pub warnings: Vec<String>,
+    pub hints: Vec<String>,
+}
+
+/// Computes the Wayland/desktop compositor VRAM reserve:
+/// `clamp(12% of total_vram_mb, 768 MiB, 2048 MiB)`, unless explicitly overridden.
+pub fn compute_desktop_vram_reserve_mb(total_vram_mb: u64, override_mb: Option<u64>) -> u64 {
+    if let Some(mb) = override_mb {
+        return mb;
+    }
+    if total_vram_mb == 0 {
+        return 0;
+    }
+    let pct = total_vram_mb.saturating_mul(DEFAULT_DESKTOP_RESERVE_PCT) / 100;
+    pct.clamp(DEFAULT_DESKTOP_RESERVE_MIN_MB, DEFAULT_DESKTOP_RESERVE_MAX_MB)
+}
+
+/// Estimates peak VRAM usage for a resolved manifest on the probed hardware without
+/// allocating GPU memory.
+///
+/// Peak GPU VRAM is computed as:
+/// `sum(PinnedGpu) + max(EvictableGpu) + ScratchArena`
+/// compared against `total_vram_mb - desktop_reserve_mb`.
+pub fn estimate_vram(
+    resolved: &ResolvedManifest,
+    hw: &HardwareProbe,
+    resolver: &dyn MetadataResolver,
+) -> PreflightReport {
+    let mut roles_by_model: BTreeMap<&ModelId, Vec<RoleId>> = BTreeMap::new();
+    for (role, model_id) in &resolved.roles {
+        roles_by_model
+            .entry(model_id)
+            .or_default()
+            .push(role.clone());
+    }
+
+    let mut entries = Vec::with_capacity(resolved.models.len());
+    let mut pinned_vram_mb = 0u64;
+    let mut max_evictable_vram_mb = 0u64;
+    let mut cpu_ram_mb = 0u64;
+    let mut has_gpu_models = false;
+    let mut warnings = Vec::new();
+    let mut hints = Vec::new();
+    let mut had_fatal_error = false;
+
+    for (model_id, spec) in resolved.active_models() {
+        let on_gpu = spec.residency != ResidencyPolicy::CpuOnly;
+        let est = match resolver.estimate_model(model_id, spec) {
+            Ok(est) => est,
+            Err(err) => {
+                warnings.push(format!("failed to estimate model '{model_id}': {err}"));
+                if on_gpu {
+                    had_fatal_error = true;
+                    hints.push(format!(
+                        "Verify model '{model_id}' source '{}' exists or is readable before launching.",
+                        spec.source
+                    ));
+                }
+                ModelMemoryEstimate::default()
+            }
+        };
+
+        let total_mb = est.total_mb();
+        if on_gpu {
+            has_gpu_models = true;
+            match spec.residency {
+                ResidencyPolicy::PinnedGpu => {
+                    pinned_vram_mb = pinned_vram_mb.saturating_add(total_mb);
+                }
+                ResidencyPolicy::EvictableGpu => {
+                    max_evictable_vram_mb = max_evictable_vram_mb.max(total_mb);
+                }
+                ResidencyPolicy::CpuOnly => {}
+            }
+        } else {
+            cpu_ram_mb = cpu_ram_mb.saturating_add(total_mb);
+        }
+
+        let roles = roles_by_model.remove(model_id).unwrap_or_default();
+        entries.push(ModelVramLedgerEntry {
+            model_id: model_id.clone(),
+            roles,
+            kind: spec.kind,
+            residency: spec.residency,
+            weights_mb: est.weights_mb,
+            kv_mb: est.kv_mb,
+            vision_mb: est.vision_mb,
+            overhead_mb: est.overhead_mb,
+            total_mb,
+            on_gpu,
+        });
+    }
+
+    let desktop_reserve_mb =
+        compute_desktop_vram_reserve_mb(hw.vram_mb, resolved.runtime.desktop_vram_reserve_mb);
+    let usable_vram_mb = hw.vram_mb.saturating_sub(desktop_reserve_mb);
+    let scratch_arena_mb = if has_gpu_models {
+        resolved
+            .runtime
+            .scratch_arena_mb
+            .unwrap_or(DEFAULT_SCRATCH_ARENA_MB)
+    } else {
+        0
+    };
+    let required_vram_mb = pinned_vram_mb
+        .saturating_add(max_evictable_vram_mb)
+        .saturating_add(scratch_arena_mb);
+    let headroom_mb = usable_vram_mb as i64 - required_vram_mb as i64;
+
+    let reserve_exhausted = has_gpu_models && desktop_reserve_mb >= hw.vram_mb;
+    let oom = required_vram_mb > usable_vram_mb;
+
+    let status = if had_fatal_error || oom || reserve_exhausted {
+        if oom {
+            let deficit = required_vram_mb - usable_vram_mb;
+            hints.push(format!(
+                "VRAM budget exceeded by {deficit} MiB (required {required_vram_mb} MiB, usable {usable_vram_mb} MiB after {desktop_reserve_mb} MiB desktop reserve)."
+            ));
+            if let Some(largest_pinned) = entries
+                .iter()
+                .filter(|e| e.residency == ResidencyPolicy::PinnedGpu)
+                .max_by_key(|e| e.total_mb)
+            {
+                hints.push(format!(
+                    "Model '{}' consumes {} MiB as pinned_gpu: switch to a smaller model/quantization (e.g. --profile compact_8gb), change residency to evictable_gpu/cpu_only, or reduce kv.context_tokens.",
+                    largest_pinned.model_id, largest_pinned.total_mb
+                ));
+            }
+            if resolved.runtime.desktop_vram_reserve_mb.is_some() {
+                hints.push(format!(
+                    "runtime.desktop_vram_reserve_mb is explicitly set to {desktop_reserve_mb} MiB; lowering it frees additional VRAM."
+                ));
+            }
+        } else if reserve_exhausted {
+            hints.push(format!(
+                "Desktop VRAM reserve ({desktop_reserve_mb} MiB) leaves 0 MiB usable on a {} MiB GPU; lower runtime.desktop_vram_reserve_mb or use cpu_only models.",
+                hw.vram_mb
+            ));
+        }
+        PreflightStatus::Fail
+    } else if !warnings.is_empty()
+        || (has_gpu_models
+            && (headroom_mb < LOW_HEADROOM_WARN_MB as i64
+                || required_vram_mb.saturating_mul(10) > usable_vram_mb.saturating_mul(9)))
+    {
+        if has_gpu_models && headroom_mb < LOW_HEADROOM_WARN_MB as i64 {
+            warnings.push(format!(
+                "Tight VRAM headroom: only {headroom_mb} MiB remaining (recommended >= {LOW_HEADROOM_WARN_MB} MiB)."
+            ));
+            hints.push(
+                "Consider quantized KV cache (q8_0/q4_0) or switching secondary models to evictable_gpu/cpu_only."
+                    .into(),
+            );
+        }
+        PreflightStatus::Warn
+    } else {
+        PreflightStatus::Pass
+    };
+
+    PreflightReport {
+        status,
+        profile: resolved.profile.clone(),
+        backend: hw.backend.clone(),
+        total_vram_mb: hw.vram_mb,
+        desktop_reserve_mb,
+        usable_vram_mb,
+        pinned_vram_mb,
+        max_evictable_vram_mb,
+        scratch_arena_mb,
+        required_vram_mb,
+        headroom_mb,
+        cpu_ram_mb,
+        entries,
+        warnings,
+        hints,
+    }
+}
+
+impl PreflightReport {
+    /// Formats a human-readable per-model VRAM ledger table for `palito check --dry-run`.
+    pub fn format_table(&self) -> String {
+        use std::fmt::Write;
+
+        let mut out = String::new();
+        let profile = self.profile.as_deref().unwrap_or("<none>");
+        let _ = writeln!(
+            out,
+            "Pre-Flight VRAM Check [{}]  profile={}  backend={}",
+            self.status, profile, self.backend
+        );
+        let _ = writeln!(
+            out,
+            "GPU VRAM: {} MiB total | {} MiB desktop reserve | {} MiB usable",
+            self.total_vram_mb, self.desktop_reserve_mb, self.usable_vram_mb
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "{:<18} {:<18} {:<14} {:>8} {:>7} {:>7} {:>8}  {:<4}",
+            "MODEL", "ROLES", "RESIDENCY", "WEIGHTS", "KV", "VISION", "TOTAL", "DEV"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(88));
+
+        for entry in &self.entries {
+            let roles = entry
+                .roles
+                .iter()
+                .map(RoleId::as_str)
+                .collect::<Vec<_>>()
+                .join(",");
+            let residency = match entry.residency {
+                ResidencyPolicy::PinnedGpu => "pinned_gpu",
+                ResidencyPolicy::EvictableGpu => "evictable_gpu",
+                ResidencyPolicy::CpuOnly => "cpu_only",
+            };
+            let dev = if entry.on_gpu { "GPU" } else { "CPU" };
+            let _ = writeln!(
+                out,
+                "{:<18} {:<18} {:<14} {:>6}Mi {:>5}Mi {:>5}Mi {:>6}Mi  {:<4}",
+                entry.model_id.as_str(),
+                roles,
+                residency,
+                entry.weights_mb,
+                entry.kv_mb,
+                entry.vision_mb,
+                entry.total_mb,
+                dev
+            );
+        }
+
+        let _ = writeln!(out, "{}", "-".repeat(88));
+        let _ = writeln!(
+            out,
+            "VRAM Breakdown: pinned={} MiB + max_evictable={} MiB + scratch={} MiB = {} MiB required",
+            self.pinned_vram_mb,
+            self.max_evictable_vram_mb,
+            self.scratch_arena_mb,
+            self.required_vram_mb
+        );
+        let _ = writeln!(
+            out,
+            "Headroom: {:+} MiB   |   CPU-only models RAM: {} MiB   |   Status: {}",
+            self.headroom_mb, self.cpu_ram_mb, self.status
+        );
+
+        if !self.warnings.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "Warnings:");
+            for warning in &self.warnings {
+                let _ = writeln!(out, "  - {warning}");
+            }
+        }
+        if !self.hints.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "Hints:");
+            for hint in &self.hints {
+                let _ = writeln!(out, "  - {hint}");
+            }
+        }
+
+        out
+    }
+}
+
+impl fmt::Display for PreflightReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.format_table())
+    }
+}
+
+impl HardwareProbe {
+    /// Detects the active accelerator backend and total VRAM in MiB without loading models.
+    pub fn detect(preferred_backend: Option<&str>, device: usize) -> Self {
+        let pref = preferred_backend.unwrap_or("auto");
+        if pref.eq_ignore_ascii_case("cpu") {
+            return Self {
+                vram_mb: 0,
+                backend: "cpu".into(),
+            };
+        }
+
+        #[cfg(feature = "cuda")]
+        if (pref.eq_ignore_ascii_case("auto") || pref.eq_ignore_ascii_case("cuda"))
+            && let Ok(_ctx) = cudarc::driver::CudaContext::new(device)
+            && let Ok((_free, total)) = cudarc::driver::result::mem_get_info()
+        {
+            return Self {
+                vram_mb: (total as u64) / (1024 * 1024),
+                backend: "cuda".into(),
+            };
+        }
+
+        if (pref.eq_ignore_ascii_case("auto") || pref.eq_ignore_ascii_case("cuda"))
+            && let Some(vram_mb) = probe_nvidia_smi_vram_mb(device)
+        {
+            return Self {
+                vram_mb,
+                backend: "cuda".into(),
+            };
+        }
+
+        Self {
+            vram_mb: 0,
+            backend: "cpu".into(),
+        }
+    }
+}
+
+fn probe_nvidia_smi_vram_mb(device: usize) -> Option<u64> {
+    let output = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=memory.total",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    stdout.lines().nth(device)?.trim().parse::<u64>().ok()
 }

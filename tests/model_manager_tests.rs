@@ -15,7 +15,7 @@ use palito::manager::{
     AudioStreamSender, EngineFactory, EvictableModel, ImageInput, LlmChunk, LlmFinish, LlmRequest,
     LlmStreamSender, ManagedEngine, ManagerError, ModelCapabilities, ModelId, ModelKind,
     ModelManager, ModelSpec, Priority, ResidencyPolicy, ResolvedManifest, RoleBinding, RoleId,
-    RuntimeConfig, SttEngine, Target, TtsEngine, VramArbiter,
+    RuntimeConfig, SttEngine, Target, TtsEngine, VramArbiter, resolve_model_source,
 };
 use palito::sampling::Sampling;
 use palito::slots::CancelFlag;
@@ -1805,4 +1805,63 @@ fn test_shared_gpu_runtime_ptr_eq_across_engines() {
         .unwrap();
     assert!(!tts_pcm.is_empty());
     assert!(tts_pcm.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+}
+
+#[test]
+fn test_resolve_model_source_file_and_raw_paths_without_network() {
+    let manifest_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let raw_str = manifest_path.to_str().expect("UTF-8 path");
+    let model_id = ModelId::from("local_test");
+
+    // Bare local path resolves without network access.
+    let resolved_raw = resolve_model_source(&model_id, raw_str).expect("raw local path");
+    assert_eq!(resolved_raw, manifest_path);
+
+    // `file://` URI resolves without network access.
+    let file_uri = format!("file://{raw_str}");
+    let resolved_file_uri = resolve_model_source(&model_id, &file_uri).expect("file:// URI");
+    assert_eq!(resolved_file_uri, manifest_path);
+
+    // `file:` URI resolves without network access.
+    let file_colon = format!("file:{raw_str}");
+    let resolved_file_colon = resolve_model_source(&model_id, &file_colon).expect("file: URI");
+    assert_eq!(resolved_file_colon, manifest_path);
+
+    // Missing local file returns a clear ManagerError.
+    let missing_err = resolve_model_source(&model_id, "/nonexistent/palito/model.gguf")
+        .expect_err("missing local file must return an error");
+    assert!(
+        matches!(missing_err, ManagerError::Core(palito::Error::Invalid(_))),
+        "unexpected error: {missing_err:?}"
+    );
+}
+
+#[test]
+fn test_resolve_model_source_unknown_registry_returns_clear_error() {
+    let model_id = ModelId::from("unknown_registry_model");
+    let err = resolve_model_source(&model_id, "registry:nonexistent-model-xyz")
+        .expect_err("unknown registry source must return a clear ManagerError");
+
+    assert!(
+        matches!(
+            err,
+            ManagerError::EngineLoad {
+                model_id: ref id,
+                source: palito::Error::Invalid(_),
+            } if id == &model_id
+        ),
+        "unexpected error variant: {err:?}"
+    );
+
+    let msg = err.to_string();
+    #[cfg(feature = "hub")]
+    assert!(
+        msg.contains("nonexistent-model-xyz"),
+        "expected error to mention model name, got: {msg}"
+    );
+    #[cfg(not(feature = "hub"))]
+    assert!(
+        msg.contains("hub"),
+        "expected error to explain hub feature requirement, got: {msg}"
+    );
 }

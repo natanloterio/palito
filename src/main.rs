@@ -12,7 +12,7 @@ mod chat_repl;
 mod cli_ui;
 mod convert;
 mod help_text;
-mod hub;
+use palito::hub;
 #[cfg(feature = "cuda")]
 mod jit_cache;
 mod runtime_args;

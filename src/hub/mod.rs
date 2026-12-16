@@ -5,7 +5,7 @@
 //! a local store of downloaded files with one JSON manifest each, and an HTTP
 //! downloader with resume and sha256 verification (feature `hub`).
 
-pub(crate) mod commands;
+pub mod commands;
 #[cfg(feature = "hub")]
 mod download;
 #[cfg(feature = "hub")]
@@ -16,8 +16,72 @@ mod safetensors;
 pub(crate) mod select;
 pub(crate) mod store;
 
-use palito::Error;
+use crate::Error;
 use std::fmt;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+/// Process exit code recorded by hub failures (1 unless `fail` set a specific `exit::*` code).
+static EXIT_CODE: AtomicI32 = AtomicI32::new(1);
+
+/// Exit code recorded for the most recent hub failure.
+pub fn exit_code() -> i32 {
+    EXIT_CODE.load(Ordering::Relaxed)
+}
+
+/// Records an exit code (see [`exit`]) and returns `Error::Invalid(text)`.
+pub(crate) fn fail(code: i32, text: String) -> Error {
+    EXIT_CODE.store(code, Ordering::Relaxed);
+    Error::Invalid(text)
+}
+
+/// User-facing text of an [`Error`], without library-internal prefixes.
+pub(crate) fn error_message(error: &Error) -> String {
+    match error {
+        Error::Invalid(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Prints a warning message to stderr.
+#[cfg(feature = "hub")]
+pub(crate) fn warn(text: &str) {
+    eprintln!("warning: {text}");
+}
+
+/// `4.9 GB`-style size for messages.
+pub(crate) fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = "B";
+    for next in UNITS {
+        if value < 1000.0 {
+            break;
+        }
+        value /= 1000.0;
+        unit = next;
+    }
+    if unit == "B" {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {unit}")
+    }
+}
+
+/// Edit distance, for "did you mean" suggestions.
+pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut previous = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let substitute = previous + usize::from(ca != *cb);
+            previous = row[j + 1];
+            row[j + 1] = substitute.min(row[j] + 1).min(previous + 1);
+        }
+    }
+    row[b.len()]
+}
 
 /// Exit codes for model commands (see `cli_ui::fail`).
 pub(crate) mod exit {
@@ -79,7 +143,7 @@ fn invalid(text: &str) -> Error {
 }
 
 impl ModelRef {
-    pub(crate) fn parse(text: &str) -> palito::Result<Self> {
+    pub(crate) fn parse(text: &str) -> crate::Result<Self> {
         if let Some(rest) = text.strip_prefix("ollama:") {
             let (model, tag) = match rest.split_once(':') {
                 Some((m, t)) => (m, t),

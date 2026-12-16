@@ -5,6 +5,7 @@ pub mod chat;
 pub mod engine;
 pub mod grammar;
 pub mod ffi;
+pub mod hub;
 pub mod manager;
 pub mod sampling;
 pub mod slots;

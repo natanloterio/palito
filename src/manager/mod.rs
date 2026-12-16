@@ -13,6 +13,7 @@ pub use client::{
     AudioStreamSender, DEFAULT_AUDIO_STREAM_CHANNEL_CAPACITY, DEFAULT_STREAM_CHANNEL_CAPACITY,
     ImageInput, LlmChunk, LlmClient, LlmFinish, LlmRequest, LlmStream, LlmStreamEvent,
     LlmStreamSender, ManagedEngine, RealLlmEngine, SttClient, SttEngine, TtsClient, TtsEngine,
+    resolve_model_source,
 };
 pub use manifest::{
     ArtifactAuthMode, HardwareProbe, Manifest, ModelCapabilities, ModelId, ModelKind, ModelSpec,
@@ -600,30 +601,11 @@ fn spawn_scheduler_worker(
 }
 
 fn resolve_local_model_path(id: &ModelId, spec: &ModelSpec) -> crate::Result<std::path::PathBuf> {
-    let raw = match SourceUri::parse(&spec.source)? {
-        SourceUri::File { path, .. } => path,
-        _ => {
-            return Err(crate::Error::Invalid(format!(
-                "model '{}' source '{}' is not a local file",
-                id, spec.source
-            )));
-        }
-    };
-    let normalized = raw.strip_prefix("file:").unwrap_or(raw.as_str());
-    if normalized.is_empty() {
-        return Err(crate::Error::Invalid(format!(
-            "model '{}' source '{}' has an empty local file path",
-            id, spec.source
-        )));
-    }
-    let path = std::path::PathBuf::from(normalized);
-    if !path.is_file() {
-        return Err(crate::Error::Invalid(format!(
-            "model '{}' source '{}' is not a local file",
-            id, spec.source
-        )));
-    }
-    Ok(path)
+    resolve_model_source(id, &spec.source).map_err(|err| match err {
+        ManagerError::Core(core_err) => core_err,
+        ManagerError::EngineLoad { source, .. } => source,
+        other => crate::Error::Invalid(other.to_string()),
+    })
 }
 
 #[cfg(feature = "cuda")]

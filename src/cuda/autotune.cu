@@ -61,7 +61,7 @@ extern "C" __global__ void bit1_gather_blocks_f32(
     size_t b = rem >> 8;
     size_t k = rem & 255u;
     size_t src_col = ((size_t)blocks[b] << 8) + k;
-    x_out[idx] = x_in[t * (size_t)full_cols + src_col];
+    x_out[idx] = (src_col < (size_t)full_cols) ? x_in[t * (size_t)full_cols + src_col] : 0.0f;
 }
 
 extern "C" __global__ void bit1_matmul_add_f32(

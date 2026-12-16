@@ -184,6 +184,11 @@ pub fn gather_col_blocks(
     if count == 0 || n_blocks == 0 {
         return Ok(());
     }
+    if full_cols < BIT1_BLOCK_COLS || !full_cols.is_multiple_of(BIT1_BLOCK_COLS) {
+        return Err(Error::Invalid(format!(
+            "gather_col_blocks requires full_cols >= {BIT1_BLOCK_COLS} and multiple of {BIT1_BLOCK_COLS}, got {full_cols}"
+        )));
+    }
     let out_cols = n_blocks
         .checked_mul(BIT1_BLOCK_COLS)
         .ok_or_else(|| Error::Invalid("gather_col_blocks output cols overflow".into()))?;
@@ -585,6 +590,49 @@ mod tests {
             }
         }
         assert_eq!(x_out, expected_out);
+
+        // Verify defensive bounds checks: full_cols == 0 is rejected and out-of-range block indices yield 0.0f.
+        let err = gather_col_blocks(
+            &kernels,
+            &stream,
+            &x_in_dev,
+            count,
+            0,
+            &blocks_dev,
+            blocks.len(),
+            &mut x_out_dev,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "expected Invalid, got {err}");
+
+        let oob_blocks_dev = stream.clone_htod(&[0u16, 99u16]).unwrap();
+        let mut oob_out_dev = stream.clone_htod(&vec![7.0f32; count * 512]).unwrap();
+        gather_col_blocks(
+            &kernels,
+            &stream,
+            &x_in_dev,
+            count,
+            full_cols,
+            &oob_blocks_dev,
+            2,
+            &mut oob_out_dev,
+        )
+        .unwrap();
+        let oob_out = stream.clone_dtoh(&oob_out_dev).unwrap();
+        for t in 0..count {
+            let base = t * 512;
+            let src_start = t * full_cols;
+            assert_eq!(
+                &oob_out[base..base + BIT1_BLOCK_COLS],
+                &x_in[src_start..src_start + BIT1_BLOCK_COLS]
+            );
+            assert!(
+                oob_out[base + BIT1_BLOCK_COLS..base + 512]
+                    .iter()
+                    .all(|&v| v == 0.0),
+                "out-of-range block index must zero-fill output"
+            );
+        }
 
         // 2. Test CudaTelemetryBuffers against CPU TelemetryStore
         let specs = [

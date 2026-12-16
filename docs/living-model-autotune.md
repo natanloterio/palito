@@ -98,17 +98,54 @@ Raw JSON traces are saved in [`benchmarks/autotune/`](../benchmarks/autotune/).
 
 ---
 
+### 3.3 5-Minute Continuous Optimization Frontier & Homeostatic Equilibrium (`--soak-secs 300`)
+
+To measure how far a $7\text{B}$ MoE model can be compressed before affecting output token selection—and where live Auto-Healing naturally stabilizes—`OLMoE-1B-7B-0924-Instruct` (`Q4_K_M`, $64$ experts/layer) was driven continuously for **$301\text{ s}$ ($140$ samples)** across a $12$-prompt Rust systems corpus while stepping target compression from **$15\% \to 90\%$** (`benchmarks/autotune/olmoe_1b_7b_5min_soak.json`):
+
+<p align="center">
+  <img src="charts/olmoe_1b_7b_5min_soak.svg" alt="OLMoE-1B-7B 5-Minute Continuous Auto-Tune Optimization Frontier & Equilibrium" width="820">
+</p>
+
+1. **Lossless Top-1 Frontier ($55\%\text{–}65\%$ Cold):** Up to **$65\%$** target compression (**$2,270.8\text{ MiB}$** weights vs. $4,016.6\text{ MiB}$ baseline — **$-1.75\text{ GiB}$ / $-43.5\%$**, OS `VmRSS` **$2,917.7\text{ MiB}$**), the model preserves the exact greedy `top1` token on the canary Rust prompt ($\cos \ge 0.8444$).
+2. **Physical Compression Peak ($85\%$ Target):** Live weight memory reaches **$2,001.2\text{ MiB}$** (**$-50.2\%$**, half the original `Q4_K_M` footprint), where aggressive compression begins touching active Rust experts/attention blocks ($\cos = 0.3065$, `top1` shifts).
+3. **Homeostatic Auto-Heal Equilibrium ($t = 217\text{–}270\text{ s}$):** With forced tuning stopped, live Auto-Healing surgically restores the exact experts demanded by the $12$ Rust tasks and **locks onto a flat plateau at $3,490.29\text{ MiB}$ ($36.2\%$ cold in $1\text{-bit}$, zero oscillation across $t = 253\text{–}270\text{ s}$)**. Switching to PT/FR/ES/EN prose at $t = 270\text{ s}$ heals $+4.9\%$ multilingual paths and stabilizes at a second flat plateau of **$3,699.93\text{ MiB}$ ($31.3\%$ cold)**.
+4. **Zero-Leak Vault Reset ($t = 301\text{ s}$):** After $140$ continuous demote/heal steps, `Vault Reset` restores **$4,016.62\text{ MiB}$** weights and **$4,060.59\text{ MiB}$** `VmRSS` (matching $t = 0\text{ s}$ `4,060.98 MiB`, `max_abs_diff = 8.58e-6`).
+
+| Time (`s`) | Target | Weights (MiB) | Weight Savings | OS `VmRSS` (MiB) | Cold 1-Bit | Canary $\cos(\text{logits})$ | Canary `top1` |
+|---:|---:|---:|---:|---:|---:|---:|:---:|
+| 0–30 | 0% | 4,016.62 | 0.0% | 4,076.73 | 0.0% | 1.0000 | exact |
+| 35 | 15% | 3,594.90 | -10.5% | 3,637.64 | 13.5% | 0.9953 | **ok** |
+| 55 | 25% | 3,266.19 | -18.7% | 3,526.51 | 24.9% | 0.9871 | **ok** |
+| 76 | 35% | 3,003.10 | -25.2% | 3,340.84 | 31.0% | 0.9865 | **ok** |
+| 98 | 45% | 2,736.04 | -31.9% | 3,161.88 | 41.0% | 0.9604 | **ok** |
+| 121 | 55% | 2,468.48 | **-38.5%** | 3,007.57 | 51.0% | 0.9240 | **ok** |
+| **144** | **65%** | **2,270.80** | **-43.5% (`-1.75 GiB`)** | **2,917.74** | **59.3%** | **0.8444** | **ok** |
+| 166 | 75% | 2,107.04 | -47.5% | **2,895.46** | 67.0% | 0.6088 | shift |
+| **190** | **85%** | **2,001.19** | **-50.2% (`-2.02 GiB`)** | 2,914.43 | 69.4% | 0.3065 | shift |
+| 253–270 | *Equilibrium* | **3,490.29** | -13.1% (sustained) | 5,003.90 | **36.2%** | 0.6594 | shift |
+| 279–294 | *Multilingual Shift* | **3,699.93** | -7.9% (sustained) | 5,274.43 | **31.3%** | — | — |
+| 301 | *Vault Reset* | **4,016.62** | 0.0% (`diff=8.58e-6`) | **4,060.59** | **0.0%** | **1.0000** | **ok** |
+
+---
+
 ## 4. Reproducing the Trace & SVG Charts
 
 Run against any local GGUF model (or `--synthetic` to generate a self-contained 2-layer $1024 \times 2048$ fixture in $< 2\text{ s}$ without external model downloads):
 
 ```sh
-# Real GGUF model
+# Standard 5-phase lifecycle trace
 cargo run --release --example autotune-memory-trace -- \
   --model models/compat-olmoe/olmoe-1b-7b-0924-instruct-q4_k_m.gguf \
   --tokens 8 --threads 16 \
   --output-dir docs/charts \
   --output-prefix olmoe_1b_7b_q4km_timeline
+
+# 5-minute (300 s) continuous optimization frontier & equilibrium soak
+cargo run --release --example autotune-memory-trace -- \
+  --model models/compat-olmoe/olmoe-1b-7b-0924-instruct-q4_k_m.gguf \
+  --soak-secs 300 --tokens 16 --threads 16 \
+  --output-dir docs/charts \
+  --output-prefix olmoe_1b_7b_5min_soak
 
 # Fast hermetic synthetic model
 cargo run --release --example autotune-memory-trace -- --synthetic --output-dir results

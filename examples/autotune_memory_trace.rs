@@ -22,7 +22,7 @@ use palito::{
     cpu::{CpuBackend, CpuOptions},
     model_context_tokens,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -38,6 +38,21 @@ const DOMAIN_A_PROMPTS: &[&str] = &[
     "impl Iterator for TokenStream { type Item = u32;",
     "pub struct ArenaAllocator { chunks: Vec<NonNull<u8>> }",
     "unsafe fn simd_dot_product(x: *const f32, y: *const f32, n: usize)",
+];
+
+const SOAK_DOMAIN_A_PROMPTS: &[&str] = &[
+    "fn matmul_avx2(a: &[f32], b: &[f32], cols: usize) -> Vec<f32> {",
+    "impl Iterator for TokenStream { type Item = Result<u32, Error>; fn next(&mut self)",
+    "pub struct ArenaAllocator { chunks: Vec<std::ptr::NonNull<u8>>, offset: usize }",
+    "unsafe fn simd_dot_product(x: *const f32, y: *const f32, n: usize) -> f32 {",
+    "pub async fn handle_http_request(stream: tokio::net::TcpStream) -> io::Result<()> {",
+    "pub fn parse_gguf_header(reader: &mut impl Read) -> Result<(u32, u64, u64)> {",
+    "impl<T: Send + Sync> LockFreeRing<T> { pub fn push(&self, item: T) -> Result<(), T>",
+    "pub fn quantize_row_q4_k(src: &[f32], dst: &mut [u8]) { assert_eq!(src.len(), 256);",
+    "use rayon::prelude::*; pub fn parallel_rmsnorm(x: &mut [f32], weight: &[f32], eps: f32)",
+    "#[derive(Debug, Clone, PartialEq)] pub enum SchedulerEvent { Admit(u64), Evict(u64) }",
+    "pub fn binary_search_cdf(probs: &[f32], u: f32) -> usize { probs.partition_point(|&p| p < u)",
+    "impl Drop for MappedFile { fn drop(&mut self) { unsafe { libc::munmap(self.ptr, self.len); } } }",
 ];
 
 const DOMAIN_B_PROMPTS: &[&str] = &[
@@ -85,11 +100,22 @@ struct Args {
     /// Keep sidecar files beside the model instead of isolating them in a temporary directory.
     #[arg(long, default_value_t = false)]
     keep_sidecars: bool,
+
+    /// Optional continuous soak duration in seconds (e.g. 300 for a 5-minute optimization search
+    /// stepping through 15%..90% cold percentiles with live Auto-Heal equilibrium & cosine canary).
+    #[arg(long)]
+    soak_secs: Option<u64>,
+
+    /// Optional existing JSON trace file to re-render into `<output-dir>/<output-prefix>.svg`.
+    #[arg(long)]
+    render_json: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TraceSample {
     pub step: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_secs: Option<f64>,
     pub phase: u8,
     pub phase_name: String,
     pub label: String,
@@ -104,10 +130,12 @@ pub struct TraceSample {
     pub cold_pct: f64,
     pub total_tokens: u64,
     pub decode_tok_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logit_cosine: Option<f64>,
     pub note: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TraceReport {
     pub model: String,
     pub architecture: String,
@@ -400,13 +428,66 @@ fn cold_percentage(stats: AutoTuneLiveStats) -> f64 {
     100.0 * (cold as f64) / (total as f64)
 }
 
-fn record_sample(
+fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f64> {
+    if a.len() != b.len() || a.is_empty() {
+        return None;
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xf = x as f64;
+        let yf = y as f64;
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    let denom = (na * nb).sqrt();
+    if denom > 0.0 && denom.is_finite() {
+        Some((dot / denom).clamp(-1.0, 1.0))
+    } else {
+        None
+    }
+}
+
+fn eval_canary_cosine(
+    backend: &mut CpuBackend,
+    config: &Config,
+    canary_prompt: &[i32],
+    baseline_logits: &[f32],
+) -> Result<(Option<f64>, bool)> {
+    backend.reset()?;
+    let chunk = config.prefill_chunk.max(1) as usize;
+    let mut pos: u32 = 0;
+    for part in canary_prompt.chunks(chunk) {
+        backend.evaluate(part, pos)?;
+        pos += part.len() as u32;
+    }
+    let logits = backend.logits()?;
+    let cos = cosine_similarity(baseline_logits, logits);
+    let top1_base = baseline_logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i);
+    let top1_cur = logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| i);
+    Ok((cos, top1_base.is_some() && top1_base == top1_cur))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_sample_ext(
     samples: &mut Vec<TraceSample>,
     backend: &CpuBackend,
+    elapsed_secs: Option<f64>,
     phase: u8,
     phase_name: &str,
     label: &str,
     decode_tok_s: Option<f64>,
+    logit_cosine: Option<f64>,
     note: Option<String>,
 ) {
     let weights_bytes = backend
@@ -418,6 +499,7 @@ fn record_sample(
     let step = samples.len();
     samples.push(TraceSample {
         step,
+        elapsed_secs,
         phase,
         phase_name: phase_name.to_string(),
         label: label.to_string(),
@@ -432,8 +514,31 @@ fn record_sample(
         cold_pct: cold_percentage(stats),
         total_tokens: stats.total_tokens,
         decode_tok_s,
+        logit_cosine,
         note,
     });
+}
+
+fn record_sample(
+    samples: &mut Vec<TraceSample>,
+    backend: &CpuBackend,
+    phase: u8,
+    phase_name: &str,
+    label: &str,
+    decode_tok_s: Option<f64>,
+    note: Option<String>,
+) {
+    record_sample_ext(
+        samples,
+        backend,
+        None,
+        phase,
+        phase_name,
+        label,
+        decode_tok_s,
+        None,
+        note,
+    );
 }
 
 fn run_turn(
@@ -491,6 +596,378 @@ fn tokenize_prompts(backend: &CpuBackend, prompts: &[&str]) -> Result<Vec<Vec<i3
         out.push(tokens);
     }
     Ok(out)
+}
+
+fn verify_logit_diff(baseline: &[f32], verified: &[f32]) -> Result<f32> {
+    if baseline.len() != verified.len() {
+        return Err(Error::Backend(format!(
+            "logit length mismatch after reset: {} vs {}",
+            baseline.len(),
+            verified.len()
+        )));
+    }
+    let max_abs_diff = baseline
+        .iter()
+        .zip(verified.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    if max_abs_diff >= 1e-5 {
+        return Err(Error::Backend(format!(
+            "post-reset logits diverged from Vault baseline: max_abs_diff={max_abs_diff:.3e} >= 1e-5"
+        )));
+    }
+    Ok(max_abs_diff)
+}
+
+fn run_standard_phases(
+    backend: &mut CpuBackend,
+    config: &Config,
+    domain_a_prompts: &[Vec<i32>],
+    domain_b_prompts: &[Vec<i32>],
+    decode_tokens: usize,
+) -> Result<(Vec<TraceSample>, f32)> {
+    let mut samples = Vec::with_capacity(17);
+    record_sample(&mut samples, backend, 0, "Init", "Initial Load", None, None);
+
+    let mut turn1_logits: Option<Vec<f32>> = None;
+    for (i, prompt) in domain_a_prompts.iter().enumerate() {
+        let (tok_s, logits) = run_turn(backend, config, prompt, decode_tokens, i == 0)?;
+        if i == 0 {
+            turn1_logits = logits;
+        }
+        record_sample(
+            &mut samples,
+            backend,
+            1,
+            "Domain A Warmup",
+            &format!("Warmup {}", i + 1),
+            tok_s,
+            None,
+        );
+    }
+
+    let demoted_25 = backend.tune_now(25)?;
+    record_sample(
+        &mut samples,
+        backend,
+        2,
+        "Progressive Tune",
+        "Tune 25% Cold -> 1-bit",
+        None,
+        Some(format!("demoted={demoted_25}")),
+    );
+
+    let (tok_s, _) = run_turn(backend, config, &domain_a_prompts[0], decode_tokens, false)?;
+    record_sample(
+        &mut samples,
+        backend,
+        2,
+        "Progressive Tune",
+        "Post-25% Turn",
+        tok_s,
+        None,
+    );
+
+    let demoted_50 = backend.tune_now(50)?;
+    record_sample(
+        &mut samples,
+        backend,
+        2,
+        "Progressive Tune",
+        "Tune 50% Cold -> 1-bit",
+        None,
+        Some(format!("demoted={demoted_50}")),
+    );
+
+    for i in 0..3 {
+        let prompt = &domain_a_prompts[(i + 1) % domain_a_prompts.len()];
+        let (tok_s, _) = run_turn(backend, config, prompt, decode_tokens, false)?;
+        record_sample(
+            &mut samples,
+            backend,
+            3,
+            "1-Bit Steady State",
+            &format!("Steady {}", i + 1),
+            tok_s,
+            None,
+        );
+    }
+
+    for (i, prompt) in domain_b_prompts.iter().enumerate() {
+        let (tok_s, _) = run_turn(backend, config, prompt, decode_tokens, false)?;
+        record_sample(
+            &mut samples,
+            backend,
+            4,
+            "Domain Shift & Heal",
+            &format!("Shift {}", i + 1),
+            tok_s,
+            None,
+        );
+    }
+
+    let restored = backend.reset_to_vault_in_place()?;
+    record_sample(
+        &mut samples,
+        backend,
+        5,
+        "Vault Reset",
+        "Vault Reset (100%)",
+        None,
+        Some(format!("restored={restored}")),
+    );
+
+    let (tok_s, verify_logits) =
+        run_turn(backend, config, &domain_a_prompts[0], decode_tokens, true)?;
+    let baseline = turn1_logits
+        .as_ref()
+        .ok_or_else(|| Error::Backend("missing Phase 1 Turn 1 reference logits".into()))?;
+    let verified = verify_logits
+        .as_ref()
+        .ok_or_else(|| Error::Backend("missing Phase 5 verification logits".into()))?;
+    let max_abs_diff = verify_logit_diff(baseline, verified)?;
+    record_sample(
+        &mut samples,
+        backend,
+        5,
+        "Vault Reset",
+        "Post-Reset Verify",
+        tok_s,
+        Some(format!("max_abs_diff={max_abs_diff:.2e}")),
+    );
+
+    Ok((samples, max_abs_diff))
+}
+
+fn run_soak_phases(
+    backend: &mut CpuBackend,
+    config: &Config,
+    domain_a_prompts: &[Vec<i32>],
+    domain_b_prompts: &[Vec<i32>],
+    decode_tokens: usize,
+    total_secs: f64,
+) -> Result<(Vec<TraceSample>, f32)> {
+    const TIERS: &[u8] = &[15, 25, 35, 45, 55, 65, 75, 85, 90];
+    let start = Instant::now();
+    let sample_interval = (total_secs / 60.0).max(1.5);
+    let mut samples = Vec::with_capacity(96);
+
+    record_sample_ext(
+        &mut samples,
+        backend,
+        Some(0.0),
+        0,
+        "Init",
+        "t=0s Initial",
+        None,
+        Some(1.0),
+        None,
+    );
+
+    // Phase 1 (0%..10% of total_secs): Domain A Warmup
+    let warmup_end = total_secs * 0.10;
+    let search_end = total_secs * 0.72;
+    let steady_end = total_secs * 0.90;
+    let shift_end = total_secs * 0.98;
+
+    let (_, first_logits) = run_turn(backend, config, &domain_a_prompts[0], decode_tokens, true)?;
+    let baseline_logits = first_logits
+        .ok_or_else(|| Error::Backend("missing canary baseline logits".into()))?;
+    let mut turn_idx = 1usize;
+    let mut last_sample_t = 0.0f64;
+
+    while start.elapsed().as_secs_f64() < warmup_end {
+        let p = &domain_a_prompts[turn_idx % domain_a_prompts.len()];
+        let (tok_s, _) = run_turn(backend, config, p, decode_tokens, false)?;
+        turn_idx += 1;
+        let t = start.elapsed().as_secs_f64();
+        if t - last_sample_t >= sample_interval || t >= warmup_end {
+            record_sample_ext(
+                &mut samples,
+                backend,
+                Some(t),
+                1,
+                "Domain A Warmup",
+                &format!("t={t:.0}s Warmup"),
+                tok_s,
+                Some(1.0),
+                None,
+            );
+            last_sample_t = t;
+        }
+    }
+
+    // Phase 2 (10%..72% of total_secs): Progressive 15% -> 90% Frontier Search with Auto-Heal
+    let slice_secs = (search_end - warmup_end) / (TIERS.len() as f64);
+    for (tier_idx, &pct) in TIERS.iter().enumerate() {
+        let tier_deadline = warmup_end + slice_secs * ((tier_idx + 1) as f64);
+        let demoted = backend.tune_now(pct)?;
+        let (cos, top1_eq) =
+            eval_canary_cosine(backend, config, &domain_a_prompts[0], &baseline_logits)?;
+        let t = start.elapsed().as_secs_f64();
+        let note = format!(
+            "demoted={demoted}, cos={:.4}, top1={}",
+            cos.unwrap_or(0.0),
+            if top1_eq { "ok" } else { "shift" }
+        );
+        record_sample_ext(
+            &mut samples,
+            backend,
+            Some(t),
+            2,
+            "Progressive Search",
+            &format!("t={t:.0}s Tune {pct}%"),
+            None,
+            cos,
+            Some(note.clone()),
+        );
+        last_sample_t = t;
+        if let Some(last) = samples.last() {
+            eprintln!(
+                "[{t:5.1}s] Tune {pct:2}% -> weights={:.1} MiB, rss={:.1} MiB, cold={:.1}%, {note}",
+                last.weights_mib,
+                last.vm_rss_mib.unwrap_or(0.0),
+                last.cold_pct
+            );
+        }
+
+        while start.elapsed().as_secs_f64() < tier_deadline {
+            let p = &domain_a_prompts[turn_idx % domain_a_prompts.len()];
+            let prev_cold = backend.autotune_stats().unwrap_or_default();
+            let (tok_s, _) = run_turn(backend, config, p, decode_tokens, false)?;
+            let cur_cold = backend.autotune_stats().unwrap_or_default();
+            turn_idx += 1;
+            let t = start.elapsed().as_secs_f64();
+            let healed_any = (cur_cold.cold_dense_blocks + cur_cold.cold_moe_experts)
+                < (prev_cold.cold_dense_blocks + prev_cold.cold_moe_experts);
+            if healed_any || t - last_sample_t >= sample_interval {
+                let note_turn = healed_any.then(|| {
+                    let h = (prev_cold.cold_dense_blocks + prev_cold.cold_moe_experts)
+                        .saturating_sub(cur_cold.cold_dense_blocks + cur_cold.cold_moe_experts);
+                    format!("auto_healed={h}")
+                });
+                record_sample_ext(
+                    &mut samples,
+                    backend,
+                    Some(t),
+                    2,
+                    "Progressive Search",
+                    &format!("t={t:.0}s @{pct}%"),
+                    tok_s,
+                    None,
+                    note_turn,
+                );
+                last_sample_t = t;
+            }
+        }
+    }
+
+    // Phase 3 (72%..90% of total_secs): Natural Equilibrium Soak (no forced tune_now)
+    while start.elapsed().as_secs_f64() < steady_end {
+        let p = &domain_a_prompts[turn_idx % domain_a_prompts.len()];
+        let (tok_s, _) = run_turn(backend, config, p, decode_tokens, false)?;
+        turn_idx += 1;
+        let t = start.elapsed().as_secs_f64();
+        if t - last_sample_t >= sample_interval || t >= steady_end {
+            let (cos, top1_eq) = if t >= steady_end {
+                eval_canary_cosine(backend, config, &domain_a_prompts[0], &baseline_logits)?
+            } else {
+                (None, false)
+            };
+            let note = cos.map(|c| {
+                format!(
+                    "eq_cos={c:.4}, top1={}",
+                    if top1_eq { "ok" } else { "shift" }
+                )
+            });
+            record_sample_ext(
+                &mut samples,
+                backend,
+                Some(t),
+                3,
+                "Equilibrium Soak",
+                &format!("t={t:.0}s Equil"),
+                tok_s,
+                cos,
+                note,
+            );
+            last_sample_t = t;
+        }
+    }
+    if let Some(last) = samples.last() {
+        eprintln!(
+            "[{:5.1}s] Equilibrium -> weights={:.1} MiB, rss={:.1} MiB, cold={:.1}%",
+            last.elapsed_secs.unwrap_or(0.0),
+            last.weights_mib,
+            last.vm_rss_mib.unwrap_or(0.0),
+            last.cold_pct
+        );
+    }
+
+    // Phase 4 (90%..98% of total_secs): Multilingual Domain Shift & Auto-Heal
+    let mut b_idx = 0usize;
+    while start.elapsed().as_secs_f64() < shift_end {
+        let p = &domain_b_prompts[b_idx % domain_b_prompts.len()];
+        let (tok_s, _) = run_turn(backend, config, p, decode_tokens, false)?;
+        b_idx += 1;
+        let t = start.elapsed().as_secs_f64();
+        if t - last_sample_t >= sample_interval * 0.5 || t >= shift_end {
+            record_sample_ext(
+                &mut samples,
+                backend,
+                Some(t),
+                4,
+                "Domain Shift & Heal",
+                &format!("t={t:.0}s Shift {b_idx}"),
+                tok_s,
+                None,
+                None,
+            );
+            last_sample_t = t;
+        }
+    }
+
+    // Pad remaining seconds (if < total_secs) with final steady/shift turn so soak hits target window
+    while start.elapsed().as_secs_f64() < total_secs {
+        let p = &domain_b_prompts[b_idx % domain_b_prompts.len()];
+        let _ = run_turn(backend, config, p, decode_tokens.min(4).max(1), false)?;
+        b_idx += 1;
+    }
+
+    // Phase 5 (100%): Full Vault Reset & Exact Logit Verification
+    let restored = backend.reset_to_vault_in_place()?;
+    let t_rst = start.elapsed().as_secs_f64();
+    record_sample_ext(
+        &mut samples,
+        backend,
+        Some(t_rst),
+        5,
+        "Vault Reset",
+        "Vault Reset (100%)",
+        None,
+        Some(1.0),
+        Some(format!("restored={restored}")),
+    );
+    let (tok_s, verify_logits) =
+        run_turn(backend, config, &domain_a_prompts[0], decode_tokens, true)?;
+    let verified = verify_logits
+        .as_ref()
+        .ok_or_else(|| Error::Backend("missing Phase 5 verification logits".into()))?;
+    let max_abs_diff = verify_logit_diff(&baseline_logits, verified)?;
+    let t_end = start.elapsed().as_secs_f64();
+    record_sample_ext(
+        &mut samples,
+        backend,
+        Some(t_end),
+        5,
+        "Vault Reset",
+        &format!("t={t_end:.0}s Verify"),
+        tok_s,
+        Some(1.0),
+        Some(format!("max_abs_diff={max_abs_diff:.2e}")),
+    );
+
+    Ok((samples, max_abs_diff))
 }
 
 fn run_trace(args: &Args) -> Result<TraceReport> {
@@ -551,6 +1028,8 @@ fn run_trace(args: &Args) -> Result<TraceReport> {
 
     let domain_a_prompts: Vec<Vec<i32>> = if is_synthetic {
         vec![SYNTHETIC_DOMAIN_A_TOKENS.to_vec(); 4]
+    } else if args.soak_secs.is_some() {
+        tokenize_prompts(&backend, SOAK_DOMAIN_A_PROMPTS)?
     } else {
         tokenize_prompts(&backend, DOMAIN_A_PROMPTS)?
     };
@@ -560,138 +1039,24 @@ fn run_trace(args: &Args) -> Result<TraceReport> {
         tokenize_prompts(&backend, DOMAIN_B_PROMPTS)?
     };
 
-    let mut samples = Vec::with_capacity(16);
-
-    // Sample 0: Initial Load
-    record_sample(&mut samples, &backend, 0, "Init", "Initial Load", None, None);
-
-    // Phase 1: Domain A Warmup (4 turns)
-    let mut turn1_logits: Option<Vec<f32>> = None;
-    for (i, prompt) in domain_a_prompts.iter().enumerate() {
-        let (tok_s, logits) = run_turn(&mut backend, &config, prompt, args.tokens, i == 0)?;
-        if i == 0 {
-            turn1_logits = logits;
-        }
-        record_sample(
-            &mut samples,
-            &backend,
-            1,
-            "Domain A Warmup",
-            &format!("Warmup {}", i + 1),
-            tok_s,
-            None,
-        );
-    }
-
-    // Phase 2: Progressive Idle Auto-Tune (25% -> turn -> 50%)
-    let demoted_25 = backend.tune_now(25)?;
-    record_sample(
-        &mut samples,
-        &backend,
-        2,
-        "Progressive Tune",
-        "Tune 25% Cold -> 1-bit",
-        None,
-        Some(format!("demoted={demoted_25}")),
-    );
-
-    let (tok_s, _) = run_turn(&mut backend, &config, &domain_a_prompts[0], args.tokens, false)?;
-    record_sample(
-        &mut samples,
-        &backend,
-        2,
-        "Progressive Tune",
-        "Post-25% Turn",
-        tok_s,
-        None,
-    );
-
-    let demoted_50 = backend.tune_now(50)?;
-    record_sample(
-        &mut samples,
-        &backend,
-        2,
-        "Progressive Tune",
-        "Tune 50% Cold -> 1-bit",
-        None,
-        Some(format!("demoted={demoted_50}")),
-    );
-
-    // Phase 3: 1-Bit Steady State (3 turns)
-    for i in 0..3 {
-        let prompt = &domain_a_prompts[(i + 1) % domain_a_prompts.len()];
-        let (tok_s, _) = run_turn(&mut backend, &config, prompt, args.tokens, false)?;
-        record_sample(
-            &mut samples,
-            &backend,
-            3,
-            "1-Bit Steady State",
-            &format!("Steady {}", i + 1),
-            tok_s,
-            None,
-        );
-    }
-
-    // Phase 4: Domain Shift & Auto-Heal (4 turns)
-    for (i, prompt) in domain_b_prompts.iter().enumerate() {
-        let (tok_s, _) = run_turn(&mut backend, &config, prompt, args.tokens, false)?;
-        record_sample(
-            &mut samples,
-            &backend,
-            4,
-            "Domain Shift & Heal",
-            &format!("Shift {}", i + 1),
-            tok_s,
-            None,
-        );
-    }
-
-    // Phase 5: Full Vault Reset & Logit Verification
-    let restored = backend.reset_to_vault_in_place()?;
-    record_sample(
-        &mut samples,
-        &backend,
-        5,
-        "Vault Reset",
-        "Vault Reset (100%)",
-        None,
-        Some(format!("restored={restored}")),
-    );
-
-    let (tok_s, verify_logits) =
-        run_turn(&mut backend, &config, &domain_a_prompts[0], args.tokens, true)?;
-    let baseline = turn1_logits
-        .as_ref()
-        .ok_or_else(|| Error::Backend("missing Phase 1 Turn 1 reference logits".into()))?;
-    let verified = verify_logits
-        .as_ref()
-        .ok_or_else(|| Error::Backend("missing Phase 5 verification logits".into()))?;
-    if baseline.len() != verified.len() {
-        return Err(Error::Backend(format!(
-            "logit length mismatch after reset: {} vs {}",
-            baseline.len(),
-            verified.len()
-        )));
-    }
-    let max_abs_diff = baseline
-        .iter()
-        .zip(verified.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    if max_abs_diff >= 1e-5 {
-        return Err(Error::Backend(format!(
-            "post-reset logits diverged from Vault baseline: max_abs_diff={max_abs_diff:.3e} >= 1e-5"
-        )));
-    }
-    record_sample(
-        &mut samples,
-        &backend,
-        5,
-        "Vault Reset",
-        "Post-Reset Verify",
-        tok_s,
-        Some(format!("max_abs_diff={max_abs_diff:.2e}")),
-    );
+    let (samples, max_abs_diff) = if let Some(total_secs) = args.soak_secs.filter(|&s| s > 0) {
+        run_soak_phases(
+            &mut backend,
+            &config,
+            &domain_a_prompts,
+            &domain_b_prompts,
+            args.tokens,
+            total_secs as f64,
+        )?
+    } else {
+        run_standard_phases(
+            &mut backend,
+            &config,
+            &domain_a_prompts,
+            &domain_b_prompts,
+            args.tokens,
+        )?
+    };
 
     let initial_weights_mib = samples.first().map(|s| s.weights_mib).unwrap_or(0.0);
     let min_weights_mib = samples
@@ -1024,16 +1389,17 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
         svg,
         r#"<path d="{weight_d}" fill="none" stroke="{ORANGE}" stroke-width="2.6"/>"#
     );
+    let dot_r = if n > 28 { 2.4 } else { 4.0 };
     for (i, s) in samples.iter().enumerate() {
         let x = x_for(i);
         let y = y_main(s.weights_mib);
         let _ = write!(
             svg,
-            r##"<circle cx="{x:.1}" cy="{y:.1}" r="4" fill="{ORANGE}" stroke="#FFFFFF" stroke-width="1.2"/>"##
+            r##"<circle cx="{x:.1}" cy="{y:.1}" r="{dot_r:.1}" fill="{ORANGE}" stroke="#FFFFFF" stroke-width="1.0"/>"##
         );
     }
 
-    // Milestone callouts: Initial, 25% Tune, 50% Tune, Auto-Heal peak, Vault Reset
+    // Milestone callouts: Initial, 25% Tune, 50% Tune, Global Min, Equilibrium, Auto-Heal peak, Vault Reset
     let mut callout_indices: Vec<(usize, String)> = Vec::new();
     callout_indices.push((0, format!("Init {:.1} MiB", samples[0].weights_mib)));
     if let Some((idx, s)) = samples
@@ -1049,6 +1415,28 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
         .find(|(_, s)| s.label.contains("50%"))
     {
         callout_indices.push((idx, format!("50% {:.1}", s.weights_mib)));
+    }
+    if let Some((min_idx, min_s)) = samples.iter().enumerate().min_by(|a, b| {
+        a.1.weights_mib
+            .partial_cmp(&b.1.weights_mib)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }) && !callout_indices.iter().any(|(i, _)| *i == min_idx)
+    {
+        callout_indices.push((
+            min_idx,
+            format!("Min {:.1} ({:.0}%)", min_s.weights_mib, min_s.cold_pct),
+        ));
+    }
+    if let Some((eq_idx, eq_s)) = samples
+        .iter()
+        .enumerate()
+        .rfind(|(_, s)| s.phase == 3)
+        && n > 20
+    {
+        callout_indices.push((
+            eq_idx,
+            format!("Equil {:.1} ({:.0}%)", eq_s.weights_mib, eq_s.cold_pct),
+        ));
     }
     if let Some((idx, s)) = samples
         .iter()
@@ -1124,7 +1512,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
     }
 
     let bar_w = if n > 1 {
-        (PLOT_W / (n as f64) * 0.55).clamp(8.0, 28.0)
+        (PLOT_W / (n as f64) * 0.65).clamp(2.5, 28.0)
     } else {
         24.0
     };
@@ -1211,7 +1599,11 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,san
         r#"<line x1="{PAD_L:.1}" y1="{SUB_BOT:.1}" x2="{:.1}" y2="{SUB_BOT:.1}" class="axis" stroke-width="1"/>"#,
         PAD_L + PLOT_W
     );
+    let label_stride = (n / 18).max(1);
     for (i, s) in samples.iter().enumerate() {
+        if i % label_stride != 0 && i + 1 != n {
+            continue;
+        }
         let x = x_for(i);
         let short = if s.label.chars().count() > 15 {
             format!("{}..", s.label.chars().take(14).collect::<String>())
@@ -1247,9 +1639,18 @@ fn render_ascii_summary(report: &TraceReport) -> String {
         report.reset_logit_max_abs_diff
     );
 
-    // Compact ASCII chart of Weight RAM (MiB)
+    // Compact ASCII chart of Weight RAM (MiB) (downsampled to <= 24 columns on long soaks)
     if !report.samples.is_empty() {
         const ROWS: usize = 10;
+        let stride = report.samples.len().div_ceil(22).max(1);
+        let plotted: Vec<&TraceSample> = report
+            .samples
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                (i % stride == 0 || i + 1 == report.samples.len()).then_some(s)
+            })
+            .collect();
         let mut ymin = f64::INFINITY;
         let mut ymax = f64::NEG_INFINITY;
         for s in &report.samples {
@@ -1262,7 +1663,7 @@ fn render_ascii_summary(report: &TraceReport) -> String {
         for r in (0..ROWS).rev() {
             let threshold = ymin + (ymax - ymin) * (r as f64) / ((ROWS - 1) as f64);
             let _ = write!(out, "{threshold:7.1} |");
-            for s in &report.samples {
+            for s in &plotted {
                 let norm = ((s.weights_mib - ymin) / (ymax - ymin) * ((ROWS - 1) as f64)).round()
                     as usize;
                 if norm == r {
@@ -1276,12 +1677,12 @@ fn render_ascii_summary(report: &TraceReport) -> String {
             out.push('\n');
         }
         let _ = write!(out, "        +");
-        for _ in &report.samples {
+        for _ in &plotted {
             out.push_str("----");
         }
         out.push('\n');
         let _ = write!(out, "         ");
-        for s in &report.samples {
+        for s in &plotted {
             let _ = write!(out, "{:3} ", s.step);
         }
         out.push_str("\n\n");
@@ -1316,6 +1717,19 @@ fn render_ascii_summary(report: &TraceReport) -> String {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(json_in) = &args.render_json {
+        let report: TraceReport = serde_json::from_slice(&fs::read(json_in)?)?;
+        fs::create_dir_all(&args.output_dir)?;
+        let svg_path = args.output_dir.join(format!("{}.svg", args.output_prefix));
+        let title = format!(
+            "Living Model Auto-Tune Memory Lifecycle — {} ({})",
+            report.model, report.architecture
+        );
+        let svg = render_memory_timeline_svg(&report.samples, &title);
+        fs::write(&svg_path, svg)?;
+        println!("Wrote:\n  {}", svg_path.display());
+        return Ok(());
+    }
     let report = run_trace(&args)?;
     print!("{}", render_ascii_summary(&report));
     println!(
@@ -1337,6 +1751,7 @@ mod tests {
     fn sample(step: usize, phase: u8, label: &str, weights: f64, rss: Option<f64>, cold_pct: f64, tok_s: Option<f64>) -> TraceSample {
         TraceSample {
             step,
+            elapsed_secs: None,
             phase,
             phase_name: format!("Phase {phase}"),
             label: label.to_string(),
@@ -1351,6 +1766,7 @@ mod tests {
             cold_pct,
             total_tokens: (step as u64) * 16,
             decode_tok_s: tok_s,
+            logit_cosine: None,
             note: None,
         }
     }
@@ -1430,6 +1846,8 @@ mod tests {
             tokens: 4,
             threads: 2,
             keep_sidecars: false,
+            soak_secs: None,
+            render_json: None,
         };
         let report = run_trace(&args).expect("synthetic 5-phase trace should succeed");
         assert!(report.synthetic);

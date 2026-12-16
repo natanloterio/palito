@@ -56,6 +56,48 @@
       "license": "Apache-2.0",
       "notice": null,
       "min_palito": "0.28.0"
+    },
+    {
+      "name": "outetts-0.3-500m",
+      "aliases": ["outetts", "outetts-500m"],
+      "description": "OuteTTS 0.3 500M Text-to-Speech (WavTokenizer codes), Q4_K_M GGUF",
+      "repo": "OuteAI/OuteTTS-0.3-500M-GGUF",
+      "revision": "ae0577d4386cfb6f442a610a1ec5f2a27d935fc4",
+      "file": "OuteTTS-0.3-500M-Q4_K_M.gguf",
+      "size": 403406592,
+      "sha256": "b53906ffb95c7d7f14c658fd342e036c1f41bf3ff57eb79a9edb412d424d0129",
+      "extra_files": [],
+      "license": "CC-BY-SA-4.0",
+      "notice": null,
+      "min_palito": "0.28.0"
+    },
+    {
+      "name": "outetts-1.0-1b",
+      "aliases": ["llama-outetts-1.0-1b"],
+      "description": "Llama-OuteTTS 1.0 1B Text-to-Speech LLM (DAC codes), Q4_K_M GGUF",
+      "repo": "OuteAI/Llama-OuteTTS-1.0-1B-GGUF",
+      "revision": "f0a131bce9ca77922d38da5af18db11d29b6b768",
+      "file": "Llama-OuteTTS-1.0-1B-Q4_K_M.gguf",
+      "size": 818168800,
+      "sha256": "4713e9f50ec53500bb6cff56a95940d944ad5e637f6abc8a4780f07e2a71d41f",
+      "extra_files": [],
+      "license": "CC-BY-NC-SA-4.0",
+      "notice": null,
+      "min_palito": "0.28.0"
+    },
+    {
+      "name": "wavtokenizer-large-75",
+      "aliases": ["wavtokenizer"],
+      "description": "WavTokenizer Large 75 tok/s 24 kHz Neural Audio Vocoder, F16 GGUF",
+      "repo": "ggml-org/WavTokenizer",
+      "revision": "0c97fdc098158ec9bf4e703cd5f81a5aa20520e6",
+      "file": "WavTokenizer-Large-75-F16.gguf",
+      "size": 130186688,
+      "sha256": "2356baa8631cc2995ea3465196a017a2733600d849a91180c0f97fa7fb375bbe",
+      "extra_files": [],
+      "license": "MIT",
+      "notice": null,
+      "min_palito": "0.28.0"
     }
   ]
 }

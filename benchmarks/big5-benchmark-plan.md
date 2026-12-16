@@ -1,5 +1,7 @@
 # Flagship Benchmark Plan: Palito vs The Big 5
 
+> **Status: Completed.** The full Big 5 benchmark suite has been executed and updated through **Palito `0.26.0`** (including Native `FP8`, `Q8_0`, `Q6_K`, and `PLT1` multi-client concurrency sweeps where Palito leads SGLang, vLLM, and `llama.cpp` across `c = 1..16`). See **[benchmarks/big5/README.md](./big5/README.md)** for the latest results, charts, and raw telemetry.
+
 > **Objective:** Produce a reproducible, publication-grade benchmark report comparing **Palito** against the **5 most important LLM inference competitors** across single-GPU developer workflows, sub-4-bit quantization quality/speed, long-context serving, speculative decoding, concurrency scaling, and memory/cold-start footprint.
 
 Related project references:

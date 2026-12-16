@@ -566,11 +566,30 @@ pub struct DeepSeek41MoeLayerHost {
     pub shared_gate: Vec<f32>,
     pub shared_up: Vec<f32>,
     pub shared_down: Vec<f32>,
-    /// GGML type discriminant for routed experts (e.g. `19` = `IQ1_S`, `16` = `IQ2_XXS`).
-    pub expert_kind: u32,
+    /// Per-projection GGML type discriminants for routed experts (e.g. `19` = `IQ1_S`, `16` = `IQ2_XXS`).
+    pub gate_kind: u32,
+    pub up_kind: u32,
+    pub down_kind: u32,
     pub experts: Vec<DeepSeek41ExpertSource>,
     pub static_hot_ids: Vec<u16>,
     pub dynamic_vram_slots: usize,
+}
+
+/// Device-native (quantized or `F32`) specification for attaching one MoE layer from a GGUF
+/// without expanding dense router/shared-expert projections to `f32`.
+struct DeepSeek41MoeLayerDevice {
+    ffn_norm: CudaSlice<f32>,
+    w_router: DeviceTensor,
+    exp_probs_b: Option<Vec<f32>>,
+    shared_gate: DeviceTensor,
+    shared_up: DeviceTensor,
+    shared_down: DeviceTensor,
+    gate_kind: u32,
+    up_kind: u32,
+    down_kind: u32,
+    experts: Vec<DeepSeek41ExpertSource>,
+    static_hot_ids: Vec<u16>,
+    dynamic_vram_slots: usize,
 }
 
 struct DevExpertSlot {
@@ -581,12 +600,14 @@ struct DevExpertSlot {
 
 struct DevOffloadedMoeLayer {
     ffn_norm: CudaSlice<f32>,
-    w_router: CudaSlice<f32>,
+    w_router: DeviceTensor,
     exp_probs_b: Option<Vec<f32>>,
-    shared_gate: CudaSlice<f32>,
-    shared_up: CudaSlice<f32>,
-    shared_down: CudaSlice<f32>,
-    expert_kind: i32,
+    shared_gate: DeviceTensor,
+    shared_up: DeviceTensor,
+    shared_down: DeviceTensor,
+    gate_kind: i32,
+    up_kind: i32,
+    down_kind: i32,
     cache: MoeExpertCache,
     static_vram: HashMap<usize, DevExpertSlot>,
     dynamic_vram: Vec<DevExpertSlot>,
@@ -596,6 +617,49 @@ struct DevOffloadedMoeLayer {
     staging_down: Vec<u8>,
     sources: Vec<DeepSeek41ExpertSource>,
     stats: DeepSeek41MoeStats,
+}
+
+fn device_tensor_from_f32(
+    stream: &Arc<CudaStream>,
+    values: &[f32],
+    rows: usize,
+    cols: usize,
+) -> Result<DeviceTensor> {
+    let raw = unsafe {
+        std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
+    };
+    let bytes = stream.clone_htod(raw).map_err(failure)?;
+    Ok(DeviceTensor {
+        bytes,
+        kind: 0,
+        width: cols as i32,
+        rows: rows as i32,
+        #[cfg(feature = "qtip-research")]
+        qtip: None,
+    })
+}
+
+fn upload_or_zero_device_tensor(
+    tensors: &mut HashMap<String, Tensor>,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    stream: &Arc<CudaStream>,
+    staging: &mut Vec<u8>,
+) -> Result<DeviceTensor> {
+    if let Some(t) = tensors.remove(name) {
+        return DeviceTensor::upload_with_staging(t, stream, staging);
+    }
+    let byte_len = rows.saturating_mul(cols).saturating_mul(4).max(4);
+    let bytes = stream.alloc_zeros::<u8>(byte_len).map_err(failure)?;
+    Ok(DeviceTensor {
+        bytes,
+        kind: 0,
+        width: cols as i32,
+        rows: rows as i32,
+        #[cfg(feature = "qtip-research")]
+        qtip: None,
+    })
 }
 
 /// Host-side `f32` weights for one 4-stream Manifold-Constrained Hyper-Connections (mHC) block.
@@ -660,9 +724,9 @@ pub struct DeepSeek41AttnLayerWeightsHost {
 
 struct DevMhc {
     norm: CudaSlice<f32>,
-    phi_pre: CudaSlice<f32>,
-    phi_post: CudaSlice<f32>,
-    phi_res: CudaSlice<f32>,
+    phi_pre: DeviceTensor,
+    phi_post: DeviceTensor,
+    phi_res: DeviceTensor,
     b_pre: CudaSlice<f32>,
     b_post: CudaSlice<f32>,
     b_res: CudaSlice<f32>,
@@ -671,22 +735,32 @@ struct DevMhc {
     alpha_res: f32,
 }
 
+impl DevMhc {
+    fn vram_bytes(&self) -> usize {
+        self.norm.len() * 4
+            + self.phi_pre.bytes.len()
+            + self.phi_post.bytes.len()
+            + self.phi_res.bytes.len()
+            + (self.b_pre.len() + self.b_post.len() + self.b_res.len()) * 4
+    }
+}
+
 struct DevAttnLayer {
     kv_source_layer: Option<usize>,
     indexer_source_layer: Option<usize>,
     mhc: DevMhc,
     attn_norm: CudaSlice<f32>,
-    w_q_a: CudaSlice<f32>,
+    w_q_a: DeviceTensor,
     q_a_norm: CudaSlice<f32>,
-    w_q_abs: CudaSlice<f32>,
-    w_q_rope: CudaSlice<f32>,
-    w_kv_a: Option<CudaSlice<f32>>,
+    w_q_abs: DeviceTensor,
+    w_q_rope: DeviceTensor,
+    w_kv_a: Option<DeviceTensor>,
     kv_a_norm: Option<CudaSlice<f32>>,
     w_uv: CudaSlice<f32>,
-    w_o: CudaSlice<f32>,
-    idx_w_q: CudaSlice<f32>,
-    idx_w_weights: CudaSlice<f32>,
-    idx_w_k: Option<CudaSlice<f32>>,
+    w_o: DeviceTensor,
+    idx_w_q: DeviceTensor,
+    idx_w_weights: DeviceTensor,
+    idx_w_k: Option<DeviceTensor>,
     idx_k_norm: Option<CudaSlice<f32>>,
     /// `[max_seq_len, kv_lora_rank + rope_dim]` compressed KV latent + k_rope cache (`f32`).
     latent_cache: Option<CudaSlice<f32>>,
@@ -697,6 +771,29 @@ struct DevAttnLayer {
     /// `[1]` selected token count for the current position.
     sel_count_d: Option<CudaSlice<i32>>,
     last_sel_count: usize,
+}
+
+impl DevAttnLayer {
+    fn vram_bytes(&self) -> usize {
+        self.mhc.vram_bytes()
+            + self.attn_norm.len() * 4
+            + self.w_q_a.bytes.len()
+            + self.q_a_norm.len() * 4
+            + self.w_q_abs.bytes.len()
+            + self.w_q_rope.bytes.len()
+            + self.w_kv_a.as_ref().map(|t| t.bytes.len()).unwrap_or(0)
+            + self.kv_a_norm.as_ref().map(|v| v.len() * 4).unwrap_or(0)
+            + self.w_uv.len() * 4
+            + self.w_o.bytes.len()
+            + self.idx_w_q.bytes.len()
+            + self.idx_w_weights.bytes.len()
+            + self.idx_w_k.as_ref().map(|t| t.bytes.len()).unwrap_or(0)
+            + self.idx_k_norm.as_ref().map(|v| v.len() * 4).unwrap_or(0)
+            + self.latent_cache.as_ref().map(|v| v.len() * 4).unwrap_or(0)
+            + self.idx_k_cache.as_ref().map(|v| v.len() * 4).unwrap_or(0)
+            + self.sel_indices.as_ref().map(|v| v.len() * 4).unwrap_or(0)
+            + self.sel_count_d.as_ref().map(|v| v.len() * 4).unwrap_or(0)
+    }
 }
 
 struct DeepSeek41Work {
@@ -768,14 +865,152 @@ fn compile_deepseek41_functions(
     for &name in DEEPSEEK41_KERNELS {
         functions.insert(name, module.load_function(name).map_err(failure)?);
     }
-    // Load Palito's universal quantized `matvec` kernel (IQ1_S=19, IQ2_XXS=16, IQ4_NL=20, etc.)
+    // Load Palito's universal quantized `matvec` and `embedding` kernels (IQ1_S=19, IQ2_XXS=16, IQ4_NL=20, Q6_K, BF16, etc.)
     let ptx_common = cache::compile(cache_dir, include_str!("kernels.cu"), opts)?;
     let mod_common = cuda.load_module(ptx_common).map_err(failure)?;
     functions.insert("matvec", mod_common.load_function("matvec").map_err(failure)?);
+    functions.insert(
+        "embedding",
+        mod_common.load_function("embedding").map_err(failure)?,
+    );
     Ok(functions)
 }
 
 impl DeepSeek41Device {
+    /// Initializes a `DeepSeek41Device` from already-uploaded device attention layers (quantized
+    /// or `F32`) on `cuda`/`stream`, honoring `cache_dir` for NVRTC PTX caching.
+    fn from_device_layers(
+        cuda: Arc<CudaContext>,
+        stream: Arc<CudaStream>,
+        cache_dir: Option<&Path>,
+        config: DeepSeek41Config,
+        layers: Vec<DevAttnLayer>,
+        max_seq_len: usize,
+    ) -> Result<Self> {
+        if config.hyper_connection_count == 0 || config.hyper_connection_count > 8 {
+            return Err(Error::Invalid(format!(
+                "deepseek41 hyper_connection_count must be in 1..=8, got {}",
+                config.hyper_connection_count
+            )));
+        }
+        if layers.len() != config.block_count {
+            return Err(Error::Invalid(format!(
+                "deepseek41 expected {} layers, got {}",
+                config.block_count,
+                layers.len()
+            )));
+        }
+        if max_seq_len == 0 {
+            return Err(Error::Invalid("deepseek41 max_seq_len must be > 0".into()));
+        }
+
+        let functions = compile_deepseek41_functions(&cuda, cache_dir)?;
+        let d = config.embedding_length;
+        let s = config.hyper_connection_count;
+        let h = config.head_count;
+        let rq = config.q_lora_rank;
+        let rkv = config.kv_lora_rank;
+        let dr = config.rope_dimension_count;
+        let dv = config.value_length;
+        let ih = config.indexer_head_count;
+        let id = config.indexer_key_length;
+        let lat_stride = rkv + dr;
+        let moe_inter = config
+            .expert_feed_forward_length
+            .max(config.expert_shared_feed_forward_length)
+            .max(config.feed_forward_length)
+            .max(1);
+        let n_exp = config.expert_count.max(1);
+        let moe_layers = (0..layers.len()).map(|_| None).collect();
+
+        let alloc_f32 = |n: usize| -> Result<CudaSlice<f32>> {
+            stream.alloc_zeros::<f32>(n.max(1)).map_err(failure)
+        };
+        let alloc_i32 = |n: usize| -> Result<CudaSlice<i32>> {
+            stream.alloc_zeros::<i32>(n.max(1)).map_err(failure)
+        };
+
+        let work = DeepSeek41Work {
+            res_in: alloc_f32(s * d)?,
+            res_out: alloc_f32(s * d)?,
+            mhc_x_norm: alloc_f32(s * d)?,
+            mhc_pre_lin: alloc_f32(s)?,
+            mhc_post_lin: alloc_f32(s)?,
+            mhc_res_lin: alloc_f32(s * s)?,
+            h_pre: alloc_f32(s)?,
+            h_post: alloc_f32(s)?,
+            h_res: alloc_f32(s * s)?,
+            mixed: alloc_f32(d)?,
+            x_attn: alloc_f32(d)?,
+            q_a: alloc_f32(rq)?,
+            q_a_norm: alloc_f32(rq)?,
+            q_abs: alloc_f32(h * rkv)?,
+            q_rope: alloc_f32(h * dr)?,
+            kv_a: alloc_f32(lat_stride)?,
+            idx_k_raw: alloc_f32(id)?,
+            idx_q: alloc_f32(ih * id)?,
+            idx_w: alloc_f32(ih)?,
+            idx_scores: alloc_f32(max_seq_len)?,
+            out_v: alloc_f32(h * dv)?,
+            attn_out: alloc_f32(d)?,
+            moe_in: alloc_f32(d)?,
+            moe_x_norm: alloc_f32(d)?,
+            moe_router_logits: alloc_f32(n_exp)?,
+            moe_gate: alloc_f32(moe_inter)?,
+            moe_up: alloc_f32(moe_inter)?,
+            moe_down: alloc_f32(d)?,
+            moe_acc: alloc_f32(d)?,
+            moe_ids: alloc_i32(1)?,
+        };
+
+        Ok(Self {
+            config,
+            max_seq_len,
+            _cuda: cuda,
+            stream,
+            functions,
+            layers,
+            moe_layers,
+            work,
+            engram: None,
+        })
+    }
+
+    fn dense_vram_bytes(&self) -> usize {
+        let layers_bytes: usize = self.layers.iter().map(DevAttnLayer::vram_bytes).sum();
+        let work_floats = self.work.res_in.len()
+            + self.work.res_out.len()
+            + self.work.mhc_x_norm.len()
+            + self.work.mhc_pre_lin.len()
+            + self.work.mhc_post_lin.len()
+            + self.work.mhc_res_lin.len()
+            + self.work.h_pre.len()
+            + self.work.h_post.len()
+            + self.work.h_res.len()
+            + self.work.mixed.len()
+            + self.work.x_attn.len()
+            + self.work.q_a.len()
+            + self.work.q_a_norm.len()
+            + self.work.q_abs.len()
+            + self.work.q_rope.len()
+            + self.work.kv_a.len()
+            + self.work.idx_k_raw.len()
+            + self.work.idx_q.len()
+            + self.work.idx_w.len()
+            + self.work.idx_scores.len()
+            + self.work.out_v.len()
+            + self.work.attn_out.len()
+            + self.work.moe_in.len()
+            + self.work.moe_x_norm.len()
+            + self.work.moe_router_logits.len()
+            + self.work.moe_gate.len()
+            + self.work.moe_up.len()
+            + self.work.moe_down.len()
+            + self.work.moe_acc.len()
+            + self.work.moe_ids.len();
+        layers_bytes + work_floats * 4
+    }
+
     /// Initializes a `DeepSeek41Device` on CUDA device 0 from host `f32` attention + mHC weights.
     #[allow(dead_code)]
     pub(crate) fn from_synthetic_f32(
@@ -784,26 +1019,8 @@ impl DeepSeek41Device {
         max_seq_len: usize,
     ) -> Result<Self> {
         nvrtc::ensure_libraries().map_err(Error::Backend)?;
-        if config.hyper_connection_count == 0 || config.hyper_connection_count > 8 {
-            return Err(Error::Invalid(format!(
-                "deepseek41 hyper_connection_count must be in 1..=8, got {}",
-                config.hyper_connection_count
-            )));
-        }
-        if layers_host.len() != config.block_count {
-            return Err(Error::Invalid(format!(
-                "deepseek41 expected {} layers, got {}",
-                config.block_count,
-                layers_host.len()
-            )));
-        }
-        if max_seq_len == 0 {
-            return Err(Error::Invalid("deepseek41 max_seq_len must be > 0".into()));
-        }
-
         let cuda = CudaContext::new(0).map_err(failure)?;
         let stream = cuda.default_stream();
-        let functions = compile_deepseek41_functions(&cuda, None)?;
 
         let d = config.embedding_length;
         let s = config.hyper_connection_count;
@@ -850,7 +1067,7 @@ impl DeepSeek41Device {
                     Error::Invalid(format!("layer {l_idx} missing kv_a_norm"))
                 })?;
                 (
-                    Some(upload(w)?),
+                    Some(device_tensor_from_f32(&stream, w, rkv + dr, d)?),
                     Some(upload(n)?),
                     Some(alloc_f32(max_seq_len * lat_stride)?),
                 )
@@ -867,7 +1084,7 @@ impl DeepSeek41Device {
                         Error::Invalid(format!("layer {l_idx} missing idx_k_norm"))
                     })?;
                     (
-                        Some(upload(wk)?),
+                        Some(device_tensor_from_f32(&stream, wk, id, d)?),
                         Some(upload(kn)?),
                         Some(alloc_f32(max_seq_len * id)?),
                         Some(alloc_i32(max_seq_len)?),
@@ -882,9 +1099,9 @@ impl DeepSeek41Device {
                 indexer_source_layer: lw.indexer_source_layer,
                 mhc: DevMhc {
                     norm: upload(&lw.mhc.norm)?,
-                    phi_pre: upload(&lw.mhc.phi_pre)?,
-                    phi_post: upload(&lw.mhc.phi_post)?,
-                    phi_res: upload(&lw.mhc.phi_res)?,
+                    phi_pre: device_tensor_from_f32(&stream, &lw.mhc.phi_pre, s, s * d)?,
+                    phi_post: device_tensor_from_f32(&stream, &lw.mhc.phi_post, s, s * d)?,
+                    phi_res: device_tensor_from_f32(&stream, &lw.mhc.phi_res, s * s, s * d)?,
                     b_pre: upload(&lw.mhc.b_pre)?,
                     b_post: upload(&lw.mhc.b_post)?,
                     b_res: upload(&lw.mhc.b_res)?,
@@ -893,16 +1110,16 @@ impl DeepSeek41Device {
                     alpha_res: lw.mhc.alpha_res,
                 },
                 attn_norm: upload(&lw.attn_norm)?,
-                w_q_a: upload(&lw.w_q_a)?,
+                w_q_a: device_tensor_from_f32(&stream, &lw.w_q_a, rq, d)?,
                 q_a_norm: upload(&lw.q_a_norm)?,
-                w_q_abs: upload(&lw.w_q_abs)?,
-                w_q_rope: upload(&lw.w_q_rope)?,
+                w_q_abs: device_tensor_from_f32(&stream, &lw.w_q_abs, h * rkv, rq)?,
+                w_q_rope: device_tensor_from_f32(&stream, &lw.w_q_rope, h * dr, rq)?,
                 w_kv_a,
                 kv_a_norm,
                 w_uv: upload(&lw.w_uv)?,
-                w_o: upload(&lw.w_o)?,
-                idx_w_q: upload(&lw.idx_w_q)?,
-                idx_w_weights: upload(&lw.idx_w_weights)?,
+                w_o: device_tensor_from_f32(&stream, &lw.w_o, d, h * dv)?,
+                idx_w_q: device_tensor_from_f32(&stream, &lw.idx_w_q, ih * id, rq)?,
+                idx_w_weights: device_tensor_from_f32(&stream, &lw.idx_w_weights, ih, d)?,
                 idx_w_k,
                 idx_k_norm,
                 latent_cache,
@@ -913,58 +1130,7 @@ impl DeepSeek41Device {
             });
         }
 
-        let moe_inter = config
-            .expert_feed_forward_length
-            .max(config.expert_shared_feed_forward_length)
-            .max(config.feed_forward_length)
-            .max(1);
-        let n_exp = config.expert_count.max(1);
-        let moe_layers = (0..layers.len()).map(|_| None).collect();
-
-        let work = DeepSeek41Work {
-            res_in: alloc_f32(s * d)?,
-            res_out: alloc_f32(s * d)?,
-            mhc_x_norm: alloc_f32(s * d)?,
-            mhc_pre_lin: alloc_f32(s)?,
-            mhc_post_lin: alloc_f32(s)?,
-            mhc_res_lin: alloc_f32(s * s)?,
-            h_pre: alloc_f32(s)?,
-            h_post: alloc_f32(s)?,
-            h_res: alloc_f32(s * s)?,
-            mixed: alloc_f32(d)?,
-            x_attn: alloc_f32(d)?,
-            q_a: alloc_f32(rq)?,
-            q_a_norm: alloc_f32(rq)?,
-            q_abs: alloc_f32(h * rkv)?,
-            q_rope: alloc_f32(h * dr)?,
-            kv_a: alloc_f32(lat_stride)?,
-            idx_k_raw: alloc_f32(id)?,
-            idx_q: alloc_f32(ih * id)?,
-            idx_w: alloc_f32(ih)?,
-            idx_scores: alloc_f32(max_seq_len)?,
-            out_v: alloc_f32(h * dv)?,
-            attn_out: alloc_f32(d)?,
-            moe_in: alloc_f32(d)?,
-            moe_x_norm: alloc_f32(d)?,
-            moe_router_logits: alloc_f32(n_exp)?,
-            moe_gate: alloc_f32(moe_inter)?,
-            moe_up: alloc_f32(moe_inter)?,
-            moe_down: alloc_f32(d)?,
-            moe_acc: alloc_f32(d)?,
-            moe_ids: alloc_i32(1)?,
-        };
-
-        Ok(Self {
-            config,
-            max_seq_len,
-            _cuda: cuda,
-            stream,
-            functions,
-            layers,
-            moe_layers,
-            work,
-            engram: None,
-        })
+        Self::from_device_layers(cuda, stream, None, config, layers, max_seq_len)
     }
 
     #[inline]
@@ -1080,26 +1246,17 @@ impl DeepSeek41Device {
         Ok(())
     }
 
-    fn launch_matvec(
+    fn launch_device_matvec(
         stream: &Arc<CudaStream>,
         func: &CudaFunction,
-        w: &CudaSlice<f32>,
+        w: &DeviceTensor,
         x: &CudaSlice<f32>,
         y: &mut CudaSlice<f32>,
         rows: usize,
         cols: usize,
+        ids: &CudaSlice<i32>,
     ) -> Result<()> {
-        let r_i = rows as i32;
-        let c_i = cols as i32;
-        let cfg = LaunchConfig {
-            grid_dim: ((rows as u32).div_ceil(8), 1, 1),
-            block_dim: (256, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut args = stream.launch_builder(func);
-        args.arg(w).arg(x).arg(y).arg(&r_i).arg(&c_i);
-        unsafe { args.launch(cfg) }.map_err(failure)?;
-        Ok(())
+        Self::launch_quant_matvec(stream, func, &w.bytes, w.kind, x, y, cols, rows, ids)
     }
 
     /// Executes one `deepseek41` layer's 4-stream Sinkhorn-20 mHC + CSA2/MLA + Sparse Indexer
@@ -1149,7 +1306,7 @@ impl DeepSeek41Device {
         let rope_scale = self.config.rope_scaling_factor;
 
         let f_rms = &self.functions["ds41_rms_norm_f32"];
-        let f_mv = &self.functions["ds41_matvec_f32"];
+        let f_mv = &self.functions["matvec"];
 
         // 1. mHC RMSNorm + dynamic projections + Sinkhorn-20 (all in pure f32)
         {
@@ -1163,7 +1320,7 @@ impl DeepSeek41Device {
                 s * d,
                 rms_eps,
             )?;
-            Self::launch_matvec(
+            Self::launch_device_matvec(
                 &self.stream,
                 f_mv,
                 &l.mhc.phi_pre,
@@ -1171,8 +1328,9 @@ impl DeepSeek41Device {
                 &mut self.work.mhc_pre_lin,
                 s,
                 s * d,
+                &self.work.moe_ids,
             )?;
-            Self::launch_matvec(
+            Self::launch_device_matvec(
                 &self.stream,
                 f_mv,
                 &l.mhc.phi_post,
@@ -1180,8 +1338,9 @@ impl DeepSeek41Device {
                 &mut self.work.mhc_post_lin,
                 s,
                 s * d,
+                &self.work.moe_ids,
             )?;
-            Self::launch_matvec(
+            Self::launch_device_matvec(
                 &self.stream,
                 f_mv,
                 &l.mhc.phi_res,
@@ -1189,6 +1348,7 @@ impl DeepSeek41Device {
                 &mut self.work.mhc_res_lin,
                 s * s,
                 s * d,
+                &self.work.moe_ids,
             )?;
 
             let s_i = s as i32;
@@ -1247,7 +1407,7 @@ impl DeepSeek41Device {
                 d,
                 rms_eps,
             )?;
-            Self::launch_matvec(
+            Self::launch_device_matvec(
                 &self.stream,
                 f_mv,
                 &l.w_q_a,
@@ -1255,6 +1415,7 @@ impl DeepSeek41Device {
                 &mut self.work.q_a,
                 rq,
                 d,
+                &self.work.moe_ids,
             )?;
             Self::launch_rms_norm(
                 &self.stream,
@@ -1265,7 +1426,7 @@ impl DeepSeek41Device {
                 rq,
                 rms_eps,
             )?;
-            Self::launch_matvec(
+            Self::launch_device_matvec(
                 &self.stream,
                 f_mv,
                 &l.w_q_abs,
@@ -1273,8 +1434,9 @@ impl DeepSeek41Device {
                 &mut self.work.q_abs,
                 h * rkv,
                 rq,
+                &self.work.moe_ids,
             )?;
-            Self::launch_matvec(
+            Self::launch_device_matvec(
                 &self.stream,
                 f_mv,
                 &l.w_q_rope,
@@ -1282,6 +1444,7 @@ impl DeepSeek41Device {
                 &mut self.work.q_rope,
                 h * dr,
                 rq,
+                &self.work.moe_ids,
             )?;
         }
 
@@ -1298,14 +1461,15 @@ impl DeepSeek41Device {
             let w_kv_a = l.w_kv_a.as_ref().unwrap();
             let kv_a_norm = l.kv_a_norm.as_ref().unwrap();
             let latent_cache = l.latent_cache.as_mut().unwrap();
-            Self::launch_matvec(
+            Self::launch_device_matvec(
                 &self.stream,
-                &self.functions["ds41_matvec_f32"],
+                &self.functions["matvec"],
                 w_kv_a,
                 &self.work.x_attn,
                 &mut self.work.kv_a,
                 rkv + dr,
                 d,
+                &self.work.moe_ids,
             )?;
             let cfg = LaunchConfig {
                 grid_dim: (1, 1, 1),
@@ -1356,14 +1520,15 @@ impl DeepSeek41Device {
             let sel_indices = l.sel_indices.as_mut().unwrap();
             let sel_count_d = l.sel_count_d.as_mut().unwrap();
 
-            Self::launch_matvec(
+            Self::launch_device_matvec(
                 &self.stream,
-                &self.functions["ds41_matvec_f32"],
+                &self.functions["matvec"],
                 idx_w_k,
                 &self.work.x_attn,
                 &mut self.work.idx_k_raw,
                 id,
                 d,
+                &self.work.moe_ids,
             )?;
             let id_i = id as i32;
             let cfg1 = LaunchConfig {
@@ -1383,23 +1548,25 @@ impl DeepSeek41Device {
                 .arg(&rms_eps);
             unsafe { args_k.launch(cfg1) }.map_err(failure)?;
 
-            Self::launch_matvec(
+            Self::launch_device_matvec(
                 &self.stream,
-                &self.functions["ds41_matvec_f32"],
+                &self.functions["matvec"],
                 &l.idx_w_q,
                 &self.work.q_a_norm,
                 &mut self.work.idx_q,
                 ih * id,
                 rq,
+                &self.work.moe_ids,
             )?;
-            Self::launch_matvec(
+            Self::launch_device_matvec(
                 &self.stream,
-                &self.functions["ds41_matvec_f32"],
+                &self.functions["matvec"],
                 &l.idx_w_weights,
                 &self.work.x_attn,
                 &mut self.work.idx_w,
                 ih,
                 d,
+                &self.work.moe_ids,
             )?;
 
             let n_vis = pos + 1;
@@ -1490,14 +1657,15 @@ impl DeepSeek41Device {
                 .arg(&dv_i);
             unsafe { args_attn.launch(cfg_attn) }.map_err(failure)?;
 
-            Self::launch_matvec(
+            Self::launch_device_matvec(
                 &self.stream,
-                &self.functions["ds41_matvec_f32"],
+                &self.functions["matvec"],
                 &l.w_o,
                 &self.work.out_v,
                 &mut self.work.attn_out,
                 d,
                 h * dv,
+                &self.work.moe_ids,
             )?;
         }
 
@@ -1682,22 +1850,54 @@ impl DeepSeek41Device {
     }
 
     /// Attaches a 3-tier offloaded (`VRAM LRU -> Host RAM -> Disk`) MoE layer backed by
-    /// [`MoeExpertCache`] (`src/cuda/moe_cache.rs`) to `layer`.
+    /// [`MoeExpertCache`] (`src/cuda/moe_cache.rs`) from host `f32` router/shared-expert weights.
     pub fn attach_moe_layer(&mut self, layer: usize, host: DeepSeek41MoeLayerHost) -> Result<()> {
+        let d = self.config.embedding_length;
+        let sh_inter = self.config.expert_shared_feed_forward_length;
+        let n_exp = self.config.expert_count;
+        let ffn_norm = self.stream.clone_htod(&host.ffn_norm).map_err(failure)?;
+        let w_router = device_tensor_from_f32(&self.stream, &host.w_router, n_exp, d)?;
+        let shared_gate = device_tensor_from_f32(&self.stream, &host.shared_gate, sh_inter, d)?;
+        let shared_up = device_tensor_from_f32(&self.stream, &host.shared_up, sh_inter, d)?;
+        let shared_down = device_tensor_from_f32(&self.stream, &host.shared_down, d, sh_inter)?;
+        self.attach_moe_layer_device(
+            layer,
+            DeepSeek41MoeLayerDevice {
+                ffn_norm,
+                w_router,
+                exp_probs_b: host.exp_probs_b,
+                shared_gate,
+                shared_up,
+                shared_down,
+                gate_kind: host.gate_kind,
+                up_kind: host.up_kind,
+                down_kind: host.down_kind,
+                experts: host.experts,
+                static_hot_ids: host.static_hot_ids,
+                dynamic_vram_slots: host.dynamic_vram_slots,
+            },
+        )
+    }
+
+    fn attach_moe_layer_device(
+        &mut self,
+        layer: usize,
+        dev: DeepSeek41MoeLayerDevice,
+    ) -> Result<()> {
         if layer >= self.moe_layers.len() {
             return Err(Error::Invalid(format!(
                 "attach_moe_layer: layer {layer} out of range (block_count={})",
                 self.moe_layers.len()
             )));
         }
-        let n_exp = host.experts.len();
+        let n_exp = dev.experts.len();
         if n_exp != self.config.expert_count || n_exp == 0 {
             return Err(Error::Invalid(format!(
                 "attach_moe_layer: expected {} experts, got {n_exp}",
                 self.config.expert_count
             )));
         }
-        let (gate_len, up_len, down_len) = host.experts[0].lengths();
+        let (gate_len, up_len, down_len) = dev.experts[0].lengths();
         let alloc_slot = |stream: &Arc<CudaStream>| -> Result<DevExpertSlot> {
             Ok(DevExpertSlot {
                 gate: stream.alloc_zeros::<u8>(gate_len.max(1)).map_err(failure)?,
@@ -1710,11 +1910,11 @@ impl DeepSeek41Device {
         let mut staging_up = vec![0u8; up_len];
         let mut staging_down = vec![0u8; down_len];
 
-        let cache = MoeExpertCache::new(n_exp, &host.static_hot_ids, host.dynamic_vram_slots);
+        let cache = MoeExpertCache::new(n_exp, &dev.static_hot_ids, dev.dynamic_vram_slots);
         let mut static_vram = HashMap::with_capacity(cache.static_hot_ids().len());
         for &eid in cache.static_hot_ids() {
             let idx = eid as usize;
-            host.experts[idx].read_into(&mut staging_gate, &mut staging_up, &mut staging_down)?;
+            dev.experts[idx].read_into(&mut staging_gate, &mut staging_up, &mut staging_down)?;
             let mut slot = alloc_slot(&self.stream)?;
             self.stream
                 .memcpy_htod(&staging_gate, &mut slot.gate)
@@ -1728,24 +1928,22 @@ impl DeepSeek41Device {
             static_vram.insert(idx, slot);
         }
 
-        let mut dynamic_vram = Vec::with_capacity(host.dynamic_vram_slots);
-        for _ in 0..host.dynamic_vram_slots {
+        let mut dynamic_vram = Vec::with_capacity(dev.dynamic_vram_slots);
+        for _ in 0..dev.dynamic_vram_slots {
             dynamic_vram.push(alloc_slot(&self.stream)?);
         }
         let scratch_vram = alloc_slot(&self.stream)?;
 
-        let upload = |v: &[f32]| -> Result<CudaSlice<f32>> {
-            self.stream.clone_htod(v).map_err(failure)
-        };
-
         self.moe_layers[layer] = Some(DevOffloadedMoeLayer {
-            ffn_norm: upload(&host.ffn_norm)?,
-            w_router: upload(&host.w_router)?,
-            exp_probs_b: host.exp_probs_b,
-            shared_gate: upload(&host.shared_gate)?,
-            shared_up: upload(&host.shared_up)?,
-            shared_down: upload(&host.shared_down)?,
-            expert_kind: host.expert_kind as i32,
+            ffn_norm: dev.ffn_norm,
+            w_router: dev.w_router,
+            exp_probs_b: dev.exp_probs_b,
+            shared_gate: dev.shared_gate,
+            shared_up: dev.shared_up,
+            shared_down: dev.shared_down,
+            gate_kind: dev.gate_kind as i32,
+            up_kind: dev.up_kind as i32,
+            down_kind: dev.down_kind as i32,
             cache,
             static_vram,
             dynamic_vram,
@@ -1753,7 +1951,7 @@ impl DeepSeek41Device {
             staging_gate,
             staging_up,
             staging_down,
-            sources: host.experts,
+            sources: dev.experts,
             stats: DeepSeek41MoeStats::default(),
         });
         Ok(())
@@ -1782,20 +1980,18 @@ impl DeepSeek41Device {
         self.stream
             .memcpy_htod(x_in, &mut self.work.moe_in)
             .map_err(failure)?;
-        let zeros = vec![0.0f32; d];
         self.stream
-            .memcpy_htod(&zeros, &mut self.work.moe_acc)
+            .memset_zeros(&mut self.work.moe_acc)
             .map_err(failure)?;
 
         let f_rms = &self.functions["ds41_rms_norm_f32"];
-        let f_mv = &self.functions["ds41_matvec_f32"];
         let f_qmv = &self.functions["matvec"];
         let f_swiglu = &self.functions["ds41_clamped_swiglu_f32"];
         let f_axpy = &self.functions["ds41_axpy_f32"];
 
         let moe = self.moe_layers[layer].as_mut().unwrap();
 
-        // 1. Pre-FFN pure-f32 RMSNorm + Router logits
+        // 1. Pre-FFN pure-f32 RMSNorm + Router logits (supports quantized or F32 router)
         Self::launch_rms_norm(
             &self.stream,
             f_rms,
@@ -1805,14 +2001,15 @@ impl DeepSeek41Device {
             d,
             rms_eps,
         )?;
-        Self::launch_matvec(
+        Self::launch_device_matvec(
             &self.stream,
-            f_mv,
+            f_qmv,
             &moe.w_router,
             &self.work.moe_x_norm,
             &mut self.work.moe_router_logits,
             n_exp,
             d,
+            &self.work.moe_ids,
         )?;
 
         let mut logits_host = vec![0.0f32; n_exp];
@@ -1830,19 +2027,21 @@ impl DeepSeek41Device {
 
         // 2. Execute each selected expert across Tier 0 (VRAM) -> Tier 1 (Host RAM) -> Tier 2 (Disk)
         let mut batch_counts: Vec<(u16, u16)> = Vec::with_capacity(selected.len());
+        let gate_kind = moe.gate_kind;
+        let up_kind = moe.up_kind;
+        let down_kind = moe.down_kind;
         for &(eid, weight) in &selected {
             batch_counts.push((eid as u16, 1));
-            let kind = moe.expert_kind;
 
             if moe.cache.is_static_pinned(eid as u16) {
                 moe.stats.vram_hits += 1;
                 let slot = &moe.static_vram[&eid];
                 Self::launch_quant_matvec(
-                    &self.stream, f_qmv, &slot.gate, kind, &self.work.moe_x_norm,
+                    &self.stream, f_qmv, &slot.gate, gate_kind, &self.work.moe_x_norm,
                     &mut self.work.moe_gate, d, inter, &self.work.moe_ids,
                 )?;
                 Self::launch_quant_matvec(
-                    &self.stream, f_qmv, &slot.up, kind, &self.work.moe_x_norm,
+                    &self.stream, f_qmv, &slot.up, up_kind, &self.work.moe_x_norm,
                     &mut self.work.moe_up, d, inter, &self.work.moe_ids,
                 )?;
                 Self::launch_clamped_swiglu(
@@ -1850,18 +2049,18 @@ impl DeepSeek41Device {
                     inter, self.config.swiglu_clamp_exp,
                 )?;
                 Self::launch_quant_matvec(
-                    &self.stream, f_qmv, &slot.down, kind, &self.work.moe_gate,
+                    &self.stream, f_qmv, &slot.down, down_kind, &self.work.moe_gate,
                     &mut self.work.moe_down, inter, d, &self.work.moe_ids,
                 )?;
             } else if let Some(dyn_slot) = moe.cache.dynamic_slot_of(eid as u16) {
                 moe.stats.vram_hits += 1;
                 let slot = &moe.dynamic_vram[dyn_slot];
                 Self::launch_quant_matvec(
-                    &self.stream, f_qmv, &slot.gate, kind, &self.work.moe_x_norm,
+                    &self.stream, f_qmv, &slot.gate, gate_kind, &self.work.moe_x_norm,
                     &mut self.work.moe_gate, d, inter, &self.work.moe_ids,
                 )?;
                 Self::launch_quant_matvec(
-                    &self.stream, f_qmv, &slot.up, kind, &self.work.moe_x_norm,
+                    &self.stream, f_qmv, &slot.up, up_kind, &self.work.moe_x_norm,
                     &mut self.work.moe_up, d, inter, &self.work.moe_ids,
                 )?;
                 Self::launch_clamped_swiglu(
@@ -1869,7 +2068,7 @@ impl DeepSeek41Device {
                     inter, self.config.swiglu_clamp_exp,
                 )?;
                 Self::launch_quant_matvec(
-                    &self.stream, f_qmv, &slot.down, kind, &self.work.moe_gate,
+                    &self.stream, f_qmv, &slot.down, down_kind, &self.work.moe_gate,
                     &mut self.work.moe_down, inter, d, &self.work.moe_ids,
                 )?;
             } else {
@@ -1896,11 +2095,11 @@ impl DeepSeek41Device {
                     .map_err(failure)?;
 
                 Self::launch_quant_matvec(
-                    &self.stream, f_qmv, &moe.scratch_vram.gate, kind, &self.work.moe_x_norm,
+                    &self.stream, f_qmv, &moe.scratch_vram.gate, gate_kind, &self.work.moe_x_norm,
                     &mut self.work.moe_gate, d, inter, &self.work.moe_ids,
                 )?;
                 Self::launch_quant_matvec(
-                    &self.stream, f_qmv, &moe.scratch_vram.up, kind, &self.work.moe_x_norm,
+                    &self.stream, f_qmv, &moe.scratch_vram.up, up_kind, &self.work.moe_x_norm,
                     &mut self.work.moe_up, d, inter, &self.work.moe_ids,
                 )?;
                 Self::launch_clamped_swiglu(
@@ -1908,7 +2107,7 @@ impl DeepSeek41Device {
                     inter, self.config.swiglu_clamp_exp,
                 )?;
                 Self::launch_quant_matvec(
-                    &self.stream, f_qmv, &moe.scratch_vram.down, kind, &self.work.moe_gate,
+                    &self.stream, f_qmv, &moe.scratch_vram.down, down_kind, &self.work.moe_gate,
                     &mut self.work.moe_down, inter, d, &self.work.moe_ids,
                 )?;
             }
@@ -1948,25 +2147,27 @@ impl DeepSeek41Device {
             }
         }
 
-        // 4. Shared expert (always VRAM-resident)
+        // 4. Shared expert (always VRAM-resident, natively quantized or F32)
         if self.config.expert_shared_count > 0 && sh_inter > 0 {
-            Self::launch_matvec(
+            Self::launch_device_matvec(
                 &self.stream,
-                f_mv,
+                f_qmv,
                 &moe.shared_gate,
                 &self.work.moe_x_norm,
                 &mut self.work.moe_gate,
                 sh_inter,
                 d,
+                &self.work.moe_ids,
             )?;
-            Self::launch_matvec(
+            Self::launch_device_matvec(
                 &self.stream,
-                f_mv,
+                f_qmv,
                 &moe.shared_up,
                 &self.work.moe_x_norm,
                 &mut self.work.moe_up,
                 sh_inter,
                 d,
+                &self.work.moe_ids,
             )?;
             Self::launch_clamped_swiglu(
                 &self.stream,
@@ -1976,14 +2177,15 @@ impl DeepSeek41Device {
                 sh_inter,
                 self.config.swiglu_clamp_shexp,
             )?;
-            Self::launch_matvec(
+            Self::launch_device_matvec(
                 &self.stream,
-                f_mv,
+                f_qmv,
                 &moe.shared_down,
                 &self.work.moe_gate,
                 &mut self.work.moe_down,
                 d,
                 sh_inter,
+                &self.work.moe_ids,
             )?;
             Self::launch_axpy(
                 &self.stream,
@@ -2146,7 +2348,13 @@ pub(in crate::cuda) fn open(
         None
     };
 
-    // Build attention + mHC layers from GGUF tensors (with kv_source_layers / indexer_source_layers).
+    // Initialize requested CUDA device and stream (honoring `options.device` and `options.kernel_cache_dir`).
+    let cuda = CudaContext::new(options.device).map_err(failure)?;
+    let stream = cuda.default_stream();
+    let mut staging = Vec::new();
+
+    // Build attention + mHC layers from GGUF tensors keeping 2D dense projections natively quantized
+    // (`DeviceTensor`) in VRAM so we never expand dense weights to `f32`.
     let d = ds41.embedding_length;
     let s = ds41.hyper_connection_count;
     let h = ds41.head_count;
@@ -2156,6 +2364,7 @@ pub(in crate::cuda) fn open(
     let dv = ds41.value_length;
     let ih = ds41.indexer_head_count;
     let id = ds41.indexer_key_length;
+    let lat_stride = rkv + dr;
 
     let take_f32_or_default = |tensors: &mut HashMap<String, Tensor>,
                                names: &[String],
@@ -2168,6 +2377,15 @@ pub(in crate::cuda) fn open(
             }
         }
         Ok(vec![default_val; default_len])
+    };
+    let upload_f32 = |v: &[f32]| -> Result<CudaSlice<f32>> {
+        stream.clone_htod(v).map_err(failure)
+    };
+    let alloc_f32 = |n: usize| -> Result<CudaSlice<f32>> {
+        stream.alloc_zeros::<f32>(n.max(1)).map_err(failure)
+    };
+    let alloc_i32 = |n: usize| -> Result<CudaSlice<i32>> {
+        stream.alloc_zeros::<i32>(n.max(1)).map_err(failure)
     };
 
     let mut attn_layers = Vec::with_capacity(ds41.block_count);
@@ -2187,50 +2405,50 @@ pub(in crate::cuda) fn open(
             .next_back()
             .filter(|_| !gguf.tensors.contains_key(&format!("blk.{l}.attn_idx_k.weight")));
 
-        let mhc = DeepSeek41MhcWeightsHost {
-            norm: take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_norm.weight")], s * d, 1.0)?,
-            phi_pre: take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_phi_pre.weight")], s * s * d, 0.0)?,
-            phi_post: take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_phi_post.weight")], s * s * d, 0.0)?,
-            phi_res: take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_phi_res.weight")], s * s * s * d, 0.0)?,
-            b_pre: take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_b_pre.bias")], s, 0.0)?,
-            b_post: take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_b_post.bias")], s, 0.0)?,
-            b_res: take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_b_res.bias")], s * s, 0.0)?,
+        let mhc = DevMhc {
+            norm: upload_f32(&take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_norm.weight")], s * d, 1.0)?)?,
+            phi_pre: upload_or_zero_device_tensor(&mut gguf.tensors, &format!("blk.{l}.mhc_attn_phi_pre.weight"), s, s * d, &stream, &mut staging)?,
+            phi_post: upload_or_zero_device_tensor(&mut gguf.tensors, &format!("blk.{l}.mhc_attn_phi_post.weight"), s, s * d, &stream, &mut staging)?,
+            phi_res: upload_or_zero_device_tensor(&mut gguf.tensors, &format!("blk.{l}.mhc_attn_phi_res.weight"), s * s, s * d, &stream, &mut staging)?,
+            b_pre: upload_f32(&take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_b_pre.bias")], s, 0.0)?)?,
+            b_post: upload_f32(&take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_b_post.bias")], s, 0.0)?)?,
+            b_res: upload_f32(&take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_b_res.bias")], s * s, 0.0)?)?,
             alpha_pre: 1.0,
             alpha_post: 1.0,
             alpha_res: 1.0,
         };
 
-        let attn_norm = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_norm.weight")], d, 1.0)?;
-        let w_q_a = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_q_a.weight")], rq * d, 0.0)?;
-        let q_a_norm = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_q_a_norm.weight")], rq, 1.0)?;
-        let w_q_abs = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_q_b.weight")], h * rkv * rq, 0.0)?;
-        let w_q_rope = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_q_rope.weight")], h * dr * rq, 0.0)?;
-        let w_kv_a = if kv_src.is_none() {
-            Some(take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_kv_a_mqa.weight")], (rkv + dr) * d, 0.0)?)
+        let attn_norm = upload_f32(&take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_norm.weight")], d, 1.0)?)?;
+        let w_q_a = upload_or_zero_device_tensor(&mut gguf.tensors, &format!("blk.{l}.attn_q_a.weight"), rq, d, &stream, &mut staging)?;
+        let q_a_norm = upload_f32(&take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_q_a_norm.weight")], rq, 1.0)?)?;
+        let w_q_abs = upload_or_zero_device_tensor(&mut gguf.tensors, &format!("blk.{l}.attn_q_b.weight"), h * rkv, rq, &stream, &mut staging)?;
+        let w_q_rope = upload_or_zero_device_tensor(&mut gguf.tensors, &format!("blk.{l}.attn_q_rope.weight"), h * dr, rq, &stream, &mut staging)?;
+        let (w_kv_a, kv_a_norm, latent_cache) = if kv_src.is_none() {
+            (
+                Some(upload_or_zero_device_tensor(&mut gguf.tensors, &format!("blk.{l}.attn_kv_a_mqa.weight"), rkv + dr, d, &stream, &mut staging)?),
+                Some(upload_f32(&take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_kv_a_norm.weight")], rkv, 1.0)?)?),
+                Some(alloc_f32(max_seq_len * lat_stride)?),
+            )
         } else {
-            None
+            (None, None, None)
         };
-        let kv_a_norm = if kv_src.is_none() {
-            Some(take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_kv_a_norm.weight")], rkv, 1.0)?)
+        let w_uv = upload_f32(&take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_v_b.weight")], h * dv * rkv, 0.0)?)?;
+        let w_o = upload_or_zero_device_tensor(&mut gguf.tensors, &format!("blk.{l}.attn_output.weight"), d, h * dv, &stream, &mut staging)?;
+        let idx_w_q = upload_or_zero_device_tensor(&mut gguf.tensors, &format!("blk.{l}.attn_idx_q.weight"), ih * id, rq, &stream, &mut staging)?;
+        let idx_w_weights = upload_or_zero_device_tensor(&mut gguf.tensors, &format!("blk.{l}.attn_idx_w.weight"), ih, d, &stream, &mut staging)?;
+        let (idx_w_k, idx_k_norm, idx_k_cache, sel_indices, sel_count_d) = if idx_src.is_none() {
+            (
+                Some(upload_or_zero_device_tensor(&mut gguf.tensors, &format!("blk.{l}.attn_idx_k.weight"), id, d, &stream, &mut staging)?),
+                Some(upload_f32(&take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_idx_k_norm.weight")], id, 1.0)?)?),
+                Some(alloc_f32(max_seq_len * id)?),
+                Some(alloc_i32(max_seq_len)?),
+                Some(alloc_i32(1)?),
+            )
         } else {
-            None
-        };
-        let w_uv = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_v_b.weight")], h * dv * rkv, 0.0)?;
-        let w_o = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_output.weight")], d * h * dv, 0.0)?;
-        let idx_w_q = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_idx_q.weight")], ih * id * rq, 0.0)?;
-        let idx_w_weights = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_idx_w.weight")], ih * d, 0.0)?;
-        let idx_w_k = if idx_src.is_none() {
-            Some(take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_idx_k.weight")], id * d, 0.0)?)
-        } else {
-            None
-        };
-        let idx_k_norm = if idx_src.is_none() {
-            Some(take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_idx_k_norm.weight")], id, 1.0)?)
-        } else {
-            None
+            (None, None, None, None, None)
         };
 
-        attn_layers.push(DeepSeek41AttnLayerWeightsHost {
+        attn_layers.push(DevAttnLayer {
             kv_source_layer: kv_src,
             indexer_source_layer: idx_src,
             mhc,
@@ -2247,16 +2465,27 @@ pub(in crate::cuda) fn open(
             idx_w_weights,
             idx_w_k,
             idx_k_norm,
+            latent_cache,
+            idx_k_cache,
+            sel_indices,
+            sel_count_d,
+            last_sel_count: 0,
         });
     }
 
-    let mut device = DeepSeek41Device::from_synthetic_f32(ds41.clone(), attn_layers, max_seq_len)?;
+    let mut device = DeepSeek41Device::from_device_layers(
+        cuda,
+        stream,
+        options.kernel_cache_dir.as_deref(),
+        ds41.clone(),
+        attn_layers,
+        max_seq_len,
+    )?;
     if let Some(eng) = engram {
         device.attach_engram(eng);
     }
 
-    // Upload token_embd, output_norm, and output using chunked streaming staging.
-    let mut staging = Vec::new();
+    // Upload token_embd, output_norm, and output natively quantized using chunked staging.
     let emb_tensor = gguf
         .tensors
         .remove("token_embd.weight")
@@ -2271,11 +2500,71 @@ pub(in crate::cuda) fn open(
         None
     };
 
-    // Plan 3-tier MoE offloading strictly within VRAM & Host RAM ceilings (Review Focus #5).
+    let vocab = ds41.vocab_size;
+    let logits_d = device.stream.alloc_zeros::<f32>(vocab).map_err(failure)?;
+    let x_final_d = device.stream.alloc_zeros::<f32>(d).map_err(failure)?;
+    let x_norm_d = device.stream.alloc_zeros::<f32>(d).map_err(failure)?;
+
+    // Upload per-layer MoE dense components (norms, routers, shared experts) natively quantized
+    // first so our VRAM accounting reflects exact allocated bytes before sizing MoE VRAM slots.
     let moe_layer_indices: Vec<usize> = (0..ds41.block_count)
         .filter(|&l| gguf.tensors.contains_key(&format!("blk.{l}.ffn_gate_exps.weight")))
         .collect();
-    let vram_budget = (options.memory_limit_bytes as usize).min(DEFAULT_VRAM_BUDGET_BYTES);
+    let sh_inter = ds41.expert_shared_feed_forward_length;
+    struct MoeDenseUploaded {
+        layer: usize,
+        ffn_norm: CudaSlice<f32>,
+        w_router: DeviceTensor,
+        exp_probs_b: Option<Vec<f32>>,
+        shared_gate: DeviceTensor,
+        shared_up: DeviceTensor,
+        shared_down: DeviceTensor,
+    }
+    let mut moe_dense = Vec::with_capacity(moe_layer_indices.len());
+    let mut moe_dense_vram_bytes = 0usize;
+    for &l in &moe_layer_indices {
+        let ffn_norm_vec = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.ffn_norm.weight")], d, 1.0)?;
+        let ffn_norm = device.stream.clone_htod(&ffn_norm_vec).map_err(failure)?;
+        let w_router = upload_or_zero_device_tensor(&mut gguf.tensors, &format!("blk.{l}.ffn_gate_inp.weight"), ds41.expert_count, d, &device.stream, &mut staging)?;
+        let exp_probs_b = if let Some(b_t) = gguf.tensors.remove(&format!("blk.{l}.exp_probs_b.bias")) {
+            Some(read_small_tensor_f32(&b_t)?)
+        } else {
+            None
+        };
+        let shared_gate = upload_or_zero_device_tensor(&mut gguf.tensors, &format!("blk.{l}.ffn_gate_shexp.weight"), sh_inter, d, &device.stream, &mut staging)?;
+        let shared_up = upload_or_zero_device_tensor(&mut gguf.tensors, &format!("blk.{l}.ffn_up_shexp.weight"), sh_inter, d, &device.stream, &mut staging)?;
+        let shared_down = upload_or_zero_device_tensor(&mut gguf.tensors, &format!("blk.{l}.ffn_down_shexp.weight"), d, sh_inter, &device.stream, &mut staging)?;
+        moe_dense_vram_bytes += ffn_norm.len() * 4
+            + w_router.bytes.len()
+            + shared_gate.bytes.len()
+            + shared_up.bytes.len()
+            + shared_down.bytes.len();
+        moe_dense.push(MoeDenseUploaded {
+            layer: l,
+            ffn_norm,
+            w_router,
+            exp_probs_b,
+            shared_gate,
+            shared_up,
+            shared_down,
+        });
+    }
+
+    // Query actual free GPU VRAM via `cuMemGetInfo` and compute exact dense VRAM already allocated
+    // so `DeepSeek41TierPlan` strictly respects real device headroom (Review Focus #5).
+    let (free_vram_bytes, _total_vram_bytes) =
+        cudarc::driver::result::mem_get_info().map_err(failure)?;
+    let dense_vram_actual = device.dense_vram_bytes()
+        + embedding.bytes.len()
+        + output_norm.len() * 4
+        + output.as_ref().map(|o| o.bytes.len()).unwrap_or(0)
+        + (vocab + 2 * d) * 4
+        + moe_dense_vram_bytes;
+    let safety_margin = 2 * 1024 * 1024 * 1024usize;
+    let avail_for_moe_from_driver = free_vram_bytes.saturating_sub(safety_margin);
+    let effective_vram_budget = (options.memory_limit_bytes as usize)
+        .min(DEFAULT_VRAM_BUDGET_BYTES)
+        .min(dense_vram_actual.saturating_add(avail_for_moe_from_driver));
     let ram_budget = env_mb_or("PALITO_DS41_HOST_RAM_MB", DEFAULT_RAM_BUDGET_BYTES);
 
     let mut expert_bytes_est = 0usize;
@@ -2291,22 +2580,19 @@ pub(in crate::cuda) fn open(
             }
         }
     }
-    let dense_vram_est = (embedding.bytes.len()
-        + output.as_ref().map(|o| o.bytes.len()).unwrap_or(0)
-        + 4 * 1024 * 1024 * 1024)
-        .min(vram_budget);
     let tier_plan = DeepSeek41TierPlan::compute(
         moe_layer_indices.len(),
         ds41.expert_count,
         expert_bytes_est.max(1),
-        dense_vram_est,
-        vram_budget,
+        dense_vram_actual,
+        effective_vram_budget,
         ram_budget,
         engram_l1_bytes,
     );
 
-    // Attach 3-tier offloaded MoE layers (`VRAM LRU -> Host RAM -> Disk`).
-    for &l in &moe_layer_indices {
+    // Attach 3-tier offloaded MoE layers (`VRAM LRU -> Host RAM -> Disk`) with per-projection kinds.
+    for dense in moe_dense {
+        let l = dense.layer;
         let gate_t = gguf
             .tensors
             .remove(&format!("blk.{l}.ffn_gate_exps.weight"))
@@ -2321,8 +2607,8 @@ pub(in crate::cuda) fn open(
             .ok_or_else(|| invalid(format!("deepseek41: missing blk.{l}.ffn_down_exps.weight")))?;
 
         let (g_file, g_kind, g_off, g_total) = clone_deferred_file(&gate_t)?;
-        let (u_file, _u_kind, u_off, u_total) = clone_deferred_file(&up_t)?;
-        let (dn_file, _dn_kind, dn_off, dn_total) = clone_deferred_file(&down_t)?;
+        let (u_file, u_kind, u_off, u_total) = clone_deferred_file(&up_t)?;
+        let (dn_file, dn_kind, dn_off, dn_total) = clone_deferred_file(&down_t)?;
         let g_exp = g_total / ds41.expert_count;
         let u_exp = u_total / ds41.expert_count;
         let dn_exp = dn_total / ds41.expert_count;
@@ -2364,44 +2650,24 @@ pub(in crate::cuda) fn open(
         }
 
         let static_hot_ids: Vec<u16> = (0..tier_plan.vram_static_per_layer as u16).collect();
-        let ffn_norm = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.ffn_norm.weight")], d, 1.0)?;
-        let w_router = take_f32_or_default(
-            &mut gguf.tensors,
-            &[format!("blk.{l}.ffn_gate_inp.weight")],
-            ds41.expert_count * d,
-            0.0,
-        )?;
-        let exp_probs_b = if let Some(b_t) = gguf.tensors.remove(&format!("blk.{l}.exp_probs_b.bias")) {
-            Some(read_small_tensor_f32(&b_t)?)
-        } else {
-            None
-        };
-        let sh_inter = ds41.expert_shared_feed_forward_length;
-        let shared_gate = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.ffn_gate_shexp.weight")], sh_inter * d, 0.0)?;
-        let shared_up = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.ffn_up_shexp.weight")], sh_inter * d, 0.0)?;
-        let shared_down = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.ffn_down_shexp.weight")], d * sh_inter, 0.0)?;
-
-        device.attach_moe_layer(
+        device.attach_moe_layer_device(
             l,
-            DeepSeek41MoeLayerHost {
-                ffn_norm,
-                w_router,
-                exp_probs_b,
-                shared_gate,
-                shared_up,
-                shared_down,
-                expert_kind: g_kind,
+            DeepSeek41MoeLayerDevice {
+                ffn_norm: dense.ffn_norm,
+                w_router: dense.w_router,
+                exp_probs_b: dense.exp_probs_b,
+                shared_gate: dense.shared_gate,
+                shared_up: dense.shared_up,
+                shared_down: dense.shared_down,
+                gate_kind: g_kind,
+                up_kind: u_kind,
+                down_kind: dn_kind,
                 experts: sources,
                 static_hot_ids,
                 dynamic_vram_slots: tier_plan.vram_dynamic_per_layer,
             },
         )?;
     }
-
-    let vocab = ds41.vocab_size;
-    let logits_d = device.stream.alloc_zeros::<f32>(vocab).map_err(failure)?;
-    let x_final_d = device.stream.alloc_zeros::<f32>(d).map_err(failure)?;
-    let x_norm_d = device.stream.alloc_zeros::<f32>(d).map_err(failure)?;
 
     let info = ModelInfo {
         backend: "cuda-deepseek41-3tier".into(),
@@ -2468,25 +2734,34 @@ impl Backend for DeepSeek41Cuda {
             let tok_u32 = tok.max(0) as u32;
             self.token_history.push(tok_u32);
 
-            // Replicate initial token embedding across the S=4 mHC streams.
+            // Replicate initial token embedding across the S=4 mHC streams using Palito's universal
+            // quantized `embedding` CUDA kernel (supports F32, F16, BF16, Q6_K, Q8_0, IQ4_NL, etc.).
             let mut res_hc = vec![0.0f32; s * d];
-            // Embed token on GPU via single-row lookup or zero-init fallback.
             if (tok_u32 as usize) < vocab {
+                let d_i = d as i32;
+                let tok_i = tok_u32 as i32;
+                let cfg_emb = LaunchConfig {
+                    grid_dim: ((d as u32).div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut args_emb = self
+                    .device
+                    .stream
+                    .launch_builder(&self.device.functions["embedding"]);
+                args_emb
+                    .arg(&self.embedding.bytes)
+                    .arg(&self.embedding.kind)
+                    .arg(&mut self.x_final_d)
+                    .arg(&d_i)
+                    .arg(&tok_i);
+                unsafe { args_emb.launch(cfg_emb) }.map_err(failure)?;
+
                 let mut tok_emb = vec![0.0f32; d];
-                // Read single embedding row via matvec with one-hot / direct row slice if F32,
-                // or run through device layers.
-                if self.embedding.kind == 0 {
-                    let row_bytes = d * 4;
-                    let start = (tok_u32 as usize) * row_bytes;
-                    let mut raw = vec![0u8; row_bytes];
-                    self.device
-                        .stream
-                        .memcpy_dtoh(&self.embedding.bytes.slice(start..start + row_bytes), &mut raw)
-                        .map_err(failure)?;
-                    for i in 0..d {
-                        tok_emb[i] = f32::from_le_bytes(raw[i * 4..(i + 1) * 4].try_into().unwrap());
-                    }
-                }
+                self.device
+                    .stream
+                    .memcpy_dtoh(&self.x_final_d, &mut tok_emb)
+                    .map_err(failure)?;
                 for st in 0..s {
                     res_hc[st * d..(st + 1) * d].copy_from_slice(&tok_emb);
                 }
@@ -3703,7 +3978,9 @@ mod tests {
                         shared_gate: sh_gate.clone(),
                         shared_up: sh_up.clone(),
                         shared_down: sh_down.clone(),
-                        expert_kind: kind,
+                        gate_kind: kind,
+                        up_kind: kind,
+                        down_kind: kind,
                         experts: sources,
                         static_hot_ids: vec![0, 1],
                         dynamic_vram_slots: 2,
@@ -3790,6 +4067,108 @@ mod tests {
             }
 
             let _ = std::fs::remove_file(&disk_path);
+        }
+
+        #[test]
+        fn mixed_iq1s_gate_up_iq2xxs_down_moe_parity() {
+            let mut cfg = make_2layer_moe_config();
+            cfg.block_count = 1;
+            let d = cfg.embedding_length;
+            let inter = cfg.expert_feed_forward_length;
+            let n_exp = cfg.expert_count;
+
+            let attn_layers = vec![make_attn_layer(&cfg, 700)];
+            let mut dev = DeepSeek41Device::from_synthetic_f32(cfg.clone(), attn_layers, 8)
+                .expect("init DeepSeek41Device");
+
+            let gate_kind = GgufType::Iq1S as u32;
+            let up_kind = GgufType::Iq1S as u32;
+            let down_kind = GgufType::Iq2Xxs as u32;
+
+            let ffn_norm = vec![1.0f32; d];
+            let router_w = deterministic_vec(7100, n_exp * d, 0.02);
+            let mut router_bias = vec![-1.0f32; n_exp];
+            for i in 0..4 {
+                router_bias[i] = 2.5 - 0.1 * i as f32;
+                router_bias[8 + i] = 2.4 - 0.1 * i as f32;
+            }
+            let sh_gate = deterministic_vec(7200, inter * d, 0.05);
+            let sh_up = deterministic_vec(7300, inter * d, 0.05);
+            let sh_down = deterministic_vec(7400, d * inter, 0.05);
+
+            let mut gate_raw = Vec::with_capacity(n_exp);
+            let mut up_raw = Vec::with_capacity(n_exp);
+            let mut down_raw = Vec::with_capacity(n_exp);
+            let mut sources = Vec::with_capacity(n_exp);
+            for e in 0..n_exp {
+                let g = make_quant_matrix_bytes(gate_kind, inter, d, (8000 + e * 3 + 1) as u64);
+                let u = make_quant_matrix_bytes(up_kind, inter, d, (8000 + e * 3 + 2) as u64);
+                let dn = make_quant_matrix_bytes(down_kind, d, inter, (8000 + e * 3 + 3) as u64);
+                sources.push(DeepSeek41ExpertSource::Ram {
+                    gate: g.clone(),
+                    up: u.clone(),
+                    down: dn.clone(),
+                });
+                gate_raw.push(g);
+                up_raw.push(u);
+                down_raw.push(dn);
+            }
+
+            dev.attach_moe_layer(
+                0,
+                DeepSeek41MoeLayerHost {
+                    ffn_norm: ffn_norm.clone(),
+                    w_router: router_w.clone(),
+                    exp_probs_b: Some(router_bias.clone()),
+                    shared_gate: sh_gate.clone(),
+                    shared_up: sh_up.clone(),
+                    shared_down: sh_down.clone(),
+                    gate_kind,
+                    up_kind,
+                    down_kind,
+                    experts: sources,
+                    static_hot_ids: vec![0, 1],
+                    dynamic_vram_slots: 2,
+                },
+            )
+            .expect("attach mixed-quant MoE layer");
+
+            let x_in = deterministic_vec(7999, d, 0.3);
+            let gpu_out = dev.forward_moe_layer(0, &x_in).expect("forward mixed-quant MoE");
+
+            let x_norm = cpu_rms_norm(&x_in, &ffn_norm, cfg.layer_norm_rms_epsilon);
+            let logits = cpu_matvec(&router_w, &x_norm, n_exp, d);
+            let scores: Vec<f32> = logits.iter().map(|&v| cpu_sigmoid(v)).collect();
+            let biased: Vec<f32> = scores.iter().zip(router_bias.iter()).map(|(&s, &b)| s + b).collect();
+            let selected = DeepSeek41Device::route_experts_cpu(&cfg, &scores, &biased);
+
+            let mut ref_out = vec![0.0f32; d];
+            for (eid, weight) in selected {
+                let g = cpu_quant_matvec(gate_kind, &gate_raw[eid], &x_norm, inter, d);
+                let u = cpu_quant_matvec(up_kind, &up_raw[eid], &x_norm, inter, d);
+                let h = cpu_clamped_swiglu(&g, &u, cfg.swiglu_clamp_exp);
+                let dn = cpu_quant_matvec(down_kind, &down_raw[eid], &h, d, inter);
+                for i in 0..d {
+                    ref_out[i] += weight * dn[i];
+                }
+            }
+            let sg = cpu_matvec(&sh_gate, &x_norm, inter, d);
+            let su = cpu_matvec(&sh_up, &x_norm, inter, d);
+            let sh = cpu_clamped_swiglu(&sg, &su, cfg.swiglu_clamp_shexp);
+            let sdn = cpu_matvec(&sh_down, &sh, d, inter);
+            for i in 0..d {
+                ref_out[i] += sdn[i];
+            }
+
+            let max_rel_err = gpu_out
+                .iter()
+                .zip(ref_out.iter())
+                .map(|(a, b)| (a - b).abs() / (1.0 + b.abs()))
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_rel_err < 1e-3,
+                "mixed IQ1_S gate/up + IQ2_XXS down MoE max_rel_err={max_rel_err}"
+            );
         }
 
         #[test]

@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "cuda")]
-use crate::audio::{CudaSttEngine, CudaTtsEngine};
+use crate::audio::{CudaSttEngine, CudaTtsEngine, CudaWavTokenizer};
 use crate::audio::{
-    AudioFrame, AudioPcmStream, CpuSttEngine, CpuTtsEngine, SttTranscript, SttWeights, TtsRequest,
-    TtsWeights,
+    AudioFrame, AudioPcmStream, CpuSttEngine, CpuTtsEngine, CpuWavTokenizer, OuteTtsVocabulary,
+    SttTranscript, SttWeights, TtsRequest, TtsWeights, WAVTOKENIZER_SAMPLE_RATE_HZ,
+    WavTokenizerWeights, normalize_outetts_text, split_tts_sentences,
 };
 use crate::backend::Backend;
 use crate::chat::{ChatTemplate, Message};
@@ -2657,4 +2658,689 @@ impl ManagedEngine for RealLlmEngine {
             crate::Error::Backend("engine worker disconnected during generation".into())
         })?
     }
+}
+
+/// Default registry alias for the paired `WavTokenizer` vocoder when `ModelSpec.vocoder` is omitted.
+pub const DEFAULT_OUTETTS_VOCODER_SOURCE: &str = "registry:wavtokenizer-large-75";
+
+/// Number of 24 kHz PCM samples per streamed `AudioFrame` chunk (200 ms).
+const OUTETTS_STREAM_CHUNK_SAMPLES: usize = 4_800;
+
+/// Number of 24 kHz PCM samples for the smooth cosine fade-in at `t = 0` (20 ms).
+const OUTETTS_FADE_IN_SAMPLES: usize = 480;
+
+enum OuteTtsCommand {
+    Evict(std::sync::mpsc::Sender<crate::Result<()>>),
+    Reload(std::sync::mpsc::Sender<crate::Result<()>>),
+    Synthesize {
+        request: TtsRequest,
+        use_cpu: bool,
+        cancel: CancelFlag,
+        tx: AudioStreamSender,
+        done: std::sync::mpsc::Sender<crate::Result<()>>,
+    },
+}
+
+/// Native GGUF Text-to-Speech [`ManagedEngine`] combining an `OuteTTS` v0.2/v0.3 LLM
+/// (`Executor` / `SlotEngine`) with a `WavTokenizer` 24 kHz vocoder (`CpuWavTokenizer` /
+/// `CudaWavTokenizer`) on a dedicated worker thread.
+pub struct OuteTtsEngine {
+    model_id: ModelId,
+    capabilities: ModelCapabilities,
+    #[cfg(feature = "cuda")]
+    gpu_runtime: Option<Arc<crate::manager::GpuRuntime>>,
+    gpu_resident: Arc<AtomicBool>,
+    cmd_tx: Mutex<Option<std::sync::mpsc::Sender<OuteTtsCommand>>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl OuteTtsEngine {
+    /// Opens an [`OuteTtsEngine`] from `spec.source` and `spec.vocoder` (defaulting to
+    /// [`DEFAULT_OUTETTS_VOCODER_SOURCE`]).
+    pub fn open(model_id: ModelId, spec: &ModelSpec, gpu_device: usize) -> crate::Result<Self> {
+        Self::open_inner(
+            model_id,
+            spec,
+            gpu_device,
+            #[cfg(feature = "cuda")]
+            None,
+        )
+    }
+
+    /// Opens an [`OuteTtsEngine`] reusing a shared [`crate::manager::GpuRuntime`] when provided.
+    #[cfg(feature = "cuda")]
+    pub fn open_with_runtime(
+        model_id: ModelId,
+        spec: &ModelSpec,
+        gpu_device: usize,
+        gpu_runtime: Option<Arc<crate::manager::GpuRuntime>>,
+    ) -> crate::Result<Self> {
+        Self::open_inner(model_id, spec, gpu_device, gpu_runtime)
+    }
+
+    fn open_inner(
+        model_id: ModelId,
+        spec: &ModelSpec,
+        gpu_device: usize,
+        #[cfg(feature = "cuda")] gpu_runtime: Option<Arc<crate::manager::GpuRuntime>>,
+    ) -> crate::Result<Self> {
+        let model_path = resolve_model_source(&model_id, &spec.source).map_err(|err| match err {
+            ManagerError::Core(core_err) => core_err,
+            ManagerError::EngineLoad { source, .. } => source,
+            other => crate::Error::Invalid(other.to_string()),
+        })?;
+        // Validate OuteTTS vocabulary up front (fails fast on incompatible outetts-1.0 DAC models).
+        let vocab = OuteTtsVocabulary::from_gguf_path(&model_path)?;
+
+        let vocoder_source = spec
+            .vocoder
+            .as_deref()
+            .unwrap_or(DEFAULT_OUTETTS_VOCODER_SOURCE);
+        let vocoder_path =
+            resolve_model_source(&model_id, vocoder_source).map_err(|err| match err {
+                ManagerError::Core(core_err) => core_err,
+                ManagerError::EngineLoad { source, .. } => source,
+                other => crate::Error::Invalid(other.to_string()),
+            })?;
+
+        let force_cpu = spec.residency == ResidencyPolicy::CpuOnly
+            || spec
+                .backend
+                .as_deref()
+                .is_some_and(|b| b.eq_ignore_ascii_case("cpu"));
+        let eager_gpu = !force_cpu && spec.residency == ResidencyPolicy::PinnedGpu;
+
+        let mut options = EngineOptions {
+            gpu_device,
+            device: if force_cpu { Device::Cpu } else { Device::Cuda },
+            ..EngineOptions::default()
+        };
+        if let Some(kv) = &spec.kv
+            && let Some(ctx) = kv.context_tokens
+        {
+            options.context_tokens = Some(ctx);
+        } else if let Ok(trained) = crate::model_context_tokens(&model_path) {
+            options.context_tokens = Some(trained.min(4096));
+        }
+
+        #[cfg(feature = "cuda")]
+        let gpu_runtime = if force_cpu {
+            None
+        } else {
+            match gpu_runtime {
+                Some(rt) => Some(rt),
+                None => match crate::manager::GpuRuntime::new(gpu_device, None) {
+                    Ok(rt) => Some(Arc::new(rt)),
+                    Err(_) if spec.cpu_fallback => None,
+                    Err(err) => return Err(err),
+                },
+            }
+        };
+        #[cfg(feature = "cuda")]
+        let worker_gpu_runtime = gpu_runtime.clone();
+
+        let gpu_resident = Arc::new(AtomicBool::new(false));
+        let worker_gpu_resident = Arc::clone(&gpu_resident);
+        let (init_tx, init_rx) = std::sync::mpsc::channel::<crate::Result<()>>();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<OuteTtsCommand>();
+        let thread_name = format!("palito-outetts-{}", model_id.as_str());
+
+        let worker = std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                let mut state = match OuteTtsWorkerState::open(
+                    model_path,
+                    vocoder_path,
+                    vocab,
+                    options,
+                    force_cpu,
+                    eager_gpu,
+                    #[cfg(feature = "cuda")]
+                    worker_gpu_runtime,
+                ) {
+                    Ok(s) => {
+                        worker_gpu_resident.store(s.is_gpu_resident(), Ordering::SeqCst);
+                        let _ = init_tx.send(Ok(()));
+                        s
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        OuteTtsCommand::Evict(reply) => {
+                            state.evict_gpu();
+                            worker_gpu_resident.store(false, Ordering::SeqCst);
+                            let _ = reply.send(Ok(()));
+                        }
+                        OuteTtsCommand::Reload(reply) => {
+                            let res = state.reload_gpu();
+                            worker_gpu_resident.store(state.is_gpu_resident(), Ordering::SeqCst);
+                            let _ = reply.send(res);
+                        }
+                        OuteTtsCommand::Synthesize {
+                            request,
+                            use_cpu,
+                            cancel,
+                            tx,
+                            done,
+                        } => {
+                            let res = state.synthesize(request, use_cpu, cancel, &tx);
+                            worker_gpu_resident.store(state.is_gpu_resident(), Ordering::SeqCst);
+                            let _ = done.send(res);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| crate::Error::Backend(format!("failed to spawn outetts thread: {e}")))?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                model_id,
+                capabilities: spec.effective_capabilities(),
+                #[cfg(feature = "cuda")]
+                gpu_runtime,
+                gpu_resident,
+                cmd_tx: Mutex::new(Some(cmd_tx)),
+                worker: Mutex::new(Some(worker)),
+            }),
+            Ok(Err(err)) => {
+                let _ = worker.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = worker.join();
+                Err(crate::Error::Backend(
+                    "outetts worker terminated during initialization".into(),
+                ))
+            }
+        }
+    }
+
+    /// Returns whether CUDA weights are currently resident on the GPU.
+    pub fn is_gpu_resident(&self) -> bool {
+        self.gpu_resident.load(Ordering::SeqCst)
+    }
+
+    fn send_command(&self, cmd: OuteTtsCommand) -> crate::Result<()> {
+        let guard = self.cmd_tx.lock().expect("OuteTtsEngine mutex poisoned");
+        let tx = guard
+            .as_ref()
+            .ok_or_else(|| crate::Error::Backend("outetts worker has shut down".into()))?;
+        tx.send(cmd)
+            .map_err(|_| crate::Error::Backend("outetts worker disconnected".into()))
+    }
+}
+
+impl Drop for OuteTtsEngine {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.cmd_tx.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.worker.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl EvictableModel for OuteTtsEngine {
+    fn evict_gpu(&self) -> crate::Result<()> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.send_command(OuteTtsCommand::Evict(reply_tx))?;
+        reply_rx
+            .recv()
+            .map_err(|_| crate::Error::Backend("outetts worker disconnected during evict".into()))?
+    }
+
+    fn reload_gpu(&self) -> crate::Result<()> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.send_command(OuteTtsCommand::Reload(reply_tx))?;
+        reply_rx.recv().map_err(|_| {
+            crate::Error::Backend("outetts worker disconnected during reload".into())
+        })?
+    }
+}
+
+impl ManagedEngine for OuteTtsEngine {
+    fn model_id(&self) -> &ModelId {
+        &self.model_id
+    }
+
+    fn kind(&self) -> ModelKind {
+        ModelKind::Tts
+    }
+
+    fn capabilities(&self) -> &ModelCapabilities {
+        &self.capabilities
+    }
+
+    #[cfg(feature = "cuda")]
+    fn gpu_runtime(&self) -> Option<&Arc<crate::manager::GpuRuntime>> {
+        self.gpu_runtime.as_ref()
+    }
+
+    fn tts_sample_rate_hz(&self) -> u32 {
+        WAVTOKENIZER_SAMPLE_RATE_HZ
+    }
+
+    fn synthesize_tts_stream(
+        &self,
+        request: TtsRequest,
+        use_cpu: bool,
+        cancel: CancelFlag,
+        tx: &AudioStreamSender,
+    ) -> crate::Result<()> {
+        if cancel.is_cancelled() {
+            return Err(crate::Error::Cancelled);
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        self.send_command(OuteTtsCommand::Synthesize {
+            request,
+            use_cpu,
+            cancel,
+            tx: tx.clone(),
+            done: done_tx,
+        })?;
+        done_rx.recv().map_err(|_| {
+            crate::Error::Backend("outetts worker disconnected during synthesis".into())
+        })?
+    }
+}
+
+struct OuteTtsWorkerState {
+    model_path: PathBuf,
+    options: EngineOptions,
+    vocab: OuteTtsVocabulary,
+    tokenizer: Arc<Tokenizer>,
+    cpu_vocoder: CpuWavTokenizer,
+    cpu_llm: Option<Box<dyn Backend>>,
+    #[cfg(feature = "cuda")]
+    gpu_runtime: Option<Arc<crate::manager::GpuRuntime>>,
+    #[cfg(feature = "cuda")]
+    vocoder_weights: WavTokenizerWeights,
+    #[cfg(feature = "cuda")]
+    cuda_vocoder: Option<CudaWavTokenizer>,
+    #[cfg(feature = "cuda")]
+    cuda_llm: Option<SlotEngine>,
+}
+
+impl OuteTtsWorkerState {
+    fn open(
+        model_path: PathBuf,
+        vocoder_path: PathBuf,
+        vocab: OuteTtsVocabulary,
+        options: EngineOptions,
+        force_cpu: bool,
+        eager_gpu: bool,
+        #[cfg(feature = "cuda")] gpu_runtime: Option<Arc<crate::manager::GpuRuntime>>,
+    ) -> crate::Result<Self> {
+        let vocoder_weights = WavTokenizerWeights::from_gguf(&vocoder_path)?;
+        #[cfg(feature = "cuda")]
+        let cpu_vocoder = CpuWavTokenizer::new(vocoder_weights.clone())?;
+        #[cfg(not(feature = "cuda"))]
+        let cpu_vocoder = CpuWavTokenizer::new(vocoder_weights)?;
+
+        let tokenizer = Arc::new(Tokenizer::open(&model_path)?);
+
+        let mut state = Self {
+            model_path,
+            options,
+            vocab,
+            tokenizer,
+            cpu_vocoder,
+            cpu_llm: None,
+            #[cfg(feature = "cuda")]
+            gpu_runtime,
+            #[cfg(feature = "cuda")]
+            vocoder_weights,
+            #[cfg(feature = "cuda")]
+            cuda_vocoder: None,
+            #[cfg(feature = "cuda")]
+            cuda_llm: None,
+        };
+
+        if force_cpu {
+            state.ensure_cpu_llm()?;
+        } else if eager_gpu {
+            state.reload_gpu()?;
+        } else {
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = eager_gpu;
+                state.ensure_cpu_llm()?;
+            }
+        }
+
+        Ok(state)
+    }
+
+    fn is_gpu_resident(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.cuda_llm.is_some() || self.cuda_vocoder.is_some()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
+    }
+
+    fn evict_gpu(&mut self) {
+        #[cfg(feature = "cuda")]
+        {
+            self.cuda_llm = None;
+            self.cuda_vocoder = None;
+        }
+    }
+
+    fn reload_gpu(&mut self) -> crate::Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(runtime) = &self.gpu_runtime {
+            if self.cuda_llm.is_none() {
+                let mut gpu_opts = self.options.clone();
+                gpu_opts.device = Device::Cuda;
+                let engine = SlotEngine::open_slots(&self.model_path, &gpu_opts, 1)?;
+                self.cuda_llm = Some(engine);
+            }
+            if self.cuda_vocoder.is_none() {
+                let vocoder = CudaWavTokenizer::new(Arc::clone(runtime), &self.vocoder_weights)?;
+                self.cuda_vocoder = Some(vocoder);
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_cpu_llm(&mut self) -> crate::Result<()> {
+        if self.cpu_llm.is_some() {
+            return Ok(());
+        }
+        let trained = crate::model_context_tokens(&self.model_path)?;
+        let context = self.options.context_tokens.unwrap_or(trained.min(4096));
+        let batch = self.options.batch_tokens.unwrap_or(512.min(context));
+        let config = Config {
+            context_tokens: context,
+            batch_tokens: batch,
+            prefill_chunk: self.options.prefill_chunk.unwrap_or(512.min(batch)),
+            threads: self.options.threads,
+        };
+        let backend: Box<dyn Backend> = if crate::cpu::has_fast_path(&self.model_path)? {
+            Box::new(CpuBackend::open_with_options(
+                &self.model_path,
+                &config,
+                CpuOptions {
+                    int8_kernels: true,
+                    auto_tune: self.options.auto_tune.clone(),
+                    ..CpuOptions::default()
+                },
+            )?)
+        } else {
+            Box::new(crate::reference::ReferenceBackend::open(
+                &self.model_path,
+                &config,
+            )?)
+        };
+        self.cpu_llm = Some(backend);
+        Ok(())
+    }
+
+    fn synthesize(
+        &mut self,
+        request: TtsRequest,
+        use_cpu: bool,
+        cancel: CancelFlag,
+        tx: &AudioStreamSender,
+    ) -> crate::Result<()> {
+        if cancel.is_cancelled() {
+            return Err(crate::Error::Cancelled);
+        }
+
+        let sentences = split_tts_sentences(&request.text);
+        if sentences.is_empty() {
+            // Returns a clean Error::Invalid before touching LLM prefill or WavTokenizer.
+            let _ = normalize_outetts_text(&request.text, self.vocab.version())?;
+            return Err(crate::Error::Invalid(
+                "TTS input text contains no speakable words".into(),
+            ));
+        }
+
+        let speaker_json = request
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| v.starts_with('{'));
+
+        #[cfg(feature = "cuda")]
+        let run_on_gpu = !use_cpu && self.gpu_runtime.is_some();
+        #[cfg(not(feature = "cuda"))]
+        let run_on_gpu = {
+            let _ = use_cpu;
+            false
+        };
+
+        if run_on_gpu {
+            self.reload_gpu()?;
+        } else {
+            self.ensure_cpu_llm()?;
+        }
+
+        let mut emitted_any = false;
+        let mut is_first_sentence = true;
+
+        for sentence in &sentences {
+            if cancel.is_cancelled() {
+                return Err(crate::Error::Cancelled);
+            }
+
+            let (prompt_tokens, guide_tokens) = match self.vocab.encode_prompt(
+                &self.tokenizer,
+                sentence,
+                speaker_json,
+                request.speed,
+            ) {
+                Ok(pair) => pair,
+                Err(_) if sentences.len() > 1 => continue,
+                Err(err) => return Err(err),
+            };
+
+            let n_words = guide_tokens.len().saturating_sub(1).max(1);
+            let max_steps = (n_words * 90).clamp(256, 2048);
+
+            let codes = {
+                #[cfg(feature = "cuda")]
+                if run_on_gpu
+                    && let Some(slot_engine) = self.cuda_llm.as_mut()
+                {
+                    let backend = slot_engine.backend_mut();
+                    backend.select_slot(0)?;
+                    generate_outetts_codes(
+                        backend,
+                        &self.vocab,
+                        &prompt_tokens,
+                        &guide_tokens,
+                        max_steps,
+                        &cancel,
+                    )?
+                } else {
+                    let backend = self
+                        .cpu_llm
+                        .as_deref_mut()
+                        .ok_or_else(|| crate::Error::Backend("CPU OuteTTS LLM missing".into()))?;
+                    generate_outetts_codes(
+                        backend,
+                        &self.vocab,
+                        &prompt_tokens,
+                        &guide_tokens,
+                        max_steps,
+                        &cancel,
+                    )?
+                }
+
+                #[cfg(not(feature = "cuda"))]
+                {
+                    let backend = self
+                        .cpu_llm
+                        .as_deref_mut()
+                        .ok_or_else(|| crate::Error::Backend("CPU OuteTTS LLM missing".into()))?;
+                    generate_outetts_codes(
+                        backend,
+                        &self.vocab,
+                        &prompt_tokens,
+                        &guide_tokens,
+                        max_steps,
+                        &cancel,
+                    )?
+                }
+            };
+
+            if cancel.is_cancelled() {
+                return Err(crate::Error::Cancelled);
+            }
+            if codes.is_empty() {
+                continue;
+            }
+
+            let mut pcm = {
+                #[cfg(feature = "cuda")]
+                if run_on_gpu
+                    && let Some(cuda_voc) = self.cuda_vocoder.as_ref()
+                {
+                    cuda_voc.decode_codes(&codes, &cancel)?
+                } else {
+                    self.cpu_vocoder.decode_codes(&codes, &cancel)?
+                }
+
+                #[cfg(not(feature = "cuda"))]
+                {
+                    self.cpu_vocoder.decode_codes(&codes, &cancel)?
+                }
+            };
+
+            if is_first_sentence {
+                let fade_len = pcm.len().min(OUTETTS_FADE_IN_SAMPLES);
+                for (i, sample) in pcm.iter_mut().take(fade_len).enumerate() {
+                    let gain =
+                        0.5 * (1.0 - (std::f32::consts::PI * i as f32 / fade_len as f32).cos());
+                    *sample *= gain;
+                }
+                is_first_sentence = false;
+            }
+
+            for sample in &mut pcm {
+                *sample = if sample.is_finite() {
+                    sample.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+
+            for chunk in pcm.chunks(OUTETTS_STREAM_CHUNK_SAMPLES) {
+                if cancel.is_cancelled() {
+                    return Err(crate::Error::Cancelled);
+                }
+                tx.send_frame(AudioFrame::new(WAVTOKENIZER_SAMPLE_RATE_HZ, chunk))?;
+                emitted_any = true;
+            }
+        }
+
+        if !emitted_any {
+            return Err(crate::Error::Backend(
+                "OuteTTS generated zero audio codebook tokens".into(),
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+/// Runs chunked prefill + OuteTTS guided token-by-token sampling on any [`Backend`],
+/// extracting `WavTokenizer` codebook indices (`0..4096`) and checking `cancel` every step.
+fn generate_outetts_codes(
+    backend: &mut dyn Backend,
+    vocab: &OuteTtsVocabulary,
+    prompt_tokens: &[i32],
+    guide_tokens: &[i32],
+    max_steps: usize,
+    cancel: &CancelFlag,
+) -> crate::Result<Vec<u32>> {
+    if cancel.is_cancelled() {
+        return Err(crate::Error::Cancelled);
+    }
+
+    let info = backend.info();
+    let context = info.context_tokens as usize;
+    let batch_cap = (info.batch_tokens as usize).clamp(1, 512);
+    if prompt_tokens.is_empty() || prompt_tokens.len() >= context {
+        return Err(crate::Error::Invalid(format!(
+            "OuteTTS prompt of {} tokens does not fit in {context}-token context",
+            prompt_tokens.len()
+        )));
+    }
+    let step_budget = max_steps.min(context - prompt_tokens.len());
+
+    backend.reset()?;
+
+    // Chunked prefill with cancellation checks between chunks.
+    let mut pos = 0u32;
+    for chunk in prompt_tokens.chunks(batch_cap) {
+        if cancel.is_cancelled() {
+            return Err(crate::Error::Cancelled);
+        }
+        backend.evaluate(chunk, pos)?;
+        pos += chunk.len() as u32;
+    }
+
+    let mut sampler = Sampler::new(Sampling {
+        temperature: 0.4,
+        top_k: 4,
+        repeat_penalty: 1.1,
+        ..Sampling::GREEDY
+    })?;
+
+    let newline_id = vocab.newline_token_id();
+    let mut guide_idx = 0usize;
+    let mut next_token_uses_guide = true;
+    let mut codes = Vec::with_capacity(step_budget / 2);
+
+    for step in 0..step_budget {
+        if cancel.is_cancelled() {
+            return Err(crate::Error::Cancelled);
+        }
+
+        let logits = backend.logits()?;
+        let mut tok = sampler.sample(logits)?;
+
+        // Inject word guide token immediately after `\n` (and on the very first token)
+        // when the model did not emit a control/stop token, matching llama.cpp `tts.cpp`.
+        if guide_idx < guide_tokens.len()
+            && next_token_uses_guide
+            && !vocab.is_control_token(tok)
+            && !vocab.is_stop_token(tok)
+            && !backend.is_eog(tok)
+        {
+            tok = guide_tokens[guide_idx];
+            guide_idx += 1;
+        }
+
+        next_token_uses_guide = tok == newline_id;
+        sampler.accept(tok);
+
+        if vocab.is_stop_token(tok) || backend.is_eog(tok) {
+            break;
+        }
+        if let Some(code) = vocab.audio_code_from_token(tok) {
+            codes.push(code);
+        }
+
+        if step + 1 < step_budget {
+            backend.evaluate(&[tok], pos)?;
+            pos += 1;
+        }
+    }
+
+    Ok(codes)
 }

@@ -728,6 +728,8 @@ pub struct ModelSpec {
     #[serde(default)]
     pub mmproj: Option<String>,
     #[serde(default)]
+    pub vocoder: Option<String>,
+    #[serde(default)]
     pub format: Option<String>,
     #[serde(default)]
     pub residency: ResidencyPolicy,
@@ -767,6 +769,9 @@ impl ModelSpec {
     }
 
     fn apply_overlay(&mut self, overlay: &ModelOverlay) {
+        if let Some(vocoder) = &overlay.vocoder {
+            self.vocoder = Some(vocoder.clone());
+        }
         if let Some(residency) = overlay.residency {
             self.residency = residency;
         }
@@ -791,6 +796,8 @@ impl ModelSpec {
 /// Per-model overrides inside a `[profiles.<name>]` overlay.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelOverlay {
+    #[serde(default)]
+    pub vocoder: Option<String>,
     #[serde(default)]
     pub residency: Option<ResidencyPolicy>,
     #[serde(default)]
@@ -923,7 +930,8 @@ cpu_fallback = true
 
 [models.tts]
 kind = "tts"
-source = "registry:kokoro-82m"
+source = "registry:outetts-0.3-500m"
+vocoder = "registry:wavtokenizer-large-75"
 residency = "cpu_only"
 cpu_fallback = true
 
@@ -1101,6 +1109,18 @@ impl Manifest {
             SourceUri::parse(&spec.source).map_err(|err| {
                 Error::Invalid(format!("model '{id}' has invalid source '{}': {err}", spec.source))
             })?;
+            if let Some(vocoder) = &spec.vocoder {
+                if vocoder.trim().is_empty() {
+                    return Err(Error::Invalid(format!(
+                        "model '{id}' has an empty vocoder source"
+                    )));
+                }
+                SourceUri::parse(vocoder).map_err(|err| {
+                    Error::Invalid(format!(
+                        "model '{id}' has invalid vocoder source '{vocoder}': {err}"
+                    ))
+                })?;
+            }
             validate_model_consistency(id, spec, &self.runtime, None)?;
         }
 
@@ -1804,4 +1824,40 @@ fn probe_nvidia_smi_vram_mb(device: usize) -> Option<u64> {
     }
     let stdout = String::from_utf8(output.stdout).ok()?;
     stdout.lines().nth(device)?.trim().parse::<u64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_manifest_tts_vocoder_field_and_embedded_default() {
+        let toml_str = r#"
+manifest_version = 1
+
+[models.tts]
+kind = "tts"
+source = "file:/tmp/outetts.gguf"
+vocoder = "file:/tmp/vocoder.gguf"
+residency = "cpu_only"
+cpu_fallback = true
+
+[roles]
+tts = "tts"
+"#;
+        let parsed = Manifest::from_toml_str(toml_str).expect("parse manifest with vocoder");
+        let tts = parsed.models.get(&ModelId::from("tts")).expect("tts model");
+        assert_eq!(tts.vocoder.as_deref(), Some("file:/tmp/vocoder.gguf"));
+
+        let embedded = Manifest::embedded_default();
+        let default_tts = embedded
+            .models
+            .get(&ModelId::from("tts"))
+            .expect("embedded default tts");
+        assert_eq!(default_tts.source, "registry:outetts-0.3-500m");
+        assert_eq!(
+            default_tts.vocoder.as_deref(),
+            Some("registry:wavtokenizer-large-75")
+        );
+    }
 }

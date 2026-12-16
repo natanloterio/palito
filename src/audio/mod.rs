@@ -4,6 +4,7 @@ pub mod cuda_stt;
 pub mod cuda_tts;
 pub mod g2p;
 pub mod loader;
+pub mod outetts;
 pub mod tokenizer;
 pub mod vad;
 pub mod wavtokenizer;
@@ -26,6 +27,9 @@ pub use cuda_tts::{
 pub use cuda_tts::CudaTtsEngine;
 pub use g2p::{G2pLanguage, LocalG2p, ipa_vocab_id};
 pub use loader::{load_stt_weights_from_gguf, load_tts_weights_from_gguf};
+pub use outetts::{
+    OuteTtsVersion, OuteTtsVocabulary, normalize_outetts_text, split_tts_sentences,
+};
 pub use tokenizer::{
     TOKEN_EOT, TOKEN_NOSPEECH, TOKEN_NOTIMESTAMPS, TOKEN_SOT, TOKEN_TIMESTAMP_BEGIN,
     TOKEN_TRANSCRIBE, TOKEN_TRANSLATE, WhisperTokenizer, is_whisper_special_piece,

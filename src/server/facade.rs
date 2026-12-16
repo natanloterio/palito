@@ -1,6 +1,7 @@
 //! Thin HTTP/UDS server facade over `Arc<ModelManager>`.
 //!
-//! Routes OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/models`) and
+//! Routes OpenAI (`/v1/chat/completions`, `/v1/completions`,
+//! `/v1/audio/transcriptions`, `/v1/audio/speech`, `/v1/models`) and
 //! Anthropic (`/v1/messages`) requests through `ModelManager`'s role/model
 //! resolver (`role:<name>` -> `RoleId` -> `ModelId`) and 4-lane priority
 //! scheduler, with optional Unix domain socket (UDS) serving on Unix platforms.
@@ -26,8 +27,10 @@ use axum::{
     },
     routing::{get, post},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use futures_util::stream;
 use palito::{
+    audio::TtsRequest,
     chat::Message,
     engine::FinishReason,
     grammar::JsonSchema,
@@ -147,6 +150,8 @@ pub fn build_router(state: FacadeState) -> Router {
     let v1 = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
+        .route("/v1/audio/transcriptions", post(audio_transcriptions))
+        .route("/v1/audio/speech", post(audio_speech))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/models", get(models))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_key));
@@ -416,10 +421,11 @@ fn map_manager_error_openai(err: ManagerError) -> Response {
         ManagerError::UnknownRole(_) | ManagerError::UnknownModel(_) => {
             openai_error(StatusCode::NOT_FOUND, &err.to_string(), "not_found_error")
         }
-        ManagerError::CapabilityMismatch { .. } => openai_error(
+        ManagerError::CapabilityMismatch { .. } => openai_error_with_code(
             StatusCode::BAD_REQUEST,
             &err.to_string(),
             "invalid_request_error",
+            Some("capability_mismatch"),
         ),
         ManagerError::Core(palito::Error::Invalid(msg)) => {
             openai_error(StatusCode::BAD_REQUEST, &msg, "invalid_request_error")
@@ -464,17 +470,28 @@ fn map_manager_error_anthropic(err: ManagerError) -> Response {
 }
 
 fn openai_error(status: StatusCode, message: &str, kind: &str) -> Response {
+    openai_error_with_code(status, message, kind, None)
+}
+
+fn openai_error_with_code(
+    status: StatusCode,
+    message: &str,
+    kind: &str,
+    code: Option<&str>,
+) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
-    let body = json!({
-        "error": {
-            "message": message,
-            "type": kind,
-        }
+    let mut err_obj = json!({
+        "message": message,
+        "type": kind,
     });
+    if let Some(code) = code {
+        err_obj["code"] = json!(code);
+    }
+    let body = json!({ "error": err_obj });
     (status, headers, body.to_string()).into_response()
 }
 
@@ -781,6 +798,589 @@ async fn completions(
             "server_error",
         ),
     }
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/audio/transcriptions
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct OpenAiTranscriptionJsonRequest {
+    model: Option<String>,
+    audio: Option<String>,
+    file: Option<String>,
+    pcm: Option<Vec<f32>>,
+    response_format: Option<String>,
+}
+
+struct ParsedTranscriptionRequest {
+    model: Option<String>,
+    audio_bytes: Option<Vec<u8>>,
+    pcm: Option<Vec<f32>>,
+    response_format: String,
+}
+
+async fn audio_transcriptions(
+    State(state): State<FacadeState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let parsed = match parse_transcription_request(&headers, &body) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            return openai_error(StatusCode::BAD_REQUEST, &msg, "invalid_request_error");
+        }
+    };
+
+    let target = match resolve_target_name(&state.manager, parsed.model.as_deref()) {
+        Ok(target) => target,
+        Err(TargetResolutionError::BadRequest(msg)) => {
+            return openai_error(StatusCode::BAD_REQUEST, &msg, "invalid_request_error");
+        }
+        Err(TargetResolutionError::Manager(err)) => return map_manager_error_openai(err),
+    };
+
+    let client = match state.manager.stt(target) {
+        Ok(client) => client,
+        Err(err) => return map_manager_error_openai(err),
+    };
+
+    let pcm = match (parsed.pcm, parsed.audio_bytes) {
+        (Some(pcm), _) => pcm,
+        (None, Some(bytes)) => match decode_audio_to_pcm_f32(&bytes) {
+            Ok(pcm) => pcm,
+            Err(msg) => {
+                return openai_error(StatusCode::BAD_REQUEST, &msg, "invalid_request_error");
+            }
+        },
+        (None, None) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "audio file or pcm samples are required",
+                "invalid_request_error",
+            );
+        }
+    };
+
+    if pcm.is_empty() {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "audio payload must contain at least one sample",
+            "invalid_request_error",
+        );
+    }
+
+    let priority = parse_priority_header(&headers).unwrap_or_else(|| client.effective_priority());
+    let model_id = client.model_id().clone();
+    let response_format = parsed.response_format;
+    let cancel = palito::slots::CancelFlag::new();
+
+    let result = tokio::task::spawn_blocking(move || {
+        client.transcribe_with_priority(&pcm, priority, cancel)
+    })
+    .await;
+
+    match result {
+        Ok(Ok(transcript)) => {
+            let response = match response_format.as_str() {
+                "text" => {
+                    let mut resp_headers = HeaderMap::new();
+                    resp_headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/plain; charset=utf-8"),
+                    );
+                    (StatusCode::OK, resp_headers, transcript.text).into_response()
+                }
+                "verbose_json" => Json(json!({
+                    "text": transcript.text,
+                    "token_ids": transcript.token_ids,
+                    "encoder_frames": transcript.encoder_frames,
+                }))
+                .into_response(),
+                _ => Json(json!({ "text": transcript.text })).into_response(),
+            };
+            attach_model_header(response, &model_id)
+        }
+        Ok(Err(err)) => map_manager_error_openai(err),
+        Err(join_err) => openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("transcription task failed: {join_err}"),
+            "server_error",
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/audio/speech
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct OpenAiSpeechRequest {
+    model: Option<String>,
+    input: String,
+    voice: Option<String>,
+    response_format: Option<String>,
+    speed: Option<f32>,
+}
+
+async fn audio_speech(
+    State(state): State<FacadeState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let req: OpenAiSpeechRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(err) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                &format!("invalid JSON body: {err}"),
+                "invalid_request_error",
+            );
+        }
+    };
+
+    if req.input.trim().is_empty() {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "input must not be empty",
+            "invalid_request_error",
+        );
+    }
+
+    let speed = req.speed.unwrap_or(1.0);
+    if !speed.is_finite() || speed <= 0.0 {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "speed must be a positive finite number",
+            "invalid_request_error",
+        );
+    }
+
+    let response_format = req
+        .response_format
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "wav".to_owned());
+
+    if !matches!(response_format.as_str(), "wav" | "pcm" | "pcm_f32") {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "unsupported response_format '{response_format}'; supported formats: wav, pcm, pcm_f32"
+            ),
+            "invalid_request_error",
+        );
+    }
+
+    let target = match resolve_target_name(&state.manager, req.model.as_deref()) {
+        Ok(target) => target,
+        Err(TargetResolutionError::BadRequest(msg)) => {
+            return openai_error(StatusCode::BAD_REQUEST, &msg, "invalid_request_error");
+        }
+        Err(TargetResolutionError::Manager(err)) => return map_manager_error_openai(err),
+    };
+
+    let client = match state.manager.tts(target) {
+        Ok(client) => client,
+        Err(err) => return map_manager_error_openai(err),
+    };
+
+    let priority = parse_priority_header(&headers).unwrap_or_else(|| client.effective_priority());
+    let sample_rate_hz = client.sample_rate_hz();
+    let model_id = client.model_id().clone();
+    let tts_req = TtsRequest {
+        text: req.input,
+        voice: req.voice,
+        speed,
+    };
+    let cancel = palito::slots::CancelFlag::new();
+
+    let stream = match client.synthesize_stream_with_priority(tts_req, priority, cancel) {
+        Ok(stream) => stream,
+        Err(err) => return map_manager_error_openai(err),
+    };
+
+    let collected = tokio::task::spawn_blocking(move || stream.collect_pcm()).await;
+    match collected {
+        Ok(Ok(pcm)) => {
+            let (content_type, bytes) = match response_format.as_str() {
+                "pcm" => ("audio/pcm", encode_pcm16_le(&pcm)),
+                "pcm_f32" => ("audio/pcm", encode_pcm_f32_le(&pcm)),
+                _ => ("audio/wav", encode_wav_pcm16(&pcm, sample_rate_hz)),
+            };
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            if let Ok(sr) = HeaderValue::from_str(&sample_rate_hz.to_string()) {
+                resp_headers.insert("x-palito-sample-rate", sr);
+            }
+            attach_model_header((StatusCode::OK, resp_headers, bytes).into_response(), &model_id)
+        }
+        Ok(Err(palito::Error::Cancelled)) => map_manager_error_openai(ManagerError::Cancelled),
+        Ok(Err(err)) => map_manager_error_openai(ManagerError::Core(err)),
+        Err(join_err) => openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("speech synthesis task failed: {join_err}"),
+            "server_error",
+        ),
+    }
+}
+
+fn parse_transcription_request(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<ParsedTranscriptionRequest, String> {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    if content_type
+        .to_ascii_lowercase()
+        .starts_with("multipart/form-data")
+    {
+        let boundary = extract_multipart_boundary(content_type)
+            .ok_or_else(|| "multipart/form-data request missing boundary parameter".to_owned())?;
+        let parts = parse_multipart_parts(body, &boundary)?;
+        let mut model = None;
+        let mut audio_bytes = None;
+        let mut response_format = "json".to_owned();
+
+        for (name, data) in parts {
+            match name.as_str() {
+                "model" => {
+                    let s = String::from_utf8(data)
+                        .map_err(|_| "multipart field 'model' must be valid UTF-8".to_owned())?;
+                    model = Some(s.trim().to_owned());
+                }
+                "file" => {
+                    audio_bytes = Some(data);
+                }
+                "response_format" => {
+                    let s = String::from_utf8(data).map_err(|_| {
+                        "multipart field 'response_format' must be valid UTF-8".to_owned()
+                    })?;
+                    let trimmed = s.trim().to_ascii_lowercase();
+                    if !trimmed.is_empty() {
+                        response_format = trimmed;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !matches!(response_format.as_str(), "json" | "text" | "verbose_json") {
+            return Err(format!(
+                "unsupported response_format '{response_format}'; supported formats: json, text, verbose_json"
+            ));
+        }
+
+        if audio_bytes.as_ref().is_none_or(Vec::is_empty) {
+            return Err("multipart field 'file' is required".into());
+        }
+
+        return Ok(ParsedTranscriptionRequest {
+            model,
+            audio_bytes,
+            pcm: None,
+            response_format,
+        });
+    }
+
+    // Fallback: JSON payload (`{"model": ..., "audio": "<base64>", "pcm": [...]}`).
+    let req: OpenAiTranscriptionJsonRequest =
+        serde_json::from_slice(body).map_err(|err| format!("invalid JSON body: {err}"))?;
+    let response_format = req
+        .response_format
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "json".to_owned());
+
+    if !matches!(response_format.as_str(), "json" | "text" | "verbose_json") {
+        return Err(format!(
+            "unsupported response_format '{response_format}'; supported formats: json, text, verbose_json"
+        ));
+    }
+
+    let audio_bytes = match req.audio.or(req.file) {
+        Some(encoded) => {
+            let trimmed = encoded.trim();
+            let raw = trimmed
+                .split_once(";base64,")
+                .map_or(trimmed, |(_, b64)| b64);
+            Some(
+                BASE64_STANDARD
+                    .decode(raw)
+                    .map_err(|err| format!("invalid base64 audio payload: {err}"))?,
+            )
+        }
+        None => None,
+    };
+
+    if req.pcm.is_none() && audio_bytes.as_ref().is_none_or(Vec::is_empty) {
+        return Err("either 'audio'/'file' (base64) or 'pcm' (f32 array) is required".into());
+    }
+
+    Ok(ParsedTranscriptionRequest {
+        model: req.model,
+        audio_bytes,
+        pcm: req.pcm,
+        response_format,
+    })
+}
+
+fn extract_multipart_boundary(content_type: &str) -> Option<String> {
+    for param in content_type.split(';').skip(1) {
+        let trimmed = param.trim();
+        if let Some((key, value)) = trimmed.split_once('=')
+            && key.trim().eq_ignore_ascii_case("boundary")
+        {
+            let unquoted = value.trim().trim_matches('"');
+            if !unquoted.is_empty() {
+                return Some(unquoted.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn parse_multipart_parts(body: &[u8], boundary: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let delimiter = format!("--{boundary}");
+    let delim_bytes = delimiter.as_bytes();
+    let mut parts = Vec::new();
+
+    let mut pos = find_subslice(body, delim_bytes)
+        .ok_or_else(|| "multipart boundary not found in body".to_owned())?;
+
+    loop {
+        pos += delim_bytes.len();
+        if body.get(pos..pos + 2) == Some(b"--") {
+            break;
+        }
+        if body.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        } else if body.get(pos) == Some(&b'\n') {
+            pos += 1;
+        } else {
+            return Err("malformed multipart boundary terminator".into());
+        }
+
+        let next_rel = find_subslice(&body[pos..], delim_bytes)
+            .ok_or_else(|| "unterminated multipart part".to_owned())?;
+        let mut part_end = pos + next_rel;
+        if part_end >= pos + 2 && &body[part_end - 2..part_end] == b"\r\n" {
+            part_end -= 2;
+        } else if part_end >= pos + 1 && body[part_end - 1] == b'\n' {
+            part_end -= 1;
+        }
+
+        let part = &body[pos..part_end];
+        let (header_bytes, payload) = if let Some(sep) = find_subslice(part, b"\r\n\r\n") {
+            (&part[..sep], &part[sep + 4..])
+        } else if let Some(sep) = find_subslice(part, b"\n\n") {
+            (&part[..sep], &part[sep + 2..])
+        } else {
+            return Err("malformed multipart part missing header separator".into());
+        };
+
+        let header_str = std::str::from_utf8(header_bytes)
+            .map_err(|_| "multipart part headers must be valid UTF-8".to_owned())?;
+        if let Some(name) = extract_disposition_name(header_str) {
+            parts.push((name, payload.to_vec()));
+        }
+
+        pos += next_rel;
+    }
+
+    Ok(parts)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn extract_disposition_name(headers: &str) -> Option<String> {
+    for line in headers.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("content-disposition") {
+            continue;
+        }
+        for param in value.split(';').skip(1) {
+            if let Some((pk, pv)) = param.trim().split_once('=')
+                && pk.trim().eq_ignore_ascii_case("name")
+            {
+                let name = pv.trim().trim_matches('"');
+                if !name.is_empty() {
+                    return Some(name.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn decode_audio_to_pcm_f32(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if bytes.is_empty() {
+        return Err("audio payload is empty".into());
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return decode_wav_to_mono_f32(bytes);
+    }
+    if bytes.len() % 2 == 0 {
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        for chunk in bytes.chunks_exact(2) {
+            let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+            out.push((f32::from(sample) / 32768.0).clamp(-1.0, 1.0));
+        }
+        return Ok(out);
+    }
+    Err("unsupported audio format; expected RIFF/WAVE or 16-bit little-endian PCM".into())
+}
+
+fn decode_wav_to_mono_f32(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    let mut audio_format: Option<u16> = None;
+    let mut channels: Option<u16> = None;
+    let mut bits_per_sample: Option<u16> = None;
+    let mut data_slice: Option<&[u8]> = None;
+
+    let mut offset = 12usize;
+    while offset + 8 <= bytes.len() {
+        let chunk_id = &bytes[offset..offset + 4];
+        let chunk_size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        offset += 8;
+        if offset + chunk_size > bytes.len() {
+            return Err("truncated WAV chunk".into());
+        }
+        let chunk_data = &bytes[offset..offset + chunk_size];
+        if chunk_id == b"fmt " {
+            if chunk_size < 16 {
+                return Err("WAV fmt chunk too short".into());
+            }
+            audio_format = Some(u16::from_le_bytes([chunk_data[0], chunk_data[1]]));
+            channels = Some(u16::from_le_bytes([chunk_data[2], chunk_data[3]]));
+            bits_per_sample = Some(u16::from_le_bytes([chunk_data[14], chunk_data[15]]));
+        } else if chunk_id == b"data" {
+            data_slice = Some(chunk_data);
+        }
+        offset += chunk_size + (chunk_size & 1);
+    }
+
+    let fmt = audio_format.ok_or_else(|| "WAV missing fmt chunk".to_owned())?;
+    let ch = channels.ok_or_else(|| "WAV missing channel count".to_owned())? as usize;
+    let bps = bits_per_sample.ok_or_else(|| "WAV missing bits_per_sample".to_owned())?;
+    let data = data_slice.ok_or_else(|| "WAV missing data chunk".to_owned())?;
+
+    if ch == 0 {
+        return Err("WAV channel count must be non-zero".into());
+    }
+
+    let bytes_per_sample = (bps as usize) / 8;
+    if bytes_per_sample == 0 || !bps.is_multiple_of(8) {
+        return Err(format!("unsupported WAV bits_per_sample: {bps}"));
+    }
+    let frame_bytes = bytes_per_sample * ch;
+    if data.len() < frame_bytes {
+        return Ok(Vec::new());
+    }
+
+    let n_frames = data.len() / frame_bytes;
+    let mut out = Vec::with_capacity(n_frames);
+    let inv_ch = 1.0 / (ch as f32);
+
+    for frame in data[..n_frames * frame_bytes].chunks_exact(frame_bytes) {
+        let mut acc = 0.0f32;
+        for c in 0..ch {
+            let s = &frame[c * bytes_per_sample..(c + 1) * bytes_per_sample];
+            let val = match (fmt, bps) {
+                (1, 8) => (f32::from(s[0]) - 128.0) / 128.0,
+                (1, 16) => f32::from(i16::from_le_bytes([s[0], s[1]])) / 32768.0,
+                (1, 24) => {
+                    let sign = if s[2] & 0x80 != 0 { 0xFF } else { 0x00 };
+                    let raw = i32::from_le_bytes([s[0], s[1], s[2], sign]);
+                    (raw as f32) / 8_388_608.0
+                }
+                (1, 32) => {
+                    let raw = i32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                    (raw as f32) / 2_147_483_648.0
+                }
+                (3, 32) => {
+                    let raw = f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                    if raw.is_finite() { raw } else { 0.0 }
+                }
+                _ => {
+                    return Err(format!(
+                        "unsupported WAV encoding: format={fmt}, bits_per_sample={bps}"
+                    ));
+                }
+            };
+            acc += val;
+        }
+        out.push((acc * inv_ch).clamp(-1.0, 1.0));
+    }
+
+    Ok(out)
+}
+
+fn encode_pcm16_le(pcm: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pcm.len() * 2);
+    for &sample in pcm {
+        let clamped = if sample.is_finite() {
+            sample.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let q = (clamped * 32767.0).round() as i16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    out
+}
+
+fn encode_pcm_f32_le(pcm: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pcm.len() * 4);
+    for &sample in pcm {
+        let clamped = if sample.is_finite() {
+            sample.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        out.extend_from_slice(&clamped.to_le_bytes());
+    }
+    out
+}
+
+fn encode_wav_pcm16(pcm: &[f32], sample_rate_hz: u32) -> Vec<u8> {
+    let sample_rate = sample_rate_hz.max(1);
+    let data_bytes = (pcm.len().saturating_mul(2)).min(u32::MAX as usize) as u32;
+    let riff_size = 36u32.saturating_add(data_bytes);
+    let byte_rate = sample_rate.saturating_mul(2);
+
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    out.extend_from_slice(&encode_pcm16_le(pcm));
+    out
 }
 
 // ---------------------------------------------------------------------------

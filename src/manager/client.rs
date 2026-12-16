@@ -1,8 +1,15 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "cuda")]
+use crate::audio::{CudaSttEngine, CudaTtsEngine};
+use crate::audio::{
+    AudioFrame, AudioPcmStream, CpuSttEngine, CpuTtsEngine, SttTranscript, SttWeights, TtsRequest,
+    TtsWeights,
+};
 use crate::backend::Backend;
 use crate::chat::{ChatTemplate, Message};
 use crate::cpu::{CpuBackend, CpuOptions};
@@ -26,6 +33,9 @@ use crate::{Config, Executor, GenerationMode};
 
 /// Default bounded capacity for per-request LLM token streams (backpressure guard).
 pub const DEFAULT_STREAM_CHANNEL_CAPACITY: usize = 64;
+
+/// Default bounded capacity for per-request TTS PCM streams (backpressure guard).
+pub const DEFAULT_AUDIO_STREAM_CHANNEL_CAPACITY: usize = 32;
 
 /// Zero-copy image payload passed through [`LlmClient`] and [`LlmRequest`].
 ///
@@ -420,6 +430,50 @@ impl std::fmt::Debug for LlmStream {
     }
 }
 
+/// Bounded, cancellation-aware sender for streaming [`AudioFrame`] chunks from a TTS engine.
+#[derive(Clone)]
+pub struct AudioStreamSender {
+    tx: SyncSender<crate::Result<AudioFrame>>,
+    cancel: CancelFlag,
+}
+
+impl AudioStreamSender {
+    pub(crate) fn new(tx: SyncSender<crate::Result<AudioFrame>>, cancel: CancelFlag) -> Self {
+        Self { tx, cancel }
+    }
+
+    /// Sends a bounded [`AudioFrame`] chunk while respecting backpressure and `CancelFlag`.
+    ///
+    /// Returns `Err(crate::Error::Cancelled)` if the request was cancelled or the
+    /// consumer dropped [`AudioPcmStream`].
+    pub fn send_frame(&self, frame: AudioFrame) -> crate::Result<()> {
+        let mut pending = Ok(frame);
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err(crate::Error::Cancelled);
+            }
+            match self.tx.try_send(pending) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(returned)) => {
+                    pending = returned;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    return Err(crate::Error::Cancelled);
+                }
+            }
+        }
+    }
+
+    /// Sends a terminal error without blocking the scheduler worker if the buffer is full.
+    pub(crate) fn send_error(&self, err: crate::Error) {
+        if matches!(err, crate::Error::Cancelled) {
+            self.cancel.cancel();
+        }
+        let _ = self.tx.try_send(Err(err));
+    }
+}
+
 /// Minimal modality-agnostic handle to a loaded physical model managed by [`ModelManager`].
 pub trait ManagedEngine: EvictableModel + Send + Sync {
     fn model_id(&self) -> &ModelId;
@@ -441,6 +495,48 @@ pub trait ManagedEngine: EvictableModel + Send + Sync {
             self.model_id(),
             self.kind()
         )))
+    }
+
+    /// Executes a Speech-to-Text transcription pass over mono `f32` PCM samples.
+    ///
+    /// When `use_cpu` is `true` (e.g., `ResidencyPolicy::CpuOnly` or `VramArbiter`
+    /// returning `ModelLease::CpuFallback` under VRAM pressure), GPU-backed engines
+    /// must transparently fall back to CPU execution.
+    fn transcribe_stt(
+        &self,
+        _pcm: &[f32],
+        _use_cpu: bool,
+        _cancel: CancelFlag,
+    ) -> crate::Result<SttTranscript> {
+        Err(crate::Error::Invalid(format!(
+            "model '{}' ({:?}) does not support STT transcription",
+            self.model_id(),
+            self.kind()
+        )))
+    }
+
+    /// Executes a Text-to-Speech synthesis request, streaming bounded [`AudioFrame`]
+    /// chunks (`[-1.0, 1.0]`) into `tx` while respecting backpressure and `cancel`.
+    ///
+    /// When `use_cpu` is `true`, GPU-backed engines must transparently fall back to
+    /// CPU execution.
+    fn synthesize_tts_stream(
+        &self,
+        _request: TtsRequest,
+        _use_cpu: bool,
+        _cancel: CancelFlag,
+        _tx: &AudioStreamSender,
+    ) -> crate::Result<()> {
+        Err(crate::Error::Invalid(format!(
+            "model '{}' ({:?}) does not support TTS synthesis",
+            self.model_id(),
+            self.kind()
+        )))
+    }
+
+    /// Output sample rate in Hz for TTS engines (default: 24 kHz).
+    fn tts_sample_rate_hz(&self) -> u32 {
+        24_000
     }
 }
 
@@ -540,6 +636,592 @@ impl std::fmt::Debug for LlmClient {
             .field("role_binding", &self.role_binding)
             .field("capabilities", &self.capabilities)
             .finish()
+    }
+}
+
+/// Typed client for Speech-to-Text inference routed through [`ModelManager`]
+/// on the `Priority::RealtimeAudio` lane.
+#[derive(Clone)]
+pub struct SttClient {
+    manager: Arc<ModelManager>,
+    target: Target,
+    model_id: ModelId,
+    role_binding: Option<RoleBinding>,
+    capabilities: ModelCapabilities,
+    engine: Arc<dyn ManagedEngine>,
+}
+
+impl SttClient {
+    pub(crate) fn new(
+        manager: Arc<ModelManager>,
+        target: Target,
+        model_id: ModelId,
+        role_binding: Option<RoleBinding>,
+        capabilities: ModelCapabilities,
+        engine: Arc<dyn ManagedEngine>,
+    ) -> Self {
+        Self {
+            manager,
+            target,
+            model_id,
+            role_binding,
+            capabilities,
+            engine,
+        }
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    pub fn model_id(&self) -> &ModelId {
+        &self.model_id
+    }
+
+    pub fn role_binding(&self) -> Option<&RoleBinding> {
+        self.role_binding.as_ref()
+    }
+
+    pub fn capabilities(&self) -> &ModelCapabilities {
+        &self.capabilities
+    }
+
+    pub fn effective_priority(&self) -> Priority {
+        self.role_binding
+            .as_ref()
+            .map_or(Priority::RealtimeAudio, |b| b.default_priority)
+    }
+
+    /// Transcribes mono `f32` PCM samples using this client's effective priority
+    /// (`Priority::RealtimeAudio` by default).
+    pub fn transcribe(&self, pcm: &[f32], cancel: CancelFlag) -> ManagerResult<SttTranscript> {
+        self.transcribe_with_priority(pcm, self.effective_priority(), cancel)
+    }
+
+    /// Zero-copy convenience wrapper accepting an [`AudioFrame`].
+    pub fn transcribe_frame(
+        &self,
+        frame: AudioFrame,
+        cancel: CancelFlag,
+    ) -> ManagerResult<SttTranscript> {
+        self.manager.submit_stt(
+            self.model_id.clone(),
+            Arc::clone(&self.engine),
+            frame.pcm,
+            self.effective_priority(),
+            cancel,
+        )
+    }
+
+    /// Transcribes mono `f32` PCM samples with an explicit scheduling [`Priority`].
+    pub fn transcribe_with_priority(
+        &self,
+        pcm: &[f32],
+        priority: Priority,
+        cancel: CancelFlag,
+    ) -> ManagerResult<SttTranscript> {
+        let pcm_arc: Arc<[f32]> = Arc::from(pcm);
+        self.manager.submit_stt(
+            self.model_id.clone(),
+            Arc::clone(&self.engine),
+            pcm_arc,
+            priority,
+            cancel,
+        )
+    }
+}
+
+impl std::fmt::Debug for SttClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SttClient")
+            .field("target", &self.target)
+            .field("model_id", &self.model_id)
+            .field("role_binding", &self.role_binding)
+            .field("capabilities", &self.capabilities)
+            .finish()
+    }
+}
+
+/// Typed client for Text-to-Speech inference routed through [`ModelManager`]
+/// on the `Priority::RealtimeAudio` lane with bounded [`AudioPcmStream`] backpressure.
+#[derive(Clone)]
+pub struct TtsClient {
+    manager: Arc<ModelManager>,
+    target: Target,
+    model_id: ModelId,
+    role_binding: Option<RoleBinding>,
+    capabilities: ModelCapabilities,
+    engine: Arc<dyn ManagedEngine>,
+}
+
+impl TtsClient {
+    pub(crate) fn new(
+        manager: Arc<ModelManager>,
+        target: Target,
+        model_id: ModelId,
+        role_binding: Option<RoleBinding>,
+        capabilities: ModelCapabilities,
+        engine: Arc<dyn ManagedEngine>,
+    ) -> Self {
+        Self {
+            manager,
+            target,
+            model_id,
+            role_binding,
+            capabilities,
+            engine,
+        }
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    pub fn model_id(&self) -> &ModelId {
+        &self.model_id
+    }
+
+    pub fn role_binding(&self) -> Option<&RoleBinding> {
+        self.role_binding.as_ref()
+    }
+
+    pub fn capabilities(&self) -> &ModelCapabilities {
+        &self.capabilities
+    }
+
+    pub fn sample_rate_hz(&self) -> u32 {
+        self.engine.tts_sample_rate_hz()
+    }
+
+    pub fn effective_priority(&self) -> Priority {
+        self.role_binding
+            .as_ref()
+            .map_or(Priority::RealtimeAudio, |b| b.default_priority)
+    }
+
+    /// Starts bounded streaming synthesis returning an [`AudioPcmStream`] of finite
+    /// `[-1.0, 1.0]` [`AudioFrame`] chunks on `Priority::RealtimeAudio`.
+    pub fn synthesize_stream(
+        &self,
+        request: TtsRequest,
+        cancel: CancelFlag,
+    ) -> ManagerResult<AudioPcmStream> {
+        self.synthesize_stream_with_priority(request, self.effective_priority(), cancel)
+    }
+
+    /// Starts bounded streaming synthesis with an explicit scheduling [`Priority`].
+    pub fn synthesize_stream_with_priority(
+        &self,
+        request: TtsRequest,
+        priority: Priority,
+        cancel: CancelFlag,
+    ) -> ManagerResult<AudioPcmStream> {
+        self.manager.submit_tts(
+            self.model_id.clone(),
+            Arc::clone(&self.engine),
+            request,
+            priority,
+            cancel,
+        )
+    }
+
+    /// Convenience helper that collects all streamed PCM samples into a single `Vec<f32>`.
+    pub fn synthesize_pcm(
+        &self,
+        request: TtsRequest,
+        cancel: CancelFlag,
+    ) -> ManagerResult<Vec<f32>> {
+        let stream = self.synthesize_stream(request, cancel)?;
+        stream.collect_pcm().map_err(|err| match err {
+            crate::Error::Cancelled => ManagerError::Cancelled,
+            other => ManagerError::Core(other),
+        })
+    }
+}
+
+impl std::fmt::Debug for TtsClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TtsClient")
+            .field("target", &self.target)
+            .field("model_id", &self.model_id)
+            .field("role_binding", &self.role_binding)
+            .field("capabilities", &self.capabilities)
+            .finish()
+    }
+}
+
+/// Managed Speech-to-Text engine adapter wrapping [`CpuSttEngine`] and optional
+/// [`CudaSttEngine`] with `VramArbiter` GPU eviction/reload and automatic CPU fallback.
+pub struct SttEngine {
+    model_id: ModelId,
+    capabilities: ModelCapabilities,
+    #[cfg(feature = "cuda")]
+    weights: SttWeights,
+    cpu: CpuSttEngine,
+    #[cfg(feature = "cuda")]
+    gpu_runtime: Option<Arc<crate::manager::GpuRuntime>>,
+    #[cfg(feature = "cuda")]
+    cuda: Mutex<Option<CudaSttEngine>>,
+    gpu_resident: AtomicBool,
+    cpu_fallback_count: AtomicUsize,
+    gpu_exec_count: AtomicUsize,
+}
+
+impl SttEngine {
+    /// Constructs a CPU-only managed STT engine.
+    pub fn new_cpu(model_id: ModelId, weights: SttWeights) -> crate::Result<Self> {
+        let cpu = CpuSttEngine::new(weights.clone())?;
+        Ok(Self {
+            model_id,
+            capabilities: ModelKind::Stt.default_capabilities(),
+            #[cfg(feature = "cuda")]
+            weights,
+            cpu,
+            #[cfg(feature = "cuda")]
+            gpu_runtime: None,
+            #[cfg(feature = "cuda")]
+            cuda: Mutex::new(None),
+            gpu_resident: AtomicBool::new(false),
+            cpu_fallback_count: AtomicUsize::new(0),
+            gpu_exec_count: AtomicUsize::new(0),
+        })
+    }
+
+    /// Constructs a CUDA-capable managed STT engine with a CPU fallback always ready.
+    ///
+    /// When `eager_load` is `true` (e.g., `ResidencyPolicy::PinnedGpu`), GPU weights are
+    /// uploaded immediately. When `false` (`ResidencyPolicy::EvictableGpu`), GPU upload is
+    /// deferred until `VramArbiter::acquire()` invokes `reload_gpu()`.
+    #[cfg(feature = "cuda")]
+    pub fn new_cuda(
+        model_id: ModelId,
+        runtime: Arc<crate::manager::GpuRuntime>,
+        weights: SttWeights,
+        eager_load: bool,
+    ) -> crate::Result<Self> {
+        let cpu = CpuSttEngine::new(weights.clone())?;
+        let cuda_engine = if eager_load {
+            Some(CudaSttEngine::new(Arc::clone(&runtime), &weights)?)
+        } else {
+            None
+        };
+        let is_resident = cuda_engine.is_some();
+        Ok(Self {
+            model_id,
+            capabilities: ModelKind::Stt.default_capabilities(),
+            weights,
+            cpu,
+            gpu_runtime: Some(runtime),
+            cuda: Mutex::new(cuda_engine),
+            gpu_resident: AtomicBool::new(is_resident),
+            cpu_fallback_count: AtomicUsize::new(0),
+            gpu_exec_count: AtomicUsize::new(0),
+        })
+    }
+
+    /// Constructs a managed STT engine according to `spec`'s residency policy and backend.
+    pub fn from_weights(
+        model_id: ModelId,
+        spec: &ModelSpec,
+        weights: SttWeights,
+        gpu_device: usize,
+    ) -> crate::Result<Self> {
+        let force_cpu = spec.residency == ResidencyPolicy::CpuOnly
+            || spec
+                .backend
+                .as_deref()
+                .is_some_and(|b| b.eq_ignore_ascii_case("cpu"));
+        #[cfg(feature = "cuda")]
+        if !force_cpu {
+            let eager = spec.residency == ResidencyPolicy::PinnedGpu;
+            match crate::manager::GpuRuntime::new(gpu_device, None) {
+                Ok(runtime) => {
+                    return Self::new_cuda(model_id, Arc::new(runtime), weights, eager);
+                }
+                Err(_) if spec.cpu_fallback => {}
+                Err(err) => return Err(err),
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = (force_cpu, gpu_device);
+
+        Self::new_cpu(model_id, weights)
+    }
+
+    pub fn is_gpu_resident(&self) -> bool {
+        self.gpu_resident.load(Ordering::SeqCst)
+    }
+
+    pub fn cpu_fallback_count(&self) -> usize {
+        self.cpu_fallback_count.load(Ordering::SeqCst)
+    }
+
+    pub fn gpu_exec_count(&self) -> usize {
+        self.gpu_exec_count.load(Ordering::SeqCst)
+    }
+}
+
+impl EvictableModel for SttEngine {
+    fn evict_gpu(&self) -> crate::Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            let mut guard = self.cuda.lock().expect("SttEngine cuda mutex poisoned");
+            *guard = None;
+        }
+        self.gpu_resident.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn reload_gpu(&self) -> crate::Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(runtime) = &self.gpu_runtime {
+            let mut guard = self.cuda.lock().expect("SttEngine cuda mutex poisoned");
+            if guard.is_none() {
+                let engine = CudaSttEngine::new(Arc::clone(runtime), &self.weights)?;
+                *guard = Some(engine);
+            }
+            self.gpu_resident.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+impl ManagedEngine for SttEngine {
+    fn model_id(&self) -> &ModelId {
+        &self.model_id
+    }
+
+    fn kind(&self) -> ModelKind {
+        ModelKind::Stt
+    }
+
+    fn capabilities(&self) -> &ModelCapabilities {
+        &self.capabilities
+    }
+
+    fn transcribe_stt(
+        &self,
+        pcm: &[f32],
+        use_cpu: bool,
+        cancel: CancelFlag,
+    ) -> crate::Result<SttTranscript> {
+        if cancel.is_cancelled() {
+            return Err(crate::Error::Cancelled);
+        }
+        #[cfg(feature = "cuda")]
+        if !use_cpu {
+            let guard = self.cuda.lock().expect("SttEngine cuda mutex poisoned");
+            if let Some(cuda) = guard.as_ref() {
+                self.gpu_exec_count.fetch_add(1, Ordering::SeqCst);
+                return cuda.transcribe(pcm, &cancel);
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = use_cpu;
+
+        self.cpu_fallback_count.fetch_add(1, Ordering::SeqCst);
+        self.cpu.transcribe(pcm, &cancel)
+    }
+}
+
+/// Managed Text-to-Speech engine adapter wrapping [`CpuTtsEngine`] and optional
+/// [`CudaTtsEngine`] with `VramArbiter` GPU eviction/reload and automatic CPU fallback.
+pub struct TtsEngine {
+    model_id: ModelId,
+    capabilities: ModelCapabilities,
+    weights: TtsWeights,
+    cpu: CpuTtsEngine,
+    #[cfg(feature = "cuda")]
+    gpu_runtime: Option<Arc<crate::manager::GpuRuntime>>,
+    #[cfg(feature = "cuda")]
+    cuda: Mutex<Option<CudaTtsEngine>>,
+    gpu_resident: AtomicBool,
+    cpu_fallback_count: AtomicUsize,
+    gpu_exec_count: AtomicUsize,
+}
+
+impl TtsEngine {
+    /// Constructs a CPU-only managed TTS engine.
+    pub fn new_cpu(model_id: ModelId, weights: TtsWeights) -> crate::Result<Self> {
+        let cpu = CpuTtsEngine::new(weights.clone())?;
+        Ok(Self {
+            model_id,
+            capabilities: ModelKind::Tts.default_capabilities(),
+            weights,
+            cpu,
+            #[cfg(feature = "cuda")]
+            gpu_runtime: None,
+            #[cfg(feature = "cuda")]
+            cuda: Mutex::new(None),
+            gpu_resident: AtomicBool::new(false),
+            cpu_fallback_count: AtomicUsize::new(0),
+            gpu_exec_count: AtomicUsize::new(0),
+        })
+    }
+
+    /// Constructs a CUDA-capable managed TTS engine with a CPU fallback always ready.
+    ///
+    /// When `eager_load` is `true` (`ResidencyPolicy::PinnedGpu`), GPU weights are uploaded
+    /// immediately. When `false` (`ResidencyPolicy::EvictableGpu`), GPU upload is deferred
+    /// until `VramArbiter::acquire()` invokes `reload_gpu()`.
+    #[cfg(feature = "cuda")]
+    pub fn new_cuda(
+        model_id: ModelId,
+        runtime: Arc<crate::manager::GpuRuntime>,
+        weights: TtsWeights,
+        eager_load: bool,
+    ) -> crate::Result<Self> {
+        let cpu = CpuTtsEngine::new(weights.clone())?;
+        let cuda_engine = if eager_load {
+            Some(CudaTtsEngine::new(Arc::clone(&runtime), &weights)?)
+        } else {
+            None
+        };
+        let is_resident = cuda_engine.is_some();
+        Ok(Self {
+            model_id,
+            capabilities: ModelKind::Tts.default_capabilities(),
+            weights,
+            cpu,
+            gpu_runtime: Some(runtime),
+            cuda: Mutex::new(cuda_engine),
+            gpu_resident: AtomicBool::new(is_resident),
+            cpu_fallback_count: AtomicUsize::new(0),
+            gpu_exec_count: AtomicUsize::new(0),
+        })
+    }
+
+    /// Constructs a managed TTS engine according to `spec`'s residency policy and backend.
+    pub fn from_weights(
+        model_id: ModelId,
+        spec: &ModelSpec,
+        weights: TtsWeights,
+        gpu_device: usize,
+    ) -> crate::Result<Self> {
+        let force_cpu = spec.residency == ResidencyPolicy::CpuOnly
+            || spec
+                .backend
+                .as_deref()
+                .is_some_and(|b| b.eq_ignore_ascii_case("cpu"));
+        #[cfg(feature = "cuda")]
+        if !force_cpu {
+            let eager = spec.residency == ResidencyPolicy::PinnedGpu;
+            match crate::manager::GpuRuntime::new(gpu_device, None) {
+                Ok(runtime) => {
+                    return Self::new_cuda(model_id, Arc::new(runtime), weights, eager);
+                }
+                Err(_) if spec.cpu_fallback => {}
+                Err(err) => return Err(err),
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = (force_cpu, gpu_device);
+
+        Self::new_cpu(model_id, weights)
+    }
+
+    pub fn is_gpu_resident(&self) -> bool {
+        self.gpu_resident.load(Ordering::SeqCst)
+    }
+
+    pub fn cpu_fallback_count(&self) -> usize {
+        self.cpu_fallback_count.load(Ordering::SeqCst)
+    }
+
+    pub fn gpu_exec_count(&self) -> usize {
+        self.gpu_exec_count.load(Ordering::SeqCst)
+    }
+}
+
+impl EvictableModel for TtsEngine {
+    fn evict_gpu(&self) -> crate::Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            let mut guard = self.cuda.lock().expect("TtsEngine cuda mutex poisoned");
+            *guard = None;
+        }
+        self.gpu_resident.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn reload_gpu(&self) -> crate::Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(runtime) = &self.gpu_runtime {
+            let mut guard = self.cuda.lock().expect("TtsEngine cuda mutex poisoned");
+            if guard.is_none() {
+                let engine = CudaTtsEngine::new(Arc::clone(runtime), &self.weights)?;
+                *guard = Some(engine);
+            }
+            self.gpu_resident.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+impl ManagedEngine for TtsEngine {
+    fn model_id(&self) -> &ModelId {
+        &self.model_id
+    }
+
+    fn kind(&self) -> ModelKind {
+        ModelKind::Tts
+    }
+
+    fn capabilities(&self) -> &ModelCapabilities {
+        &self.capabilities
+    }
+
+    fn tts_sample_rate_hz(&self) -> u32 {
+        self.weights.config.sample_rate_hz
+    }
+
+    fn synthesize_tts_stream(
+        &self,
+        request: TtsRequest,
+        use_cpu: bool,
+        cancel: CancelFlag,
+        tx: &AudioStreamSender,
+    ) -> crate::Result<()> {
+        if cancel.is_cancelled() {
+            return Err(crate::Error::Cancelled);
+        }
+        let pcm = {
+            #[cfg(feature = "cuda")]
+            let gpu_res = if !use_cpu {
+                let guard = self.cuda.lock().expect("TtsEngine cuda mutex poisoned");
+                if let Some(cuda) = guard.as_ref() {
+                    self.gpu_exec_count.fetch_add(1, Ordering::SeqCst);
+                    Some(cuda.synthesize_pcm(&request, &cancel))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            #[cfg(not(feature = "cuda"))]
+            let gpu_res: Option<crate::Result<Vec<f32>>> = {
+                let _ = use_cpu;
+                None
+            };
+
+            match gpu_res {
+                Some(res) => res?,
+                None => {
+                    self.cpu_fallback_count.fetch_add(1, Ordering::SeqCst);
+                    self.cpu.synthesize_pcm(&request, &cancel)?
+                }
+            }
+        };
+
+        let sample_rate_hz = self.weights.config.sample_rate_hz;
+        let chunk_samples = self.weights.config.chunk_samples.max(1);
+        for chunk in pcm.chunks(chunk_samples) {
+            if cancel.is_cancelled() {
+                return Err(crate::Error::Cancelled);
+            }
+            tx.send_frame(AudioFrame::new(sample_rate_hz, chunk))?;
+        }
+        Ok(())
     }
 }
 

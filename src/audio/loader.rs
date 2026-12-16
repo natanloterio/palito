@@ -7,7 +7,12 @@
 //! ready for [`crate::audio::CpuSttEngine`], [`crate::audio::CudaSttEngine`],
 //! [`crate::audio::CpuTtsEngine`], and [`crate::audio::CudaTtsEngine`].
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, Read},
+    path::Path,
+};
 
 use crate::{
     Error, Result,
@@ -243,11 +248,547 @@ fn take_stt_conv1d(
 }
 
 // ---------------------------------------------------------------------------
-// Public STT GGUF Loader
+// whisper.cpp GGML (.bin) Loader Helpers
 // ---------------------------------------------------------------------------
 
-/// Loads encoder-decoder Speech-to-Text weights (Whisper / Moonshine-style) from a GGUF file.
+/// Official `whisper.cpp` GGML `.bin` magic (`b"lmgg"` little-endian).
+const WHISPER_GGML_MAGIC: u32 = 0x6767_6d6c;
+
+fn is_whisper_ggml_file(path: &Path) -> Result<bool> {
+    let mut file = fs::File::open(path)?;
+    let mut magic = [0u8; 4];
+    match file.read_exact(&mut magic) {
+        Ok(()) => Ok(u32::from_le_bytes(magic) == WHISPER_GGML_MAGIC),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn read_u32_le(reader: &mut impl Read, field: &str) -> Result<u32> {
+    let mut buf = [0u8; 4];
+    reader
+        .read_exact(&mut buf)
+        .map_err(|_| invalid(format!("truncated whisper GGML {field}")))?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn read_i32_le(reader: &mut impl Read, field: &str) -> Result<i32> {
+    let mut buf = [0u8; 4];
+    reader
+        .read_exact(&mut buf)
+        .map_err(|_| invalid(format!("truncated whisper GGML {field}")))?;
+    Ok(i32::from_le_bytes(buf))
+}
+
+fn read_optional_i32_le(reader: &mut impl Read, field: &str) -> Result<Option<i32>> {
+    let mut buf = [0u8; 4];
+    let mut read = 0usize;
+    while read < 4 {
+        match reader.read(&mut buf[read..]) {
+            Ok(0) => {
+                if read == 0 {
+                    return Ok(None);
+                }
+                return Err(invalid(format!("truncated whisper GGML {field}")));
+            }
+            Ok(n) => read += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(Some(i32::from_le_bytes(buf)))
+}
+
+fn read_positive_i32_as_usize(reader: &mut impl Read, field: &str) -> Result<usize> {
+    let v = read_i32_le(reader, field)?;
+    if v <= 0 {
+        return Err(invalid(format!(
+            "whisper GGML {field} must be > 0, got {v}"
+        )));
+    }
+    usize::try_from(v)
+        .map_err(|_| invalid(format!("whisper GGML {field} ({v}) exceeds usize")))
+}
+
+fn read_nonneg_i32_as_usize(reader: &mut impl Read, field: &str) -> Result<usize> {
+    let v = read_i32_le(reader, field)?;
+    if v < 0 {
+        return Err(invalid(format!(
+            "whisper GGML {field} must be >= 0, got {v}"
+        )));
+    }
+    usize::try_from(v)
+        .map_err(|_| invalid(format!("whisper GGML {field} ({v}) exceeds usize")))
+}
+
+fn skip_exact_bytes(reader: &mut impl Read, mut remaining: usize, field: &str) -> Result<()> {
+    let mut scratch = [0u8; 8192];
+    while remaining > 0 {
+        let to_read = remaining.min(scratch.len());
+        reader
+            .read_exact(&mut scratch[..to_read])
+            .map_err(|_| invalid(format!("truncated whisper GGML {field}")))?;
+        remaining -= to_read;
+    }
+    Ok(())
+}
+
+/// Loads Speech-to-Text weights from an official `whisper.cpp` GGML `.bin` file
+/// (magic `0x67676d6c`, e.g. `ggml-small-q8_0.bin`, `ggml-small-q5_1.bin`, `ggml-tiny.bin`).
+fn load_stt_weights_from_whisper_ggml(path: &Path) -> Result<SttWeights> {
+    let file = fs::File::open(path)?;
+    let mut reader = io::BufReader::new(file);
+
+    let magic = read_u32_le(&mut reader, "magic")?;
+    if magic != WHISPER_GGML_MAGIC {
+        return Err(invalid(format!(
+            "unexpected whisper GGML magic 0x{magic:08x}, expected 0x{WHISPER_GGML_MAGIC:08x}"
+        )));
+    }
+
+    // 1. Parse the 11 little-endian i32 whisper_hparams fields.
+    let n_vocab = read_positive_i32_as_usize(&mut reader, "n_vocab")?;
+    let n_audio_ctx = read_positive_i32_as_usize(&mut reader, "n_audio_ctx")?;
+    let n_audio_state = read_positive_i32_as_usize(&mut reader, "n_audio_state")?;
+    let n_audio_head = read_positive_i32_as_usize(&mut reader, "n_audio_head")?;
+    let n_audio_layer = read_nonneg_i32_as_usize(&mut reader, "n_audio_layer")?;
+    let n_text_ctx = read_positive_i32_as_usize(&mut reader, "n_text_ctx")?;
+    let n_text_state = read_positive_i32_as_usize(&mut reader, "n_text_state")?;
+    let n_text_head = read_positive_i32_as_usize(&mut reader, "n_text_head")?;
+    let n_text_layer = read_nonneg_i32_as_usize(&mut reader, "n_text_layer")?;
+    let n_mels = read_positive_i32_as_usize(&mut reader, "n_mels")?;
+    let _ftype = read_i32_le(&mut reader, "ftype")?;
+
+    if n_audio_state != n_text_state {
+        return Err(invalid(format!(
+            "whisper GGML n_audio_state ({n_audio_state}) != n_text_state ({n_text_state})"
+        )));
+    }
+    if n_audio_head != n_text_head {
+        return Err(invalid(format!(
+            "whisper GGML n_audio_head ({n_audio_head}) != n_text_head ({n_text_head})"
+        )));
+    }
+
+    // 2. Skip the mel filters section (n_mel_filters * n_fft_bins f32 values).
+    let n_mel_filters = read_nonneg_i32_as_usize(&mut reader, "n_mel_filters")?;
+    let n_fft_bins = read_nonneg_i32_as_usize(&mut reader, "n_fft_bins")?;
+    let mel_filter_bytes = n_mel_filters
+        .checked_mul(n_fft_bins)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| invalid("whisper GGML mel filters size overflow"))?;
+    skip_exact_bytes(&mut reader, mel_filter_bytes, "mel filters")?;
+
+    let n_fft = if n_fft_bins > 1 {
+        (n_fft_bins - 1) * 2
+    } else {
+        400
+    };
+
+    // 3. Parse the vocabulary section (n_vocab_tokens entries of len: i32 + bytes).
+    let n_vocab_tokens = read_nonneg_i32_as_usize(&mut reader, "n_vocab_tokens")?;
+    let mut vocab_pieces = Vec::with_capacity(n_vocab_tokens.min(131_072));
+    for idx in 0..n_vocab_tokens {
+        let tok_len = read_nonneg_i32_as_usize(&mut reader, "vocab token len")?;
+        if tok_len > 1024 * 1024 {
+            return Err(invalid(format!(
+                "whisper GGML vocab token {idx} length {tok_len} exceeds 1 MiB"
+            )));
+        }
+        let mut tok_bytes = vec![0u8; tok_len];
+        reader
+            .read_exact(&mut tok_bytes)
+            .map_err(|_| invalid(format!("truncated whisper GGML vocab token {idx}")))?;
+        vocab_pieces.push(String::from_utf8_lossy(&tok_bytes).into_owned());
+    }
+
+    // 4. Parse the tensor stream until clean EOF. Extra/unknown tensors are kept in the
+    //    map and safely ignored during SttWeights extraction.
+    let mut tensors: HashMap<String, Tensor> = HashMap::new();
+    loop {
+        let Some(n_dims_i32) = read_optional_i32_le(&mut reader, "tensor n_dims")? else {
+            break;
+        };
+        let n_dims = usize::try_from(n_dims_i32)
+            .ok()
+            .filter(|&d| (1..=4).contains(&d))
+            .ok_or_else(|| invalid(format!("invalid whisper GGML tensor n_dims {n_dims_i32}")))?;
+        let name_len = read_nonneg_i32_as_usize(&mut reader, "tensor name_len")?;
+        if name_len == 0 || name_len > 4096 {
+            return Err(invalid(format!(
+                "invalid whisper GGML tensor name_len {name_len}"
+            )));
+        }
+        let ftype_i32 = read_i32_le(&mut reader, "tensor ftype")?;
+        let kind = u32::try_from(ftype_i32)
+            .map_err(|_| invalid(format!("negative whisper GGML tensor ftype {ftype_i32}")))?;
+
+        let mut dims = Vec::with_capacity(n_dims);
+        let mut total_elems: usize = 1;
+        for d in 0..n_dims {
+            let ne = read_positive_i32_as_usize(&mut reader, &format!("tensor ne[{d}]"))?;
+            total_elems = total_elems
+                .checked_mul(ne)
+                .ok_or_else(|| invalid("whisper GGML tensor element count overflow"))?;
+            dims.push(ne);
+        }
+
+        let mut name_bytes = vec![0u8; name_len];
+        reader
+            .read_exact(&mut name_bytes)
+            .map_err(|_| invalid("truncated whisper GGML tensor name"))?;
+        let name = String::from_utf8(name_bytes)
+            .map_err(|_| invalid("non-UTF-8 whisper GGML tensor name"))?;
+
+        let (block_elems, block_bytes, _) = crate::gguf::layout(kind).map_err(|_| {
+            invalid(format!(
+                "unsupported whisper GGML tensor type {kind} for '{name}'"
+            ))
+        })?;
+        if !dims[0].is_multiple_of(block_elems) || !total_elems.is_multiple_of(block_elems) {
+            return Err(invalid(format!(
+                "whisper GGML tensor '{name}' dims={dims:?} not divisible by block size {block_elems}"
+            )));
+        }
+        let nbytes = (total_elems / block_elems)
+            .checked_mul(block_bytes)
+            .ok_or_else(|| invalid(format!("whisper GGML tensor '{name}' byte length overflow")))?;
+
+        let mut raw = vec![0u8; nbytes];
+        reader
+            .read_exact(&mut raw)
+            .map_err(|_| invalid(format!("truncated whisper GGML tensor payload for '{name}'")))?;
+
+        // whisper.cpp stores 1D conv biases (encoder.conv1.bias, encoder.conv2.bias) with
+        // 2D shape ne = [1, n_audio_state]. Normalize singleton-wrapped biases to 1D.
+        if name.ends_with(".bias") && dims.len() == 2 && (dims[0] == 1 || dims[1] == 1) {
+            dims = vec![total_elems];
+        }
+
+        let storage = if kind == 0 {
+            let mut vals = Vec::with_capacity(total_elems);
+            for chunk in raw.chunks_exact(4) {
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if !v.is_finite() {
+                    return Err(invalid(format!(
+                        "whisper GGML tensor '{name}' contains non-finite F32 value"
+                    )));
+                }
+                vals.push(v);
+            }
+            Storage::F32(vals)
+        } else {
+            if !crate::gguf::all_finite_packed(kind, &raw, block_bytes) {
+                return Err(invalid(format!(
+                    "whisper GGML tensor '{name}' contains non-finite quantized/F16 value"
+                )));
+            }
+            Storage::Packed { kind, bytes: raw }
+        };
+
+        tensors.insert(
+            name,
+            Tensor {
+                dims,
+                storage,
+                accelerated: false,
+                int8_kernels: false,
+                block_elements: block_elems,
+            },
+        );
+    }
+
+    let d_model = n_audio_state;
+    let n_head = n_audio_head;
+    let d_ff = tensors
+        .get("encoder.blocks.0.mlp.0.weight")
+        .and_then(|t| t.dims.get(1).copied())
+        .unwrap_or(d_model * 4);
+
+    let sot_token_id = vocab_pieces
+        .iter()
+        .position(|p| p == "<|startoftranscript|>" || p == "<|sot|>")
+        .map(|i| i as i32)
+        .unwrap_or_else(|| {
+            if n_vocab > 50_258 {
+                50_258
+            } else if n_vocab > 50_257 {
+                50_257
+            } else {
+                1usize.min(n_vocab - 1) as i32
+            }
+        });
+    let eot_token_id = vocab_pieces
+        .iter()
+        .position(|p| p == "<|endoftext|>" || p == "<|eot|>")
+        .map(|i| i as i32)
+        .unwrap_or_else(|| {
+            if n_vocab > 50_258 {
+                50_257
+            } else if n_vocab > 50_256 {
+                50_256
+            } else {
+                2usize.min(n_vocab - 1) as i32
+            }
+        });
+
+    let config = SttConfig {
+        mel: MelConfig {
+            sample_rate_hz: 16_000,
+            n_fft,
+            hop_length: 160,
+            n_mels,
+            f_min: 0.0,
+            f_max: 8_000.0,
+        },
+        d_model,
+        n_head,
+        d_ff,
+        n_encoder_layers: n_audio_layer,
+        n_decoder_layers: n_text_layer,
+        vocab_size: n_vocab,
+        max_source_positions: n_audio_ctx,
+        max_target_positions: n_text_ctx,
+        sot_token_id,
+        eot_token_id,
+        max_decode_tokens: 64,
+        eps: 1e-5,
+    };
+
+    let t = &mut tensors;
+    let conv1 = take_stt_conv1d(
+        t,
+        "encoder.conv1.weight",
+        "encoder.conv1.bias",
+        n_mels,
+        d_model,
+        1,
+        1,
+    )?;
+    let conv2 = take_stt_conv1d(
+        t,
+        "encoder.conv2.weight",
+        "encoder.conv2.bias",
+        d_model,
+        d_model,
+        2,
+        1,
+    )?;
+    let enc_pos_embd = take_2d(
+        t,
+        &["encoder.positional_embedding", "encoder.pos_embd.weight"],
+        d_model,
+        n_audio_ctx,
+    )?;
+
+    let mut encoder_layers = Vec::with_capacity(n_audio_layer);
+    for i in 0..n_audio_layer {
+        let p = format!("encoder.blocks.{i}");
+        encoder_layers.push(SttEncoderLayerWeights {
+            self_attn_ln: take_stt_ln(
+                t,
+                &[&format!("{p}.attn_ln.weight")],
+                &[&format!("{p}.attn_ln.bias")],
+                d_model,
+            )?,
+            q_proj: take_stt_linear(
+                t,
+                &format!("{p}.attn.query.weight"),
+                &format!("{p}.attn.query.bias"),
+                d_model,
+                d_model,
+            )?,
+            k_proj: take_stt_linear(
+                t,
+                &format!("{p}.attn.key.weight"),
+                &format!("{p}.attn.key.bias"),
+                d_model,
+                d_model,
+            )?,
+            v_proj: take_stt_linear(
+                t,
+                &format!("{p}.attn.value.weight"),
+                &format!("{p}.attn.value.bias"),
+                d_model,
+                d_model,
+            )?,
+            o_proj: take_stt_linear(
+                t,
+                &format!("{p}.attn.out.weight"),
+                &format!("{p}.attn.out.bias"),
+                d_model,
+                d_model,
+            )?,
+            ffn_ln: take_stt_ln(
+                t,
+                &[&format!("{p}.mlp_ln.weight")],
+                &[&format!("{p}.mlp_ln.bias")],
+                d_model,
+            )?,
+            fc1: take_stt_linear(
+                t,
+                &format!("{p}.mlp.0.weight"),
+                &format!("{p}.mlp.0.bias"),
+                d_model,
+                d_ff,
+            )?,
+            fc2: take_stt_linear(
+                t,
+                &format!("{p}.mlp.2.weight"),
+                &format!("{p}.mlp.2.bias"),
+                d_ff,
+                d_model,
+            )?,
+        });
+    }
+    let enc_ln_post = take_stt_ln(
+        t,
+        &["encoder.ln_post.weight"],
+        &["encoder.ln_post.bias"],
+        d_model,
+    )?;
+
+    let token_embd = take_2d(
+        t,
+        &["decoder.token_embedding.weight", "token_embd.weight"],
+        d_model,
+        n_vocab,
+    )?;
+    let dec_pos_embd = take_2d(
+        t,
+        &["decoder.positional_embedding", "decoder.pos_embd.weight"],
+        d_model,
+        n_text_ctx,
+    )?;
+
+    let mut decoder_layers = Vec::with_capacity(n_text_layer);
+    for i in 0..n_text_layer {
+        let p = format!("decoder.blocks.{i}");
+        decoder_layers.push(SttDecoderLayerWeights {
+            self_attn_ln: take_stt_ln(
+                t,
+                &[&format!("{p}.attn_ln.weight")],
+                &[&format!("{p}.attn_ln.bias")],
+                d_model,
+            )?,
+            self_q_proj: take_stt_linear(
+                t,
+                &format!("{p}.attn.query.weight"),
+                &format!("{p}.attn.query.bias"),
+                d_model,
+                d_model,
+            )?,
+            self_k_proj: take_stt_linear(
+                t,
+                &format!("{p}.attn.key.weight"),
+                &format!("{p}.attn.key.bias"),
+                d_model,
+                d_model,
+            )?,
+            self_v_proj: take_stt_linear(
+                t,
+                &format!("{p}.attn.value.weight"),
+                &format!("{p}.attn.value.bias"),
+                d_model,
+                d_model,
+            )?,
+            self_o_proj: take_stt_linear(
+                t,
+                &format!("{p}.attn.out.weight"),
+                &format!("{p}.attn.out.bias"),
+                d_model,
+                d_model,
+            )?,
+            cross_attn_ln: take_stt_ln(
+                t,
+                &[&format!("{p}.cross_attn_ln.weight")],
+                &[&format!("{p}.cross_attn_ln.bias")],
+                d_model,
+            )?,
+            cross_q_proj: take_stt_linear(
+                t,
+                &format!("{p}.cross_attn.query.weight"),
+                &format!("{p}.cross_attn.query.bias"),
+                d_model,
+                d_model,
+            )?,
+            cross_k_proj: take_stt_linear(
+                t,
+                &format!("{p}.cross_attn.key.weight"),
+                &format!("{p}.cross_attn.key.bias"),
+                d_model,
+                d_model,
+            )?,
+            cross_v_proj: take_stt_linear(
+                t,
+                &format!("{p}.cross_attn.value.weight"),
+                &format!("{p}.cross_attn.value.bias"),
+                d_model,
+                d_model,
+            )?,
+            cross_o_proj: take_stt_linear(
+                t,
+                &format!("{p}.cross_attn.out.weight"),
+                &format!("{p}.cross_attn.out.bias"),
+                d_model,
+                d_model,
+            )?,
+            ffn_ln: take_stt_ln(
+                t,
+                &[&format!("{p}.mlp_ln.weight")],
+                &[&format!("{p}.mlp_ln.bias")],
+                d_model,
+            )?,
+            fc1: take_stt_linear(
+                t,
+                &format!("{p}.mlp.0.weight"),
+                &format!("{p}.mlp.0.bias"),
+                d_model,
+                d_ff,
+            )?,
+            fc2: take_stt_linear(
+                t,
+                &format!("{p}.mlp.2.weight"),
+                &format!("{p}.mlp.2.bias"),
+                d_ff,
+                d_model,
+            )?,
+        });
+    }
+    let dec_ln_post = take_stt_ln(
+        t,
+        &["decoder.ln.weight", "decoder.ln_post.weight"],
+        &["decoder.ln.bias", "decoder.ln_post.bias"],
+        d_model,
+    )?;
+
+    let weights = SttWeights {
+        config,
+        conv1,
+        conv2,
+        enc_pos_embd,
+        encoder_layers,
+        enc_ln_post,
+        token_embd,
+        dec_pos_embd,
+        decoder_layers,
+        dec_ln_post,
+        vocab_pieces,
+    };
+    weights.validate()?;
+    Ok(weights)
+}
+
+// ---------------------------------------------------------------------------
+// Public STT GGUF / GGML Loader
+// ---------------------------------------------------------------------------
+
+/// Loads encoder-decoder Speech-to-Text weights (Whisper / Moonshine-style) from a GGUF file
+/// or an official `whisper.cpp` GGML `.bin` file.
 pub fn load_stt_weights_from_gguf(path: &Path) -> Result<SttWeights> {
+    if is_whisper_ggml_file(path)? {
+        return load_stt_weights_from_whisper_ggml(path);
+    }
     let mut gguf = Gguf::open(path, true)?;
     let meta = &gguf.metadata;
     let arch = meta_str(meta, &["general.architecture"]).unwrap_or("whisper");

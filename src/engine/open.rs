@@ -30,12 +30,21 @@ pub(super) fn open(path: &Path, options: &EngineOptions) -> Result<Opened> {
     if options.threads == 0 {
         return Err(Error::Invalid("threads must be positive".into()));
     }
-    if options.auto_tune.is_some()
-        && (options.device != Device::Cpu || crate::plt1::is_plt1_file(path))
-    {
-        return Err(Error::Invalid(
-            "--auto-tune currently supports GGUF models on --backend cpu".into(),
-        ));
+    if options.auto_tune.is_some() {
+        let supported_device = match options.device {
+            Device::Cpu => true,
+            Device::Cuda => cfg!(feature = "cuda"),
+            Device::Vulkan | Device::Metal => false,
+        };
+        if !supported_device
+            || crate::plt1::is_plt1_file(path)
+            || crate::plt1::is_plt2_file(path)
+        {
+            return Err(Error::Invalid(
+                "--auto-tune currently supports GGUF models on --backend cpu or --backend cuda"
+                    .into(),
+            ));
+        }
     }
     let trained = crate::model_context_tokens(path)?;
     match options.device {
@@ -54,7 +63,7 @@ pub(super) fn open_slots(
 ) -> Result<Opened<dyn SlotBackend>> {
     if options.auto_tune.is_some() {
         return Err(Error::Invalid(
-            "--auto-tune currently supports GGUF models on --backend cpu".into(),
+            "--auto-tune currently requires --parallel 1".into(),
         ));
     }
     if options.device != Device::Cuda {
@@ -207,7 +216,7 @@ fn open_cuda_profiles<B: Backend + ?Sized>(
             matmul,
             kv_cache: options.kv_cache,
             sparse_kv_tokens: options.sparse_kv_tokens,
-            decode_graph: graph,
+            decode_graph: graph && options.auto_tune.is_none(),
             fit_context: fit,
             prefix_cache: options.prefix_cache,
             slots,
@@ -218,6 +227,7 @@ fn open_cuda_profiles<B: Backend + ?Sized>(
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
             }),
+            auto_tune: options.auto_tune.clone(),
         };
         let error = match open_backend(path, &config, cuda) {
             Ok(backend) => {
@@ -274,6 +284,9 @@ fn open_cuda_profiles<B: Backend + ?Sized>(
 fn cuda_attempts(options: &EngineOptions) -> Vec<(crate::cuda::CudaMatmul, bool)> {
     use crate::cuda::CudaMatmul;
     let graphs = |matmul: CudaMatmul| -> Vec<bool> {
+        if options.auto_tune.is_some() {
+            return vec![false];
+        }
         match options.decode_graph {
             Some(graph) => vec![graph],
             None if fast_decode(matmul) => vec![true, false],

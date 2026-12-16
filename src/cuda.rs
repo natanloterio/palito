@@ -1,4 +1,5 @@
 //! Independent CUDA kernels over packed GGUF weights. No GGML or native inference engine.
+pub mod autotune;
 pub mod diagnostics;
 
 use crate::{
@@ -177,6 +178,9 @@ pub struct CudaOptions {
     /// Optional forced number of resident GPU layers (`None` = auto-fit all layers
     /// or auto-offload overflow layers across RAM/SSD via double-buffered PCIe streaming).
     pub gpu_layers: Option<usize>,
+    /// Optional Living Model auto-tuning configuration (live telemetry, idle 1-bit
+    /// quantization, zero-peak VRAM overlay loading, and surgical Vault auto-healing).
+    pub auto_tune: Option<crate::autotune::AutoTuneConfig>,
 }
 
 impl Default for CudaOptions {
@@ -195,6 +199,7 @@ impl Default for CudaOptions {
             paged_kv: false,
             kv_pool_fraction: None,
             gpu_layers: None,
+            auto_tune: None,
         }
     }
 }
@@ -904,19 +909,30 @@ impl DeferredEmbedding {
     }
 }
 
-struct DeviceTensor {
-    bytes: CudaSlice<u8>,
-    kind: i32,
-    width: i32,
-    rows: i32,
+pub(super) struct DeviceTensor {
+    pub(super) bytes: CudaSlice<u8>,
+    pub(super) kind: i32,
+    pub(super) width: i32,
+    pub(super) rows: i32,
     #[cfg(feature = "qtip-research")]
     qtip: Option<qtip::QtipTensor>,
 }
 
 impl DeviceTensor {
-    fn upload(tensor: Tensor, stream: &Arc<CudaStream>) -> Result<Self> {
+    pub(super) fn upload(tensor: Tensor, stream: &Arc<CudaStream>) -> Result<Self> {
         let mut uploader = DoublePinnedStaging::new(stream);
         Self::upload_with_pinned(tensor, stream, &mut uploader, None)
+    }
+
+    pub(super) fn placeholder(stream: &Arc<CudaStream>) -> Result<Self> {
+        Ok(Self {
+            bytes: stream.alloc_zeros::<u8>(4).map_err(failure)?,
+            kind: 0,
+            width: 0,
+            rows: 0,
+            #[cfg(feature = "qtip-research")]
+            qtip: None,
+        })
     }
 
     fn upload_with_staging(
@@ -2552,6 +2568,8 @@ pub struct CudaBackend {
     paged_prefix_cache: bool,
     /// Prepared append plan for single-slot `batched_prefill_inner` calls when `paged_kv` is active.
     active_paged_append: Option<paged_kv::AppendBatch>,
+    /// Optional Living Model auto-tuning runtime state (`None` unless `CudaOptions::auto_tune` is set).
+    autotune: Option<autotune::CudaAutoTuneState>,
 }
 
 /// Warps sharing one output row in `matvec_packed_rows` (mirrors the device
@@ -2771,6 +2789,9 @@ pub fn open_backend(
     options: CudaOptions,
 ) -> Result<Box<dyn Backend>> {
     if crate::plt1::is_plt2_file(path) {
+        if options.auto_tune.is_some() {
+            return Err(invalid("--auto-tune currently supports GGUF models only"));
+        }
         return plt2_runtime::open_backend(path, config, options);
     }
     let metadata = crate::gguf::Gguf::read_scalar_metadata(path)?;
@@ -2778,14 +2799,29 @@ pub fn open_backend(
         Some(crate::gguf::Value::Text(arch))
             if matches!(arch.as_str(), "gemma4" | "gemma-embedding2") =>
         {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             return gemma4_device::open(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch)) if arch == "lfm3" => {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             return lfm3_device::open(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch))
             if matches!(arch.as_str(), "muse-glimmer" | "ricursive" | "flint") =>
         {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             return wave3_device::open(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch))
@@ -2798,11 +2834,21 @@ pub fn open_backend(
                     | "qwen4exp"
             ) =>
         {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             return wave4_device::open(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch))
             if matches!(arch.as_str(), "qwen35" | "qwen35moe") =>
         {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             if options.sparse_kv_tokens.is_some() {
                 return Err(invalid(
                     "--sparse-kv is not supported for hybrid qwen35/qwen35moe models",
@@ -2811,6 +2857,11 @@ pub fn open_backend(
             return qwen35_device::open(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch)) if arch == "hypersphere_resolvent" => {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             return hypersphere_resolvent_device::open(path, config, options);
         }
         _ => {}
@@ -2826,6 +2877,9 @@ pub fn open_slot_backend(
     config: &Config,
     options: CudaOptions,
 ) -> Result<Box<dyn crate::slots::SlotBackend>> {
+    if options.auto_tune.is_some() {
+        return Err(invalid("CUDA --auto-tune currently requires --parallel 1"));
+    }
     if crate::plt1::is_plt2_file(path) {
         return plt2_runtime::open_slot_backend(path, config, options);
     }
@@ -2889,6 +2943,16 @@ impl CudaBackend {
             return Err(invalid(
                 "CUDA requires a positive device budget and context <= 65535",
             ));
+        }
+        if let Some(at_cfg) = &options.auto_tune {
+            at_cfg.policy.validate()?;
+            if options.slots > 1 {
+                return Err(invalid("CUDA --auto-tune currently requires --parallel 1"));
+            }
+            if crate::plt1::is_plt1_file(path) || crate::plt1::is_plt2_file(path) {
+                return Err(invalid("--auto-tune currently supports GGUF models only"));
+            }
+            options.decode_graph = false;
         }
         nvrtc::ensure_libraries().map_err(failure)?;
         let context = CudaContext::new(options.device).map_err(failure)?;
@@ -3887,7 +3951,10 @@ impl CudaBackend {
             reservation,
         } = device_reservation(path, &weights, &options, kv_format)?;
         let is_plt1_check = crate::plt1::is_plt1_file(path);
-        let can_dense_offload = s.experts == 0 && !is_plt1_check && options.slots == 1;
+        let can_dense_offload = s.experts == 0
+            && !is_plt1_check
+            && options.slots == 1
+            && options.auto_tune.is_none();
         let dense_offload_plan = if can_dense_offload
             && (options.gpu_layers.is_some()
                 || admit(reservation, options.memory_limit_bytes, free_u64).is_err())
@@ -4082,6 +4149,7 @@ impl CudaBackend {
             && !is_plt1
             && s.experts == 0
             && weights.gemma.is_none()
+            && options.auto_tune.is_none()
             && work.gate.len() * 4 >= 210)
         .then(|| functions.get("repack_q6k_soa_chunk"))
         .flatten();
@@ -4089,10 +4157,23 @@ impl CudaBackend {
             .as_ref()
             .map(|plan| weights.layers.split_off(plan.gpu_layers));
         let mut upload_staging = DoublePinnedStaging::new(&stream);
-        let mut weights = weights.map(|t| {
-            let repack = repack_q6k_fn.map(|f| (f, &mut work.gate));
-            DeviceTensor::upload_with_pinned(t, &stream, &mut upload_staging, repack)
-        })?;
+        let (mut weights, autotune_state) = if let Some(at_cfg) = options.auto_tune.clone() {
+            let (dev_weights, at_state) = upload_weights_with_autotune(
+                path,
+                weights,
+                at_cfg,
+                &context,
+                &stream,
+                &mut upload_staging,
+            )?;
+            (dev_weights, Some(at_state))
+        } else {
+            let dev_weights = weights.map(|t| {
+                let repack = repack_q6k_fn.map(|f| (f, &mut work.gate));
+                DeviceTensor::upload_with_pinned(t, &stream, &mut upload_staging, repack)
+            })?;
+            (dev_weights, None)
+        };
         let dense_offload = match (dense_offload_plan, offloaded_host_layers) {
             (Some(plan), Some(offloaded)) if !offloaded.is_empty() => Some(
                 DenseLayerOffload::new(&context, &stream, plan.gpu_layers, plan.ram_layers, offloaded)?,
@@ -4153,7 +4234,11 @@ impl CudaBackend {
             paged_seq,
             paged_prefix_cache: options.prefix_cache,
             active_paged_append: None,
+            autotune: autotune_state,
         };
+        if backend.autotune.is_some() {
+            backend.recompute_weight_memory();
+        }
         #[cfg(feature = "qtip-research")]
         if has_qtip {
             let layers = &backend.weights.layers;
@@ -4330,7 +4415,8 @@ impl CudaBackend {
         // attention RMSNorm into work.normalized.
         let mut attention_normalized = false;
         let mut norm_q8_ready = false;
-        let use_q8_decode = self.matmul == CudaMatmul::Int8Fast
+        let use_q8_decode = self.autotune.is_none()
+            && self.matmul == CudaMatmul::Int8Fast
             && self.work.decode_q8.is_some()
             && self.weights.layers.iter().any(|l| {
                 [&l.q, &l.k, &l.v, &l.output, &l.up, &l.down]
@@ -4415,6 +4501,17 @@ impl CudaBackend {
                     s.epsilon
                 );
             }
+            if let Some(at) = self.autotune.as_mut() {
+                at.dev_telemetry.record_domain(
+                    &at.kernels,
+                    &self.stream,
+                    index,
+                    crate::autotune::telemetry::InputDomain::AttnNorm,
+                    &self.work.normalized,
+                    1,
+                    s.width,
+                )?;
+            }
             let fused_qk_chain = self.matmul.f32_tiled()
                 && !olmo2
                 && !olmoe
@@ -4473,7 +4570,56 @@ impl CudaBackend {
             };
             #[cfg(not(feature = "qtip-research"))]
             let ran_plt1_qkv = false;
-            if ran_plt1_qkv {
+            let ran_autotune_qkv = if let Some(at) = self.autotune.as_mut()
+                && (at.layers[index].q.is_tuned()
+                    || at.layers[index].k.is_tuned()
+                    || at.layers[index].v.is_tuned())
+            {
+                let layer_at = &at.layers[index];
+                launch_dense_or_adaptive(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    &at.kernels,
+                    &mut at.scratch_hot,
+                    &mut at.scratch_cold,
+                    &layer_at.q,
+                    &l.q,
+                    &self.work.normalized,
+                    &mut self.work.q,
+                    &self.work.ids,
+                )?;
+                launch_dense_or_adaptive(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    &at.kernels,
+                    &mut at.scratch_hot,
+                    &mut at.scratch_cold,
+                    &layer_at.k,
+                    &l.k,
+                    &self.work.normalized,
+                    &mut self.work.k,
+                    &self.work.ids,
+                )?;
+                launch_dense_or_adaptive(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    &at.kernels,
+                    &mut at.scratch_hot,
+                    &mut at.scratch_cold,
+                    &layer_at.v,
+                    &l.v,
+                    &self.work.normalized,
+                    &mut self.work.v,
+                    &self.work.ids,
+                )?;
+                true
+            } else {
+                false
+            };
+            if ran_plt1_qkv || ran_autotune_qkv {
             } else if self.qtip_chain {
                 // The previous layer's down launch zeroed q, k and v.
                 qtip_multi!(
@@ -5555,6 +5701,17 @@ impl CudaBackend {
                 );
             }
             let t = &l.output;
+            if let Some(at) = self.autotune.as_mut() {
+                at.dev_telemetry.record_domain(
+                    &at.kernels,
+                    &self.stream,
+                    index,
+                    crate::autotune::telemetry::InputDomain::AttnOut,
+                    &self.work.attended,
+                    1,
+                    s.heads * s.dim,
+                )?;
+            }
             #[cfg(feature = "qtip-research")]
             let ran_plt1_o = if let Some(plt1) = &self.plt1_hyb {
                 let pl = &plt1.layers[index];
@@ -5588,7 +5745,27 @@ impl CudaBackend {
             };
             #[cfg(not(feature = "qtip-research"))]
             let ran_plt1_o = false;
-            if ran_plt1_o {
+            let ran_autotune_o = if let Some(at) = self.autotune.as_mut()
+                && at.layers[index].output.is_tuned()
+            {
+                launch_dense_or_adaptive(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    &at.kernels,
+                    &mut at.scratch_hot,
+                    &mut at.scratch_cold,
+                    &at.layers[index].output,
+                    t,
+                    &self.work.attended,
+                    &mut self.work.projected,
+                    &self.work.ids,
+                )?;
+                true
+            } else {
+                false
+            };
+            if ran_plt1_o || ran_autotune_o {
             } else if self.qtip_chain {
                 let gate = l.gate.as_ref().expect("QTIP3 chain layers are gated");
                 qtip_multi!(
@@ -5745,7 +5922,8 @@ impl CudaBackend {
             } else {
                 256
             };
-            let fused_norm = !plt1_active
+            let fused_norm = self.autotune.is_none()
+                && !plt1_active
                 && s.residual_scale == 1.0
                 && self.matmul.f32_tiled()
                 && s.width <= FUSED_NORM_MAX_WIDTH;
@@ -5866,6 +6044,17 @@ impl CudaBackend {
                     s.epsilon
                 );
             }
+            if let Some(at) = self.autotune.as_mut() {
+                at.dev_telemetry.record_domain(
+                    &at.kernels,
+                    &self.stream,
+                    index,
+                    crate::autotune::telemetry::InputDomain::FfnNorm,
+                    &self.work.normalized,
+                    1,
+                    s.width,
+                )?;
+            }
             if let Some(b) = affine {
                 affine_ffn!(self, l, b, 1i32, w, s.parallel_residual);
                 continue;
@@ -5927,9 +6116,92 @@ impl CudaBackend {
                         &mut self.work.status
                     );
                 }
+                if let Some(at) = self.autotune.as_mut() {
+                    at.dev_telemetry.record_moe_hits(
+                        &at.kernels,
+                        &self.stream,
+                        index,
+                        &self.work.ids,
+                        s.used,
+                        s.experts,
+                    )?;
+                }
             }
             let moe = i32::from(l.router.is_some());
             let gate = l.gate.as_ref().expect("gated CUDA layer");
+            let ran_autotune_moe = if moe != 0
+                && let Some(at) = self.autotune.as_mut()
+                && at.layers[index].has_tuned_moe()
+            {
+                run_adaptive_moe_layer(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    &at.kernels,
+                    &at.layers[index],
+                    gate,
+                    &l.up,
+                    &l.down,
+                    &self.work.normalized,
+                    &self.work.ids,
+                    &self.work.probabilities,
+                    &mut self.work.gate,
+                    &mut self.work.up,
+                    &mut self.work.down,
+                    &mut self.work.projected,
+                    s.width,
+                    s.hidden,
+                    s.experts,
+                    s.used,
+                    gemma.is_some(),
+                )?;
+                true
+            } else {
+                false
+            };
+            let ran_autotune_dense_gu = if !ran_autotune_moe
+                && moe == 0
+                && let Some(at) = self.autotune.as_mut()
+                && (at.layers[index].gate.is_tuned() || at.layers[index].up.is_tuned())
+            {
+                let layer_at = &at.layers[index];
+                launch_dense_or_adaptive(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    &at.kernels,
+                    &mut at.scratch_hot,
+                    &mut at.scratch_cold,
+                    &layer_at.gate,
+                    gate,
+                    &self.work.normalized,
+                    &mut self.work.gate,
+                    &self.work.ids,
+                )?;
+                launch_dense_or_adaptive(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    &at.kernels,
+                    &mut at.scratch_hot,
+                    &mut at.scratch_cold,
+                    &layer_at.up,
+                    &l.up,
+                    &self.work.normalized,
+                    &mut self.work.up,
+                    &self.work.ids,
+                )?;
+                at.kernels.gated_activation(
+                    &self.stream,
+                    &mut self.work.gate,
+                    &self.work.up,
+                    s.hidden,
+                    gemma.is_some(),
+                )?;
+                true
+            } else {
+                false
+            };
             #[cfg(feature = "qtip-research")]
             let ran_plt1_mlp = if let Some(plt1) = &self.plt1_hyb {
                 let pl = &plt1.layers[index];
@@ -5962,7 +6234,7 @@ impl CudaBackend {
             };
             #[cfg(not(feature = "qtip-research"))]
             let ran_plt1_mlp = false;
-            if ran_plt1_mlp {
+            if ran_plt1_mlp || ran_autotune_moe || ran_autotune_dense_gu {
             } else if self.qtip_chain {
                 // SwiGLU happens inside the down launch below.
                 qtip_multi!(
@@ -6261,7 +6533,42 @@ impl CudaBackend {
                 );
             }
             let t = &l.down;
-            if ran_plt1_mlp {
+            if moe == 0
+                && let Some(at) = self.autotune.as_mut()
+            {
+                at.dev_telemetry.record_domain(
+                    &at.kernels,
+                    &self.stream,
+                    index,
+                    crate::autotune::telemetry::InputDomain::FfnDown,
+                    &self.work.gate,
+                    1,
+                    s.hidden,
+                )?;
+            }
+            let ran_autotune_down = if !ran_autotune_moe
+                && moe == 0
+                && let Some(at) = self.autotune.as_mut()
+                && at.layers[index].down.is_tuned()
+            {
+                launch_dense_or_adaptive(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    &at.kernels,
+                    &mut at.scratch_hot,
+                    &mut at.scratch_cold,
+                    &at.layers[index].down,
+                    t,
+                    &self.work.gate,
+                    &mut self.work.down,
+                    &self.work.ids,
+                )?;
+                true
+            } else {
+                false
+            };
+            if ran_plt1_mlp || ran_autotune_moe || ran_autotune_down {
             } else if cfg!(feature = "cuda-packed-down-research")
                 && self.matmul == CudaMatmul::ResidualMma3Research
                 && moe != 0
@@ -6427,7 +6734,30 @@ impl CudaBackend {
                 .get(index + 1)
                 .filter(|next| next.affine.is_none() && !olmo2)
                 .and_then(|next| next.norm.as_ref());
-            if plt1_fused_norm && s.used == 1 && index + 1 < self.weights.layers.len() {
+            if ran_autotune_moe {
+                if let Some([_, post_ffn]) = &l.post_norms {
+                    gemma_post_norm!(self, projected, post_ffn, 1, w, s.epsilon);
+                } else {
+                    if s.residual_scale != 1.0 {
+                        launch!(
+                            self,
+                            "gemma_embedding_scale",
+                            vector(w),
+                            &mut self.work.projected,
+                            &w,
+                            &s.residual_scale
+                        );
+                    }
+                    launch!(
+                        self,
+                        "residual",
+                        vector(w),
+                        &mut self.work.x,
+                        &self.work.projected,
+                        &w
+                    );
+                }
+            } else if plt1_fused_norm && s.used == 1 && index + 1 < self.weights.layers.len() {
                 launch!(
                     self,
                     "residual_unit_norm",
@@ -7394,6 +7724,1385 @@ impl Backend for CudaBackend {
         }
         Ok(())
     }
+    fn on_request_complete(&mut self) -> Result<()> {
+        self.flush_pending_autotune_telemetry()?;
+        let should_idle_tune = match self.autotune.as_ref() {
+            Some(at) => {
+                at.sink.submit_snapshot(&at.telemetry);
+                at.config.auto_tune_on_idle
+                    && !at.overlay_applied
+                    && at.telemetry.total_tokens() >= at.config.policy.min_tokens
+            }
+            None => return Ok(()),
+        };
+        if should_idle_tune {
+            self.run_idle_tune()?;
+        }
+        let save_info = self.autotune.as_ref().and_then(|at| {
+            at.overlay_dirty.then(|| {
+                (
+                    at.fingerprint,
+                    at.telemetry.total_tokens(),
+                    at.sidecars.overlay.clone(),
+                )
+            })
+        });
+        if let Some((fingerprint, tuned_after_tokens, overlay_path)) = save_info
+            && let Ok(overlay) = self.build_overlay_file(fingerprint, tuned_after_tokens)
+        {
+            let saved = overlay.save_atomic(&overlay_path).is_ok();
+            drop(overlay);
+            if saved && let Some(at) = self.autotune.as_mut() {
+                at.overlay_dirty = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn launch_single_matvec(
+    stream: &Arc<CudaStream>,
+    functions: &HashMap<&'static str, CudaFunction>,
+    matmul: CudaMatmul,
+    t: &DeviceTensor,
+    x: &CudaSlice<f32>,
+    y: &mut CudaSlice<f32>,
+    ids: &CudaSlice<i32>,
+) -> Result<()> {
+    let kernel = matvec_kernel(t.kind);
+    let grid = matvec_grid(matmul, t.kind, t.rows, 1, t.width);
+    let cfg = LaunchConfig {
+        grid_dim: grid,
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let zero = 0i32;
+    let mut args = stream.launch_builder(&functions[kernel]);
+    args.arg(&t.bytes);
+    args.arg(&t.kind);
+    args.arg(x);
+    args.arg(y);
+    args.arg(&t.width);
+    args.arg(&t.rows);
+    args.arg(ids);
+    args.arg(&zero);
+    args.arg(&zero);
+    // SAFETY: Kernel signatures, validated shapes, and thread counts agree with `step_from_x`.
+    unsafe { args.launch(cfg) }.map_err(failure)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_dense_or_adaptive(
+    stream: &Arc<CudaStream>,
+    functions: &HashMap<&'static str, CudaFunction>,
+    matmul: CudaMatmul,
+    kernels: &autotune::CudaAutoTuneKernels,
+    scratch_hot: &mut CudaSlice<f32>,
+    scratch_cold: &mut CudaSlice<f32>,
+    proj: &autotune::CudaAdaptiveDense,
+    base_t: &DeviceTensor,
+    x: &CudaSlice<f32>,
+    y: &mut CudaSlice<f32>,
+    ids: &CudaSlice<i32>,
+) -> Result<()> {
+    match proj {
+        autotune::CudaAdaptiveDense::Untuned => {
+            launch_single_matvec(stream, functions, matmul, base_t, x, y, ids)
+        }
+        autotune::CudaAdaptiveDense::Tuned {
+            hot,
+            hot_blocks_dev,
+            hot_blocks,
+            cold,
+            cold_blocks_dev,
+            cold_blocks,
+            width,
+            ..
+        } => {
+            if let (Some(hot_dt), Some(hot_dev)) = (hot, hot_blocks_dev) {
+                autotune::gather_col_blocks(
+                    kernels,
+                    stream,
+                    x,
+                    1,
+                    *width,
+                    hot_dev,
+                    hot_blocks.len(),
+                    scratch_hot,
+                )?;
+                launch_single_matvec(stream, functions, matmul, hot_dt, scratch_hot, y, ids)?;
+                autotune::gather_col_blocks(
+                    kernels,
+                    stream,
+                    x,
+                    1,
+                    *width,
+                    cold_blocks_dev,
+                    cold_blocks.len(),
+                    scratch_cold,
+                )?;
+                cold.matmul(kernels, stream, scratch_cold, 1, y, true)?;
+            } else {
+                autotune::gather_col_blocks(
+                    kernels,
+                    stream,
+                    x,
+                    1,
+                    *width,
+                    cold_blocks_dev,
+                    cold_blocks.len(),
+                    scratch_cold,
+                )?;
+                cold.matmul(kernels, stream, scratch_cold, 1, y, false)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_moe_expert_slot(
+    stream: &Arc<CudaStream>,
+    functions: &HashMap<&'static str, CudaFunction>,
+    matmul: CudaMatmul,
+    kernels: &autotune::CudaAutoTuneKernels,
+    proj: &autotune::CudaAdaptiveMoe,
+    base_t: &DeviceTensor,
+    total_experts: usize,
+    expert: usize,
+    x: &CudaSlice<f32>,
+    y: &mut CudaSlice<f32>,
+    ids: &CudaSlice<i32>,
+) -> Result<()> {
+    match proj {
+        autotune::CudaAdaptiveMoe::Tuned { experts, .. } => match &experts[expert] {
+            autotune::CudaExpertSlot::Hot(dt) => {
+                launch_single_matvec(stream, functions, matmul, dt, x, y, ids)
+            }
+            autotune::CudaExpertSlot::Cold(bit1) => {
+                bit1.matmul(kernels, stream, x, 1, y, false)
+            }
+        },
+        autotune::CudaAdaptiveMoe::Untuned => {
+            let expert_bytes = base_t.bytes.len() / total_experts;
+            let view = base_t
+                .bytes
+                .slice(expert * expert_bytes..(expert + 1) * expert_bytes);
+            let kernel = matvec_kernel(base_t.kind);
+            let grid = matvec_grid(matmul, base_t.kind, base_t.rows, 1, base_t.width);
+            let cfg = LaunchConfig {
+                grid_dim: grid,
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let zero = 0i32;
+            let mut args = stream.launch_builder(&functions[kernel]);
+            args.arg(&view);
+            args.arg(&base_t.kind);
+            args.arg(x);
+            args.arg(y);
+            args.arg(&base_t.width);
+            args.arg(&base_t.rows);
+            args.arg(ids);
+            args.arg(&zero);
+            args.arg(&zero);
+            // SAFETY: Single-expert slice has exact `[width, rows]` layout for `matvec`.
+            unsafe { args.launch(cfg) }.map_err(failure)?;
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_adaptive_moe_layer(
+    stream: &Arc<CudaStream>,
+    functions: &HashMap<&'static str, CudaFunction>,
+    matmul: CudaMatmul,
+    kernels: &autotune::CudaAutoTuneKernels,
+    at_layer: &autotune::CudaLayerAutoTune,
+    base_gate: &DeviceTensor,
+    base_up: &DeviceTensor,
+    base_down: &DeviceTensor,
+    normalized: &CudaSlice<f32>,
+    ids: &CudaSlice<i32>,
+    probabilities: &CudaSlice<f32>,
+    gate_buf: &mut CudaSlice<f32>,
+    up_buf: &mut CudaSlice<f32>,
+    down_buf: &mut CudaSlice<f32>,
+    projected_buf: &mut CudaSlice<f32>,
+    width: usize,
+    hidden: usize,
+    total_experts: usize,
+    used: usize,
+    use_gelu: bool,
+) -> Result<()> {
+    let mut ids_host = vec![0i32; used];
+    let mut probs_host = vec![0.0f32; used];
+    stream
+        .memcpy_dtoh(&ids.slice(0..used), &mut ids_host)
+        .map_err(failure)?;
+    stream
+        .memcpy_dtoh(&probabilities.slice(0..used), &mut probs_host)
+        .map_err(failure)?;
+    stream
+        .memset_zeros(&mut projected_buf.slice_mut(0..width))
+        .map_err(failure)?;
+
+    for (&e_i32, &prob) in ids_host.iter().zip(&probs_host) {
+        if e_i32 < 0 || (e_i32 as usize) >= total_experts {
+            continue;
+        }
+        let e = e_i32 as usize;
+        eval_moe_expert_slot(
+            stream,
+            functions,
+            matmul,
+            kernels,
+            &at_layer.moe_gate,
+            base_gate,
+            total_experts,
+            e,
+            normalized,
+            gate_buf,
+            ids,
+        )?;
+        eval_moe_expert_slot(
+            stream,
+            functions,
+            matmul,
+            kernels,
+            &at_layer.moe_up,
+            base_up,
+            total_experts,
+            e,
+            normalized,
+            up_buf,
+            ids,
+        )?;
+        kernels.gated_activation(stream, gate_buf, up_buf, hidden, use_gelu)?;
+        eval_moe_expert_slot(
+            stream,
+            functions,
+            matmul,
+            kernels,
+            &at_layer.moe_down,
+            base_down,
+            total_experts,
+            e,
+            gate_buf,
+            down_buf,
+            ids,
+        )?;
+        kernels.axpy(stream, down_buf, prob, projected_buf, width)?;
+    }
+    Ok(())
+}
+
+fn upload_weights_with_autotune(
+    path: &Path,
+    weights: Weights<Tensor>,
+    at_cfg: crate::autotune::AutoTuneConfig,
+    context: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    staging: &mut DoublePinnedStaging,
+) -> Result<(Weights<DeviceTensor>, autotune::CudaAutoTuneState)> {
+    use crate::autotune::overlay::{OverlayEntry, OverlayFile, VaultReader};
+    use crate::autotune::telemetry::{AsyncTelemetrySink, LayerTelemetrySpec, TelemetryStore};
+    use crate::autotune::sidecar_paths;
+
+    let vault = VaultReader::open(path)?;
+    let fingerprint = vault.fingerprint();
+    let sidecars = sidecar_paths(path)?;
+    let s = &weights.spec;
+    let width = s.width;
+    let q_width = s.heads * s.dim;
+    let hidden = s.hidden;
+    let experts = s.experts;
+
+    let specs: Vec<LayerTelemetrySpec> = weights
+        .layers
+        .iter()
+        .map(|l| LayerTelemetrySpec {
+            attn_norm_cols: width,
+            attn_out_cols: q_width,
+            ffn_norm_cols: width,
+            ffn_down_cols: if l.router.is_some() { 0 } else { hidden },
+            experts: if l.router.is_some() { experts } else { 0 },
+        })
+        .collect();
+
+    let telemetry = if sidecars.stats.exists() {
+        match TelemetryStore::load_verified(&sidecars.stats, &fingerprint) {
+            Ok(mut loaded) if loaded.layer_count() == specs.len() => {
+                loaded.set_heal_window_tokens(at_cfg.policy.heal_window_tokens);
+                loaded
+            }
+            _ => TelemetryStore::new(fingerprint, &specs, at_cfg.policy.heal_window_tokens),
+        }
+    } else {
+        TelemetryStore::new(fingerprint, &specs, at_cfg.policy.heal_window_tokens)
+    };
+
+    let mut overlay_map: HashMap<String, OverlayEntry> = HashMap::new();
+    if sidecars.overlay.exists()
+        && let Ok(overlay) = OverlayFile::load_verified(&sidecars.overlay, &fingerprint)
+    {
+        for entry in overlay.entries {
+            let name = match &entry {
+                OverlayEntry::DenseBlocks { tensor_name, .. }
+                | OverlayEntry::MoeExperts { tensor_name, .. } => tensor_name.clone(),
+            };
+            overlay_map.insert(name, entry);
+        }
+    }
+
+    let kernels = autotune::CudaAutoTuneKernels::compile(context)?;
+    let dev_telemetry = autotune::CudaTelemetryBuffers::new(&specs, stream)?;
+    let scratch_len = width.max(q_width).max(hidden).max(256);
+    let scratch_hot = stream.alloc_zeros::<f32>(scratch_len).map_err(failure)?;
+    let scratch_cold = stream.alloc_zeros::<f32>(scratch_len).map_err(failure)?;
+
+    let mut overlay_applied = false;
+    let mut at_layers = Vec::with_capacity(weights.layers.len());
+    let mut dev_layers = Vec::with_capacity(weights.layers.len());
+
+    let upload_normal = |t: Tensor, staging: &mut DoublePinnedStaging| -> Result<DeviceTensor> {
+        DeviceTensor::upload_with_pinned(t, stream, staging, None)
+    };
+
+    let try_upload_dense = |tensor: Tensor,
+                            name: String,
+                            overlay_map: &HashMap<String, OverlayEntry>,
+                            staging: &mut DoublePinnedStaging,
+                            overlay_applied: &mut bool|
+     -> Result<(DeviceTensor, autotune::CudaAdaptiveDense)> {
+        if let Some(OverlayEntry::DenseBlocks {
+            width: ew,
+            rows: er,
+            cold_blocks,
+            bit1,
+            ..
+        }) = overlay_map.get(&name)
+            && tensor.dims.len() == 2
+            && tensor.dims[0] == *ew as usize
+            && tensor.dims[1] == *er as usize
+            && let Ok(adaptive) = autotune::CudaAdaptiveDense::from_overlay(
+                &name,
+                *ew as usize,
+                *er as usize,
+                cold_blocks.clone(),
+                bit1,
+                &vault,
+                stream,
+            )
+        {
+            *overlay_applied = true;
+            return Ok((DeviceTensor::placeholder(stream)?, adaptive));
+        }
+        let dt = DeviceTensor::upload_with_pinned(tensor, stream, staging, None)?;
+        Ok((dt, autotune::CudaAdaptiveDense::Untuned))
+    };
+
+    let try_upload_moe = |tensor: Tensor,
+                          name: String,
+                          overlay_map: &HashMap<String, OverlayEntry>,
+                          staging: &mut DoublePinnedStaging,
+                          overlay_applied: &mut bool|
+     -> Result<(DeviceTensor, autotune::CudaAdaptiveMoe)> {
+        if let Some(OverlayEntry::MoeExperts {
+            width: ew,
+            rows: er,
+            total_experts,
+            cold_experts,
+            ..
+        }) = overlay_map.get(&name)
+            && tensor.dims.len() == 3
+            && tensor.dims[0] == *ew as usize
+            && tensor.dims[1] == *er as usize
+            && tensor.dims[2] == *total_experts as usize
+            && !cold_experts.is_empty()
+            && let Ok(adaptive) = autotune::CudaAdaptiveMoe::from_overlay(
+                &name,
+                *ew as usize,
+                *er as usize,
+                *total_experts as usize,
+                cold_experts,
+                &vault,
+                stream,
+            )
+        {
+            *overlay_applied = true;
+            return Ok((DeviceTensor::placeholder(stream)?, adaptive));
+        }
+        let dt = DeviceTensor::upload_with_pinned(tensor, stream, staging, None)?;
+        Ok((dt, autotune::CudaAdaptiveMoe::Untuned))
+    };
+
+    for (layer_idx, layer) in weights.layers.into_iter().enumerate() {
+        let mut at_layer = autotune::CudaLayerAutoTune::untuned();
+        let is_moe = layer.router.is_some();
+
+        let (q, q_at) = try_upload_dense(
+            layer.q,
+            format!("blk.{layer_idx}.attn_q.weight"),
+            &overlay_map,
+            staging,
+            &mut overlay_applied,
+        )?;
+        at_layer.q = q_at;
+        let (k, k_at) = try_upload_dense(
+            layer.k,
+            format!("blk.{layer_idx}.attn_k.weight"),
+            &overlay_map,
+            staging,
+            &mut overlay_applied,
+        )?;
+        at_layer.k = k_at;
+        let (v, v_at) = try_upload_dense(
+            layer.v,
+            format!("blk.{layer_idx}.attn_v.weight"),
+            &overlay_map,
+            staging,
+            &mut overlay_applied,
+        )?;
+        at_layer.v = v_at;
+        let (output, o_at) = try_upload_dense(
+            layer.output,
+            format!("blk.{layer_idx}.attn_output.weight"),
+            &overlay_map,
+            staging,
+            &mut overlay_applied,
+        )?;
+        at_layer.output = o_at;
+
+        let (gate, up, down) = if is_moe {
+            let gate = match layer.gate {
+                Some(g) => {
+                    let (dt, m) = try_upload_moe(
+                        g,
+                        format!("blk.{layer_idx}.ffn_gate_exps.weight"),
+                        &overlay_map,
+                        staging,
+                        &mut overlay_applied,
+                    )?;
+                    at_layer.moe_gate = m;
+                    Some(dt)
+                }
+                None => None,
+            };
+            let (up, m_up) = try_upload_moe(
+                layer.up,
+                format!("blk.{layer_idx}.ffn_up_exps.weight"),
+                &overlay_map,
+                staging,
+                &mut overlay_applied,
+            )?;
+            at_layer.moe_up = m_up;
+            let (down, m_down) = try_upload_moe(
+                layer.down,
+                format!("blk.{layer_idx}.ffn_down_exps.weight"),
+                &overlay_map,
+                staging,
+                &mut overlay_applied,
+            )?;
+            at_layer.moe_down = m_down;
+            (gate, up, down)
+        } else {
+            let gate = match layer.gate {
+                Some(g) => {
+                    let (dt, d) = try_upload_dense(
+                        g,
+                        format!("blk.{layer_idx}.ffn_gate.weight"),
+                        &overlay_map,
+                        staging,
+                        &mut overlay_applied,
+                    )?;
+                    at_layer.gate = d;
+                    Some(dt)
+                }
+                None => None,
+            };
+            let (up, d_up) = try_upload_dense(
+                layer.up,
+                format!("blk.{layer_idx}.ffn_up.weight"),
+                &overlay_map,
+                staging,
+                &mut overlay_applied,
+            )?;
+            at_layer.up = d_up;
+            let (down, d_down) = try_upload_dense(
+                layer.down,
+                format!("blk.{layer_idx}.ffn_down.weight"),
+                &overlay_map,
+                staging,
+                &mut overlay_applied,
+            )?;
+            at_layer.down = d_down;
+            (gate, up, down)
+        };
+
+        dev_layers.push(crate::transformer::Layer {
+            norm: layer
+                .norm
+                .map(|t| upload_normal(t, staging))
+                .transpose()?,
+            q,
+            k,
+            v,
+            qkv_bias: layer
+                .qkv_bias
+                .map(|[qb, kb, vb]| {
+                    Ok::<_, Error>([
+                        upload_normal(qb, staging)?,
+                        upload_normal(kb, staging)?,
+                        upload_normal(vb, staging)?,
+                    ])
+                })
+                .transpose()?,
+            output,
+            q_norm: layer
+                .q_norm
+                .map(|t| upload_normal(t, staging))
+                .transpose()?,
+            k_norm: layer
+                .k_norm
+                .map(|t| upload_normal(t, staging))
+                .transpose()?,
+            ffn_norm: layer
+                .ffn_norm
+                .map(|t| upload_normal(t, staging))
+                .transpose()?,
+            router: layer
+                .router
+                .map(|t| upload_normal(t, staging))
+                .transpose()?,
+            gate,
+            up,
+            down,
+            post_norms: layer
+                .post_norms
+                .map(|[a, b]| Ok::<_, Error>([upload_normal(a, staging)?, upload_normal(b, staging)?]))
+                .transpose()?,
+            affine: layer
+                .affine
+                .map(|b| {
+                    Ok::<_, Error>(crate::transformer::AffineLayer {
+                        norm: upload_normal(b.norm, staging)?,
+                        attention: upload_normal(b.attention, staging)?,
+                        ffn_norm: upload_normal(b.ffn_norm, staging)?,
+                        up: upload_normal(b.up, staging)?,
+                        down: upload_normal(b.down, staging)?,
+                    })
+                })
+                .transpose()?,
+        });
+        at_layers.push(at_layer);
+    }
+
+    let dev_weights = Weights {
+        spec: weights.spec,
+        embedding: upload_normal(weights.embedding, staging)?,
+        position_embedding: weights
+            .position_embedding
+            .map(|t| upload_normal(t, staging))
+            .transpose()?,
+        embedding_norm: weights
+            .embedding_norm
+            .map(|[w, b]| Ok::<_, Error>([upload_normal(w, staging)?, upload_normal(b, staging)?]))
+            .transpose()?,
+        output_norm: weights
+            .output_norm
+            .map(|t| upload_normal(t, staging))
+            .transpose()?,
+        output_norm_bias: weights
+            .output_norm_bias
+            .map(|t| upload_normal(t, staging))
+            .transpose()?,
+        output: weights
+            .output
+            .map(|t| upload_normal(t, staging))
+            .transpose()?,
+        rope_factors: weights
+            .rope_factors
+            .map(|t| upload_normal(t, staging))
+            .transpose()?,
+        layers: dev_layers,
+        gemma: weights.gemma,
+    };
+
+    let sink = AsyncTelemetrySink::spawn(sidecars.stats.clone());
+    let at_state = autotune::CudaAutoTuneState {
+        config: at_cfg,
+        fingerprint,
+        sidecars,
+        telemetry,
+        sink,
+        vault,
+        kernels,
+        dev_telemetry,
+        stream: Arc::clone(stream),
+        pending_tokens: 0,
+        layers: at_layers,
+        scratch_hot,
+        scratch_cold,
+        overlay_applied,
+        overlay_dirty: false,
+    };
+    Ok((dev_weights, at_state))
+}
+
+impl CudaBackend {
+    fn recompute_weight_memory(&mut self) {
+        let dt_bytes = |dt: &DeviceTensor| dt.bytes.len() as u64;
+        let opt_bytes = |dt: &Option<DeviceTensor>| dt.as_ref().map_or(0, dt_bytes);
+        let mut total = dt_bytes(&self.weights.embedding)
+            + opt_bytes(&self.weights.position_embedding)
+            + self
+                .weights
+                .embedding_norm
+                .as_ref()
+                .map_or(0, |[a, b]| dt_bytes(a) + dt_bytes(b))
+            + opt_bytes(&self.weights.output_norm)
+            + opt_bytes(&self.weights.output_norm_bias)
+            + opt_bytes(&self.weights.output)
+            + opt_bytes(&self.weights.rope_factors);
+        for l in &self.weights.layers {
+            total += opt_bytes(&l.norm)
+                + dt_bytes(&l.q)
+                + dt_bytes(&l.k)
+                + dt_bytes(&l.v)
+                + l.qkv_bias
+                    .as_ref()
+                    .map_or(0, |[a, b, c]| dt_bytes(a) + dt_bytes(b) + dt_bytes(c))
+                + dt_bytes(&l.output)
+                + opt_bytes(&l.q_norm)
+                + opt_bytes(&l.k_norm)
+                + opt_bytes(&l.ffn_norm)
+                + opt_bytes(&l.router)
+                + opt_bytes(&l.gate)
+                + dt_bytes(&l.up)
+                + dt_bytes(&l.down)
+                + l.post_norms
+                    .as_ref()
+                    .map_or(0, |[a, b]| dt_bytes(a) + dt_bytes(b))
+                + l.affine.as_ref().map_or(0, |a| {
+                    dt_bytes(&a.norm)
+                        + dt_bytes(&a.attention)
+                        + dt_bytes(&a.ffn_norm)
+                        + dt_bytes(&a.up)
+                        + dt_bytes(&a.down)
+                });
+        }
+        if let Some(at) = &self.autotune {
+            total += at.allocated_bytes();
+        }
+        self.memory.weights_allocated_bytes = total;
+    }
+
+    fn finish_autotune_tokens(&mut self, count: usize) -> Result<()> {
+        let should_sync = match self.autotune.as_mut() {
+            Some(at) => {
+                at.pending_tokens = at.pending_tokens.saturating_add(count);
+                let heal_window = at.config.policy.heal_window_tokens as usize;
+                heal_window > 0 && at.pending_tokens >= heal_window
+            }
+            None => return Ok(()),
+        };
+        if should_sync {
+            self.flush_pending_autotune_telemetry()?;
+        }
+        Ok(())
+    }
+
+    fn flush_pending_autotune_telemetry(&mut self) -> Result<()> {
+        let should_heal = match self.autotune.as_mut() {
+            Some(at) => {
+                if at.pending_tokens == 0 {
+                    return Ok(());
+                }
+                let pending = std::mem::take(&mut at.pending_tokens);
+                at.dev_telemetry
+                    .sync_into_store(&self.stream, &mut at.telemetry, pending)?
+            }
+            None => return Ok(()),
+        };
+        if should_heal {
+            self.heal_spiked_regions();
+            if let Some(at) = self.autotune.as_mut() {
+                at.telemetry.reset_recent_window();
+            }
+        }
+        Ok(())
+    }
+
+    fn heal_spiked_regions(&mut self) {
+        use crate::autotune::BIT1_BLOCK_COLS;
+        use crate::autotune::telemetry::InputDomain;
+
+        let Some(at) = self.autotune.as_mut() else {
+            return;
+        };
+        let spike_ratio = at.config.policy.heal_spike_ratio;
+        let mut any_healed = false;
+
+        let heal_dense = |proj: &mut autotune::CudaAdaptiveDense,
+                          base_slot: &mut DeviceTensor,
+                          layer_idx: usize,
+                          suffix: &str,
+                          domain: InputDomain,
+                          telemetry: &crate::autotune::telemetry::TelemetryStore,
+                          vault: &crate::autotune::overlay::VaultReader,
+                          stream: &Arc<CudaStream>|
+         -> bool {
+            let cold_blocks = proj.cold_blocks();
+            if cold_blocks.is_empty() {
+                return false;
+            }
+            let (width, _) = proj.dims(base_slot);
+            if width < 512 || !width.is_multiple_of(BIT1_BLOCK_COLS) {
+                return false;
+            }
+            let recent = telemetry.recent_domain_energy(layer_idx, domain);
+            if recent.len() != width {
+                return false;
+            }
+            let n_blocks = width / BIT1_BLOCK_COLS;
+            let mut block_e = Vec::with_capacity(n_blocks);
+            for b in 0..n_blocks {
+                let start = b * BIT1_BLOCK_COLS;
+                let sum: f32 = recent[start..start + BIT1_BLOCK_COLS].iter().sum();
+                block_e.push(sum);
+            }
+            let hot_positive: Vec<f32> = (0..n_blocks)
+                .filter(|&b| !cold_blocks.contains(&(b as u16)) && block_e[b] > 0.0)
+                .map(|b| block_e[b])
+                .collect();
+            let to_heal: Vec<u16> = if hot_positive.is_empty() {
+                cold_blocks
+                    .iter()
+                    .copied()
+                    .filter(|&b| (b as usize) < block_e.len() && block_e[b as usize] > 0.0)
+                    .collect()
+            } else {
+                let reference = autotune::median_f32(&hot_positive);
+                let threshold = spike_ratio * reference;
+                cold_blocks
+                    .iter()
+                    .copied()
+                    .filter(|&b| (b as usize) < block_e.len() && block_e[b as usize] >= threshold)
+                    .collect()
+            };
+            if to_heal.is_empty() {
+                return false;
+            }
+            let tensor_name = format!("blk.{layer_idx}.{suffix}");
+            matches!(
+                proj.heal_blocks(base_slot, &to_heal, vault, &tensor_name, stream),
+                Ok(n) if n > 0
+            )
+        };
+
+        for (layer_idx, (layer, at_layer)) in self
+            .weights
+            .layers
+            .iter_mut()
+            .zip(at.layers.iter_mut())
+            .enumerate()
+        {
+            for (proj, base_slot, suffix, domain) in [
+                (&mut at_layer.q, &mut layer.q, "attn_q.weight", InputDomain::AttnNorm),
+                (&mut at_layer.k, &mut layer.k, "attn_k.weight", InputDomain::AttnNorm),
+                (&mut at_layer.v, &mut layer.v, "attn_v.weight", InputDomain::AttnNorm),
+                (
+                    &mut at_layer.output,
+                    &mut layer.output,
+                    "attn_output.weight",
+                    InputDomain::AttnOut,
+                ),
+            ] {
+                if heal_dense(
+                    proj,
+                    base_slot,
+                    layer_idx,
+                    suffix,
+                    domain,
+                    &at.telemetry,
+                    &at.vault,
+                    &self.stream,
+                ) {
+                    any_healed = true;
+                }
+            }
+
+            if layer.router.is_some() {
+                if at_layer.moe_gate.has_cold_experts()
+                    || at_layer.moe_up.has_cold_experts()
+                    || at_layer.moe_down.has_cold_experts()
+                {
+                    let recent = at.telemetry.recent_expert_hits(layer_idx);
+                    if !recent.is_empty() {
+                        let recent_f32: Vec<f32> = recent.iter().map(|&h| h as f32).collect();
+                        let median = autotune::median_f32(&recent_f32).max(1.0);
+                        let threshold = spike_ratio * median;
+                        let to_heal: Vec<usize> = recent
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(e, &hits)| {
+                                (hits > 0 && (hits as f32) >= threshold).then_some(e)
+                            })
+                            .collect();
+                        if !to_heal.is_empty() {
+                            if let Some(base_g) = layer.gate.as_mut()
+                                && let Ok(n) = at_layer.moe_gate.heal_experts(
+                                    base_g,
+                                    &to_heal,
+                                    &at.vault,
+                                    &format!("blk.{layer_idx}.ffn_gate_exps.weight"),
+                                    &self.stream,
+                                )
+                                && n > 0
+                            {
+                                any_healed = true;
+                            }
+                            if let Ok(n) = at_layer.moe_up.heal_experts(
+                                &mut layer.up,
+                                &to_heal,
+                                &at.vault,
+                                &format!("blk.{layer_idx}.ffn_up_exps.weight"),
+                                &self.stream,
+                            ) && n > 0
+                            {
+                                any_healed = true;
+                            }
+                            if let Ok(n) = at_layer.moe_down.heal_experts(
+                                &mut layer.down,
+                                &to_heal,
+                                &at.vault,
+                                &format!("blk.{layer_idx}.ffn_down_exps.weight"),
+                                &self.stream,
+                            ) && n > 0
+                            {
+                                any_healed = true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                if let Some(base_g) = layer.gate.as_mut()
+                    && heal_dense(
+                        &mut at_layer.gate,
+                        base_g,
+                        layer_idx,
+                        "ffn_gate.weight",
+                        InputDomain::FfnNorm,
+                        &at.telemetry,
+                        &at.vault,
+                        &self.stream,
+                    )
+                {
+                    any_healed = true;
+                }
+                if heal_dense(
+                    &mut at_layer.up,
+                    &mut layer.up,
+                    layer_idx,
+                    "ffn_up.weight",
+                    InputDomain::FfnNorm,
+                    &at.telemetry,
+                    &at.vault,
+                    &self.stream,
+                ) {
+                    any_healed = true;
+                }
+                if heal_dense(
+                    &mut at_layer.down,
+                    &mut layer.down,
+                    layer_idx,
+                    "ffn_down.weight",
+                    InputDomain::FfnDown,
+                    &at.telemetry,
+                    &at.vault,
+                    &self.stream,
+                ) {
+                    any_healed = true;
+                }
+            }
+        }
+
+        if any_healed {
+            at.overlay_dirty = true;
+            self.recompute_weight_memory();
+        }
+    }
+
+    fn run_idle_tune(&mut self) -> Result<bool> {
+        let Some(at) = self.autotune.as_ref() else {
+            return Ok(false);
+        };
+        let dense_pct = at.config.policy.effective_dense_percentile();
+        let moe_pct = at.config.policy.effective_moe_percentile();
+        let demoted = self.tune_now_split_inner(dense_pct, moe_pct, false)?;
+        Ok(demoted > 0)
+    }
+
+    fn build_overlay_file(
+        &self,
+        fingerprint: crate::autotune::VaultFingerprint,
+        tuned_after_tokens: u64,
+    ) -> Result<crate::autotune::overlay::OverlayFile> {
+        let mut entries = Vec::new();
+        if let Some(at) = &self.autotune {
+            for (layer_idx, (layer, at_layer)) in
+                self.weights.layers.iter().zip(at.layers.iter()).enumerate()
+            {
+                for (proj, suffix) in [
+                    (&at_layer.q, "attn_q.weight"),
+                    (&at_layer.k, "attn_k.weight"),
+                    (&at_layer.v, "attn_v.weight"),
+                    (&at_layer.output, "attn_output.weight"),
+                ] {
+                    if let Some(e) =
+                        proj.to_overlay_entry(format!("blk.{layer_idx}.{suffix}"), &self.stream)?
+                    {
+                        entries.push(e);
+                    }
+                }
+                if layer.router.is_some() {
+                    for (proj, suffix) in [
+                        (&at_layer.moe_gate, "ffn_gate_exps.weight"),
+                        (&at_layer.moe_up, "ffn_up_exps.weight"),
+                        (&at_layer.moe_down, "ffn_down_exps.weight"),
+                    ] {
+                        if let Some(e) = proj.to_overlay_entry(
+                            format!("blk.{layer_idx}.{suffix}"),
+                            &self.stream,
+                        )? {
+                            entries.push(e);
+                        }
+                    }
+                } else {
+                    for (proj, suffix) in [
+                        (&at_layer.gate, "ffn_gate.weight"),
+                        (&at_layer.up, "ffn_up.weight"),
+                        (&at_layer.down, "ffn_down.weight"),
+                    ] {
+                        if let Some(e) = proj.to_overlay_entry(
+                            format!("blk.{layer_idx}.{suffix}"),
+                            &self.stream,
+                        )? {
+                            entries.push(e);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(crate::autotune::overlay::OverlayFile {
+            fingerprint,
+            tuned_after_tokens,
+            entries,
+        })
+    }
+
+    pub fn autotune_stats(&self) -> Option<crate::autotune::AutoTuneLiveStats> {
+        use crate::autotune::{AutoTuneLiveStats, BIT1_BLOCK_COLS};
+
+        let at = self.autotune.as_ref()?;
+        let mut total_dense_blocks = 0usize;
+        let mut cold_dense_blocks = 0usize;
+        let mut total_moe_experts = 0usize;
+        let mut cold_moe_experts = 0usize;
+        let n_experts = self.weights.spec.experts;
+
+        let mut count_dense = |proj: &autotune::CudaAdaptiveDense, base: &DeviceTensor| {
+            let (width, rows) = proj.dims(base);
+            if width >= 512 && width.is_multiple_of(BIT1_BLOCK_COLS) && rows > 0 {
+                total_dense_blocks += width / BIT1_BLOCK_COLS;
+                cold_dense_blocks += proj.cold_blocks().len();
+            }
+        };
+
+        for (layer_idx, (layer, at_layer)) in
+            self.weights.layers.iter().zip(at.layers.iter()).enumerate()
+        {
+            count_dense(&at_layer.q, &layer.q);
+            count_dense(&at_layer.k, &layer.k);
+            count_dense(&at_layer.v, &layer.v);
+            count_dense(&at_layer.output, &layer.output);
+            if layer.router.is_some() {
+                let expected = at.telemetry.expert_hits(layer_idx).len();
+                let eligible = [
+                    layer
+                        .gate
+                        .as_ref()
+                        .map(|g| (&at_layer.moe_gate, g)),
+                    Some((&at_layer.moe_up, &layer.up)),
+                    Some((&at_layer.moe_down, &layer.down)),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|(proj, base)| {
+                    let (w, rows, exps) = proj.dims(base, n_experts);
+                    w > 0
+                        && w.is_multiple_of(BIT1_BLOCK_COLS)
+                        && rows > 0
+                        && exps >= 2
+                        && exps == expected
+                })
+                .collect::<Vec<_>>();
+                if !eligible.is_empty() {
+                    total_moe_experts += expected;
+                    for e in 0..expected {
+                        if eligible.iter().any(|(proj, _)| proj.is_expert_cold(e)) {
+                            cold_moe_experts += 1;
+                        }
+                    }
+                }
+            } else {
+                if let Some(g) = layer.gate.as_ref() {
+                    count_dense(&at_layer.gate, g);
+                }
+                count_dense(&at_layer.up, &layer.up);
+                count_dense(&at_layer.down, &layer.down);
+            }
+        }
+
+        Some(AutoTuneLiveStats {
+            total_tokens: at.telemetry.total_tokens() + at.pending_tokens as u64,
+            cold_dense_blocks,
+            total_dense_blocks,
+            cold_moe_experts,
+            total_moe_experts,
+        })
+    }
+
+    pub fn tune_now(&mut self, bottom_percentile: u8) -> Result<usize> {
+        if !(1..=90).contains(&bottom_percentile) {
+            return Err(invalid(format!(
+                "bottom_percentile must be in 1..=90, got {bottom_percentile}"
+            )));
+        }
+        self.tune_now_split(bottom_percentile, bottom_percentile)
+    }
+
+    pub fn tune_now_split(&mut self, dense_percentile: u8, moe_percentile: u8) -> Result<usize> {
+        if dense_percentile > 90
+            || moe_percentile > 90
+            || (dense_percentile == 0 && moe_percentile == 0)
+        {
+            return Err(invalid(format!(
+                "dense_percentile ({dense_percentile}) and moe_percentile ({moe_percentile}) must be in 0..=90 with at least one >= 1"
+            )));
+        }
+        self.flush_pending_autotune_telemetry()?;
+        self.tune_now_split_inner(dense_percentile, moe_percentile, true)
+    }
+
+    fn tune_now_split_inner(
+        &mut self,
+        dense_percentile: u8,
+        moe_percentile: u8,
+        save_now: bool,
+    ) -> Result<usize> {
+        use crate::autotune::{BIT1_BLOCK_COLS, select_cold_indices};
+        use crate::autotune::telemetry::InputDomain;
+
+        let Some(at) = self.autotune.as_mut() else {
+            return Err(invalid("auto-tune is not enabled on this CudaBackend"));
+        };
+        let n_experts = self.weights.spec.experts;
+        let mut newly_demoted = 0usize;
+
+        let demote_dense = |proj: &mut autotune::CudaAdaptiveDense,
+                            base_slot: &mut DeviceTensor,
+                            layer_idx: usize,
+                            suffix: &str,
+                            domain: InputDomain,
+                            pct: u8,
+                            telemetry: &crate::autotune::telemetry::TelemetryStore,
+                            vault: &crate::autotune::overlay::VaultReader,
+                            stream: &Arc<CudaStream>|
+         -> Result<usize> {
+            let (width, rows) = proj.dims(base_slot);
+            if width < 512 || !width.is_multiple_of(BIT1_BLOCK_COLS) || rows == 0 {
+                return Ok(0);
+            }
+            let energy = telemetry.domain_energy(layer_idx, domain);
+            if energy.len() != width {
+                return Ok(0);
+            }
+            let n_blocks = width / BIT1_BLOCK_COLS;
+            let mut block_scores = Vec::with_capacity(n_blocks);
+            for b in 0..n_blocks {
+                let start = b * BIT1_BLOCK_COLS;
+                block_scores.push(energy[start..start + BIT1_BLOCK_COLS].iter().sum());
+            }
+            let target_indices = select_cold_indices(&block_scores, pct);
+            if target_indices.is_empty() {
+                return Ok(0);
+            }
+            let target_u16: Vec<u16> = target_indices.into_iter().map(|b| b as u16).collect();
+            let tensor_name = format!("blk.{layer_idx}.{suffix}");
+            proj.demote_blocks(base_slot, &target_u16, energy, vault, &tensor_name, stream)
+        };
+
+        for (layer_idx, (layer, at_layer)) in self
+            .weights
+            .layers
+            .iter_mut()
+            .zip(at.layers.iter_mut())
+            .enumerate()
+        {
+            if dense_percentile > 0 {
+                for (proj, base_slot, suffix, domain) in [
+                    (&mut at_layer.q, &mut layer.q, "attn_q.weight", InputDomain::AttnNorm),
+                    (&mut at_layer.k, &mut layer.k, "attn_k.weight", InputDomain::AttnNorm),
+                    (&mut at_layer.v, &mut layer.v, "attn_v.weight", InputDomain::AttnNorm),
+                    (
+                        &mut at_layer.output,
+                        &mut layer.output,
+                        "attn_output.weight",
+                        InputDomain::AttnOut,
+                    ),
+                ] {
+                    newly_demoted += demote_dense(
+                        proj,
+                        base_slot,
+                        layer_idx,
+                        suffix,
+                        domain,
+                        dense_percentile,
+                        &at.telemetry,
+                        &at.vault,
+                        &self.stream,
+                    )?;
+                }
+            }
+
+            if layer.router.is_some() {
+                if moe_percentile == 0 {
+                    continue;
+                }
+                let hits = at.telemetry.expert_hits(layer_idx);
+                if hits.len() >= 2 && hits.len() == n_experts {
+                    let scores: Vec<f64> = hits.iter().map(|&h| h as f64).collect();
+                    let target_cold = select_cold_indices(&scores, moe_percentile);
+                    if !target_cold.is_empty() {
+                        let ffn_norm_energy =
+                            at.telemetry.domain_energy(layer_idx, InputDomain::FfnNorm);
+                        let mut layer_newly = vec![false; n_experts];
+                        if let Some(base_g) = layer.gate.as_mut() {
+                            let (w, _, _) = at_layer.moe_gate.dims(base_g, n_experts);
+                            let uniform;
+                            let energy: &[f64] = if ffn_norm_energy.len() == w {
+                                ffn_norm_energy
+                            } else {
+                                uniform = vec![1.0f64; w];
+                                &uniform
+                            };
+                            for e in at_layer.moe_gate.demote_experts(
+                                base_g,
+                                n_experts,
+                                &target_cold,
+                                energy,
+                                &at.vault,
+                                &format!("blk.{layer_idx}.ffn_gate_exps.weight"),
+                                &self.stream,
+                            )? {
+                                layer_newly[e] = true;
+                            }
+                        }
+                        {
+                            let (w, _, _) = at_layer.moe_up.dims(&layer.up, n_experts);
+                            let uniform;
+                            let energy: &[f64] = if ffn_norm_energy.len() == w {
+                                ffn_norm_energy
+                            } else {
+                                uniform = vec![1.0f64; w];
+                                &uniform
+                            };
+                            for e in at_layer.moe_up.demote_experts(
+                                &mut layer.up,
+                                n_experts,
+                                &target_cold,
+                                energy,
+                                &at.vault,
+                                &format!("blk.{layer_idx}.ffn_up_exps.weight"),
+                                &self.stream,
+                            )? {
+                                layer_newly[e] = true;
+                            }
+                        }
+                        {
+                            let (w, _, _) = at_layer.moe_down.dims(&layer.down, n_experts);
+                            let uniform = vec![1.0f64; w];
+                            for e in at_layer.moe_down.demote_experts(
+                                &mut layer.down,
+                                n_experts,
+                                &target_cold,
+                                &uniform,
+                                &at.vault,
+                                &format!("blk.{layer_idx}.ffn_down_exps.weight"),
+                                &self.stream,
+                            )? {
+                                layer_newly[e] = true;
+                            }
+                        }
+                        newly_demoted += layer_newly.into_iter().filter(|&v| v).count();
+                    }
+                }
+            } else if dense_percentile > 0 {
+                if let Some(base_g) = layer.gate.as_mut() {
+                    newly_demoted += demote_dense(
+                        &mut at_layer.gate,
+                        base_g,
+                        layer_idx,
+                        "ffn_gate.weight",
+                        InputDomain::FfnNorm,
+                        dense_percentile,
+                        &at.telemetry,
+                        &at.vault,
+                        &self.stream,
+                    )?;
+                }
+                newly_demoted += demote_dense(
+                    &mut at_layer.up,
+                    &mut layer.up,
+                    layer_idx,
+                    "ffn_up.weight",
+                    InputDomain::FfnNorm,
+                    dense_percentile,
+                    &at.telemetry,
+                    &at.vault,
+                    &self.stream,
+                )?;
+                newly_demoted += demote_dense(
+                    &mut at_layer.down,
+                    &mut layer.down,
+                    layer_idx,
+                    "ffn_down.weight",
+                    InputDomain::FfnDown,
+                    dense_percentile,
+                    &at.telemetry,
+                    &at.vault,
+                    &self.stream,
+                )?;
+            }
+        }
+
+        at.overlay_applied = true;
+        let save_info = if newly_demoted > 0 {
+            at.overlay_dirty = true;
+            save_now.then(|| {
+                (
+                    at.fingerprint,
+                    at.telemetry.total_tokens(),
+                    at.sidecars.overlay.clone(),
+                )
+            })
+        } else {
+            None
+        };
+
+        if newly_demoted > 0 {
+            self.recompute_weight_memory();
+        }
+        if let Some((fingerprint, tuned_after_tokens, overlay_path)) = save_info
+            && let Ok(overlay) = self.build_overlay_file(fingerprint, tuned_after_tokens)
+        {
+            let saved = overlay.save_atomic(&overlay_path).is_ok();
+            drop(overlay);
+            if saved && let Some(at) = self.autotune.as_mut() {
+                at.overlay_dirty = false;
+            }
+        }
+        Ok(newly_demoted)
+    }
+
+    pub fn reset_to_vault_in_place(&mut self) -> Result<usize> {
+        self.flush_pending_autotune_telemetry()?;
+        let Some(at) = self.autotune.as_mut() else {
+            return Err(invalid("auto-tune is not enabled on this CudaBackend"));
+        };
+        let mut healed = 0usize;
+        for (layer_idx, (layer, at_layer)) in self
+            .weights
+            .layers
+            .iter_mut()
+            .zip(at.layers.iter_mut())
+            .enumerate()
+        {
+            for (proj, base_slot, suffix) in [
+                (&mut at_layer.q, &mut layer.q, "attn_q.weight"),
+                (&mut at_layer.k, &mut layer.k, "attn_k.weight"),
+                (&mut at_layer.v, &mut layer.v, "attn_v.weight"),
+                (&mut at_layer.output, &mut layer.output, "attn_output.weight"),
+            ] {
+                healed += proj.heal_all(
+                    base_slot,
+                    &at.vault,
+                    &format!("blk.{layer_idx}.{suffix}"),
+                    &self.stream,
+                )?;
+            }
+            if layer.router.is_some() {
+                let mut layer_healed = std::collections::BTreeSet::new();
+                if let Some(base_g) = layer.gate.as_mut() {
+                    for e in at_layer.moe_gate.heal_all(
+                        base_g,
+                        &at.vault,
+                        &format!("blk.{layer_idx}.ffn_gate_exps.weight"),
+                        &self.stream,
+                    )? {
+                        layer_healed.insert(e);
+                    }
+                }
+                for e in at_layer.moe_up.heal_all(
+                    &mut layer.up,
+                    &at.vault,
+                    &format!("blk.{layer_idx}.ffn_up_exps.weight"),
+                    &self.stream,
+                )? {
+                    layer_healed.insert(e);
+                }
+                for e in at_layer.moe_down.heal_all(
+                    &mut layer.down,
+                    &at.vault,
+                    &format!("blk.{layer_idx}.ffn_down_exps.weight"),
+                    &self.stream,
+                )? {
+                    layer_healed.insert(e);
+                }
+                healed += layer_healed.len();
+            } else {
+                if let Some(base_g) = layer.gate.as_mut() {
+                    healed += at_layer.gate.heal_all(
+                        base_g,
+                        &at.vault,
+                        &format!("blk.{layer_idx}.ffn_gate.weight"),
+                        &self.stream,
+                    )?;
+                }
+                healed += at_layer.up.heal_all(
+                    &mut layer.up,
+                    &at.vault,
+                    &format!("blk.{layer_idx}.ffn_up.weight"),
+                    &self.stream,
+                )?;
+                healed += at_layer.down.heal_all(
+                    &mut layer.down,
+                    &at.vault,
+                    &format!("blk.{layer_idx}.ffn_down.weight"),
+                    &self.stream,
+                )?;
+            }
+        }
+        let _ = std::fs::remove_file(&at.sidecars.overlay);
+        at.overlay_applied = false;
+        at.overlay_dirty = false;
+        self.recompute_weight_memory();
+        Ok(healed)
+    }
 }
 
 impl CudaBackend {
@@ -8225,7 +9934,12 @@ impl CudaBackend {
         for (index, chunk) in tokens.chunks(capacity).enumerate() {
             let offset = index * capacity;
             let output_logits = offset + chunk.len() == tokens.len();
-            if self.paged_kv.is_some() {
+            if self.autotune.is_some() && chunk.len() > 1 {
+                for (j, &tok) in chunk.iter().enumerate() {
+                    let is_last = output_logits && (j + 1 == chunk.len());
+                    self.step(tok, position as usize + offset + j, is_last, false)?;
+                }
+            } else if self.paged_kv.is_some() {
                 let chunk_pos = position as usize + offset;
                 let register_radix = self.prompt_open && self.paged_prefix_cache;
                 let batch_plan = {
@@ -8306,6 +10020,9 @@ impl CudaBackend {
         if let Some(prefix) = &mut self.prefix {
             prefix.evaluated(tokens, position as usize);
         }
+        if self.autotune.is_some() {
+            self.finish_autotune_tokens(tokens.len())?;
+        }
         Ok(())
     }
 
@@ -8347,6 +10064,9 @@ impl CudaBackend {
             self.decode.as_mut().unwrap().sampled = Some(sampled);
         }
         self.state.finish(count);
+        if self.autotune.is_some() {
+            self.finish_autotune_tokens(count)?;
+        }
         Ok(())
     }
 }

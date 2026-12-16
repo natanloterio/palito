@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TunePolicy {
     pub bottom_percentile: u8,
+    pub dense_bottom_percentile: Option<u8>,
+    pub moe_bottom_percentile: Option<u8>,
     pub min_tokens: u64,
     pub heal_spike_ratio: f32,
     pub heal_window_tokens: u32,
@@ -23,10 +25,62 @@ impl Default for TunePolicy {
     fn default() -> Self {
         Self {
             bottom_percentile: 25,
+            dense_bottom_percentile: None,
+            moe_bottom_percentile: None,
             min_tokens: 1024,
             heal_spike_ratio: 2.0,
             heal_window_tokens: 128,
         }
+    }
+}
+
+impl TunePolicy {
+    pub fn effective_dense_percentile(&self) -> u8 {
+        self.dense_bottom_percentile
+            .unwrap_or(self.bottom_percentile)
+    }
+
+    pub fn effective_moe_percentile(&self) -> u8 {
+        self.moe_bottom_percentile.unwrap_or(self.bottom_percentile)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(p) = self.dense_bottom_percentile
+            && p > 90
+        {
+            return Err(Error::Invalid(format!(
+                "TunePolicy::dense_bottom_percentile must be in 0..=90, got {p}"
+            )));
+        }
+        if let Some(p) = self.moe_bottom_percentile
+            && p > 90
+        {
+            return Err(Error::Invalid(format!(
+                "TunePolicy::moe_bottom_percentile must be in 0..=90, got {p}"
+            )));
+        }
+        if self.dense_bottom_percentile.is_none()
+            && self.moe_bottom_percentile.is_none()
+            && !(1..=90).contains(&self.bottom_percentile)
+        {
+            return Err(Error::Invalid(format!(
+                "TunePolicy::bottom_percentile must be in 1..=90, got {}",
+                self.bottom_percentile
+            )));
+        }
+        let dense = self.effective_dense_percentile();
+        let moe = self.effective_moe_percentile();
+        if dense > 90 || moe > 90 {
+            return Err(Error::Invalid(format!(
+                "TunePolicy effective percentiles must be in 0..=90, got dense={dense}, moe={moe}"
+            )));
+        }
+        if dense == 0 && moe == 0 {
+            return Err(Error::Invalid(
+                "TunePolicy requires at least one of dense or MoE effective percentile >= 1".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -105,12 +159,9 @@ fn is_moe_expert_suffix(suffix: &str) -> bool {
 /// and cold MoE experts from the read-only `.gguf` Vault and atomically writing
 /// `.autotune.overlay`.
 pub fn tune_model(model_path: &Path, policy: &TunePolicy) -> Result<TuneReport> {
-    if !(1..=90).contains(&policy.bottom_percentile) {
-        return Err(Error::Invalid(format!(
-            "TunePolicy::bottom_percentile must be in 1..=90, got {}",
-            policy.bottom_percentile
-        )));
-    }
+    policy.validate()?;
+    let dense_pct = policy.effective_dense_percentile();
+    let moe_pct = policy.effective_moe_percentile();
 
     let fingerprint = VaultFingerprint::from_file(model_path)?;
     let paths = sidecar_paths(model_path)?;
@@ -166,6 +217,9 @@ pub fn tune_model(model_path: &Path, policy: &TunePolicy) -> Result<TuneReport> 
 
             let n_blocks = width / BIT1_BLOCK_COLS;
             total_dense_blocks += n_blocks;
+            if dense_pct == 0 {
+                continue;
+            }
 
             let mut block_scores = Vec::with_capacity(n_blocks);
             for b in 0..n_blocks {
@@ -174,7 +228,7 @@ pub fn tune_model(model_path: &Path, policy: &TunePolicy) -> Result<TuneReport> 
                 block_scores.push(sum);
             }
 
-            let cold_indices = select_cold_indices(&block_scores, policy.bottom_percentile);
+            let cold_indices = select_cold_indices(&block_scores, dense_pct);
             if cold_indices.is_empty() {
                 continue;
             }
@@ -239,10 +293,13 @@ pub fn tune_model(model_path: &Path, policy: &TunePolicy) -> Result<TuneReport> 
 
     for (layer, tensors) in moe_by_layer {
         let hits = store.expert_hits(layer);
-        let scores: Vec<f64> = hits.iter().map(|&h| h as f64).collect();
-        let cold_indices = select_cold_indices(&scores, policy.bottom_percentile);
-
         total_moe_experts += hits.len();
+        if moe_pct == 0 {
+            continue;
+        }
+        let scores: Vec<f64> = hits.iter().map(|&h| h as f64).collect();
+        let cold_indices = select_cold_indices(&scores, moe_pct);
+
         cold_moe_experts += cold_indices.len();
 
         if cold_indices.is_empty() {
@@ -603,6 +660,117 @@ mod tests {
             err.to_string().contains("Vault fingerprint mismatch"),
             "{err}"
         );
+
+        let _ = reset_model(&model, false);
+        let _ = fs::remove_file(&model);
+    }
+
+    #[test]
+    fn decoupled_moe_and_dense_percentiles_allow_moe_only_and_dense_only_tuning() {
+        let model = std::env::temp_dir().join(format!(
+            "palito-tune-decoupled-{}.gguf",
+            std::process::id()
+        ));
+        build_tunable_gguf(&model);
+        let paths = sidecar_paths(&model).unwrap();
+        let fp = VaultFingerprint::from_file(&model).unwrap();
+
+        let mut store = TelemetryStore::new(
+            fp,
+            &[LayerTelemetrySpec {
+                attn_norm_cols: 512,
+                attn_out_cols: 512,
+                ffn_norm_cols: 512,
+                ffn_down_cols: 256,
+                experts: 4,
+            }],
+            128,
+        );
+        let mut act = vec![10.0f32; 512];
+        act[256..512].fill(0.1);
+        store.record_domain_batch(0, InputDomain::AttnNorm, &act, 512, 1);
+        store.record_moe_hits(0, &[0, 0, 1, 1, 3, 3]);
+        store.finish_tokens(1024);
+        store.save_atomic(&paths.stats).unwrap();
+
+        // 1. MoE-only: dense = Some(0), moe = Some(50)
+        let moe_only = TunePolicy {
+            bottom_percentile: 25,
+            dense_bottom_percentile: Some(0),
+            moe_bottom_percentile: Some(50),
+            min_tokens: 1024,
+            ..TunePolicy::default()
+        };
+        assert_eq!(moe_only.effective_dense_percentile(), 0);
+        assert_eq!(moe_only.effective_moe_percentile(), 50);
+        let r_moe = tune_model(&model, &moe_only).unwrap();
+        assert_eq!(r_moe.cold_dense_blocks, 0);
+        assert_eq!(r_moe.total_dense_blocks, 2);
+        assert_eq!(r_moe.cold_moe_experts, 2);
+        assert_eq!(r_moe.total_moe_experts, 4);
+        let ov_moe = OverlayFile::load_verified(&paths.overlay, &fp).unwrap();
+        assert!(
+            ov_moe
+                .entries
+                .iter()
+                .all(|e| matches!(e, OverlayEntry::MoeExperts { .. }))
+        );
+        assert_eq!(ov_moe.entries.len(), 3);
+
+        // 2. Dense-only: dense = Some(50), moe = Some(0)
+        let dense_only = TunePolicy {
+            bottom_percentile: 25,
+            dense_bottom_percentile: Some(50),
+            moe_bottom_percentile: Some(0),
+            min_tokens: 1024,
+            ..TunePolicy::default()
+        };
+        assert_eq!(dense_only.effective_dense_percentile(), 50);
+        assert_eq!(dense_only.effective_moe_percentile(), 0);
+        let r_dense = tune_model(&model, &dense_only).unwrap();
+        assert_eq!(r_dense.cold_dense_blocks, 1);
+        assert_eq!(r_dense.total_dense_blocks, 2);
+        assert_eq!(r_dense.cold_moe_experts, 0);
+        assert_eq!(r_dense.total_moe_experts, 4);
+        let ov_dense = OverlayFile::load_verified(&paths.overlay, &fp).unwrap();
+        assert!(
+            ov_dense
+                .entries
+                .iter()
+                .all(|e| matches!(e, OverlayEntry::DenseBlocks { .. }))
+        );
+        assert_eq!(ov_dense.entries.len(), 1);
+
+        // 3. Invalid: both 0 or any > 90
+        let both_zero = TunePolicy {
+            dense_bottom_percentile: Some(0),
+            moe_bottom_percentile: Some(0),
+            ..TunePolicy::default()
+        };
+        assert!(matches!(
+            tune_model(&model, &both_zero),
+            Err(Error::Invalid(_))
+        ));
+
+        let dense_too_high = TunePolicy {
+            dense_bottom_percentile: Some(91),
+            moe_bottom_percentile: Some(50),
+            ..TunePolicy::default()
+        };
+        assert!(matches!(
+            tune_model(&model, &dense_too_high),
+            Err(Error::Invalid(_))
+        ));
+
+        let moe_too_high = TunePolicy {
+            dense_bottom_percentile: Some(0),
+            moe_bottom_percentile: Some(91),
+            ..TunePolicy::default()
+        };
+        assert!(matches!(
+            tune_model(&model, &moe_too_high),
+            Err(Error::Invalid(_))
+        ));
 
         let _ = reset_model(&model, false);
         let _ = fs::remove_file(&model);

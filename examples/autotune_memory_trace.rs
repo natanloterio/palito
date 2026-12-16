@@ -14,7 +14,7 @@
 //! Run with:
 //!     cargo run --release --example autotune-memory-trace -- --synthetic
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use palito::{
     Config, Error, Result,
     autotune::{AutoTuneConfig, AutoTuneLiveStats, TunePolicy},
@@ -67,12 +67,97 @@ const SYNTHETIC_DOMAIN_B_TOKENS: &[i32] = &[3, 4, 3, 4, 3, 4, 3, 4];
 
 const MIB: f64 = 1024.0 * 1024.0;
 
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum TraceBackendKind {
+    Cpu,
+    Cuda,
+}
+
+impl TraceBackendKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Cuda => "cuda",
+        }
+    }
+}
+
+trait TraceBackend: Backend {
+    fn backend_kind(&self) -> TraceBackendKind;
+    fn autotune_stats(&self) -> Option<AutoTuneLiveStats>;
+    fn tune_now_split(&mut self, dense_pct: u8, moe_pct: u8) -> Result<usize>;
+    fn reset_to_vault_in_place(&mut self) -> Result<usize>;
+}
+
+impl TraceBackend for CpuBackend {
+    fn backend_kind(&self) -> TraceBackendKind {
+        TraceBackendKind::Cpu
+    }
+
+    fn autotune_stats(&self) -> Option<AutoTuneLiveStats> {
+        CpuBackend::autotune_stats(self)
+    }
+
+    fn tune_now_split(&mut self, dense_pct: u8, moe_pct: u8) -> Result<usize> {
+        CpuBackend::tune_now_split(self, dense_pct, moe_pct)
+    }
+
+    fn reset_to_vault_in_place(&mut self) -> Result<usize> {
+        CpuBackend::reset_to_vault_in_place(self)
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl TraceBackend for palito::cuda::CudaBackend {
+    fn backend_kind(&self) -> TraceBackendKind {
+        TraceBackendKind::Cuda
+    }
+
+    fn autotune_stats(&self) -> Option<AutoTuneLiveStats> {
+        palito::cuda::CudaBackend::autotune_stats(self)
+    }
+
+    fn tune_now_split(&mut self, dense_pct: u8, moe_pct: u8) -> Result<usize> {
+        palito::cuda::CudaBackend::tune_now_split(self, dense_pct, moe_pct)
+    }
+
+    fn reset_to_vault_in_place(&mut self) -> Result<usize> {
+        palito::cuda::CudaBackend::reset_to_vault_in_place(self)
+    }
+}
+
+fn default_backend_label() -> String {
+    "cpu".to_string()
+}
+
+fn effective_split_percentiles(
+    step_pct: u8,
+    dense_cap: Option<u8>,
+    moe_cap: Option<u8>,
+) -> (u8, u8) {
+    let dense = match dense_cap {
+        Some(0) => 0,
+        Some(cap) => step_pct.min(cap),
+        None => step_pct,
+    };
+    let moe = match moe_cap {
+        Some(0) => 0,
+        Some(cap) => step_pct.min(cap),
+        None => step_pct,
+    };
+    (dense, moe)
+}
+
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "autotune-memory-trace",
-    about = "Trace live model weight RAM and OS VmRSS across the 5-phase auto-tune lifecycle"
+    about = "Trace live model weight RAM/VRAM and OS VmRSS across the 5-phase auto-tune lifecycle"
 )]
 struct Args {
+    /// Execution backend (`cpu` or `cuda`; `cuda` requires compiling with `--features cuda`).
+    #[arg(long, value_enum, default_value = "cpu")]
+    backend: TraceBackendKind,
+
     /// Path to a GGUF model file (auto-detects local Qwen3-0.6B or falls back to --synthetic).
     #[arg(long)]
     model: Option<PathBuf>,
@@ -96,6 +181,14 @@ struct Args {
     /// Number of CPU worker threads.
     #[arg(long, default_value_t = 8)]
     threads: u32,
+
+    /// Optional decoupled cap for dense projection 1-bit compression (0..=90; 0 skips dense).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=90))]
+    dense_percentile: Option<u8>,
+
+    /// Optional decoupled cap for MoE expert 1-bit compression (0..=90; 0 skips MoE).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=90))]
+    moe_percentile: Option<u8>,
 
     /// Keep sidecar files beside the model instead of isolating them in a temporary directory.
     #[arg(long, default_value_t = false)]
@@ -123,6 +216,8 @@ pub struct TraceSample {
     pub weights_mib: f64,
     pub vm_rss_bytes: Option<u64>,
     pub vm_rss_mib: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_vram_mib: Option<f64>,
     pub cold_dense_blocks: usize,
     pub total_dense_blocks: usize,
     pub cold_moe_experts: usize,
@@ -139,6 +234,8 @@ pub struct TraceSample {
 pub struct TraceReport {
     pub model: String,
     pub architecture: String,
+    #[serde(default = "default_backend_label")]
+    pub backend: String,
     pub synthetic: bool,
     pub tokens_per_turn: usize,
     pub threads: u32,
@@ -233,6 +330,25 @@ pub fn read_vm_rss_bytes() -> Option<u64> {
     #[cfg(not(target_os = "linux"))]
     {
         None
+    }
+}
+
+/// Reads physical CUDA device used VRAM in bytes when running on `--backend cuda`.
+fn read_cuda_vram_bytes(backend_kind: TraceBackendKind) -> Option<u64> {
+    match backend_kind {
+        TraceBackendKind::Cpu => None,
+        TraceBackendKind::Cuda => {
+            #[cfg(feature = "cuda")]
+            {
+                cudarc::driver::result::mem_get_info()
+                    .ok()
+                    .map(|(free, total)| total.saturating_sub(free) as u64)
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                None
+            }
+        }
     }
 }
 
@@ -451,7 +567,7 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f64> {
 }
 
 fn eval_canary_cosine(
-    backend: &mut CpuBackend,
+    backend: &mut dyn TraceBackend,
     config: &Config,
     canary_prompt: &[i32],
     baseline_logits: &[f32],
@@ -481,7 +597,7 @@ fn eval_canary_cosine(
 #[allow(clippy::too_many_arguments)]
 fn record_sample_ext(
     samples: &mut Vec<TraceSample>,
-    backend: &CpuBackend,
+    backend: &dyn TraceBackend,
     elapsed_secs: Option<f64>,
     phase: u8,
     phase_name: &str,
@@ -495,6 +611,7 @@ fn record_sample_ext(
         .map(|m| m.weights_allocated_bytes)
         .unwrap_or(0);
     let vm_rss_bytes = read_vm_rss_bytes();
+    let cuda_vram_mib = read_cuda_vram_bytes(backend.backend_kind()).map(|b| b as f64 / MIB);
     let stats = backend.autotune_stats().unwrap_or_default();
     let step = samples.len();
     samples.push(TraceSample {
@@ -507,6 +624,7 @@ fn record_sample_ext(
         weights_mib: weights_bytes as f64 / MIB,
         vm_rss_bytes,
         vm_rss_mib: vm_rss_bytes.map(|b| b as f64 / MIB),
+        cuda_vram_mib,
         cold_dense_blocks: stats.cold_dense_blocks,
         total_dense_blocks: stats.total_dense_blocks,
         cold_moe_experts: stats.cold_moe_experts,
@@ -521,7 +639,7 @@ fn record_sample_ext(
 
 fn record_sample(
     samples: &mut Vec<TraceSample>,
-    backend: &CpuBackend,
+    backend: &dyn TraceBackend,
     phase: u8,
     phase_name: &str,
     label: &str,
@@ -542,7 +660,7 @@ fn record_sample(
 }
 
 fn run_turn(
-    backend: &mut CpuBackend,
+    backend: &mut dyn TraceBackend,
     config: &Config,
     prompt_tokens: &[i32],
     decode_tokens: usize,
@@ -584,7 +702,7 @@ fn run_turn(
     Ok((tok_s, saved_logits))
 }
 
-fn tokenize_prompts(backend: &CpuBackend, prompts: &[&str]) -> Result<Vec<Vec<i32>>> {
+fn tokenize_prompts(backend: &dyn TraceBackend, prompts: &[&str]) -> Result<Vec<Vec<i32>>> {
     let mut out = Vec::with_capacity(prompts.len());
     for &prompt in prompts {
         let tokens = backend.tokenize(prompt)?;
@@ -620,11 +738,13 @@ fn verify_logit_diff(baseline: &[f32], verified: &[f32]) -> Result<f32> {
 }
 
 fn run_standard_phases(
-    backend: &mut CpuBackend,
+    backend: &mut dyn TraceBackend,
     config: &Config,
     domain_a_prompts: &[Vec<i32>],
     domain_b_prompts: &[Vec<i32>],
     decode_tokens: usize,
+    dense_cap: Option<u8>,
+    moe_cap: Option<u8>,
 ) -> Result<(Vec<TraceSample>, f32)> {
     let mut samples = Vec::with_capacity(17);
     record_sample(&mut samples, backend, 0, "Init", "Initial Load", None, None);
@@ -646,7 +766,8 @@ fn run_standard_phases(
         );
     }
 
-    let demoted_25 = backend.tune_now(25)?;
+    let (d25, m25) = effective_split_percentiles(25, dense_cap, moe_cap);
+    let demoted_25 = backend.tune_now_split(d25, m25)?;
     record_sample(
         &mut samples,
         backend,
@@ -668,7 +789,8 @@ fn run_standard_phases(
         None,
     );
 
-    let demoted_50 = backend.tune_now(50)?;
+    let (d50, m50) = effective_split_percentiles(50, dense_cap, moe_cap);
+    let demoted_50 = backend.tune_now_split(d50, m50)?;
     record_sample(
         &mut samples,
         backend,
@@ -740,12 +862,14 @@ fn run_standard_phases(
 }
 
 fn run_soak_phases(
-    backend: &mut CpuBackend,
+    backend: &mut dyn TraceBackend,
     config: &Config,
     domain_a_prompts: &[Vec<i32>],
     domain_b_prompts: &[Vec<i32>],
     decode_tokens: usize,
     total_secs: f64,
+    dense_cap: Option<u8>,
+    moe_cap: Option<u8>,
 ) -> Result<(Vec<TraceSample>, f32)> {
     const TIERS: &[u8] = &[15, 25, 35, 45, 55, 65, 75, 85, 90];
     let start = Instant::now();
@@ -801,7 +925,8 @@ fn run_soak_phases(
     let slice_secs = (search_end - warmup_end) / (TIERS.len() as f64);
     for (tier_idx, &pct) in TIERS.iter().enumerate() {
         let tier_deadline = warmup_end + slice_secs * ((tier_idx + 1) as f64);
-        let demoted = backend.tune_now(pct)?;
+        let (dense_pct, moe_pct) = effective_split_percentiles(pct, dense_cap, moe_cap);
+        let demoted = backend.tune_now_split(dense_pct, moe_pct)?;
         let (cos, top1_eq) =
             eval_canary_cosine(backend, config, &domain_a_prompts[0], &baseline_logits)?;
         let t = start.elapsed().as_secs_f64();
@@ -971,14 +1096,17 @@ fn run_soak_phases(
 }
 
 fn run_trace(args: &Args) -> Result<TraceReport> {
+    static NEXT_RUN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let mut guard = CleanupGuard::new();
     let pid = std::process::id();
+    let run_id = NEXT_RUN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     let (resolved_path, is_synthetic) = resolve_model(args);
     let model_path = if let Some(p) = resolved_path {
         p
     } else {
-        let synth_path = std::env::temp_dir().join(format!("autotune-synthetic-{pid}.gguf"));
+        let synth_path =
+            std::env::temp_dir().join(format!("autotune-synthetic-{pid}-{run_id}.gguf"));
         let synth_ctx = ((args.tokens as u32).saturating_add(128)).max(256);
         write_synthetic_fixture(&synth_path, synth_ctx)?;
         guard.track_file(synth_path.clone());
@@ -986,7 +1114,8 @@ fn run_trace(args: &Args) -> Result<TraceReport> {
     };
 
     if !args.keep_sidecars {
-        let sidecar_dir = std::env::temp_dir().join(format!("autotune-trace-sidecars-{pid}"));
+        let sidecar_dir =
+            std::env::temp_dir().join(format!("autotune-trace-sidecars-{pid}-{run_id}"));
         guard.isolate_sidecars(sidecar_dir)?;
     }
 
@@ -1002,20 +1131,47 @@ fn run_trace(args: &Args) -> Result<TraceReport> {
     };
     config.validate()?;
 
-    let options = CpuOptions {
-        auto_tune: Some(AutoTuneConfig {
-            policy: TunePolicy {
-                bottom_percentile: 25,
-                min_tokens: 16,
-                heal_spike_ratio: 2.0,
-                heal_window_tokens: 8,
-            },
-            auto_tune_on_idle: false,
-        }),
-        ..CpuOptions::default()
+    let policy = TunePolicy {
+        bottom_percentile: 25,
+        dense_bottom_percentile: args.dense_percentile,
+        moe_bottom_percentile: args.moe_percentile,
+        min_tokens: 16,
+        heal_spike_ratio: 2.0,
+        heal_window_tokens: 8,
+        ..TunePolicy::default()
+    };
+    policy.validate()?;
+
+    let autotune_cfg = AutoTuneConfig {
+        policy,
+        auto_tune_on_idle: false,
     };
 
-    let mut backend = CpuBackend::open_with_options(&model_path, &config, options)?;
+    let mut backend: Box<dyn TraceBackend> = match args.backend {
+        TraceBackendKind::Cpu => {
+            let options = CpuOptions {
+                auto_tune: Some(autotune_cfg),
+                ..CpuOptions::default()
+            };
+            Box::new(CpuBackend::open_with_options(&model_path, &config, options)?)
+        }
+        TraceBackendKind::Cuda => {
+            #[cfg(feature = "cuda")]
+            {
+                let options = palito::cuda::CudaOptions {
+                    auto_tune: Some(autotune_cfg),
+                    ..palito::cuda::CudaOptions::default()
+                };
+                Box::new(palito::cuda::CudaBackend::open(&model_path, &config, options)?)
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                return Err(Error::Invalid(
+                    "CUDA backend requires compiling with --features cuda".into(),
+                ));
+            }
+        }
+    };
     let architecture = backend.info().architecture.clone();
     let model_display = if is_synthetic {
         "synthetic-llama-2L-1024x2048-F32".to_string()
@@ -1029,32 +1185,36 @@ fn run_trace(args: &Args) -> Result<TraceReport> {
     let domain_a_prompts: Vec<Vec<i32>> = if is_synthetic {
         vec![SYNTHETIC_DOMAIN_A_TOKENS.to_vec(); 4]
     } else if args.soak_secs.is_some() {
-        tokenize_prompts(&backend, SOAK_DOMAIN_A_PROMPTS)?
+        tokenize_prompts(backend.as_ref(), SOAK_DOMAIN_A_PROMPTS)?
     } else {
-        tokenize_prompts(&backend, DOMAIN_A_PROMPTS)?
+        tokenize_prompts(backend.as_ref(), DOMAIN_A_PROMPTS)?
     };
     let domain_b_prompts: Vec<Vec<i32>> = if is_synthetic {
         vec![SYNTHETIC_DOMAIN_B_TOKENS.to_vec(); 4]
     } else {
-        tokenize_prompts(&backend, DOMAIN_B_PROMPTS)?
+        tokenize_prompts(backend.as_ref(), DOMAIN_B_PROMPTS)?
     };
 
     let (samples, max_abs_diff) = if let Some(total_secs) = args.soak_secs.filter(|&s| s > 0) {
         run_soak_phases(
-            &mut backend,
+            backend.as_mut(),
             &config,
             &domain_a_prompts,
             &domain_b_prompts,
             args.tokens,
             total_secs as f64,
+            args.dense_percentile,
+            args.moe_percentile,
         )?
     } else {
         run_standard_phases(
-            &mut backend,
+            backend.as_mut(),
             &config,
             &domain_a_prompts,
             &domain_b_prompts,
             args.tokens,
+            args.dense_percentile,
+            args.moe_percentile,
         )?
     };
 
@@ -1080,6 +1240,7 @@ fn run_trace(args: &Args) -> Result<TraceReport> {
     let report = TraceReport {
         model: model_display,
         architecture,
+        backend: args.backend.as_str().to_string(),
         synthetic: is_synthetic,
         tokens_per_turn: args.tokens,
         threads: config.threads,
@@ -1095,8 +1256,8 @@ fn run_trace(args: &Args) -> Result<TraceReport> {
     let json_path = args.output_dir.join(format!("{}.json", args.output_prefix));
 
     let title = format!(
-        "Living Model Auto-Tune Memory Lifecycle — {} ({})",
-        report.model, report.architecture
+        "Living Model Auto-Tune Memory Lifecycle — {} ({}, {})",
+        report.model, report.architecture, report.backend
     );
     let svg = render_memory_timeline_svg(&report.samples, &title);
     fs::write(&svg_path, svg)?;
@@ -1627,8 +1788,8 @@ fn render_ascii_summary(report: &TraceReport) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "\n=== Auto-Tune Memory Lifecycle: {} ({}) ===",
-        report.model, report.architecture
+        "\n=== Auto-Tune Memory Lifecycle: {} ({}, {}) ===",
+        report.model, report.architecture, report.backend
     );
     let _ = writeln!(
         out,
@@ -1689,12 +1850,30 @@ fn render_ascii_summary(report: &TraceReport) -> String {
     }
 
     // Aligned step table
-    let _ = writeln!(
-        out,
-        "{:>4} | {:<19} | {:<23} | {:>11} | {:>11} | {:>9} | {:>9} | {}",
-        "Step", "Phase", "Label", "Weights MiB", "VmRSS MiB", "Cold 1-Bit", "tok/s", "Note"
-    );
-    let _ = writeln!(out, "{}", "-".repeat(114));
+    let has_vram = report.samples.iter().any(|s| s.cuda_vram_mib.is_some());
+    if has_vram {
+        let _ = writeln!(
+            out,
+            "{:>4} | {:<19} | {:<23} | {:>11} | {:>11} | {:>10} | {:>9} | {:>9} | {}",
+            "Step",
+            "Phase",
+            "Label",
+            "Weights MiB",
+            "VmRSS MiB",
+            "VRAM MiB",
+            "Cold 1-Bit",
+            "tok/s",
+            "Note"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(127));
+    } else {
+        let _ = writeln!(
+            out,
+            "{:>4} | {:<19} | {:<23} | {:>11} | {:>11} | {:>9} | {:>9} | {}",
+            "Step", "Phase", "Label", "Weights MiB", "VmRSS MiB", "Cold 1-Bit", "tok/s", "Note"
+        );
+        let _ = writeln!(out, "{}", "-".repeat(114));
+    }
     for s in &report.samples {
         let rss = s
             .vm_rss_mib
@@ -1705,11 +1884,23 @@ fn render_ascii_summary(report: &TraceReport) -> String {
             .map(|v| format!("{v:9.1}"))
             .unwrap_or_else(|| format!("{:>9}", "-"));
         let note = s.note.as_deref().unwrap_or("");
-        let _ = writeln!(
-            out,
-            "{:>4} | {:<19} | {:<23} | {:>11.2} | {} | {:>8.1}% | {} | {}",
-            s.step, s.phase_name, s.label, s.weights_mib, rss, s.cold_pct, tok_s, note
-        );
+        if has_vram {
+            let vram = s
+                .cuda_vram_mib
+                .map(|v| format!("{v:10.1}"))
+                .unwrap_or_else(|| format!("{:>10}", "n/a"));
+            let _ = writeln!(
+                out,
+                "{:>4} | {:<19} | {:<23} | {:>11.2} | {} | {} | {:>8.1}% | {} | {}",
+                s.step, s.phase_name, s.label, s.weights_mib, rss, vram, s.cold_pct, tok_s, note
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{:>4} | {:<19} | {:<23} | {:>11.2} | {} | {:>8.1}% | {} | {}",
+                s.step, s.phase_name, s.label, s.weights_mib, rss, s.cold_pct, tok_s, note
+            );
+        }
     }
 
     out
@@ -1747,6 +1938,9 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static TRACE_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn sample(step: usize, phase: u8, label: &str, weights: f64, rss: Option<f64>, cold_pct: f64, tok_s: Option<f64>) -> TraceSample {
         TraceSample {
@@ -1759,6 +1953,7 @@ mod tests {
             weights_mib: weights,
             vm_rss_bytes: rss.map(|v| (v * MIB) as u64),
             vm_rss_mib: rss,
+            cuda_vram_mib: None,
             cold_dense_blocks: (cold_pct as usize) / 10,
             total_dense_blocks: 10,
             cold_moe_experts: 0,
@@ -1834,23 +2029,28 @@ mod tests {
 
     #[test]
     fn synthetic_five_phase_trace_runs_end_to_end() {
+        let _lock = TRACE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let out_dir = std::env::temp_dir().join(format!(
             "autotune-trace-unit-{}",
             std::process::id()
         ));
         let args = Args {
+            backend: TraceBackendKind::Cpu,
             model: None,
             synthetic: true,
             output_dir: out_dir.clone(),
             output_prefix: "unit_trace".to_string(),
             tokens: 4,
             threads: 2,
+            dense_percentile: None,
+            moe_percentile: None,
             keep_sidecars: false,
             soak_secs: None,
             render_json: None,
         };
         let report = run_trace(&args).expect("synthetic 5-phase trace should succeed");
         assert!(report.synthetic);
+        assert_eq!(report.backend, "cpu");
         assert_eq!(report.samples.len(), 17);
         assert!(report.reset_logit_max_abs_diff < 1e-5);
 
@@ -1899,6 +2099,78 @@ mod tests {
 
         assert!(out_dir.join("unit_trace.svg").exists());
         assert!(out_dir.join("unit_trace.json").exists());
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn effective_split_percentiles_respects_decoupled_caps() {
+        assert_eq!(effective_split_percentiles(25, None, None), (25, 25));
+        assert_eq!(effective_split_percentiles(50, Some(0), Some(75)), (0, 50));
+        assert_eq!(effective_split_percentiles(90, Some(0), Some(75)), (0, 75));
+        assert_eq!(effective_split_percentiles(50, Some(20), None), (20, 50));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn synthetic_five_phase_trace_runs_end_to_end_cuda() {
+        if !palito::cuda::is_available(0) {
+            return;
+        }
+        let _lock = TRACE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let out_dir = std::env::temp_dir().join(format!(
+            "autotune-trace-unit-cuda-{}",
+            std::process::id()
+        ));
+        let args = Args {
+            backend: TraceBackendKind::Cuda,
+            model: None,
+            synthetic: true,
+            output_dir: out_dir.clone(),
+            output_prefix: "unit_trace_cuda".to_string(),
+            tokens: 4,
+            threads: 2,
+            dense_percentile: None,
+            moe_percentile: None,
+            keep_sidecars: false,
+            soak_secs: None,
+            render_json: None,
+        };
+        let report = run_trace(&args).expect("synthetic CUDA 5-phase trace should succeed");
+        assert!(report.synthetic);
+        assert_eq!(report.backend, "cuda");
+        assert_eq!(report.samples.len(), 17);
+        assert!(report.reset_logit_max_abs_diff < 1e-5);
+
+        let w_init = report.samples[0].weights_mib;
+        let w_25 = report
+            .samples
+            .iter()
+            .find(|s| s.label == "Tune 25% Cold -> 1-bit")
+            .expect("missing 25% tune sample")
+            .weights_mib;
+        let w_50 = report
+            .samples
+            .iter()
+            .find(|s| s.label == "Tune 50% Cold -> 1-bit")
+            .expect("missing 50% tune sample")
+            .weights_mib;
+        let w_reset = report
+            .samples
+            .iter()
+            .find(|s| s.label == "Vault Reset (100%)")
+            .expect("missing Vault Reset sample")
+            .weights_mib;
+
+        assert!(w_25 < w_init, "CUDA 25% ({w_25:.2}) should be < init ({w_init:.2})");
+        assert!(w_50 < w_25, "CUDA 50% ({w_50:.2}) should be < 25% ({w_25:.2})");
+        assert!(
+            (w_reset - w_init).abs() < 1e-3,
+            "CUDA reset ({w_reset:.2}) should equal init ({w_init:.2})"
+        );
+        assert!(
+            report.samples[0].cuda_vram_mib.is_some_and(|v| v > 0.0),
+            "CUDA trace should record real device VRAM in cuda_vram_mib"
+        );
         let _ = fs::remove_dir_all(&out_dir);
     }
 }

@@ -2241,7 +2241,31 @@ pub fn open_slot_backend(
 }
 
 impl CudaBackend {
-    pub fn open(path: &Path, config: &Config, mut options: CudaOptions) -> Result<Self> {
+    pub fn open(path: &Path, config: &Config, options: CudaOptions) -> Result<Self> {
+        Self::open_internal(path, config, options, None)
+    }
+
+    /// Open a CUDA backend backed by a shared [`CudaContext`], a dedicated
+    /// `CU_STREAM_NON_BLOCKING` [`CudaStream`] (eliminating legacy stream-0 fallback),
+    /// and an explicit VRAM budget granted by `VramArbiter`.
+    pub fn open_with_runtime(
+        path: &Path,
+        config: &Config,
+        mut options: CudaOptions,
+        context: Arc<CudaContext>,
+        stream: Arc<CudaStream>,
+        budget_bytes: u64,
+    ) -> Result<Self> {
+        options.memory_limit_bytes = options.memory_limit_bytes.min(budget_bytes);
+        Self::open_internal(path, config, options, Some((context, stream)))
+    }
+
+    fn open_internal(
+        path: &Path,
+        config: &Config,
+        mut options: CudaOptions,
+        injected_runtime: Option<(Arc<CudaContext>, Arc<CudaStream>)>,
+    ) -> Result<Self> {
         config.validate()?;
         let sparse_kv_tokens = normalize_sparse_kv_tokens(options.sparse_kv_tokens)?;
         options.sparse_kv_tokens = sparse_kv_tokens;
@@ -2260,7 +2284,13 @@ impl CudaBackend {
             ));
         }
         nvrtc::ensure_libraries().map_err(failure)?;
-        let context = CudaContext::new(options.device).map_err(failure)?;
+        let (context, injected_stream) = match injected_runtime {
+            Some((ctx, stream)) => {
+                ctx.bind_to_thread().map_err(failure)?;
+                (ctx, Some(stream))
+            }
+            None => (CudaContext::new(options.device).map_err(failure)?, None),
+        };
         let major = context
             .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
             .map_err(failure)?;
@@ -3000,7 +3030,10 @@ impl CudaBackend {
                     let q6k_query = module
                         .load_function("mmq_q6k_dynamic_shared")
                         .map_err(failure)?;
-                    let qstream = context.default_stream();
+                    let qstream = injected_stream
+                        .as_ref()
+                        .cloned()
+                        .unwrap_or_else(|| context.default_stream());
                     let mut qbytes = qstream.alloc_zeros::<i32>(1).map_err(failure)?;
                     let mut qargs = qstream.launch_builder(&q6k_query);
                     qargs.arg(&mut qbytes);
@@ -3203,7 +3236,9 @@ impl CudaBackend {
         }
         #[cfg(not(feature = "qtip-research"))]
         let is_plt1 = false;
-        let stream = if options.decode_graph || is_plt1 {
+        let stream = if let Some(stream) = injected_stream {
+            stream
+        } else if options.decode_graph || is_plt1 {
             // This backend owns one stream and never shares device buffers.
             unsafe {
                 context.disable_event_tracking();

@@ -1062,6 +1062,14 @@ cpu_fallback = true
     let tts_client = manager
         .tts(Target::Role("tts".into()))
         .expect("load TTS engine via built-in GGUF loader");
+    #[cfg(feature = "cuda")]
+    if let Some(shared_rt) = manager.shared_gpu_runtime()
+        && let (Some(stt_rt), Some(tts_rt)) = (stt_client.gpu_runtime(), tts_client.gpu_runtime())
+    {
+        assert!(std::sync::Arc::ptr_eq(&shared_rt, stt_rt));
+        assert!(std::sync::Arc::ptr_eq(&shared_rt, tts_rt));
+        assert!(std::sync::Arc::ptr_eq(stt_rt.context(), tts_rt.context()));
+    }
     assert_eq!(tts_client.sample_rate_hz(), 24_000);
     let req = TtsRequest {
         text: "Hello from ModelManager!".to_string(),

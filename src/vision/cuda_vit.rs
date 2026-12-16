@@ -1569,6 +1569,10 @@ impl CudaVitEncoder {
         &self.meta
     }
 
+    pub fn runtime(&self) -> &Arc<GpuRuntime> {
+        &self.runtime
+    }
+
     /// Encodes a raw row-major 8-bit RGB frame (`width * height * 3` bytes) into projected
     /// LLM vision embeddings (`[n_tokens * projection_dim]`), checking `cancel` between ViT blocks.
     pub fn encode_rgb(

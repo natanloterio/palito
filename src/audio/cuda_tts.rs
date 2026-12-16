@@ -1662,6 +1662,10 @@ impl CudaTtsEngine {
         &self.inner.config
     }
 
+    pub fn runtime(&self) -> &Arc<GpuRuntime> {
+        &self.inner.runtime
+    }
+
     /// Synthesizes full mono `f32` PCM waveform in `[-1.0, 1.0]` on GPU.
     pub fn synthesize_pcm(&self, req: &TtsRequest, cancel: &CancelFlag) -> Result<Vec<f32>> {
         self.inner.synthesize_pcm(req, cancel)

@@ -10,19 +10,24 @@
 //! `PromptChunk::Tokens` and `PromptChunk::Embeddings` segments for both CPU
 //! and CUDA inference backends.
 
+#[cfg(feature = "cuda")]
+pub mod cuda_vit;
 pub(crate) mod gemma4_v;
 pub(crate) mod ops;
 pub mod preproc;
 pub(crate) mod qwen_vl;
 
+#[cfg(feature = "cuda")]
+pub use cuda_vit::CudaVitEncoder;
+pub use ops::FfnOp;
 pub use preproc::{ImageData, ImageInput};
+pub use qwen_vl::{VisionDeepstackWeights, VisionLayerWeights, VisionQkvWeights, VisionWeights};
 
 use crate::{
     Error, Result,
     gguf::{Gguf, Value},
 };
 use gemma4_v::Gemma4VisionEncoder;
-use ops::FfnOp;
 use qwen_vl::QwenVlEncoder;
 use std::path::Path;
 
@@ -354,5 +359,23 @@ impl VisionProjector {
             VisionModel::QwenVl(enc) => enc.encode(img),
             VisionModel::Gemma4V(enc) => enc.encode(img),
         }
+    }
+
+    /// Extracts host-side FP32 weights for Qwen2/2.5/3-VL encoders so they can be
+    /// uploaded to [`CudaVitEncoder`](cuda_vit::CudaVitEncoder).
+    pub fn extract_qwen_vl_weights(&self) -> Result<VisionWeights> {
+        match &self.model {
+            VisionModel::QwenVl(enc) => enc.extract_weights(),
+            VisionModel::Gemma4V(_) => Err(Error::Invalid(
+                "extract_qwen_vl_weights is only supported for Qwen-VL vision projectors".into(),
+            )),
+        }
+    }
+
+    /// Constructs a CPU `VisionProjector` directly from host-side Qwen-VL [`VisionWeights`].
+    pub fn from_qwen_vl_weights(weights: &VisionWeights) -> Result<Self> {
+        Ok(Self {
+            model: VisionModel::QwenVl(QwenVlEncoder::from_weights(weights)?),
+        })
     }
 }

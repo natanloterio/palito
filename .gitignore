@@ -1,5 +1,5 @@
 /target/
-/target-scientist/
+/target-*/
 /models/
 /results/
 __pycache__/

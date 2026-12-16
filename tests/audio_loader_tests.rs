@@ -879,6 +879,243 @@ fn stt_gguf_f16_matrices_decode_and_run_cpu_forward_pass() {
     assert!(tx.encoder_frames > 0);
 }
 
+fn write_whisper_ggml_tensor_f32(buf: &mut Vec<u8>, name: &str, dims: &[usize], data: &[f32]) {
+    buf.extend_from_slice(&(dims.len() as i32).to_le_bytes());
+    buf.extend_from_slice(&(name.len() as i32).to_le_bytes());
+    buf.extend_from_slice(&0i32.to_le_bytes()); // GGML_TYPE_F32
+    for &d in dims {
+        buf.extend_from_slice(&(d as i32).to_le_bytes());
+    }
+    buf.extend_from_slice(name.as_bytes());
+    for &v in data {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn write_whisper_ggml_tensor_f16(buf: &mut Vec<u8>, name: &str, dims: &[usize], data: &[f32]) {
+    buf.extend_from_slice(&(dims.len() as i32).to_le_bytes());
+    buf.extend_from_slice(&(name.len() as i32).to_le_bytes());
+    buf.extend_from_slice(&1i32.to_le_bytes()); // GGML_TYPE_F16
+    for &d in dims {
+        buf.extend_from_slice(&(d as i32).to_le_bytes());
+    }
+    buf.extend_from_slice(name.as_bytes());
+    for &v in data {
+        buf.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+    }
+}
+
+fn write_whisper_ggml_tensor_q8_0(buf: &mut Vec<u8>, name: &str, dims: &[usize], data: &[f32]) {
+    assert_eq!(data.len() % 32, 0);
+    buf.extend_from_slice(&(dims.len() as i32).to_le_bytes());
+    buf.extend_from_slice(&(name.len() as i32).to_le_bytes());
+    buf.extend_from_slice(&8i32.to_le_bytes()); // GGML_TYPE_Q8_0
+    for &d in dims {
+        buf.extend_from_slice(&(d as i32).to_le_bytes());
+    }
+    buf.extend_from_slice(name.as_bytes());
+    for block in data.chunks_exact(32) {
+        let max_abs = block.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 0.0 };
+        buf.extend_from_slice(&f32_to_f16_bits(scale).to_le_bytes());
+        for &v in block {
+            let q = if scale > 0.0 {
+                (v / scale).round().clamp(-127.0, 127.0) as i8
+            } else {
+                0i8
+            };
+            buf.push(q as u8);
+        }
+    }
+}
+
+fn write_synthetic_whisper_ggml_bin(w: &SttWeights, path: &Path) {
+    let c = &w.config;
+    let mut buf = Vec::new();
+
+    // 1. Magic: 0x67676d6c (b"lmgg" little-endian)
+    buf.extend_from_slice(&0x6767_6d6cu32.to_le_bytes());
+
+    // 2. 11 whisper_hparams i32 fields
+    for val in [
+        c.vocab_size as i32,
+        c.max_source_positions as i32,
+        c.d_model as i32,
+        c.n_head as i32,
+        c.n_encoder_layers as i32,
+        c.max_target_positions as i32,
+        c.d_model as i32,
+        c.n_head as i32,
+        c.n_decoder_layers as i32,
+        c.mel.n_mels as i32,
+        1i32, // ftype = F16
+    ] {
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+
+    // 3. Mel filters section
+    let n_mel_filters = c.mel.n_mels as i32;
+    let n_fft_bins = (c.mel.n_fft / 2 + 1) as i32;
+    buf.extend_from_slice(&n_mel_filters.to_le_bytes());
+    buf.extend_from_slice(&n_fft_bins.to_le_bytes());
+    for i in 0..(n_mel_filters as usize * n_fft_bins as usize) {
+        buf.extend_from_slice(&((i % 7) as f32 * 0.01).to_le_bytes());
+    }
+
+    // 4. Vocabulary section
+    buf.extend_from_slice(&(w.vocab_pieces.len() as i32).to_le_bytes());
+    for piece in &w.vocab_pieces {
+        buf.extend_from_slice(&(piece.len() as i32).to_le_bytes());
+        buf.extend_from_slice(piece.as_bytes());
+    }
+
+    // 5. Tensor stream (mix of F32, F16, Q8_0, whisper.cpp 2D conv biases, and an extra tensor)
+    write_whisper_ggml_tensor_f16(
+        &mut buf,
+        "encoder.conv1.weight",
+        &[w.conv1.kernel_size, w.conv1.in_channels, w.conv1.out_channels],
+        &w.conv1.weight,
+    );
+    // Official whisper.cpp stores conv biases with 2D ne = [1, d_model]
+    write_whisper_ggml_tensor_f32(&mut buf, "encoder.conv1.bias", &[1, w.conv1.out_channels], &w.conv1.bias);
+    write_whisper_ggml_tensor_f16(
+        &mut buf,
+        "encoder.conv2.weight",
+        &[w.conv2.kernel_size, w.conv2.in_channels, w.conv2.out_channels],
+        &w.conv2.weight,
+    );
+    write_whisper_ggml_tensor_f32(&mut buf, "encoder.conv2.bias", &[1, w.conv2.out_channels], &w.conv2.bias);
+    write_whisper_ggml_tensor_f32(
+        &mut buf,
+        "encoder.positional_embedding",
+        &[c.d_model, c.max_source_positions],
+        &w.enc_pos_embd,
+    );
+
+    // Extra/unknown whisper tensor to verify the loader ignores it cleanly
+    write_whisper_ggml_tensor_f32(&mut buf, "whisper.extra_alignment_heads", &[4, 2], &[0.0; 8]);
+
+    for (i, l) in w.encoder_layers.iter().enumerate() {
+        write_whisper_ggml_tensor_f32(&mut buf, &format!("encoder.blocks.{i}.attn_ln.weight"), &[c.d_model], &l.self_attn_ln.weight);
+        write_whisper_ggml_tensor_f32(&mut buf, &format!("encoder.blocks.{i}.attn_ln.bias"), &[c.d_model], &l.self_attn_ln.bias);
+        for (suffix, lin) in [
+            ("attn.query", &l.q_proj),
+            ("attn.key", &l.k_proj),
+            ("attn.value", &l.v_proj),
+            ("attn.out", &l.o_proj),
+            ("mlp.0", &l.fc1),
+            ("mlp.2", &l.fc2),
+        ] {
+            write_whisper_ggml_tensor_q8_0(
+                &mut buf,
+                &format!("encoder.blocks.{i}.{suffix}.weight"),
+                &[lin.in_dim, lin.out_dim],
+                &lin.weight,
+            );
+            if let Some(bias) = &lin.bias {
+                write_whisper_ggml_tensor_f32(
+                    &mut buf,
+                    &format!("encoder.blocks.{i}.{suffix}.bias"),
+                    &[lin.out_dim],
+                    bias,
+                );
+            }
+        }
+        write_whisper_ggml_tensor_f32(&mut buf, &format!("encoder.blocks.{i}.mlp_ln.weight"), &[c.d_model], &l.ffn_ln.weight);
+        write_whisper_ggml_tensor_f32(&mut buf, &format!("encoder.blocks.{i}.mlp_ln.bias"), &[c.d_model], &l.ffn_ln.bias);
+    }
+    write_whisper_ggml_tensor_f32(&mut buf, "encoder.ln_post.weight", &[c.d_model], &w.enc_ln_post.weight);
+    write_whisper_ggml_tensor_f32(&mut buf, "encoder.ln_post.bias", &[c.d_model], &w.enc_ln_post.bias);
+
+    write_whisper_ggml_tensor_f16(
+        &mut buf,
+        "decoder.token_embedding.weight",
+        &[c.d_model, c.vocab_size],
+        &w.token_embd,
+    );
+    write_whisper_ggml_tensor_f32(
+        &mut buf,
+        "decoder.positional_embedding",
+        &[c.d_model, c.max_target_positions],
+        &w.dec_pos_embd,
+    );
+    for (i, l) in w.decoder_layers.iter().enumerate() {
+        write_whisper_ggml_tensor_f32(&mut buf, &format!("decoder.blocks.{i}.attn_ln.weight"), &[c.d_model], &l.self_attn_ln.weight);
+        write_whisper_ggml_tensor_f32(&mut buf, &format!("decoder.blocks.{i}.attn_ln.bias"), &[c.d_model], &l.self_attn_ln.bias);
+        write_whisper_ggml_tensor_f32(&mut buf, &format!("decoder.blocks.{i}.cross_attn_ln.weight"), &[c.d_model], &l.cross_attn_ln.weight);
+        write_whisper_ggml_tensor_f32(&mut buf, &format!("decoder.blocks.{i}.cross_attn_ln.bias"), &[c.d_model], &l.cross_attn_ln.bias);
+        write_whisper_ggml_tensor_f32(&mut buf, &format!("decoder.blocks.{i}.mlp_ln.weight"), &[c.d_model], &l.ffn_ln.weight);
+        write_whisper_ggml_tensor_f32(&mut buf, &format!("decoder.blocks.{i}.mlp_ln.bias"), &[c.d_model], &l.ffn_ln.bias);
+
+        for (suffix, lin) in [
+            ("attn.query", &l.self_q_proj),
+            ("attn.key", &l.self_k_proj),
+            ("attn.value", &l.self_v_proj),
+            ("attn.out", &l.self_o_proj),
+            ("cross_attn.query", &l.cross_q_proj),
+            ("cross_attn.key", &l.cross_k_proj),
+            ("cross_attn.value", &l.cross_v_proj),
+            ("cross_attn.out", &l.cross_o_proj),
+            ("mlp.0", &l.fc1),
+            ("mlp.2", &l.fc2),
+        ] {
+            write_whisper_ggml_tensor_f16(
+                &mut buf,
+                &format!("decoder.blocks.{i}.{suffix}.weight"),
+                &[lin.in_dim, lin.out_dim],
+                &lin.weight,
+            );
+            if let Some(bias) = &lin.bias {
+                write_whisper_ggml_tensor_f32(
+                    &mut buf,
+                    &format!("decoder.blocks.{i}.{suffix}.bias"),
+                    &[lin.out_dim],
+                    bias,
+                );
+            }
+        }
+    }
+    write_whisper_ggml_tensor_f32(&mut buf, "decoder.ln.weight", &[c.d_model], &w.dec_ln_post.weight);
+    write_whisper_ggml_tensor_f32(&mut buf, "decoder.ln.bias", &[c.d_model], &w.dec_ln_post.bias);
+
+    fs::write(path, &buf).expect("write synthetic whisper GGML .bin file");
+}
+
+#[test]
+fn stt_whisper_ggml_bin_loads_and_runs_cpu_forward_pass() {
+    let expected = synthetic_stt_weights();
+    let dir = temp_gguf_path("stt_whisper_ggml").parent().unwrap().to_path_buf();
+    let path = dir.join("ggml-synthetic.bin");
+    write_synthetic_whisper_ggml_bin(&expected, &path);
+
+    let loaded = load_stt_weights_from_gguf(&path).expect("load STT weights from whisper GGML .bin");
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(loaded.config.mel.n_mels, expected.config.mel.n_mels);
+    assert_eq!(loaded.config.mel.n_fft, expected.config.mel.n_fft);
+    assert_eq!(loaded.config.d_model, expected.config.d_model);
+    assert_eq!(loaded.config.n_head, expected.config.n_head);
+    assert_eq!(loaded.config.d_ff, expected.config.d_ff);
+    assert_eq!(loaded.config.n_encoder_layers, expected.config.n_encoder_layers);
+    assert_eq!(loaded.config.n_decoder_layers, expected.config.n_decoder_layers);
+    assert_eq!(loaded.config.vocab_size, expected.config.vocab_size);
+    assert_eq!(loaded.config.max_source_positions, expected.config.max_source_positions);
+    assert_eq!(loaded.config.max_target_positions, expected.config.max_target_positions);
+    assert_eq!(loaded.config.sot_token_id, expected.config.sot_token_id);
+    assert_eq!(loaded.config.eot_token_id, expected.config.eot_token_id);
+    assert_eq!(loaded.vocab_pieces, expected.vocab_pieces);
+    assert!(!loaded.conv1.weight.is_empty());
+    assert!(!loaded.token_embd.is_empty());
+
+    let engine = CpuSttEngine::new(loaded).expect("CpuSttEngine from whisper GGML .bin");
+    let pcm = sine_wave(16_000, 440.0, 0.3, 3_200);
+    let tx = engine
+        .transcribe(&pcm, &CancelFlag::new())
+        .expect("transcribe whisper GGML .bin STT");
+    assert!(!tx.token_ids.is_empty());
+    assert!(tx.encoder_frames > 0);
+}
+
 #[test]
 fn tts_gguf_roundtrip_loads_and_runs_cpu_forward_pass() {
     let expected = synthetic_tts_weights();

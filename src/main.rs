@@ -55,7 +55,7 @@ enum Command {
         #[command(flatten)]
         args: chat_repl::ChatArgs,
     },
-    /// OpenAI- and Anthropic-compatible HTTP server (/v1/chat/completions, /v1/messages).
+    /// OpenAI- and Anthropic-compatible HTTP/UDS server (--model or --config).
     #[command(after_help = SERVE_EXAMPLES)]
     Serve {
         #[command(flatten)]
@@ -714,6 +714,36 @@ mod tests {
         assert!(Cli::try_parse_from([&base[..], &["64"]].concat()).is_ok());
         assert!(Cli::try_parse_from([&base[..], &["0"]].concat()).is_err());
         assert!(Cli::try_parse_from([&base[..], &["65"]].concat()).is_err());
+    }
+
+    #[test]
+    fn serve_accepts_config_and_uds_or_single_model() {
+        assert!(
+            Cli::try_parse_from([
+                "palito",
+                "serve",
+                "--config",
+                "palito.toml",
+                "--uds",
+                "/tmp/palito.sock",
+                "--profile",
+                "compact_8gb",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["palito", "serve", "--model", "m.gguf"]).is_ok());
+        // Neither --model nor --config should fail (unless PALITO_MODEL is set; use env-safe check via conflicts).
+        assert!(
+            Cli::try_parse_from([
+                "palito",
+                "serve",
+                "--model",
+                "m.gguf",
+                "--config",
+                "palito.toml",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

@@ -1566,6 +1566,9 @@ impl Gguf {
         data_locations: &mut HashMap<String, (usize, u32)>,
     ) -> Result<()> {
         use std::io::{Read, Seek, SeekFrom};
+        if entries.is_empty() {
+            return Ok(());
+        }
         let mut file = fs::File::open(path)?;
         let shared_file = if defer_packed || defer_ple {
             Some(std::sync::Arc::new(std::sync::Mutex::new(fs::File::open(
@@ -1585,6 +1588,9 @@ impl Gguf {
                 length,
                 label,
             } = entry;
+            if tensors.contains_key(&name) {
+                return Err(invalid(format!("duplicate tensor {name}")));
+            }
             data_locations.insert(name.clone(), (dir_start + offset, kind));
             let abs_offset = base_offset + (dir_start + offset) as u64;
             let (block, size, _) = layout(kind)?;
@@ -1766,8 +1772,7 @@ impl Gguf {
         path: &Path,
         keep: impl Fn(&str, u64) -> bool,
     ) -> Result<(HashMap<String, Value>, Vec<String>)> {
-        Self::read_prefix(path, |reader| {
-            let (tensor_count, metadata) = reader.header_filtered(|k, kind| keep(k, kind))?;
+        let read_shard_names = |reader: &mut Reader<'_>, tensor_count: usize| -> Result<Vec<String>> {
             let mut names = Vec::with_capacity(tensor_count);
             for _ in 0..tensor_count {
                 names.push(reader.string()?);
@@ -1783,8 +1788,43 @@ impl Gguf {
                 reader.integer(4)?;
                 reader.count()?;
             }
+            Ok(names)
+        };
+
+        let (metadata, mut names) = Self::read_prefix(path, |reader| {
+            let (tensor_count, metadata) = reader.header_filtered(|k, kind| keep(k, kind))?;
+            let names = read_shard_names(reader, tensor_count)?;
             Ok((metadata, names))
-        })
+        })?;
+
+        if !crate::plt1::is_plt1_file(path) {
+            if let Some(shard_paths) = split_gguf_paths(path, &metadata) {
+                if shard_paths[0] != path {
+                    if !shard_paths[0].exists() {
+                        return Err(invalid(format!(
+                            "missing split GGUF shard: {}",
+                            shard_paths[0].display()
+                        )));
+                    }
+                    return Self::read_layout_filtered(&shard_paths[0], keep);
+                }
+                for shard_path in shard_paths.into_iter().skip(1) {
+                    if !shard_path.exists() {
+                        return Err(invalid(format!(
+                            "missing split GGUF shard: {}",
+                            shard_path.display()
+                        )));
+                    }
+                    let shard_names = Self::read_prefix(&shard_path, |reader| {
+                        let (tensor_count, _) = reader.header_filtered(|_, _| false)?;
+                        read_shard_names(reader, tensor_count)
+                    })?;
+                    names.extend(shard_names);
+                }
+            }
+        }
+
+        Ok((metadata, names))
     }
 
     fn read_prefix<T>(
@@ -3254,5 +3294,255 @@ mod tests {
         bad_scale[128..132].copy_from_slice(&f32::INFINITY.to_le_bytes());
         assert!(!finite_packed(FP8_BLOCK128_KIND, &bad_scale));
         assert!(!all_finite_packed(FP8_BLOCK128_KIND, &bad_scale, 132));
+    }
+
+    #[test]
+    fn deepseek41_metadata_and_zero_tensor_shard1() {
+        use crate::transformer::{Arch, DeepSeek41Config};
+
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend((s.len() as u64).to_le_bytes());
+            buf.extend(s.as_bytes());
+        };
+        let push_kv_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+            push_str(buf, k);
+            buf.extend(8u32.to_le_bytes());
+            push_str(buf, v);
+        };
+        let push_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+            push_str(buf, k);
+            buf.extend(4u32.to_le_bytes());
+            buf.extend(v.to_le_bytes());
+        };
+        let push_kv_f32 = |buf: &mut Vec<u8>, k: &str, v: f32| {
+            push_str(buf, k);
+            buf.extend(6u32.to_le_bytes());
+            buf.extend(v.to_le_bytes());
+        };
+        let push_kv_u32_arr = |buf: &mut Vec<u8>, k: &str, vals: &[u32]| {
+            push_str(buf, k);
+            buf.extend(9u32.to_le_bytes()); // ARRAY
+            buf.extend(4u32.to_le_bytes()); // UINT32
+            buf.extend((vals.len() as u64).to_le_bytes());
+            for &v in vals {
+                buf.extend(v.to_le_bytes());
+            }
+        };
+        let push_kv_u64_arr = |buf: &mut Vec<u8>, k: &str, vals: &[u64]| {
+            push_str(buf, k);
+            buf.extend(9u32.to_le_bytes()); // ARRAY
+            buf.extend(10u32.to_le_bytes()); // UINT64
+            buf.extend((vals.len() as u64).to_le_bytes());
+            for &v in vals {
+                buf.extend(v.to_le_bytes());
+            }
+        };
+
+        // Shard 1: n_tensors = 0 (KV metadata only, mirroring real DeepSeek-V4.1-Flash-1214 shard 1).
+        let mut kv = Vec::new();
+        let mut kv_count = 0u64;
+        macro_rules! add_kv {
+            ($call:expr) => {{
+                $call;
+                kv_count += 1;
+            }};
+        }
+        add_kv!(push_kv_str(&mut kv, "general.architecture", "deepseek41"));
+        add_kv!(push_kv_u32(&mut kv, "split.count", 5));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.block_count", 40));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.context_length", 163840));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.embedding_length", 4096));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.feed_forward_length", 12288));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.leading_dense_block_count", 1));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.attention.head_count", 32));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.attention.head_count_kv", 32));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.attention.key_length", 192));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.attention.value_length", 128));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.attention.q_lora_rank", 1536));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.attention.kv_lora_rank", 512));
+        add_kv!(push_kv_f32(&mut kv, "deepseek41.attention.layer_norm_rms_epsilon", 1e-20));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.attention.sliding_window", 128));
+        add_kv!(push_kv_u32_arr(&mut kv, "deepseek41.attention.kv_source_layers", &[2, 8, 14, 20]));
+        add_kv!(push_kv_u32_arr(&mut kv, "deepseek41.attention.indexer_source_layers", &[2, 8, 14, 20]));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.attention.indexer.head_count", 64));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.attention.indexer.key_length", 128));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.attention.indexer.top_k", 512));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.rope.dimension_count", 64));
+        add_kv!(push_kv_f32(&mut kv, "deepseek41.rope.freq_base", 10000.0));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.expert_count", 384));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.expert_used_count", 6));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.expert_shared_count", 1));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.expert_feed_forward_length", 1536));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.expert_shared_feed_forward_length", 1536));
+        add_kv!(push_kv_f32(&mut kv, "deepseek41.swiglu_clamp_exp", 7.0));
+        add_kv!(push_kv_f32(&mut kv, "deepseek41.swiglu_clamp_shexp", 7.0));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.hyper_connection.count", 4));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.hyper_connection.sinkhorn_iterations", 20));
+        add_kv!(push_kv_f32(&mut kv, "deepseek41.hyper_connection.sinkhorn_epsilon", 1e-6));
+        add_kv!(push_kv_u32_arr(&mut kv, "deepseek41.ple.layers", &[1, 14]));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.embedding_length_per_layer_input", 128));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.ple.ngram_size", 3));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.ple.heads_per_ngram", 8));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.ple.conv_kernel", 4));
+        add_kv!(push_kv_u32(&mut kv, "deepseek41.ple.eos_token_id", 1));
+        add_kv!(push_kv_u64_arr(&mut kv, "deepseek41.ple.layer_multipliers", &[1, 3, 5]));
+        add_kv!(push_kv_u64_arr(&mut kv, "deepseek41.ple.head_offsets", &[0, 100, 200, 300]));
+        add_kv!(push_kv_u64_arr(&mut kv, "deepseek41.ple.head_vocab_sizes", &[100, 100, 100, 100]));
+        add_kv!(push_kv_u32_arr(&mut kv, "deepseek41.engram.token_map", &[0, 1, 2, 3]));
+
+        let mut shard1 = b"GGUF".to_vec();
+        shard1.extend(3u32.to_le_bytes());
+        shard1.extend(0u64.to_le_bytes()); // n_tensors = 0!
+        shard1.extend(kv_count.to_le_bytes());
+        shard1.extend(&kv);
+
+        let make_tensor_shard = |name: &str, kind: u32, dims: &[u64], payload: &[u8]| {
+            let mut raw = b"GGUF".to_vec();
+            raw.extend(3u32.to_le_bytes());
+            raw.extend(1u64.to_le_bytes());
+            raw.extend(0u64.to_le_bytes());
+            raw.extend((name.len() as u64).to_le_bytes());
+            raw.extend(name.as_bytes());
+            raw.extend((dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                raw.extend(d.to_le_bytes());
+            }
+            raw.extend(kind.to_le_bytes());
+            raw.extend(0u64.to_le_bytes());
+            let aligned = (raw.len() + 31) & !31;
+            raw.resize(aligned, 0);
+            raw.extend_from_slice(payload);
+            raw
+        };
+
+        let mut norm_bytes = Vec::new();
+        for i in 0..32u32 {
+            norm_bytes.extend(((i as f32) + 1.0).to_le_bytes());
+        }
+        let iq4_nl_row = vec![0u8; 18 * 2]; // [32, 2]
+        let iq2_xxs_row = vec![0u8; 66 * 2]; // [256, 2]
+        let iq1_s_row = vec![0u8; 50 * 2]; // [256, 2]
+
+        let shard2 = make_tensor_shard("output_norm.weight", 0, &[32], &norm_bytes);
+        let shard3 = make_tensor_shard("per_layer_token_embd.weight", GgufType::Iq4Nl as u32, &[32, 2], &iq4_nl_row);
+        let shard4 = make_tensor_shard("blk.1.ffn_gate_exps.weight", GgufType::Iq2Xxs as u32, &[256, 2], &iq2_xxs_row);
+        let shard5 = make_tensor_shard("blk.2.ffn_down_exps.weight", GgufType::Iq1S as u32, &[256, 2], &iq1_s_row);
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let paths: Vec<_> = (1..=5)
+            .map(|i| dir.join(format!("li-ds41-{pid}-0000{i}-of-00005.gguf")))
+            .collect();
+        fs::write(&paths[0], &shard1).unwrap();
+        fs::write(&paths[1], &shard2).unwrap();
+        fs::write(&paths[2], &shard3).unwrap();
+        fs::write(&paths[3], &shard4).unwrap();
+        fs::write(&paths[4], &shard5).unwrap();
+
+        // read_layout must follow split shards even when shard 1 has 0 tensors.
+        let (meta, names) = Gguf::read_layout(&paths[0]).unwrap();
+        assert_eq!(Arch::from_metadata(&meta).unwrap(), Arch::DeepSeek41);
+        assert_eq!(names.len(), 4);
+
+        // open_deferred from shard 1 (0 tensors) loads metadata + all 4 tensors across shards 2-5.
+        let g1 = Gguf::open_deferred(&paths[0]).unwrap();
+        assert_eq!(Arch::from_metadata(&g1.metadata).unwrap(), Arch::DeepSeek41);
+        assert_eq!(g1.tensors.len(), 4);
+        assert!(matches!(g1.tensors["output_norm.weight"].storage, Storage::F32(_)));
+        assert!(matches!(
+            g1.tensors["per_layer_token_embd.weight"].storage,
+            Storage::DeferredPacked { kind: 20, .. }
+        ));
+        assert!(matches!(
+            g1.tensors["blk.1.ffn_gate_exps.weight"].storage,
+            Storage::DeferredPacked { kind: 16, .. }
+        ));
+        assert!(matches!(
+            g1.tensors["blk.2.ffn_down_exps.weight"].storage,
+            Storage::DeferredPacked { kind: 19, .. }
+        ));
+
+        // Opening shard 3 directly redirects to shard 1 and preserves metadata + all 4 tensors.
+        let g3 = Gguf::open_deferred(&paths[2]).unwrap();
+        assert_eq!(g3.tensors.len(), 4);
+
+        let cfg = DeepSeek41Config::from_metadata(&g1.metadata).unwrap();
+        assert_eq!(cfg.block_count, 40);
+        assert_eq!(cfg.context_length, 163840);
+        assert_eq!(cfg.embedding_length, 4096);
+        assert_eq!(cfg.expert_count, 384);
+        assert_eq!(cfg.expert_used_count, 6);
+        assert_eq!(cfg.expert_shared_count, 1);
+        assert_eq!(cfg.kv_source_layers, vec![2, 8, 14, 20]);
+        assert_eq!(cfg.indexer_source_layers, vec![2, 8, 14, 20]);
+        assert_eq!(cfg.ple_layers, vec![1, 14]);
+        assert_eq!(cfg.engram_token_map, vec![0, 1, 2, 3]);
+        assert_eq!(cfg.swiglu_clamp_exp, 7.0);
+        assert_eq!(cfg.swiglu_clamp_shexp, 7.0);
+        assert_eq!(cfg.hyper_connection_count, 4);
+        assert_eq!(cfg.sinkhorn_iterations, 20);
+        assert!((cfg.sinkhorn_epsilon - 1e-6).abs() < 1e-12);
+        assert!((cfg.layer_norm_rms_epsilon - 1e-20).abs() < 1e-25);
+        assert_eq!(cfg.sliding_window, 128);
+        assert_eq!(cfg.indexer_top_k, 512);
+
+        for p in paths {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn deepseek41_config_validation_rejects_bad_metadata() {
+        use crate::transformer::{Arch, DeepSeek41Config};
+
+        let mut meta = HashMap::new();
+        meta.insert("general.architecture".into(), Value::Text("llama".into()));
+        assert_eq!(Arch::from_metadata(&meta).unwrap(), Arch::Llama);
+        assert!(DeepSeek41Config::from_metadata(&meta).is_err());
+
+        meta.insert("general.architecture".into(), Value::Text("deepseek41".into()));
+        meta.insert("deepseek41.block_count".into(), Value::Integer(40));
+        meta.insert("deepseek41.context_length".into(), Value::Integer(4096));
+        meta.insert("deepseek41.embedding_length".into(), Value::Integer(4096));
+        meta.insert("deepseek41.attention.head_count".into(), Value::Integer(32));
+        meta.insert("deepseek41.expert_count".into(), Value::Integer(384));
+        meta.insert("deepseek41.expert_used_count".into(), Value::Integer(6));
+        // Valid minimal metadata uses defaults (hyper_connection_count=4, sinkhorn_iterations=20, rms_eps=1e-20).
+        let cfg = DeepSeek41Config::from_metadata(&meta).unwrap();
+        assert_eq!(cfg.hyper_connection_count, 4);
+        assert_eq!(cfg.sinkhorn_iterations, 20);
+        assert!((cfg.layer_norm_rms_epsilon - 1e-20).abs() < 1e-25);
+
+        // Out-of-range kv_source_layers must fail.
+        meta.insert(
+            "deepseek41.attention.kv_source_layers".into(),
+            Value::Integers(vec![2, 40]),
+        );
+        assert!(DeepSeek41Config::from_metadata(&meta).is_err());
+        meta.remove("deepseek41.attention.kv_source_layers");
+
+        // expert_used_count > expert_count must fail.
+        meta.insert("deepseek41.expert_used_count".into(), Value::Integer(385));
+        assert!(DeepSeek41Config::from_metadata(&meta).is_err());
+    }
+
+    #[test]
+    fn deepseek41_real_5shard_gguf_header() {
+        use crate::transformer::{Arch, DeepSeek41Config};
+
+        let path = Path::new(
+            "/mnt/nas/personal_folder/models/DeepSeek-V4.1-Flash-1214-GGUF/UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf",
+        );
+        if !path.exists() {
+            return;
+        }
+        let (meta, names) = Gguf::read_layout(path).unwrap();
+        assert_eq!(Arch::from_metadata(&meta).unwrap(), Arch::DeepSeek41);
+        let cfg = DeepSeek41Config::from_metadata(&meta).unwrap();
+        assert_eq!(cfg.block_count, 40);
+        assert_eq!(cfg.expert_count, 384);
+        assert_eq!(cfg.kv_source_layers, vec![2, 8, 14, 20]);
+        assert_eq!(cfg.ple_layers, vec![1, 14]);
+        assert_eq!(names.len(), 1043);
     }
 }

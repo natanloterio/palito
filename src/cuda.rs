@@ -1,4 +1,5 @@
 //! Independent CUDA kernels over packed GGUF weights. No GGML or native inference engine.
+pub mod autotune;
 pub mod diagnostics;
 
 use crate::{

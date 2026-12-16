@@ -227,6 +227,21 @@ impl Bit1Matrix {
             + self.signs.len()) as u64
     }
 
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn col_scales_bits(&self) -> &[u16] {
+        &self.col_scales
+    }
+
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn row_block_scales_bits(&self) -> &[u16] {
+        &self.row_block_scales
+    }
+
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn signs_bytes(&self) -> &[u8] {
+        &self.signs
+    }
+
     /// Computes `output[t * rows + r] = sum_c W_hat[r, c] * input[t * cols + c]` for `t in 0..count`.
     pub fn multiply(&self, input: &[f32], count: usize, output: &mut [f32]) {
         if count == 0 {

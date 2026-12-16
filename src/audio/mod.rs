@@ -2,7 +2,9 @@
 
 pub mod cuda_stt;
 pub mod cuda_tts;
+pub mod g2p;
 pub mod loader;
+pub mod tokenizer;
 pub mod vad;
 
 use std::f64::consts::PI;
@@ -21,7 +23,13 @@ pub use cuda_tts::{
 };
 #[cfg(feature = "cuda")]
 pub use cuda_tts::CudaTtsEngine;
+pub use g2p::{G2pLanguage, LocalG2p, ipa_vocab_id};
 pub use loader::{load_stt_weights_from_gguf, load_tts_weights_from_gguf};
+pub use tokenizer::{
+    TOKEN_EOT, TOKEN_NOSPEECH, TOKEN_NOTIMESTAMPS, TOKEN_SOT, TOKEN_TIMESTAMP_BEGIN,
+    TOKEN_TRANSCRIBE, TOKEN_TRANSLATE, WhisperTokenizer, is_whisper_special_piece,
+    is_whisper_timestamp_piece,
+};
 pub use vad::{VadConfig, VadDetector, VadEvent};
 
 /// A single chunk of mono `f32` PCM audio samples (typically normalized to `[-1.0, 1.0]`).

@@ -1,6 +1,7 @@
-//! Native audio DSP, local CPU Voice Activity Detection (VAD), and CUDA/CPU STT kernels.
+//! Native audio DSP, local CPU Voice Activity Detection (VAD), and CUDA/CPU STT & TTS kernels.
 
 pub mod cuda_stt;
+pub mod cuda_tts;
 pub mod vad;
 
 use std::f64::consts::PI;
@@ -12,6 +13,13 @@ pub use cuda_stt::{
 };
 #[cfg(feature = "cuda")]
 pub use cuda_stt::CudaSttEngine;
+pub use cuda_tts::{
+    AudioPcmStream, CpuTtsEngine, TtsActivation, TtsConfig, TtsConv1dWeights,
+    TtsConvTranspose1dWeights, TtsRequest, TtsResidualBlockWeights, TtsUpsampleStageWeights,
+    TtsWeights,
+};
+#[cfg(feature = "cuda")]
+pub use cuda_tts::CudaTtsEngine;
 pub use vad::{VadConfig, VadDetector, VadEvent};
 
 /// A single chunk of mono `f32` PCM audio samples (typically normalized to `[-1.0, 1.0]`).

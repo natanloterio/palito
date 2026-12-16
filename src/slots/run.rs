@@ -8,16 +8,91 @@ use super::{
 };
 use crate::{
     Error, GenerationMode, Result,
-    engine::{ReplyOutput, RunStats, SlotReply},
+    engine::{Completion, FinishReason, ReplyOutput, RunStats, SlotReply},
     grammar::{LogitConstraint, MAX_FF_BATCH},
     sampling::Sampler,
 };
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+
+/// Maximum prefill tokens evaluated per chunk for interactive runs so
+/// `CancelFlag` can abort between chunks in under ~10 ms.
+pub const INTERACTIVE_PREFILL_CHUNK: usize = 512;
+
+/// Lock-free cancellation flag checked between prefill chunks and before every
+/// decode step.
+#[derive(Clone, Debug, Default)]
+pub struct CancelFlag(Arc<AtomicBool>);
+
+impl CancelFlag {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Advance {
     Working,
+    PausedBackpressure,
     Finished,
+}
+
+struct TokenSinkOutput<F> {
+    prompt_len: usize,
+    eog: Arc<[i32]>,
+    on_token: F,
+    generated: usize,
+    last: Option<i32>,
+    cancelled: bool,
+}
+
+impl<F: FnMut(i32) -> bool> ReplyOutput for TokenSinkOutput<F> {
+    fn token(&mut self, token: i32) -> Result<()> {
+        self.generated += 1;
+        self.last = Some(token);
+        if !(self.on_token)(token) {
+            self.cancelled = true;
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn drain(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>, stats: Option<RunStats>) -> Result<SlotReply> {
+        let finish_reason = if self.cancelled {
+            FinishReason::Cancelled
+        } else if self.last.is_some_and(|tok| self.eog.contains(&tok)) {
+            FinishReason::Stop
+        } else {
+            FinishReason::Length
+        };
+        Ok(SlotReply::Text(Completion {
+            text: String::new(),
+            finish_reason,
+            stop_sequence: None,
+            prompt_tokens: self.prompt_len,
+            cached_tokens: stats.map_or(0, |s| s.cached_tokens),
+            generated_tokens: self.generated,
+            ttft_ns: stats.map_or(0, |s| s.ttft_ns),
+            tokens_per_second: stats.map_or(0.0, |s| s.tokens_per_second),
+        }))
+    }
 }
 
 enum Phase {
@@ -41,6 +116,9 @@ pub struct SlotRun {
     last: i32,
     pending_forced: Option<i32>,
     cancelled: bool,
+    cancelled_by_flag: bool,
+    cancel_flag: CancelFlag,
+    interactive: bool,
     cached: usize,
     /// Prompt chunk length, set by `open_prompt`.
     turn: usize,
@@ -75,12 +153,72 @@ impl SlotRun {
             last: 0,
             pending_forced: None,
             cancelled: false,
+            cancelled_by_flag: false,
+            cancel_flag: CancelFlag::new(),
+            interactive: true,
             cached: 0,
             turn: 0,
             start: Instant::now(),
             ttft_ns: 0,
             decode_start: None,
             decode_ns: 0,
+        }
+    }
+
+    /// Creates a `SlotRun` that streams generated token IDs directly to `on_token`
+    /// (returning `false` cancels generation).
+    pub fn from_token_sink(
+        prompt: Vec<i32>,
+        budget: u32,
+        sampler: Sampler,
+        eog: Arc<[i32]>,
+        on_token: impl FnMut(i32) -> bool + 'static,
+    ) -> Self {
+        let output: Box<dyn ReplyOutput> = Box::new(TokenSinkOutput {
+            prompt_len: prompt.len(),
+            eog: eog.clone(),
+            on_token,
+            generated: 0,
+            last: None,
+            cancelled: false,
+        });
+        Self::new(prompt, budget, sampler, None, output, eog)
+    }
+
+    pub fn with_cancel_flag(mut self, cancel_flag: CancelFlag) -> Self {
+        self.cancel_flag = cancel_flag;
+        self
+    }
+
+    pub fn cancel_flag(&self) -> CancelFlag {
+        self.cancel_flag.clone()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled || self.cancelled_by_flag || self.cancel_flag.is_cancelled()
+    }
+
+    pub fn with_interactive(mut self, interactive: bool) -> Self {
+        self.interactive = interactive;
+        self
+    }
+
+    fn check_cancelled(&mut self) -> bool {
+        if self.cancel_flag.is_cancelled() {
+            self.cancelled = true;
+            self.cancelled_by_flag = true;
+            self.phase = Phase::Done;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cap_prefill_turn(&self, turn: usize) -> usize {
+        if self.interactive {
+            turn.min(INTERACTIVE_PREFILL_CHUNK).max(1)
+        } else {
+            turn.max(1)
         }
     }
 
@@ -117,6 +255,9 @@ impl SlotRun {
             last: 0,
             pending_forced: None,
             cancelled: false,
+            cancelled_by_flag: false,
+            cancel_flag: CancelFlag::new(),
+            interactive: true,
             cached: 0,
             turn: 0,
             start: Instant::now(),
@@ -133,12 +274,18 @@ impl SlotRun {
     /// While generating greedily without a constraint: the token to evaluate next
     /// and its position, so the scheduler can batch it with other slots.
     pub fn batch_token(&self) -> Option<(i32, u32)> {
-        (matches!(self.phase, Phase::Generate) && self.token_only() && !self.cancelled)
-            .then(|| (self.last, (self.prompt_len + self.generated - 1) as u32))
+        (matches!(self.phase, Phase::Generate)
+            && self.token_only()
+            && !self.cancelled
+            && !self.cancel_flag.is_cancelled())
+        .then(|| (self.last, (self.prompt_len + self.generated - 1) as u32))
     }
 
     /// Takes the greedy token a batched step computed for `batch_token`.
     pub fn accept_batched(&mut self, token: i32) -> Result<Advance> {
+        if self.check_cancelled() {
+            return Ok(Advance::Finished);
+        }
         if self.batch_token().is_none() {
             return Err(Error::Backend("batched token for a task that is not batching".into()));
         }
@@ -300,6 +447,7 @@ impl SlotRun {
         self.multimodal.is_none()
             && matches!(self.phase, Phase::Prompt { .. })
             && !self.cancelled
+            && !self.cancel_flag.is_cancelled()
     }
 
     /// Whether this prompt run is plain greedy and unconstrained, so it can use
@@ -317,6 +465,9 @@ impl SlotRun {
         slot: usize,
         allow_intermediate: bool,
     ) -> Result<Option<usize>> {
+        if self.check_cancelled() {
+            return Ok(None);
+        }
         if let Phase::Prompt { next: None } = self.phase {
             self.sampler.check_vocabulary(backend.info().vocab_tokens)?;
             let next = backend.restore_slot_prompt(slot, &self.prompt)?;
@@ -327,11 +478,12 @@ impl SlotRun {
             self.phase = Phase::Prompt { next: Some(next) };
         }
         let cap = backend.prompt_batch_capacity();
-        self.turn = if backend.prompt_chunk_invariant_slots() && cap > 0 {
+        let turn = if backend.prompt_chunk_invariant_slots() && cap > 0 {
             cap.min(2048).min(backend.info().context_tokens as usize)
         } else {
             PROMPT_TURN_TOKENS.min(backend.info().batch_tokens) as usize
         };
+        self.turn = self.cap_prefill_turn(turn);
         Ok(self
             .prompt_chunk(allow_intermediate)
             .map(|(_, chunk, _)| chunk.len()))
@@ -340,12 +492,16 @@ impl SlotRun {
     /// On the slot already selected: consults the prefix cache once, then returns the
     /// length of the prompt's rest when it is the last chunk.
     pub fn open_prompt(&mut self, backend: &mut dyn SlotBackend) -> Result<Option<usize>> {
+        if self.check_cancelled() {
+            return Ok(None);
+        }
         if let Phase::Prompt { next: None } = self.phase {
             self.sampler.check_vocabulary(backend.info().vocab_tokens)?;
             let next = self.restore(backend)?;
             self.phase = Phase::Prompt { next: Some(next) };
         }
-        self.turn = PROMPT_TURN_TOKENS.min(backend.info().batch_tokens) as usize;
+        let turn = PROMPT_TURN_TOKENS.min(backend.info().batch_tokens) as usize;
+        self.turn = self.cap_prefill_turn(turn);
         Ok(self.prompt_rest().map(|(_, rest)| rest.len()))
     }
 
@@ -374,6 +530,9 @@ impl SlotRun {
         allow_intermediate: bool,
         token: Option<i32>,
     ) -> Result<Advance> {
+        if self.check_cancelled() {
+            return Ok(Advance::Finished);
+        }
         let Some((pos, chunk, last)) = self.prompt_chunk(allow_intermediate) else {
             return Err(Error::Backend("batched prompt for a task that is not batching".into()));
         };
@@ -521,6 +680,9 @@ impl SlotRun {
         backend: &mut dyn SlotBackend,
         token: i32,
     ) -> Result<Advance> {
+        if self.check_cancelled() {
+            return Ok(Advance::Finished);
+        }
         if !matches!(self.phase, Phase::Prompt { next: Some(_) }) || !self.token_only() {
             return Err(Error::Backend("batched prompt for a task that is not batching".into()));
         }
@@ -534,6 +696,9 @@ impl SlotRun {
 
     /// One turn on the slot already selected. `alone` allows a short burst.
     pub fn advance(&mut self, backend: &mut dyn SlotBackend, alone: bool) -> Result<Advance> {
+        if self.check_cancelled() {
+            return Ok(Advance::Finished);
+        }
         match self.phase {
             Phase::Prompt { next } => self.prompt_turn(backend, next),
             Phase::Generate => self.generate_turn(backend, alone),
@@ -542,16 +707,30 @@ impl SlotRun {
     }
 
     pub fn into_reply(self) -> Result<SlotReply> {
-        let stats = (!self.cancelled).then(|| RunStats {
+        let cancelled_by_flag = self.cancelled_by_flag || self.cancel_flag.is_cancelled();
+        let stats = (!self.cancelled && !cancelled_by_flag).then(|| RunStats {
             cached_tokens: self.cached,
             ttft_ns: self.ttft_ns,
             tokens_per_second: if self.decode_ns == 0 {
                 0.0
             } else {
-                (self.generated - 1) as f64 * 1e9 / self.decode_ns as f64
+                (self.generated.saturating_sub(1)) as f64 * 1e9 / self.decode_ns as f64
             },
         });
-        self.output.finish(stats)
+        let mut reply = self.output.finish(stats)?;
+        if cancelled_by_flag {
+            match &mut reply {
+                SlotReply::Text(completion) => {
+                    completion.finish_reason = FinishReason::Cancelled;
+                    completion.stop_sequence = None;
+                }
+                SlotReply::Tools(tool_completion) => {
+                    tool_completion.completion.finish_reason = FinishReason::Cancelled;
+                    tool_completion.completion.stop_sequence = None;
+                }
+            }
+        }
+        Ok(reply)
     }
 
     /// Plain greedy without penalties, logit bias, or a constraint needs no host logits.
@@ -564,6 +743,9 @@ impl SlotRun {
         backend: &mut dyn SlotBackend,
         next: Option<usize>,
     ) -> Result<Advance> {
+        if self.check_cancelled() {
+            return Ok(Advance::Finished);
+        }
         if self.multimodal.is_some() {
             return self.prompt_turn_multimodal(backend);
         }
@@ -574,11 +756,15 @@ impl SlotRun {
                 self.restore(backend)?
             }
         };
+        if self.check_cancelled() {
+            return Ok(Advance::Finished);
+        }
         let turn = if backend.prompt_chunk_invariant_slots() {
             2048usize.min(backend.info().batch_tokens as usize)
         } else {
             PROMPT_TURN_TOKENS.min(backend.info().batch_tokens) as usize
         };
+        let turn = self.cap_prefill_turn(turn);
         // Blocks aligned to position 0, so a restored prefix evaluates the same blocks.
         let end = ((next / turn + 1) * turn).min(self.prompt.len());
         let last = end == self.prompt.len();
@@ -591,6 +777,9 @@ impl SlotRun {
             backend.evaluate(&self.prompt[next..end], next as u32)?;
         } else {
             backend.evaluate_for_sampling(&self.prompt[next..end], next as u32)?;
+        }
+        if self.check_cancelled() {
+            return Ok(Advance::Finished);
         }
         if !last {
             self.phase = Phase::Prompt { next: Some(end) };
@@ -613,10 +802,14 @@ impl SlotRun {
     }
 
     fn prompt_turn_multimodal(&mut self, backend: &mut dyn SlotBackend) -> Result<Advance> {
+        if self.check_cancelled() {
+            return Ok(Advance::Finished);
+        }
         self.sampler.check_vocabulary(backend.info().vocab_tokens)?;
         backend.reset()?;
         let chunks = self.multimodal.take().unwrap_or_default();
-        let chunk_size = PROMPT_TURN_TOKENS.min(backend.info().batch_tokens) as usize;
+        let chunk_size =
+            self.cap_prefill_turn(PROMPT_TURN_TOKENS.min(backend.info().batch_tokens) as usize);
         let emb_dim = backend.embedding_dim().unwrap_or(0);
         let forced_first = if !self.token_only() {
             self.forced_next()?
@@ -635,6 +828,9 @@ impl SlotRun {
                 crate::vision::PromptChunk::Tokens(tokens) => {
                     let n_sub = tokens.len().div_ceil(chunk_size);
                     for (sub_idx, sub) in tokens.chunks(chunk_size).enumerate() {
+                        if self.check_cancelled() {
+                            return Ok(Advance::Finished);
+                        }
                         let is_last = is_last_seg && sub_idx + 1 == n_sub;
                         if host_logits && is_last {
                             backend.evaluate(sub, position as u32)?;
@@ -647,6 +843,9 @@ impl SlotRun {
                 crate::vision::PromptChunk::Embeddings { data, count } => {
                     let n_sub = (*count).div_ceil(chunk_size);
                     for sub_idx in 0..n_sub {
+                        if self.check_cancelled() {
+                            return Ok(Advance::Finished);
+                        }
                         let tok_start = sub_idx * chunk_size;
                         let tok_end = (tok_start + chunk_size).min(*count);
                         let sub = &data[tok_start * emb_dim..tok_end * emb_dim];
@@ -660,6 +859,9 @@ impl SlotRun {
                     }
                 }
             }
+        }
+        if self.check_cancelled() {
+            return Ok(Advance::Finished);
         }
         let first = if self.token_only() {
             backend.sample_greedy()?
@@ -687,6 +889,9 @@ impl SlotRun {
     }
 
     fn generate_turn(&mut self, backend: &mut dyn SlotBackend, alone: bool) -> Result<Advance> {
+        if self.check_cancelled() {
+            return Ok(Advance::Finished);
+        }
         let position = (self.prompt_len + self.generated - 1) as u32;
         if self.token_only() {
             backend.evaluate_for_sampling(&[self.last], position)?;
@@ -697,6 +902,7 @@ impl SlotRun {
         let mut pending = Vec::with_capacity(batch_cap + 1);
         pending.push(self.last);
         while !self.cancelled
+            && !self.cancel_flag.is_cancelled()
             && self.generated < self.budget
             && !self.eog.contains(&self.last)
             && pending.len() <= batch_cap
@@ -708,6 +914,9 @@ impl SlotRun {
             self.deliver(token)?;
             pending.push(token);
         }
+        if self.check_cancelled() {
+            return Ok(Advance::Finished);
+        }
         if self.cancelled || self.generated >= self.budget || self.eog.contains(&self.last) {
             return self.after_tokens();
         }
@@ -716,6 +925,9 @@ impl SlotRun {
             return self.after_tokens();
         }
         backend.evaluate(&pending, position)?;
+        if self.check_cancelled() {
+            return Ok(Advance::Finished);
+        }
         let token = self.draw(backend)?;
         self.deliver(token)?;
         self.after_tokens()
@@ -732,11 +944,19 @@ impl SlotRun {
         let remaining = self.budget - self.generated;
         let maximum = if alone { remaining.min(SOLO_BURST_TOKENS as usize) } else { 1 };
         let vocabulary = backend.info().vocab_tokens;
-        let (output, generated, last) = (&mut self.output, &mut self.generated, &mut self.last);
+        let (output, generated, last, cancel_flag) = (
+            &mut self.output,
+            &mut self.generated,
+            &mut self.last,
+            &self.cancel_flag,
+        );
         let result = backend.sample_tokens_streaming(
             maximum,
             GenerationMode::UntilEog,
             &mut |token| {
+                if cancel_flag.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
                 *generated += 1;
                 *last = token;
                 output.token(token)
@@ -753,6 +973,9 @@ impl SlotRun {
             Ok(_) => Ok(()),
             Err(Error::Cancelled) => {
                 self.cancelled = true;
+                if self.cancel_flag.is_cancelled() {
+                    self.cancelled_by_flag = true;
+                }
                 Ok(())
             }
             Err(error) => Err(error),

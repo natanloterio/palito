@@ -1,0 +1,795 @@
+pub mod arbiter;
+pub mod client;
+pub mod manifest;
+
+#[cfg(feature = "cuda")]
+pub use arbiter::GpuRuntime;
+pub use arbiter::{
+    DriverFreeProbe, EvictableModel, GpuLease, MAX_WAYLAND_RESERVE_BYTES,
+    MIN_WAYLAND_RESERVE_BYTES, ModelBudget, ModelLease, ModelLedger, ModelLedgerEntry,
+    ResidencyState, VramArbiter, default_wayland_reserve,
+};
+pub use client::{
+    DEFAULT_STREAM_CHANNEL_CAPACITY, LlmChunk, LlmClient, LlmFinish, LlmRequest, LlmStream,
+    LlmStreamEvent, LlmStreamSender, ManagedEngine, RealLlmEngine,
+};
+pub use manifest::{
+    HardwareProbe, Manifest, ModelCapabilities, ModelId, ModelKind, ModelSpec, ProfileSpec,
+    ResidencyPolicy, ResolvedManifest, RoleId, RuntimeConfig,
+};
+pub use crate::slots::CancelFlag;
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+
+use crate::grammar::JsonSchema;
+use crate::manager::manifest::{DefaultMetadataResolver, MetadataResolver};
+use crate::sampling::Sampling;
+
+/// Logical or physical target for model routing.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Target {
+    Role(RoleId),
+    Model(ModelId),
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Target::Role(role) => write!(f, "role:{role}"),
+            Target::Model(model) => write!(f, "model:{model}"),
+        }
+    }
+}
+
+/// 4-lane scheduling priority (`RealtimeAudio` > `Interactive` > `Standard` > `Background`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Priority {
+    Background = 0,
+    #[default]
+    Standard = 1,
+    Interactive = 2,
+    RealtimeAudio = 3,
+}
+
+impl Priority {
+    /// 0-based lane index where `0` is highest priority (`RealtimeAudio`) and `3` is lowest (`Background`).
+    pub const fn lane_index(self) -> usize {
+        match self {
+            Priority::RealtimeAudio => 0,
+            Priority::Interactive => 1,
+            Priority::Standard => 2,
+            Priority::Background => 3,
+        }
+    }
+
+    pub const fn is_interactive(self) -> bool {
+        matches!(self, Priority::RealtimeAudio | Priority::Interactive)
+    }
+}
+
+/// Per-role defaults applied when addressing a physical model via [`Target::Role`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoleBinding {
+    pub role: RoleId,
+    pub model_id: ModelId,
+    pub default_priority: Priority,
+    pub default_sampling: Sampling,
+    pub default_max_tokens: Option<u32>,
+    pub default_json_schema: Option<JsonSchema>,
+    pub default_stop: Vec<String>,
+    pub system_prompt: Option<String>,
+}
+
+impl RoleBinding {
+    /// Constructs sensible role-specific defaults for a resolved `(role, model_id)` binding.
+    pub fn default_for(role: RoleId, model_id: ModelId) -> Self {
+        match role.as_str() {
+            "planner" => Self {
+                role,
+                model_id,
+                default_priority: Priority::Interactive,
+                default_sampling: Sampling {
+                    temperature: 0.2,
+                    ..Sampling::GREEDY
+                },
+                default_max_tokens: Some(1024),
+                default_json_schema: None,
+                default_stop: Vec::new(),
+                system_prompt: None,
+            },
+            "grounder" => Self {
+                role,
+                model_id,
+                default_priority: Priority::Interactive,
+                default_sampling: Sampling::GREEDY,
+                default_max_tokens: Some(128),
+                default_json_schema: None,
+                default_stop: Vec::new(),
+                system_prompt: None,
+            },
+            "stt" | "tts" => Self {
+                role,
+                model_id,
+                default_priority: Priority::RealtimeAudio,
+                default_sampling: Sampling::GREEDY,
+                default_max_tokens: None,
+                default_json_schema: None,
+                default_stop: Vec::new(),
+                system_prompt: None,
+            },
+            _ => Self {
+                role,
+                model_id,
+                default_priority: Priority::Standard,
+                default_sampling: Sampling::GREEDY,
+                default_max_tokens: None,
+                default_json_schema: None,
+                default_stop: Vec::new(),
+                system_prompt: None,
+            },
+        }
+    }
+}
+
+/// Structured errors returned by [`ModelManager`] and modality clients.
+#[derive(Debug, thiserror::Error)]
+pub enum ManagerError {
+    #[error("unknown role '{0}'")]
+    UnknownRole(RoleId),
+
+    #[error("unknown model '{0}'")]
+    UnknownModel(ModelId),
+
+    #[error(
+        "capability mismatch for target {target} (model '{model_id}'): required {required}, available {available:?}"
+    )]
+    CapabilityMismatch {
+        target: Target,
+        model_id: ModelId,
+        required: &'static str,
+        available: ModelCapabilities,
+    },
+
+    #[error("failed to load model '{model_id}': {source}")]
+    EngineLoad {
+        model_id: ModelId,
+        #[source]
+        source: crate::Error,
+    },
+
+    #[error("request cancelled")]
+    Cancelled,
+
+    #[error("scheduler error: {0}")]
+    Scheduler(String),
+
+    #[error(transparent)]
+    Core(#[from] crate::Error),
+}
+
+pub type ManagerResult<T> = std::result::Result<T, ManagerError>;
+
+/// Factory invoked at most once per physical [`ModelId`] to instantiate its [`ManagedEngine`].
+pub type EngineFactory =
+    Arc<dyn Fn(&ModelId, &ModelSpec) -> crate::Result<Arc<dyn ManagedEngine>> + Send + Sync>;
+
+/// Thin adapter allowing `Arc<dyn ManagedEngine>` to be registered with [`VramArbiter`].
+struct EvictableAdapter(Arc<dyn ManagedEngine>);
+
+impl EvictableModel for EvictableAdapter {
+    fn evict_gpu(&self) -> crate::Result<()> {
+        self.0.evict_gpu()
+    }
+
+    fn reload_gpu(&self) -> crate::Result<()> {
+        self.0.reload_gpu()
+    }
+}
+
+struct ModelSlot {
+    spec: ModelSpec,
+    engine: Mutex<Option<Arc<dyn ManagedEngine>>>,
+    load_count: AtomicUsize,
+}
+
+/// Hierarchical cancellation tree backing `ModelManager::cancel_all()`.
+struct CancelTree {
+    next_id: AtomicU64,
+    active_flags: Mutex<BTreeMap<u64, CancelFlag>>,
+}
+
+impl CancelTree {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            active_flags: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn register_owned(self: &Arc<Self>, flag: CancelFlag) -> CancelRegistration {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self
+            .active_flags
+            .lock()
+            .expect("CancelTree mutex poisoned");
+        guard.retain(|_, existing| !existing.is_cancelled());
+        guard.insert(id, flag);
+        CancelRegistration {
+            id,
+            tree: Arc::clone(self),
+        }
+    }
+
+    fn child_handle(self: &Arc<Self>) -> CancelHandle {
+        let flag = CancelFlag::new();
+        let reg = self.register_owned(flag.clone());
+        CancelHandle { flag, _reg: reg }
+    }
+
+    fn cancel_all(&self) {
+        let mut guard = self
+            .active_flags
+            .lock()
+            .expect("CancelTree mutex poisoned");
+        for flag in guard.values() {
+            flag.cancel();
+        }
+        guard.clear();
+    }
+}
+
+struct CancelRegistration {
+    id: u64,
+    tree: Arc<CancelTree>,
+}
+
+impl Drop for CancelRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.tree.active_flags.lock() {
+            guard.remove(&self.id);
+        }
+    }
+}
+
+/// RAII handle to a child [`CancelFlag`] linked to [`ModelManager::cancel_all`].
+///
+/// Automatically unregisters itself from the manager's cancellation tree when dropped,
+/// preventing memory growth in long-running sessions.
+pub struct CancelHandle {
+    flag: CancelFlag,
+    _reg: CancelRegistration,
+}
+
+impl CancelHandle {
+    pub fn flag(&self) -> CancelFlag {
+        self.flag.clone()
+    }
+
+    pub fn cancel(&self) {
+        self.flag.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.is_cancelled()
+    }
+}
+
+impl std::ops::Deref for CancelHandle {
+    type Target = CancelFlag;
+
+    fn deref(&self) -> &Self::Target {
+        &self.flag
+    }
+}
+
+struct ScheduledJob {
+    model_id: ModelId,
+    engine: Arc<dyn ManagedEngine>,
+    request: LlmRequest,
+    cancel: CancelFlag,
+    sender: LlmStreamSender,
+    _cancel_reg: CancelRegistration,
+}
+
+struct SchedulerState {
+    lanes: [VecDeque<ScheduledJob>; 4],
+    shutdown: bool,
+}
+
+impl SchedulerState {
+    fn new() -> Self {
+        Self {
+            lanes: [
+                VecDeque::new(),
+                VecDeque::new(),
+                VecDeque::new(),
+                VecDeque::new(),
+            ],
+            shutdown: false,
+        }
+    }
+
+    fn pop_highest(&mut self) -> Option<ScheduledJob> {
+        for lane in &mut self.lanes {
+            if let Some(job) = lane.pop_front() {
+                return Some(job);
+            }
+        }
+        None
+    }
+
+    fn has_work(&self) -> bool {
+        self.lanes.iter().any(|lane| !lane.is_empty())
+    }
+}
+
+struct PriorityScheduler {
+    state: Mutex<SchedulerState>,
+    cv: Condvar,
+}
+
+impl PriorityScheduler {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(SchedulerState::new()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn enqueue(&self, priority: Priority, job: ScheduledJob) -> ManagerResult<()> {
+        let mut guard = self.state.lock().expect("PriorityScheduler mutex poisoned");
+        if guard.shutdown {
+            return Err(ManagerError::Scheduler("scheduler has shut down".into()));
+        }
+        guard.lanes[priority.lane_index()].push_back(job);
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    fn cancel_queued(&self) {
+        let mut guard = self.state.lock().expect("PriorityScheduler mutex poisoned");
+        let mut cancelled = Vec::new();
+        for lane in &mut guard.lanes {
+            while let Some(job) = lane.pop_front() {
+                job.cancel.cancel();
+                cancelled.push(job);
+            }
+        }
+        drop(guard);
+        for job in cancelled {
+            job.sender
+                .send_terminal(LlmStreamEvent::Error(ManagerError::Cancelled));
+        }
+    }
+
+    fn shutdown(&self) {
+        let mut guard = self.state.lock().expect("PriorityScheduler mutex poisoned");
+        guard.shutdown = true;
+        self.cv.notify_all();
+    }
+}
+
+fn spawn_scheduler_worker(
+    scheduler: Arc<PriorityScheduler>,
+    arbiter: Arc<VramArbiter>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("palito-model-manager".into())
+        .spawn(move || {
+            loop {
+                let job = {
+                    let mut guard = scheduler
+                        .state
+                        .lock()
+                        .expect("PriorityScheduler mutex poisoned");
+                    while !guard.shutdown && !guard.has_work() {
+                        guard = scheduler
+                            .cv
+                            .wait(guard)
+                            .expect("PriorityScheduler mutex poisoned");
+                    }
+                    if let Some(job) = guard.pop_highest() {
+                        job
+                    } else if guard.shutdown {
+                        break;
+                    } else {
+                        continue;
+                    }
+                };
+
+                if job.cancel.is_cancelled() {
+                    job.sender
+                        .send_terminal(LlmStreamEvent::Error(ManagerError::Cancelled));
+                    continue;
+                }
+
+                let lease = match arbiter.acquire(job.model_id.clone()) {
+                    Ok(lease) => lease,
+                    Err(err) => {
+                        job.sender
+                            .send_terminal(LlmStreamEvent::Error(ManagerError::Core(err)));
+                        continue;
+                    }
+                };
+
+                let outcome =
+                    job.engine
+                        .generate_llm_stream(job.request, job.cancel.clone(), &job.sender);
+                drop(lease);
+
+                match outcome {
+                    Ok(finish) => {
+                        if job.cancel.is_cancelled() {
+                            job.sender
+                                .send_terminal(LlmStreamEvent::Error(ManagerError::Cancelled));
+                        } else {
+                            job.sender.send_terminal(LlmStreamEvent::Finished(finish));
+                        }
+                    }
+                    Err(crate::Error::Cancelled) => {
+                        job.sender
+                            .send_terminal(LlmStreamEvent::Error(ManagerError::Cancelled));
+                    }
+                    Err(err) => {
+                        job.sender
+                            .send_terminal(LlmStreamEvent::Error(ManagerError::Core(err)));
+                    }
+                }
+            }
+        })
+        .expect("failed to spawn palito-model-manager worker thread")
+}
+
+fn default_engine_factory(gpu_device: usize) -> EngineFactory {
+    Arc::new(move |id, spec| match spec.kind {
+        ModelKind::Llm | ModelKind::Vlm => {
+            let engine = RealLlmEngine::open(id.clone(), spec, gpu_device)?;
+            Ok(Arc::new(engine))
+        }
+        other => Err(crate::Error::Invalid(format!(
+            "model '{id}' ({other:?}) does not have a built-in engine loader yet"
+        ))),
+    })
+}
+
+fn estimate_model_budget(id: &ModelId, spec: &ModelSpec) -> ModelBudget {
+    if spec.residency == ResidencyPolicy::CpuOnly {
+        return ModelBudget::new(0, true);
+    }
+    let est = DefaultMetadataResolver
+        .estimate_model(id, spec)
+        .unwrap_or_default();
+    const MIB: u64 = 1024 * 1024;
+    ModelBudget {
+        weights_bytes: est.weights_mb.saturating_mul(MIB),
+        kv_min_bytes: est.kv_mb.saturating_mul(MIB),
+        vision_bytes: est.vision_mb.saturating_mul(MIB),
+        scratch_bytes: est.overhead_mb.saturating_mul(MIB),
+        cpu_fallback: spec.cpu_fallback,
+    }
+}
+
+/// Runtime-agnostic in-process orchestrator for heterogeneous local models.
+///
+/// Owns a [`ResolvedManifest`], [`VramArbiter`], per-role [`RoleBinding`] defaults,
+/// deduplicated physical model loading, 4-lane priority scheduling, and a shared
+/// [`CancelFlag`] tree.
+pub struct ModelManager {
+    manifest: ResolvedManifest,
+    arbiter: Arc<VramArbiter>,
+    factory: EngineFactory,
+    roles: Mutex<BTreeMap<RoleId, RoleBinding>>,
+    models: BTreeMap<ModelId, ModelSlot>,
+    cancel_tree: Arc<CancelTree>,
+    scheduler: Arc<PriorityScheduler>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ModelManager {
+    /// Constructs a [`ModelManager`] from a validated [`ResolvedManifest`] using
+    /// probed hardware VRAM limits and the default local GGUF engine loader.
+    pub fn from_manifest(resolved: ResolvedManifest) -> ManagerResult<Arc<Self>> {
+        let device = resolved.runtime.device.unwrap_or(0);
+        let hw = HardwareProbe::detect(resolved.runtime.backend.as_deref(), device);
+        const MIB: u64 = 1024 * 1024;
+        let total_vram = hw.vram_mb.saturating_mul(MIB);
+        let wayland_reserve = manifest::compute_desktop_vram_reserve_mb(
+            hw.vram_mb,
+            resolved.runtime.desktop_vram_reserve_mb,
+        )
+        .saturating_mul(MIB);
+        let arbiter = Arc::new(VramArbiter::new(total_vram, wayland_reserve));
+        Self::from_manifest_with_factory(resolved, arbiter, default_engine_factory(device))
+    }
+
+    /// Constructs a [`ModelManager`] with an explicit [`VramArbiter`] and [`EngineFactory`].
+    pub fn from_manifest_with_factory(
+        resolved: ResolvedManifest,
+        arbiter: Arc<VramArbiter>,
+        factory: EngineFactory,
+    ) -> ManagerResult<Arc<Self>> {
+        let mut roles = BTreeMap::new();
+        for (role_id, model_id) in &resolved.roles {
+            if !resolved.models.contains_key(model_id) {
+                return Err(ManagerError::UnknownModel(model_id.clone()));
+            }
+            roles.insert(
+                role_id.clone(),
+                RoleBinding::default_for(role_id.clone(), model_id.clone()),
+            );
+        }
+
+        let mut models = BTreeMap::new();
+        for (model_id, spec) in &resolved.models {
+            models.insert(
+                model_id.clone(),
+                ModelSlot {
+                    spec: spec.clone(),
+                    engine: Mutex::new(None),
+                    load_count: AtomicUsize::new(0),
+                },
+            );
+        }
+
+        let scheduler = PriorityScheduler::new();
+        let worker = spawn_scheduler_worker(Arc::clone(&scheduler), Arc::clone(&arbiter));
+
+        Ok(Arc::new(Self {
+            manifest: resolved,
+            arbiter,
+            factory,
+            roles: Mutex::new(roles),
+            models,
+            cancel_tree: Arc::new(CancelTree::new()),
+            scheduler,
+            worker: Mutex::new(Some(worker)),
+        }))
+    }
+
+    pub fn manifest(&self) -> &ResolvedManifest {
+        &self.manifest
+    }
+
+    pub fn arbiter(&self) -> &Arc<VramArbiter> {
+        &self.arbiter
+    }
+
+    /// Returns the current [`RoleBinding`] for `role`, if declared in the manifest.
+    pub fn role_binding(&self, role: &RoleId) -> Option<RoleBinding> {
+        self.roles
+            .lock()
+            .expect("ModelManager roles mutex poisoned")
+            .get(role)
+            .cloned()
+    }
+
+    /// Updates the [`RoleBinding`] defaults (priority, sampling, grammar, system prompt)
+    /// for a role bound to an active model.
+    pub fn set_role_binding(&self, binding: RoleBinding) -> ManagerResult<()> {
+        if !self.models.contains_key(&binding.model_id) {
+            return Err(ManagerError::UnknownModel(binding.model_id));
+        }
+        self.roles
+            .lock()
+            .expect("ModelManager roles mutex poisoned")
+            .insert(binding.role.clone(), binding);
+        Ok(())
+    }
+
+    /// Resolves a string identifier from external APIs (`"role:<name>"`, `<role>`, or `<model_id>`)
+    /// into a typed [`Target`].
+    pub fn resolve_model_name(&self, name: &str) -> ManagerResult<Target> {
+        if let Some(role_name) = name.strip_prefix("role:") {
+            let role = RoleId::from(role_name);
+            let exists = self
+                .roles
+                .lock()
+                .expect("ModelManager roles mutex poisoned")
+                .contains_key(&role);
+            return if exists {
+                Ok(Target::Role(role))
+            } else {
+                Err(ManagerError::UnknownRole(role))
+            };
+        }
+
+        let as_role = RoleId::from(name);
+        if self
+            .roles
+            .lock()
+            .expect("ModelManager roles mutex poisoned")
+            .contains_key(&as_role)
+        {
+            return Ok(Target::Role(as_role));
+        }
+
+        let as_model = ModelId::from(name);
+        if self.models.contains_key(&as_model) {
+            return Ok(Target::Model(as_model));
+        }
+
+        Err(ManagerError::UnknownModel(as_model))
+    }
+
+    /// Resolves `target` into its optional [`RoleBinding`], physical [`ModelId`], and [`ModelSpec`].
+    pub fn resolve_target(
+        &self,
+        target: &Target,
+    ) -> ManagerResult<(Option<RoleBinding>, ModelId, ModelSpec)> {
+        match target {
+            Target::Role(role) => {
+                let binding = self
+                    .roles
+                    .lock()
+                    .expect("ModelManager roles mutex poisoned")
+                    .get(role)
+                    .cloned()
+                    .ok_or_else(|| ManagerError::UnknownRole(role.clone()))?;
+                let slot = self
+                    .models
+                    .get(&binding.model_id)
+                    .ok_or_else(|| ManagerError::UnknownModel(binding.model_id.clone()))?;
+                Ok((Some(binding.clone()), binding.model_id, slot.spec.clone()))
+            }
+            Target::Model(model_id) => {
+                let slot = self
+                    .models
+                    .get(model_id)
+                    .ok_or_else(|| ManagerError::UnknownModel(model_id.clone()))?;
+                Ok((None, model_id.clone(), slot.spec.clone()))
+            }
+        }
+    }
+
+    /// Pre-registers an already-loaded [`ManagedEngine`] for `model_id`.
+    pub fn register_engine(
+        &self,
+        model_id: ModelId,
+        engine: Arc<dyn ManagedEngine>,
+    ) -> ManagerResult<()> {
+        let slot = self
+            .models
+            .get(&model_id)
+            .ok_or_else(|| ManagerError::UnknownModel(model_id.clone()))?;
+        let mut guard = slot.engine.lock().expect("ModelSlot mutex poisoned");
+        if guard.is_none() {
+            let budget = estimate_model_budget(&model_id, &slot.spec);
+            self.arbiter.register(
+                model_id,
+                slot.spec.residency,
+                budget,
+                Arc::new(EvictableAdapter(Arc::clone(&engine))),
+            )?;
+            *guard = Some(engine);
+            slot.load_count.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// Returns how many times the physical model for `model_id` was instantiated.
+    pub fn physical_load_count(&self, model_id: &ModelId) -> usize {
+        self.models
+            .get(model_id)
+            .map_or(0, |slot| slot.load_count.load(Ordering::SeqCst))
+    }
+
+    fn get_or_load_engine(&self, model_id: &ModelId) -> ManagerResult<Arc<dyn ManagedEngine>> {
+        let slot = self
+            .models
+            .get(model_id)
+            .ok_or_else(|| ManagerError::UnknownModel(model_id.clone()))?;
+
+        let mut guard = slot.engine.lock().expect("ModelSlot mutex poisoned");
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+
+        let engine = (self.factory)(model_id, &slot.spec).map_err(|source| {
+            ManagerError::EngineLoad {
+                model_id: model_id.clone(),
+                source,
+            }
+        })?;
+
+        let budget = estimate_model_budget(model_id, &slot.spec);
+        self.arbiter.register(
+            model_id.clone(),
+            slot.spec.residency,
+            budget,
+            Arc::new(EvictableAdapter(Arc::clone(&engine))),
+        )?;
+
+        *guard = Some(Arc::clone(&engine));
+        slot.load_count.fetch_add(1, Ordering::SeqCst);
+        Ok(engine)
+    }
+
+    /// Returns a typed [`LlmClient`] for `target`.
+    ///
+    /// Fails fast with [`ManagerError::CapabilityMismatch`] if the resolved model
+    /// does not support text generation (e.g., an `stt`, `tts`, or `embed` model),
+    /// before loading any physical weights.
+    pub fn llm(self: &Arc<Self>, target: Target) -> ManagerResult<LlmClient> {
+        let (role_binding, model_id, spec) = self.resolve_target(&target)?;
+        let capabilities = spec.effective_capabilities();
+        if !capabilities.text {
+            return Err(ManagerError::CapabilityMismatch {
+                target,
+                model_id,
+                required: "text",
+                available: capabilities,
+            });
+        }
+
+        let engine = self.get_or_load_engine(&model_id)?;
+        Ok(LlmClient::new(
+            Arc::clone(self),
+            target,
+            model_id,
+            role_binding,
+            capabilities,
+            engine,
+        ))
+    }
+
+    /// Creates an RAII child [`CancelHandle`] linked to [`ModelManager::cancel_all`].
+    pub fn child_cancel_flag(&self) -> CancelHandle {
+        self.cancel_tree.child_handle()
+    }
+
+    /// Cancels all in-flight and queued requests across all 4 priority lanes.
+    pub fn cancel_all(&self) {
+        self.cancel_tree.cancel_all();
+        self.scheduler.cancel_queued();
+    }
+
+    pub(crate) fn submit_llm(
+        &self,
+        model_id: ModelId,
+        engine: Arc<dyn ManagedEngine>,
+        request: LlmRequest,
+        priority: Priority,
+        cancel: CancelFlag,
+    ) -> ManagerResult<LlmStream> {
+        if cancel.is_cancelled() {
+            return Err(ManagerError::Cancelled);
+        }
+
+        let (tx, rx) = sync_channel(DEFAULT_STREAM_CHANNEL_CAPACITY);
+        let terminal = Arc::new(Mutex::new(None));
+        let cancel_reg = self.cancel_tree.register_owned(cancel.clone());
+        let sender = LlmStreamSender::new(tx, Arc::clone(&terminal), cancel.clone());
+        let stream = LlmStream::new(rx, terminal, cancel.clone());
+
+        self.scheduler.enqueue(
+            priority,
+            ScheduledJob {
+                model_id,
+                engine,
+                request,
+                cancel,
+                sender,
+                _cancel_reg: cancel_reg,
+            },
+        )?;
+
+        Ok(stream)
+    }
+}
+
+impl Drop for ModelManager {
+    fn drop(&mut self) {
+        self.cancel_all();
+        self.scheduler.shutdown();
+        if let Ok(mut guard) = self.worker.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}

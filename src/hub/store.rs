@@ -10,7 +10,7 @@
 //! ```
 
 use super::{ModelRef, registry::Entry};
-use palito::Result;
+use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,

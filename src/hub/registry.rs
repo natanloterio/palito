@@ -5,7 +5,7 @@
 //! it from GitHub (cached for a day) so new models need no release.
 
 use super::valid_segment;
-use palito::{Error, Result};
+use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -115,7 +115,7 @@ impl Registry {
         self.models
             .iter()
             .flat_map(|e| std::iter::once(&e.name).chain(&e.aliases))
-            .map(|known| (crate::cli_ui::edit_distance(name, known), known))
+            .map(|known| (super::edit_distance(name, known), known))
             .filter(|(distance, known)| *distance <= 3.max(known.len() / 3))
             .min_by_key(|(distance, _)| *distance)
             .map(|(_, known)| known.as_str())

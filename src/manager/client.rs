@@ -19,7 +19,7 @@ use crate::engine::{ReplyOutput, RunStats, SlotEngine, SlotReply};
 use crate::grammar::{JsonDecoder, JsonSchema, LogitConstraint};
 use crate::manager::{
     EvictableModel, ManagerError, ManagerResult, ModelCapabilities, ModelId, ModelKind,
-    ModelManager, ModelSpec, Priority, ResidencyPolicy, RoleBinding, Target,
+    ModelManager, ModelSpec, Priority, ResidencyPolicy, RoleBinding, SourceUri, Target,
 };
 use crate::sampling::{Sampler, Sampling};
 #[cfg(feature = "cuda")]
@@ -1304,6 +1304,85 @@ impl ManagedEngine for TtsEngine {
     }
 }
 
+/// Resolves a model `source` URI into a local filesystem path.
+///
+/// - `file:///path`, `file:/path`, or bare local paths are verified on disk without network access.
+/// - `registry:<name>` and `hf:<org>/<repo>[:<file>]` (or `hf://<org>/<repo>[/<file>]`) check the
+///   local Palito hub cache first and automatically pull via [`crate::hub`] when compiled with the
+///   `hub` feature; without `hub`, returns a clear [`ManagerError`].
+pub fn resolve_model_source(model_id: &ModelId, source: &str) -> ManagerResult<PathBuf> {
+    match SourceUri::parse(source)? {
+        SourceUri::File { path: raw, sha256 } => {
+            let normalized = raw.strip_prefix("file:").unwrap_or(raw.as_str());
+            if normalized.is_empty() {
+                return Err(ManagerError::Core(crate::Error::Invalid(format!(
+                    "model '{model_id}' source '{source}' has an empty local file path"
+                ))));
+            }
+            let path = PathBuf::from(normalized);
+            if !path.is_file() {
+                return Err(ManagerError::Core(crate::Error::Invalid(format!(
+                    "model '{model_id}' source '{source}' is not a local file"
+                ))));
+            }
+            if let Some(expected) = sha256 {
+                crate::manager::verify_file_sha256(&path, &expected)?;
+            }
+            Ok(path)
+        }
+        SourceUri::Registry { name, sha256 } => {
+            resolve_hub_source(model_id, source, &name, sha256.as_deref())
+        }
+        SourceUri::HuggingFace { repo, file, sha256 } => {
+            let hub_ref = match file {
+                Some(file) => format!("{repo}:{file}"),
+                None => repo,
+            };
+            resolve_hub_source(model_id, source, &hub_ref, sha256.as_deref())
+        }
+        _ => Err(ManagerError::Core(crate::Error::Invalid(format!(
+            "model '{model_id}' source '{source}' is not a local file"
+        )))),
+    }
+}
+
+#[cfg(feature = "hub")]
+fn resolve_hub_source(
+    model_id: &ModelId,
+    source: &str,
+    hub_ref: &str,
+    expected_sha256: Option<&str>,
+) -> ManagerResult<PathBuf> {
+    let path = crate::hub::commands::resolve_and_pull(hub_ref).map_err(|err| {
+        ManagerError::EngineLoad {
+            model_id: model_id.clone(),
+            source: crate::Error::Invalid(format!(
+                "failed to resolve model '{model_id}' source '{source}': {err}"
+            )),
+        }
+    })?;
+    if let Some(expected) = expected_sha256 {
+        crate::manager::verify_file_sha256(&path, expected)?;
+    }
+    Ok(path)
+}
+
+#[cfg(not(feature = "hub"))]
+fn resolve_hub_source(
+    model_id: &ModelId,
+    source: &str,
+    _hub_ref: &str,
+    _expected_sha256: Option<&str>,
+) -> ManagerResult<PathBuf> {
+    Err(ManagerError::EngineLoad {
+        model_id: model_id.clone(),
+        source: crate::Error::Invalid(format!(
+            "model '{model_id}' source '{source}' requires the 'hub' feature to auto-pull; \
+             rebuild with `--features hub` or provide a local file path"
+        )),
+    })
+}
+
 enum EngineCommand {
     Evict(std::sync::mpsc::Sender<crate::Result<()>>),
     Reload(std::sync::mpsc::Sender<crate::Result<()>>),
@@ -1354,17 +1433,11 @@ impl RealLlmEngine {
         gpu_device: usize,
         #[cfg(feature = "cuda")] gpu_runtime: Option<Arc<crate::manager::GpuRuntime>>,
     ) -> crate::Result<Self> {
-        let source = spec
-            .source
-            .strip_prefix("file://")
-            .unwrap_or(spec.source.as_str());
-        let path = PathBuf::from(source);
-        if !path.is_file() {
-            return Err(crate::Error::Invalid(format!(
-                "model '{}' source '{}' is not a local file",
-                model_id, spec.source
-            )));
-        }
+        let path = resolve_model_source(&model_id, &spec.source).map_err(|err| match err {
+            ManagerError::Core(core_err) => core_err,
+            ManagerError::EngineLoad { source, .. } => source,
+            other => crate::Error::Invalid(other.to_string()),
+        })?;
 
         let mut options = EngineOptions {
             gpu_device,

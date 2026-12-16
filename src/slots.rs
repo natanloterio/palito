@@ -3,8 +3,8 @@
 mod run;
 mod scheduler;
 
-pub use run::{Advance, SlotRun};
-pub use scheduler::{Round, Scheduler, SlotTask};
+pub use run::{Advance, CancelFlag, INTERACTIVE_PREFILL_CHUNK, SlotRun};
+pub use scheduler::{Round, Scheduler, SlotState, SlotTask};
 
 use crate::{Error, Result, backend::Backend};
 

@@ -24,13 +24,13 @@ Palito includes a **Living Model** runtime (`palito::autotune`) that monitors wh
 ## 2. CLI Usage
 
 ```sh
-# 1. Run, chat, or serve with live telemetry, idle 1-bit tuning, and auto-healing
-palito run ./models/OLMoE-1B-7B-Q4_K_M.gguf --auto-tune
-palito chat --model ./models/Qwen3-8B-Q4_K_M.gguf --auto-tune
-palito serve --model ./models/Qwen3-8B-Q4_K_M.gguf --auto-tune
+# 1. Run, chat, or serve with live telemetry, idle 1-bit tuning, and auto-healing (CPU or CUDA GPU)
+palito run ./models/OLMoE-1B-7B-Q4_K_M.gguf --backend cuda --auto-tune
+palito chat --model ./models/Qwen3-8B-Q4_K_M.gguf --backend cuda --auto-tune
+palito serve --model ./models/Qwen3-8B-Q4_K_M.gguf --backend cuda --parallel 1 --auto-tune
 
-# 2. Explicitly quantize the coldest 25%–50% paths from collected telemetry
-palito tune ./models/OLMoE-1B-7B-Q4_K_M.gguf --percentile 50
+# 2. Explicitly quantize cold paths — optionally decoupling MoE experts vs. dense attention
+palito tune ./models/OLMoE-1B-7B-Q4_K_M.gguf --dense-percentile 0 --moe-percentile 75
 
 # 3. Instantly drop the active 1-bit overlay and restore exact Vault weights
 palito reset ./models/OLMoE-1B-7B-Q4_K_M.gguf
@@ -125,6 +125,8 @@ To measure how far a $7\text{B}$ MoE model can be compressed before affecting ou
 | 253–270 | *Equilibrium* | **3,490.29** | -13.1% (sustained) | 5,003.90 | **36.2%** | 0.6594 | shift |
 | 279–294 | *Multilingual Shift* | **3,699.93** | -7.9% (sustained) | 5,274.43 | **31.3%** | — | — |
 | 301 | *Vault Reset* | **4,016.62** | 0.0% (`diff=8.58e-6`) | **4,060.59** | **0.0%** | **1.0000** | **ok** |
+
+> **Decoupled MoE Policy (`--dense-percentile 0 --moe-percentile 75`):** Keeping serial dense attention ($Q, K, V, O$) at $100\%$ precision while compressing up to **$75\%$** of cold MoE experts reduces `OLMoE-1B-7B` from `4,016.62 MiB` $\to$ **`2,189.86 MiB` ($-45.5\%$)** and OS `VmRSS` to **`2,233.75 MiB`** while preserving **$\cos(\text{logits}) = 0.9914$** and **`top1 = ok`**, with exact `max_abs_diff = 0.00e0` on `Vault Reset`. The same `PLTOVL01` overlays also run natively on **`--backend cuda --auto-tune`** via warp-parallel `Bit1` NVRTC kernels with zero-peak VRAM loading.
 
 ---
 

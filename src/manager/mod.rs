@@ -14,8 +14,9 @@ pub use client::{
     LlmStreamEvent, LlmStreamSender, ManagedEngine, RealLlmEngine,
 };
 pub use manifest::{
-    HardwareProbe, Manifest, ModelCapabilities, ModelId, ModelKind, ModelSpec, ProfileSpec,
-    ResidencyPolicy, ResolvedManifest, RoleId, RuntimeConfig,
+    ArtifactAuthMode, HardwareProbe, Manifest, ModelCapabilities, ModelId, ModelKind, ModelSpec,
+    ProfileSpec, ResidencyPolicy, ResolvedManifest, RoleId, RuntimeConfig, SourceUri,
+    verify_file_sha256, verify_sha256_bytes,
 };
 pub use crate::slots::CancelFlag;
 
@@ -23,7 +24,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 
 use crate::grammar::JsonSchema;
@@ -134,6 +135,29 @@ impl RoleBinding {
             },
         }
     }
+}
+
+/// Summary of role and model changes applied by [`ModelManager::reload_roles`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReloadReport {
+    /// Previous profile name, if any.
+    pub previous_profile: Option<String>,
+    /// New profile name, if any.
+    pub new_profile: Option<String>,
+    /// Roles newly added in the reloaded manifest.
+    pub added_roles: Vec<RoleId>,
+    /// Roles whose target `ModelId` changed: `(role, old_model, new_model)`.
+    pub updated_roles: Vec<(RoleId, ModelId, ModelId)>,
+    /// Roles removed in the reloaded manifest.
+    pub removed_roles: Vec<RoleId>,
+    /// Physical models newly added to the manager's active table.
+    pub added_models: Vec<ModelId>,
+    /// Physical models retained across the reload (reusing loaded engines when specs match).
+    pub kept_models: Vec<ModelId>,
+    /// Physical models removed from the manager's active table.
+    pub removed_models: Vec<ModelId>,
+    /// Number of in-flight or queued jobs drained before swapping the role table.
+    pub drained_jobs: usize,
 }
 
 /// Structured errors returned by [`ModelManager`] and modality clients.
@@ -298,6 +322,8 @@ struct ScheduledJob {
 
 struct SchedulerState {
     lanes: [VecDeque<ScheduledJob>; 4],
+    in_flight: usize,
+    completed_jobs: u64,
     shutdown: bool,
 }
 
@@ -310,6 +336,8 @@ impl SchedulerState {
                 VecDeque::new(),
                 VecDeque::new(),
             ],
+            in_flight: 0,
+            completed_jobs: 0,
             shutdown: false,
         }
     }
@@ -326,11 +354,16 @@ impl SchedulerState {
     fn has_work(&self) -> bool {
         self.lanes.iter().any(|lane| !lane.is_empty())
     }
+
+    fn queued_count(&self) -> usize {
+        self.lanes.iter().map(VecDeque::len).sum()
+    }
 }
 
 struct PriorityScheduler {
     state: Mutex<SchedulerState>,
     cv: Condvar,
+    drain_cv: Condvar,
 }
 
 impl PriorityScheduler {
@@ -338,6 +371,7 @@ impl PriorityScheduler {
         Arc::new(Self {
             state: Mutex::new(SchedulerState::new()),
             cv: Condvar::new(),
+            drain_cv: Condvar::new(),
         })
     }
 
@@ -351,6 +385,21 @@ impl PriorityScheduler {
         Ok(())
     }
 
+    /// Waits for all queued and in-flight jobs to complete cleanly without cancelling them.
+    fn drain(&self) -> usize {
+        let mut guard = self.state.lock().expect("PriorityScheduler mutex poisoned");
+        let start_completed = guard.completed_jobs;
+        let initial_pending = guard.in_flight + guard.queued_count();
+        while !guard.shutdown && (guard.in_flight > 0 || guard.has_work()) {
+            guard = self
+                .drain_cv
+                .wait(guard)
+                .expect("PriorityScheduler mutex poisoned");
+        }
+        let completed_delta = guard.completed_jobs.saturating_sub(start_completed) as usize;
+        completed_delta.max(initial_pending)
+    }
+
     fn cancel_queued(&self) {
         let mut guard = self.state.lock().expect("PriorityScheduler mutex poisoned");
         let mut cancelled = Vec::new();
@@ -359,6 +408,9 @@ impl PriorityScheduler {
                 job.cancel.cancel();
                 cancelled.push(job);
             }
+        }
+        if guard.in_flight == 0 && !guard.has_work() {
+            self.drain_cv.notify_all();
         }
         drop(guard);
         for job in cancelled {
@@ -371,6 +423,23 @@ impl PriorityScheduler {
         let mut guard = self.state.lock().expect("PriorityScheduler mutex poisoned");
         guard.shutdown = true;
         self.cv.notify_all();
+        self.drain_cv.notify_all();
+    }
+}
+
+struct InFlightGuard {
+    scheduler: Arc<PriorityScheduler>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.scheduler.state.lock() {
+            guard.in_flight = guard.in_flight.saturating_sub(1);
+            guard.completed_jobs = guard.completed_jobs.wrapping_add(1);
+            if guard.in_flight == 0 && !guard.has_work() {
+                self.scheduler.drain_cv.notify_all();
+            }
+        }
     }
 }
 
@@ -394,12 +463,16 @@ fn spawn_scheduler_worker(
                             .expect("PriorityScheduler mutex poisoned");
                     }
                     if let Some(job) = guard.pop_highest() {
+                        guard.in_flight += 1;
                         job
                     } else if guard.shutdown {
                         break;
                     } else {
                         continue;
                     }
+                };
+                let _in_flight = InFlightGuard {
+                    scheduler: Arc::clone(&scheduler),
                 };
 
                 if job.cancel.is_cancelled() {
@@ -474,17 +547,22 @@ fn estimate_model_budget(id: &ModelId, spec: &ModelSpec) -> ModelBudget {
     }
 }
 
+struct RoleTable {
+    manifest: Arc<ResolvedManifest>,
+    roles: BTreeMap<RoleId, RoleBinding>,
+    models: BTreeMap<ModelId, Arc<ModelSlot>>,
+}
+
 /// Runtime-agnostic in-process orchestrator for heterogeneous local models.
 ///
 /// Owns a [`ResolvedManifest`], [`VramArbiter`], per-role [`RoleBinding`] defaults,
-/// deduplicated physical model loading, 4-lane priority scheduling, and a shared
-/// [`CancelFlag`] tree.
+/// deduplicated physical model loading, 4-lane priority scheduling, warm role reload,
+/// and a shared [`CancelFlag`] tree.
 pub struct ModelManager {
-    manifest: ResolvedManifest,
+    table: RwLock<RoleTable>,
+    reload_lock: Mutex<()>,
     arbiter: Arc<VramArbiter>,
     factory: EngineFactory,
-    roles: Mutex<BTreeMap<RoleId, RoleBinding>>,
-    models: BTreeMap<ModelId, ModelSlot>,
     cancel_tree: Arc<CancelTree>,
     scheduler: Arc<PriorityScheduler>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -528,11 +606,11 @@ impl ModelManager {
         for (model_id, spec) in &resolved.models {
             models.insert(
                 model_id.clone(),
-                ModelSlot {
+                Arc::new(ModelSlot {
                     spec: spec.clone(),
                     engine: Mutex::new(None),
                     load_count: AtomicUsize::new(0),
-                },
+                }),
             );
         }
 
@@ -540,30 +618,168 @@ impl ModelManager {
         let worker = spawn_scheduler_worker(Arc::clone(&scheduler), Arc::clone(&arbiter));
 
         Ok(Arc::new(Self {
-            manifest: resolved,
+            table: RwLock::new(RoleTable {
+                manifest: Arc::new(resolved),
+                roles,
+                models,
+            }),
+            reload_lock: Mutex::new(()),
             arbiter,
             factory,
-            roles: Mutex::new(roles),
-            models,
             cancel_tree: Arc::new(CancelTree::new()),
             scheduler,
             worker: Mutex::new(Some(worker)),
         }))
     }
 
-    pub fn manifest(&self) -> &ResolvedManifest {
-        &self.manifest
+    pub fn manifest(&self) -> Arc<ResolvedManifest> {
+        Arc::clone(
+            &self
+                .table
+                .read()
+                .expect("ModelManager table lock poisoned")
+                .manifest,
+        )
     }
 
     pub fn arbiter(&self) -> &Arc<VramArbiter> {
         &self.arbiter
     }
 
+    /// Atomically warm-reloads role bindings and active models from a new [`ResolvedManifest`].
+    ///
+    /// 1. Validates the incoming manifest before mutating any state (all role targets must exist
+    ///    in `manifest.models` and every model source URI must pass [`SourceUri::parse`]).
+    /// 2. Drains in-flight and queued scheduler jobs so running requests finish cleanly without
+    ///    being dropped or cancelled.
+    /// 3. Atomically swaps the [`RoleTable`], preserving loaded engines for models whose specs
+    ///    did not change and preserving custom [`RoleBinding`] overrides for unchanged bindings.
+    pub fn reload_roles(&self, manifest: ResolvedManifest) -> ManagerResult<ReloadReport> {
+        for model_id in manifest.roles.values() {
+            if !manifest.models.contains_key(model_id) {
+                return Err(ManagerError::UnknownModel(model_id.clone()));
+            }
+        }
+        for spec in manifest.models.values() {
+            SourceUri::parse(&spec.source)?;
+        }
+
+        let _reload_guard = self
+            .reload_lock
+            .lock()
+            .expect("ModelManager reload_lock poisoned");
+        let drained_jobs = self.scheduler.drain();
+
+        let mut table = self
+            .table
+            .write()
+            .expect("ModelManager table lock poisoned");
+
+        let previous_profile = table.manifest.profile.clone();
+        let new_profile = manifest.profile.clone();
+
+        let mut added_roles = Vec::new();
+        let mut updated_roles = Vec::new();
+        let mut removed_roles = Vec::new();
+        let mut new_roles = BTreeMap::new();
+
+        for (role_id, new_model_id) in &manifest.roles {
+            match table.roles.get(role_id) {
+                Some(existing) if &existing.model_id == new_model_id => {
+                    new_roles.insert(role_id.clone(), existing.clone());
+                }
+                Some(existing) => {
+                    updated_roles.push((
+                        role_id.clone(),
+                        existing.model_id.clone(),
+                        new_model_id.clone(),
+                    ));
+                    new_roles.insert(
+                        role_id.clone(),
+                        RoleBinding::default_for(role_id.clone(), new_model_id.clone()),
+                    );
+                }
+                None => {
+                    added_roles.push(role_id.clone());
+                    new_roles.insert(
+                        role_id.clone(),
+                        RoleBinding::default_for(role_id.clone(), new_model_id.clone()),
+                    );
+                }
+            }
+        }
+        for old_role in table.roles.keys() {
+            if !manifest.roles.contains_key(old_role) {
+                removed_roles.push(old_role.clone());
+            }
+        }
+
+        let mut added_models = Vec::new();
+        let mut kept_models = Vec::new();
+        let mut removed_models = Vec::new();
+        let mut new_models = BTreeMap::new();
+
+        for (model_id, new_spec) in &manifest.models {
+            match table.models.get(model_id) {
+                Some(existing_slot) if &existing_slot.spec == new_spec => {
+                    kept_models.push(model_id.clone());
+                    new_models.insert(model_id.clone(), Arc::clone(existing_slot));
+                }
+                Some(_) => {
+                    kept_models.push(model_id.clone());
+                    new_models.insert(
+                        model_id.clone(),
+                        Arc::new(ModelSlot {
+                            spec: new_spec.clone(),
+                            engine: Mutex::new(None),
+                            load_count: AtomicUsize::new(0),
+                        }),
+                    );
+                }
+                None => {
+                    added_models.push(model_id.clone());
+                    new_models.insert(
+                        model_id.clone(),
+                        Arc::new(ModelSlot {
+                            spec: new_spec.clone(),
+                            engine: Mutex::new(None),
+                            load_count: AtomicUsize::new(0),
+                        }),
+                    );
+                }
+            }
+        }
+        for old_model in table.models.keys() {
+            if !manifest.models.contains_key(old_model) {
+                removed_models.push(old_model.clone());
+            }
+        }
+
+        *table = RoleTable {
+            manifest: Arc::new(manifest),
+            roles: new_roles,
+            models: new_models,
+        };
+
+        Ok(ReloadReport {
+            previous_profile,
+            new_profile,
+            added_roles,
+            updated_roles,
+            removed_roles,
+            added_models,
+            kept_models,
+            removed_models,
+            drained_jobs,
+        })
+    }
+
     /// Returns the current [`RoleBinding`] for `role`, if declared in the manifest.
     pub fn role_binding(&self, role: &RoleId) -> Option<RoleBinding> {
-        self.roles
-            .lock()
-            .expect("ModelManager roles mutex poisoned")
+        self.table
+            .read()
+            .expect("ModelManager table lock poisoned")
+            .roles
             .get(role)
             .cloned()
     }
@@ -571,27 +787,27 @@ impl ModelManager {
     /// Updates the [`RoleBinding`] defaults (priority, sampling, grammar, system prompt)
     /// for a role bound to an active model.
     pub fn set_role_binding(&self, binding: RoleBinding) -> ManagerResult<()> {
-        if !self.models.contains_key(&binding.model_id) {
+        let mut table = self
+            .table
+            .write()
+            .expect("ModelManager table lock poisoned");
+        if !table.models.contains_key(&binding.model_id) {
             return Err(ManagerError::UnknownModel(binding.model_id));
         }
-        self.roles
-            .lock()
-            .expect("ModelManager roles mutex poisoned")
-            .insert(binding.role.clone(), binding);
+        table.roles.insert(binding.role.clone(), binding);
         Ok(())
     }
 
     /// Resolves a string identifier from external APIs (`"role:<name>"`, `<role>`, or `<model_id>`)
     /// into a typed [`Target`].
     pub fn resolve_model_name(&self, name: &str) -> ManagerResult<Target> {
+        let table = self
+            .table
+            .read()
+            .expect("ModelManager table lock poisoned");
         if let Some(role_name) = name.strip_prefix("role:") {
             let role = RoleId::from(role_name);
-            let exists = self
-                .roles
-                .lock()
-                .expect("ModelManager roles mutex poisoned")
-                .contains_key(&role);
-            return if exists {
+            return if table.roles.contains_key(&role) {
                 Ok(Target::Role(role))
             } else {
                 Err(ManagerError::UnknownRole(role))
@@ -599,17 +815,12 @@ impl ModelManager {
         }
 
         let as_role = RoleId::from(name);
-        if self
-            .roles
-            .lock()
-            .expect("ModelManager roles mutex poisoned")
-            .contains_key(&as_role)
-        {
+        if table.roles.contains_key(&as_role) {
             return Ok(Target::Role(as_role));
         }
 
         let as_model = ModelId::from(name);
-        if self.models.contains_key(&as_model) {
+        if table.models.contains_key(&as_model) {
             return Ok(Target::Model(as_model));
         }
 
@@ -621,23 +832,25 @@ impl ModelManager {
         &self,
         target: &Target,
     ) -> ManagerResult<(Option<RoleBinding>, ModelId, ModelSpec)> {
+        let table = self
+            .table
+            .read()
+            .expect("ModelManager table lock poisoned");
         match target {
             Target::Role(role) => {
-                let binding = self
+                let binding = table
                     .roles
-                    .lock()
-                    .expect("ModelManager roles mutex poisoned")
                     .get(role)
                     .cloned()
                     .ok_or_else(|| ManagerError::UnknownRole(role.clone()))?;
-                let slot = self
+                let slot = table
                     .models
                     .get(&binding.model_id)
                     .ok_or_else(|| ManagerError::UnknownModel(binding.model_id.clone()))?;
                 Ok((Some(binding.clone()), binding.model_id, slot.spec.clone()))
             }
             Target::Model(model_id) => {
-                let slot = self
+                let slot = table
                     .models
                     .get(model_id)
                     .ok_or_else(|| ManagerError::UnknownModel(model_id.clone()))?;
@@ -653,18 +866,24 @@ impl ModelManager {
         engine: Arc<dyn ManagedEngine>,
     ) -> ManagerResult<()> {
         let slot = self
+            .table
+            .read()
+            .expect("ModelManager table lock poisoned")
             .models
             .get(&model_id)
+            .cloned()
             .ok_or_else(|| ManagerError::UnknownModel(model_id.clone()))?;
         let mut guard = slot.engine.lock().expect("ModelSlot mutex poisoned");
         if guard.is_none() {
             let budget = estimate_model_budget(&model_id, &slot.spec);
-            self.arbiter.register(
-                model_id,
-                slot.spec.residency,
-                budget,
-                Arc::new(EvictableAdapter(Arc::clone(&engine))),
-            )?;
+            if !self.arbiter.ledger().entries.contains_key(&model_id) {
+                self.arbiter.register(
+                    model_id,
+                    slot.spec.residency,
+                    budget,
+                    Arc::new(EvictableAdapter(Arc::clone(&engine))),
+                )?;
+            }
             *guard = Some(engine);
             slot.load_count.fetch_add(1, Ordering::SeqCst);
         }
@@ -673,15 +892,22 @@ impl ModelManager {
 
     /// Returns how many times the physical model for `model_id` was instantiated.
     pub fn physical_load_count(&self, model_id: &ModelId) -> usize {
-        self.models
+        self.table
+            .read()
+            .expect("ModelManager table lock poisoned")
+            .models
             .get(model_id)
             .map_or(0, |slot| slot.load_count.load(Ordering::SeqCst))
     }
 
     fn get_or_load_engine(&self, model_id: &ModelId) -> ManagerResult<Arc<dyn ManagedEngine>> {
         let slot = self
+            .table
+            .read()
+            .expect("ModelManager table lock poisoned")
             .models
             .get(model_id)
+            .cloned()
             .ok_or_else(|| ManagerError::UnknownModel(model_id.clone()))?;
 
         let mut guard = slot.engine.lock().expect("ModelSlot mutex poisoned");
@@ -697,12 +923,14 @@ impl ModelManager {
         })?;
 
         let budget = estimate_model_budget(model_id, &slot.spec);
-        self.arbiter.register(
-            model_id.clone(),
-            slot.spec.residency,
-            budget,
-            Arc::new(EvictableAdapter(Arc::clone(&engine))),
-        )?;
+        if !self.arbiter.ledger().entries.contains_key(model_id) {
+            self.arbiter.register(
+                model_id.clone(),
+                slot.spec.residency,
+                budget,
+                Arc::new(EvictableAdapter(Arc::clone(&engine))),
+            )?;
+        }
 
         *guard = Some(Arc::clone(&engine));
         slot.load_count.fetch_add(1, Ordering::SeqCst);

@@ -231,6 +231,495 @@ pub struct AudioSpec {
     pub voice: Option<String>,
 }
 
+/// Ambient authentication mechanism required to resolve a [`SourceUri`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactAuthMode {
+    /// No cloud credentials required (local file, public registry, Hugging Face, or unauthenticated HTTP).
+    None,
+    /// Google Cloud Application Default Credentials (`GOOGLE_APPLICATION_CREDENTIALS`,
+    /// gcloud ADC file, or GCE/GKE metadata server).
+    GcpAdc,
+    /// Azure `DefaultAzureCredential` (`AZURE_CLIENT_ID`/`AZURE_TENANT_ID`,
+    /// Azure CLI, or Managed Identity).
+    AzureDefault,
+}
+
+/// Parsed and validated model artifact source URI with optional SHA-256 integrity pin.
+///
+/// Plaintext credentials (URL userinfo such as `user:pass@host`, Azure SAS tokens,
+/// API keys, bearer tokens, etc.) are strictly rejected during parsing; cloud sources
+/// (`gcs://`, `az://`) rely exclusively on ambient credentials ([`ArtifactAuthMode`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scheme", rename_all = "snake_case")]
+pub enum SourceUri {
+    /// Built-in Palito registry alias (`registry:<name>`).
+    Registry {
+        name: String,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    /// Hugging Face repository (`hf:<org>/<repo>[:<file>]` or `hf://<org>/<repo>[/<file>]`).
+    HuggingFace {
+        repo: String,
+        #[serde(default)]
+        file: Option<String>,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    /// Local filesystem artifact (`file:///path/to/model` or bare filesystem path).
+    File {
+        path: String,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    /// Google Cloud Storage artifact (`gcs://<bucket>/<object>` or `gs://<bucket>/<object>`).
+    Gcs {
+        bucket: String,
+        object: String,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    /// Azure Blob Storage / AI Foundry artifact (`az://<account>/<container>/<blob>`).
+    Azure {
+        account: String,
+        container: String,
+        blob: String,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    /// HTTP(S) model artifact (`https://...` or `http://...`).
+    Http {
+        url: String,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+}
+
+const FORBIDDEN_SECRET_QUERY_KEYS: &[&str] = &[
+    "sig",
+    "sv",
+    "se",
+    "sp",
+    "sr",
+    "sas",
+    "sastoken",
+    "sas_token",
+    "accountkey",
+    "account_key",
+    "sharedaccesssignature",
+    "token",
+    "access_token",
+    "api_key",
+    "apikey",
+    "key",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "auth",
+    "authorization",
+    "bearer",
+    "credential",
+    "credentials",
+    "private_key",
+    "client_secret",
+    "x-goog-signature",
+    "googleaccessid",
+    "signature",
+];
+
+fn normalize_sha256_pin(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Invalid(format!(
+            "invalid sha256 pin '{raw}': expected 64 hexadecimal characters"
+        )));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+fn is_forbidden_secret_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    FORBIDDEN_SECRET_QUERY_KEYS.contains(&lower.as_str())
+}
+
+fn parse_params_for_secrets_and_sha256(
+    params: &str,
+    sha256_out: &mut Option<String>,
+    kept_params: Option<&mut Vec<String>>,
+) -> Result<()> {
+    let mut kept = kept_params;
+    for pair in params.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, val) = match pair.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (pair, None),
+        };
+        if is_forbidden_secret_key(key) {
+            return Err(Error::Invalid(format!(
+                "source URI must not embed plaintext secrets or credentials (forbidden parameter '{key}')"
+            )));
+        }
+        if key.eq_ignore_ascii_case("sha256") {
+            let pin = normalize_sha256_pin(val.unwrap_or(""))?;
+            if let Some(existing) = sha256_out.as_ref()
+                && existing != &pin
+            {
+                return Err(Error::Invalid(
+                    "source URI specifies conflicting sha256 integrity pins".into(),
+                ));
+            }
+            *sha256_out = Some(pin);
+        } else if let Some(ref mut list) = kept {
+            list.push(pair.to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn reject_userinfo(authority: &str, raw: &str) -> Result<()> {
+    if authority.contains('@') {
+        return Err(Error::Invalid(format!(
+            "source URI '{raw}' must not embed plaintext userinfo/credentials in authority"
+        )));
+    }
+    if authority.is_empty() || authority.chars().any(char::is_whitespace) {
+        return Err(Error::Invalid(format!(
+            "source URI '{raw}' has an empty or whitespace authority"
+        )));
+    }
+    Ok(())
+}
+
+impl SourceUri {
+    /// Parses and validates a model source URI, extracting any optional `sha256`
+    /// integrity pin (`#sha256=<64-hex>` or `?sha256=<64-hex>`) and rejecting
+    /// embedded plaintext secrets or malformed cloud coordinates.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Invalid("source URI must not be empty".into()));
+        }
+
+        let (before_frag, fragment) = match trimmed.split_once('#') {
+            Some((left, frag)) => (left, Some(frag)),
+            None => (trimmed, None),
+        };
+
+        let (base, query) = match before_frag.split_once('?') {
+            Some((left, q)) => (left, Some(q)),
+            None => (before_frag, None),
+        };
+
+        let mut sha256 = None;
+        let mut kept_query = Vec::new();
+        if let Some(q) = query {
+            parse_params_for_secrets_and_sha256(q, &mut sha256, Some(&mut kept_query))?;
+        }
+        if let Some(frag) = fragment {
+            parse_params_for_secrets_and_sha256(frag, &mut sha256, None)?;
+        }
+
+        if let Some(rest) = base
+            .strip_prefix("registry://")
+            .or_else(|| base.strip_prefix("registry:"))
+        {
+            if rest.is_empty() || rest.contains('@') || rest.chars().any(char::is_whitespace) {
+                return Err(Error::Invalid(format!(
+                    "invalid registry source URI '{raw}'"
+                )));
+            }
+            return Ok(Self::Registry {
+                name: rest.to_owned(),
+                sha256,
+            });
+        }
+
+        if let Some(rest) = base.strip_prefix("hf://") {
+            let (org, after_org) = rest.split_once('/').ok_or_else(|| {
+                Error::Invalid(format!("invalid hf:// URI '{raw}': expected hf://<org>/<repo>[/<file>]"))
+            })?;
+            reject_userinfo(org, raw)?;
+            let (repo_name, file) = match after_org.split_once('/') {
+                Some((r, f)) if !f.is_empty() => (r, Some(f.to_owned())),
+                Some((r, _)) => (r, None),
+                None => (after_org, None),
+            };
+            if repo_name.is_empty() || repo_name.chars().any(char::is_whitespace) {
+                return Err(Error::Invalid(format!(
+                    "invalid hf:// URI '{raw}': missing repository name"
+                )));
+            }
+            return Ok(Self::HuggingFace {
+                repo: format!("{org}/{repo_name}"),
+                file,
+                sha256,
+            });
+        }
+
+        if let Some(rest) = base.strip_prefix("hf:") {
+            let (repo_part, file) = match rest.split_once(':') {
+                Some((r, f)) if !f.is_empty() => (r, Some(f.to_owned())),
+                Some((r, _)) => (r, None),
+                None => (rest, None),
+            };
+            let (org, repo_name) = repo_part.split_once('/').ok_or_else(|| {
+                Error::Invalid(format!(
+                    "invalid hf: URI '{raw}': expected hf:<org>/<repo>[:<file>]"
+                ))
+            })?;
+            reject_userinfo(org, raw)?;
+            if repo_name.is_empty() || repo_name.chars().any(char::is_whitespace) {
+                return Err(Error::Invalid(format!(
+                    "invalid hf: URI '{raw}': missing repository name"
+                )));
+            }
+            return Ok(Self::HuggingFace {
+                repo: format!("{org}/{repo_name}"),
+                file,
+                sha256,
+            });
+        }
+
+        if let Some(rest) = base
+            .strip_prefix("gcs://")
+            .or_else(|| base.strip_prefix("gs://"))
+        {
+            let (bucket, object) = rest.split_once('/').ok_or_else(|| {
+                Error::Invalid(format!(
+                    "invalid GCS URI '{raw}': expected gcs://<bucket>/<object>"
+                ))
+            })?;
+            reject_userinfo(bucket, raw)?;
+            if object.is_empty() || object.starts_with('/') {
+                return Err(Error::Invalid(format!(
+                    "invalid GCS URI '{raw}': object path must not be empty"
+                )));
+            }
+            return Ok(Self::Gcs {
+                bucket: bucket.to_owned(),
+                object: object.to_owned(),
+                sha256,
+            });
+        }
+
+        if let Some(rest) = base.strip_prefix("az://") {
+            let (account, after_account) = rest.split_once('/').ok_or_else(|| {
+                Error::Invalid(format!(
+                    "invalid Azure URI '{raw}': expected az://<account>/<container>/<blob>"
+                ))
+            })?;
+            reject_userinfo(account, raw)?;
+            let (container, blob) = after_account.split_once('/').ok_or_else(|| {
+                Error::Invalid(format!(
+                    "invalid Azure URI '{raw}': expected az://<account>/<container>/<blob>"
+                ))
+            })?;
+            if container.is_empty()
+                || container.chars().any(char::is_whitespace)
+                || blob.is_empty()
+                || blob.starts_with('/')
+            {
+                return Err(Error::Invalid(format!(
+                    "invalid Azure URI '{raw}': container and blob path must not be empty"
+                )));
+            }
+            return Ok(Self::Azure {
+                account: account.to_owned(),
+                container: container.to_owned(),
+                blob: blob.to_owned(),
+                sha256,
+            });
+        }
+
+        if let Some(rest) = base
+            .strip_prefix("https://")
+            .or_else(|| base.strip_prefix("http://"))
+        {
+            let authority = rest.split('/').next().unwrap_or("");
+            reject_userinfo(authority, raw)?;
+            let mut url = base.to_owned();
+            if !kept_query.is_empty() {
+                url.push('?');
+                url.push_str(&kept_query.join("&"));
+            }
+            return Ok(Self::Http { url, sha256 });
+        }
+
+        if let Some(rest) = base.strip_prefix("file://") {
+            let path = rest.strip_prefix("localhost").unwrap_or(rest);
+            if path.is_empty() {
+                return Err(Error::Invalid(format!(
+                    "invalid file:// URI '{raw}': path must not be empty"
+                )));
+            }
+            return Ok(Self::File {
+                path: path.to_owned(),
+                sha256,
+            });
+        }
+
+        if let Some((scheme, _)) = base.split_once("://") {
+            return Err(Error::Invalid(format!(
+                "unsupported source URI scheme '{scheme}' in '{raw}'"
+            )));
+        }
+
+        Ok(Self::File {
+            path: base.to_owned(),
+            sha256,
+        })
+    }
+
+    /// Returns the optional lowercase 64-char hex SHA-256 integrity pin.
+    pub fn sha256(&self) -> Option<&str> {
+        match self {
+            Self::Registry { sha256, .. }
+            | Self::HuggingFace { sha256, .. }
+            | Self::File { sha256, .. }
+            | Self::Gcs { sha256, .. }
+            | Self::Azure { sha256, .. }
+            | Self::Http { sha256, .. } => sha256.as_deref(),
+        }
+    }
+
+    /// Returns the ambient authentication mechanism required to fetch this artifact.
+    pub fn auth_mode(&self) -> ArtifactAuthMode {
+        match self {
+            Self::Gcs { .. } => ArtifactAuthMode::GcpAdc,
+            Self::Azure { .. } => ArtifactAuthMode::AzureDefault,
+            Self::Registry { .. }
+            | Self::HuggingFace { .. }
+            | Self::File { .. }
+            | Self::Http { .. } => ArtifactAuthMode::None,
+        }
+    }
+
+    /// Resolves the canonical HTTPS download endpoint for cloud/HTTP URIs.
+    pub fn https_endpoint(&self) -> Option<String> {
+        match self {
+            Self::Gcs { bucket, object, .. } => {
+                Some(format!("https://storage.googleapis.com/{bucket}/{object}"))
+            }
+            Self::Azure {
+                account,
+                container,
+                blob,
+                ..
+            } => Some(format!(
+                "https://{account}.blob.core.windows.net/{container}/{blob}"
+            )),
+            Self::Http { url, .. } => Some(url.clone()),
+            Self::Registry { .. } | Self::HuggingFace { .. } | Self::File { .. } => None,
+        }
+    }
+}
+
+/// Computes the lowercase hex SHA-256 digest of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    #[cfg(any(feature = "hub", feature = "cuda"))]
+    {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    }
+    #[cfg(not(any(feature = "hub", feature = "cuda")))]
+    {
+        sha256_hex_fallback(bytes)
+    }
+}
+
+#[cfg(not(any(feature = "hub", feature = "cuda")))]
+fn sha256_hex_fallback(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, val) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(val);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write;
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
+
+/// Verifies that `bytes` match `expected_sha256_hex` (case-insensitive 64-char hex).
+pub fn verify_sha256_bytes(bytes: &[u8], expected_sha256_hex: &str) -> Result<()> {
+    let expected = normalize_sha256_pin(expected_sha256_hex)?;
+    let actual = sha256_hex(bytes);
+    if actual != expected {
+        return Err(Error::Invalid(format!(
+            "sha256 integrity check failed: expected {expected}, got {actual}"
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies that the file at `path` matches `expected_sha256_hex`.
+pub fn verify_file_sha256(path: &Path, expected_sha256_hex: &str) -> Result<()> {
+    let bytes = std::fs::read(path)?;
+    verify_sha256_bytes(&bytes, expected_sha256_hex)
+}
+
 /// Model declaration under `[models.<id>]`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelSpec {
@@ -255,6 +744,11 @@ pub struct ModelSpec {
 }
 
 impl ModelSpec {
+    /// Parses and validates `self.source` into a typed [`SourceUri`].
+    pub fn source_uri(&self) -> Result<SourceUri> {
+        SourceUri::parse(&self.source)
+    }
+
     /// Returns the effective capabilities of this model, applying any explicit
     /// `capabilities` override or `vision.enabled` flag on top of `kind`.
     pub fn effective_capabilities(&self) -> ModelCapabilities {
@@ -602,6 +1096,9 @@ impl Manifest {
                     "model '{id}' has an empty source"
                 )));
             }
+            SourceUri::parse(&spec.source).map_err(|err| {
+                Error::Invalid(format!("model '{id}' has invalid source '{}': {err}", spec.source))
+            })?;
             validate_model_consistency(id, spec, &self.runtime, None)?;
         }
 
@@ -818,7 +1315,14 @@ pub struct DefaultMetadataResolver;
 
 impl MetadataResolver for DefaultMetadataResolver {
     fn estimate_model(&self, _id: &ModelId, spec: &ModelSpec) -> Result<ModelMemoryEstimate> {
-        let local_path = Path::new(&spec.source);
+        let local_path_owned = match SourceUri::parse(&spec.source) {
+            Ok(SourceUri::File { path, .. }) => Some(path),
+            _ => None,
+        };
+        let local_path = local_path_owned
+            .as_deref()
+            .map(Path::new)
+            .unwrap_or_else(|| Path::new(&spec.source));
         let weights_mb = if local_path.is_file() {
             let len = std::fs::metadata(local_path)?.len();
             len.div_ceil(1024 * 1024)

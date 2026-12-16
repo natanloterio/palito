@@ -524,3 +524,210 @@ fn test_cancel_all_and_drop_do_not_deadlock_on_full_stream_buffer() {
         "expected Cancelled after draining undrained buffer, got {res:?}"
     );
 }
+
+fn dual_model_manifest() -> ResolvedManifest {
+    let mut models = BTreeMap::new();
+    models.insert(
+        ModelId::from("planner_14b"),
+        ModelSpec {
+            kind: ModelKind::Llm,
+            source: "registry:qwen3-14b".into(),
+            format: None,
+            residency: ResidencyPolicy::CpuOnly,
+            backend: Some("cpu".into()),
+            cpu_fallback: true,
+            kv: None,
+            vision: None,
+            audio: None,
+            capabilities: None,
+        },
+    );
+    models.insert(
+        ModelId::from("grounder_4b"),
+        ModelSpec {
+            kind: ModelKind::Vlm,
+            source: "gcs://my-bucket/grounders/qwen-4b.plt1".into(),
+            format: Some("plt1".into()),
+            residency: ResidencyPolicy::CpuOnly,
+            backend: Some("cpu".into()),
+            cpu_fallback: true,
+            kv: None,
+            vision: None,
+            audio: None,
+            capabilities: None,
+        },
+    );
+    models.insert(
+        ModelId::from("stt_small"),
+        ModelSpec {
+            kind: ModelKind::Stt,
+            source: "registry:whisper-small".into(),
+            format: None,
+            residency: ResidencyPolicy::CpuOnly,
+            backend: Some("cpu".into()),
+            cpu_fallback: true,
+            kv: None,
+            vision: None,
+            audio: None,
+            capabilities: None,
+        },
+    );
+
+    let mut roles = BTreeMap::new();
+    roles.insert(RoleId::from("planner"), ModelId::from("planner_14b"));
+    roles.insert(RoleId::from("grounder"), ModelId::from("grounder_4b"));
+    roles.insert(RoleId::from("stt"), ModelId::from("stt_small"));
+
+    ResolvedManifest {
+        manifest_version: 1,
+        profile: Some("dual_24gb".into()),
+        runtime: RuntimeConfig {
+            backend: Some("cpu".into()),
+            ..RuntimeConfig::default()
+        },
+        roles,
+        models,
+    }
+}
+
+#[test]
+fn test_reload_roles_single_to_dual_model_atomic_swap() {
+    let manifest = single_model_manifest();
+    let loads = Arc::new(AtomicUsize::new(0));
+    let loads_clone = Arc::clone(&loads);
+    let factory: EngineFactory = Arc::new(move |id, spec| {
+        loads_clone.fetch_add(1, Ordering::SeqCst);
+        Ok(Arc::new(MockLlmEngine::new(
+            id.clone(),
+            spec.kind,
+            spec.effective_capabilities(),
+        )))
+    });
+
+    let arbiter = Arc::new(VramArbiter::new(8 * 1024 * 1024 * 1024, 768 * 1024 * 1024));
+    let manager = ModelManager::from_manifest_with_factory(manifest, arbiter, factory).unwrap();
+
+    // Initially Single-Model: planner & grounder both resolve to vlm_4b.
+    let p_before = manager.llm(Target::Role("planner".into())).unwrap();
+    let g_before = manager.llm(Target::Role("grounder".into())).unwrap();
+    assert_eq!(p_before.model_id(), &ModelId::from("vlm_4b"));
+    assert_eq!(g_before.model_id(), &ModelId::from("vlm_4b"));
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+
+    // Invalid reload (role referencing unknown model) must fail without mutating state.
+    let mut bad_manifest = dual_model_manifest();
+    bad_manifest
+        .roles
+        .insert(RoleId::from("broken"), ModelId::from("nonexistent"));
+    let err = manager
+        .reload_roles(bad_manifest)
+        .expect_err("reload with unknown model must fail");
+    assert!(matches!(err, ManagerError::UnknownModel(_)));
+    assert_eq!(
+        manager.manifest().profile.as_deref(),
+        Some("compact_8gb"),
+        "failed reload must leave existing manifest intact"
+    );
+
+    // Warm-reload from Single-Model (compact_8gb) -> Dual-Model (dual_24gb).
+    let report = manager
+        .reload_roles(dual_model_manifest())
+        .expect("warm reload to dual-model should succeed");
+
+    assert_eq!(report.previous_profile.as_deref(), Some("compact_8gb"));
+    assert_eq!(report.new_profile.as_deref(), Some("dual_24gb"));
+    assert!(report.updated_roles.contains(&(
+        RoleId::from("planner"),
+        ModelId::from("vlm_4b"),
+        ModelId::from("planner_14b"),
+    )));
+    assert!(report.updated_roles.contains(&(
+        RoleId::from("grounder"),
+        ModelId::from("vlm_4b"),
+        ModelId::from("grounder_4b"),
+    )));
+    assert!(report.removed_roles.contains(&RoleId::from("chat")));
+    assert!(report.added_models.contains(&ModelId::from("planner_14b")));
+    assert!(report.added_models.contains(&ModelId::from("grounder_4b")));
+    assert!(report.kept_models.contains(&ModelId::from("stt_small")));
+    assert!(report.removed_models.contains(&ModelId::from("vlm_4b")));
+
+    assert_eq!(manager.manifest().profile.as_deref(), Some("dual_24gb"));
+
+    // Subsequent role lookups route to the new physical models.
+    let p_after = manager.llm(Target::Role("planner".into())).unwrap();
+    let g_after = manager.llm(Target::Role("grounder".into())).unwrap();
+    assert_eq!(p_after.model_id(), &ModelId::from("planner_14b"));
+    assert_eq!(g_after.model_id(), &ModelId::from("grounder_4b"));
+
+    let (p_text, _) = p_after
+        .generate_stream(LlmRequest::from_prompt("plan_v2"), CancelFlag::new())
+        .unwrap()
+        .collect_text()
+        .unwrap();
+    let (g_text, _) = g_after
+        .generate_stream(LlmRequest::from_prompt("ground_v2"), CancelFlag::new())
+        .unwrap()
+        .collect_text()
+        .unwrap();
+    assert_eq!(p_text, "reply:plan_v2");
+    assert_eq!(g_text, "reply:ground_v2");
+    assert!(matches!(
+        manager.llm(Target::Role("chat".into())),
+        Err(ManagerError::UnknownRole(_))
+    ));
+}
+
+#[test]
+fn test_reload_roles_drains_inflight_request_without_dropping() {
+    let manifest = single_model_manifest();
+    let gate = Arc::new((Barrier::new(2), Barrier::new(2)));
+    let gate_clone = Arc::clone(&gate);
+
+    let factory: EngineFactory = Arc::new(move |id, spec| {
+        let mut engine = MockLlmEngine::new(id.clone(), spec.kind, spec.effective_capabilities());
+        engine.gate = Some(Arc::clone(&gate_clone));
+        Ok(Arc::new(engine))
+    });
+
+    let arbiter = Arc::new(VramArbiter::new(8 * 1024 * 1024 * 1024, 768 * 1024 * 1024));
+    let manager = ModelManager::from_manifest_with_factory(manifest, arbiter, factory).unwrap();
+    let client = manager.llm(Target::Role("planner".into())).unwrap();
+
+    // Start an in-flight request and hold it inside the engine via the gate.
+    let inflight = client
+        .generate_stream(LlmRequest::from_prompt("__GATE__"), CancelFlag::new())
+        .unwrap();
+    gate.0.wait();
+
+    // Kick off reload_roles on another thread while the request is in flight.
+    let manager_for_reload = Arc::clone(&manager);
+    let (reload_tx, reload_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = manager_for_reload.reload_roles(dual_model_manifest());
+        let _ = reload_tx.send(res);
+    });
+
+    // Reload must wait for the in-flight request to drain before swapping.
+    assert!(
+        reload_rx.recv_timeout(Duration::from_millis(30)).is_err(),
+        "reload_roles must drain in-flight requests before completing swap"
+    );
+
+    // Release the in-flight request so it completes cleanly.
+    gate.1.wait();
+
+    let (text, _) = inflight
+        .collect_text()
+        .expect("in-flight request must finish cleanly without being dropped");
+    assert_eq!(text, "reply:__GATE__");
+
+    let report = reload_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("reload_roles should complete once in-flight work drains")
+        .expect("reload_roles should succeed");
+    assert!(report.drained_jobs >= 1);
+
+    let planner_after = manager.llm(Target::Role("planner".into())).unwrap();
+    assert_eq!(planner_after.model_id(), &ModelId::from("planner_14b"));
+}

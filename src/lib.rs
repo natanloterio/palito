@@ -1,3 +1,4 @@
+pub mod autotune;
 pub mod backend;
 pub mod chat;
 pub mod engine;
@@ -207,6 +208,10 @@ impl<B: Backend> Executor<B> {
         self.backend.is_eog(token)
     }
 
+    pub fn on_request_complete(&mut self) -> Result<()> {
+        self.backend.on_request_complete()
+    }
+
     pub fn generate(
         &mut self,
         prompt: &[i32],
@@ -256,20 +261,23 @@ impl<B: Backend> Executor<B> {
             generated_tokens.extend(sampled);
         }
         let decode_steps = generated_tokens.len() - 1;
+        let decode_ns = if decode_steps == 0 {
+            0
+        } else {
+            nanos(decode_start)
+        };
+        let speculation = self.backend.speculation_stats();
+        self.backend.on_request_complete()?;
         Ok(Sample {
             prefill_ns,
             ttft_ns,
-            decode_ns: if decode_steps == 0 {
-                0
-            } else {
-                nanos(decode_start)
-            },
+            decode_ns,
             decode_steps,
             decode_passes: None,
             forced_tokens: 0,
             generated_tokens,
             cached_prompt_tokens,
-            speculation: self.backend.speculation_stats(),
+            speculation,
         })
     }
 
@@ -369,16 +377,19 @@ impl<B: Backend> Executor<B> {
             generated_tokens.push(token);
         }
         let decode_steps = generated_tokens.len() - 1;
+        let decode_ns = if decode_steps == 0 { 0 } else { nanos(decode_start) };
+        let speculation = self.backend.speculation_stats();
+        self.backend.on_request_complete()?;
         Ok(Sample {
             prefill_ns,
             ttft_ns,
-            decode_ns: if decode_steps == 0 { 0 } else { nanos(decode_start) },
+            decode_ns,
             decode_steps,
             decode_passes: (forced_tokens > 0).then_some(decode_passes),
             forced_tokens,
             generated_tokens,
             cached_prompt_tokens,
-            speculation: self.backend.speculation_stats(),
+            speculation,
         })
     }
 
@@ -421,20 +432,23 @@ impl<B: Backend> Executor<B> {
             generated_tokens.extend(sampled);
         }
         let decode_steps = generated_tokens.len() - 1;
+        let decode_ns = if decode_steps == 0 {
+            0
+        } else {
+            nanos(decode_start)
+        };
+        let speculation = self.backend.speculation_stats();
+        self.backend.on_request_complete()?;
         Ok(Sample {
             prefill_ns,
             ttft_ns,
-            decode_ns: if decode_steps == 0 {
-                0
-            } else {
-                nanos(decode_start)
-            },
+            decode_ns,
             decode_steps,
             decode_passes: None,
             forced_tokens: 0,
             generated_tokens,
             cached_prompt_tokens: 0,
-            speculation: self.backend.speculation_stats(),
+            speculation,
         })
     }
 
@@ -528,20 +542,23 @@ impl<B: Backend> Executor<B> {
             generated_tokens.push(token);
         }
         let decode_steps = generated_tokens.len() - 1;
+        let decode_ns = if decode_steps == 0 {
+            0
+        } else {
+            nanos(decode_start)
+        };
+        let speculation = self.backend.speculation_stats();
+        self.backend.on_request_complete()?;
         Ok(Sample {
             prefill_ns,
             ttft_ns,
-            decode_ns: if decode_steps == 0 {
-                0
-            } else {
-                nanos(decode_start)
-            },
+            decode_ns,
             decode_steps,
             decode_passes: (forced_tokens > 0).then_some(decode_passes),
             forced_tokens,
             generated_tokens,
             cached_prompt_tokens: 0,
-            speculation: self.backend.speculation_stats(),
+            speculation,
         })
     }
 

@@ -75,6 +75,9 @@ pub(crate) struct RunArgs {
     /// CPU threads for host-side work.
     #[arg(long, default_value_t = 4, value_name = "N", help_heading = "Backend")]
     threads: u32,
+    /// Usage-driven 1-bit auto-tuning, telemetry, and auto-healing (CPU GGUF).
+    #[arg(long, help_heading = "Backend")]
+    auto_tune: bool,
     /// GPU index to run on.
     #[cfg(feature = "cuda")]
     #[arg(
@@ -428,6 +431,12 @@ fn open_run_engine(args: &RunArgs, template: Option<String>) -> Result<Engine> {
     #[cfg(not(feature = "cuda"))]
     let (gpu_device, gpu_memory_limit_bytes) = (0usize, None);
 
+    if args.auto_tune && palito::plt1::is_plt1_file(&args.model) {
+        return Err(palito::Error::Invalid(
+            "--auto-tune currently supports GGUF models on --backend cpu".into(),
+        ));
+    }
+
     let make_opts = |device: Device| EngineOptions {
         device,
         context_tokens: args.context,
@@ -438,6 +447,7 @@ fn open_run_engine(args: &RunArgs, template: Option<String>) -> Result<Engine> {
         kv_cache: args.kv_cache.unwrap_or_default(),
         chat_template: template.clone(),
         mmproj: args.mmproj.clone(),
+        auto_tune: args.auto_tune.then(palito::autotune::AutoTuneConfig::default),
         ..EngineOptions::default()
     };
 
@@ -452,6 +462,11 @@ fn open_run_engine(args: &RunArgs, template: Option<String>) -> Result<Engine> {
             LocalBackend::Metal => Engine::open(&args.model, &make_opts(Device::Metal)),
             #[cfg(feature = "cuda")]
             LocalBackend::Reference => {
+                if args.auto_tune {
+                    return Err(palito::Error::Invalid(
+                        "--auto-tune currently supports GGUF models on --backend cpu".into(),
+                    ));
+                }
                 let trained = palito::model_context_tokens(&args.model)?;
                 let context = args.context.unwrap_or(trained);
                 let config = palito::Config {
@@ -477,6 +492,10 @@ fn open_run_engine(args: &RunArgs, template: Option<String>) -> Result<Engine> {
                 Ok(engine)
             }
         };
+    }
+
+    if args.auto_tune {
+        return Engine::open(&args.model, &make_opts(Device::Cpu));
     }
 
     #[cfg(feature = "cuda")]

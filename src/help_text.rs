@@ -81,3 +81,13 @@ pub(crate) const RM_EXAMPLES: &str = "\
 Examples:
   palito rm qwen3-8b
   palito rm llama-3.1-8b qwen3-8b --yes";
+
+pub(crate) const TUNE_EXAMPLES: &str = "\
+Examples:
+  palito tune model.gguf
+  palito tune model.gguf --percentile 35 --min-tokens 2048 --json";
+
+pub(crate) const RESET_EXAMPLES: &str = "\
+Examples:
+  palito reset model.gguf
+  palito reset model.gguf --keep-stats --json";

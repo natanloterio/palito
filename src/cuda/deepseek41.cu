@@ -572,3 +572,42 @@ ds41_csa2_mla_attend_f32(
         }
     }
 }
+
+// ============================================================================
+// 12. Clamped SwiGLU Activation (pure f32): gate[i] = silu(clamp(gate[i])) * clamp(up[i])
+// Grid: (ceil(count / 256), 1, 1), Block: (256, 1, 1)
+// ============================================================================
+extern "C" __global__ void __launch_bounds__(256)
+ds41_clamped_swiglu_f32(
+    float *__restrict__ gate,
+    const float *__restrict__ up,
+    int count,
+    float clamp_val
+) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= count) return;
+    float g = gate[i];
+    float u = up[i];
+    if (clamp_val > 0.0f) {
+        g = fminf(fmaxf(g, -clamp_val), clamp_val);
+        u = fminf(fmaxf(u, -clamp_val), clamp_val);
+    }
+    float silu = g / (1.0f + expf(-g));
+    gate[i] = silu * u;
+}
+
+// ============================================================================
+// 13. Weighted Accumulate (AXPY): dst[i] += scale * src[i]
+// Grid: (ceil(count / 256), 1, 1), Block: (256, 1, 1)
+// ============================================================================
+extern "C" __global__ void __launch_bounds__(256)
+ds41_axpy_f32(
+    float *__restrict__ dst,
+    const float *__restrict__ src,
+    float scale,
+    int count
+) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= count) return;
+    dst[i] += scale * src[i];
+}

@@ -2816,6 +2816,9 @@ pub fn open_backend(
         Some(crate::gguf::Value::Text(arch)) if arch == "hypersphere_resolvent" => {
             return hypersphere_resolvent_device::open(path, config, options);
         }
+        Some(crate::gguf::Value::Text(arch)) if arch == "deepseek41" => {
+            return deepseek41_device::open(path, config, options);
+        }
         _ => {}
     }
     Ok(Box::new(CudaBackend::open(path, config, options)?))
@@ -2868,6 +2871,11 @@ pub fn open_slot_backend(
         }
         Some(crate::gguf::Value::Text(arch)) if arch == "hypersphere_resolvent" => {
             return hypersphere_resolvent_device::open_slots(path, config, options);
+        }
+        Some(crate::gguf::Value::Text(arch)) if arch == "deepseek41" => {
+            return Err(invalid(
+                "--parallel above 1 is not supported for deepseek41 yet",
+            ));
         }
         _ => {}
     }

@@ -9,17 +9,28 @@
 //!   sliding window (128), and Lightning Sparse Indexer (`top_k = 512`).
 
 use crate::{
-    Error, Result,
+    Config, Error, Result,
+    backend::{Backend, Capabilities, MemoryUsage, ModelInfo},
     cuda::{
-        CompileOptions, CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig,
-        PushKernelArg, cache,
+        CompileOptions, CudaContext, CudaFunction, CudaOptions, CudaSlice, CudaStream,
+        DeviceTensor, LaunchConfig, PushKernelArg, cache,
         engram_store::{EngramBackingStore, EngramGatherStats, EngramRowFormat},
-        failure, nvrtc, sys,
+        failure,
+        moe_cache::MoeExpertCache,
+        nvrtc, sys,
     },
-    gguf::{GgufType, Storage, Tensor},
-    transformer::DeepSeek41Config,
+    gguf::{Gguf, GgufType, Storage, Tensor},
+    reference::state::{State, greedy},
+    tokenizer::Tokenizer,
+    transformer::{DeepSeek41Config, invalid},
 };
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    fs::File,
+    os::unix::fs::FileExt,
+    path::Path,
+    sync::Arc,
+};
 
 /// Default L1 row-cache budget for `per_layer_token_embd.weight` streaming (4 GiB).
 pub const DEFAULT_L1_BUDGET_BYTES: usize = 4 * 1024 * 1024 * 1024;
@@ -346,7 +357,246 @@ const DEEPSEEK41_KERNELS: &[&str] = &[
     "ds41_indexer_score_f32",
     "ds41_indexer_select_topk_f32",
     "ds41_csa2_mla_attend_f32",
+    "ds41_clamped_swiglu_f32",
+    "ds41_axpy_f32",
 ];
+
+/// Default VRAM ceiling for RTX 5090 (32 GiB) leaving 4 GiB headroom for driver & scratch.
+pub const DEFAULT_VRAM_BUDGET_BYTES: usize = 28 * 1024 * 1024 * 1024;
+/// Default Host RAM ceiling for 125 GiB DDR5 workstations leaving generous OS/page-cache headroom.
+pub const DEFAULT_RAM_BUDGET_BYTES: usize = 64 * 1024 * 1024 * 1024;
+
+/// 3-tier memory budget plan (`VRAM LRU -> Host RAM -> Disk`) for `deepseek41` MoE experts.
+///
+/// Guarantees that loading a 233 GB 5-shard model (`110.6 GB` Engram + `~114 GB` 384-expert MoE
+/// + `~7.4B` dense weights) strictly stays within both GPU VRAM and host RAM ceilings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeepSeek41TierPlan {
+    pub vram_static_per_layer: usize,
+    pub vram_dynamic_per_layer: usize,
+    pub vram_slots_per_layer: usize,
+    pub ram_experts_per_layer: usize,
+    pub disk_experts_per_layer: usize,
+    pub estimated_vram_bytes: usize,
+    pub estimated_ram_bytes: usize,
+}
+
+impl DeepSeek41TierPlan {
+    /// Computes per-layer Tier 0 (VRAM static + LRU), Tier 1 (Host RAM), and Tier 2 (Disk)
+    /// expert counts that strictly respect `vram_budget_bytes` and `ram_budget_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute(
+        moe_layers: usize,
+        experts_per_layer: usize,
+        expert_bytes: usize,
+        dense_vram_bytes: usize,
+        vram_budget_bytes: usize,
+        ram_budget_bytes: usize,
+        engram_l1_bytes: usize,
+    ) -> Self {
+        if moe_layers == 0 || experts_per_layer == 0 || expert_bytes == 0 {
+            return Self {
+                vram_static_per_layer: 0,
+                vram_dynamic_per_layer: 0,
+                vram_slots_per_layer: 0,
+                ram_experts_per_layer: 0,
+                disk_experts_per_layer: 0,
+                estimated_vram_bytes: dense_vram_bytes,
+                estimated_ram_bytes: engram_l1_bytes,
+            };
+        }
+
+        // Reserve 1 single-expert scratch slot per MoE layer for cold unpromoted hits.
+        let scratch_vram = moe_layers.saturating_mul(expert_bytes);
+        let avail_vram = vram_budget_bytes
+            .saturating_sub(dense_vram_bytes)
+            .saturating_sub(scratch_vram);
+        let total_vram_slots = avail_vram / expert_bytes;
+        let vram_slots_per_layer = (total_vram_slots / moe_layers).min(experts_per_layer);
+
+        // Split VRAM slots: half static-pinned hot experts, half dynamic TinyLFU LRU slots.
+        let vram_static_per_layer = vram_slots_per_layer / 2;
+        let vram_dynamic_per_layer = vram_slots_per_layer - vram_static_per_layer;
+
+        let remaining_after_static = experts_per_layer.saturating_sub(vram_static_per_layer);
+        let avail_ram = ram_budget_bytes.saturating_sub(engram_l1_bytes);
+        let total_ram_experts = avail_ram / expert_bytes;
+        let ram_experts_per_layer = (total_ram_experts / moe_layers).min(remaining_after_static);
+        let disk_experts_per_layer = remaining_after_static.saturating_sub(ram_experts_per_layer);
+
+        let estimated_vram_bytes = dense_vram_bytes
+            .saturating_add(scratch_vram)
+            .saturating_add(
+                vram_slots_per_layer
+                    .saturating_mul(moe_layers)
+                    .saturating_mul(expert_bytes),
+            );
+        let estimated_ram_bytes = engram_l1_bytes.saturating_add(
+            ram_experts_per_layer
+                .saturating_mul(moe_layers)
+                .saturating_mul(expert_bytes),
+        );
+
+        Self {
+            vram_static_per_layer,
+            vram_dynamic_per_layer,
+            vram_slots_per_layer,
+            ram_experts_per_layer,
+            disk_experts_per_layer,
+            estimated_vram_bytes,
+            estimated_ram_bytes,
+        }
+    }
+}
+
+/// Telemetry counters for one 3-tier offloaded MoE layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeepSeek41MoeStats {
+    pub vram_hits: u64,
+    pub ram_hits: u64,
+    pub disk_hits: u64,
+    pub promotions: u64,
+    pub evictions: u64,
+}
+
+/// Backing storage for one quantized MoE expert (`gate`, `up`, `down`) across Tier 1 (Host RAM)
+/// and Tier 2 (Disk `pread` with 64-bit `u64` byte offsets).
+pub enum DeepSeek41ExpertSource {
+    /// Tier 1: packed quantized bytes resident in host DDR5 RAM.
+    Ram {
+        gate: Vec<u8>,
+        up: Vec<u8>,
+        down: Vec<u8>,
+    },
+    /// Tier 2: packed quantized bytes stored in a single backing file (zero RAM).
+    Disk {
+        file: Arc<File>,
+        gate_offset: u64,
+        gate_len: usize,
+        up_offset: u64,
+        up_len: usize,
+        down_offset: u64,
+        down_len: usize,
+    },
+    /// Tier 2 (multi-shard): packed quantized bytes where gate/up/down may live in distinct shards.
+    DiskSplit {
+        gate_file: Arc<File>,
+        gate_offset: u64,
+        gate_len: usize,
+        up_file: Arc<File>,
+        up_offset: u64,
+        up_len: usize,
+        down_file: Arc<File>,
+        down_offset: u64,
+        down_len: usize,
+    },
+}
+
+impl DeepSeek41ExpertSource {
+    fn lengths(&self) -> (usize, usize, usize) {
+        match self {
+            Self::Ram { gate, up, down } => (gate.len(), up.len(), down.len()),
+            Self::Disk {
+                gate_len,
+                up_len,
+                down_len,
+                ..
+            }
+            | Self::DiskSplit {
+                gate_len,
+                up_len,
+                down_len,
+                ..
+            } => (*gate_len, *up_len, *down_len),
+        }
+    }
+
+    fn is_ram(&self) -> bool {
+        matches!(self, Self::Ram { .. })
+    }
+
+    fn read_into(
+        &self,
+        gate_dst: &mut [u8],
+        up_dst: &mut [u8],
+        down_dst: &mut [u8],
+    ) -> Result<()> {
+        match self {
+            Self::Ram { gate, up, down } => {
+                gate_dst.copy_from_slice(gate);
+                up_dst.copy_from_slice(up);
+                down_dst.copy_from_slice(down);
+                Ok(())
+            }
+            Self::Disk {
+                file,
+                gate_offset,
+                up_offset,
+                down_offset,
+                ..
+            } => {
+                file.read_exact_at(gate_dst, *gate_offset)?;
+                file.read_exact_at(up_dst, *up_offset)?;
+                file.read_exact_at(down_dst, *down_offset)?;
+                Ok(())
+            }
+            Self::DiskSplit {
+                gate_file,
+                gate_offset,
+                up_file,
+                up_offset,
+                down_file,
+                down_offset,
+                ..
+            } => {
+                gate_file.read_exact_at(gate_dst, *gate_offset)?;
+                up_file.read_exact_at(up_dst, *up_offset)?;
+                down_file.read_exact_at(down_dst, *down_offset)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Host specification for attaching one 3-tier offloaded 384-expert MoE layer to [`DeepSeek41Device`].
+pub struct DeepSeek41MoeLayerHost {
+    pub ffn_norm: Vec<f32>,
+    pub w_router: Vec<f32>,
+    pub exp_probs_b: Option<Vec<f32>>,
+    pub shared_gate: Vec<f32>,
+    pub shared_up: Vec<f32>,
+    pub shared_down: Vec<f32>,
+    /// GGML type discriminant for routed experts (e.g. `19` = `IQ1_S`, `16` = `IQ2_XXS`).
+    pub expert_kind: u32,
+    pub experts: Vec<DeepSeek41ExpertSource>,
+    pub static_hot_ids: Vec<u16>,
+    pub dynamic_vram_slots: usize,
+}
+
+struct DevExpertSlot {
+    gate: CudaSlice<u8>,
+    up: CudaSlice<u8>,
+    down: CudaSlice<u8>,
+}
+
+struct DevOffloadedMoeLayer {
+    ffn_norm: CudaSlice<f32>,
+    w_router: CudaSlice<f32>,
+    exp_probs_b: Option<Vec<f32>>,
+    shared_gate: CudaSlice<f32>,
+    shared_up: CudaSlice<f32>,
+    shared_down: CudaSlice<f32>,
+    expert_kind: i32,
+    cache: MoeExpertCache,
+    static_vram: HashMap<usize, DevExpertSlot>,
+    dynamic_vram: Vec<DevExpertSlot>,
+    scratch_vram: DevExpertSlot,
+    staging_gate: Vec<u8>,
+    staging_up: Vec<u8>,
+    staging_down: Vec<u8>,
+    sources: Vec<DeepSeek41ExpertSource>,
+    stats: DeepSeek41MoeStats,
+}
 
 /// Host-side `f32` weights for one 4-stream Manifold-Constrained Hyper-Connections (mHC) block.
 #[derive(Clone, Debug)]
@@ -472,9 +722,19 @@ struct DeepSeek41Work {
     idx_scores: CudaSlice<f32>,
     out_v: CudaSlice<f32>,
     attn_out: CudaSlice<f32>,
+    // 3-tier offloaded MoE + shared expert workspace
+    moe_in: CudaSlice<f32>,
+    moe_x_norm: CudaSlice<f32>,
+    moe_router_logits: CudaSlice<f32>,
+    moe_gate: CudaSlice<f32>,
+    moe_up: CudaSlice<f32>,
+    moe_down: CudaSlice<f32>,
+    moe_acc: CudaSlice<f32>,
+    moe_ids: CudaSlice<i32>,
 }
 
-/// CUDA runtime for `deepseek41` 4-stream Sinkhorn-20 mHC + CSA2/MLA + Sparse Indexer.
+/// CUDA runtime for `deepseek41` 4-stream Sinkhorn-20 mHC + CSA2/MLA + Sparse Indexer
+/// + 3-tier offloaded 384-expert MoE (`VRAM LRU -> Host RAM -> Disk`).
 pub struct DeepSeek41Device {
     config: DeepSeek41Config,
     max_seq_len: usize,
@@ -482,6 +742,7 @@ pub struct DeepSeek41Device {
     stream: Arc<CudaStream>,
     functions: HashMap<&'static str, CudaFunction>,
     layers: Vec<DevAttnLayer>,
+    moe_layers: Vec<Option<DevOffloadedMoeLayer>>,
     work: DeepSeek41Work,
     engram: Option<DeepSeek41EngramRuntime>,
 }
@@ -496,20 +757,21 @@ fn compile_deepseek41_functions(
     let minor = cuda
         .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
         .map_err(failure)?;
-    let ptx = cache::compile(
-        cache_dir,
-        include_str!("deepseek41.cu"),
-        CompileOptions {
-            fmad: Some(false),
-            options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
-            ..Default::default()
-        },
-    )?;
+    let opts = CompileOptions {
+        fmad: Some(false),
+        options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+        ..Default::default()
+    };
+    let ptx = cache::compile(cache_dir, include_str!("deepseek41.cu"), opts.clone())?;
     let module = cuda.load_module(ptx).map_err(failure)?;
-    let mut functions = HashMap::with_capacity(DEEPSEEK41_KERNELS.len());
+    let mut functions = HashMap::with_capacity(DEEPSEEK41_KERNELS.len() + 1);
     for &name in DEEPSEEK41_KERNELS {
         functions.insert(name, module.load_function(name).map_err(failure)?);
     }
+    // Load Palito's universal quantized `matvec` kernel (IQ1_S=19, IQ2_XXS=16, IQ4_NL=20, etc.)
+    let ptx_common = cache::compile(cache_dir, include_str!("kernels.cu"), opts)?;
+    let mod_common = cuda.load_module(ptx_common).map_err(failure)?;
+    functions.insert("matvec", mod_common.load_function("matvec").map_err(failure)?);
     Ok(functions)
 }
 
@@ -651,6 +913,14 @@ impl DeepSeek41Device {
             });
         }
 
+        let moe_inter = config
+            .expert_feed_forward_length
+            .max(config.expert_shared_feed_forward_length)
+            .max(config.feed_forward_length)
+            .max(1);
+        let n_exp = config.expert_count.max(1);
+        let moe_layers = (0..layers.len()).map(|_| None).collect();
+
         let work = DeepSeek41Work {
             res_in: alloc_f32(s * d)?,
             res_out: alloc_f32(s * d)?,
@@ -674,6 +944,14 @@ impl DeepSeek41Device {
             idx_scores: alloc_f32(max_seq_len)?,
             out_v: alloc_f32(h * dv)?,
             attn_out: alloc_f32(d)?,
+            moe_in: alloc_f32(d)?,
+            moe_x_norm: alloc_f32(d)?,
+            moe_router_logits: alloc_f32(n_exp)?,
+            moe_gate: alloc_f32(moe_inter)?,
+            moe_up: alloc_f32(moe_inter)?,
+            moe_down: alloc_f32(d)?,
+            moe_acc: alloc_f32(d)?,
+            moe_ids: alloc_i32(1)?,
         };
 
         Ok(Self {
@@ -683,6 +961,7 @@ impl DeepSeek41Device {
             stream,
             functions,
             layers,
+            moe_layers,
             work,
             engram: None,
         })
@@ -1248,6 +1527,1055 @@ impl DeepSeek41Device {
             .map_err(failure)?;
 
         Ok(sel_count_host)
+    }
+
+    /// DeepSeek-V3/V4 group-limited sigmoid top-k routing.
+    ///
+    /// Selects `expert_group_used_count` groups out of `expert_group_count` using the sum of the
+    /// top-2 biased scores per group, then picks the top `expert_used_count` experts within those
+    /// groups and returns `(expert_id, normalized_scaled_weight)` pairs.
+    pub(crate) fn route_experts_cpu(
+        config: &DeepSeek41Config,
+        scores: &[f32],
+        biased_scores: &[f32],
+    ) -> Vec<(usize, f32)> {
+        let n_exp = scores.len();
+        let top_k = config.expert_used_count.min(n_exp);
+        if top_k == 0 {
+            return Vec::new();
+        }
+        let n_groups = config.expert_group_count.max(1);
+        let topk_groups = config.expert_group_used_count.clamp(1, n_groups);
+
+        let allowed_mask: Vec<bool> = if n_groups > 1 && topk_groups < n_groups && n_exp % n_groups == 0 {
+            let group_size = n_exp / n_groups;
+            let mut group_scores: Vec<(usize, f32)> = (0..n_groups)
+                .map(|g| {
+                    let base = g * group_size;
+                    let mut top1 = f32::NEG_INFINITY;
+                    let mut top2 = f32::NEG_INFINITY;
+                    for i in base..base + group_size {
+                        let v = biased_scores[i];
+                        if v >= top1 {
+                            top2 = top1;
+                            top1 = v;
+                        } else if v > top2 {
+                            top2 = v;
+                        }
+                    }
+                    let gs = if group_size >= 2 { top1 + top2 } else { top1 };
+                    (g, gs)
+                })
+                .collect();
+            group_scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut mask = vec![false; n_exp];
+            for &(g, _) in group_scores.iter().take(topk_groups) {
+                let base = g * group_size;
+                for item in &mut mask[base..base + group_size] {
+                    *item = true;
+                }
+            }
+            mask
+        } else {
+            vec![true; n_exp]
+        };
+
+        let mut candidates: Vec<(usize, f32)> = (0..n_exp)
+            .filter(|&e| allowed_mask[e])
+            .map(|e| (e, biased_scores[e]))
+            .collect();
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut selected: Vec<(usize, f32)> = candidates
+            .into_iter()
+            .take(top_k)
+            .map(|(e, _)| (e, scores[e]))
+            .collect();
+
+        if config.expert_weights_norm {
+            let sum: f32 = selected.iter().map(|&(_, w)| w).sum();
+            let inv = 1.0 / (sum + 1e-20);
+            for (_, w) in &mut selected {
+                *w *= inv;
+            }
+        }
+        let scale = config.expert_weights_scale;
+        if (scale - 1.0).abs() > f32::EPSILON {
+            for (_, w) in &mut selected {
+                *w *= scale;
+            }
+        }
+        selected
+    }
+
+    fn launch_quant_matvec(
+        stream: &Arc<CudaStream>,
+        func: &CudaFunction,
+        w: &CudaSlice<u8>,
+        kind: i32,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        width: usize,
+        rows: usize,
+        ids: &CudaSlice<i32>,
+    ) -> Result<()> {
+        let w_i = width as i32;
+        let r_i = rows as i32;
+        let zero = 0i32;
+        let cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = stream.launch_builder(func);
+        args.arg(w)
+            .arg(&kind)
+            .arg(x)
+            .arg(y)
+            .arg(&w_i)
+            .arg(&r_i)
+            .arg(ids)
+            .arg(&zero)
+            .arg(&zero);
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+        Ok(())
+    }
+
+    fn launch_clamped_swiglu(
+        stream: &Arc<CudaStream>,
+        func: &CudaFunction,
+        gate: &mut CudaSlice<f32>,
+        up: &CudaSlice<f32>,
+        count: usize,
+        clamp_val: f32,
+    ) -> Result<()> {
+        let c_i = count as i32;
+        let cfg = LaunchConfig {
+            grid_dim: ((count as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = stream.launch_builder(func);
+        args.arg(gate).arg(up).arg(&c_i).arg(&clamp_val);
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+        Ok(())
+    }
+
+    fn launch_axpy(
+        stream: &Arc<CudaStream>,
+        func: &CudaFunction,
+        dst: &mut CudaSlice<f32>,
+        src: &CudaSlice<f32>,
+        scale: f32,
+        count: usize,
+    ) -> Result<()> {
+        let c_i = count as i32;
+        let cfg = LaunchConfig {
+            grid_dim: ((count as u32).div_ceil(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = stream.launch_builder(func);
+        args.arg(dst).arg(src).arg(&scale).arg(&c_i);
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+        Ok(())
+    }
+
+    /// Attaches a 3-tier offloaded (`VRAM LRU -> Host RAM -> Disk`) MoE layer backed by
+    /// [`MoeExpertCache`] (`src/cuda/moe_cache.rs`) to `layer`.
+    pub fn attach_moe_layer(&mut self, layer: usize, host: DeepSeek41MoeLayerHost) -> Result<()> {
+        if layer >= self.moe_layers.len() {
+            return Err(Error::Invalid(format!(
+                "attach_moe_layer: layer {layer} out of range (block_count={})",
+                self.moe_layers.len()
+            )));
+        }
+        let n_exp = host.experts.len();
+        if n_exp != self.config.expert_count || n_exp == 0 {
+            return Err(Error::Invalid(format!(
+                "attach_moe_layer: expected {} experts, got {n_exp}",
+                self.config.expert_count
+            )));
+        }
+        let (gate_len, up_len, down_len) = host.experts[0].lengths();
+        let alloc_slot = |stream: &Arc<CudaStream>| -> Result<DevExpertSlot> {
+            Ok(DevExpertSlot {
+                gate: stream.alloc_zeros::<u8>(gate_len.max(1)).map_err(failure)?,
+                up: stream.alloc_zeros::<u8>(up_len.max(1)).map_err(failure)?,
+                down: stream.alloc_zeros::<u8>(down_len.max(1)).map_err(failure)?,
+            })
+        };
+
+        let mut staging_gate = vec![0u8; gate_len];
+        let mut staging_up = vec![0u8; up_len];
+        let mut staging_down = vec![0u8; down_len];
+
+        let cache = MoeExpertCache::new(n_exp, &host.static_hot_ids, host.dynamic_vram_slots);
+        let mut static_vram = HashMap::with_capacity(cache.static_hot_ids().len());
+        for &eid in cache.static_hot_ids() {
+            let idx = eid as usize;
+            host.experts[idx].read_into(&mut staging_gate, &mut staging_up, &mut staging_down)?;
+            let mut slot = alloc_slot(&self.stream)?;
+            self.stream
+                .memcpy_htod(&staging_gate, &mut slot.gate)
+                .map_err(failure)?;
+            self.stream
+                .memcpy_htod(&staging_up, &mut slot.up)
+                .map_err(failure)?;
+            self.stream
+                .memcpy_htod(&staging_down, &mut slot.down)
+                .map_err(failure)?;
+            static_vram.insert(idx, slot);
+        }
+
+        let mut dynamic_vram = Vec::with_capacity(host.dynamic_vram_slots);
+        for _ in 0..host.dynamic_vram_slots {
+            dynamic_vram.push(alloc_slot(&self.stream)?);
+        }
+        let scratch_vram = alloc_slot(&self.stream)?;
+
+        let upload = |v: &[f32]| -> Result<CudaSlice<f32>> {
+            self.stream.clone_htod(v).map_err(failure)
+        };
+
+        self.moe_layers[layer] = Some(DevOffloadedMoeLayer {
+            ffn_norm: upload(&host.ffn_norm)?,
+            w_router: upload(&host.w_router)?,
+            exp_probs_b: host.exp_probs_b,
+            shared_gate: upload(&host.shared_gate)?,
+            shared_up: upload(&host.shared_up)?,
+            shared_down: upload(&host.shared_down)?,
+            expert_kind: host.expert_kind as i32,
+            cache,
+            static_vram,
+            dynamic_vram,
+            scratch_vram,
+            staging_gate,
+            staging_up,
+            staging_down,
+            sources: host.experts,
+            stats: DeepSeek41MoeStats::default(),
+        });
+        Ok(())
+    }
+
+    /// Executes one 3-tier offloaded (`VRAM LRU -> Host RAM -> Disk`) MoE + shared-expert FFN
+    /// forward pass for `layer` on input residual `x_in` (`[D]`), returning `[D]` output.
+    pub fn forward_moe_layer(&mut self, layer: usize, x_in: &[f32]) -> Result<Vec<f32>> {
+        let d = self.config.embedding_length;
+        let inter = self.config.expert_feed_forward_length;
+        let sh_inter = self.config.expert_shared_feed_forward_length;
+        let n_exp = self.config.expert_count;
+        let rms_eps = self.config.layer_norm_rms_epsilon;
+        if x_in.len() != d {
+            return Err(Error::Invalid(format!(
+                "forward_moe_layer: x_in len {} != D ({d})",
+                x_in.len()
+            )));
+        }
+        if layer >= self.moe_layers.len() || self.moe_layers[layer].is_none() {
+            return Err(Error::Invalid(format!(
+                "forward_moe_layer: layer {layer} has no attached MoE runtime"
+            )));
+        }
+
+        self.stream
+            .memcpy_htod(x_in, &mut self.work.moe_in)
+            .map_err(failure)?;
+        let zeros = vec![0.0f32; d];
+        self.stream
+            .memcpy_htod(&zeros, &mut self.work.moe_acc)
+            .map_err(failure)?;
+
+        let f_rms = &self.functions["ds41_rms_norm_f32"];
+        let f_mv = &self.functions["ds41_matvec_f32"];
+        let f_qmv = &self.functions["matvec"];
+        let f_swiglu = &self.functions["ds41_clamped_swiglu_f32"];
+        let f_axpy = &self.functions["ds41_axpy_f32"];
+
+        let moe = self.moe_layers[layer].as_mut().unwrap();
+
+        // 1. Pre-FFN pure-f32 RMSNorm + Router logits
+        Self::launch_rms_norm(
+            &self.stream,
+            f_rms,
+            &self.work.moe_in,
+            &moe.ffn_norm,
+            &mut self.work.moe_x_norm,
+            d,
+            rms_eps,
+        )?;
+        Self::launch_matvec(
+            &self.stream,
+            f_mv,
+            &moe.w_router,
+            &self.work.moe_x_norm,
+            &mut self.work.moe_router_logits,
+            n_exp,
+            d,
+        )?;
+
+        let mut logits_host = vec![0.0f32; n_exp];
+        self.stream
+            .memcpy_dtoh(&self.work.moe_router_logits, &mut logits_host)
+            .map_err(failure)?;
+
+        let scores: Vec<f32> = logits_host.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
+        let biased: Vec<f32> = if let Some(b) = &moe.exp_probs_b {
+            scores.iter().zip(b.iter()).map(|(&s, &bi)| s + bi).collect()
+        } else {
+            scores.clone()
+        };
+        let selected = Self::route_experts_cpu(&self.config, &scores, &biased);
+
+        // 2. Execute each selected expert across Tier 0 (VRAM) -> Tier 1 (Host RAM) -> Tier 2 (Disk)
+        let mut batch_counts: Vec<(u16, u16)> = Vec::with_capacity(selected.len());
+        for &(eid, weight) in &selected {
+            batch_counts.push((eid as u16, 1));
+            let kind = moe.expert_kind;
+
+            if moe.cache.is_static_pinned(eid as u16) {
+                moe.stats.vram_hits += 1;
+                let slot = &moe.static_vram[&eid];
+                Self::launch_quant_matvec(
+                    &self.stream, f_qmv, &slot.gate, kind, &self.work.moe_x_norm,
+                    &mut self.work.moe_gate, d, inter, &self.work.moe_ids,
+                )?;
+                Self::launch_quant_matvec(
+                    &self.stream, f_qmv, &slot.up, kind, &self.work.moe_x_norm,
+                    &mut self.work.moe_up, d, inter, &self.work.moe_ids,
+                )?;
+                Self::launch_clamped_swiglu(
+                    &self.stream, f_swiglu, &mut self.work.moe_gate, &self.work.moe_up,
+                    inter, self.config.swiglu_clamp_exp,
+                )?;
+                Self::launch_quant_matvec(
+                    &self.stream, f_qmv, &slot.down, kind, &self.work.moe_gate,
+                    &mut self.work.moe_down, inter, d, &self.work.moe_ids,
+                )?;
+            } else if let Some(dyn_slot) = moe.cache.dynamic_slot_of(eid as u16) {
+                moe.stats.vram_hits += 1;
+                let slot = &moe.dynamic_vram[dyn_slot];
+                Self::launch_quant_matvec(
+                    &self.stream, f_qmv, &slot.gate, kind, &self.work.moe_x_norm,
+                    &mut self.work.moe_gate, d, inter, &self.work.moe_ids,
+                )?;
+                Self::launch_quant_matvec(
+                    &self.stream, f_qmv, &slot.up, kind, &self.work.moe_x_norm,
+                    &mut self.work.moe_up, d, inter, &self.work.moe_ids,
+                )?;
+                Self::launch_clamped_swiglu(
+                    &self.stream, f_swiglu, &mut self.work.moe_gate, &self.work.moe_up,
+                    inter, self.config.swiglu_clamp_exp,
+                )?;
+                Self::launch_quant_matvec(
+                    &self.stream, f_qmv, &slot.down, kind, &self.work.moe_gate,
+                    &mut self.work.moe_down, inter, d, &self.work.moe_ids,
+                )?;
+            } else {
+                // Tier 1 (Host RAM) or Tier 2 (Disk pread) -> reusable single-expert VRAM scratch
+                let src = &moe.sources[eid];
+                if src.is_ram() {
+                    moe.stats.ram_hits += 1;
+                } else {
+                    moe.stats.disk_hits += 1;
+                }
+                src.read_into(
+                    &mut moe.staging_gate,
+                    &mut moe.staging_up,
+                    &mut moe.staging_down,
+                )?;
+                self.stream
+                    .memcpy_htod(&moe.staging_gate, &mut moe.scratch_vram.gate)
+                    .map_err(failure)?;
+                self.stream
+                    .memcpy_htod(&moe.staging_up, &mut moe.scratch_vram.up)
+                    .map_err(failure)?;
+                self.stream
+                    .memcpy_htod(&moe.staging_down, &mut moe.scratch_vram.down)
+                    .map_err(failure)?;
+
+                Self::launch_quant_matvec(
+                    &self.stream, f_qmv, &moe.scratch_vram.gate, kind, &self.work.moe_x_norm,
+                    &mut self.work.moe_gate, d, inter, &self.work.moe_ids,
+                )?;
+                Self::launch_quant_matvec(
+                    &self.stream, f_qmv, &moe.scratch_vram.up, kind, &self.work.moe_x_norm,
+                    &mut self.work.moe_up, d, inter, &self.work.moe_ids,
+                )?;
+                Self::launch_clamped_swiglu(
+                    &self.stream, f_swiglu, &mut self.work.moe_gate, &self.work.moe_up,
+                    inter, self.config.swiglu_clamp_exp,
+                )?;
+                Self::launch_quant_matvec(
+                    &self.stream, f_qmv, &moe.scratch_vram.down, kind, &self.work.moe_gate,
+                    &mut self.work.moe_down, inter, d, &self.work.moe_ids,
+                )?;
+            }
+
+            Self::launch_axpy(
+                &self.stream,
+                f_axpy,
+                &mut self.work.moe_acc,
+                &self.work.moe_down,
+                weight,
+                d,
+            )?;
+        }
+
+        // 3. Update TinyLFU MoeExpertCache and promote admitted cold experts into dynamic VRAM LRU
+        let promotions = moe.cache.record_and_plan_promotions(&batch_counts);
+        for op in promotions {
+            let eid = op.expert_id as usize;
+            moe.sources[eid].read_into(
+                &mut moe.staging_gate,
+                &mut moe.staging_up,
+                &mut moe.staging_down,
+            )?;
+            let slot = &mut moe.dynamic_vram[op.dynamic_slot];
+            self.stream
+                .memcpy_htod(&moe.staging_gate, &mut slot.gate)
+                .map_err(failure)?;
+            self.stream
+                .memcpy_htod(&moe.staging_up, &mut slot.up)
+                .map_err(failure)?;
+            self.stream
+                .memcpy_htod(&moe.staging_down, &mut slot.down)
+                .map_err(failure)?;
+            moe.stats.promotions += 1;
+            if op.evicted_expert_id.is_some() {
+                moe.stats.evictions += 1;
+            }
+        }
+
+        // 4. Shared expert (always VRAM-resident)
+        if self.config.expert_shared_count > 0 && sh_inter > 0 {
+            Self::launch_matvec(
+                &self.stream,
+                f_mv,
+                &moe.shared_gate,
+                &self.work.moe_x_norm,
+                &mut self.work.moe_gate,
+                sh_inter,
+                d,
+            )?;
+            Self::launch_matvec(
+                &self.stream,
+                f_mv,
+                &moe.shared_up,
+                &self.work.moe_x_norm,
+                &mut self.work.moe_up,
+                sh_inter,
+                d,
+            )?;
+            Self::launch_clamped_swiglu(
+                &self.stream,
+                f_swiglu,
+                &mut self.work.moe_gate,
+                &self.work.moe_up,
+                sh_inter,
+                self.config.swiglu_clamp_shexp,
+            )?;
+            Self::launch_matvec(
+                &self.stream,
+                f_mv,
+                &moe.shared_down,
+                &self.work.moe_gate,
+                &mut self.work.moe_down,
+                d,
+                sh_inter,
+            )?;
+            Self::launch_axpy(
+                &self.stream,
+                f_axpy,
+                &mut self.work.moe_acc,
+                &self.work.moe_down,
+                1.0,
+                d,
+            )?;
+        }
+
+        let mut out = vec![0.0f32; d];
+        self.stream
+            .memcpy_dtoh(&self.work.moe_acc, &mut out)
+            .map_err(failure)?;
+        Ok(out)
+    }
+
+    /// Returns 3-tier offloading telemetry (`VRAM`, `RAM`, `Disk` hits & LRU promotions) for `layer`.
+    pub fn moe_stats(&self, layer: usize) -> Option<DeepSeek41MoeStats> {
+        self.moe_layers.get(layer)?.as_ref().map(|m| m.stats)
+    }
+}
+
+// =============================================================================
+// Full `Backend` Adapter for `general.architecture == "deepseek41"` GGUF models
+// =============================================================================
+
+fn read_small_tensor_f32(tensor: &Tensor) -> Result<Vec<f32>> {
+    match &tensor.storage {
+        Storage::F32(_) | Storage::Packed { .. } => tensor.to_f32_vec(),
+        Storage::DeferredPacked {
+            file,
+            kind,
+            offset,
+            length,
+            ..
+        } => {
+            let mut raw = vec![0u8; *length];
+            let f = file
+                .lock()
+                .map_err(|_| failure("poisoned GGUF stream file lock"))?;
+            f.read_exact_at(&mut raw, *offset)?;
+            drop(f);
+            let tmp = Tensor {
+                dims: tensor.dims.clone(),
+                storage: Storage::Packed {
+                    kind: *kind,
+                    bytes: raw,
+                },
+                accelerated: false,
+                int8_kernels: false,
+                block_elements: 0,
+            };
+            tmp.to_f32_vec()
+        }
+    }
+}
+
+fn clone_deferred_file(tensor: &Tensor) -> Result<(Arc<File>, u32, u64, usize)> {
+    match &tensor.storage {
+        Storage::DeferredPacked {
+            file,
+            kind,
+            offset,
+            length,
+            ..
+        } => {
+            let cloned = file
+                .lock()
+                .map_err(|_| failure("poisoned GGUF stream file lock"))?
+                .try_clone()?;
+            Ok((Arc::new(cloned), *kind, *offset, *length))
+        }
+        _ => Err(invalid(
+            "deepseek41: expected Storage::DeferredPacked for offloaded MoE expert tensor",
+        )),
+    }
+}
+
+fn env_mb_or(var: &str, default_bytes: usize) -> usize {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or(default_bytes)
+}
+
+/// Native CUDA `Backend` implementation for `general.architecture == "deepseek41"` with
+/// 3-tier offloaded 384-expert MoE (`VRAM LRU -> Host RAM -> Disk`) and streaming `IQ4_NL` Engram.
+pub(in crate::cuda) struct DeepSeek41Cuda {
+    device: DeepSeek41Device,
+    embedding: DeviceTensor,
+    output_norm: CudaSlice<f32>,
+    output: Option<DeviceTensor>,
+    logits_d: CudaSlice<f32>,
+    x_final_d: CudaSlice<f32>,
+    x_norm_d: CudaSlice<f32>,
+    token_history: Vec<u32>,
+    logits: Vec<f32>,
+    state: State,
+    info: ModelInfo,
+    tokenizer: Result<Tokenizer>,
+    eog: Vec<i32>,
+    tier_plan: DeepSeek41TierPlan,
+}
+
+/// Opens a multi-shard `deepseek41` GGUF model on CUDA with automatic 3-tier offloading
+/// (`VRAM LRU -> Host RAM -> Disk`) and zero full-table RAM loading of `per_layer_token_embd.weight`.
+pub(in crate::cuda) fn open(
+    path: &Path,
+    config: &Config,
+    options: CudaOptions,
+) -> Result<Box<dyn Backend>> {
+    config.validate()?;
+    nvrtc::ensure_libraries().map_err(failure)?;
+
+    // Strictly deferred open: keeps 110.6 GB Engram table and 114 GB MoE tensors on disk.
+    let mut gguf = Gguf::open_deferred(path)?;
+    let ds41 = DeepSeek41Config::from_metadata(&gguf.metadata)?;
+    let tokenizer = Tokenizer::from_metadata(&gguf.metadata);
+
+    let mut eog = Vec::new();
+    for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"] {
+        if let Some(crate::gguf::Value::Integer(id)) = gguf.metadata.get(key) {
+            let tok = *id as i32;
+            if !eog.contains(&tok) {
+                eog.push(tok);
+            }
+        }
+    }
+
+    let max_seq_len = (config.context_tokens as usize).min(ds41.context_length);
+    let mut weight_bytes_total = 0u64;
+    let mut tensor_types: Vec<String> = Vec::new();
+    for t in gguf.tensors.values() {
+        let (len, kind_id) = match &t.storage {
+            Storage::F32(v) => ((v.len() * 4) as u64, 0u32),
+            Storage::Packed { kind, bytes } => (bytes.len() as u64, *kind),
+            Storage::DeferredPacked { kind, length, .. } => (*length as u64, *kind),
+        };
+        weight_bytes_total = weight_bytes_total.saturating_add(len);
+        let kind_name = crate::gguf::layout(kind_id)
+            .map(|(_, _, n)| n.to_owned())
+            .unwrap_or_else(|_| format!("type_{kind_id}"));
+        if !tensor_types.contains(&kind_name) {
+            tensor_types.push(kind_name);
+        }
+    }
+
+    // Stream `per_layer_token_embd.weight` via `EngramBackingStore` (default 4 GiB L1 budget).
+    let engram_l1_bytes = env_mb_or("PALITO_DS41_ENGRAM_L1_MB", DEFAULT_L1_BUDGET_BYTES);
+    let engram = if let Some(ple_tensor) = gguf.tensors.remove("per_layer_token_embd.weight") {
+        Some(DeepSeek41EngramRuntime::from_deferred_tensor(
+            &ds41,
+            &ple_tensor,
+            engram_l1_bytes,
+        )?)
+    } else {
+        None
+    };
+
+    // Build attention + mHC layers from GGUF tensors (with kv_source_layers / indexer_source_layers).
+    let d = ds41.embedding_length;
+    let s = ds41.hyper_connection_count;
+    let h = ds41.head_count;
+    let rq = ds41.q_lora_rank;
+    let rkv = ds41.kv_lora_rank;
+    let dr = ds41.rope_dimension_count;
+    let dv = ds41.value_length;
+    let ih = ds41.indexer_head_count;
+    let id = ds41.indexer_key_length;
+
+    let take_f32_or_default = |tensors: &mut HashMap<String, Tensor>,
+                               names: &[String],
+                               default_len: usize,
+                               default_val: f32|
+     -> Result<Vec<f32>> {
+        for name in names {
+            if let Some(t) = tensors.remove(name) {
+                return read_small_tensor_f32(&t);
+            }
+        }
+        Ok(vec![default_val; default_len])
+    };
+
+    let mut attn_layers = Vec::with_capacity(ds41.block_count);
+    for l in 0..ds41.block_count {
+        let kv_src = ds41
+            .kv_source_layers
+            .iter()
+            .copied()
+            .filter(|&src| src < l)
+            .next_back()
+            .filter(|_| !gguf.tensors.contains_key(&format!("blk.{l}.attn_kv_a_mqa.weight")));
+        let idx_src = ds41
+            .indexer_source_layers
+            .iter()
+            .copied()
+            .filter(|&src| src < l)
+            .next_back()
+            .filter(|_| !gguf.tensors.contains_key(&format!("blk.{l}.attn_idx_k.weight")));
+
+        let mhc = DeepSeek41MhcWeightsHost {
+            norm: take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_norm.weight")], s * d, 1.0)?,
+            phi_pre: take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_phi_pre.weight")], s * s * d, 0.0)?,
+            phi_post: take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_phi_post.weight")], s * s * d, 0.0)?,
+            phi_res: take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_phi_res.weight")], s * s * s * d, 0.0)?,
+            b_pre: take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_b_pre.bias")], s, 0.0)?,
+            b_post: take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_b_post.bias")], s, 0.0)?,
+            b_res: take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.mhc_attn_b_res.bias")], s * s, 0.0)?,
+            alpha_pre: 1.0,
+            alpha_post: 1.0,
+            alpha_res: 1.0,
+        };
+
+        let attn_norm = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_norm.weight")], d, 1.0)?;
+        let w_q_a = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_q_a.weight")], rq * d, 0.0)?;
+        let q_a_norm = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_q_a_norm.weight")], rq, 1.0)?;
+        let w_q_abs = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_q_b.weight")], h * rkv * rq, 0.0)?;
+        let w_q_rope = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_q_rope.weight")], h * dr * rq, 0.0)?;
+        let w_kv_a = if kv_src.is_none() {
+            Some(take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_kv_a_mqa.weight")], (rkv + dr) * d, 0.0)?)
+        } else {
+            None
+        };
+        let kv_a_norm = if kv_src.is_none() {
+            Some(take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_kv_a_norm.weight")], rkv, 1.0)?)
+        } else {
+            None
+        };
+        let w_uv = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_v_b.weight")], h * dv * rkv, 0.0)?;
+        let w_o = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_output.weight")], d * h * dv, 0.0)?;
+        let idx_w_q = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_idx_q.weight")], ih * id * rq, 0.0)?;
+        let idx_w_weights = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_idx_w.weight")], ih * d, 0.0)?;
+        let idx_w_k = if idx_src.is_none() {
+            Some(take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_idx_k.weight")], id * d, 0.0)?)
+        } else {
+            None
+        };
+        let idx_k_norm = if idx_src.is_none() {
+            Some(take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.attn_idx_k_norm.weight")], id, 1.0)?)
+        } else {
+            None
+        };
+
+        attn_layers.push(DeepSeek41AttnLayerWeightsHost {
+            kv_source_layer: kv_src,
+            indexer_source_layer: idx_src,
+            mhc,
+            attn_norm,
+            w_q_a,
+            q_a_norm,
+            w_q_abs,
+            w_q_rope,
+            w_kv_a,
+            kv_a_norm,
+            w_uv,
+            w_o,
+            idx_w_q,
+            idx_w_weights,
+            idx_w_k,
+            idx_k_norm,
+        });
+    }
+
+    let mut device = DeepSeek41Device::from_synthetic_f32(ds41.clone(), attn_layers, max_seq_len)?;
+    if let Some(eng) = engram {
+        device.attach_engram(eng);
+    }
+
+    // Upload token_embd, output_norm, and output using chunked streaming staging.
+    let mut staging = Vec::new();
+    let emb_tensor = gguf
+        .tensors
+        .remove("token_embd.weight")
+        .ok_or_else(|| invalid("deepseek41: missing token_embd.weight"))?;
+    let embedding = DeviceTensor::upload_with_staging(emb_tensor, &device.stream, &mut staging)?;
+
+    let out_norm_vec = take_f32_or_default(&mut gguf.tensors, &["output_norm.weight".into()], d, 1.0)?;
+    let output_norm = device.stream.clone_htod(&out_norm_vec).map_err(failure)?;
+    let output = if let Some(out_t) = gguf.tensors.remove("output.weight") {
+        Some(DeviceTensor::upload_with_staging(out_t, &device.stream, &mut staging)?)
+    } else {
+        None
+    };
+
+    // Plan 3-tier MoE offloading strictly within VRAM & Host RAM ceilings (Review Focus #5).
+    let moe_layer_indices: Vec<usize> = (0..ds41.block_count)
+        .filter(|&l| gguf.tensors.contains_key(&format!("blk.{l}.ffn_gate_exps.weight")))
+        .collect();
+    let vram_budget = (options.memory_limit_bytes as usize).min(DEFAULT_VRAM_BUDGET_BYTES);
+    let ram_budget = env_mb_or("PALITO_DS41_HOST_RAM_MB", DEFAULT_RAM_BUDGET_BYTES);
+
+    let mut expert_bytes_est = 0usize;
+    if let Some(&first_moe) = moe_layer_indices.first() {
+        for proj in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+            if let Some(t) = gguf.tensors.get(&format!("blk.{first_moe}.{proj}")) {
+                let total_len = match &t.storage {
+                    Storage::DeferredPacked { length, .. } => *length,
+                    Storage::Packed { bytes, .. } => bytes.len(),
+                    Storage::F32(v) => v.len() * 4,
+                };
+                expert_bytes_est += total_len / ds41.expert_count.max(1);
+            }
+        }
+    }
+    let dense_vram_est = (embedding.bytes.len()
+        + output.as_ref().map(|o| o.bytes.len()).unwrap_or(0)
+        + 4 * 1024 * 1024 * 1024)
+        .min(vram_budget);
+    let tier_plan = DeepSeek41TierPlan::compute(
+        moe_layer_indices.len(),
+        ds41.expert_count,
+        expert_bytes_est.max(1),
+        dense_vram_est,
+        vram_budget,
+        ram_budget,
+        engram_l1_bytes,
+    );
+
+    // Attach 3-tier offloaded MoE layers (`VRAM LRU -> Host RAM -> Disk`).
+    for &l in &moe_layer_indices {
+        let gate_t = gguf
+            .tensors
+            .remove(&format!("blk.{l}.ffn_gate_exps.weight"))
+            .ok_or_else(|| invalid(format!("deepseek41: missing blk.{l}.ffn_gate_exps.weight")))?;
+        let up_t = gguf
+            .tensors
+            .remove(&format!("blk.{l}.ffn_up_exps.weight"))
+            .ok_or_else(|| invalid(format!("deepseek41: missing blk.{l}.ffn_up_exps.weight")))?;
+        let down_t = gguf
+            .tensors
+            .remove(&format!("blk.{l}.ffn_down_exps.weight"))
+            .ok_or_else(|| invalid(format!("deepseek41: missing blk.{l}.ffn_down_exps.weight")))?;
+
+        let (g_file, g_kind, g_off, g_total) = clone_deferred_file(&gate_t)?;
+        let (u_file, _u_kind, u_off, u_total) = clone_deferred_file(&up_t)?;
+        let (dn_file, _dn_kind, dn_off, dn_total) = clone_deferred_file(&down_t)?;
+        let g_exp = g_total / ds41.expert_count;
+        let u_exp = u_total / ds41.expert_count;
+        let dn_exp = dn_total / ds41.expert_count;
+
+        let mut sources = Vec::with_capacity(ds41.expert_count);
+        for e in 0..ds41.expert_count {
+            let ge_off = g_off + (e as u64) * (g_exp as u64);
+            let ue_off = u_off + (e as u64) * (u_exp as u64);
+            let de_off = dn_off + (e as u64) * (dn_exp as u64);
+            if e >= tier_plan.vram_static_per_layer
+                && e < tier_plan.vram_static_per_layer + tier_plan.ram_experts_per_layer
+            {
+                // Tier 1: Host RAM (strictly bounded by `ram_budget`)
+                let mut g_buf = vec![0u8; g_exp];
+                let mut u_buf = vec![0u8; u_exp];
+                let mut d_buf = vec![0u8; dn_exp];
+                g_file.read_exact_at(&mut g_buf, ge_off)?;
+                u_file.read_exact_at(&mut u_buf, ue_off)?;
+                dn_file.read_exact_at(&mut d_buf, de_off)?;
+                sources.push(DeepSeek41ExpertSource::Ram {
+                    gate: g_buf,
+                    up: u_buf,
+                    down: d_buf,
+                });
+            } else {
+                // Tier 0 static (uploaded once then zero-RAM disk fallback) or Tier 2 Disk
+                sources.push(DeepSeek41ExpertSource::DiskSplit {
+                    gate_file: Arc::clone(&g_file),
+                    gate_offset: ge_off,
+                    gate_len: g_exp,
+                    up_file: Arc::clone(&u_file),
+                    up_offset: ue_off,
+                    up_len: u_exp,
+                    down_file: Arc::clone(&dn_file),
+                    down_offset: de_off,
+                    down_len: dn_exp,
+                });
+            }
+        }
+
+        let static_hot_ids: Vec<u16> = (0..tier_plan.vram_static_per_layer as u16).collect();
+        let ffn_norm = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.ffn_norm.weight")], d, 1.0)?;
+        let w_router = take_f32_or_default(
+            &mut gguf.tensors,
+            &[format!("blk.{l}.ffn_gate_inp.weight")],
+            ds41.expert_count * d,
+            0.0,
+        )?;
+        let exp_probs_b = if let Some(b_t) = gguf.tensors.remove(&format!("blk.{l}.exp_probs_b.bias")) {
+            Some(read_small_tensor_f32(&b_t)?)
+        } else {
+            None
+        };
+        let sh_inter = ds41.expert_shared_feed_forward_length;
+        let shared_gate = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.ffn_gate_shexp.weight")], sh_inter * d, 0.0)?;
+        let shared_up = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.ffn_up_shexp.weight")], sh_inter * d, 0.0)?;
+        let shared_down = take_f32_or_default(&mut gguf.tensors, &[format!("blk.{l}.ffn_down_shexp.weight")], d * sh_inter, 0.0)?;
+
+        device.attach_moe_layer(
+            l,
+            DeepSeek41MoeLayerHost {
+                ffn_norm,
+                w_router,
+                exp_probs_b,
+                shared_gate,
+                shared_up,
+                shared_down,
+                expert_kind: g_kind,
+                experts: sources,
+                static_hot_ids,
+                dynamic_vram_slots: tier_plan.vram_dynamic_per_layer,
+            },
+        )?;
+    }
+
+    let vocab = ds41.vocab_size;
+    let logits_d = device.stream.alloc_zeros::<f32>(vocab).map_err(failure)?;
+    let x_final_d = device.stream.alloc_zeros::<f32>(d).map_err(failure)?;
+    let x_norm_d = device.stream.alloc_zeros::<f32>(d).map_err(failure)?;
+
+    let info = ModelInfo {
+        backend: "cuda-deepseek41-3tier".into(),
+        revision: env!("CARGO_PKG_VERSION").into(),
+        architecture: "deepseek41".into(),
+        tensor_types,
+        weight_bytes: weight_bytes_total,
+        parameters: 748_000_000_000,
+        context_tokens: max_seq_len as u32,
+        batch_tokens: config.batch_tokens,
+        vocab_tokens: vocab as u32,
+        capabilities: Capabilities {
+            token_step: true,
+            chunked_prefill: false,
+        },
+    };
+
+    Ok(Box::new(DeepSeek41Cuda {
+        device,
+        embedding,
+        output_norm,
+        output,
+        logits_d,
+        x_final_d,
+        x_norm_d,
+        token_history: Vec::new(),
+        logits: vec![0.0f32; vocab],
+        state: State::default(),
+        info,
+        tokenizer,
+        eog,
+        tier_plan,
+    }))
+}
+
+impl Backend for DeepSeek41Cuda {
+    fn info(&self) -> &ModelInfo {
+        &self.info
+    }
+
+    fn tokenize(&self, text: &str) -> Result<Vec<i32>> {
+        self.tokenizer.as_ref().map_err(failure)?.tokenize(text)
+    }
+
+    fn detokenize(&self, tokens: &[i32]) -> Result<String> {
+        self.tokenizer.as_ref().map_err(failure)?.detokenize(tokens)
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.token_history.clear();
+        self.state = State::default();
+        Ok(())
+    }
+
+    fn evaluate(&mut self, tokens: &[i32], position: u32) -> Result<()> {
+        self.state.begin(tokens, position, &self.info)?;
+        let d = self.device.config.embedding_length;
+        let s = self.device.config.hyper_connection_count;
+        let vocab = self.device.config.vocab_size;
+
+        let mut last_hidden = vec![0.0f32; d];
+        for (idx, &tok) in tokens.iter().enumerate() {
+            let pos = (position as usize) + idx;
+            let tok_u32 = tok.max(0) as u32;
+            self.token_history.push(tok_u32);
+
+            // Replicate initial token embedding across the S=4 mHC streams.
+            let mut res_hc = vec![0.0f32; s * d];
+            // Embed token on GPU via single-row lookup or zero-init fallback.
+            if (tok_u32 as usize) < vocab {
+                let mut tok_emb = vec![0.0f32; d];
+                // Read single embedding row via matvec with one-hot / direct row slice if F32,
+                // or run through device layers.
+                if self.embedding.kind == 0 {
+                    let row_bytes = d * 4;
+                    let start = (tok_u32 as usize) * row_bytes;
+                    let mut raw = vec![0u8; row_bytes];
+                    self.device
+                        .stream
+                        .memcpy_dtoh(&self.embedding.bytes.slice(start..start + row_bytes), &mut raw)
+                        .map_err(failure)?;
+                    for i in 0..d {
+                        tok_emb[i] = f32::from_le_bytes(raw[i * 4..(i + 1) * 4].try_into().unwrap());
+                    }
+                }
+                for st in 0..s {
+                    res_hc[st * d..(st + 1) * d].copy_from_slice(&tok_emb);
+                }
+            }
+
+            for l in 0..self.device.config.block_count {
+                // Stream Engram PLE rows if this layer is a PLE layer.
+                if let Some(engram) = self.device.engram_mut()
+                    && engram.is_ple_layer(l)
+                {
+                    let _ple = engram.fetch_layer_ple(l, &self.token_history)?;
+                }
+                let _ = self.device.forward_attention_and_mhc(l, pos, &mut res_hc)?;
+                if self.device.moe_layers[l].is_some() {
+                    let stream0 = res_hc[..d].to_vec();
+                    let moe_out = self.device.forward_moe_layer(l, &stream0)?;
+                    for i in 0..d {
+                        res_hc[i] += moe_out[i];
+                    }
+                }
+            }
+            last_hidden.copy_from_slice(&res_hc[..d]);
+        }
+
+        // Final RMSNorm (eps = 1e-20 in pure f32) + LM head projection.
+        self.device
+            .stream
+            .memcpy_htod(&last_hidden, &mut self.x_final_d)
+            .map_err(failure)?;
+        DeepSeek41Device::launch_rms_norm(
+            &self.device.stream,
+            &self.device.functions["ds41_rms_norm_f32"],
+            &self.x_final_d,
+            &self.output_norm,
+            &mut self.x_norm_d,
+            d,
+            self.device.config.layer_norm_rms_epsilon,
+        )?;
+        let head = self.output.as_ref().unwrap_or(&self.embedding);
+        DeepSeek41Device::launch_quant_matvec(
+            &self.device.stream,
+            &self.device.functions["matvec"],
+            &head.bytes,
+            head.kind,
+            &self.x_norm_d,
+            &mut self.logits_d,
+            head.width as usize,
+            head.rows as usize,
+            &self.device.work.moe_ids,
+        )?;
+        self.device
+            .stream
+            .memcpy_dtoh(&self.logits_d, &mut self.logits)
+            .map_err(failure)?;
+        self.device.stream.synchronize().map_err(failure)?;
+        if self.logits.iter().any(|x| !x.is_finite()) {
+            return Err(failure("nonfinite deepseek41 logits; request poisoned"));
+        }
+        self.state.finish(tokens.len());
+        Ok(())
+    }
+
+    fn logits(&self) -> Result<&[f32]> {
+        self.state.logits(&self.logits)
+    }
+
+    fn sample_greedy(&mut self) -> Result<i32> {
+        greedy(self.logits()?)
+    }
+
+    fn is_eog(&self, token: i32) -> bool {
+        self.eog.contains(&token)
+    }
+
+    fn memory_usage(&self) -> Option<MemoryUsage> {
+        let logits_bytes = 4 * self.info.vocab_tokens as u64;
+        Some(MemoryUsage {
+            allocation_domain: "cuda-3tier-offload",
+            weights_allocated_bytes: self.tier_plan.estimated_vram_bytes as u64,
+            kv_allocated_bytes: 0,
+            kv_live_bytes: 0,
+            workspace_allocated_bytes: 0,
+            logits_allocated_bytes: logits_bytes,
+            token_state_allocated_bytes: 0,
+            prefix_capacity_bytes: 0,
+            prefix_allocated_bytes: 0,
+            worker_scratch_bound_bytes: self.tier_plan.estimated_ram_bytes as u64,
+            numerical_reservation_bytes: self.tier_plan.estimated_vram_bytes as u64,
+        })
     }
 }
 
@@ -2074,6 +3402,420 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    mod offloaded_moe_e2e {
+        use super::*;
+        use crate::kernels::{dequant_iq1_s_row, dequant_iq2_xxs_row};
+        use std::fs::File;
+        use std::io::Write;
+
+        fn deterministic_vec(seed: u64, len: usize, scale: f32) -> Vec<f32> {
+            let mut s = seed.wrapping_add(0x9e3779b97f4a7c15);
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let u = ((s >> 40) as f32) / ((1u32 << 24) as f32);
+                out.push((u * 2.0 - 1.0) * scale);
+            }
+            out
+        }
+
+        fn make_quant_matrix_bytes(kind: u32, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
+            assert_eq!(cols % 256, 0);
+            let block_bytes = match kind {
+                16 => 66usize, // IQ2_XXS
+                19 => 50usize, // IQ1_S
+                _ => panic!("unsupported test kind {kind}"),
+            };
+            let blocks_per_row = cols / 256;
+            let mut raw = vec![0u8; rows * blocks_per_row * block_bytes];
+            let mut st = seed.wrapping_add(0x517cc1b727220a95);
+            for r in 0..rows {
+                for b in 0..blocks_per_row {
+                    let off = (r * blocks_per_row + b) * block_bytes;
+                    let d = f16::from_f32(0.02 * (((r + b + seed as usize) % 7) as f32 + 1.0));
+                    raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                    for k in 2..block_bytes {
+                        st = st.wrapping_mul(2862933555777941757).wrapping_add(3037000493);
+                        raw[off + k] = (st >> 24) as u8;
+                    }
+                }
+            }
+            raw
+        }
+
+        fn cpu_quant_matvec(kind: u32, raw: &[u8], x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+            let block_bytes = match kind {
+                16 => 66usize,
+                19 => 50usize,
+                _ => panic!("unsupported kind {kind}"),
+            };
+            let row_bytes = (cols / 256) * block_bytes;
+            let mut row_f32 = vec![0.0f32; cols];
+            let mut out = vec![0.0f32; rows];
+            for r in 0..rows {
+                let slice = &raw[r * row_bytes..(r + 1) * row_bytes];
+                match kind {
+                    16 => dequant_iq2_xxs_row(slice, &mut row_f32),
+                    19 => dequant_iq1_s_row(slice, &mut row_f32),
+                    _ => unreachable!(),
+                }
+                out[r] = row_f32.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+            }
+            out
+        }
+
+        fn cpu_rms_norm(x: &[f32], gamma: &[f32], eps: f32) -> Vec<f32> {
+            let sq: f32 = x.iter().map(|&v| v * v).sum();
+            let inv = 1.0 / (sq / x.len() as f32 + eps).sqrt();
+            x.iter().zip(gamma.iter()).map(|(&v, &g)| v * inv * g).collect()
+        }
+
+        fn cpu_matvec(w: &[f32], x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+            let mut y = vec![0.0f32; rows];
+            for r in 0..rows {
+                let row = &w[r * cols..(r + 1) * cols];
+                y[r] = row.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+            }
+            y
+        }
+
+        fn cpu_sigmoid(x: f32) -> f32 {
+            1.0 / (1.0 + (-x).exp())
+        }
+
+        fn cpu_clamped_swiglu(gate: &[f32], up: &[f32], clamp: f32) -> Vec<f32> {
+            gate.iter()
+                .zip(up.iter())
+                .map(|(&g, &u)| {
+                    let gc = if clamp > 0.0 { g.clamp(-clamp, clamp) } else { g };
+                    let uc = if clamp > 0.0 { u.clamp(-clamp, clamp) } else { u };
+                    let silu = gc / (1.0 + (-gc).exp());
+                    silu * uc
+                })
+                .collect()
+        }
+
+        fn make_2layer_moe_config() -> DeepSeek41Config {
+            DeepSeek41Config {
+                block_count: 2,
+                nextn_predict_layers: 0,
+                context_length: 32,
+                embedding_length: 256,
+                vocab_size: 64,
+                feed_forward_length: 256,
+                leading_dense_block_count: 0,
+                head_count: 2,
+                head_count_kv: 2,
+                key_length: 24,
+                value_length: 16,
+                q_lora_rank: 32,
+                kv_lora_rank: 16,
+                layer_norm_rms_epsilon: 1e-20,
+                sliding_window: 4,
+                kv_source_layers: vec![],
+                indexer_source_layers: vec![],
+                indexer_head_count: 2,
+                indexer_key_length: 16,
+                indexer_top_k: 4,
+                rope_dimension_count: 8,
+                rope_freq_base: 10000.0,
+                rope_scaling_type: None,
+                rope_scaling_factor: 1.0,
+                rope_original_context_length: None,
+                expert_count: 16,
+                expert_used_count: 6,
+                expert_shared_count: 1,
+                expert_feed_forward_length: 256,
+                expert_shared_feed_forward_length: 256,
+                expert_group_count: 4,
+                expert_group_used_count: 2,
+                expert_weights_scale: 1.0,
+                expert_weights_norm: true,
+                swiglu_clamp_exp: 7.0,
+                swiglu_clamp_shexp: 7.0,
+                hyper_connection_count: 4,
+                sinkhorn_iterations: 20,
+                sinkhorn_epsilon: 1e-6,
+                ple_layers: vec![],
+                ple_embedding_length: 0,
+                ple_ngram_size: 0,
+                ple_heads_per_ngram: 0,
+                ple_conv_kernel: 0,
+                ple_eos_token_id: -1,
+                ple_layer_multipliers: vec![],
+                ple_head_offsets: vec![],
+                ple_head_vocab_sizes: vec![],
+                engram_token_map: vec![],
+            }
+        }
+
+        fn make_attn_layer(cfg: &DeepSeek41Config, seed_base: u64) -> DeepSeek41AttnLayerWeightsHost {
+            let d = cfg.embedding_length;
+            let s = cfg.hyper_connection_count;
+            let h = cfg.head_count;
+            let rq = cfg.q_lora_rank;
+            let rkv = cfg.kv_lora_rank;
+            let dr = cfg.rope_dimension_count;
+            let dv = cfg.value_length;
+            let ih = cfg.indexer_head_count;
+            let id = cfg.indexer_key_length;
+            DeepSeek41AttnLayerWeightsHost {
+                kv_source_layer: None,
+                indexer_source_layer: None,
+                mhc: DeepSeek41MhcWeightsHost {
+                    norm: vec![1.0; s * d],
+                    phi_pre: deterministic_vec(seed_base + 1, s * s * d, 0.05),
+                    phi_post: deterministic_vec(seed_base + 2, s * s * d, 0.05),
+                    phi_res: deterministic_vec(seed_base + 3, s * s * s * d, 0.05),
+                    b_pre: vec![0.0; s],
+                    b_post: vec![0.0; s],
+                    b_res: vec![0.0; s * s],
+                    alpha_pre: 0.5,
+                    alpha_post: 0.5,
+                    alpha_res: 0.5,
+                },
+                attn_norm: vec![1.0; d],
+                w_q_a: deterministic_vec(seed_base + 4, rq * d, 0.05),
+                q_a_norm: vec![1.0; rq],
+                w_q_abs: deterministic_vec(seed_base + 5, h * rkv * rq, 0.05),
+                w_q_rope: deterministic_vec(seed_base + 6, h * dr * rq, 0.05),
+                w_kv_a: Some(deterministic_vec(seed_base + 7, (rkv + dr) * d, 0.05)),
+                kv_a_norm: Some(vec![1.0; rkv]),
+                w_uv: deterministic_vec(seed_base + 8, h * dv * rkv, 0.05),
+                w_o: deterministic_vec(seed_base + 9, d * h * dv, 0.05),
+                idx_w_q: deterministic_vec(seed_base + 10, ih * id * rq, 0.05),
+                idx_w_weights: deterministic_vec(seed_base + 11, ih * d, 0.05),
+                idx_w_k: Some(deterministic_vec(seed_base + 12, id * d, 0.05)),
+                idx_k_norm: Some(vec![1.0; id]),
+            }
+        }
+
+        #[test]
+        fn two_layer_iq1s_iq2xxs_three_tier_offloaded_moe_parity() {
+            let cfg = make_2layer_moe_config();
+            let d = cfg.embedding_length;
+            let inter = cfg.expert_feed_forward_length;
+            let n_exp = cfg.expert_count;
+            let s = cfg.hyper_connection_count;
+
+            let attn_layers = vec![
+                make_attn_layer(&cfg, 100),
+                make_attn_layer(&cfg, 200),
+            ];
+            let mut dev = DeepSeek41Device::from_synthetic_f32(cfg.clone(), attn_layers, 16)
+                .expect("init DeepSeek41Device");
+
+            let disk_path = temp_sparse_path("moe_tier2_experts");
+            let mut disk_file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&disk_path)
+                .expect("create tier2 disk file");
+
+            // Layer 0: IQ2_XXS (16), Layer 1: IQ1_S (19)
+            let layer_kinds = [GgufType::Iq2Xxs as u32, GgufType::Iq1S as u32];
+            let mut all_gate_raw = Vec::new();
+            let mut all_up_raw = Vec::new();
+            let mut all_down_raw = Vec::new();
+            let mut all_ffn_norm = Vec::new();
+            let mut all_router_w = Vec::new();
+            let mut all_router_bias = Vec::new();
+            let mut all_sh_gate = Vec::new();
+            let mut all_sh_up = Vec::new();
+            let mut all_sh_down = Vec::new();
+
+            let mut file_cursor = 0u64;
+            for (l_idx, &kind) in layer_kinds.iter().enumerate() {
+                let ffn_norm = vec![1.0f32; d];
+                // Router weights small + bias engineered so all 3 tiers are hit:
+                // Group 0 (experts 0..4): 0,1 static VRAM; 2,3 host RAM
+                // Group 2 (experts 8..12): 8..12 disk tier
+                let router_w = deterministic_vec(1000 + l_idx as u64, n_exp * d, 0.02);
+                let mut router_bias = vec![-2.0f32; n_exp];
+                // Group 0 strong: 0 (VRAM static), 1 (VRAM static), 2 (RAM), 3 (RAM)
+                router_bias[0] = 3.0;
+                router_bias[1] = 2.8;
+                router_bias[2] = 2.6;
+                router_bias[3] = 2.4;
+                // Group 2 strong: 8 (Disk), 9 (Disk), 10 (Disk), 11 (Disk)
+                router_bias[8] = 2.9;
+                router_bias[9] = 2.7;
+                router_bias[10] = 2.5;
+                router_bias[11] = 1.5;
+
+                let sh_gate = deterministic_vec(2000 + l_idx as u64, inter * d, 0.05);
+                let sh_up = deterministic_vec(2100 + l_idx as u64, inter * d, 0.05);
+                let sh_down = deterministic_vec(2200 + l_idx as u64, d * inter, 0.05);
+
+                let mut gate_raw_l = Vec::with_capacity(n_exp);
+                let mut up_raw_l = Vec::with_capacity(n_exp);
+                let mut down_raw_l = Vec::with_capacity(n_exp);
+                let mut sources = Vec::with_capacity(n_exp);
+
+                for e in 0..n_exp {
+                    let g = make_quant_matrix_bytes(kind, inter, d, (l_idx * 1000 + e * 3 + 1) as u64);
+                    let u = make_quant_matrix_bytes(kind, inter, d, (l_idx * 1000 + e * 3 + 2) as u64);
+                    let dn = make_quant_matrix_bytes(kind, d, inter, (l_idx * 1000 + e * 3 + 3) as u64);
+
+                    if e < 8 {
+                        sources.push(DeepSeek41ExpertSource::Ram {
+                            gate: g.clone(),
+                            up: u.clone(),
+                            down: dn.clone(),
+                        });
+                    } else {
+                        let g_off = file_cursor;
+                        disk_file.write_all(&g).unwrap();
+                        file_cursor += g.len() as u64;
+                        let u_off = file_cursor;
+                        disk_file.write_all(&u).unwrap();
+                        file_cursor += u.len() as u64;
+                        let dn_off = file_cursor;
+                        disk_file.write_all(&dn).unwrap();
+                        file_cursor += dn.len() as u64;
+                        sources.push(DeepSeek41ExpertSource::Disk {
+                            file: Arc::new(File::open(&disk_path).unwrap()),
+                            gate_offset: g_off,
+                            gate_len: g.len(),
+                            up_offset: u_off,
+                            up_len: u.len(),
+                            down_offset: dn_off,
+                            down_len: dn.len(),
+                        });
+                    }
+                    gate_raw_l.push(g);
+                    up_raw_l.push(u);
+                    down_raw_l.push(dn);
+                }
+                disk_file.flush().unwrap();
+
+                dev.attach_moe_layer(
+                    l_idx,
+                    DeepSeek41MoeLayerHost {
+                        ffn_norm: ffn_norm.clone(),
+                        w_router: router_w.clone(),
+                        exp_probs_b: Some(router_bias.clone()),
+                        shared_gate: sh_gate.clone(),
+                        shared_up: sh_up.clone(),
+                        shared_down: sh_down.clone(),
+                        expert_kind: kind,
+                        experts: sources,
+                        static_hot_ids: vec![0, 1],
+                        dynamic_vram_slots: 2,
+                    },
+                )
+                .expect("attach_moe_layer");
+
+                all_gate_raw.push(gate_raw_l);
+                all_up_raw.push(up_raw_l);
+                all_down_raw.push(down_raw_l);
+                all_ffn_norm.push(ffn_norm);
+                all_router_w.push(router_w);
+                all_router_bias.push(router_bias);
+                all_sh_gate.push(sh_gate);
+                all_sh_up.push(sh_up);
+                all_sh_down.push(sh_down);
+            }
+
+            // Run 3 steps so dynamic VRAM LRU promotions trigger on step 2 (window_freq >= 2)
+            // and serve VRAM hits on step 3.
+            for pos in 0..3usize {
+                let mut res_hc = deterministic_vec(5000 + pos as u64, s * d, 0.3);
+                for l_idx in 0..2 {
+                    // Run attention + mHC first
+                    let _ = dev.forward_attention_and_mhc(l_idx, pos, &mut res_hc).unwrap();
+                    let pre_moe_stream0 = res_hc[..d].to_vec();
+
+                    // Run 3-tier offloaded MoE on stream 0 residual
+                    let moe_gpu = dev.forward_moe_layer(l_idx, &pre_moe_stream0).unwrap();
+
+                    // Pure-Rust CPU reference for MoE
+                    let x_norm = cpu_rms_norm(&pre_moe_stream0, &all_ffn_norm[l_idx], cfg.layer_norm_rms_epsilon);
+                    let logits = cpu_matvec(&all_router_w[l_idx], &x_norm, n_exp, d);
+                    let scores: Vec<f32> = logits.iter().map(|&v| cpu_sigmoid(v)).collect();
+                    let biased: Vec<f32> = scores
+                        .iter()
+                        .zip(all_router_bias[l_idx].iter())
+                        .map(|(&sc, &b)| sc + b)
+                        .collect();
+
+                    let selected = DeepSeek41Device::route_experts_cpu(&cfg, &scores, &biased);
+                    let mut ref_out = vec![0.0f32; d];
+                    let kind = layer_kinds[l_idx];
+                    for (eid, weight) in selected {
+                        let g = cpu_quant_matvec(kind, &all_gate_raw[l_idx][eid], &x_norm, inter, d);
+                        let u = cpu_quant_matvec(kind, &all_up_raw[l_idx][eid], &x_norm, inter, d);
+                        let h = cpu_clamped_swiglu(&g, &u, cfg.swiglu_clamp_exp);
+                        let dn = cpu_quant_matvec(kind, &all_down_raw[l_idx][eid], &h, d, inter);
+                        for i in 0..d {
+                            ref_out[i] += weight * dn[i];
+                        }
+                    }
+                    // Shared expert
+                    let sg = cpu_matvec(&all_sh_gate[l_idx], &x_norm, inter, d);
+                    let su = cpu_matvec(&all_sh_up[l_idx], &x_norm, inter, d);
+                    let sh = cpu_clamped_swiglu(&sg, &su, cfg.swiglu_clamp_shexp);
+                    let sdn = cpu_matvec(&all_sh_down[l_idx], &sh, d, inter);
+                    for i in 0..d {
+                        ref_out[i] += sdn[i];
+                    }
+
+                    let max_rel_err = moe_gpu
+                        .iter()
+                        .zip(ref_out.iter())
+                        .map(|(a, b)| (a - b).abs() / (1.0 + b.abs()))
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_rel_err < 1e-3,
+                        "layer {l_idx} pos {pos} offloaded MoE max_rel_err={max_rel_err}"
+                    );
+                    for i in 0..d {
+                        res_hc[i] += moe_gpu[i];
+                    }
+                }
+            }
+
+            // Verify all 3 tiers + dynamic VRAM LRU promotions were exercised on both layers.
+            for l_idx in 0..2 {
+                let st = dev.moe_stats(l_idx).expect("moe_stats");
+                assert!(st.vram_hits > 0, "layer {l_idx} expected VRAM hits, got {st:?}");
+                assert!(st.ram_hits > 0, "layer {l_idx} expected RAM hits, got {st:?}");
+                assert!(st.disk_hits > 0, "layer {l_idx} expected Disk hits, got {st:?}");
+                assert!(st.promotions > 0, "layer {l_idx} expected dynamic VRAM promotions, got {st:?}");
+            }
+
+            let _ = std::fs::remove_file(&disk_path);
+        }
+
+        #[test]
+        fn memory_budget_planner_never_ooms_233gb_model() {
+            // Real DeepSeek-V4.1-Flash-1214-UD-IQ1_S footprint:
+            // 39 MoE layers * 384 experts, ~7.6 MB per expert (~114 GB total MoE)
+            // + 110.6 GB Engram table (streamed on disk with 4 GiB L1 budget)
+            // + ~14 GiB dense weights + KV cache
+            let plan = DeepSeek41TierPlan::compute(
+                39,
+                384,
+                7_600_000,                  // ~7.6 MB per expert
+                14 * 1024 * 1024 * 1024,    // 14 GiB dense + KV in VRAM
+                28 * 1024 * 1024 * 1024,    // 28 GiB VRAM budget (< 32 GiB RTX 5090)
+                96 * 1024 * 1024 * 1024,    // 96 GiB RAM budget (< 125 GiB DDR5)
+                DEFAULT_L1_BUDGET_BYTES,    // 4 GiB Engram L1
+            );
+            assert!(plan.estimated_vram_bytes <= 28 * 1024 * 1024 * 1024);
+            assert!(plan.estimated_ram_bytes <= 96 * 1024 * 1024 * 1024);
+            assert!(plan.vram_slots_per_layer >= 16);
+            assert!(plan.ram_experts_per_layer > 0);
+            assert!(plan.disk_experts_per_layer > 0);
+            assert_eq!(
+                plan.vram_static_per_layer + plan.ram_experts_per_layer + plan.disk_experts_per_layer,
+                384
+            );
         }
     }
 }

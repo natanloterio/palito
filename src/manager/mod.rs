@@ -10,8 +10,9 @@ pub use arbiter::{
     ResidencyState, VramArbiter, default_wayland_reserve,
 };
 pub use client::{
-    DEFAULT_STREAM_CHANNEL_CAPACITY, ImageInput, LlmChunk, LlmClient, LlmFinish, LlmRequest,
-    LlmStream, LlmStreamEvent, LlmStreamSender, ManagedEngine, RealLlmEngine,
+    AudioStreamSender, DEFAULT_AUDIO_STREAM_CHANNEL_CAPACITY, DEFAULT_STREAM_CHANNEL_CAPACITY,
+    ImageInput, LlmChunk, LlmClient, LlmFinish, LlmRequest, LlmStream, LlmStreamEvent,
+    LlmStreamSender, ManagedEngine, RealLlmEngine, SttClient, SttEngine, TtsClient, TtsEngine,
 };
 pub use manifest::{
     ArtifactAuthMode, HardwareProbe, Manifest, ModelCapabilities, ModelId, ModelKind, ModelSpec,
@@ -23,9 +24,12 @@ pub use crate::slots::CancelFlag;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::sync_channel;
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crate::audio::{AudioPcmStream, SttTranscript, TtsRequest};
 
 use crate::grammar::JsonSchema;
 use crate::manager::manifest::{DefaultMetadataResolver, MetadataResolver};
@@ -311,12 +315,45 @@ impl std::ops::Deref for CancelHandle {
     }
 }
 
+enum JobPayload {
+    Llm {
+        request: LlmRequest,
+        sender: LlmStreamSender,
+    },
+    Stt {
+        pcm: Arc<[f32]>,
+        reply: SyncSender<ManagerResult<SttTranscript>>,
+    },
+    Tts {
+        request: TtsRequest,
+        sender: AudioStreamSender,
+    },
+}
+
+fn fail_job_payload(payload: JobPayload, err: ManagerError) {
+    match payload {
+        JobPayload::Llm { sender, .. } => {
+            sender.send_terminal(LlmStreamEvent::Error(err));
+        }
+        JobPayload::Stt { reply, .. } => {
+            let _ = reply.try_send(Err(err));
+        }
+        JobPayload::Tts { sender, .. } => {
+            let core_err = match err {
+                ManagerError::Cancelled => crate::Error::Cancelled,
+                ManagerError::Core(e) => e,
+                other => crate::Error::Backend(other.to_string()),
+            };
+            sender.send_error(core_err);
+        }
+    }
+}
+
 struct ScheduledJob {
     model_id: ModelId,
     engine: Arc<dyn ManagedEngine>,
-    request: LlmRequest,
+    payload: JobPayload,
     cancel: CancelFlag,
-    sender: LlmStreamSender,
     _cancel_reg: CancelRegistration,
 }
 
@@ -414,8 +451,7 @@ impl PriorityScheduler {
         }
         drop(guard);
         for job in cancelled {
-            job.sender
-                .send_terminal(LlmStreamEvent::Error(ManagerError::Cancelled));
+            fail_job_payload(job.payload, ManagerError::Cancelled);
         }
     }
 
@@ -476,41 +512,84 @@ fn spawn_scheduler_worker(
                 };
 
                 if job.cancel.is_cancelled() {
-                    job.sender
-                        .send_terminal(LlmStreamEvent::Error(ManagerError::Cancelled));
+                    fail_job_payload(job.payload, ManagerError::Cancelled);
                     continue;
                 }
 
                 let lease = match arbiter.acquire(job.model_id.clone()) {
                     Ok(lease) => lease,
                     Err(err) => {
-                        job.sender
-                            .send_terminal(LlmStreamEvent::Error(ManagerError::Core(err)));
+                        fail_job_payload(job.payload, ManagerError::Core(err));
                         continue;
                     }
                 };
+                let use_cpu = lease.is_cpu_fallback();
 
-                let outcome =
-                    job.engine
-                        .generate_llm_stream(job.request, job.cancel.clone(), &job.sender);
-                drop(lease);
+                match job.payload {
+                    JobPayload::Llm { request, sender } => {
+                        let outcome =
+                            job.engine
+                                .generate_llm_stream(request, job.cancel.clone(), &sender);
+                        drop(lease);
 
-                match outcome {
-                    Ok(finish) => {
-                        if job.cancel.is_cancelled() {
-                            job.sender
-                                .send_terminal(LlmStreamEvent::Error(ManagerError::Cancelled));
-                        } else {
-                            job.sender.send_terminal(LlmStreamEvent::Finished(finish));
+                        match outcome {
+                            Ok(finish) => {
+                                if job.cancel.is_cancelled() {
+                                    sender.send_terminal(LlmStreamEvent::Error(
+                                        ManagerError::Cancelled,
+                                    ));
+                                } else {
+                                    sender.send_terminal(LlmStreamEvent::Finished(finish));
+                                }
+                            }
+                            Err(crate::Error::Cancelled) => {
+                                sender.send_terminal(LlmStreamEvent::Error(
+                                    ManagerError::Cancelled,
+                                ));
+                            }
+                            Err(err) => {
+                                sender.send_terminal(LlmStreamEvent::Error(ManagerError::Core(
+                                    err,
+                                )));
+                            }
                         }
                     }
-                    Err(crate::Error::Cancelled) => {
-                        job.sender
-                            .send_terminal(LlmStreamEvent::Error(ManagerError::Cancelled));
+                    JobPayload::Stt { pcm, reply } => {
+                        let outcome =
+                            job.engine
+                                .transcribe_stt(&pcm, use_cpu, job.cancel.clone());
+                        drop(lease);
+
+                        let res = match outcome {
+                            Ok(_) if job.cancel.is_cancelled() => Err(ManagerError::Cancelled),
+                            Ok(transcript) => Ok(transcript),
+                            Err(crate::Error::Cancelled) => Err(ManagerError::Cancelled),
+                            Err(err) => Err(ManagerError::Core(err)),
+                        };
+                        let _ = reply.try_send(res);
                     }
-                    Err(err) => {
-                        job.sender
-                            .send_terminal(LlmStreamEvent::Error(ManagerError::Core(err)));
+                    JobPayload::Tts { request, sender } => {
+                        let outcome = job.engine.synthesize_tts_stream(
+                            request,
+                            use_cpu,
+                            job.cancel.clone(),
+                            &sender,
+                        );
+                        drop(lease);
+
+                        match outcome {
+                            Ok(()) => {
+                                if job.cancel.is_cancelled() {
+                                    sender.send_error(crate::Error::Cancelled);
+                                }
+                            }
+                            Err(crate::Error::Cancelled) => {
+                                sender.send_error(crate::Error::Cancelled);
+                            }
+                            Err(err) => {
+                                sender.send_error(err);
+                            }
+                        }
                     }
                 }
             }
@@ -965,6 +1044,60 @@ impl ModelManager {
         ))
     }
 
+    /// Returns a typed [`SttClient`] for `target`.
+    ///
+    /// Fails fast with [`ManagerError::CapabilityMismatch`] if the resolved model
+    /// does not support audio input (`audio_in`), before loading any physical weights.
+    pub fn stt(self: &Arc<Self>, target: Target) -> ManagerResult<SttClient> {
+        let (role_binding, model_id, spec) = self.resolve_target(&target)?;
+        let capabilities = spec.effective_capabilities();
+        if !capabilities.audio_in {
+            return Err(ManagerError::CapabilityMismatch {
+                target,
+                model_id,
+                required: "audio_in",
+                available: capabilities,
+            });
+        }
+
+        let engine = self.get_or_load_engine(&model_id)?;
+        Ok(SttClient::new(
+            Arc::clone(self),
+            target,
+            model_id,
+            role_binding,
+            capabilities,
+            engine,
+        ))
+    }
+
+    /// Returns a typed [`TtsClient`] for `target`.
+    ///
+    /// Fails fast with [`ManagerError::CapabilityMismatch`] if the resolved model
+    /// does not support audio output (`audio_out`), before loading any physical weights.
+    pub fn tts(self: &Arc<Self>, target: Target) -> ManagerResult<TtsClient> {
+        let (role_binding, model_id, spec) = self.resolve_target(&target)?;
+        let capabilities = spec.effective_capabilities();
+        if !capabilities.audio_out {
+            return Err(ManagerError::CapabilityMismatch {
+                target,
+                model_id,
+                required: "audio_out",
+                available: capabilities,
+            });
+        }
+
+        let engine = self.get_or_load_engine(&model_id)?;
+        Ok(TtsClient::new(
+            Arc::clone(self),
+            target,
+            model_id,
+            role_binding,
+            capabilities,
+            engine,
+        ))
+    }
+
     /// Creates an RAII child [`CancelHandle`] linked to [`ModelManager::cancel_all`].
     pub fn child_cancel_flag(&self) -> CancelHandle {
         self.cancel_tree.child_handle()
@@ -999,9 +1132,89 @@ impl ModelManager {
             ScheduledJob {
                 model_id,
                 engine,
-                request,
+                payload: JobPayload::Llm { request, sender },
                 cancel,
-                sender,
+                _cancel_reg: cancel_reg,
+            },
+        )?;
+
+        Ok(stream)
+    }
+
+    pub(crate) fn submit_stt(
+        &self,
+        model_id: ModelId,
+        engine: Arc<dyn ManagedEngine>,
+        pcm: Arc<[f32]>,
+        priority: Priority,
+        cancel: CancelFlag,
+    ) -> ManagerResult<SttTranscript> {
+        if cancel.is_cancelled() {
+            return Err(ManagerError::Cancelled);
+        }
+
+        let (reply_tx, reply_rx) = sync_channel(1);
+        let cancel_reg = self.cancel_tree.register_owned(cancel.clone());
+
+        self.scheduler.enqueue(
+            priority,
+            ScheduledJob {
+                model_id,
+                engine,
+                payload: JobPayload::Stt {
+                    pcm,
+                    reply: reply_tx,
+                },
+                cancel: cancel.clone(),
+                _cancel_reg: cancel_reg,
+            },
+        )?;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(ManagerError::Cancelled);
+            }
+            match reply_rx.recv_timeout(Duration::from_millis(2)) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return if cancel.is_cancelled() {
+                        Err(ManagerError::Cancelled)
+                    } else {
+                        Err(ManagerError::Scheduler(
+                            "STT job reply channel disconnected".into(),
+                        ))
+                    };
+                }
+            }
+        }
+    }
+
+    pub(crate) fn submit_tts(
+        &self,
+        model_id: ModelId,
+        engine: Arc<dyn ManagedEngine>,
+        request: TtsRequest,
+        priority: Priority,
+        cancel: CancelFlag,
+    ) -> ManagerResult<AudioPcmStream> {
+        if cancel.is_cancelled() {
+            return Err(ManagerError::Cancelled);
+        }
+
+        let sample_rate_hz = engine.tts_sample_rate_hz();
+        let (tx, rx) = sync_channel(DEFAULT_AUDIO_STREAM_CHANNEL_CAPACITY);
+        let cancel_reg = self.cancel_tree.register_owned(cancel.clone());
+        let sender = AudioStreamSender::new(tx, cancel.clone());
+        let stream = AudioPcmStream::from_channel(rx, cancel.clone(), sample_rate_hz);
+
+        self.scheduler.enqueue(
+            priority,
+            ScheduledJob {
+                model_id,
+                engine,
+                payload: JobPayload::Tts { request, sender },
+                cancel,
                 _cancel_reg: cancel_reg,
             },
         )?;

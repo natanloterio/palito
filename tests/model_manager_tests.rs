@@ -3,13 +3,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
+use palito::audio::{
+    AudioFrame, MelConfig, SttConfig, SttConv1dWeights, SttDecoderLayerWeights,
+    SttEncoderLayerWeights, SttLayerNormWeights, SttLinearWeights, SttTranscript, SttWeights,
+    TtsActivation, TtsConfig, TtsConv1dWeights, TtsConvTranspose1dWeights, TtsRequest,
+    TtsResidualBlockWeights, TtsUpsampleStageWeights, TtsWeights,
+};
 use palito::engine::FinishReason;
 use palito::grammar::JsonSchema;
 use palito::manager::{
-    EngineFactory, EvictableModel, ImageInput, LlmChunk, LlmFinish, LlmRequest, LlmStreamSender,
-    ManagedEngine, ManagerError, ModelCapabilities, ModelId, ModelKind, ModelManager,
-    ModelSpec, Priority, ResidencyPolicy, ResolvedManifest, RoleBinding, RoleId,
-    RuntimeConfig, Target, VramArbiter,
+    AudioStreamSender, EngineFactory, EvictableModel, ImageInput, LlmChunk, LlmFinish, LlmRequest,
+    LlmStreamSender, ManagedEngine, ManagerError, ModelCapabilities, ModelId, ModelKind,
+    ModelManager, ModelSpec, Priority, ResidencyPolicy, ResolvedManifest, RoleBinding, RoleId,
+    RuntimeConfig, SttEngine, Target, TtsEngine, VramArbiter,
 };
 use palito::sampling::Sampling;
 use palito::slots::CancelFlag;
@@ -982,4 +988,734 @@ fn test_raw_rgb_multimodal_cancellation() {
         matches!(res, Err(ManagerError::Cancelled)),
         "expected Cancelled after mid-stream cancel, got {res:?}"
     );
+}
+
+fn det_audio_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let bits = ((state >> 33) as u32) as f32 / (u32::MAX as f32);
+        out.push((bits * 2.0 - 1.0) * scale);
+    }
+    out
+}
+
+fn tiny_stt_weights() -> SttWeights {
+    let mel = MelConfig {
+        sample_rate_hz: 16_000,
+        n_fft: 256,
+        hop_length: 160,
+        n_mels: 16,
+        f_min: 0.0,
+        f_max: 8_000.0,
+    };
+    let d_model = 16;
+    let n_head = 2;
+    let d_ff = 32;
+    let vocab_size = 16;
+    let max_source_positions = 64;
+    let max_target_positions = 16;
+
+    let make_linear = |in_dim: usize, out_dim: usize, seed: u64| SttLinearWeights {
+        in_dim,
+        out_dim,
+        weight: det_audio_vec(out_dim * in_dim, seed, 0.1),
+        bias: Some(det_audio_vec(out_dim, seed + 1, 0.02)),
+    };
+    let make_ln = |seed: u64| SttLayerNormWeights {
+        weight: vec![1.0; d_model],
+        bias: det_audio_vec(d_model, seed, 0.01),
+    };
+
+    SttWeights {
+        config: SttConfig {
+            mel: mel.clone(),
+            d_model,
+            n_head,
+            d_ff,
+            n_encoder_layers: 1,
+            n_decoder_layers: 1,
+            vocab_size,
+            max_source_positions,
+            max_target_positions,
+            sot_token_id: 1,
+            eot_token_id: 2,
+            max_decode_tokens: 4,
+            eps: 1e-5,
+        },
+        conv1: SttConv1dWeights {
+            in_channels: mel.n_mels,
+            out_channels: d_model,
+            kernel_size: 3,
+            stride: 1,
+            padding: 1,
+            weight: det_audio_vec(d_model * mel.n_mels * 3, 10, 0.1),
+            bias: det_audio_vec(d_model, 11, 0.01),
+        },
+        conv2: SttConv1dWeights {
+            in_channels: d_model,
+            out_channels: d_model,
+            kernel_size: 3,
+            stride: 2,
+            padding: 1,
+            weight: det_audio_vec(d_model * d_model * 3, 12, 0.1),
+            bias: det_audio_vec(d_model, 13, 0.01),
+        },
+        enc_pos_embd: det_audio_vec(max_source_positions * d_model, 14, 0.05),
+        encoder_layers: vec![SttEncoderLayerWeights {
+            self_attn_ln: make_ln(20),
+            q_proj: make_linear(d_model, d_model, 21),
+            k_proj: make_linear(d_model, d_model, 22),
+            v_proj: make_linear(d_model, d_model, 23),
+            o_proj: make_linear(d_model, d_model, 24),
+            ffn_ln: make_ln(25),
+            fc1: make_linear(d_model, d_ff, 26),
+            fc2: make_linear(d_ff, d_model, 27),
+        }],
+        enc_ln_post: make_ln(28),
+        token_embd: det_audio_vec(vocab_size * d_model, 29, 0.15),
+        dec_pos_embd: det_audio_vec(max_target_positions * d_model, 30, 0.05),
+        decoder_layers: vec![SttDecoderLayerWeights {
+            self_attn_ln: make_ln(40),
+            self_q_proj: make_linear(d_model, d_model, 41),
+            self_k_proj: make_linear(d_model, d_model, 42),
+            self_v_proj: make_linear(d_model, d_model, 43),
+            self_o_proj: make_linear(d_model, d_model, 44),
+            cross_attn_ln: make_ln(45),
+            cross_q_proj: make_linear(d_model, d_model, 46),
+            cross_k_proj: make_linear(d_model, d_model, 47),
+            cross_v_proj: make_linear(d_model, d_model, 48),
+            cross_o_proj: make_linear(d_model, d_model, 49),
+            ffn_ln: make_ln(50),
+            fc1: make_linear(d_model, d_ff, 51),
+            fc2: make_linear(d_ff, d_model, 52),
+        }],
+        dec_ln_post: make_ln(53),
+        vocab_pieces: (0..vocab_size).map(|i| format!("w{i} ")).collect(),
+    }
+}
+
+fn tiny_tts_weights() -> TtsWeights {
+    let make_conv1d = |in_c: usize,
+                       out_c: usize,
+                       kernel_size: usize,
+                       stride: usize,
+                       padding: usize,
+                       dilation: usize,
+                       seed: u64| TtsConv1dWeights {
+        in_channels: in_c,
+        out_channels: out_c,
+        kernel_size,
+        stride,
+        padding,
+        dilation,
+        weight: det_audio_vec(out_c * in_c * kernel_size, seed, 0.08),
+        bias: det_audio_vec(out_c, seed + 1, 0.02),
+    };
+    let make_res = |ch: usize, seed: u64| TtsResidualBlockWeights {
+        channels: ch,
+        activation: TtsActivation::Silu,
+        snake_alpha1: Vec::new(),
+        conv1: make_conv1d(ch, ch, 3, 1, 1, 1, seed),
+        snake_alpha2: Vec::new(),
+        conv2: make_conv1d(ch, ch, 3, 1, 1, 1, seed + 2),
+    };
+
+    let d_acoustic = 8;
+    let mel_channels = 8;
+    let voc_ch = 8;
+    let up_ch = 4;
+
+    TtsWeights {
+        config: TtsConfig {
+            sample_rate_hz: 24_000,
+            vocab_size: 128,
+            n_voices: 2,
+            d_acoustic,
+            mel_channels,
+            base_frames_per_token: 4,
+            chunk_samples: 32,
+            stream_channel_capacity: 8,
+        },
+        token_embd: det_audio_vec(128 * d_acoustic, 100, 0.1),
+        voice_embd: det_audio_vec(2 * d_acoustic, 101, 0.05),
+        voice_names: vec!["default".into(), "bright".into()],
+        acoustic_in_conv: make_conv1d(d_acoustic, d_acoustic, 3, 1, 1, 1, 102),
+        acoustic_blocks: vec![make_res(d_acoustic, 104)],
+        acoustic_out_conv: make_conv1d(d_acoustic, mel_channels, 3, 1, 1, 1, 108),
+        vocoder_conv_pre: make_conv1d(mel_channels, voc_ch, 3, 1, 1, 1, 110),
+        vocoder_stages: vec![TtsUpsampleStageWeights {
+            activation: TtsActivation::Silu,
+            snake_alpha: Vec::new(),
+            upsample: TtsConvTranspose1dWeights {
+                in_channels: voc_ch,
+                out_channels: up_ch,
+                kernel_size: 4,
+                stride: 2,
+                padding: 1,
+                weight: det_audio_vec(voc_ch * up_ch * 4, 112, 0.08),
+                bias: det_audio_vec(up_ch, 113, 0.01),
+            },
+            res_blocks: vec![make_res(up_ch, 114)],
+        }],
+        vocoder_post_activation: TtsActivation::Silu,
+        vocoder_post_snake_alpha: Vec::new(),
+        vocoder_conv_post: make_conv1d(up_ch, 1, 3, 1, 1, 1, 118),
+    }
+}
+
+fn voice_manifest(
+    stt_residency: ResidencyPolicy,
+    tts_residency: ResidencyPolicy,
+    cpu_fallback: bool,
+) -> ResolvedManifest {
+    let mut models = BTreeMap::new();
+    models.insert(
+        ModelId::from("vlm_4b"),
+        ModelSpec {
+            kind: ModelKind::Vlm,
+            source: "registry:qwen3-vl-4b".into(),
+            format: None,
+            residency: ResidencyPolicy::CpuOnly,
+            backend: Some("cpu".into()),
+            cpu_fallback: true,
+            kv: None,
+            vision: None,
+            audio: None,
+            capabilities: None,
+        },
+    );
+    models.insert(
+        ModelId::from("stt_small"),
+        ModelSpec {
+            kind: ModelKind::Stt,
+            source: "registry:whisper-small".into(),
+            format: None,
+            residency: stt_residency,
+            backend: Some("cpu".into()),
+            cpu_fallback,
+            kv: None,
+            vision: None,
+            audio: None,
+            capabilities: None,
+        },
+    );
+    models.insert(
+        ModelId::from("tts_kokoro"),
+        ModelSpec {
+            kind: ModelKind::Tts,
+            source: "registry:kokoro-82m".into(),
+            format: None,
+            residency: tts_residency,
+            backend: Some("cpu".into()),
+            cpu_fallback,
+            kv: None,
+            vision: None,
+            audio: None,
+            capabilities: None,
+        },
+    );
+
+    let mut roles = BTreeMap::new();
+    roles.insert(RoleId::from("planner"), ModelId::from("vlm_4b"));
+    roles.insert(RoleId::from("stt"), ModelId::from("stt_small"));
+    roles.insert(RoleId::from("tts"), ModelId::from("tts_kokoro"));
+
+    ResolvedManifest {
+        manifest_version: 1,
+        profile: Some("compact_8gb".into()),
+        runtime: RuntimeConfig {
+            backend: Some("cpu".into()),
+            ..RuntimeConfig::default()
+        },
+        roles,
+        models,
+    }
+}
+
+struct RecordingAudioEngine {
+    model_id: ModelId,
+    kind: ModelKind,
+    capabilities: ModelCapabilities,
+    events: Arc<Mutex<Vec<String>>>,
+    slow_tts_frames: usize,
+}
+
+impl EvictableModel for RecordingAudioEngine {
+    fn evict_gpu(&self) -> palito::Result<()> {
+        Ok(())
+    }
+}
+
+impl ManagedEngine for RecordingAudioEngine {
+    fn model_id(&self) -> &ModelId {
+        &self.model_id
+    }
+
+    fn kind(&self) -> ModelKind {
+        self.kind
+    }
+
+    fn capabilities(&self) -> &ModelCapabilities {
+        &self.capabilities
+    }
+
+    fn transcribe_stt(
+        &self,
+        pcm: &[f32],
+        _use_cpu: bool,
+        cancel: CancelFlag,
+    ) -> palito::Result<SttTranscript> {
+        if cancel.is_cancelled() {
+            return Err(palito::Error::Cancelled);
+        }
+        self.events.lock().unwrap().push("stt".into());
+        Ok(SttTranscript {
+            text: format!("transcribed:{}", pcm.len()),
+            token_ids: vec![1, 2],
+            encoder_frames: 4,
+        })
+    }
+
+    fn synthesize_tts_stream(
+        &self,
+        request: TtsRequest,
+        _use_cpu: bool,
+        cancel: CancelFlag,
+        tx: &AudioStreamSender,
+    ) -> palito::Result<()> {
+        self.events.lock().unwrap().push("tts".into());
+        let count = self.slow_tts_frames.max(2);
+        for i in 0..count {
+            if cancel.is_cancelled() {
+                return Err(palito::Error::Cancelled);
+            }
+            let sample = ((i as f32) * 0.01).sin().clamp(-1.0, 1.0);
+            tx.send_frame(AudioFrame::new(24_000, vec![sample; 32]))?;
+            if self.slow_tts_frames > 0 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let _ = request.text;
+        Ok(())
+    }
+}
+
+#[test]
+fn test_stt_and_tts_clients_route_with_realtime_audio_priority() {
+    let manifest = voice_manifest(ResidencyPolicy::CpuOnly, ResidencyPolicy::CpuOnly, true);
+    let factory: EngineFactory = Arc::new(|id, spec| match spec.kind {
+        ModelKind::Stt => Ok(Arc::new(SttEngine::new_cpu(id.clone(), tiny_stt_weights())?)),
+        ModelKind::Tts => Ok(Arc::new(TtsEngine::new_cpu(id.clone(), tiny_tts_weights())?)),
+        _ => Ok(Arc::new(MockLlmEngine::new(
+            id.clone(),
+            spec.kind,
+            spec.effective_capabilities(),
+        ))),
+    });
+
+    let arbiter = Arc::new(VramArbiter::new(8 * 1024 * 1024 * 1024, 768 * 1024 * 1024));
+    let manager = ModelManager::from_manifest_with_factory(manifest, arbiter, factory).unwrap();
+
+    // 1. SttClient via Target::Role("stt")
+    let stt = manager.stt(Target::Role("stt".into())).unwrap();
+    assert_eq!(stt.model_id(), &ModelId::from("stt_small"));
+    assert_eq!(stt.effective_priority(), Priority::RealtimeAudio);
+    assert!(stt.capabilities().audio_in);
+
+    let pcm: Vec<f32> = (0..1600)
+        .map(|i| (i as f32 * 0.05).sin() * 0.25)
+        .collect();
+    let transcript = stt.transcribe(&pcm, CancelFlag::new()).unwrap();
+    assert!(transcript.encoder_frames > 0);
+    assert!(!transcript.token_ids.is_empty());
+
+    // 2. TtsClient via Target::Role("tts") streaming bounded AudioFrame chunks
+    let tts = manager.tts(Target::Role("tts".into())).unwrap();
+    assert_eq!(tts.model_id(), &ModelId::from("tts_kokoro"));
+    assert_eq!(tts.effective_priority(), Priority::RealtimeAudio);
+    assert_eq!(tts.sample_rate_hz(), 24_000);
+    assert!(tts.capabilities().audio_out);
+
+    let stream = tts
+        .synthesize_stream(TtsRequest::new("hello voice"), CancelFlag::new())
+        .unwrap();
+    assert_eq!(stream.sample_rate_hz(), 24_000);
+    let mut frames = Vec::new();
+    for item in stream {
+        let frame = item.expect("valid AudioFrame chunk");
+        assert_eq!(frame.sample_rate_hz, 24_000);
+        assert!(!frame.pcm.is_empty());
+        assert!(frame.pcm.len() <= 32, "chunk must stay bounded");
+        for &s in frame.pcm.iter() {
+            assert!(s.is_finite() && (-1.0..=1.0).contains(&s));
+        }
+        frames.push(frame);
+    }
+    assert!(frames.len() >= 2, "expected multiple bounded PCM chunks");
+
+    // 3. Verify P0 RealtimeAudio STT/TTS preempt lower-priority LLM lanes in the scheduler.
+    let order = Arc::new(Mutex::new(Vec::<String>::new()));
+    let gate = Arc::new((Barrier::new(2), Barrier::new(2)));
+    let order_clone = Arc::clone(&order);
+    let gate_clone = Arc::clone(&gate);
+    let llm_log = Arc::new(Mutex::new(Vec::new()));
+    let llm_log_clone = Arc::clone(&llm_log);
+    let prio_factory: EngineFactory = Arc::new(move |id, spec| match spec.kind {
+        ModelKind::Stt | ModelKind::Tts => Ok(Arc::new(RecordingAudioEngine {
+            model_id: id.clone(),
+            kind: spec.kind,
+            capabilities: spec.effective_capabilities(),
+            events: Arc::clone(&order_clone),
+            slow_tts_frames: 0,
+        })),
+        _ => {
+            let mut engine =
+                MockLlmEngine::new(id.clone(), spec.kind, spec.effective_capabilities());
+            engine.gate = Some(Arc::clone(&gate_clone));
+            engine.log = Arc::clone(&llm_log_clone);
+            Ok(Arc::new(engine))
+        }
+    });
+    let arbiter2 = Arc::new(VramArbiter::new(8 * 1024 * 1024 * 1024, 768 * 1024 * 1024));
+    let mgr2 = ModelManager::from_manifest_with_factory(
+        voice_manifest(ResidencyPolicy::CpuOnly, ResidencyPolicy::CpuOnly, true),
+        arbiter2,
+        prio_factory,
+    )
+    .unwrap();
+
+    let planner = mgr2.llm(Target::Role("planner".into())).unwrap();
+    let stt2 = mgr2.stt(Target::Role("stt".into())).unwrap();
+    let tts2 = mgr2.tts(Target::Role("tts".into())).unwrap();
+
+    let gate_stream = planner
+        .generate_stream(LlmRequest::from_prompt("__GATE__"), CancelFlag::new())
+        .unwrap();
+    gate.0.wait();
+
+    // Enqueue Background LLM first, then RealtimeAudio TTS and STT.
+    let bg_llm = planner
+        .generate_stream(
+            LlmRequest::from_prompt("bg_llm").with_priority(Priority::Background),
+            CancelFlag::new(),
+        )
+        .unwrap();
+    let tts_stream = tts2
+        .synthesize_stream(TtsRequest::new("hi"), CancelFlag::new())
+        .unwrap();
+    let stt_handle = {
+        let stt2 = stt2.clone();
+        std::thread::spawn(move || stt2.transcribe(&[0.1f32; 320], CancelFlag::new()))
+    };
+    // Give the STT thread a moment to enqueue on P0 before releasing the gate.
+    std::thread::sleep(Duration::from_millis(20));
+
+    gate.1.wait();
+
+    let _ = gate_stream.collect_text().unwrap();
+    let tts_pcm = tts_stream.collect_pcm().unwrap();
+    assert!(!tts_pcm.is_empty());
+    let stt_res = stt_handle.join().unwrap().unwrap();
+    assert_eq!(stt_res.text, "transcribed:320");
+    let _ = bg_llm.collect_text().unwrap();
+
+    let executed = order.lock().unwrap();
+    assert_eq!(*executed, vec!["tts", "stt"]);
+    let llm_recorded = llm_log.lock().unwrap();
+    assert_eq!(llm_recorded.len(), 2);
+    assert_eq!(llm_recorded[1].0, "bg_llm");
+    assert_eq!(llm_recorded[1].1, Priority::Background);
+}
+
+#[test]
+fn test_stt_and_tts_capability_mismatch_fails_fast() {
+    let manifest = voice_manifest(ResidencyPolicy::CpuOnly, ResidencyPolicy::CpuOnly, true);
+    let loads = Arc::new(AtomicUsize::new(0));
+    let loads_clone = Arc::clone(&loads);
+    let factory: EngineFactory = Arc::new(move |id, spec| {
+        loads_clone.fetch_add(1, Ordering::SeqCst);
+        Ok(Arc::new(MockLlmEngine::new(
+            id.clone(),
+            spec.kind,
+            spec.effective_capabilities(),
+        )))
+    });
+
+    let arbiter = Arc::new(VramArbiter::new(8 * 1024 * 1024 * 1024, 768 * 1024 * 1024));
+    let manager = ModelManager::from_manifest_with_factory(manifest, arbiter, factory).unwrap();
+
+    // Requesting STT on planner (VLM) or tts (TTS) must fail fast with CapabilityMismatch.
+    let err_stt_planner = manager
+        .stt(Target::Role("planner".into()))
+        .expect_err("planner must not be addressable as STT");
+    assert!(matches!(
+        err_stt_planner,
+        ManagerError::CapabilityMismatch {
+            required: "audio_in",
+            ..
+        }
+    ));
+
+    let err_stt_tts = manager
+        .stt(Target::Role("tts".into()))
+        .expect_err("tts role must not be addressable as STT");
+    assert!(matches!(
+        err_stt_tts,
+        ManagerError::CapabilityMismatch {
+            required: "audio_in",
+            ..
+        }
+    ));
+
+    // Requesting TTS on planner (VLM) or stt (STT) must fail fast with CapabilityMismatch.
+    let err_tts_planner = manager
+        .tts(Target::Role("planner".into()))
+        .expect_err("planner must not be addressable as TTS");
+    assert!(matches!(
+        err_tts_planner,
+        ManagerError::CapabilityMismatch {
+            required: "audio_out",
+            ..
+        }
+    ));
+
+    let err_tts_stt = manager
+        .tts(Target::Role("stt".into()))
+        .expect_err("stt role must not be addressable as TTS");
+    assert!(matches!(
+        err_tts_stt,
+        ManagerError::CapabilityMismatch {
+            required: "audio_out",
+            ..
+        }
+    ));
+
+    // None of the physical models should have been loaded.
+    assert_eq!(loads.load(Ordering::SeqCst), 0);
+
+    // Unknown role / model errors still propagate cleanly.
+    assert!(matches!(
+        manager.stt(Target::Role("missing".into())),
+        Err(ManagerError::UnknownRole(_))
+    ));
+    assert!(matches!(
+        manager.tts(Target::Model("missing".into())),
+        Err(ManagerError::UnknownModel(_))
+    ));
+}
+
+#[test]
+fn test_stt_and_tts_evictable_gpu_cpu_fallback_under_vram_pressure() {
+    let manifest = voice_manifest(
+        ResidencyPolicy::EvictableGpu,
+        ResidencyPolicy::EvictableGpu,
+        true,
+    );
+
+    let stt_engine = Arc::new(SttEngine::new_cpu(ModelId::from("stt_small"), tiny_stt_weights()).unwrap());
+    let tts_engine = Arc::new(TtsEngine::new_cpu(ModelId::from("tts_kokoro"), tiny_tts_weights()).unwrap());
+    let stt_ref = Arc::clone(&stt_engine);
+    let tts_ref = Arc::clone(&tts_engine);
+
+    let factory: EngineFactory = Arc::new(move |id, spec| match spec.kind {
+        ModelKind::Stt => Ok(Arc::clone(&stt_ref) as Arc<dyn ManagedEngine>),
+        ModelKind::Tts => Ok(Arc::clone(&tts_ref) as Arc<dyn ManagedEngine>),
+        _ => Ok(Arc::new(MockLlmEngine::new(
+            id.clone(),
+            spec.kind,
+            spec.effective_capabilities(),
+        ))),
+    });
+
+    // Simulate an 8 GiB GPU during a Wayland compositor VRAM spike where driver-reported
+    // free VRAM (256 MiB) is below the Wayland reserve (768 MiB), so VramArbiter cannot
+    // admit EvictableGpu STT/TTS onto GPU and must route them to ModelLease::CpuFallback.
+    let arbiter = Arc::new(
+        VramArbiter::new(8 * 1024 * 1024 * 1024, 768 * 1024 * 1024)
+            .with_driver_free_probe(Arc::new(|| Some(256 * 1024 * 1024))),
+    );
+    let manager = ModelManager::from_manifest_with_factory(manifest, arbiter, factory).unwrap();
+
+    let stt = manager.stt(Target::Role("stt".into())).unwrap();
+    let tts = manager.tts(Target::Role("tts".into())).unwrap();
+
+    let pcm: Vec<f32> = (0..1600).map(|i| (i as f32 * 0.04).sin() * 0.2).collect();
+    let transcript = stt
+        .transcribe(&pcm, CancelFlag::new())
+        .expect("EvictableGpu { cpu_fallback: true } STT must fall back to CPU instead of OOM");
+    assert!(transcript.encoder_frames > 0);
+    assert_eq!(stt_engine.cpu_fallback_count(), 1);
+    assert!(!stt_engine.is_gpu_resident());
+
+    let tts_pcm = tts
+        .synthesize_pcm(TtsRequest::new("fallback works"), CancelFlag::new())
+        .expect("EvictableGpu { cpu_fallback: true } TTS must fall back to CPU instead of OOM");
+    assert!(!tts_pcm.is_empty());
+    assert!(tts_pcm.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+    assert_eq!(tts_engine.cpu_fallback_count(), 1);
+    assert!(!tts_engine.is_gpu_resident());
+
+    // Contrast: when cpu_fallback is false under the same Wayland spike, VRAM pressure returns an error.
+    let strict_manifest = voice_manifest(
+        ResidencyPolicy::EvictableGpu,
+        ResidencyPolicy::EvictableGpu,
+        false,
+    );
+    let strict_factory: EngineFactory = Arc::new(|id, spec| match spec.kind {
+        ModelKind::Stt => Ok(Arc::new(SttEngine::new_cpu(id.clone(), tiny_stt_weights())?)),
+        ModelKind::Tts => Ok(Arc::new(TtsEngine::new_cpu(id.clone(), tiny_tts_weights())?)),
+        _ => Ok(Arc::new(MockLlmEngine::new(
+            id.clone(),
+            spec.kind,
+            spec.effective_capabilities(),
+        ))),
+    });
+    let strict_arbiter = Arc::new(
+        VramArbiter::new(8 * 1024 * 1024 * 1024, 768 * 1024 * 1024)
+            .with_driver_free_probe(Arc::new(|| Some(256 * 1024 * 1024))),
+    );
+    let strict_mgr =
+        ModelManager::from_manifest_with_factory(strict_manifest, strict_arbiter, strict_factory)
+            .unwrap();
+    let strict_stt = strict_mgr.stt(Target::Role("stt".into())).unwrap();
+    let err = strict_stt
+        .transcribe(&pcm, CancelFlag::new())
+        .expect_err("EvictableGpu { cpu_fallback: false } must fail under Wayland VRAM spike");
+    assert!(matches!(err, ManagerError::Core(palito::Error::Backend(_))));
+}
+
+#[test]
+fn test_stt_and_tts_cancel_flag_abort() {
+    let manifest = voice_manifest(ResidencyPolicy::CpuOnly, ResidencyPolicy::CpuOnly, true);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let events_clone = Arc::clone(&events);
+    let factory: EngineFactory = Arc::new(move |id, spec| match spec.kind {
+        ModelKind::Stt | ModelKind::Tts => Ok(Arc::new(RecordingAudioEngine {
+            model_id: id.clone(),
+            kind: spec.kind,
+            capabilities: spec.effective_capabilities(),
+            events: Arc::clone(&events_clone),
+            slow_tts_frames: 200,
+        })),
+        _ => Ok(Arc::new(MockLlmEngine::new(
+            id.clone(),
+            spec.kind,
+            spec.effective_capabilities(),
+        ))),
+    });
+
+    let arbiter = Arc::new(VramArbiter::new(8 * 1024 * 1024 * 1024, 768 * 1024 * 1024));
+    let manager = ModelManager::from_manifest_with_factory(manifest, arbiter, factory).unwrap();
+
+    let stt = manager.stt(Target::Role("stt".into())).unwrap();
+    let tts = manager.tts(Target::Role("tts".into())).unwrap();
+
+    // Pre-cancelled STT must abort immediately before scheduling.
+    let pre_cancel = CancelFlag::new();
+    pre_cancel.cancel();
+    let stt_err = stt
+        .transcribe(&[0.0f32; 320], pre_cancel.clone())
+        .expect_err("pre-cancelled STT must return Cancelled");
+    assert!(matches!(stt_err, ManagerError::Cancelled));
+
+    // Pre-cancelled TTS must abort immediately before scheduling.
+    let tts_err = tts
+        .synthesize_stream(TtsRequest::new("abort"), pre_cancel)
+        .err()
+        .expect("pre-cancelled TTS must return Cancelled");
+    assert!(matches!(tts_err, ManagerError::Cancelled));
+
+    // Mid-stream TTS cancellation via CancelFlag must abort cleanly.
+    let mid_cancel = CancelFlag::new();
+    let mut stream = tts
+        .synthesize_stream(TtsRequest::new("long utterance"), mid_cancel.clone())
+        .unwrap();
+    let first_frame = stream
+        .next_frame()
+        .expect("first frame")
+        .expect("ok frame");
+    assert_eq!(first_frame.pcm.len(), 32);
+
+    mid_cancel.cancel();
+    let res = stream.collect_pcm();
+    assert!(
+        matches!(res, Err(palito::Error::Cancelled)),
+        "expected Cancelled after mid-stream cancel, got {res:?}"
+    );
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn test_cuda_stt_and_tts_engines_gpu_and_cpu_fallback_via_model_manager() {
+    let Ok(runtime) = palito::manager::GpuRuntime::new(0, None) else {
+        // Skip gracefully if no CUDA GPU is available in this test environment.
+        return;
+    };
+    let runtime = Arc::new(runtime);
+
+    // 1. Normal EvictableGpu admission onto CUDA GPU.
+    let manifest = voice_manifest(
+        ResidencyPolicy::EvictableGpu,
+        ResidencyPolicy::EvictableGpu,
+        true,
+    );
+    let stt_engine = Arc::new(
+        SttEngine::new_cuda(
+            ModelId::from("stt_small"),
+            Arc::clone(&runtime),
+            tiny_stt_weights(),
+            false,
+        )
+        .unwrap(),
+    );
+    let tts_engine = Arc::new(
+        TtsEngine::new_cuda(
+            ModelId::from("tts_kokoro"),
+            Arc::clone(&runtime),
+            tiny_tts_weights(),
+            false,
+        )
+        .unwrap(),
+    );
+    let stt_ref = Arc::clone(&stt_engine);
+    let tts_ref = Arc::clone(&tts_engine);
+
+    let factory: EngineFactory = Arc::new(move |id, spec| match spec.kind {
+        ModelKind::Stt => Ok(Arc::clone(&stt_ref) as Arc<dyn ManagedEngine>),
+        ModelKind::Tts => Ok(Arc::clone(&tts_ref) as Arc<dyn ManagedEngine>),
+        _ => Ok(Arc::new(MockLlmEngine::new(
+            id.clone(),
+            spec.kind,
+            spec.effective_capabilities(),
+        ))),
+    });
+
+    let arbiter = Arc::new(
+        VramArbiter::new(8 * 1024 * 1024 * 1024, 768 * 1024 * 1024)
+            .with_driver_free_probe(Arc::new(|| Some(4 * 1024 * 1024 * 1024))),
+    );
+    let manager = ModelManager::from_manifest_with_factory(manifest, arbiter, factory).unwrap();
+
+    let stt = manager.stt(Target::Role("stt".into())).unwrap();
+    let tts = manager.tts(Target::Role("tts".into())).unwrap();
+    let pcm: Vec<f32> = (0..1600).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
+
+    let transcript = stt.transcribe(&pcm, CancelFlag::new()).unwrap();
+    assert!(transcript.encoder_frames > 0);
+    assert_eq!(stt_engine.gpu_exec_count(), 1);
+    assert_eq!(stt_engine.cpu_fallback_count(), 0);
+    assert!(stt_engine.is_gpu_resident());
+
+    let tts_pcm = tts
+        .synthesize_pcm(TtsRequest::new("cuda voice"), CancelFlag::new())
+        .unwrap();
+    assert!(!tts_pcm.is_empty());
+    assert!(tts_pcm.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+    assert_eq!(tts_engine.gpu_exec_count(), 1);
+    assert_eq!(tts_engine.cpu_fallback_count(), 0);
+    assert!(tts_engine.is_gpu_resident());
 }

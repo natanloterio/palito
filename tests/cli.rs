@@ -718,3 +718,93 @@ fn auto_tune_rejects_plt1_invalid_percentile_and_non_cpu_backends() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn tune_cli_supports_decoupled_dense_and_moe_percentiles() {
+    let model = std::env::temp_dir().join(format!(
+        "palito-cli-tune-decoupled-{}.gguf",
+        std::process::id()
+    ));
+    write_cli_tunable_gguf(&model);
+    let _ = palito::autotune::reset_model(&model, false);
+
+    // Collect telemetry first
+    let gen1 = palito(
+        &[
+            "generate",
+            "--backend",
+            "cpu",
+            "--model",
+            model.to_str().unwrap(),
+            "--prompt",
+            "a b a b",
+            "--tokens",
+            "4",
+            "--auto-tune",
+            "--json",
+        ],
+        None,
+    );
+    assert!(gen1.status.success(), "{}", stderr(&gen1));
+
+    // Decoupled: dense=0, moe=50 succeeds and leaves cold_dense_blocks == 0 while counting total_dense_blocks > 0
+    let tuned = palito(
+        &[
+            "tune",
+            model.to_str().unwrap(),
+            "--dense-percentile",
+            "0",
+            "--moe-percentile",
+            "50",
+            "--min-tokens",
+            "2",
+            "--json",
+        ],
+        None,
+    );
+    assert!(tuned.status.success(), "{}", stderr(&tuned));
+    let tj: serde_json::Value = serde_json::from_slice(&tuned.stdout).unwrap();
+    assert_eq!(tj["cold_dense_blocks"].as_u64().unwrap(), 0);
+    assert!(tj["total_dense_blocks"].as_u64().unwrap() > 0);
+
+    // Both 0 fails policy validation with exit code 1
+    let both_zero = palito(
+        &[
+            "tune",
+            model.to_str().unwrap(),
+            "--dense-percentile",
+            "0",
+            "--moe-percentile",
+            "0",
+            "--min-tokens",
+            "2",
+        ],
+        None,
+    );
+    assert_eq!(both_zero.status.code(), Some(1), "{}", stderr(&both_zero));
+
+    // > 90 rejected by clap with exit code 2
+    let bad_dense = palito(
+        &[
+            "tune",
+            model.to_str().unwrap(),
+            "--dense-percentile",
+            "91",
+        ],
+        None,
+    );
+    assert_eq!(bad_dense.status.code(), Some(2));
+    let bad_moe = palito(
+        &[
+            "tune",
+            model.to_str().unwrap(),
+            "--moe-percentile",
+            "91",
+        ],
+        None,
+    );
+    assert_eq!(bad_moe.status.code(), Some(2));
+
+    let _ = palito::autotune::reset_model(&model, false);
+    let _ = std::fs::remove_file(&model);
+}
+

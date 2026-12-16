@@ -1009,6 +1009,7 @@ fn run_trace(args: &Args) -> Result<TraceReport> {
                 min_tokens: 16,
                 heal_spike_ratio: 2.0,
                 heal_window_tokens: 8,
+                ..TunePolicy::default()
             },
             auto_tune_on_idle: false,
         }),

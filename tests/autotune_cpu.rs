@@ -288,6 +288,7 @@ fn idle_tune_shrinks_ram_auto_heal_restores_spiked_blocks_and_reset_matches_vaul
                 min_tokens: 8,
                 heal_spike_ratio: TunePolicy::default().heal_spike_ratio,
                 heal_window_tokens: 4,
+                ..TunePolicy::default()
             },
             auto_tune_on_idle: true,
         }),
@@ -378,6 +379,7 @@ fn survives_missing_vault_during_auto_heal_spike() {
                 min_tokens: 4,
                 heal_spike_ratio: 1.5,
                 heal_window_tokens: 4,
+                ..TunePolicy::default()
             },
             auto_tune_on_idle: true,
         }),
@@ -418,6 +420,7 @@ fn moe_idle_tune_and_expert_auto_heal_roundtrip() {
                 min_tokens: 4,
                 heal_spike_ratio: 1.5,
                 heal_window_tokens: 4,
+                ..TunePolicy::default()
             },
             auto_tune_on_idle: true,
         }),
@@ -854,6 +857,179 @@ fn moe_reset_collapses_to_untuned_and_allows_retune() {
         b_retuned < b0,
         "expected retuned weight bytes ({b_retuned}) < vault baseline ({b0})"
     );
+
+    drop(b);
+    let _ = reset_model(&model, false);
+    let _ = fs::remove_file(&model);
+}
+
+#[test]
+fn moe_tune_now_split_decouples_dense_and_moe_percentiles() {
+    let model: PathBuf = std::env::temp_dir().join(format!(
+        "palito-moe-split-{}.gguf",
+        std::process::id()
+    ));
+    // Build a 1-layer qwen3moe GGUF with dim=512 (so dense attention projections have 2 blocks of 256
+    // and are eligible for dense tuning) and 4 MoE experts (hidden=256).
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend_from_slice(&3u32.to_le_bytes());
+    let n_tensors = 15u64;
+    let ints: &[(&str, u32)] = &[
+        ("qwen3moe.block_count", 1),
+        ("qwen3moe.embedding_length", 512),
+        ("qwen3moe.attention.head_count", 8),
+        ("qwen3moe.attention.head_count_kv", 8),
+        ("qwen3moe.attention.key_length", 64),
+        ("qwen3moe.attention.value_length", 64),
+        ("qwen3moe.expert_count", 4),
+        ("qwen3moe.expert_used_count", 1),
+        ("qwen3moe.expert_feed_forward_length", 256),
+        ("qwen3moe.context_length", 64),
+        ("tokenizer.ggml.bos_token_id", 0),
+        ("tokenizer.ggml.eos_token_id", 7),
+    ];
+    let n_kv = 4 + ints.len() as u64 + 2;
+    bytes.extend_from_slice(&n_tensors.to_le_bytes());
+    bytes.extend_from_slice(&n_kv.to_le_bytes());
+    let push_str = |b: &mut Vec<u8>, s: &str| {
+        b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    };
+    push_str(&mut bytes, "general.architecture");
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut bytes, "qwen3moe");
+    push_str(&mut bytes, "tokenizer.ggml.model");
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    push_str(&mut bytes, "gpt2");
+    push_str(&mut bytes, "tokenizer.ggml.tokens");
+    bytes.extend_from_slice(&9u32.to_le_bytes());
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    bytes.extend_from_slice(&8u64.to_le_bytes());
+    for tok in ["a", "b", "c", "d", "e", "f", "g", "<eos>"] {
+        push_str(&mut bytes, tok);
+    }
+    push_str(&mut bytes, "tokenizer.ggml.token_type");
+    bytes.extend_from_slice(&9u32.to_le_bytes());
+    bytes.extend_from_slice(&4u32.to_le_bytes());
+    bytes.extend_from_slice(&8u64.to_le_bytes());
+    for _ in 0..8 {
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+    }
+    for (k, v) in ints {
+        push_str(&mut bytes, k);
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for (k, v) in [
+        ("qwen3moe.attention.layer_norm_rms_epsilon", 1e-5f32),
+        ("qwen3moe.rope.freq_base", 10000.0),
+    ] {
+        push_str(&mut bytes, k);
+        bytes.extend_from_slice(&6u32.to_le_bytes());
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let tensors: &[(&str, &[u64])] = &[
+        ("token_embd.weight", &[512, 8]),
+        ("output_norm.weight", &[512]),
+        ("output.weight", &[512, 8]),
+        ("blk.0.attn_norm.weight", &[512]),
+        ("blk.0.attn_q.weight", &[512, 512]),
+        ("blk.0.attn_k.weight", &[512, 512]),
+        ("blk.0.attn_v.weight", &[512, 512]),
+        ("blk.0.attn_q_norm.weight", &[64]),
+        ("blk.0.attn_k_norm.weight", &[64]),
+        ("blk.0.attn_output.weight", &[512, 512]),
+        ("blk.0.ffn_norm.weight", &[512]),
+        ("blk.0.ffn_gate_inp.weight", &[512, 4]),
+        ("blk.0.ffn_gate_exps.weight", &[512, 256, 4]),
+        ("blk.0.ffn_up_exps.weight", &[512, 256, 4]),
+        ("blk.0.ffn_down_exps.weight", &[256, 512, 4]),
+    ];
+    let mut data = Vec::new();
+    for &(name, dims) in tensors {
+        while !data.len().is_multiple_of(32) {
+            data.push(0);
+        }
+        push_str(&mut bytes, name);
+        bytes.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for &d in dims {
+            bytes.extend_from_slice(&d.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        let elems: usize = dims.iter().map(|&d| d as usize).product();
+        for idx in 0..elems {
+            let v = if dims.len() == 1 {
+                1.0
+            } else if name == "token_embd.weight" {
+                let tok = idx / 512;
+                let col = idx % 512;
+                if tok == 1 && col < 256 {
+                    2.0
+                } else if tok == 2 && col >= 256 {
+                    2.0
+                } else {
+                    0.001
+                }
+            } else if name == "blk.0.ffn_gate_inp.weight" {
+                let expert = idx / 512;
+                let col = idx % 512;
+                match expert {
+                    0 => if col < 256 { 1.0 } else { -1.0 },
+                    3 => if col >= 256 { 1.0 } else { -1.0 },
+                    _ => -0.5,
+                }
+            } else {
+                (((idx * 7 + 3) % 29) as f32 - 14.0) * 0.01
+            };
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    while !bytes.len().is_multiple_of(32) {
+        bytes.push(0);
+    }
+    bytes.extend_from_slice(&data);
+    fs::write(&model, bytes).unwrap();
+    let _ = reset_model(&model, false);
+
+    let opts = CpuOptions {
+        auto_tune: Some(AutoTuneConfig {
+            policy: TunePolicy {
+                bottom_percentile: 25,
+                min_tokens: 1024,
+                ..TunePolicy::default()
+            },
+            auto_tune_on_idle: false,
+        }),
+        ..CpuOptions::default()
+    };
+    let mut b = CpuBackend::open_with_options(&model, &cfg(), opts).unwrap();
+    let initial = b.autotune_stats().unwrap();
+    assert_eq!(initial.total_dense_blocks, 8);
+    assert_eq!(initial.total_moe_experts, 4);
+    b.evaluate(&[1, 1, 1, 1], 0).unwrap();
+
+    // Invalid combinations rejected
+    assert!(b.tune_now_split(0, 0).is_err());
+    assert!(b.tune_now_split(91, 50).is_err());
+    assert!(b.tune_now_split(0, 91).is_err());
+
+    // MoE-only split: dense=0, moe=50
+    let b0 = b.memory_usage().unwrap().weights_allocated_bytes;
+    assert_eq!(b.tune_now_split(0, 50).unwrap(), 2);
+    let s1 = b.autotune_stats().unwrap();
+    assert_eq!(s1.cold_dense_blocks, 0);
+    assert_eq!(s1.cold_moe_experts, 2);
+    let b1 = b.memory_usage().unwrap().weights_allocated_bytes;
+    assert!(b1 < b0);
+
+    // Dense-only split: dense=50, moe=0
+    assert_eq!(b.tune_now_split(50, 0).unwrap(), 4);
+    let s2 = b.autotune_stats().unwrap();
+    assert_eq!(s2.cold_dense_blocks, 4);
+    assert_eq!(s2.cold_moe_experts, 2);
+    let b2 = b.memory_usage().unwrap().weights_allocated_bytes;
+    assert!(b2 < b1);
 
     drop(b);
     let _ = reset_model(&model, false);

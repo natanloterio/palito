@@ -979,12 +979,7 @@ impl CpuBackend {
                     "auto-tune is not supported for .palito (PLT1/PLT2) models; use a base .gguf Vault",
                 ));
             }
-            if !(1..=90).contains(&at_cfg.policy.bottom_percentile) {
-                return Err(invalid(format!(
-                    "TunePolicy::bottom_percentile must be in 1..=90, got {}",
-                    at_cfg.policy.bottom_percentile
-                )));
-            }
+            at_cfg.policy.validate()?;
         }
         let mut model = Gguf::open(path, options.expand_weights)?;
         let use_int8 = options.int8_kernels
@@ -2793,44 +2788,52 @@ impl CpuBackend {
         let Some(at) = self.autotune.as_mut() else {
             return Ok(false);
         };
-        let bottom_percentile = at.config.policy.bottom_percentile;
+        let dense_pct = at.config.policy.effective_dense_percentile();
+        let moe_pct = at.config.policy.effective_moe_percentile();
         let mut demoted_any = false;
 
         for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
-            for (proj, domain) in [
-                (&mut layer.query, InputDomain::AttnNorm),
-                (&mut layer.key, InputDomain::AttnNorm),
-                (&mut layer.value, InputDomain::AttnNorm),
-                (&mut layer.attention_output, InputDomain::AttnOut),
-            ] {
-                if demote_dense_if_eligible(proj, layer_idx, domain, bottom_percentile, &at.telemetry)? {
-                    demoted_any = true;
+            if dense_pct > 0 {
+                for (proj, domain) in [
+                    (&mut layer.query, InputDomain::AttnNorm),
+                    (&mut layer.key, InputDomain::AttnNorm),
+                    (&mut layer.value, InputDomain::AttnNorm),
+                    (&mut layer.attention_output, InputDomain::AttnOut),
+                ] {
+                    if demote_dense_if_eligible(proj, layer_idx, domain, dense_pct, &at.telemetry)? {
+                        demoted_any = true;
+                    }
                 }
             }
 
             match &mut layer.ffn {
                 LayerFfn::Dense { gate, up, down } => {
-                    for (proj, domain) in [
-                        (gate, InputDomain::FfnNorm),
-                        (up, InputDomain::FfnNorm),
-                        (down, InputDomain::FfnDown),
-                    ] {
-                        if demote_dense_if_eligible(
-                            proj,
-                            layer_idx,
-                            domain,
-                            bottom_percentile,
-                            &at.telemetry,
-                        )? {
-                            demoted_any = true;
+                    if dense_pct > 0 {
+                        for (proj, domain) in [
+                            (gate, InputDomain::FfnNorm),
+                            (up, InputDomain::FfnNorm),
+                            (down, InputDomain::FfnDown),
+                        ] {
+                            if demote_dense_if_eligible(
+                                proj,
+                                layer_idx,
+                                domain,
+                                dense_pct,
+                                &at.telemetry,
+                            )? {
+                                demoted_any = true;
+                            }
                         }
                     }
                 }
                 LayerFfn::Moe { gate, up, down } => {
+                    if moe_pct == 0 {
+                        continue;
+                    }
                     let hits = at.telemetry.expert_hits(layer_idx);
                     if hits.len() >= 2 {
                         let scores: Vec<f64> = hits.iter().map(|&h| h as f64).collect();
-                        let cold = select_cold_indices(&scores, bottom_percentile);
+                        let cold = select_cold_indices(&scores, moe_pct);
                         if !cold.is_empty() {
                             let ffn_norm_energy =
                                 at.telemetry.domain_energy(layer_idx, InputDomain::FfnNorm);
@@ -2945,48 +2948,67 @@ impl CpuBackend {
                 "bottom_percentile must be in 1..=90, got {bottom_percentile}"
             )));
         }
+        self.tune_now_split(bottom_percentile, bottom_percentile)
+    }
+
+    pub fn tune_now_split(&mut self, dense_percentile: u8, moe_percentile: u8) -> Result<usize> {
+        if dense_percentile > 90
+            || moe_percentile > 90
+            || (dense_percentile == 0 && moe_percentile == 0)
+        {
+            return Err(invalid(format!(
+                "dense_percentile ({dense_percentile}) and moe_percentile ({moe_percentile}) must be in 0..=90 with at least one >= 1"
+            )));
+        }
         let Some(at) = self.autotune.as_mut() else {
             return Err(invalid("auto-tune is not enabled on this CpuBackend"));
         };
 
         let mut newly_demoted = 0usize;
         for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
-            for (proj, domain) in [
-                (&mut layer.query, InputDomain::AttnNorm),
-                (&mut layer.key, InputDomain::AttnNorm),
-                (&mut layer.value, InputDomain::AttnNorm),
-                (&mut layer.attention_output, InputDomain::AttnOut),
-            ] {
-                newly_demoted += demote_dense_additional(
-                    proj,
-                    layer_idx,
-                    domain,
-                    bottom_percentile,
-                    &at.telemetry,
-                )?;
+            if dense_percentile > 0 {
+                for (proj, domain) in [
+                    (&mut layer.query, InputDomain::AttnNorm),
+                    (&mut layer.key, InputDomain::AttnNorm),
+                    (&mut layer.value, InputDomain::AttnNorm),
+                    (&mut layer.attention_output, InputDomain::AttnOut),
+                ] {
+                    newly_demoted += demote_dense_additional(
+                        proj,
+                        layer_idx,
+                        domain,
+                        dense_percentile,
+                        &at.telemetry,
+                    )?;
+                }
             }
 
             match &mut layer.ffn {
                 LayerFfn::Dense { gate, up, down } => {
-                    for (proj, domain) in [
-                        (gate, InputDomain::FfnNorm),
-                        (up, InputDomain::FfnNorm),
-                        (down, InputDomain::FfnDown),
-                    ] {
-                        newly_demoted += demote_dense_additional(
-                            proj,
-                            layer_idx,
-                            domain,
-                            bottom_percentile,
-                            &at.telemetry,
-                        )?;
+                    if dense_percentile > 0 {
+                        for (proj, domain) in [
+                            (gate, InputDomain::FfnNorm),
+                            (up, InputDomain::FfnNorm),
+                            (down, InputDomain::FfnDown),
+                        ] {
+                            newly_demoted += demote_dense_additional(
+                                proj,
+                                layer_idx,
+                                domain,
+                                dense_percentile,
+                                &at.telemetry,
+                            )?;
+                        }
                     }
                 }
                 LayerFfn::Moe { gate, up, down } => {
+                    if moe_percentile == 0 {
+                        continue;
+                    }
                     let hits = at.telemetry.expert_hits(layer_idx);
                     if hits.len() >= 2 {
                         let scores: Vec<f64> = hits.iter().map(|&h| h as f64).collect();
-                        let target_cold = select_cold_indices(&scores, bottom_percentile);
+                        let target_cold = select_cold_indices(&scores, moe_percentile);
                         if !target_cold.is_empty() {
                             let ffn_norm_energy =
                                 at.telemetry.domain_energy(layer_idx, InputDomain::FfnNorm);

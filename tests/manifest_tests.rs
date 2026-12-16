@@ -376,3 +376,137 @@ tts = "evict_large"
     assert_eq!(report_24g.status, PreflightStatus::Pass);
     assert!(report_24g.format_table().contains("base"));
 }
+
+#[test]
+fn test_profile_overlay_merges_nested_kv_vision_audio_fieldwise() {
+    let toml_str = r#"
+manifest_version = 1
+
+[models.vlm]
+kind = "vlm"
+source = "registry:qwen3-vl-4b"
+residency = "pinned_gpu"
+
+[models.vlm.kv]
+context_tokens = 8192
+quant = "q8_0"
+min_mb = 512
+
+[models.vlm.vision]
+enabled = true
+max_pixels = 1048576
+vram_mb = 400
+
+[models.tts]
+kind = "tts"
+source = "registry:kokoro-82m"
+residency = "cpu_only"
+
+[models.tts.audio]
+sample_rate = 24000
+voice = "af_heart"
+
+[roles]
+planner = "vlm"
+tts = "tts"
+
+[profiles.compact]
+min_vram_mb = 4096
+
+[profiles.compact.models.vlm.kv]
+context_tokens = 4096
+
+[profiles.compact.models.vlm.vision]
+max_pixels = 524288
+
+[profiles.compact.models.tts.audio]
+voice = "bf_emma"
+"#;
+
+    let manifest = Manifest::from_toml_str(toml_str).expect("manifest should parse");
+    let hw = HardwareProbe {
+        vram_mb: 8192,
+        backend: "cuda".into(),
+    };
+    let resolved = manifest
+        .resolve_profile(&hw, Some("compact"))
+        .expect("compact profile should resolve");
+
+    let vlm = resolved.model_spec(&ModelId::new("vlm")).unwrap();
+    let kv = vlm.kv.as_ref().expect("kv should be present");
+    assert_eq!(kv.context_tokens, Some(4096), "overlaid field updated");
+    assert_eq!(kv.quant.as_deref(), Some("q8_0"), "unspecified kv.quant preserved");
+    assert_eq!(kv.min_mb, Some(512), "unspecified kv.min_mb preserved");
+
+    let vision = vlm.vision.as_ref().expect("vision should be present");
+    assert_eq!(vision.enabled, Some(true), "unspecified vision.enabled preserved");
+    assert_eq!(vision.max_pixels, Some(524288), "overlaid field updated");
+    assert_eq!(vision.vram_mb, Some(400), "unspecified vision.vram_mb preserved");
+
+    let tts = resolved.model_spec(&ModelId::new("tts")).unwrap();
+    let audio = tts.audio.as_ref().expect("audio should be present");
+    assert_eq!(audio.sample_rate, Some(24000), "unspecified audio.sample_rate preserved");
+    assert_eq!(audio.voice.as_deref(), Some("bf_emma"), "overlaid field updated");
+}
+
+#[test]
+fn test_reject_evictable_gpu_without_cpu_fallback_on_cpu() {
+    let runtime_cpu = r#"
+manifest_version = 1
+
+[runtime]
+backend = "cpu"
+
+[models.stt]
+kind = "stt"
+source = "registry:whisper-small"
+residency = "evictable_gpu"
+cpu_fallback = false
+
+[roles]
+stt = "stt"
+"#;
+    assert!(
+        Manifest::from_toml_str(runtime_cpu).is_err(),
+        "evictable_gpu with cpu_fallback=false on runtime.backend=cpu must be rejected"
+    );
+
+    let hw_cpu_no_fallback = r#"
+manifest_version = 1
+
+[models.stt]
+kind = "stt"
+source = "registry:whisper-small"
+residency = "evictable_gpu"
+
+[roles]
+stt = "stt"
+"#;
+    let manifest = Manifest::from_toml_str(hw_cpu_no_fallback).expect("should parse for auto backend");
+    let cpu_hw = HardwareProbe {
+        vram_mb: 0,
+        backend: "cpu".into(),
+    };
+    assert!(
+        manifest.resolve_profile(&cpu_hw, None).is_err(),
+        "evictable_gpu with cpu_fallback=false on cpu hardware probe must be rejected"
+    );
+
+    let hw_cpu_with_fallback = r#"
+manifest_version = 1
+
+[models.stt]
+kind = "stt"
+source = "registry:whisper-small"
+residency = "evictable_gpu"
+cpu_fallback = true
+
+[roles]
+stt = "stt"
+"#;
+    let manifest_ok = Manifest::from_toml_str(hw_cpu_with_fallback).expect("should parse");
+    assert!(
+        manifest_ok.resolve_profile(&cpu_hw, None).is_ok(),
+        "evictable_gpu with cpu_fallback=true on cpu hardware probe should succeed"
+    );
+}

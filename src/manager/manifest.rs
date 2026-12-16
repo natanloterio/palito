@@ -281,13 +281,13 @@ impl ModelSpec {
             self.cpu_fallback = cpu_fallback;
         }
         if let Some(kv) = &overlay.kv {
-            self.kv = Some(kv.clone());
+            merge_kv(self.kv.get_or_insert_with(KvSpec::default), kv);
         }
         if let Some(vision) = &overlay.vision {
-            self.vision = Some(vision.clone());
+            merge_vision(self.vision.get_or_insert_with(VisionSpec::default), vision);
         }
         if let Some(audio) = &overlay.audio {
-            self.audio = Some(audio.clone());
+            merge_audio(self.audio.get_or_insert_with(AudioSpec::default), audio);
         }
     }
 }
@@ -674,6 +674,39 @@ fn merge_runtime(base: &mut RuntimeConfig, overlay: &RuntimeConfig) {
     }
 }
 
+fn merge_kv(base: &mut KvSpec, overlay: &KvSpec) {
+    if overlay.context_tokens.is_some() {
+        base.context_tokens = overlay.context_tokens;
+    }
+    if overlay.quant.is_some() {
+        base.quant = overlay.quant.clone();
+    }
+    if overlay.min_mb.is_some() {
+        base.min_mb = overlay.min_mb;
+    }
+}
+
+fn merge_vision(base: &mut VisionSpec, overlay: &VisionSpec) {
+    if overlay.enabled.is_some() {
+        base.enabled = overlay.enabled;
+    }
+    if overlay.max_pixels.is_some() {
+        base.max_pixels = overlay.max_pixels;
+    }
+    if overlay.vram_mb.is_some() {
+        base.vram_mb = overlay.vram_mb;
+    }
+}
+
+fn merge_audio(base: &mut AudioSpec, overlay: &AudioSpec) {
+    if overlay.sample_rate.is_some() {
+        base.sample_rate = overlay.sample_rate;
+    }
+    if overlay.voice.is_some() {
+        base.voice = overlay.voice.clone();
+    }
+}
+
 fn is_gpu_backend(backend: &str) -> bool {
     GPU_BACKENDS
         .iter()
@@ -724,8 +757,11 @@ fn validate_model_consistency(
     }
 
     // If runtime explicitly forces CPU backend and model has no GPU backend override,
-    // a pinned_gpu model cannot be satisfied.
-    if spec.residency == ResidencyPolicy::PinnedGpu
+    // a pinned_gpu model (or evictable_gpu without cpu_fallback) cannot be satisfied.
+    let requires_gpu = spec.residency == ResidencyPolicy::PinnedGpu
+        || (spec.residency == ResidencyPolicy::EvictableGpu && !spec.cpu_fallback);
+
+    if requires_gpu
         && spec.backend.is_none()
         && runtime
             .backend
@@ -733,16 +769,18 @@ fn validate_model_consistency(
             .is_some_and(|b| b.eq_ignore_ascii_case("cpu"))
     {
         return Err(Error::Invalid(format!(
-            "model '{id}' requires 'pinned_gpu' residency but runtime.backend is 'cpu'"
+            "model '{id}' requires GPU residency '{:?}' (cpu_fallback = {}) but runtime.backend is 'cpu'",
+            spec.residency, spec.cpu_fallback
         )));
     }
 
     if let Some(hw) = hw
-        && spec.residency == ResidencyPolicy::PinnedGpu
+        && requires_gpu
         && hw.backend.eq_ignore_ascii_case("cpu")
     {
         return Err(Error::Invalid(format!(
-            "model '{id}' requires 'pinned_gpu' residency but probed hardware backend is 'cpu'"
+            "model '{id}' requires GPU residency '{:?}' (cpu_fallback = {}) but probed hardware backend is 'cpu'",
+            spec.residency, spec.cpu_fallback
         )));
     }
 

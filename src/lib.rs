@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod autotune;
 pub mod backend;
 pub mod chat;

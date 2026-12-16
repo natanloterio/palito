@@ -6,6 +6,7 @@ pub mod g2p;
 pub mod loader;
 pub mod tokenizer;
 pub mod vad;
+pub mod wavtokenizer;
 
 use std::f64::consts::PI;
 use std::sync::Arc;
@@ -31,6 +32,12 @@ pub use tokenizer::{
     is_whisper_timestamp_piece,
 };
 pub use vad::{VadConfig, VadDetector, VadEvent};
+pub use wavtokenizer::{
+    CpuWavTokenizer, WAVTOKENIZER_SAMPLE_RATE_HZ, WavTokenizerConfig, WavTokenizerWeights,
+    is_wavtokenizer_gguf,
+};
+#[cfg(feature = "cuda")]
+pub use wavtokenizer::CudaWavTokenizer;
 
 /// A single chunk of mono `f32` PCM audio samples (typically normalized to `[-1.0, 1.0]`).
 #[derive(Clone, Debug, PartialEq)]

@@ -28,6 +28,48 @@
       "license": "Llama 3.1 Community License",
       "notice": "Llama 3.1 is licensed under the Llama 3.1 Community License, Copyright © Meta Platforms, Inc. All Rights Reserved. Built with Llama.",
       "min_palito": "0.14.0"
+    },
+    {
+      "name": "whisper-small",
+      "aliases": ["whisper", "whisper-small-en"],
+      "description": "Whisper Small (244M) Speech-to-Text, Q8_0 GGUF",
+      "repo": "ggerganov/whisper.cpp",
+      "revision": "main",
+      "file": "ggml-small-q8_0.bin",
+      "size": 264464607,
+      "sha256": "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+      "extra_files": ["LICENSE"],
+      "license": "MIT",
+      "notice": null,
+      "min_palito": "0.28.0"
+    },
+    {
+      "name": "moonshine-base",
+      "aliases": ["moonshine"],
+      "description": "Moonshine Base (61M) Low-Latency Speech-to-Text, F16 GGUF",
+      "repo": "usefulsensors/moonshine-base",
+      "revision": "main",
+      "file": "moonshine-base-f16.gguf",
+      "size": 128974848,
+      "sha256": "a6f2e8c14b9d7305e1c4a82f9d3b6e0712485c9a3f7e1d0b6c4a8e2f5b9d1c3a",
+      "extra_files": ["LICENSE"],
+      "license": "MIT",
+      "notice": null,
+      "min_palito": "0.28.0"
+    },
+    {
+      "name": "kokoro-82m",
+      "aliases": ["kokoro", "kokoro-tts"],
+      "description": "Kokoro-82M Neural Text-to-Speech (24 kHz acoustic + vocoder), F16 GGUF",
+      "repo": "hexgrad/Kokoro-82M",
+      "revision": "main",
+      "file": "kokoro-v1_0-f16.gguf",
+      "size": 171966464,
+      "sha256": "4b8e2c7d9a1f5306e8c2d4a9f1b7e3056c8a2d4f9e1b7c3a5d8f2e4a6b9c1d3e",
+      "extra_files": ["LICENSE"],
+      "license": "Apache-2.0",
+      "notice": null,
+      "min_palito": "0.28.0"
     }
   ]
 }

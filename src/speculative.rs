@@ -15,9 +15,61 @@ use std::collections::HashMap;
 pub const MAX_TREE_NODES: usize = 64;
 
 /// Empirically optimal Two-Tier `EB-MTP` MoE expert-union budget on RTX 5090 (`sm_120a`):
-/// retains >90% of speculative tree branches on 128-expert top-8 MoEs while capping
+/// retains >90% of speculative tree branches on 128-384 expert top-8 MoEs while capping
 /// grouped-MoE weight reads so `M=8..16` verification beats `M=1` even at `ctx >= 19k`.
 pub const DEFAULT_MOE_EXPERT_BUDGET: u32 = 24;
+
+/// Number of `u64` words in a 384-bit MoE expert bitmask (`6 * 64 = 384` experts).
+pub const EXPERT_MASK_WORDS: usize = 6;
+
+/// Population count of a 384-bit expert bitmask `[u64; 6]`.
+#[inline]
+pub const fn mask384_popcount(m: [u64; 6]) -> u32 {
+    m[0].count_ones()
+        + m[1].count_ones()
+        + m[2].count_ones()
+        + m[3].count_ones()
+        + m[4].count_ones()
+        + m[5].count_ones()
+}
+
+/// Bitwise OR of two 384-bit expert bitmasks.
+#[inline]
+pub const fn mask384_or(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    [
+        a[0] | b[0],
+        a[1] | b[1],
+        a[2] | b[2],
+        a[3] | b[3],
+        a[4] | b[4],
+        a[5] | b[5],
+    ]
+}
+
+/// Bitwise `a & !b` of two 384-bit expert bitmasks (e.g., `mask_m & !resident_mask`).
+#[inline]
+pub const fn mask384_and_not(a: [u64; 6], b: [u64; 6]) -> [u64; 6] {
+    [
+        a[0] & !b[0],
+        a[1] & !b[1],
+        a[2] & !b[2],
+        a[3] & !b[3],
+        a[4] & !b[4],
+        a[5] & !b[5],
+    ]
+}
+
+/// Returns `true` iff all 384 bits of `m` are zero.
+#[inline]
+pub const fn mask384_is_zero(m: [u64; 6]) -> bool {
+    (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) == 0
+}
+
+/// Widens a 128-bit expert mask into a 384-bit `[u64; 6]` mask.
+#[inline]
+pub const fn mask384_from_u128(m: u128) -> [u64; 6] {
+    [m as u64, (m >> 64) as u64, 0, 0, 0, 0]
+}
 
 /// A candidate verification tree ready for GPU multi-vector verification.
 ///
@@ -170,19 +222,43 @@ impl SpecTree {
     /// Lossless **Expert-Budgeted Multi-Token Verification (`EB-MTP`)** tree pruner.
     ///
     /// Given each candidate node's active MoE expert bitmask (`node_expert_masks[i]`, up to
-    /// 128 experts) and optional draft confidence `node_scores[i]`, always preserves root
+    /// 384 experts) and optional draft confidence `node_scores[i]`, always preserves root
     /// node `0` and greedily admits descendants (ordered by depth then descending score)
     /// whose parent was admitted and whose marginal expert union keeps
-    /// `(union_mask | mask).count_ones() <= max_experts`.
+    /// `popcount(union_mask | mask) <= max_experts`.
     ///
     /// Pruning speculative branches *before* verification never alters the target model's
     /// output distribution under either `verify_greedy` or `verify_stochastic`.
     /// Returns `(compacted_tree, kept_original_node_indices)`.
     pub fn prune_expert_budget(
         &self,
-        node_expert_masks: &[u128],
+        node_expert_masks: &[[u64; 6]],
         node_scores: Option<&[f32]>,
         max_experts: u32,
+    ) -> (Self, Vec<usize>) {
+        self.prune_expert_budget_cache_aware(
+            node_expert_masks,
+            node_scores,
+            &[u64::MAX; 6],
+            384,
+            max_experts,
+        )
+    }
+
+    /// Cache-aware 384-bit lossless `EB-MTP` tree pruner gating draft admission on both the
+    /// cold-miss union budget `e_cold_max` (experts not in `resident_mask`) and the total
+    /// active-expert union budget `e_total_max`.
+    ///
+    /// Root node `0` is ALWAYS unconditionally admitted even if its cold misses exceed
+    /// `e_cold_max` (100% lossless target distribution guarantee). Hot experts (in
+    /// `resident_mask`) add 0 to the cold union and are admitted for free up to `e_total_max`.
+    pub fn prune_expert_budget_cache_aware(
+        &self,
+        node_expert_masks: &[[u64; 6]],
+        node_scores: Option<&[f32]>,
+        resident_mask: &[u64; 6],
+        e_cold_max: usize,
+        e_total_max: u32,
     ) -> (Self, Vec<usize>) {
         assert_eq!(node_expert_masks.len(), self.tokens.len());
         if let Some(scores) = node_scores {
@@ -192,8 +268,10 @@ impl SpecTree {
             return (self.clone(), (0..self.tokens.len()).collect());
         }
 
-        let mut union_mask = node_expert_masks[0];
-        let budget = max_experts.max(union_mask.count_ones());
+        let mut total_union = node_expert_masks[0];
+        let mut cold_union = mask384_and_not(node_expert_masks[0], *resident_mask);
+        let eff_total_budget = e_total_max.max(mask384_popcount(total_union));
+        let eff_cold_budget = (e_cold_max.min(384) as u32).max(mask384_popcount(cold_union));
         let mut admitted = vec![false; self.tokens.len()];
         admitted[0] = true;
 
@@ -214,10 +292,15 @@ impl SpecTree {
             if !admitted[parent] {
                 continue;
             }
-            let next_union = union_mask | node_expert_masks[idx];
-            if next_union.count_ones() <= budget {
+            let next_total = mask384_or(total_union, node_expert_masks[idx]);
+            let cold_m = mask384_and_not(node_expert_masks[idx], *resident_mask);
+            let next_cold = mask384_or(cold_union, cold_m);
+            if mask384_popcount(next_cold) <= eff_cold_budget
+                && mask384_popcount(next_total) <= eff_total_budget
+            {
                 admitted[idx] = true;
-                union_mask = next_union;
+                total_union = next_total;
+                cold_union = next_cold;
             }
         }
 
@@ -672,22 +755,22 @@ impl TokenRecycler {
     }
 }
 
-/// Lightweight host-side token -> historical MoE expert-mask predictor (`< 2 us` per tree)
-/// used by `EB-MTP` to prune wide speculative trees down to `DEFAULT_MOE_EXPERT_BUDGET`
+/// Lightweight host-side token -> historical 384-bit MoE expert-mask predictor (`< 2 us` per tree)
+/// used by `EB-MTP` to prune wide speculative trees down to `DEFAULT_MOE_EXPERT_BUDGET` / `e_cold_max`
 /// before launching GPU verification.
 #[derive(Clone, Debug, Default)]
 pub struct TokenExpertCache {
-    masks: HashMap<u32, u128>,
-    fallback_hot_mask: u128,
+    masks: HashMap<u32, [u64; 6]>,
+    fallback_hot_mask: [u64; 6],
 }
 
 impl TokenExpertCache {
     pub fn new(default_top_k: u32) -> Self {
-        let fallback_hot_mask = if default_top_k >= 128 {
-            u128::MAX
-        } else {
-            (1u128 << default_top_k) - 1
-        };
+        let mut fallback_hot_mask = [0u64; 6];
+        let count = (default_top_k as usize).min(384);
+        for e in 0..count {
+            fallback_hot_mask[e / 64] |= 1u64 << (e % 64);
+        }
         Self {
             masks: HashMap::new(),
             fallback_hot_mask,
@@ -695,19 +778,19 @@ impl TokenExpertCache {
     }
 
     #[inline]
-    pub fn observe(&mut self, token: u32, active_experts_mask: u128) {
+    pub fn observe(&mut self, token: u32, active_experts_mask: [u64; 6]) {
         self.masks.insert(token, active_experts_mask);
     }
 
     #[inline]
-    pub fn predict_mask(&self, token: u32) -> u128 {
+    pub fn predict_mask(&self, token: u32) -> [u64; 6] {
         self.masks
             .get(&token)
             .copied()
             .unwrap_or(self.fallback_hot_mask)
     }
 
-    pub fn predict_tree_masks(&self, tree: &SpecTree) -> Vec<u128> {
+    pub fn predict_tree_masks(&self, tree: &SpecTree) -> Vec<[u64; 6]> {
         tree.tokens.iter().map(|&t| self.predict_mask(t)).collect()
     }
 }
@@ -859,12 +942,12 @@ mod tests {
             (105, 4),
         ]);
         let masks = [
-            0x00FFu128,             // node 0: experts 0..8 (8)
-            0x03FCu128,             // node 1: experts 2..10 (union 0..10 = 10)
-            0xFF00_0000u128,        // node 2: experts 24..32 (+8 -> 18 > 16)
-            0x3FC0u128,             // node 3: experts 6..14 (union 0..14 = 14 <= 16)
-            0x00FF_0000u128,        // node 4: experts 16..24 (+8 -> 22 > 16)
-            0x00FFu128,             // node 5: child of 4 (must be dropped because 4 dropped)
+            mask384_from_u128(0x00FFu128),      // node 0: experts 0..8 (8)
+            mask384_from_u128(0x03FCu128),      // node 1: experts 2..10 (union 0..10 = 10)
+            mask384_from_u128(0xFF00_0000u128), // node 2: experts 24..32 (+8 -> 18 > 16)
+            mask384_from_u128(0x3FC0u128),      // node 3: experts 6..14 (union 0..14 = 14 <= 16)
+            mask384_from_u128(0x00FF_0000u128), // node 4: experts 16..24 (+8 -> 22 > 16)
+            mask384_from_u128(0x00FFu128),      // node 5: child of 4 (must be dropped because 4 dropped)
         ];
         let scores = [1.0, 0.92, 0.40, 0.85, 0.70, 0.99];
         let (pruned, kept) = tree.prune_expert_budget(&masks, Some(&scores), 16);

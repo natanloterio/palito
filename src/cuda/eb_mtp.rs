@@ -36,7 +36,7 @@ use crate::{
     nvfp4::NvFp4TensorHost,
     plt1::{Plt1Index, Plt1Writer, SectionKind},
     plt2::{FastMtpHeadDesc, Plt2Sections},
-    speculative::{MAX_TREE_NODES, SpecTree, TokenExpertCache},
+    speculative::{MAX_TREE_NODES, SpecTree, TokenExpertCache, mask384_is_zero},
 };
 use cudarc::{
     driver::{
@@ -88,48 +88,58 @@ __device__ __forceinline__ float eb_silu(float x) {
     return x / (1.0f + expf(-x));
 }
 
-__device__ __forceinline__ eb_u32 eb_popc128(uint4 m) {
-    return (eb_u32)(__popc(m.x) + __popc(m.y) + __popc(m.z) + __popc(m.w));
+struct EbMask384 {
+    eb_u64 w[6];
+};
+
+__device__ __forceinline__ eb_u32 eb_popc384(EbMask384 m) {
+    return (eb_u32)(
+        __popcll(m.w[0]) + __popcll(m.w[1]) + __popcll(m.w[2]) +
+        __popcll(m.w[3]) + __popcll(m.w[4]) + __popcll(m.w[5])
+    );
 }
 
-__device__ __forceinline__ uint4 eb_warp_mask128(const int* __restrict__ ids, int top_k, int lane) {
-    eb_u32 w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+__device__ __forceinline__ EbMask384 eb_warp_mask384(const int* __restrict__ ids, int top_k, int lane) {
+    EbMask384 m;
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        m.w[i] = 0ULL;
+    }
     for (int k = lane; k < top_k; k += 32) {
         int e = ids[k];
-        if (e >= 0 && e < 128) {
-            eb_u32 bit = 1u << (e & 31);
-            int word = e >> 5;
-            if (word == 0) w0 |= bit;
-            else if (word == 1) w1 |= bit;
-            else if (word == 2) w2 |= bit;
-            else w3 |= bit;
+        if (e >= 0 && e < 384) {
+            int word = e >> 6;
+            int bit = e & 63;
+            m.w[word] |= (1ULL << bit);
         }
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        w0 |= __shfl_xor_sync(0xffffffffu, w0, off);
-        w1 |= __shfl_xor_sync(0xffffffffu, w1, off);
-        w2 |= __shfl_xor_sync(0xffffffffu, w2, off);
-        w3 |= __shfl_xor_sync(0xffffffffu, w3, off);
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) {
+            m.w[i] |= __shfl_xor_sync(0xffffffffu, m.w[i], off);
+        }
     }
-    return make_uint4(w0, w1, w2, w3);
+    return m;
 }
 
 // -----------------------------------------------------------------------------
-// 1. Tier-2 In-Layer Router Budget Pruner (Single Warp, 128-bit uint4 Mask)
+// 1. Tier-2 In-Layer Cache-Aware Router Budget Pruner (Single Warp, 384-bit Mask)
 //    Grid: (1, 1, 1), Block: (32, 1, 1)
 // -----------------------------------------------------------------------------
 extern "C" __global__ void __launch_bounds__(32)
 eb_mtp_router_budget_prune_k(
-    int* __restrict__ expert_ids,         // [M, top_k] in/out (-1 when pruned)
-    float* __restrict__ expert_weights,   // [M, top_k] in/out (0.0f when pruned)
-    const eb_i8* __restrict__ parents,    // [M] (-1 for root 0, 0 <= parent < m)
-    eb_u8* __restrict__ alive_mask,       // [M] in/out (1 = admitted, 0 = pruned)
-    eb_u32* __restrict__ unique_experts,  // [1] out: popcount(union_mask)
-    eb_u64* __restrict__ observed_masks,  // [M * 2] out: [lo_u64, hi_u64] per node
+    int* __restrict__ expert_ids,                  // [M, top_k] in/out (-1 when pruned)
+    float* __restrict__ expert_weights,            // [M, top_k] in/out (0.0f when pruned)
+    const eb_i8* __restrict__ parents,             // [M] (-1 for root 0, 0 <= parent < m)
+    eb_u8* __restrict__ alive_mask,                // [M] in/out (1 = admitted, 0 = pruned)
+    eb_u32* __restrict__ unique_experts,           // [1] out: popcount(total_union)
+    eb_u64* __restrict__ observed_masks,           // [M * 6] out: 384-bit mask per node
+    const eb_u64* __restrict__ gpu_resident_mask,  // [6] in: 384-bit VRAM resident mask (nullable -> all hot)
     int m_tokens,
     int top_k,
-    eb_u32 max_experts,
+    eb_u32 e_total_max,
+    eb_u32 e_cold_max,
     int chain_alive_in)
 {
     __shared__ eb_u8 s_alive[64];
@@ -140,18 +150,33 @@ eb_mtp_router_budget_prune_k(
         return;
     }
 
-    // Node 0 (root) is ALWAYS admitted — 100% lossless target distribution guarantee!
-    uint4 union_mask = eb_warp_mask128(expert_ids, top_k, lane);
+    EbMask384 res;
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        res.w[i] = (gpu_resident_mask != nullptr) ? gpu_resident_mask[i] : ~0ULL;
+    }
+
+    // Node 0 (root) is ALWAYS unconditionally admitted — 100% lossless target guarantee!
+    EbMask384 total_union = eb_warp_mask384(expert_ids, top_k, lane);
+    EbMask384 cold_union;
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        cold_union.w[i] = total_union.w[i] & ~res.w[i];
+    }
     if (lane == 0) {
         s_alive[0] = 1u;
         alive_mask[0] = 1u;
-        observed_masks[0] = ((eb_u64)union_mask.y << 32) | (eb_u64)union_mask.x;
-        observed_masks[1] = ((eb_u64)union_mask.w << 32) | (eb_u64)union_mask.z;
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) {
+            observed_masks[i] = total_union.w[i];
+        }
     }
     __syncwarp();
 
-    eb_u32 root_cnt = eb_popc128(union_mask);
-    eb_u32 eff_budget = (max_experts > root_cnt) ? max_experts : root_cnt;
+    eb_u32 root_total_cnt = eb_popc384(total_union);
+    eb_u32 eff_total_budget = (e_total_max > root_total_cnt) ? e_total_max : root_total_cnt;
+    eb_u32 root_cold_cnt = eb_popc384(cold_union);
+    eb_u32 eff_cold_budget = (e_cold_max > root_cold_cnt) ? e_cold_max : root_cold_cnt;
 
     for (int m = 1; m < m_tokens; ++m) {
         bool prior_ok = (!chain_alive_in) || (alive_mask[m] != 0u);
@@ -160,23 +185,30 @@ eb_mtp_router_budget_prune_k(
 
         int* ids_m = expert_ids + m * top_k;
         float* w_m = expert_weights + m * top_k;
-        uint4 mask_m = eb_warp_mask128(ids_m, top_k, lane);
+        EbMask384 mask_m = eb_warp_mask384(ids_m, top_k, lane);
 
         if (lane == 0 && prior_ok) {
-            observed_masks[m * 2 + 0] = ((eb_u64)mask_m.y << 32) | (eb_u64)mask_m.x;
-            observed_masks[m * 2 + 1] = ((eb_u64)mask_m.w << 32) | (eb_u64)mask_m.z;
+            #pragma unroll
+            for (int i = 0; i < 6; ++i) {
+                observed_masks[m * 6 + i] = mask_m.w[i];
+            }
         }
 
-        uint4 cand = make_uint4(
-            union_mask.x | mask_m.x,
-            union_mask.y | mask_m.y,
-            union_mask.z | mask_m.z,
-            union_mask.w | mask_m.w
-        );
-        bool admit = prior_ok && parent_ok && (eb_popc128(cand) <= eff_budget);
+        EbMask384 cand_total;
+        EbMask384 cand_cold;
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) {
+            cand_total.w[i] = total_union.w[i] | mask_m.w[i];
+            cand_cold.w[i] = cold_union.w[i] | (mask_m.w[i] & ~res.w[i]);
+        }
+        bool admit = prior_ok
+            && parent_ok
+            && (eb_popc384(cand_cold) <= eff_cold_budget)
+            && (eb_popc384(cand_total) <= eff_total_budget);
 
         if (admit) {
-            union_mask = cand;
+            total_union = cand_total;
+            cold_union = cand_cold;
             if (lane == 0) {
                 s_alive[m] = 1u;
                 alive_mask[m] = 1u;
@@ -186,8 +218,10 @@ eb_mtp_router_budget_prune_k(
                 s_alive[m] = 0u;
                 alive_mask[m] = 0u;
                 if (!prior_ok) {
-                    observed_masks[m * 2 + 0] = 0ULL;
-                    observed_masks[m * 2 + 1] = 0ULL;
+                    #pragma unroll
+                    for (int i = 0; i < 6; ++i) {
+                        observed_masks[m * 6 + i] = 0ULL;
+                    }
                 }
             }
             for (int k = lane; k < top_k; k += 32) {
@@ -199,7 +233,7 @@ eb_mtp_router_budget_prune_k(
     }
 
     if (lane == 0) {
-        *unique_experts = eb_popc128(union_mask);
+        *unique_experts = eb_popc384(total_union);
     }
 }
 
@@ -576,7 +610,7 @@ impl EbMtpController {
         Self::new(DEFAULT_MOE_EXPERT_BUDGET, 8)
     }
 
-    /// Tier-1 host pre-pruner: predicts per-node 128-bit expert masks from `TokenExpertCache`
+    /// Tier-1 host pre-pruner: predicts per-node 384-bit expert masks from `TokenExpertCache`
     /// and prunes wide candidate trees down to `self.expert_union_budget` before GPU launch.
     ///
     /// Returns `(pruned_tree, kept_original_node_indices)`.
@@ -589,20 +623,44 @@ impl EbMtpController {
         raw_tree.prune_expert_budget(&predicted, draft_scores, self.expert_union_budget)
     }
 
-    /// Updates `TokenExpertCache` with all ground-truth `[u64; 2]` (`u128`) routed expert
+    /// Cache-aware Tier-1 host pre-pruner: mutates `tree` in-place to admit only nodes whose
+    /// cold-miss expert union (`mask_m & !resident_mask`) stays within `e_cold_max` and whose
+    /// total expert union stays within `self.expert_union_budget`.
+    ///
+    /// Root node `0` is ALWAYS preserved even when its cold misses exceed `e_cold_max`.
+    /// Returns the kept original node indices.
+    pub fn prune_tree_cache_aware(
+        &self,
+        tree: &mut SpecTree,
+        resident_mask: &[u64; 6],
+        e_cold_max: usize,
+    ) -> Vec<usize> {
+        let predicted = self.cache.predict_tree_masks(tree);
+        let (pruned, kept) = tree.prune_expert_budget_cache_aware(
+            &predicted,
+            None,
+            resident_mask,
+            e_cold_max,
+            self.expert_union_budget,
+        );
+        *tree = pruned;
+        kept
+    }
+
+    /// Updates `TokenExpertCache` with all ground-truth 384-bit `[u64; 6]` routed expert
     /// bitmasks observed on GPU (`mask != 0` holds for every node that entered the router
     /// with a valid hidden state, including nodes subsequently pruned by Tier-2 for exceeding
-    /// `E_max`, allowing Tier-1 to pre-prune cold tokens on future steps!).
+    /// `E_max` / `E_cold_max`, allowing Tier-1 to pre-prune cold tokens on future steps!).
     pub fn observe_verified(
         &mut self,
         tree: &SpecTree,
         _alive_mask: &[u8],
-        observed_masks: &[[u64; 2]],
+        observed_masks: &[[u64; 6]],
     ) {
         let n = tree.tokens.len().min(observed_masks.len());
         for m in 0..n {
-            let mask = u128_from_u64_pair(observed_masks[m]);
-            if mask != 0 {
+            let mask = observed_masks[m];
+            if !mask384_is_zero(mask) {
                 self.cache.observe(tree.tokens[m], mask);
             }
         }
@@ -711,13 +769,18 @@ pub struct MoeBudgetVerifyReport {
     pub unique_expert_count: u32,
     /// Per-node admission status (`1` = admitted & computed, `0` = pruned & zeroed).
     pub alive_mask: Vec<u8>,
-    /// Compact `[lo_u64, hi_u64]` 128-bit routed expert masks per node for `TokenExpertCache`.
-    pub observed_masks: Vec<[u64; 2]>,
+    /// Compact 384-bit `[u64; 6]` routed expert masks per node for `TokenExpertCache`.
+    pub observed_masks: Vec<[u64; 6]>,
 }
 
 impl MoeBudgetVerifyReport {
+    pub fn observed_384(&self, node: usize) -> [u64; 6] {
+        self.observed_masks[node]
+    }
+
     pub fn observed_u128(&self, node: usize) -> u128 {
-        u128_from_u64_pair(self.observed_masks[node])
+        let m = self.observed_masks[node];
+        u128_from_u64_pair([m[0], m[1]])
     }
 
     pub fn surviving_count(&self) -> usize {
@@ -732,12 +795,14 @@ struct EbMtpDeviceScratch {
     alive_mask_d: CudaSlice<u8>,
     unique_experts_d: CudaSlice<u32>,
     observed_masks_d: CudaSlice<u64>,
+    resident_mask_d: CudaSlice<u64>,
     cap_assigns: usize,
 }
 
 impl EbMtpDeviceScratch {
     fn new(stream: &Arc<CudaStream>) -> Result<Self> {
         let init_assigns = MAX_TREE_NODES * 8;
+        let all_hot = [u64::MAX; 6];
         Ok(Self {
             expert_ids_d: stream.alloc_zeros::<i32>(init_assigns).map_err(eb_cuda_err)?,
             expert_weights_d: stream.alloc_zeros::<f32>(init_assigns).map_err(eb_cuda_err)?,
@@ -745,8 +810,9 @@ impl EbMtpDeviceScratch {
             alive_mask_d: stream.alloc_zeros::<u8>(MAX_TREE_NODES).map_err(eb_cuda_err)?,
             unique_experts_d: stream.alloc_zeros::<u32>(1).map_err(eb_cuda_err)?,
             observed_masks_d: stream
-                .alloc_zeros::<u64>(MAX_TREE_NODES * 2)
+                .alloc_zeros::<u64>(MAX_TREE_NODES * 6)
                 .map_err(eb_cuda_err)?,
+            resident_mask_d: stream.clone_htod(&all_hot).map_err(eb_cuda_err)?,
             cap_assigns: init_assigns,
         })
     }
@@ -807,7 +873,8 @@ impl CudaEbMtpVerifier {
         &self.stream
     }
 
-    /// Launches `eb_mtp_router_budget_prune_k` directly on caller-provided device buffers.
+    /// Launches 384-bit cache-aware `eb_mtp_router_budget_prune_k` directly on caller-provided
+    /// device buffers (`resident_mask_d` holds `[u64; 6]`).
     #[allow(clippy::too_many_arguments)]
     pub fn launch_router_budget_prune(
         &self,
@@ -817,14 +884,22 @@ impl CudaEbMtpVerifier {
         alive_mask_d: &mut CudaSlice<u8>,
         unique_experts_d: &mut CudaSlice<u32>,
         observed_masks_d: &mut CudaSlice<u64>,
+        resident_mask_d: &CudaSlice<u64>,
         m_tokens: usize,
         top_k: usize,
-        max_experts: u32,
+        e_total_max: u32,
+        e_cold_max: u32,
         chain_alive_in: bool,
     ) -> Result<()> {
         if m_tokens > MAX_TREE_NODES {
             return Err(Error::Invalid(format!(
                 "EB-MTP m_tokens ({m_tokens}) exceeds MAX_TREE_NODES ({MAX_TREE_NODES})"
+            )));
+        }
+        if resident_mask_d.len() < 6 {
+            return Err(Error::Invalid(format!(
+                "EB-MTP resident_mask_d len ({}) < 6",
+                resident_mask_d.len()
             )));
         }
         let m_i = m_tokens as i32;
@@ -837,9 +912,11 @@ impl CudaEbMtpVerifier {
             .arg(alive_mask_d)
             .arg(unique_experts_d)
             .arg(observed_masks_d)
+            .arg(resident_mask_d)
             .arg(&m_i)
             .arg(&topk_i)
-            .arg(&max_experts)
+            .arg(&e_total_max)
+            .arg(&e_cold_max)
             .arg(&chain_flag);
         unsafe {
             b.launch(LaunchConfig {
@@ -899,9 +976,9 @@ impl CudaEbMtpVerifier {
                 "SpecTree length {m} exceeds MAX_TREE_NODES ({MAX_TREE_NODES})"
             )));
         }
-        if router.n_experts > 128 {
+        if router.n_experts > 384 {
             return Err(Error::Invalid(format!(
-                "eb_mtp_router_budget_prune_k supports up to 128 experts, got {}",
+                "eb_mtp_router_budget_prune_k supports up to 384 experts, got {}",
                 router.n_experts
             )));
         }
@@ -930,7 +1007,7 @@ impl CudaEbMtpVerifier {
             nvfp4.router_fp16_topk8(router, x, expert_ids_d, expert_weights_d, m)?;
         }
 
-        // 2. Single-warp 128-bit (uint4) expert-union budget pruner on device.
+        // 2. Single-warp 384-bit cache-aware expert-union budget pruner on device.
         {
             let EbMtpDeviceScratch {
                 ref mut expert_ids_d,
@@ -939,10 +1016,12 @@ impl CudaEbMtpVerifier {
                 ref mut alive_mask_d,
                 ref mut unique_experts_d,
                 ref mut observed_masks_d,
+                ref resident_mask_d,
                 ..
             } = *scratch;
             let m_i = m as i32;
             let topk_i = TOP_K as i32;
+            let e_cold_max: u32 = 384;
             let chain_flag = i32::from(chain_alive_in);
             let mut bp = self.stream.launch_builder(&self.fn_prune_router);
             bp.arg(expert_ids_d)
@@ -951,9 +1030,11 @@ impl CudaEbMtpVerifier {
                 .arg(alive_mask_d)
                 .arg(unique_experts_d)
                 .arg(observed_masks_d)
+                .arg(resident_mask_d)
                 .arg(&m_i)
                 .arg(&topk_i)
                 .arg(&max_experts)
+                .arg(&e_cold_max)
                 .arg(&chain_flag);
             unsafe {
                 bp.launch(LaunchConfig {
@@ -1038,7 +1119,14 @@ impl CudaEbMtpVerifier {
 
         let mut observed_masks = Vec::with_capacity(m);
         for i in 0..m {
-            observed_masks.push([masks_raw[i * 2], masks_raw[i * 2 + 1]]);
+            observed_masks.push([
+                masks_raw[i * 6],
+                masks_raw[i * 6 + 1],
+                masks_raw[i * 6 + 2],
+                masks_raw[i * 6 + 3],
+                masks_raw[i * 6 + 4],
+                masks_raw[i * 6 + 5],
+            ]);
         }
         Ok(MoeBudgetVerifyReport {
             unique_expert_count: unique_vec[0],
@@ -2851,6 +2939,120 @@ mod tests {
         assert!(!auto_eb_mtp_active(false, true, 19_000));
         assert!(!auto_eb_mtp_active(true, false, 19_000));
         assert!(!auto_eb_mtp_active(true, false, 40_000));
+    }
+
+    #[test]
+    fn cache_aware_eb_mtp_384bit_admits_hot_free_and_preserves_root() {
+        // E = 384 experts, expert 383 is cold, experts 0..64 are in resident_mask.
+        let resident_mask: [u64; 6] = [u64::MAX, 0, 0, 0, 0, 0];
+
+        // --- Part 1: Host Tier-1 `EbMtpController::prune_tree_cache_aware` ---
+        let mut controller = EbMtpController::new(24, 8);
+        // Root token 10 routes to cold expert 383 (bit 63 of word 5).
+        let mut mask_root = [0u64; 6];
+        mask_root[383 / 64] |= 1u64 << (383 % 64);
+        controller.cache.observe(10, mask_root);
+
+        // Child token 20 routes only to hot experts 0..8 (all inside resident_mask[0]).
+        let mask_hot = [0x00FFu64, 0, 0, 0, 0, 0];
+        controller.cache.observe(20, mask_hot);
+
+        // Child token 30 routes to cold expert 300 (word 4, bit 44).
+        let mut mask_cold_300 = [0u64; 6];
+        mask_cold_300[300 / 64] |= 1u64 << (300 % 64);
+        controller.cache.observe(30, mask_cold_300);
+
+        // Grandchild token 40 (child of cold node 2) routes to hot experts 0..8,
+        // but must be pruned when its parent (node 2) is pruned.
+        controller.cache.observe(40, mask_hot);
+
+        let mut tree = SpecTree::from_nodes(&[(10, -1), (20, 0), (30, 0), (40, 2)]);
+        controller.prune_tree_cache_aware(&mut tree, &resident_mask, 0);
+
+        // Root m=0 (token 10, cold expert 383) MUST STILL BE ADMITTED even with e_cold_max = 0!
+        // Child m=1 (token 20, hot experts 0..8) MUST BE ADMITTED even with e_cold_max = 0!
+        // Child m=2 (token 30, cold expert 300) and its child m=3 MUST BE PRUNED!
+        assert_eq!(tree.tokens, vec![10, 20]);
+        assert_eq!(tree.parents, vec![-1, 0]);
+
+        // --- Part 2: Device Tier-2 384-bit `eb_mtp_router_budget_prune_k` on GPU ---
+        let ctx = CudaContext::new(0).expect("CUDA context");
+        let verifier = CudaEbMtpVerifier::for_context(&ctx, None)
+            .expect("compile 384-bit EB-MTP router pruner");
+        let stream = verifier.stream();
+
+        let top_k = 4usize;
+        let m_tokens = 4usize;
+        let mut ids_host: Vec<i32> = vec![
+            383, 0, 1, 2,       // m=0 (root): cold expert 383 + hot 0,1,2
+            0, 1, 2, 3,         // m=1 (p=0):  only hot experts in 0..64
+            300, 0, 1, 2,       // m=2 (p=0):  cold expert 300 -> pruned when e_cold_max = 0
+            0, 1, 2, 3,         // m=3 (p=2):  parent 2 pruned -> must be pruned
+        ];
+        let weights_host: Vec<f32> = vec![0.25; m_tokens * top_k];
+        let parents_host: Vec<i8> = vec![-1, 0, 0, 2];
+
+        let mut ids_d = stream.clone_htod(&ids_host).unwrap();
+        let mut weights_d = stream.clone_htod(&weights_host).unwrap();
+        let parents_d = stream.clone_htod(&parents_host).unwrap();
+        let mut alive_d = stream.clone_htod(&[1u8; 4]).unwrap();
+        let mut unique_d = stream.alloc_zeros::<u32>(1).unwrap();
+        let mut observed_d = stream.alloc_zeros::<u64>(m_tokens * 6).unwrap();
+        let resident_d = stream.clone_htod(&resident_mask).unwrap();
+
+        verifier
+            .launch_router_budget_prune(
+                &mut ids_d,
+                &mut weights_d,
+                &parents_d,
+                &mut alive_d,
+                &mut unique_d,
+                &mut observed_d,
+                &resident_d,
+                m_tokens,
+                top_k,
+                24, // e_total_max
+                0,  // e_cold_max = 0
+                false,
+            )
+            .unwrap();
+
+        let alive = stream.clone_dtoh(&alive_d).unwrap();
+        let observed = stream.clone_dtoh(&observed_d).unwrap();
+        let ids_after = stream.clone_dtoh(&ids_d).unwrap();
+        let weights_after = stream.clone_dtoh(&weights_d).unwrap();
+
+        assert_eq!(alive, vec![1, 1, 0, 0]);
+        // Expert 383 must map cleanly into word 5 bit 63 without overflow/UB.
+        assert_eq!(observed[5], 1u64 << 63);
+        assert_eq!(observed[0], 0b111u64);
+        // Pruned node m=2 must have -1 expert IDs and 0.0 weights.
+        assert_eq!(&ids_after[2 * top_k..3 * top_k], &[-1, -1, -1, -1]);
+        assert_eq!(&weights_after[2 * top_k..3 * top_k], &[0.0, 0.0, 0.0, 0.0]);
+
+        // Now raise e_cold_max = 2: cold union {383, 300} has popcount 2 <= 2 -> m=2 and m=3 admitted!
+        ids_host[2 * top_k] = 300;
+        let mut ids_d2 = stream.clone_htod(&ids_host).unwrap();
+        let mut weights_d2 = stream.clone_htod(&weights_host).unwrap();
+        let mut alive_d2 = stream.clone_htod(&[1u8; 4]).unwrap();
+        verifier
+            .launch_router_budget_prune(
+                &mut ids_d2,
+                &mut weights_d2,
+                &parents_d,
+                &mut alive_d2,
+                &mut unique_d,
+                &mut observed_d,
+                &resident_d,
+                m_tokens,
+                top_k,
+                24,
+                2, // e_cold_max = 2
+                false,
+            )
+            .unwrap();
+        let alive2 = stream.clone_dtoh(&alive_d2).unwrap();
+        assert_eq!(alive2, vec![1, 1, 1, 1]);
     }
 }
 

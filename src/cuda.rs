@@ -2452,6 +2452,7 @@ mod decode;
 mod eagle3;
 pub mod eb_mtp;
 pub mod engram;
+pub mod engram_store;
 pub(super) mod fp8;
 #[cfg(test)]
 mod grouped_bench;
@@ -2471,6 +2472,7 @@ pub mod paged_kv;
 pub mod plt1;
 pub mod plt2_runtime;
 pub mod layer_offload;
+pub mod moe_cache;
 pub mod split_memory;
 #[cfg(test)]
 mod prefill;

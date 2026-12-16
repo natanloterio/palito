@@ -242,6 +242,7 @@ struct AutoTuneState {
     vault: VaultReader,
     overlay_applied: bool,
     overlay_dirty: bool,
+    healed_since_trim_bytes: u64,
 }
 
 struct Prefix {
@@ -1403,6 +1404,7 @@ impl CpuBackend {
                 vault,
                 overlay_applied,
                 overlay_dirty: false,
+                healed_since_trim_bytes: 0,
             });
         }
         Ok(backend)
@@ -2684,6 +2686,7 @@ impl CpuBackend {
     }
 
     fn heal_spiked_regions(&mut self) {
+        let before_bytes = self.memory.weights_allocated_bytes;
         let Some(at) = self.autotune.as_mut() else {
             return;
         };
@@ -2774,6 +2777,15 @@ impl CpuBackend {
         if any_healed {
             at.overlay_dirty = true;
             self.recompute_weight_memory();
+            let after_bytes = self.memory.weights_allocated_bytes;
+            let delta = after_bytes.saturating_sub(before_bytes).max(4096);
+            if let Some(at) = self.autotune.as_mut() {
+                at.healed_since_trim_bytes = at.healed_since_trim_bytes.saturating_add(delta);
+                if at.healed_since_trim_bytes >= 16 * 1024 * 1024 {
+                    trim_unused_heap();
+                    at.healed_since_trim_bytes = 0;
+                }
+            }
         }
     }
 
@@ -2855,6 +2867,7 @@ impl CpuBackend {
         at.overlay_applied = true;
         if demoted_any {
             at.overlay_dirty = true;
+            at.healed_since_trim_bytes = 0;
             trim_unused_heap();
             self.recompute_weight_memory();
         }
@@ -3024,10 +3037,13 @@ impl CpuBackend {
 
         if let Some((fingerprint, tuned_after_tokens, overlay_path)) = save_info {
             let overlay = self.build_overlay_file(fingerprint, tuned_after_tokens);
-            if overlay.save_atomic(&overlay_path).is_ok()
-                && let Some(at) = self.autotune.as_mut()
-            {
-                at.overlay_dirty = false;
+            let saved = overlay.save_atomic(&overlay_path).is_ok();
+            drop(overlay);
+            if let Some(at) = self.autotune.as_mut() {
+                if saved {
+                    at.overlay_dirty = false;
+                }
+                at.healed_since_trim_bytes = 0;
             }
             trim_unused_heap();
             self.recompute_weight_memory();
@@ -3081,6 +3097,7 @@ impl CpuBackend {
         let _ = std::fs::remove_file(&at.sidecars.overlay);
         at.overlay_applied = false;
         at.overlay_dirty = false;
+        at.healed_since_trim_bytes = 0;
         trim_unused_heap();
         self.recompute_weight_memory();
         Ok(healed)
@@ -3502,12 +3519,27 @@ impl Backend for CpuBackend {
                 )
             })
         });
+        let mut built_overlay = false;
         if let Some((fingerprint, tuned_after_tokens, overlay_path)) = save_info {
             let overlay = self.build_overlay_file(fingerprint, tuned_after_tokens);
-            if overlay.save_atomic(&overlay_path).is_ok()
+            let saved = overlay.save_atomic(&overlay_path).is_ok();
+            drop(overlay);
+            built_overlay = true;
+            if saved
                 && let Some(at) = self.autotune.as_mut()
             {
                 at.overlay_dirty = false;
+            }
+        }
+        let should_trim = built_overlay
+            || self
+                .autotune
+                .as_ref()
+                .is_some_and(|at| at.healed_since_trim_bytes > 0);
+        if should_trim {
+            trim_unused_heap();
+            if let Some(at) = self.autotune.as_mut() {
+                at.healed_since_trim_bytes = 0;
             }
         }
         Ok(())

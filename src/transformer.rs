@@ -243,7 +243,7 @@ impl Weights<Tensor> {
             "qwen3" | "qwen3vl" => (true, false),
             "qwen3moe" => (true, true),
             "olmoe" => (false, true),
-            "gemma2" | "gemma3" | "phi3" | "qwen2" | "starcoder2" | "gpt2" | "bloom"
+            "gemma2" | "gemma3" | "phi3" | "qwen2" | "qwen2vl" | "starcoder2" | "gpt2" | "bloom"
             | "gptneox" | "olmo" | "olmo2" | "granite" => (false, false),
             _ => return Err(invalid(format!("unsupported architecture {arch}"))),
         };
@@ -256,7 +256,7 @@ impl Weights<Tensor> {
             && ["rope_factors_short.weight", "rope_factors_long.weight"]
                 .iter()
                 .any(|name| model.tensors.contains_key(*name));
-        let qwen2 = arch == "qwen2";
+        let qwen2 = arch == "qwen2" || arch == "qwen2vl";
         let starcoder2 = arch == "starcoder2";
         let gpt2 = arch == "gpt2";
         let bloom = arch == "bloom";

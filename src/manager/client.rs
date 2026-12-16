@@ -175,13 +175,22 @@ pub enum LlmStreamEvent {
 /// Bounded, cancellation-aware sender passed to [`ManagedEngine::generate_llm_stream`].
 #[derive(Clone)]
 pub struct LlmStreamSender {
-    tx: SyncSender<LlmStreamEvent>,
+    tx: SyncSender<LlmChunk>,
+    terminal: Arc<Mutex<Option<LlmStreamEvent>>>,
     cancel: CancelFlag,
 }
 
 impl LlmStreamSender {
-    pub(crate) fn new(tx: SyncSender<LlmStreamEvent>, cancel: CancelFlag) -> Self {
-        Self { tx, cancel }
+    pub(crate) fn new(
+        tx: SyncSender<LlmChunk>,
+        terminal: Arc<Mutex<Option<LlmStreamEvent>>>,
+        cancel: CancelFlag,
+    ) -> Self {
+        Self {
+            tx,
+            terminal,
+            cancel,
+        }
     }
 
     /// Sends a token/text chunk while respecting backpressure and `CancelFlag`.
@@ -189,7 +198,7 @@ impl LlmStreamSender {
     /// Returns `Err(crate::Error::Cancelled)` if the request was cancelled or the
     /// consumer dropped [`LlmStream`].
     pub fn send_chunk(&self, chunk: LlmChunk) -> crate::Result<()> {
-        let mut pending = LlmStreamEvent::Chunk(chunk);
+        let mut pending = chunk;
         loop {
             if self.cancel.is_cancelled() {
                 return Err(crate::Error::Cancelled);
@@ -215,8 +224,11 @@ impl LlmStreamSender {
         })
     }
 
+    /// Records the terminal stream event without ever blocking on a full chunk buffer.
     pub(crate) fn send_terminal(&self, event: LlmStreamEvent) {
-        let _ = self.tx.send(event);
+        if let Ok(mut guard) = self.terminal.lock() {
+            *guard = Some(event);
+        }
     }
 }
 
@@ -224,16 +236,22 @@ impl LlmStreamSender {
 ///
 /// Dropping `LlmStream` early signals cancellation via its [`CancelFlag`].
 pub struct LlmStream {
-    rx: Receiver<LlmStreamEvent>,
+    rx: Receiver<LlmChunk>,
+    terminal: Arc<Mutex<Option<LlmStreamEvent>>>,
     cancel: CancelFlag,
     done: bool,
     finish: Option<LlmFinish>,
 }
 
 impl LlmStream {
-    pub(crate) fn new(rx: Receiver<LlmStreamEvent>, cancel: CancelFlag) -> Self {
+    pub(crate) fn new(
+        rx: Receiver<LlmChunk>,
+        terminal: Arc<Mutex<Option<LlmStreamEvent>>>,
+        cancel: CancelFlag,
+    ) -> Self {
         Self {
             rx,
+            terminal,
             cancel,
             done: false,
             finish: None,
@@ -256,15 +274,13 @@ impl LlmStream {
             return None;
         }
         match self.rx.recv() {
-            Ok(ev) => {
-                if matches!(ev, LlmStreamEvent::Finished(_) | LlmStreamEvent::Error(_)) {
-                    self.done = true;
-                }
-                Some(ev)
-            }
+            Ok(chunk) => Some(LlmStreamEvent::Chunk(chunk)),
             Err(_) => {
                 self.done = true;
-                None
+                self.terminal
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take())
             }
         }
     }
@@ -293,15 +309,13 @@ impl Iterator for LlmStream {
     type Item = ManagerResult<LlmChunk>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            match self.next_event()? {
-                LlmStreamEvent::Chunk(chunk) => return Some(Ok(chunk)),
-                LlmStreamEvent::Finished(finish) => {
-                    self.finish = Some(finish);
-                    return None;
-                }
-                LlmStreamEvent::Error(err) => return Some(Err(err)),
+        match self.next_event()? {
+            LlmStreamEvent::Chunk(chunk) => Some(Ok(chunk)),
+            LlmStreamEvent::Finished(finish) => {
+                self.finish = Some(finish);
+                None
             }
+            LlmStreamEvent::Error(err) => Some(Err(err)),
         }
     }
 }
@@ -606,6 +620,12 @@ fn run_engine_request(
     cancel: CancelFlag,
     tx: &LlmStreamSender,
 ) -> crate::Result<LlmFinish> {
+    if request.multimodal.is_some() {
+        return Err(crate::Error::Invalid(
+            "multimodal pre-encoded inputs are not yet wired in Phase 1".into(),
+        ));
+    }
+
     let gen_opts = GenerationOptions {
         max_tokens: request.max_tokens,
         enable_thinking: request.enable_thinking,

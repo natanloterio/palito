@@ -24,6 +24,8 @@ struct MockLlmEngine {
     gate: Option<Arc<(Barrier, Barrier)>>,
     /// If true, streams tokens slowly until `cancel` is set.
     slow_stream: bool,
+    /// If > 0, rapidly emits `flood_chunks` chunks to saturate the bounded stream buffer.
+    flood_chunks: i32,
 }
 
 impl MockLlmEngine {
@@ -35,6 +37,7 @@ impl MockLlmEngine {
             log: Arc::new(Mutex::new(Vec::new())),
             gate: None,
             slow_stream: false,
+            flood_chunks: 0,
         }
     }
 }
@@ -80,7 +83,17 @@ impl ManagedEngine for MockLlmEngine {
             gate.1.wait();
         }
 
-        if self.slow_stream {
+        if self.flood_chunks > 0 {
+            for i in 0..self.flood_chunks {
+                if cancel.is_cancelled() {
+                    return Err(palito::Error::Cancelled);
+                }
+                tx.send_chunk(LlmChunk {
+                    text: format!("f{i} "),
+                    token_id: Some(i),
+                })?;
+            }
+        } else if self.slow_stream {
             for i in 0..200 {
                 if cancel.is_cancelled() {
                     return Err(palito::Error::Cancelled);
@@ -465,4 +478,49 @@ fn test_unknown_role_and_vision_mismatch() {
             ..
         }
     ));
+}
+
+#[test]
+fn test_cancel_all_and_drop_do_not_deadlock_on_full_stream_buffer() {
+    let manifest = single_model_manifest();
+    let factory: EngineFactory = Arc::new(move |id, spec| {
+        let mut engine = MockLlmEngine::new(id.clone(), spec.kind, spec.effective_capabilities());
+        engine.flood_chunks = 256; // > DEFAULT_STREAM_CHANNEL_CAPACITY (64)
+        Ok(Arc::new(engine))
+    });
+
+    let arbiter = Arc::new(VramArbiter::new(8 * 1024 * 1024 * 1024, 768 * 1024 * 1024));
+    let manager = ModelManager::from_manifest_with_factory(manifest, arbiter, factory).unwrap();
+    let client = manager.llm(Target::Role("planner".into())).unwrap();
+
+    // Start streaming without draining the 64-chunk buffer.
+    let cancel = CancelFlag::new();
+    let stream = client
+        .generate_stream(LlmRequest::from_prompt("flood"), cancel.clone())
+        .unwrap();
+
+    // Give the worker enough time to fill all 64 slots of the bounded channel.
+    std::thread::sleep(Duration::from_millis(30));
+
+    // Drop client so `manager` is the sole Arc<ModelManager>, then cancel_all + drop
+    // on a helper thread with a bounded timeout to prove there is zero deadlock.
+    drop(client);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        manager.cancel_all();
+        drop(manager);
+        let _ = done_tx.send(());
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("cancel_all + ModelManager::drop deadlocked with an undrained 64-chunk buffer");
+    assert!(cancel.is_cancelled());
+
+    // Draining the stream afterwards yields the buffered chunks followed by Cancelled.
+    let res = stream.collect_text();
+    assert!(
+        matches!(res, Err(ManagerError::Cancelled)),
+        "expected Cancelled after draining undrained buffer, got {res:?}"
+    );
 }

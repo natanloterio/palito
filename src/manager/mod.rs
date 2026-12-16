@@ -211,34 +211,24 @@ impl CancelTree {
         }
     }
 
-    fn register(&self, flag: CancelFlag) -> CancelRegistration {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.active_flags
-            .lock()
-            .expect("CancelTree mutex poisoned")
-            .insert(id, flag);
-        CancelRegistration {
-            id,
-            active_flags: None,
-        }
-    }
-
     fn register_owned(self: &Arc<Self>, flag: CancelFlag) -> CancelRegistration {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.active_flags
+        let mut guard = self
+            .active_flags
             .lock()
-            .expect("CancelTree mutex poisoned")
-            .insert(id, flag);
+            .expect("CancelTree mutex poisoned");
+        guard.retain(|_, existing| !existing.is_cancelled());
+        guard.insert(id, flag);
         CancelRegistration {
             id,
-            active_flags: Some(Arc::clone(self)),
+            tree: Arc::clone(self),
         }
     }
 
-    fn child_flag(&self) -> CancelFlag {
+    fn child_handle(self: &Arc<Self>) -> CancelHandle {
         let flag = CancelFlag::new();
-        let _ = self.register(flag.clone());
-        flag
+        let reg = self.register_owned(flag.clone());
+        CancelHandle { flag, _reg: reg }
     }
 
     fn cancel_all(&self) {
@@ -255,16 +245,45 @@ impl CancelTree {
 
 struct CancelRegistration {
     id: u64,
-    active_flags: Option<Arc<CancelTree>>,
+    tree: Arc<CancelTree>,
 }
 
 impl Drop for CancelRegistration {
     fn drop(&mut self) {
-        if let Some(tree) = &self.active_flags
-            && let Ok(mut guard) = tree.active_flags.lock()
-        {
+        if let Ok(mut guard) = self.tree.active_flags.lock() {
             guard.remove(&self.id);
         }
+    }
+}
+
+/// RAII handle to a child [`CancelFlag`] linked to [`ModelManager::cancel_all`].
+///
+/// Automatically unregisters itself from the manager's cancellation tree when dropped,
+/// preventing memory growth in long-running sessions.
+pub struct CancelHandle {
+    flag: CancelFlag,
+    _reg: CancelRegistration,
+}
+
+impl CancelHandle {
+    pub fn flag(&self) -> CancelFlag {
+        self.flag.clone()
+    }
+
+    pub fn cancel(&self) {
+        self.flag.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.is_cancelled()
+    }
+}
+
+impl std::ops::Deref for CancelHandle {
+    type Target = CancelFlag;
+
+    fn deref(&self) -> &Self::Target {
+        &self.flag
     }
 }
 
@@ -718,9 +737,9 @@ impl ModelManager {
         ))
     }
 
-    /// Creates a child [`CancelFlag`] linked to [`ModelManager::cancel_all`].
-    pub fn child_cancel_flag(&self) -> CancelFlag {
-        self.cancel_tree.child_flag()
+    /// Creates an RAII child [`CancelHandle`] linked to [`ModelManager::cancel_all`].
+    pub fn child_cancel_flag(&self) -> CancelHandle {
+        self.cancel_tree.child_handle()
     }
 
     /// Cancels all in-flight and queued requests across all 4 priority lanes.
@@ -742,9 +761,10 @@ impl ModelManager {
         }
 
         let (tx, rx) = sync_channel(DEFAULT_STREAM_CHANNEL_CAPACITY);
+        let terminal = Arc::new(Mutex::new(None));
         let cancel_reg = self.cancel_tree.register_owned(cancel.clone());
-        let sender = LlmStreamSender::new(tx, cancel.clone());
-        let stream = LlmStream::new(rx, cancel.clone());
+        let sender = LlmStreamSender::new(tx, Arc::clone(&terminal), cancel.clone());
+        let stream = LlmStream::new(rx, terminal, cancel.clone());
 
         self.scheduler.enqueue(
             priority,

@@ -3113,7 +3113,8 @@ impl CudaBackend {
         #[cfg(feature = "qtip-research")]
         let is_plt1_open = crate::plt1::is_plt1_file(path);
         #[cfg(not(feature = "qtip-research"))]
-        let is_plt1_open = false;
+        let _is_plt1_open = false;
+        #[cfg(feature = "qtip-research")]
         let disable_eagle3 = options.slots > 1
             || std::env::var("PALITO_NO_EAGLE3").is_ok_and(|v| !v.is_empty() && v != "0");
         #[cfg(feature = "qtip-research")]

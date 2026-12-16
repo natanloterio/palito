@@ -1117,6 +1117,108 @@ fn stt_whisper_ggml_bin_loads_and_runs_cpu_forward_pass() {
 }
 
 #[test]
+fn stt_whisper_ggml_bin_vocab_decodes_bpe_utf8_and_strips_special_tokens() {
+    let mut expected = synthetic_stt_weights();
+    let vocab_size = expected.config.vocab_size; // 24
+    let mut vocab = vec![
+        "Hello".to_string(),               // 0
+        ",".to_string(),                   // 1
+        "\u{0120}world".to_string(),       // 2 ('Ġworld' -> " world")
+        "!".to_string(),                   // 3
+        "<|startoftranscript|>".into(),    // 4
+        "<|en|>".into(),                   // 5
+        "<|transcribe|>".into(),           // 6
+        "<|notimestamps|>".into(),         // 7
+        "<|nospeech|>".into(),             // 8
+        "<|endoftext|>".into(),            // 9
+        "<|0.00|>".into(),                 // 10
+        "<|1.50|>".into(),                 // 11
+    ];
+    while vocab.len() < vocab_size {
+        vocab.push(format!("\u{0120}tok{}", vocab.len()));
+    }
+    expected.vocab_pieces = vocab;
+    expected.config.sot_token_id = 4;
+    expected.config.eot_token_id = 9;
+
+    // Make dec_ln_post output a constant positive unit direction along dim 0 so the tied
+    // LM head logits[v] = dot(normed_last, token_embd[v]) are deterministically ordered:
+    //   1st highest: token 7 (<|notimestamps|>) — special token, must NOT repeat!
+    //   2nd highest: token 2 ('Ġworld')
+    //   3rd highest: token 9 (<|endoftext|>)
+    // Wait: once token 7 is suppressed after step 0, if we make token 9 (<|endoftext|>)
+    // 2nd highest? Better yet: make token 7 highest, then token 9 (EOT) 2nd highest?
+    // Even better: test both (a) special-token suppression + BPE text decode, and (b) EOT stop!
+    let d_model = expected.config.d_model;
+    expected.dec_ln_post.weight = vec![0.0; d_model];
+    expected.dec_ln_post.bias = vec![0.0; d_model];
+    expected.dec_ln_post.bias[0] = 1.0;
+
+    expected.token_embd = vec![0.0; vocab_size * d_model];
+    // Step 0 picks token 7 (<|notimestamps|>, logit = 10.0), which is then suppressed on step 1+.
+    // Step 1 picks token 8 (<|nospeech|>, logit = 9.0), which is then suppressed on step 2+.
+    // Step 2 picks token 0 ("Hello", logit = 5.0)... wait, if token 0 is not special it would repeat.
+    // To verify immediate EOT stop + special-token non-repetition cleanly:
+    //   token 7 (<|notimestamps|>): 10.0 -> emitted at step 0, then suppressed
+    //   token 9 (<|endoftext|>):     8.0 -> emitted at step 1, stops greedy decoding immediately!
+    expected.token_embd[7 * d_model] = 10.0;
+    expected.token_embd[9 * d_model] = 8.0;
+    expected.token_embd[2 * d_model] = 4.0;
+
+    let dir = temp_gguf_path("stt_whisper_ggml_bpe")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let path = dir.join("ggml-bpe-vocab.bin");
+    write_synthetic_whisper_ggml_bin(&expected, &path);
+
+    let loaded = load_stt_weights_from_gguf(&path).expect("load whisper GGML .bin with BPE vocab");
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(loaded.vocab_pieces, expected.vocab_pieces);
+    assert_eq!(loaded.config.sot_token_id, 4);
+    assert_eq!(loaded.config.eot_token_id, 9);
+
+    let tokenizer = loaded
+        .tokenizer()
+        .expect("SttWeights::tokenizer() should be Some when vocab is populated");
+    // Verify WhisperTokenizer strips special tokens, timestamps (both in-vocab and >= 50364),
+    // stops at EOT, and byte-level BPE-decodes 'Ġ' into clean UTF-8 spaces.
+    let decoded = tokenizer.decode(&[4, 5, 6, 7, 10, 0, 1, 2, 3, 11, 50_364, 9, 0, 2]);
+    assert_eq!(decoded, "Hello, world!");
+    assert!(!decoded.contains("<|"));
+    assert!(!decoded.contains("<tok_"));
+
+    // Verify CpuSttEngine suppresses repeating special token 7 and stops immediately on EOT (9).
+    let engine = CpuSttEngine::new(loaded.clone()).expect("CpuSttEngine");
+    let pcm = sine_wave(16_000, 440.0, 0.3, 3_200);
+    let tx = engine
+        .transcribe(&pcm, &CancelFlag::new())
+        .expect("transcribe with special suppression and EOT stop");
+    assert_eq!(
+        tx.token_ids,
+        vec![7, 9],
+        "special token 7 must not repeat; EOT (9) must terminate greedy decoding immediately"
+    );
+    assert_eq!(tx.text, "", "special tokens and EOT must be stripped from text");
+
+    // Now make a normal BPE token ("Ġworld", id=2) highest after special token 7 so we verify
+    // end-to-end BPE UTF-8 decoding in CpuSttEngine::transcribe with special tokens stripped.
+    let mut text_weights = loaded;
+    text_weights.config.max_decode_tokens = 3;
+    text_weights.token_embd[9 * d_model] = 1.0;
+    text_weights.token_embd[2 * d_model] = 8.0; // 'Ġworld'
+    let text_engine = CpuSttEngine::new(text_weights).expect("CpuSttEngine for text decode");
+    let text_tx = text_engine
+        .transcribe(&pcm, &CancelFlag::new())
+        .expect("transcribe BPE text");
+    assert_eq!(text_tx.token_ids, vec![7, 2, 2]);
+    assert_eq!(text_tx.text, "world world");
+    assert!(!text_tx.text.contains("<|"));
+    assert!(!text_tx.text.contains("<tok_"));
+}
+
+#[test]
 fn tts_gguf_roundtrip_loads_and_runs_cpu_forward_pass() {
     let expected = synthetic_tts_weights();
     let path = temp_gguf_path("tts_f32");

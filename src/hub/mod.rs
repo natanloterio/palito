@@ -5,6 +5,8 @@
 //! a local store of downloaded files with one JSON manifest each, and an HTTP
 //! downloader with resume and sha256 verification (feature `hub`).
 
+#![cfg_attr(not(feature = "hub"), allow(dead_code))]
+
 pub mod commands;
 #[cfg(feature = "hub")]
 mod download;

@@ -93,6 +93,13 @@ pub struct WhisperTokenizer {
 }
 
 impl WhisperTokenizer {
+    /// Canonical Whisper multilingual `<|endoftext|>` (EOT) token ID.
+    pub const EOT: u32 = 50_257;
+    /// Canonical Whisper multilingual `<|startoftranscript|>` (SOT) token ID.
+    pub const SOT: u32 = 50_258;
+    /// Canonical Whisper multilingual first timestamp token ID (`<|0.00|>`).
+    pub const TIMESTAMP_BEGIN: u32 = 50_364;
+
     /// Constructs a [`WhisperTokenizer`] from a GGUF vocabulary piece table (`token_id -> piece`).
     pub fn from_vocab(vocab: Vec<String>) -> Result<Self> {
         if vocab.is_empty() {
@@ -202,7 +209,8 @@ impl WhisperTokenizer {
         if let Some(piece) = self.piece(id) {
             return is_whisper_timestamp_piece(piece);
         }
-        self.timestamp_begin.is_some_and(|tb| id >= tb)
+        self.timestamp_begin
+            .map_or(id >= Self::TIMESTAMP_BEGIN, |tb| id >= tb)
     }
 
     /// Returns `true` if `id` is any Whisper special token (`<|...|>`, including SOT/EOT/timestamps).
@@ -216,7 +224,10 @@ impl WhisperTokenizer {
         {
             return true;
         }
-        self.piece(id).is_some_and(is_whisper_special_piece)
+        if let Some(piece) = self.piece(id) {
+            return is_whisper_special_piece(piece);
+        }
+        id >= Self::EOT
     }
 
     /// Builds the Whisper decoder prompt prefix:
@@ -268,7 +279,7 @@ impl WhisperTokenizer {
     pub fn filter_tokens(&self, tokens: &[u32]) -> Vec<u32> {
         let mut out = Vec::with_capacity(tokens.len());
         for &id in tokens {
-            if Some(id) == self.eot_id {
+            if Some(id) == self.eot_id || (self.eot_id.is_none() && id == Self::EOT) {
                 break;
             }
             if self.is_timestamp_token(id) || self.is_special_token(id) {
@@ -305,7 +316,8 @@ impl WhisperTokenizer {
         let mut utf8_buf = [0u8; 4];
 
         for &id in tokens {
-            if skip_special && Some(id) == self.eot_id {
+            if skip_special && (Some(id) == self.eot_id || (self.eot_id.is_none() && id == Self::EOT))
+            {
                 break;
             }
             let is_ts = self.is_timestamp_token(id);

@@ -32,13 +32,13 @@
     {
       "name": "whisper-small",
       "aliases": ["whisper", "whisper-small-en"],
-      "description": "Whisper Small (244M) Speech-to-Text, Q8_0 GGUF",
+      "description": "Whisper Small (244M) Speech-to-Text, Q5_1",
       "repo": "ggerganov/whisper.cpp",
       "revision": "main",
-      "file": "ggml-small-q8_0.bin",
-      "size": 264464607,
-      "sha256": "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
-      "extra_files": ["LICENSE"],
+      "file": "ggml-small-q5_1.bin",
+      "size": 190085487,
+      "sha256": "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+      "extra_files": [],
       "license": "MIT",
       "notice": null,
       "min_palito": "0.28.0"

@@ -3136,16 +3136,12 @@ impl OuteTtsWorkerState {
                 return Err(crate::Error::Cancelled);
             }
 
-            let (prompt_tokens, guide_tokens) = match self.vocab.encode_prompt(
+            let (prompt_tokens, guide_tokens) = self.vocab.encode_prompt(
                 &self.tokenizer,
                 sentence,
                 speaker_json,
                 request.speed,
-            ) {
-                Ok(pair) => pair,
-                Err(_) if sentences.len() > 1 => continue,
-                Err(err) => return Err(err),
-            };
+            )?;
 
             let n_words = guide_tokens.len().saturating_sub(1).max(1);
             let max_steps = (n_words * 90).clamp(256, 2048);

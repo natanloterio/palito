@@ -313,6 +313,7 @@ const TENS: [&str; 10] = [
 ];
 
 fn convert_less_than_thousand(mut num: u64, out: &mut String) {
+    num %= 1000;
     if num >= 100 {
         if !out.is_empty() && !out.ends_with(' ') {
             out.push(' ');
@@ -365,6 +366,8 @@ fn number_to_words(number_str: &str) -> String {
         result.push_str("zero");
     } else {
         const SCALES: &[(u64, &str)] = &[
+            (1_000_000_000_000_000_000, "quintillion"),
+            (1_000_000_000_000_000, "quadrillion"),
             (1_000_000_000_000, "trillion"),
             (1_000_000_000, "billion"),
             (1_000_000, "million"),
@@ -557,7 +560,6 @@ impl OuteTtsVocabulary {
             return Ok(Some(OuteTtsVersion::V0_2));
         }
 
-        let arch = meta_str(meta, "general.architecture").unwrap_or("");
         let tokens = match meta.get("tokenizer.ggml.tokens") {
             Some(Value::Strings(t)) => Some(t.as_slice()),
             _ => None,
@@ -582,7 +584,7 @@ impl OuteTtsVocabulary {
         if has_dac {
             return Err(dac_incompatibility_error());
         }
-        if has_audio_start || matches!(arch, "qwen2" | "llama") {
+        if has_audio_start {
             let version = if has_space && !has_code_start {
                 OuteTtsVersion::V0_3
             } else {
@@ -1083,5 +1085,58 @@ mod tests {
             s,
             vec!["Click 2 buttons in 1.5s!", "Then wait.", "Done?"]
         );
+    }
+
+    #[test]
+    fn test_normalize_outetts_text_large_numbers_no_panic() {
+        let q1 = normalize_outetts_text("1000000000000000", OuteTtsVersion::V0_3)
+            .expect("1e15 must not panic");
+        assert_eq!(q1, "one<|space|>quadrillion");
+
+        let q2 = normalize_outetts_text("2000000000000000", OuteTtsVersion::V0_3)
+            .expect("2e15 must not panic");
+        assert_eq!(q2, "two<|space|>quadrillion");
+
+        let max_u64 = normalize_outetts_text("18446744073709551615", OuteTtsVersion::V0_3)
+            .expect("u64::MAX must not panic");
+        assert!(max_u64.starts_with("eighteen<|space|>quintillion<|space|>"));
+        assert!(max_u64.ends_with("fifteen"));
+
+        let huge_25 = normalize_outetts_text("1234567890123456789012345", OuteTtsVersion::V0_3)
+            .expect("25-digit number must not panic");
+        assert!(huge_25.starts_with("one<|space|>two<|space|>three<|space|>"));
+    }
+
+    #[test]
+    fn test_detect_plain_qwen2_llama_returns_none() {
+        for arch in ["qwen2", "llama"] {
+            let mut meta = HashMap::new();
+            meta.insert("general.architecture".into(), Value::Text(arch.into()));
+            meta.insert(
+                "tokenizer.ggml.tokens".into(),
+                Value::Strings(vec!["hello".into(), "world".into(), "<|im_start|>".into()]),
+            );
+            assert_eq!(
+                OuteTtsVocabulary::detect_from_metadata(&meta).expect("detect plain llm"),
+                None,
+                "plain {arch} without <|audio_start|> must not be detected as OuteTTS"
+            );
+        }
+    }
+
+    #[test]
+    fn test_invalid_speaker_json_returns_error() {
+        let v03_path = Path::new("/tmp/opencode/OuteTTS-0.3-500M-Q4_K_M.gguf");
+        if v03_path.is_file() {
+            let vocab = OuteTtsVocabulary::from_gguf_path(v03_path).expect("load v0.3 vocab");
+            let tokenizer = Tokenizer::open(v03_path).expect("open v0.3 tokenizer");
+            let err = vocab
+                .encode_prompt(&tokenizer, "Hello world.", Some("{not valid json"), 1.0)
+                .expect_err("malformed speaker json must fail");
+            assert!(
+                matches!(err, Error::Invalid(_)),
+                "expected Error::Invalid, got {err:?}"
+            );
+        }
     }
 }

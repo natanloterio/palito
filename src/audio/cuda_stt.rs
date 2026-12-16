@@ -317,6 +317,24 @@ fn is_eot_token(tok: i32, eot_token_id: i32, tokenizer: Option<&WhisperTokenizer
     false
 }
 
+/// Detects greedy-decoding repetition loops (`a, a, a` or `[... X, X]` for `2 <= |X| <= 10`).
+/// When a loop is detected, trims the redundant trailing copy and returns `true` so decoding stops.
+fn trim_if_repetition_loop(generated: &mut Vec<i32>) -> bool {
+    let n = generated.len();
+    if n >= 3 && generated[n - 1] == generated[n - 2] && generated[n - 2] == generated[n - 3] {
+        generated.truncate(n - 2);
+        return true;
+    }
+    let max_k = (n / 2).min(10);
+    for k in 2..=max_k {
+        if generated[n - k..n] == generated[n - 2 * k..n - k] {
+            generated.truncate(n - k);
+            return true;
+        }
+    }
+    false
+}
+
 fn is_non_eot_special_token(
     tok: i32,
     sot_token_id: i32,
@@ -614,7 +632,9 @@ impl CpuSttEngine {
             let next_tok = argmax_f32(&logits);
             generated.push(next_tok);
             dec_tokens.push(next_tok);
-            if is_eot_token(next_tok, c.eot_token_id, self.tokenizer.as_ref()) {
+            if is_eot_token(next_tok, c.eot_token_id, self.tokenizer.as_ref())
+                || trim_if_repetition_loop(&mut generated)
+            {
                 break;
             }
         }
@@ -1409,7 +1429,9 @@ impl CudaSttEngine {
             let next_tok = argmax_f32(&logits);
             generated.push(next_tok);
             dec_tokens.push(next_tok);
-            if is_eot_token(next_tok, c.eot_token_id, self.tokenizer.as_ref()) {
+            if is_eot_token(next_tok, c.eot_token_id, self.tokenizer.as_ref())
+                || trim_if_repetition_loop(&mut generated)
+            {
                 break;
             }
         }

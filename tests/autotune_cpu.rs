@@ -789,3 +789,73 @@ fn moe_progressive_tune_25_to_50_and_in_place_vault_reset() {
     let _ = reset_model(&model, false);
     let _ = fs::remove_file(&model);
 }
+
+#[test]
+fn moe_reset_collapses_to_untuned_and_allows_retune() {
+    let model: PathBuf = std::env::temp_dir().join(format!(
+        "palito-moe-reset-retune-{}.gguf",
+        std::process::id()
+    ));
+    write_moe_256_fixture(&model);
+    let _ = reset_model(&model, false);
+
+    // Baseline Vault logits without auto-tune
+    let mut base = CpuBackend::open_with_options(&model, &cfg(), CpuOptions::default()).unwrap();
+    let b0 = base.memory_usage().unwrap().weights_allocated_bytes;
+    base.evaluate(&[1, 1, 1, 1], 0).unwrap();
+    let vault_logits = base.logits().unwrap().to_vec();
+    drop(base);
+
+    let opts = CpuOptions {
+        auto_tune: Some(AutoTuneConfig {
+            policy: TunePolicy {
+                bottom_percentile: 50,
+                min_tokens: 4,
+                ..TunePolicy::default()
+            },
+            auto_tune_on_idle: true,
+        }),
+        ..CpuOptions::default()
+    };
+    let mut b = CpuBackend::open_with_options(&model, &cfg(), opts).unwrap();
+
+    // First turn crosses min_tokens=4 and triggers idle auto-tune on MoE experts
+    b.evaluate(&[1, 1, 1, 1], 0).unwrap();
+    b.on_request_complete().unwrap();
+    let stats_tuned = b.autotune_stats().unwrap();
+    assert_eq!(stats_tuned.cold_moe_experts, 2);
+    let b_tuned = b.memory_usage().unwrap().weights_allocated_bytes;
+    assert!(
+        b_tuned < b0,
+        "expected tuned weight bytes ({b_tuned}) < vault baseline ({b0})"
+    );
+
+    // In-place Vault reset collapses AdaptiveMoe back to Untuned and restores bit-exact Vault logits
+    assert_eq!(b.reset_to_vault_in_place().unwrap(), 2);
+    assert_eq!(b.autotune_stats().unwrap().cold_moe_experts, 0);
+    assert_eq!(b.memory_usage().unwrap().weights_allocated_bytes, b0);
+    b.reset().unwrap();
+    b.evaluate(&[1, 1, 1, 1], 0).unwrap();
+    let max_abs_diff = b
+        .logits()
+        .unwrap()
+        .iter()
+        .zip(&vault_logits)
+        .map(|(a, c)| (a - c).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(max_abs_diff, 0.0);
+
+    // Subsequent on_request_complete() with auto_tune_on_idle: true can re-tune the MoE layer again
+    b.on_request_complete().unwrap();
+    let stats_retuned = b.autotune_stats().unwrap();
+    assert_eq!(stats_retuned.cold_moe_experts, 2);
+    let b_retuned = b.memory_usage().unwrap().weights_allocated_bytes;
+    assert!(
+        b_retuned < b0,
+        "expected retuned weight bytes ({b_retuned}) < vault baseline ({b0})"
+    );
+
+    drop(b);
+    let _ = reset_model(&model, false);
+    let _ = fs::remove_file(&model);
+}

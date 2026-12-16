@@ -2464,6 +2464,7 @@ mod prefix;
 #[cfg(feature = "qtip-research")]
 mod qtip;
 pub use crate::reference;
+pub mod deepseek41_device;
 mod gemma4_device;
 mod hypersphere_resolvent_device;
 mod lfm3_device;

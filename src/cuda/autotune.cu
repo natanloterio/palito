@@ -124,3 +124,40 @@ extern "C" __global__ void bit1_matmul_add_f32(
         }
     }
 }
+
+extern "C" __global__ void autotune_silu_mul_f32(
+    float* __restrict__ gate,
+    const float* __restrict__ up,
+    int n
+) {
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) {
+        float g = gate[i];
+        gate[i] = (g / (1.0f + expf(-g))) * up[i];
+    }
+}
+
+extern "C" __global__ void autotune_gelu_mul_f32(
+    float* __restrict__ gate,
+    const float* __restrict__ up,
+    int n
+) {
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) {
+        float g = gate[i];
+        float inner = 0.7978845608f * (g + 0.044715f * g * g * g);
+        gate[i] = 0.5f * g * (1.0f + tanhf(inner)) * up[i];
+    }
+}
+
+extern "C" __global__ void autotune_axpy_f32(
+    const float* __restrict__ src,
+    float alpha,
+    float* __restrict__ dst,
+    int n
+) {
+    int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) {
+        dst[i] = fmaf(alpha, src[i], dst[i]);
+    }
+}

@@ -218,6 +218,7 @@ fn open_cuda_profiles<B: Backend + ?Sized>(
                     .ok()
                     .and_then(|v| v.parse::<usize>().ok())
             }),
+            auto_tune: None,
         };
         let error = match open_backend(path, &config, cuda) {
             Ok(backend) => {

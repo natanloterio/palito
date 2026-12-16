@@ -242,6 +242,43 @@ impl Bit1Matrix {
         &self.signs
     }
 
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn from_raw_parts(
+        cols: usize,
+        rows: usize,
+        col_scales: Vec<u16>,
+        row_block_scales: Vec<u16>,
+        signs: Vec<u8>,
+    ) -> Result<Self> {
+        if cols == 0 || !cols.is_multiple_of(BIT1_BLOCK_COLS) || rows == 0 {
+            return Err(Error::Invalid(format!(
+                "Bit1Matrix::from_raw_parts requires rows > 0 and cols > 0 multiple of {BIT1_BLOCK_COLS}, got cols={cols}, rows={rows}"
+            )));
+        }
+        let n_blocks = cols / BIT1_BLOCK_COLS;
+        let expected_row_scales = rows
+            .checked_mul(n_blocks)
+            .ok_or_else(|| Error::Invalid("Bit1Matrix row_block_scales overflow".into()))?;
+        let expected_signs = rows
+            .checked_mul(cols / 8)
+            .ok_or_else(|| Error::Invalid("Bit1Matrix signs overflow".into()))?;
+        if col_scales.len() != cols
+            || row_block_scales.len() != expected_row_scales
+            || signs.len() != expected_signs
+        {
+            return Err(Error::Invalid(
+                "Bit1Matrix::from_raw_parts buffer length mismatch".into(),
+            ));
+        }
+        Ok(Self {
+            cols,
+            rows,
+            col_scales,
+            row_block_scales,
+            signs,
+        })
+    }
+
     /// Computes `output[t * rows + r] = sum_c W_hat[r, c] * input[t * cols + c]` for `t in 0..count`.
     pub fn multiply(&self, input: &[f32], count: usize, output: &mut [f32]) {
         if count == 0 {

@@ -1,14 +1,18 @@
 //! Native CUDA `Bit1` kernels and device-side telemetry accumulators for Living Model auto-tuning.
 
-use super::failure;
-use crate::autotune::BIT1_BLOCK_COLS;
+use super::{DeviceTensor, failure};
 use crate::autotune::bit1::Bit1Matrix;
-use crate::autotune::telemetry::{InputDomain, LayerTelemetrySpec, TelemetryStore};
+use crate::autotune::overlay::{OverlayEntry, VaultReader};
+use crate::autotune::telemetry::{
+    AsyncTelemetrySink, InputDomain, LayerTelemetrySpec, TelemetryStore,
+};
+use crate::autotune::{AutoTuneConfig, BIT1_BLOCK_COLS, SidecarPaths, VaultFingerprint};
 use crate::{Error, Result};
 use cudarc::{
     driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg, sys},
     nvrtc::{CompileOptions, compile_ptx_with_opts},
 };
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 const SOURCE: &str = include_str!("autotune.cu");
@@ -36,6 +40,9 @@ pub struct CudaAutoTuneKernels {
     accum_moe_hits_u32: CudaFunction,
     bit1_gather_blocks_f32: CudaFunction,
     bit1_matmul_add_f32: CudaFunction,
+    silu_mul_f32: CudaFunction,
+    gelu_mul_f32: CudaFunction,
+    axpy_f32: CudaFunction,
 }
 
 impl CudaAutoTuneKernels {
@@ -62,7 +69,70 @@ impl CudaAutoTuneKernels {
             accum_moe_hits_u32: load("autotune_accum_moe_hits_u32")?,
             bit1_gather_blocks_f32: load("bit1_gather_blocks_f32")?,
             bit1_matmul_add_f32: load("bit1_matmul_add_f32")?,
+            silu_mul_f32: load("autotune_silu_mul_f32")?,
+            gelu_mul_f32: load("autotune_gelu_mul_f32")?,
+            axpy_f32: load("autotune_axpy_f32")?,
         })
+    }
+
+    pub(super) fn gated_activation(
+        &self,
+        stream: &Arc<CudaStream>,
+        gate: &mut CudaSlice<f32>,
+        up: &CudaSlice<f32>,
+        n: usize,
+        use_gelu: bool,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let n_i = to_i32(n, "activation n")?;
+        let grid_x = to_u32_grid(n.div_ceil(256), "autotune_activation")?;
+        let cfg = LaunchConfig {
+            grid_dim: (grid_x, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let func = if use_gelu {
+            &self.gelu_mul_f32
+        } else {
+            &self.silu_mul_f32
+        };
+        let mut launch = stream.launch_builder(func);
+        launch.arg(gate);
+        launch.arg(up);
+        launch.arg(&n_i);
+        // SAFETY: Kernel argument types and buffer sizes are validated by caller.
+        unsafe { launch.launch(cfg) }.map_err(failure)?;
+        Ok(())
+    }
+
+    pub(super) fn axpy(
+        &self,
+        stream: &Arc<CudaStream>,
+        src: &CudaSlice<f32>,
+        alpha: f32,
+        dst: &mut CudaSlice<f32>,
+        n: usize,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let n_i = to_i32(n, "axpy n")?;
+        let grid_x = to_u32_grid(n.div_ceil(256), "autotune_axpy_f32")?;
+        let cfg = LaunchConfig {
+            grid_dim: (grid_x, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = stream.launch_builder(&self.axpy_f32);
+        launch.arg(src);
+        launch.arg(&alpha);
+        launch.arg(dst);
+        launch.arg(&n_i);
+        // SAFETY: Kernel argument types and buffer sizes are validated by caller.
+        unsafe { launch.launch(cfg) }.map_err(failure)?;
+        Ok(())
     }
 }
 
@@ -108,6 +178,15 @@ impl CudaBit1Matrix {
 
     pub fn allocated_bytes(&self) -> u64 {
         (self.signs.len() + self.row_block_scales.len() * 2 + self.col_scales.len() * 2) as u64
+    }
+
+    pub fn to_host(&self, stream: &Arc<CudaStream>) -> Result<Bit1Matrix> {
+        let signs = stream.clone_dtoh(&self.signs).map_err(failure)?;
+        let row_block_scales = stream
+            .clone_dtoh(&self.row_block_scales)
+            .map_err(failure)?;
+        let col_scales = stream.clone_dtoh(&self.col_scales).map_err(failure)?;
+        Bit1Matrix::from_raw_parts(self.cols, self.rows, col_scales, row_block_scales, signs)
     }
 
     pub fn matmul(
@@ -469,6 +548,673 @@ impl CudaTelemetryBuffers {
         }
 
         Ok(store.finish_tokens(tokens))
+    }
+}
+
+pub(super) fn median_f32(values: &[f32]) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable_by(f32::total_cmp);
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 1 {
+        sorted[mid]
+    } else {
+        0.5 * (sorted[mid - 1] + sorted[mid])
+    }
+}
+
+fn slice_bit1_blocks(
+    matrix: &Bit1Matrix,
+    old_blocks: &[u16],
+    keep_blocks: &[u16],
+) -> Result<Bit1Matrix> {
+    let old_n = old_blocks.len();
+    let new_n = keep_blocks.len();
+    let rows = matrix.rows();
+    let mut pos_map = Vec::with_capacity(new_n);
+    for &b in keep_blocks {
+        let pos = old_blocks
+            .iter()
+            .position(|&ob| ob == b)
+            .ok_or_else(|| Error::Invalid(format!("missing cold block {b} in Bit1Matrix slice")))?;
+        pos_map.push(pos);
+    }
+
+    let old_col_scales = matrix.col_scales_bits();
+    let mut new_col_scales = Vec::with_capacity(new_n * BIT1_BLOCK_COLS);
+    for &pos in &pos_map {
+        let start = pos * BIT1_BLOCK_COLS;
+        new_col_scales.extend_from_slice(&old_col_scales[start..start + BIT1_BLOCK_COLS]);
+    }
+
+    let old_row_scales = matrix.row_block_scales_bits();
+    let mut new_row_scales = Vec::with_capacity(rows * new_n);
+    for r in 0..rows {
+        let base = r * old_n;
+        for &pos in &pos_map {
+            new_row_scales.push(old_row_scales[base + pos]);
+        }
+    }
+
+    let block_sign_bytes = BIT1_BLOCK_COLS / 8;
+    let old_signs = matrix.signs_bytes();
+    let mut new_signs = Vec::with_capacity(rows * new_n * block_sign_bytes);
+    for r in 0..rows {
+        let row_base = r * old_n * block_sign_bytes;
+        for &pos in &pos_map {
+            let start = row_base + pos * block_sign_bytes;
+            new_signs.extend_from_slice(&old_signs[start..start + block_sign_bytes]);
+        }
+    }
+
+    Bit1Matrix::from_raw_parts(
+        new_n * BIT1_BLOCK_COLS,
+        rows,
+        new_col_scales,
+        new_row_scales,
+        new_signs,
+    )
+}
+
+/// Adaptive GPU dense projection: untuned uses the layer's normal `DeviceTensor`;
+/// tuned splits column blocks into a compact hot `DeviceTensor` + cold `CudaBit1Matrix`
+/// while freeing the full-width `DeviceTensor` from VRAM.
+pub(super) enum CudaAdaptiveDense {
+    Untuned,
+    Tuned {
+        hot: Option<DeviceTensor>,
+        hot_blocks_dev: Option<CudaSlice<u16>>,
+        hot_blocks: Vec<u16>,
+        cold: CudaBit1Matrix,
+        cold_blocks_dev: CudaSlice<u16>,
+        cold_blocks: Vec<u16>,
+        width: usize,
+        rows: usize,
+    },
+}
+
+impl CudaAdaptiveDense {
+    pub(super) fn is_tuned(&self) -> bool {
+        matches!(self, Self::Tuned { .. })
+    }
+
+    pub(super) fn cold_blocks(&self) -> &[u16] {
+        match self {
+            Self::Untuned => &[],
+            Self::Tuned { cold_blocks, .. } => cold_blocks,
+        }
+    }
+
+    pub(super) fn dims(&self, base_slot: &DeviceTensor) -> (usize, usize) {
+        match self {
+            Self::Untuned => (base_slot.width as usize, base_slot.rows as usize),
+            Self::Tuned { width, rows, .. } => (*width, *rows),
+        }
+    }
+
+    pub(super) fn allocated_bytes(&self) -> u64 {
+        match self {
+            Self::Untuned => 0,
+            Self::Tuned {
+                hot,
+                hot_blocks_dev,
+                cold,
+                cold_blocks_dev,
+                ..
+            } => {
+                let hot_bytes = hot.as_ref().map_or(0, |dt| dt.bytes.len() as u64);
+                let hot_idx_bytes = hot_blocks_dev.as_ref().map_or(0, |s| (s.len() * 2) as u64);
+                let cold_idx_bytes = (cold_blocks_dev.len() * 2) as u64;
+                hot_bytes + hot_idx_bytes + cold.allocated_bytes() + cold_idx_bytes
+            }
+        }
+    }
+
+    /// Zero-peak VRAM load from an `OverlayEntry::DenseBlocks`: surgically reads only
+    /// hot column blocks from `vault` and uploads `bit1` directly to `CudaBit1Matrix`.
+    pub(super) fn from_overlay(
+        tensor_name: &str,
+        width: usize,
+        rows: usize,
+        cold_blocks: Vec<u16>,
+        bit1: &Bit1Matrix,
+        vault: &VaultReader,
+        stream: &Arc<CudaStream>,
+    ) -> Result<Self> {
+        let total_blocks = width / BIT1_BLOCK_COLS;
+        let cold_set: BTreeSet<u16> = cold_blocks.iter().copied().collect();
+        let hot_blocks: Vec<u16> = (0..total_blocks as u16)
+            .filter(|b| !cold_set.contains(b))
+            .collect();
+        let (hot, hot_blocks_dev) = if hot_blocks.is_empty() {
+            (None, None)
+        } else {
+            let hot_tensor = vault.read_dense_col_blocks(tensor_name, &hot_blocks)?;
+            let hot_dt = DeviceTensor::upload(hot_tensor, stream)?;
+            let hot_idx = stream.clone_htod(&hot_blocks).map_err(failure)?;
+            (Some(hot_dt), Some(hot_idx))
+        };
+        let cold = CudaBit1Matrix::upload(bit1, stream)?;
+        let cold_blocks_dev = stream.clone_htod(&cold_blocks).map_err(failure)?;
+        Ok(Self::Tuned {
+            hot,
+            hot_blocks_dev,
+            hot_blocks,
+            cold,
+            cold_blocks_dev,
+            cold_blocks,
+            width,
+            rows,
+        })
+    }
+
+    /// Demotes `target_cold` blocks (merged with any existing cold blocks) to `CudaBit1Matrix`
+    /// and replaces `base_slot` with a tiny placeholder so the full-width VRAM buffer is freed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn demote_blocks(
+        &mut self,
+        base_slot: &mut DeviceTensor,
+        target_cold: &[u16],
+        col_energy: &[f64],
+        vault: &VaultReader,
+        tensor_name: &str,
+        stream: &Arc<CudaStream>,
+    ) -> Result<usize> {
+        let (width, rows) = self.dims(base_slot);
+        if width < 512 || !width.is_multiple_of(BIT1_BLOCK_COLS) || rows == 0 {
+            return Ok(0);
+        }
+        let existing: BTreeSet<u16> = self.cold_blocks().iter().copied().collect();
+        let mut merged: BTreeSet<u16> = existing.clone();
+        for &b in target_cold {
+            merged.insert(b);
+        }
+        let newly_demoted = merged.len().saturating_sub(existing.len());
+        if newly_demoted == 0 {
+            return Ok(0);
+        }
+
+        let cold_blocks: Vec<u16> = merged.iter().copied().collect();
+        let total_blocks = width / BIT1_BLOCK_COLS;
+        let hot_blocks: Vec<u16> = (0..total_blocks as u16)
+            .filter(|b| !merged.contains(b))
+            .collect();
+
+        let cold_tensor = vault.read_dense_col_blocks(tensor_name, &cold_blocks)?;
+        let weights_f32 = cold_tensor.to_f32_vec()?;
+        let mut cold_energy = Vec::with_capacity(cold_blocks.len() * BIT1_BLOCK_COLS);
+        for &b in &cold_blocks {
+            let start = (b as usize) * BIT1_BLOCK_COLS;
+            if start + BIT1_BLOCK_COLS <= col_energy.len() {
+                cold_energy.extend_from_slice(&col_energy[start..start + BIT1_BLOCK_COLS]);
+            } else {
+                cold_energy.extend(std::iter::repeat_n(1.0f64, BIT1_BLOCK_COLS));
+            }
+        }
+        let bit1 = Bit1Matrix::quantize(
+            &weights_f32,
+            cold_blocks.len() * BIT1_BLOCK_COLS,
+            rows,
+            &cold_energy,
+        )?;
+        let cold = CudaBit1Matrix::upload(&bit1, stream)?;
+        let cold_blocks_dev = stream.clone_htod(&cold_blocks).map_err(failure)?;
+
+        let (hot, hot_blocks_dev) = if hot_blocks.is_empty() {
+            (None, None)
+        } else {
+            let hot_tensor = vault.read_dense_col_blocks(tensor_name, &hot_blocks)?;
+            let hot_dt = DeviceTensor::upload(hot_tensor, stream)?;
+            let hot_idx = stream.clone_htod(&hot_blocks).map_err(failure)?;
+            (Some(hot_dt), Some(hot_idx))
+        };
+
+        // Free the full-width GGUF DeviceTensor in `base_slot`.
+        *base_slot = DeviceTensor::placeholder(stream)?;
+        *self = Self::Tuned {
+            hot,
+            hot_blocks_dev,
+            hot_blocks,
+            cold,
+            cold_blocks_dev,
+            cold_blocks,
+            width,
+            rows,
+        };
+        Ok(newly_demoted)
+    }
+
+    /// Surgically heals `blocks_to_heal` from the read-only Vault back to full precision.
+    pub(super) fn heal_blocks(
+        &mut self,
+        base_slot: &mut DeviceTensor,
+        blocks_to_heal: &[u16],
+        vault: &VaultReader,
+        tensor_name: &str,
+        stream: &Arc<CudaStream>,
+    ) -> Result<usize> {
+        let Self::Tuned {
+            cold,
+            cold_blocks,
+            width,
+            rows,
+            ..
+        } = self
+        else {
+            return Ok(0);
+        };
+        let heal_set: BTreeSet<u16> = blocks_to_heal.iter().copied().collect();
+        let remaining_cold: Vec<u16> = cold_blocks
+            .iter()
+            .copied()
+            .filter(|b| !heal_set.contains(b))
+            .collect();
+        let healed_count = cold_blocks.len().saturating_sub(remaining_cold.len());
+        if healed_count == 0 {
+            return Ok(0);
+        }
+
+        if remaining_cold.is_empty() {
+            let full_tensor = vault.read_full_tensor(tensor_name)?;
+            let full_dt = DeviceTensor::upload(full_tensor, stream)?;
+            *base_slot = full_dt;
+            *self = Self::Untuned;
+            return Ok(healed_count);
+        }
+
+        let width_val = *width;
+        let rows_val = *rows;
+        let total_blocks = width_val / BIT1_BLOCK_COLS;
+        let rem_set: BTreeSet<u16> = remaining_cold.iter().copied().collect();
+        let new_hot_blocks: Vec<u16> = (0..total_blocks as u16)
+            .filter(|b| !rem_set.contains(b))
+            .collect();
+
+        let host_cold = cold.to_host(stream)?;
+        let sliced_cold = slice_bit1_blocks(&host_cold, cold_blocks, &remaining_cold)?;
+        let new_cold = CudaBit1Matrix::upload(&sliced_cold, stream)?;
+        let new_cold_dev = stream.clone_htod(&remaining_cold).map_err(failure)?;
+
+        let hot_tensor = vault.read_dense_col_blocks(tensor_name, &new_hot_blocks)?;
+        let new_hot = DeviceTensor::upload(hot_tensor, stream)?;
+        let new_hot_dev = stream.clone_htod(&new_hot_blocks).map_err(failure)?;
+
+        *self = Self::Tuned {
+            hot: Some(new_hot),
+            hot_blocks_dev: Some(new_hot_dev),
+            hot_blocks: new_hot_blocks,
+            cold: new_cold,
+            cold_blocks_dev: new_cold_dev,
+            cold_blocks: remaining_cold,
+            width: width_val,
+            rows: rows_val,
+        };
+        Ok(healed_count)
+    }
+
+    pub(super) fn heal_all(
+        &mut self,
+        base_slot: &mut DeviceTensor,
+        vault: &VaultReader,
+        tensor_name: &str,
+        stream: &Arc<CudaStream>,
+    ) -> Result<usize> {
+        let cold_len = self.cold_blocks().len();
+        if cold_len == 0 {
+            return Ok(0);
+        }
+        let full_tensor = vault.read_full_tensor(tensor_name)?;
+        let full_dt = DeviceTensor::upload(full_tensor, stream)?;
+        *base_slot = full_dt;
+        *self = Self::Untuned;
+        Ok(cold_len)
+    }
+
+    pub(super) fn to_overlay_entry(
+        &self,
+        tensor_name: String,
+        stream: &Arc<CudaStream>,
+    ) -> Result<Option<OverlayEntry>> {
+        let Self::Tuned {
+            cold,
+            cold_blocks,
+            width,
+            rows,
+            ..
+        } = self
+        else {
+            return Ok(None);
+        };
+        if cold_blocks.is_empty() {
+            return Ok(None);
+        }
+        let bit1 = cold.to_host(stream)?;
+        Ok(Some(OverlayEntry::DenseBlocks {
+            tensor_name,
+            width: *width as u32,
+            rows: *rows as u32,
+            cold_blocks: cold_blocks.clone(),
+            bit1,
+        }))
+    }
+}
+
+pub(super) enum CudaExpertSlot {
+    Hot(DeviceTensor),
+    Cold(CudaBit1Matrix),
+}
+
+/// Adaptive GPU 3D MoE projection (`[width, rows, experts]`): untuned uses the layer's
+/// normal 3D `DeviceTensor`; tuned stores per-expert `Hot(DeviceTensor)` or `Cold(CudaBit1Matrix)`
+/// while freeing the full 3D `DeviceTensor` from VRAM.
+pub(super) enum CudaAdaptiveMoe {
+    Untuned,
+    Tuned {
+        experts: Vec<CudaExpertSlot>,
+        width: usize,
+        rows: usize,
+    },
+}
+
+impl CudaAdaptiveMoe {
+    pub(super) fn is_tuned(&self) -> bool {
+        matches!(self, Self::Tuned { .. })
+    }
+
+    pub(super) fn has_cold_experts(&self) -> bool {
+        match self {
+            Self::Untuned => false,
+            Self::Tuned { experts, .. } => {
+                experts.iter().any(|s| matches!(s, CudaExpertSlot::Cold(_)))
+            }
+        }
+    }
+
+    pub(super) fn is_expert_cold(&self, expert: usize) -> bool {
+        match self {
+            Self::Untuned => false,
+            Self::Tuned { experts, .. } => {
+                matches!(experts.get(expert), Some(CudaExpertSlot::Cold(_)))
+            }
+        }
+    }
+
+    pub(super) fn dims(&self, base_slot: &DeviceTensor, total_experts: usize) -> (usize, usize, usize) {
+        match self {
+            Self::Untuned => (
+                base_slot.width as usize,
+                base_slot.rows as usize,
+                total_experts,
+            ),
+            Self::Tuned {
+                experts,
+                width,
+                rows,
+            } => (*width, *rows, experts.len()),
+        }
+    }
+
+    pub(super) fn allocated_bytes(&self) -> u64 {
+        match self {
+            Self::Untuned => 0,
+            Self::Tuned { experts, .. } => experts
+                .iter()
+                .map(|slot| match slot {
+                    CudaExpertSlot::Hot(dt) => dt.bytes.len() as u64,
+                    CudaExpertSlot::Cold(bit1) => bit1.allocated_bytes(),
+                })
+                .sum(),
+        }
+    }
+
+    /// Zero-peak VRAM load from an `OverlayEntry::MoeExperts`.
+    pub(super) fn from_overlay(
+        tensor_name: &str,
+        width: usize,
+        rows: usize,
+        total_experts: usize,
+        cold_experts: &[(u16, Bit1Matrix)],
+        vault: &VaultReader,
+        stream: &Arc<CudaStream>,
+    ) -> Result<Self> {
+        let mut cold_map = std::collections::HashMap::with_capacity(cold_experts.len());
+        for (idx, bit1) in cold_experts {
+            cold_map.insert(*idx as usize, bit1);
+        }
+        let mut experts = Vec::with_capacity(total_experts);
+        for e in 0..total_experts {
+            if let Some(bit1) = cold_map.get(&e) {
+                experts.push(CudaExpertSlot::Cold(CudaBit1Matrix::upload(bit1, stream)?));
+            } else {
+                let hot_tensor = vault.read_moe_expert(tensor_name, e)?;
+                experts.push(CudaExpertSlot::Hot(DeviceTensor::upload(
+                    hot_tensor, stream,
+                )?));
+            }
+        }
+        Ok(Self::Tuned {
+            experts,
+            width,
+            rows,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn demote_experts(
+        &mut self,
+        base_slot: &mut DeviceTensor,
+        total_experts: usize,
+        target_cold: &[usize],
+        col_energy: &[f64],
+        vault: &VaultReader,
+        tensor_name: &str,
+        stream: &Arc<CudaStream>,
+    ) -> Result<Vec<usize>> {
+        let (width, rows, n_exp) = self.dims(base_slot, total_experts);
+        if width == 0 || !width.is_multiple_of(BIT1_BLOCK_COLS) || rows == 0 || n_exp < 2 {
+            return Ok(Vec::new());
+        }
+        let cold_set: BTreeSet<usize> = target_cold.iter().copied().filter(|&e| e < n_exp).collect();
+        if cold_set.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut newly_demoted = Vec::new();
+        match self {
+            Self::Untuned => {
+                let mut experts = Vec::with_capacity(n_exp);
+                for e in 0..n_exp {
+                    let tensor = vault.read_moe_expert(tensor_name, e)?;
+                    if cold_set.contains(&e) {
+                        let weights_f32 = tensor.to_f32_vec()?;
+                        let bit1 = Bit1Matrix::quantize(&weights_f32, width, rows, col_energy)?;
+                        experts.push(CudaExpertSlot::Cold(CudaBit1Matrix::upload(&bit1, stream)?));
+                        newly_demoted.push(e);
+                    } else {
+                        experts.push(CudaExpertSlot::Hot(DeviceTensor::upload(tensor, stream)?));
+                    }
+                }
+                *base_slot = DeviceTensor::placeholder(stream)?;
+                *self = Self::Tuned {
+                    experts,
+                    width,
+                    rows,
+                };
+            }
+            Self::Tuned { experts, .. } => {
+                for &e in &cold_set {
+                    if matches!(experts.get(e), Some(CudaExpertSlot::Hot(_))) {
+                        let tensor = vault.read_moe_expert(tensor_name, e)?;
+                        let weights_f32 = tensor.to_f32_vec()?;
+                        let bit1 = Bit1Matrix::quantize(&weights_f32, width, rows, col_energy)?;
+                        experts[e] = CudaExpertSlot::Cold(CudaBit1Matrix::upload(&bit1, stream)?);
+                        newly_demoted.push(e);
+                    }
+                }
+            }
+        }
+        Ok(newly_demoted)
+    }
+
+    pub(super) fn heal_experts(
+        &mut self,
+        base_slot: &mut DeviceTensor,
+        to_heal: &[usize],
+        vault: &VaultReader,
+        tensor_name: &str,
+        stream: &Arc<CudaStream>,
+    ) -> Result<usize> {
+        let Self::Tuned { experts, .. } = self else {
+            return Ok(0);
+        };
+        let mut healed = 0usize;
+        for &e in to_heal {
+            if matches!(experts.get(e), Some(CudaExpertSlot::Cold(_))) {
+                let tensor = vault.read_moe_expert(tensor_name, e)?;
+                experts[e] = CudaExpertSlot::Hot(DeviceTensor::upload(tensor, stream)?);
+                healed += 1;
+            }
+        }
+        if healed > 0 && experts.iter().all(|s| matches!(s, CudaExpertSlot::Hot(_))) {
+            // All experts are hot again: collapse back to native 3D DeviceTensor.
+            if let Ok(full_tensor) = vault.read_full_tensor(tensor_name)
+                && let Ok(full_dt) = DeviceTensor::upload(full_tensor, stream)
+            {
+                *base_slot = full_dt;
+                *self = Self::Untuned;
+            }
+        }
+        Ok(healed)
+    }
+
+    pub(super) fn heal_all(
+        &mut self,
+        base_slot: &mut DeviceTensor,
+        vault: &VaultReader,
+        tensor_name: &str,
+        stream: &Arc<CudaStream>,
+    ) -> Result<Vec<usize>> {
+        let Self::Tuned { experts, .. } = self else {
+            return Ok(Vec::new());
+        };
+        let cold: Vec<usize> = experts
+            .iter()
+            .enumerate()
+            .filter_map(|(e, s)| matches!(s, CudaExpertSlot::Cold(_)).then_some(e))
+            .collect();
+        let full_tensor = vault.read_full_tensor(tensor_name)?;
+        let full_dt = DeviceTensor::upload(full_tensor, stream)?;
+        *base_slot = full_dt;
+        *self = Self::Untuned;
+        Ok(cold)
+    }
+
+    pub(super) fn to_overlay_entry(
+        &self,
+        tensor_name: String,
+        stream: &Arc<CudaStream>,
+    ) -> Result<Option<OverlayEntry>> {
+        let Self::Tuned {
+            experts,
+            width,
+            rows,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let mut cold_experts = Vec::new();
+        for (e, slot) in experts.iter().enumerate() {
+            if let CudaExpertSlot::Cold(bit1_dev) = slot {
+                cold_experts.push((e as u16, bit1_dev.to_host(stream)?));
+            }
+        }
+        if cold_experts.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(OverlayEntry::MoeExperts {
+            tensor_name,
+            width: *width as u32,
+            rows: *rows as u32,
+            total_experts: experts.len() as u32,
+            cold_experts,
+        }))
+    }
+}
+
+pub(super) struct CudaLayerAutoTune {
+    pub q: CudaAdaptiveDense,
+    pub k: CudaAdaptiveDense,
+    pub v: CudaAdaptiveDense,
+    pub output: CudaAdaptiveDense,
+    pub gate: CudaAdaptiveDense,
+    pub up: CudaAdaptiveDense,
+    pub down: CudaAdaptiveDense,
+    pub moe_gate: CudaAdaptiveMoe,
+    pub moe_up: CudaAdaptiveMoe,
+    pub moe_down: CudaAdaptiveMoe,
+}
+
+impl CudaLayerAutoTune {
+    pub(super) fn untuned() -> Self {
+        Self {
+            q: CudaAdaptiveDense::Untuned,
+            k: CudaAdaptiveDense::Untuned,
+            v: CudaAdaptiveDense::Untuned,
+            output: CudaAdaptiveDense::Untuned,
+            gate: CudaAdaptiveDense::Untuned,
+            up: CudaAdaptiveDense::Untuned,
+            down: CudaAdaptiveDense::Untuned,
+            moe_gate: CudaAdaptiveMoe::Untuned,
+            moe_up: CudaAdaptiveMoe::Untuned,
+            moe_down: CudaAdaptiveMoe::Untuned,
+        }
+    }
+
+    pub(super) fn has_tuned_moe(&self) -> bool {
+        self.moe_gate.is_tuned() || self.moe_up.is_tuned() || self.moe_down.is_tuned()
+    }
+
+    pub(super) fn allocated_bytes(&self) -> u64 {
+        self.q.allocated_bytes()
+            + self.k.allocated_bytes()
+            + self.v.allocated_bytes()
+            + self.output.allocated_bytes()
+            + self.gate.allocated_bytes()
+            + self.up.allocated_bytes()
+            + self.down.allocated_bytes()
+            + self.moe_gate.allocated_bytes()
+            + self.moe_up.allocated_bytes()
+            + self.moe_down.allocated_bytes()
+    }
+}
+
+pub(super) struct CudaAutoTuneState {
+    pub config: AutoTuneConfig,
+    pub fingerprint: VaultFingerprint,
+    pub sidecars: SidecarPaths,
+    pub telemetry: TelemetryStore,
+    pub sink: AsyncTelemetrySink,
+    pub vault: VaultReader,
+    pub kernels: CudaAutoTuneKernels,
+    pub dev_telemetry: CudaTelemetryBuffers,
+    pub layers: Vec<CudaLayerAutoTune>,
+    pub scratch_hot: CudaSlice<f32>,
+    pub scratch_cold: CudaSlice<f32>,
+    pub overlay_applied: bool,
+    pub overlay_dirty: bool,
+}
+
+impl CudaAutoTuneState {
+    pub(super) fn allocated_bytes(&self) -> u64 {
+        self.layers.iter().map(CudaLayerAutoTune::allocated_bytes).sum()
+    }
+}
+
+impl Drop for CudaAutoTuneState {
+    fn drop(&mut self) {
+        let _ = self.sink.flush_sync(&self.telemetry);
     }
 }
 

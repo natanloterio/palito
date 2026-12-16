@@ -324,6 +324,224 @@ pub fn calibrate_block_teal_thresholds(activations: &[f32], cols: usize) -> [f32
     out
 }
 
+/// Elements per `Q6_K` superblock: 16 `NVFP4` blocks of 16.
+pub const Q6K_SUPERBLOCK: usize = 256;
+/// Bytes per GGUF `Q6_K` superblock: 128 low nibbles, 64 high bit pairs, 16 `i8` scales, 1 `f16`.
+pub const Q6K_SUPERBLOCK_BYTES: usize = 210;
+
+/// Twice the signed `E2M1` value of every nibble: exact integers that fit `Q6_K`'s `-32..=31`
+/// quants even after one more doubling.
+const E2M1_DOUBLED: [i32; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Largest integer block scale a `Q6_K` superblock can carry for `E2M1` quants: `127` in the
+/// `i8` scale, times the doubling the quants can absorb.
+const Q6K_MAX_BLOCK_SCALE: u32 = 254;
+
+/// Repacks one superblock (16 `UE4M3` scales, 256 `E2M1` nibbles, low nibble first) into a GGUF
+/// `Q6_K` superblock without going through `f32` weights.
+///
+/// A `UE4M3` scale is `m * 2^(e - 10)` with `m < 16`, so 16 scales share an integer grid whenever
+/// the superblock's scales span few octaves; `Q6_K` then holds every weight exactly, up to the
+/// `f16` rounding of the superblock scale. Wider superblocks round their smallest scales.
+fn nvfp4_superblock_to_q6k(
+    nibbles: &[u8],
+    scales: &[u8],
+    global_scale: f32,
+    out: &mut [u8],
+) -> Result<()> {
+    debug_assert_eq!(nibbles.len(), Q6K_SUPERBLOCK / 2);
+    debug_assert_eq!(scales.len(), Q6K_SUPERBLOCK / NVFP4_BLK_SIZE);
+    debug_assert_eq!(out.len(), Q6K_SUPERBLOCK_BYTES);
+    if !global_scale.is_finite() || scales.iter().any(|&s| s > 0x7E) {
+        return Err(Error::Invalid(
+            "NVFP4 block has a non-finite or signed scale".into(),
+        ));
+    }
+    // value = mantissa * 2^(exponent - 10); subnormals share the exponent of the first binade.
+    let parts = |s: u8| -> (u32, u32) {
+        match s >> 3 {
+            0 => (u32::from(s), 1),
+            e => (8 + u32::from(s & 7), u32::from(e)),
+        }
+    };
+    out.fill(0);
+    let Some(unit) = scales
+        .iter()
+        .map(|&s| parts(s))
+        .filter(|&(m, _)| m != 0)
+        .map(|(m, e)| e + m.trailing_zeros())
+        .min()
+    else {
+        out[Q6K_SUPERBLOCK / 2..Q6K_SUPERBLOCK * 3 / 4].fill(0xAA); // quant 0 is stored as 32
+        return Ok(());
+    };
+    let grid = |s: u8| -> u32 {
+        let (m, e) = parts(s);
+        (m << e) >> unit
+    };
+    let widest = scales.iter().map(|&s| grid(s)).max().unwrap_or(0);
+    let mut drop = 0u32;
+    while (widest + ((1 << drop) >> 1)) >> drop > Q6K_MAX_BLOCK_SCALE {
+        drop += 1;
+    }
+    // If a subnormal f16 superblock scale loses precision (> 1/256 relative error),
+    // coarsen `drop` until `d` fits cleanly in f16 while keeping the widest block non-zero.
+    let fits_f16 = |drop: u32| -> bool {
+        let exact = global_scale * ((unit + drop) as f32 - 11.0).exp2();
+        let d = f16::from_f32(exact);
+        d.is_finite() && (d.to_f32() - exact).abs() <= exact.abs() * (1.0 / 256.0)
+    };
+    while global_scale > 0.0
+        && !fits_f16(drop)
+        && drop < 30
+        && (widest >> (drop + 1)) > 0
+    {
+        drop += 1;
+    }
+    let exact = global_scale * ((unit + drop) as f32 - 11.0).exp2();
+    let d = f16::from_f32(exact);
+    // Subnormal f16 superblock scales lose precision; refuse instead of degrading silently.
+    if !d.is_finite() || (d.to_f32() - exact).abs() > exact.abs() * (1.0 / 256.0) {
+        return Err(Error::Invalid(format!(
+            "NVFP4 superblock scale {exact:e} does not fit the Q6_K f16 scale"
+        )));
+    }
+    out[208..210].copy_from_slice(&d.to_le_bytes());
+
+    for (block, &s) in scales.iter().enumerate() {
+        let scale = (grid(s) + ((1 << drop) >> 1)) >> drop;
+        let (scale, double) = if scale > 127 {
+            (scale.div_ceil(2).min(127), 2)
+        } else {
+            (scale, 1)
+        };
+        out[192 + block] = scale as u8;
+        for i in 0..NVFP4_BLK_SIZE {
+            let at = block * NVFP4_BLK_SIZE + i;
+            let nibble = (nibbles[at / 2] >> (4 * (at % 2))) & 0xF;
+            let q = (E2M1_DOUBLED[nibble as usize] * double + 32) as u8;
+            let (half, lane, quarter) = (at / 128, at % 32, (at % 128) / 32);
+            out[half * 64 + lane + (quarter % 2) * 32] |= (q & 15) << (4 * (quarter / 2));
+            out[128 + half * 32 + lane] |= (q >> 4) << (2 * quarter);
+        }
+    }
+    Ok(())
+}
+
+/// Repacks one `NVFP4` row (`cols / 2` nibble bytes, `cols / 16` scale bytes) into GGUF `Q6_K`
+/// (6.56 bits per weight instead of the 8.5 of a `Q8_0` expansion, and closer to the checkpoint).
+pub fn nvfp4_row_to_q6k(
+    nibbles: &[u8],
+    scales: &[u8],
+    global_scale: f32,
+    out: &mut [u8],
+) -> Result<()> {
+    let cols = nibbles.len() * 2;
+    if cols == 0
+        || !cols.is_multiple_of(Q6K_SUPERBLOCK)
+        || scales.len() * NVFP4_BLK_SIZE != cols
+        || out.len() != cols / Q6K_SUPERBLOCK * Q6K_SUPERBLOCK_BYTES
+    {
+        return Err(Error::Invalid(format!(
+            "NVFP4 to Q6_K row mismatch: {} nibble bytes, {} scales, {} output bytes",
+            nibbles.len(),
+            scales.len(),
+            out.len()
+        )));
+    }
+    for ((n, s), o) in nibbles
+        .chunks_exact(Q6K_SUPERBLOCK / 2)
+        .zip(scales.chunks_exact(Q6K_SUPERBLOCK / NVFP4_BLK_SIZE))
+        .zip(out.chunks_exact_mut(Q6K_SUPERBLOCK_BYTES))
+    {
+        nvfp4_superblock_to_q6k(n, s, global_scale, o)?;
+    }
+    Ok(())
+}
+
+/// Bytes per native GGUF `NVFP4` superblock (256 weights): 128 nibble bytes, 16 block scales and
+/// the tensor's `f32` global scale. Self-contained, so GGUF block readers and row splits work.
+pub const NVFP4_SUPERBLOCK_BYTES: usize = 148;
+
+/// Interleaves one checkpoint row into native GGUF superblocks, copying every code verbatim.
+pub fn nvfp4_row_to_superblocks(
+    nibbles: &[u8],
+    scales: &[u8],
+    global_scale: f32,
+    out: &mut [u8],
+) -> Result<()> {
+    let blocks = nibbles.len() / 128;
+    if blocks == 0
+        || nibbles.len() != blocks * 128
+        || scales.len() != blocks * 16
+        || out.len() != blocks * NVFP4_SUPERBLOCK_BYTES
+        || !global_scale.is_finite()
+        || scales.iter().any(|&s| s > 0x7E)
+    {
+        return Err(Error::Invalid(
+            "NVFP4 row has an unsupported shape or scale".into(),
+        ));
+    }
+    for ((n, s), o) in nibbles
+        .chunks_exact(128)
+        .zip(scales.chunks_exact(16))
+        .zip(out.chunks_exact_mut(NVFP4_SUPERBLOCK_BYTES))
+    {
+        o[..128].copy_from_slice(n);
+        o[128..144].copy_from_slice(s);
+        o[144..].copy_from_slice(&global_scale.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn superblock_global_scale(bytes: &[u8]) -> f32 {
+    f32::from_le_bytes([bytes[144], bytes[145], bytes[146], bytes[147]])
+}
+
+pub(crate) fn superblock_finite(bytes: &[u8]) -> bool {
+    superblock_global_scale(bytes).is_finite() && bytes[128..144].iter().all(|&s| s <= 0x7E)
+}
+
+pub(crate) fn decode_superblock(bytes: &[u8], out: &mut [f32]) {
+    let global_scale = superblock_global_scale(bytes);
+    for (i, v) in out.iter_mut().enumerate() {
+        let scale = decode_ue4m3(bytes[128 + i / 16]) * global_scale;
+        *v = decode_e2m1(bytes[i / 2] >> (4 * (i % 2))) * scale;
+    }
+}
+
+/// Device layout of a native `NVFP4` matrix: `[rows, width / 2]` nibbles, `[rows, width / 16]`
+/// scales, then one little-endian `f32` global scale (4.5 bits per weight).
+pub fn superblocks_to_planes(bytes: &[u8], width: usize, rows: usize) -> Result<Vec<u8>> {
+    let count = rows
+        .checked_mul(width)
+        .filter(|n| *n > 0 && width.is_multiple_of(Q6K_SUPERBLOCK))
+        .map(|n| n / Q6K_SUPERBLOCK)
+        .filter(|n| n.checked_mul(NVFP4_SUPERBLOCK_BYTES) == Some(bytes.len()))
+        .ok_or_else(|| Error::Invalid(format!("NVFP4 matrix {rows}x{width} has the wrong size")))?;
+    if !bytes
+        .chunks_exact(NVFP4_SUPERBLOCK_BYTES)
+        .all(|b| superblock_finite(b) && b[144..] == bytes[144..148])
+    {
+        return Err(Error::Invalid(
+            "NVFP4 matrix needs finite scales and one global scale".into(),
+        ));
+    }
+    let mut out = vec![0u8; count * 144 + 4];
+    let (nibbles, rest) = out.split_at_mut(count * 128);
+    let (scales, global_scale) = rest.split_at_mut(count * 16);
+    nibbles
+        .par_chunks_exact_mut(128)
+        .zip(scales.par_chunks_exact_mut(16))
+        .zip(bytes.par_chunks_exact(NVFP4_SUPERBLOCK_BYTES))
+        .for_each(|((n, s), b)| {
+            n.copy_from_slice(&b[..128]);
+            s.copy_from_slice(&b[128..144]);
+        });
+    global_scale.copy_from_slice(&bytes[144..148]);
+    Ok(out)
+}
+
 /// Host representation of a 2D Blackwell `NVFP4` (`Codec::NvFp4Blk16`) tensor.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NvFp4TensorHost {
@@ -1057,6 +1275,138 @@ mod tests {
                 "Block-TEAL target {target} vs actual {actual}"
             );
         }
+    }
+
+    /// Reference value from the format definition, independent of the module's tables.
+    fn minifloat(code: u8, exp_bits: u32, man_bits: u32) -> f64 {
+        let bias = (1i32 << (exp_bits - 1)) - 1;
+        let man = f64::from(code & ((1 << man_bits) - 1)) / f64::from(1u32 << man_bits);
+        let exp = i32::from(code >> man_bits) & ((1 << exp_bits) - 1);
+        if exp == 0 {
+            man * 2f64.powi(1 - bias)
+        } else {
+            (1.0 + man) * 2f64.powi(exp - bias)
+        }
+    }
+
+    #[test]
+    fn every_e2m1_code_and_ue4m3_scale_decodes_to_the_format_value() {
+        for code in 0u8..16 {
+            let mag = minifloat(code & 7, 2, 1);
+            let want = if code & 8 != 0 { -mag } else { mag };
+            assert_eq!(f64::from(decode_e2m1(code)), want, "e2m1 {code}");
+            assert_eq!(decode_e2m1(code).is_sign_negative(), code & 8 != 0);
+            assert_eq!(f64::from(E2M1_DOUBLED[code as usize]), 2.0 * want);
+        }
+        for code in 0u8..=0x7E {
+            assert_eq!(f64::from(decode_ue4m3(code)), minifloat(code, 4, 3), "ue4m3 {code}");
+        }
+    }
+
+    fn q6k_decode(bytes: &[u8], cols: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; cols];
+        for (b, o) in bytes
+            .chunks_exact(Q6K_SUPERBLOCK_BYTES)
+            .zip(out.chunks_exact_mut(Q6K_SUPERBLOCK))
+        {
+            crate::gguf::decode(14, b, o);
+        }
+        out
+    }
+
+    fn nvfp4_decode(nibbles: &[u8], scales: &[u8], gs: f32) -> Vec<f32> {
+        (0..nibbles.len() * 2)
+            .map(|i| {
+                decode_e2m1(nibbles[i / 2] >> (4 * (i % 2))) * (decode_ue4m3(scales[i / 16]) * gs)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn q6k_repack_is_exact_for_every_code_and_scale() {
+        // Each normal scale with all 16 codes; a power-of-two global scale keeps f16 exact.
+        let gs = 2.0f32.powi(-9);
+        let nibbles: Vec<u8> = (0..128u32)
+            .map(|i| {
+                let (lo, hi) = (2 * i + i / 8, 2 * i + 1 + i / 8);
+                ((lo % 16) | ((hi % 16) << 4)) as u8
+            })
+            .collect();
+        for s in 0u8..=0x7E {
+            let mut scales = [s; 16];
+            // A neighbour one binade away exercises the shared integer grid.
+            scales[5] = (s + 8).min(0x7E);
+            let mut out = vec![0u8; Q6K_SUPERBLOCK_BYTES];
+            nvfp4_row_to_q6k(&nibbles, &scales, gs, &mut out).unwrap();
+            assert_eq!(q6k_decode(&out, 256), nvfp4_decode(&nibbles, &scales, gs), "scale {s:#x}");
+        }
+    }
+
+    #[test]
+    fn q6k_repack_bounds_error_on_wide_scale_ranges_and_zero_blocks() {
+        let nibbles = [0x7Fu8; 128];
+        let mut scales = [0x7Eu8; 16];
+        scales[3] = 0;
+        scales[9] = 0x21;
+        scales[12] = 0x43;
+        let mut out = vec![0u8; Q6K_SUPERBLOCK_BYTES];
+        nvfp4_row_to_q6k(&nibbles, &scales, 0.0002, &mut out).unwrap();
+        let want = nvfp4_decode(&nibbles, &scales, 0.0002);
+        let peak = want.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        for (g, w) in q6k_decode(&out, 256).iter().zip(&want) {
+            assert!((g - w).abs() <= peak / 200.0, "{g} vs {w}");
+        }
+        nvfp4_row_to_q6k(&nibbles, &[0; 16], 0.0002, &mut out).unwrap();
+        assert!(q6k_decode(&out, 256).iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn q6k_repack_rejects_bad_rows() {
+        let mut out = vec![0u8; Q6K_SUPERBLOCK_BYTES];
+        assert!(nvfp4_row_to_q6k(&[0; 128], &[0x7F; 16], 1.0, &mut out).is_err());
+        assert!(nvfp4_row_to_q6k(&[0; 128], &[0x40; 16], f32::NAN, &mut out).is_err());
+        assert!(nvfp4_row_to_q6k(&[0; 128], &[0x08; 16], 1e-9, &mut out).is_err());
+        assert!(nvfp4_row_to_q6k(&[0; 64], &[0x40; 8], 1.0, &mut out).is_err());
+        assert!(nvfp4_row_to_q6k(&[0; 128], &[0x40; 15], 1.0, &mut out).is_err());
+
+        // A single tiny outlier scale in a normal superblock rounds cleanly instead of
+        // forcing a subnormal f16 superblock scale.
+        let mut mixed = [0x48u8; 16];
+        mixed[0] = 0x08;
+        nvfp4_row_to_q6k(&[0x32; 128], &mixed, 0.0002, &mut out).unwrap();
+    }
+
+    #[test]
+    fn native_superblocks_round_trip_the_checkpoint_codes() {
+        let (rows, width) = (3usize, 512usize);
+        let nibbles: Vec<u8> = (0..rows * width / 2).map(|i| (i * 37 + i / 9) as u8).collect();
+        let scales: Vec<u8> = (0..rows * width / 16).map(|i| (i % 0x7F) as u8).collect();
+        let gs = 0.000_217_982_7f32;
+        let row_bytes = width / 256 * NVFP4_SUPERBLOCK_BYTES;
+        let mut packed = vec![0u8; rows * row_bytes];
+        for r in 0..rows {
+            nvfp4_row_to_superblocks(
+                &nibbles[r * width / 2..(r + 1) * width / 2],
+                &scales[r * width / 16..(r + 1) * width / 16],
+                gs,
+                &mut packed[r * row_bytes..(r + 1) * row_bytes],
+            )
+            .unwrap();
+        }
+        let planes = superblocks_to_planes(&packed, width, rows).unwrap();
+        assert_eq!(planes[..nibbles.len()], nibbles[..]);
+        assert_eq!(planes[nibbles.len()..nibbles.len() + scales.len()], scales[..]);
+        assert_eq!(planes[nibbles.len() + scales.len()..], gs.to_le_bytes());
+        let (block, size, _) = crate::gguf::layout(crate::gguf::NVFP4_KIND).unwrap();
+        let mut decoded = vec![0.0f32; rows * width];
+        for (b, o) in packed.chunks_exact(size).zip(decoded.chunks_exact_mut(block)) {
+            assert!(crate::gguf::finite_packed(crate::gguf::NVFP4_KIND, b));
+            crate::gguf::decode(crate::gguf::NVFP4_KIND, b, o);
+        }
+        assert_eq!(decoded, nvfp4_decode(&nibbles, &scales, gs));
+        let last = packed.len() - 1;
+        packed[last] ^= 1;
+        assert!(superblocks_to_planes(&packed, width, rows).is_err());
     }
 }
 

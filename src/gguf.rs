@@ -75,6 +75,14 @@ impl Tensor {
         Ok((self, right))
     }
 
+    pub(crate) fn supports_autotune(&self) -> bool {
+        match &self.storage {
+            Storage::F32(_) => true,
+            Storage::Packed { kind, .. } => qtip_symbol_bits(*kind).is_none(),
+            Storage::DeferredPacked { .. } => false,
+        }
+    }
+
     pub(crate) fn to_f32_vec(&self) -> Result<Vec<f32>> {
         let elements: usize = self.dims.iter().product();
         match &self.storage {
@@ -146,6 +154,203 @@ impl Tensor {
         self.dims[1] = rows;
         Ok((self, right))
     }
+
+    /// Extracts the specified contiguous `block_cols`-wide column blocks along `dims[0]`
+    /// from a 2D `F32` or `Packed` tensor without unpacking or requantizing packed blocks.
+    #[allow(dead_code)]
+    pub(crate) fn extract_col_blocks(&self, blocks: &[u16], block_cols: usize) -> Result<Self> {
+        let [width, rows] = self.dims[..] else {
+            return Err(invalid("extract_col_blocks requires a 2D matrix"));
+        };
+        if block_cols == 0 || !width.is_multiple_of(block_cols) {
+            return Err(invalid(format!(
+                "extract_col_blocks requires width ({width}) divisible by block_cols ({block_cols})"
+            )));
+        }
+        if blocks.is_empty() {
+            return Err(invalid("extract_col_blocks requires at least one block"));
+        }
+        let total_blocks = width / block_cols;
+        for &b in blocks {
+            if (b as usize) >= total_blocks {
+                return Err(invalid(format!(
+                    "column block index {b} out of bounds (total_blocks={total_blocks})"
+                )));
+            }
+        }
+        let new_width = blocks
+            .len()
+            .checked_mul(block_cols)
+            .ok_or_else(|| invalid("extract_col_blocks width overflow"))?;
+
+        match &self.storage {
+            Storage::F32(values) => {
+                let expected = width
+                    .checked_mul(rows)
+                    .ok_or_else(|| invalid("extract_col_blocks size overflow"))?;
+                if values.len() != expected {
+                    return Err(invalid("F32 tensor storage length mismatch"));
+                }
+                let out_elems = new_width
+                    .checked_mul(rows)
+                    .ok_or_else(|| invalid("extract_col_blocks output size overflow"))?;
+                let mut out = Vec::with_capacity(out_elems);
+                for r in 0..rows {
+                    let row = &values[r * width..(r + 1) * width];
+                    for &b in blocks {
+                        let start = (b as usize) * block_cols;
+                        out.extend_from_slice(&row[start..start + block_cols]);
+                    }
+                }
+                out.shrink_to_fit();
+                Ok(Self {
+                    dims: vec![new_width, rows],
+                    storage: Storage::F32(out),
+                    accelerated: self.accelerated,
+                    int8_kernels: self.int8_kernels,
+                    block_elements: out_elems,
+                })
+            }
+            Storage::Packed { kind, bytes } => {
+                if qtip_symbol_bits(*kind).is_some() {
+                    return Err(invalid("extract_col_blocks does not support QTIP tensors"));
+                }
+                let (gguf_block, gguf_size, _) = layout(*kind)?;
+                if !block_cols.is_multiple_of(gguf_block) {
+                    return Err(invalid(format!(
+                        "block_cols ({block_cols}) must be a multiple of GGUF block size ({gguf_block})"
+                    )));
+                }
+                let bytes_per_col_block = (block_cols / gguf_block)
+                    .checked_mul(gguf_size)
+                    .ok_or_else(|| invalid("extract_col_blocks block byte size overflow"))?;
+                let row_bytes = (width / gguf_block)
+                    .checked_mul(gguf_size)
+                    .ok_or_else(|| invalid("extract_col_blocks row byte size overflow"))?;
+                let expected = row_bytes
+                    .checked_mul(rows)
+                    .ok_or_else(|| invalid("extract_col_blocks size overflow"))?;
+                if bytes.len() != expected {
+                    return Err(invalid("packed tensor storage length mismatch"));
+                }
+                let new_row_bytes = blocks
+                    .len()
+                    .checked_mul(bytes_per_col_block)
+                    .ok_or_else(|| invalid("extract_col_blocks output row size overflow"))?;
+                let out_bytes = new_row_bytes
+                    .checked_mul(rows)
+                    .ok_or_else(|| invalid("extract_col_blocks output size overflow"))?;
+                let mut out = Vec::with_capacity(out_bytes);
+                for r in 0..rows {
+                    let row = &bytes[r * row_bytes..(r + 1) * row_bytes];
+                    for &b in blocks {
+                        let start = (b as usize) * bytes_per_col_block;
+                        out.extend_from_slice(&row[start..start + bytes_per_col_block]);
+                    }
+                }
+                out.shrink_to_fit();
+                Ok(Self {
+                    dims: vec![new_width, rows],
+                    storage: Storage::Packed {
+                        kind: *kind,
+                        bytes: out,
+                    },
+                    accelerated: self.accelerated,
+                    int8_kernels: self.int8_kernels,
+                    block_elements: gguf_block,
+                })
+            }
+            Storage::DeferredPacked { .. } => Err(invalid(
+                "cannot extract column blocks from deferred packed tensor",
+            )),
+        }
+    }
+
+    /// Extracts a single MoE expert slice `expert` from a 3D `[width, rows, experts]`
+    /// `F32` or `Packed` tensor as a 2D `[width, rows]` tensor.
+    #[allow(dead_code)]
+    pub(crate) fn slice_expert(&self, expert: usize) -> Result<Self> {
+        let [width, rows, experts] = self.dims[..] else {
+            return Err(invalid("slice_expert requires a 3D [width, rows, experts] tensor"));
+        };
+        if expert >= experts {
+            return Err(invalid(format!(
+                "expert index {expert} out of bounds (experts={experts})"
+            )));
+        }
+        let expert_elems = width
+            .checked_mul(rows)
+            .ok_or_else(|| invalid("slice_expert size overflow"))?;
+
+        match &self.storage {
+            Storage::F32(values) => {
+                let total_elems = expert_elems
+                    .checked_mul(experts)
+                    .ok_or_else(|| invalid("slice_expert total size overflow"))?;
+                if values.len() != total_elems {
+                    return Err(invalid("F32 MoE tensor storage length mismatch"));
+                }
+                let start = expert * expert_elems;
+                let mut out = Vec::with_capacity(expert_elems);
+                out.extend_from_slice(&values[start..start + expert_elems]);
+                out.shrink_to_fit();
+                Ok(Self {
+                    dims: vec![width, rows],
+                    storage: Storage::F32(out),
+                    accelerated: self.accelerated,
+                    int8_kernels: self.int8_kernels,
+                    block_elements: expert_elems,
+                })
+            }
+            Storage::Packed { kind, bytes } => {
+                if qtip_symbol_bits(*kind).is_some() {
+                    return Err(invalid("slice_expert does not support QTIP tensors"));
+                }
+                let (gguf_block, gguf_size, _) = layout(*kind)?;
+                if !width.is_multiple_of(gguf_block) {
+                    return Err(invalid(format!(
+                        "MoE tensor width ({width}) is not divisible by GGUF block size ({gguf_block})"
+                    )));
+                }
+                let expert_bytes = (expert_elems / gguf_block)
+                    .checked_mul(gguf_size)
+                    .ok_or_else(|| invalid("slice_expert byte size overflow"))?;
+                let total_bytes = expert_bytes
+                    .checked_mul(experts)
+                    .ok_or_else(|| invalid("slice_expert total byte size overflow"))?;
+                if bytes.len() != total_bytes {
+                    return Err(invalid("packed MoE tensor storage length mismatch"));
+                }
+                let start = expert * expert_bytes;
+                let mut out = Vec::with_capacity(expert_bytes);
+                out.extend_from_slice(&bytes[start..start + expert_bytes]);
+                out.shrink_to_fit();
+                Ok(Self {
+                    dims: vec![width, rows],
+                    storage: Storage::Packed {
+                        kind: *kind,
+                        bytes: out,
+                    },
+                    accelerated: self.accelerated,
+                    int8_kernels: self.int8_kernels,
+                    block_elements: gguf_block,
+                })
+            }
+            Storage::DeferredPacked { .. } => Err(invalid(
+                "cannot slice expert from deferred packed tensor",
+            )),
+        }
+    }
+}
+
+/// Absolute file location and layout of a single tensor in a read-only GGUF Vault.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct VaultTensorLoc {
+    pub file_offset: u64,
+    pub byte_len: usize,
+    pub kind: u32,
+    pub dims: Vec<usize>,
 }
 
 pub(crate) struct Gguf {
@@ -291,7 +496,89 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn skip_value(&mut self, kind: u64, depth: usize) -> Result<()> {
+        if depth > 4 {
+            return Err(invalid("metadata nesting exceeds limit"));
+        }
+        match kind {
+            0 | 1 => {
+                self.take(1)?;
+            }
+            7 => {
+                if self.integer(1)? > 1 {
+                    return Err(invalid("invalid boolean"));
+                }
+            }
+            2 | 3 => {
+                self.take(2)?;
+            }
+            4 | 5 | 6 => {
+                self.take(4)?;
+            }
+            8 => {
+                let size = self.count()?;
+                self.take(size)?;
+            }
+            9 => {
+                let element = self.integer(4)?;
+                let count = self.count()?;
+                if count > self.total_len {
+                    return Err(invalid("metadata array count exceeds file size"));
+                }
+                match element {
+                    0 | 1 | 7 => {
+                        self.take(count)?;
+                    }
+                    2 | 3 => {
+                        let bytes = count
+                            .checked_mul(2)
+                            .ok_or_else(|| invalid("offset overflow"))?;
+                        self.take(bytes)?;
+                    }
+                    4 | 5 | 6 => {
+                        let bytes = count
+                            .checked_mul(4)
+                            .ok_or_else(|| invalid("offset overflow"))?;
+                        self.take(bytes)?;
+                    }
+                    10 | 11 | 12 => {
+                        let bytes = count
+                            .checked_mul(8)
+                            .ok_or_else(|| invalid("offset overflow"))?;
+                        self.take(bytes)?;
+                    }
+                    8 => {
+                        if count > (self.bytes.len() - self.position) / 8 {
+                            return Err(invalid("truncated string array"));
+                        }
+                        for _ in 0..count {
+                            let size = self.count()?;
+                            self.take(size)?;
+                        }
+                    }
+                    _ => {
+                        for _ in 0..count {
+                            self.skip_value(element, depth + 1)?;
+                        }
+                    }
+                }
+            }
+            10 | 11 | 12 => {
+                self.take(8)?;
+            }
+            _ => return Err(invalid(format!("unsupported metadata type {kind}"))),
+        }
+        Ok(())
+    }
+
     fn header(&mut self) -> Result<(usize, HashMap<String, Value>)> {
+        self.header_filtered(|_, _| true)
+    }
+
+    fn header_filtered(
+        &mut self,
+        mut keep: impl FnMut(&str, u64) -> bool,
+    ) -> Result<(usize, HashMap<String, Value>)> {
         if self.take(4)? != b"GGUF" || self.integer(4)? != 3 {
             return Err(invalid("require little-endian GGUF v3"));
         }
@@ -308,6 +595,10 @@ impl<'a> Reader<'a> {
                 return Err(invalid("duplicate metadata key"));
             }
             let kind = self.integer(4)?;
+            if !keep(&key, kind) {
+                self.skip_value(kind, 0)?;
+                continue;
+            }
             if let Some(value) = self.value(
                 kind,
                 0,
@@ -351,6 +642,15 @@ pub(crate) fn qtip_tile_bytes(kind: u32) -> Option<usize> {
         _ => None,
     }
 }
+/// Native `NVFP4` projections written by the safetensors loader (`palito` only, not ggml): row
+/// superblocks of 256 `E2M1` nibbles, 16 `UE4M3` scales and the tensor's `f32` global scale.
+pub(crate) const NVFP4_KIND: u32 = 150;
+
+/// Native 128×128 block-`FP8` (`E4M3FN`) projections written by the safetensors loader (`palito`
+/// only, not ggml): row superblocks of 128 raw `E4M3FN` bytes followed by a 4-byte LE `f32`
+/// `weight_scale_inv`.
+pub(crate) const FP8_BLOCK128_KIND: u32 = 151;
+
 /// Suffix of the companion vector of a QTIP3 tensor.
 pub(crate) const QTIP3_COMPANION: &str = ".qtip";
 
@@ -379,6 +679,12 @@ pub(crate) fn layout(kind: u32) -> Result<(usize, usize, &'static str)> {
     match kind {
         QTIP3_KIND if cfg!(feature = "qtip-research") => Ok((256, QTIP3_TILE_BYTES, "QTIP3")),
         QTIP2_KIND if cfg!(feature = "qtip-research") => Ok((256, QTIP2_TILE_BYTES, "QTIP2")),
+        NVFP4_KIND => Ok((256, crate::nvfp4::NVFP4_SUPERBLOCK_BYTES, "NVFP4")),
+        FP8_BLOCK128_KIND => Ok((
+            crate::fp8::FP8_BLOCK,
+            crate::fp8::FP8_BLOCK_BYTES,
+            "FP8_B128",
+        )),
         0 => Ok((1, 4, "F32")),
         1 => Ok((1, 2, "F16")),
         2 => Ok((32, 18, "Q4_0")),
@@ -421,6 +727,12 @@ pub(crate) fn finite_packed(kind: u32, bytes: &[u8]) -> bool {
     }
     if kind == 39 {
         return bytes[0] != 0xff;
+    }
+    if kind == NVFP4_KIND {
+        return crate::nvfp4::superblock_finite(bytes);
+    }
+    if kind == FP8_BLOCK128_KIND {
+        return crate::fp8::block_finite(bytes);
     }
     // Integer quants/scales are bounded: finite F16 scales cannot overflow F32 products.
     half_bits_finite(
@@ -481,6 +793,7 @@ pub(crate) fn all_finite_packed(kind: u32, bytes: &[u8], block_bytes: usize) -> 
             .all(|b| half_bits_finite(b, 0) && half_bits_finite(b, 2)),
         14 => bytes.chunks_exact(210).all(|b| half_bits_finite(b, 208)),
         39 => bytes.chunks_exact(17).all(|b| b[0] != 0xff),
+        FP8_BLOCK128_KIND => crate::fp8::validate_fp8_bytes(bytes).is_ok(),
         _ => bytes
             .chunks_exact(block_bytes)
             .all(|b| finite_packed(kind, b)),
@@ -498,6 +811,10 @@ pub(crate) fn decode(kind: u32, bytes: &[u8], output: &mut [f32]) {
         0 => output[0] = f32::from_le_bytes(bytes.try_into().expect("validated F32 block")),
         1 => output[0] = half(bytes, 0),
         30 => output[0] = bf16(bytes),
+        NVFP4_KIND => crate::nvfp4::decode_superblock(bytes, output),
+        FP8_BLOCK128_KIND => {
+            crate::fp8::decode_block(bytes, output).expect("validated FP8_B128 block")
+        }
         2 => {
             let scale = half(bytes, 0);
             for (i, value) in output.iter_mut().enumerate() {
@@ -951,6 +1268,41 @@ fn parse_directory(
     })
 }
 
+/// Detects standard `llama.cpp` split-GGUF naming (`<prefix>-00001-of-0000N.gguf`)
+/// and returns all shard paths in order `1..=N` when `N > 1`.
+fn split_gguf_paths(path: &Path, metadata: &HashMap<String, Value>) -> Option<Vec<std::path::PathBuf>> {
+    let file_name = path.file_name()?.to_str()?;
+    let stem = file_name.strip_suffix(".gguf")?;
+    let (prefix_and_idx, total_str) = stem.rsplit_once("-of-")?;
+    let (prefix, idx_str) = prefix_and_idx.rsplit_once('-')?;
+    if idx_str.is_empty()
+        || total_str.is_empty()
+        || !idx_str.bytes().all(|b| b.is_ascii_digit())
+        || !total_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let idx: usize = idx_str.parse().ok()?;
+    let mut total: usize = total_str.parse().ok()?;
+    if let Some(meta_count) = metadata.get("split.count").and_then(|v| match *v {
+        Value::Integer(n) => usize::try_from(n).ok(),
+        _ => None,
+    }) {
+        if meta_count > total {
+            total = meta_count;
+        }
+    }
+    if total <= 1 || idx == 0 || idx > total {
+        return None;
+    }
+    let width = total_str.len();
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let paths = (1..=total)
+        .map(|i| parent.join(format!("{prefix}-{i:0width$}-of-{total:0width$}.gguf")))
+        .collect();
+    Some(paths)
+}
+
 impl Gguf {
     /// Whether any tensor is QTIP3 or QTIP2, which only the CUDA backend executes.
     pub fn has_qtip3(&self) -> bool {
@@ -975,7 +1327,14 @@ impl Gguf {
     /// Opens a GGUF or `.palito` `BaseGguf` keeping 2D/3D packed matrices as
     /// zero-RAM `Storage::DeferredPacked` file slices so GPU backends can stream
     /// them directly to VRAM through a bounded L3-resident staging buffer.
-    #[cfg_attr(not(any(feature = "cuda", feature = "vulkan")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            feature = "cuda",
+            feature = "vulkan",
+            all(feature = "metal", target_os = "macos")
+        )),
+        allow(dead_code)
+    )]
     pub fn open_deferred(path: &Path) -> Result<Self> {
         Self::open_inner(path, false, true, true)
     }
@@ -986,14 +1345,14 @@ impl Gguf {
         mut defer_packed: bool,
         defer_ple: bool,
     ) -> Result<Self> {
-        use std::io::{Read, Seek, SeekFrom};
-        let total_file_bytes = fs::metadata(path)?.len();
-        let (base_offset, section_len_u64) = if crate::plt1::is_plt1_file(path) {
+        let is_plt1 = crate::plt1::is_plt1_file(path);
+        let first_file_bytes = fs::metadata(path)?.len();
+        let (base_offset, section_len_u64) = if is_plt1 {
             let (offset, size) = crate::plt1::base_gguf_range(path)?;
             let end = offset
                 .checked_add(size)
                 .ok_or_else(|| invalid("offset overflow"))?;
-            if end > total_file_bytes {
+            if end > first_file_bytes {
                 return Err(Error::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "truncated BaseGguf section",
@@ -1001,22 +1360,127 @@ impl Gguf {
             }
             (offset, size)
         } else {
-            (0, total_file_bytes)
+            (0, first_file_bytes)
         };
         let section_len = usize::try_from(section_len_u64)
             .map_err(|_| invalid("count exceeds address space"))?;
-        let dir = Self::read_prefix_range(path, base_offset, section_len_u64, |reader| {
+        let first_dir = Self::read_prefix_range(path, base_offset, section_len_u64, |reader| {
             parse_directory(reader, section_len, expand)
         })?;
+
+        // Multi-shard split GGUF (`<prefix>-00001-of-0000N.gguf`): if the caller passed
+        // a non-primary shard, redirect to shard 1 so metadata comes from shard 1.
+        let extra_shard_paths: Vec<std::path::PathBuf> = if !is_plt1 {
+            if let Some(shard_paths) = split_gguf_paths(path, &first_dir.metadata) {
+                if shard_paths[0] != path {
+                    if !shard_paths[0].exists() {
+                        return Err(invalid(format!(
+                            "missing split GGUF shard: {}",
+                            shard_paths[0].display()
+                        )));
+                    }
+                    return Self::open_inner(&shard_paths[0], expand, defer_packed, defer_ple);
+                }
+                shard_paths.into_iter().skip(1).collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let mut total_file_bytes = first_file_bytes;
+        let mut total_parameters = first_dir.parameters;
+        let mut shards: Vec<(std::path::PathBuf, u64, usize, Vec<ParsedTensorEntry>)> =
+            Vec::with_capacity(1 + extra_shard_paths.len());
+        shards.push((
+            path.to_path_buf(),
+            base_offset,
+            first_dir.start,
+            first_dir.entries,
+        ));
+
+        for shard_path in extra_shard_paths {
+            let shard_len_u64 = fs::metadata(&shard_path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    invalid(format!(
+                        "missing split GGUF shard: {}",
+                        shard_path.display()
+                    ))
+                } else {
+                    Error::Io(e)
+                }
+            })?.len();
+            let shard_len = usize::try_from(shard_len_u64)
+                .map_err(|_| invalid("count exceeds address space"))?;
+            let shard_dir = Self::read_prefix_range(&shard_path, 0, shard_len_u64, |reader| {
+                parse_directory(reader, shard_len, expand)
+            })?;
+            total_file_bytes = total_file_bytes.saturating_add(shard_len_u64);
+            total_parameters = total_parameters.saturating_add(shard_dir.parameters);
+            shards.push((shard_path, 0, shard_dir.start, shard_dir.entries));
+        }
+
         if defer_packed
-            && dir
-                .entries
-                .iter()
-                .any(|e| qtip_symbol_bits(e.kind).is_some() || e.name.ends_with(QTIP3_COMPANION))
+            && shards.iter().any(|(_, _, _, entries)| {
+                entries.iter().any(|e| {
+                    qtip_symbol_bits(e.kind).is_some() || e.name.ends_with(QTIP3_COMPANION)
+                })
+            })
         {
             defer_packed = false;
         }
 
+        let total_entries: usize = shards.iter().map(|(_, _, _, e)| e.len()).sum();
+        let mut decode_buf: Vec<u8> = Vec::new();
+        let mut tensors = HashMap::with_capacity(total_entries);
+        let mut tensor_types = Vec::with_capacity(total_entries);
+        let mut data_locations = HashMap::with_capacity(total_entries);
+
+        for (shard_path, shard_base_offset, shard_start, entries) in shards {
+            Self::load_shard_entries(
+                &shard_path,
+                shard_base_offset,
+                shard_start,
+                entries,
+                expand,
+                defer_packed,
+                defer_ple,
+                &mut decode_buf,
+                &mut tensors,
+                &mut tensor_types,
+                &mut data_locations,
+            )?;
+        }
+        drop(decode_buf);
+        fold_qtip3_companions(&mut tensors)?;
+        tensor_types.sort();
+        tensor_types.dedup();
+        Ok(Self {
+            metadata: first_dir.metadata,
+            tensors,
+            tensor_types,
+            file_bytes: total_file_bytes,
+            parameters: total_parameters,
+            data_locations,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_shard_entries(
+        path: &Path,
+        base_offset: u64,
+        dir_start: usize,
+        entries: Vec<ParsedTensorEntry>,
+        expand: bool,
+        defer_packed: bool,
+        defer_ple: bool,
+        decode_buf: &mut Vec<u8>,
+        tensors: &mut HashMap<String, Tensor>,
+        tensor_types: &mut Vec<String>,
+        data_locations: &mut HashMap<String, (usize, u32)>,
+    ) -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
         let mut file = fs::File::open(path)?;
         let shared_file = if defer_packed || defer_ple {
             Some(std::sync::Arc::new(std::sync::Mutex::new(fs::File::open(
@@ -1025,12 +1489,8 @@ impl Gguf {
         } else {
             None
         };
-        let mut decode_buf: Vec<u8> = Vec::new();
-        let mut tensors = HashMap::with_capacity(dir.entries.len());
-        let mut tensor_types = Vec::with_capacity(dir.entries.len());
-        let mut data_locations = HashMap::with_capacity(dir.entries.len());
 
-        for entry in dir.entries {
+        for entry in entries {
             let ParsedTensorEntry {
                 name,
                 dims,
@@ -1040,8 +1500,8 @@ impl Gguf {
                 length,
                 label,
             } = entry;
-            data_locations.insert(name.clone(), (dir.start + offset, kind));
-            let abs_offset = base_offset + (dir.start + offset) as u64;
+            data_locations.insert(name.clone(), (dir_start + offset, kind));
+            let abs_offset = base_offset + (dir_start + offset) as u64;
             let (block, size, _) = layout(kind)?;
 
             let storage = if expand || kind == 0 || dims.len() == 1 {
@@ -1135,18 +1595,55 @@ impl Gguf {
                 },
             );
         }
-        drop(decode_buf);
-        fold_qtip3_companions(&mut tensors)?;
-        tensor_types.sort();
-        tensor_types.dedup();
-        Ok(Self {
-            metadata: dir.metadata,
-            tensors,
-            tensor_types,
-            file_bytes: total_file_bytes,
-            parameters: dir.parameters,
-            data_locations,
-        })
+        Ok(())
+    }
+
+    /// Parses only the GGUF directory without reading tensor weights and returns
+    /// each tensor's absolute file offset, byte length, GGUF type, and dimensions.
+    #[allow(dead_code)]
+    pub(crate) fn read_vault_locations(path: &Path) -> Result<HashMap<String, VaultTensorLoc>> {
+        let total_file_bytes = fs::metadata(path)?.len();
+        let (base_offset, section_len_u64) = if crate::plt1::is_plt1_file(path) {
+            let (offset, size) = crate::plt1::base_gguf_range(path)?;
+            let end = offset
+                .checked_add(size)
+                .ok_or_else(|| invalid("offset overflow"))?;
+            if end > total_file_bytes {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated BaseGguf section",
+                )));
+            }
+            (offset, size)
+        } else {
+            (0, total_file_bytes)
+        };
+        let section_len = usize::try_from(section_len_u64)
+            .map_err(|_| invalid("count exceeds address space"))?;
+        let dir = Self::read_prefix_range(path, base_offset, section_len_u64, |reader| {
+            parse_directory(reader, section_len, false)
+        })?;
+
+        let mut locations = HashMap::with_capacity(dir.entries.len());
+        for entry in dir.entries {
+            let rel_offset = dir
+                .start
+                .checked_add(entry.offset)
+                .ok_or_else(|| invalid("tensor offset overflow"))?;
+            let file_offset = base_offset
+                .checked_add(rel_offset as u64)
+                .ok_or_else(|| invalid("tensor file offset overflow"))?;
+            locations.insert(
+                entry.name,
+                VaultTensorLoc {
+                    file_offset,
+                    byte_len: entry.length,
+                    kind: entry.kind,
+                    dims: entry.dims,
+                },
+            );
+        }
+        Ok(locations)
     }
 
     /// Header metadata only: reads a growing file prefix (16 MiB first) instead of
@@ -1155,11 +1652,38 @@ impl Gguf {
         Self::read_prefix(path, |reader| Ok(reader.header()?.1))
     }
 
+    /// Scalar header metadata only (skips all GGUF array values such as 150K+ vocab
+    /// tokens and 280K+ BPE merge strings without allocating).
+    pub fn read_scalar_metadata(path: &Path) -> Result<HashMap<String, Value>> {
+        Self::read_prefix(path, |reader| {
+            Ok(reader.header_filtered(|_, kind| kind != 9)?.1)
+        })
+    }
+
+    /// Header metadata excluding the named keys (skips their bytes without allocating).
+    pub fn read_metadata_excluding(
+        path: &Path,
+        excluded: &[&str],
+    ) -> Result<HashMap<String, Value>> {
+        Self::read_prefix(path, |reader| {
+            Ok(reader
+                .header_filtered(|key, _| !excluded.contains(&key))?
+                .1)
+        })
+    }
+
     /// Header metadata and tensor names, without reading tensor data.
     pub fn read_layout(path: &Path) -> Result<(HashMap<String, Value>, Vec<String>)> {
+        Self::read_layout_filtered(path, |_, _| true)
+    }
+
+    fn read_layout_filtered(
+        path: &Path,
+        keep: impl Fn(&str, u64) -> bool,
+    ) -> Result<(HashMap<String, Value>, Vec<String>)> {
         Self::read_prefix(path, |reader| {
-            let (tensor_count, metadata) = reader.header()?;
-            let mut names = Vec::new();
+            let (tensor_count, metadata) = reader.header_filtered(|k, kind| keep(k, kind))?;
+            let mut names = Vec::with_capacity(tensor_count);
             for _ in 0..tensor_count {
                 names.push(reader.string()?);
                 let rank = reader.integer(4)?;
@@ -1334,7 +1858,7 @@ impl Gguf {
     }
 
     pub fn has_vision_encoder(path: &Path) -> bool {
-        let Ok((meta, names)) = Self::read_layout(path) else {
+        let Ok((meta, names)) = Self::read_layout_filtered(path, |_, kind| kind != 9) else {
             return false;
         };
         let has_proj_type = meta.contains_key("clip.projector_type")
@@ -1380,6 +1904,66 @@ mod tests {
             Some(Value::Integer(8192))
         ));
         assert!(truncated.is_err());
+    }
+
+    #[test]
+    fn scalar_and_excluded_metadata_skip_large_arrays_identically() {
+        fn text(bytes: &mut Vec<u8>, value: &str) {
+            bytes.extend((value.len() as u64).to_le_bytes());
+            bytes.extend(value.as_bytes());
+        }
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(5u64.to_le_bytes());
+        text(&mut bytes, "general.architecture");
+        bytes.extend(8u32.to_le_bytes());
+        text(&mut bytes, "qwen3");
+        // String array (merges)
+        text(&mut bytes, "tokenizer.ggml.merges");
+        bytes.extend(9u32.to_le_bytes());
+        bytes.extend(8u32.to_le_bytes());
+        bytes.extend(3u64.to_le_bytes());
+        text(&mut bytes, "a b");
+        text(&mut bytes, "c d");
+        text(&mut bytes, "e f");
+        // Float array (scores)
+        text(&mut bytes, "tokenizer.ggml.scores");
+        bytes.extend(9u32.to_le_bytes());
+        bytes.extend(6u32.to_le_bytes());
+        bytes.extend(2u64.to_le_bytes());
+        bytes.extend(1.0f32.to_le_bytes());
+        bytes.extend(2.0f32.to_le_bytes());
+        // String array (tokens)
+        text(&mut bytes, "tokenizer.ggml.tokens");
+        bytes.extend(9u32.to_le_bytes());
+        bytes.extend(8u32.to_le_bytes());
+        bytes.extend(2u64.to_le_bytes());
+        text(&mut bytes, "<bos>");
+        text(&mut bytes, "<eos>");
+        // Trailing scalar after arrays
+        text(&mut bytes, "qwen3.context_length");
+        bytes.extend(4u32.to_le_bytes());
+        bytes.extend(40960u32.to_le_bytes());
+
+        let path = std::env::temp_dir().join(format!("li-scalar-meta-{}.gguf", std::process::id()));
+        fs::write(&path, &bytes).unwrap();
+        let scalar = Gguf::read_scalar_metadata(&path).unwrap();
+        let chat = Gguf::read_metadata_excluding(
+            &path,
+            &["tokenizer.ggml.merges", "tokenizer.ggml.scores"],
+        )
+        .unwrap();
+        fs::remove_file(&path).unwrap();
+
+        assert!(matches!(scalar.get("general.architecture"), Some(Value::Text(s)) if s == "qwen3"));
+        assert!(matches!(scalar.get("qwen3.context_length"), Some(Value::Integer(40960))));
+        assert!(!scalar.contains_key("tokenizer.ggml.merges"));
+        assert!(!scalar.contains_key("tokenizer.ggml.tokens"));
+        assert!(!chat.contains_key("tokenizer.ggml.merges"));
+        assert!(!chat.contains_key("tokenizer.ggml.scores"));
+        assert!(matches!(chat.get("tokenizer.ggml.tokens"), Some(Value::Strings(v)) if v.len() == 2));
+        assert!(matches!(chat.get("qwen3.context_length"), Some(Value::Integer(40960))));
     }
 
     #[cfg(feature = "qtip-research")]
@@ -1856,6 +2440,82 @@ mod tests {
     }
 
     #[test]
+    fn split_gguf_loads_all_shards_including_deferred_ple() {
+        let make_shard = |meta_arch: Option<&str>, tensor_name: &str, kind: u32, dims: &[u64], payload: &[u8]| {
+            let mut raw = b"GGUF".to_vec();
+            raw.extend(3u32.to_le_bytes());
+            raw.extend(1u64.to_le_bytes()); // 1 tensor
+            raw.extend((meta_arch.is_some() as u64).to_le_bytes());
+            if let Some(arch) = meta_arch {
+                let k = "general.architecture";
+                raw.extend((k.len() as u64).to_le_bytes());
+                raw.extend(k.as_bytes());
+                raw.extend(8u32.to_le_bytes()); // GGUF_TYPE_STRING
+                raw.extend((arch.len() as u64).to_le_bytes());
+                raw.extend(arch.as_bytes());
+            }
+            raw.extend((tensor_name.len() as u64).to_le_bytes());
+            raw.extend(tensor_name.as_bytes());
+            raw.extend((dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                raw.extend(d.to_le_bytes());
+            }
+            raw.extend(kind.to_le_bytes());
+            raw.extend(0u64.to_le_bytes());
+            let aligned = (raw.len() + 31) & !31;
+            raw.resize(aligned, 0);
+            raw.extend_from_slice(payload);
+            raw
+        };
+
+        let mut norm_bytes = Vec::new();
+        for i in 0..32u32 {
+            norm_bytes.extend(((i as f32) + 1.0).to_le_bytes());
+        }
+        let mut q8_bytes = Vec::new();
+        for r in 0..2u8 {
+            let mut block = [0u8; 34];
+            block[..2].copy_from_slice(&f16::from_f32(0.5 * f32::from(r + 1)).to_bits().to_le_bytes());
+            for (j, b) in block[2..].iter_mut().enumerate() {
+                *b = ((j as i8) - 4 + (r as i8)) as u8;
+            }
+            q8_bytes.extend_from_slice(&block);
+        }
+
+        let shard1_raw = make_shard(Some("qwen4exp"), "output_norm.weight", 0, &[32], &norm_bytes);
+        let shard2_raw = make_shard(None, "per_layer_token_embd.weight", 8, &[32, 2], &q8_bytes);
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let p1 = dir.join(format!("li-split-{pid}-00001-of-00002.gguf"));
+        let p2 = dir.join(format!("li-split-{pid}-00002-of-00002.gguf"));
+        fs::write(&p1, &shard1_raw).unwrap();
+        fs::write(&p2, &shard2_raw).unwrap();
+
+        // Opening shard 1 via open_lazy_ple loads shard 1's tensor and keeps shard 2's PLE deferred.
+        let g1 = Gguf::open_lazy_ple(&p1).unwrap();
+        assert_eq!(g1.text("general.architecture").unwrap(), "qwen4exp");
+        assert!(g1.tensors.contains_key("output_norm.weight"));
+        assert!(matches!(
+            g1.tensors["per_layer_token_embd.weight"].storage,
+            Storage::DeferredPacked { .. }
+        ));
+        assert_eq!(g1.file_bytes, (shard1_raw.len() + shard2_raw.len()) as u64);
+
+        // Opening shard 2 directly redirects to shard 1 and preserves metadata + both tensors.
+        let g2 = Gguf::open(&p2, false).unwrap();
+        assert_eq!(g2.text("general.architecture").unwrap(), "qwen4exp");
+        assert!(g2.tensors.contains_key("output_norm.weight"));
+        assert!(g2.tensors.contains_key("per_layer_token_embd.weight"));
+
+        // Missing shard 2 returns a clear error.
+        fs::remove_file(&p2).unwrap();
+        let err = Gguf::open(&p1, false).err().unwrap().to_string();
+        assert!(err.contains("missing split GGUF shard"), "unexpected err: {err}");
+        let _ = fs::remove_file(&p1);
+    }
+
+    #[test]
     fn exhaustive_f16_and_bf16_swar_finite_matches_ieee754() {
         for bits in 0u16..=u16::MAX {
             let b = bits.to_le_bytes();
@@ -1880,5 +2540,33 @@ mod tests {
                 assert_eq!(all_finite_packed(30, &pad, 2), bf16(&b).is_finite());
             }
         }
+    }
+
+    #[test]
+    fn fp8_block128_layout_validation_and_decode() {
+        assert_eq!(layout(FP8_BLOCK128_KIND).unwrap(), (128, 132, "FP8_B128"));
+        let codes: Vec<u8> = (0..128u8)
+            .map(|i| if (i & 0x7f) == 0x7f { 0x7e } else { i })
+            .collect();
+        let mut blk = vec![0u8; crate::fp8::FP8_BLOCK_BYTES];
+        crate::fp8::encode_row_from_raw(&codes, &[0.5f32], &mut blk).unwrap();
+        assert!(finite_packed(FP8_BLOCK128_KIND, &blk));
+        assert!(all_finite_packed(FP8_BLOCK128_KIND, &blk, 132));
+
+        let mut out = vec![0.0f32; 128];
+        decode(FP8_BLOCK128_KIND, &blk, &mut out);
+        for (i, &v) in out.iter().enumerate() {
+            assert_eq!(v.to_bits(), (crate::fp8::e4m3_to_f32(codes[i]) * 0.5).to_bits());
+        }
+
+        let mut bad_nan = blk.clone();
+        bad_nan[7] = 0x7f;
+        assert!(!finite_packed(FP8_BLOCK128_KIND, &bad_nan));
+        assert!(!all_finite_packed(FP8_BLOCK128_KIND, &bad_nan, 132));
+
+        let mut bad_scale = blk;
+        bad_scale[128..132].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert!(!finite_packed(FP8_BLOCK128_KIND, &bad_scale));
+        assert!(!all_finite_packed(FP8_BLOCK128_KIND, &bad_scale, 132));
     }
 }

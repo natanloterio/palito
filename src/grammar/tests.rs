@@ -500,3 +500,63 @@ fn canonical_tokenizer_fast_forwards_multi_token_schema_and_tool_spans() {
     assert_eq!(call_val["arguments"]["component_name"], "scheduler");
     assert!(call_forced >= 5, "expected forced tool-call tokens, got {call_forced}");
 }
+
+#[test]
+fn constraint_exposes_packed_mask_words_and_accepts_device_token() {
+    let schema = JsonSchema::new(json!({
+        "type": "object",
+        "properties": {"a": {"type": "integer"}},
+        "required": ["a"],
+        "additionalProperties": false
+    }))
+    .unwrap();
+    let dec = decoder();
+    let mut device_c = dec.constraint(&schema).unwrap();
+    let mut host_c = dec.constraint(&schema).unwrap();
+
+    let bit = |words: &[u32], id: usize| -> bool { (words[id / 32] >> (id % 32)) & 1 == 1 };
+
+    let words = device_c.next_mask_words(VOCAB).unwrap().expect("mask words");
+    assert_eq!(words.len(), VOCAB.div_ceil(32));
+    assert!(bit(words, b'{' as usize), "'{{' must be allowed at start of object");
+    assert!(!bit(words, b']' as usize), "']' must be disallowed at start of object");
+    assert!(!bit(words, CONTROL), "control token must be disallowed");
+    assert!(!bit(words, EOG[0]), "EOG must be disallowed before object is complete");
+
+    let logits = vec![0.0f32; VOCAB];
+    let brace = b'{' as i32;
+    let trait_ref: &mut dyn LogitConstraint = &mut device_c;
+    trait_ref.accept_token(brace).unwrap();
+    let picked = host_c.sample(&logits, |_| Ok(brace)).unwrap();
+    assert_eq!(picked, brace);
+
+    let device_next = device_c
+        .next_mask_words(VOCAB)
+        .unwrap()
+        .expect("mask words after '{'")
+        .to_vec();
+    let host_next = host_c
+        .next_mask_words(VOCAB)
+        .unwrap()
+        .expect("host mask words after '{'")
+        .to_vec();
+    assert_eq!(device_next, host_next);
+
+    // Advance both through the rest of `{"a":1}` and verify identical state and EOG allowance.
+    for byte in b"\"a\":1}" {
+        let tok = i32::from(*byte);
+        let d_words = device_c.next_mask_words(VOCAB).unwrap().unwrap().to_vec();
+        let h_words = host_c.next_mask_words(VOCAB).unwrap().unwrap().to_vec();
+        assert_eq!(d_words, h_words);
+        assert!(bit(&d_words, *byte as usize));
+        device_c.accept_token(tok).unwrap();
+        assert_eq!(host_c.sample(&logits, |_| Ok(tok)).unwrap(), tok);
+    }
+
+    assert!(device_c.is_complete());
+    assert!(host_c.is_complete());
+    let final_words = device_c.next_mask_words(VOCAB).unwrap().unwrap();
+    assert!(bit(final_words, EOG[0]));
+    assert!(bit(final_words, EOG[1]));
+    device_c.accept_token(EOG[0] as i32).unwrap();
+}

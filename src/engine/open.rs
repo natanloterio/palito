@@ -30,6 +30,13 @@ pub(super) fn open(path: &Path, options: &EngineOptions) -> Result<Opened> {
     if options.threads == 0 {
         return Err(Error::Invalid("threads must be positive".into()));
     }
+    if options.auto_tune.is_some()
+        && (options.device != Device::Cpu || crate::plt1::is_plt1_file(path))
+    {
+        return Err(Error::Invalid(
+            "--auto-tune currently supports GGUF models on --backend cpu".into(),
+        ));
+    }
     let trained = crate::model_context_tokens(path)?;
     match options.device {
         Device::Cpu => open_cpu(path, options, trained),
@@ -45,6 +52,11 @@ pub(super) fn open_slots(
     options: &EngineOptions,
     slots: u32,
 ) -> Result<Opened<dyn SlotBackend>> {
+    if options.auto_tune.is_some() {
+        return Err(Error::Invalid(
+            "--auto-tune currently supports GGUF models on --backend cpu".into(),
+        ));
+    }
     if options.device != Device::Cuda {
         return Err(Error::Invalid("--parallel above 1 requires the CUDA backend".into()));
     }
@@ -86,7 +98,9 @@ fn open_cuda_slots(
 }
 
 fn open_cpu(path: &Path, options: &EngineOptions, trained: u32) -> Result<Opened> {
-    let non_causal = crate::gguf::Gguf::read_metadata(path).ok().is_some_and(|m| {
+    let non_causal = crate::gguf::Gguf::read_scalar_metadata(path)
+        .ok()
+        .is_some_and(|m| {
         matches!(
             m.get("qwen35.attention.causal"),
             Some(crate::gguf::Value::Bool(false))
@@ -112,10 +126,16 @@ fn open_cpu(path: &Path, options: &EngineOptions, trained: u32) -> Result<Opened
             &config,
             CpuOptions {
                 int8_kernels: true,
+                auto_tune: options.auto_tune.clone(),
                 ..CpuOptions::default()
             },
         )?)
     } else {
+        if options.auto_tune.is_some() {
+            return Err(Error::Invalid(
+                "--auto-tune is not supported for this model architecture".into(),
+            ));
+        }
         Box::new(crate::reference::ReferenceBackend::open(path, &config)?)
     };
     Ok(Opened {
@@ -155,7 +175,7 @@ fn open_cuda_profiles<B: Backend + ?Sized>(
 ) -> Result<Opened<B>> {
     use crate::cuda::{CudaMatmul, CudaOptions};
     let is_hr = matches!(
-        crate::gguf::Gguf::read_metadata(path)
+        crate::gguf::Gguf::read_scalar_metadata(path)
             .ok()
             .and_then(|mut m| m.remove("general.architecture")),
         Some(crate::gguf::Value::Text(arch)) if arch == "hypersphere_resolvent"
@@ -191,6 +211,13 @@ fn open_cuda_profiles<B: Backend + ?Sized>(
             fit_context: fit,
             prefix_cache: options.prefix_cache,
             slots,
+            paged_kv: options.paged_kv,
+            kv_pool_fraction: options.kv_pool_fraction,
+            gpu_layers: options.gpu_layers.or_else(|| {
+                std::env::var("PALITO_GPU_LAYERS")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+            }),
         };
         let error = match open_backend(path, &config, cuda) {
             Ok(backend) => {
@@ -378,13 +405,36 @@ fn open_metal(_: &Path, _: &EngineOptions, _: u32) -> Result<Opened> {
     ))
 }
 
+#[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
+pub(crate) fn metal_auto_context_tokens(
+    trained: u32,
+    working_set_bytes: u64,
+    weights_bytes: u64,
+    kv_bytes_per_token: u64,
+    workspace_and_logits_bytes: u64,
+) -> u32 {
+    const CONTEXT_MAX: u32 = 65535;
+    const MIN_CONTEXT: u32 = 256;
+    let cap = trained.min(CONTEXT_MAX);
+    if kv_bytes_per_token == 0 || working_set_bytes == 0 {
+        return cap;
+    }
+    let headroom = (working_set_bytes / 8).max(512 * 1024 * 1024);
+    let available_for_kv = working_set_bytes
+        .saturating_sub(headroom)
+        .saturating_sub(weights_bytes)
+        .saturating_sub(workspace_and_logits_bytes);
+    let max_tokens = (available_for_kv / kv_bytes_per_token).min(u64::from(cap)) as u32;
+    max_tokens.clamp(MIN_CONTEXT.min(cap), cap)
+}
+
 #[cfg(all(feature = "metal", target_os = "macos"))]
 fn open_metal(path: &Path, options: &EngineOptions, trained: u32) -> Result<Opened> {
     const CONTEXT_MAX: u32 = 65535;
     let context = options.context_tokens.unwrap_or(trained.min(CONTEXT_MAX));
     let batch = options.batch_tokens.unwrap_or(PORTABLE_BATCH_TOKENS).min(context);
     let chunk = options.prefill_chunk.unwrap_or(PORTABLE_PREFILL_CHUNK).min(batch);
-    let config = Config {
+    let mut config = Config {
         context_tokens: context,
         batch_tokens: batch,
         prefill_chunk: chunk,
@@ -393,12 +443,50 @@ fn open_metal(path: &Path, options: &EngineOptions, trained: u32) -> Result<Open
     let mtl = crate::metal::MetalOptions {
         device: options.gpu_device,
         memory_limit_bytes: options.gpu_memory_limit_bytes.unwrap_or(u64::MAX),
+        auto_context: options.context_tokens.is_none(),
     };
     let backend = crate::metal::open_backend(path, &config, mtl)?;
+    let actual_ctx = backend.info().context_tokens;
+    config.context_tokens = actual_ctx;
+    config.batch_tokens = config.batch_tokens.min(actual_ctx);
+    config.prefill_chunk = config.prefill_chunk.min(config.batch_tokens);
     Ok(Opened {
         backend,
         config,
         profile: "metal",
         notices: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod metal_context_tests {
+    use super::metal_auto_context_tokens;
+
+    #[test]
+    fn metal_auto_context_caps_qwen8b_plt1_on_8gb_mac() {
+        let working_set = 5_726_623_061u64; // ~5.33 GiB on 8 GB Mac
+        let weights = 3_972_844_748u64; // ~3.7 GiB PLT1 Qwen 8B
+        let kv_per_tok = 36u64 * 2 * 8 * 128 * 2; // FP16 KV: 147,456 B/tok
+        let workspace = 64u64 * 1024 * 1024;
+        let ctx = metal_auto_context_tokens(32768, working_set, weights, kv_per_tok, workspace);
+        assert!(ctx >= 4096 && ctx <= 8192, "expected 4k..=8k context, got {ctx}");
+    }
+
+    #[test]
+    fn metal_auto_context_preserves_full_trained_on_large_mac() {
+        let working_set = 24_000_000_000u64;
+        let weights = 4_000_000_000u64;
+        let kv_per_tok = 147_456u64;
+        let workspace = 64u64 * 1024 * 1024;
+        assert_eq!(
+            metal_auto_context_tokens(32768, working_set, weights, kv_per_tok, workspace),
+            32768
+        );
+    }
+
+    #[test]
+    fn metal_auto_context_clamps_without_underflow_when_tight() {
+        let ctx = metal_auto_context_tokens(32768, 4_000_000_000, 5_000_000_000, 147_456, 64_000_000);
+        assert_eq!(ctx, 256);
+    }
 }

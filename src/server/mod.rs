@@ -93,6 +93,9 @@ pub(crate) struct ServeArgs {
     /// CPU threads for host-side work.
     #[arg(long, default_value_t = 4, value_name = "N", help_heading = "Backend")]
     threads: u32,
+    /// Usage-driven 1-bit auto-tuning, telemetry, and auto-healing (CPU GGUF).
+    #[arg(long, help_heading = "Backend")]
+    auto_tune: bool,
     /// GPU index to run on.
     #[arg(
         long,
@@ -129,6 +132,30 @@ pub(crate) struct ServeArgs {
         help_heading = "Backend"
     )]
     sparse_kv: Option<u32>,
+    /// Force number of resident GPU layers for dense layer-by-layer offloading
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        value_name = "LAYERS",
+        env = "PALITO_GPU_LAYERS",
+        help_heading = "Backend"
+    )]
+    gpu_layers: Option<usize>,
+    /// Enable shared 16-token paged FP16 KV arena + zero-copy radix prefix sharing
+    /// across --parallel > 1 slots (CUDA).
+    #[cfg(feature = "cuda")]
+    #[arg(long, env = "PALITO_PAGED_KV", help_heading = "Backend")]
+    paged_kv: bool,
+    /// Fraction of available VRAM (0.1..0.9) to reserve for the shared paged KV pool
+    /// (implicitly enables --paged-kv; default sizes the pool from --context).
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        value_name = "FRACTION",
+        env = "PALITO_KV_POOL_FRACTION",
+        help_heading = "Backend"
+    )]
+    kv_pool_fraction: Option<f32>,
     /// Require `Authorization: Bearer <key>` or `x-api-key: <key>` on /v1 routes.
     #[arg(long, env = "PALITO_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
@@ -191,6 +218,7 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
             Some(ServeBackend::Vulkan) => Device::Vulkan,
             #[cfg(all(feature = "metal", target_os = "macos"))]
             Some(ServeBackend::Metal) => Device::Metal,
+            None if args.auto_tune => Device::Cpu,
             None => EngineOptions::default().device,
         },
         context_tokens: args.context,
@@ -202,18 +230,36 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
         kv_cache: args.kv_cache.unwrap_or_default(),
         #[cfg(feature = "cuda")]
         sparse_kv_tokens: args.sparse_kv,
+        #[cfg(feature = "cuda")]
+        gpu_layers: args.gpu_layers,
+        #[cfg(feature = "cuda")]
+        paged_kv: args.paged_kv || args.kv_pool_fraction.is_some(),
+        #[cfg(feature = "cuda")]
+        kv_pool_fraction: args
+            .kv_pool_fraction
+            .map(palito::cuda::paged_kv::validate_kv_pool_fraction)
+            .transpose()?,
         mmproj: args.mmproj.clone(),
         prefix_cache: !args.no_prefix_cache,
+        auto_tune: args.auto_tune.then(palito::autotune::AutoTuneConfig::default),
         ..EngineOptions::default()
     };
+    if options.auto_tune.is_some() && options.device != Device::Cpu {
+        return Err(palito::Error::Invalid(
+            "--auto-tune currently supports GGUF models on --backend cpu".into(),
+        ));
+    }
+    let sampling = args.sampling.sampling(&Sampling::GREEDY);
+    sampling.validate()?;
     if args.parallel > 1 && (options.device != Device::Cuda || !cfg!(feature = "cuda")) {
         return Err(palito::Error::Invalid(
             "--parallel above 1 requires the CUDA backend".into(),
         ));
     }
-    // A local file is checked before binding, as before; a model name may need
-    // a download, which happens after binding so a busy port fails first.
-    let local = model_path.exists();
+    // A local file is checked before binding, as before; a model name or local
+    // Hugging Face safetensors directory is resolved/assembled after binding so
+    // a busy port fails first.
+    let local = model_path.is_file();
     if local {
         crate::cli_ui::check_model(&model_path)?;
     }

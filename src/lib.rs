@@ -1,3 +1,4 @@
+pub mod autotune;
 pub mod backend;
 pub mod chat;
 pub mod engine;
@@ -17,10 +18,12 @@ pub mod vulkan;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;
 mod gguf;
+pub mod offload;
 mod kernels;
 #[cfg(feature = "ktransformers")]
 pub mod ktransformers;
 pub mod tokenizer;
+pub mod fp8;
 pub mod nvfp4;
 pub mod plt1;
 pub mod plt2;
@@ -84,7 +87,7 @@ impl Config {
 /// Trained context length from GGUF metadata (`<architecture>.context_length`),
 /// read from the file header only.
 pub fn model_context_tokens(path: &std::path::Path) -> Result<u32> {
-    let metadata = gguf::Gguf::read_metadata(path)?;
+    let metadata = gguf::Gguf::read_scalar_metadata(path)?;
     let arch = match metadata.get("general.architecture") {
         Some(gguf::Value::Text(arch)) => arch.clone(),
         _ => return Err(Error::Invalid("GGUF: missing general.architecture".into())),
@@ -198,8 +201,16 @@ impl<B: Backend> Executor<B> {
         self.backend.detokenize(tokens)
     }
 
+    pub fn shared_tokenizer(&self) -> Option<std::sync::Arc<crate::tokenizer::Tokenizer>> {
+        self.backend.shared_tokenizer()
+    }
+
     pub fn is_eog(&self, token: i32) -> bool {
         self.backend.is_eog(token)
+    }
+
+    pub fn on_request_complete(&mut self) -> Result<()> {
+        self.backend.on_request_complete()
     }
 
     pub fn generate(
@@ -251,20 +262,23 @@ impl<B: Backend> Executor<B> {
             generated_tokens.extend(sampled);
         }
         let decode_steps = generated_tokens.len() - 1;
+        let decode_ns = if decode_steps == 0 {
+            0
+        } else {
+            nanos(decode_start)
+        };
+        let speculation = self.backend.speculation_stats();
+        self.backend.on_request_complete()?;
         Ok(Sample {
             prefill_ns,
             ttft_ns,
-            decode_ns: if decode_steps == 0 {
-                0
-            } else {
-                nanos(decode_start)
-            },
+            decode_ns,
             decode_steps,
             decode_passes: None,
             forced_tokens: 0,
             generated_tokens,
             cached_prompt_tokens,
-            speculation: self.backend.speculation_stats(),
+            speculation,
         })
     }
 
@@ -364,16 +378,19 @@ impl<B: Backend> Executor<B> {
             generated_tokens.push(token);
         }
         let decode_steps = generated_tokens.len() - 1;
+        let decode_ns = if decode_steps == 0 { 0 } else { nanos(decode_start) };
+        let speculation = self.backend.speculation_stats();
+        self.backend.on_request_complete()?;
         Ok(Sample {
             prefill_ns,
             ttft_ns,
-            decode_ns: if decode_steps == 0 { 0 } else { nanos(decode_start) },
+            decode_ns,
             decode_steps,
             decode_passes: (forced_tokens > 0).then_some(decode_passes),
             forced_tokens,
             generated_tokens,
             cached_prompt_tokens,
-            speculation: self.backend.speculation_stats(),
+            speculation,
         })
     }
 
@@ -416,20 +433,23 @@ impl<B: Backend> Executor<B> {
             generated_tokens.extend(sampled);
         }
         let decode_steps = generated_tokens.len() - 1;
+        let decode_ns = if decode_steps == 0 {
+            0
+        } else {
+            nanos(decode_start)
+        };
+        let speculation = self.backend.speculation_stats();
+        self.backend.on_request_complete()?;
         Ok(Sample {
             prefill_ns,
             ttft_ns,
-            decode_ns: if decode_steps == 0 {
-                0
-            } else {
-                nanos(decode_start)
-            },
+            decode_ns,
             decode_steps,
             decode_passes: None,
             forced_tokens: 0,
             generated_tokens,
             cached_prompt_tokens: 0,
-            speculation: self.backend.speculation_stats(),
+            speculation,
         })
     }
 
@@ -523,20 +543,23 @@ impl<B: Backend> Executor<B> {
             generated_tokens.push(token);
         }
         let decode_steps = generated_tokens.len() - 1;
+        let decode_ns = if decode_steps == 0 {
+            0
+        } else {
+            nanos(decode_start)
+        };
+        let speculation = self.backend.speculation_stats();
+        self.backend.on_request_complete()?;
         Ok(Sample {
             prefill_ns,
             ttft_ns,
-            decode_ns: if decode_steps == 0 {
-                0
-            } else {
-                nanos(decode_start)
-            },
+            decode_ns,
             decode_steps,
             decode_passes: (forced_tokens > 0).then_some(decode_passes),
             forced_tokens,
             generated_tokens,
             cached_prompt_tokens: 0,
-            speculation: self.backend.speculation_stats(),
+            speculation,
         })
     }
 

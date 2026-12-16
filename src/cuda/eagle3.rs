@@ -2,7 +2,7 @@
 //!
 //! Reuses Palito's existing vectorized `Q8_0` `matvec_packed_rows`, `normalize_warp`,
 //! `rotary`, `cache_kv`, `attention_fused`, `swiglu`, `residual`, `embedding`, and
-//! `greedy_partials`/`greedy_finish` kernels — zero extra CUDA compilation needed.
+//! `greedy_batch_argmax` kernels, plus one small Top-2 kernel of its own ([`EAGLE3_TOP2_CU`]).
 
 use super::{
     ATTENTION_ROW_CHUNKS, CudaBackend, CudaMatmul, DeviceTensor, FUSED_NORM_MAX_WIDTH,
@@ -15,14 +15,98 @@ fn vector(n: i32) -> (u32, u32, u32) {
 use crate::{
     Result,
     plt1::{Plt1Index, SectionKind},
+    speculative::DraftLevel,
 };
-use cudarc::driver::{CudaGraph, CudaSlice, PushKernelArg};
+use cudarc::{
+    driver::{CudaGraph, CudaSlice, PushKernelArg},
+    nvrtc::CompileOptions,
+};
 use std::{
     collections::HashMap,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
+
+/// Slots per section of `Eagle3State::draft_chain_dev`.
+const DRAFT_SLOTS: usize = 16;
+
+/// Chosen over `verify_graphs` chain keys (`2..=16`) for graphs of `n`-node trees.
+const TREE_GRAPH_KEY: usize = 1 << 16;
+
+/// Single-launch Top-2 over draft logits (or any logits: `d2t` may be null for identity), mapped to target token IDs, so that no draft
+/// step waits for the host. `out` has four sections of 16 slots: main token, second token,
+/// and the two probabilities of each slot interleaved (float bits). The main token is the
+/// argmax with the lowest ID on ties, like `greedy_batch_argmax`. Without finite logits the
+/// probabilities are zero and the token is 0: drafts are only hints, verification decides.
+/// `control[1]` (the K/V position of graphed draft steps) advances when `control` is set.
+/// Grid: (rows, 1, 1), block: 256 threads; row `r` of `logits` goes to slot `slot + r`.
+const EAGLE3_TOP2_CU: &str = r#"
+struct Top2 { float v1, v2; int i1, i2; };
+
+__device__ __forceinline__ void top2_push(Top2 &t, float v, int i) {
+    if (i < 0) return;
+    if (t.i1 < 0 || v > t.v1 || (v == t.v1 && i < t.i1)) {
+        t.v2 = t.v1; t.i2 = t.i1;
+        t.v1 = v; t.i1 = i;
+    } else if (t.i2 < 0 || v > t.v2 || (v == t.v2 && i < t.i2)) {
+        t.v2 = v; t.i2 = i;
+    }
+}
+
+extern "C" __global__ void eagle3_top2_d2t(const float *logits, int vocab, const int *d2t,
+                                           int *out, int slot, int *control) {
+    __shared__ float values[2][256];
+    __shared__ int indices[2][256];
+    __shared__ float mass[256];
+    const int lane = threadIdx.x;
+    logits += (unsigned long long)blockIdx.x * vocab;
+    slot += blockIdx.x;
+    Top2 t;
+    t.v1 = t.v2 = 0.0f;
+    t.i1 = t.i2 = -1;
+    for (int i = lane; i < vocab; i += 256) {
+        float v = logits[i];
+        if (isfinite(v)) top2_push(t, v, i);
+    }
+    for (int stride = 128; stride; stride >>= 1) {
+        values[0][lane] = t.v1; values[1][lane] = t.v2;
+        indices[0][lane] = t.i1; indices[1][lane] = t.i2;
+        __syncthreads();
+        if (lane < stride) {
+            top2_push(t, values[0][lane + stride], indices[0][lane + stride]);
+            top2_push(t, values[1][lane + stride], indices[1][lane + stride]);
+        }
+        __syncthreads();
+    }
+    if (lane == 0) {
+        values[0][0] = t.v1; values[1][0] = t.v2;
+        indices[0][0] = t.i1; indices[1][0] = t.i2;
+    }
+    __syncthreads();
+    const float best = values[0][0];
+    float sum = 0.0f;
+    for (int i = lane; i < vocab; i += 256) {
+        float v = logits[i];
+        if (isfinite(v)) sum += expf(v - best);
+    }
+    mass[lane] = sum;
+    __syncthreads();
+    for (int stride = 128; stride; stride >>= 1) {
+        if (lane < stride) mass[lane] += mass[lane + stride];
+        __syncthreads();
+    }
+    if (lane == 0) {
+        const int i1 = indices[0][0], i2 = indices[1][0];
+        const int main = i1 < 0 ? 0 : d2t ? i1 + d2t[i1] : i1;
+        out[slot] = main;
+        out[16 + slot] = i2 < 0 ? main : d2t ? i2 + d2t[i2] : i2;
+        out[32 + 2 * slot] = __float_as_int(i1 < 0 ? 0.0f : 1.0f / mass[0]);
+        out[33 + 2 * slot] = __float_as_int(i2 < 0 ? 0.0f : expf(values[1][0] - best) / mass[0]);
+        if (control && blockIdx.x == 0) control[1]++;
+    }
+}
+"#;
 
 pub(super) struct Eagle3State {
     pub(super) draft_graphs: HashMap<(usize, bool), CudaGraph>,
@@ -32,6 +116,7 @@ pub(super) struct Eagle3State {
     draft_vocab: usize,
     d2t: Vec<i32>,
     d_d2t: CudaSlice<i32>,
+    /// Drafted tokens, second candidates and probabilities, see [`EAGLE3_TOP2_CU`].
     draft_chain_dev: CudaSlice<i32>,
     rope_theta: f32,
     eps: f32,
@@ -56,8 +141,6 @@ pub(super) struct Eagle3State {
     // Scratch buffers
     fc_in: CudaSlice<f32>,
     g: CudaSlice<f32>,
-    g_save0: CudaSlice<f32>,
-    g_save1: CudaSlice<f32>,
     emb: CudaSlice<f32>,
     inp_cat: CudaSlice<f32>,
     q: CudaSlice<f32>,
@@ -72,6 +155,21 @@ pub(super) struct Eagle3State {
     batch_toks: CudaSlice<i32>,
 }
 
+/// Decodes the first `count` slots of `draft_chain_dev`.
+fn draft_levels(
+    host: &[i32; 4 * DRAFT_SLOTS],
+    count: usize,
+) -> Vec<DraftLevel> {
+    (0..count)
+        .map(|slot| DraftLevel {
+            main: host[slot] as u32,
+            alt: host[DRAFT_SLOTS + slot] as u32,
+            p_main: f32::from_bits(host[2 * DRAFT_SLOTS + 2 * slot] as u32),
+            p_alt: f32::from_bits(host[2 * DRAFT_SLOTS + 2 * slot + 1] as u32),
+        })
+        .collect()
+}
+
 fn read_bytes(file: &mut File, offset: u64, size: u64) -> Result<Vec<u8>> {
     file.seek(SeekFrom::Start(offset))?;
     let mut buf = vec![0u8; size as usize];
@@ -79,44 +177,82 @@ fn read_bytes(file: &mut File, offset: u64, size: u64) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-const EAGLE3_STAGING_BYTES: usize = 8 << 20;
-
-fn stream_bytes_to_device(
-    file: &mut File,
-    offset: u64,
-    size: u64,
-    stream: &std::sync::Arc<cudarc::driver::CudaStream>,
-    staging: &mut Vec<u8>,
-) -> Result<CudaSlice<u8>> {
-    let total = size as usize;
-    let cap = total.min(EAGLE3_STAGING_BYTES).max(1);
-    if staging.len() < cap {
-        staging.resize(cap, 0u8);
-    }
-    file.seek(SeekFrom::Start(offset))?;
-    let mut dev = unsafe { stream.alloc::<u8>(total) }.map_err(failure)?;
-    let mut uploaded = 0usize;
-    while uploaded < total {
-        let chunk = (total - uploaded).min(EAGLE3_STAGING_BYTES);
-        file.read_exact(&mut staging[..chunk])?;
-        stream
-            .memcpy_htod(
-                &staging[..chunk],
-                &mut dev.slice_mut(uploaded..uploaded + chunk),
-            )
-            .map_err(failure)?;
-        uploaded += chunk;
-    }
-    Ok(dev)
-}
-
 impl CudaBackend {
+    fn ensure_top2_kernel(&mut self) -> Result<()> {
+        if self.functions.contains_key("eagle3_top2_d2t") {
+            return Ok(());
+        }
+        let ptx = super::cache::compile(
+            self.kernel_cache_dir.as_deref(),
+            EAGLE3_TOP2_CU,
+            CompileOptions {
+                fmad: Some(false),
+                options: vec![super::cache::nvrtc_arch_flag(self.compute_cap, false)],
+                ..Default::default()
+            },
+        )?;
+        let module = self.stream.context().load_module(ptx).map_err(failure)?;
+        let function = module.load_function("eagle3_top2_d2t").map_err(failure)?;
+        self.functions.insert("eagle3_top2_d2t", function);
+        Ok(())
+    }
+
+    /// The two best tokens after each of the `rows` nodes of the last batched verification.
+    pub(super) fn verified_top2(&mut self, rows: usize) -> Result<Vec<DraftLevel>> {
+        let vocab = self.weights.spec.info.vocab_tokens as usize;
+        if rows == 0 || rows > DRAFT_SLOTS {
+            return Err(invalid("Top-2 needs between 1 and 16 rows"));
+        }
+        self.ensure_top2_kernel()?;
+        let function = self.functions["eagle3_top2_d2t"].clone();
+        let logits = self
+            .work
+            .batch_logits
+            .as_ref()
+            .filter(|l| l.len() >= rows * vocab)
+            .ok_or_else(|| failure("no batched verification logits"))?;
+        let mut out = self
+            .stream
+            .alloc_zeros::<i32>(4 * DRAFT_SLOTS)
+            .map_err(failure)?;
+        let (vocab_i, slot, null) = (vocab as i32, 0i32, 0u64);
+        let mut b = self.stream.launch_builder(&function);
+        b.arg(logits)
+            .arg(&vocab_i)
+            .arg(&null)
+            .arg(&mut out)
+            .arg(&slot)
+            .arg(&null);
+        unsafe {
+            b.launch(cudarc::driver::LaunchConfig {
+                grid_dim: (rows as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        let mut host = [0i32; 4 * DRAFT_SLOTS];
+        self.stream.memcpy_dtoh(&out, &mut host).map_err(failure)?;
+        self.stream.synchronize().map_err(failure)?;
+        Ok(draft_levels(&host, rows))
+    }
+
     /// Loads an EAGLE-3 draft head from a PLT1 (`.palito`) file containing an
     /// `Eagle3SpecHead` section and Q8_0 projections, enabling 3-layer hidden-state
     /// tapping on the target model.
     pub fn load_eagle3(&mut self, path: &Path) -> Result<()> {
+        let mut uploader = super::DoublePinnedStaging::new(&self.stream);
+        self.load_eagle3_with_uploader(path, &mut uploader)
+    }
+
+    pub(super) fn load_eagle3_with_uploader(
+        &mut self,
+        path: &Path,
+        uploader: &mut super::DoublePinnedStaging,
+    ) -> Result<()> {
         if let Some(def) = self.deferred_embedding.take() {
-            self.weights.embedding = DeviceTensor::upload(def.into_tensor(), &self.stream)?;
+            self.weights.embedding =
+                DeviceTensor::upload_with_pinned(def.into_tensor(), &self.stream, uploader, None)?;
         }
         let mut file = File::open(path)?;
         let index = Plt1Index::read_from(&mut file)?;
@@ -144,20 +280,21 @@ impl CudaBackend {
             .collect();
         drop(sec_bytes);
 
-        let mut staging = Vec::new();
         let load_proj =
-            |file: &mut File, staging: &mut Vec<u8>, name: &str| -> Result<DeviceTensor> {
+            |file: &File, uploader: &mut super::DoublePinnedStaging, name: &str| -> Result<DeviceTensor> {
                 let desc = index
                     .tensors
                     .iter()
                     .find(|t| t.name == name)
                     .ok_or_else(|| invalid(format!("missing EAGLE-3 tensor {name}")))?;
-                let bytes = stream_bytes_to_device(
+                let bytes = uploader.upload_file_slice(
+                    &self.stream,
                     file,
                     desc.data_offset,
-                    desc.data_size,
-                    &self.stream,
-                    staging,
+                    desc.data_size as usize,
+                    None,
+                    1,
+                    name,
                 )?;
                 let kind = match desc.codec {
                     crate::plt1::Codec::Q8_0 => 8,
@@ -175,41 +312,42 @@ impl CudaBackend {
                 })
             };
         let load_norm =
-            |file: &mut File, staging: &mut Vec<u8>, name: &str| -> Result<CudaSlice<u8>> {
+            |file: &File, uploader: &mut super::DoublePinnedStaging, name: &str| -> Result<CudaSlice<u8>> {
                 let desc = index
                     .tensors
                     .iter()
                     .find(|t| t.name == name)
                     .ok_or_else(|| invalid(format!("missing EAGLE-3 norm {name}")))?;
-                stream_bytes_to_device(
+                uploader.upload_file_slice(
+                    &self.stream,
                     file,
                     desc.data_offset,
-                    desc.data_size,
-                    &self.stream,
-                    staging,
+                    desc.data_size as usize,
+                    None,
+                    1,
+                    name,
                 )
             };
 
-        let fc = load_proj(&mut file, &mut staging, "fc.weight")?;
-        let q_proj = load_proj(&mut file, &mut staging, "midlayer.self_attn.q_proj.weight")?;
-        let k_proj = load_proj(&mut file, &mut staging, "midlayer.self_attn.k_proj.weight")?;
-        let v_proj = load_proj(&mut file, &mut staging, "midlayer.self_attn.v_proj.weight")?;
-        let o_proj = load_proj(&mut file, &mut staging, "midlayer.self_attn.o_proj.weight")?;
-        let gate_proj = load_proj(&mut file, &mut staging, "midlayer.mlp.gate_proj.weight")?;
-        let up_proj = load_proj(&mut file, &mut staging, "midlayer.mlp.up_proj.weight")?;
-        let down_proj = load_proj(&mut file, &mut staging, "midlayer.mlp.down_proj.weight")?;
-        let lm_head = load_proj(&mut file, &mut staging, "lm_head.weight")?;
+        let fc = load_proj(&file, uploader, "fc.weight")?;
+        let q_proj = load_proj(&file, uploader, "midlayer.self_attn.q_proj.weight")?;
+        let k_proj = load_proj(&file, uploader, "midlayer.self_attn.k_proj.weight")?;
+        let v_proj = load_proj(&file, uploader, "midlayer.self_attn.v_proj.weight")?;
+        let o_proj = load_proj(&file, uploader, "midlayer.self_attn.o_proj.weight")?;
+        let gate_proj = load_proj(&file, uploader, "midlayer.mlp.gate_proj.weight")?;
+        let up_proj = load_proj(&file, uploader, "midlayer.mlp.up_proj.weight")?;
+        let down_proj = load_proj(&file, uploader, "midlayer.mlp.down_proj.weight")?;
+        let lm_head = load_proj(&file, uploader, "lm_head.weight")?;
 
         let input_layernorm =
-            load_norm(&mut file, &mut staging, "midlayer.input_layernorm.weight")?;
-        let hidden_norm = load_norm(&mut file, &mut staging, "midlayer.hidden_norm.weight")?;
+            load_norm(&file, uploader, "midlayer.input_layernorm.weight")?;
+        let hidden_norm = load_norm(&file, uploader, "midlayer.hidden_norm.weight")?;
         let post_attention_layernorm = load_norm(
-            &mut file,
-            &mut staging,
+            &file,
+            uploader,
             "midlayer.post_attention_layernorm.weight",
         )?;
-        let norm = load_norm(&mut file, &mut staging, "norm.weight")?;
-        drop(staging);
+        let norm = load_norm(&file, uploader, "norm.weight")?;
 
         let s = &self.weights.spec;
         let width = s.width;
@@ -219,6 +357,7 @@ impl CudaBackend {
         let context = s.info.context_tokens as usize;
         let batch_cap = self.work.x.len() / width;
 
+        self.ensure_top2_kernel()?;
         let alloc = |n: usize| self.stream.alloc_zeros::<f32>(n).map_err(failure);
         let tap_hidden = [
             alloc(batch_cap * width)?,
@@ -227,7 +366,10 @@ impl CudaBackend {
         ];
 
         let d_d2t = self.stream.clone_htod(&d2t).map_err(failure)?;
-        let draft_chain_dev = self.stream.alloc_zeros::<i32>(16).map_err(failure)?;
+        let draft_chain_dev = self
+            .stream
+            .alloc_zeros::<i32>(4 * DRAFT_SLOTS)
+            .map_err(failure)?;
         let control = self.stream.alloc_zeros::<i32>(3).map_err(failure)?;
 
         self.eagle3 = Some(Eagle3State {
@@ -258,8 +400,6 @@ impl CudaBackend {
             values: kv::KvBuffer::zeros(&self.stream, context * kv_width, self.kv_format)?,
             fc_in: alloc(8 * 3 * width)?,
             g: alloc(8 * width)?,
-            g_save0: alloc(width)?,
-            g_save1: alloc(width)?,
             emb: alloc(8 * width)?,
             inp_cat: alloc(8 * 2 * width)?,
             q: alloc(8 * q_width)?,
@@ -864,7 +1004,7 @@ impl CudaBackend {
         self.eagle3_midlayer_step_impl(token, None, pos, None, false)
     }
 
-    /// Projects `eagle.g` -> `norm` -> `lm_head (32k)` -> `eagle3_argmax_d2t`
+    /// Projects `eagle.g` -> `norm` -> `lm_head (32k)` -> `eagle3_top2_d2t`
     /// directly into `eagle.draft_chain_dev[slot]` on GPU with ZERO CPU sync!
     fn eagle3_sample_greedy_to_slot_inner(
         &mut self,
@@ -924,42 +1064,27 @@ impl CudaBackend {
 
         let count = draft_vocab as i32;
         let slot_i = slot as i32;
+        let no_control = 0u64;
+        let top2_fn = self.functions["eagle3_top2_d2t"].clone();
+        let mut ab = self.stream.launch_builder(&top2_fn);
+        ab.arg(&e.draft_logits)
+            .arg(&count)
+            .arg(&e.d_d2t)
+            .arg(&mut e.draft_chain_dev)
+            .arg(&slot_i);
         if step_control {
-            let argmax_fn = self.functions["eagle3_argmax_d2t_step"].clone();
-            let mut ab = self.stream.launch_builder(&argmax_fn);
-            ab.arg(&e.draft_logits)
-                .arg(&count)
-                .arg(&e.d_d2t)
-                .arg(&mut e.draft_chain_dev)
-                .arg(&slot_i)
-                .arg(&mut e.control)
-                .arg(&mut self.work.status);
-            unsafe {
-                ab.launch(cudarc::driver::LaunchConfig {
-                    grid_dim: (1, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .map_err(failure)?;
+            ab.arg(&mut e.control);
         } else {
-            let argmax_fn = self.functions["eagle3_argmax_d2t"].clone();
-            let mut ab = self.stream.launch_builder(&argmax_fn);
-            ab.arg(&e.draft_logits)
-                .arg(&count)
-                .arg(&e.d_d2t)
-                .arg(&mut e.draft_chain_dev)
-                .arg(&slot_i)
-                .arg(&mut self.work.status);
-            unsafe {
-                ab.launch(cudarc::driver::LaunchConfig {
-                    grid_dim: (1, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .map_err(failure)?;
+            ab.arg(&no_control);
         }
+        unsafe {
+            ab.launch(cudarc::driver::LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
         Ok(())
     }
 
@@ -1061,247 +1186,38 @@ impl CudaBackend {
         Ok(draft_id as i32 + offset)
     }
 
-    /// Projects `eagle.g` -> `norm` -> `lm_head (32k)` and returns the top-`k`
-    /// target vocabulary token IDs (`k <= 4`).
-    fn eagle3_sample_topk(&mut self, k: usize) -> Result<Vec<i32>> {
-        let width_i = self.weights.spec.width as i32;
-        let matvec_fn = self.functions["matvec"].clone();
-        let norm_fn = self.functions["normalize"].clone();
-        let matmul = self.matmul;
-        let draft_vocab = self
-            .eagle3
-            .as_ref()
-            .ok_or_else(|| invalid("EAGLE-3 not loaded"))?
-            .draft_vocab;
-
-        {
-            let e = self.eagle3.as_mut().unwrap();
-            let eps = e.eps;
-            let mut nb = self.stream.launch_builder(&norm_fn);
-            nb.arg(&e.g)
-                .arg(&e.norm)
-                .arg(&mut e.norm_buf)
-                .arg(&width_i)
-                .arg(&eps);
-            unsafe {
-                nb.launch(cudarc::driver::LaunchConfig {
-                    grid_dim: (1, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .map_err(failure)?;
-
-            let zero = 0i32;
-            let mut lb = self.stream.launch_builder(&matvec_fn);
-            lb.arg(&e.lm_head.bytes)
-                .arg(&e.lm_head.kind)
-                .arg(&e.norm_buf)
-                .arg(&mut e.draft_logits)
-                .arg(&e.lm_head.width)
-                .arg(&e.lm_head.rows)
-                .arg(&self.work.ids)
-                .arg(&zero)
-                .arg(&zero);
-            unsafe {
-                lb.launch(cudarc::driver::LaunchConfig {
-                    grid_dim: matvec_grid(
-                        matmul,
-                        e.lm_head.kind,
-                        e.lm_head.rows,
-                        1,
-                        e.lm_head.width,
-                    ),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .map_err(failure)?;
-        }
-
-        let e = self.eagle3.as_ref().unwrap();
-        let mut host_logits = vec![0.0f32; draft_vocab];
-        self.stream
-            .memcpy_dtoh(&e.draft_logits, &mut host_logits)
-            .map_err(failure)?;
-        self.stream.synchronize().map_err(failure)?;
-
-        let mut best: Vec<(f32, usize)> = Vec::with_capacity(k + 1);
-        for (idx, &val) in host_logits.iter().enumerate() {
-            if best.len() < k || val > best.last().unwrap().0 {
-                best.push((val, idx));
-                best.sort_by(|a, b| b.0.total_cmp(&a.0));
-                if best.len() > k {
-                    best.pop();
-                }
-            }
-        }
-        Ok(best
-            .into_iter()
-            .map(|(_, idx)| idx as i32 + e.d2t[idx])
-            .collect())
-    }
-
-    /// Generates a 16-node depth-6 EAGLE-3 draft tree rooted at `root` (with
-    /// `eagle.g` already populated by `eagle3_ingest_tapped`), branching top-3
-    /// at depth 1 and top-2 at depth 2 for high acceptance length `tau`.
+    /// Drafts a 16-node tree (chain of 8 plus the second candidate of the first 7 depths)
+    /// from `eagle.g`, as left by `eagle3_ingest_tapped_opt`.
     pub fn eagle3_draft_tree(
         &mut self,
         root: i32,
         start_pos: usize,
     ) -> Result<crate::speculative::SpecTree> {
-        let mut nodes: Vec<(u32, i8)> = Vec::with_capacity(16);
-        nodes.push((root as u32, -1)); // node 0
-
-        // Save root g_0 into g_save0.
-        {
-            let width = self.weights.spec.width;
-            let e = self.eagle3.as_mut().unwrap();
-            let src = e.g.slice(0..width);
-            self.stream
-                .memcpy_dtod(&src, &mut e.g_save0)
-                .map_err(failure)?;
-        }
-
-        // Depth 1: top-3 children of root (0 extra midlayer steps!).
-        let top3 = self.eagle3_sample_topk(3)?;
-        let (c0, c1, c2) = (top3[0], top3[1], top3[2]);
-        nodes.push((c0 as u32, 0)); // node 1
-        nodes.push((c1 as u32, 0)); // node 2
-        nodes.push((c2 as u32, 0)); // node 3
-
-        // Branch 1: c0 -> top-2 (nodes 4, 5)
-        self.eagle3_midlayer_step(c0, start_pos)?;
-        {
-            let width = self.weights.spec.width;
-            let e = self.eagle3.as_mut().unwrap();
-            let src = e.g.slice(0..width);
-            self.stream
-                .memcpy_dtod(&src, &mut e.g_save1)
-                .map_err(failure)?;
-        }
-        let b1_top2 = self.eagle3_sample_topk(2)?;
-        let (c00, c01) = (b1_top2[0], b1_top2[1]);
-        nodes.push((c00 as u32, 1)); // node 4
-        nodes.push((c01 as u32, 1)); // node 5
-
-        // Extend c00 greedily 4 more steps (depths 3, 4, 5, 6 -> nodes 6, 7, 8, 9).
-        let mut cur_tok = c00;
-        let mut cur_parent = 4i8;
-        for step in 0..4usize {
-            self.eagle3_midlayer_step(cur_tok, start_pos + 1 + step)?;
-            let next = self.eagle3_sample_greedy()?;
-            let idx = nodes.len() as i8;
-            nodes.push((next as u32, cur_parent));
-            cur_tok = next;
-            cur_parent = idx;
-        }
-
-        // Restore g_save1 (after c0 at start_pos) -> extend c01 greedily 2 steps (nodes 10, 11).
-        {
-            let width = self.weights.spec.width;
-            let e = self.eagle3.as_mut().unwrap();
-            let mut dst = e.g.slice_mut(0..width);
-            self.stream
-                .memcpy_dtod(&e.g_save1, &mut dst)
-                .map_err(failure)?;
-        }
-        cur_tok = c01;
-        cur_parent = 5i8;
-        for step in 0..2usize {
-            self.eagle3_midlayer_step(cur_tok, start_pos + 1 + step)?;
-            let next = self.eagle3_sample_greedy()?;
-            let idx = nodes.len() as i8;
-            nodes.push((next as u32, cur_parent));
-            cur_tok = next;
-            cur_parent = idx;
-        }
-
-        // Branch 2: restore g_save0 -> c1 -> top-2 (nodes 12, 13) + 1 greedy step on c10 (node 14).
-        {
-            let width = self.weights.spec.width;
-            let e = self.eagle3.as_mut().unwrap();
-            let mut dst = e.g.slice_mut(0..width);
-            self.stream
-                .memcpy_dtod(&e.g_save0, &mut dst)
-                .map_err(failure)?;
-        }
-        self.eagle3_midlayer_step(c1, start_pos)?;
-        let b2_top2 = self.eagle3_sample_topk(2)?;
-        let (c10, c11) = (b2_top2[0], b2_top2[1]);
-        nodes.push((c10 as u32, 2)); // node 12
-        nodes.push((c11 as u32, 2)); // node 13
-        self.eagle3_midlayer_step(c10, start_pos + 1)?;
-        let c100 = self.eagle3_sample_greedy()?;
-        nodes.push((c100 as u32, 12)); // node 14
-
-        // Branch 3: restore g_save0 -> c2 -> top-1 (node 15).
-        {
-            let width = self.weights.spec.width;
-            let e = self.eagle3.as_mut().unwrap();
-            let mut dst = e.g.slice_mut(0..width);
-            self.stream
-                .memcpy_dtod(&e.g_save0, &mut dst)
-                .map_err(failure)?;
-        }
-        self.eagle3_midlayer_step(c2, start_pos)?;
-        let c20 = self.eagle3_sample_greedy()?;
-        nodes.push((c20 as u32, 3)); // node 15
-
-        Ok(crate::speculative::SpecTree::from_nodes(&nodes))
+        self.eagle3_draft_fixed_tree(root, start_pos, 8, 7)
     }
 
-    /// Compact 8-node depth-5 EAGLE-3 draft tree (only 5 midlayer steps +
-    /// 1 single `mma.m16n8k16` verify pass on the target model!).
-    /// Topology: root (0) -> top-2 (1, 2); extend 1 greedily to depth 5 (3, 4, 5, 6);
-    /// extend 2 greedily 1 step (7).
+    /// Drafts an 8-node tree (chain of 4 plus the second candidate of the first 3 depths)
+    /// from `eagle.g`, as left by `eagle3_ingest_tapped_opt`.
     pub fn eagle3_draft_tree_8(
         &mut self,
         root: i32,
         start_pos: usize,
     ) -> Result<crate::speculative::SpecTree> {
-        let mut nodes: Vec<(u32, i8)> = Vec::with_capacity(8);
-        nodes.push((root as u32, -1)); // node 0
+        self.eagle3_draft_fixed_tree(root, start_pos, 4, 3)
+    }
 
-        {
-            let width = self.weights.spec.width;
-            let e = self.eagle3.as_mut().unwrap();
-            let src = e.g.slice(0..width);
-            self.stream
-                .memcpy_dtod(&src, &mut e.g_save0)
-                .map_err(failure)?;
-        }
-
-        let top2 = self.eagle3_sample_topk(2)?;
-        let (c0, c1) = (top2[0], top2[1]);
-        nodes.push((c0 as u32, 0)); // node 1
-        nodes.push((c1 as u32, 0)); // node 2
-
-        // Extend c0 greedily 4 steps (depths 2, 3, 4, 5 -> nodes 3, 4, 5, 6).
-        let mut cur_tok = c0;
-        let mut cur_parent = 1i8;
-        for step in 0..4usize {
-            self.eagle3_midlayer_step(cur_tok, start_pos + step)?;
-            let next = self.eagle3_sample_greedy()?;
-            let idx = nodes.len() as i8;
-            nodes.push((next as u32, cur_parent));
-            cur_tok = next;
-            cur_parent = idx;
-        }
-
-        // Restore g_save0 -> extend c1 1 step (node 7).
-        {
-            let width = self.weights.spec.width;
-            let e = self.eagle3.as_mut().unwrap();
-            let mut dst = e.g.slice_mut(0..width);
-            self.stream
-                .memcpy_dtod(&e.g_save0, &mut dst)
-                .map_err(failure)?;
-        }
-        self.eagle3_midlayer_step(c1, start_pos)?;
-        let c10 = self.eagle3_sample_greedy()?;
-        nodes.push((c10 as u32, 2)); // node 7
-
+    fn eagle3_draft_fixed_tree(
+        &mut self,
+        root: i32,
+        start_pos: usize,
+        chain: usize,
+        alts: usize,
+    ) -> Result<crate::speculative::SpecTree> {
+        self.eagle3_sample_greedy_to_slot(0)?;
+        let levels = self.eagle3_draft_levels_from_slot0(start_pos, chain)?;
+        let mut nodes = vec![(root as u32, -1i8)];
+        nodes.extend(levels.iter().enumerate().map(|(d, l)| (l.main, d as i8)));
+        nodes.extend(levels.iter().enumerate().take(alts).map(|(d, l)| (l.alt, d as i8)));
         Ok(crate::speculative::SpecTree::from_nodes(&nodes))
     }
 
@@ -2301,21 +2217,34 @@ impl CudaBackend {
         Ok(())
     }
 
-    /// Generates `count` greedy draft tokens starting from `draft_chain_dev[0]`
-    /// (written by `eagle3_ingest_tapped_to_dev`) with ZERO intermediate syncs
-    /// and a single captured CUDA Graph across all `count - 1` draft steps!
+    /// Greedy tokens of [`Self::eagle3_draft_levels_from_slot0`].
     pub fn eagle3_draft_chain_from_slot0(
         &mut self,
         start_pos: usize,
         count: usize,
     ) -> Result<Vec<i32>> {
+        let levels = self.eagle3_draft_levels_from_slot0(start_pos, count)?;
+        Ok(levels.iter().map(|l| l.main as i32).collect())
+    }
+
+    /// Generates `count` (`<= 16`) greedy draft tokens, each with the second-best candidate
+    /// of its depth, starting from `draft_chain_dev[0]`
+    /// (written by `eagle3_ingest_tapped_to_dev`) with ZERO intermediate syncs
+    /// and a single captured CUDA Graph across all `count - 1` draft steps!
+    pub(super) fn eagle3_draft_levels_from_slot0(
+        &mut self,
+        start_pos: usize,
+        count: usize,
+    ) -> Result<Vec<DraftLevel>> {
+        if count > DRAFT_SLOTS {
+            return Err(invalid("EAGLE-3 drafts at most 16 tokens per step"));
+        }
         if count == 0 {
             return Ok(Vec::new());
         }
         if count >= 2 {
             let long_ctx = (start_pos + count) >= 512;
             let can_graph = self.matmul.f32_tiled()
-                && self.functions.contains_key("eagle3_argmax_d2t_step")
                 && self
                     .functions
                     .contains_key("rotary_factored_cache_kv_batch_graph");
@@ -2351,15 +2280,15 @@ impl CudaBackend {
                 }
             }
         }
-        let mut drafted = vec![0i32; count];
+        let mut host = [0i32; 4 * DRAFT_SLOTS];
         {
             let e = self.eagle3.as_ref().unwrap();
             self.stream
-                .memcpy_dtoh(&e.draft_chain_dev.slice(0..count), &mut drafted)
+                .memcpy_dtoh(&e.draft_chain_dev, &mut host)
                 .map_err(failure)?;
         }
         self.stream.synchronize().map_err(failure)?;
-        Ok(drafted)
+        Ok(draft_levels(&host, count))
     }
 
     /// Generates `count` greedy draft tokens starting from `first_draft` (which
@@ -2408,5 +2337,459 @@ impl CudaBackend {
         drafted.push(first_draft);
         drafted.extend_from_slice(&tail);
         Ok(drafted)
+    }
+
+    /// Whether `verify_tree_greedy` can be replayed as a CUDA graph: the chain conditions of
+    /// `verify_chain_greedy` plus those of the shared-prefix tree attention, the only tree
+    /// attention that reads its position from the device.
+    fn can_graph_tree(&self) -> bool {
+        #[cfg(feature = "qtip-research")]
+        {
+            let s = &self.weights.spec;
+            self.plt1_hyb.is_some()
+                && self.decode.is_some()
+                && self.matmul.f32_tiled()
+                && self.diagnostic.is_none()
+                && !self.force_prefill_path
+                && self.deferred_embedding.is_none()
+                && self.weights.gemma.is_none()
+                && self.weights.embedding_norm.is_none()
+                && self.weights.position_embedding.is_none()
+                && s.rotary_dim == s.dim
+                && s.dim <= 128
+                && s.dim % 4 == 0
+                && s.kv_heads > 0
+                && s.heads % s.kv_heads == 0
+                && (1..=8).contains(&(s.heads / s.kv_heads))
+                && self.work.tokens.is_some()
+                && self.work.attention_partials.is_some()
+                && self.functions.contains_key("greedy_batch_argmax")
+        }
+        #[cfg(not(feature = "qtip-research"))]
+        false
+    }
+
+    fn capture_tree_graph(&mut self, n: usize) -> Result<()> {
+        let (Some(positions), Some(mask)) = (self.work.tree_pos.take(), self.work.tree_mask.take())
+        else {
+            return Err(failure("tree buffers missing"));
+        };
+        let captured = (|| {
+            self.stream.synchronize().map_err(failure)?;
+            self.stream
+                .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                .map_err(failure)?;
+            let submitted = self
+                .batched_prefill_inner(
+                    &vec![0i32; n],
+                    0,
+                    false,
+                    Some((&positions, &mask)),
+                    true,
+                    false,
+                )
+                .and_then(|()| self.verify_chain_tail(n));
+            let captured = self.stream.end_capture(
+                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            );
+            submitted?;
+            captured
+                .map_err(failure)?
+                .ok_or_else(|| failure("tree graph capture was empty"))
+        })();
+        // The graph holds the addresses of these two buffers, so they must stay allocated.
+        self.work.tree_pos = Some(positions);
+        self.work.tree_mask = Some(mask);
+        self.verify_graphs.insert(TREE_GRAPH_KEY + n, captured?);
+        Ok(())
+    }
+
+    /// `verify_tree_greedy` replayed from a CUDA graph per node count. The first tree of each
+    /// size, and every tree on unsupported models, runs through `verify_tree_greedy` itself.
+    pub(super) fn verify_tree_greedy_graphed(
+        &mut self,
+        tree: &crate::speculative::SpecTree,
+        position: u32,
+    ) -> Result<Vec<i32>> {
+        let n = tree.len();
+        if !(2..=16).contains(&n) || !self.can_graph_tree() {
+            return self.verify_tree_greedy(tree, position);
+        }
+        // May reallocate, which drops the graphs.
+        self.ensure_tree_attention_partials()?;
+        let key = TREE_GRAPH_KEY + n;
+        if !self.verify_graphs.contains_key(&key) {
+            let out = self.verify_tree_greedy(tree, position)?;
+            if let Err(e) = self.capture_tree_graph(n) {
+                eprintln!("tree graph({n}) capture skipped: {e}");
+            }
+            return Ok(out);
+        }
+
+        self.quest_built_pages = self.quest_built_pages.min(position as usize / 64);
+        self.ensure_quest_bounds(position as usize)?;
+        let tokens: Vec<i32> = tree.tokens.iter().map(|&t| t as i32).collect();
+        self.state
+            .begin(&tokens, position, &self.weights.spec.info)?;
+        if let Some(prefix) = &mut self.prefix {
+            prefix.overwrite(position as usize);
+        }
+        if let Some(decode) = &mut self.decode {
+            decode.sampled = None;
+        }
+        let positions: Vec<i32> = tree
+            .depths
+            .iter()
+            .map(|&d| position as i32 + i32::from(d))
+            .collect();
+        let missing = || failure("tree verification workspace missing");
+        let ids = self.work.tokens.as_mut().ok_or_else(missing)?;
+        self.stream
+            .memcpy_htod(&tokens, &mut ids.slice_mut(0..n))
+            .map_err(failure)?;
+        let d_positions = self.work.tree_pos.as_mut().ok_or_else(missing)?;
+        self.stream
+            .memcpy_htod(&positions, &mut d_positions.slice_mut(0..n))
+            .map_err(failure)?;
+        let d_mask = self.work.tree_mask.as_mut().ok_or_else(missing)?;
+        self.stream
+            .memcpy_htod(&tree.attn_mask[..n], &mut d_mask.slice_mut(0..n))
+            .map_err(failure)?;
+        self.stream
+            .memcpy_htod(&[0i32, position as i32, 0], &mut self.verify_control)
+            .map_err(failure)?;
+        self.verify_graphs[&key].launch().map_err(failure)?;
+        let mut out = vec![0i32; n];
+        let batch_tokens = self.work.batch_tokens.as_ref().ok_or_else(missing)?;
+        self.stream
+            .memcpy_dtoh(&batch_tokens.slice(0..n), &mut out)
+            .map_err(failure)?;
+        self.stream.synchronize().map_err(failure)?;
+        self.state.finish(n);
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_levels_decode_the_four_kernel_sections() {
+        let mut host = [0i32; 4 * DRAFT_SLOTS];
+        host[0] = 11;
+        host[1] = 12;
+        host[DRAFT_SLOTS] = 21;
+        host[DRAFT_SLOTS + 1] = 22;
+        for (i, p) in [0.5f32, 0.25, 0.75, 0.125].into_iter().enumerate() {
+            host[2 * DRAFT_SLOTS + i] = p.to_bits() as i32;
+        }
+        let levels = draft_levels(&host, 2);
+        assert_eq!(levels.len(), 2);
+        let l = levels[0];
+        assert_eq!((l.main, l.alt, l.p_main, l.p_alt), (11, 21, 0.5, 0.25));
+        let l = levels[1];
+        assert_eq!((l.main, l.alt, l.p_main, l.p_alt), (12, 22, 0.75, 0.125));
+    }
+
+    #[test]
+    #[ignore = "requires CUDA 13; run serially in release mode"]
+    fn eagle3_top2_matches_host_reference() -> Result<()> {
+        let context = cudarc::driver::CudaContext::new(0).map_err(failure)?;
+        let stream = context.default_stream();
+        let module = context
+            .load_module(super::super::cache::compile(
+                None,
+                EAGLE3_TOP2_CU,
+                CompileOptions {
+                    fmad: Some(false),
+                    ..Default::default()
+                },
+            )?)
+            .map_err(failure)?;
+        let function = module.load_function("eagle3_top2_d2t").map_err(failure)?;
+        for vocab in [1usize, 2, 255, 257, 32_000] {
+            for case in 0..4 {
+                let mut logits: Vec<f32> = (0..vocab)
+                    .map(|i| ((i * 7919 + case * 31) % 1009) as f32 / 100.0)
+                    .collect();
+                match case {
+                    1 => logits.fill(1.0),
+                    2 => logits[0] = f32::NAN,
+                    3 => logits.fill(f32::NAN),
+                    _ => {}
+                }
+                let d2t: Vec<i32> = (0..vocab as i32).map(|i| 3 * i).collect();
+                let mut order: Vec<usize> =
+                    (0..vocab).filter(|&i| logits[i].is_finite()).collect();
+                order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+                let mass: f64 = order
+                    .iter()
+                    .map(|&i| f64::from(logits[i] - logits[order[0]]).exp())
+                    .sum();
+
+                let d_logits = stream.clone_htod(&logits).map_err(failure)?;
+                let d_d2t = stream.clone_htod(&d2t).map_err(failure)?;
+                let mut out = stream
+                    .alloc_zeros::<i32>(4 * DRAFT_SLOTS)
+                    .map_err(failure)?;
+                let mut control = stream.clone_htod(&[0i32, 41, 0]).map_err(failure)?;
+                let (count, slot) = (vocab as i32, 1i32);
+                let mut b = stream.launch_builder(&function);
+                b.arg(&d_logits)
+                    .arg(&count)
+                    .arg(&d_d2t)
+                    .arg(&mut out)
+                    .arg(&slot)
+                    .arg(&mut control);
+                unsafe {
+                    b.launch(cudarc::driver::LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+                let mut host = [0i32; 4 * DRAFT_SLOTS];
+                stream.memcpy_dtoh(&out, &mut host).map_err(failure)?;
+                let control = stream.clone_dtoh(&control).map_err(failure)?;
+                stream.synchronize().map_err(failure)?;
+                assert_eq!(control, [0, 42, 0]);
+                let got = draft_levels(&host, 2)[1];
+                let token = |rank: usize| order.get(rank).map(|&i| 4 * i as u32);
+                let p = |rank: usize| {
+                    order.get(rank).map_or(0.0, |&i| {
+                        (f64::from(logits[i] - logits[order[0]]).exp() / mass) as f32
+                    })
+                };
+                assert_eq!(got.main, token(0).unwrap_or(0), "vocab {vocab} case {case}");
+                assert_eq!(got.alt, token(1).unwrap_or(got.main));
+                assert!((got.p_main - p(0)).abs() <= 1e-4 * p(0));
+                assert!((got.p_alt - p(1)).abs() <= 1e-4 * p(1));
+            }
+        }
+        Ok(())
+    }
+
+    /// Set `PALITO_TEST_EAGLE3_BUNDLE` to a `.palito` file with an EAGLE-3 head.
+    #[test]
+    #[ignore = "requires CUDA 13 and PALITO_TEST_EAGLE3_BUNDLE; run serially in release mode"]
+    fn eagle3_tree_decode_matches_token_by_token_decode() -> Result<()> {
+        use crate::{
+            Config, GenerationMode,
+            backend::Backend,
+            cuda::CudaOptions,
+            speculative::{SpecTree, TreeSpeculator},
+        };
+        let path = std::path::PathBuf::from(
+            std::env::var("PALITO_TEST_EAGLE3_BUNDLE").map_err(failure)?,
+        );
+        let open = |context_tokens: u32, prefix_cache: bool| {
+            CudaBackend::open(
+                &path,
+                &Config {
+                    context_tokens,
+                    batch_tokens: context_tokens.min(512),
+                    prefill_chunk: context_tokens.min(512),
+                    threads: 4,
+                },
+                CudaOptions {
+                    matmul: CudaMatmul::Int8Fast,
+                    decode_graph: true,
+                    prefix_cache,
+                    ..Default::default()
+                },
+            )
+        };
+        // Emits `count` tokens one forward pass at a time after `prompt` at `position`.
+        fn step_by_step(
+            b: &mut CudaBackend,
+            prompt: &[i32],
+            position: usize,
+            count: usize,
+        ) -> Result<Vec<i32>> {
+            b.evaluate_for_sampling(prompt, position as u32)?;
+            let mut position = position + prompt.len();
+            let mut out = vec![b.sample_greedy()?];
+            while out.len() < count {
+                b.evaluate_for_sampling(&out[out.len() - 1..], position as u32)?;
+                position += 1;
+                out.push(b.sample_greedy()?);
+            }
+            Ok(out)
+        }
+        let mut b = open(1024, true)?;
+        assert!(b.eagle3.is_some(), "the bundle has no EAGLE-3 head");
+        let prompt = b.tokenize("The three main causes of the French Revolution were")?;
+        let reference = step_by_step(&mut b, &prompt, 0, 160)?;
+
+        // 1. Two consecutive turns through the automatic speculative path.
+        b.reset()?;
+        b.evaluate_for_sampling(&prompt, 0)?;
+        let first = b.sample_tokens(96, GenerationMode::FixedLength)?;
+        assert_eq!(first, reference[..96]);
+        assert_eq!(b.state.position, prompt.len() + 95);
+        assert_eq!(b.prompt_history.len(), b.state.position);
+        assert_eq!(b.prompt_history[prompt.len()..], reference[..95]);
+        b.evaluate_for_sampling(&first[95..], b.state.position as u32)?;
+        assert_eq!(b.sample_tokens(64, GenerationMode::FixedLength)?, reference[96..]);
+
+        // 2. Eager tree, graphed tree and chain verification agree on the chain rows.
+        let position = prompt.len();
+        let root = reference[0] as u32;
+        let right: Vec<u32> = reference[1..].iter().map(|&t| t as u32).collect();
+        let wrong = |d: usize| if right[d] == 100 { 101 } else { 100 };
+        let nodes = [
+            (root, -1),
+            (right[0], 0),
+            (right[1], 1),
+            (right[2], 2),
+            (wrong(0), 0),
+            (wrong(1), 1),
+        ];
+        let tree = SpecTree::from_nodes(&nodes);
+        let chain: Vec<i32> = reference[..4].to_vec();
+        let mut outputs = Vec::new();
+        for _ in 0..3 {
+            b.reset()?;
+            b.evaluate_for_sampling(&prompt, 0)?;
+            outputs.push(b.verify_tree_greedy_graphed(&tree, position as u32)?);
+        }
+        assert!(b.verify_graphs.contains_key(&(TREE_GRAPH_KEY + nodes.len())));
+        assert_eq!(outputs[0], outputs[1]);
+        assert_eq!(outputs[1], outputs[2]);
+        b.reset()?;
+        b.evaluate_for_sampling(&prompt, 0)?;
+        let chain_output = b.verify_chain_greedy(&chain, position as u32)?;
+        assert_eq!(outputs[0][..4], chain_output[..]);
+
+        // 3. Accepting a second branch moves its K/V row, rounds its logits identically to
+        // chain verification of the same path (tests `s3-attention-tree-rank.patch`), and
+        // decoding continues exactly.
+        let vocab = b.weights.spec.info.vocab_tokens as usize;
+        let read_batch_logits_row = |b: &CudaBackend, row: usize| -> Result<Vec<f32>> {
+            let logits = b
+                .work
+                .batch_logits
+                .as_ref()
+                .ok_or_else(|| failure("batch_logits missing"))?;
+            let mut host = vec![0.0f32; vocab];
+            b.stream
+                .memcpy_dtoh(&logits.slice(row * vocab..(row + 1) * vocab), &mut host)
+                .map_err(failure)?;
+            b.stream.synchronize().map_err(failure)?;
+            Ok(host)
+        };
+        b.reset()?;
+        b.evaluate_for_sampling(&prompt, 0)?;
+        let _ = b.verify_chain_greedy(&reference[..3], position as u32)?;
+        let chain_branch_logits = read_batch_logits_row(&b, 2)?;
+
+        b.reset()?;
+        b.evaluate_for_sampling(&prompt, 0)?;
+        let nodes = [(root, -1), (right[0], 0), (wrong(1), 1), (wrong(2), 2), (right[1], 1)];
+        let tree = SpecTree::from_nodes(&nodes);
+        let target = TreeSpeculator::verify_tree(&mut b, &tree, position)?;
+        let tree_branch_logits = read_batch_logits_row(&b, 4)?;
+        assert_eq!(
+            tree_branch_logits, chain_branch_logits,
+            "branch node 4 logits diverged from chain node 2 at the same prefix_len"
+        );
+        let accepted = tree.accept_greedy(&target, 9, |_| false);
+        assert_eq!(accepted.path_nodes, [0, 1, 4]);
+        assert_eq!(accepted.tokens, right[..3]);
+        b.commit(&tree, &accepted, position)?;
+        let rest = step_by_step(&mut b, &reference[3..4], position + 3, 40)?;
+        assert_eq!(rest, reference[4..44]);
+
+        // 4. Repeated identical prompt with prefix_cache enabled: both plain decode
+        // (chunk-invariant exact prefix cache leaving 1 token) and EAGLE-3 must emit the
+        // same tokens on the cached second request as on the uncached first request.
+        let run_cached_pair = |b: &mut CudaBackend, prompt: &[i32]| -> Result<(Vec<i32>, Vec<i32>)> {
+            if let Some(prefix) = &mut b.prefix {
+                prefix.overwrite(0);
+            }
+            let expect = if b.prompt_chunk_invariant() {
+                prompt.len().saturating_sub(1)
+            } else {
+                0
+            };
+            let mut one = |expect_restored: usize| -> Result<Vec<i32>> {
+                b.reset()?;
+                let restored = b.restore_prefix(prompt)?;
+                assert_eq!(restored, expect_restored);
+                b.evaluate_for_sampling(&prompt[restored..], restored as u32)?;
+                b.store_prefix(prompt)?;
+                b.sample_tokens(64, GenerationMode::FixedLength)
+            };
+            let first = one(0)?;
+            let second = one(expect)?;
+            Ok((first, second))
+        };
+        let (spec_a, spec_b) = run_cached_pair(&mut b, &prompt)?;
+        assert_eq!(spec_a, spec_b, "EAGLE-3 cached repeat diverged");
+        let saved_eagle = b.eagle3.take();
+        let plain_pair = run_cached_pair(&mut b, &prompt);
+        b.eagle3 = saved_eagle;
+        let (plain_a, plain_b) = plain_pair?;
+        assert_eq!(
+            plain_a, plain_b,
+            "plain exact-prefix repeat diverged (check device_sample on 1-token invariant tail)"
+        );
+        drop(b);
+
+        // 5. Generation may fill the context to its last row.
+        let context = prompt.len() + 40;
+        let mut b = open(context as u32, false)?;
+        b.evaluate_for_sampling(&prompt, 0)?;
+        let full = b.sample_tokens(1000, GenerationMode::FixedLength)?;
+        assert_eq!(full, reference[..41]);
+        assert_eq!(b.state.position, context);
+        Ok(())
+    }
+
+    /// Set `PALITO_TEST_RECYCLING_MODEL` to a dense `.palito` file without a draft head.
+    #[test]
+    #[ignore = "requires CUDA 13 and PALITO_TEST_RECYCLING_MODEL; run serially in release mode"]
+    fn token_recycling_matches_plain_decode() -> Result<()> {
+        use crate::{Config, GenerationMode, backend::Backend, cuda::CudaOptions};
+        let path = std::path::PathBuf::from(
+            std::env::var("PALITO_TEST_RECYCLING_MODEL").map_err(failure)?,
+        );
+        let mut b = CudaBackend::open(
+            &path,
+            &Config {
+                context_tokens: 1024,
+                batch_tokens: 512,
+                prefill_chunk: 512,
+                threads: 4,
+            },
+            CudaOptions {
+                matmul: CudaMatmul::Int8Fast,
+                decode_graph: true,
+                ..Default::default()
+            },
+        )?;
+        for text in [
+            "The three main causes of the French Revolution were",
+            "Count: 1, 2, 3, 4, 5, 6, 7, 8,",
+        ] {
+            let prompt = b.tokenize(text)?;
+            let mut run = |enabled: &str| -> Result<(Vec<i32>, usize)> {
+                // SAFETY: the test runs serially (see `ignore`).
+                unsafe { std::env::set_var("PALITO_TOKEN_RECYCLING", enabled) };
+                assert_eq!(b.token_recycling_enabled(), enabled == "1");
+                b.reset()?;
+                b.evaluate_for_sampling(&prompt, 0)?;
+                let tokens = b.sample_tokens(256, GenerationMode::FixedLength)?;
+                Ok((tokens, b.state.position))
+            };
+            let plain = run("0")?;
+            let recycled = run("1")?;
+            unsafe { std::env::remove_var("PALITO_TOKEN_RECYCLING") };
+            assert_eq!(plain.1, prompt.len() + 255);
+            assert_eq!(recycled, plain);
+        }
+        Ok(())
     }
 }

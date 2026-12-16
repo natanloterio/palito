@@ -168,6 +168,15 @@ pub struct CudaOptions {
     pub prefix_cache: bool,
     /// Sequences held at once, each with the full context (see `slots`).
     pub slots: u32,
+    /// Enable shared 16-token paged FP16 KV arena + zero-copy radix prefix sharing
+    /// across `slots > 1` (`PALITO_NO_PAGED_KV=1` disables).
+    pub paged_kv: bool,
+    /// Optional VRAM fraction (`0.1..=0.9`) dedicated to the shared paged KV pool
+    /// (implicitly enables `paged_kv`; default sizes the pool from `--context`).
+    pub kv_pool_fraction: Option<f32>,
+    /// Optional forced number of resident GPU layers (`None` = auto-fit all layers
+    /// or auto-offload overflow layers across RAM/SSD via double-buffered PCIe streaming).
+    pub gpu_layers: Option<usize>,
 }
 
 impl Default for CudaOptions {
@@ -183,11 +192,14 @@ impl Default for CudaOptions {
             fit_context: false,
             prefix_cache: false,
             slots: 1,
+            paged_kv: false,
+            kv_pool_fraction: None,
+            gpu_layers: None,
         }
     }
 }
 
-const PINNED_STAGE_BYTES: usize = 32 << 20;
+const PINNED_STAGE_BYTES: usize = 16 << 20;
 
 struct PinnedStageSlot {
     ptr: *mut u8,
@@ -923,6 +935,21 @@ impl DeviceTensor {
                 length,
                 name,
             } => {
+                if kind == crate::gguf::NVFP4_KIND || kind == crate::gguf::FP8_BLOCK128_KIND {
+                    let mut raw = vec![0u8; length];
+                    let mut f = file
+                        .lock()
+                        .map_err(|_| failure("poisoned GGUF stream file lock"))?;
+                    f.seek(SeekFrom::Start(offset))?;
+                    f.read_exact(&mut raw)?;
+                    drop(f);
+                    return Self::upload_in_memory(
+                        Storage::Packed { kind, bytes: raw },
+                        width,
+                        rows,
+                        stream,
+                    );
+                }
                 let (_, block_bytes, _) = crate::gguf::layout(kind)?;
                 let blocks_per_chunk = ((8usize << 20) / block_bytes).max(1);
                 let chunk_cap = (blocks_per_chunk * block_bytes).min(length.max(1));
@@ -1003,6 +1030,16 @@ impl DeviceTensor {
                         qtip: None,
                     });
                 }
+                if kind == crate::gguf::NVFP4_KIND || kind == crate::gguf::FP8_BLOCK128_KIND {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let mut raw = vec![0u8; length];
+                    let mut reader = &*f;
+                    reader.seek(SeekFrom::Start(offset))?;
+                    reader.read_exact(&mut raw)?;
+                    drop(f);
+                    let storage = Storage::Packed { kind, bytes: raw };
+                    return Self::upload_in_memory(storage, width, rows, stream);
+                }
                 let dev_bytes = staging.upload_file_slice(
                     stream,
                     &f,
@@ -1058,6 +1095,13 @@ impl DeviceTensor {
                 })
             }
             Storage::Packed { kind, bytes } => {
+                let bytes = if kind == crate::gguf::NVFP4_KIND {
+                    crate::nvfp4::superblocks_to_planes(&bytes, width, rows)?
+                } else if kind == crate::gguf::FP8_BLOCK128_KIND {
+                    crate::fp8::superblocks_to_planes(&bytes, width, rows)?
+                } else {
+                    bytes
+                };
                 #[cfg(feature = "qtip-research")]
                 let mut bytes = bytes;
                 #[cfg(feature = "qtip-research")]
@@ -1079,6 +1123,398 @@ impl DeviceTensor {
     /// Whether this projection is QTIP3 or QTIP2 (always false without the feature).
     fn is_qtip(&self) -> bool {
         cfg!(feature = "qtip-research") && matches!(self.kind, 200 | 201)
+    }
+}
+
+fn tensor_packed_bytes(t: &Tensor) -> u64 {
+    match &t.storage {
+        Storage::F32(v) => (v.len() * 4) as u64,
+        Storage::Packed { bytes, .. } => bytes.len() as u64,
+        Storage::DeferredPacked { length, .. } => *length as u64,
+    }
+}
+
+fn layer_matrix_bytes(layer: &crate::transformer::Layer<Tensor>) -> u64 {
+    tensor_packed_bytes(&layer.q)
+        + tensor_packed_bytes(&layer.k)
+        + tensor_packed_bytes(&layer.v)
+        + tensor_packed_bytes(&layer.output)
+        + layer.gate.as_ref().map_or(0, tensor_packed_bytes)
+        + tensor_packed_bytes(&layer.up)
+        + tensor_packed_bytes(&layer.down)
+}
+
+fn extract_tensor_bytes(t: &Tensor) -> Result<(u32, Vec<u8>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    match &t.storage {
+        Storage::F32(v) => {
+            let mut out = Vec::with_capacity(v.len() * 4);
+            for &x in v {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+            Ok((0, out))
+        }
+        Storage::Packed { kind, bytes } => Ok((*kind, bytes.clone())),
+        Storage::DeferredPacked {
+            file,
+            kind,
+            offset,
+            length,
+            ..
+        } => {
+            let mut out = vec![0u8; *length];
+            let mut f = file
+                .lock()
+                .map_err(|_| failure("poisoned GGUF stream file lock"))?;
+            f.seek(SeekFrom::Start(*offset))?;
+            f.read_exact(&mut out)?;
+            Ok((*kind, out))
+        }
+    }
+}
+
+struct OffloadedLayerNorms {
+    norm: Option<DeviceTensor>,
+    qkv_bias: Option<[DeviceTensor; 3]>,
+    q_norm: Option<DeviceTensor>,
+    k_norm: Option<DeviceTensor>,
+    ffn_norm: Option<DeviceTensor>,
+    post_norms: Option<[DeviceTensor; 2]>,
+    affine: Option<crate::transformer::AffineLayer<DeviceTensor>>,
+}
+
+/// Double-buffered PCIe dense layer streamer (VRAM resident `0..gpu_layers`,
+/// Pinned/Pageable RAM or SSD for `gpu_layers..total_layers`).
+struct DenseLayerOffload {
+    gpu_layers: usize,
+    total_layers: usize,
+    staging: [crate::transformer::Layer<DeviceTensor>; 2],
+    slabs: Vec<layer_offload::OffloadedLayerSlab>,
+    norms: Vec<Option<OffloadedLayerNorms>>,
+    bound_rel: [Option<usize>; 2],
+    dma_stream: Arc<CudaStream>,
+    dma_done: [cudarc::driver::CudaEvent; 2],
+    compute_done: [cudarc::driver::CudaEvent; 2],
+    slot_used: [bool; 2],
+    bounce_host: [layer_offload::HostSlabBacking; 2],
+}
+
+impl DenseLayerOffload {
+    fn new(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        gpu_layers: usize,
+        ram_layers: usize,
+        offloaded: Vec<crate::transformer::Layer<Tensor>>,
+    ) -> Result<Self> {
+        let total_layers = gpu_layers + offloaded.len();
+        let first = offloaded
+            .first()
+            .ok_or_else(|| invalid("DenseLayerOffload requires at least one offloaded layer"))?;
+
+        let max_mat_bytes = |f: fn(&crate::transformer::Layer<Tensor>) -> &Tensor| -> usize {
+            offloaded
+                .iter()
+                .map(|l| tensor_packed_bytes(f(l)) as usize)
+                .max()
+                .unwrap_or(1)
+        };
+        let alloc_max = |t: &Tensor, max_len: usize| -> Result<DeviceTensor> {
+            let width = t.dims[0];
+            let rows = t.dims.get(1).copied().unwrap_or(1);
+            let kind = match &t.storage {
+                Storage::F32(_) => 0i32,
+                Storage::Packed { kind, .. } | Storage::DeferredPacked { kind, .. } => *kind as i32,
+            };
+            Ok(DeviceTensor {
+                bytes: stream.alloc_zeros::<u8>(max_len.max(1)).map_err(failure)?,
+                kind,
+                width: width as i32,
+                rows: rows as i32,
+                #[cfg(feature = "qtip-research")]
+                qtip: None,
+            })
+        };
+        let max_q = max_mat_bytes(|l| &l.q);
+        let max_k = max_mat_bytes(|l| &l.k);
+        let max_v = max_mat_bytes(|l| &l.v);
+        let max_o = max_mat_bytes(|l| &l.output);
+        let max_g = offloaded
+            .iter()
+            .filter_map(|l| l.gate.as_ref().map(|g| tensor_packed_bytes(g) as usize))
+            .max()
+            .unwrap_or(1);
+        let max_u = max_mat_bytes(|l| &l.up);
+        let max_d = max_mat_bytes(|l| &l.down);
+
+        let alloc_layer_slot = || -> Result<crate::transformer::Layer<DeviceTensor>> {
+            Ok(crate::transformer::Layer {
+                norm: None,
+                q: alloc_max(&first.q, max_q)?,
+                k: alloc_max(&first.k, max_k)?,
+                v: alloc_max(&first.v, max_v)?,
+                qkv_bias: None,
+                output: alloc_max(&first.output, max_o)?,
+                q_norm: None,
+                k_norm: None,
+                ffn_norm: None,
+                router: None,
+                gate: first
+                    .gate
+                    .as_ref()
+                    .map(|g| alloc_max(g, max_g))
+                    .transpose()?,
+                up: alloc_max(&first.up, max_u)?,
+                down: alloc_max(&first.down, max_d)?,
+                post_norms: None,
+                affine: None,
+            })
+        };
+        let staging = [alloc_layer_slot()?, alloc_layer_slot()?];
+
+        let mut slabs = Vec::with_capacity(offloaded.len());
+        let mut norms = Vec::with_capacity(offloaded.len());
+        let mut max_slab_bytes = 0usize;
+
+        for (i, layer) in offloaded.into_iter().enumerate() {
+            let up_small = |t: Tensor| DeviceTensor::upload(t, stream);
+            let small = OffloadedLayerNorms {
+                norm: layer.norm.map(&up_small).transpose()?,
+                qkv_bias: match layer.qkv_bias {
+                    Some([a, b, c]) => Some([up_small(a)?, up_small(b)?, up_small(c)?]),
+                    None => None,
+                },
+                q_norm: layer.q_norm.map(&up_small).transpose()?,
+                k_norm: layer.k_norm.map(&up_small).transpose()?,
+                ffn_norm: layer.ffn_norm.map(&up_small).transpose()?,
+                post_norms: match layer.post_norms {
+                    Some([a, b]) => Some([up_small(a)?, up_small(b)?]),
+                    None => None,
+                },
+                affine: match layer.affine {
+                    Some(a) => Some(crate::transformer::AffineLayer {
+                        norm: up_small(a.norm)?,
+                        attention: up_small(a.attention)?,
+                        ffn_norm: up_small(a.ffn_norm)?,
+                        up: up_small(a.up)?,
+                        down: up_small(a.down)?,
+                    }),
+                    None => None,
+                },
+            };
+            norms.push(Some(small));
+
+            let mut mats: Vec<Tensor> = Vec::with_capacity(7);
+            mats.push(layer.q);
+            mats.push(layer.k);
+            mats.push(layer.v);
+            mats.push(layer.output);
+            if let Some(g) = layer.gate {
+                mats.push(g);
+            }
+            mats.push(layer.up);
+            mats.push(layer.down);
+
+            let dims_kinds: Vec<(usize, u32)> = mats
+                .iter()
+                .map(|t| {
+                    let kind = match &t.storage {
+                        Storage::F32(_) => 0,
+                        Storage::Packed { kind, .. } | Storage::DeferredPacked { kind, .. } => {
+                            *kind
+                        }
+                    };
+                    (tensor_packed_bytes(t) as usize, kind)
+                })
+                .collect();
+            let layout = layer_offload::build_layer_slab_layout(&dims_kinds, 256);
+            max_slab_bytes = max_slab_bytes.max(layout.total_bytes);
+
+            let all_deferred = mats
+                .iter()
+                .all(|t| matches!(t.storage, Storage::DeferredPacked { .. }));
+            let slab = if i >= ram_layers && all_deferred {
+                let sources = mats
+                    .into_iter()
+                    .map(|t| match t.storage {
+                        Storage::DeferredPacked {
+                            file,
+                            offset,
+                            length,
+                            ..
+                        } => layer_offload::SsdMatrixSource {
+                            file,
+                            file_offset: offset,
+                            len: length,
+                        },
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                layer_offload::OffloadedLayerSlab::from_ssd(layout, sources)
+            } else {
+                let mut buf = vec![0u8; layout.total_bytes];
+                for (span, t) in layout.spans.iter().zip(mats.into_iter()) {
+                    let (_, bytes) = extract_tensor_bytes(&t)?;
+                    buf[span.offset..span.offset + span.len].copy_from_slice(&bytes);
+                }
+                layer_offload::OffloadedLayerSlab::from_ram_bytes(layout, buf, i < ram_layers)
+            };
+            slabs.push(slab);
+        }
+
+        let dma_stream = ctx
+            .new_stream()
+            .map_err(|e| Error::Backend(format!("layer_offload dma_stream: {e}")))?;
+        let flags = Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING);
+        let mk_ev = || -> Result<cudarc::driver::CudaEvent> {
+            ctx.new_event(flags)
+                .map_err(|e| Error::Backend(format!("layer_offload event: {e}")))
+        };
+        let dma_done = [mk_ev()?, mk_ev()?];
+        let compute_done = [mk_ev()?, mk_ev()?];
+        let needs_bounce = slabs
+            .iter()
+            .any(|s| matches!(s.backing, layer_offload::HostSlabBacking::Ssd { .. }));
+        let bounce_len = if needs_bounce { max_slab_bytes } else { 0 };
+        let bounce_host = [
+            layer_offload::HostSlabBacking::alloc_host(bounce_len, true),
+            layer_offload::HostSlabBacking::alloc_host(bounce_len, true),
+        ];
+
+        Ok(Self {
+            gpu_layers,
+            total_layers,
+            staging,
+            slabs,
+            norms,
+            bound_rel: [None, None],
+            dma_stream,
+            dma_done,
+            compute_done,
+            slot_used: [false, false],
+            bounce_host,
+        })
+    }
+
+    fn prefetch_layer(&mut self, layer_idx: usize) -> Result<()> {
+        let rel = layer_idx
+            .checked_sub(self.gpu_layers)
+            .ok_or_else(|| invalid("prefetch_layer called for resident layer"))?;
+        let slab = &self.slabs[rel];
+        let slot = rel % 2;
+
+        if self.slot_used[slot] {
+            self.dma_stream
+                .wait(&self.compute_done[slot])
+                .map_err(failure)?;
+        }
+
+        let base_ptr: *const u8 = match &slab.backing {
+            layer_offload::HostSlabBacking::Pinned { ptr, .. } => *ptr,
+            layer_offload::HostSlabBacking::Pageable(v) => v.as_ptr(),
+            layer_offload::HostSlabBacking::Ssd { .. } => {
+                if self.slot_used[slot] {
+                    self.dma_done[slot].synchronize().map_err(failure)?;
+                }
+                let dst = self.bounce_host[slot]
+                    .as_mut_slice()
+                    .ok_or_else(|| invalid("bounce buffer missing"))?;
+                slab.copy_into_host_buf(dst)?;
+                dst.as_ptr()
+            }
+        };
+
+        let st = &self.staging[slot];
+        let mut dsts: Vec<&CudaSlice<u8>> = Vec::with_capacity(7);
+        dsts.push(&st.q.bytes);
+        dsts.push(&st.k.bytes);
+        dsts.push(&st.v.bytes);
+        dsts.push(&st.output.bytes);
+        if let Some(g) = &st.gate {
+            dsts.push(&g.bytes);
+        }
+        dsts.push(&st.up.bytes);
+        dsts.push(&st.down.bytes);
+
+        use cudarc::driver::DevicePtr;
+        for (span, dst_slice) in slab.layout.spans.iter().zip(dsts.into_iter()) {
+            let (dst_ptr, _g) = dst_slice.device_ptr(&self.dma_stream);
+            let src_ptr = unsafe { base_ptr.add(span.offset) }.cast::<std::ffi::c_void>();
+            let status = unsafe {
+                sys::cuMemcpyHtoDAsync_v2(
+                    dst_ptr,
+                    src_ptr,
+                    span.len,
+                    self.dma_stream.cu_stream(),
+                )
+            };
+            if status != sys::cudaError_enum::CUDA_SUCCESS {
+                return Err(Error::Backend(format!(
+                    "layer_offload H2D failed: {status:?}"
+                )));
+            }
+        }
+        self.dma_done[slot].record(&self.dma_stream).map_err(failure)?;
+        Ok(())
+    }
+
+    fn bind_layer(&mut self, layer_idx: usize, compute_stream: &CudaStream) -> Result<()> {
+        let rel = layer_idx - self.gpu_layers;
+        let slot = rel % 2;
+        compute_stream.wait(&self.dma_done[slot]).map_err(failure)?;
+        if self.bound_rel[slot] != Some(rel) {
+            if let Some(prev) = self.bound_rel[slot].take() {
+                let st = &mut self.staging[slot];
+                self.norms[prev] = Some(OffloadedLayerNorms {
+                    norm: st.norm.take(),
+                    qkv_bias: st.qkv_bias.take(),
+                    q_norm: st.q_norm.take(),
+                    k_norm: st.k_norm.take(),
+                    ffn_norm: st.ffn_norm.take(),
+                    post_norms: st.post_norms.take(),
+                    affine: st.affine.take(),
+                });
+            }
+            if let Some(small) = self.norms[rel].take() {
+                let st = &mut self.staging[slot];
+                st.norm = small.norm;
+                st.qkv_bias = small.qkv_bias;
+                st.q_norm = small.q_norm;
+                st.k_norm = small.k_norm;
+                st.ffn_norm = small.ffn_norm;
+                st.post_norms = small.post_norms;
+                st.affine = small.affine;
+            }
+            // Update per-matrix quant kind for layers with mixed quants (e.g. Q4_K + Q6_K).
+            let spans = &self.slabs[rel].layout.spans;
+            let st = &mut self.staging[slot];
+            let mut si = 0usize;
+            st.q.kind = spans[si].kind as i32; si += 1;
+            st.k.kind = spans[si].kind as i32; si += 1;
+            st.v.kind = spans[si].kind as i32; si += 1;
+            st.output.kind = spans[si].kind as i32; si += 1;
+            if let Some(g) = &mut st.gate {
+                g.kind = spans[si].kind as i32; si += 1;
+            }
+            st.up.kind = spans[si].kind as i32; si += 1;
+            st.down.kind = spans[si].kind as i32;
+            self.bound_rel[slot] = Some(rel);
+        }
+        Ok(())
+    }
+
+    fn bound_layer(&self, layer_idx: usize) -> &crate::transformer::Layer<DeviceTensor> {
+        let slot = (layer_idx - self.gpu_layers) % 2;
+        &self.staging[slot]
+    }
+
+    fn mark_layer_done(&mut self, layer_idx: usize, compute_stream: &CudaStream) -> Result<()> {
+        let slot = (layer_idx - self.gpu_layers) % 2;
+        self.compute_done[slot]
+            .record(compute_stream)
+            .map_err(failure)?;
+        self.slot_used[slot] = true;
+        Ok(())
     }
 }
 
@@ -1120,6 +1556,12 @@ struct Workspace {
     quest_scores: Option<CudaSlice<f32>>,
     /// 40-byte-per-32-element Q8_1 activation buffer for Int8Fast dp4a Q8_0/Q2_0 decode.
     decode_q8: Option<CudaSlice<u8>>,
+    /// Native FP8 E4M3FN online 1x128 activation codes `[batch * max_in_width]` (allocated only when `has_fp8`).
+    fp8_q: Option<CudaSlice<u8>>,
+    /// Native FP8 E4M3FN online 1x128 activation scales `[batch * max_in_width / 128]` (allocated only when `has_fp8`).
+    fp8_scales: Option<CudaSlice<f32>>,
+    /// 4-way Split-K partials `[4 * MAX_ROWS * max_splitk_rows]` for multi-slot FP8 decode (allocated only when `has_fp8`).
+    fp8_splitk_partials: Option<CudaSlice<f32>>,
 }
 
 const QUEST_PAGE_TOKENS: u32 = 64;
@@ -1217,6 +1659,60 @@ fn decode_q8_bytes(spec: &Spec, matmul: CudaMatmul) -> Result<u64> {
         .ok_or_else(|| invalid("decode Q8 workspace byte overflow"))
 }
 
+fn spec_has_fp8(spec: &Spec) -> bool {
+    spec.info.tensor_types.iter().any(|kind| kind == "FP8_B128")
+}
+
+/// Returns `(q_elems, scale_elems, splitk_partial_elems)` for native `FP8_B128` scratch buffers,
+/// or `(0, 0, 0)` when the model has no `FP8_B128` tensors (zero extra VRAM for non-FP8 models).
+fn fp8_workspace_dims(spec: &Spec) -> Result<(usize, usize, usize)> {
+    if !spec_has_fp8(spec) {
+        return Ok((0, 0, 0));
+    }
+    let attn_elems = spec
+        .heads
+        .checked_mul(spec.dim)
+        .ok_or_else(|| invalid("FP8 workspace attention overflow"))?;
+    let kv_elems = spec
+        .kv_heads
+        .checked_mul(spec.dim)
+        .ok_or_else(|| invalid("FP8 workspace KV overflow"))?;
+    let max_in_width = spec
+        .width
+        .max(attn_elems)
+        .max(spec.hidden)
+        .next_multiple_of(fp8::FP8_BLOCK_SIZE);
+    let batch = prefill_capacity(spec).max(slot_batch::MAX_ROWS);
+    let q_elems = batch
+        .checked_mul(max_in_width)
+        .ok_or_else(|| invalid("FP8 activation workspace overflow"))?;
+    let scale_elems = (q_elems / fp8::FP8_BLOCK_SIZE).max(1);
+    let qkv_rows = attn_elems
+        .checked_add(kv_elems.saturating_mul(2))
+        .ok_or_else(|| invalid("FP8 Split-K QKV rows overflow"))?;
+    let gate_up_rows = spec
+        .hidden
+        .checked_mul(2)
+        .ok_or_else(|| invalid("FP8 Split-K Gate+Up rows overflow"))?;
+    let max_splitk_rows = qkv_rows.max(spec.width).max(gate_up_rows).max(1);
+    let splitk_elems = fp8::FP8_SPLITK_SPLITS
+        .checked_mul(slot_batch::MAX_ROWS)
+        .and_then(|n| n.checked_mul(max_splitk_rows))
+        .ok_or_else(|| invalid("FP8 Split-K partials workspace overflow"))?;
+    Ok((q_elems, scale_elems, splitk_elems))
+}
+
+fn fp8_workspace_bytes(spec: &Spec) -> Result<u64> {
+    let (q_elems, scale_elems, splitk_elems) = fp8_workspace_dims(spec)?;
+    if q_elems == 0 {
+        return Ok(0);
+    }
+    (q_elems as u64)
+        .checked_add((scale_elems as u64).saturating_mul(4))
+        .and_then(|n| n.checked_add((splitk_elems as u64).saturating_mul(4)))
+        .ok_or_else(|| invalid("FP8 workspace byte overflow"))
+}
+
 /// Largest prefill batch the CUDA workspaces are sized for. Above 512 tokens only
 /// pays off with flash prefill attention (no per-token score rows): Qwen3-30B 2.9k
 /// prompt, int8-prefill TTFT 0.40 s at 512 -> 0.30 s in one 3k chunk.
@@ -1231,12 +1727,16 @@ fn prefill_capacity(spec: &Spec) -> usize {
         } else if spec.info.context_tokens <= 8192 {
             576
         } else {
-            1024
+            // 1008 = 16 * 63 -> 8 kv_heads * 63 = 504 <= 510 (avoids 512 vs 510 wave cliff on 170 SMs).
+            1008
         }
-    } else if spec.info.context_tokens > 16384 {
-        1024
+    } else if spec.info.context_tokens > 40960 {
+        // 1008 = 8 * 126 -> 4 kv_heads * 126 = 504 <= 510 (1 full wave on 170 SMs).
+        1008
     } else {
-        2048
+        // 2032 = 8 * 254 -> 4 kv_heads * 254 = 1016 <= 1020 (2 full waves on 170 SMs)
+        // and ~127 avg assignments/expert on 128-expert top-8 MoE (enables BN=128 tiles).
+        2032
     };
     (spec.info.batch_tokens as usize).min(cap)
 }
@@ -1311,6 +1811,13 @@ fn attention_chunks(spec: &Spec) -> usize {
 /// (partial buffer) and the combine's 1024 weights. Chunks hold a multiple of
 /// ATTENTION_ROW_BATCH (32) keys.
 const ATTENTION_ROW_CHUNKS: i32 = 64;
+
+/// Split count for 4-warp `attention_decode_mma_v2_f16`: targets one full wave of
+/// 3 CTAs/SM x 170 SMs = 510 CTAs (504 CTAs: 126 splits for 4 KV heads, 63 for 8),
+/// avoiding the 684-CTA wave cliff and halving partial-buffer combine traffic.
+fn decode_v2_row_chunks(kv_heads: usize) -> usize {
+    (504 / kv_heads.max(1)).clamp(32, 126)
+}
 
 fn attention_splits(spec: &Spec) -> usize {
     (spec.info.context_tokens as usize).div_ceil(ATTENTION_SPLIT)
@@ -1626,6 +2133,18 @@ impl Workspace {
                 0 => None,
                 bytes => Some(stream.alloc_zeros(bytes as usize).map_err(failure)?),
             },
+            fp8_q: match fp8_workspace_dims(spec)? {
+                (0, _, _) => None,
+                (q, _, _) => Some(stream.alloc_zeros(q).map_err(failure)?),
+            },
+            fp8_scales: match fp8_workspace_dims(spec)? {
+                (_, 0, _) => None,
+                (_, s, _) => Some(alloc(s)?),
+            },
+            fp8_splitk_partials: match fp8_workspace_dims(spec)? {
+                (_, _, 0) => None,
+                (_, _, p) => Some(alloc(p)?),
+            },
         })
     }
 }
@@ -1917,6 +2436,7 @@ mod decode;
 mod eagle3;
 pub mod eb_mtp;
 pub mod engram;
+pub(super) mod fp8;
 #[cfg(test)]
 mod grouped_bench;
 mod kv;
@@ -1934,6 +2454,7 @@ pub mod paged_kv;
 #[cfg(feature = "qtip-research")]
 pub mod plt1;
 pub mod plt2_runtime;
+pub mod layer_offload;
 pub mod split_memory;
 #[cfg(test)]
 mod prefill;
@@ -1964,6 +2485,7 @@ pub struct CudaBackend {
     parked: Vec<Option<slots::ParkedSlot>>,
     active_slot: usize,
     weights: Weights<DeviceTensor>,
+    dense_offload: Option<DenseLayerOffload>,
     stream: Arc<CudaStream>,
     functions: HashMap<&'static str, CudaFunction>,
     /// Dynamic shared bytes per kernel (shared::configure); absent means none.
@@ -1996,6 +2518,8 @@ pub struct CudaBackend {
     qtip_chain: bool,
     /// Optional embedded EAGLE-3 speculative draft head (loaded from PLT1).
     eagle3: Option<eagle3::Eagle3State>,
+    /// Native Blackwell/Ada FP8 E4M3FN + BF16 LM-head kernels (compiled only when `has_fp8`).
+    fp8: Option<fp8::Fp8Kernels>,
     slot_batch: Option<slot_batch::SlotBatch>,
     /// Set only during `prefill_slots`: batched last prompt chunks of several slots.
     slot_prefill: Option<slot_prefill::SlotPrefill>,
@@ -2019,6 +2543,15 @@ pub struct CudaBackend {
     eagle3_pending_start: usize,
     /// Optional zero-VRAM host-deferred `token_embd.weight` gatherer for untied models.
     deferred_embedding: Option<DeferredEmbedding>,
+    /// Shared 16-token paged FP16 KV arena + radix prefix table when `--paged-kv` is active
+    /// for `--parallel > 1` server slots (`None` on single-slot or contiguous legacy mode).
+    paged_kv: Option<paged_kv::PagedKvArena>,
+    /// Active slot's logical-to-physical page state when `paged_kv` is `Some`.
+    paged_seq: Option<paged_kv::SequenceKvState>,
+    /// Whether cross-request radix prefix caching is enabled for `paged_kv` (`!no_prefix_cache`).
+    paged_prefix_cache: bool,
+    /// Prepared append plan for single-slot `batched_prefill_inner` calls when `paged_kv` is active.
+    active_paged_append: Option<paged_kv::AppendBatch>,
 }
 
 /// Warps sharing one output row in `matvec_packed_rows` (mirrors the device
@@ -2047,6 +2580,15 @@ fn matvec_warps_per_row(kind: i32, rows: u32, selections: u32, width: u32) -> u3
 /// Grid for a 256-thread `matvec` launch. The `f32-tiled` profile dispatches
 /// `matvec_packed_rows` (8 warps per block, 1-8 warps per row); `f32` keeps one
 /// block per row. Tensor shapes are validated positive when the model is uploaded.
+/// Row matvec for a tensor kind; both kernels take the same arguments.
+fn matvec_kernel(kind: i32) -> &'static str {
+    if kind == crate::gguf::NVFP4_KIND as i32 {
+        "nvfp4_matvec"
+    } else {
+        "matvec"
+    }
+}
+
 fn matvec_grid(
     matmul: CudaMatmul,
     kind: i32,
@@ -2058,7 +2600,11 @@ fn matvec_grid(
     if !matmul.f32_tiled() {
         return (rows, selections, 1);
     }
-    let warps = matvec_warps_per_row(kind, rows, selections, width as u32);
+    let warps = if kind == crate::gguf::NVFP4_KIND as i32 {
+        nvfp4::nvfp4_warps_per_row(rows, width as u32)
+    } else {
+        matvec_warps_per_row(kind, rows, selections, width as u32)
+    };
     ((rows * warps).div_ceil(8), selections, 1)
 }
 
@@ -2107,6 +2653,70 @@ pub(in crate::cuda) fn q8_1_matvec_grid(
     ((rows * warps).div_ceil(8), selections, 1)
 }
 
+fn f16_warps_per_pair(rows: u32, selections: u32, width: u32) -> u32 {
+    let blocks = (width / 256).max(1);
+    let pairs = rows.div_ceil(2);
+    let mut warps = 1u32;
+    while warps < 8 && warps * 2 <= blocks && pairs * selections * warps < 8192 {
+        warps *= 2;
+    }
+    warps
+}
+
+fn f16_pair_matvec_grid(rows: i32, selections: u32, width: i32) -> (u32, u32, u32) {
+    let rows = rows as u32;
+    let warps = f16_warps_per_pair(rows, selections, width as u32);
+    let pairs = rows.div_ceil(2);
+    ((pairs * warps).div_ceil(8), selections, 1)
+}
+
+fn f16_gate_up_warps(rows: u32, selections: u32, width: u32) -> u32 {
+    let blocks = (width / 256).max(1);
+    let mut warps = 1u32;
+    while warps < 8 && warps * 2 <= blocks && rows * selections * warps < 8192 {
+        warps *= 2;
+    }
+    warps
+}
+
+fn f16_gate_up_matvec_grid(rows: i32, selections: u32, width: i32) -> (u32, u32, u32) {
+    let rows = rows as u32;
+    let warps = f16_gate_up_warps(rows, selections, width as u32);
+    ((rows * warps).div_ceil(8), selections, 1)
+}
+
+fn q8_0_pair_warps(rows: u32, selections: u32, width: u32) -> u32 {
+    let blocks = (width / 256).max(1);
+    let pairs = rows.div_ceil(2);
+    let mut warps = 1u32;
+    while warps < 8 && warps * 2 <= blocks && pairs * selections * warps < 8192 {
+        warps *= 2;
+    }
+    warps
+}
+
+fn q8_0_pair_matvec_grid(rows: i32, selections: u32, width: i32) -> (u32, u32, u32) {
+    let rows = rows as u32;
+    let warps = q8_0_pair_warps(rows, selections, width as u32);
+    let pairs = rows.div_ceil(2);
+    ((pairs * warps).div_ceil(8), selections, 1)
+}
+
+fn q8_0_gate_up_warps(rows: u32, selections: u32, width: u32) -> u32 {
+    let blocks = (width / 256).max(1);
+    let mut warps = 1u32;
+    while warps < 8 && warps * 2 <= blocks && rows * selections * warps < 8192 {
+        warps *= 2;
+    }
+    warps
+}
+
+fn q8_0_gate_up_matvec_grid(rows: i32, selections: u32, width: i32) -> (u32, u32, u32) {
+    let rows = rows as u32;
+    let warps = q8_0_gate_up_warps(rows, selections, width as u32);
+    ((rows * warps).div_ceil(8), selections, 1)
+}
+
 pub(in crate::cuda) fn packed_decode_kind_ok(kind: i32, width: i32) -> bool {
     match kind {
         8 => width % 32 == 0,
@@ -2117,13 +2727,34 @@ pub(in crate::cuda) fn packed_decode_kind_ok(kind: i32, width: i32) -> bool {
     }
 }
 
+/// The fused mixed-kind Q/K/V and gate/up kernels address rows of interleaved blocks, so
+/// they cannot read `Q6_K SoA` (`140`): it is fused only with itself, by its own kernels.
+fn fused_kinds_ok(kinds: &[i32]) -> bool {
+    !kinds.contains(&140) || kinds.iter().all(|&kind| kind == 140)
+}
+
 pub(in crate::cuda) fn dp4a_q8_kind_ok(kind: i32, width: i32) -> bool {
     (kind == 8 && width >= 256 && width % 32 == 0) || (kind == 42 && width % 64 == 0)
 }
 
+/// Dense B=1 projections that take per-32 s8 activations (`dp4a`) instead of f32 ones.
+/// Q8_0 then matches the activations of its own batched prefill; `PALITO_NO_Q8_0_DP4A=1`
+/// keeps f32.
 #[inline]
 fn dense_dp4a_q8_kind_ok(kind: i32, width: i32) -> bool {
-    (kind == 42 && width % 64 == 0) || (kind == 140 && width % 256 == 0)
+    static Q8_0: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    dense_dp4a_shape_ok(kind, width)
+        && (kind != 8
+            || *Q8_0.get_or_init(|| std::env::var_os("PALITO_NO_Q8_0_DP4A").is_none()))
+}
+
+/// Q8_0 needs whole 8-block steps: `load_q8_0_warp8` (kernels.cu) reads 8 blocks at a time.
+fn dense_dp4a_shape_ok(kind: i32, width: i32) -> bool {
+    match kind {
+        42 => width % 64 == 0,
+        8 | 140 => width >= 256 && width % 256 == 0,
+        _ => false,
+    }
 }
 
 /// Returns true when CUDA libraries and `device` can be initialized.
@@ -2142,7 +2773,7 @@ pub fn open_backend(
     if crate::plt1::is_plt2_file(path) {
         return plt2_runtime::open_backend(path, config, options);
     }
-    let metadata = crate::gguf::Gguf::read_metadata(path)?;
+    let metadata = crate::gguf::Gguf::read_scalar_metadata(path)?;
     match metadata.get("general.architecture") {
         Some(crate::gguf::Value::Text(arch))
             if matches!(arch.as_str(), "gemma4" | "gemma-embedding2") =>
@@ -2198,7 +2829,7 @@ pub fn open_slot_backend(
     if crate::plt1::is_plt2_file(path) {
         return plt2_runtime::open_slot_backend(path, config, options);
     }
-    let metadata = crate::gguf::Gguf::read_metadata(path)?;
+    let metadata = crate::gguf::Gguf::read_scalar_metadata(path)?;
     match metadata.get("general.architecture") {
         Some(crate::gguf::Value::Text(arch))
             if matches!(arch.as_str(), "gemma4" | "gemma-embedding2") =>
@@ -2343,6 +2974,24 @@ impl CudaBackend {
                 "{} CUDA requires f32 matmul without a decode graph",
                 s.info.architecture
             )));
+        }
+        let has_nvfp4 = s.info.tensor_types.iter().any(|kind| kind == "NVFP4");
+        if has_nvfp4
+            && (s.experts != 0
+                || !matches!(
+                    options.matmul,
+                    CudaMatmul::F32Tiled | CudaMatmul::Int8Prefill | CudaMatmul::Int8Fast
+                ))
+        {
+            return Err(invalid(
+                "native NVFP4 CUDA requires a dense model and f32-tiled, int8-prefill or int8-fast matmul",
+            ));
+        }
+        let has_fp8 = spec_has_fp8(s);
+        if has_fp8 && s.experts != 0 {
+            return Err(invalid(
+                "native FP8_B128 CUDA currently supports dense models only",
+            ));
         }
         if s.info.tensor_types.iter().any(|kind| kind == "Q5_K") && s.experts != 0 {
             return Err(invalid("Q5_K CUDA currently supports dense models only"));
@@ -2492,7 +3141,7 @@ impl CudaBackend {
                     // Expert C3 MMQ, Qwen3-30B 2.9k prompt: NVRTC 12.8 PTX is fastest with
                     // 2 blocks/SM (348 ms TTFT; 1 block 374 ms), NVRTC 13.3 spills 3.7x
                     // more at 128 registers (420 ms) and is fastest with 1 block (352 ms).
-                    "#define MMQ_C3_GROUPED_BLOCKS {}\n{source}\n{}\n{}\n{}\n{}\n{}\n{}",
+                    "#define MMQ_C3_GROUPED_BLOCKS {}\n{source}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
                     if cache::nvrtc_version()?.0 >= 13 {
                         1
                     } else {
@@ -2502,6 +3151,7 @@ impl CudaBackend {
                     include_str!("cuda/residual_precise.cu"),
                     include_str!("cuda/residual_mma.cu"),
                     include_str!("cuda/mmq.cu"),
+                    include_str!("cuda/moe_prefill.cu"),
                     include_str!("cuda/attention_mma.cu"),
                     include_str!("cuda/gemm_f16.cu")
                 )
@@ -2533,6 +3183,13 @@ impl CudaBackend {
             kv::KvFormat::Q8 => format!("#define CUDA_KV_Q8 1\n{source}"),
             kv::KvFormat::Q4 => format!("#define CUDA_KV_Q4 1\n{source}"),
             kv::KvFormat::F32 => source,
+        };
+        let source = if options.matmul == CudaMatmul::Int8Prefill
+            || (options.matmul == CudaMatmul::Int8Fast && kv_format == kv::KvFormat::F32)
+        {
+            format!("#define CUDA_SPLIT_FP16_ATTN 1\n{source}")
+        } else {
+            source
         };
         let source = if cfg!(feature = "cuda-mma3-wide-rows-research")
             && options.matmul == CudaMatmul::ResidualMma3Research
@@ -2632,6 +3289,22 @@ impl CudaBackend {
             };
             functions.insert(name, module.load_function(entry).map_err(failure)?);
         }
+        if has_nvfp4 {
+            functions.extend(nvfp4::projection_kernels(
+                &context,
+                (major, minor),
+                options.kernel_cache_dir.as_deref(),
+            )?);
+        }
+        let fp8_kernels = if has_fp8 {
+            Some(fp8::Fp8Kernels::compile(
+                &context,
+                (major, minor),
+                options.kernel_cache_dir.as_deref(),
+            )?)
+        } else {
+            None
+        };
         if options.matmul.f32_tiled() {
             for name in [
                 "matvec_q6k_multi8",
@@ -2712,6 +3385,10 @@ impl CudaBackend {
                 "qkv_head_norm_rope_cache_batch",
                 "qkv_head_norm_rope_cache_batch_graph",
                 "matvec_packed_qkv_rows",
+                "matvec_f16_rows",
+                "matvec_f16_qkv",
+                "matvec_f16_gate_up",
+                "matvec_f16_lmhead",
                 "residual_rmsnorm",
                 "combine_rmsnorm",
             ] {
@@ -2723,7 +3400,16 @@ impl CudaBackend {
                 }
             }
             if options.matmul.tensor_prefill() {
-                for name in ["gemm_f16", "gemm_f16_small", "mmq_splitk_reduce"] {
+                for name in [
+                    "gemm_f16",
+                    "gemm_f16_small",
+                    "gemm_f16_small_bk64",
+                    "gemm_f16_small_bk64_qkv",
+                    "gemm_f16_small_bk64_gate_up",
+                    "f16_splitk_reduce_qkv",
+                    "f16_splitk_reduce_swiglu",
+                    "mmq_splitk_reduce",
+                ] {
                     functions.insert(name, module.load_function(name).map_err(failure)?);
                 }
             }
@@ -2745,6 +3431,17 @@ impl CudaBackend {
                     "matvec_q6k_q8_1_fast",
                     "matvec_qkv_q6k_q8_1_fast",
                     "matvec_gate_up_q6k_q8_1_fast",
+                    "matvec_q8_0_fast",
+                    "matvec_qkv_q8_0_fast",
+                    "matvec_gate_up_q8_0_fast",
+                    "matvec_q8_0_lmhead_fast",
+                    "gemm_q8_0_small_32",
+                    "gemm_q8_0_small_64",
+                    "gemm_q8_0_small_qkv_32",
+                    "gemm_q8_0_small_qkv_64",
+                    "gemm_q8_0_small_gate_up_32",
+                    "gemm_q8_0_small_gate_up_64",
+                    "q8_splitk_reduce_swiglu_q8",
                     "normalize_warp_q8_1",
                     "residual_rmsnorm_q8_1",
                     "combine_rmsnorm_q8_1",
@@ -2767,6 +3464,19 @@ impl CudaBackend {
                     "router_tf32_tiled",
                     "router_tf32_small",
                     "group_experts_mixed",
+                    "group_experts_mixed64",
+                    "moe_q4_v2_32",
+                    "moe_q4_v2_64",
+                    "moe_q4_v2_128",
+                    "moe_q4_v2_gate_up_32",
+                    "moe_q4_v2_gate_up_64",
+                    "moe_q4_v2_gate_up_128",
+                    "moe_q6_v2_32",
+                    "moe_q6_v2_64",
+                    "moe_q6_v2_128",
+                    "moe_q6_v2_gate_up_32",
+                    "moe_q6_v2_gate_up_64",
+                    "moe_q6_v2_gate_up_128",
                 ] {
                     functions.insert(name, module.load_function(name).map_err(failure)?);
                 }
@@ -2805,6 +3515,20 @@ impl CudaBackend {
                             (
                                 "attention_decode_mma_decode",
                                 "attention_decode_mma_fast_decode_f16",
+                            ),
+                            ("attention_decode_mma_v2_f16", "attention_decode_mma_v2_f16"),
+                            (
+                                "attention_decode_mma_v2_decode_f16",
+                                "attention_decode_mma_v2_decode_f16",
+                            ),
+                            ("attention_combine_rows_v2", "attention_combine_rows_v2"),
+                            (
+                                "attention_combine_rows_v2_decode",
+                                "attention_combine_rows_v2_decode",
+                            ),
+                            (
+                                "attention_combine_rows_v2_q8_1_decode",
+                                "attention_combine_rows_v2_q8_1_decode",
                             ),
                             (
                                 "attention_decode_mma_sparse",
@@ -3195,16 +3919,48 @@ impl CudaBackend {
             logits_bytes,
             reservation,
         } = device_reservation(path, &weights, &options, kv_format)?;
-        admit(reservation, options.memory_limit_bytes, free_u64).map_err(|error| {
-            if options.slots > 1 {
-                invalid(format!(
-                    "--parallel {} with {} context tokens per slot does not fit: {error}",
-                    options.slots, s.info.context_tokens
-                ))
+        let is_plt1_check = crate::plt1::is_plt1_file(path);
+        let can_dense_offload = s.experts == 0 && !is_plt1_check && options.slots == 1;
+        let dense_offload_plan = if can_dense_offload
+            && (options.gpu_layers.is_some()
+                || admit(reservation, options.memory_limit_bytes, free_u64).is_err())
+        {
+            let layer_bytes: Vec<u64> = weights.layers.iter().map(layer_matrix_bytes).collect();
+            let total_layer_bytes: u64 = layer_bytes.iter().copied().sum();
+            let fixed_bytes = reservation.saturating_sub(total_layer_bytes);
+            let headroom = 2u64 << 30;
+            let vram_budget = options
+                .memory_limit_bytes
+                .min(free_u64.saturating_sub(headroom));
+            let vram_for_layers = vram_budget.saturating_sub(fixed_bytes);
+            let ram_avail = layer_offload::available_host_ram_bytes(4u64 << 30);
+            let plan = layer_offload::plan_layer_tiers(
+                &layer_bytes,
+                vram_for_layers,
+                ram_avail,
+                options.gpu_layers,
+            )?;
+            if !plan.is_all_gpu() {
+                options.decode_graph = false;
+                Some(plan)
             } else {
-                error
+                None
             }
-        })?;
+        } else {
+            None
+        };
+        if dense_offload_plan.is_none() {
+            admit(reservation, options.memory_limit_bytes, free_u64).map_err(|error| {
+                if options.slots > 1 {
+                    invalid(format!(
+                        "--parallel {} with {} context tokens per slot does not fit: {error}",
+                        options.slots, s.info.context_tokens
+                    ))
+                } else {
+                    error
+                }
+            })?;
+        }
         let memory = MemoryUsage {
             allocation_domain: "cuda",
             weights_allocated_bytes: weight_bytes,
@@ -3265,6 +4021,17 @@ impl CudaBackend {
             sparse_kv_tokens,
             is_plt1 || has_affine,
         )?;
+        if let Some(frac) = options.kv_pool_fraction {
+            paged_kv::validate_kv_pool_fraction(frac)?;
+        }
+        let use_paged_kv = options.slots > 1
+            && (options.paged_kv || options.kv_pool_fraction.is_some())
+            && std::env::var_os("PALITO_NO_PAGED_KV").is_none()
+            && kv_format == kv::KvFormat::F16
+            && matches!(s.dim, 64 | 128 | 256)
+            && sparse_kv_tokens.is_none()
+            && s.kv_heads > 0
+            && s.heads.is_multiple_of(s.kv_heads);
         let max_pages = s.info.context_tokens.div_ceil(QUEST_PAGE_TOKENS) as usize;
         let k_bounds_elements = if sparse_kv_tokens.is_some() {
             max_pages * s.kv_heads * 2 * s.dim
@@ -3274,25 +4041,63 @@ impl CudaBackend {
         let mut keys = Vec::new();
         let mut values = Vec::new();
         let mut k_bounds = Vec::new();
-        for _ in &weights.layers {
-            keys.push(kv::KvBuffer::zeros(
-                &stream,
-                kv_elements as usize,
-                kv_format,
-            )?);
-            values.push(kv::KvBuffer::zeros(
-                &stream,
-                kv_elements as usize,
-                kv_format,
-            )?);
-            if k_bounds_elements > 0 {
-                k_bounds.push(
-                    stream
-                        .alloc_zeros::<u16>(k_bounds_elements)
-                        .map_err(failure)?,
-                );
+        let (paged_kv_arena, paged_seq) = if use_paged_kv {
+            let headroom = 2 * 1024 * 1024 * 1024u64;
+            let non_kv_bytes = reservation.saturating_sub(kv_bytes);
+            let limit_budget = options.memory_limit_bytes.saturating_sub(non_kv_bytes);
+            let vram_budget = free_u64.saturating_sub(headroom).saturating_sub(non_kv_bytes);
+            let available_kv_bytes = limit_budget.min(vram_budget);
+            let pool_pages = paged_kv::compute_paged_kv_max_pages(
+                options.slots as usize,
+                s.info.context_tokens as usize,
+                weights.layers.len(),
+                s.kv_heads,
+                s.dim,
+                paged_kv::KvPageFormat::Fp16,
+                options.kv_pool_fraction,
+                available_kv_bytes,
+            )?;
+            let paged_cfg = paged_kv::PagedKvConfig {
+                n_layers: weights.layers.len(),
+                n_q_heads: s.heads,
+                n_kv_heads: s.kv_heads,
+                head_dim: s.dim,
+                max_pages: pool_pages,
+                max_seq_len: s.info.context_tokens as usize,
+                format: paged_kv::KvPageFormat::Fp16,
+                hot_tail_enabled: false,
+                default_splits: 16,
+            };
+            let arena = paged_kv::PagedKvArena::new(
+                context.clone(),
+                stream.clone(),
+                paged_cfg,
+                options.kernel_cache_dir.as_deref(),
+            )?;
+            let seq0 = arena.new_sequence()?;
+            (Some(arena), Some(seq0))
+        } else {
+            for _ in &weights.layers {
+                keys.push(kv::KvBuffer::zeros(
+                    &stream,
+                    kv_elements as usize,
+                    kv_format,
+                )?);
+                values.push(kv::KvBuffer::zeros(
+                    &stream,
+                    kv_elements as usize,
+                    kv_format,
+                )?);
+                if k_bounds_elements > 0 {
+                    k_bounds.push(
+                        stream
+                            .alloc_zeros::<u16>(k_bounds_elements)
+                            .map_err(failure)?,
+                    );
+                }
             }
-        }
+            (None, None)
+        };
         let logits = vec![0.0; s.info.vocab_tokens as usize];
         let parked = slots::park_slots(
             &stream,
@@ -3306,21 +4111,29 @@ impl CudaBackend {
                 decode_graph: options.decode_graph,
                 prefix_cache: options.prefix_cache,
             },
+            paged_kv_arena.as_ref(),
         )?;
         let repack_q6k_fn = (options.matmul == CudaMatmul::Int8Fast
-            && options.slots == 1
             && !is_plt1
             && s.experts == 0
             && weights.gemma.is_none()
             && work.gate.len() * 4 >= 210)
         .then(|| functions.get("repack_q6k_soa_chunk"))
         .flatten();
+        let offloaded_host_layers = dense_offload_plan
+            .as_ref()
+            .map(|plan| weights.layers.split_off(plan.gpu_layers));
         let mut upload_staging = DoublePinnedStaging::new(&stream);
         let mut weights = weights.map(|t| {
             let repack = repack_q6k_fn.map(|f| (f, &mut work.gate));
             DeviceTensor::upload_with_pinned(t, &stream, &mut upload_staging, repack)
         })?;
-        drop(upload_staging);
+        let dense_offload = match (dense_offload_plan, offloaded_host_layers) {
+            (Some(plan), Some(offloaded)) if !offloaded.is_empty() => Some(
+                DenseLayerOffload::new(&context, &stream, plan.gpu_layers, plan.ram_layers, offloaded)?,
+            ),
+            _ => None,
+        };
         if repack_q6k_fn.is_some() {
             stream.memset_zeros(&mut work.gate).map_err(failure)?;
         }
@@ -3329,13 +4142,12 @@ impl CudaBackend {
             options.device,
             context.name().map_err(failure)?
         );
-        stream.synchronize().map_err(failure)?;
-        trim_default_mempool(options.device);
         let mut backend = Self {
             decode,
             parked,
             active_slot: 0,
             weights,
+            dense_offload,
             stream,
             functions,
             dynamic_shared,
@@ -3358,6 +4170,7 @@ impl CudaBackend {
             qtip: None,
             qtip_chain: false,
             eagle3: None,
+            fp8: fp8_kernels,
             slot_batch: None,
             slot_prefill: None,
             #[cfg(feature = "qtip-research")]
@@ -3371,6 +4184,10 @@ impl CudaBackend {
             prompt_history: Vec::new(),
             eagle3_pending_start: 0,
             deferred_embedding,
+            paged_kv: paged_kv_arena,
+            paged_seq,
+            paged_prefix_cache: options.prefix_cache,
+            active_paged_append: None,
         };
         #[cfg(feature = "qtip-research")]
         if has_qtip {
@@ -3404,25 +4221,14 @@ impl CudaBackend {
                 });
         }
         #[cfg(feature = "qtip-research")]
-        let is_plt1 = crate::plt1::is_plt1_file(path);
-        #[cfg(feature = "qtip-research")]
         if is_plt1 {
-            backend.load_plt1_projections(path)?;
-            let disable_eagle3 = options.slots > 1
-                || std::env::var("PALITO_NO_EAGLE3").is_ok_and(|v| !v.is_empty() && v != "0");
-            if !disable_eagle3 {
-                let mut f = std::fs::File::open(path)?;
-                let idx = crate::plt1::Plt1Index::read_from(&mut f)?;
-                if idx
-                    .sections
-                    .iter()
-                    .any(|s| s.kind == crate::plt1::SectionKind::Eagle3SpecHead)
-                {
-                    backend.load_eagle3(path)?;
-                }
+            backend.load_plt1_projections_with_uploader(path, &mut upload_staging)?;
+            if will_load_eagle3 {
+                backend.load_eagle3_with_uploader(path, &mut upload_staging)?;
             }
         }
-        if options.decode_graph {
+        drop(upload_staging);
+        if options.decode_graph && backend.paged_kv.is_none() {
             backend.capture_decode_graph()?;
         }
         backend.stream.synchronize().map_err(failure)?;
@@ -3559,9 +4365,39 @@ impl CudaBackend {
         // attention RMSNorm into work.normalized.
         let mut attention_normalized = false;
         let mut norm_q8_ready = false;
-        let use_q8_decode =
-            self.matmul == CudaMatmul::Int8Fast && self.work.decode_q8.is_some();
-        for (index, l) in self.weights.layers.iter().enumerate() {
+        let use_q8_decode = self.matmul == CudaMatmul::Int8Fast
+            && self.work.decode_q8.is_some()
+            && self.weights.layers.iter().any(|l| {
+                [&l.q, &l.k, &l.v, &l.output, &l.up, &l.down]
+                    .into_iter()
+                    .chain(l.gate.as_ref())
+                    .any(|t| dense_dp4a_q8_kind_ok(t.kind, t.width))
+            });
+        let n_layers = self
+            .dense_offload
+            .as_ref()
+            .map_or(self.weights.layers.len(), |o| o.total_layers);
+        if let Some(off) = &mut self.dense_offload
+            && off.gpu_layers == 0
+        {
+            off.prefetch_layer(0)?;
+        }
+        for index in 0..n_layers {
+            if let Some(off) = &mut self.dense_offload {
+                if index + 1 == off.gpu_layers {
+                    off.prefetch_layer(off.gpu_layers)?;
+                } else if index >= off.gpu_layers {
+                    off.bind_layer(index, &self.stream)?;
+                    if index + 1 < n_layers {
+                        off.prefetch_layer(index + 1)?;
+                    }
+                }
+            }
+            let l = if index < self.weights.layers.len() {
+                &self.weights.layers[index]
+            } else {
+                self.dense_offload.as_ref().unwrap().bound_layer(index)
+            };
             if let Some(eagle) = &mut self.eagle3
                 && let Some(slot) = eagle.tap_layers.iter().position(|&tl| tl == index)
             {
@@ -3713,12 +4549,59 @@ impl CudaBackend {
                     &self.work.normalized,
                     &l.q.width
                 );
+            } else if l.q.width == l.k.width
+                && l.k.width == l.v.width
+                && l.q.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && l.k.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && l.v.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && let Some(fp8) = &self.fp8
+            {
+                fp8.launch_matvec_qkv(
+                    &self.stream,
+                    &l.q.bytes,
+                    &l.k.bytes,
+                    &l.v.bytes,
+                    &self.work.normalized,
+                    &mut self.work.q,
+                    &mut self.work.k,
+                    &mut self.work.v,
+                    l.q.rows,
+                    l.k.rows,
+                    l.v.rows,
+                    l.q.width,
+                    &mut self.work.status,
+                )?;
+            } else if self.matmul.f32_tiled()
+                && l.q.width == l.k.width
+                && l.k.width == l.v.width
+                && l.q.kind == crate::gguf::NVFP4_KIND as i32
+                && l.k.kind == crate::gguf::NVFP4_KIND as i32
+                && l.v.kind == crate::gguf::NVFP4_KIND as i32
+            {
+                let total_rows = (l.q.rows + l.k.rows + l.v.rows) as u32;
+                launch!(
+                    self,
+                    "nvfp4_matvec_qkv",
+                    (total_rows.div_ceil(8), 1, 1); 256,
+                    &l.q.bytes,
+                    &l.q.rows,
+                    &mut self.work.q,
+                    &l.k.bytes,
+                    &l.k.rows,
+                    &mut self.work.k,
+                    &l.v.bytes,
+                    &l.v.rows,
+                    &mut self.work.v,
+                    &self.work.normalized,
+                    &l.q.width
+                );
             } else if self.matmul.f32_tiled()
                 && l.q.width == l.k.width
                 && l.k.width == l.v.width
                 && packed_decode_kind_ok(l.q.kind, l.q.width)
                 && packed_decode_kind_ok(l.k.kind, l.k.width)
                 && packed_decode_kind_ok(l.v.kind, l.v.width)
+                && fused_kinds_ok(&[l.q.kind, l.k.kind, l.v.kind])
             {
                 let qkv_wants_q8 = use_q8_decode
                     && [&l.q, &l.k, &l.v]
@@ -3773,6 +4656,23 @@ impl CudaBackend {
                             q8_buf,
                             &l.q.width
                         );
+                    } else if l.q.kind == 8 && l.k.kind == 8 && l.v.kind == 8 {
+                        launch!(
+                            self,
+                            "matvec_qkv_q8_0_fast",
+                            q8_0_pair_matvec_grid(l.q.rows + l.k.rows + l.v.rows, 1, l.q.width),
+                            &l.q.bytes,
+                            &l.q.rows,
+                            &mut self.work.q,
+                            &l.k.bytes,
+                            &l.k.rows,
+                            &mut self.work.k,
+                            &l.v.bytes,
+                            &l.v.rows,
+                            &mut self.work.v,
+                            q8_buf,
+                            &l.q.width
+                        );
                     } else {
                         launch!(
                             self,
@@ -3795,6 +4695,29 @@ impl CudaBackend {
                             &l.q.width
                         );
                     }
+                } else if l.q.kind == 1
+                    && l.k.kind == 1
+                    && l.v.kind == 1
+                    && l.q.rows % 2 == 0
+                    && l.k.rows % 2 == 0
+                    && l.v.rows % 2 == 0
+                {
+                    launch!(
+                        self,
+                        "matvec_f16_qkv",
+                        f16_pair_matvec_grid(l.q.rows + l.k.rows + l.v.rows, 1, l.q.width),
+                        &l.q.bytes,
+                        &l.q.rows,
+                        &mut self.work.q,
+                        &l.k.bytes,
+                        &l.k.rows,
+                        &mut self.work.k,
+                        &l.v.bytes,
+                        &l.v.rows,
+                        &mut self.work.v,
+                        &self.work.normalized,
+                        &l.q.width
+                    );
                 } else {
                     launch!(
                         self,
@@ -3848,6 +4771,20 @@ impl CudaBackend {
                         qtip_matvec!(self, tensor, &self.work.normalized, output);
                         continue;
                     }
+                    if tensor.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                        && let Some(fp8) = &self.fp8
+                    {
+                        fp8.launch_matvec(
+                            &self.stream,
+                            &tensor.bytes,
+                            &self.work.normalized,
+                            output,
+                            tensor.rows,
+                            tensor.width,
+                            &mut self.work.status,
+                        )?;
+                        continue;
+                    }
                     if use_q8_decode && dense_dp4a_q8_kind_ok(tensor.kind, tensor.width) {
                         let q8_buf = self.work.decode_q8.as_ref().unwrap();
                         if tensor.kind == 140 {
@@ -3860,6 +4797,20 @@ impl CudaBackend {
                                 output,
                                 &tensor.width,
                                 &tensor.rows
+                            );
+                        } else if tensor.kind == 8 {
+                            launch!(
+                                self,
+                                "matvec_q8_0_fast",
+                                q8_0_pair_matvec_grid(tensor.rows, 1, tensor.width),
+                                &tensor.bytes,
+                                q8_buf,
+                                output,
+                                &tensor.width,
+                                &tensor.rows,
+                                &self.work.ids,
+                                &0i32,
+                                &0i32
                             );
                         } else {
                             launch!(
@@ -3881,7 +4832,7 @@ impl CudaBackend {
                     } else {
                         launch!(
                             self,
-                            "matvec",
+                            matvec_kernel(tensor.kind),
                             matvec_grid(self.matmul, tensor.kind, tensor.rows, 1, tensor.width),
                             &tensor.bytes,
                             &tensor.kind,
@@ -4413,9 +5364,34 @@ impl CudaBackend {
                         ),
                     }
                 } else {
-                    let (split, combine, grid, blocks) = if rows && row_chunks >= 1 {
-                        // FP16 / Q8_0 cache: one warp per key range, the group's heads as MMA rows,
-                        // so each K/V row is read once per step (attention_decode_mma).
+                    #[cfg(feature = "qtip-research")]
+                    let plt1_o_prep =
+                        self.plt1_hyb.is_some() && dim == 128 && heads % 2 == 0;
+                    #[cfg(not(feature = "qtip-research"))]
+                    let plt1_o_prep = false;
+                    let use_decode_v2 =
+                        rows && self.kv_format == kv::KvFormat::F16 && !plt1_o_prep;
+                    let v2_chunks =
+                        splits.min(decode_v2_row_chunks(kv_heads as usize) as i32).min(chunks);
+                    let (split, combine, grid, blocks) = if use_decode_v2 && v2_chunks >= 1 {
+                        // 4-warp FP16 Tensor-Core GQA decode (12 warps/SM, 1 wave of ~504 CTAs
+                        // on 170 SMs) + 1024-thread (8x parallel) combine.
+                        threads = 128;
+                        combine_threads = 1024;
+                        (
+                            pick(
+                                "attention_decode_mma_v2_decode_f16",
+                                "attention_decode_mma_v2_f16",
+                            ),
+                            pick(
+                                "attention_combine_rows_v2_decode",
+                                "attention_combine_rows_v2",
+                            ),
+                            (kv_heads as u32, v2_chunks as u32, 1),
+                            v2_chunks,
+                        )
+                    } else if rows && row_chunks >= 1 {
+                        // FP16 (PLT1 o-prep) / Q8_0 / Q4_0 cache: one warp per key range.
                         threads = 32;
                         combine_threads = (dim as u32).max(32);
                         (
@@ -4497,17 +5473,22 @@ impl CudaBackend {
                                 );
                                 o_prepacked = true;
                             } else if rows
-                                && row_chunks >= 1
+                                && blocks >= 1
                                 && dim == 128
                                 && self.kv_format != kv::KvFormat::Q4
                                 && use_q8_decode
                                 && dense_dp4a_q8_kind_ok(l.output.kind, l.output.width)
                             {
                                 let q8_buf = self.work.decode_q8.as_mut().unwrap();
+                                let (q8_combine, q8_threads) = if use_decode_v2 {
+                                    ("attention_combine_rows_v2_q8_1_decode", 1024u32)
+                                } else {
+                                    ("attention_combine_rows_q8_1_decode", 128u32)
+                                };
                                 launch!(
                                     self,
-                                    "attention_combine_rows_q8_1_decode",
-                                    (heads as u32, 1, 1); 128,
+                                    q8_combine,
+                                    (heads as u32, 1, 1); q8_threads,
                                     &*partials,
                                     &mut self.work.attended,
                                     q8_buf,
@@ -4524,17 +5505,22 @@ impl CudaBackend {
                             }
                             #[cfg(not(feature = "qtip-research"))]
                             if rows
-                                && row_chunks >= 1
+                                && blocks >= 1
                                 && dim == 128
                                 && self.kv_format != kv::KvFormat::Q4
                                 && use_q8_decode
                                 && dense_dp4a_q8_kind_ok(l.output.kind, l.output.width)
                             {
                                 let q8_buf = self.work.decode_q8.as_mut().unwrap();
+                                let (q8_combine, q8_threads) = if use_decode_v2 {
+                                    ("attention_combine_rows_v2_q8_1_decode", 1024u32)
+                                } else {
+                                    ("attention_combine_rows_q8_1_decode", 128u32)
+                                };
                                 launch!(
                                     self,
-                                    "attention_combine_rows_q8_1_decode",
-                                    (heads as u32, 1, 1); 128,
+                                    q8_combine,
+                                    (heads as u32, 1, 1); q8_threads,
                                     &*partials,
                                     &mut self.work.attended,
                                     q8_buf,
@@ -4654,6 +5640,18 @@ impl CudaBackend {
                 );
             } else if t.is_qtip() {
                 qtip_matvec!(self, t, &self.work.attended, &mut self.work.projected);
+            } else if t.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && let Some(fp8) = &self.fp8
+            {
+                fp8.launch_matvec(
+                    &self.stream,
+                    &t.bytes,
+                    &self.work.attended,
+                    &mut self.work.projected,
+                    t.rows,
+                    t.width,
+                    &mut self.work.status,
+                )?;
             } else if use_q8_decode && dense_dp4a_q8_kind_ok(t.kind, t.width) {
                 if !o_q8_ready {
                     let q8_buf = self.work.decode_q8.as_mut().unwrap();
@@ -4693,6 +5691,20 @@ impl CudaBackend {
                         &0i32,
                         &0i32
                     );
+                } else if t.kind == 8 {
+                    launch!(
+                        self,
+                        "matvec_q8_0_fast",
+                        q8_0_pair_matvec_grid(t.rows, 1, t.width),
+                        &t.bytes,
+                        q8_buf,
+                        &mut self.work.projected,
+                        &t.width,
+                        &t.rows,
+                        &self.work.ids,
+                        &0i32,
+                        &0i32
+                    );
                 } else {
                     launch!(
                         self,
@@ -4710,10 +5722,24 @@ impl CudaBackend {
                         &0i32
                     );
                 }
+            } else if self.matmul.f32_tiled() && t.kind == 1 && t.width % 256 == 0 {
+                launch!(
+                    self,
+                    "matvec_f16_rows",
+                    f16_pair_matvec_grid(t.rows, 1, t.width),
+                    &t.bytes,
+                    &self.work.attended,
+                    &mut self.work.projected,
+                    &t.width,
+                    &t.rows,
+                    &self.work.ids,
+                    &0i32,
+                    &0i32
+                );
             } else {
                 launch!(
                     self,
-                    "matvec",
+                    matvec_kernel(t.kind),
                     matvec_grid(self.matmul, t.kind, t.rows, 1, t.width),
                     &t.bytes,
                     &t.kind,
@@ -4882,7 +5908,7 @@ impl CudaBackend {
             if let Some(t) = &l.router {
                 launch!(
                     self,
-                    "matvec",
+                    matvec_kernel(t.kind),
                     matvec_grid(self.matmul, t.kind, t.rows, 1, t.width),
                     &t.bytes,
                     &t.kind,
@@ -5005,12 +6031,50 @@ impl CudaBackend {
                     &gate.rows,
                     &self.work.ids
                 );
+            } else if gemma.is_none()
+                && moe == 0
+                && gate.width == l.up.width
+                && gate.rows == l.up.rows
+                && gate.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && l.up.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && let Some(fp8) = &self.fp8
+            {
+                fp8.launch_matvec_gate_up_swiglu(
+                    &self.stream,
+                    &gate.bytes,
+                    &l.up.bytes,
+                    &self.work.normalized,
+                    &mut self.work.gate,
+                    gate.rows,
+                    gate.width,
+                    &mut self.work.status,
+                )?;
+            } else if self.matmul.f32_tiled()
+                && gemma.is_none()
+                && moe == 0
+                && gate.width == l.up.width
+                && gate.rows == l.up.rows
+                && gate.kind == crate::gguf::NVFP4_KIND as i32
+                && l.up.kind == crate::gguf::NVFP4_KIND as i32
+            {
+                launch!(
+                    self,
+                    "nvfp4_matvec_gate_up_swiglu",
+                    ((gate.rows as u32).div_ceil(8), 1, 1); 256,
+                    &gate.bytes,
+                    &l.up.bytes,
+                    &self.work.normalized,
+                    &mut self.work.gate,
+                    &gate.width,
+                    &gate.rows
+                );
             } else if self.matmul.f32_tiled()
                 && gemma.is_none()
                 && gate.width == l.up.width
                 && gate.rows == l.up.rows
                 && packed_decode_kind_ok(gate.kind, gate.width)
                 && packed_decode_kind_ok(l.up.kind, l.up.width)
+                && fused_kinds_ok(&[gate.kind, l.up.kind])
             {
                 let mlp_wants_q8 = use_q8_decode
                     && (dense_dp4a_q8_kind_ok(gate.kind, gate.width)
@@ -5056,6 +6120,20 @@ impl CudaBackend {
                             &self.work.ids,
                             &moe
                         );
+                    } else if gate.kind == 8 && l.up.kind == 8 {
+                        launch!(
+                            self,
+                            "matvec_gate_up_q8_0_fast",
+                            q8_0_gate_up_matvec_grid(gate.rows, used as u32, gate.width),
+                            &gate.bytes,
+                            &l.up.bytes,
+                            q8_buf,
+                            &mut self.work.gate,
+                            &gate.width,
+                            &gate.rows,
+                            &self.work.ids,
+                            &moe
+                        );
                     } else {
                         launch!(
                             self,
@@ -5074,6 +6152,20 @@ impl CudaBackend {
                             &moe
                         );
                     }
+                } else if gate.kind == 1 && l.up.kind == 1 {
+                    launch!(
+                        self,
+                        "matvec_f16_gate_up",
+                        f16_gate_up_matvec_grid(gate.rows, used as u32, gate.width),
+                        &gate.bytes,
+                        &l.up.bytes,
+                        &self.work.normalized,
+                        &mut self.work.gate,
+                        &gate.width,
+                        &gate.rows,
+                        &self.work.ids,
+                        &moe
+                    );
                 } else {
                     launch!(
                         self,
@@ -5113,6 +6205,21 @@ impl CudaBackend {
                         qtip_matvec!(self, t, &self.work.normalized, out);
                         continue;
                     }
+                    if t.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                        && moe == 0
+                        && let Some(fp8) = &self.fp8
+                    {
+                        fp8.launch_matvec(
+                            &self.stream,
+                            &t.bytes,
+                            &self.work.normalized,
+                            out,
+                            t.rows,
+                            t.width,
+                            &mut self.work.status,
+                        )?;
+                        continue;
+                    }
                     if use_q8_decode && dense_dp4a_q8_kind_ok(t.kind, t.width) {
                         let q8_buf = self.work.decode_q8.as_ref().unwrap();
                         if t.kind == 140 && moe == 0 {
@@ -5125,6 +6232,20 @@ impl CudaBackend {
                                 out,
                                 &t.width,
                                 &t.rows
+                            );
+                        } else if t.kind == 8 {
+                            launch!(
+                                self,
+                                "matvec_q8_0_fast",
+                                q8_0_pair_matvec_grid(t.rows, used as u32, t.width),
+                                &t.bytes,
+                                q8_buf,
+                                out,
+                                &t.width,
+                                &t.rows,
+                                &self.work.ids,
+                                &moe,
+                                &0i32
                             );
                         } else {
                             launch!(
@@ -5146,7 +6267,7 @@ impl CudaBackend {
                     } else {
                         launch!(
                             self,
-                            "matvec",
+                            matvec_kernel(t.kind),
                             matvec_grid(self.matmul, t.kind, t.rows, used as u32, t.width),
                             &t.bytes,
                             &t.kind,
@@ -5222,6 +6343,19 @@ impl CudaBackend {
                 }
             } else if t.is_qtip() && moe == 0 {
                 qtip_matvec!(self, t, &self.work.gate, &mut self.work.down);
+            } else if t.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && moe == 0
+                && let Some(fp8) = &self.fp8
+            {
+                fp8.launch_matvec(
+                    &self.stream,
+                    &t.bytes,
+                    &self.work.gate,
+                    &mut self.work.down,
+                    t.rows,
+                    t.width,
+                    &mut self.work.status,
+                )?;
             } else if use_q8_decode && dense_dp4a_q8_kind_ok(t.kind, t.width) {
                 let act_elems = t.width * used;
                 let q8_buf = self.work.decode_q8.as_mut().unwrap();
@@ -5260,6 +6394,20 @@ impl CudaBackend {
                         &moe,
                         &1i32
                     );
+                } else if t.kind == 8 {
+                    launch!(
+                        self,
+                        "matvec_q8_0_fast",
+                        q8_0_pair_matvec_grid(t.rows, used as u32, t.width),
+                        &t.bytes,
+                        q8_buf,
+                        &mut self.work.down,
+                        &t.width,
+                        &t.rows,
+                        &self.work.ids,
+                        &moe,
+                        &1i32
+                    );
                 } else {
                     launch!(
                         self,
@@ -5277,10 +6425,24 @@ impl CudaBackend {
                         &1i32
                     );
                 }
+            } else if self.matmul.f32_tiled() && t.kind == 1 && t.width % 256 == 0 {
+                launch!(
+                    self,
+                    "matvec_f16_rows",
+                    f16_pair_matvec_grid(t.rows, used as u32, t.width),
+                    &t.bytes,
+                    &self.work.gate,
+                    &mut self.work.down,
+                    &t.width,
+                    &t.rows,
+                    &self.work.ids,
+                    &moe,
+                    &1i32
+                );
             } else {
                 launch!(
                     self,
-                    "matvec",
+                    matvec_kernel(t.kind),
                     matvec_grid(self.matmul, t.kind, t.rows, used as u32, t.width),
                     &t.bytes,
                     &t.kind,
@@ -5395,6 +6557,11 @@ impl CudaBackend {
                     &used
                 );
             }
+            if let Some(off) = &mut self.dense_offload
+                && index >= off.gpu_layers
+            {
+                off.mark_layer_done(index, &self.stream)?;
+            }
         }
         #[cfg(feature = "qtip-research")]
         if let Some(plt1) = &self.plt1_hyb {
@@ -5484,6 +6651,33 @@ impl CudaBackend {
                     &0i32,
                     &0i32
                 );
+            } else if t.kind == 8 {
+                if t.rows >= 32768 {
+                    launch!(
+                        self,
+                        "matvec_q8_0_lmhead_fast",
+                        ((t.rows as u32).div_ceil(32), 1, 1),
+                        &t.bytes,
+                        q8_buf,
+                        &mut self.work.logits,
+                        &t.width,
+                        &t.rows
+                    );
+                } else {
+                    launch!(
+                        self,
+                        "matvec_q8_0_fast",
+                        q8_0_pair_matvec_grid(t.rows, 1, t.width),
+                        &t.bytes,
+                        q8_buf,
+                        &mut self.work.logits,
+                        &t.width,
+                        &t.rows,
+                        &self.work.ids,
+                        &0i32,
+                        &0i32
+                    );
+                }
             } else if t.rows >= 32768 && t.width <= 12288 && t.width % 64 == 0 {
                 launch!(
                     self,
@@ -5559,6 +6753,33 @@ impl CudaBackend {
                             &t.rows
                         );
                     }
+                } else if t.kind == 8 {
+                    if t.rows >= 32768 {
+                        launch!(
+                            self,
+                            "matvec_q8_0_lmhead_fast",
+                            ((t.rows as u32).div_ceil(32), 1, 1),
+                            &t.bytes,
+                            q8_buf,
+                            &mut self.work.logits,
+                            &t.width,
+                            &t.rows
+                        );
+                    } else {
+                        launch!(
+                            self,
+                            "matvec_q8_0_fast",
+                            q8_0_pair_matvec_grid(t.rows, 1, t.width),
+                            &t.bytes,
+                            q8_buf,
+                            &mut self.work.logits,
+                            &t.width,
+                            &t.rows,
+                            &self.work.ids,
+                            &0i32,
+                            &0i32
+                        );
+                    }
                 } else if t.rows >= 32768 && t.width <= 10240 && t.width % 64 == 0 {
                     launch!(
                         self,
@@ -5589,6 +6810,36 @@ impl CudaBackend {
                     );
                 }
             } else if self.matmul.f32_tiled()
+                && t.kind == 1
+                && t.rows >= 32768
+                && t.width <= 4096
+                && t.width % 256 == 0
+            {
+                launch!(
+                    self,
+                    "matvec_f16_lmhead",
+                    ((t.rows as u32).div_ceil(32), 1, 1),
+                    &t.bytes,
+                    &self.work.normalized,
+                    &mut self.work.logits,
+                    &t.width,
+                    &t.rows
+                );
+            } else if self.matmul.f32_tiled() && t.kind == 1 && t.width % 256 == 0 {
+                launch!(
+                    self,
+                    "matvec_f16_rows",
+                    f16_pair_matvec_grid(t.rows, 1, t.width),
+                    &t.bytes,
+                    &self.work.normalized,
+                    &mut self.work.logits,
+                    &t.width,
+                    &t.rows,
+                    &self.work.ids,
+                    &0i32,
+                    &0i32
+                );
+            } else if self.matmul.f32_tiled()
                 && t.kind == 14
                 && t.rows >= 32768
                 && t.width % 512 == 0
@@ -5603,10 +6854,22 @@ impl CudaBackend {
                     &t.width,
                     &t.rows
                 );
+            } else if t.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+                && let Some(fp8) = &self.fp8
+            {
+                fp8.launch_matvec(
+                    &self.stream,
+                    &t.bytes,
+                    &self.work.normalized,
+                    &mut self.work.logits,
+                    t.rows,
+                    t.width,
+                    &mut self.work.status,
+                )?;
             } else {
                 launch!(
                     self,
-                    "matvec",
+                    matvec_kernel(t.kind),
                     matvec_grid(self.matmul, t.kind, t.rows, 1, t.width),
                     &t.bytes,
                     &t.kind,
@@ -5726,6 +6989,41 @@ fn device_reservation(
         .bytes()
         .checked_add(plt1_extra_bytes(path, s, kv_format, options.slots))
         .ok_or_else(|| invalid("weight byte overflow"))?;
+    // FP8_B128 tensors repack from 132-byte/128-elem GGUF superblocks into ~1.0003x planar device
+    // buffers (`codes_bytes + 16B align + scales`), slightly smaller than `weights.bytes()`.
+    let fp8_planar_savings: u64 = if spec_has_fp8(s) {
+        let tensor_savings = |t: &Tensor| -> u64 {
+            let (kind, raw_len) = match &t.storage {
+                Storage::Packed { kind, bytes } => (*kind, bytes.len()),
+                Storage::DeferredPacked { kind, length, .. } => (*kind, *length),
+                Storage::F32(_) => return 0,
+            };
+            if kind != crate::gguf::FP8_BLOCK128_KIND || t.dims.len() < 2 {
+                return 0;
+            }
+            let width = t.dims[0];
+            let rows = t.dims[1];
+            crate::fp8::fp8_planes_layout(width, rows)
+                .map(|(_, _, planar)| raw_len.saturating_sub(planar) as u64)
+                .unwrap_or(0)
+        };
+        weights
+            .layers
+            .iter()
+            .map(|l| {
+                tensor_savings(&l.q)
+                    + tensor_savings(&l.k)
+                    + tensor_savings(&l.v)
+                    + tensor_savings(&l.output)
+                    + l.gate.as_ref().map_or(0, tensor_savings)
+                    + tensor_savings(&l.up)
+                    + tensor_savings(&l.down)
+            })
+            .sum()
+    } else {
+        0
+    };
+    let weight_bytes = weight_bytes.saturating_sub(fp8_planar_savings);
     let kv_elements = (s.kv_heads as u64)
         .checked_mul(s.dim as u64)
         .and_then(|n| n.checked_mul(u64::from(s.info.context_tokens)))
@@ -5779,6 +7077,7 @@ fn device_reservation(
     let workspace_bytes = workspace_bytes
         .checked_add(residual_workspace_bytes(s, options.matmul)?)
         .and_then(|n| decode_q8_bytes(s, options.matmul).ok().and_then(|q| n.checked_add(q)))
+        .and_then(|n| fp8_workspace_bytes(s).ok().and_then(|f| n.checked_add(f)))
         .and_then(|n| {
             n.checked_add(attention_half_elements(s, options.matmul, kv_format) as u64 * 2)
         })
@@ -5920,6 +7219,9 @@ impl Backend for CudaBackend {
             .map_err(failure)?
             .detokenize(tokens)
     }
+    fn shared_tokenizer(&self) -> Option<std::sync::Arc<crate::tokenizer::Tokenizer>> {
+        self.weights.spec.tokenizer.as_ref().ok().cloned()
+    }
     fn reset(&mut self) -> Result<()> {
         self.stream.synchronize().map_err(failure)?;
         self.stream
@@ -5935,6 +7237,10 @@ impl Backend for CudaBackend {
         self.prompt_history.clear();
         self.eagle3_pending_start = 0;
         self.prompt_open = false;
+        self.active_paged_append = None;
+        if let (Some(arena), Some(seq)) = (&mut self.paged_kv, &mut self.paged_seq) {
+            arena.free_sequence(seq)?;
+        }
         Ok(())
     }
     fn evaluate(&mut self, tokens: &[i32], position: u32) -> Result<()> {
@@ -5980,6 +7286,13 @@ impl Backend for CudaBackend {
     }
     fn memory_usage(&self) -> Option<MemoryUsage> {
         let mut usage = self.memory.clone();
+        if let Some(arena) = &self.paged_kv {
+            let cfg = arena.config();
+            let page_bytes = cfg.n_layers * cfg.n_kv_heads * cfg.format.page_head_bytes(cfg.head_dim);
+            usage.kv_allocated_bytes = (cfg.max_pages * page_bytes) as u64;
+            usage.kv_live_bytes = (arena.allocator.used_pages() * page_bytes) as u64;
+            return Some(usage);
+        }
         let live_elems = self.state.position as u64
             * self.weights.spec.kv_heads as u64
             * self.weights.spec.dim as u64
@@ -6075,6 +7388,18 @@ impl Backend for CudaBackend {
         // Called before every prompt, cache or not: the chunks up to
         // `store_prefix` are prompt chunks.
         self.prompt_open = true;
+        if let (Some(arena), Some(seq)) = (&mut self.paged_kv, &mut self.paged_seq) {
+            if self.state.position != 0 || self.state.valid || self.state.failed {
+                return Err(invalid("prefix restoration requires a reset backend"));
+            }
+            let restored = arena.restore_sequence_from_prefix_into(
+                seq,
+                prompt,
+                self.paged_prefix_cache,
+            )?;
+            self.state.position = restored;
+            return Ok(restored);
+        }
         if self.prefix.is_none() {
             return Ok(0);
         }
@@ -6090,7 +7415,7 @@ impl Backend for CudaBackend {
         self.state.position = restored;
         self.quest_built_pages = 0;
         self.ensure_quest_bounds(restored)?;
-        if self.eagle3.is_some() && restored > 0 {
+        if (self.eagle3.is_some() || self.token_recycling_enabled()) && restored > 0 {
             self.prompt_history.clear();
             self.prompt_history.extend_from_slice(&prompt[..restored]);
             self.eagle3_pending_start = restored;
@@ -6163,7 +7488,82 @@ impl CudaBackend {
         let q6k_mma = n > 8
             && self.functions.contains_key("matvec_q6k_mma16")
             && std::env::var_os("PALITO_NO_Q6K_MMA").is_none();
-        if t.kind == 140 && t.width % 256 == 0 {
+        if t.kind == 30
+            && t.width % 64 == 0
+            && let Some(fp8) = &self.fp8
+        {
+            fp8.launch_bf16_slot_lmhead(
+                &self.stream,
+                &t.bytes,
+                &self.work.normalized,
+                batch_logits,
+                t.rows,
+                t.width,
+                n_i32,
+                &mut self.work.status,
+            )?;
+        } else if t.kind == crate::gguf::FP8_BLOCK128_KIND as i32
+            && let Some(fp8) = &self.fp8
+        {
+            if n == 1 {
+                fp8.launch_matvec(
+                    &self.stream,
+                    &t.bytes,
+                    &self.work.normalized,
+                    batch_logits,
+                    t.rows,
+                    t.width,
+                    &mut self.work.status,
+                )?;
+            } else {
+                let fp8_q = self
+                    .work
+                    .fp8_q
+                    .as_mut()
+                    .ok_or_else(|| failure("FP8 activation workspace missing"))?;
+                let fp8_scales = self
+                    .work
+                    .fp8_scales
+                    .as_mut()
+                    .ok_or_else(|| failure("FP8 scale workspace missing"))?;
+                fp8.launch_quantize_128(
+                    &self.stream,
+                    &self.work.normalized,
+                    fp8_q,
+                    fp8_scales,
+                    n_i32 * t.width,
+                    &mut self.work.status,
+                )?;
+                let w_ptr = cudarc::driver::DevicePtr::device_ptr(&t.bytes, &self.stream).0;
+                let y_ptr =
+                    cudarc::driver::DevicePtrMut::device_ptr_mut(batch_logits, &self.stream).0;
+                fp8.launch_prompt_multi(
+                    &self.stream,
+                    &[(w_ptr, y_ptr, t.rows)],
+                    fp8_q,
+                    fp8_scales,
+                    t.width,
+                    n_i32,
+                    None,
+                    &mut self.work.status,
+                )?;
+            }
+        } else if t.kind == crate::gguf::NVFP4_KIND as i32 {
+            let (kname, grid, threads) =
+                nvfp4::nvfp4_matmul_launch(t.rows as u32, n as u32);
+            launch!(
+                self,
+                kname,
+                grid; threads,
+                &t.bytes,
+                &t.kind,
+                &self.work.normalized,
+                batch_logits,
+                &t.width,
+                &t.rows,
+                &n_i32
+            );
+        } else if t.kind == 140 && t.width % 256 == 0 {
             let total_in = (n * t.width as usize) as i32;
             let work = self
                 .work
@@ -6297,12 +7697,18 @@ impl CudaBackend {
 
     pub(super) fn ensure_tree_attention_partials(&mut self) -> Result<()> {
         let s = &self.weights.spec;
+        let mut grew = false;
         if let Some(partials) = &mut self.work.attention_partials {
             let need = 16 * s.heads * (ATTENTION_ROW_CHUNKS as usize) * (s.dim + 2);
             if partials.len() < need {
+                self.stream.synchronize().map_err(failure)?;
                 *partials = self.stream.alloc_zeros(need).map_err(failure)?;
                 self.verify_graphs.clear();
+                grew = true;
             }
+        }
+        if grew && self.decode.as_ref().is_some_and(|d| d.has_graph()) {
+            self.capture_decode_graph()?;
         }
         Ok(())
     }
@@ -6379,6 +7785,7 @@ impl CudaBackend {
         let can_graph = self.plt1_hyb.is_some()
             && self.matmul.f32_tiled()
             && self.diagnostic.is_none()
+            && self.deferred_embedding.is_none()
             && self.weights.gemma.is_none()
             && self.weights.embedding_norm.is_none()
             && self.weights.position_embedding.is_none()
@@ -6678,6 +8085,16 @@ impl CudaBackend {
     /// mutated in-place on first load.
     #[cfg(feature = "qtip-research")]
     pub fn load_plt1_projections(&mut self, path: &Path) -> Result<()> {
+        let mut uploader = DoublePinnedStaging::new(&self.stream);
+        self.load_plt1_projections_with_uploader(path, &mut uploader)
+    }
+
+    #[cfg(feature = "qtip-research")]
+    fn load_plt1_projections_with_uploader(
+        &mut self,
+        path: &Path,
+        uploader: &mut DoublePinnedStaging,
+    ) -> Result<()> {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if self.plt1_hyb.is_some() {
             if self.plt1_path.as_ref() == Some(&canonical) {
@@ -6687,12 +8104,13 @@ impl CudaBackend {
                 "PLT1 projections are already loaded; cannot load a different PLT1 file",
             ));
         }
-        let rt = plt1::Plt1HybRuntime::open(
+        let rt = plt1::Plt1HybRuntime::open_with_uploader(
             path,
             self.stream.context(),
             self.stream.clone(),
             self.compute_cap,
             self.kernel_cache_dir.as_deref(),
+            uploader,
         )?;
         if rt.layers.len() != self.weights.layers.len() {
             return Err(invalid(format!(
@@ -6842,7 +8260,25 @@ impl CudaBackend {
         for (index, chunk) in tokens.chunks(capacity).enumerate() {
             let offset = index * capacity;
             let output_logits = offset + chunk.len() == tokens.len();
-            if invariant {
+            if self.paged_kv.is_some() {
+                let chunk_pos = position as usize + offset;
+                let register_radix = self.prompt_open && self.paged_prefix_cache;
+                let batch_plan = {
+                    let arena = self.paged_kv.as_mut().unwrap();
+                    let seq = self
+                        .paged_seq
+                        .as_mut()
+                        .ok_or_else(|| failure("active slot paged KV state missing"))?;
+                    if chunk_pos < seq.seq_len {
+                        arena.rewind_to(seq, chunk_pos)?;
+                    }
+                    arena.begin_append_with_radix(seq, chunk, register_radix)?
+                };
+                self.active_paged_append = Some(batch_plan);
+                let result = self.batched_prefill(chunk, chunk_pos, output_logits);
+                self.active_paged_append = None;
+                result?;
+            } else if invariant {
                 self.force_prefill_path = true;
                 let result = self.batched_prefill(chunk, position as usize + offset, output_logits);
                 self.force_prefill_path = false;
@@ -6883,8 +8319,9 @@ impl CudaBackend {
         if host_logits {
             self.finish_evaluation()?;
         } else {
-            // Batched prefill (or uncaptured PLT1 step) runs its final device reduction here.
-            if tokens.len() != 1 || !use_decode_graph {
+            // Batched prefill (including a 1-token invariant tail) or uncaptured PLT1 step
+            // runs its final device reduction here.
+            if invariant || tokens.len() != 1 || !use_decode_graph {
                 self.prepare_decode(0, position as usize + tokens.len() - 1, 0)?;
                 self.device_sample()?;
             }
@@ -6892,7 +8329,7 @@ impl CudaBackend {
             self.decode.as_mut().unwrap().sampled = Some(sampled);
         }
         self.state.finish(tokens.len());
-        if self.eagle3.is_some() {
+        if self.eagle3.is_some() || self.token_recycling_enabled() {
             let pos = position as usize;
             if pos < self.prompt_history.len() {
                 self.prompt_history.truncate(pos);
@@ -8143,6 +9580,435 @@ mod tests {
     }
 
     #[test]
+    fn q8_0_fast_grid_shapes_saturate_sm120() {
+        // Qwen3-8B Q8_0 B=1 shapes: O(4096x4096), Down(4096x12288), QKV(6144x4096), Gate+Up(12288x4096)
+        assert_eq!(q8_0_pair_warps(4096, 1, 4096), 4);
+        assert_eq!(q8_0_pair_matvec_grid(4096, 1, 4096), (1024, 1, 1));
+        assert_eq!(q8_0_pair_warps(4096, 1, 12288), 4);
+        assert_eq!(q8_0_pair_matvec_grid(4096, 1, 12288), (1024, 1, 1));
+        assert_eq!(q8_0_pair_warps(6144, 1, 4096), 4);
+        assert_eq!(q8_0_pair_matvec_grid(6144, 1, 4096), (1536, 1, 1));
+        assert_eq!(q8_0_gate_up_warps(12288, 1, 4096), 1);
+        assert_eq!(q8_0_gate_up_matvec_grid(12288, 1, 4096), (1536, 1, 1));
+        // Odd row count rounds pairs up cleanly: pairs=66, blocks=2 -> warps=2 -> ceil(132/8)=17.
+        assert_eq!(q8_0_pair_matvec_grid(131, 1, 512), (17, 1, 1));
+    }
+
+    #[test]
+    #[ignore = "GPU parity + microbenchmark for Q8_0 fast B=1 decode and small-M (2..64) prefill kernels"]
+    fn q8_0_fast_decode_and_small_m_prefill_parity() -> Result<()> {
+        let context = CudaContext::new(0).map_err(failure)?;
+        let major = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .unwrap_or(0);
+        let minor = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .unwrap_or(0);
+        assert!(major >= 8, "requires sm_80+ for mma.m16n8k32.s8");
+        let source = format!(
+            "#define CUDA_PACKED_DECODE 1\n#define CUDA_NATIVE_HALF 1\n{}\n{}\n{}",
+            include_str!("cuda/kernels.cu"),
+            include_str!("cuda/gemm_f16.cu"),
+            shared::mmq_projection_source()
+        );
+        let ptx = cache::compile(
+            None,
+            &source,
+            CompileOptions {
+                options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+                ..Default::default()
+            },
+        )?;
+        let module = context.load_module(ptx).map_err(failure)?;
+        let stream = context.default_stream();
+
+        let fn_q8_1 = module.load_function("quantize_dp4a_q8_1").map_err(failure)?;
+        let fn_mv = module.load_function("matvec_q8_0_fast").map_err(failure)?;
+        let fn_qkv = module.load_function("matvec_qkv_q8_0_fast").map_err(failure)?;
+        let fn_gu = module.load_function("matvec_gate_up_q8_0_fast").map_err(failure)?;
+        let fn_lm = module.load_function("matvec_q8_0_lmhead_fast").map_err(failure)?;
+        let fn_q32 = module.load_function("quantize32_q8").map_err(failure)?;
+        let fn_sm32 = module.load_function("gemm_q8_0_small_32").map_err(failure)?;
+        let fn_sm64 = module.load_function("gemm_q8_0_small_64").map_err(failure)?;
+        let fn_sm_qkv32 = module.load_function("gemm_q8_0_small_qkv_32").map_err(failure)?;
+        let fn_sm_gu64 = module.load_function("gemm_q8_0_small_gate_up_64").map_err(failure)?;
+        let fn_red = module.load_function("mmq_splitk_reduce").map_err(failure)?;
+        let fn_red_qkv = module.load_function("f16_splitk_reduce_qkv").map_err(failure)?;
+        let fn_red_swiglu = module.load_function("q8_splitk_reduce_swiglu_q8").map_err(failure)?;
+
+        let cosine = |a: &[f32], b: &[f32]| -> f64 {
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(b) {
+                assert!(x.is_finite() && y.is_finite());
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+            }
+            dot / (na.sqrt() * nb.sqrt())
+        };
+        let rel_max = |a: &[f32], b: &[f32]| -> f32 {
+            let scale = b.iter().fold(0.0f32, |m, &v| m.max(v.abs())).max(1e-6);
+            a.iter()
+                .zip(b)
+                .fold(0.0f32, |m, (&x, &y)| m.max((x - y).abs()))
+                / scale
+        };
+
+        let (width, rows, max_toks) = (1024usize, 131usize, 64usize);
+        let fixture = packed_fixture(8, width, rows, 1);
+        let raw_bytes = match &fixture.storage {
+            Storage::Packed { bytes, .. } => bytes.clone(),
+            _ => unreachable!(),
+        };
+        let d_w = stream.clone_htod(&raw_bytes).map_err(failure)?;
+        let x_host: Vec<f32> = (0..max_toks * width)
+            .map(|i| ((i * 19 + 7) % 101) as f32 / 50.5 - 1.0)
+            .collect();
+        let d_x = stream.clone_htod(&x_host).map_err(failure)?;
+        let mut d_status = stream.alloc_zeros::<i32>(1).map_err(failure)?;
+        let d_ids = stream.alloc_zeros::<i32>(1).map_err(failure)?;
+
+        // CPU F32 reference for all tokens
+        let mut cpu_ref = vec![0.0f32; max_toks * rows];
+        for t in 0..max_toks {
+            let mut row_out = vec![0.0f32; rows];
+            fixture.multiply_expert(0, &x_host[t * width..(t + 1) * width], &mut row_out);
+            cpu_ref[t * rows..(t + 1) * rows].copy_from_slice(&row_out);
+        }
+
+        // 1. Decode `matvec_q8_0_fast`, `matvec_qkv_q8_0_fast`, `matvec_gate_up_q8_0_fast`, `matvec_q8_0_lmhead_fast`
+        let mut d_q8_1 = stream.alloc_zeros::<u8>((width / 32) * 40).map_err(failure)?;
+        let width_i32 = width as i32;
+        let rows_i32 = rows as i32;
+        let zero = 0i32;
+        let mut qargs = stream.launch_builder(&fn_q8_1);
+        qargs.arg(&d_x).arg(&mut d_q8_1).arg(&width_i32).arg(&mut d_status);
+        unsafe { qargs.launch(LaunchConfig::for_num_elems(width as u32)) }.map_err(failure)?;
+
+        let mut d_y = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+        let mut margs = stream.launch_builder(&fn_mv);
+        margs
+            .arg(&d_w)
+            .arg(&d_q8_1)
+            .arg(&mut d_y)
+            .arg(&width_i32)
+            .arg(&rows_i32)
+            .arg(&d_ids)
+            .arg(&zero)
+            .arg(&zero);
+        unsafe {
+            margs.launch(LaunchConfig {
+                grid_dim: q8_0_pair_matvec_grid(rows_i32, 1, width_i32),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        let out_mv = stream.clone_dtoh(&d_y).map_err(failure)?;
+        let ref_t0 = &cpu_ref[..rows];
+        assert!(cosine(&out_mv, ref_t0) >= 0.9999, "matvec_q8_0_fast cos < 0.9999");
+        assert!(rel_max(&out_mv, ref_t0) < 1e-2, "matvec_q8_0_fast rel err >= 1e-2");
+
+        // LM-head 4-row-per-warp parity
+        let mut d_ylm = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+        let mut lmargs = stream.launch_builder(&fn_lm);
+        lmargs
+            .arg(&d_w)
+            .arg(&d_q8_1)
+            .arg(&mut d_ylm)
+            .arg(&width_i32)
+            .arg(&rows_i32);
+        unsafe {
+            lmargs.launch(LaunchConfig {
+                grid_dim: ((rows as u32).div_ceil(32), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        let out_lm = stream.clone_dtoh(&d_ylm).map_err(failure)?;
+        assert!(cosine(&out_lm, ref_t0) >= 0.9999, "matvec_q8_0_lmhead_fast cos < 0.9999");
+
+        // Fused QKV parity (q=rows, k=rows, v=rows)
+        let mut d_yq = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+        let mut d_yk = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+        let mut d_yv = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+        let mut qkv_args = stream.launch_builder(&fn_qkv);
+        qkv_args
+            .arg(&d_w)
+            .arg(&rows_i32)
+            .arg(&mut d_yq)
+            .arg(&d_w)
+            .arg(&rows_i32)
+            .arg(&mut d_yk)
+            .arg(&d_w)
+            .arg(&rows_i32)
+            .arg(&mut d_yv)
+            .arg(&d_q8_1)
+            .arg(&width_i32);
+        unsafe {
+            qkv_args.launch(LaunchConfig {
+                grid_dim: q8_0_pair_matvec_grid(rows_i32 * 3, 1, width_i32),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        for out in [&d_yq, &d_yk, &d_yv] {
+            let v = stream.clone_dtoh(out).map_err(failure)?;
+            assert!(cosine(&v, ref_t0) >= 0.9999, "matvec_qkv_q8_0_fast cos < 0.9999");
+        }
+
+        // Fused Gate+Up+SwiGLU parity
+        let mut d_ygu = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+        let mut gu_args = stream.launch_builder(&fn_gu);
+        gu_args
+            .arg(&d_w)
+            .arg(&d_w)
+            .arg(&d_q8_1)
+            .arg(&mut d_ygu)
+            .arg(&width_i32)
+            .arg(&rows_i32)
+            .arg(&d_ids)
+            .arg(&zero);
+        unsafe {
+            gu_args.launch(LaunchConfig {
+                grid_dim: q8_0_gate_up_matvec_grid(rows_i32, 1, width_i32),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        let out_gu = stream.clone_dtoh(&d_ygu).map_err(failure)?;
+        let ref_swiglu: Vec<f32> = ref_t0
+            .iter()
+            .map(|&g| g / (1.0 + (-g).exp()) * g)
+            .collect();
+        assert!(cosine(&out_gu, &ref_swiglu) >= 0.9999, "matvec_gate_up_q8_0_fast cos < 0.9999");
+
+        // 2. Small-M (M = 18, 32, 49, 64) INT8 Tensor-Core prefill parity (splits = 1 and splits = 4)
+        let mut d_vals = stream.alloc_zeros::<i8>(max_toks * width).map_err(failure)?;
+        let mut d_scales = stream.alloc_zeros::<f32>(max_toks * (width / 32)).map_err(failure)?;
+        let mut d_sums = stream.alloc_zeros::<i32>(max_toks * (width / 32)).map_err(failure)?;
+        let total_in = (max_toks * width) as i32;
+        let mut q32_args = stream.launch_builder(&fn_q32);
+        q32_args
+            .arg(&d_x)
+            .arg(&mut d_vals)
+            .arg(&mut d_scales)
+            .arg(&mut d_sums)
+            .arg(&total_in)
+            .arg(&mut d_status);
+        unsafe {
+            q32_args.launch(LaunchConfig {
+                grid_dim: ((total_in as u32).div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+
+        for &(toks, splits) in &[(18usize, 1u32), (18, 4), (32, 3), (49, 1), (49, 4), (64, 4)] {
+            let fn_gemm = if toks <= 32 { &fn_sm32 } else { &fn_sm64 };
+            let toks_i32 = toks as i32;
+            let count = toks * rows;
+            let count_i32 = count as i32;
+            let splits_i32 = splits as i32;
+            let mut d_out = stream.alloc_zeros::<f32>(count).map_err(failure)?;
+            let mut d_part = stream
+                .alloc_zeros::<f32>(count * splits as usize)
+                .map_err(failure)?;
+            let gx = (rows as u32).div_ceil(64);
+            let mut gargs = stream.launch_builder(fn_gemm);
+            gargs
+                .arg(&d_w)
+                .arg(&d_vals)
+                .arg(&d_scales)
+                .arg(if splits > 1 { &mut d_part } else { &mut d_out })
+                .arg(&width_i32)
+                .arg(&rows_i32)
+                .arg(&toks_i32);
+            unsafe {
+                gargs.launch(LaunchConfig {
+                    grid_dim: (gx, 1, splits),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            if splits > 1 {
+                let mut rargs = stream.launch_builder(&fn_red);
+                rargs
+                    .arg(&d_part)
+                    .arg(&mut d_out)
+                    .arg(&count_i32)
+                    .arg(&splits_i32)
+                    .arg(&mut d_status);
+                unsafe {
+                    rargs.launch(LaunchConfig {
+                        grid_dim: ((count as u32).div_ceil(256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+            }
+            let got = stream.clone_dtoh(&d_out).map_err(failure)?;
+            let expected = &cpu_ref[..count];
+            let cos = cosine(&got, expected);
+            let rerr = rel_max(&got, expected);
+            assert!(
+                cos >= 0.9999 && rerr < 1e-2,
+                "gemm_q8_0_small M={toks} splits={splits}: cos={cos:.6} rel_err={rerr:.6}"
+            );
+        }
+
+        // Fused QKV small-M (M=18, splits=3)
+        {
+            let (toks, splits) = (18usize, 3u32);
+            let toks_i32 = toks as i32;
+            let splits_i32 = splits as i32;
+            let c = (toks * rows) as i32;
+            let mut d_q = stream.alloc_zeros::<f32>(toks * rows).map_err(failure)?;
+            let mut d_k = stream.alloc_zeros::<f32>(toks * rows).map_err(failure)?;
+            let mut d_v = stream.alloc_zeros::<f32>(toks * rows).map_err(failure)?;
+            let mut d_p = stream
+                .alloc_zeros::<f32>(3 * toks * rows * splits as usize)
+                .map_err(failure)?;
+            let gx = (rows as u32).div_ceil(64) * 3;
+            let mut args = stream.launch_builder(&fn_sm_qkv32);
+            args.arg(&d_w)
+                .arg(&rows_i32)
+                .arg(&mut d_q)
+                .arg(&d_w)
+                .arg(&rows_i32)
+                .arg(&mut d_k)
+                .arg(&d_w)
+                .arg(&rows_i32)
+                .arg(&mut d_v)
+                .arg(&mut d_p)
+                .arg(&d_vals)
+                .arg(&d_scales)
+                .arg(&width_i32)
+                .arg(&toks_i32);
+            unsafe {
+                args.launch(LaunchConfig {
+                    grid_dim: (gx, 1, splits),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let mut rargs = stream.launch_builder(&fn_red_qkv);
+            rargs
+                .arg(&d_p)
+                .arg(&mut d_q)
+                .arg(&mut d_k)
+                .arg(&mut d_v)
+                .arg(&c)
+                .arg(&c)
+                .arg(&c)
+                .arg(&splits_i32);
+            unsafe {
+                rargs.launch(LaunchConfig {
+                    grid_dim: (((3 * c) as u32).div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let expected = &cpu_ref[..toks * rows];
+            for out in [&d_q, &d_k, &d_v] {
+                let got = stream.clone_dtoh(out).map_err(failure)?;
+                assert!(cosine(&got, expected) >= 0.9999, "gemm_q8_0_small_qkv_32 cos < 0.9999");
+            }
+        }
+
+        // Fused Gate+Up small-M + q8_splitk_reduce_swiglu_q8 (M=49, rows=128, splits=4)
+        {
+            let (toks, g_rows, splits) = (49usize, 128usize, 4u32);
+            let g_fix = packed_fixture(8, width, g_rows, 1);
+            let g_bytes = match &g_fix.storage {
+                Storage::Packed { bytes, .. } => bytes.clone(),
+                _ => unreachable!(),
+            };
+            let d_gw = stream.clone_htod(&g_bytes).map_err(failure)?;
+            let g_rows_i32 = g_rows as i32;
+            let toks_i32 = toks as i32;
+            let splits_i32 = splits as i32;
+            let count = toks * g_rows;
+            let count_i32 = count as i32;
+            let mut d_yg = stream.alloc_zeros::<f32>(count).map_err(failure)?;
+            let mut d_yu = stream.alloc_zeros::<f32>(count).map_err(failure)?;
+            let mut d_p = stream
+                .alloc_zeros::<f32>(2 * count * splits as usize)
+                .map_err(failure)?;
+            let gx = (g_rows as u32).div_ceil(64);
+            let mut args = stream.launch_builder(&fn_sm_gu64);
+            args.arg(&d_gw)
+                .arg(&d_gw)
+                .arg(&d_vals)
+                .arg(&d_scales)
+                .arg(&mut d_yg)
+                .arg(&mut d_yu)
+                .arg(&mut d_p)
+                .arg(&width_i32)
+                .arg(&g_rows_i32)
+                .arg(&toks_i32);
+            unsafe {
+                args.launch(LaunchConfig {
+                    grid_dim: (2 * gx, 1, splits),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let mut d_qout = stream.alloc_zeros::<i8>(count).map_err(failure)?;
+            let mut d_sout = stream.alloc_zeros::<f32>(count / 32).map_err(failure)?;
+            let mut d_sumout = stream.alloc_zeros::<i32>(count / 32).map_err(failure)?;
+            let mut rargs = stream.launch_builder(&fn_red_swiglu);
+            rargs
+                .arg(&d_p)
+                .arg(&mut d_qout)
+                .arg(&mut d_sout)
+                .arg(&mut d_sumout)
+                .arg(&count_i32)
+                .arg(&splits_i32)
+                .arg(&mut d_status);
+            unsafe {
+                rargs.launch(LaunchConfig {
+                    grid_dim: ((count as u32).div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let qout = stream.clone_dtoh(&d_qout).map_err(failure)?;
+            let sout = stream.clone_dtoh(&d_sout).map_err(failure)?;
+            let got: Vec<f32> = (0..count)
+                .map(|i| (qout[i] as f32) * sout[i / 32])
+                .collect();
+            let mut expected = vec![0.0f32; count];
+            for t in 0..toks {
+                let mut r = vec![0.0f32; g_rows];
+                g_fix.multiply_expert(0, &x_host[t * width..(t + 1) * width], &mut r);
+                for j in 0..g_rows {
+                    let g = r[j];
+                    expected[t * g_rows + j] = g / (1.0 + (-g).exp()) * g;
+                }
+            }
+            assert!(
+                cosine(&got, &expected) >= 0.9998,
+                "gemm_q8_0_small_gate_up_64 + q8_splitk_reduce_swiglu_q8 cos < 0.9998"
+            );
+        }
+
+        let status = stream.clone_dtoh(&d_status).map_err(failure)?[0];
+        assert_eq!(status, 0, "device status != 0");
+        Ok(())
+    }
+
+    #[test]
     fn q6k_soa_decode_and_mmq_match_cpu_reference() -> Result<()> {
         let Ok(context) = CudaContext::new(0) else {
             return Ok(());
@@ -8345,6 +10211,850 @@ mod tests {
             let cos = cosine(&out_n, &ref_n);
             assert!(cos >= 0.9999, "mmq_q6k_soa bn={bn} cos={cos}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn decode_v2_row_chunks_wave_aligned() {
+        assert_eq!(decode_v2_row_chunks(4), 126);
+        assert_eq!(4 * decode_v2_row_chunks(4), 504);
+        assert!(4 * decode_v2_row_chunks(4) <= 510);
+        assert_eq!(decode_v2_row_chunks(8), 63);
+        assert_eq!(8 * decode_v2_row_chunks(8), 504);
+        assert!(8 * decode_v2_row_chunks(8) <= 510);
+        assert_eq!(decode_v2_row_chunks(2), 126);
+        assert_eq!(decode_v2_row_chunks(16), 32);
+    }
+
+    #[test]
+    fn prefill_capacity_wave_aligned_for_long_context() {
+        let mut spec = Spec {
+            info: ModelInfo {
+                backend: "test".into(),
+                revision: "test".into(),
+                architecture: "qwen3moe".into(),
+                tensor_types: vec!["Q4_K".into()],
+                weight_bytes: 0,
+                parameters: 0,
+                context_tokens: 36000,
+                batch_tokens: 4096,
+                vocab_tokens: 151936,
+                capabilities: crate::backend::Capabilities {
+                    token_step: true,
+                    chunked_prefill: true,
+                },
+            },
+            width: 2048,
+            hidden: 768,
+            heads: 32,
+            kv_heads: 4,
+            dim: 128,
+            rotary_dim: 128,
+            experts: 128,
+            used: 8,
+            epsilon: 1e-6,
+            rope_base: 1_000_000.0,
+            rope_attn_factor: 1.0,
+            neox: true,
+            parallel_residual: false,
+            embedding_scale: 1.0,
+            residual_scale: 1.0,
+            logit_scale: 1.0,
+            attention_scale: None,
+            multi_slot: false,
+            eog: vec![],
+            tokenizer: Err(invalid("tokenizer unused by capacity check")),
+        };
+        assert_eq!(prefill_capacity(&spec), 2032);
+        assert_eq!(4 * (2032 / 8), 1016);
+        assert!(4 * (2032 / 8) <= 1020);
+        assert!(2032 * 8 / 128 >= 120);
+
+        spec.info.context_tokens = 65535;
+        assert_eq!(prefill_capacity(&spec), 1008);
+        assert_eq!(4 * (1008 / 8), 504);
+
+        spec.experts = 0;
+        spec.used = 1;
+        spec.kv_heads = 8;
+        spec.info.context_tokens = 36000;
+        assert_eq!(prefill_capacity(&spec), 1008);
+        assert_eq!(8 * (1008 / 16), 504);
+    }
+
+    fn c3_cosine(a: &[f32], b: &[f32]) -> f32 {
+        let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in a.iter().zip(b) {
+            dot += f64::from(x) * f64::from(y);
+            na += f64::from(x) * f64::from(x);
+            nb += f64::from(y) * f64::from(y);
+        }
+        (dot / (na.sqrt() * nb.sqrt()).max(1e-30)) as f32
+    }
+
+    #[test]
+    #[ignore = "requires CUDA GPU (RTX 5090 / sm_80+)"]
+    fn c3_attention_decode_v2_parity() -> Result<()> {
+        use half::f16;
+        let context = CudaContext::new(0).map_err(failure)?;
+        let stream = context.default_stream();
+        let major = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .map_err(failure)?;
+        let minor = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .map_err(failure)?;
+        let source = format!(
+            "#define CUDA_KV_F16 1\n#define CUDA_PACKED_DECODE 1\n#define CUDA_NATIVE_HALF 1\n{}\n{}\n{}\n{}",
+            include_str!("cuda/kernels.cu"),
+            include_str!("cuda/prefill.cu"),
+            include_str!("cuda/attention.cu"),
+            include_str!("cuda/attention_mma.cu"),
+        );
+        let ptx = compile_ptx_with_opts(
+            source,
+            CompileOptions {
+                fmad: Some(false),
+                options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+                ..Default::default()
+            },
+        )
+        .map_err(failure)?;
+        let module = context.load_module(ptx).map_err(failure)?;
+        let fn_v2 = module
+            .load_function("attention_decode_mma_v2_f16")
+            .map_err(failure)?;
+        let fn_comb = module
+            .load_function("attention_combine_rows_v2")
+            .map_err(failure)?;
+        let fn_v2_dec = module
+            .load_function("attention_decode_mma_v2_decode_f16")
+            .map_err(failure)?;
+        let fn_comb_q8 = module
+            .load_function("attention_combine_rows_v2_q8_1_decode")
+            .map_err(failure)?;
+
+        let (heads, kv_heads, dim) = (32usize, 4usize, 128usize);
+        let group = heads / kv_heads;
+        let max_count = 4097usize;
+        let q_host: Vec<f32> = (0..heads * dim)
+            .map(|i| (((i * 37 + 11) % 97) as f32 - 48.0) * 0.02)
+            .collect();
+        let k_f32: Vec<f32> = (0..max_count * kv_heads * dim)
+            .map(|i| (((i * 19 + 5) % 89) as f32 - 44.0) * 0.015)
+            .collect();
+        let v_f32: Vec<f32> = (0..max_count * kv_heads * dim)
+            .map(|i| (((i * 29 + 7) % 83) as f32 - 41.0) * 0.02)
+            .collect();
+        let k_f16: Vec<u16> = k_f32.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+        let v_f16: Vec<u16> = v_f32.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+        let k_ref: Vec<f32> = k_f16.iter().map(|&h| f16::from_bits(h).to_f32()).collect();
+        let v_ref: Vec<f32> = v_f16.iter().map(|&h| f16::from_bits(h).to_f32()).collect();
+
+        let d_q = stream.clone_htod(&q_host).map_err(failure)?;
+        let d_k = stream.clone_htod(&k_f16).map_err(failure)?;
+        let d_v = stream.clone_htod(&v_f16).map_err(failure)?;
+        let chunks = decode_v2_row_chunks(kv_heads) as i32;
+        let mut d_part = stream
+            .alloc_zeros::<f32>(heads * chunks as usize * (dim + 2))
+            .map_err(failure)?;
+        let mut d_out = stream.alloc_zeros::<f32>(heads * dim).map_err(failure)?;
+        let mut d_q8 = stream
+            .alloc_zeros::<u8>((heads * dim / 32) * 40)
+            .map_err(failure)?;
+        let mut d_status = stream.alloc_zeros::<i32>(1).map_err(failure)?;
+
+        let (dim_i, heads_i, kv_i) = (dim as i32, heads as i32, kv_heads as i32);
+        let scale = 1.0f32 / (dim as f32).sqrt();
+        for &count in &[1usize, 15, 16, 33, 257, 512, 4096, 4097] {
+            let mut ref_out = vec![0.0f32; heads * dim];
+            for h in 0..heads {
+                let kvh = h / group;
+                let qh = &q_host[h * dim..(h + 1) * dim];
+                let mut scores = vec![0.0f32; count];
+                let mut max_s = f32::NEG_INFINITY;
+                for pos in 0..count {
+                    let kh = &k_ref[(pos * kv_heads + kvh) * dim..][..dim];
+                    let s: f32 = qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    scores[pos] = s;
+                    max_s = max_s.max(s);
+                }
+                let mut denom = 0.0f32;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    denom += *s;
+                }
+                let out_h = &mut ref_out[h * dim..(h + 1) * dim];
+                for pos in 0..count {
+                    let w = scores[pos] / denom;
+                    let vh = &v_ref[(pos * kv_heads + kvh) * dim..][..dim];
+                    for d in 0..dim {
+                        out_h[d] += w * vh[d];
+                    }
+                }
+            }
+            let count_i = count as i32;
+            let mut b1 = stream.launch_builder(&fn_v2);
+            b1.arg(&d_q)
+                .arg(&d_k)
+                .arg(&d_v)
+                .arg(&mut d_part)
+                .arg(&dim_i)
+                .arg(&heads_i)
+                .arg(&kv_i)
+                .arg(&count_i);
+            unsafe {
+                b1.launch(LaunchConfig {
+                    grid_dim: (kv_heads as u32, chunks as u32, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let mut b2 = stream.launch_builder(&fn_comb);
+            b2.arg(&d_part)
+                .arg(&mut d_out)
+                .arg(&dim_i)
+                .arg(&chunks)
+                .arg(&count_i);
+            unsafe {
+                b2.launch(LaunchConfig {
+                    grid_dim: (heads as u32, 1, 1),
+                    block_dim: (1024, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let got = stream.clone_dtoh(&d_out).map_err(failure)?;
+            let cos = c3_cosine(&got, &ref_out);
+            let max_abs = got
+                .iter()
+                .zip(&ref_out)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                cos >= 0.99995 && max_abs <= 1e-2,
+                "v2 decode count={count}: cos={cos}, max_abs={max_abs}"
+            );
+
+            // Also verify decode-control + fused Q8_1 combine variant.
+            let d_ctrl = stream
+                .clone_htod(&[0i32, (count - 1) as i32])
+                .map_err(failure)?;
+            let mut b3 = stream.launch_builder(&fn_v2_dec);
+            b3.arg(&d_q)
+                .arg(&d_k)
+                .arg(&d_v)
+                .arg(&mut d_part)
+                .arg(&dim_i)
+                .arg(&heads_i)
+                .arg(&kv_i)
+                .arg(&d_ctrl);
+            unsafe {
+                b3.launch(LaunchConfig {
+                    grid_dim: (kv_heads as u32, chunks as u32, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let mut b4 = stream.launch_builder(&fn_comb_q8);
+            b4.arg(&d_part)
+                .arg(&mut d_out)
+                .arg(&mut d_q8)
+                .arg(&chunks)
+                .arg(&d_ctrl)
+                .arg(&mut d_status);
+            unsafe {
+                b4.launch(LaunchConfig {
+                    grid_dim: (heads as u32, 1, 1),
+                    block_dim: (1024, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let got_dec = stream.clone_dtoh(&d_out).map_err(failure)?;
+            assert_eq!(got_dec, got, "v2 decode-control mismatch at count={count}");
+            assert_eq!(stream.clone_dtoh(&d_status).map_err(failure)?[0], 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CUDA GPU (RTX 5090 / sm_80+)"]
+    fn c3_moe_v2_grouped_and_fused_gate_up_parity() -> Result<()> {
+        let context = CudaContext::new(0).map_err(failure)?;
+        let stream = context.default_stream();
+        let major = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .map_err(failure)?;
+        let minor = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .map_err(failure)?;
+        let source = format!(
+            "#define CUDA_PACKED_DECODE 1\n#define CUDA_REGISTER_PREFILL 1\n#define CUDA_NATIVE_HALF 1\n#define MMQ_C3_GROUPED_BLOCKS 2\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            include_str!("cuda/kernels.cu"),
+            include_str!("cuda/prefill.cu"),
+            include_str!("cuda/residual.cu"),
+            include_str!("cuda/residual_precise.cu"),
+            include_str!("cuda/residual_mma.cu"),
+            include_str!("cuda/mmq.cu"),
+            include_str!("cuda/moe_prefill.cu"),
+            include_str!("cuda/gemm.cu"),
+        );
+        let ptx = compile_ptx_with_opts(
+            source,
+            CompileOptions {
+                fmad: Some(false),
+                options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+                ..Default::default()
+            },
+        )
+        .map_err(failure)?;
+        let module = context.load_module(ptx).map_err(failure)?;
+        let fn_q32 = module.load_function("quantize32_q8").map_err(failure)?;
+        let fn_grp64 = module
+            .load_function("group_experts_mixed64")
+            .map_err(failure)?;
+        let fn_grp128 = module
+            .load_function("group_experts_mixed")
+            .map_err(failure)?;
+
+        let (experts, used, tokens, width, rows) = (8usize, 2usize, 320usize, 512usize, 256usize);
+        let assignments = tokens * used;
+        let ids_host: Vec<i32> = (0..assignments)
+            .map(|a| {
+                // Skewed distribution covering <=32, 33..64, 65..96, >96 buckets.
+                let t = a / used;
+                let k = a % used;
+                if t < 110 && k == 0 {
+                    0
+                } else if t < 170 && k == 0 {
+                    1
+                } else if t < 210 && k == 0 {
+                    2
+                } else {
+                    ((a * 5 + 3) % experts) as i32
+                }
+            })
+            .collect();
+        let x_host: Vec<f32> = (0..tokens * width)
+            .map(|i| (((i * 23 + 7) % 101) as f32 - 50.0) * 0.015)
+            .collect();
+
+        let d_ids = stream.clone_htod(&ids_host).map_err(failure)?;
+        let d_x = stream.clone_htod(&x_host).map_err(failure)?;
+        let mut d_vals = stream.alloc_zeros::<i8>(tokens * width).map_err(failure)?;
+        let mut d_sc = stream
+            .alloc_zeros::<f32>(tokens * width / 32)
+            .map_err(failure)?;
+        let mut d_sums = stream
+            .alloc_zeros::<i32>(tokens * width / 32)
+            .map_err(failure)?;
+        let mut d_status = stream.alloc_zeros::<i32>(1).map_err(failure)?;
+        let total_in = (tokens * width) as i32;
+        let mut qb = stream.launch_builder(&fn_q32);
+        qb.arg(&d_x)
+            .arg(&mut d_vals)
+            .arg(&mut d_sc)
+            .arg(&mut d_sums)
+            .arg(&total_in)
+            .arg(&mut d_status);
+        unsafe {
+            qb.launch(LaunchConfig {
+                grid_dim: ((total_in as u32).div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+
+        for &kind in &[12u32, 14u32] {
+            let fg = packed_fixture(kind, width, rows, experts);
+            let fu = packed_fixture(kind, width, rows, experts);
+            let fg_bytes = match &fg.storage {
+                Storage::Packed { bytes, .. } => bytes.as_slice(),
+                _ => unreachable!(),
+            };
+            let fu_bytes = match &fu.storage {
+                Storage::Packed { bytes, .. } => bytes.as_slice(),
+                _ => unreachable!(),
+            };
+            let d_wg = stream.clone_htod(fg_bytes).map_err(failure)?;
+            let d_wu = stream.clone_htod(fu_bytes).map_err(failure)?;
+            let mut ref_g = vec![0.0f32; assignments * rows];
+            let mut ref_u = vec![0.0f32; assignments * rows];
+            for a in 0..assignments {
+                let tok = a / used;
+                let e = ids_host[a] as usize;
+                fg.multiply_expert(
+                    e,
+                    &x_host[tok * width..(tok + 1) * width],
+                    &mut ref_g[a * rows..(a + 1) * rows],
+                );
+                fu.multiply_expert(
+                    e,
+                    &x_host[tok * width..(tok + 1) * width],
+                    &mut ref_u[a * rows..(a + 1) * rows],
+                );
+            }
+
+            // Test both 2-region (64, 32) and 3-region (128, 64, 32) fused gate+up.
+            let (regions_128, elems_128) = mixed_group_regions(assignments, experts, 32, 96);
+            let slots64_2 = assignments / 33;
+            let slots32_2 = experts.min(assignments);
+            let regions_64 = [
+                (0u32, 0usize),
+                (slots64_2 as u32, 0usize),
+                (slots32_2 as u32, slots64_2 * 65),
+            ];
+            let elems_64 = slots64_2 * 65 + slots32_2 * 33;
+            let mut d_groups = stream
+                .alloc_zeros::<i32>(elems_128.max(elems_64))
+                .map_err(failure)?;
+
+            let (exp_i, used_i, tok_i, w_i, r_i, small_i, large_i, one_i, zero_i) = (
+                experts as i32,
+                used as i32,
+                tokens as i32,
+                width as i32,
+                rows as i32,
+                32i32,
+                96i32,
+                1i32,
+                0i32,
+            );
+            for (is_three, regions) in [(false, regions_64), (true, regions_128)] {
+                if is_three {
+                    let (s128, s64, s32) = (
+                        regions[0].0 as i32,
+                        regions[1].0 as i32,
+                        regions[2].0 as i32,
+                    );
+                    let mut gb = stream.launch_builder(&fn_grp128);
+                    gb.arg(&d_ids)
+                        .arg(&mut d_groups)
+                        .arg(&exp_i)
+                        .arg(&used_i)
+                        .arg(&tok_i)
+                        .arg(&s128)
+                        .arg(&s64)
+                        .arg(&s32)
+                        .arg(&small_i)
+                        .arg(&large_i);
+                    unsafe {
+                        gb.launch(LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (1024, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map_err(failure)?;
+                } else {
+                    let (s64, s32) = (regions[1].0 as i32, regions[2].0 as i32);
+                    let mut gb = stream.launch_builder(&fn_grp64);
+                    gb.arg(&d_ids)
+                        .arg(&mut d_groups)
+                        .arg(&exp_i)
+                        .arg(&used_i)
+                        .arg(&tok_i)
+                        .arg(&s64)
+                        .arg(&s32)
+                        .arg(&small_i);
+                    unsafe {
+                        gb.launch(LaunchConfig {
+                            grid_dim: (1, 1, 1),
+                            block_dim: (1024, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map_err(failure)?;
+                }
+                let mut d_og = stream
+                    .alloc_zeros::<f32>(assignments * rows)
+                    .map_err(failure)?;
+                let mut d_ou = stream
+                    .alloc_zeros::<f32>(assignments * rows)
+                    .map_err(failure)?;
+                let names = if kind == 12 {
+                    [
+                        "moe_q4_v2_gate_up_128",
+                        "moe_q4_v2_gate_up_64",
+                        "moe_q4_v2_gate_up_32",
+                    ]
+                } else {
+                    [
+                        "moe_q6_v2_gate_up_128",
+                        "moe_q6_v2_gate_up_64",
+                        "moe_q6_v2_gate_up_32",
+                    ]
+                };
+                let row_tiles = (rows as u32).div_ceil(128);
+                for (name, (slots, offset)) in names.into_iter().zip(regions) {
+                    if slots == 0 {
+                        continue;
+                    }
+                    let f = module.load_function(name).map_err(failure)?;
+                    let reg = d_groups.slice(offset..);
+                    let mut b = stream.launch_builder(&f);
+                    b.arg(&d_wg).arg(&d_wu).arg(&d_vals).arg(&d_sc);
+                    if kind == 12 {
+                        b.arg(&d_sums);
+                    }
+                    b.arg(&mut d_og)
+                        .arg(&mut d_ou)
+                        .arg(&w_i)
+                        .arg(&r_i)
+                        .arg(&tok_i)
+                        .arg(&reg)
+                        .arg(&used_i)
+                        .arg(&one_i)
+                        .arg(&zero_i)
+                        .arg(&mut d_status);
+                    unsafe {
+                        b.launch(LaunchConfig {
+                            grid_dim: (row_tiles * 2, slots, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map_err(failure)?;
+                }
+                let og = stream.clone_dtoh(&d_og).map_err(failure)?;
+                let ou = stream.clone_dtoh(&d_ou).map_err(failure)?;
+                assert_eq!(stream.clone_dtoh(&d_status).map_err(failure)?[0], 0);
+                let cos_g = c3_cosine(&og, &ref_g);
+                let cos_u = c3_cosine(&ou, &ref_u);
+                assert!(
+                    cos_g >= 0.9995 && cos_u >= 0.9995,
+                    "moe v2 kind={kind} three={is_three}: cos_g={cos_g}, cos_u={cos_u}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn f16_decode_grid_helpers_fill_waves_for_llama_shapes() {
+        assert_eq!(f16_warps_per_pair(4096, 1, 4096), 4);
+        assert_eq!(f16_pair_matvec_grid(4096, 1, 4096), (1024, 1, 1));
+        assert_eq!(f16_warps_per_pair(4096, 1, 14336), 4);
+        assert_eq!(f16_pair_matvec_grid(4096, 1, 14336), (1024, 1, 1));
+        assert_eq!(f16_warps_per_pair(6144, 1, 4096), 4);
+        assert_eq!(f16_pair_matvec_grid(6144, 1, 4096), (1536, 1, 1));
+        assert_eq!(f16_gate_up_warps(14336, 1, 4096), 1);
+        assert_eq!(f16_gate_up_matvec_grid(14336, 1, 4096), (1792, 1, 1));
+    }
+
+    #[test]
+    #[ignore = "slow CPU-only NVRTC sm_120 CUBIN compile check (~65s)"]
+    fn int8_fast_main_module_compiles_directly_to_cubin_on_sm120() -> Result<()> {
+        if nvrtc::ensure_libraries().is_err() {
+            return Ok(());
+        }
+        let base_source = concat!(
+            include_str!("cuda/kernels.cu"),
+            "\n",
+            include_str!("cuda/prefill.cu"),
+            "\n",
+            include_str!("cuda/attention.cu"),
+            "\n",
+            include_str!("cuda/decode.cu"),
+        );
+        let source = format!(
+            "#define CUDA_KV_F16 1\n#define CUDA_PACKED_DECODE 1\n#define CUDA_REGISTER_PREFILL 1\n#define CUDA_NATIVE_HALF 1\n#define MMQ_C3_GROUPED_BLOCKS 1\n{base_source}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            include_str!("cuda/tensorcore.cu"),
+            include_str!("cuda/residual.cu"),
+            include_str!("cuda/residual_precise.cu"),
+            include_str!("cuda/residual_mma.cu"),
+            include_str!("cuda/mmq.cu"),
+            include_str!("cuda/attention_mma.cu"),
+            include_str!("cuda/gemm_f16.cu"),
+            include_str!("cuda/gemm.cu"),
+        );
+        let opts = CompileOptions {
+            fmad: Some(false),
+            options: vec!["--gpu-architecture=compute_120".into()],
+            ..Default::default()
+        };
+        // First confirm PTX compiles cleanly (gives full diagnostics if anything fails).
+        let _ptx = compile_ptx_with_opts(&source, opts.clone()).map_err(failure)?;
+        let cubin = cache::try_compile_cubin_for_test(&source, &opts);
+        assert!(
+            cubin.as_ref().is_some_and(|c| c.starts_with(b"\x7fELF")),
+            "expected direct SASS CUBIN for Int8Fast + F16 KV main module on sm_120"
+        );
+        #[cfg(feature = "qtip-research")]
+        {
+            let full_hyb = format!(
+                "#define HYB_L 12\n#define HYB_B 6\n#define HYB_Q 5\n#define HYB_UNROLL 4\n\
+                 #define HYB_SKIP_IN_RHT 0\n#define HYB_SKIP_OUT_RHT 0\n\
+                 #define HYB_MAX_K 8\n#define HYB_VEC_K 8\n{}",
+                include_str!("qtip/hyb_matvec.cu")
+            );
+            let small_hyb = format!(
+                "#define HYB_ONLY_SMALL_K 1\n#define HYB_L 12\n#define HYB_B 6\n#define HYB_Q 5\n#define HYB_UNROLL 4\n\
+                 #define HYB_SKIP_IN_RHT 0\n#define HYB_SKIP_OUT_RHT 0\n\
+                 #define HYB_MAX_K 16\n#define HYB_VEC_K 8\n{}",
+                include_str!("qtip/hyb_matvec.cu")
+            );
+            let hyb_opts = CompileOptions {
+                options: vec!["--gpu-architecture=compute_120".into()],
+                ..Default::default()
+            };
+            let full_cubin = cache::try_compile_cubin_for_test(&full_hyb, &hyb_opts)
+                .expect("full hyb_matvec.cu must compile to CUBIN");
+            let small_cubin = cache::try_compile_cubin_for_test(&small_hyb, &hyb_opts)
+                .expect("HYB_ONLY_SMALL_K hyb_matvec.cu must compile to CUBIN");
+            assert!(
+                small_cubin.len() * 2 < full_cubin.len(),
+                "expected HYB_ONLY_SMALL_K CUBIN ({}) to be < half of full ({})",
+                small_cubin.len(),
+                full_cubin.len()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an sm_80+ GPU"]
+    fn f16_decode_and_small_bk64_kernels_match_cpu_reference() -> Result<()> {
+        let context = CudaContext::new(0).map_err(failure)?;
+        let major = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .map_err(failure)?;
+        let minor = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .map_err(failure)?;
+        assert!(major >= 8);
+        let source = format!(
+            "#define CUDA_PACKED_DECODE 1\n#define CUDA_NATIVE_HALF 1\n{}\n{}\n{}",
+            include_str!("cuda/kernels.cu"),
+            include_str!("cuda/prefill.cu"),
+            include_str!("cuda/gemm_f16.cu"),
+        );
+        let ptx = cache::compile(
+            None,
+            &source,
+            CompileOptions {
+                fmad: Some(false),
+                options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+                ..Default::default()
+            },
+        )?;
+        let module = context.load_module(ptx).map_err(failure)?;
+        let stream = context.default_stream();
+
+        let make_f16 = |len: usize, seed: usize| -> (Vec<u8>, Vec<f32>) {
+            let mut bytes = Vec::with_capacity(len * 2);
+            let mut vals = Vec::with_capacity(len);
+            for i in 0..len {
+                let raw = (((i.wrapping_mul(37).wrapping_add(seed * 17)) % 201) as f32 - 100.0)
+                    * 0.015625;
+                let h = half::f16::from_f32(raw);
+                bytes.extend_from_slice(&h.to_le_bytes());
+                vals.push(h.to_f32());
+            }
+            (bytes, vals)
+        };
+        let make_x = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i.wrapping_mul(19).wrapping_add(seed * 23)) % 131) as f32 - 65.0) * 0.03)
+                .collect()
+        };
+        let matmul_ref = |w: &[f32], x: &[f32], rows: usize, width: usize, tokens: usize| {
+            let mut y = vec![0.0f32; tokens * rows];
+            for t in 0..tokens {
+                for r in 0..rows {
+                    let mut sum = 0.0f64;
+                    for k in 0..width {
+                        sum += (w[r * width + k] as f64) * (x[t * width + k] as f64);
+                    }
+                    y[t * rows + r] = sum as f32;
+                }
+            }
+            y
+        };
+        let assert_close = |actual: &[f32], expected: &[f32], tol: f32, tag: &str| {
+            assert_eq!(actual.len(), expected.len());
+            for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+                assert!(
+                    (a - e).abs() <= tol + e.abs() * 2e-3,
+                    "{tag}[{i}]: actual={a} expected={e}"
+                );
+            }
+        };
+
+        // 1. Decode kernels: matvec_f16_rows (SMEM <=4096 and global >4096), qkv, gate_up, lmhead.
+        let ids = stream.alloc_zeros::<i32>(1).map_err(failure)?;
+        for (width, rows) in [(512usize, 130usize), (4352usize, 65usize)] {
+            let (wb, wf) = make_f16(rows * width, 1);
+            let x = make_x(width, 2);
+            let expected = matmul_ref(&wf, &x, rows, width, 1);
+            let d_w = stream.clone_htod(&wb).map_err(failure)?;
+            let d_x = stream.clone_htod(&x).map_err(failure)?;
+            let mut d_y = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+            let f = module.load_function("matvec_f16_rows").map_err(failure)?;
+            let (wi, ri, zero) = (width as i32, rows as i32, 0i32);
+            let mut b = stream.launch_builder(&f);
+            b.arg(&d_w).arg(&d_x).arg(&mut d_y).arg(&wi).arg(&ri).arg(&ids).arg(&zero).arg(&zero);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: f16_pair_matvec_grid(ri, 1, wi),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            let actual = stream.clone_dtoh(&d_y).map_err(failure)?;
+            assert_close(&actual, &expected, 1e-4, "matvec_f16_rows");
+        }
+        {
+            let (width, qr, kr, vr) = (512usize, 128usize, 64usize, 64usize);
+            let (wqb, wqf) = make_f16(qr * width, 3);
+            let (wkb, wkf) = make_f16(kr * width, 4);
+            let (wvb, wvf) = make_f16(vr * width, 5);
+            let x = make_x(width, 6);
+            let d_wq = stream.clone_htod(&wqb).map_err(failure)?;
+            let d_wk = stream.clone_htod(&wkb).map_err(failure)?;
+            let d_wv = stream.clone_htod(&wvb).map_err(failure)?;
+            let d_x = stream.clone_htod(&x).map_err(failure)?;
+            let mut d_yq = stream.alloc_zeros::<f32>(qr).map_err(failure)?;
+            let mut d_yk = stream.alloc_zeros::<f32>(kr).map_err(failure)?;
+            let mut d_yv = stream.alloc_zeros::<f32>(vr).map_err(failure)?;
+            let f = module.load_function("matvec_f16_qkv").map_err(failure)?;
+            let (wi, qi, ki, vi) = (width as i32, qr as i32, kr as i32, vr as i32);
+            let mut b = stream.launch_builder(&f);
+            b.arg(&d_wq).arg(&qi).arg(&mut d_yq)
+                .arg(&d_wk).arg(&ki).arg(&mut d_yk)
+                .arg(&d_wv).arg(&vi).arg(&mut d_yv)
+                .arg(&d_x).arg(&wi);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: f16_pair_matvec_grid(qi + ki + vi, 1, wi),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            assert_close(&stream.clone_dtoh(&d_yq).map_err(failure)?, &matmul_ref(&wqf, &x, qr, width, 1), 1e-4, "matvec_f16_qkv.q");
+            assert_close(&stream.clone_dtoh(&d_yk).map_err(failure)?, &matmul_ref(&wkf, &x, kr, width, 1), 1e-4, "matvec_f16_qkv.k");
+            assert_close(&stream.clone_dtoh(&d_yv).map_err(failure)?, &matmul_ref(&wvf, &x, vr, width, 1), 1e-4, "matvec_f16_qkv.v");
+        }
+        {
+            let (width, rows) = (512usize, 130usize);
+            let (wgb, wgf) = make_f16(rows * width, 7);
+            let (wub, wuf) = make_f16(rows * width, 8);
+            let x = make_x(width, 9);
+            let g_ref = matmul_ref(&wgf, &x, rows, width, 1);
+            let u_ref = matmul_ref(&wuf, &x, rows, width, 1);
+            let expected: Vec<f32> = g_ref
+                .iter()
+                .zip(&u_ref)
+                .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                .collect();
+            let d_wg = stream.clone_htod(&wgb).map_err(failure)?;
+            let d_wu = stream.clone_htod(&wub).map_err(failure)?;
+            let d_x = stream.clone_htod(&x).map_err(failure)?;
+            let mut d_y = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+            let f = module.load_function("matvec_f16_gate_up").map_err(failure)?;
+            let (wi, ri, zero) = (width as i32, rows as i32, 0i32);
+            let mut b = stream.launch_builder(&f);
+            b.arg(&d_wg).arg(&d_wu).arg(&d_x).arg(&mut d_y).arg(&wi).arg(&ri).arg(&ids).arg(&zero);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: f16_gate_up_matvec_grid(ri, 1, wi),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            assert_close(&stream.clone_dtoh(&d_y).map_err(failure)?, &expected, 1e-4, "matvec_f16_gate_up");
+
+            let f_lm = module.load_function("matvec_f16_lmhead").map_err(failure)?;
+            let mut d_lm = stream.alloc_zeros::<f32>(rows).map_err(failure)?;
+            let mut b = stream.launch_builder(&f_lm);
+            b.arg(&d_wg).arg(&d_x).arg(&mut d_lm).arg(&wi).arg(&ri);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: ((rows as u32).div_ceil(32), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            assert_close(&stream.clone_dtoh(&d_lm).map_err(failure)?, &g_ref, 1e-4, "matvec_f16_lmhead");
+        }
+
+        // 2. Small-M BK=64 GEMM + arbitrary Split-K + fused QKV + fused Gate+Up+SwiGLU.
+        let (width, rows, tokens) = (768usize, 130usize, 37usize);
+        let (wgb, wgf) = make_f16(rows * width, 11);
+        let (wub, wuf) = make_f16(rows * width, 12);
+        let x = make_x(tokens * width, 13);
+        let x_f16: Vec<f32> = x
+            .iter()
+            .map(|&v| half::f16::from_f32(v).to_f32())
+            .collect();
+        let g_ref = matmul_ref(&wgf, &x_f16, rows, width, tokens);
+        let u_ref = matmul_ref(&wuf, &x_f16, rows, width, tokens);
+        let swi_ref: Vec<f32> = g_ref
+            .iter()
+            .zip(&u_ref)
+            .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+            .collect();
+        let d_wg = stream.clone_htod(&wgb).map_err(failure)?;
+        let d_wu = stream.clone_htod(&wub).map_err(failure)?;
+        let d_x = stream.clone_htod(&x).map_err(failure)?;
+        let f_gu = module
+            .load_function("gemm_f16_small_bk64_gate_up")
+            .map_err(failure)?;
+        let f_red = module
+            .load_function("f16_splitk_reduce_swiglu")
+            .map_err(failure)?;
+        let splits = 3u32;
+        let gx = (rows as u32).div_ceil(64);
+        let gy = (tokens as u32).div_ceil(32);
+        let mut d_yg = stream.alloc_zeros::<f32>(tokens * rows).map_err(failure)?;
+        let mut d_dummy = stream.alloc_zeros::<f32>(1).map_err(failure)?;
+        let mut d_part = stream
+            .alloc_zeros::<f32>(2 * splits as usize * tokens * rows)
+            .map_err(failure)?;
+        let (kind, wi, ri, ti) = (1i32, width as i32, rows as i32, tokens as i32);
+        let mut b = stream.launch_builder(&f_gu);
+        b.arg(&d_wg).arg(&d_wu).arg(&kind).arg(&d_x)
+            .arg(&mut d_yg).arg(&mut d_dummy).arg(&mut d_part)
+            .arg(&wi).arg(&ri).arg(&ti);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (2 * gx, gy, splits),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        let count = (tokens * rows) as i32;
+        let splits_i = splits as i32;
+        let reduce_items = if count % 4 == 0 {
+            (count / 4) as u32
+        } else {
+            count as u32
+        };
+        let mut b = stream.launch_builder(&f_red);
+        b.arg(&d_part).arg(&mut d_yg).arg(&count).arg(&splits_i);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (reduce_items.div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        assert_close(
+            &stream.clone_dtoh(&d_yg).map_err(failure)?,
+            &swi_ref,
+            2e-2,
+            "gemm_f16_small_bk64_gate_up_splitk_swiglu",
+        );
         Ok(())
     }
 }

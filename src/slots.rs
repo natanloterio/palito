@@ -6,7 +6,7 @@ mod scheduler;
 pub use run::{Advance, CancelFlag, INTERACTIVE_PREFILL_CHUNK, SlotRun};
 pub use scheduler::{Round, Scheduler, SlotState, SlotTask};
 
-use crate::{Error, Result, backend::Backend};
+use crate::{Error, Result, backend::Backend, sampling::DeviceSampleParams};
 
 pub const MAX_SLOTS: u32 = 64;
 /// Most prompt tokens one slot evaluates in an unbatched turn.
@@ -56,6 +56,15 @@ pub trait SlotBackend: Backend {
     fn decode_batch(&mut self, _rows: &[BatchRow]) -> Result<Vec<i32>> {
         Err(Error::Invalid("this backend cannot batch slots".into()))
     }
+    /// Whether `decode_batch_sampled` can batch mixed greedy, sampled, and constrained rows.
+    fn supports_sampled_batch(&self) -> bool {
+        false
+    }
+    /// Evaluates each row's token on its slot in one pass and samples or returns host logits
+    /// according to `row.sample`. A failure leaves every row's slot to be reset.
+    fn decode_batch_sampled(&mut self, _rows: &[SampledBatchRow<'_>]) -> Result<Vec<BatchOutput>> {
+        Err(Error::Invalid("this backend cannot batch sampled slots".into()))
+    }
     /// Most prompt tokens (over all rows) `prefill_batch` takes; 0 when it cannot.
     fn prompt_batch_capacity(&self) -> usize {
         0
@@ -104,6 +113,57 @@ pub trait SlotBackend: Backend {
         }
         Err(Error::Invalid("this backend cannot batch intermediate prompt chunks".into()))
     }
+    /// Evaluates prompt chunks (intermediate or final) across slots in one pass,
+    /// sampling or returning host logits for final chunks (`sample == Some(..)`).
+    fn prefill_chunks_sampled(
+        &mut self,
+        _chunks: &[SampledPromptChunk<'_>],
+    ) -> Result<Vec<Option<BatchOutput>>> {
+        Err(Error::Invalid("this backend cannot batch sampled prompt chunks".into()))
+    }
+    /// Read-only longest cached prefix length for `prompt` across all slots / radix cache.
+    /// Used by the LPM admission queue; must never mutate LRU ticks or refcounts.
+    fn peek_prefix_len(&self, _prompt: &[i32]) -> usize {
+        0
+    }
+    /// Whether this backend supports 1-step-ahead overlapped batched decode
+    /// (launching GPU step `t+1` from device tokens while CPU processes step `t`).
+    fn supports_overlap_decode(&self) -> bool {
+        false
+    }
+    /// Launches an unconstrained greedy or device-sampled decode batch asynchronously.
+    ///
+    /// When `from_prev_ring` is `None`, each row's `token` is uploaded from host.
+    /// When `from_prev_ring` is `Some(prev_ring)`, each row's input token is read
+    /// directly on device from `prev_ring`'s output buffer.
+    /// Every row must be `RowSample::Greedy` or `RowSample::Device { mask: None, .. }`.
+    fn launch_decode_batch_overlap(
+        &mut self,
+        _rows: &[SampledBatchRow<'_>],
+        _from_prev_ring: Option<usize>,
+    ) -> Result<OverlapStep> {
+        Err(Error::Invalid("this backend cannot overlap batched decode".into()))
+    }
+    /// Waits for `step`'s async DtoH copy to finish and returns its sampled tokens,
+    /// without synchronizing subsequent overlapped steps already in flight.
+    fn collect_decode_batch_overlap(&mut self, _step: OverlapStep) -> Result<Vec<i32>> {
+        Err(Error::Invalid("this backend cannot overlap batched decode".into()))
+    }
+    /// Rolls back `slot`'s KV sequence position by `steps` when a speculative
+    /// overlapped token is discarded because `slot` finished or was abandoned on
+    /// the preceding step.
+    fn rollback_slot_position(&mut self, _slot: usize, _steps: usize) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Handle for an in-flight overlapped batched decode step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlapStep {
+    /// Device/host ring buffer index (`0` or `1`).
+    pub ring: usize,
+    /// Number of rows in the launched batch.
+    pub rows: usize,
 }
 
 /// One slot's last prompt tokens in a batched prompt step, evaluated at `position`.
@@ -123,12 +183,52 @@ pub struct PromptChunk<'a> {
     pub sample: bool,
 }
 
+/// One slot's prompt chunk in `SlotBackend::prefill_chunks_sampled`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SampledPromptChunk<'a> {
+    pub slot: usize,
+    pub position: u32,
+    pub tokens: &'a [i32],
+    /// `Some(sample)` for the final chunk of a prompt; `None` for intermediate chunks.
+    pub sample: Option<RowSample<'a>>,
+}
+
 /// One slot's next token in a batched decode step: `token` evaluated at `position`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatchRow {
     pub slot: usize,
     pub token: i32,
     pub position: u32,
+}
+
+/// How one row in `SlotBackend::decode_batch_sampled` selects its next token.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RowSample<'a> {
+    /// Greedy argmax on device, no grammar mask.
+    Greedy,
+    /// Device sampling with optional packed `u32` vocab bitmask.
+    Device {
+        params: DeviceSampleParams,
+        mask: Option<&'a [u32]>,
+    },
+    /// Backend returns host logits for this row (penalties / `logit_bias` fallback).
+    HostLogits,
+}
+
+/// One slot's input row in `SlotBackend::decode_batch_sampled`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SampledBatchRow<'a> {
+    pub slot: usize,
+    pub token: i32,
+    pub position: u32,
+    pub sample: RowSample<'a>,
+}
+
+/// One slot's output from `SlotBackend::decode_batch_sampled`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BatchOutput {
+    Token(i32),
+    Logits(Vec<f32>),
 }
 
 /// A free slot that could take a request.

@@ -6,14 +6,14 @@
 //! that opens for the model, and prefill chunks of up to 4096 tokens. `palito
 //! chat`, `palito serve` and the C API (`crate::ffi`) all build on this type.
 
-mod open;
+pub(crate) mod open;
 mod output;
 mod slots;
 mod text;
 mod tools;
 
 pub use output::SlotReply;
-pub use slots::SlotEngine;
+pub use slots::{PreparedSlotRun, PromptPreparer, SlotEngine};
 pub use tools::ToolCompletion;
 
 pub(crate) use output::{ReplyOutput, RunStats};
@@ -70,6 +70,9 @@ pub struct EngineOptions {
     /// Optional Quest 64-token page-sparse KV token budget (`>= 256`, default: `None` = dense).
     #[cfg(feature = "cuda")]
     pub sparse_kv_tokens: Option<u32>,
+    /// Optional forced resident GPU layer count for dense layer-by-layer offloading (`None` = auto).
+    #[cfg(feature = "cuda")]
+    pub gpu_layers: Option<usize>,
     /// None: on for the tiled profiles, dropped if it cannot be captured.
     #[cfg(feature = "cuda")]
     pub decode_graph: Option<bool>,
@@ -80,6 +83,16 @@ pub struct EngineOptions {
     /// CUDA: reuse the previous prompt's K/V when the next prompt starts with it
     /// (a chat resent with one more turn). Greedy output is unchanged.
     pub prefix_cache: bool,
+    /// CUDA: enable shared 16-token paged FP16 KV arena + zero-copy radix prefix
+    /// sharing across `--parallel > 1` server slots (`PALITO_NO_PAGED_KV=1` disables).
+    #[cfg(feature = "cuda")]
+    pub paged_kv: bool,
+    /// CUDA: optional VRAM fraction (`0.1..=0.9`) dedicated to the shared paged KV pool
+    /// (implicitly enables `paged_kv`; default sizes the pool from `--context`).
+    #[cfg(feature = "cuda")]
+    pub kv_pool_fraction: Option<f32>,
+    /// CPU GGUF: enable usage-driven 1-bit auto-tuning, telemetry, and auto-healing.
+    pub auto_tune: Option<crate::autotune::AutoTuneConfig>,
 }
 
 impl Default for EngineOptions {
@@ -106,10 +119,17 @@ impl Default for EngineOptions {
             #[cfg(feature = "cuda")]
             sparse_kv_tokens: None,
             #[cfg(feature = "cuda")]
+            gpu_layers: None,
+            #[cfg(feature = "cuda")]
             decode_graph: None,
             chat_template: None,
             mmproj: None,
             prefix_cache: true,
+            #[cfg(feature = "cuda")]
+            paged_kv: false,
+            #[cfg(feature = "cuda")]
+            kv_pool_fraction: None,
+            auto_tune: None,
         }
     }
 }
@@ -247,9 +267,13 @@ impl<B: Backend + ?Sized> Engine<B> {
         executor.detokenize(&[])?;
         let vocabulary = executor.info().vocab_tokens as i32;
         let eog = (0..vocabulary).filter(|&id| executor.is_eog(id)).collect();
+        let tokenizer = match executor.shared_tokenizer() {
+            Some(tok) => tok,
+            None => Arc::new(Tokenizer::open(path)?),
+        };
         Ok(Self {
             executor,
-            tokenizer: Arc::new(Tokenizer::open(path)?),
+            tokenizer,
             eog,
             template,
             profile,
@@ -396,74 +420,12 @@ impl<B: Backend + ?Sized> Engine<B> {
         rendered_prompt: &str,
         messages: &[Message],
     ) -> Result<(Vec<crate::vision::PromptChunk>, usize)> {
-        let projector = self.vision.as_ref().ok_or_else(|| {
-            Error::Invalid(
-                "this model has no vision projector loaded; pass --mmproj <path>".into(),
-            )
-        })?;
-        let all_images: Vec<&crate::vision::ImageInput> =
-            messages.iter().flat_map(|m| m.images.iter()).collect();
-        let (texts, indices) = crate::vision::split_prompt_placeholders(rendered_prompt);
-        let (img_beg, img_end) = projector.arch().image_markers();
-        let beg_id = self.tokenizer.special_token_id(img_beg);
-        let end_id = self.tokenizer.special_token_id(img_end);
-
-        let mut chunks: Vec<crate::vision::PromptChunk> = Vec::new();
-        let mut total_tokens = 0usize;
-        let mut first_text = true;
-
-        for (seg_idx, text) in texts.iter().enumerate() {
-            let mut seg_tokens = if !text.is_empty() || first_text {
-                if first_text {
-                    first_text = false;
-                    self.tokenizer.tokenize(text)?
-                } else {
-                    self.tokenizer.tokenize_without_bos(text)?
-                }
-            } else {
-                Vec::new()
-            };
-            if seg_idx < indices.len() {
-                if let Some(id) = beg_id {
-                    seg_tokens.push(id);
-                }
-                if !seg_tokens.is_empty() {
-                    total_tokens += seg_tokens.len();
-                    chunks.push(crate::vision::PromptChunk::Tokens(seg_tokens));
-                }
-                let img_idx = indices[seg_idx];
-                let input = all_images.get(img_idx).ok_or_else(|| {
-                    Error::Invalid(format!("image placeholder index {img_idx} out of range"))
-                })?;
-                let encoded = projector.encode_input(input)?;
-                total_tokens += encoded.n_tokens;
-                chunks.push(crate::vision::PromptChunk::Embeddings {
-                    data: encoded.embeddings,
-                    count: encoded.n_tokens,
-                });
-                if let Some(id) = end_id {
-                    total_tokens += 1;
-                    chunks.push(crate::vision::PromptChunk::Tokens(vec![id]));
-                }
-            } else if !seg_tokens.is_empty() {
-                total_tokens += seg_tokens.len();
-                chunks.push(crate::vision::PromptChunk::Tokens(seg_tokens));
-            }
-        }
-
-        // Merge adjacent Token chunks for cleaner prefill batches.
-        let mut merged: Vec<crate::vision::PromptChunk> = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            match (merged.last_mut(), chunk) {
-                (
-                    Some(crate::vision::PromptChunk::Tokens(prev)),
-                    crate::vision::PromptChunk::Tokens(next),
-                ) => prev.extend(next),
-                (_, chunk) => merged.push(chunk),
-            }
-        }
-
-        Ok((merged, total_tokens))
+        build_multimodal_chunks_with(
+            self.vision.as_deref(),
+            &self.tokenizer,
+            rendered_prompt,
+            messages,
+        )
     }
 
     fn generate_multimodal(
@@ -512,7 +474,10 @@ impl<B: Backend + ?Sized> Engine<B> {
         };
         let sample = match result {
             Ok(sample) => Some(sample),
-            Err(Error::Cancelled) => None,
+            Err(Error::Cancelled) => {
+                self.executor.on_request_complete()?;
+                None
+            }
             Err(error) => return Err(error),
         };
         if sample.is_some() {
@@ -597,7 +562,10 @@ impl<B: Backend + ?Sized> Engine<B> {
         };
         let sample = match result {
             Ok(sample) => Some(sample),
-            Err(Error::Cancelled) => None,
+            Err(Error::Cancelled) => {
+                self.executor.on_request_complete()?;
+                None
+            }
             Err(error) => return Err(error),
         };
         if sample.is_some() {
@@ -619,6 +587,82 @@ impl<B: Backend + ?Sized> Engine<B> {
 
 pub(super) fn messages_have_images(messages: &[Message]) -> bool {
     messages.iter().any(|m| !m.images.is_empty())
+}
+
+pub(super) fn build_multimodal_chunks_with(
+    vision: Option<&crate::vision::VisionProjector>,
+    tokenizer: &Tokenizer,
+    rendered_prompt: &str,
+    messages: &[Message],
+) -> Result<(Vec<crate::vision::PromptChunk>, usize)> {
+    let projector = vision.ok_or_else(|| {
+        Error::Invalid(
+            "this model has no vision projector loaded; pass --mmproj <path>".into(),
+        )
+    })?;
+    let all_images: Vec<&crate::vision::ImageInput> =
+        messages.iter().flat_map(|m| m.images.iter()).collect();
+    let (texts, indices) = crate::vision::split_prompt_placeholders(rendered_prompt);
+    let (img_beg, img_end) = projector.arch().image_markers();
+    let beg_id = tokenizer.special_token_id(img_beg);
+    let end_id = tokenizer.special_token_id(img_end);
+
+    let mut chunks: Vec<crate::vision::PromptChunk> = Vec::new();
+    let mut total_tokens = 0usize;
+    let mut first_text = true;
+
+    for (seg_idx, text) in texts.iter().enumerate() {
+        let mut seg_tokens = if !text.is_empty() || first_text {
+            if first_text {
+                first_text = false;
+                tokenizer.tokenize(text)?
+            } else {
+                tokenizer.tokenize_without_bos(text)?
+            }
+        } else {
+            Vec::new()
+        };
+        if seg_idx < indices.len() {
+            if let Some(id) = beg_id {
+                seg_tokens.push(id);
+            }
+            if !seg_tokens.is_empty() {
+                total_tokens += seg_tokens.len();
+                chunks.push(crate::vision::PromptChunk::Tokens(seg_tokens));
+            }
+            let img_idx = indices[seg_idx];
+            let input = all_images.get(img_idx).ok_or_else(|| {
+                Error::Invalid(format!("image placeholder index {img_idx} out of range"))
+            })?;
+            let encoded = projector.encode_input(input)?;
+            total_tokens += encoded.n_tokens;
+            chunks.push(crate::vision::PromptChunk::Embeddings {
+                data: encoded.embeddings,
+                count: encoded.n_tokens,
+            });
+            if let Some(id) = end_id {
+                total_tokens += 1;
+                chunks.push(crate::vision::PromptChunk::Tokens(vec![id]));
+            }
+        } else if !seg_tokens.is_empty() {
+            total_tokens += seg_tokens.len();
+            chunks.push(crate::vision::PromptChunk::Tokens(seg_tokens));
+        }
+    }
+
+    // Merge adjacent Token chunks for cleaner prefill batches.
+    let mut merged: Vec<crate::vision::PromptChunk> = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        match (merged.last_mut(), chunk) {
+            (
+                Some(crate::vision::PromptChunk::Tokens(prev)),
+                crate::vision::PromptChunk::Tokens(next),
+            ) => prev.extend(next),
+            (_, chunk) => merged.push(chunk),
+        }
+    }
+
+    Ok((merged, total_tokens))
 }
 
 struct TextRequest {

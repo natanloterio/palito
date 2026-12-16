@@ -1,0 +1,17 @@
+#!/bin/sh
+# Refuses to push a v* tag whose tree has no recorded GPU smoke test: pushing the
+# tag publishes to every registry. Other pushes are not checked.
+# Enable once per clone: git config core.hooksPath .githooks
+set -eu
+
+stamps="$(git rev-parse --git-common-dir)/palito-smoke"
+while read -r _local_ref local_sha remote_ref _remote_sha; do
+    case "$remote_ref" in refs/tags/v[0-9]*) ;; *) continue ;; esac
+    case "$local_sha" in *[!0]*) ;; *) continue ;; esac # deleting a tag
+    tree="$(git rev-parse "$local_sha^{tree}")"
+    if [ ! -f "$stamps/$tree" ]; then
+        echo "pre-push: ${remote_ref#refs/tags/} has no passing GPU smoke test." >&2
+        echo "Check out the tag and run: python3 scripts/smoke_release.py --build" >&2
+        exit 1
+    fi
+done

@@ -72,6 +72,11 @@ pub trait Backend {
     }
     fn tokenize(&self, text: &str) -> Result<Vec<i32>>;
     fn detokenize(&self, tokens: &[i32]) -> Result<String>;
+    /// Shared reference to the backend's already-constructed tokenizer, if any, so
+    /// high-level callers (`Engine`) avoid re-parsing the GGUF vocabulary & merges.
+    fn shared_tokenizer(&self) -> Option<std::sync::Arc<crate::tokenizer::Tokenizer>> {
+        None
+    }
     fn reset(&mut self) -> Result<()>;
     fn evaluate(&mut self, tokens: &[i32], position: u32) -> Result<()>;
     /// Complete evaluation for greedy generation. Full host logits need not be
@@ -148,6 +153,10 @@ pub trait Backend {
     ) -> Result<()> {
         self.evaluate_embeddings(embeddings, position)
     }
+    /// Hook invoked at request completion boundaries for idle maintenance (e.g., auto-tune flush/demote).
+    fn on_request_complete(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl<B: Backend + ?Sized> Backend for Box<B> {
@@ -162,6 +171,9 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
     }
     fn detokenize(&self, tokens: &[i32]) -> Result<String> {
         (**self).detokenize(tokens)
+    }
+    fn shared_tokenizer(&self) -> Option<std::sync::Arc<crate::tokenizer::Tokenizer>> {
+        (**self).shared_tokenizer()
     }
     fn reset(&mut self) -> Result<()> {
         (**self).reset()
@@ -222,6 +234,9 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
         position: u32,
     ) -> Result<()> {
         (**self).evaluate_embeddings_for_sampling(embeddings, position)
+    }
+    fn on_request_complete(&mut self) -> Result<()> {
+        (**self).on_request_complete()
     }
 }
 

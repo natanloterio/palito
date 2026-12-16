@@ -53,17 +53,17 @@ impl Model {
         }
     }
 
-    fn tokenizer(&self) -> &Result<crate::tokenizer::Tokenizer> {
+    fn tokenizer(&self) -> std::result::Result<&crate::tokenizer::Tokenizer, &Error> {
         match self {
-            Self::Bert(model) => &model.tokenizer,
-            Self::Dense(model) => &model.spec.tokenizer,
-            Self::Gemma4(model) => &model.tokenizer,
-            Self::Hybrid(model) => &model.tokenizer,
-            Self::HypersphereResolvent(model) => &model.tokenizer,
-            Self::Lfm3(model) => &model.tokenizer,
-            Self::Mamba(model) => &model.tokenizer,
-            Self::Wave3(model) => &model.tokenizer,
-            Self::Wave4(model) => model.tokenizer(),
+            Self::Bert(model) => model.tokenizer.as_ref(),
+            Self::Dense(model) => model.spec.tokenizer.as_deref(),
+            Self::Gemma4(model) => model.tokenizer.as_ref(),
+            Self::Hybrid(model) => model.tokenizer.as_ref(),
+            Self::HypersphereResolvent(model) => model.tokenizer.as_ref(),
+            Self::Lfm3(model) => model.tokenizer.as_ref(),
+            Self::Mamba(model) => model.tokenizer.as_ref(),
+            Self::Wave3(model) => model.tokenizer.as_ref(),
+            Self::Wave4(model) => model.tokenizer().as_ref(),
         }
     }
 }
@@ -683,14 +683,12 @@ impl Backend for ReferenceBackend {
     fn tokenize(&self, text: &str) -> Result<Vec<i32>> {
         self.model
             .tokenizer()
-            .as_ref()
             .map_err(|e| Error::Backend(e.to_string()))?
             .tokenize(text)
     }
     fn detokenize(&self, tokens: &[i32]) -> Result<String> {
         self.model
             .tokenizer()
-            .as_ref()
             .map_err(|e| Error::Backend(e.to_string()))?
             .detokenize(tokens)
     }

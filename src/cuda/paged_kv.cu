@@ -48,6 +48,12 @@ __device__ __forceinline__ float2 pkv_f16x2_to_f32x2(pkv_u32 packed) {
     return make_float2(lo, hi);
 }
 
+__device__ __forceinline__ pkv_u32 pkv_f32x2_to_f16x2(float lo, float hi) {
+    pkv_u32 out;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(lo), "f"(hi));
+    return out;
+}
+
 // Unpacks 4 consecutive +8-biased INT4 nibbles (packed in a uint16_t:
 //   bits  0.. 3 -> ch0, bits  4.. 7 -> ch1,
 //   bits  8..11 -> ch2, bits 12..15 -> ch3)
@@ -1540,5 +1546,783 @@ extern "C" __global__ void __launch_bounds__(1)
 paged_kv_write_i32(int *__restrict__ dst, int value) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         *dst = value;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 4. Unrotated KvPageFormat::Fp16 Kernels (16-token pages, standard FP16 K/V)
+//    Physical layout per (page_id, kv_head):
+//      - k_fp16: 16 * head_dim * 2 bytes  (4096 B @ d=128)
+//      - v_fp16: 16 * head_dim * 2 bytes  (4096 B @ d=128)
+//    Total stride_bytes = 64 * head_dim   (8192 B @ d=128)
+// -----------------------------------------------------------------------------
+
+// Single-sequence FP16 paged KV append (F32 or F16 input).
+// Grid: (ceil(num_new_tokens / 4), n_kv_heads, 1), Block: (128, 1, 1) [4 warps]
+extern "C" __global__ void __launch_bounds__(128)
+paged_kv_append_fp16(
+    const void *__restrict__ k_new,
+    const void *__restrict__ v_new,
+    pkv_u8 *__restrict__ pool,
+    const int *__restrict__ block_table_d,
+    const int *__restrict__ start_pos_d,
+    int start_pos_offset,
+    int use_device_pos,
+    int num_new_tokens,
+    int n_kv_heads,
+    int head_dim,
+    int input_is_f16
+) {
+    const int warp_in_blk = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int tok_idx = (int)blockIdx.x * 4 + warp_in_blk;
+    const int kv_h = (int)blockIdx.y;
+    if (tok_idx >= num_new_tokens || kv_h >= n_kv_heads) return;
+
+    const int base_pos = (use_device_pos ? (*start_pos_d) : 0) + start_pos_offset;
+    const int abs_pos = base_pos + tok_idx;
+    const int logical_page = abs_pos >> 4;
+    const int slot = abs_pos & 15;
+    const int phys_page = block_table_d[logical_page];
+
+    const pkv_u64 stride_bytes = 64ULL * (pkv_u64)head_dim;
+    pkv_u16 *blk_u16 = (pkv_u16 *)(pool + ((pkv_u64)phys_page * (pkv_u64)n_kv_heads + (pkv_u64)kv_h) * stride_bytes);
+    pkv_u16 *k_dst = blk_u16 + (pkv_u64)slot * (pkv_u64)head_dim;
+    pkv_u16 *v_dst = blk_u16 + (pkv_u64)(PKV_PAGE_SIZE + slot) * (pkv_u64)head_dim;
+    const pkv_u64 src_base = ((pkv_u64)tok_idx * (pkv_u64)n_kv_heads + (pkv_u64)kv_h) * (pkv_u64)head_dim;
+
+    if (head_dim == 128) {
+        const pkv_u64 off = src_base + (pkv_u64)(lane * 4);
+        if (!input_is_f16) {
+            float4 k4 = *(const float4 *)((const float *)k_new + off);
+            float4 v4 = *(const float4 *)((const float *)v_new + off);
+            ((uint2 *)k_dst)[lane] = make_uint2(pkv_f32x2_to_f16x2(k4.x, k4.y), pkv_f32x2_to_f16x2(k4.z, k4.w));
+            ((uint2 *)v_dst)[lane] = make_uint2(pkv_f32x2_to_f16x2(v4.x, v4.y), pkv_f32x2_to_f16x2(v4.z, v4.w));
+        } else {
+            ((uint2 *)k_dst)[lane] = *(const uint2 *)((const pkv_u16 *)k_new + off);
+            ((uint2 *)v_dst)[lane] = *(const uint2 *)((const pkv_u16 *)v_new + off);
+        }
+    } else {
+        const int elems = head_dim >> 5;
+        const pkv_u64 off = src_base + (pkv_u64)(lane * elems);
+        for (int c = 0; c < elems; ++c) {
+            if (!input_is_f16) {
+                k_dst[lane * elems + c] = pkv_f32_to_f16(((const float *)k_new)[off + c]);
+                v_dst[lane * elems + c] = pkv_f32_to_f16(((const float *)v_new)[off + c]);
+            } else {
+                k_dst[lane * elems + c] = ((const pkv_u16 *)k_new)[off + c];
+                v_dst[lane * elems + c] = ((const pkv_u16 *)v_new)[off + c];
+            }
+        }
+    }
+}
+
+// Multi-slot batched FP16 paged KV append (F32 K/V input -> paged FP16 pool).
+// Works for both multi-slot decode (row_slot_idx[r] = r) and multi-slot prefill (row_slot_idx[r] = seg).
+// 100% CUDA-Graph capturable via fixed-shape block_tables + positions device buffers.
+// Grid: (ceil(total_rows / 4), n_kv_heads, 1), Block: (128, 1, 1) [4 warps]
+extern "C" __global__ void __launch_bounds__(128)
+paged_kv_append_slots_fp16(
+    const float *__restrict__ k_new,
+    const float *__restrict__ v_new,
+    pkv_u8 *__restrict__ pool,
+    const int *__restrict__ block_tables,
+    const int *__restrict__ row_slot_idx,
+    const int *__restrict__ positions,
+    int max_blocks_per_seq,
+    int total_rows,
+    int n_kv_heads,
+    int head_dim
+) {
+    const int warp_in_blk = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = (int)blockIdx.x * 4 + warp_in_blk;
+    const int kv_h = (int)blockIdx.y;
+    if (row >= total_rows || kv_h >= n_kv_heads) return;
+
+    const int abs_pos = positions[row];
+    const int slot_idx = row_slot_idx[row];
+    const int logical_page = abs_pos >> 4;
+    const int page_slot = abs_pos & 15;
+    const int phys_page = block_tables[(pkv_u64)slot_idx * (pkv_u64)max_blocks_per_seq + (pkv_u64)logical_page];
+
+    const pkv_u64 stride_bytes = 64ULL * (pkv_u64)head_dim;
+    pkv_u16 *blk_u16 = (pkv_u16 *)(pool + ((pkv_u64)phys_page * (pkv_u64)n_kv_heads + (pkv_u64)kv_h) * stride_bytes);
+    pkv_u16 *k_dst = blk_u16 + (pkv_u64)page_slot * (pkv_u64)head_dim;
+    pkv_u16 *v_dst = blk_u16 + (pkv_u64)(PKV_PAGE_SIZE + page_slot) * (pkv_u64)head_dim;
+    const pkv_u64 src_base = ((pkv_u64)row * (pkv_u64)n_kv_heads + (pkv_u64)kv_h) * (pkv_u64)head_dim;
+
+    if (head_dim == 128) {
+        const pkv_u64 off = src_base + (pkv_u64)(lane * 4);
+        float4 k4 = *(const float4 *)(k_new + off);
+        float4 v4 = *(const float4 *)(v_new + off);
+        ((uint2 *)k_dst)[lane] = make_uint2(pkv_f32x2_to_f16x2(k4.x, k4.y), pkv_f32x2_to_f16x2(k4.z, k4.w));
+        ((uint2 *)v_dst)[lane] = make_uint2(pkv_f32x2_to_f16x2(v4.x, v4.y), pkv_f32x2_to_f16x2(v4.z, v4.w));
+    } else {
+        const int elems = head_dim >> 5;
+        const pkv_u64 off = src_base + (pkv_u64)(lane * elems);
+        for (int c = 0; c < elems; ++c) {
+            k_dst[lane * elems + c] = pkv_f32_to_f16(k_new[off + c]);
+            v_dst[lane * elems + c] = pkv_f32_to_f16(v_new[off + c]);
+        }
+    }
+}
+
+// Single-sequence split-KV Flash-Decoding for unrotated KvPageFormat::Fp16.
+// Compatible with paged_k4v4_flash_reduce.
+// Grid:  (num_splits, n_q_heads, M)
+// Block: (32, 1, 1) [1 warp per (split, q_head, m_row)]
+extern "C" __global__ void __launch_bounds__(32)
+paged_fp16_flash_decode(
+    const float *__restrict__ q_in,
+    const pkv_u8 *__restrict__ pool,
+    const int *__restrict__ block_table_d,
+    const int *__restrict__ seq_len_d,
+    const pkv_u64 *__restrict__ tree_mask_d,
+    float *__restrict__ part_o,
+    float *__restrict__ part_m,
+    float *__restrict__ part_l,
+    int n_q_heads,
+    int n_kv_heads,
+    int head_dim,
+    int num_splits,
+    int m_count,
+    int use_tree_mask
+) {
+    const int split_id = (int)blockIdx.x;
+    const int q_h = (int)blockIdx.y;
+    const int m_row = (int)blockIdx.z;
+    const int lane = (int)threadIdx.x & 31;
+    const int gqa_group = n_q_heads / n_kv_heads;
+    const int kv_h = q_h / gqa_group;
+
+    const int S = *seq_len_d;
+    const float inv_sqrt_d = 1.0f / sqrtf((float)head_dim);
+    const pkv_u64 meta_idx = ((pkv_u64)m_row * (pkv_u64)num_splits + (pkv_u64)split_id) * (pkv_u64)n_q_heads + (pkv_u64)q_h;
+
+    const int num_blocks = (S > 0) ? ((S + PKV_PAGE_SIZE - 1) >> 4) : 0;
+    const int blocks_per_split = (num_splits > 0) ? ((num_blocks + num_splits - 1) / num_splits) : 0;
+    const int b_start = split_id * blocks_per_split;
+    const int b_end = (b_start + blocks_per_split < num_blocks) ? (b_start + blocks_per_split) : num_blocks;
+
+    if (b_start >= b_end) {
+        if (lane == 0) {
+            part_m[meta_idx] = PKV_NEG_INF;
+            part_l[meta_idx] = 0.0f;
+        }
+        return;
+    }
+
+    const float *q_row = q_in + ((pkv_u64)m_row * (pkv_u64)n_q_heads + (pkv_u64)q_h) * (pkv_u64)head_dim;
+    const pkv_u64 stride_bytes = 64ULL * (pkv_u64)head_dim;
+
+    if (head_dim == 128) {
+        float4 q4 = *(const float4 *)(q_row + lane * 4);
+        const float q0 = q4.x * inv_sqrt_d;
+        const float q1 = q4.y * inv_sqrt_d;
+        const float q2 = q4.z * inv_sqrt_d;
+        const float q3 = q4.w * inv_sqrt_d;
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        float m_i = PKV_NEG_INF, l_i = 0.0f;
+
+        for (int lb = b_start; lb < b_end; ++lb) {
+            const int pb = block_table_d[lb];
+            const pkv_u16 *blk_u16 = (const pkv_u16 *)(pool + ((pkv_u64)pb * (pkv_u64)n_kv_heads + (pkv_u64)kv_h) * stride_bytes);
+            const int tile_len = (S - (lb << 4) < PKV_PAGE_SIZE) ? (S - (lb << 4)) : PKV_PAGE_SIZE;
+            for (int j = 0; j < tile_len; ++j) {
+                const int abs_t = (lb << 4) + j;
+                if (!pkv_token_visible(abs_t, S, m_row, m_count, use_tree_mask, tree_mask_d)) continue;
+                const uint2 kb = ((const uint2 *)(blk_u16 + (pkv_u64)j * 128ULL))[lane];
+                const float2 k01 = pkv_f16x2_to_f32x2(kb.x);
+                const float2 k23 = pkv_f16x2_to_f32x2(kb.y);
+                const float score = pkv_warp_sum(q0 * k01.x + q1 * k01.y + q2 * k23.x + q3 * k23.y);
+                const float m_new = fmaxf(m_i, score);
+                const float alpha = (m_i > -1.0e29f) ? expf(m_i - m_new) : 0.0f;
+                const float p = expf(score - m_new);
+                const uint2 vb = ((const uint2 *)(blk_u16 + (pkv_u64)(PKV_PAGE_SIZE + j) * 128ULL))[lane];
+                const float2 v01 = pkv_f16x2_to_f32x2(vb.x);
+                const float2 v23 = pkv_f16x2_to_f32x2(vb.y);
+                o0 = o0 * alpha + p * v01.x;
+                o1 = o1 * alpha + p * v01.y;
+                o2 = o2 * alpha + p * v23.x;
+                o3 = o3 * alpha + p * v23.y;
+                l_i = l_i * alpha + p;
+                m_i = m_new;
+            }
+        }
+        *(float4 *)(part_o + meta_idx * 128ULL + (pkv_u64)(lane * 4)) = make_float4(o0, o1, o2, o3);
+        if (lane == 0) {
+            part_m[meta_idx] = m_i;
+            part_l[meta_idx] = l_i;
+        }
+    } else if (head_dim == 64) {
+        const float q0 = q_row[lane * 2 + 0] * inv_sqrt_d;
+        const float q1 = q_row[lane * 2 + 1] * inv_sqrt_d;
+        float o0 = 0.0f, o1 = 0.0f;
+        float m_i = PKV_NEG_INF, l_i = 0.0f;
+
+        for (int lb = b_start; lb < b_end; ++lb) {
+            const int pb = block_table_d[lb];
+            const pkv_u16 *blk_u16 = (const pkv_u16 *)(pool + ((pkv_u64)pb * (pkv_u64)n_kv_heads + (pkv_u64)kv_h) * stride_bytes);
+            const int tile_len = (S - (lb << 4) < PKV_PAGE_SIZE) ? (S - (lb << 4)) : PKV_PAGE_SIZE;
+            for (int j = 0; j < tile_len; ++j) {
+                const int abs_t = (lb << 4) + j;
+                if (!pkv_token_visible(abs_t, S, m_row, m_count, use_tree_mask, tree_mask_d)) continue;
+                const pkv_u32 kb = ((const pkv_u32 *)(blk_u16 + (pkv_u64)j * 64ULL))[lane];
+                const float2 k01 = pkv_f16x2_to_f32x2(kb);
+                const float score = pkv_warp_sum(q0 * k01.x + q1 * k01.y);
+                const float m_new = fmaxf(m_i, score);
+                const float alpha = (m_i > -1.0e29f) ? expf(m_i - m_new) : 0.0f;
+                const float p = expf(score - m_new);
+                const pkv_u32 vb = ((const pkv_u32 *)(blk_u16 + (pkv_u64)(PKV_PAGE_SIZE + j) * 64ULL))[lane];
+                const float2 v01 = pkv_f16x2_to_f32x2(vb);
+                o0 = o0 * alpha + p * v01.x;
+                o1 = o1 * alpha + p * v01.y;
+                l_i = l_i * alpha + p;
+                m_i = m_new;
+            }
+        }
+        float *dst = part_o + meta_idx * 64ULL + (pkv_u64)(lane * 2);
+        dst[0] = o0;
+        dst[1] = o1;
+        if (lane == 0) {
+            part_m[meta_idx] = m_i;
+            part_l[meta_idx] = l_i;
+        }
+    } else if (head_dim == 256) {
+        float4 qa = *(const float4 *)(q_row + lane * 4);
+        float4 qb = *(const float4 *)(q_row + 128 + lane * 4);
+        const float q0 = qa.x * inv_sqrt_d, q1 = qa.y * inv_sqrt_d, q2 = qa.z * inv_sqrt_d, q3 = qa.w * inv_sqrt_d;
+        const float q4 = qb.x * inv_sqrt_d, q5 = qb.y * inv_sqrt_d, q6 = qb.z * inv_sqrt_d, q7 = qb.w * inv_sqrt_d;
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+        float m_i = PKV_NEG_INF, l_i = 0.0f;
+
+        for (int lb = b_start; lb < b_end; ++lb) {
+            const int pb = block_table_d[lb];
+            const pkv_u16 *blk_u16 = (const pkv_u16 *)(pool + ((pkv_u64)pb * (pkv_u64)n_kv_heads + (pkv_u64)kv_h) * stride_bytes);
+            const int tile_len = (S - (lb << 4) < PKV_PAGE_SIZE) ? (S - (lb << 4)) : PKV_PAGE_SIZE;
+            for (int j = 0; j < tile_len; ++j) {
+                const int abs_t = (lb << 4) + j;
+                if (!pkv_token_visible(abs_t, S, m_row, m_count, use_tree_mask, tree_mask_d)) continue;
+                const uint2 ka = ((const uint2 *)(blk_u16 + (pkv_u64)j * 256ULL))[lane];
+                const uint2 kb = ((const uint2 *)(blk_u16 + (pkv_u64)j * 256ULL + 128ULL))[lane];
+                const float2 k01 = pkv_f16x2_to_f32x2(ka.x), k23 = pkv_f16x2_to_f32x2(ka.y);
+                const float2 k45 = pkv_f16x2_to_f32x2(kb.x), k67 = pkv_f16x2_to_f32x2(kb.y);
+                const float score = pkv_warp_sum(
+                    q0 * k01.x + q1 * k01.y + q2 * k23.x + q3 * k23.y +
+                    q4 * k45.x + q5 * k45.y + q6 * k67.x + q7 * k67.y);
+                const float m_new = fmaxf(m_i, score);
+                const float alpha = (m_i > -1.0e29f) ? expf(m_i - m_new) : 0.0f;
+                const float p = expf(score - m_new);
+                const uint2 va = ((const uint2 *)(blk_u16 + (pkv_u64)(PKV_PAGE_SIZE + j) * 256ULL))[lane];
+                const uint2 vb = ((const uint2 *)(blk_u16 + (pkv_u64)(PKV_PAGE_SIZE + j) * 256ULL + 128ULL))[lane];
+                const float2 v01 = pkv_f16x2_to_f32x2(va.x), v23 = pkv_f16x2_to_f32x2(va.y);
+                const float2 v45 = pkv_f16x2_to_f32x2(vb.x), v67 = pkv_f16x2_to_f32x2(vb.y);
+                o0 = o0 * alpha + p * v01.x; o1 = o1 * alpha + p * v01.y;
+                o2 = o2 * alpha + p * v23.x; o3 = o3 * alpha + p * v23.y;
+                o4 = o4 * alpha + p * v45.x; o5 = o5 * alpha + p * v45.y;
+                o6 = o6 * alpha + p * v67.x; o7 = o7 * alpha + p * v67.y;
+                l_i = l_i * alpha + p;
+                m_i = m_new;
+            }
+        }
+        float *dst = part_o + meta_idx * 256ULL;
+        *(float4 *)(dst + lane * 4) = make_float4(o0, o1, o2, o3);
+        *(float4 *)(dst + 128 + lane * 4) = make_float4(o4, o5, o6, o7);
+        if (lane == 0) {
+            part_m[meta_idx] = m_i;
+            part_l[meta_idx] = l_i;
+        }
+    }
+}
+
+// Adaptive active split count for paged FP16 multi-slot decode attention.
+// Enforces >= 8 pages (128 tokens) per active split so short/medium contexts avoid
+// launching 16 tiny splits and reading/writing 16x split-KV partials, while keeping
+// the host launch grid (`num_splits`) constant for sequence-length-independent CUDA Graphs.
+__device__ __forceinline__ int pkv_fp16_active_splits(int num_blocks, int max_splits) {
+    if (num_blocks <= 0 || max_splits <= 1) return (num_blocks > 0) ? 1 : 0;
+    int wanted = (num_blocks + 7) >> 3;
+    return (wanted < max_splits) ? wanted : max_splits;
+}
+
+// Multi-slot split-KV paged decode attention for unrotated KvPageFormat::Fp16.
+// Reads per-row seq_len = positions[row] + 1 and per-row block_tables[row * max_blocks_per_seq + lb]
+// from fixed-shape device buffers (100% CUDA-Graph capturable with constant num_splits!).
+// Paired with paged_k4v4_flash_reduce or slot_paged_combine_o_prep.
+//
+// Grid:  (num_splits, n_kv_heads * ceil(gqa_group / 8), n_rows)
+// Block: (256, 1, 1) [8 warps cooperatively stage 16-token FP16 K/V pages into SMEM]
+extern "C" __global__ void __launch_bounds__(256)
+paged_attention_decode_slots_fp16(
+    const float *__restrict__ q_in,          // [n_rows, n_q_heads, head_dim]
+    const pkv_u8 *__restrict__ pool,         // [max_pages, n_kv_heads, 64 * head_dim]
+    const int *__restrict__ block_tables,    // [n_rows, max_blocks_per_seq]
+    const int *__restrict__ positions,       // [n_rows] (seq_len = positions[row] + 1)
+    float *__restrict__ part_o,              // [n_rows, num_splits, n_q_heads, head_dim]
+    float *__restrict__ part_m,              // [n_rows, num_splits, n_q_heads]
+    float *__restrict__ part_l,              // [n_rows, num_splits, n_q_heads]
+    int n_q_heads,
+    int n_kv_heads,
+    int head_dim,
+    int max_blocks_per_seq,
+    int num_splits
+) {
+    const int split_id = (int)blockIdx.x;
+    const int gqa_group = n_q_heads / n_kv_heads;
+    const int q_tiles_per_kv = (gqa_group + 7) >> 3;
+    const int kv_h = (int)blockIdx.y / q_tiles_per_kv;
+    const int q_tile = (int)blockIdx.y % q_tiles_per_kv;
+    const int row = (int)blockIdx.z;
+
+    const int tid = (int)threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int q_local = q_tile * 8 + warp_id;
+    const bool active_q = (q_local < gqa_group);
+    const int q_h = kv_h * gqa_group + q_local;
+
+    const int S = positions[row] + 1;
+    const pkv_u64 meta_idx = ((pkv_u64)row * (pkv_u64)num_splits + (pkv_u64)split_id) * (pkv_u64)n_q_heads + (pkv_u64)q_h;
+
+    const int num_blocks = (S > 0) ? ((S + PKV_PAGE_SIZE - 1) >> 4) : 0;
+    const int active_splits = pkv_fp16_active_splits(num_blocks, num_splits);
+    const int blocks_per_split = (active_splits > 0) ? ((num_blocks + active_splits - 1) / active_splits) : 0;
+    const int b_start = split_id * blocks_per_split;
+    const int b_end = (b_start + blocks_per_split < num_blocks) ? (b_start + blocks_per_split) : num_blocks;
+
+    if (split_id >= active_splits || b_start >= b_end) {
+        if (active_q && lane == 0) {
+            part_m[meta_idx] = PKV_NEG_INF;
+            part_l[meta_idx] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ __align__(16) pkv_u16 smem_k[PKV_PAGE_SIZE * 256];
+    __shared__ __align__(16) pkv_u16 smem_v[PKV_PAGE_SIZE * 256];
+
+    const int *bt_row = block_tables + (pkv_u64)row * (pkv_u64)max_blocks_per_seq;
+    const pkv_u64 stride_bytes = 64ULL * (pkv_u64)head_dim;
+    const float inv_sqrt_d = 1.0f / sqrtf((float)head_dim);
+
+    if (head_dim == 128) {
+        float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+        if (active_q) {
+            const float *q_row = q_in + ((pkv_u64)row * (pkv_u64)n_q_heads + (pkv_u64)q_h) * 128ULL;
+            float4 q4 = *(const float4 *)(q_row + lane * 4);
+            q0 = q4.x * inv_sqrt_d;
+            q1 = q4.y * inv_sqrt_d;
+            q2 = q4.z * inv_sqrt_d;
+            q3 = q4.w * inv_sqrt_d;
+        }
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        float m_i = PKV_NEG_INF, l_i = 0.0f;
+
+        // Stage up to 2 pages (32 tokens) per barrier into the 16 KiB SMEM slabs.
+        for (int lb0 = b_start; lb0 < b_end; lb0 += 2) {
+            const int nb = (lb0 + 1 < b_end) ? 2 : 1;
+            const int pb0 = bt_row[lb0];
+            const pkv_u8 *blk0 = pool + ((pkv_u64)pb0 * (pkv_u64)n_kv_heads + (pkv_u64)kv_h) * stride_bytes;
+            // 256 threads * 16B = 4096B = full 16x128 FP16 K slab and V slab!
+            ((uint4 *)smem_k)[tid] = ((const uint4 *)blk0)[tid];
+            ((uint4 *)smem_v)[tid] = ((const uint4 *)(blk0 + 4096ULL))[tid];
+            if (nb == 2) {
+                const int pb1 = bt_row[lb0 + 1];
+                const pkv_u8 *blk1 = pool + ((pkv_u64)pb1 * (pkv_u64)n_kv_heads + (pkv_u64)kv_h) * stride_bytes;
+                ((uint4 *)smem_k)[tid + 256] = ((const uint4 *)blk1)[tid];
+                ((uint4 *)smem_v)[tid + 256] = ((const uint4 *)(blk1 + 4096ULL))[tid];
+            }
+            __syncthreads();
+
+            if (active_q) {
+                for (int p_idx = 0; p_idx < nb; ++p_idx) {
+                    const int lb = lb0 + p_idx;
+                    const pkv_u16 *page_k = smem_k + p_idx * (PKV_PAGE_SIZE * 128);
+                    const pkv_u16 *page_v = smem_v + p_idx * (PKV_PAGE_SIZE * 128);
+                    const int tile_len = (S - (lb << 4) < PKV_PAGE_SIZE) ? (S - (lb << 4)) : PKV_PAGE_SIZE;
+                    int j = 0;
+                    for (; j + 4 <= tile_len; j += 4) {
+                        const uint2 k0 = ((const uint2 *)(page_k + (j + 0) * 128))[lane];
+                        const uint2 k1 = ((const uint2 *)(page_k + (j + 1) * 128))[lane];
+                        const uint2 k2 = ((const uint2 *)(page_k + (j + 2) * 128))[lane];
+                        const uint2 k3 = ((const uint2 *)(page_k + (j + 3) * 128))[lane];
+                        const float2 k0_01 = pkv_f16x2_to_f32x2(k0.x), k0_23 = pkv_f16x2_to_f32x2(k0.y);
+                        const float2 k1_01 = pkv_f16x2_to_f32x2(k1.x), k1_23 = pkv_f16x2_to_f32x2(k1.y);
+                        const float2 k2_01 = pkv_f16x2_to_f32x2(k2.x), k2_23 = pkv_f16x2_to_f32x2(k2.y);
+                        const float2 k3_01 = pkv_f16x2_to_f32x2(k3.x), k3_23 = pkv_f16x2_to_f32x2(k3.y);
+                        const float s0 = pkv_warp_sum(q0 * k0_01.x + q1 * k0_01.y + q2 * k0_23.x + q3 * k0_23.y);
+                        const float s1 = pkv_warp_sum(q0 * k1_01.x + q1 * k1_01.y + q2 * k1_23.x + q3 * k1_23.y);
+                        const float s2 = pkv_warp_sum(q0 * k2_01.x + q1 * k2_01.y + q2 * k2_23.x + q3 * k2_23.y);
+                        const float s3 = pkv_warp_sum(q0 * k3_01.x + q1 * k3_01.y + q2 * k3_23.x + q3 * k3_23.y);
+
+                        const float m_step = fmaxf(fmaxf(s0, s1), fmaxf(s2, s3));
+                        const float m_new = fmaxf(m_i, m_step);
+                        const float alpha = (m_i > -1.0e29f) ? expf(m_i - m_new) : 0.0f;
+                        const float p0 = expf(s0 - m_new);
+                        const float p1 = expf(s1 - m_new);
+                        const float p2 = expf(s2 - m_new);
+                        const float p3 = expf(s3 - m_new);
+
+                        const uint2 v0 = ((const uint2 *)(page_v + (j + 0) * 128))[lane];
+                        const uint2 v1 = ((const uint2 *)(page_v + (j + 1) * 128))[lane];
+                        const uint2 v2 = ((const uint2 *)(page_v + (j + 2) * 128))[lane];
+                        const uint2 v3 = ((const uint2 *)(page_v + (j + 3) * 128))[lane];
+                        const float2 v0_01 = pkv_f16x2_to_f32x2(v0.x), v0_23 = pkv_f16x2_to_f32x2(v0.y);
+                        const float2 v1_01 = pkv_f16x2_to_f32x2(v1.x), v1_23 = pkv_f16x2_to_f32x2(v1.y);
+                        const float2 v2_01 = pkv_f16x2_to_f32x2(v2.x), v2_23 = pkv_f16x2_to_f32x2(v2.y);
+                        const float2 v3_01 = pkv_f16x2_to_f32x2(v3.x), v3_23 = pkv_f16x2_to_f32x2(v3.y);
+
+                        o0 = o0 * alpha + p0 * v0_01.x + p1 * v1_01.x + p2 * v2_01.x + p3 * v3_01.x;
+                        o1 = o1 * alpha + p0 * v0_01.y + p1 * v1_01.y + p2 * v2_01.y + p3 * v3_01.y;
+                        o2 = o2 * alpha + p0 * v0_23.x + p1 * v1_23.x + p2 * v2_23.x + p3 * v3_23.x;
+                        o3 = o3 * alpha + p0 * v0_23.y + p1 * v1_23.y + p2 * v2_23.y + p3 * v3_23.y;
+                        l_i = l_i * alpha + (p0 + p1 + p2 + p3);
+                        m_i = m_new;
+                    }
+                    for (; j < tile_len; ++j) {
+                        const uint2 kb = ((const uint2 *)(page_k + j * 128))[lane];
+                        const float2 k01 = pkv_f16x2_to_f32x2(kb.x);
+                        const float2 k23 = pkv_f16x2_to_f32x2(kb.y);
+                        const float score = pkv_warp_sum(q0 * k01.x + q1 * k01.y + q2 * k23.x + q3 * k23.y);
+                        const float m_new = fmaxf(m_i, score);
+                        const float alpha = (m_i > -1.0e29f) ? expf(m_i - m_new) : 0.0f;
+                        const float p = expf(score - m_new);
+                        const uint2 vb = ((const uint2 *)(page_v + j * 128))[lane];
+                        const float2 v01 = pkv_f16x2_to_f32x2(vb.x);
+                        const float2 v23 = pkv_f16x2_to_f32x2(vb.y);
+                        o0 = o0 * alpha + p * v01.x;
+                        o1 = o1 * alpha + p * v01.y;
+                        o2 = o2 * alpha + p * v23.x;
+                        o3 = o3 * alpha + p * v23.y;
+                        l_i = l_i * alpha + p;
+                        m_i = m_new;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        if (active_q) {
+            *(float4 *)(part_o + meta_idx * 128ULL + (pkv_u64)(lane * 4)) = make_float4(o0, o1, o2, o3);
+            if (lane == 0) {
+                part_m[meta_idx] = m_i;
+                part_l[meta_idx] = l_i;
+            }
+        }
+    } else if (head_dim == 64) {
+        float q0 = 0.0f, q1 = 0.0f;
+        if (active_q) {
+            const float *q_row = q_in + ((pkv_u64)row * (pkv_u64)n_q_heads + (pkv_u64)q_h) * 64ULL;
+            q0 = q_row[lane * 2 + 0] * inv_sqrt_d;
+            q1 = q_row[lane * 2 + 1] * inv_sqrt_d;
+        }
+        float o0 = 0.0f, o1 = 0.0f;
+        float m_i = PKV_NEG_INF, l_i = 0.0f;
+
+        for (int lb = b_start; lb < b_end; ++lb) {
+            const int pb = bt_row[lb];
+            const pkv_u8 *blk_ptr = pool + ((pkv_u64)pb * (pkv_u64)n_kv_heads + (pkv_u64)kv_h) * stride_bytes;
+            if (tid < 128) {
+                ((uint4 *)smem_k)[tid] = ((const uint4 *)blk_ptr)[tid];
+            } else {
+                const int v = tid - 128;
+                ((uint4 *)smem_v)[v] = ((const uint4 *)(blk_ptr + 2048ULL))[v];
+            }
+            __syncthreads();
+
+            if (active_q) {
+                const int tile_len = (S - (lb << 4) < PKV_PAGE_SIZE) ? (S - (lb << 4)) : PKV_PAGE_SIZE;
+                for (int j = 0; j < tile_len; ++j) {
+                    const pkv_u32 kb = ((const pkv_u32 *)(smem_k + j * 64))[lane];
+                    const float2 k01 = pkv_f16x2_to_f32x2(kb);
+                    const float score = pkv_warp_sum(q0 * k01.x + q1 * k01.y);
+                    const float m_new = fmaxf(m_i, score);
+                    const float alpha = (m_i > -1.0e29f) ? expf(m_i - m_new) : 0.0f;
+                    const float p = expf(score - m_new);
+                    const pkv_u32 vb = ((const pkv_u32 *)(smem_v + j * 64))[lane];
+                    const float2 v01 = pkv_f16x2_to_f32x2(vb);
+                    o0 = o0 * alpha + p * v01.x;
+                    o1 = o1 * alpha + p * v01.y;
+                    l_i = l_i * alpha + p;
+                    m_i = m_new;
+                }
+            }
+            __syncthreads();
+        }
+        if (active_q) {
+            float *dst = part_o + meta_idx * 64ULL + (pkv_u64)(lane * 2);
+            dst[0] = o0;
+            dst[1] = o1;
+            if (lane == 0) {
+                part_m[meta_idx] = m_i;
+                part_l[meta_idx] = l_i;
+            }
+        }
+    } else if (head_dim == 256) {
+        float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+        float q4 = 0.0f, q5 = 0.0f, q6 = 0.0f, q7 = 0.0f;
+        if (active_q) {
+            const float *q_row = q_in + ((pkv_u64)row * (pkv_u64)n_q_heads + (pkv_u64)q_h) * 256ULL;
+            float4 qa = *(const float4 *)(q_row + lane * 4);
+            float4 qb = *(const float4 *)(q_row + 128 + lane * 4);
+            q0 = qa.x * inv_sqrt_d; q1 = qa.y * inv_sqrt_d; q2 = qa.z * inv_sqrt_d; q3 = qa.w * inv_sqrt_d;
+            q4 = qb.x * inv_sqrt_d; q5 = qb.y * inv_sqrt_d; q6 = qb.z * inv_sqrt_d; q7 = qb.w * inv_sqrt_d;
+        }
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+        float m_i = PKV_NEG_INF, l_i = 0.0f;
+
+        for (int lb = b_start; lb < b_end; ++lb) {
+            const int pb = bt_row[lb];
+            const pkv_u8 *blk_ptr = pool + ((pkv_u64)pb * (pkv_u64)n_kv_heads + (pkv_u64)kv_h) * stride_bytes;
+            ((uint4 *)smem_k)[tid] = ((const uint4 *)blk_ptr)[tid];
+            ((uint4 *)smem_k)[tid + 256] = ((const uint4 *)blk_ptr)[tid + 256];
+            ((uint4 *)smem_v)[tid] = ((const uint4 *)(blk_ptr + 8192ULL))[tid];
+            ((uint4 *)smem_v)[tid + 256] = ((const uint4 *)(blk_ptr + 8192ULL))[tid + 256];
+            __syncthreads();
+
+            if (active_q) {
+                const int tile_len = (S - (lb << 4) < PKV_PAGE_SIZE) ? (S - (lb << 4)) : PKV_PAGE_SIZE;
+                for (int j = 0; j < tile_len; ++j) {
+                    const uint2 ka = ((const uint2 *)(smem_k + j * 256))[lane];
+                    const uint2 kb = ((const uint2 *)(smem_k + j * 256 + 128))[lane];
+                    const float2 k01 = pkv_f16x2_to_f32x2(ka.x), k23 = pkv_f16x2_to_f32x2(ka.y);
+                    const float2 k45 = pkv_f16x2_to_f32x2(kb.x), k67 = pkv_f16x2_to_f32x2(kb.y);
+                    const float score = pkv_warp_sum(
+                        q0 * k01.x + q1 * k01.y + q2 * k23.x + q3 * k23.y +
+                        q4 * k45.x + q5 * k45.y + q6 * k67.x + q7 * k67.y);
+                    const float m_new = fmaxf(m_i, score);
+                    const float alpha = (m_i > -1.0e29f) ? expf(m_i - m_new) : 0.0f;
+                    const float p = expf(score - m_new);
+                    const uint2 va = ((const uint2 *)(smem_v + j * 256))[lane];
+                    const uint2 vb = ((const uint2 *)(smem_v + j * 256 + 128))[lane];
+                    const float2 v01 = pkv_f16x2_to_f32x2(va.x), v23 = pkv_f16x2_to_f32x2(va.y);
+                    const float2 v45 = pkv_f16x2_to_f32x2(vb.x), v67 = pkv_f16x2_to_f32x2(vb.y);
+                    o0 = o0 * alpha + p * v01.x; o1 = o1 * alpha + p * v01.y;
+                    o2 = o2 * alpha + p * v23.x; o3 = o3 * alpha + p * v23.y;
+                    o4 = o4 * alpha + p * v45.x; o5 = o5 * alpha + p * v45.y;
+                    o6 = o6 * alpha + p * v67.x; o7 = o7 * alpha + p * v67.y;
+                    l_i = l_i * alpha + p;
+                    m_i = m_new;
+                }
+            }
+            __syncthreads();
+        }
+        if (active_q) {
+            float *dst = part_o + meta_idx * 256ULL;
+            *(float4 *)(dst + lane * 4) = make_float4(o0, o1, o2, o3);
+            *(float4 *)(dst + 128 + lane * 4) = make_float4(o4, o5, o6, o7);
+            if (lane == 0) {
+                part_m[meta_idx] = m_i;
+                part_l[meta_idx] = l_i;
+            }
+        }
+    }
+}
+
+// Multi-slot (and single-slot) causal prefill attention for unrotated KvPageFormat::Fp16.
+// segments[s*4 + 0] = first_row, segments[s*4 + 1] = seg_tokens, segments[s*4 + 2] = start_count (start_pos + 1).
+//
+// Grid:  (n_q_heads, max_q_tiles_8, num_segments)
+// Block: (256, 1, 1) [8 warps = 8 query tokens per CTA; cooperatively stage each 16-token K/V page]
+extern "C" __global__ void __launch_bounds__(256, 4)
+paged_attention_prefill_slots_fp16(
+    const float *__restrict__ q_in,          // [total_rows, n_q_heads, head_dim]
+    const pkv_u8 *__restrict__ pool,         // [max_pages, n_kv_heads, 64 * head_dim]
+    const int *__restrict__ block_tables,    // [num_segments, max_blocks_per_seq]
+    const int *__restrict__ segments,        // [num_segments * 4]
+    float *__restrict__ out,                 // [total_rows, n_q_heads, head_dim]
+    int n_q_heads,
+    int n_kv_heads,
+    int head_dim,
+    int max_blocks_per_seq
+) {
+    const int q_h = (int)blockIdx.x;
+    const int q_tile = (int)blockIdx.y;
+    const int seg = (int)blockIdx.z;
+
+    const int first_row = segments[seg * 4 + 0];
+    const int seg_tokens = segments[seg * 4 + 1];
+    const int start_pos = segments[seg * 4 + 2] - 1;
+
+    const int tile_base = q_tile * 8;
+    if (tile_base >= seg_tokens) return;
+
+    const int tid = (int)threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int q_local = tile_base + warp_id;
+    const bool active_q = (q_local < seg_tokens);
+    const int abs_q_pos = start_pos + q_local;
+    const int tile_max_q = (tile_base + 7 < seg_tokens - 1) ? (tile_base + 7) : (seg_tokens - 1);
+    const int max_key_len = start_pos + tile_max_q + 1;
+    const int num_blocks = (max_key_len + PKV_PAGE_SIZE - 1) >> 4;
+
+    const int gqa_group = n_q_heads / n_kv_heads;
+    const int kv_h = q_h / gqa_group;
+    const int *bt_seg = block_tables + (pkv_u64)seg * (pkv_u64)max_blocks_per_seq;
+    const pkv_u64 stride_bytes = 64ULL * (pkv_u64)head_dim;
+    const float inv_sqrt_d = 1.0f / sqrtf((float)head_dim);
+
+    __shared__ __align__(16) pkv_u16 smem_k[PKV_PAGE_SIZE * 256];
+    __shared__ __align__(16) pkv_u16 smem_v[PKV_PAGE_SIZE * 256];
+
+    if (head_dim == 128) {
+        float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+        if (active_q) {
+            const pkv_u64 q_off = ((pkv_u64)(first_row + q_local) * (pkv_u64)n_q_heads + (pkv_u64)q_h) * 128ULL + (pkv_u64)(lane * 4);
+            float4 q4 = *(const float4 *)(q_in + q_off);
+            q0 = q4.x * inv_sqrt_d;
+            q1 = q4.y * inv_sqrt_d;
+            q2 = q4.z * inv_sqrt_d;
+            q3 = q4.w * inv_sqrt_d;
+        }
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        float m_i = PKV_NEG_INF, l_i = 0.0f;
+
+        for (int lb = 0; lb < num_blocks; ++lb) {
+            const int pb = bt_seg[lb];
+            const pkv_u8 *blk_ptr = pool + ((pkv_u64)pb * (pkv_u64)n_kv_heads + (pkv_u64)kv_h) * stride_bytes;
+            ((uint4 *)smem_k)[tid] = ((const uint4 *)blk_ptr)[tid];
+            ((uint4 *)smem_v)[tid] = ((const uint4 *)(blk_ptr + 4096ULL))[tid];
+            __syncthreads();
+
+            if (active_q) {
+                const int blk_start = lb << 4;
+                const int avail = abs_q_pos - blk_start + 1;
+                const int tile_len = (avail < PKV_PAGE_SIZE) ? avail : PKV_PAGE_SIZE;
+                for (int j = 0; j < tile_len; ++j) {
+                    const uint2 kb = ((const uint2 *)(smem_k + j * 128))[lane];
+                    const float2 k01 = pkv_f16x2_to_f32x2(kb.x);
+                    const float2 k23 = pkv_f16x2_to_f32x2(kb.y);
+                    const float score = pkv_warp_sum(q0 * k01.x + q1 * k01.y + q2 * k23.x + q3 * k23.y);
+                    const float m_new = fmaxf(m_i, score);
+                    const float alpha = (m_i > -1.0e29f) ? expf(m_i - m_new) : 0.0f;
+                    const float p = expf(score - m_new);
+                    const uint2 vb = ((const uint2 *)(smem_v + j * 128))[lane];
+                    const float2 v01 = pkv_f16x2_to_f32x2(vb.x);
+                    const float2 v23 = pkv_f16x2_to_f32x2(vb.y);
+                    o0 = o0 * alpha + p * v01.x;
+                    o1 = o1 * alpha + p * v01.y;
+                    o2 = o2 * alpha + p * v23.x;
+                    o3 = o3 * alpha + p * v23.y;
+                    l_i = l_i * alpha + p;
+                    m_i = m_new;
+                }
+            }
+            __syncthreads();
+        }
+        if (active_q) {
+            const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+            const pkv_u64 o_off = ((pkv_u64)(first_row + q_local) * (pkv_u64)n_q_heads + (pkv_u64)q_h) * 128ULL + (pkv_u64)(lane * 4);
+            *(float4 *)(out + o_off) = make_float4(o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l);
+        }
+    } else if (head_dim == 64) {
+        float q0 = 0.0f, q1 = 0.0f;
+        if (active_q) {
+            const pkv_u64 q_off = ((pkv_u64)(first_row + q_local) * (pkv_u64)n_q_heads + (pkv_u64)q_h) * 64ULL + (pkv_u64)(lane * 2);
+            q0 = q_in[q_off + 0] * inv_sqrt_d;
+            q1 = q_in[q_off + 1] * inv_sqrt_d;
+        }
+        float o0 = 0.0f, o1 = 0.0f;
+        float m_i = PKV_NEG_INF, l_i = 0.0f;
+
+        for (int lb = 0; lb < num_blocks; ++lb) {
+            const int pb = bt_seg[lb];
+            const pkv_u8 *blk_ptr = pool + ((pkv_u64)pb * (pkv_u64)n_kv_heads + (pkv_u64)kv_h) * stride_bytes;
+            if (tid < 128) {
+                ((uint4 *)smem_k)[tid] = ((const uint4 *)blk_ptr)[tid];
+            } else {
+                const int v = tid - 128;
+                ((uint4 *)smem_v)[v] = ((const uint4 *)(blk_ptr + 2048ULL))[v];
+            }
+            __syncthreads();
+
+            if (active_q) {
+                const int blk_start = lb << 4;
+                const int avail = abs_q_pos - blk_start + 1;
+                const int tile_len = (avail < PKV_PAGE_SIZE) ? avail : PKV_PAGE_SIZE;
+                for (int j = 0; j < tile_len; ++j) {
+                    const pkv_u32 kb = ((const pkv_u32 *)(smem_k + j * 64))[lane];
+                    const float2 k01 = pkv_f16x2_to_f32x2(kb);
+                    const float score = pkv_warp_sum(q0 * k01.x + q1 * k01.y);
+                    const float m_new = fmaxf(m_i, score);
+                    const float alpha = (m_i > -1.0e29f) ? expf(m_i - m_new) : 0.0f;
+                    const float p = expf(score - m_new);
+                    const pkv_u32 vb = ((const pkv_u32 *)(smem_v + j * 64))[lane];
+                    const float2 v01 = pkv_f16x2_to_f32x2(vb);
+                    o0 = o0 * alpha + p * v01.x;
+                    o1 = o1 * alpha + p * v01.y;
+                    l_i = l_i * alpha + p;
+                    m_i = m_new;
+                }
+            }
+            __syncthreads();
+        }
+        if (active_q) {
+            const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+            const pkv_u64 o_off = ((pkv_u64)(first_row + q_local) * (pkv_u64)n_q_heads + (pkv_u64)q_h) * 64ULL + (pkv_u64)(lane * 2);
+            out[o_off + 0] = o0 * inv_l;
+            out[o_off + 1] = o1 * inv_l;
+        }
+    } else if (head_dim == 256) {
+        float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+        float q4 = 0.0f, q5 = 0.0f, q6 = 0.0f, q7 = 0.0f;
+        if (active_q) {
+            const pkv_u64 q_base = ((pkv_u64)(first_row + q_local) * (pkv_u64)n_q_heads + (pkv_u64)q_h) * 256ULL;
+            float4 qa = *(const float4 *)(q_in + q_base + (pkv_u64)(lane * 4));
+            float4 qb = *(const float4 *)(q_in + q_base + 128ULL + (pkv_u64)(lane * 4));
+            q0 = qa.x * inv_sqrt_d; q1 = qa.y * inv_sqrt_d; q2 = qa.z * inv_sqrt_d; q3 = qa.w * inv_sqrt_d;
+            q4 = qb.x * inv_sqrt_d; q5 = qb.y * inv_sqrt_d; q6 = qb.z * inv_sqrt_d; q7 = qb.w * inv_sqrt_d;
+        }
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+        float m_i = PKV_NEG_INF, l_i = 0.0f;
+
+        for (int lb = 0; lb < num_blocks; ++lb) {
+            const int pb = bt_seg[lb];
+            const pkv_u8 *blk_ptr = pool + ((pkv_u64)pb * (pkv_u64)n_kv_heads + (pkv_u64)kv_h) * stride_bytes;
+            ((uint4 *)smem_k)[tid] = ((const uint4 *)blk_ptr)[tid];
+            ((uint4 *)smem_k)[tid + 256] = ((const uint4 *)blk_ptr)[tid + 256];
+            ((uint4 *)smem_v)[tid] = ((const uint4 *)(blk_ptr + 8192ULL))[tid];
+            ((uint4 *)smem_v)[tid + 256] = ((const uint4 *)(blk_ptr + 8192ULL))[tid + 256];
+            __syncthreads();
+
+            if (active_q) {
+                const int blk_start = lb << 4;
+                const int avail = abs_q_pos - blk_start + 1;
+                const int tile_len = (avail < PKV_PAGE_SIZE) ? avail : PKV_PAGE_SIZE;
+                for (int j = 0; j < tile_len; ++j) {
+                    const uint2 ka = ((const uint2 *)(smem_k + j * 256))[lane];
+                    const uint2 kb = ((const uint2 *)(smem_k + j * 256 + 128))[lane];
+                    const float2 k01 = pkv_f16x2_to_f32x2(ka.x), k23 = pkv_f16x2_to_f32x2(ka.y);
+                    const float2 k45 = pkv_f16x2_to_f32x2(kb.x), k67 = pkv_f16x2_to_f32x2(kb.y);
+                    const float score = pkv_warp_sum(
+                        q0 * k01.x + q1 * k01.y + q2 * k23.x + q3 * k23.y +
+                        q4 * k45.x + q5 * k45.y + q6 * k67.x + q7 * k67.y);
+                    const float m_new = fmaxf(m_i, score);
+                    const float alpha = (m_i > -1.0e29f) ? expf(m_i - m_new) : 0.0f;
+                    const float p = expf(score - m_new);
+                    const uint2 va = ((const uint2 *)(smem_v + j * 256))[lane];
+                    const uint2 vb = ((const uint2 *)(smem_v + j * 256 + 128))[lane];
+                    const float2 v01 = pkv_f16x2_to_f32x2(va.x), v23 = pkv_f16x2_to_f32x2(va.y);
+                    const float2 v45 = pkv_f16x2_to_f32x2(vb.x), v67 = pkv_f16x2_to_f32x2(vb.y);
+                    o0 = o0 * alpha + p * v01.x; o1 = o1 * alpha + p * v01.y;
+                    o2 = o2 * alpha + p * v23.x; o3 = o3 * alpha + p * v23.y;
+                    o4 = o4 * alpha + p * v45.x; o5 = o5 * alpha + p * v45.y;
+                    o6 = o6 * alpha + p * v67.x; o7 = o7 * alpha + p * v67.y;
+                    l_i = l_i * alpha + p;
+                    m_i = m_new;
+                }
+            }
+            __syncthreads();
+        }
+        if (active_q) {
+            const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+            const pkv_u64 o_base = ((pkv_u64)(first_row + q_local) * (pkv_u64)n_q_heads + (pkv_u64)q_h) * 256ULL;
+            *(float4 *)(out + o_base + (pkv_u64)(lane * 4)) = make_float4(o0 * inv_l, o1 * inv_l, o2 * inv_l, o3 * inv_l);
+            *(float4 *)(out + o_base + 128ULL + (pkv_u64)(lane * 4)) = make_float4(o4 * inv_l, o5 * inv_l, o6 * inv_l, o7 * inv_l);
+        }
     }
 }

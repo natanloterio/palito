@@ -11,7 +11,16 @@ One version for everything: `Cargo.toml` `[package] version`. The bindings follo
 
    Also update the version in the README's download command (`palito-X.Y.Z-linux-x86_64.tar.gz`, three places).
 
-2. Commit (`chore: release X.Y.Z`), tag `vX.Y.Z` and push the tag. `.github/workflows/release.yml` then publishes:
+2. Commit (`chore: release X.Y.Z`). On a machine with an NVIDIA GPU, from a clean checkout of the commit to be tagged, build the CUDA bundle and test it:
+
+   ```sh
+   git config core.hooksPath .githooks       # once per clone
+   NVRTC_LIB_DIR=/usr/local/cuda-13/lib64 python3 scripts/smoke_release.py --build
+   ```
+
+   It installs the bundle with `install.sh` in an empty home and checks the replies of `chat` and `serve` (one and two slots) on small Llama-like and Qwen3 models. Hosted runners have no NVIDIA GPU, so nothing in CI covers this. The `pre-push` hook refuses a `v*` tag whose tree has not passed; it does not see tags created on GitHub, so do not create the tag there.
+
+   Then tag `vX.Y.Z` and push the tag. `.github/workflows/release.yml` then publishes:
 
    | Registry | Package | Credential |
    |---|---|---|
@@ -24,10 +33,9 @@ One version for everything: `Cargo.toml` `[package] version`. The bindings follo
 
    The workflow stops before uploading anything if a binding or the tag does not match `Cargo.toml`. The Go step runs only after the other registries succeed, and only while the repository is public (proxy.golang.org cannot fetch private modules).
 
-3. Build the CUDA bundle (CLI with `convert`, plus NVRTC 13; it needs a local NVRTC, so it is not in CI). Once every registry job of the release run has succeeded, create the GitHub release with it; the README's download link points at this asset:
+3. Once every registry job of the release run has succeeded, create the GitHub release with the bundle tested in step 2 (do not rebuild it); the installer downloads this asset:
 
    ```sh
-   NVRTC_LIB_DIR=/usr/local/cuda-13/lib64 scripts/package.sh linux-x86_64
    gh release create vX.Y.Z target/dist/palito-X.Y.Z-linux-x86_64.tar.gz --title "Palito X.Y.Z"
    ```
 

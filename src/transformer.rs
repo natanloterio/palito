@@ -33,7 +33,7 @@ pub(crate) struct Spec {
     pub neox: bool,
     pub multi_slot: bool,
     pub eog: Vec<i32>,
-    pub tokenizer: Result<Tokenizer>,
+    pub tokenizer: Result<std::sync::Arc<Tokenizer>>,
 }
 
 pub(crate) struct Layer<T> {
@@ -167,7 +167,11 @@ impl Weights<Tensor> {
         Self::from_gguf_inner(Gguf::open(path, false)?, config, crate::plt1::is_plt1_file(path))
     }
 
-    #[cfg(any(feature = "cuda", feature = "vulkan"))]
+    #[cfg(any(
+        feature = "cuda",
+        feature = "vulkan",
+        all(feature = "metal", target_os = "macos")
+    ))]
     #[cfg_attr(
         all(feature = "cuda", feature = "qtip-research", not(feature = "vulkan")),
         allow(dead_code)
@@ -648,7 +652,7 @@ impl Weights<Tensor> {
             if tokenizer.vocab_tokens() != vocab {
                 return Err(invalid("tokenizer vocabulary mismatch"));
             }
-            Ok(tokenizer)
+            Ok(std::sync::Arc::new(tokenizer))
         });
         let info = ModelInfo {
             backend: "rust-cpu-transformer-reference".into(),

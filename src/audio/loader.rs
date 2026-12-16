@@ -333,6 +333,35 @@ fn skip_exact_bytes(reader: &mut impl Read, mut remaining: usize, field: &str) -
     Ok(())
 }
 
+/// Decodes raw token bytes from a `whisper.cpp` GGML `.bin` vocabulary entry into a string
+/// piece compatible with [`crate::audio::WhisperTokenizer`].
+///
+/// Valid UTF-8 entries (including GPT-2 BPE strings and `<|...|>` special tokens) are kept
+/// verbatim; raw non-UTF-8 byte pieces (such as partial UTF-8 sequences in `tiktoken` tables)
+/// are losslessly mapped to GPT-2 byte-level BPE characters so `WhisperTokenizer::decode`
+/// reassembles the exact UTF-8 bytes without `U+FFFD` replacement artifacts.
+fn decode_whisper_ggml_vocab_piece(tok_bytes: &[u8]) -> String {
+    if let Ok(valid) = std::str::from_utf8(tok_bytes) {
+        return valid.to_string();
+    }
+    if tok_bytes.len() == 1 {
+        return format!("<0x{:02X}>", tok_bytes[0]);
+    }
+    let mut table = ['\0'; 256];
+    let mut extra = 256u32;
+    for byte in 0usize..256 {
+        let code = if matches!(byte, 33..=126 | 161..=172 | 174..=255) {
+            byte as u32
+        } else {
+            let c = extra;
+            extra += 1;
+            c
+        };
+        table[byte] = char::from_u32(code).expect("GPT-2 byte alphabet is valid Unicode");
+    }
+    tok_bytes.iter().map(|&b| table[b as usize]).collect()
+}
+
 /// Loads Speech-to-Text weights from an official `whisper.cpp` GGML `.bin` file
 /// (magic `0x67676d6c`, e.g. `ggml-small-q8_0.bin`, `ggml-small-q5_1.bin`, `ggml-tiny.bin`).
 fn load_stt_weights_from_whisper_ggml(path: &Path) -> Result<SttWeights> {
@@ -399,7 +428,7 @@ fn load_stt_weights_from_whisper_ggml(path: &Path) -> Result<SttWeights> {
         reader
             .read_exact(&mut tok_bytes)
             .map_err(|_| invalid(format!("truncated whisper GGML vocab token {idx}")))?;
-        vocab_pieces.push(String::from_utf8_lossy(&tok_bytes).into_owned());
+        vocab_pieces.push(decode_whisper_ggml_vocab_piece(&tok_bytes));
     }
 
     // 4. Parse the tensor stream until clean EOF. Extra/unknown tensors are kept in the
@@ -945,7 +974,7 @@ pub fn load_stt_weights_from_gguf(path: &Path) -> Result<SttWeights> {
     )?
     .unwrap_or(1);
 
-    let vocab_pieces = meta_strings(meta, &["tokenizer.ggml.tokens"]);
+    let vocab_pieces = meta_strings(meta, &["tokenizer.ggml.tokens", "whisper.tokenizer.tokens"]);
 
     let config = SttConfig {
         mel: MelConfig {

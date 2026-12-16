@@ -10,7 +10,7 @@
 
 use crate::{
     Error, Result,
-    audio::{MelConfig, compute_log_mel, mel_frame_count},
+    audio::{MelConfig, WhisperTokenizer, compute_log_mel, mel_frame_count},
     slots::CancelFlag,
 };
 
@@ -251,6 +251,11 @@ impl SttWeights {
         validate_ln(&self.dec_ln_post, c.d_model, "dec_ln_post")?;
         Ok(())
     }
+
+    /// Builds a [`WhisperTokenizer`] from [`Self::vocab_pieces`] when a vocabulary is present.
+    pub fn tokenizer(&self) -> Option<WhisperTokenizer> {
+        WhisperTokenizer::from_vocab(self.vocab_pieces.clone()).ok()
+    }
 }
 
 fn validate_conv(conv: &SttConv1dWeights, in_c: usize, out_c: usize, name: &str) -> Result<()> {
@@ -300,20 +305,88 @@ fn gelu_tanh(x: f32) -> f32 {
     0.5 * x * (1.0 + (0.797_884_6 * x * (1.0 + 0.044_715 * x * x)).tanh())
 }
 
-fn detokenize_pieces(tokens: &[i32], pieces: &[String], eot_token_id: i32) -> String {
+fn is_eot_token(tok: i32, eot_token_id: i32, tokenizer: Option<&WhisperTokenizer>) -> bool {
+    if tok == eot_token_id || tok == WhisperTokenizer::EOT as i32 {
+        return true;
+    }
+    if let (Some(tz), Ok(id)) = (tokenizer, u32::try_from(tok))
+        && tz.eot_id() == Some(id)
+    {
+        return true;
+    }
+    false
+}
+
+fn is_non_eot_special_token(
+    tok: i32,
+    sot_token_id: i32,
+    eot_token_id: i32,
+    tokenizer: Option<&WhisperTokenizer>,
+) -> bool {
+    if is_eot_token(tok, eot_token_id, tokenizer) {
+        return false;
+    }
+    if tok == sot_token_id {
+        return true;
+    }
+    if let Ok(id) = u32::try_from(tok) {
+        if let Some(tz) = tokenizer {
+            return tz.is_special_token(id) || tz.is_timestamp_token(id);
+        }
+        return id >= WhisperTokenizer::EOT;
+    }
+    false
+}
+
+/// Masks already-emitted non-EOT special/timestamp tokens to `-inf` so greedy decoding cannot
+/// get stuck repeating the same special token for all `max_decode_tokens` steps.
+fn suppress_repeated_special_logits(
+    logits: &mut [f32],
+    dec_tokens: &[i32],
+    sot_token_id: i32,
+    eot_token_id: i32,
+    tokenizer: Option<&WhisperTokenizer>,
+) {
+    if logits.len() <= 1 {
+        return;
+    }
+    for &tok in dec_tokens {
+        if is_non_eot_special_token(tok, sot_token_id, eot_token_id, tokenizer)
+            && let Ok(idx) = usize::try_from(tok)
+            && idx < logits.len()
+        {
+            logits[idx] = f32::NEG_INFINITY;
+        }
+    }
+}
+
+fn detokenize_tokens(
+    tokens: &[i32],
+    tokenizer: Option<&WhisperTokenizer>,
+    eot_token_id: i32,
+) -> String {
+    if let Some(tz) = tokenizer {
+        let mut ids = Vec::with_capacity(tokens.len());
+        for &tok in tokens {
+            if is_eot_token(tok, eot_token_id, Some(tz)) {
+                break;
+            }
+            if let Ok(id) = u32::try_from(tok) {
+                ids.push(id);
+            }
+        }
+        return tz.decode(&ids);
+    }
+
     let mut out = String::new();
     for &tok in tokens {
-        if tok == eot_token_id {
+        if tok == eot_token_id || tok == WhisperTokenizer::EOT as i32 {
             break;
         }
-        if let Some(piece) = usize::try_from(tok).ok().and_then(|i| pieces.get(i)) {
-            out.push_str(piece);
-        } else {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str(&format!("<tok_{tok}>"));
+        if !out.is_empty() {
+            out.push(' ');
         }
+        out.push_str(&format!("<tok_{tok}>"));
     }
     out.trim().to_string()
 }
@@ -337,16 +410,22 @@ fn argmax_f32(slice: &[f32]) -> i32 {
 /// FP32 CPU Speech-to-Text engine (reference implementation and 8 GB GPU fallback).
 pub struct CpuSttEngine {
     weights: SttWeights,
+    tokenizer: Option<WhisperTokenizer>,
 }
 
 impl CpuSttEngine {
     pub fn new(weights: SttWeights) -> Result<Self> {
         weights.validate()?;
-        Ok(Self { weights })
+        let tokenizer = weights.tokenizer();
+        Ok(Self { weights, tokenizer })
     }
 
     pub fn config(&self) -> &SttConfig {
         &self.weights.config
+    }
+
+    pub fn tokenizer(&self) -> Option<&WhisperTokenizer> {
+        self.tokenizer.as_ref()
     }
 
     /// Encodes a precomputed log-mel spectrogram `[n_mels, n_frames]` into `[T_enc, d_model]`.
@@ -525,15 +604,22 @@ impl CpuSttEngine {
                 }
                 *logit = acc;
             }
+            suppress_repeated_special_logits(
+                &mut logits,
+                &dec_tokens,
+                c.sot_token_id,
+                c.eot_token_id,
+                self.tokenizer.as_ref(),
+            );
             let next_tok = argmax_f32(&logits);
             generated.push(next_tok);
             dec_tokens.push(next_tok);
-            if next_tok == c.eot_token_id {
+            if is_eot_token(next_tok, c.eot_token_id, self.tokenizer.as_ref()) {
                 break;
             }
         }
 
-        let text = detokenize_pieces(&generated, &self.weights.vocab_pieces, c.eot_token_id);
+        let text = detokenize_tokens(&generated, self.tokenizer.as_ref(), c.eot_token_id);
         Ok(SttTranscript {
             text,
             token_ids: generated,
@@ -1075,7 +1161,7 @@ pub struct CudaSttEngine {
     stream: Arc<CudaStream>,
     kernels: SttKernels,
     config: SttConfig,
-    vocab_pieces: Vec<String>,
+    tokenizer: Option<WhisperTokenizer>,
     dummy_f32: CudaSlice<f32>,
     conv1: DevConv1d,
     conv2: DevConv1d,
@@ -1145,7 +1231,7 @@ impl CudaSttEngine {
             stream,
             kernels,
             config: weights.config.clone(),
-            vocab_pieces: weights.vocab_pieces.clone(),
+            tokenizer: weights.tokenizer(),
             dummy_f32,
             conv1,
             conv2,
@@ -1161,6 +1247,10 @@ impl CudaSttEngine {
 
     pub fn config(&self) -> &SttConfig {
         &self.config
+    }
+
+    pub fn tokenizer(&self) -> Option<&WhisperTokenizer> {
+        self.tokenizer.as_ref()
     }
 
     pub fn runtime(&self) -> &Arc<GpuRuntime> {
@@ -1308,16 +1398,23 @@ impl CudaSttEngine {
                 &mut d_logits,
             )?;
 
-            let logits = self.stream.clone_dtoh(&d_logits).map_err(cuda_err)?;
+            let mut logits = self.stream.clone_dtoh(&d_logits).map_err(cuda_err)?;
+            suppress_repeated_special_logits(
+                &mut logits,
+                &dec_tokens,
+                c.sot_token_id,
+                c.eot_token_id,
+                self.tokenizer.as_ref(),
+            );
             let next_tok = argmax_f32(&logits);
             generated.push(next_tok);
             dec_tokens.push(next_tok);
-            if next_tok == c.eot_token_id {
+            if is_eot_token(next_tok, c.eot_token_id, self.tokenizer.as_ref()) {
                 break;
             }
         }
 
-        let text = detokenize_pieces(&generated, &self.vocab_pieces, c.eot_token_id);
+        let text = detokenize_tokens(&generated, self.tokenizer.as_ref(), c.eot_token_id);
         Ok(SttTranscript {
             text,
             token_ids: generated,

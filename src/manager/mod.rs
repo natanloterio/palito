@@ -10,10 +10,10 @@ pub use arbiter::{
     ResidencyState, VramArbiter, default_wayland_reserve,
 };
 pub use client::{
-    AudioStreamSender, DEFAULT_AUDIO_STREAM_CHANNEL_CAPACITY, DEFAULT_STREAM_CHANNEL_CAPACITY,
-    ImageInput, LlmChunk, LlmClient, LlmFinish, LlmRequest, LlmStream, LlmStreamEvent,
-    LlmStreamSender, ManagedEngine, RealLlmEngine, SttClient, SttEngine, TtsClient, TtsEngine,
-    resolve_model_source,
+    AudioStreamSender, DEFAULT_AUDIO_STREAM_CHANNEL_CAPACITY, DEFAULT_OUTETTS_VOCODER_SOURCE,
+    DEFAULT_STREAM_CHANNEL_CAPACITY, ImageInput, LlmChunk, LlmClient, LlmFinish, LlmRequest,
+    LlmStream, LlmStreamEvent, LlmStreamSender, ManagedEngine, OuteTtsEngine, RealLlmEngine,
+    SttClient, SttEngine, TtsClient, TtsEngine, resolve_model_source,
 };
 pub use manifest::{
     ArtifactAuthMode, HardwareProbe, Manifest, ModelCapabilities, ModelId, ModelKind, ModelSpec,
@@ -716,28 +716,54 @@ fn default_engine_factory(
         }
         ModelKind::Tts => {
             let path = resolve_local_model_path(id, spec)?;
-            let weights = crate::audio::load_tts_weights_from_gguf(&path)?;
-            #[cfg(feature = "cuda")]
-            let engine = {
-                let wants_gpu = spec.residency != ResidencyPolicy::CpuOnly
-                    && !spec
-                        .backend
-                        .as_deref()
-                        .is_some_and(|b| b.eq_ignore_ascii_case("cpu"));
-                let runtime = if wants_gpu {
-                    match shared_gpu.get_or_init() {
-                        Ok(rt) => Some(rt),
-                        Err(_) if spec.cpu_fallback => None,
-                        Err(err) => return Err(err),
-                    }
-                } else {
-                    None
+            let is_outetts = spec.vocoder.is_some()
+                || crate::audio::OuteTtsVocabulary::detect_gguf_path(&path)?.is_some();
+            if is_outetts {
+                #[cfg(feature = "cuda")]
+                let engine = {
+                    let wants_gpu = spec.residency != ResidencyPolicy::CpuOnly
+                        && !spec
+                            .backend
+                            .as_deref()
+                            .is_some_and(|b| b.eq_ignore_ascii_case("cpu"));
+                    let runtime = if wants_gpu {
+                        match shared_gpu.get_or_init() {
+                            Ok(rt) => Some(rt),
+                            Err(_) if spec.cpu_fallback => None,
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        None
+                    };
+                    OuteTtsEngine::open_with_runtime(id.clone(), spec, gpu_device, runtime)?
                 };
-                TtsEngine::from_weights_with_runtime(id.clone(), spec, weights, runtime)?
-            };
-            #[cfg(not(feature = "cuda"))]
-            let engine = TtsEngine::from_weights(id.clone(), spec, weights, gpu_device)?;
-            Ok(Arc::new(engine))
+                #[cfg(not(feature = "cuda"))]
+                let engine = OuteTtsEngine::open(id.clone(), spec, gpu_device)?;
+                Ok(Arc::new(engine))
+            } else {
+                let weights = crate::audio::load_tts_weights_from_gguf(&path)?;
+                #[cfg(feature = "cuda")]
+                let engine = {
+                    let wants_gpu = spec.residency != ResidencyPolicy::CpuOnly
+                        && !spec
+                            .backend
+                            .as_deref()
+                            .is_some_and(|b| b.eq_ignore_ascii_case("cpu"));
+                    let runtime = if wants_gpu {
+                        match shared_gpu.get_or_init() {
+                            Ok(rt) => Some(rt),
+                            Err(_) if spec.cpu_fallback => None,
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        None
+                    };
+                    TtsEngine::from_weights_with_runtime(id.clone(), spec, weights, runtime)?
+                };
+                #[cfg(not(feature = "cuda"))]
+                let engine = TtsEngine::from_weights(id.clone(), spec, weights, gpu_device)?;
+                Ok(Arc::new(engine))
+            }
         }
         other => Err(crate::Error::Invalid(format!(
             "model '{id}' ({other:?}) does not have a built-in engine loader yet"

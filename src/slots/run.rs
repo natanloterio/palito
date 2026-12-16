@@ -185,6 +185,27 @@ impl SlotRun {
         Self::new(prompt, budget, sampler, None, output, eog)
     }
 
+    /// Creates a multimodal `SlotRun` that streams generated token IDs directly
+    /// to `on_token` (returning `false` cancels generation).
+    pub fn from_multimodal_token_sink(
+        chunks: Vec<crate::vision::PromptChunk>,
+        budget: u32,
+        sampler: Sampler,
+        eog: Arc<[i32]>,
+        on_token: impl FnMut(i32) -> bool + 'static,
+    ) -> Self {
+        let prompt_len: usize = chunks.iter().map(|c| c.token_count()).sum();
+        let output: Box<dyn ReplyOutput> = Box::new(TokenSinkOutput {
+            prompt_len,
+            eog: eog.clone(),
+            on_token,
+            generated: 0,
+            last: None,
+            cancelled: false,
+        });
+        Self::new_multimodal(chunks, prompt_len, budget, sampler, None, output, eog)
+    }
+
     pub fn with_cancel_flag(mut self, cancel_flag: CancelFlag) -> Self {
         self.cancel_flag = cancel_flag;
         self
@@ -231,6 +252,17 @@ impl SlotRun {
         output: Box<dyn ReplyOutput>,
         eog: Arc<[i32]>,
     ) -> Self {
+        let leading_prompt: Vec<i32> = chunks
+            .iter()
+            .filter(|c| c.token_count() > 0)
+            .take_while(|c| matches!(c, crate::vision::PromptChunk::Tokens(_)))
+            .filter_map(|c| match c {
+                crate::vision::PromptChunk::Tokens(ts) => Some(ts.as_slice()),
+                crate::vision::PromptChunk::Embeddings { .. } => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
         let text_history: Vec<i32> = chunks
             .iter()
             .filter_map(|c| match c {
@@ -242,7 +274,7 @@ impl SlotRun {
             .collect();
         sampler.begin(&text_history);
         Self {
-            prompt: Vec::new(),
+            prompt: leading_prompt,
             multimodal: Some(chunks),
             prompt_len,
             budget: budget as usize,
@@ -806,7 +838,6 @@ impl SlotRun {
             return Ok(Advance::Finished);
         }
         self.sampler.check_vocabulary(backend.info().vocab_tokens)?;
-        backend.reset()?;
         let chunks = self.multimodal.take().unwrap_or_default();
         let chunk_size =
             self.cap_prefill_turn(PROMPT_TURN_TOKENS.min(backend.info().batch_tokens) as usize);
@@ -817,13 +848,57 @@ impl SlotRun {
             None
         };
         let host_logits = !self.token_only() && forced_first.is_none();
-        let non_empty: Vec<_> = chunks
-            .iter()
-            .filter(|c| c.token_count() > 0)
-            .collect();
+        let non_empty: Vec<_> = chunks.iter().filter(|c| c.token_count() > 0).collect();
+
+        let mut leading_seg_count = 0usize;
+        let mut leading_tokens: Vec<i32> = Vec::new();
+        for segment in &non_empty {
+            match segment {
+                crate::vision::PromptChunk::Tokens(tokens) => {
+                    leading_tokens.extend_from_slice(tokens);
+                    leading_seg_count += 1;
+                }
+                crate::vision::PromptChunk::Embeddings { .. } => break,
+            }
+        }
+        let remaining_segments = &non_empty[leading_seg_count..];
+
+        backend.reset()?;
         let mut position = 0usize;
-        for (seg_idx, segment) in non_empty.iter().enumerate() {
-            let is_last_seg = seg_idx + 1 == non_empty.len();
+        if !leading_tokens.is_empty() {
+            let restored = backend.restore_prefix(&leading_tokens)?;
+            if restored > leading_tokens.len() {
+                return Err(Error::Backend(
+                    "prefix restoration exceeds prompt length".into(),
+                ));
+            }
+            self.cached = restored;
+            position = restored;
+            let uncached = &leading_tokens[restored..];
+            if !uncached.is_empty() {
+                let is_last_overall = remaining_segments.is_empty();
+                let n_sub = uncached.len().div_ceil(chunk_size);
+                for (sub_idx, sub) in uncached.chunks(chunk_size).enumerate() {
+                    if self.check_cancelled() {
+                        return Ok(Advance::Finished);
+                    }
+                    let is_last = is_last_overall && sub_idx + 1 == n_sub;
+                    if host_logits && is_last {
+                        backend.evaluate(sub, position as u32)?;
+                    } else {
+                        backend.evaluate_for_sampling(sub, position as u32)?;
+                    }
+                    position += sub.len();
+                }
+            }
+            if self.check_cancelled() {
+                return Ok(Advance::Finished);
+            }
+            backend.store_prefix(&leading_tokens)?;
+        }
+
+        for (seg_idx, segment) in remaining_segments.iter().enumerate() {
+            let is_last_seg = seg_idx + 1 == remaining_segments.len();
             match segment {
                 crate::vision::PromptChunk::Tokens(tokens) => {
                     let n_sub = tokens.len().div_ceil(chunk_size);

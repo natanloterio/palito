@@ -404,7 +404,7 @@ impl<B: Backend> Executor<B> {
     ) -> Result<Sample> {
         let prompt_len = self.check_multimodal_request(chunks, max_tokens)?;
         let start = Instant::now();
-        self.prefill_chunks(chunks, false)?;
+        let cached_prompt_tokens = self.prefill_chunks(chunks, false)?;
         let prefill_ns = nanos(start);
         let first = self.backend.sample_greedy()?;
         let ttft_ns = nanos(start);
@@ -448,7 +448,7 @@ impl<B: Backend> Executor<B> {
             decode_passes: None,
             forced_tokens: 0,
             generated_tokens,
-            cached_prompt_tokens: 0,
+            cached_prompt_tokens,
             speculation,
         })
     }
@@ -480,7 +480,7 @@ impl<B: Backend> Executor<B> {
             Some(c) => c.forced_next()?,
             None => None,
         };
-        self.prefill_chunks(chunks, forced_first.is_none())?;
+        let cached_prompt_tokens = self.prefill_chunks(chunks, forced_first.is_none())?;
         let prefill_ns = nanos(start);
         let mut forced_tokens = 0usize;
         let first = match forced_first {
@@ -558,7 +558,7 @@ impl<B: Backend> Executor<B> {
             decode_passes: (forced_tokens > 0).then_some(decode_passes),
             forced_tokens,
             generated_tokens,
-            cached_prompt_tokens: 0,
+            cached_prompt_tokens,
             speculation,
         })
     }
@@ -611,17 +611,58 @@ impl<B: Backend> Executor<B> {
         Ok(total)
     }
 
-    fn prefill_chunks(&mut self, chunks: &[vision::PromptChunk], host_logits: bool) -> Result<()> {
-        self.backend.reset()?;
+    fn prefill_chunks(&mut self, chunks: &[vision::PromptChunk], host_logits: bool) -> Result<usize> {
         let chunk_size = self.config.prefill_chunk as usize;
         let emb_dim = self.backend.embedding_dim().unwrap_or(0);
         let non_empty: Vec<&vision::PromptChunk> = chunks
             .iter()
             .filter(|c| c.token_count() > 0)
             .collect();
+
+        let mut leading_seg_count = 0usize;
+        let mut leading_tokens: Vec<i32> = Vec::new();
+        for segment in &non_empty {
+            match segment {
+                vision::PromptChunk::Tokens(tokens) => {
+                    leading_tokens.extend_from_slice(tokens);
+                    leading_seg_count += 1;
+                }
+                vision::PromptChunk::Embeddings { .. } => break,
+            }
+        }
+        let remaining_segments = &non_empty[leading_seg_count..];
+
+        self.backend.reset()?;
         let mut position = 0usize;
-        for (seg_idx, segment) in non_empty.iter().enumerate() {
-            let is_last_seg = seg_idx + 1 == non_empty.len();
+        let mut cached_prompt_tokens = 0usize;
+        if !leading_tokens.is_empty() {
+            let restored = self.backend.restore_prefix(&leading_tokens)?;
+            if restored > leading_tokens.len() {
+                return Err(Error::Backend(
+                    "prefix restoration exceeds prompt length".into(),
+                ));
+            }
+            cached_prompt_tokens = restored;
+            position = restored;
+            let uncached = &leading_tokens[restored..];
+            if !uncached.is_empty() {
+                let is_last_overall = remaining_segments.is_empty();
+                let n_sub = uncached.len().div_ceil(chunk_size);
+                for (sub_idx, sub) in uncached.chunks(chunk_size).enumerate() {
+                    let is_last = is_last_overall && sub_idx + 1 == n_sub;
+                    if host_logits && is_last {
+                        self.backend.evaluate(sub, position as u32)?;
+                    } else {
+                        self.backend.evaluate_for_sampling(sub, position as u32)?;
+                    }
+                    position += sub.len();
+                }
+            }
+            self.backend.store_prefix(&leading_tokens)?;
+        }
+
+        for (seg_idx, segment) in remaining_segments.iter().enumerate() {
+            let is_last_seg = seg_idx + 1 == remaining_segments.len();
             match segment {
                 vision::PromptChunk::Tokens(tokens) => {
                     let n_sub = tokens.len().div_ceil(chunk_size);
@@ -653,7 +694,7 @@ impl<B: Backend> Executor<B> {
                 }
             }
         }
-        Ok(())
+        Ok(cached_prompt_tokens)
     }
 
     fn draw(

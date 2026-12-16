@@ -1,6 +1,7 @@
 use palito::manager::manifest::{
-    HardwareProbe, Manifest, MetadataResolver, ModelId, ModelKind, ModelMemoryEstimate, ModelSpec,
-    PreflightStatus, ResidencyPolicy, RoleId, estimate_vram,
+    ArtifactAuthMode, HardwareProbe, Manifest, MetadataResolver, ModelId, ModelKind,
+    ModelMemoryEstimate, ModelSpec, PreflightStatus, ResidencyPolicy, RoleId, SourceUri,
+    estimate_vram, verify_sha256_bytes,
 };
 use std::collections::HashMap;
 
@@ -508,5 +509,212 @@ stt = "stt"
     assert!(
         manifest_ok.resolve_profile(&cpu_hw, None).is_ok(),
         "evictable_gpu with cpu_fallback=true on cpu hardware probe should succeed"
+    );
+}
+
+#[test]
+fn test_source_uri_parses_all_supported_schemes() {
+    let reg = SourceUri::parse("registry:qwen3-vl-4b").expect("registry URI should parse");
+    assert_eq!(
+        reg,
+        SourceUri::Registry {
+            name: "qwen3-vl-4b".into(),
+            sha256: None,
+        }
+    );
+    assert_eq!(reg.auth_mode(), ArtifactAuthMode::None);
+
+    let hf = SourceUri::parse("hf:Qwen/Qwen3-VL-4B-Instruct:qwen3-vl-4b-q4_k_m.gguf")
+        .expect("hf URI should parse");
+    assert_eq!(
+        hf,
+        SourceUri::HuggingFace {
+            repo: "Qwen/Qwen3-VL-4B-Instruct".into(),
+            file: Some("qwen3-vl-4b-q4_k_m.gguf".into()),
+            sha256: None,
+        }
+    );
+    assert_eq!(hf.auth_mode(), ArtifactAuthMode::None);
+
+    let hf_slash = SourceUri::parse("hf://Qwen/Qwen3-VL-4B-Instruct/model.plt1")
+        .expect("hf:// URI should parse");
+    assert_eq!(
+        hf_slash,
+        SourceUri::HuggingFace {
+            repo: "Qwen/Qwen3-VL-4B-Instruct".into(),
+            file: Some("model.plt1".into()),
+            sha256: None,
+        }
+    );
+
+    let file_uri = SourceUri::parse("file:///opt/models/qwen3.plt1").expect("file URI should parse");
+    assert_eq!(
+        file_uri,
+        SourceUri::File {
+            path: "/opt/models/qwen3.plt1".into(),
+            sha256: None,
+        }
+    );
+    let bare_path = SourceUri::parse("/opt/models/qwen3.gguf").expect("bare path should parse");
+    assert_eq!(
+        bare_path,
+        SourceUri::File {
+            path: "/opt/models/qwen3.gguf".into(),
+            sha256: None,
+        }
+    );
+
+    let gcs = SourceUri::parse("gcs://my-gcp-bucket/grounders/qwen-4b.plt1")
+        .expect("gcs:// URI should parse");
+    assert_eq!(
+        gcs,
+        SourceUri::Gcs {
+            bucket: "my-gcp-bucket".into(),
+            object: "grounders/qwen-4b.plt1".into(),
+            sha256: None,
+        }
+    );
+    assert_eq!(gcs.auth_mode(), ArtifactAuthMode::GcpAdc);
+    assert_eq!(
+        gcs.https_endpoint().as_deref(),
+        Some("https://storage.googleapis.com/my-gcp-bucket/grounders/qwen-4b.plt1")
+    );
+
+    let gs = SourceUri::parse("gs://my-gcp-bucket/grounders/qwen-4b.plt1")
+        .expect("gs:// alias should parse as Gcs");
+    assert_eq!(gs, gcs);
+
+    let az = SourceUri::parse("az://myfoundryacct/models/grounders/qwen-2b.plt2")
+        .expect("az:// URI should parse");
+    assert_eq!(
+        az,
+        SourceUri::Azure {
+            account: "myfoundryacct".into(),
+            container: "models".into(),
+            blob: "grounders/qwen-2b.plt2".into(),
+            sha256: None,
+        }
+    );
+    assert_eq!(az.auth_mode(), ArtifactAuthMode::AzureDefault);
+    assert_eq!(
+        az.https_endpoint().as_deref(),
+        Some("https://myfoundryacct.blob.core.windows.net/models/grounders/qwen-2b.plt2")
+    );
+
+    let http = SourceUri::parse("https://cdn.example.com/models/qwen.plt1")
+        .expect("https:// URI should parse");
+    assert_eq!(
+        http,
+        SourceUri::Http {
+            url: "https://cdn.example.com/models/qwen.plt1".into(),
+            sha256: None,
+        }
+    );
+    assert_eq!(http.auth_mode(), ArtifactAuthMode::None);
+}
+
+#[test]
+fn test_source_uri_sha256_integrity_pin_and_verification() {
+    let upper_pin = "B94D27B9934D3E08A52E52D7DA7DABFAC484EFE37A5380EE9088F7ACE2EFCDE9";
+    let lower_pin = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+
+    let gcs_pinned = SourceUri::parse(&format!(
+        "gcs://my-bucket/grounder-4b.plt1#sha256={upper_pin}"
+    ))
+    .expect("gcs URI with #sha256 pin should parse");
+    assert_eq!(gcs_pinned.sha256(), Some(lower_pin));
+
+    let az_pinned = SourceUri::parse(&format!(
+        "az://myacct/models/grounder-2b.plt2?sha256={lower_pin}"
+    ))
+    .expect("az URI with ?sha256 pin should parse");
+    assert_eq!(az_pinned.sha256(), Some(lower_pin));
+
+    // Malformed sha256 pins must be rejected.
+    assert!(SourceUri::parse("gcs://my-bucket/obj#sha256=deadbeef").is_err());
+    assert!(SourceUri::parse("az://acct/cont/blob?sha256=zzzz").is_err());
+    assert!(SourceUri::parse("https://example.com/m.gguf#sha256=").is_err());
+
+    // SHA-256 verification against "hello world".
+    verify_sha256_bytes(b"hello world", lower_pin).expect("matching digest must pass");
+    verify_sha256_bytes(b"hello world", upper_pin).expect("uppercase hex digest must pass");
+    assert!(
+        verify_sha256_bytes(b"tampered bytes", lower_pin).is_err(),
+        "mismatched digest must fail"
+    );
+}
+
+#[test]
+fn test_source_uri_rejects_plaintext_secrets_and_malformed_uris() {
+    let bad_uris = [
+        "",
+        "   ",
+        "gcs://user:secret@my-bucket/model.plt1",
+        "gcs://my-bucket/model.plt1?access_token=ya29.secret",
+        "gcs://my-bucket/model.plt1?api_key=AIzaSecretKey",
+        "gcs://bucket-without-object",
+        "gcs://bucket-without-object/",
+        "az://acct:secretkey@models/blob.plt1",
+        "az://myacct/models/blob.plt1?sv=2022-11-02&sig=SECRET_SAS",
+        "az://myacct/models/blob.plt1?AccountKey=SECRET",
+        "az://myacct",
+        "az://myacct/models",
+        "az://myacct/models/",
+        "https://user:password@example.com/model.gguf",
+        "https://example.com/model.gguf?token=ghp_secret",
+        "ftp://example.com/model.gguf",
+    ];
+
+    for uri in bad_uris {
+        assert!(
+            SourceUri::parse(uri).is_err(),
+            "expected SourceUri::parse to reject '{uri}'"
+        );
+    }
+
+    // Manifest validation must also reject embedded secrets in model sources.
+    let manifest_with_secret = r#"
+manifest_version = 1
+
+[models.grounder]
+kind = "vlm"
+source = "az://myacct/models/grounder.plt1?sv=2022-11-02&sig=LEAKED"
+residency = "pinned_gpu"
+
+[roles]
+grounder = "grounder"
+"#;
+    assert!(
+        Manifest::from_toml_str(manifest_with_secret).is_err(),
+        "manifest with embedded SAS token in source URI must be rejected"
+    );
+
+    // Clean gcs:// and az:// sources with sha256 pins must validate cleanly.
+    let clean_cloud_manifest = r#"
+manifest_version = 1
+
+[models.gcp_grounder]
+kind = "vlm"
+source = "gcs://my-gcp-bucket/grounders/qwen-4b.plt1#sha256=b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+residency = "pinned_gpu"
+
+[models.az_grounder]
+kind = "vlm"
+source = "az://myfoundryacct/models/grounder-2b.plt2#sha256=b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+residency = "evictable_gpu"
+
+[roles]
+grounder = "gcp_grounder"
+backup_grounder = "az_grounder"
+"#;
+    let parsed = Manifest::from_toml_str(clean_cloud_manifest)
+        .expect("manifest with clean gcs:// and az:// URIs must parse");
+    assert!(
+        parsed
+            .models
+            .get(&ModelId::new("gcp_grounder"))
+            .unwrap()
+            .source_uri()
+            .is_ok()
     );
 }

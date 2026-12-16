@@ -726,6 +726,8 @@ pub struct ModelSpec {
     pub kind: ModelKind,
     pub source: String,
     #[serde(default)]
+    pub mmproj: Option<String>,
+    #[serde(default)]
     pub format: Option<String>,
     #[serde(default)]
     pub residency: ResidencyPolicy,

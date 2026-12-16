@@ -116,6 +116,7 @@ pub fn synthesize_single_model_manifest(
         ModelSpec {
             kind,
             source: model_path.to_string_lossy().into_owned(),
+            mmproj: None,
             format: None,
             residency,
             backend: backend.map(str::to_owned),

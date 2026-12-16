@@ -597,10 +597,49 @@ fn spawn_scheduler_worker(
         .expect("failed to spawn palito-model-manager worker thread")
 }
 
+fn resolve_local_model_path(id: &ModelId, spec: &ModelSpec) -> crate::Result<std::path::PathBuf> {
+    let raw = match SourceUri::parse(&spec.source)? {
+        SourceUri::File { path, .. } => path,
+        _ => {
+            return Err(crate::Error::Invalid(format!(
+                "model '{}' source '{}' is not a local file",
+                id, spec.source
+            )));
+        }
+    };
+    let normalized = raw.strip_prefix("file:").unwrap_or(raw.as_str());
+    if normalized.is_empty() {
+        return Err(crate::Error::Invalid(format!(
+            "model '{}' source '{}' has an empty local file path",
+            id, spec.source
+        )));
+    }
+    let path = std::path::PathBuf::from(normalized);
+    if !path.is_file() {
+        return Err(crate::Error::Invalid(format!(
+            "model '{}' source '{}' is not a local file",
+            id, spec.source
+        )));
+    }
+    Ok(path)
+}
+
 fn default_engine_factory(gpu_device: usize) -> EngineFactory {
     Arc::new(move |id, spec| match spec.kind {
         ModelKind::Llm | ModelKind::Vlm => {
             let engine = RealLlmEngine::open(id.clone(), spec, gpu_device)?;
+            Ok(Arc::new(engine))
+        }
+        ModelKind::Stt => {
+            let path = resolve_local_model_path(id, spec)?;
+            let weights = crate::audio::load_stt_weights_from_gguf(&path)?;
+            let engine = SttEngine::from_weights(id.clone(), spec, weights, gpu_device)?;
+            Ok(Arc::new(engine))
+        }
+        ModelKind::Tts => {
+            let path = resolve_local_model_path(id, spec)?;
+            let weights = crate::audio::load_tts_weights_from_gguf(&path)?;
+            let engine = TtsEngine::from_weights(id.clone(), spec, weights, gpu_device)?;
             Ok(Arc::new(engine))
         }
         other => Err(crate::Error::Invalid(format!(

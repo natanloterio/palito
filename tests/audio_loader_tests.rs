@@ -996,6 +996,97 @@ fn registry_models_json_has_valid_audio_entries_and_preserves_existing() {
     }
 }
 
+#[test]
+fn model_manager_from_manifest_loads_and_runs_gguf_stt_and_tts_end_to_end() {
+    use palito::manager::{HardwareProbe, Manifest, ModelManager, Target};
+
+    let stt_weights = synthetic_stt_weights();
+    let tts_weights = synthetic_tts_weights();
+
+    let stt_path = temp_gguf_path("manager_e2e_stt");
+    let tts_path = temp_gguf_path("manager_e2e_tts");
+    build_stt_gguf(&stt_weights, false, None).write_to(&stt_path);
+    build_tts_gguf(&tts_weights, None).write_to(&tts_path);
+
+    let stt_source = format!("file:{}", stt_path.display());
+    let tts_source = tts_path.display().to_string();
+
+    let toml = format!(
+        r#"
+manifest_version = 1
+
+[roles]
+stt = "stt_local"
+tts = "tts_local"
+
+[models.stt_local]
+kind = "stt"
+source = {stt_source:?}
+residency = "evictable_gpu"
+cpu_fallback = true
+
+[models.tts_local]
+kind = "tts"
+source = {tts_source:?}
+residency = "evictable_gpu"
+cpu_fallback = true
+"#
+    );
+
+    let manifest = Manifest::from_toml_str(&toml).expect("parse audio manifest TOML");
+    let hw = HardwareProbe::detect(manifest.runtime.backend.as_deref(), 0);
+    let resolved = manifest
+        .resolve_profile(&hw, None)
+        .expect("resolve audio manifest");
+
+    let manager = ModelManager::from_manifest(resolved).expect("construct ModelManager");
+
+    // 1. STT end-to-end through ModelManager::stt
+    let stt_client = manager
+        .stt(Target::Role("stt".into()))
+        .expect("load STT engine via built-in GGUF loader");
+    let pcm = sine_wave(16_000, 440.0, 0.3, 3_200);
+    let cancel = CancelFlag::new();
+    let transcript = stt_client
+        .transcribe(&pcm, cancel.clone())
+        .expect("transcribe via ModelManager SttClient");
+    assert!(transcript.encoder_frames > 0);
+    assert!(!transcript.token_ids.is_empty());
+
+    let ref_stt = CpuSttEngine::new(stt_weights).expect("ref CpuSttEngine");
+    let ref_tx = ref_stt.transcribe(&pcm, &cancel).expect("ref transcribe");
+    assert_eq!(transcript.token_ids, ref_tx.token_ids);
+    assert_eq!(transcript.text, ref_tx.text);
+
+    // 2. TTS end-to-end through ModelManager::tts
+    let tts_client = manager
+        .tts(Target::Role("tts".into()))
+        .expect("load TTS engine via built-in GGUF loader");
+    assert_eq!(tts_client.sample_rate_hz(), 24_000);
+    let req = TtsRequest {
+        text: "Hello from ModelManager!".to_string(),
+        voice: Some("af_bella".to_string()),
+        speed: 1.0,
+    };
+    let synth_pcm = tts_client
+        .synthesize_pcm(req.clone(), cancel.clone())
+        .expect("synthesize via ModelManager TtsClient");
+    assert!(!synth_pcm.is_empty());
+    assert!(
+        synth_pcm
+            .iter()
+            .all(|v| v.is_finite() && (-1.0..=1.0).contains(v)),
+        "synthesized PCM must be finite and within [-1.0, 1.0]"
+    );
+
+    let ref_tts = CpuTtsEngine::new(tts_weights).expect("ref CpuTtsEngine");
+    let ref_pcm = ref_tts.synthesize_pcm(&req, &cancel).expect("ref synth");
+    assert_eq!(synth_pcm.len(), ref_pcm.len());
+
+    let _ = fs::remove_dir_all(stt_path.parent().unwrap());
+    let _ = fs::remove_dir_all(tts_path.parent().unwrap());
+}
+
 // ---------------------------------------------------------------------------
 // CUDA Forward Pass Tests
 // ---------------------------------------------------------------------------

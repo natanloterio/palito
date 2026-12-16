@@ -1310,7 +1310,7 @@ fn registry_models_json_has_valid_audio_entries_and_preserves_existing() {
     assert!(find("qwen3-8b").is_some(), "existing qwen3-8b preserved");
     assert!(find("llama-3.1-8b").is_some(), "existing llama-3.1-8b preserved");
 
-    for required in ["whisper-small", "moonshine-base", "kokoro-82m"] {
+    for required in ["whisper-small", "qwen3-vl-4b"] {
         let entry = find(required).unwrap_or_else(|| panic!("missing registry entry {required}"));
         let repo = entry["repo"].as_str().expect("repo string");
         assert_eq!(repo.split('/').count(), 2, "{required} repo must be org/name");

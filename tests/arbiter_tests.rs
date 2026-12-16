@@ -47,7 +47,7 @@ impl EvictableModel for MockModel {
 #[test]
 fn test_arbiter_evicts_lru_evictable_model_under_pressure() {
     // 8 GiB total VRAM with 2 GiB Wayland reserve => 6 GiB usable budget.
-    let arbiter = VramArbiter::new(8 * GIB, 2 * GIB);
+    let arbiter = VramArbiter::new(8 * GIB, 2 * GIB).with_driver_free_probe(Arc::new(|| None));
 
     let vlm = MockModel::new();
     let stt = MockModel::new();
@@ -155,7 +155,7 @@ fn test_arbiter_returns_cpu_fallback_on_wayland_spike() {
 #[test]
 fn test_arbiter_respects_lru_order_and_active_leases() {
     // 6 GiB usable budget, three 2.5 GiB evictable models (only 2 fit simultaneously).
-    let arbiter = VramArbiter::new(7 * GIB, 1 * GIB);
+    let arbiter = VramArbiter::new(7 * GIB, 1 * GIB).with_driver_free_probe(Arc::new(|| None));
     let m1 = MockModel::new();
     let m2 = MockModel::new();
     let m3 = MockModel::new();
@@ -209,4 +209,69 @@ fn test_default_wayland_reserve_clamping() {
     assert!(r12 > MIN_WAYLAND_RESERVE_BYTES && r12 < MAX_WAYLAND_RESERVE_BYTES);
     // 24 GiB * 12% = 2.88 GiB -> clamped down to 2048 MiB
     assert_eq!(default_wayland_reserve(24 * GIB), MAX_WAYLAND_RESERVE_BYTES);
+}
+
+#[test]
+fn test_arbiter_releases_state_mutex_during_evict_and_reload_and_attributes_ledger_error() {
+    struct ReentrantLedgerModel {
+        arbiter: Arc<VramArbiter>,
+        evict_calls: AtomicUsize,
+        reload_calls: AtomicUsize,
+    }
+
+    impl EvictableModel for ReentrantLedgerModel {
+        fn evict_gpu(&self) -> Result<()> {
+            // Must not deadlock: `self.state` is released before calling `evict_gpu()`.
+            let _ = self.arbiter.ledger();
+            self.evict_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn reload_gpu(&self) -> Result<()> {
+            // Must not deadlock: `self.state` is released before calling `reload_gpu()`.
+            let _ = self.arbiter.ledger();
+            self.reload_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    // 6 GiB usable budget, plenty of simulated driver_free (10 GiB), so driver_fits == true.
+    let arbiter = Arc::new(
+        VramArbiter::new(8 * GIB, 2 * GIB)
+            .with_driver_free_probe(Arc::new(|| Some(10 * GIB))),
+    );
+    let m1 = Arc::new(ReentrantLedgerModel {
+        arbiter: Arc::clone(&arbiter),
+        evict_calls: AtomicUsize::new(0),
+        reload_calls: AtomicUsize::new(0),
+    });
+    let m2 = Arc::new(ReentrantLedgerModel {
+        arbiter: Arc::clone(&arbiter),
+        evict_calls: AtomicUsize::new(0),
+        reload_calls: AtomicUsize::new(0),
+    });
+
+    arbiter
+        .register("m1", ResidencyPolicy::EvictableGpu, ModelBudget::new(4 * GIB, false), m1.clone())
+        .unwrap();
+    arbiter
+        .register("m2", ResidencyPolicy::EvictableGpu, ModelBudget::new(4 * GIB, false), m2.clone())
+        .unwrap();
+
+    // Load m1 and drop its lease; acquiring m2 triggers both evict_gpu(m1) and reload_gpu(m2)
+    // which call arbiter.ledger() to prove `self.state` is not held during either hook.
+    drop(arbiter.acquire("m1").unwrap());
+    let lease2 = arbiter.acquire("m2").unwrap();
+    assert!(lease2.is_gpu());
+    assert_eq!(m1.evict_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(m2.reload_calls.load(Ordering::SeqCst), 1);
+
+    // While lease2 is held, acquiring m1 fails because ledger_fits == false even though
+    // driver_fits == true (10 GiB free). Error must attribute to ledger VRAM budget.
+    let err = arbiter.acquire("m1").unwrap_err().to_string();
+    assert!(
+        err.contains("insufficient VRAM budget"),
+        "expected ledger VRAM budget attribution, got: {err}"
+    );
+    drop(lease2);
 }

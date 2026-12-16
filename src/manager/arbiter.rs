@@ -104,6 +104,7 @@ struct RegisteredModel {
     policy: ResidencyPolicy,
     budget: ModelBudget,
     state: ResidencyState,
+    evicting: bool,
     active_leases: usize,
     last_used_seq: u64,
     model: Arc<dyn EvictableModel>,
@@ -204,6 +205,9 @@ fn default_driver_free_probe() -> DriverFreeProbe {
 /// dynamic Wayland compositor headroom protection, and CPU fallback routing.
 pub struct VramArbiter {
     state: Arc<Mutex<ArbiterState>>,
+    /// Serializes slow-path GPU eviction and reload without holding `self.state`
+    /// across `evict_gpu()` / `reload_gpu()` I/O. Always acquire before `self.state`.
+    admission_lock: Mutex<()>,
 }
 
 impl VramArbiter {
@@ -219,6 +223,7 @@ impl VramArbiter {
                 entries: BTreeMap::new(),
                 driver_free_probe: default_driver_free_probe(),
             })),
+            admission_lock: Mutex::new(()),
         }
     }
 
@@ -302,6 +307,7 @@ impl VramArbiter {
                 policy,
                 budget,
                 state: initial_state,
+                evicting: false,
                 active_leases: 0,
                 last_used_seq: seq,
                 model,
@@ -320,118 +326,192 @@ impl VramArbiter {
     /// or an `Error::Backend` otherwise.
     pub fn acquire(&self, model_id: impl Into<ModelId>) -> Result<ModelLease> {
         let model_id = model_id.into();
-        let mut guard = self.state.lock().expect("VramArbiter mutex poisoned");
 
-        let (policy, budget, current_state) = {
+        // Fast path: check residency under `self.state` without acquiring `admission_lock`.
+        {
+            let mut guard = self.state.lock().expect("VramArbiter mutex poisoned");
             let entry = guard.entries.get(&model_id).ok_or_else(|| {
                 Error::Invalid(format!(
                     "model '{}' is not registered with VramArbiter",
                     model_id
                 ))
             })?;
-            (entry.policy, entry.budget, entry.state)
+            if entry.policy == ResidencyPolicy::CpuOnly {
+                return Ok(ModelLease::CpuFallback);
+            }
+            if entry.state == ResidencyState::ResidentGpu && !entry.evicting {
+                let budget_bytes = entry.budget.total_bytes();
+                let seq = guard.next_seq();
+                let entry = guard
+                    .entries
+                    .get_mut(&model_id)
+                    .expect("entry checked above");
+                entry.last_used_seq = seq;
+                entry.active_leases += 1;
+                return Ok(ModelLease::Gpu(GpuLease {
+                    model_id,
+                    budget_bytes,
+                    state: Arc::clone(&self.state),
+                }));
+            }
+        }
+
+        // Slow path: serialize eviction/reload via `admission_lock`, releasing `self.state`
+        // across `evict_gpu()` and `reload_gpu()` calls so lease drops and fast-path acquires
+        // never block on GPU I/O.
+        let _admission = self
+            .admission_lock
+            .lock()
+            .expect("VramArbiter admission_lock poisoned");
+
+        // Re-check under `self.state` in case another thread already reloaded `model_id`.
+        let (budget, usable, probe) = {
+            let mut guard = self.state.lock().expect("VramArbiter mutex poisoned");
+            let entry = guard.entries.get(&model_id).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "model '{}' is not registered with VramArbiter",
+                    model_id
+                ))
+            })?;
+            if entry.policy == ResidencyPolicy::CpuOnly {
+                return Ok(ModelLease::CpuFallback);
+            }
+            if entry.state == ResidencyState::ResidentGpu && !entry.evicting {
+                let budget_bytes = entry.budget.total_bytes();
+                let seq = guard.next_seq();
+                let entry = guard
+                    .entries
+                    .get_mut(&model_id)
+                    .expect("entry checked above");
+                entry.last_used_seq = seq;
+                entry.active_leases += 1;
+                return Ok(ModelLease::Gpu(GpuLease {
+                    model_id,
+                    budget_bytes,
+                    state: Arc::clone(&self.state),
+                }));
+            }
+            let budget = entry.budget;
+            let usable = guard.usable_vram();
+            let probe = Arc::clone(&guard.driver_free_probe);
+            (budget, usable, probe)
         };
 
-        if policy == ResidencyPolicy::CpuOnly {
-            return Ok(ModelLease::CpuFallback);
-        }
-
-        if current_state == ResidencyState::ResidentGpu {
-            let seq = guard.next_seq();
-            let entry = guard
-                .entries
-                .get_mut(&model_id)
-                .expect("entry checked above");
-            entry.last_used_seq = seq;
-            entry.active_leases += 1;
-            return Ok(ModelLease::Gpu(GpuLease {
-                model_id,
-                budget_bytes: budget.total_bytes(),
-                state: Arc::clone(&self.state),
-            }));
-        }
-
-        // Model needs GPU admission / reload.
         let needed = budget.total_bytes();
-        let usable = guard.usable_vram();
         if needed > usable {
             if budget.cpu_fallback {
                 return Ok(ModelLease::CpuFallback);
             }
+            let wayland_reserve = self.wayland_reserve();
             return Err(Error::Backend(format!(
                 "model '{}' requires {} bytes, exceeding usable VRAM {} bytes \
                  (Wayland reserve: {} bytes)",
-                model_id, needed, usable, guard.wayland_reserve
+                model_id, needed, usable, wayland_reserve
             )));
         }
 
-        let probe = Arc::clone(&guard.driver_free_probe);
-        loop {
-            let ledger_fits = guard.allocated_vram.saturating_add(needed) <= usable;
+        let target_model = loop {
             let driver_free = (probe)();
-            let driver_fits = match driver_free {
-                Some(free) => {
-                    free >= guard.wayland_reserve
-                        && free.saturating_sub(guard.wayland_reserve) >= needed
-                }
-                None => true,
-            };
 
-            if ledger_fits && driver_fits {
-                break;
-            }
-
-            // Pick the LRU idle EvictableGpu victim.
-            let victim_id = guard
-                .entries
-                .iter()
-                .filter(|(id, e)| {
-                    *id != &model_id
-                        && e.policy == ResidencyPolicy::EvictableGpu
-                        && e.state == ResidencyState::ResidentGpu
-                        && e.active_leases == 0
-                })
-                .min_by_key(|(_, e)| e.last_used_seq)
-                .map(|(id, _)| id.clone());
-
-            let Some(victim_id) = victim_id else {
-                if budget.cpu_fallback {
-                    return Ok(ModelLease::CpuFallback);
-                }
-                let reason = match driver_free {
-                    Some(free) if free < guard.wayland_reserve => format!(
-                        "Wayland headroom guard triggered for model '{}': driver free VRAM {} bytes \
-                         is below Wayland reserve {} bytes",
-                        model_id, free, guard.wayland_reserve
-                    ),
-                    Some(free) => format!(
-                        "insufficient driver VRAM headroom for model '{}': needs {} bytes, \
-                         driver free {} bytes minus Wayland reserve {} bytes",
-                        model_id, needed, free, guard.wayland_reserve
-                    ),
-                    None => format!(
-                        "insufficient VRAM budget for model '{}': needs {} bytes, allocated {} / {} usable bytes, \
-                         no idle evictable models available",
-                        model_id, needed, guard.allocated_vram, usable
-                    ),
+            let eviction_step = {
+                let mut guard = self.state.lock().expect("VramArbiter mutex poisoned");
+                let ledger_fits = guard.allocated_vram.saturating_add(needed) <= usable;
+                let driver_fits = match driver_free {
+                    Some(free) => {
+                        free >= guard.wayland_reserve
+                            && free.saturating_sub(guard.wayland_reserve) >= needed
+                    }
+                    None => true,
                 };
-                return Err(Error::Backend(reason));
-            };
 
-            let victim_model = Arc::clone(&guard.entries[&victim_id].model);
-            victim_model.evict_gpu()?;
-            let freed = guard.entries[&victim_id].budget.total_bytes();
-            let victim_entry = guard
-                .entries
-                .get_mut(&victim_id)
-                .expect("victim exists in ledger");
-            victim_entry.state = ResidencyState::EvictedToHost;
-            guard.allocated_vram = guard.allocated_vram.saturating_sub(freed);
-        }
+                if ledger_fits && driver_fits {
+                    Ok(None)
+                } else {
+                    // Pick the LRU idle EvictableGpu victim.
+                    let victim_id = guard
+                        .entries
+                        .iter()
+                        .filter(|(id, e)| {
+                            *id != &model_id
+                                && e.policy == ResidencyPolicy::EvictableGpu
+                                && e.state == ResidencyState::ResidentGpu
+                                && !e.evicting
+                                && e.active_leases == 0
+                        })
+                        .min_by_key(|(_, e)| e.last_used_seq)
+                        .map(|(id, _)| id.clone());
 
-        let target_model = Arc::clone(&guard.entries[&model_id].model);
+                    match victim_id {
+                        Some(victim_id) => {
+                            let victim_entry = guard
+                                .entries
+                                .get_mut(&victim_id)
+                                .expect("victim exists in ledger");
+                            victim_entry.evicting = true;
+                            let victim_model = Arc::clone(&victim_entry.model);
+                            let freed = victim_entry.budget.total_bytes();
+                            Ok(Some((victim_id, victim_model, freed)))
+                        }
+                        None => {
+                            if budget.cpu_fallback {
+                                return Ok(ModelLease::CpuFallback);
+                            }
+                            let reason = if !driver_fits {
+                                match driver_free {
+                                    Some(free) if free < guard.wayland_reserve => format!(
+                                        "Wayland headroom guard triggered for model '{}': driver free VRAM {} bytes \
+                                         is below Wayland reserve {} bytes",
+                                        model_id, free, guard.wayland_reserve
+                                    ),
+                                    Some(free) => format!(
+                                        "insufficient driver VRAM headroom for model '{}': needs {} bytes, \
+                                         driver free {} bytes minus Wayland reserve {} bytes",
+                                        model_id, needed, free, guard.wayland_reserve
+                                    ),
+                                    None => unreachable!("driver_fits is true when driver_free is None"),
+                                }
+                            } else {
+                                format!(
+                                    "insufficient VRAM budget for model '{}': needs {} bytes, allocated {} / {} usable bytes, \
+                                     no idle evictable models available",
+                                    model_id, needed, guard.allocated_vram, usable
+                                )
+                            };
+                            Err(Error::Backend(reason))
+                        }
+                    }
+                }
+            }?;
+
+            match eviction_step {
+                None => {
+                    let guard = self.state.lock().expect("VramArbiter mutex poisoned");
+                    break Arc::clone(&guard.entries[&model_id].model);
+                }
+                Some((victim_id, victim_model, freed)) => {
+                    // `self.state` is NOT held during `evict_gpu()`.
+                    if let Err(err) = victim_model.evict_gpu() {
+                        let mut guard = self.state.lock().expect("VramArbiter mutex poisoned");
+                        if let Some(victim_entry) = guard.entries.get_mut(&victim_id) {
+                            victim_entry.evicting = false;
+                        }
+                        return Err(err);
+                    }
+                    let mut guard = self.state.lock().expect("VramArbiter mutex poisoned");
+                    if let Some(victim_entry) = guard.entries.get_mut(&victim_id) {
+                        victim_entry.evicting = false;
+                        victim_entry.state = ResidencyState::EvictedToHost;
+                    }
+                    guard.allocated_vram = guard.allocated_vram.saturating_sub(freed);
+                }
+            }
+        };
+
+        // `self.state` is NOT held during `reload_gpu()`. If reload fails, state remains
+        // `EvictedToHost` and `allocated_vram` is untouched (automatic rollback).
         target_model.reload_gpu()?;
 
+        let mut guard = self.state.lock().expect("VramArbiter mutex poisoned");
         let seq = guard.next_seq();
         guard.allocated_vram = guard.allocated_vram.saturating_add(needed);
         let entry = guard

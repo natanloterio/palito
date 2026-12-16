@@ -197,6 +197,10 @@ impl DeepSeek41Config {
                 if let Some(val) = metadata.get(key) {
                     return match val {
                         Value::Float(v) if v.is_finite() => Ok(Some(*v)),
+                        Value::Floats(items) => {
+                            let first = items.iter().copied().find(|v| v.is_finite());
+                            Ok(first)
+                        }
                         _ => Err(invalid(format!("invalid float {key}"))),
                     };
                 }

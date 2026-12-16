@@ -495,6 +495,7 @@ fn fallback_chat_template(metadata: &HashMap<String, Value>) -> Option<&'static 
                 arch.as_str(),
                 "qwen2"
                     | "qwen3"
+                    | "qwen3vl"
                     | "qwen3moe"
                     | "qwen35"
                     | "qwen35moe"

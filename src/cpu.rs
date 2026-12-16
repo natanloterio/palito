@@ -953,7 +953,7 @@ pub fn has_fast_path(path: &Path) -> Result<bool> {
     let has_experts = metadata.contains_key(&format!("{arch}.expert_count"));
     let dense_gated = matches!(
         arch,
-        "llama" | "qwen2" | "qwen3" | "phi3" | "olmo2" | "gemma2" | "gemma3" | "granite"
+        "llama" | "qwen2" | "qwen3" | "qwen3vl" | "phi3" | "olmo2" | "gemma2" | "gemma3" | "granite"
     ) && !has_experts;
     let moe_gated = matches!(arch, "qwen3moe" | "olmoe")
         && has_experts

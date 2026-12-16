@@ -240,7 +240,7 @@ impl Weights<Tensor> {
         let arch = model.text("general.architecture")?.to_owned();
         let (qwen, moe) = match arch.as_str() {
             "llama" => (false, false),
-            "qwen3" => (true, false),
+            "qwen3" | "qwen3vl" => (true, false),
             "qwen3moe" => (true, true),
             "olmoe" => (false, true),
             "gemma2" | "gemma3" | "phi3" | "qwen2" | "starcoder2" | "gpt2" | "bloom"

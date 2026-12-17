@@ -237,10 +237,7 @@ impl SlotBackend for PrefixCachingMultimodalBackend {
 }
 
 fn make_embeddings(count: usize, seed: f32) -> PromptChunk {
-    PromptChunk::Embeddings {
-        data: vec![seed; count * EMB_DIM],
-        count,
-    }
+    PromptChunk::embeddings_1d(vec![seed; count * EMB_DIM], count)
 }
 
 fn make_tokens(start: i32, count: usize) -> Vec<i32> {
@@ -525,4 +522,94 @@ fn test_multimodal_without_leading_tokens_skips_prefix_cache() {
     assert!(backend.store_calls.is_empty());
     assert_eq!(backend.embedding_evals, vec![(5, 0)]);
     assert_eq!(backend.token_evals, vec![(trailing, 5)]);
+}
+
+#[test]
+fn test_multimodal_chunk_validation_rejects_mismatched_grid_and_deepstack() {
+    let bad_grid = PromptChunk::Embeddings {
+        data: vec![1.0; 6 * EMB_DIM],
+        count: 6,
+        grid_w: 2,
+        grid_h: 2,
+        deepstack: Vec::new(),
+    };
+    let bad_deepstack = PromptChunk::Embeddings {
+        data: vec![1.0; 6 * EMB_DIM],
+        count: 6,
+        grid_w: 3,
+        grid_h: 2,
+        deepstack: vec![vec![0.1; 5 * EMB_DIM]],
+    };
+    let valid_spatial = PromptChunk::Embeddings {
+        data: vec![1.0; 6 * EMB_DIM],
+        count: 6,
+        grid_w: 3,
+        grid_h: 2,
+        deepstack: vec![vec![0.1; 6 * EMB_DIM], vec![0.2; 6 * EMB_DIM]],
+    };
+
+    // Executor rejects bad grid and bad deepstack, accepts valid spatial + deepstack
+    let mut exec = Executor::new(
+        PrefixCachingMultimodalBackend::new(),
+        Config {
+            context_tokens: 128,
+            batch_tokens: 32,
+            prefill_chunk: 32,
+            threads: 1,
+        },
+    )
+    .unwrap();
+    let err = exec
+        .generate_multimodal_streaming(&[bad_grid.clone()], 1, GenerationMode::FixedLength, |_| {
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)), "expected Error::Invalid, got {err:?}");
+    let err = exec
+        .generate_multimodal_streaming(
+            &[bad_deepstack.clone()],
+            1,
+            GenerationMode::FixedLength,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)), "expected Error::Invalid, got {err:?}");
+    exec.generate_multimodal_streaming(
+        &[valid_spatial.clone()],
+        1,
+        GenerationMode::FixedLength,
+        |_| Ok(()),
+    )
+    .unwrap();
+
+    // SlotRun rejects bad grid and bad deepstack, accepts valid spatial + deepstack
+    let mut backend = PrefixCachingMultimodalBackend::new();
+    let mut run_bad_grid = SlotRun::from_multimodal_token_sink(
+        vec![bad_grid],
+        1,
+        Sampler::new(Sampling::GREEDY).unwrap(),
+        Arc::from([EOG]),
+        |_| true,
+    );
+    let err = run_bad_grid.advance(&mut backend, false).unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)), "expected Error::Invalid, got {err:?}");
+
+    let mut run_bad_ds = SlotRun::from_multimodal_token_sink(
+        vec![bad_deepstack],
+        1,
+        Sampler::new(Sampling::GREEDY).unwrap(),
+        Arc::from([EOG]),
+        |_| true,
+    );
+    let err = run_bad_ds.advance(&mut backend, false).unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)), "expected Error::Invalid, got {err:?}");
+
+    let mut run_valid = SlotRun::from_multimodal_token_sink(
+        vec![valid_spatial],
+        1,
+        Sampler::new(Sampling::GREEDY).unwrap(),
+        Arc::from([EOG]),
+        |_| true,
+    );
+    assert_eq!(run_valid.advance(&mut backend, false).unwrap(), Advance::Finished);
 }

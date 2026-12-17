@@ -2456,7 +2456,10 @@ impl CudaBackend {
             .memcpy_htod(&tree.attn_mask[..n], &mut d_mask.slice_mut(0..n))
             .map_err(failure)?;
         self.stream
-            .memcpy_htod(&[0i32, position as i32, 0], &mut self.verify_control)
+            .memcpy_htod(
+                &[0i32, position as i32, 0, self.state.rope_delta],
+                &mut self.verify_control,
+            )
             .map_err(failure)?;
         self.verify_graphs[&key].launch().map_err(failure)?;
         let mut out = vec![0i32; n];

@@ -583,19 +583,19 @@ impl<B: Backend> Executor<B> {
                     }
                     total = total.saturating_add(tokens.len());
                 }
-                vision::PromptChunk::Embeddings { data, count } => {
+                vision::PromptChunk::Embeddings {
+                    data,
+                    count,
+                    grid_w,
+                    grid_h,
+                    deepstack,
+                } => {
                     let dim = emb_dim.ok_or_else(|| {
                         Error::Invalid(
                             "active backend does not support multimodal embedding inputs".into(),
                         )
                     })?;
-                    if *count == 0 || data.len() != (*count) * dim {
-                        return Err(Error::Invalid(format!(
-                            "multimodal embedding size mismatch: expected {}x{dim}, got {} floats",
-                            count,
-                            data.len()
-                        )));
-                    }
+                    validate_embedding_chunk(*count, data.len(), *grid_w, *grid_h, deepstack, dim)?;
                     total = total.saturating_add(*count);
                 }
             }
@@ -678,18 +678,33 @@ impl<B: Backend> Executor<B> {
                         position += sub.len();
                     }
                 }
-                vision::PromptChunk::Embeddings { data, count } => {
+                vision::PromptChunk::Embeddings {
+                    data,
+                    count,
+                    grid_w,
+                    grid_h,
+                    deepstack,
+                } => {
                     let n_sub = (*count).div_ceil(chunk_size);
                     for sub_idx in 0..n_sub {
                         let tok_start = sub_idx * chunk_size;
                         let tok_end = (tok_start + chunk_size).min(*count);
                         let sub = &data[tok_start * emb_dim..tok_end * emb_dim];
+                        let slice = backend::VisionChunkSlice {
+                            embeddings: sub,
+                            grid_w: *grid_w,
+                            grid_h: *grid_h,
+                            token_offset: tok_start,
+                            total_tokens: *count,
+                            deepstack,
+                        };
                         let is_last = is_last_seg && sub_idx + 1 == n_sub;
                         if host_logits && is_last {
-                            self.backend.evaluate_embeddings(sub, position as u32)?;
+                            self.backend
+                                .evaluate_vision_embeddings(slice, position as u32)?;
                         } else {
                             self.backend
-                                .evaluate_embeddings_for_sampling(sub, position as u32)?;
+                                .evaluate_vision_embeddings_for_sampling(slice, position as u32)?;
                         }
                         position += tok_end - tok_start;
                     }
@@ -761,6 +776,33 @@ impl<B: Backend> Executor<B> {
         self.backend.store_prefix(prompt)?;
         Ok(cached_prompt_tokens)
     }
+}
+
+pub(crate) fn validate_embedding_chunk(
+    count: usize,
+    data_len: usize,
+    grid_w: usize,
+    grid_h: usize,
+    deepstack: &[Vec<f32>],
+    dim: usize,
+) -> Result<()> {
+    let expected = count.checked_mul(dim);
+    if count == 0 || expected != Some(data_len) {
+        return Err(Error::Invalid(format!(
+            "multimodal embedding size mismatch: expected {count}x{dim}, got {data_len} floats"
+        )));
+    }
+    if !((grid_w == 0 && grid_h == 0) || grid_w.checked_mul(grid_h) == Some(count)) {
+        return Err(Error::Invalid(format!(
+            "multimodal embedding grid mismatch: {grid_w}x{grid_h} does not match {count} tokens"
+        )));
+    }
+    if !deepstack.iter().all(|ds| expected == Some(ds.len())) {
+        return Err(Error::Invalid(format!(
+            "multimodal deepstack size mismatch: expected {count}x{dim} floats per layer"
+        )));
+    }
+    Ok(())
 }
 
 fn nanos(start: Instant) -> u64 {

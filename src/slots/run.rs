@@ -842,6 +842,30 @@ impl SlotRun {
         let chunk_size =
             self.cap_prefill_turn(PROMPT_TURN_TOKENS.min(backend.info().batch_tokens) as usize);
         let emb_dim = backend.embedding_dim().unwrap_or(0);
+        for chunk in &chunks {
+            if let crate::vision::PromptChunk::Embeddings {
+                data,
+                count,
+                grid_w,
+                grid_h,
+                deepstack,
+            } = chunk
+            {
+                let dim = backend.embedding_dim().ok_or_else(|| {
+                    Error::Invalid(
+                        "active backend does not support multimodal embedding inputs".into(),
+                    )
+                })?;
+                crate::validate_embedding_chunk(
+                    *count,
+                    data.len(),
+                    *grid_w,
+                    *grid_h,
+                    deepstack,
+                    dim,
+                )?;
+            }
+        }
         let forced_first = if !self.token_only() {
             self.forced_next()?
         } else {
@@ -915,7 +939,13 @@ impl SlotRun {
                         position += sub.len();
                     }
                 }
-                crate::vision::PromptChunk::Embeddings { data, count } => {
+                crate::vision::PromptChunk::Embeddings {
+                    data,
+                    count,
+                    grid_w,
+                    grid_h,
+                    deepstack,
+                } => {
                     let n_sub = (*count).div_ceil(chunk_size);
                     for sub_idx in 0..n_sub {
                         if self.check_cancelled() {
@@ -924,11 +954,20 @@ impl SlotRun {
                         let tok_start = sub_idx * chunk_size;
                         let tok_end = (tok_start + chunk_size).min(*count);
                         let sub = &data[tok_start * emb_dim..tok_end * emb_dim];
+                        let slice = crate::backend::VisionChunkSlice {
+                            embeddings: sub,
+                            grid_w: *grid_w,
+                            grid_h: *grid_h,
+                            token_offset: tok_start,
+                            total_tokens: *count,
+                            deepstack,
+                        };
                         let is_last = is_last_seg && sub_idx + 1 == n_sub;
                         if host_logits && is_last {
-                            backend.evaluate_embeddings(sub, position as u32)?;
+                            backend.evaluate_vision_embeddings(slice, position as u32)?;
                         } else {
-                            backend.evaluate_embeddings_for_sampling(sub, position as u32)?;
+                            backend
+                                .evaluate_vision_embeddings_for_sampling(slice, position as u32)?;
                         }
                         position += tok_end - tok_start;
                     }

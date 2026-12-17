@@ -636,10 +636,7 @@ pub(super) fn build_multimodal_chunks_with(
             })?;
             let encoded = projector.encode_input(input)?;
             total_tokens += encoded.n_tokens;
-            chunks.push(crate::vision::PromptChunk::Embeddings {
-                data: encoded.embeddings,
-                count: encoded.n_tokens,
-            });
+            chunks.push(crate::vision::PromptChunk::from_encoded_image(encoded));
             if let Some(id) = end_id {
                 total_tokens += 1;
                 chunks.push(crate::vision::PromptChunk::Tokens(vec![id]));

@@ -1573,6 +1573,18 @@ impl CudaVitEncoder {
         &self.runtime
     }
 
+    /// Encodes a raw row-major 8-bit RGB frame (`width * height * 3` bytes) into a full
+    /// [`EncodedImage`] (including grid dims & deepstack), checking `cancel` between ViT blocks.
+    pub fn encode_rgb_image(
+        &self,
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+        cancel: &CancelFlag,
+    ) -> Result<EncodedImage> {
+        self.encode_rgb_full(rgb, width, height, cancel, |_| {})
+    }
+
     /// Encodes a raw row-major 8-bit RGB frame (`width * height * 3` bytes) into projected
     /// LLM vision embeddings (`[n_tokens * projection_dim]`), checking `cancel` between ViT blocks.
     pub fn encode_rgb(
@@ -1582,13 +1594,13 @@ impl CudaVitEncoder {
         height: u32,
         cancel: &CancelFlag,
     ) -> Result<Vec<f32>> {
-        let encoded = self.encode_rgb_full(rgb, width, height, cancel, |_| {})?;
+        let encoded = self.encode_rgb_image(rgb, width, height, cancel)?;
         Ok(encoded.embeddings)
     }
 
     /// Encodes a decoded [`ImageData`] into a full [`EncodedImage`] (including grid dims & deepstack).
     pub fn encode_image(&self, img: &ImageData, cancel: &CancelFlag) -> Result<EncodedImage> {
-        self.encode_rgb_full(&img.rgb, img.width, img.height, cancel, |_| {})
+        self.encode_rgb_image(&img.rgb, img.width, img.height, cancel)
     }
 
     /// Encodes a decoded [`ImageData`], invoking `on_block(layer_idx)` at the start of each

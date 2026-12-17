@@ -180,7 +180,7 @@ pub trait Backend {
         slice: VisionChunkSlice<'_>,
         position: u32,
     ) -> Result<()> {
-        self.evaluate_embeddings_for_sampling(slice.embeddings, position)
+        self.evaluate_vision_embeddings(slice, position)
     }
     /// Hook invoked at request completion boundaries for idle maintenance (e.g., auto-tune flush/demote).
     fn on_request_complete(&mut self) -> Result<()> {

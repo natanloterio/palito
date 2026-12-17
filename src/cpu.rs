@@ -4466,4 +4466,108 @@ mod mrope_cpu_tests {
             "sequential_prefill must produce bit-identical logits to batched M-RoPE + DeepStack"
         );
     }
+
+    #[test]
+    fn executor_prefill_chunks_and_for_sampling_preserve_mrope_rope_delta_and_deepstack() {
+        let gguf = synthetic_vlm_gguf("qwen3vl", Some([2, 1, 1, 0]), 1);
+        let file = TempGguf::new("executor-for-sampling", &gguf);
+
+        let width = 8usize;
+        let grid_w = 2usize;
+        let grid_h = 3usize;
+        let total_tokens = grid_w * grid_h;
+        let embeddings: Vec<f32> = (0..total_tokens * width)
+            .map(|i| ((i as f32) * 0.11 - 0.5).sin())
+            .collect();
+        let deepstack_l0: Vec<f32> = (0..total_tokens * width)
+            .map(|i| ((i as f32) * 0.07 + 0.3).cos() * 0.25)
+            .collect();
+
+        // Reference: single-chunk evaluate_vision_embeddings
+        let mut ref_backend = CpuBackend::open(&file.0, &test_config(64)).unwrap();
+        ref_backend.evaluate(&[1, 2], 0).unwrap();
+        ref_backend
+            .evaluate_vision_embeddings(
+                VisionChunkSlice {
+                    embeddings: &embeddings,
+                    grid_w,
+                    grid_h,
+                    token_offset: 0,
+                    total_tokens,
+                    deepstack: std::slice::from_ref(&deepstack_l0),
+                },
+                2,
+            )
+            .unwrap();
+        ref_backend.evaluate(&[4, 5], 8).unwrap();
+        let ref_logits = ref_backend.logits().unwrap().to_vec();
+        assert_eq!(ref_backend.rope_delta, -3);
+
+        // Multi-chunk via evaluate_vision_embeddings_for_sampling (the path used by prefill_chunks)
+        let mut sampling_backend = CpuBackend::open(&file.0, &test_config(2)).unwrap();
+        sampling_backend.evaluate_for_sampling(&[1, 2], 0).unwrap();
+        let ds_slice = std::slice::from_ref(&deepstack_l0);
+        for sub_idx in 0..3 {
+            let tok_start = sub_idx * 2;
+            let tok_end = tok_start + 2;
+            let sub = &embeddings[tok_start * width..tok_end * width];
+            let slice = VisionChunkSlice {
+                embeddings: sub,
+                grid_w,
+                grid_h,
+                token_offset: tok_start,
+                total_tokens,
+                deepstack: ds_slice,
+            };
+            sampling_backend
+                .evaluate_vision_embeddings_for_sampling(slice, (2 + tok_start) as u32)
+                .unwrap();
+        }
+        assert_eq!(
+            sampling_backend.rope_delta, -3,
+            "evaluate_vision_embeddings_for_sampling must update rope_delta"
+        );
+        sampling_backend.evaluate_for_sampling(&[4, 5], 8).unwrap();
+        assert_eq!(
+            ref_logits,
+            sampling_backend.logits().unwrap(),
+            "evaluate_vision_embeddings_for_sampling must preserve M-RoPE, rope_delta, and DeepStack"
+        );
+
+        // End-to-end Executor::generate_multimodal_streaming via Box<CpuBackend>
+        // with prefill_chunk = 2 vs prefill_chunk = 64
+        let chunks = vec![
+            PromptChunk::Tokens(vec![1, 2]),
+            PromptChunk::Embeddings {
+                data: embeddings,
+                count: total_tokens,
+                grid_w,
+                grid_h,
+                deepstack: vec![deepstack_l0],
+            },
+            PromptChunk::Tokens(vec![4, 5]),
+        ];
+        let cfg_single = test_config(64);
+        let cfg_chunked = test_config(2);
+        let mut exec_single = crate::Executor::new(
+            Box::new(CpuBackend::open(&file.0, &cfg_single).unwrap()),
+            cfg_single,
+        )
+        .unwrap();
+        let mut exec_chunked = crate::Executor::new(
+            Box::new(CpuBackend::open(&file.0, &cfg_chunked).unwrap()),
+            cfg_chunked,
+        )
+        .unwrap();
+        let sample_single = exec_single
+            .generate_multimodal_streaming(&chunks, 3, GenerationMode::FixedLength, |_| Ok(()))
+            .unwrap();
+        let sample_chunked = exec_chunked
+            .generate_multimodal_streaming(&chunks, 3, GenerationMode::FixedLength, |_| Ok(()))
+            .unwrap();
+        assert_eq!(
+            sample_single.generated_tokens, sample_chunked.generated_tokens,
+            "Executor multimodal generation must match between prefill_chunk=64 and prefill_chunk=2"
+        );
+    }
 }

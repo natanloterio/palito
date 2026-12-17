@@ -43,6 +43,17 @@ pub struct SpeculationStats {
     pub verification_batches: u64,
 }
 
+/// Spatial grid and DeepStack context for a sub-batch of pre-computed vision embeddings.
+#[derive(Clone, Copy, Debug)]
+pub struct VisionChunkSlice<'a> {
+    pub embeddings: &'a [f32],
+    pub grid_w: usize,
+    pub grid_h: usize,
+    pub token_offset: usize,
+    pub total_tokens: usize,
+    pub deepstack: &'a [Vec<f32>],
+}
+
 pub fn l2_normalize(values: &mut [f32]) {
     let norm = values
         .iter()
@@ -153,6 +164,24 @@ pub trait Backend {
     ) -> Result<()> {
         self.evaluate_embeddings(embeddings, position)
     }
+    /// Evaluates a spatial/DeepStack slice of pre-computed vision embeddings
+    /// starting at `position` and populates host logits for the last row.
+    fn evaluate_vision_embeddings(
+        &mut self,
+        slice: VisionChunkSlice<'_>,
+        position: u32,
+    ) -> Result<()> {
+        self.evaluate_embeddings(slice.embeddings, position)
+    }
+    /// Evaluates a spatial/DeepStack slice of pre-computed vision embeddings
+    /// for greedy sampling (host logits optional).
+    fn evaluate_vision_embeddings_for_sampling(
+        &mut self,
+        slice: VisionChunkSlice<'_>,
+        position: u32,
+    ) -> Result<()> {
+        self.evaluate_embeddings_for_sampling(slice.embeddings, position)
+    }
     /// Hook invoked at request completion boundaries for idle maintenance (e.g., auto-tune flush/demote).
     fn on_request_complete(&mut self) -> Result<()> {
         Ok(())
@@ -234,6 +263,20 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
         position: u32,
     ) -> Result<()> {
         (**self).evaluate_embeddings_for_sampling(embeddings, position)
+    }
+    fn evaluate_vision_embeddings(
+        &mut self,
+        slice: VisionChunkSlice<'_>,
+        position: u32,
+    ) -> Result<()> {
+        (**self).evaluate_vision_embeddings(slice, position)
+    }
+    fn evaluate_vision_embeddings_for_sampling(
+        &mut self,
+        slice: VisionChunkSlice<'_>,
+        position: u32,
+    ) -> Result<()> {
+        (**self).evaluate_vision_embeddings_for_sampling(slice, position)
     }
     fn on_request_complete(&mut self) -> Result<()> {
         (**self).on_request_complete()

@@ -31,9 +31,7 @@ pub(crate) struct Spec {
     pub residual_scale: f32,
     pub logit_scale: f32,
     pub neox: bool,
-    #[allow(dead_code)]
     pub mrope_sections: Option<[usize; 3]>,
-    #[allow(dead_code)]
     pub mrope_interleaved: bool,
     #[allow(dead_code)]
     pub n_deepstack_layers: usize,

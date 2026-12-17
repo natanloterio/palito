@@ -390,6 +390,9 @@ impl CudaBackend {
 
     /// Most prompt rows `prefill_slots` / `prefill_slot_chunks` takes in one pass; 0 when unsupported.
     pub(super) fn slot_prefill_capacity(&self) -> usize {
+        if self.weights.spec.mrope_sections.is_some() {
+            return 0;
+        }
         self.slot_prefill_eligibility().capacity()
     }
 

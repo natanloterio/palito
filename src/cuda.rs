@@ -3316,6 +3316,7 @@ impl CudaBackend {
             "rotary",
             "rotary_partial_neox",
             "rotary_factored",
+            "rotary_mrope_3d",
             "add_row_bias",
             "cache_kv",
             "attention_scores",
@@ -3944,6 +3945,8 @@ impl CudaBackend {
                 "embedding_decode",
                 "rotary_decode",
                 "rotary_factored_decode",
+                "rotary_offset_decode",
+                "rotary_factored_offset_decode",
                 "rotary_factored_cache_kv_decode",
                 "rotary_splitk_factored_cache_kv_decode",
                 "cache_kv_decode",
@@ -4073,7 +4076,7 @@ impl CudaBackend {
         } else {
             context.default_stream()
         };
-        let verify_control = stream.alloc_zeros::<i32>(3).map_err(failure)?;
+        let verify_control = stream.alloc_zeros::<i32>(4).map_err(failure)?;
         let decode = if options.decode_graph {
             Some(decode::DecodeState::new(
                 &stream,
@@ -4370,11 +4373,29 @@ impl CudaBackend {
         position: usize,
         output_logits: bool,
     ) -> Result<()> {
+        self.step_embedding_vision(embedding, position, output_logits, None, None)
+    }
+
+    fn step_embedding_vision(
+        &mut self,
+        embedding: &[f32],
+        position: usize,
+        output_logits: bool,
+        mrope_3d: Option<([i32; 3], [usize; 3], bool)>,
+        deepstack_row: Option<(&[Vec<f32>], usize)>,
+    ) -> Result<()> {
         let w = self.weights.spec.width;
         self.stream
             .memcpy_htod(embedding, &mut self.work.x.slice_mut(0..w))
             .map_err(failure)?;
-        self.step_from_x(position, output_logits, false, false)
+        self.step_from_x_inner(
+            position,
+            output_logits,
+            false,
+            false,
+            mrope_3d,
+            deepstack_row,
+        )
     }
 
     fn step_from_x(
@@ -4383,6 +4404,18 @@ impl CudaBackend {
         output_logits: bool,
         device_state: bool,
         apply_token_scale: bool,
+    ) -> Result<()> {
+        self.step_from_x_inner(position, output_logits, device_state, apply_token_scale, None, None)
+    }
+
+    fn step_from_x_inner(
+        &mut self,
+        position: usize,
+        output_logits: bool,
+        device_state: bool,
+        apply_token_scale: bool,
+        mrope_3d: Option<([i32; 3], [usize; 3], bool)>,
+        deepstack_row: Option<(&[Vec<f32>], usize)>,
     ) -> Result<()> {
         let s = &self.weights.spec;
         let w = s.width as i32;
@@ -4550,7 +4583,9 @@ impl CudaBackend {
                     s.width,
                 )?;
             }
+            let has_mrope = s.mrope_sections.is_some();
             let fused_qk_chain = self.matmul.f32_tiled()
+                && !has_mrope
                 && !olmo2
                 && !olmoe
                 && position_embedding.is_none()
@@ -4559,6 +4594,7 @@ impl CudaBackend {
                 && self.weights.rope_factors.is_none()
                 && rope_base == s.rope_base;
             let fused_plain_rope_kv = device_state
+                && !has_mrope
                 && self.matmul.f32_tiled()
                 && l.q_norm.is_none()
                 && l.k_norm.is_none()
@@ -5095,7 +5131,8 @@ impl CudaBackend {
             #[cfg(not(feature = "qtip-research"))]
             let ran_qkv_splitk_rope = false;
             if ran_qkv_splitk_rope {
-            } else if (fusion_research || fused_qk_chain)
+            } else if !has_mrope
+                && (fusion_research || fused_qk_chain)
                 && dim == 128
                 && qw == heads * 128
                 && kw == kv_heads * 128
@@ -5125,7 +5162,8 @@ impl CudaBackend {
                     &pos,
                     [&s.rope_base, &neox]
                 );
-            } else if device_state
+            } else if !has_mrope
+                && device_state
                 && self.matmul.f32_tiled()
                 && olmoe
                 && s.rotary_dim == s.dim
@@ -5235,7 +5273,57 @@ impl CudaBackend {
                         continue;
                     }
                     let grid = (((size / 2) as u32).div_ceil(256), 1, 1);
-                    if s.rotary_dim != s.dim {
+                    if let Some(([pt, py, px], [s0, s1, s2], interleaved)) = mrope_3d {
+                        let s0 = s0 as i32;
+                        let s1 = s1 as i32;
+                        let s2 = s2 as i32;
+                        let interleaved_i = i32::from(interleaved);
+                        launch!(
+                            self,
+                            "rotary_mrope_3d",
+                            grid,
+                            vector,
+                            &size,
+                            &dim,
+                            &pt,
+                            &py,
+                            &px,
+                            &rope_base,
+                            &s0,
+                            &s1,
+                            &s2,
+                            &interleaved_i
+                        );
+                    } else if has_mrope {
+                        let rope_pos = (pos + self.state.rope_delta).max(0);
+                        if s.rotary_dim != s.dim {
+                            let rotary_dim = s.rotary_dim as i32;
+                            launch!(self, "rotary_partial_neox", grid;
+                                256, vector, &size, &dim, &rope_pos, &rope_base, &rotary_dim);
+                        } else if let Some(factors) = &self.weights.rope_factors {
+                            launch_position!(
+                                self,
+                                device_state,
+                                "rotary_factored",
+                                "rotary_factored_offset_decode",
+                                grid,
+                                [vector, &size, &dim],
+                                &rope_pos,
+                                [&rope_base, &neox, &factors.bytes, &s.rope_attn_factor]
+                            );
+                        } else {
+                            launch_position!(
+                                self,
+                                device_state,
+                                "rotary",
+                                "rotary_offset_decode",
+                                grid,
+                                [vector, &size, &dim],
+                                &rope_pos,
+                                [&rope_base, &neox]
+                            );
+                        }
+                    } else if s.rotary_dim != s.dim {
                         let rotary_dim = s.rotary_dim as i32;
                         launch!(self, "rotary_partial_neox", grid;
                             256, vector, &size, &dim, &pos, &rope_base, &rotary_dim);
@@ -6766,12 +6854,21 @@ impl CudaBackend {
                 );
             }
             norm_q8_ready = false;
-            let next_norm = self
-                .weights
-                .layers
-                .get(index + 1)
-                .filter(|next| next.affine.is_none() && !olmo2)
-                .and_then(|next| next.norm.as_ref());
+            let ds_vec = deepstack_row.and_then(|(layers, global_idx)| {
+                layers
+                    .get(index)
+                    .map(|ds| &ds[global_idx * s.width..(global_idx + 1) * s.width])
+            });
+            let allow_plt1_next_norm = plt1_fused_norm && ds_vec.is_none();
+            let next_norm = if ds_vec.is_some() {
+                None
+            } else {
+                self.weights
+                    .layers
+                    .get(index + 1)
+                    .filter(|next| next.affine.is_none() && !olmo2)
+                    .and_then(|next| next.norm.as_ref())
+            };
             if ran_autotune_moe {
                 if let Some([_, post_ffn]) = &l.post_norms {
                     gemma_post_norm!(self, projected, post_ffn, 1, w, s.epsilon);
@@ -6795,7 +6892,7 @@ impl CudaBackend {
                         &w
                     );
                 }
-            } else if plt1_fused_norm && s.used == 1 && index + 1 < self.weights.layers.len() {
+            } else if allow_plt1_next_norm && s.used == 1 && index + 1 < self.weights.layers.len() {
                 launch!(
                     self,
                     "residual_unit_norm",
@@ -6807,7 +6904,7 @@ impl CudaBackend {
                     &s.epsilon
                 );
                 attention_normalized = true;
-            } else if plt1_fused_norm
+            } else if allow_plt1_next_norm
                 && s.used > 1
                 && index + 1 < self.weights.layers.len()
                 && self.functions.contains_key("combine_unit_norm")
@@ -6829,7 +6926,7 @@ impl CudaBackend {
                 gemma_post_norm!(self, down, post_ffn, 1, w, s.epsilon);
             } else if let Some(norm) = next_norm.filter(|_| {
                 fused_norm
-                    || (plt1_fused_norm
+                    || (allow_plt1_next_norm
                         && self.matmul.f32_tiled()
                         && s.width <= FUSED_NORM_MAX_WIDTH)
             }) {
@@ -6888,6 +6985,19 @@ impl CudaBackend {
                     &self.work.probabilities,
                     &w,
                     &used
+                );
+            }
+            if let Some(ds) = ds_vec {
+                self.stream
+                    .memcpy_htod(ds, &mut self.work.projected.slice_mut(0..s.width))
+                    .map_err(failure)?;
+                launch!(
+                    self,
+                    "residual",
+                    vector(w),
+                    &mut self.work.x,
+                    &self.work.projected,
+                    &w
                 );
             }
             if let Some(off) = &mut self.dense_offload
@@ -7594,6 +7704,20 @@ impl Backend for CudaBackend {
         position: u32,
     ) -> Result<()> {
         self.evaluate_embeddings_inner(embeddings, position, self.decode.is_none())
+    }
+    fn evaluate_vision_embeddings(
+        &mut self,
+        slice: crate::backend::VisionChunkSlice<'_>,
+        position: u32,
+    ) -> Result<()> {
+        self.evaluate_vision_embeddings_inner(slice, position, true)
+    }
+    fn evaluate_vision_embeddings_for_sampling(
+        &mut self,
+        slice: crate::backend::VisionChunkSlice<'_>,
+        position: u32,
+    ) -> Result<()> {
+        self.evaluate_vision_embeddings_inner(slice, position, self.decode.is_none())
     }
     fn sample_tokens(&mut self, maximum: usize, mode: crate::GenerationMode) -> Result<Vec<i32>> {
         self.sample_decode_tokens(maximum, mode, &mut |_| Ok(()))
@@ -9512,7 +9636,10 @@ impl CudaBackend {
                 .memcpy_htod(tokens, &mut ids.slice_mut(0..n))
                 .map_err(failure)?;
             self.stream
-                .memcpy_htod(&[0i32, position as i32, 0], &mut self.verify_control)
+                .memcpy_htod(
+                    &[0i32, position as i32, 0, self.state.rope_delta],
+                    &mut self.verify_control,
+                )
                 .map_err(failure)?;
             self.verify_graphs[&n].launch().map_err(failure)?;
         } else {
@@ -10092,6 +10219,105 @@ impl CudaBackend {
             let output_logits = i + 1 == count;
             self.step_embedding(row, position as usize + i, output_logits)?;
             self.ensure_quest_bounds(position as usize + i + 1)?;
+        }
+        if host_logits {
+            self.finish_evaluation()?;
+        } else {
+            self.prepare_decode(0, position as usize + count - 1, 0)?;
+            self.device_sample()?;
+            let sampled = self.read_decode_tokens(1)?[0];
+            self.decode.as_mut().unwrap().sampled = Some(sampled);
+        }
+        self.state.finish(count);
+        if self.autotune.is_some() {
+            self.finish_autotune_tokens(count)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate_vision_embeddings_inner(
+        &mut self,
+        slice: crate::backend::VisionChunkSlice<'_>,
+        position: u32,
+        host_logits: bool,
+    ) -> Result<()> {
+        let width = self.weights.spec.width;
+        if slice.embeddings.is_empty() || !slice.embeddings.len().is_multiple_of(width) {
+            return Err(invalid(
+                "embeddings length must be a positive multiple of hidden width",
+            ));
+        }
+        let count = slice.embeddings.len() / width;
+        let is_spatial = slice.grid_w > 0 || slice.grid_h > 0;
+        if is_spatial && slice.grid_w.checked_mul(slice.grid_h) != Some(slice.total_tokens) {
+            return Err(invalid("vision grid dimensions do not match total_tokens"));
+        }
+        if slice
+            .token_offset
+            .checked_add(count)
+            .is_none_or(|end| end > slice.total_tokens)
+            || (is_spatial && (position as usize) < slice.token_offset)
+        {
+            return Err(invalid("vision chunk token_offset out of range"));
+        }
+        let expected_ds = slice.total_tokens.checked_mul(width);
+        if !slice
+            .deepstack
+            .iter()
+            .all(|ds| expected_ds == Some(ds.len()))
+        {
+            return Err(invalid("vision deepstack tensor length mismatch"));
+        }
+        self.state
+            .begin_embeddings(count, position, &self.weights.spec.info)?;
+        self.quest_built_pages = self.quest_built_pages.min((position as usize) / 64);
+        self.ensure_quest_bounds(position as usize)?;
+        if let Some(prefix) = &mut self.prefix {
+            prefix.overwrite(position as usize);
+        }
+        if let Some(decode) = &mut self.decode {
+            decode.sampled = None;
+        }
+        let mrope_sections = self.weights.spec.mrope_sections;
+        let mrope_interleaved = self.weights.spec.mrope_interleaved;
+        let rope_delta = self.state.rope_delta;
+        for i in 0..count {
+            let row = &slice.embeddings[i * width..(i + 1) * width];
+            let output_logits = i + 1 == count;
+            let global_idx = slice.token_offset + i;
+            let mrope_3d = if is_spatial {
+                mrope_sections.map(|sections| {
+                    let img_kv_start = (position as usize) - slice.token_offset;
+                    let p_0 = img_kv_start as i32 + rope_delta;
+                    let r = (global_idx / slice.grid_w) as i32;
+                    let c = (global_idx % slice.grid_w) as i32;
+                    ([p_0, p_0 + r, p_0 + c], sections, mrope_interleaved)
+                })
+            } else {
+                None
+            };
+            let deepstack_row = if slice.deepstack.is_empty() {
+                None
+            } else {
+                Some((slice.deepstack, global_idx))
+            };
+            self.step_embedding_vision(
+                row,
+                position as usize + i,
+                output_logits,
+                mrope_3d,
+                deepstack_row,
+            )?;
+            self.ensure_quest_bounds(position as usize + i + 1)?;
+        }
+        if mrope_sections.is_some()
+            && slice.grid_w > 0
+            && slice.grid_h > 0
+            && slice.grid_w.checked_mul(slice.grid_h) == Some(slice.total_tokens)
+            && slice.token_offset + count == slice.total_tokens
+        {
+            self.state.rope_delta +=
+                (slice.grid_h.max(slice.grid_w) as i32) - (slice.total_tokens as i32);
         }
         if host_logits {
             self.finish_evaluation()?;
@@ -12788,5 +13014,603 @@ mod tests {
             "gemm_f16_small_bk64_gate_up_splitk_swiglu",
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mrope_cuda_tests {
+    use super::*;
+    use crate::backend::{Backend, VisionChunkSlice};
+    use crate::cpu::CpuBackend;
+    use crate::vision::PromptChunk;
+    use std::path::PathBuf;
+
+    fn gguf_string(bytes: &mut Vec<u8>, value: &str) {
+        bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(value.as_bytes());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn synthetic_vlm_gguf(
+        arch: &str,
+        dim: u32,
+        heads: u32,
+        kv_heads: u32,
+        hidden: u32,
+        layers: u32,
+        sections: [u32; 4],
+        deepstack_layers: u32,
+    ) -> Vec<u8> {
+        let width = dim * heads;
+        let kv_width = dim * kv_heads;
+        let context = 256u32;
+        let vocab = 16u32;
+        let qk_norm = arch == "qwen3vl";
+        let qkv_bias = arch == "qwen2vl";
+
+        let mut kv_count = 14u64; // arch + 10 u32 + 2 f32 + sections
+        if deepstack_layers > 0 {
+            kv_count += 1;
+        }
+
+        let mut tensors: Vec<(String, Vec<u64>)> = vec![
+            ("token_embd.weight".into(), vec![width as u64, vocab as u64]),
+            ("output_norm.weight".into(), vec![width as u64]),
+        ];
+        for l in 0..layers {
+            tensors.push((format!("blk.{l}.attn_norm.weight"), vec![width as u64]));
+            tensors.push((
+                format!("blk.{l}.attn_q.weight"),
+                vec![width as u64, width as u64],
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_k.weight"),
+                vec![width as u64, kv_width as u64],
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_v.weight"),
+                vec![width as u64, kv_width as u64],
+            ));
+            if qkv_bias {
+                tensors.push((format!("blk.{l}.attn_q.bias"), vec![width as u64]));
+                tensors.push((format!("blk.{l}.attn_k.bias"), vec![kv_width as u64]));
+                tensors.push((format!("blk.{l}.attn_v.bias"), vec![kv_width as u64]));
+            }
+            tensors.push((
+                format!("blk.{l}.attn_output.weight"),
+                vec![width as u64, width as u64],
+            ));
+            if qk_norm {
+                tensors.push((format!("blk.{l}.attn_q_norm.weight"), vec![dim as u64]));
+                tensors.push((format!("blk.{l}.attn_k_norm.weight"), vec![dim as u64]));
+            }
+            tensors.push((format!("blk.{l}.ffn_norm.weight"), vec![width as u64]));
+            tensors.push((
+                format!("blk.{l}.ffn_gate.weight"),
+                vec![width as u64, hidden as u64],
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_up.weight"),
+                vec![width as u64, hidden as u64],
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_down.weight"),
+                vec![hidden as u64, width as u64],
+            ));
+        }
+
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&kv_count.to_le_bytes());
+
+        gguf_string(&mut bytes, "general.architecture");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        gguf_string(&mut bytes, arch);
+
+        let ints = [
+            (format!("{arch}.embedding_length"), width),
+            (format!("{arch}.attention.head_count"), heads),
+            (format!("{arch}.attention.head_count_kv"), kv_heads),
+            (format!("{arch}.attention.key_length"), dim),
+            (format!("{arch}.attention.value_length"), dim),
+            (format!("{arch}.block_count"), layers),
+            (format!("{arch}.feed_forward_length"), hidden),
+            (format!("{arch}.context_length"), context),
+            (format!("{arch}.rope.dimension_count"), dim),
+            ("tokenizer.ggml.eos_token_id".to_string(), 15u32),
+        ];
+        for (name, val) in ints {
+            gguf_string(&mut bytes, &name);
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        for (name, val) in [
+            (format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-5f32),
+            (format!("{arch}.rope.freq_base"), 10000.0f32),
+        ] {
+            gguf_string(&mut bytes, &name);
+            bytes.extend_from_slice(&6u32.to_le_bytes());
+            bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        gguf_string(&mut bytes, &format!("{arch}.rope.dimension_sections"));
+        bytes.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        bytes.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        bytes.extend_from_slice(&(sections.len() as u64).to_le_bytes());
+        for s in sections {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        if deepstack_layers > 0 {
+            gguf_string(&mut bytes, &format!("{arch}.n_deepstack_layers"));
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(&deepstack_layers.to_le_bytes());
+        }
+
+        let mut data = Vec::new();
+        for (t_idx, (name, dims)) in tensors.iter().enumerate() {
+            while data.len() % 32 != 0 {
+                data.push(0);
+            }
+            gguf_string(&mut bytes, name);
+            bytes.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                bytes.extend_from_slice(&d.to_le_bytes());
+            }
+            bytes.extend_from_slice(&0u32.to_le_bytes()); // F32
+            bytes.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            let count: u64 = dims.iter().product();
+            for index in 0..count {
+                let value = if dims.len() == 1 {
+                    if name.ends_with(".bias") {
+                        let seed = ((t_idx as u64 * 73 + index * 11 + 3) % 19) as f32;
+                        (seed - 9.0) / 32.0
+                    } else {
+                        1.0f32
+                    }
+                } else {
+                    let seed = ((t_idx as u64 * 131 + index * 17 + 5) % 29) as f32;
+                    (seed - 14.0) / 64.0
+                };
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        while bytes.len() % 32 != 0 {
+            bytes.push(0);
+        }
+        bytes.extend_from_slice(&data);
+        bytes
+    }
+
+    struct TempGguf(PathBuf);
+    impl TempGguf {
+        fn write(tag: &str, bytes: &[u8]) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "palito_mrope_cuda_{tag}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("model.gguf");
+            std::fs::write(&path, bytes).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempGguf {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            if let Some(p) = self.0.parent() {
+                let _ = std::fs::remove_dir(p);
+            }
+        }
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    fn make_visual_embeddings(count: usize, width: usize) -> Vec<f32> {
+        (0..count * width)
+            .map(|i| (((i * 37 + 11) % 41) as f32 - 20.0) / 16.0)
+            .collect()
+    }
+
+    fn make_deepstack(layers: usize, count: usize, width: usize) -> Vec<Vec<f32>> {
+        (0..layers)
+            .map(|l| {
+                (0..count * width)
+                    .map(|i| (((l * 101 + i * 29 + 7) % 31) as f32 - 15.0) / 12.0)
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn test_config() -> Config {
+        Config {
+            context_tokens: 256,
+            batch_tokens: 64,
+            prefill_chunk: 3,
+            threads: 2,
+        }
+    }
+
+    fn test_cuda_options() -> CudaOptions {
+        CudaOptions {
+            decode_graph: true,
+            kv_cache: KvCacheType::F32,
+            ..CudaOptions::default()
+        }
+    }
+
+    #[test]
+    fn qwen2vl_mrope_cuda_graph_parity_and_reset() {
+        let gguf = synthetic_vlm_gguf("qwen2vl", 16, 2, 1, 32, 2, [2, 3, 3, 0], 0);
+        let file = TempGguf::write("qwen2vl", &gguf);
+        let width = 32usize;
+        let grid_w = 4usize;
+        let grid_h = 2usize;
+        let n_vis = grid_w * grid_h;
+        let vis = make_visual_embeddings(n_vis, width);
+        let cfg = test_config();
+
+        let mut cpu = CpuBackend::open(&file.0, &cfg).unwrap();
+        let mut cuda = CudaBackend::open(&file.0, &cfg, test_cuda_options()).unwrap();
+        assert!(
+            cuda.decode.as_ref().is_some_and(decode::DecodeState::has_graph),
+            "qwen2vl CUDA backend must capture decode graph"
+        );
+
+        // Prefill: Tokens(3), Embeddings(grid 4x2 = 8, chunked by 3 -> 3, 3, 2), Tokens(3)
+        let prefix = [1i32, 2, 3];
+        let suffix = [4i32, 5, 6];
+        cpu.evaluate(&prefix, 0).unwrap();
+        cuda.evaluate(&prefix, 0).unwrap();
+        let mut pos = prefix.len() as u32;
+
+        let mut offset = 0usize;
+        while offset < n_vis {
+            let sub = (n_vis - offset).min(3);
+            let slice = VisionChunkSlice {
+                embeddings: &vis[offset * width..(offset + sub) * width],
+                grid_w,
+                grid_h,
+                token_offset: offset,
+                total_tokens: n_vis,
+                deepstack: &[],
+            };
+            cpu.evaluate_vision_embeddings(slice, pos).unwrap();
+            cuda.evaluate_vision_embeddings(slice, pos).unwrap();
+            pos += sub as u32;
+            offset += sub;
+        }
+        cpu.evaluate(&suffix, pos).unwrap();
+        cuda.evaluate(&suffix, pos).unwrap();
+        pos += suffix.len() as u32;
+
+        let prompt_diff = max_abs_diff(cpu.logits().unwrap(), cuda.logits().unwrap());
+        assert!(
+            prompt_diff < 1e-4,
+            "qwen2vl prompt logits diverged: max_abs_diff = {prompt_diff}"
+        );
+
+        // 4 greedy decode steps exercising CUDA Graph replay_decode
+        for step in 0..4 {
+            let cpu_tok = cpu.sample_greedy().unwrap();
+            let cuda_tok = cuda.sample_greedy().unwrap();
+            assert_eq!(cpu_tok, cuda_tok, "qwen2vl greedy token mismatch at step {step}");
+            cpu.evaluate(&[cpu_tok], pos).unwrap();
+            cuda.evaluate(&[cuda_tok], pos).unwrap();
+            pos += 1;
+            let diff = max_abs_diff(cpu.logits().unwrap(), cuda.logits().unwrap());
+            assert!(
+                diff < 1e-4,
+                "qwen2vl decode step {step} logits diverged: max_abs_diff = {diff}"
+            );
+        }
+
+        // Executor::generate_multimodal_streaming end-to-end parity (exercises evaluate_vision_embeddings_for_sampling)
+        let chunks = vec![
+            PromptChunk::Tokens(prefix.to_vec()),
+            PromptChunk::Embeddings {
+                data: vis.clone(),
+                count: n_vis,
+                grid_w,
+                grid_h,
+                deepstack: Vec::new(),
+            },
+            PromptChunk::Tokens(suffix.to_vec()),
+        ];
+        let mut cpu_exec = crate::Executor::new(Box::new(cpu), cfg.clone()).unwrap();
+        let mut cuda_exec = crate::Executor::new(Box::new(cuda), cfg.clone()).unwrap();
+        let mut cpu_out = Vec::new();
+        cpu_exec
+            .generate_multimodal_streaming(
+                &chunks,
+                4,
+                crate::GenerationMode::FixedLength,
+                |t| {
+                    cpu_out.push(t);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let mut cuda_out = Vec::new();
+        cuda_exec
+            .generate_multimodal_streaming(
+                &chunks,
+                4,
+                crate::GenerationMode::FixedLength,
+                |t| {
+                    cuda_out.push(t);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            cpu_out, cuda_out,
+            "qwen2vl Executor::generate_multimodal_streaming parity failed"
+        );
+
+        // reset() + pure-text prompt parity (verifies rope_delta is zeroed)
+        let text_prompt = [2i32, 4, 6, 8];
+        let mut cpu_text = Vec::new();
+        cpu_exec
+            .generate_streaming(&text_prompt, 3, crate::GenerationMode::FixedLength, |t| {
+                cpu_text.push(t);
+                Ok(())
+            })
+            .unwrap();
+        let mut cuda_text = Vec::new();
+        cuda_exec
+            .generate_streaming(&text_prompt, 3, crate::GenerationMode::FixedLength, |t| {
+                cuda_text.push(t);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            cpu_text, cuda_text,
+            "qwen2vl post-reset pure-text parity failed"
+        );
+    }
+
+    #[test]
+    fn qwen3vl_dim128_imrope_qknorm_deepstack_cuda_graph_parity() {
+        // dim = 128 exercises the QK-norm fused-kernel bypass path + interleaved [24, 20, 20] IMROPE + 2 DeepStack layers
+        let gguf = synthetic_vlm_gguf("qwen3vl", 128, 2, 1, 128, 2, [24, 20, 20, 0], 2);
+        let file = TempGguf::write("qwen3vl_dim128", &gguf);
+        let width = 256usize;
+        let grid_w = 3usize;
+        let grid_h = 2usize;
+        let n_vis = grid_w * grid_h;
+        let vis = make_visual_embeddings(n_vis, width);
+        let deepstack = make_deepstack(2, n_vis, width);
+        let cfg = test_config();
+
+        let mut cpu = CpuBackend::open(&file.0, &cfg).unwrap();
+        let mut cuda = CudaBackend::open(&file.0, &cfg, test_cuda_options()).unwrap();
+        assert!(
+            cuda.decode.as_ref().is_some_and(decode::DecodeState::has_graph),
+            "qwen3vl CUDA backend must capture decode graph"
+        );
+
+        let prefix = [1i32, 3];
+        let suffix = [5i32, 7, 9, 11];
+        cpu.evaluate(&prefix, 0).unwrap();
+        cuda.evaluate(&prefix, 0).unwrap();
+        let mut pos = prefix.len() as u32;
+
+        // Chunked vision prefill: 6 tokens sliced into 4 + 2
+        let mut offset = 0usize;
+        while offset < n_vis {
+            let sub = (n_vis - offset).min(4);
+            let slice = VisionChunkSlice {
+                embeddings: &vis[offset * width..(offset + sub) * width],
+                grid_w,
+                grid_h,
+                token_offset: offset,
+                total_tokens: n_vis,
+                deepstack: &deepstack,
+            };
+            cpu.evaluate_vision_embeddings(slice, pos).unwrap();
+            cuda.evaluate_vision_embeddings(slice, pos).unwrap();
+            pos += sub as u32;
+            offset += sub;
+        }
+        cpu.evaluate(&suffix, pos).unwrap();
+        cuda.evaluate(&suffix, pos).unwrap();
+        pos += suffix.len() as u32;
+
+        let prompt_diff = max_abs_diff(cpu.logits().unwrap(), cuda.logits().unwrap());
+        assert!(
+            prompt_diff < 1e-4,
+            "qwen3vl prompt logits diverged: max_abs_diff = {prompt_diff}"
+        );
+
+        // 4 greedy decode steps using CUDA Graph
+        for step in 0..4 {
+            let cpu_tok = cpu.sample_greedy().unwrap();
+            let cuda_tok = cuda.sample_greedy().unwrap();
+            assert_eq!(cpu_tok, cuda_tok, "qwen3vl greedy token mismatch at step {step}");
+            cpu.evaluate(&[cpu_tok], pos).unwrap();
+            cuda.evaluate(&[cuda_tok], pos).unwrap();
+            pos += 1;
+            let diff = max_abs_diff(cpu.logits().unwrap(), cuda.logits().unwrap());
+            assert!(
+                diff < 1e-4,
+                "qwen3vl decode step {step} logits diverged: max_abs_diff = {diff}"
+            );
+        }
+
+        // Executor::generate_multimodal_streaming parity
+        let chunks = vec![
+            PromptChunk::Tokens(prefix.to_vec()),
+            PromptChunk::Embeddings {
+                data: vis,
+                count: n_vis,
+                grid_w,
+                grid_h,
+                deepstack,
+            },
+            PromptChunk::Tokens(suffix.to_vec()),
+        ];
+        let mut cpu_exec = crate::Executor::new(Box::new(cpu), cfg.clone()).unwrap();
+        let mut cuda_exec = crate::Executor::new(Box::new(cuda), cfg.clone()).unwrap();
+        let mut cpu_out = Vec::new();
+        cpu_exec
+            .generate_multimodal_streaming(
+                &chunks,
+                4,
+                crate::GenerationMode::FixedLength,
+                |t| {
+                    cpu_out.push(t);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let mut cuda_out = Vec::new();
+        cuda_exec
+            .generate_multimodal_streaming(
+                &chunks,
+                4,
+                crate::GenerationMode::FixedLength,
+                |t| {
+                    cuda_out.push(t);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            cpu_out, cuda_out,
+            "qwen3vl Executor::generate_multimodal_streaming parity failed"
+        );
+    }
+
+    #[test]
+    fn mrope_cuda_validation_and_non_spatial_fallback() {
+        let gguf = synthetic_vlm_gguf("qwen3vl", 16, 1, 1, 16, 2, [4, 2, 2, 0], 1);
+        let file = TempGguf::write("qwen3vl_val", &gguf);
+        let width = 16usize;
+        let cfg = test_config();
+        let mut cuda = CudaBackend::open(&file.0, &cfg, test_cuda_options()).unwrap();
+
+        // Mismatched grid_w * grid_h != total_tokens must fail with Error::Invalid
+        let bad_grid = VisionChunkSlice {
+            embeddings: &vec![0.1f32; 4 * width],
+            grid_w: 3,
+            grid_h: 2,
+            token_offset: 0,
+            total_tokens: 4,
+            deepstack: &[],
+        };
+        assert!(matches!(
+            cuda.evaluate_vision_embeddings(bad_grid, 0),
+            Err(Error::Invalid(_))
+        ));
+
+        // Mismatched deepstack length must fail with Error::Invalid
+        let bad_ds_vec = vec![vec![0.1f32; 2 * width]];
+        let bad_ds = VisionChunkSlice {
+            embeddings: &vec![0.1f32; 4 * width],
+            grid_w: 2,
+            grid_h: 2,
+            token_offset: 0,
+            total_tokens: 4,
+            deepstack: &bad_ds_vec,
+        };
+        assert!(matches!(
+            cuda.evaluate_vision_embeddings(bad_ds, 0),
+            Err(Error::Invalid(_))
+        ));
+
+        // Non-spatial (grid_w == 0 && grid_h == 0) leaves rope_delta == 0 and matches CpuBackend
+        let mut cpu = CpuBackend::open(&file.0, &cfg).unwrap();
+        let emb = make_visual_embeddings(3, width);
+        let slice_1d = VisionChunkSlice {
+            embeddings: &emb,
+            grid_w: 0,
+            grid_h: 0,
+            token_offset: 0,
+            total_tokens: 3,
+            deepstack: &[],
+        };
+        cpu.evaluate_vision_embeddings(slice_1d, 0).unwrap();
+        cuda.evaluate_vision_embeddings(slice_1d, 0).unwrap();
+        let diff = max_abs_diff(cpu.logits().unwrap(), cuda.logits().unwrap());
+        assert!(
+            diff < 1e-4,
+            "non-spatial 1D embeddings diverged: max_abs_diff = {diff}"
+        );
+    }
+
+    #[test]
+    fn qwen3vl_slot_run_cuda_vs_cpu_parity() {
+        use crate::sampling::{Sampler, Sampling};
+        use crate::slots::{Advance, SlotBackend, SlotRun};
+        use std::sync::Arc;
+
+        let gguf = synthetic_vlm_gguf("qwen3vl", 128, 2, 1, 128, 2, [24, 20, 20, 0], 2);
+        let file = TempGguf::write("qwen3vl_slot_run", &gguf);
+        let width = 256usize;
+        let grid_w = 3usize;
+        let grid_h = 2usize;
+        let n_vis = grid_w * grid_h;
+        let vis = make_visual_embeddings(n_vis, width);
+        let deepstack = make_deepstack(2, n_vis, width);
+        let cfg = test_config();
+
+        let cpu = CpuBackend::open(&file.0, &cfg).unwrap();
+        let mut cuda = CudaBackend::open(&file.0, &cfg, test_cuda_options()).unwrap();
+        assert_eq!(cuda.slot_batch_capacity(), 0);
+        assert_eq!(cuda.slot_prefill_capacity(), 0);
+        assert!(!cuda.supports_prompt_chunks());
+
+        let chunks = vec![
+            PromptChunk::Tokens(vec![1, 3]),
+            PromptChunk::Embeddings {
+                data: vis,
+                count: n_vis,
+                grid_w,
+                grid_h,
+                deepstack,
+            },
+            PromptChunk::Tokens(vec![5, 7, 9, 11]),
+        ];
+
+        let mut cpu_tokens = Vec::new();
+        let mut cpu_exec = crate::Executor::new(Box::new(cpu), cfg.clone()).unwrap();
+        cpu_exec
+            .generate_multimodal_streaming(
+                &chunks,
+                4,
+                crate::GenerationMode::FixedLength,
+                |tok| {
+                    cpu_tokens.push(tok);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        let cuda_tokens = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_tokens = Arc::clone(&cuda_tokens);
+        let mut cuda_run = SlotRun::from_multimodal_token_sink(
+            chunks,
+            4,
+            Sampler::new(Sampling::GREEDY).unwrap(),
+            Arc::from([15i32]),
+            move |tok| {
+                sink_tokens.lock().unwrap().push(tok);
+                true
+            },
+        );
+        while cuda_run.advance(&mut cuda, false).unwrap() != Advance::Finished {}
+
+        let cuda_tokens = cuda_tokens.lock().unwrap().clone();
+        assert_eq!(cpu_tokens.len(), 4);
+        assert_eq!(
+            cpu_tokens, cuda_tokens,
+            "qwen3vl SlotRun CUDA vs CPU parity failed"
+        );
     }
 }

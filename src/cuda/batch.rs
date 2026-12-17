@@ -1378,7 +1378,9 @@ impl CudaBackend {
                     }
                 }
             }
+            let has_mrope = s.mrope_sections.is_some();
             let fused_rope_kv = !per_row
+                && !has_mrope
                 && self.paged_kv.is_none()
                 && self.diagnostic.is_none()
                 && l.q_norm.is_none()
@@ -1387,6 +1389,7 @@ impl CudaBackend {
                 && embedding_norm.is_none()
                 && s.rotary_dim == s.dim;
             let fused_qwen_head_rope_kv = !per_row
+                && !has_mrope
                 && self.paged_kv.is_none()
                 && self.diagnostic.is_none()
                 && !olmo2
@@ -1615,6 +1618,7 @@ impl CudaBackend {
                     if let (Some(norm), true) = (
                         norm,
                         !per_row
+                            && !has_mrope
                             && matmul == CudaMatmul::Int8Fast
                             && !(olmo2 || olmoe)
                             && position_embedding.is_none()
@@ -1676,16 +1680,37 @@ impl CudaBackend {
                         }
                     } else if s.rotary_dim != s.dim {
                         let rotary_dim = s.rotary_dim as i32;
+                        let rope_pos = if has_mrope {
+                            (pos + self.state.rope_delta).max(0)
+                        } else {
+                            pos
+                        };
                         launch!(self, "rotary_partial_neox", grid;
-                        256, values, &size, &dim, &pos, &rope_base, &rotary_dim);
+                        256, values, &size, &dim, &rope_pos, &rope_base, &rotary_dim);
                     } else if let Some(factors) = &self.weights.rope_factors {
-                        launch!(self, "rotary_factored", grid;
-                        256, values, &size, &dim, &pos, &rope_base, &neox, &factors.bytes, &s.rope_attn_factor);
+                        if device_pos && has_mrope {
+                            let control = &self.verify_control;
+                            launch!(self, "rotary_factored_offset_decode", grid;
+                            256, values, &size, &dim, control, &rope_base, &neox, &factors.bytes, &s.rope_attn_factor);
+                        } else {
+                            let rope_pos = if has_mrope {
+                                (pos + self.state.rope_delta).max(0)
+                            } else {
+                                pos
+                            };
+                            launch!(self, "rotary_factored", grid;
+                            256, values, &size, &dim, &rope_pos, &rope_base, &neox, &factors.bytes, &s.rope_attn_factor);
+                        }
                     } else if device_pos {
                         let control = &self.verify_control;
+                        let kernel = if has_mrope {
+                            "rotary_offset_decode"
+                        } else {
+                            "rotary_decode"
+                        };
                         launch!(
                             self,
-                            "rotary_decode",
+                            kernel,
                             grid,
                             values,
                             &size,
@@ -1695,8 +1720,13 @@ impl CudaBackend {
                             &neox
                         );
                     } else {
+                        let rope_pos = if has_mrope {
+                            (pos + self.state.rope_delta).max(0)
+                        } else {
+                            pos
+                        };
                         launch!(
-                            self, "rotary", grid, values, &size, &dim, &pos, &rope_base, &neox
+                            self, "rotary", grid, values, &size, &dim, &rope_pos, &rope_base, &neox
                         );
                     }
                 }

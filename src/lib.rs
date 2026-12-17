@@ -583,7 +583,13 @@ impl<B: Backend> Executor<B> {
                     }
                     total = total.saturating_add(tokens.len());
                 }
-                vision::PromptChunk::Embeddings { data, count } => {
+                vision::PromptChunk::Embeddings {
+                    data,
+                    count,
+                    grid_w,
+                    grid_h,
+                    deepstack,
+                } => {
                     let dim = emb_dim.ok_or_else(|| {
                         Error::Invalid(
                             "active backend does not support multimodal embedding inputs".into(),
@@ -594,6 +600,20 @@ impl<B: Backend> Executor<B> {
                             "multimodal embedding size mismatch: expected {}x{dim}, got {} floats",
                             count,
                             data.len()
+                        )));
+                    }
+                    if !((*grid_w == 0 && *grid_h == 0)
+                        || grid_w.checked_mul(*grid_h) == Some(*count))
+                    {
+                        return Err(Error::Invalid(format!(
+                            "multimodal embedding grid mismatch: {}x{} does not match {count} tokens",
+                            grid_w, grid_h
+                        )));
+                    }
+                    if !deepstack.iter().all(|ds| ds.len() == (*count) * dim) {
+                        return Err(Error::Invalid(format!(
+                            "multimodal deepstack size mismatch: expected {}x{dim} floats per layer",
+                            count
                         )));
                     }
                     total = total.saturating_add(*count);
@@ -678,7 +698,7 @@ impl<B: Backend> Executor<B> {
                         position += sub.len();
                     }
                 }
-                vision::PromptChunk::Embeddings { data, count } => {
+                vision::PromptChunk::Embeddings { data, count, .. } => {
                     let n_sub = (*count).div_ceil(chunk_size);
                     for sub_idx in 0..n_sub {
                         let tok_start = sub_idx * chunk_size;

@@ -842,6 +842,43 @@ impl SlotRun {
         let chunk_size =
             self.cap_prefill_turn(PROMPT_TURN_TOKENS.min(backend.info().batch_tokens) as usize);
         let emb_dim = backend.embedding_dim().unwrap_or(0);
+        for chunk in &chunks {
+            if let crate::vision::PromptChunk::Embeddings {
+                data,
+                count,
+                grid_w,
+                grid_h,
+                deepstack,
+            } = chunk
+            {
+                let dim = backend.embedding_dim().ok_or_else(|| {
+                    Error::Invalid(
+                        "active backend does not support multimodal embedding inputs".into(),
+                    )
+                })?;
+                if *count == 0 || data.len() != (*count) * dim {
+                    return Err(Error::Invalid(format!(
+                        "multimodal embedding size mismatch: expected {}x{dim}, got {} floats",
+                        count,
+                        data.len()
+                    )));
+                }
+                if !((*grid_w == 0 && *grid_h == 0)
+                    || grid_w.checked_mul(*grid_h) == Some(*count))
+                {
+                    return Err(Error::Invalid(format!(
+                        "multimodal embedding grid mismatch: {}x{} does not match {count} tokens",
+                        grid_w, grid_h
+                    )));
+                }
+                if !deepstack.iter().all(|ds| ds.len() == (*count) * dim) {
+                    return Err(Error::Invalid(format!(
+                        "multimodal deepstack size mismatch: expected {}x{dim} floats per layer",
+                        count
+                    )));
+                }
+            }
+        }
         let forced_first = if !self.token_only() {
             self.forced_next()?
         } else {
@@ -915,7 +952,7 @@ impl SlotRun {
                         position += sub.len();
                     }
                 }
-                crate::vision::PromptChunk::Embeddings { data, count } => {
+                crate::vision::PromptChunk::Embeddings { data, count, .. } => {
                     let n_sub = (*count).div_ceil(chunk_size);
                     for sub_idx in 0..n_sub {
                         if self.check_cancelled() {

@@ -29,7 +29,7 @@ use crate::slots::{CancelFlag, INTERACTIVE_PREFILL_CHUNK};
 use crate::stop::{self, StopFilter};
 use crate::stream::TextStream;
 use crate::tokenizer::Tokenizer;
-use crate::vision::{ImageData, PromptChunk, VisionArch, VisionProjector};
+use crate::vision::{EncodedImage, ImageData, PromptChunk, VisionArch, VisionProjector};
 use crate::{Config, Executor, GenerationMode};
 
 /// Default bounded capacity for per-request LLM token streams (backpressure guard).
@@ -1660,7 +1660,7 @@ impl VisionEncoderBackend {
         &self,
         input: &ImageInput,
         cancel: &CancelFlag,
-    ) -> crate::Result<(Vec<f32>, usize)> {
+    ) -> crate::Result<EncodedImage> {
         if cancel.is_cancelled() {
             return Err(crate::Error::Cancelled);
         }
@@ -1676,10 +1676,7 @@ impl VisionEncoderBackend {
                 },
             ) => {
                 // Zero-copy host slice directly from Arc<[u8]> to CUDA HtoD upload.
-                let embeddings = encoder.encode_rgb(data, *width, *height, cancel)?;
-                let proj_dim = encoder.metadata().projection_dim.max(1);
-                let n_tokens = embeddings.len() / proj_dim;
-                Ok((embeddings, n_tokens))
+                encoder.encode_rgb_image(data, *width, *height, cancel)
             }
             #[cfg(feature = "cuda")]
             (Self::Cuda { encoder, .. }, ImageInput::Encoded(bytes)) => {
@@ -1687,8 +1684,7 @@ impl VisionEncoderBackend {
                 if cancel.is_cancelled() {
                     return Err(crate::Error::Cancelled);
                 }
-                let encoded = encoder.encode_image(&img, cancel)?;
-                Ok((encoded.embeddings, encoded.n_tokens))
+                encoder.encode_image(&img, cancel)
             }
             (
                 Self::Cpu(projector),
@@ -1707,7 +1703,7 @@ impl VisionEncoderBackend {
                 if cancel.is_cancelled() {
                     return Err(crate::Error::Cancelled);
                 }
-                Ok((encoded.embeddings, encoded.n_tokens))
+                Ok(encoded)
             }
             (Self::Cpu(projector), ImageInput::Encoded(bytes)) => {
                 let img = crate::vision::preproc::decode_image_bytes(bytes)?;
@@ -1718,7 +1714,7 @@ impl VisionEncoderBackend {
                 if cancel.is_cancelled() {
                     return Err(crate::Error::Cancelled);
                 }
-                Ok((encoded.embeddings, encoded.n_tokens))
+                Ok(encoded)
             }
         }
     }
@@ -1727,7 +1723,7 @@ impl VisionEncoderBackend {
         &self,
         input: &crate::vision::ImageInput,
         cancel: &CancelFlag,
-    ) -> crate::Result<(Vec<f32>, usize)> {
+    ) -> crate::Result<EncodedImage> {
         if cancel.is_cancelled() {
             return Err(crate::Error::Cancelled);
         }
@@ -1737,16 +1733,13 @@ impl VisionEncoderBackend {
         }
         match self {
             #[cfg(feature = "cuda")]
-            Self::Cuda { encoder, .. } => {
-                let encoded = encoder.encode_image(&img, cancel)?;
-                Ok((encoded.embeddings, encoded.n_tokens))
-            }
+            Self::Cuda { encoder, .. } => encoder.encode_image(&img, cancel),
             Self::Cpu(projector) => {
                 let encoded = projector.encode_image(&img)?;
                 if cancel.is_cancelled() {
                     return Err(crate::Error::Cancelled);
                 }
-                Ok((encoded.embeddings, encoded.n_tokens))
+                Ok(encoded)
             }
         }
     }
@@ -2124,7 +2117,7 @@ fn build_multimodal_chunks_from_images(
                 chunks.push(PromptChunk::Tokens(seg_tokens));
             }
             let img_idx = indices[seg_idx];
-            let (embeddings, count) = if use_request_images {
+            let encoded = if use_request_images {
                 let input = request.images.get(img_idx).ok_or_else(|| {
                     crate::Error::Invalid(format!("image placeholder index {img_idx} out of range"))
                 })?;
@@ -2135,11 +2128,8 @@ fn build_multimodal_chunks_from_images(
                 })?;
                 vision.encode_legacy_input(input, cancel)?
             };
-            total_tokens += count;
-            chunks.push(PromptChunk::Embeddings {
-                data: embeddings,
-                count,
-            });
+            total_tokens += encoded.n_tokens;
+            chunks.push(PromptChunk::from_encoded_image(encoded));
             if let Some(id) = end_id {
                 total_tokens += 1;
                 chunks.push(PromptChunk::Tokens(vec![id]));

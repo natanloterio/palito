@@ -303,6 +303,108 @@ ds41_apply_rope_q_only_f32(
 }
 
 // ============================================================================
+// 7b. In-place MLA KV Latent RMSNorm + Trailing NeoX RoPE (real GGUF `attn_kv`)
+// Grid: (1, 1, 1), Block: (256, 1, 1)
+// ============================================================================
+extern "C" __global__ void __launch_bounds__(256)
+ds41_mla_rope_and_cache_inplace_f32(
+    const float *__restrict__ kv_raw,       // [kv_lora_rank]
+    const float *__restrict__ kv_a_norm,    // [kv_lora_rank]
+    float *__restrict__ q_all,              // [n_heads * kv_lora_rank] (in-place RoPE on trailing rope_dim)
+    float *__restrict__ latent_cache,       // [max_seq_len, kv_lora_rank]
+    int pos,
+    int n_heads,
+    int kv_lora_rank,
+    int rope_dim,
+    float rms_eps,
+    float rope_freq_base,
+    float rope_scale
+) {
+    int tid = threadIdx.x;
+    float *dst = latent_cache + (ds41_u64)pos * (ds41_u64)kv_lora_rank;
+
+    // 1. Pure f32 RMSNorm on kv_raw -> dst
+    float sq = 0.0f;
+    for (int i = tid; i < kv_lora_rank; i += 256) {
+        float v = kv_raw[i];
+        sq += v * v;
+    }
+    float total_sq = ds41_block_sum_256(sq);
+    float inv_rms = rsqrtf(total_sq / (float)kv_lora_rank + rms_eps);
+    for (int i = tid; i < kv_lora_rank; i += 256) {
+        dst[i] = kv_raw[i] * inv_rms * kv_a_norm[i];
+    }
+    __syncthreads();
+
+    // 2. NeoX RoPE in-place on trailing rope_dim of dst and each q head
+    if (rope_dim <= 0 || rope_dim > kv_lora_rank) return;
+    int rope_off = kv_lora_rank - rope_dim;
+    int half_r = rope_dim >> 1;
+    float scaled_pos = (float)pos / rope_scale;
+    float *kr_dst = dst + rope_off;
+    for (int i = tid; i < half_r; i += 256) {
+        float freq = powf(rope_freq_base, (-2.0f * (float)i) / (float)rope_dim);
+        float angle = scaled_pos * freq;
+        float cs = cosf(angle);
+        float sn = sinf(angle);
+        float x0 = kr_dst[i];
+        float x1 = kr_dst[i + half_r];
+        kr_dst[i]          = x0 * cs - x1 * sn;
+        kr_dst[i + half_r] = x0 * sn + x1 * cs;
+    }
+
+    int total_pairs = n_heads * half_r;
+    for (int idx = tid; idx < total_pairs; idx += 256) {
+        int h = idx / half_r;
+        int i = idx - h * half_r;
+        float freq = powf(rope_freq_base, (-2.0f * (float)i) / (float)rope_dim);
+        float angle = scaled_pos * freq;
+        float cs = cosf(angle);
+        float sn = sinf(angle);
+        float *qh = q_all + (ds41_u64)h * (ds41_u64)kv_lora_rank + rope_off;
+        float x0 = qh[i];
+        float x1 = qh[i + half_r];
+        qh[i]          = x0 * cs - x1 * sn;
+        qh[i + half_r] = x0 * sn + x1 * cs;
+    }
+}
+
+// ============================================================================
+// 7c. Query-only Trailing NeoX RoPE (in-place on [n_heads, kv_lora_rank])
+// Grid: (1, 1, 1), Block: (256, 1, 1)
+// ============================================================================
+extern "C" __global__ void __launch_bounds__(256)
+ds41_apply_rope_q_inplace_f32(
+    float *__restrict__ q_all,              // [n_heads * kv_lora_rank] (in-place)
+    int pos,
+    int n_heads,
+    int kv_lora_rank,
+    int rope_dim,
+    float rope_freq_base,
+    float rope_scale
+) {
+    if (rope_dim <= 0 || rope_dim > kv_lora_rank) return;
+    int tid = threadIdx.x;
+    int rope_off = kv_lora_rank - rope_dim;
+    int half_r = rope_dim >> 1;
+    float scaled_pos = (float)pos / rope_scale;
+    int total_pairs = n_heads * half_r;
+    for (int idx = tid; idx < total_pairs; idx += 256) {
+        int h = idx / half_r;
+        int i = idx - h * half_r;
+        float freq = powf(rope_freq_base, (-2.0f * (float)i) / (float)rope_dim);
+        float angle = scaled_pos * freq;
+        float cs = cosf(angle);
+        float sn = sinf(angle);
+        float *qh = q_all + (ds41_u64)h * (ds41_u64)kv_lora_rank + rope_off;
+        float x0 = qh[i];
+        float x1 = qh[i + half_r];
+        qh[i]          = x0 * cs - x1 * sn;
+        qh[i + half_r] = x0 * sn + x1 * cs;
+    }
+}
+
+// ============================================================================
 // 8. Sparse Indexer: Normalize & Store K at `pos`
 // Grid: (1, 1, 1), Block: (256, 1, 1)
 // ============================================================================
@@ -474,7 +576,8 @@ ds41_csa2_mla_attend_f32(
     int kv_lora_rank,
     int rope_dim,
     int key_length,
-    int v_head_dim
+    int v_head_dim,
+    int has_w_uv
 ) {
     extern __shared__ float smem[];
     float *s_m_warp = smem;                         // [4]
@@ -556,19 +659,25 @@ ds41_csa2_mla_attend_f32(
     }
     __syncthreads();
 
-    // Fused per-head W_uv projection: [v_head_dim, kv_lora_rank] @ s_olat -> out_v[h]
-    const float *uv_head = w_uv + (ds41_u64)h * (ds41_u64)(v_head_dim * kv_lora_rank);
+    // Fused per-head W_uv projection (when present), or direct copy s_olat -> out_v[h].
     float *ov_dst = out_v + (ds41_u64)h * (ds41_u64)v_head_dim;
-
-    for (int j = warp_id; j < v_head_dim; j += 4) {
-        const float *uv_row = uv_head + (ds41_u64)j * (ds41_u64)kv_lora_rank;
-        float v_acc = 0.0f;
-        for (int i = lane; i < kv_lora_rank; i += 32) {
-            v_acc += uv_row[i] * s_olat[i];
+    if (has_w_uv) {
+        const float *uv_head = w_uv + (ds41_u64)h * (ds41_u64)(v_head_dim * kv_lora_rank);
+        for (int j = warp_id; j < v_head_dim; j += 4) {
+            const float *uv_row = uv_head + (ds41_u64)j * (ds41_u64)kv_lora_rank;
+            float v_acc = 0.0f;
+            for (int i = lane; i < kv_lora_rank; i += 32) {
+                v_acc += uv_row[i] * s_olat[i];
+            }
+            v_acc = ds41_warp_sum(v_acc);
+            if (lane == 0) {
+                ov_dst[j] = v_acc;
+            }
         }
-        v_acc = ds41_warp_sum(v_acc);
-        if (lane == 0) {
-            ov_dst[j] = v_acc;
+    } else {
+        int copy_dim = (v_head_dim < kv_lora_rank) ? v_head_dim : kv_lora_rank;
+        for (int i = tid; i < copy_dim; i += 128) {
+            ov_dst[i] = s_olat[i];
         }
     }
 }

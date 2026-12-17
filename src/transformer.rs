@@ -296,7 +296,7 @@ impl DeepSeek41Config {
         ])?
         .unwrap_or(key_length);
         let q_lora_rank = opt_usize_any(&["deepseek41.attention.q_lora_rank"])?.unwrap_or(0);
-        let kv_lora_rank = opt_usize_any(&["deepseek41.attention.kv_lora_rank"])?.unwrap_or(0);
+        let kv_lora_rank = opt_usize_any(&["deepseek41.attention.kv_lora_rank"])?.unwrap_or(key_length);
         let layer_norm_rms_epsilon =
             opt_f32_any(&["deepseek41.attention.layer_norm_rms_epsilon"])?.unwrap_or(1e-20);
         if !layer_norm_rms_epsilon.is_finite() || layer_norm_rms_epsilon <= 0.0 {
@@ -308,6 +308,7 @@ impl DeepSeek41Config {
             "deepseek41.kv_source_layers",
         ])?;
         let indexer_source_layers = opt_usize_vec_any(&[
+            "deepseek41.attention.indexer.source_layers",
             "deepseek41.attention.indexer_source_layers",
             "deepseek41.indexer_source_layers",
         ])?;
@@ -356,7 +357,8 @@ impl DeepSeek41Config {
         let expert_feed_forward_length =
             opt_usize_any(&["deepseek41.expert_feed_forward_length"])?.unwrap_or(0);
         let expert_shared_feed_forward_length =
-            opt_usize_any(&["deepseek41.expert_shared_feed_forward_length"])?.unwrap_or(0);
+            opt_usize_any(&["deepseek41.expert_shared_feed_forward_length"])?
+                .unwrap_or(expert_feed_forward_length);
         let expert_group_count = opt_usize_any(&["deepseek41.expert_group_count"])?.unwrap_or(1);
         let expert_group_used_count =
             opt_usize_any(&["deepseek41.expert_group_used_count"])?.unwrap_or(1);
@@ -393,6 +395,7 @@ impl DeepSeek41Config {
         .unwrap_or(20);
         let sinkhorn_epsilon = opt_f32_any(&[
             "deepseek41.hyper_connection.sinkhorn_epsilon",
+            "deepseek41.hyper_connection.epsilon",
             "deepseek41.sinkhorn_epsilon",
             "deepseek41.mhc.sinkhorn_epsilon",
         ])?
@@ -437,6 +440,7 @@ impl DeepSeek41Config {
         let ple_eos_token_id = opt_usize_any(&[
             "deepseek41.ple.eos_token_id",
             "deepseek41.engram.eos_token_id",
+            "deepseek41.engram.pad_token_id",
         ])?
         .map(|v| v as u32 as i32)
         .unwrap_or(-1);

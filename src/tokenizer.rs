@@ -262,10 +262,14 @@ impl Tokenizer {
                             | "mpt"
                             | "olmo"
                             | "dbrx"
+                            | "joyai-llm"
+                            | "deepseek-v3"
+                            | "deepseek-llm"
+                            | "deepseek-coder"
                     )))
         {
             return Err(invalid(
-                "supported tokenizers: gemma4, gpt2/{gpt-2,granite-docling,bloom,mpt,olmo,dbrx,smollm,starcoder,qwen2,qwen35,qwen4,llama-bpe,lfm2,llama4,inkling2,pixtral,flint}, and Llama/Gemma 3/Phi-3 SentencePiece",
+                "supported tokenizers: gemma4, gpt2/{gpt-2,granite-docling,bloom,mpt,olmo,dbrx,smollm,starcoder,qwen2,qwen35,qwen4,llama-bpe,lfm2,llama4,inkling2,pixtral,flint,joyai-llm,deepseek-v3}, and Llama/Gemma 3/Phi-3 SentencePiece",
             ));
         }
         for (key, supported) in [

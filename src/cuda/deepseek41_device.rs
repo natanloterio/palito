@@ -361,6 +361,7 @@ const DEEPSEEK41_KERNELS: &[&str] = &[
     "ds41_csa2_mla_attend_f32",
     "ds41_clamped_swiglu_f32",
     "ds41_axpy_f32",
+    "ds41_engram_apply_f32",
 ];
 
 /// Default VRAM ceiling for RTX 5090 (32 GiB) leaving 4 GiB headroom for driver & scratch.
@@ -785,11 +786,24 @@ impl DevAttnOutput {
     }
 }
 
+struct DevEngramLayer {
+    kv: DeviceTensor,
+    gate: CudaSlice<f32>,
+}
+
+impl DevEngramLayer {
+    fn vram_bytes(&self) -> usize {
+        self.kv.bytes.len() + self.gate.len() * 4
+    }
+}
+
 struct DevAttnLayer {
     kv_source_layer: Option<usize>,
     indexer_source_layer: Option<usize>,
     indexer_k_source_layer: Option<usize>,
     mhc: DevMhc,
+    ffn_mhc: Option<DevMhc>,
+    engram: Option<DevEngramLayer>,
     attn_norm: CudaSlice<f32>,
     w_q_a: DeviceTensor,
     q_a_norm: CudaSlice<f32>,
@@ -799,7 +813,7 @@ struct DevAttnLayer {
     kv_a_norm: Option<CudaSlice<f32>>,
     w_uv: Option<CudaSlice<f32>>,
     w_o: DevAttnOutput,
-    _attn_sinks: Option<CudaSlice<f32>>,
+    attn_sinks: Option<CudaSlice<f32>>,
     idx_w_q: Option<DeviceTensor>,
     idx_w_weights: Option<DeviceTensor>,
     idx_w_k: Option<DeviceTensor>,
@@ -818,6 +832,8 @@ struct DevAttnLayer {
 impl DevAttnLayer {
     fn vram_bytes(&self) -> usize {
         self.mhc.vram_bytes()
+            + self.ffn_mhc.as_ref().map(DevMhc::vram_bytes).unwrap_or(0)
+            + self.engram.as_ref().map(DevEngramLayer::vram_bytes).unwrap_or(0)
             + self.attn_norm.len() * 4
             + self.w_q_a.bytes.len()
             + self.q_a_norm.len() * 4
@@ -827,7 +843,7 @@ impl DevAttnLayer {
             + self.kv_a_norm.as_ref().map(|v| v.len() * 4).unwrap_or(0)
             + self.w_uv.as_ref().map(|v| v.len() * 4).unwrap_or(0)
             + self.w_o.vram_bytes()
-            + self._attn_sinks.as_ref().map(|v| v.len() * 4).unwrap_or(0)
+            + self.attn_sinks.as_ref().map(|v| v.len() * 4).unwrap_or(0)
             + self.idx_w_q.as_ref().map(|t| t.bytes.len()).unwrap_or(0)
             + self.idx_w_weights.as_ref().map(|t| t.bytes.len()).unwrap_or(0)
             + self.idx_w_k.as_ref().map(|t| t.bytes.len()).unwrap_or(0)
@@ -849,9 +865,12 @@ struct DeepSeek41Work {
     mhc_post_lin: CudaSlice<f32>,
     mhc_res_lin: CudaSlice<f32>,
     h_pre: CudaSlice<f32>,
+    h_pre_override: CudaSlice<f32>,
     h_post: CudaSlice<f32>,
     h_res: CudaSlice<f32>,
     mixed: CudaSlice<f32>,
+    engram_in: CudaSlice<f32>,
+    engram_kv_out: CudaSlice<f32>,
     x_attn: CudaSlice<f32>,
     q_a: CudaSlice<f32>,
     q_a_norm: CudaSlice<f32>,
@@ -992,6 +1011,11 @@ impl DeepSeek41Device {
             })
             .max()
             .unwrap_or(1);
+        let max_engram_in = layers
+            .iter()
+            .filter_map(|l| l.engram.as_ref().map(|e| e.kv.width as usize))
+            .max()
+            .unwrap_or(1);
         let group_ids_host: Vec<i32> = (0..max_groups as i32).collect();
         let group_ids = stream.clone_htod(&group_ids_host).map_err(failure)?;
         let mhc_unit_norm = stream.clone_htod(&vec![1.0f32; (s * d).max(1)]).map_err(failure)?;
@@ -1013,9 +1037,12 @@ impl DeepSeek41Device {
             mhc_post_lin: alloc_f32(s)?,
             mhc_res_lin: alloc_f32(s * s)?,
             h_pre: alloc_f32(s)?,
+            h_pre_override: alloc_f32(s)?,
             h_post: alloc_f32(s)?,
             h_res: alloc_f32(s * s)?,
             mixed: alloc_f32(d)?,
+            engram_in: alloc_f32(max_engram_in)?,
+            engram_kv_out: alloc_f32((s + 1) * d)?,
             x_attn: alloc_f32(d)?,
             q_a: alloc_f32(rq)?,
             q_a_norm: alloc_f32(rq)?,
@@ -1066,9 +1093,12 @@ impl DeepSeek41Device {
             + self.work.mhc_post_lin.len()
             + self.work.mhc_res_lin.len()
             + self.work.h_pre.len()
+            + self.work.h_pre_override.len()
             + self.work.h_post.len()
             + self.work.h_res.len()
             + self.work.mixed.len()
+            + self.work.engram_in.len()
+            + self.work.engram_kv_out.len()
             + self.work.x_attn.len()
             + self.work.q_a.len()
             + self.work.q_a_norm.len()
@@ -1197,6 +1227,8 @@ impl DeepSeek41Device {
                     alpha_post: lw.mhc.alpha_post,
                     alpha_res: lw.mhc.alpha_res,
                 },
+                ffn_mhc: None,
+                engram: None,
                 attn_norm: upload(&lw.attn_norm)?,
                 w_q_a: device_tensor_from_f32(&stream, &lw.w_q_a, rq, d)?,
                 q_a_norm: upload(&lw.q_a_norm)?,
@@ -1206,7 +1238,7 @@ impl DeepSeek41Device {
                 kv_a_norm,
                 w_uv: Some(upload(&lw.w_uv)?),
                 w_o: DevAttnOutput::Direct(device_tensor_from_f32(&stream, &lw.w_o, d, h * dv)?),
-                _attn_sinks: None,
+                attn_sinks: None,
                 idx_w_q: if lw.indexer_source_layer.is_none() {
                     Some(device_tensor_from_f32(&stream, &lw.idx_w_q, ih * id, rq)?)
                 } else {
@@ -1365,6 +1397,141 @@ impl DeepSeek41Device {
         pos: usize,
         res_hc: &mut [f32],
     ) -> Result<usize> {
+        let (sel_count, _) = self.forward_attention_and_mhc_with_pre(layer, pos, res_hc, None)?;
+        Ok(sel_count)
+    }
+
+    /// Computes mHC dynamic routing weights (`h_pre`, `h_post`, `h_res`) from `work.res_in`
+    /// using `mhc`, writing them into `work.{h_pre, h_post, h_res}` and returning `h_pre`.
+    fn launch_mhc_mixes(
+        stream: &Arc<CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        config: &DeepSeek41Config,
+        mhc: &DevMhc,
+        work: &mut DeepSeek41Work,
+    ) -> Result<Vec<f32>> {
+        let d = config.embedding_length;
+        let s = config.hyper_connection_count;
+        let rms_eps = config.layer_norm_rms_epsilon;
+        let f_rms = &functions["ds41_rms_norm_f32"];
+        let f_mv = &functions["matvec"];
+
+        let mhc_norm = mhc.norm.as_ref().unwrap_or(&work.mhc_unit_norm);
+        Self::launch_rms_norm(
+            stream,
+            f_rms,
+            &work.res_in,
+            mhc_norm,
+            &mut work.mhc_x_norm,
+            s * d,
+            rms_eps,
+        )?;
+        match &mhc.phi {
+            DevMhcPhi::Split { pre, post, res } => {
+                Self::launch_device_matvec(
+                    stream,
+                    f_mv,
+                    pre,
+                    &work.mhc_x_norm,
+                    &mut work.mhc_pre_lin,
+                    s,
+                    s * d,
+                    &work.moe_ids,
+                )?;
+                Self::launch_device_matvec(
+                    stream,
+                    f_mv,
+                    post,
+                    &work.mhc_x_norm,
+                    &mut work.mhc_post_lin,
+                    s,
+                    s * d,
+                    &work.moe_ids,
+                )?;
+                Self::launch_device_matvec(
+                    stream,
+                    f_mv,
+                    res,
+                    &work.mhc_x_norm,
+                    &mut work.mhc_res_lin,
+                    s * s,
+                    s * d,
+                    &work.moe_ids,
+                )?;
+            }
+            DevMhcPhi::Combined(w_fn) => {
+                Self::launch_device_matvec(
+                    stream,
+                    f_mv,
+                    w_fn,
+                    &work.mhc_x_norm,
+                    &mut work.mhc_all_lin,
+                    2 * s + s * s,
+                    s * d,
+                    &work.moe_ids,
+                )?;
+                stream
+                    .memcpy_dtod(&work.mhc_all_lin.slice(0..s), &mut work.mhc_pre_lin)
+                    .map_err(failure)?;
+                stream
+                    .memcpy_dtod(
+                        &work.mhc_all_lin.slice(s..2 * s),
+                        &mut work.mhc_post_lin,
+                    )
+                    .map_err(failure)?;
+                stream
+                    .memcpy_dtod(
+                        &work.mhc_all_lin.slice(2 * s..2 * s + s * s),
+                        &mut work.mhc_res_lin,
+                    )
+                    .map_err(failure)?;
+            }
+        }
+
+        let s_i = s as i32;
+        let iters_i = config.sinkhorn_iterations as i32;
+        let sh_eps = config.sinkhorn_epsilon;
+        let cfg = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = stream.launch_builder(&functions["ds41_mhc_sinkhorn20_f32"]);
+        args.arg(&work.mhc_pre_lin)
+            .arg(&work.mhc_post_lin)
+            .arg(&work.mhc_res_lin)
+            .arg(&mhc.b_pre)
+            .arg(&mhc.b_post)
+            .arg(&mhc.b_res)
+            .arg(&mhc.alpha_pre)
+            .arg(&mhc.alpha_post)
+            .arg(&mhc.alpha_res)
+            .arg(&mut work.h_pre)
+            .arg(&mut work.h_post)
+            .arg(&mut work.h_res)
+            .arg(&s_i)
+            .arg(&iters_i)
+            .arg(&sh_eps);
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+
+        let mut h_pre_host = vec![0.0f32; s];
+        stream
+            .memcpy_dtoh(&work.h_pre, &mut h_pre_host)
+            .map_err(failure)?;
+        Ok(h_pre_host)
+    }
+
+    /// Executes one `deepseek41` layer's 4-stream Sinkhorn-20 mHC + CSA2/MLA + Sparse Indexer
+    /// attention forward pass, optionally overriding the pre-mix weights with `pre_override`
+    /// (for single-pass lagged mHC where each sublayer collapses using the previous sublayer's
+    /// `h_pre`). Returns `(selected_tokens, attn_h_pre)`.
+    pub fn forward_attention_and_mhc_with_pre(
+        &mut self,
+        layer: usize,
+        pos: usize,
+        res_hc: &mut [f32],
+        pre_override: Option<&[f32]>,
+    ) -> Result<(usize, Vec<f32>)> {
         let d = self.config.embedding_length;
         let s = self.config.hyper_connection_count;
         if layer >= self.layers.len() {
@@ -1386,6 +1553,14 @@ impl DeepSeek41Device {
                 s * d
             )));
         }
+        if let Some(ov) = pre_override
+            && ov.len() != s
+        {
+            return Err(Error::Invalid(format!(
+                "deepseek41 pre_override len {} != S ({s})",
+                ov.len()
+            )));
+        }
 
         self.stream
             .memcpy_htod(res_hc, &mut self.work.res_in)
@@ -1399,117 +1574,43 @@ impl DeepSeek41Device {
         let ih = self.config.indexer_head_count;
         let id = self.config.indexer_key_length;
         let rms_eps = self.config.layer_norm_rms_epsilon;
-        let rope_base = self.config.rope_freq_base;
-        let rope_scale = self.config.rope_scaling_factor;
+        let comp_ratio = self.config.compress_ratios.get(layer).copied().unwrap_or(0);
+        let rope_base = if comp_ratio != 0 {
+            self.config.compress_rope_freq_base
+        } else {
+            self.config.rope_freq_base
+        };
+        let rope_scale = if self.config.rope_scaling_type.as_deref() == Some("yarn") {
+            1.0f32
+        } else {
+            self.config.rope_scaling_factor
+        };
 
         let f_rms = &self.functions["ds41_rms_norm_f32"];
         let f_mv = &self.functions["matvec"];
 
         // 1. mHC RMSNorm + dynamic projections + Sinkhorn-20 (all in pure f32)
-        {
+        let attn_h_pre = {
             let l = &self.layers[layer];
-            let mhc_norm = l.mhc.norm.as_ref().unwrap_or(&self.work.mhc_unit_norm);
-            Self::launch_rms_norm(
+            let attn_h_pre = Self::launch_mhc_mixes(
                 &self.stream,
-                f_rms,
-                &self.work.res_in,
-                mhc_norm,
-                &mut self.work.mhc_x_norm,
-                s * d,
-                rms_eps,
+                &self.functions,
+                &self.config,
+                &l.mhc,
+                &mut self.work,
             )?;
-            match &l.mhc.phi {
-                DevMhcPhi::Split { pre, post, res } => {
-                    Self::launch_device_matvec(
-                        &self.stream,
-                        f_mv,
-                        pre,
-                        &self.work.mhc_x_norm,
-                        &mut self.work.mhc_pre_lin,
-                        s,
-                        s * d,
-                        &self.work.moe_ids,
-                    )?;
-                    Self::launch_device_matvec(
-                        &self.stream,
-                        f_mv,
-                        post,
-                        &self.work.mhc_x_norm,
-                        &mut self.work.mhc_post_lin,
-                        s,
-                        s * d,
-                        &self.work.moe_ids,
-                    )?;
-                    Self::launch_device_matvec(
-                        &self.stream,
-                        f_mv,
-                        res,
-                        &self.work.mhc_x_norm,
-                        &mut self.work.mhc_res_lin,
-                        s * s,
-                        s * d,
-                        &self.work.moe_ids,
-                    )?;
-                }
-                DevMhcPhi::Combined(w_fn) => {
-                    Self::launch_device_matvec(
-                        &self.stream,
-                        f_mv,
-                        w_fn,
-                        &self.work.mhc_x_norm,
-                        &mut self.work.mhc_all_lin,
-                        2 * s + s * s,
-                        s * d,
-                        &self.work.moe_ids,
-                    )?;
-                    self.stream
-                        .memcpy_dtod(&self.work.mhc_all_lin.slice(0..s), &mut self.work.mhc_pre_lin)
-                        .map_err(failure)?;
-                    self.stream
-                        .memcpy_dtod(
-                            &self.work.mhc_all_lin.slice(s..2 * s),
-                            &mut self.work.mhc_post_lin,
-                        )
-                        .map_err(failure)?;
-                    self.stream
-                        .memcpy_dtod(
-                            &self.work.mhc_all_lin.slice(2 * s..2 * s + s * s),
-                            &mut self.work.mhc_res_lin,
-                        )
-                        .map_err(failure)?;
-                }
-            }
-
-            let s_i = s as i32;
-            let iters_i = self.config.sinkhorn_iterations as i32;
-            let sh_eps = self.config.sinkhorn_epsilon;
-            let cfg = LaunchConfig {
-                grid_dim: (1, 1, 1),
-                block_dim: (32, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let mut args = self
-                .stream
-                .launch_builder(&self.functions["ds41_mhc_sinkhorn20_f32"]);
-            args.arg(&self.work.mhc_pre_lin)
-                .arg(&self.work.mhc_post_lin)
-                .arg(&self.work.mhc_res_lin)
-                .arg(&l.mhc.b_pre)
-                .arg(&l.mhc.b_post)
-                .arg(&l.mhc.b_res)
-                .arg(&l.mhc.alpha_pre)
-                .arg(&l.mhc.alpha_post)
-                .arg(&l.mhc.alpha_res)
-                .arg(&mut self.work.h_pre)
-                .arg(&mut self.work.h_post)
-                .arg(&mut self.work.h_res)
-                .arg(&s_i)
-                .arg(&iters_i)
-                .arg(&sh_eps);
-            unsafe { args.launch(cfg) }.map_err(failure)?;
 
             // 2. mHC Pre-Mix -> mixed [D]
+            let s_i = s as i32;
             let d_i = d as i32;
+            let pre_buf = if let Some(ov) = pre_override {
+                self.stream
+                    .memcpy_htod(ov, &mut self.work.h_pre_override)
+                    .map_err(failure)?;
+                &self.work.h_pre_override
+            } else {
+                &self.work.h_pre
+            };
             let cfg_pre = LaunchConfig {
                 grid_dim: ((d as u32).div_ceil(256), 1, 1),
                 block_dim: (256, 1, 1),
@@ -1520,7 +1621,7 @@ impl DeepSeek41Device {
                 .launch_builder(&self.functions["ds41_mhc_pre_mix_f32"]);
             args_pre
                 .arg(&self.work.res_in)
-                .arg(&self.work.h_pre)
+                .arg(pre_buf)
                 .arg(&mut self.work.mixed)
                 .arg(&d_i)
                 .arg(&s_i);
@@ -1577,7 +1678,8 @@ impl DeepSeek41Device {
                     &self.work.moe_ids,
                 )?;
             }
-        }
+            attn_h_pre
+        };
 
         // 4. KV Latent Cache (own or shared from kv_source_layer) + RoPE
         let kv_source = self.layers[layer].kv_source_layer;
@@ -1660,6 +1762,7 @@ impl DeepSeek41Device {
                     .arg(&rope_scale);
                 unsafe { args.launch(cfg) }.map_err(failure)?;
             } else {
+                let inv_zero = 0i32;
                 let mut args = self
                     .stream
                     .launch_builder(&self.functions["ds41_apply_rope_q_inplace_f32"]);
@@ -1669,7 +1772,8 @@ impl DeepSeek41Device {
                     .arg(&rkv_i)
                     .arg(&dr_i)
                     .arg(&rope_base)
-                    .arg(&rope_scale);
+                    .arg(&rope_scale)
+                    .arg(&inv_zero);
                 unsafe { args.launch(cfg) }.map_err(failure)?;
             }
         }
@@ -1863,6 +1967,8 @@ impl DeepSeek41Device {
             let dr_attn_i = if has_separate_rope { dr_i } else { 0i32 };
             let has_w_uv_i = if l.w_uv.is_some() { 1i32 } else { 0i32 };
             let w_uv_arg = l.w_uv.as_ref().unwrap_or(&self.work.q_abs);
+            let has_sinks_i = if l.attn_sinks.is_some() { 1i32 } else { 0i32 };
+            let sinks_arg = l.attn_sinks.as_ref().unwrap_or(&self.work.q_abs);
             let smem_bytes = ((5 * rkv + 8) * std::mem::size_of::<f32>()) as u32;
             let cfg_attn = LaunchConfig {
                 grid_dim: (h as u32, 1, 1),
@@ -1877,6 +1983,7 @@ impl DeepSeek41Device {
                 .arg(&self.work.q_rope)
                 .arg(latent_cache)
                 .arg(w_uv_arg)
+                .arg(sinks_arg)
                 .arg(sel_indices)
                 .arg(sel_count_d)
                 .arg(&mut self.work.out_v)
@@ -1884,8 +1991,33 @@ impl DeepSeek41Device {
                 .arg(&dr_attn_i)
                 .arg(&kl_i)
                 .arg(&dv_i)
-                .arg(&has_w_uv_i);
+                .arg(&has_w_uv_i)
+                .arg(&has_sinks_i);
             unsafe { args_attn.launch(cfg_attn) }.map_err(failure)?;
+
+            // When V == K with in-place trailing RoPE (real GGUF `attn_kv`), undo RoPE at `pos`
+            // on the attention output before `w_o` (matches llama.cpp `attn_derope`).
+            if !has_separate_rope && l.w_uv.is_none() && dr > 0 && dr <= dv {
+                let inv_one = 1i32;
+                let cfg_derope = LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut args_derope = self
+                    .stream
+                    .launch_builder(&self.functions["ds41_apply_rope_q_inplace_f32"]);
+                args_derope
+                    .arg(&mut self.work.out_v)
+                    .arg(&pos_i)
+                    .arg(&h_i)
+                    .arg(&dv_i)
+                    .arg(&dr_i)
+                    .arg(&rope_base)
+                    .arg(&rope_scale)
+                    .arg(&inv_one);
+                unsafe { args_derope.launch(cfg_derope) }.map_err(failure)?;
+            }
 
             match &l.w_o {
                 DevAttnOutput::Direct(w_o) => {
@@ -1968,7 +2100,193 @@ impl DeepSeek41Device {
             .memcpy_dtoh(&self.work.res_out, res_hc)
             .map_err(failure)?;
 
-        Ok(sel_count_host)
+        Ok((sel_count_host, attn_h_pre))
+    }
+
+    /// Applies the Engram residual update (`engram_kv` + `engram_gate`) to the `S`-stream
+    /// residual `res_hc` (`[S * D]`) in place for PLE `layer`, using fetched `ple` (`[6144]`).
+    pub fn apply_engram(&mut self, layer: usize, ple: &[f32], res_hc: &mut [f32]) -> Result<()> {
+        let d = self.config.embedding_length;
+        let s = self.config.hyper_connection_count;
+        if layer >= self.layers.len() {
+            return Err(Error::Invalid(format!(
+                "apply_engram: layer {layer} out of range"
+            )));
+        }
+        let Some(eng) = &self.layers[layer].engram else {
+            return Ok(());
+        };
+        let in_dim = eng.kv.width as usize;
+        if ple.len() != in_dim {
+            return Err(Error::Invalid(format!(
+                "apply_engram: ple len {} != engram_kv width {in_dim}",
+                ple.len()
+            )));
+        }
+        if res_hc.len() != s * d {
+            return Err(Error::Invalid(format!(
+                "apply_engram: res_hc len {} != S*D ({})",
+                res_hc.len(),
+                s * d
+            )));
+        }
+
+        self.stream
+            .memcpy_htod(ple, &mut self.work.engram_in.slice_mut(0..in_dim))
+            .map_err(failure)?;
+        self.stream
+            .memcpy_htod(res_hc, &mut self.work.res_in)
+            .map_err(failure)?;
+
+        Self::launch_device_matvec(
+            &self.stream,
+            &self.functions["matvec"],
+            &eng.kv,
+            &self.work.engram_in,
+            &mut self.work.engram_kv_out,
+            (s + 1) * d,
+            in_dim,
+            &self.work.moe_ids,
+        )?;
+
+        let d_i = d as i32;
+        let s_i = s as i32;
+        let rms_eps = self.config.layer_norm_rms_epsilon;
+        let cfg = LaunchConfig {
+            grid_dim: (s as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args = self
+            .stream
+            .launch_builder(&self.functions["ds41_engram_apply_f32"]);
+        args.arg(&mut self.work.res_in)
+            .arg(&self.work.engram_kv_out)
+            .arg(&eng.gate)
+            .arg(&d_i)
+            .arg(&s_i)
+            .arg(&rms_eps);
+        unsafe { args.launch(cfg) }.map_err(failure)?;
+
+        self.stream
+            .memcpy_dtoh(&self.work.res_in, res_hc)
+            .map_err(failure)?;
+        Ok(())
+    }
+
+    /// Executes one `deepseek41` layer's 4-stream FFN/MoE Hyper-Connections (`hc_ffn_*`) +
+    /// 3-tier offloaded MoE forward pass, updating `res_hc` (`[S * D]`) in place and returning
+    /// `ffn_h_pre` (`[S]`) for the next sublayer's lagged pre-mix.
+    pub fn forward_moe_and_mhc(
+        &mut self,
+        layer: usize,
+        res_hc: &mut [f32],
+        pre_override: Option<&[f32]>,
+    ) -> Result<Vec<f32>> {
+        let d = self.config.embedding_length;
+        let s = self.config.hyper_connection_count;
+        if layer >= self.layers.len() {
+            return Err(Error::Invalid(format!(
+                "forward_moe_and_mhc: layer {layer} out of range"
+            )));
+        }
+        if res_hc.len() != s * d {
+            return Err(Error::Invalid(format!(
+                "forward_moe_and_mhc: res_hc len {} != S*D ({})",
+                res_hc.len(),
+                s * d
+            )));
+        }
+
+        if self.layers[layer].ffn_mhc.is_none() {
+            let stream0 = res_hc[..d].to_vec();
+            let moe_out = self.forward_moe_layer(layer, &stream0)?;
+            for i in 0..d {
+                res_hc[i] += moe_out[i];
+            }
+            let mut id_pre = vec![0.0f32; s];
+            id_pre[0] = 1.0;
+            return Ok(id_pre);
+        }
+
+        self.stream
+            .memcpy_htod(res_hc, &mut self.work.res_in)
+            .map_err(failure)?;
+
+        let ffn_h_pre = {
+            let ffn_mhc = self.layers[layer].ffn_mhc.as_ref().unwrap();
+            let ffn_h_pre = Self::launch_mhc_mixes(
+                &self.stream,
+                &self.functions,
+                &self.config,
+                ffn_mhc,
+                &mut self.work,
+            )?;
+
+            let s_i = s as i32;
+            let d_i = d as i32;
+            let pre_buf = if let Some(ov) = pre_override {
+                self.stream
+                    .memcpy_htod(ov, &mut self.work.h_pre_override)
+                    .map_err(failure)?;
+                &self.work.h_pre_override
+            } else {
+                &self.work.h_pre
+            };
+            let cfg_pre = LaunchConfig {
+                grid_dim: ((d as u32).div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut args_pre = self
+                .stream
+                .launch_builder(&self.functions["ds41_mhc_pre_mix_f32"]);
+            args_pre
+                .arg(&self.work.res_in)
+                .arg(pre_buf)
+                .arg(&mut self.work.mixed)
+                .arg(&d_i)
+                .arg(&s_i);
+            unsafe { args_pre.launch(cfg_pre) }.map_err(failure)?;
+            ffn_h_pre
+        };
+
+        let mut mixed_host = vec![0.0f32; d];
+        self.stream
+            .memcpy_dtoh(&self.work.mixed, &mut mixed_host)
+            .map_err(failure)?;
+
+        let moe_out = self.forward_moe_layer(layer, &mixed_host)?;
+
+        self.stream
+            .memcpy_htod(&moe_out, &mut self.work.attn_out)
+            .map_err(failure)?;
+
+        let d_i = d as i32;
+        let s_i = s as i32;
+        let cfg_post = LaunchConfig {
+            grid_dim: ((d as u32).div_ceil(256), s as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut args_post = self
+            .stream
+            .launch_builder(&self.functions["ds41_mhc_post_mix_f32"]);
+        args_post
+            .arg(&self.work.res_in)
+            .arg(&self.work.attn_out)
+            .arg(&self.work.h_res)
+            .arg(&self.work.h_post)
+            .arg(&mut self.work.res_out)
+            .arg(&d_i)
+            .arg(&s_i);
+        unsafe { args_post.launch(cfg_post) }.map_err(failure)?;
+
+        self.stream
+            .memcpy_dtoh(&self.work.res_out, res_hc)
+            .map_err(failure)?;
+
+        Ok(ffn_h_pre)
     }
 
     /// DeepSeek-V3/V4 group-limited sigmoid top-k routing.
@@ -2295,7 +2613,24 @@ impl DeepSeek41Device {
             .memcpy_dtoh(&self.work.moe_router_logits, &mut logits_host)
             .map_err(failure)?;
 
-        let scores: Vec<f32> = logits_host.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
+        let scores: Vec<f32> = if self.config.expert_gating_func == 4 {
+            // LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS: sqrt(log(1 + exp(v)))
+            logits_host
+                .iter()
+                .map(|&v| {
+                    let sp = if v > 20.0 {
+                        v
+                    } else if v < -20.0 {
+                        v.exp()
+                    } else {
+                        v.exp().ln_1p()
+                    };
+                    sp.max(0.0).sqrt()
+                })
+                .collect()
+        } else {
+            logits_host.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect()
+        };
         let biased: Vec<f32> = if let Some(b) = &moe.exp_probs_b {
             scores.iter().zip(b.iter()).map(|(&s, &bi)| s + bi).collect()
         } else {
@@ -2778,6 +3113,75 @@ pub(in crate::cuda) fn open(
             }
         };
 
+        let ffn_mhc = if let Some(w_fn) = upload_optional_device_tensor(
+            &mut gguf.tensors,
+            &[format!("blk.{l}.hc_ffn_fn.weight")],
+            &stream,
+            &mut staging,
+        )? {
+            let base = take_f32_or_default(
+                &mut gguf.tensors,
+                &[format!("blk.{l}.hc_ffn_base.weight")],
+                2 * s + s * s,
+                0.0,
+            )?;
+            let scale = take_f32_or_default(
+                &mut gguf.tensors,
+                &[format!("blk.{l}.hc_ffn_scale.weight")],
+                3,
+                1.0,
+            )?;
+            if base.len() < 2 * s + s * s || scale.len() < 3 {
+                return Err(invalid(format!(
+                    "deepseek41 layer {l}: invalid hc_ffn_base ({}) or hc_ffn_scale ({})",
+                    base.len(),
+                    scale.len()
+                )));
+            }
+            let norm = if let Some(nt) = gguf.tensors.remove(&format!("blk.{l}.mhc_ffn_norm.weight")) {
+                Some(upload_f32(&read_small_tensor_f32(&nt)?)?)
+            } else {
+                None
+            };
+            Some(DevMhc {
+                norm,
+                phi: DevMhcPhi::Combined(w_fn),
+                b_pre: upload_f32(&base[0..s])?,
+                b_post: upload_f32(&base[s..2 * s])?,
+                b_res: upload_f32(&base[2 * s..2 * s + s * s])?,
+                alpha_pre: scale[0],
+                alpha_post: scale[1],
+                alpha_res: scale[2],
+            })
+        } else {
+            None
+        };
+
+        let engram_layer = if let Some(kv) = upload_optional_device_tensor(
+            &mut gguf.tensors,
+            &[format!("blk.{l}.engram_kv.weight")],
+            &stream,
+            &mut staging,
+        )? {
+            let gate_t = gguf
+                .tensors
+                .remove(&format!("blk.{l}.engram_gate.weight"))
+                .ok_or_else(|| invalid(format!("deepseek41 layer {l}: missing engram_gate.weight")))?;
+            let gate = upload_f32(&read_small_tensor_f32(&gate_t)?)?;
+            if kv.rows as usize != (s + 1) * d || gate.len() != s * d {
+                return Err(invalid(format!(
+                    "deepseek41 layer {l}: invalid engram_kv rows {} (expected {}) or engram_gate len {} (expected {})",
+                    kv.rows,
+                    (s + 1) * d,
+                    gate.len(),
+                    s * d
+                )));
+            }
+            Some(DevEngramLayer { kv, gate })
+        } else {
+            None
+        };
+
         let attn_norm = upload_f32(&take_f32_or_default(
             &mut gguf.tensors,
             &[format!("blk.{l}.attn_norm.weight")],
@@ -2980,6 +3384,8 @@ pub(in crate::cuda) fn open(
             indexer_source_layer: idx_src,
             indexer_k_source_layer: idx_k_src,
             mhc,
+            ffn_mhc,
+            engram: engram_layer,
             attn_norm,
             w_q_a,
             q_a_norm,
@@ -2989,7 +3395,7 @@ pub(in crate::cuda) fn open(
             kv_a_norm,
             w_uv,
             w_o,
-            _attn_sinks: attn_sinks,
+            attn_sinks,
             idx_w_q,
             idx_w_weights,
             idx_w_k,
@@ -3331,23 +3737,58 @@ impl Backend for DeepSeek41Cuda {
                 }
             }
 
+            let mut identity_pre = vec![0.0f32; s];
+            identity_pre[0] = 1.0;
+            let mut pre_prev: Option<Vec<f32>> = None;
+
             for l in 0..self.device.config.block_count {
-                // Stream Engram PLE rows if this layer is a PLE layer.
-                if let Some(engram) = self.device.engram_mut()
+                // Stream Engram PLE rows and apply Engram residual update on PLE layers ([1, 14]).
+                let ple = if let Some(engram) = self.device.engram_mut()
                     && engram.is_ple_layer(l)
                 {
-                    let _ple = engram.fetch_layer_ple(l, &self.token_history)?;
+                    Some(engram.fetch_layer_ple(l, &self.token_history)?)
+                } else {
+                    None
+                };
+                if let Some(ple) = ple {
+                    self.device.apply_engram(l, &ple, &mut res_hc)?;
                 }
-                let _ = self.device.forward_attention_and_mhc(l, pos, &mut res_hc)?;
+
+                // Single-pass mHC: attention collapses with `pre_prev` (identity/stream 0 on layer 0).
+                let attn_pre_in = pre_prev.as_deref().unwrap_or(&identity_pre);
+                let (_, attn_h_pre) = self.device.forward_attention_and_mhc_with_pre(
+                    l,
+                    pos,
+                    &mut res_hc,
+                    Some(attn_pre_in),
+                )?;
+
                 if self.device.moe_layers[l].is_some() {
-                    let stream0 = res_hc[..d].to_vec();
-                    let moe_out = self.device.forward_moe_layer(l, &stream0)?;
-                    for i in 0..d {
-                        res_hc[i] += moe_out[i];
-                    }
+                    // FFN collapses with `attn_h_pre`; its `ffn_h_pre` becomes `pre_prev` for next layer.
+                    let ffn_h_pre = self.device.forward_moe_and_mhc(
+                        l,
+                        &mut res_hc,
+                        Some(&attn_h_pre),
+                    )?;
+                    pre_prev = Some(ffn_h_pre);
+                } else {
+                    pre_prev = Some(attn_h_pre);
                 }
             }
-            last_hidden.copy_from_slice(&res_hc[..d]);
+
+            // Final collapse: no hc_head in DeepSeek-V4.1, collapse with last FFN's `pre_prev`.
+            if let Some(ref pre) = pre_prev {
+                last_hidden.fill(0.0);
+                for st in 0..s {
+                    let w = pre[st];
+                    let src = &res_hc[st * d..(st + 1) * d];
+                    for i in 0..d {
+                        last_hidden[i] += w * src[i];
+                    }
+                }
+            } else {
+                last_hidden.copy_from_slice(&res_hc[..d]);
+            }
         }
 
         // Final RMSNorm (eps = 1e-20 in pure f32) + LM head projection.
@@ -3460,6 +3901,8 @@ mod tests {
             indexer_top_k: 512,
             rope_dimension_count: 64,
             rope_freq_base: 10000.0,
+            compress_rope_freq_base: 10000.0,
+            compress_ratios: vec![],
             rope_scaling_type: None,
             rope_scaling_factor: 1.0,
             rope_original_context_length: None,
@@ -3472,6 +3915,7 @@ mod tests {
             expert_group_used_count: 4,
             expert_weights_scale: 1.0,
             expert_weights_norm: true,
+            expert_gating_func: 2,
             swiglu_clamp_exp: 7.0,
             swiglu_clamp_shexp: 7.0,
             hyper_connection_count: 4,
@@ -3778,9 +4222,27 @@ mod tests {
             iters: usize,
             eps: f32,
         ) -> Vec<f32> {
-            let max_v = raw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut m: Vec<f32> = raw.iter().map(|&v| (v - max_v).exp()).collect();
-            for _ in 0..iters {
+            let mut m = vec![0.0f32; s * s];
+            for i in 0..s {
+                let row = &raw[i * s..(i + 1) * s];
+                let row_max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut rsum = 0.0f32;
+                for j in 0..s {
+                    let e = (row[j] - row_max).exp();
+                    m[i * s + j] = e;
+                    rsum += e;
+                }
+                for j in 0..s {
+                    m[i * s + j] = m[i * s + j] / rsum + eps;
+                }
+            }
+            for j in 0..s {
+                let col_sum: f32 = (0..s).map(|i| m[i * s + j]).sum::<f32>() + eps;
+                for i in 0..s {
+                    m[i * s + j] /= col_sum;
+                }
+            }
+            for _ in 1..iters {
                 for i in 0..s {
                     let row_sum: f32 = (0..s).map(|j| m[i * s + j]).sum::<f32>() + eps;
                     for j in 0..s {
@@ -3836,6 +4298,8 @@ mod tests {
                 indexer_top_k: 3,
                 rope_dimension_count: 8,
                 rope_freq_base: 10000.0,
+                compress_rope_freq_base: 10000.0,
+                compress_ratios: vec![],
                 rope_scaling_type: None,
                 rope_scaling_factor: 1.0,
                 rope_original_context_length: None,
@@ -3848,6 +4312,7 @@ mod tests {
                 expert_group_used_count: 1,
                 expert_weights_scale: 1.0,
                 expert_weights_norm: true,
+            expert_gating_func: 2,
                 swiglu_clamp_exp: 7.0,
                 swiglu_clamp_shexp: 7.0,
                 hyper_connection_count: 4,
@@ -4064,7 +4529,10 @@ mod tests {
                     let post_lin = cpu_matvec(&w.mhc.phi_post, &x_norm, s, s * d);
                     let res_lin = cpu_matvec(&w.mhc.phi_res, &x_norm, s * s, s * d);
                     let h_pre: Vec<f32> = (0..s)
-                        .map(|i| cpu_sigmoid(w.mhc.alpha_pre * pre_lin[i] + w.mhc.b_pre[i]))
+                        .map(|i| {
+                            cpu_sigmoid(w.mhc.alpha_pre * pre_lin[i] + w.mhc.b_pre[i])
+                                + cfg.sinkhorn_epsilon
+                        })
                         .collect();
                     let h_post: Vec<f32> = (0..s)
                         .map(|i| 2.0 * cpu_sigmoid(w.mhc.alpha_post * post_lin[i] + w.mhc.b_post[i]))
@@ -4217,15 +4685,15 @@ mod tests {
                     }
                     let attn_out = cpu_matvec(&w.w_o, &out_v, d, h * dv);
 
-                    // 7. mHC post-mix
+                    // 7. mHC post-mix: next_res[dst] = h_post[dst] * attn_out + sum_src h_res[src, dst] * res_cpu[src]
                     let mut next_res = vec![0.0f32; s * d];
-                    for i in 0..s {
+                    for dst in 0..s {
                         for c in 0..d {
-                            let mut acc = h_post[i] * attn_out[c];
-                            for j in 0..s {
-                                acc += h_res[i * s + j] * res_cpu[j * d + c];
+                            let mut acc = h_post[dst] * attn_out[c];
+                            for src in 0..s {
+                                acc += h_res[src * s + dst] * res_cpu[src * d + c];
                             }
-                            next_res[i * d + c] = acc;
+                            next_res[dst * d + c] = acc;
                         }
                     }
                     res_cpu = next_res;
@@ -4361,6 +4829,8 @@ mod tests {
                 indexer_top_k: 4,
                 rope_dimension_count: 8,
                 rope_freq_base: 10000.0,
+                compress_rope_freq_base: 10000.0,
+                compress_ratios: vec![],
                 rope_scaling_type: None,
                 rope_scaling_factor: 1.0,
                 rope_original_context_length: None,
@@ -4373,6 +4843,7 @@ mod tests {
                 expert_group_used_count: 2,
                 expert_weights_scale: 1.0,
                 expert_weights_norm: true,
+            expert_gating_func: 2,
                 swiglu_clamp_exp: 7.0,
                 swiglu_clamp_shexp: 7.0,
                 hyper_connection_count: 4,
@@ -4759,6 +5230,375 @@ mod tests {
                 plan.vram_static_per_layer + plan.ram_experts_per_layer + plan.disk_experts_per_layer,
                 384
             );
+        }
+
+        #[test]
+        fn hc_ffn_single_pass_mhc_and_sqrt_softplus_router_parity() {
+            let mut cfg = make_2layer_moe_config();
+            cfg.block_count = 1;
+            cfg.expert_gating_func = 4; // SQRT_SOFTPLUS
+            let d = cfg.embedding_length;
+            let s = cfg.hyper_connection_count;
+            let inter = cfg.expert_feed_forward_length;
+            let n_exp = cfg.expert_count;
+
+            let attn_layers = vec![make_attn_layer(&cfg, 800)];
+            let mut dev = DeepSeek41Device::from_synthetic_f32(cfg.clone(), attn_layers, 8)
+                .expect("init DeepSeek41Device");
+
+            // Attach a Combined `hc_ffn_*` mHC on layer 0.
+            let w_fn_host = deterministic_vec(8100, (2 * s + s * s) * s * d, 0.05);
+            let b_pre_host = vec![0.4f32, -0.3, 0.1, -0.2];
+            let b_post_host = vec![-0.5f32, 0.2, -0.1, 0.3];
+            let b_res_host = vec![
+                2.5f32, -1.5, -1.2, -0.8,
+                -1.1, 2.2, -1.4, -0.9,
+                -1.3, -1.0, 2.4, -1.2,
+                -0.7, -1.2, -1.1, 2.3,
+            ];
+            let alpha_pre = 0.05f32;
+            let alpha_post = 0.04f32;
+            let alpha_res = 0.06f32;
+            dev.layers[0].ffn_mhc = Some(DevMhc {
+                norm: None,
+                phi: DevMhcPhi::Combined(
+                    device_tensor_from_f32(&dev.stream, &w_fn_host, 2 * s + s * s, s * d).unwrap(),
+                ),
+                b_pre: dev.stream.clone_htod(&b_pre_host).unwrap(),
+                b_post: dev.stream.clone_htod(&b_post_host).unwrap(),
+                b_res: dev.stream.clone_htod(&b_res_host).unwrap(),
+                alpha_pre,
+                alpha_post,
+                alpha_res,
+            });
+
+            // Attach F32 MoE layer
+            let kind = 0u32;
+            let ffn_norm = vec![1.0f32; d];
+            let router_w = deterministic_vec(8200, n_exp * d, 0.05);
+            let router_bias = deterministic_vec(8201, n_exp, 0.5);
+            let sh_gate = deterministic_vec(8202, inter * d, 0.03);
+            let sh_up = deterministic_vec(8203, inter * d, 0.03);
+            let sh_down = deterministic_vec(8204, d * inter, 0.03);
+            let mut sources = Vec::with_capacity(n_exp);
+            let mut gate_f32 = Vec::with_capacity(n_exp);
+            let mut up_f32 = Vec::with_capacity(n_exp);
+            let mut down_f32 = Vec::with_capacity(n_exp);
+            for e in 0..n_exp {
+                let gf = deterministic_vec(8300 + e as u64, inter * d, 0.03);
+                let uf = deterministic_vec(8400 + e as u64, inter * d, 0.03);
+                let dnf = deterministic_vec(8500 + e as u64, d * inter, 0.03);
+                let g: Vec<u8> = gf.iter().copied().flat_map(f32::to_le_bytes).collect();
+                let u: Vec<u8> = uf.iter().copied().flat_map(f32::to_le_bytes).collect();
+                let dn: Vec<u8> = dnf.iter().copied().flat_map(f32::to_le_bytes).collect();
+                sources.push(DeepSeek41ExpertSource::Ram {
+                    gate: g,
+                    up: u,
+                    down: dn,
+                });
+                gate_f32.push(gf);
+                up_f32.push(uf);
+                down_f32.push(dnf);
+            }
+            dev.attach_moe_layer(
+                0,
+                DeepSeek41MoeLayerHost {
+                    ffn_norm: ffn_norm.clone(),
+                    w_router: router_w.clone(),
+                    exp_probs_b: Some(router_bias.clone()),
+                    shared_gate: sh_gate.clone(),
+                    shared_up: sh_up.clone(),
+                    shared_down: sh_down.clone(),
+                    gate_kind: kind,
+                    up_kind: kind,
+                    down_kind: kind,
+                    experts: sources,
+                    static_hot_ids: vec![0, 1],
+                    dynamic_vram_slots: 2,
+                },
+            )
+            .unwrap();
+
+            let mut res_gpu = deterministic_vec(8600, s * d, 0.4);
+            let res_in = res_gpu.clone();
+            let pre_override = vec![0.6f32, 0.2, 0.15, 0.05];
+            let ffn_h_pre_gpu = dev
+                .forward_moe_and_mhc(0, &mut res_gpu, Some(&pre_override))
+                .expect("forward_moe_and_mhc");
+
+            // CPU reference for hc_ffn + sqrt_softplus MoE
+            let unit_norm = vec![1.0f32; s * d];
+            let x_norm = cpu_rms_norm(&res_in, &unit_norm, cfg.layer_norm_rms_epsilon);
+            let all_lin = cpu_matvec(&w_fn_host, &x_norm, 2 * s + s * s, s * d);
+            let h_pre_ref: Vec<f32> = (0..s)
+                .map(|i| cpu_sigmoid(alpha_pre * all_lin[i] + b_pre_host[i]) + cfg.sinkhorn_epsilon)
+                .collect();
+            let h_post_ref: Vec<f32> = (0..s)
+                .map(|i| 2.0 * cpu_sigmoid(alpha_post * all_lin[s + i] + b_post_host[i]))
+                .collect();
+            let res_raw: Vec<f32> = (0..s * s)
+                .map(|i| alpha_res * all_lin[2 * s + i] + b_res_host[i])
+                .collect();
+            let h_res_ref = {
+                let mut m = vec![0.0f32; s * s];
+                for i in 0..s {
+                    let row = &res_raw[i * s..(i + 1) * s];
+                    let rmax = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut rsum = 0.0f32;
+                    for j in 0..s {
+                        m[i * s + j] = (row[j] - rmax).exp();
+                        rsum += m[i * s + j];
+                    }
+                    for j in 0..s {
+                        m[i * s + j] = m[i * s + j] / rsum + cfg.sinkhorn_epsilon;
+                    }
+                }
+                for j in 0..s {
+                    let csum: f32 = (0..s).map(|i| m[i * s + j]).sum::<f32>() + cfg.sinkhorn_epsilon;
+                    for i in 0..s {
+                        m[i * s + j] /= csum;
+                    }
+                }
+                for _ in 1..cfg.sinkhorn_iterations {
+                    for i in 0..s {
+                        let rsum: f32 = (0..s).map(|j| m[i * s + j]).sum::<f32>() + cfg.sinkhorn_epsilon;
+                        for j in 0..s {
+                            m[i * s + j] /= rsum;
+                        }
+                    }
+                    for j in 0..s {
+                        let csum: f32 = (0..s).map(|i| m[i * s + j]).sum::<f32>() + cfg.sinkhorn_epsilon;
+                        for i in 0..s {
+                            m[i * s + j] /= csum;
+                        }
+                    }
+                }
+                m
+            };
+            for i in 0..s {
+                assert!((ffn_h_pre_gpu[i] - h_pre_ref[i]).abs() < 1e-5);
+            }
+            let mut mixed = vec![0.0f32; d];
+            for c in 0..d {
+                for st in 0..s {
+                    mixed[c] += pre_override[st] * res_in[st * d + c];
+                }
+            }
+            let moe_xn = cpu_rms_norm(&mixed, &ffn_norm, cfg.layer_norm_rms_epsilon);
+            let logits = cpu_matvec(&router_w, &moe_xn, n_exp, d);
+            let scores: Vec<f32> = logits.iter().map(|&v| v.exp().ln_1p().sqrt()).collect();
+            let biased: Vec<f32> = scores.iter().zip(router_bias.iter()).map(|(&a, &b)| a + b).collect();
+            let selected = DeepSeek41Device::route_experts_cpu(&cfg, &scores, &biased);
+            let mut moe_ref = vec![0.0f32; d];
+            for (eid, w) in selected {
+                let g = cpu_matvec(&gate_f32[eid], &moe_xn, inter, d);
+                let u = cpu_matvec(&up_f32[eid], &moe_xn, inter, d);
+                let h = cpu_clamped_swiglu(&g, &u, cfg.swiglu_clamp_exp);
+                let dn = cpu_matvec(&down_f32[eid], &h, d, inter);
+                for i in 0..d {
+                    moe_ref[i] += w * dn[i];
+                }
+            }
+            let sg = cpu_matvec(&sh_gate, &moe_xn, inter, d);
+            let su = cpu_matvec(&sh_up, &moe_xn, inter, d);
+            let sh = cpu_clamped_swiglu(&sg, &su, cfg.swiglu_clamp_shexp);
+            let sdn = cpu_matvec(&sh_down, &sh, d, inter);
+            for i in 0..d {
+                moe_ref[i] += sdn[i];
+            }
+            let mut res_ref = vec![0.0f32; s * d];
+            for dst in 0..s {
+                for c in 0..d {
+                    let mut acc = h_post_ref[dst] * moe_ref[c];
+                    for src in 0..s {
+                        acc += h_res_ref[src * s + dst] * res_in[src * d + c];
+                    }
+                    res_ref[dst * d + c] = acc;
+                }
+            }
+            let max_err = res_gpu
+                .iter()
+                .zip(res_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 1e-4, "hc_ffn + sqrt_softplus max_err={max_err}");
+        }
+
+        #[test]
+        fn engram_residual_gate_parity() {
+            let mut cfg = make_2layer_moe_config();
+            cfg.block_count = 1;
+            let d = cfg.embedding_length;
+            let s = cfg.hyper_connection_count;
+            let ple_dim = 48usize;
+
+            let attn_layers = vec![make_attn_layer(&cfg, 900)];
+            let mut dev = DeepSeek41Device::from_synthetic_f32(cfg.clone(), attn_layers, 8)
+                .expect("init DeepSeek41Device");
+
+            let kv_host = deterministic_vec(9100, (s + 1) * d * ple_dim, 0.08);
+            let gate_host = deterministic_vec(9101, s * d, 0.5);
+            dev.layers[0].engram = Some(DevEngramLayer {
+                kv: device_tensor_from_f32(&dev.stream, &kv_host, (s + 1) * d, ple_dim).unwrap(),
+                gate: dev.stream.clone_htod(&gate_host).unwrap(),
+            });
+            dev.work.engram_in = dev.stream.alloc_zeros::<f32>(ple_dim).unwrap();
+
+            let ple = deterministic_vec(9102, ple_dim, 0.6);
+            let mut res_gpu = deterministic_vec(9103, s * d, 0.5);
+            let res_in = res_gpu.clone();
+
+            dev.apply_engram(0, &ple, &mut res_gpu).expect("apply_engram");
+
+            // CPU reference matching llama.cpp deepseek41 build_engram
+            let kv_out = cpu_matvec(&kv_host, &ple, (s + 1) * d, ple_dim);
+            let value = &kv_out[s * d..(s + 1) * d];
+            let unit = vec![1.0f32; d];
+            let mut res_ref = res_in.clone();
+            for st in 0..s {
+                let x_s = &res_in[st * d..(st + 1) * d];
+                let k_s = &kv_out[st * d..(st + 1) * d];
+                let g_s = &gate_host[st * d..(st + 1) * d];
+                let xn = cpu_rms_norm(x_s, &unit, cfg.layer_norm_rms_epsilon);
+                let kn = cpu_rms_norm(k_s, &unit, cfg.layer_norm_rms_epsilon);
+                let dot: f32 = (0..d).map(|i| xn[i] * kn[i] * g_s[i]).sum::<f32>() / (d as f32).sqrt();
+                let mag = dot.abs().max(1e-6).sqrt();
+                let signed = if dot >= 0.0 { mag } else { -mag };
+                let gate = cpu_sigmoid(signed);
+                for i in 0..d {
+                    res_ref[st * d + i] += value[i] * gate;
+                }
+            }
+            let max_err = res_gpu
+                .iter()
+                .zip(res_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 1e-4, "engram max_err={max_err}");
+        }
+
+        #[test]
+        fn attn_sinks_and_grouped_low_rank_output_parity() {
+            let mut cfg = make_2layer_moe_config();
+            cfg.block_count = 1;
+            let d = cfg.embedding_length;
+            let s = cfg.hyper_connection_count;
+            let h = cfg.head_count;
+            let dv = cfg.value_length;
+
+            // Construct a device with GroupedLowRank w_o (2 groups) and non-zero attn_sinks.
+            let attn_layers = vec![make_attn_layer(&cfg, 950)];
+            let mut dev = DeepSeek41Device::from_synthetic_f32(cfg.clone(), attn_layers, 8)
+                .expect("init DeepSeek41Device");
+
+            let group_count = 2usize;
+            let group_width = (h * dv) / group_count;
+            let lora_rank = 16usize;
+            let out_a_host = deterministic_vec(9510, group_count * lora_rank * group_width, 0.05);
+            let out_b_host = deterministic_vec(9511, d * group_count * lora_rank, 0.05);
+            dev.layers[0].w_o = DevAttnOutput::GroupedLowRank {
+                out_a: device_tensor_from_f32(
+                    &dev.stream,
+                    &out_a_host,
+                    group_count * lora_rank,
+                    group_width,
+                )
+                .unwrap(),
+                out_b: device_tensor_from_f32(
+                    &dev.stream,
+                    &out_b_host,
+                    d,
+                    group_count * lora_rank,
+                )
+                .unwrap(),
+                group_count,
+                lora_rank,
+            };
+            dev.work.out_o_mid = dev.stream.alloc_zeros::<f32>(group_count * lora_rank).unwrap();
+            let gids: Vec<i32> = (0..group_count as i32).collect();
+            dev.work.group_ids = dev.stream.clone_htod(&gids).unwrap();
+
+            // Run once without sinks, then with large positive sinks (which must attenuate attn_out).
+            let res_init = deterministic_vec(9520, s * d, 0.4);
+            let mut res_no_sink = res_init.clone();
+            dev.forward_attention_and_mhc(0, 0, &mut res_no_sink).unwrap();
+
+            let sinks_host = vec![20.0f32; h];
+            dev.layers[0].attn_sinks = Some(dev.stream.clone_htod(&sinks_host).unwrap());
+            let mut res_with_sink = res_init.clone();
+            dev.forward_attention_and_mhc(0, 0, &mut res_with_sink).unwrap();
+
+            // With sink = +20.0, softmax weight on real token is tiny (~exp(-20)), so output must differ significantly.
+            let diff = res_no_sink
+                .iter()
+                .zip(res_with_sink.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff > 1e-3,
+                "expected attn_sinks=+20 to noticeably attenuate attention output, got max diff={diff}"
+            );
+
+            // Verify GroupedLowRank matvec parity directly against CPU reference.
+            let x_in = deterministic_vec(9530, h * dv, 0.5);
+            dev.stream.memcpy_htod(&x_in, &mut dev.work.out_v).unwrap();
+            let DevAttnOutput::GroupedLowRank {
+                ref out_a,
+                ref out_b,
+                group_count,
+                lora_rank,
+            } = dev.layers[0].w_o
+            else {
+                unreachable!()
+            };
+            let w_i = out_a.width;
+            let r_i = lora_rank as i32;
+            let one = 1i32;
+            let cfg_oa = LaunchConfig {
+                grid_dim: (lora_rank as u32, group_count as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut args_oa = dev.stream.launch_builder(&dev.functions["matvec"]);
+            args_oa
+                .arg(&out_a.bytes)
+                .arg(&out_a.kind)
+                .arg(&dev.work.out_v)
+                .arg(&mut dev.work.out_o_mid)
+                .arg(&w_i)
+                .arg(&r_i)
+                .arg(&dev.work.group_ids)
+                .arg(&one)
+                .arg(&one);
+            unsafe { args_oa.launch(cfg_oa) }.unwrap();
+            DeepSeek41Device::launch_device_matvec(
+                &dev.stream,
+                &dev.functions["matvec"],
+                out_b,
+                &dev.work.out_o_mid,
+                &mut dev.work.attn_out,
+                d,
+                group_count * lora_rank,
+                &dev.work.moe_ids,
+            )
+            .unwrap();
+            let mut gpu_o = vec![0.0f32; d];
+            dev.stream.memcpy_dtoh(&dev.work.attn_out, &mut gpu_o).unwrap();
+
+            let mut cpu_mid = vec![0.0f32; group_count * lora_rank];
+            for g in 0..group_count {
+                let wa_g = &out_a_host[g * lora_rank * group_width..(g + 1) * lora_rank * group_width];
+                let xg = &x_in[g * group_width..(g + 1) * group_width];
+                let mg = cpu_matvec(wa_g, xg, lora_rank, group_width);
+                cpu_mid[g * lora_rank..(g + 1) * lora_rank].copy_from_slice(&mg);
+            }
+            let cpu_o = cpu_matvec(&out_b_host, &cpu_mid, d, group_count * lora_rank);
+            let max_err = gpu_o
+                .iter()
+                .zip(cpu_o.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 1e-4, "GroupedLowRank matvec max_err={max_err}");
         }
     }
 }

@@ -124,6 +124,8 @@ pub(crate) struct DeepSeek41Config {
     // RoPE
     pub rope_dimension_count: usize,
     pub rope_freq_base: f32,
+    pub compress_rope_freq_base: f32,
+    pub compress_ratios: Vec<usize>,
     pub rope_scaling_type: Option<String>,
     pub rope_scaling_factor: f32,
     pub rope_original_context_length: Option<usize>,
@@ -137,6 +139,7 @@ pub(crate) struct DeepSeek41Config {
     pub expert_group_used_count: usize,
     pub expert_weights_scale: f32,
     pub expert_weights_norm: bool,
+    pub expert_gating_func: usize,
     pub swiglu_clamp_exp: f32,
     pub swiglu_clamp_shexp: f32,
     // Hyper-Connections (mHC) + Sinkhorn
@@ -338,6 +341,12 @@ impl DeepSeek41Config {
         let rope_dimension_count =
             opt_usize_any(&["deepseek41.rope.dimension_count"])?.unwrap_or(64);
         let rope_freq_base = opt_f32_any(&["deepseek41.rope.freq_base"])?.unwrap_or(10000.0);
+        let compress_rope_freq_base = opt_f32_any(&[
+            "deepseek41.attention.compress_rope_freq_base",
+            "deepseek41.rope.freq_base",
+        ])?
+        .unwrap_or(rope_freq_base);
+        let compress_ratios = opt_usize_vec_any(&["deepseek41.attention.compress_ratios"])?;
         let rope_scaling_type = match metadata.get("deepseek41.rope.scaling.type") {
             Some(Value::Text(s)) => Some(s.clone()),
             None => None,
@@ -366,6 +375,8 @@ impl DeepSeek41Config {
             opt_f32_any(&["deepseek41.expert_weights_scale"])?.unwrap_or(1.0);
         let expert_weights_norm =
             opt_bool_any(&["deepseek41.expert_weights_norm"])?.unwrap_or(true);
+        let expert_gating_func =
+            opt_usize_any(&["deepseek41.expert_gating_func"])?.unwrap_or(2);
         let swiglu_clamp_exp = opt_f32_any(&[
             "deepseek41.swiglu_clamp_exp",
             "deepseek41.expert_swiglu_clamp",
@@ -485,6 +496,8 @@ impl DeepSeek41Config {
             indexer_top_k,
             rope_dimension_count,
             rope_freq_base,
+            compress_rope_freq_base,
+            compress_ratios,
             rope_scaling_type,
             rope_scaling_factor,
             rope_original_context_length,
@@ -497,6 +510,7 @@ impl DeepSeek41Config {
             expert_group_used_count,
             expert_weights_scale,
             expert_weights_norm,
+            expert_gating_func,
             swiglu_clamp_exp,
             swiglu_clamp_shexp,
             hyper_connection_count,

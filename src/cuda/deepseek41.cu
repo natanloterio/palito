@@ -108,24 +108,51 @@ ds41_mhc_sinkhorn20_f32(
 
     for (int i = 0; i < streams; ++i) {
         float vp = alpha_pre * pre_lin[i] + b_pre[i];
-        h_pre_out[i] = 1.0f / (1.0f + expf(-vp));
+        h_pre_out[i] = 1.0f / (1.0f + expf(-vp)) + sinkhorn_eps;
         float vq = alpha_post * post_lin[i] + b_post[i];
         h_post_out[i] = 2.0f / (1.0f + expf(-vq));
     }
 
+    // comb layout is [src_hc, dst_hc] in row-major (ggml ne[0]=dst, ne[1]=src).
+    // Matches llama.cpp build_hc_sinkhorn:
+    // 1) per-row softmax over dst + sinkhorn_eps
+    // 2) column normalization
+    // 3) (sinkhorn_iters - 1) x (row normalization, column normalization)
     float mat[64]; // S <= 8
     int ss = streams * streams;
-    float max_v = -3.402823466e+38f;
-    for (int idx = 0; idx < ss; ++idx) {
-        float raw = alpha_res * res_lin[idx] + b_res[idx];
-        mat[idx] = raw;
-        if (raw > max_v) max_v = raw;
-    }
-    for (int idx = 0; idx < ss; ++idx) {
-        mat[idx] = expf(mat[idx] - max_v);
+    for (int i = 0; i < streams; ++i) {
+        int base = i * streams;
+        float row_max = -3.402823466e+38f;
+        for (int j = 0; j < streams; ++j) {
+            float raw = alpha_res * res_lin[base + j] + b_res[base + j];
+            mat[base + j] = raw;
+            if (raw > row_max) row_max = raw;
+        }
+        float rsum = 0.0f;
+        for (int j = 0; j < streams; ++j) {
+            float e = expf(mat[base + j] - row_max);
+            mat[base + j] = e;
+            rsum += e;
+        }
+        float inv_r = 1.0f / rsum;
+        for (int j = 0; j < streams; ++j) {
+            mat[base + j] = mat[base + j] * inv_r + sinkhorn_eps;
+        }
     }
 
-    for (int iter = 0; iter < sinkhorn_iters; ++iter) {
+    // Initial column normalization
+    for (int j = 0; j < streams; ++j) {
+        float csum = sinkhorn_eps;
+        for (int i = 0; i < streams; ++i) {
+            csum += mat[i * streams + j];
+        }
+        float inv_c = 1.0f / csum;
+        for (int i = 0; i < streams; ++i) {
+            mat[i * streams + j] *= inv_c;
+        }
+    }
+
+    for (int iter = 1; iter < sinkhorn_iters; ++iter) {
         // Row normalization
         for (int i = 0; i < streams; ++i) {
             float rsum = sinkhorn_eps;
@@ -178,29 +205,28 @@ ds41_mhc_pre_mix_f32(
 }
 
 // ============================================================================
-// 5. mHC Post-Mix: res_out[i, d] = sum_j h_res[i, j] * res_hc[j, d] + h_post[i] * sub_out[d]
+// 5. mHC Post-Mix: res_out[dst, d] = sum_src h_res[src, dst] * res_hc[src, d] + h_post[dst] * sub_out[d]
 // Grid: (ceil(width / 256), streams, 1), Block: (256, 1, 1)
 // ============================================================================
 extern "C" __global__ void __launch_bounds__(256)
 ds41_mhc_post_mix_f32(
     const float *__restrict__ res_hc,   // [S, width]
     const float *__restrict__ sub_out,  // [width]
-    const float *__restrict__ h_res,    // [S, S]
+    const float *__restrict__ h_res,    // [src=S, dst=S] (row-major)
     const float *__restrict__ h_post,   // [S]
     float *__restrict__ res_out,        // [S, width]
     int width,
     int streams
 ) {
     int d = blockIdx.x * 256 + threadIdx.x;
-    int i = blockIdx.y;
-    if (d >= width || i >= streams) return;
+    int dst = blockIdx.y;
+    if (d >= width || dst >= streams) return;
 
-    float acc = h_post[i] * sub_out[d];
-    const float *h_row = h_res + i * streams;
-    for (int j = 0; j < streams; ++j) {
-        acc += h_row[j] * res_hc[(ds41_u64)j * (ds41_u64)width + d];
+    float acc = h_post[dst] * sub_out[d];
+    for (int src = 0; src < streams; ++src) {
+        acc += h_res[src * streams + dst] * res_hc[(ds41_u64)src * (ds41_u64)width + d];
     }
-    res_out[(ds41_u64)i * (ds41_u64)width + d] = acc;
+    res_out[(ds41_u64)dst * (ds41_u64)width + d] = acc;
 }
 
 // ============================================================================
@@ -370,7 +396,7 @@ ds41_mla_rope_and_cache_inplace_f32(
 }
 
 // ============================================================================
-// 7c. Query-only Trailing NeoX RoPE (in-place on [n_heads, kv_lora_rank])
+// 7c. Query-only (or Attention Output De-RoPE) Trailing NeoX RoPE (in-place on [n_heads, kv_lora_rank])
 // Grid: (1, 1, 1), Block: (256, 1, 1)
 // ============================================================================
 extern "C" __global__ void __launch_bounds__(256)
@@ -381,19 +407,21 @@ ds41_apply_rope_q_inplace_f32(
     int kv_lora_rank,
     int rope_dim,
     float rope_freq_base,
-    float rope_scale
+    float rope_scale,
+    int inverse
 ) {
     if (rope_dim <= 0 || rope_dim > kv_lora_rank) return;
     int tid = threadIdx.x;
     int rope_off = kv_lora_rank - rope_dim;
     int half_r = rope_dim >> 1;
     float scaled_pos = (float)pos / rope_scale;
+    float sign = inverse ? -1.0f : 1.0f;
     int total_pairs = n_heads * half_r;
     for (int idx = tid; idx < total_pairs; idx += 256) {
         int h = idx / half_r;
         int i = idx - h * half_r;
         float freq = powf(rope_freq_base, (-2.0f * (float)i) / (float)rope_dim);
-        float angle = scaled_pos * freq;
+        float angle = sign * scaled_pos * freq;
         float cs = cosf(angle);
         float sn = sinf(angle);
         float *qh = q_all + (ds41_u64)h * (ds41_u64)kv_lora_rank + rope_off;
@@ -570,6 +598,7 @@ ds41_csa2_mla_attend_f32(
     const float *__restrict__ q_rope,       // [n_heads, rope_dim]
     const float *__restrict__ latent_cache, // [max_seq_len, kv_lora_rank + rope_dim]
     const float *__restrict__ w_uv,         // [n_heads, v_head_dim, kv_lora_rank]
+    const float *__restrict__ attn_sinks,   // [n_heads] (optional, guarded by has_sinks)
     const int *__restrict__ sel_indices,    // [max_seq_len]
     const int *__restrict__ sel_count_d,    // [1]
     float *__restrict__ out_v,              // [n_heads, v_head_dim]
@@ -577,7 +606,8 @@ ds41_csa2_mla_attend_f32(
     int rope_dim,
     int key_length,
     int v_head_dim,
-    int has_w_uv
+    int has_w_uv,
+    int has_sinks
 ) {
     extern __shared__ float smem[];
     float *s_m_warp = smem;                         // [4]
@@ -637,7 +667,7 @@ ds41_csa2_mla_attend_f32(
     }
     __syncthreads();
 
-    float m_glob = -3.402823466e+38f;
+    float m_glob = has_sinks ? attn_sinks[h] : -3.402823466e+38f;
     for (int w = 0; w < 4; ++w) {
         if (s_l_warp[w] > 0.0f && s_m_warp[w] > m_glob) {
             m_glob = s_m_warp[w];
@@ -647,7 +677,8 @@ ds41_csa2_mla_attend_f32(
     float w1 = (s_l_warp[1] > 0.0f) ? expf(s_m_warp[1] - m_glob) : 0.0f;
     float w2 = (s_l_warp[2] > 0.0f) ? expf(s_m_warp[2] - m_glob) : 0.0f;
     float w3 = (s_l_warp[3] > 0.0f) ? expf(s_m_warp[3] - m_glob) : 0.0f;
-    float l_glob = s_l_warp[0] * w0 + s_l_warp[1] * w1 + s_l_warp[2] * w2 + s_l_warp[3] * w3;
+    float l_glob = (has_sinks ? expf(attn_sinks[h] - m_glob) : 0.0f)
+                 + s_l_warp[0] * w0 + s_l_warp[1] * w1 + s_l_warp[2] * w2 + s_l_warp[3] * w3;
     float inv_l = (l_glob > 0.0f) ? (1.0f / l_glob) : 0.0f;
 
     for (int i = tid; i < kv_lora_rank; i += 128) {
@@ -719,4 +750,59 @@ ds41_axpy_f32(
     int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= count) return;
     dst[i] += scale * src[i];
+}
+
+// ============================================================================
+// 14. Engram Residual Gate Update (pure f32)
+// Grid: (streams, 1, 1), Block: (256, 1, 1)
+// Matches llama.cpp deepseek41 build_engram:
+//   dot[s]  = sum_d (rms_norm(x[s])[d] * rms_norm(key[s])[d] * engram_gate[s, d]) / sqrt(width)
+//   gate[s] = sigmoid(copysign(sqrt(max(|dot[s]|, 1e-6)), dot[s]))
+//   x[s, d] += value[d] * gate[s]
+// ============================================================================
+extern "C" __global__ void __launch_bounds__(256)
+ds41_engram_apply_f32(
+    float *__restrict__ res_hc,             // [streams, width] (updated in-place)
+    const float *__restrict__ engram_kv,    // [(streams + 1), width]: [key[0..streams], value]
+    const float *__restrict__ engram_gate,  // [streams, width]
+    int width,
+    int streams,
+    float rms_eps
+) {
+    int s = blockIdx.x;
+    if (s >= streams) return;
+    int tid = threadIdx.x;
+
+    float *x_s = res_hc + (ds41_u64)s * (ds41_u64)width;
+    const float *k_s = engram_kv + (ds41_u64)s * (ds41_u64)width;
+    const float *v   = engram_kv + (ds41_u64)streams * (ds41_u64)width;
+    const float *g_s = engram_gate + (ds41_u64)s * (ds41_u64)width;
+
+    float sq_x = 0.0f;
+    float sq_k = 0.0f;
+    for (int i = tid; i < width; i += 256) {
+        float vx = x_s[i];
+        float vk = k_s[i];
+        sq_x += vx * vx;
+        sq_k += vk * vk;
+    }
+    float total_sq_x = ds41_block_sum_256(sq_x);
+    __syncthreads();
+    float total_sq_k = ds41_block_sum_256(sq_k);
+    __syncthreads();
+    float inv_rms_x = rsqrtf(total_sq_x / (float)width + rms_eps);
+    float inv_rms_k = rsqrtf(total_sq_k / (float)width + rms_eps);
+
+    float dot_part = 0.0f;
+    for (int i = tid; i < width; i += 256) {
+        dot_part += (x_s[i] * inv_rms_x) * (k_s[i] * inv_rms_k) * g_s[i];
+    }
+    float dot = ds41_block_sum_256(dot_part) * rsqrtf((float)width);
+    float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
+    float signed_mag = (dot >= 0.0f) ? mag : -mag;
+    float gate = 1.0f / (1.0f + expf(-signed_mag));
+
+    for (int i = tid; i < width; i += 256) {
+        x_s[i] += v[i] * gate;
+    }
 }

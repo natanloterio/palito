@@ -1,4 +1,5 @@
 //! Independent CUDA kernels over packed GGUF weights. No GGML or native inference engine.
+pub mod autotune;
 pub mod diagnostics;
 
 use crate::{
@@ -177,6 +178,9 @@ pub struct CudaOptions {
     /// Optional forced number of resident GPU layers (`None` = auto-fit all layers
     /// or auto-offload overflow layers across RAM/SSD via double-buffered PCIe streaming).
     pub gpu_layers: Option<usize>,
+    /// Optional Living Model auto-tuning configuration (live telemetry, idle 1-bit
+    /// quantization, zero-peak VRAM overlay loading, and surgical Vault auto-healing).
+    pub auto_tune: Option<crate::autotune::AutoTuneConfig>,
 }
 
 impl Default for CudaOptions {
@@ -195,6 +199,7 @@ impl Default for CudaOptions {
             paged_kv: false,
             kv_pool_fraction: None,
             gpu_layers: None,
+            auto_tune: None,
         }
     }
 }
@@ -904,19 +909,30 @@ impl DeferredEmbedding {
     }
 }
 
-struct DeviceTensor {
-    bytes: CudaSlice<u8>,
-    kind: i32,
-    width: i32,
-    rows: i32,
+pub(super) struct DeviceTensor {
+    pub(super) bytes: CudaSlice<u8>,
+    pub(super) kind: i32,
+    pub(super) width: i32,
+    pub(super) rows: i32,
     #[cfg(feature = "qtip-research")]
     qtip: Option<qtip::QtipTensor>,
 }
 
 impl DeviceTensor {
-    fn upload(tensor: Tensor, stream: &Arc<CudaStream>) -> Result<Self> {
+    pub(super) fn upload(tensor: Tensor, stream: &Arc<CudaStream>) -> Result<Self> {
         let mut uploader = DoublePinnedStaging::new(stream);
         Self::upload_with_pinned(tensor, stream, &mut uploader, None)
+    }
+
+    pub(super) fn placeholder(stream: &Arc<CudaStream>) -> Result<Self> {
+        Ok(Self {
+            bytes: stream.alloc_zeros::<u8>(4).map_err(failure)?,
+            kind: 0,
+            width: 0,
+            rows: 0,
+            #[cfg(feature = "qtip-research")]
+            qtip: None,
+        })
     }
 
     fn upload_with_staging(
@@ -2555,6 +2571,8 @@ pub struct CudaBackend {
     paged_prefix_cache: bool,
     /// Prepared append plan for single-slot `batched_prefill_inner` calls when `paged_kv` is active.
     active_paged_append: Option<paged_kv::AppendBatch>,
+    /// Optional Living Model auto-tuning runtime state (`None` unless `CudaOptions::auto_tune` is set).
+    autotune: Option<autotune::CudaAutoTuneState>,
 }
 
 /// Warps sharing one output row in `matvec_packed_rows` (mirrors the device
@@ -2774,6 +2792,9 @@ pub fn open_backend(
     options: CudaOptions,
 ) -> Result<Box<dyn Backend>> {
     if crate::plt1::is_plt2_file(path) {
+        if options.auto_tune.is_some() {
+            return Err(invalid("--auto-tune currently supports GGUF models only"));
+        }
         return plt2_runtime::open_backend(path, config, options);
     }
     let metadata = crate::gguf::Gguf::read_scalar_metadata(path)?;
@@ -2781,14 +2802,29 @@ pub fn open_backend(
         Some(crate::gguf::Value::Text(arch))
             if matches!(arch.as_str(), "gemma4" | "gemma-embedding2") =>
         {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             return gemma4_device::open(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch)) if arch == "lfm3" => {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             return lfm3_device::open(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch))
             if matches!(arch.as_str(), "muse-glimmer" | "ricursive" | "flint") =>
         {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             return wave3_device::open(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch))
@@ -2801,11 +2837,21 @@ pub fn open_backend(
                     | "qwen4exp"
             ) =>
         {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             return wave4_device::open(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch))
             if matches!(arch.as_str(), "qwen35" | "qwen35moe") =>
         {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             if options.sparse_kv_tokens.is_some() {
                 return Err(invalid(
                     "--sparse-kv is not supported for hybrid qwen35/qwen35moe models",
@@ -2814,6 +2860,11 @@ pub fn open_backend(
             return qwen35_device::open(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch)) if arch == "hypersphere_resolvent" => {
+            if options.auto_tune.is_some() {
+                return Err(invalid(format!(
+                    "CUDA --auto-tune does not yet support {arch} architecture"
+                )));
+            }
             return hypersphere_resolvent_device::open(path, config, options);
         }
         Some(crate::gguf::Value::Text(arch)) if arch == "deepseek41" => {
@@ -2832,6 +2883,9 @@ pub fn open_slot_backend(
     config: &Config,
     options: CudaOptions,
 ) -> Result<Box<dyn crate::slots::SlotBackend>> {
+    if options.auto_tune.is_some() {
+        return Err(invalid("CUDA --auto-tune currently requires --parallel 1"));
+    }
     if crate::plt1::is_plt2_file(path) {
         return plt2_runtime::open_slot_backend(path, config, options);
     }
@@ -2883,7 +2937,31 @@ pub fn open_slot_backend(
 }
 
 impl CudaBackend {
-    pub fn open(path: &Path, config: &Config, mut options: CudaOptions) -> Result<Self> {
+    pub fn open(path: &Path, config: &Config, options: CudaOptions) -> Result<Self> {
+        Self::open_internal(path, config, options, None)
+    }
+
+    /// Open a CUDA backend backed by a shared [`CudaContext`], a dedicated
+    /// `CU_STREAM_NON_BLOCKING` [`CudaStream`] (eliminating legacy stream-0 fallback),
+    /// and an explicit VRAM budget granted by `VramArbiter`.
+    pub fn open_with_runtime(
+        path: &Path,
+        config: &Config,
+        mut options: CudaOptions,
+        context: Arc<CudaContext>,
+        stream: Arc<CudaStream>,
+        budget_bytes: u64,
+    ) -> Result<Self> {
+        options.memory_limit_bytes = options.memory_limit_bytes.min(budget_bytes);
+        Self::open_internal(path, config, options, Some((context, stream)))
+    }
+
+    fn open_internal(
+        path: &Path,
+        config: &Config,
+        mut options: CudaOptions,
+        injected_runtime: Option<(Arc<CudaContext>, Arc<CudaStream>)>,
+    ) -> Result<Self> {
         config.validate()?;
         let sparse_kv_tokens = normalize_sparse_kv_tokens(options.sparse_kv_tokens)?;
         options.sparse_kv_tokens = sparse_kv_tokens;
@@ -2901,8 +2979,24 @@ impl CudaBackend {
                 "CUDA requires a positive device budget and context <= 65535",
             ));
         }
+        if let Some(at_cfg) = &options.auto_tune {
+            at_cfg.policy.validate()?;
+            if options.slots > 1 {
+                return Err(invalid("CUDA --auto-tune currently requires --parallel 1"));
+            }
+            if crate::plt1::is_plt1_file(path) || crate::plt1::is_plt2_file(path) {
+                return Err(invalid("--auto-tune currently supports GGUF models only"));
+            }
+            options.decode_graph = false;
+        }
         nvrtc::ensure_libraries().map_err(failure)?;
-        let context = CudaContext::new(options.device).map_err(failure)?;
+        let (context, injected_stream) = match injected_runtime {
+            Some((ctx, stream)) => {
+                ctx.bind_to_thread().map_err(failure)?;
+                (ctx, Some(stream))
+            }
+            None => (CudaContext::new(options.device).map_err(failure)?, None),
+        };
         let major = context
             .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
             .map_err(failure)?;
@@ -3028,7 +3122,8 @@ impl CudaBackend {
         #[cfg(feature = "qtip-research")]
         let is_plt1_open = crate::plt1::is_plt1_file(path);
         #[cfg(not(feature = "qtip-research"))]
-        let is_plt1_open = false;
+        let _is_plt1_open = false;
+        #[cfg(feature = "qtip-research")]
         let disable_eagle3 = options.slots > 1
             || std::env::var("PALITO_NO_EAGLE3").is_ok_and(|v| !v.is_empty() && v != "0");
         #[cfg(feature = "qtip-research")]
@@ -3230,6 +3325,7 @@ impl CudaBackend {
             "rotary",
             "rotary_partial_neox",
             "rotary_factored",
+            "rotary_mrope_3d",
             "add_row_bias",
             "cache_kv",
             "attention_scores",
@@ -3735,7 +3831,10 @@ impl CudaBackend {
                     let q6k_query = module
                         .load_function("mmq_q6k_dynamic_shared")
                         .map_err(failure)?;
-                    let qstream = context.default_stream();
+                    let qstream = injected_stream
+                        .as_ref()
+                        .cloned()
+                        .unwrap_or_else(|| context.default_stream());
                     let mut qbytes = qstream.alloc_zeros::<i32>(1).map_err(failure)?;
                     let mut qargs = qstream.launch_builder(&q6k_query);
                     qargs.arg(&mut qbytes);
@@ -3855,6 +3954,8 @@ impl CudaBackend {
                 "embedding_decode",
                 "rotary_decode",
                 "rotary_factored_decode",
+                "rotary_offset_decode",
+                "rotary_factored_offset_decode",
                 "rotary_factored_cache_kv_decode",
                 "rotary_splitk_factored_cache_kv_decode",
                 "cache_kv_decode",
@@ -3898,7 +3999,10 @@ impl CudaBackend {
             reservation,
         } = device_reservation(path, &weights, &options, kv_format)?;
         let is_plt1_check = crate::plt1::is_plt1_file(path);
-        let can_dense_offload = s.experts == 0 && !is_plt1_check && options.slots == 1;
+        let can_dense_offload = s.experts == 0
+            && !is_plt1_check
+            && options.slots == 1
+            && options.auto_tune.is_none();
         let dense_offload_plan = if can_dense_offload
             && (options.gpu_layers.is_some()
                 || admit(reservation, options.memory_limit_bytes, free_u64).is_err())
@@ -3970,7 +4074,9 @@ impl CudaBackend {
         }
         #[cfg(not(feature = "qtip-research"))]
         let is_plt1 = false;
-        let stream = if options.decode_graph || is_plt1 {
+        let stream = if let Some(stream) = injected_stream {
+            stream
+        } else if options.decode_graph || is_plt1 {
             // This backend owns one stream and never shares device buffers.
             unsafe {
                 context.disable_event_tracking();
@@ -3979,7 +4085,7 @@ impl CudaBackend {
         } else {
             context.default_stream()
         };
-        let verify_control = stream.alloc_zeros::<i32>(3).map_err(failure)?;
+        let verify_control = stream.alloc_zeros::<i32>(4).map_err(failure)?;
         let decode = if options.decode_graph {
             Some(decode::DecodeState::new(
                 &stream,
@@ -4093,6 +4199,7 @@ impl CudaBackend {
             && !is_plt1
             && s.experts == 0
             && weights.gemma.is_none()
+            && options.auto_tune.is_none()
             && work.gate.len() * 4 >= 210)
         .then(|| functions.get("repack_q6k_soa_chunk"))
         .flatten();
@@ -4100,10 +4207,23 @@ impl CudaBackend {
             .as_ref()
             .map(|plan| weights.layers.split_off(plan.gpu_layers));
         let mut upload_staging = DoublePinnedStaging::new(&stream);
-        let mut weights = weights.map(|t| {
-            let repack = repack_q6k_fn.map(|f| (f, &mut work.gate));
-            DeviceTensor::upload_with_pinned(t, &stream, &mut upload_staging, repack)
-        })?;
+        let (mut weights, autotune_state) = if let Some(at_cfg) = options.auto_tune.clone() {
+            let (dev_weights, at_state) = upload_weights_with_autotune(
+                path,
+                weights,
+                at_cfg,
+                &context,
+                &stream,
+                &mut upload_staging,
+            )?;
+            (dev_weights, Some(at_state))
+        } else {
+            let dev_weights = weights.map(|t| {
+                let repack = repack_q6k_fn.map(|f| (f, &mut work.gate));
+                DeviceTensor::upload_with_pinned(t, &stream, &mut upload_staging, repack)
+            })?;
+            (dev_weights, None)
+        };
         let dense_offload = match (dense_offload_plan, offloaded_host_layers) {
             (Some(plan), Some(offloaded)) if !offloaded.is_empty() => Some(
                 DenseLayerOffload::new(&context, &stream, plan.gpu_layers, plan.ram_layers, offloaded)?,
@@ -4164,7 +4284,11 @@ impl CudaBackend {
             paged_seq,
             paged_prefix_cache: options.prefix_cache,
             active_paged_append: None,
+            autotune: autotune_state,
         };
+        if backend.autotune.is_some() {
+            backend.recompute_weight_memory();
+        }
         #[cfg(feature = "qtip-research")]
         if has_qtip {
             let layers = &backend.weights.layers;
@@ -4258,11 +4382,29 @@ impl CudaBackend {
         position: usize,
         output_logits: bool,
     ) -> Result<()> {
+        self.step_embedding_vision(embedding, position, output_logits, None, None)
+    }
+
+    fn step_embedding_vision(
+        &mut self,
+        embedding: &[f32],
+        position: usize,
+        output_logits: bool,
+        mrope_3d: Option<([i32; 3], [usize; 3], bool)>,
+        deepstack_row: Option<(&[Vec<f32>], usize)>,
+    ) -> Result<()> {
         let w = self.weights.spec.width;
         self.stream
             .memcpy_htod(embedding, &mut self.work.x.slice_mut(0..w))
             .map_err(failure)?;
-        self.step_from_x(position, output_logits, false, false)
+        self.step_from_x_inner(
+            position,
+            output_logits,
+            false,
+            false,
+            mrope_3d,
+            deepstack_row,
+        )
     }
 
     fn step_from_x(
@@ -4271,6 +4413,18 @@ impl CudaBackend {
         output_logits: bool,
         device_state: bool,
         apply_token_scale: bool,
+    ) -> Result<()> {
+        self.step_from_x_inner(position, output_logits, device_state, apply_token_scale, None, None)
+    }
+
+    fn step_from_x_inner(
+        &mut self,
+        position: usize,
+        output_logits: bool,
+        device_state: bool,
+        apply_token_scale: bool,
+        mrope_3d: Option<([i32; 3], [usize; 3], bool)>,
+        deepstack_row: Option<(&[Vec<f32>], usize)>,
     ) -> Result<()> {
         let s = &self.weights.spec;
         let w = s.width as i32;
@@ -4341,7 +4495,8 @@ impl CudaBackend {
         // attention RMSNorm into work.normalized.
         let mut attention_normalized = false;
         let mut norm_q8_ready = false;
-        let use_q8_decode = self.matmul == CudaMatmul::Int8Fast
+        let use_q8_decode = self.autotune.is_none()
+            && self.matmul == CudaMatmul::Int8Fast
             && self.work.decode_q8.is_some()
             && self.weights.layers.iter().any(|l| {
                 [&l.q, &l.k, &l.v, &l.output, &l.up, &l.down]
@@ -4426,7 +4581,20 @@ impl CudaBackend {
                     s.epsilon
                 );
             }
+            if let Some(at) = self.autotune.as_mut() {
+                at.dev_telemetry.record_domain(
+                    &at.kernels,
+                    &self.stream,
+                    index,
+                    crate::autotune::telemetry::InputDomain::AttnNorm,
+                    &self.work.normalized,
+                    1,
+                    s.width,
+                )?;
+            }
+            let has_mrope = s.mrope_sections.is_some();
             let fused_qk_chain = self.matmul.f32_tiled()
+                && !has_mrope
                 && !olmo2
                 && !olmoe
                 && position_embedding.is_none()
@@ -4435,6 +4603,7 @@ impl CudaBackend {
                 && self.weights.rope_factors.is_none()
                 && rope_base == s.rope_base;
             let fused_plain_rope_kv = device_state
+                && !has_mrope
                 && self.matmul.f32_tiled()
                 && l.q_norm.is_none()
                 && l.k_norm.is_none()
@@ -4484,7 +4653,56 @@ impl CudaBackend {
             };
             #[cfg(not(feature = "qtip-research"))]
             let ran_plt1_qkv = false;
-            if ran_plt1_qkv {
+            let ran_autotune_qkv = if let Some(at) = self.autotune.as_mut()
+                && (at.layers[index].q.is_tuned()
+                    || at.layers[index].k.is_tuned()
+                    || at.layers[index].v.is_tuned())
+            {
+                let layer_at = &at.layers[index];
+                launch_dense_or_adaptive(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    &at.kernels,
+                    &mut at.scratch_hot,
+                    &mut at.scratch_cold,
+                    &layer_at.q,
+                    &l.q,
+                    &self.work.normalized,
+                    &mut self.work.q,
+                    &self.work.ids,
+                )?;
+                launch_dense_or_adaptive(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    &at.kernels,
+                    &mut at.scratch_hot,
+                    &mut at.scratch_cold,
+                    &layer_at.k,
+                    &l.k,
+                    &self.work.normalized,
+                    &mut self.work.k,
+                    &self.work.ids,
+                )?;
+                launch_dense_or_adaptive(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    &at.kernels,
+                    &mut at.scratch_hot,
+                    &mut at.scratch_cold,
+                    &layer_at.v,
+                    &l.v,
+                    &self.work.normalized,
+                    &mut self.work.v,
+                    &self.work.ids,
+                )?;
+                true
+            } else {
+                false
+            };
+            if ran_plt1_qkv || ran_autotune_qkv {
             } else if self.qtip_chain {
                 // The previous layer's down launch zeroed q, k and v.
                 qtip_multi!(
@@ -4922,7 +5140,8 @@ impl CudaBackend {
             #[cfg(not(feature = "qtip-research"))]
             let ran_qkv_splitk_rope = false;
             if ran_qkv_splitk_rope {
-            } else if (fusion_research || fused_qk_chain)
+            } else if !has_mrope
+                && (fusion_research || fused_qk_chain)
                 && dim == 128
                 && qw == heads * 128
                 && kw == kv_heads * 128
@@ -4952,7 +5171,8 @@ impl CudaBackend {
                     &pos,
                     [&s.rope_base, &neox]
                 );
-            } else if device_state
+            } else if !has_mrope
+                && device_state
                 && self.matmul.f32_tiled()
                 && olmoe
                 && s.rotary_dim == s.dim
@@ -5062,7 +5282,57 @@ impl CudaBackend {
                         continue;
                     }
                     let grid = (((size / 2) as u32).div_ceil(256), 1, 1);
-                    if s.rotary_dim != s.dim {
+                    if let Some(([pt, py, px], [s0, s1, s2], interleaved)) = mrope_3d {
+                        let s0 = s0 as i32;
+                        let s1 = s1 as i32;
+                        let s2 = s2 as i32;
+                        let interleaved_i = i32::from(interleaved);
+                        launch!(
+                            self,
+                            "rotary_mrope_3d",
+                            grid,
+                            vector,
+                            &size,
+                            &dim,
+                            &pt,
+                            &py,
+                            &px,
+                            &rope_base,
+                            &s0,
+                            &s1,
+                            &s2,
+                            &interleaved_i
+                        );
+                    } else if has_mrope {
+                        let rope_pos = (pos + self.state.rope_delta).max(0);
+                        if s.rotary_dim != s.dim {
+                            let rotary_dim = s.rotary_dim as i32;
+                            launch!(self, "rotary_partial_neox", grid;
+                                256, vector, &size, &dim, &rope_pos, &rope_base, &rotary_dim);
+                        } else if let Some(factors) = &self.weights.rope_factors {
+                            launch_position!(
+                                self,
+                                device_state,
+                                "rotary_factored",
+                                "rotary_factored_offset_decode",
+                                grid,
+                                [vector, &size, &dim],
+                                &rope_pos,
+                                [&rope_base, &neox, &factors.bytes, &s.rope_attn_factor]
+                            );
+                        } else {
+                            launch_position!(
+                                self,
+                                device_state,
+                                "rotary",
+                                "rotary_offset_decode",
+                                grid,
+                                [vector, &size, &dim],
+                                &rope_pos,
+                                [&rope_base, &neox]
+                            );
+                        }
+                    } else if s.rotary_dim != s.dim {
                         let rotary_dim = s.rotary_dim as i32;
                         launch!(self, "rotary_partial_neox", grid;
                             256, vector, &size, &dim, &pos, &rope_base, &rotary_dim);
@@ -5566,6 +5836,17 @@ impl CudaBackend {
                 );
             }
             let t = &l.output;
+            if let Some(at) = self.autotune.as_mut() {
+                at.dev_telemetry.record_domain(
+                    &at.kernels,
+                    &self.stream,
+                    index,
+                    crate::autotune::telemetry::InputDomain::AttnOut,
+                    &self.work.attended,
+                    1,
+                    s.heads * s.dim,
+                )?;
+            }
             #[cfg(feature = "qtip-research")]
             let ran_plt1_o = if let Some(plt1) = &self.plt1_hyb {
                 let pl = &plt1.layers[index];
@@ -5599,7 +5880,27 @@ impl CudaBackend {
             };
             #[cfg(not(feature = "qtip-research"))]
             let ran_plt1_o = false;
-            if ran_plt1_o {
+            let ran_autotune_o = if let Some(at) = self.autotune.as_mut()
+                && at.layers[index].output.is_tuned()
+            {
+                launch_dense_or_adaptive(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    &at.kernels,
+                    &mut at.scratch_hot,
+                    &mut at.scratch_cold,
+                    &at.layers[index].output,
+                    t,
+                    &self.work.attended,
+                    &mut self.work.projected,
+                    &self.work.ids,
+                )?;
+                true
+            } else {
+                false
+            };
+            if ran_plt1_o || ran_autotune_o {
             } else if self.qtip_chain {
                 let gate = l.gate.as_ref().expect("QTIP3 chain layers are gated");
                 qtip_multi!(
@@ -5756,7 +6057,8 @@ impl CudaBackend {
             } else {
                 256
             };
-            let fused_norm = !plt1_active
+            let fused_norm = self.autotune.is_none()
+                && !plt1_active
                 && s.residual_scale == 1.0
                 && self.matmul.f32_tiled()
                 && s.width <= FUSED_NORM_MAX_WIDTH;
@@ -5877,6 +6179,17 @@ impl CudaBackend {
                     s.epsilon
                 );
             }
+            if let Some(at) = self.autotune.as_mut() {
+                at.dev_telemetry.record_domain(
+                    &at.kernels,
+                    &self.stream,
+                    index,
+                    crate::autotune::telemetry::InputDomain::FfnNorm,
+                    &self.work.normalized,
+                    1,
+                    s.width,
+                )?;
+            }
             if let Some(b) = affine {
                 affine_ffn!(self, l, b, 1i32, w, s.parallel_residual);
                 continue;
@@ -5938,9 +6251,92 @@ impl CudaBackend {
                         &mut self.work.status
                     );
                 }
+                if let Some(at) = self.autotune.as_mut() {
+                    at.dev_telemetry.record_moe_hits(
+                        &at.kernels,
+                        &self.stream,
+                        index,
+                        &self.work.ids,
+                        s.used,
+                        s.experts,
+                    )?;
+                }
             }
             let moe = i32::from(l.router.is_some());
             let gate = l.gate.as_ref().expect("gated CUDA layer");
+            let ran_autotune_moe = if moe != 0
+                && let Some(at) = self.autotune.as_mut()
+                && at.layers[index].has_tuned_moe()
+            {
+                run_adaptive_moe_layer(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    &at.kernels,
+                    &at.layers[index],
+                    gate,
+                    &l.up,
+                    &l.down,
+                    &self.work.normalized,
+                    &self.work.ids,
+                    &self.work.probabilities,
+                    &mut self.work.gate,
+                    &mut self.work.up,
+                    &mut self.work.down,
+                    &mut self.work.projected,
+                    s.width,
+                    s.hidden,
+                    s.experts,
+                    s.used,
+                    gemma.is_some(),
+                )?;
+                true
+            } else {
+                false
+            };
+            let ran_autotune_dense_gu = if !ran_autotune_moe
+                && moe == 0
+                && let Some(at) = self.autotune.as_mut()
+                && (at.layers[index].gate.is_tuned() || at.layers[index].up.is_tuned())
+            {
+                let layer_at = &at.layers[index];
+                launch_dense_or_adaptive(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    &at.kernels,
+                    &mut at.scratch_hot,
+                    &mut at.scratch_cold,
+                    &layer_at.gate,
+                    gate,
+                    &self.work.normalized,
+                    &mut self.work.gate,
+                    &self.work.ids,
+                )?;
+                launch_dense_or_adaptive(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    &at.kernels,
+                    &mut at.scratch_hot,
+                    &mut at.scratch_cold,
+                    &layer_at.up,
+                    &l.up,
+                    &self.work.normalized,
+                    &mut self.work.up,
+                    &self.work.ids,
+                )?;
+                at.kernels.gated_activation(
+                    &self.stream,
+                    &mut self.work.gate,
+                    &self.work.up,
+                    s.hidden,
+                    gemma.is_some(),
+                )?;
+                true
+            } else {
+                false
+            };
             #[cfg(feature = "qtip-research")]
             let ran_plt1_mlp = if let Some(plt1) = &self.plt1_hyb {
                 let pl = &plt1.layers[index];
@@ -5973,7 +6369,7 @@ impl CudaBackend {
             };
             #[cfg(not(feature = "qtip-research"))]
             let ran_plt1_mlp = false;
-            if ran_plt1_mlp {
+            if ran_plt1_mlp || ran_autotune_moe || ran_autotune_dense_gu {
             } else if self.qtip_chain {
                 // SwiGLU happens inside the down launch below.
                 qtip_multi!(
@@ -6272,7 +6668,42 @@ impl CudaBackend {
                 );
             }
             let t = &l.down;
-            if ran_plt1_mlp {
+            if moe == 0
+                && let Some(at) = self.autotune.as_mut()
+            {
+                at.dev_telemetry.record_domain(
+                    &at.kernels,
+                    &self.stream,
+                    index,
+                    crate::autotune::telemetry::InputDomain::FfnDown,
+                    &self.work.gate,
+                    1,
+                    s.hidden,
+                )?;
+            }
+            let ran_autotune_down = if !ran_autotune_moe
+                && moe == 0
+                && let Some(at) = self.autotune.as_mut()
+                && at.layers[index].down.is_tuned()
+            {
+                launch_dense_or_adaptive(
+                    &self.stream,
+                    &self.functions,
+                    self.matmul,
+                    &at.kernels,
+                    &mut at.scratch_hot,
+                    &mut at.scratch_cold,
+                    &at.layers[index].down,
+                    t,
+                    &self.work.gate,
+                    &mut self.work.down,
+                    &self.work.ids,
+                )?;
+                true
+            } else {
+                false
+            };
+            if ran_plt1_mlp || ran_autotune_moe || ran_autotune_down {
             } else if cfg!(feature = "cuda-packed-down-research")
                 && self.matmul == CudaMatmul::ResidualMma3Research
                 && moe != 0
@@ -6432,13 +6863,45 @@ impl CudaBackend {
                 );
             }
             norm_q8_ready = false;
-            let next_norm = self
-                .weights
-                .layers
-                .get(index + 1)
-                .filter(|next| next.affine.is_none() && !olmo2)
-                .and_then(|next| next.norm.as_ref());
-            if plt1_fused_norm && s.used == 1 && index + 1 < self.weights.layers.len() {
+            let ds_vec = deepstack_row.and_then(|(layers, global_idx)| {
+                layers
+                    .get(index)
+                    .map(|ds| &ds[global_idx * s.width..(global_idx + 1) * s.width])
+            });
+            let allow_plt1_next_norm = plt1_fused_norm && ds_vec.is_none();
+            let next_norm = if ds_vec.is_some() {
+                None
+            } else {
+                self.weights
+                    .layers
+                    .get(index + 1)
+                    .filter(|next| next.affine.is_none() && !olmo2)
+                    .and_then(|next| next.norm.as_ref())
+            };
+            if ran_autotune_moe {
+                if let Some([_, post_ffn]) = &l.post_norms {
+                    gemma_post_norm!(self, projected, post_ffn, 1, w, s.epsilon);
+                } else {
+                    if s.residual_scale != 1.0 {
+                        launch!(
+                            self,
+                            "gemma_embedding_scale",
+                            vector(w),
+                            &mut self.work.projected,
+                            &w,
+                            &s.residual_scale
+                        );
+                    }
+                    launch!(
+                        self,
+                        "residual",
+                        vector(w),
+                        &mut self.work.x,
+                        &self.work.projected,
+                        &w
+                    );
+                }
+            } else if allow_plt1_next_norm && s.used == 1 && index + 1 < self.weights.layers.len() {
                 launch!(
                     self,
                     "residual_unit_norm",
@@ -6450,7 +6913,7 @@ impl CudaBackend {
                     &s.epsilon
                 );
                 attention_normalized = true;
-            } else if plt1_fused_norm
+            } else if allow_plt1_next_norm
                 && s.used > 1
                 && index + 1 < self.weights.layers.len()
                 && self.functions.contains_key("combine_unit_norm")
@@ -6472,7 +6935,7 @@ impl CudaBackend {
                 gemma_post_norm!(self, down, post_ffn, 1, w, s.epsilon);
             } else if let Some(norm) = next_norm.filter(|_| {
                 fused_norm
-                    || (plt1_fused_norm
+                    || (allow_plt1_next_norm
                         && self.matmul.f32_tiled()
                         && s.width <= FUSED_NORM_MAX_WIDTH)
             }) {
@@ -6531,6 +6994,19 @@ impl CudaBackend {
                     &self.work.probabilities,
                     &w,
                     &used
+                );
+            }
+            if let Some(ds) = ds_vec {
+                self.stream
+                    .memcpy_htod(ds, &mut self.work.projected.slice_mut(0..s.width))
+                    .map_err(failure)?;
+                launch!(
+                    self,
+                    "residual",
+                    vector(w),
+                    &mut self.work.x,
+                    &self.work.projected,
+                    &w
                 );
             }
             if let Some(off) = &mut self.dense_offload
@@ -7238,6 +7714,20 @@ impl Backend for CudaBackend {
     ) -> Result<()> {
         self.evaluate_embeddings_inner(embeddings, position, self.decode.is_none())
     }
+    fn evaluate_vision_embeddings(
+        &mut self,
+        slice: crate::backend::VisionChunkSlice<'_>,
+        position: u32,
+    ) -> Result<()> {
+        self.evaluate_vision_embeddings_inner(slice, position, true)
+    }
+    fn evaluate_vision_embeddings_for_sampling(
+        &mut self,
+        slice: crate::backend::VisionChunkSlice<'_>,
+        position: u32,
+    ) -> Result<()> {
+        self.evaluate_vision_embeddings_inner(slice, position, self.decode.is_none())
+    }
     fn sample_tokens(&mut self, maximum: usize, mode: crate::GenerationMode) -> Result<Vec<i32>> {
         self.sample_decode_tokens(maximum, mode, &mut |_| Ok(()))
     }
@@ -7404,6 +7894,1385 @@ impl Backend for CudaBackend {
             prefix.store(prompt);
         }
         Ok(())
+    }
+    fn on_request_complete(&mut self) -> Result<()> {
+        self.flush_pending_autotune_telemetry()?;
+        let should_idle_tune = match self.autotune.as_ref() {
+            Some(at) => {
+                at.sink.submit_snapshot(&at.telemetry);
+                at.config.auto_tune_on_idle
+                    && !at.overlay_applied
+                    && at.telemetry.total_tokens() >= at.config.policy.min_tokens
+            }
+            None => return Ok(()),
+        };
+        if should_idle_tune {
+            self.run_idle_tune()?;
+        }
+        let save_info = self.autotune.as_ref().and_then(|at| {
+            at.overlay_dirty.then(|| {
+                (
+                    at.fingerprint,
+                    at.telemetry.total_tokens(),
+                    at.sidecars.overlay.clone(),
+                )
+            })
+        });
+        if let Some((fingerprint, tuned_after_tokens, overlay_path)) = save_info
+            && let Ok(overlay) = self.build_overlay_file(fingerprint, tuned_after_tokens)
+        {
+            let saved = overlay.save_atomic(&overlay_path).is_ok();
+            drop(overlay);
+            if saved && let Some(at) = self.autotune.as_mut() {
+                at.overlay_dirty = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn launch_single_matvec(
+    stream: &Arc<CudaStream>,
+    functions: &HashMap<&'static str, CudaFunction>,
+    matmul: CudaMatmul,
+    t: &DeviceTensor,
+    x: &CudaSlice<f32>,
+    y: &mut CudaSlice<f32>,
+    ids: &CudaSlice<i32>,
+) -> Result<()> {
+    let kernel = matvec_kernel(t.kind);
+    let grid = matvec_grid(matmul, t.kind, t.rows, 1, t.width);
+    let cfg = LaunchConfig {
+        grid_dim: grid,
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let zero = 0i32;
+    let mut args = stream.launch_builder(&functions[kernel]);
+    args.arg(&t.bytes);
+    args.arg(&t.kind);
+    args.arg(x);
+    args.arg(y);
+    args.arg(&t.width);
+    args.arg(&t.rows);
+    args.arg(ids);
+    args.arg(&zero);
+    args.arg(&zero);
+    // SAFETY: Kernel signatures, validated shapes, and thread counts agree with `step_from_x`.
+    unsafe { args.launch(cfg) }.map_err(failure)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_dense_or_adaptive(
+    stream: &Arc<CudaStream>,
+    functions: &HashMap<&'static str, CudaFunction>,
+    matmul: CudaMatmul,
+    kernels: &autotune::CudaAutoTuneKernels,
+    scratch_hot: &mut CudaSlice<f32>,
+    scratch_cold: &mut CudaSlice<f32>,
+    proj: &autotune::CudaAdaptiveDense,
+    base_t: &DeviceTensor,
+    x: &CudaSlice<f32>,
+    y: &mut CudaSlice<f32>,
+    ids: &CudaSlice<i32>,
+) -> Result<()> {
+    match proj {
+        autotune::CudaAdaptiveDense::Untuned => {
+            launch_single_matvec(stream, functions, matmul, base_t, x, y, ids)
+        }
+        autotune::CudaAdaptiveDense::Tuned {
+            hot,
+            hot_blocks_dev,
+            hot_blocks,
+            cold,
+            cold_blocks_dev,
+            cold_blocks,
+            width,
+            ..
+        } => {
+            if let (Some(hot_dt), Some(hot_dev)) = (hot, hot_blocks_dev) {
+                autotune::gather_col_blocks(
+                    kernels,
+                    stream,
+                    x,
+                    1,
+                    *width,
+                    hot_dev,
+                    hot_blocks.len(),
+                    scratch_hot,
+                )?;
+                launch_single_matvec(stream, functions, matmul, hot_dt, scratch_hot, y, ids)?;
+                autotune::gather_col_blocks(
+                    kernels,
+                    stream,
+                    x,
+                    1,
+                    *width,
+                    cold_blocks_dev,
+                    cold_blocks.len(),
+                    scratch_cold,
+                )?;
+                cold.matmul(kernels, stream, scratch_cold, 1, y, true)?;
+            } else {
+                autotune::gather_col_blocks(
+                    kernels,
+                    stream,
+                    x,
+                    1,
+                    *width,
+                    cold_blocks_dev,
+                    cold_blocks.len(),
+                    scratch_cold,
+                )?;
+                cold.matmul(kernels, stream, scratch_cold, 1, y, false)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_moe_expert_slot(
+    stream: &Arc<CudaStream>,
+    functions: &HashMap<&'static str, CudaFunction>,
+    matmul: CudaMatmul,
+    kernels: &autotune::CudaAutoTuneKernels,
+    proj: &autotune::CudaAdaptiveMoe,
+    base_t: &DeviceTensor,
+    total_experts: usize,
+    expert: usize,
+    x: &CudaSlice<f32>,
+    y: &mut CudaSlice<f32>,
+    ids: &CudaSlice<i32>,
+) -> Result<()> {
+    match proj {
+        autotune::CudaAdaptiveMoe::Tuned { experts, .. } => match &experts[expert] {
+            autotune::CudaExpertSlot::Hot(dt) => {
+                launch_single_matvec(stream, functions, matmul, dt, x, y, ids)
+            }
+            autotune::CudaExpertSlot::Cold(bit1) => {
+                bit1.matmul(kernels, stream, x, 1, y, false)
+            }
+        },
+        autotune::CudaAdaptiveMoe::Untuned => {
+            let expert_bytes = base_t.bytes.len() / total_experts;
+            let view = base_t
+                .bytes
+                .slice(expert * expert_bytes..(expert + 1) * expert_bytes);
+            let kernel = matvec_kernel(base_t.kind);
+            let grid = matvec_grid(matmul, base_t.kind, base_t.rows, 1, base_t.width);
+            let cfg = LaunchConfig {
+                grid_dim: grid,
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let zero = 0i32;
+            let mut args = stream.launch_builder(&functions[kernel]);
+            args.arg(&view);
+            args.arg(&base_t.kind);
+            args.arg(x);
+            args.arg(y);
+            args.arg(&base_t.width);
+            args.arg(&base_t.rows);
+            args.arg(ids);
+            args.arg(&zero);
+            args.arg(&zero);
+            // SAFETY: Single-expert slice has exact `[width, rows]` layout for `matvec`.
+            unsafe { args.launch(cfg) }.map_err(failure)?;
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_adaptive_moe_layer(
+    stream: &Arc<CudaStream>,
+    functions: &HashMap<&'static str, CudaFunction>,
+    matmul: CudaMatmul,
+    kernels: &autotune::CudaAutoTuneKernels,
+    at_layer: &autotune::CudaLayerAutoTune,
+    base_gate: &DeviceTensor,
+    base_up: &DeviceTensor,
+    base_down: &DeviceTensor,
+    normalized: &CudaSlice<f32>,
+    ids: &CudaSlice<i32>,
+    probabilities: &CudaSlice<f32>,
+    gate_buf: &mut CudaSlice<f32>,
+    up_buf: &mut CudaSlice<f32>,
+    down_buf: &mut CudaSlice<f32>,
+    projected_buf: &mut CudaSlice<f32>,
+    width: usize,
+    hidden: usize,
+    total_experts: usize,
+    used: usize,
+    use_gelu: bool,
+) -> Result<()> {
+    let mut ids_host = vec![0i32; used];
+    let mut probs_host = vec![0.0f32; used];
+    stream
+        .memcpy_dtoh(&ids.slice(0..used), &mut ids_host)
+        .map_err(failure)?;
+    stream
+        .memcpy_dtoh(&probabilities.slice(0..used), &mut probs_host)
+        .map_err(failure)?;
+    stream
+        .memset_zeros(&mut projected_buf.slice_mut(0..width))
+        .map_err(failure)?;
+
+    for (&e_i32, &prob) in ids_host.iter().zip(&probs_host) {
+        if e_i32 < 0 || (e_i32 as usize) >= total_experts {
+            continue;
+        }
+        let e = e_i32 as usize;
+        eval_moe_expert_slot(
+            stream,
+            functions,
+            matmul,
+            kernels,
+            &at_layer.moe_gate,
+            base_gate,
+            total_experts,
+            e,
+            normalized,
+            gate_buf,
+            ids,
+        )?;
+        eval_moe_expert_slot(
+            stream,
+            functions,
+            matmul,
+            kernels,
+            &at_layer.moe_up,
+            base_up,
+            total_experts,
+            e,
+            normalized,
+            up_buf,
+            ids,
+        )?;
+        kernels.gated_activation(stream, gate_buf, up_buf, hidden, use_gelu)?;
+        eval_moe_expert_slot(
+            stream,
+            functions,
+            matmul,
+            kernels,
+            &at_layer.moe_down,
+            base_down,
+            total_experts,
+            e,
+            gate_buf,
+            down_buf,
+            ids,
+        )?;
+        kernels.axpy(stream, down_buf, prob, projected_buf, width)?;
+    }
+    Ok(())
+}
+
+fn upload_weights_with_autotune(
+    path: &Path,
+    weights: Weights<Tensor>,
+    at_cfg: crate::autotune::AutoTuneConfig,
+    context: &Arc<CudaContext>,
+    stream: &Arc<CudaStream>,
+    staging: &mut DoublePinnedStaging,
+) -> Result<(Weights<DeviceTensor>, autotune::CudaAutoTuneState)> {
+    use crate::autotune::overlay::{OverlayEntry, OverlayFile, VaultReader};
+    use crate::autotune::telemetry::{AsyncTelemetrySink, LayerTelemetrySpec, TelemetryStore};
+    use crate::autotune::sidecar_paths;
+
+    let vault = VaultReader::open(path)?;
+    let fingerprint = vault.fingerprint();
+    let sidecars = sidecar_paths(path)?;
+    let s = &weights.spec;
+    let width = s.width;
+    let q_width = s.heads * s.dim;
+    let hidden = s.hidden;
+    let experts = s.experts;
+
+    let specs: Vec<LayerTelemetrySpec> = weights
+        .layers
+        .iter()
+        .map(|l| LayerTelemetrySpec {
+            attn_norm_cols: width,
+            attn_out_cols: q_width,
+            ffn_norm_cols: width,
+            ffn_down_cols: if l.router.is_some() { 0 } else { hidden },
+            experts: if l.router.is_some() { experts } else { 0 },
+        })
+        .collect();
+
+    let telemetry = if sidecars.stats.exists() {
+        match TelemetryStore::load_verified(&sidecars.stats, &fingerprint) {
+            Ok(mut loaded) if loaded.layer_count() == specs.len() => {
+                loaded.set_heal_window_tokens(at_cfg.policy.heal_window_tokens);
+                loaded
+            }
+            _ => TelemetryStore::new(fingerprint, &specs, at_cfg.policy.heal_window_tokens),
+        }
+    } else {
+        TelemetryStore::new(fingerprint, &specs, at_cfg.policy.heal_window_tokens)
+    };
+
+    let mut overlay_map: HashMap<String, OverlayEntry> = HashMap::new();
+    if sidecars.overlay.exists()
+        && let Ok(overlay) = OverlayFile::load_verified(&sidecars.overlay, &fingerprint)
+    {
+        for entry in overlay.entries {
+            let name = match &entry {
+                OverlayEntry::DenseBlocks { tensor_name, .. }
+                | OverlayEntry::MoeExperts { tensor_name, .. } => tensor_name.clone(),
+            };
+            overlay_map.insert(name, entry);
+        }
+    }
+
+    let kernels = autotune::CudaAutoTuneKernels::compile(context)?;
+    let dev_telemetry = autotune::CudaTelemetryBuffers::new(&specs, stream)?;
+    let scratch_len = width.max(q_width).max(hidden).max(256);
+    let scratch_hot = stream.alloc_zeros::<f32>(scratch_len).map_err(failure)?;
+    let scratch_cold = stream.alloc_zeros::<f32>(scratch_len).map_err(failure)?;
+
+    let mut overlay_applied = false;
+    let mut at_layers = Vec::with_capacity(weights.layers.len());
+    let mut dev_layers = Vec::with_capacity(weights.layers.len());
+
+    let upload_normal = |t: Tensor, staging: &mut DoublePinnedStaging| -> Result<DeviceTensor> {
+        DeviceTensor::upload_with_pinned(t, stream, staging, None)
+    };
+
+    let try_upload_dense = |tensor: Tensor,
+                            name: String,
+                            overlay_map: &HashMap<String, OverlayEntry>,
+                            staging: &mut DoublePinnedStaging,
+                            overlay_applied: &mut bool|
+     -> Result<(DeviceTensor, autotune::CudaAdaptiveDense)> {
+        if let Some(OverlayEntry::DenseBlocks {
+            width: ew,
+            rows: er,
+            cold_blocks,
+            bit1,
+            ..
+        }) = overlay_map.get(&name)
+            && tensor.dims.len() == 2
+            && tensor.dims[0] == *ew as usize
+            && tensor.dims[1] == *er as usize
+            && let Ok(adaptive) = autotune::CudaAdaptiveDense::from_overlay(
+                &name,
+                *ew as usize,
+                *er as usize,
+                cold_blocks.clone(),
+                bit1,
+                &vault,
+                stream,
+            )
+        {
+            *overlay_applied = true;
+            return Ok((DeviceTensor::placeholder(stream)?, adaptive));
+        }
+        let dt = DeviceTensor::upload_with_pinned(tensor, stream, staging, None)?;
+        Ok((dt, autotune::CudaAdaptiveDense::Untuned))
+    };
+
+    let try_upload_moe = |tensor: Tensor,
+                          name: String,
+                          overlay_map: &HashMap<String, OverlayEntry>,
+                          staging: &mut DoublePinnedStaging,
+                          overlay_applied: &mut bool|
+     -> Result<(DeviceTensor, autotune::CudaAdaptiveMoe)> {
+        if let Some(OverlayEntry::MoeExperts {
+            width: ew,
+            rows: er,
+            total_experts,
+            cold_experts,
+            ..
+        }) = overlay_map.get(&name)
+            && tensor.dims.len() == 3
+            && tensor.dims[0] == *ew as usize
+            && tensor.dims[1] == *er as usize
+            && tensor.dims[2] == *total_experts as usize
+            && !cold_experts.is_empty()
+            && let Ok(adaptive) = autotune::CudaAdaptiveMoe::from_overlay(
+                &name,
+                *ew as usize,
+                *er as usize,
+                *total_experts as usize,
+                cold_experts,
+                &vault,
+                stream,
+            )
+        {
+            *overlay_applied = true;
+            return Ok((DeviceTensor::placeholder(stream)?, adaptive));
+        }
+        let dt = DeviceTensor::upload_with_pinned(tensor, stream, staging, None)?;
+        Ok((dt, autotune::CudaAdaptiveMoe::Untuned))
+    };
+
+    for (layer_idx, layer) in weights.layers.into_iter().enumerate() {
+        let mut at_layer = autotune::CudaLayerAutoTune::untuned();
+        let is_moe = layer.router.is_some();
+
+        let (q, q_at) = try_upload_dense(
+            layer.q,
+            format!("blk.{layer_idx}.attn_q.weight"),
+            &overlay_map,
+            staging,
+            &mut overlay_applied,
+        )?;
+        at_layer.q = q_at;
+        let (k, k_at) = try_upload_dense(
+            layer.k,
+            format!("blk.{layer_idx}.attn_k.weight"),
+            &overlay_map,
+            staging,
+            &mut overlay_applied,
+        )?;
+        at_layer.k = k_at;
+        let (v, v_at) = try_upload_dense(
+            layer.v,
+            format!("blk.{layer_idx}.attn_v.weight"),
+            &overlay_map,
+            staging,
+            &mut overlay_applied,
+        )?;
+        at_layer.v = v_at;
+        let (output, o_at) = try_upload_dense(
+            layer.output,
+            format!("blk.{layer_idx}.attn_output.weight"),
+            &overlay_map,
+            staging,
+            &mut overlay_applied,
+        )?;
+        at_layer.output = o_at;
+
+        let (gate, up, down) = if is_moe {
+            let gate = match layer.gate {
+                Some(g) => {
+                    let (dt, m) = try_upload_moe(
+                        g,
+                        format!("blk.{layer_idx}.ffn_gate_exps.weight"),
+                        &overlay_map,
+                        staging,
+                        &mut overlay_applied,
+                    )?;
+                    at_layer.moe_gate = m;
+                    Some(dt)
+                }
+                None => None,
+            };
+            let (up, m_up) = try_upload_moe(
+                layer.up,
+                format!("blk.{layer_idx}.ffn_up_exps.weight"),
+                &overlay_map,
+                staging,
+                &mut overlay_applied,
+            )?;
+            at_layer.moe_up = m_up;
+            let (down, m_down) = try_upload_moe(
+                layer.down,
+                format!("blk.{layer_idx}.ffn_down_exps.weight"),
+                &overlay_map,
+                staging,
+                &mut overlay_applied,
+            )?;
+            at_layer.moe_down = m_down;
+            (gate, up, down)
+        } else {
+            let gate = match layer.gate {
+                Some(g) => {
+                    let (dt, d) = try_upload_dense(
+                        g,
+                        format!("blk.{layer_idx}.ffn_gate.weight"),
+                        &overlay_map,
+                        staging,
+                        &mut overlay_applied,
+                    )?;
+                    at_layer.gate = d;
+                    Some(dt)
+                }
+                None => None,
+            };
+            let (up, d_up) = try_upload_dense(
+                layer.up,
+                format!("blk.{layer_idx}.ffn_up.weight"),
+                &overlay_map,
+                staging,
+                &mut overlay_applied,
+            )?;
+            at_layer.up = d_up;
+            let (down, d_down) = try_upload_dense(
+                layer.down,
+                format!("blk.{layer_idx}.ffn_down.weight"),
+                &overlay_map,
+                staging,
+                &mut overlay_applied,
+            )?;
+            at_layer.down = d_down;
+            (gate, up, down)
+        };
+
+        dev_layers.push(crate::transformer::Layer {
+            norm: layer
+                .norm
+                .map(|t| upload_normal(t, staging))
+                .transpose()?,
+            q,
+            k,
+            v,
+            qkv_bias: layer
+                .qkv_bias
+                .map(|[qb, kb, vb]| {
+                    Ok::<_, Error>([
+                        upload_normal(qb, staging)?,
+                        upload_normal(kb, staging)?,
+                        upload_normal(vb, staging)?,
+                    ])
+                })
+                .transpose()?,
+            output,
+            q_norm: layer
+                .q_norm
+                .map(|t| upload_normal(t, staging))
+                .transpose()?,
+            k_norm: layer
+                .k_norm
+                .map(|t| upload_normal(t, staging))
+                .transpose()?,
+            ffn_norm: layer
+                .ffn_norm
+                .map(|t| upload_normal(t, staging))
+                .transpose()?,
+            router: layer
+                .router
+                .map(|t| upload_normal(t, staging))
+                .transpose()?,
+            gate,
+            up,
+            down,
+            post_norms: layer
+                .post_norms
+                .map(|[a, b]| Ok::<_, Error>([upload_normal(a, staging)?, upload_normal(b, staging)?]))
+                .transpose()?,
+            affine: layer
+                .affine
+                .map(|b| {
+                    Ok::<_, Error>(crate::transformer::AffineLayer {
+                        norm: upload_normal(b.norm, staging)?,
+                        attention: upload_normal(b.attention, staging)?,
+                        ffn_norm: upload_normal(b.ffn_norm, staging)?,
+                        up: upload_normal(b.up, staging)?,
+                        down: upload_normal(b.down, staging)?,
+                    })
+                })
+                .transpose()?,
+        });
+        at_layers.push(at_layer);
+    }
+
+    let dev_weights = Weights {
+        spec: weights.spec,
+        embedding: upload_normal(weights.embedding, staging)?,
+        position_embedding: weights
+            .position_embedding
+            .map(|t| upload_normal(t, staging))
+            .transpose()?,
+        embedding_norm: weights
+            .embedding_norm
+            .map(|[w, b]| Ok::<_, Error>([upload_normal(w, staging)?, upload_normal(b, staging)?]))
+            .transpose()?,
+        output_norm: weights
+            .output_norm
+            .map(|t| upload_normal(t, staging))
+            .transpose()?,
+        output_norm_bias: weights
+            .output_norm_bias
+            .map(|t| upload_normal(t, staging))
+            .transpose()?,
+        output: weights
+            .output
+            .map(|t| upload_normal(t, staging))
+            .transpose()?,
+        rope_factors: weights
+            .rope_factors
+            .map(|t| upload_normal(t, staging))
+            .transpose()?,
+        layers: dev_layers,
+        gemma: weights.gemma,
+    };
+
+    let sink = AsyncTelemetrySink::spawn(sidecars.stats.clone());
+    let at_state = autotune::CudaAutoTuneState {
+        config: at_cfg,
+        fingerprint,
+        sidecars,
+        telemetry,
+        sink,
+        vault,
+        kernels,
+        dev_telemetry,
+        stream: Arc::clone(stream),
+        pending_tokens: 0,
+        layers: at_layers,
+        scratch_hot,
+        scratch_cold,
+        overlay_applied,
+        overlay_dirty: false,
+    };
+    Ok((dev_weights, at_state))
+}
+
+impl CudaBackend {
+    fn recompute_weight_memory(&mut self) {
+        let dt_bytes = |dt: &DeviceTensor| dt.bytes.len() as u64;
+        let opt_bytes = |dt: &Option<DeviceTensor>| dt.as_ref().map_or(0, dt_bytes);
+        let mut total = dt_bytes(&self.weights.embedding)
+            + opt_bytes(&self.weights.position_embedding)
+            + self
+                .weights
+                .embedding_norm
+                .as_ref()
+                .map_or(0, |[a, b]| dt_bytes(a) + dt_bytes(b))
+            + opt_bytes(&self.weights.output_norm)
+            + opt_bytes(&self.weights.output_norm_bias)
+            + opt_bytes(&self.weights.output)
+            + opt_bytes(&self.weights.rope_factors);
+        for l in &self.weights.layers {
+            total += opt_bytes(&l.norm)
+                + dt_bytes(&l.q)
+                + dt_bytes(&l.k)
+                + dt_bytes(&l.v)
+                + l.qkv_bias
+                    .as_ref()
+                    .map_or(0, |[a, b, c]| dt_bytes(a) + dt_bytes(b) + dt_bytes(c))
+                + dt_bytes(&l.output)
+                + opt_bytes(&l.q_norm)
+                + opt_bytes(&l.k_norm)
+                + opt_bytes(&l.ffn_norm)
+                + opt_bytes(&l.router)
+                + opt_bytes(&l.gate)
+                + dt_bytes(&l.up)
+                + dt_bytes(&l.down)
+                + l.post_norms
+                    .as_ref()
+                    .map_or(0, |[a, b]| dt_bytes(a) + dt_bytes(b))
+                + l.affine.as_ref().map_or(0, |a| {
+                    dt_bytes(&a.norm)
+                        + dt_bytes(&a.attention)
+                        + dt_bytes(&a.ffn_norm)
+                        + dt_bytes(&a.up)
+                        + dt_bytes(&a.down)
+                });
+        }
+        if let Some(at) = &self.autotune {
+            total += at.allocated_bytes();
+        }
+        self.memory.weights_allocated_bytes = total;
+    }
+
+    fn finish_autotune_tokens(&mut self, count: usize) -> Result<()> {
+        let should_sync = match self.autotune.as_mut() {
+            Some(at) => {
+                at.pending_tokens = at.pending_tokens.saturating_add(count);
+                let heal_window = at.config.policy.heal_window_tokens as usize;
+                heal_window > 0 && at.pending_tokens >= heal_window
+            }
+            None => return Ok(()),
+        };
+        if should_sync {
+            self.flush_pending_autotune_telemetry()?;
+        }
+        Ok(())
+    }
+
+    fn flush_pending_autotune_telemetry(&mut self) -> Result<()> {
+        let should_heal = match self.autotune.as_mut() {
+            Some(at) => {
+                if at.pending_tokens == 0 {
+                    return Ok(());
+                }
+                let pending = std::mem::take(&mut at.pending_tokens);
+                at.dev_telemetry
+                    .sync_into_store(&self.stream, &mut at.telemetry, pending)?
+            }
+            None => return Ok(()),
+        };
+        if should_heal {
+            self.heal_spiked_regions();
+            if let Some(at) = self.autotune.as_mut() {
+                at.telemetry.reset_recent_window();
+            }
+        }
+        Ok(())
+    }
+
+    fn heal_spiked_regions(&mut self) {
+        use crate::autotune::BIT1_BLOCK_COLS;
+        use crate::autotune::telemetry::InputDomain;
+
+        let Some(at) = self.autotune.as_mut() else {
+            return;
+        };
+        let spike_ratio = at.config.policy.heal_spike_ratio;
+        let mut any_healed = false;
+
+        let heal_dense = |proj: &mut autotune::CudaAdaptiveDense,
+                          base_slot: &mut DeviceTensor,
+                          layer_idx: usize,
+                          suffix: &str,
+                          domain: InputDomain,
+                          telemetry: &crate::autotune::telemetry::TelemetryStore,
+                          vault: &crate::autotune::overlay::VaultReader,
+                          stream: &Arc<CudaStream>|
+         -> bool {
+            let cold_blocks = proj.cold_blocks();
+            if cold_blocks.is_empty() {
+                return false;
+            }
+            let (width, _) = proj.dims(base_slot);
+            if width < 512 || !width.is_multiple_of(BIT1_BLOCK_COLS) {
+                return false;
+            }
+            let recent = telemetry.recent_domain_energy(layer_idx, domain);
+            if recent.len() != width {
+                return false;
+            }
+            let n_blocks = width / BIT1_BLOCK_COLS;
+            let mut block_e = Vec::with_capacity(n_blocks);
+            for b in 0..n_blocks {
+                let start = b * BIT1_BLOCK_COLS;
+                let sum: f32 = recent[start..start + BIT1_BLOCK_COLS].iter().sum();
+                block_e.push(sum);
+            }
+            let hot_positive: Vec<f32> = (0..n_blocks)
+                .filter(|&b| !cold_blocks.contains(&(b as u16)) && block_e[b] > 0.0)
+                .map(|b| block_e[b])
+                .collect();
+            let to_heal: Vec<u16> = if hot_positive.is_empty() {
+                cold_blocks
+                    .iter()
+                    .copied()
+                    .filter(|&b| (b as usize) < block_e.len() && block_e[b as usize] > 0.0)
+                    .collect()
+            } else {
+                let reference = autotune::median_f32(&hot_positive);
+                let threshold = spike_ratio * reference;
+                cold_blocks
+                    .iter()
+                    .copied()
+                    .filter(|&b| (b as usize) < block_e.len() && block_e[b as usize] >= threshold)
+                    .collect()
+            };
+            if to_heal.is_empty() {
+                return false;
+            }
+            let tensor_name = format!("blk.{layer_idx}.{suffix}");
+            matches!(
+                proj.heal_blocks(base_slot, &to_heal, vault, &tensor_name, stream),
+                Ok(n) if n > 0
+            )
+        };
+
+        for (layer_idx, (layer, at_layer)) in self
+            .weights
+            .layers
+            .iter_mut()
+            .zip(at.layers.iter_mut())
+            .enumerate()
+        {
+            for (proj, base_slot, suffix, domain) in [
+                (&mut at_layer.q, &mut layer.q, "attn_q.weight", InputDomain::AttnNorm),
+                (&mut at_layer.k, &mut layer.k, "attn_k.weight", InputDomain::AttnNorm),
+                (&mut at_layer.v, &mut layer.v, "attn_v.weight", InputDomain::AttnNorm),
+                (
+                    &mut at_layer.output,
+                    &mut layer.output,
+                    "attn_output.weight",
+                    InputDomain::AttnOut,
+                ),
+            ] {
+                if heal_dense(
+                    proj,
+                    base_slot,
+                    layer_idx,
+                    suffix,
+                    domain,
+                    &at.telemetry,
+                    &at.vault,
+                    &self.stream,
+                ) {
+                    any_healed = true;
+                }
+            }
+
+            if layer.router.is_some() {
+                if at_layer.moe_gate.has_cold_experts()
+                    || at_layer.moe_up.has_cold_experts()
+                    || at_layer.moe_down.has_cold_experts()
+                {
+                    let recent = at.telemetry.recent_expert_hits(layer_idx);
+                    if !recent.is_empty() {
+                        let recent_f32: Vec<f32> = recent.iter().map(|&h| h as f32).collect();
+                        let median = autotune::median_f32(&recent_f32).max(1.0);
+                        let threshold = spike_ratio * median;
+                        let to_heal: Vec<usize> = recent
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(e, &hits)| {
+                                (hits > 0 && (hits as f32) >= threshold).then_some(e)
+                            })
+                            .collect();
+                        if !to_heal.is_empty() {
+                            if let Some(base_g) = layer.gate.as_mut()
+                                && let Ok(n) = at_layer.moe_gate.heal_experts(
+                                    base_g,
+                                    &to_heal,
+                                    &at.vault,
+                                    &format!("blk.{layer_idx}.ffn_gate_exps.weight"),
+                                    &self.stream,
+                                )
+                                && n > 0
+                            {
+                                any_healed = true;
+                            }
+                            if let Ok(n) = at_layer.moe_up.heal_experts(
+                                &mut layer.up,
+                                &to_heal,
+                                &at.vault,
+                                &format!("blk.{layer_idx}.ffn_up_exps.weight"),
+                                &self.stream,
+                            ) && n > 0
+                            {
+                                any_healed = true;
+                            }
+                            if let Ok(n) = at_layer.moe_down.heal_experts(
+                                &mut layer.down,
+                                &to_heal,
+                                &at.vault,
+                                &format!("blk.{layer_idx}.ffn_down_exps.weight"),
+                                &self.stream,
+                            ) && n > 0
+                            {
+                                any_healed = true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                if let Some(base_g) = layer.gate.as_mut()
+                    && heal_dense(
+                        &mut at_layer.gate,
+                        base_g,
+                        layer_idx,
+                        "ffn_gate.weight",
+                        InputDomain::FfnNorm,
+                        &at.telemetry,
+                        &at.vault,
+                        &self.stream,
+                    )
+                {
+                    any_healed = true;
+                }
+                if heal_dense(
+                    &mut at_layer.up,
+                    &mut layer.up,
+                    layer_idx,
+                    "ffn_up.weight",
+                    InputDomain::FfnNorm,
+                    &at.telemetry,
+                    &at.vault,
+                    &self.stream,
+                ) {
+                    any_healed = true;
+                }
+                if heal_dense(
+                    &mut at_layer.down,
+                    &mut layer.down,
+                    layer_idx,
+                    "ffn_down.weight",
+                    InputDomain::FfnDown,
+                    &at.telemetry,
+                    &at.vault,
+                    &self.stream,
+                ) {
+                    any_healed = true;
+                }
+            }
+        }
+
+        if any_healed {
+            at.overlay_dirty = true;
+            self.recompute_weight_memory();
+        }
+    }
+
+    fn run_idle_tune(&mut self) -> Result<bool> {
+        let Some(at) = self.autotune.as_ref() else {
+            return Ok(false);
+        };
+        let dense_pct = at.config.policy.effective_dense_percentile();
+        let moe_pct = at.config.policy.effective_moe_percentile();
+        let demoted = self.tune_now_split_inner(dense_pct, moe_pct, false)?;
+        Ok(demoted > 0)
+    }
+
+    fn build_overlay_file(
+        &self,
+        fingerprint: crate::autotune::VaultFingerprint,
+        tuned_after_tokens: u64,
+    ) -> Result<crate::autotune::overlay::OverlayFile> {
+        let mut entries = Vec::new();
+        if let Some(at) = &self.autotune {
+            for (layer_idx, (layer, at_layer)) in
+                self.weights.layers.iter().zip(at.layers.iter()).enumerate()
+            {
+                for (proj, suffix) in [
+                    (&at_layer.q, "attn_q.weight"),
+                    (&at_layer.k, "attn_k.weight"),
+                    (&at_layer.v, "attn_v.weight"),
+                    (&at_layer.output, "attn_output.weight"),
+                ] {
+                    if let Some(e) =
+                        proj.to_overlay_entry(format!("blk.{layer_idx}.{suffix}"), &self.stream)?
+                    {
+                        entries.push(e);
+                    }
+                }
+                if layer.router.is_some() {
+                    for (proj, suffix) in [
+                        (&at_layer.moe_gate, "ffn_gate_exps.weight"),
+                        (&at_layer.moe_up, "ffn_up_exps.weight"),
+                        (&at_layer.moe_down, "ffn_down_exps.weight"),
+                    ] {
+                        if let Some(e) = proj.to_overlay_entry(
+                            format!("blk.{layer_idx}.{suffix}"),
+                            &self.stream,
+                        )? {
+                            entries.push(e);
+                        }
+                    }
+                } else {
+                    for (proj, suffix) in [
+                        (&at_layer.gate, "ffn_gate.weight"),
+                        (&at_layer.up, "ffn_up.weight"),
+                        (&at_layer.down, "ffn_down.weight"),
+                    ] {
+                        if let Some(e) = proj.to_overlay_entry(
+                            format!("blk.{layer_idx}.{suffix}"),
+                            &self.stream,
+                        )? {
+                            entries.push(e);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(crate::autotune::overlay::OverlayFile {
+            fingerprint,
+            tuned_after_tokens,
+            entries,
+        })
+    }
+
+    pub fn autotune_stats(&self) -> Option<crate::autotune::AutoTuneLiveStats> {
+        use crate::autotune::{AutoTuneLiveStats, BIT1_BLOCK_COLS};
+
+        let at = self.autotune.as_ref()?;
+        let mut total_dense_blocks = 0usize;
+        let mut cold_dense_blocks = 0usize;
+        let mut total_moe_experts = 0usize;
+        let mut cold_moe_experts = 0usize;
+        let n_experts = self.weights.spec.experts;
+
+        let mut count_dense = |proj: &autotune::CudaAdaptiveDense, base: &DeviceTensor| {
+            let (width, rows) = proj.dims(base);
+            if width >= 512 && width.is_multiple_of(BIT1_BLOCK_COLS) && rows > 0 {
+                total_dense_blocks += width / BIT1_BLOCK_COLS;
+                cold_dense_blocks += proj.cold_blocks().len();
+            }
+        };
+
+        for (layer_idx, (layer, at_layer)) in
+            self.weights.layers.iter().zip(at.layers.iter()).enumerate()
+        {
+            count_dense(&at_layer.q, &layer.q);
+            count_dense(&at_layer.k, &layer.k);
+            count_dense(&at_layer.v, &layer.v);
+            count_dense(&at_layer.output, &layer.output);
+            if layer.router.is_some() {
+                let expected = at.telemetry.expert_hits(layer_idx).len();
+                let eligible = [
+                    layer
+                        .gate
+                        .as_ref()
+                        .map(|g| (&at_layer.moe_gate, g)),
+                    Some((&at_layer.moe_up, &layer.up)),
+                    Some((&at_layer.moe_down, &layer.down)),
+                ]
+                .into_iter()
+                .flatten()
+                .filter(|(proj, base)| {
+                    let (w, rows, exps) = proj.dims(base, n_experts);
+                    w > 0
+                        && w.is_multiple_of(BIT1_BLOCK_COLS)
+                        && rows > 0
+                        && exps >= 2
+                        && exps == expected
+                })
+                .collect::<Vec<_>>();
+                if !eligible.is_empty() {
+                    total_moe_experts += expected;
+                    for e in 0..expected {
+                        if eligible.iter().any(|(proj, _)| proj.is_expert_cold(e)) {
+                            cold_moe_experts += 1;
+                        }
+                    }
+                }
+            } else {
+                if let Some(g) = layer.gate.as_ref() {
+                    count_dense(&at_layer.gate, g);
+                }
+                count_dense(&at_layer.up, &layer.up);
+                count_dense(&at_layer.down, &layer.down);
+            }
+        }
+
+        Some(AutoTuneLiveStats {
+            total_tokens: at.telemetry.total_tokens() + at.pending_tokens as u64,
+            cold_dense_blocks,
+            total_dense_blocks,
+            cold_moe_experts,
+            total_moe_experts,
+        })
+    }
+
+    pub fn tune_now(&mut self, bottom_percentile: u8) -> Result<usize> {
+        if !(1..=90).contains(&bottom_percentile) {
+            return Err(invalid(format!(
+                "bottom_percentile must be in 1..=90, got {bottom_percentile}"
+            )));
+        }
+        self.tune_now_split(bottom_percentile, bottom_percentile)
+    }
+
+    pub fn tune_now_split(&mut self, dense_percentile: u8, moe_percentile: u8) -> Result<usize> {
+        if dense_percentile > 90
+            || moe_percentile > 90
+            || (dense_percentile == 0 && moe_percentile == 0)
+        {
+            return Err(invalid(format!(
+                "dense_percentile ({dense_percentile}) and moe_percentile ({moe_percentile}) must be in 0..=90 with at least one >= 1"
+            )));
+        }
+        self.flush_pending_autotune_telemetry()?;
+        self.tune_now_split_inner(dense_percentile, moe_percentile, true)
+    }
+
+    fn tune_now_split_inner(
+        &mut self,
+        dense_percentile: u8,
+        moe_percentile: u8,
+        save_now: bool,
+    ) -> Result<usize> {
+        use crate::autotune::{BIT1_BLOCK_COLS, select_cold_indices};
+        use crate::autotune::telemetry::InputDomain;
+
+        let Some(at) = self.autotune.as_mut() else {
+            return Err(invalid("auto-tune is not enabled on this CudaBackend"));
+        };
+        let n_experts = self.weights.spec.experts;
+        let mut newly_demoted = 0usize;
+
+        let demote_dense = |proj: &mut autotune::CudaAdaptiveDense,
+                            base_slot: &mut DeviceTensor,
+                            layer_idx: usize,
+                            suffix: &str,
+                            domain: InputDomain,
+                            pct: u8,
+                            telemetry: &crate::autotune::telemetry::TelemetryStore,
+                            vault: &crate::autotune::overlay::VaultReader,
+                            stream: &Arc<CudaStream>|
+         -> Result<usize> {
+            let (width, rows) = proj.dims(base_slot);
+            if width < 512 || !width.is_multiple_of(BIT1_BLOCK_COLS) || rows == 0 {
+                return Ok(0);
+            }
+            let energy = telemetry.domain_energy(layer_idx, domain);
+            if energy.len() != width {
+                return Ok(0);
+            }
+            let n_blocks = width / BIT1_BLOCK_COLS;
+            let mut block_scores = Vec::with_capacity(n_blocks);
+            for b in 0..n_blocks {
+                let start = b * BIT1_BLOCK_COLS;
+                block_scores.push(energy[start..start + BIT1_BLOCK_COLS].iter().sum());
+            }
+            let target_indices = select_cold_indices(&block_scores, pct);
+            if target_indices.is_empty() {
+                return Ok(0);
+            }
+            let target_u16: Vec<u16> = target_indices.into_iter().map(|b| b as u16).collect();
+            let tensor_name = format!("blk.{layer_idx}.{suffix}");
+            proj.demote_blocks(base_slot, &target_u16, energy, vault, &tensor_name, stream)
+        };
+
+        for (layer_idx, (layer, at_layer)) in self
+            .weights
+            .layers
+            .iter_mut()
+            .zip(at.layers.iter_mut())
+            .enumerate()
+        {
+            if dense_percentile > 0 {
+                for (proj, base_slot, suffix, domain) in [
+                    (&mut at_layer.q, &mut layer.q, "attn_q.weight", InputDomain::AttnNorm),
+                    (&mut at_layer.k, &mut layer.k, "attn_k.weight", InputDomain::AttnNorm),
+                    (&mut at_layer.v, &mut layer.v, "attn_v.weight", InputDomain::AttnNorm),
+                    (
+                        &mut at_layer.output,
+                        &mut layer.output,
+                        "attn_output.weight",
+                        InputDomain::AttnOut,
+                    ),
+                ] {
+                    newly_demoted += demote_dense(
+                        proj,
+                        base_slot,
+                        layer_idx,
+                        suffix,
+                        domain,
+                        dense_percentile,
+                        &at.telemetry,
+                        &at.vault,
+                        &self.stream,
+                    )?;
+                }
+            }
+
+            if layer.router.is_some() {
+                if moe_percentile == 0 {
+                    continue;
+                }
+                let hits = at.telemetry.expert_hits(layer_idx);
+                if hits.len() >= 2 && hits.len() == n_experts {
+                    let scores: Vec<f64> = hits.iter().map(|&h| h as f64).collect();
+                    let target_cold = select_cold_indices(&scores, moe_percentile);
+                    if !target_cold.is_empty() {
+                        let ffn_norm_energy =
+                            at.telemetry.domain_energy(layer_idx, InputDomain::FfnNorm);
+                        let mut layer_newly = vec![false; n_experts];
+                        if let Some(base_g) = layer.gate.as_mut() {
+                            let (w, _, _) = at_layer.moe_gate.dims(base_g, n_experts);
+                            let uniform;
+                            let energy: &[f64] = if ffn_norm_energy.len() == w {
+                                ffn_norm_energy
+                            } else {
+                                uniform = vec![1.0f64; w];
+                                &uniform
+                            };
+                            for e in at_layer.moe_gate.demote_experts(
+                                base_g,
+                                n_experts,
+                                &target_cold,
+                                energy,
+                                &at.vault,
+                                &format!("blk.{layer_idx}.ffn_gate_exps.weight"),
+                                &self.stream,
+                            )? {
+                                layer_newly[e] = true;
+                            }
+                        }
+                        {
+                            let (w, _, _) = at_layer.moe_up.dims(&layer.up, n_experts);
+                            let uniform;
+                            let energy: &[f64] = if ffn_norm_energy.len() == w {
+                                ffn_norm_energy
+                            } else {
+                                uniform = vec![1.0f64; w];
+                                &uniform
+                            };
+                            for e in at_layer.moe_up.demote_experts(
+                                &mut layer.up,
+                                n_experts,
+                                &target_cold,
+                                energy,
+                                &at.vault,
+                                &format!("blk.{layer_idx}.ffn_up_exps.weight"),
+                                &self.stream,
+                            )? {
+                                layer_newly[e] = true;
+                            }
+                        }
+                        {
+                            let (w, _, _) = at_layer.moe_down.dims(&layer.down, n_experts);
+                            let uniform = vec![1.0f64; w];
+                            for e in at_layer.moe_down.demote_experts(
+                                &mut layer.down,
+                                n_experts,
+                                &target_cold,
+                                &uniform,
+                                &at.vault,
+                                &format!("blk.{layer_idx}.ffn_down_exps.weight"),
+                                &self.stream,
+                            )? {
+                                layer_newly[e] = true;
+                            }
+                        }
+                        newly_demoted += layer_newly.into_iter().filter(|&v| v).count();
+                    }
+                }
+            } else if dense_percentile > 0 {
+                if let Some(base_g) = layer.gate.as_mut() {
+                    newly_demoted += demote_dense(
+                        &mut at_layer.gate,
+                        base_g,
+                        layer_idx,
+                        "ffn_gate.weight",
+                        InputDomain::FfnNorm,
+                        dense_percentile,
+                        &at.telemetry,
+                        &at.vault,
+                        &self.stream,
+                    )?;
+                }
+                newly_demoted += demote_dense(
+                    &mut at_layer.up,
+                    &mut layer.up,
+                    layer_idx,
+                    "ffn_up.weight",
+                    InputDomain::FfnNorm,
+                    dense_percentile,
+                    &at.telemetry,
+                    &at.vault,
+                    &self.stream,
+                )?;
+                newly_demoted += demote_dense(
+                    &mut at_layer.down,
+                    &mut layer.down,
+                    layer_idx,
+                    "ffn_down.weight",
+                    InputDomain::FfnDown,
+                    dense_percentile,
+                    &at.telemetry,
+                    &at.vault,
+                    &self.stream,
+                )?;
+            }
+        }
+
+        at.overlay_applied = true;
+        let save_info = if newly_demoted > 0 {
+            at.overlay_dirty = true;
+            save_now.then(|| {
+                (
+                    at.fingerprint,
+                    at.telemetry.total_tokens(),
+                    at.sidecars.overlay.clone(),
+                )
+            })
+        } else {
+            None
+        };
+
+        if newly_demoted > 0 {
+            self.recompute_weight_memory();
+        }
+        if let Some((fingerprint, tuned_after_tokens, overlay_path)) = save_info
+            && let Ok(overlay) = self.build_overlay_file(fingerprint, tuned_after_tokens)
+        {
+            let saved = overlay.save_atomic(&overlay_path).is_ok();
+            drop(overlay);
+            if saved && let Some(at) = self.autotune.as_mut() {
+                at.overlay_dirty = false;
+            }
+        }
+        Ok(newly_demoted)
+    }
+
+    pub fn reset_to_vault_in_place(&mut self) -> Result<usize> {
+        self.flush_pending_autotune_telemetry()?;
+        let Some(at) = self.autotune.as_mut() else {
+            return Err(invalid("auto-tune is not enabled on this CudaBackend"));
+        };
+        let mut healed = 0usize;
+        for (layer_idx, (layer, at_layer)) in self
+            .weights
+            .layers
+            .iter_mut()
+            .zip(at.layers.iter_mut())
+            .enumerate()
+        {
+            for (proj, base_slot, suffix) in [
+                (&mut at_layer.q, &mut layer.q, "attn_q.weight"),
+                (&mut at_layer.k, &mut layer.k, "attn_k.weight"),
+                (&mut at_layer.v, &mut layer.v, "attn_v.weight"),
+                (&mut at_layer.output, &mut layer.output, "attn_output.weight"),
+            ] {
+                healed += proj.heal_all(
+                    base_slot,
+                    &at.vault,
+                    &format!("blk.{layer_idx}.{suffix}"),
+                    &self.stream,
+                )?;
+            }
+            if layer.router.is_some() {
+                let mut layer_healed = std::collections::BTreeSet::new();
+                if let Some(base_g) = layer.gate.as_mut() {
+                    for e in at_layer.moe_gate.heal_all(
+                        base_g,
+                        &at.vault,
+                        &format!("blk.{layer_idx}.ffn_gate_exps.weight"),
+                        &self.stream,
+                    )? {
+                        layer_healed.insert(e);
+                    }
+                }
+                for e in at_layer.moe_up.heal_all(
+                    &mut layer.up,
+                    &at.vault,
+                    &format!("blk.{layer_idx}.ffn_up_exps.weight"),
+                    &self.stream,
+                )? {
+                    layer_healed.insert(e);
+                }
+                for e in at_layer.moe_down.heal_all(
+                    &mut layer.down,
+                    &at.vault,
+                    &format!("blk.{layer_idx}.ffn_down_exps.weight"),
+                    &self.stream,
+                )? {
+                    layer_healed.insert(e);
+                }
+                healed += layer_healed.len();
+            } else {
+                if let Some(base_g) = layer.gate.as_mut() {
+                    healed += at_layer.gate.heal_all(
+                        base_g,
+                        &at.vault,
+                        &format!("blk.{layer_idx}.ffn_gate.weight"),
+                        &self.stream,
+                    )?;
+                }
+                healed += at_layer.up.heal_all(
+                    &mut layer.up,
+                    &at.vault,
+                    &format!("blk.{layer_idx}.ffn_up.weight"),
+                    &self.stream,
+                )?;
+                healed += at_layer.down.heal_all(
+                    &mut layer.down,
+                    &at.vault,
+                    &format!("blk.{layer_idx}.ffn_down.weight"),
+                    &self.stream,
+                )?;
+            }
+        }
+        let _ = std::fs::remove_file(&at.sidecars.overlay);
+        at.overlay_applied = false;
+        at.overlay_dirty = false;
+        self.recompute_weight_memory();
+        Ok(healed)
     }
 }
 
@@ -7776,7 +9645,10 @@ impl CudaBackend {
                 .memcpy_htod(tokens, &mut ids.slice_mut(0..n))
                 .map_err(failure)?;
             self.stream
-                .memcpy_htod(&[0i32, position as i32, 0], &mut self.verify_control)
+                .memcpy_htod(
+                    &[0i32, position as i32, 0, self.state.rope_delta],
+                    &mut self.verify_control,
+                )
                 .map_err(failure)?;
             self.verify_graphs[&n].launch().map_err(failure)?;
         } else {
@@ -8236,7 +10108,12 @@ impl CudaBackend {
         for (index, chunk) in tokens.chunks(capacity).enumerate() {
             let offset = index * capacity;
             let output_logits = offset + chunk.len() == tokens.len();
-            if self.paged_kv.is_some() {
+            if self.autotune.is_some() && chunk.len() > 1 {
+                for (j, &tok) in chunk.iter().enumerate() {
+                    let is_last = output_logits && (j + 1 == chunk.len());
+                    self.step(tok, position as usize + offset + j, is_last, false)?;
+                }
+            } else if self.paged_kv.is_some() {
                 let chunk_pos = position as usize + offset;
                 let register_radix = self.prompt_open && self.paged_prefix_cache;
                 let batch_plan = {
@@ -8317,6 +10194,9 @@ impl CudaBackend {
         if let Some(prefix) = &mut self.prefix {
             prefix.evaluated(tokens, position as usize);
         }
+        if self.autotune.is_some() {
+            self.finish_autotune_tokens(tokens.len())?;
+        }
         Ok(())
     }
 
@@ -8358,6 +10238,108 @@ impl CudaBackend {
             self.decode.as_mut().unwrap().sampled = Some(sampled);
         }
         self.state.finish(count);
+        if self.autotune.is_some() {
+            self.finish_autotune_tokens(count)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate_vision_embeddings_inner(
+        &mut self,
+        slice: crate::backend::VisionChunkSlice<'_>,
+        position: u32,
+        host_logits: bool,
+    ) -> Result<()> {
+        let width = self.weights.spec.width;
+        if slice.embeddings.is_empty() || !slice.embeddings.len().is_multiple_of(width) {
+            return Err(invalid(
+                "embeddings length must be a positive multiple of hidden width",
+            ));
+        }
+        let count = slice.embeddings.len() / width;
+        let is_spatial = slice.grid_w > 0 || slice.grid_h > 0;
+        if is_spatial && slice.grid_w.checked_mul(slice.grid_h) != Some(slice.total_tokens) {
+            return Err(invalid("vision grid dimensions do not match total_tokens"));
+        }
+        if slice
+            .token_offset
+            .checked_add(count)
+            .is_none_or(|end| end > slice.total_tokens)
+            || (is_spatial && (position as usize) < slice.token_offset)
+        {
+            return Err(invalid("vision chunk token_offset out of range"));
+        }
+        let expected_ds = slice.total_tokens.checked_mul(width);
+        if !slice
+            .deepstack
+            .iter()
+            .all(|ds| expected_ds == Some(ds.len()))
+        {
+            return Err(invalid("vision deepstack tensor length mismatch"));
+        }
+        self.state
+            .begin_embeddings(count, position, &self.weights.spec.info)?;
+        self.quest_built_pages = self.quest_built_pages.min((position as usize) / 64);
+        self.ensure_quest_bounds(position as usize)?;
+        if let Some(prefix) = &mut self.prefix {
+            prefix.overwrite(position as usize);
+        }
+        if let Some(decode) = &mut self.decode {
+            decode.sampled = None;
+        }
+        let mrope_sections = self.weights.spec.mrope_sections;
+        let mrope_interleaved = self.weights.spec.mrope_interleaved;
+        let rope_delta = self.state.rope_delta;
+        for i in 0..count {
+            let row = &slice.embeddings[i * width..(i + 1) * width];
+            let output_logits = i + 1 == count;
+            let global_idx = slice.token_offset + i;
+            let mrope_3d = if is_spatial {
+                mrope_sections.map(|sections| {
+                    let img_kv_start = (position as usize) - slice.token_offset;
+                    let p_0 = img_kv_start as i32 + rope_delta;
+                    let r = (global_idx / slice.grid_w) as i32;
+                    let c = (global_idx % slice.grid_w) as i32;
+                    ([p_0, p_0 + r, p_0 + c], sections, mrope_interleaved)
+                })
+            } else {
+                None
+            };
+            let deepstack_row = if slice.deepstack.is_empty() {
+                None
+            } else {
+                Some((slice.deepstack, global_idx))
+            };
+            self.step_embedding_vision(
+                row,
+                position as usize + i,
+                output_logits,
+                mrope_3d,
+                deepstack_row,
+            )?;
+            self.ensure_quest_bounds(position as usize + i + 1)?;
+        }
+        if mrope_sections.is_some()
+            && slice.grid_w > 0
+            && slice.grid_h > 0
+            && slice.grid_w.checked_mul(slice.grid_h) == Some(slice.total_tokens)
+            && slice.token_offset + count == slice.total_tokens
+        {
+            self.state.rope_delta +=
+                (slice.grid_h.max(slice.grid_w) as i32) - (slice.total_tokens as i32);
+        }
+        if host_logits {
+            self.finish_evaluation()?;
+        } else {
+            self.prepare_decode(0, position as usize + count - 1, 0)?;
+            self.device_sample()?;
+            let sampled = self.read_decode_tokens(1)?[0];
+            self.decode.as_mut().unwrap().sampled = Some(sampled);
+        }
+        self.state.finish(count);
+        if self.autotune.is_some() {
+            self.finish_autotune_tokens(count)?;
+        }
         Ok(())
     }
 }
@@ -8439,6 +10421,9 @@ mod tests {
             residual_scale: 1.0,
             logit_scale: 1.0,
             neox: true,
+            mrope_sections: None,
+            mrope_interleaved: false,
+            n_deepstack_layers: 0,
             multi_slot: false,
             eog: vec![],
             tokenizer: Err(invalid("tokenizer unused by workspace sizing")),
@@ -8499,6 +10484,9 @@ mod tests {
             residual_scale: 1.0,
             logit_scale: 1.0,
             neox: true,
+            mrope_sections: None,
+            mrope_interleaved: false,
+            n_deepstack_layers: 0,
             multi_slot: false,
             eog: vec![],
             tokenizer: Err(invalid("tokenizer unused by workspace sizing")),
@@ -10237,6 +12225,9 @@ mod tests {
             residual_scale: 1.0,
             logit_scale: 1.0,
             attention_scale: None,
+            mrope_sections: None,
+            mrope_interleaved: false,
+            n_deepstack_layers: 0,
             multi_slot: false,
             eog: vec![],
             tokenizer: Err(invalid("tokenizer unused by capacity check")),
@@ -11032,5 +13023,603 @@ mod tests {
             "gemm_f16_small_bk64_gate_up_splitk_swiglu",
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod mrope_cuda_tests {
+    use super::*;
+    use crate::backend::{Backend, VisionChunkSlice};
+    use crate::cpu::CpuBackend;
+    use crate::vision::PromptChunk;
+    use std::path::PathBuf;
+
+    fn gguf_string(bytes: &mut Vec<u8>, value: &str) {
+        bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(value.as_bytes());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn synthetic_vlm_gguf(
+        arch: &str,
+        dim: u32,
+        heads: u32,
+        kv_heads: u32,
+        hidden: u32,
+        layers: u32,
+        sections: [u32; 4],
+        deepstack_layers: u32,
+    ) -> Vec<u8> {
+        let width = dim * heads;
+        let kv_width = dim * kv_heads;
+        let context = 256u32;
+        let vocab = 16u32;
+        let qk_norm = arch == "qwen3vl";
+        let qkv_bias = arch == "qwen2vl";
+
+        let mut kv_count = 14u64; // arch + 10 u32 + 2 f32 + sections
+        if deepstack_layers > 0 {
+            kv_count += 1;
+        }
+
+        let mut tensors: Vec<(String, Vec<u64>)> = vec![
+            ("token_embd.weight".into(), vec![width as u64, vocab as u64]),
+            ("output_norm.weight".into(), vec![width as u64]),
+        ];
+        for l in 0..layers {
+            tensors.push((format!("blk.{l}.attn_norm.weight"), vec![width as u64]));
+            tensors.push((
+                format!("blk.{l}.attn_q.weight"),
+                vec![width as u64, width as u64],
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_k.weight"),
+                vec![width as u64, kv_width as u64],
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_v.weight"),
+                vec![width as u64, kv_width as u64],
+            ));
+            if qkv_bias {
+                tensors.push((format!("blk.{l}.attn_q.bias"), vec![width as u64]));
+                tensors.push((format!("blk.{l}.attn_k.bias"), vec![kv_width as u64]));
+                tensors.push((format!("blk.{l}.attn_v.bias"), vec![kv_width as u64]));
+            }
+            tensors.push((
+                format!("blk.{l}.attn_output.weight"),
+                vec![width as u64, width as u64],
+            ));
+            if qk_norm {
+                tensors.push((format!("blk.{l}.attn_q_norm.weight"), vec![dim as u64]));
+                tensors.push((format!("blk.{l}.attn_k_norm.weight"), vec![dim as u64]));
+            }
+            tensors.push((format!("blk.{l}.ffn_norm.weight"), vec![width as u64]));
+            tensors.push((
+                format!("blk.{l}.ffn_gate.weight"),
+                vec![width as u64, hidden as u64],
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_up.weight"),
+                vec![width as u64, hidden as u64],
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_down.weight"),
+                vec![hidden as u64, width as u64],
+            ));
+        }
+
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&kv_count.to_le_bytes());
+
+        gguf_string(&mut bytes, "general.architecture");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        gguf_string(&mut bytes, arch);
+
+        let ints = [
+            (format!("{arch}.embedding_length"), width),
+            (format!("{arch}.attention.head_count"), heads),
+            (format!("{arch}.attention.head_count_kv"), kv_heads),
+            (format!("{arch}.attention.key_length"), dim),
+            (format!("{arch}.attention.value_length"), dim),
+            (format!("{arch}.block_count"), layers),
+            (format!("{arch}.feed_forward_length"), hidden),
+            (format!("{arch}.context_length"), context),
+            (format!("{arch}.rope.dimension_count"), dim),
+            ("tokenizer.ggml.eos_token_id".to_string(), 15u32),
+        ];
+        for (name, val) in ints {
+            gguf_string(&mut bytes, &name);
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        for (name, val) in [
+            (format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-5f32),
+            (format!("{arch}.rope.freq_base"), 10000.0f32),
+        ] {
+            gguf_string(&mut bytes, &name);
+            bytes.extend_from_slice(&6u32.to_le_bytes());
+            bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        gguf_string(&mut bytes, &format!("{arch}.rope.dimension_sections"));
+        bytes.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        bytes.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        bytes.extend_from_slice(&(sections.len() as u64).to_le_bytes());
+        for s in sections {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        if deepstack_layers > 0 {
+            gguf_string(&mut bytes, &format!("{arch}.n_deepstack_layers"));
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(&deepstack_layers.to_le_bytes());
+        }
+
+        let mut data = Vec::new();
+        for (t_idx, (name, dims)) in tensors.iter().enumerate() {
+            while data.len() % 32 != 0 {
+                data.push(0);
+            }
+            gguf_string(&mut bytes, name);
+            bytes.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                bytes.extend_from_slice(&d.to_le_bytes());
+            }
+            bytes.extend_from_slice(&0u32.to_le_bytes()); // F32
+            bytes.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            let count: u64 = dims.iter().product();
+            for index in 0..count {
+                let value = if dims.len() == 1 {
+                    if name.ends_with(".bias") {
+                        let seed = ((t_idx as u64 * 73 + index * 11 + 3) % 19) as f32;
+                        (seed - 9.0) / 32.0
+                    } else {
+                        1.0f32
+                    }
+                } else {
+                    let seed = ((t_idx as u64 * 131 + index * 17 + 5) % 29) as f32;
+                    (seed - 14.0) / 64.0
+                };
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        while bytes.len() % 32 != 0 {
+            bytes.push(0);
+        }
+        bytes.extend_from_slice(&data);
+        bytes
+    }
+
+    struct TempGguf(PathBuf);
+    impl TempGguf {
+        fn write(tag: &str, bytes: &[u8]) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "palito_mrope_cuda_{tag}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("model.gguf");
+            std::fs::write(&path, bytes).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempGguf {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            if let Some(p) = self.0.parent() {
+                let _ = std::fs::remove_dir(p);
+            }
+        }
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    fn make_visual_embeddings(count: usize, width: usize) -> Vec<f32> {
+        (0..count * width)
+            .map(|i| (((i * 37 + 11) % 41) as f32 - 20.0) / 16.0)
+            .collect()
+    }
+
+    fn make_deepstack(layers: usize, count: usize, width: usize) -> Vec<Vec<f32>> {
+        (0..layers)
+            .map(|l| {
+                (0..count * width)
+                    .map(|i| (((l * 101 + i * 29 + 7) % 31) as f32 - 15.0) / 12.0)
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn test_config() -> Config {
+        Config {
+            context_tokens: 256,
+            batch_tokens: 64,
+            prefill_chunk: 3,
+            threads: 2,
+        }
+    }
+
+    fn test_cuda_options() -> CudaOptions {
+        CudaOptions {
+            decode_graph: true,
+            kv_cache: KvCacheType::F32,
+            ..CudaOptions::default()
+        }
+    }
+
+    #[test]
+    fn qwen2vl_mrope_cuda_graph_parity_and_reset() {
+        let gguf = synthetic_vlm_gguf("qwen2vl", 16, 2, 1, 32, 2, [2, 3, 3, 0], 0);
+        let file = TempGguf::write("qwen2vl", &gguf);
+        let width = 32usize;
+        let grid_w = 4usize;
+        let grid_h = 2usize;
+        let n_vis = grid_w * grid_h;
+        let vis = make_visual_embeddings(n_vis, width);
+        let cfg = test_config();
+
+        let mut cpu = CpuBackend::open(&file.0, &cfg).unwrap();
+        let mut cuda = CudaBackend::open(&file.0, &cfg, test_cuda_options()).unwrap();
+        assert!(
+            cuda.decode.as_ref().is_some_and(decode::DecodeState::has_graph),
+            "qwen2vl CUDA backend must capture decode graph"
+        );
+
+        // Prefill: Tokens(3), Embeddings(grid 4x2 = 8, chunked by 3 -> 3, 3, 2), Tokens(3)
+        let prefix = [1i32, 2, 3];
+        let suffix = [4i32, 5, 6];
+        cpu.evaluate(&prefix, 0).unwrap();
+        cuda.evaluate(&prefix, 0).unwrap();
+        let mut pos = prefix.len() as u32;
+
+        let mut offset = 0usize;
+        while offset < n_vis {
+            let sub = (n_vis - offset).min(3);
+            let slice = VisionChunkSlice {
+                embeddings: &vis[offset * width..(offset + sub) * width],
+                grid_w,
+                grid_h,
+                token_offset: offset,
+                total_tokens: n_vis,
+                deepstack: &[],
+            };
+            cpu.evaluate_vision_embeddings(slice, pos).unwrap();
+            cuda.evaluate_vision_embeddings(slice, pos).unwrap();
+            pos += sub as u32;
+            offset += sub;
+        }
+        cpu.evaluate(&suffix, pos).unwrap();
+        cuda.evaluate(&suffix, pos).unwrap();
+        pos += suffix.len() as u32;
+
+        let prompt_diff = max_abs_diff(cpu.logits().unwrap(), cuda.logits().unwrap());
+        assert!(
+            prompt_diff < 1e-4,
+            "qwen2vl prompt logits diverged: max_abs_diff = {prompt_diff}"
+        );
+
+        // 4 greedy decode steps exercising CUDA Graph replay_decode
+        for step in 0..4 {
+            let cpu_tok = cpu.sample_greedy().unwrap();
+            let cuda_tok = cuda.sample_greedy().unwrap();
+            assert_eq!(cpu_tok, cuda_tok, "qwen2vl greedy token mismatch at step {step}");
+            cpu.evaluate(&[cpu_tok], pos).unwrap();
+            cuda.evaluate(&[cuda_tok], pos).unwrap();
+            pos += 1;
+            let diff = max_abs_diff(cpu.logits().unwrap(), cuda.logits().unwrap());
+            assert!(
+                diff < 1e-4,
+                "qwen2vl decode step {step} logits diverged: max_abs_diff = {diff}"
+            );
+        }
+
+        // Executor::generate_multimodal_streaming end-to-end parity (exercises evaluate_vision_embeddings_for_sampling)
+        let chunks = vec![
+            PromptChunk::Tokens(prefix.to_vec()),
+            PromptChunk::Embeddings {
+                data: vis.clone(),
+                count: n_vis,
+                grid_w,
+                grid_h,
+                deepstack: Vec::new(),
+            },
+            PromptChunk::Tokens(suffix.to_vec()),
+        ];
+        let mut cpu_exec = crate::Executor::new(Box::new(cpu), cfg.clone()).unwrap();
+        let mut cuda_exec = crate::Executor::new(Box::new(cuda), cfg.clone()).unwrap();
+        let mut cpu_out = Vec::new();
+        cpu_exec
+            .generate_multimodal_streaming(
+                &chunks,
+                4,
+                crate::GenerationMode::FixedLength,
+                |t| {
+                    cpu_out.push(t);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let mut cuda_out = Vec::new();
+        cuda_exec
+            .generate_multimodal_streaming(
+                &chunks,
+                4,
+                crate::GenerationMode::FixedLength,
+                |t| {
+                    cuda_out.push(t);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            cpu_out, cuda_out,
+            "qwen2vl Executor::generate_multimodal_streaming parity failed"
+        );
+
+        // reset() + pure-text prompt parity (verifies rope_delta is zeroed)
+        let text_prompt = [2i32, 4, 6, 8];
+        let mut cpu_text = Vec::new();
+        cpu_exec
+            .generate_streaming(&text_prompt, 3, crate::GenerationMode::FixedLength, |t| {
+                cpu_text.push(t);
+                Ok(())
+            })
+            .unwrap();
+        let mut cuda_text = Vec::new();
+        cuda_exec
+            .generate_streaming(&text_prompt, 3, crate::GenerationMode::FixedLength, |t| {
+                cuda_text.push(t);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            cpu_text, cuda_text,
+            "qwen2vl post-reset pure-text parity failed"
+        );
+    }
+
+    #[test]
+    fn qwen3vl_dim128_imrope_qknorm_deepstack_cuda_graph_parity() {
+        // dim = 128 exercises the QK-norm fused-kernel bypass path + interleaved [24, 20, 20] IMROPE + 2 DeepStack layers
+        let gguf = synthetic_vlm_gguf("qwen3vl", 128, 2, 1, 128, 2, [24, 20, 20, 0], 2);
+        let file = TempGguf::write("qwen3vl_dim128", &gguf);
+        let width = 256usize;
+        let grid_w = 3usize;
+        let grid_h = 2usize;
+        let n_vis = grid_w * grid_h;
+        let vis = make_visual_embeddings(n_vis, width);
+        let deepstack = make_deepstack(2, n_vis, width);
+        let cfg = test_config();
+
+        let mut cpu = CpuBackend::open(&file.0, &cfg).unwrap();
+        let mut cuda = CudaBackend::open(&file.0, &cfg, test_cuda_options()).unwrap();
+        assert!(
+            cuda.decode.as_ref().is_some_and(decode::DecodeState::has_graph),
+            "qwen3vl CUDA backend must capture decode graph"
+        );
+
+        let prefix = [1i32, 3];
+        let suffix = [5i32, 7, 9, 11];
+        cpu.evaluate(&prefix, 0).unwrap();
+        cuda.evaluate(&prefix, 0).unwrap();
+        let mut pos = prefix.len() as u32;
+
+        // Chunked vision prefill: 6 tokens sliced into 4 + 2
+        let mut offset = 0usize;
+        while offset < n_vis {
+            let sub = (n_vis - offset).min(4);
+            let slice = VisionChunkSlice {
+                embeddings: &vis[offset * width..(offset + sub) * width],
+                grid_w,
+                grid_h,
+                token_offset: offset,
+                total_tokens: n_vis,
+                deepstack: &deepstack,
+            };
+            cpu.evaluate_vision_embeddings(slice, pos).unwrap();
+            cuda.evaluate_vision_embeddings(slice, pos).unwrap();
+            pos += sub as u32;
+            offset += sub;
+        }
+        cpu.evaluate(&suffix, pos).unwrap();
+        cuda.evaluate(&suffix, pos).unwrap();
+        pos += suffix.len() as u32;
+
+        let prompt_diff = max_abs_diff(cpu.logits().unwrap(), cuda.logits().unwrap());
+        assert!(
+            prompt_diff < 1e-4,
+            "qwen3vl prompt logits diverged: max_abs_diff = {prompt_diff}"
+        );
+
+        // 4 greedy decode steps using CUDA Graph
+        for step in 0..4 {
+            let cpu_tok = cpu.sample_greedy().unwrap();
+            let cuda_tok = cuda.sample_greedy().unwrap();
+            assert_eq!(cpu_tok, cuda_tok, "qwen3vl greedy token mismatch at step {step}");
+            cpu.evaluate(&[cpu_tok], pos).unwrap();
+            cuda.evaluate(&[cuda_tok], pos).unwrap();
+            pos += 1;
+            let diff = max_abs_diff(cpu.logits().unwrap(), cuda.logits().unwrap());
+            assert!(
+                diff < 1e-4,
+                "qwen3vl decode step {step} logits diverged: max_abs_diff = {diff}"
+            );
+        }
+
+        // Executor::generate_multimodal_streaming parity
+        let chunks = vec![
+            PromptChunk::Tokens(prefix.to_vec()),
+            PromptChunk::Embeddings {
+                data: vis,
+                count: n_vis,
+                grid_w,
+                grid_h,
+                deepstack,
+            },
+            PromptChunk::Tokens(suffix.to_vec()),
+        ];
+        let mut cpu_exec = crate::Executor::new(Box::new(cpu), cfg.clone()).unwrap();
+        let mut cuda_exec = crate::Executor::new(Box::new(cuda), cfg.clone()).unwrap();
+        let mut cpu_out = Vec::new();
+        cpu_exec
+            .generate_multimodal_streaming(
+                &chunks,
+                4,
+                crate::GenerationMode::FixedLength,
+                |t| {
+                    cpu_out.push(t);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let mut cuda_out = Vec::new();
+        cuda_exec
+            .generate_multimodal_streaming(
+                &chunks,
+                4,
+                crate::GenerationMode::FixedLength,
+                |t| {
+                    cuda_out.push(t);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            cpu_out, cuda_out,
+            "qwen3vl Executor::generate_multimodal_streaming parity failed"
+        );
+    }
+
+    #[test]
+    fn mrope_cuda_validation_and_non_spatial_fallback() {
+        let gguf = synthetic_vlm_gguf("qwen3vl", 16, 1, 1, 16, 2, [4, 2, 2, 0], 1);
+        let file = TempGguf::write("qwen3vl_val", &gguf);
+        let width = 16usize;
+        let cfg = test_config();
+        let mut cuda = CudaBackend::open(&file.0, &cfg, test_cuda_options()).unwrap();
+
+        // Mismatched grid_w * grid_h != total_tokens must fail with Error::Invalid
+        let bad_grid = VisionChunkSlice {
+            embeddings: &vec![0.1f32; 4 * width],
+            grid_w: 3,
+            grid_h: 2,
+            token_offset: 0,
+            total_tokens: 4,
+            deepstack: &[],
+        };
+        assert!(matches!(
+            cuda.evaluate_vision_embeddings(bad_grid, 0),
+            Err(Error::Invalid(_))
+        ));
+
+        // Mismatched deepstack length must fail with Error::Invalid
+        let bad_ds_vec = vec![vec![0.1f32; 2 * width]];
+        let bad_ds = VisionChunkSlice {
+            embeddings: &vec![0.1f32; 4 * width],
+            grid_w: 2,
+            grid_h: 2,
+            token_offset: 0,
+            total_tokens: 4,
+            deepstack: &bad_ds_vec,
+        };
+        assert!(matches!(
+            cuda.evaluate_vision_embeddings(bad_ds, 0),
+            Err(Error::Invalid(_))
+        ));
+
+        // Non-spatial (grid_w == 0 && grid_h == 0) leaves rope_delta == 0 and matches CpuBackend
+        let mut cpu = CpuBackend::open(&file.0, &cfg).unwrap();
+        let emb = make_visual_embeddings(3, width);
+        let slice_1d = VisionChunkSlice {
+            embeddings: &emb,
+            grid_w: 0,
+            grid_h: 0,
+            token_offset: 0,
+            total_tokens: 3,
+            deepstack: &[],
+        };
+        cpu.evaluate_vision_embeddings(slice_1d, 0).unwrap();
+        cuda.evaluate_vision_embeddings(slice_1d, 0).unwrap();
+        let diff = max_abs_diff(cpu.logits().unwrap(), cuda.logits().unwrap());
+        assert!(
+            diff < 1e-4,
+            "non-spatial 1D embeddings diverged: max_abs_diff = {diff}"
+        );
+    }
+
+    #[test]
+    fn qwen3vl_slot_run_cuda_vs_cpu_parity() {
+        use crate::sampling::{Sampler, Sampling};
+        use crate::slots::{Advance, SlotBackend, SlotRun};
+        use std::sync::Arc;
+
+        let gguf = synthetic_vlm_gguf("qwen3vl", 128, 2, 1, 128, 2, [24, 20, 20, 0], 2);
+        let file = TempGguf::write("qwen3vl_slot_run", &gguf);
+        let width = 256usize;
+        let grid_w = 3usize;
+        let grid_h = 2usize;
+        let n_vis = grid_w * grid_h;
+        let vis = make_visual_embeddings(n_vis, width);
+        let deepstack = make_deepstack(2, n_vis, width);
+        let cfg = test_config();
+
+        let cpu = CpuBackend::open(&file.0, &cfg).unwrap();
+        let mut cuda = CudaBackend::open(&file.0, &cfg, test_cuda_options()).unwrap();
+        assert_eq!(cuda.slot_batch_capacity(), 0);
+        assert_eq!(cuda.slot_prefill_capacity(), 0);
+        assert!(!cuda.supports_prompt_chunks());
+
+        let chunks = vec![
+            PromptChunk::Tokens(vec![1, 3]),
+            PromptChunk::Embeddings {
+                data: vis,
+                count: n_vis,
+                grid_w,
+                grid_h,
+                deepstack,
+            },
+            PromptChunk::Tokens(vec![5, 7, 9, 11]),
+        ];
+
+        let mut cpu_tokens = Vec::new();
+        let mut cpu_exec = crate::Executor::new(Box::new(cpu), cfg.clone()).unwrap();
+        cpu_exec
+            .generate_multimodal_streaming(
+                &chunks,
+                4,
+                crate::GenerationMode::FixedLength,
+                |tok| {
+                    cpu_tokens.push(tok);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        let cuda_tokens = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_tokens = Arc::clone(&cuda_tokens);
+        let mut cuda_run = SlotRun::from_multimodal_token_sink(
+            chunks,
+            4,
+            Sampler::new(Sampling::GREEDY).unwrap(),
+            Arc::from([15i32]),
+            move |tok| {
+                sink_tokens.lock().unwrap().push(tok);
+                true
+            },
+        );
+        while cuda_run.advance(&mut cuda, false).unwrap() != Advance::Finished {}
+
+        let cuda_tokens = cuda_tokens.lock().unwrap().clone();
+        assert_eq!(cpu_tokens.len(), 4);
+        assert_eq!(
+            cpu_tokens, cuda_tokens,
+            "qwen3vl SlotRun CUDA vs CPU parity failed"
+        );
     }
 }

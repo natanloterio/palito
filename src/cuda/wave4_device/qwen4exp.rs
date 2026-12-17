@@ -2108,8 +2108,8 @@ impl Qwen4ExpCuda {
                 }
                 DevFfn::Moe {
                     router,
-                    experts,
-                    down_exps,
+                    experts: _,
+                    down_exps: _,
                     shared,
                 } => {
                     let n_exp_i32 = self.params.n_expert as i32;

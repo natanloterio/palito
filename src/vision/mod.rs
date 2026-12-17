@@ -10,19 +10,24 @@
 //! `PromptChunk::Tokens` and `PromptChunk::Embeddings` segments for both CPU
 //! and CUDA inference backends.
 
+#[cfg(feature = "cuda")]
+pub mod cuda_vit;
 pub(crate) mod gemma4_v;
 pub(crate) mod ops;
 pub mod preproc;
 pub(crate) mod qwen_vl;
 
+#[cfg(feature = "cuda")]
+pub use cuda_vit::CudaVitEncoder;
+pub use ops::FfnOp;
 pub use preproc::{ImageData, ImageInput};
+pub use qwen_vl::{VisionDeepstackWeights, VisionLayerWeights, VisionQkvWeights, VisionWeights};
 
 use crate::{
     Error, Result,
     gguf::{Gguf, Value},
 };
 use gemma4_v::Gemma4VisionEncoder;
-use ops::FfnOp;
 use qwen_vl::QwenVlEncoder;
 use std::path::Path;
 
@@ -131,10 +136,36 @@ pub struct EncodedImage {
 #[derive(Clone, Debug)]
 pub enum PromptChunk {
     Tokens(Vec<i32>),
-    Embeddings { data: Vec<f32>, count: usize },
+    Embeddings {
+        data: Vec<f32>,
+        count: usize,
+        grid_w: usize,
+        grid_h: usize,
+        deepstack: Vec<Vec<f32>>,
+    },
 }
 
 impl PromptChunk {
+    pub fn from_encoded_image(enc: EncodedImage) -> Self {
+        Self::Embeddings {
+            data: enc.embeddings,
+            count: enc.n_tokens,
+            grid_w: enc.grid_w,
+            grid_h: enc.grid_h,
+            deepstack: enc.deepstack,
+        }
+    }
+
+    pub fn embeddings_1d(data: Vec<f32>, count: usize) -> Self {
+        Self::Embeddings {
+            data,
+            count,
+            grid_w: 0,
+            grid_h: 0,
+            deepstack: Vec::new(),
+        }
+    }
+
     pub fn token_count(&self) -> usize {
         match self {
             Self::Tokens(tokens) => tokens.len(),
@@ -353,6 +384,83 @@ impl VisionProjector {
         match &self.model {
             VisionModel::QwenVl(enc) => enc.encode(img),
             VisionModel::Gemma4V(enc) => enc.encode(img),
+        }
+    }
+
+    /// Extracts host-side FP32 weights for Qwen2/2.5/3-VL encoders so they can be
+    /// uploaded to [`CudaVitEncoder`](cuda_vit::CudaVitEncoder).
+    pub fn extract_qwen_vl_weights(&self) -> Result<VisionWeights> {
+        match &self.model {
+            VisionModel::QwenVl(enc) => enc.extract_weights(),
+            VisionModel::Gemma4V(_) => Err(Error::Invalid(
+                "extract_qwen_vl_weights is only supported for Qwen-VL vision projectors".into(),
+            )),
+        }
+    }
+
+    /// Constructs a CPU `VisionProjector` directly from host-side Qwen-VL [`VisionWeights`].
+    pub fn from_qwen_vl_weights(weights: &VisionWeights) -> Result<Self> {
+        Ok(Self {
+            model: VisionModel::QwenVl(QwenVlEncoder::from_weights(weights)?),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_chunk_from_encoded_image_preserves_grid_and_deepstack() {
+        let enc = EncodedImage {
+            embeddings: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+            n_tokens: 4,
+            n_embd: 2,
+            grid_w: 2,
+            grid_h: 2,
+            deepstack: vec![vec![0.1; 8], vec![0.2; 8]],
+        };
+        let chunk = PromptChunk::from_encoded_image(enc);
+        assert_eq!(chunk.token_count(), 4);
+        match chunk {
+            PromptChunk::Embeddings {
+                data,
+                count,
+                grid_w,
+                grid_h,
+                deepstack,
+            } => {
+                assert_eq!(count, 4);
+                assert_eq!(data.len(), 8);
+                assert_eq!(grid_w, 2);
+                assert_eq!(grid_h, 2);
+                assert_eq!(deepstack.len(), 2);
+                assert_eq!(deepstack[0].len(), 8);
+                assert_eq!(deepstack[1].len(), 8);
+            }
+            PromptChunk::Tokens(_) => panic!("expected PromptChunk::Embeddings"),
+        }
+    }
+
+    #[test]
+    fn prompt_chunk_embeddings_1d_sets_zero_grid_and_empty_deepstack() {
+        let chunk = PromptChunk::embeddings_1d(vec![0.5; 6], 3);
+        assert_eq!(chunk.token_count(), 3);
+        match chunk {
+            PromptChunk::Embeddings {
+                data,
+                count,
+                grid_w,
+                grid_h,
+                deepstack,
+            } => {
+                assert_eq!(count, 3);
+                assert_eq!(data.len(), 6);
+                assert_eq!(grid_w, 0);
+                assert_eq!(grid_h, 0);
+                assert!(deepstack.is_empty());
+            }
+            PromptChunk::Tokens(_) => panic!("expected PromptChunk::Embeddings"),
         }
     }
 }

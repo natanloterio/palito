@@ -9,13 +9,12 @@
 
 use super::{
     download::{Hub, Lock, check_space, sha256_file},
-    exit,
+    exit, fail,
     progress::Progress,
     store::{lock_name, partial_name},
 };
-use crate::cli_ui::fail;
 use half::f16;
-use palito::{
+use crate::{
     Error, Result,
     fp8::{FP8_BLOCK, FP8_BLOCK_BYTES, e4m3_to_f32, encode_row_from_raw},
     nvfp4::{
@@ -4913,12 +4912,12 @@ mod tests {
             let nbytes = rows * sc * FP8_BLOCK_BYTES;
             let raw = &gguf_bytes[(data_base + off) as usize..(data_base + off) as usize + nbytes];
             // Also verify GPU planar repacking succeeds on the assembled GGUF tensor!
-            palito::fp8::superblocks_to_planes(raw, cols, rows).unwrap();
+            crate::fp8::superblocks_to_planes(raw, cols, rows).unwrap();
             let mut blk_out = [0.0f32; FP8_BLOCK];
             for r in 0..rows {
                 for kb in 0..sc {
                     let b_idx = r * sc + kb;
-                    palito::fp8::decode_block(
+                    crate::fp8::decode_block(
                         &raw[b_idx * FP8_BLOCK_BYTES..(b_idx + 1) * FP8_BLOCK_BYTES],
                         &mut blk_out,
                     )

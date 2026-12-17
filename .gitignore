@@ -1,5 +1,5 @@
 /target/
-/target-scientist/
+/target-*/
 /models/
 /results/
 __pycache__/
@@ -13,3 +13,4 @@ __pycache__/
 bindings/node/package-lock.json
 .tasks/
 .worktrees/
+.superpowers/

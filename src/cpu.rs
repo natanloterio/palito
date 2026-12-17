@@ -14,7 +14,7 @@ use crate::{
         select_cold_indices, sidecar_paths,
         telemetry::{AsyncTelemetrySink, InputDomain, LayerTelemetrySpec, TelemetryStore},
     },
-    backend::{Backend, MemoryUsage, ModelInfo, SpeculationStats},
+    backend::{Backend, MemoryUsage, ModelInfo, SpeculationStats, VisionChunkSlice},
     gguf::{Gguf, Storage, Tensor},
     tokenizer::Tokenizer,
     transformer::{Gemma, Weights, route, route_softmax},
@@ -242,6 +242,7 @@ struct AutoTuneState {
     vault: VaultReader,
     overlay_applied: bool,
     overlay_dirty: bool,
+    healed_since_trim_bytes: u64,
 }
 
 struct Prefix {
@@ -249,6 +250,7 @@ struct Prefix {
     logits: Vec<f32>,
     keys: Vec<Vec<f32>>,
     values: Vec<Vec<f32>>,
+    rope_delta: i32,
 }
 
 impl Prefix {
@@ -296,6 +298,9 @@ pub struct CpuBackend {
     residual_scale: f32,
     logit_scale: f32,
     neox: bool,
+    mrope_sections: Option<[usize; 3]>,
+    mrope_interleaved: bool,
+    rope_delta: i32,
     eog: Vec<i32>,
     position: usize,
     logits: Vec<f32>,
@@ -307,7 +312,7 @@ pub struct CpuBackend {
     history: Vec<i32>,
     prefix: Option<Prefix>,
     owner: Arc<()>,
-    transaction: Option<(u64, usize)>,
+    transaction: Option<(u64, usize, i32)>,
     transaction_serial: u64,
     speculation: SpeculationStats,
     failed: bool,
@@ -553,6 +558,46 @@ fn rotary_pair_with_factors(
     }
     rotary_with_factors(key, head_dim, position, base, neox, factors, magnitude);
     rotary_with_factors(query, head_dim, position, base, neox, factors, magnitude);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rotary_pair_mrope_3d(
+    key: &mut [f32],
+    query: &mut [f32],
+    head_dim: usize,
+    pos_3d: [i32; 3],
+    sections: [usize; 3],
+    interleaved: bool,
+    base: f32,
+    neox: bool,
+    factors: Option<&[f32]>,
+    magnitude: f32,
+) {
+    if head_dim == 0 {
+        return;
+    }
+    let pairs = head_dim / 2;
+    let mut sin_buf = [0.0f32; 256];
+    let mut cos_buf = [0.0f32; 256];
+    let mut sin_heap;
+    let mut cos_heap;
+    let (sins, coss): (&mut [f32], &mut [f32]) = if pairs <= 256 {
+        (&mut sin_buf[..pairs], &mut cos_buf[..pairs])
+    } else {
+        sin_heap = vec![0.0f32; pairs];
+        cos_heap = vec![0.0f32; pairs];
+        (&mut sin_heap, &mut cos_heap)
+    };
+    for pair in 0..pairs {
+        let pos = crate::transformer::mrope_pair_position(pair, pos_3d, sections, interleaved);
+        let angle = pos as f32 * base.powf(-((2 * pair) as f32) / head_dim as f32);
+        let angle = factors.map_or(angle, |factors| angle / factors[pair]);
+        let (sin, cos) = angle.sin_cos();
+        sins[pair] = sin * magnitude;
+        coss[pair] = cos * magnitude;
+    }
+    apply_rope_table(key, head_dim, neox, sins, coss);
+    apply_rope_table(query, head_dim, neox, sins, coss);
 }
 
 pub(crate) fn rotary_with_factors(
@@ -952,7 +997,7 @@ pub fn has_fast_path(path: &Path) -> Result<bool> {
     let has_experts = metadata.contains_key(&format!("{arch}.expert_count"));
     let dense_gated = matches!(
         arch,
-        "llama" | "qwen2" | "qwen3" | "phi3" | "olmo2" | "gemma2" | "gemma3" | "granite"
+        "llama" | "qwen2" | "qwen2vl" | "qwen3" | "qwen3vl" | "phi3" | "olmo2" | "gemma2" | "gemma3" | "granite"
     ) && !has_experts;
     let moe_gated = matches!(arch, "qwen3moe" | "olmoe")
         && has_experts
@@ -978,12 +1023,7 @@ impl CpuBackend {
                     "auto-tune is not supported for .palito (PLT1/PLT2) models; use a base .gguf Vault",
                 ));
             }
-            if !(1..=90).contains(&at_cfg.policy.bottom_percentile) {
-                return Err(invalid(format!(
-                    "TunePolicy::bottom_percentile must be in 1..=90, got {}",
-                    at_cfg.policy.bottom_percentile
-                )));
-            }
+            at_cfg.policy.validate()?;
         }
         let mut model = Gguf::open(path, options.expand_weights)?;
         let use_int8 = options.int8_kernels
@@ -1209,6 +1249,8 @@ impl CpuBackend {
         let residual_scale = weights.spec.residual_scale;
         let logit_scale = weights.spec.logit_scale;
         let neox = weights.spec.neox;
+        let mrope_sections = weights.spec.mrope_sections;
+        let mrope_interleaved = weights.spec.mrope_interleaved;
         let eog = weights.spec.eog;
         let tokenizer = weights.spec.tokenizer;
         let mut layers: Vec<Layer> = weights
@@ -1330,6 +1372,9 @@ impl CpuBackend {
             residual_scale,
             logit_scale,
             neox,
+            mrope_sections,
+            mrope_interleaved,
+            rope_delta: 0,
             eog,
             position: 0,
             logits: vec![0.0; vocab],
@@ -1403,6 +1448,7 @@ impl CpuBackend {
                 vault,
                 overlay_applied,
                 overlay_dirty: false,
+                healed_since_trim_bytes: 0,
             });
         }
         Ok(backend)
@@ -1429,14 +1475,25 @@ impl CpuBackend {
                 }
             }
         }
-        self.forward_from_state(Some(tokens), count, verify, compute_logits)
+        self.forward_from_state(Some(tokens), count, verify, compute_logits, None)
     }
 
     fn forward_embeddings(&mut self, embeddings: &[f32], compute_logits: bool) -> Result<()> {
         let width = self.width;
         let count = embeddings.len() / width;
         self.workspace.state[..count * width].copy_from_slice(embeddings);
-        self.forward_from_state(None, count, false, compute_logits)
+        self.forward_from_state(None, count, false, compute_logits, None)
+    }
+
+    fn forward_embeddings_vision(
+        &mut self,
+        slice: VisionChunkSlice<'_>,
+        compute_logits: bool,
+    ) -> Result<()> {
+        let width = self.width;
+        let count = slice.embeddings.len() / width;
+        self.workspace.state[..count * width].copy_from_slice(slice.embeddings);
+        self.forward_from_state(None, count, false, compute_logits, Some(slice))
     }
 
     fn forward_from_state(
@@ -1445,6 +1502,7 @@ impl CpuBackend {
         count: usize,
         verify: bool,
         compute_logits: bool,
+        vision_ctx: Option<VisionChunkSlice<'_>>,
     ) -> Result<()> {
         let width = self.width;
         let q_width = self.heads * self.head_dim;
@@ -1581,6 +1639,14 @@ impl CpuBackend {
             let neox = self.neox;
             let rope_attn_factor = self.rope_attn_factor;
             let base_pos = self.position;
+            let mrope_sections = self.mrope_sections;
+            let mrope_interleaved = self.mrope_interleaved;
+            let rope_delta = self.rope_delta;
+            let spatial_vision = vision_ctx.filter(|vs| {
+                vs.grid_w > 0
+                    && vs.grid_h > 0
+                    && vs.grid_w.checked_mul(vs.grid_h) == Some(vs.total_tokens)
+            });
             let q_norm_ref = layer.q_norm.as_ref();
             let k_norm_ref = layer.k_norm.as_ref();
             if count >= 4 {
@@ -1589,7 +1655,7 @@ impl CpuBackend {
                     .zip(w.key[..count * kv_width].par_chunks_mut(kv_width))
                     .enumerate()
                     .for_each(|(time, (query, key))| {
-                        let position = base_pos + time;
+                        let kv_pos = base_pos + time;
                         if let Some(qn) = q_norm_ref {
                             let nw = if olmo2 || olmoe { q_width } else { head_dim };
                             for chunk in query.chunks_exact_mut(nw) {
@@ -1602,16 +1668,40 @@ impl CpuBackend {
                                 norm_in_place(chunk, kn, epsilon);
                             }
                         }
-                        rotary_pair_with_factors(
-                            key,
-                            query,
-                            head_dim,
-                            position,
-                            rope_base,
-                            neox,
-                            factors,
-                            rope_attn_factor,
-                        );
+                        if let (Some(sections), Some(vs)) = (mrope_sections, spatial_vision) {
+                            let global_idx = vs.token_offset + time;
+                            let p_0 = (base_pos - vs.token_offset) as i32 + rope_delta;
+                            let row = (global_idx / vs.grid_w) as i32;
+                            let col = (global_idx % vs.grid_w) as i32;
+                            rotary_pair_mrope_3d(
+                                key,
+                                query,
+                                head_dim,
+                                [p_0, p_0 + row, p_0 + col],
+                                sections,
+                                mrope_interleaved,
+                                rope_base,
+                                neox,
+                                factors,
+                                rope_attn_factor,
+                            );
+                        } else {
+                            let rope_pos = if mrope_sections.is_some() {
+                                (kv_pos as i32 + rope_delta).max(0) as usize
+                            } else {
+                                kv_pos
+                            };
+                            rotary_pair_with_factors(
+                                key,
+                                query,
+                                head_dim,
+                                rope_pos,
+                                rope_base,
+                                neox,
+                                factors,
+                                rope_attn_factor,
+                            );
+                        }
                     });
                 layer.keys[base_pos * kv_width..(base_pos + count) * kv_width]
                     .copy_from_slice(&w.key[..count * kv_width]);
@@ -1619,7 +1709,7 @@ impl CpuBackend {
                     .copy_from_slice(&w.value[..count * kv_width]);
             } else {
                 for time in 0..count {
-                    let position = base_pos + time;
+                    let kv_pos = base_pos + time;
                     let query = &mut w.query[time * q_width..(time + 1) * q_width];
                     let key = &mut w.key[time * kv_width..(time + 1) * kv_width];
                     if let Some(qn) = q_norm_ref {
@@ -1634,18 +1724,42 @@ impl CpuBackend {
                             norm_in_place(chunk, kn, epsilon);
                         }
                     }
-                    rotary_pair_with_factors(
-                        key,
-                        query,
-                        head_dim,
-                        position,
-                        rope_base,
-                        neox,
-                        factors,
-                        rope_attn_factor,
-                    );
-                    layer.keys[position * kv_width..(position + 1) * kv_width].copy_from_slice(key);
-                    layer.values[position * kv_width..(position + 1) * kv_width]
+                    if let (Some(sections), Some(vs)) = (mrope_sections, spatial_vision) {
+                        let global_idx = vs.token_offset + time;
+                        let p_0 = (base_pos - vs.token_offset) as i32 + rope_delta;
+                        let row = (global_idx / vs.grid_w) as i32;
+                        let col = (global_idx % vs.grid_w) as i32;
+                        rotary_pair_mrope_3d(
+                            key,
+                            query,
+                            head_dim,
+                            [p_0, p_0 + row, p_0 + col],
+                            sections,
+                            mrope_interleaved,
+                            rope_base,
+                            neox,
+                            factors,
+                            rope_attn_factor,
+                        );
+                    } else {
+                        let rope_pos = if mrope_sections.is_some() {
+                            (kv_pos as i32 + rope_delta).max(0) as usize
+                        } else {
+                            kv_pos
+                        };
+                        rotary_pair_with_factors(
+                            key,
+                            query,
+                            head_dim,
+                            rope_pos,
+                            rope_base,
+                            neox,
+                            factors,
+                            rope_attn_factor,
+                        );
+                    }
+                    layer.keys[kv_pos * kv_width..(kv_pos + 1) * kv_width].copy_from_slice(key);
+                    layer.values[kv_pos * kv_width..(kv_pos + 1) * kv_width]
                         .copy_from_slice(&w.value[time * kv_width..(time + 1) * kv_width]);
                 }
             }
@@ -2424,6 +2538,18 @@ impl CpuBackend {
                     *x += *update * self.residual_scale;
                 }
             }
+            if let Some(vs) = vision_ctx
+                && let Some(ds) = vs.deepstack.get(layer_idx)
+            {
+                for t in 0..count {
+                    let ds_row =
+                        &ds[(vs.token_offset + t) * width..(vs.token_offset + t + 1) * width];
+                    let dst_row = &mut w.state[t * width..(t + 1) * width];
+                    for (dst, &val) in dst_row.iter_mut().zip(ds_row) {
+                        *dst += val;
+                    }
+                }
+            }
         }
         let start = if verify { 0 } else { (count - 1) * width };
         if let Some(plt1) = plt1 {
@@ -2684,6 +2810,7 @@ impl CpuBackend {
     }
 
     fn heal_spiked_regions(&mut self) {
+        let before_bytes = self.memory.weights_allocated_bytes;
         let Some(at) = self.autotune.as_mut() else {
             return;
         };
@@ -2774,6 +2901,15 @@ impl CpuBackend {
         if any_healed {
             at.overlay_dirty = true;
             self.recompute_weight_memory();
+            let after_bytes = self.memory.weights_allocated_bytes;
+            let delta = after_bytes.saturating_sub(before_bytes).max(4096);
+            if let Some(at) = self.autotune.as_mut() {
+                at.healed_since_trim_bytes = at.healed_since_trim_bytes.saturating_add(delta);
+                if at.healed_since_trim_bytes >= 16 * 1024 * 1024 {
+                    trim_unused_heap();
+                    at.healed_since_trim_bytes = 0;
+                }
+            }
         }
     }
 
@@ -2781,44 +2917,52 @@ impl CpuBackend {
         let Some(at) = self.autotune.as_mut() else {
             return Ok(false);
         };
-        let bottom_percentile = at.config.policy.bottom_percentile;
+        let dense_pct = at.config.policy.effective_dense_percentile();
+        let moe_pct = at.config.policy.effective_moe_percentile();
         let mut demoted_any = false;
 
         for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
-            for (proj, domain) in [
-                (&mut layer.query, InputDomain::AttnNorm),
-                (&mut layer.key, InputDomain::AttnNorm),
-                (&mut layer.value, InputDomain::AttnNorm),
-                (&mut layer.attention_output, InputDomain::AttnOut),
-            ] {
-                if demote_dense_if_eligible(proj, layer_idx, domain, bottom_percentile, &at.telemetry)? {
-                    demoted_any = true;
+            if dense_pct > 0 {
+                for (proj, domain) in [
+                    (&mut layer.query, InputDomain::AttnNorm),
+                    (&mut layer.key, InputDomain::AttnNorm),
+                    (&mut layer.value, InputDomain::AttnNorm),
+                    (&mut layer.attention_output, InputDomain::AttnOut),
+                ] {
+                    if demote_dense_if_eligible(proj, layer_idx, domain, dense_pct, &at.telemetry)? {
+                        demoted_any = true;
+                    }
                 }
             }
 
             match &mut layer.ffn {
                 LayerFfn::Dense { gate, up, down } => {
-                    for (proj, domain) in [
-                        (gate, InputDomain::FfnNorm),
-                        (up, InputDomain::FfnNorm),
-                        (down, InputDomain::FfnDown),
-                    ] {
-                        if demote_dense_if_eligible(
-                            proj,
-                            layer_idx,
-                            domain,
-                            bottom_percentile,
-                            &at.telemetry,
-                        )? {
-                            demoted_any = true;
+                    if dense_pct > 0 {
+                        for (proj, domain) in [
+                            (gate, InputDomain::FfnNorm),
+                            (up, InputDomain::FfnNorm),
+                            (down, InputDomain::FfnDown),
+                        ] {
+                            if demote_dense_if_eligible(
+                                proj,
+                                layer_idx,
+                                domain,
+                                dense_pct,
+                                &at.telemetry,
+                            )? {
+                                demoted_any = true;
+                            }
                         }
                     }
                 }
                 LayerFfn::Moe { gate, up, down } => {
+                    if moe_pct == 0 {
+                        continue;
+                    }
                     let hits = at.telemetry.expert_hits(layer_idx);
                     if hits.len() >= 2 {
                         let scores: Vec<f64> = hits.iter().map(|&h| h as f64).collect();
-                        let cold = select_cold_indices(&scores, bottom_percentile);
+                        let cold = select_cold_indices(&scores, moe_pct);
                         if !cold.is_empty() {
                             let ffn_norm_energy =
                                 at.telemetry.domain_energy(layer_idx, InputDomain::FfnNorm);
@@ -2855,6 +2999,7 @@ impl CpuBackend {
         at.overlay_applied = true;
         if demoted_any {
             at.overlay_dirty = true;
+            at.healed_since_trim_bytes = 0;
             trim_unused_heap();
             self.recompute_weight_memory();
         }
@@ -2932,48 +3077,67 @@ impl CpuBackend {
                 "bottom_percentile must be in 1..=90, got {bottom_percentile}"
             )));
         }
+        self.tune_now_split(bottom_percentile, bottom_percentile)
+    }
+
+    pub fn tune_now_split(&mut self, dense_percentile: u8, moe_percentile: u8) -> Result<usize> {
+        if dense_percentile > 90
+            || moe_percentile > 90
+            || (dense_percentile == 0 && moe_percentile == 0)
+        {
+            return Err(invalid(format!(
+                "dense_percentile ({dense_percentile}) and moe_percentile ({moe_percentile}) must be in 0..=90 with at least one >= 1"
+            )));
+        }
         let Some(at) = self.autotune.as_mut() else {
             return Err(invalid("auto-tune is not enabled on this CpuBackend"));
         };
 
         let mut newly_demoted = 0usize;
         for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
-            for (proj, domain) in [
-                (&mut layer.query, InputDomain::AttnNorm),
-                (&mut layer.key, InputDomain::AttnNorm),
-                (&mut layer.value, InputDomain::AttnNorm),
-                (&mut layer.attention_output, InputDomain::AttnOut),
-            ] {
-                newly_demoted += demote_dense_additional(
-                    proj,
-                    layer_idx,
-                    domain,
-                    bottom_percentile,
-                    &at.telemetry,
-                )?;
+            if dense_percentile > 0 {
+                for (proj, domain) in [
+                    (&mut layer.query, InputDomain::AttnNorm),
+                    (&mut layer.key, InputDomain::AttnNorm),
+                    (&mut layer.value, InputDomain::AttnNorm),
+                    (&mut layer.attention_output, InputDomain::AttnOut),
+                ] {
+                    newly_demoted += demote_dense_additional(
+                        proj,
+                        layer_idx,
+                        domain,
+                        dense_percentile,
+                        &at.telemetry,
+                    )?;
+                }
             }
 
             match &mut layer.ffn {
                 LayerFfn::Dense { gate, up, down } => {
-                    for (proj, domain) in [
-                        (gate, InputDomain::FfnNorm),
-                        (up, InputDomain::FfnNorm),
-                        (down, InputDomain::FfnDown),
-                    ] {
-                        newly_demoted += demote_dense_additional(
-                            proj,
-                            layer_idx,
-                            domain,
-                            bottom_percentile,
-                            &at.telemetry,
-                        )?;
+                    if dense_percentile > 0 {
+                        for (proj, domain) in [
+                            (gate, InputDomain::FfnNorm),
+                            (up, InputDomain::FfnNorm),
+                            (down, InputDomain::FfnDown),
+                        ] {
+                            newly_demoted += demote_dense_additional(
+                                proj,
+                                layer_idx,
+                                domain,
+                                dense_percentile,
+                                &at.telemetry,
+                            )?;
+                        }
                     }
                 }
                 LayerFfn::Moe { gate, up, down } => {
+                    if moe_percentile == 0 {
+                        continue;
+                    }
                     let hits = at.telemetry.expert_hits(layer_idx);
                     if hits.len() >= 2 {
                         let scores: Vec<f64> = hits.iter().map(|&h| h as f64).collect();
-                        let target_cold = select_cold_indices(&scores, bottom_percentile);
+                        let target_cold = select_cold_indices(&scores, moe_percentile);
                         if !target_cold.is_empty() {
                             let ffn_norm_energy =
                                 at.telemetry.domain_energy(layer_idx, InputDomain::FfnNorm);
@@ -3024,10 +3188,13 @@ impl CpuBackend {
 
         if let Some((fingerprint, tuned_after_tokens, overlay_path)) = save_info {
             let overlay = self.build_overlay_file(fingerprint, tuned_after_tokens);
-            if overlay.save_atomic(&overlay_path).is_ok()
-                && let Some(at) = self.autotune.as_mut()
-            {
-                at.overlay_dirty = false;
+            let saved = overlay.save_atomic(&overlay_path).is_ok();
+            drop(overlay);
+            if let Some(at) = self.autotune.as_mut() {
+                if saved {
+                    at.overlay_dirty = false;
+                }
+                at.healed_since_trim_bytes = 0;
             }
             trim_unused_heap();
             self.recompute_weight_memory();
@@ -3081,6 +3248,7 @@ impl CpuBackend {
         let _ = std::fs::remove_file(&at.sidecars.overlay);
         at.overlay_applied = false;
         at.overlay_dirty = false;
+        at.healed_since_trim_bytes = 0;
         trim_unused_heap();
         self.recompute_weight_memory();
         Ok(healed)
@@ -3105,36 +3273,37 @@ impl CpuBackend {
             .checked_add(1)
             .ok_or_else(|| invalid("transaction serial exhausted"))?;
         self.workspace.saved_logits.copy_from_slice(&self.logits);
-        self.transaction = Some((self.transaction_serial, self.position));
+        self.transaction = Some((self.transaction_serial, self.position, self.rope_delta));
         Ok(Transaction {
             owner: Arc::clone(&self.owner),
             serial: self.transaction_serial,
         })
     }
 
-    fn transaction_position(&self, transaction: &Transaction) -> Result<usize> {
+    fn transaction_state(&self, transaction: &Transaction) -> Result<(usize, i32)> {
         match self.transaction {
-            Some((serial, position))
+            Some((serial, position, rope_delta))
                 if Arc::ptr_eq(&transaction.owner, &self.owner)
                     && serial == transaction.serial
                     && position <= self.position =>
             {
-                Ok(position)
+                Ok((position, rope_delta))
             }
             _ => Err(invalid("stale or foreign transaction")),
         }
     }
 
     pub fn commit_transaction(&mut self, transaction: Transaction) -> Result<()> {
-        self.transaction_position(&transaction)?;
+        self.transaction_state(&transaction)?;
         self.logits()?;
         self.transaction = None;
         Ok(())
     }
 
     pub fn rollback_transaction(&mut self, transaction: Transaction) -> Result<()> {
-        let position = self.transaction_position(&transaction)?;
+        let (position, rope_delta) = self.transaction_state(&transaction)?;
         self.position = position;
+        self.rope_delta = rope_delta;
         self.history.truncate(position);
         self.logits.copy_from_slice(&self.workspace.saved_logits);
         self.logits_valid = true;
@@ -3257,6 +3426,7 @@ impl Backend for CpuBackend {
     }
     fn reset(&mut self) -> Result<()> {
         self.position = 0;
+        self.rope_delta = 0;
         self.logits_valid = false;
         self.history.clear();
         self.transaction = None;
@@ -3327,6 +3497,88 @@ impl Backend for CpuBackend {
         if result.is_err() {
             self.logits_valid = false;
             self.failed = true;
+        }
+        result
+    }
+    fn evaluate_vision_embeddings(
+        &mut self,
+        slice: VisionChunkSlice<'_>,
+        position: u32,
+    ) -> Result<()> {
+        if self.failed {
+            return Err(Error::Backend(
+                "Rust CPU: failed evaluation; reset or rollback required".into(),
+            ));
+        }
+        if slice.embeddings.is_empty() || !slice.embeddings.len().is_multiple_of(self.width) {
+            return Err(invalid(
+                "embeddings length must be a positive multiple of hidden width",
+            ));
+        }
+        let count = slice.embeddings.len() / self.width;
+        if count > self.info.batch_tokens as usize
+            || position as usize != self.position
+            || self
+                .position
+                .checked_add(count)
+                .is_none_or(|end| end > self.info.context_tokens as usize)
+        {
+            return Err(invalid(
+                "invalid embedding batch size, position, or context capacity",
+            ));
+        }
+        let is_spatial = slice.grid_w > 0 || slice.grid_h > 0;
+        if is_spatial && slice.grid_w.checked_mul(slice.grid_h) != Some(slice.total_tokens) {
+            return Err(invalid("vision grid dimensions do not match total_tokens"));
+        }
+        if slice
+            .token_offset
+            .checked_add(count)
+            .is_none_or(|end| end > slice.total_tokens)
+            || (is_spatial && (position as usize) < slice.token_offset)
+        {
+            return Err(invalid("vision chunk token_offset out of range"));
+        }
+        let expected_ds = slice.total_tokens.checked_mul(self.width);
+        if !slice
+            .deepstack
+            .iter()
+            .all(|ds| expected_ds == Some(ds.len()))
+        {
+            return Err(invalid("vision deepstack tensor length mismatch"));
+        }
+        self.logits_valid = false;
+        let pool = Arc::clone(&self.pool);
+        let width = self.width;
+        let result = pool.install(|| {
+            if self.options.sequential_prefill {
+                for (row_idx, row) in slice.embeddings.chunks_exact(width).enumerate() {
+                    let row_slice = VisionChunkSlice {
+                        embeddings: row,
+                        grid_w: slice.grid_w,
+                        grid_h: slice.grid_h,
+                        token_offset: slice.token_offset + row_idx,
+                        total_tokens: slice.total_tokens,
+                        deepstack: slice.deepstack,
+                    };
+                    self.forward_embeddings_vision(row_slice, true)?;
+                }
+            } else {
+                self.forward_embeddings_vision(slice, true)?;
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            self.logits_valid = false;
+            self.failed = true;
+        } else if self.mrope_sections.is_some()
+            && slice.grid_w > 0
+            && slice.grid_h > 0
+            && slice.grid_w.checked_mul(slice.grid_h) == Some(slice.total_tokens)
+            && slice.token_offset + count == slice.total_tokens
+        {
+            self.rope_delta +=
+                (slice.grid_h.max(slice.grid_w) as i32) - (slice.total_tokens as i32);
         }
         result
     }
@@ -3408,6 +3660,7 @@ impl Backend for CpuBackend {
             layer.values[..width].copy_from_slice(values);
         }
         self.position = prefix.tokens.len();
+        self.rope_delta = prefix.rope_delta;
         self.history.extend_from_slice(&prefix.tokens);
         self.logits.copy_from_slice(&prefix.logits);
         self.logits_valid = true;
@@ -3450,6 +3703,7 @@ impl Backend for CpuBackend {
                 .iter()
                 .map(|layer| layer.values[..width].to_vec())
                 .collect(),
+            rope_delta: self.rope_delta,
         });
         Ok(())
     }
@@ -3502,12 +3756,27 @@ impl Backend for CpuBackend {
                 )
             })
         });
+        let mut built_overlay = false;
         if let Some((fingerprint, tuned_after_tokens, overlay_path)) = save_info {
             let overlay = self.build_overlay_file(fingerprint, tuned_after_tokens);
-            if overlay.save_atomic(&overlay_path).is_ok()
+            let saved = overlay.save_atomic(&overlay_path).is_ok();
+            drop(overlay);
+            built_overlay = true;
+            if saved
                 && let Some(at) = self.autotune.as_mut()
             {
                 at.overlay_dirty = false;
+            }
+        }
+        let should_trim = built_overlay
+            || self
+                .autotune
+                .as_ref()
+                .is_some_and(|at| at.healed_since_trim_bytes > 0);
+        if should_trim {
+            trim_unused_heap();
+            if let Some(at) = self.autotune.as_mut() {
+                at.healed_since_trim_bytes = 0;
             }
         }
         Ok(())
@@ -3735,5 +4004,570 @@ mod tests {
             &mut [0.0; 3],
         );
         assert_eq!(output, [2.0, 3.0, 2.0, 3.0, 20.0, 30.0, 20.0, 30.0]);
+    }
+}
+
+#[cfg(test)]
+mod mrope_cpu_tests {
+    use super::*;
+    use crate::backend::VisionChunkSlice;
+    use crate::vision::PromptChunk;
+    use std::path::PathBuf;
+
+    fn gguf_string(bytes: &mut Vec<u8>, value: &str) {
+        bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(value.as_bytes());
+    }
+
+    fn synthetic_vlm_gguf(arch: &str, sections: Option<[u32; 4]>, deepstack_layers: u32) -> Vec<u8> {
+        let width = 8u32;
+        let heads = 1u32;
+        let kv_heads = 1u32;
+        let layers = 2u32;
+        let hidden = 8u32;
+        let context = 64u32;
+        let vocab = 8u32;
+        let qk_norm = arch == "qwen3vl";
+        let qkv_bias = arch == "qwen2vl";
+
+        let mut kv_count = 13u64; // arch + 10 u32 + 2 f32
+        if sections.is_some() {
+            kv_count += 1;
+        }
+        if deepstack_layers > 0 {
+            kv_count += 1;
+        }
+
+        let mut tensors: Vec<(String, Vec<u64>)> = vec![
+            ("token_embd.weight".into(), vec![width as u64, vocab as u64]),
+            ("output_norm.weight".into(), vec![width as u64]),
+        ];
+        for l in 0..layers {
+            tensors.push((format!("blk.{l}.attn_norm.weight"), vec![width as u64]));
+            tensors.push((
+                format!("blk.{l}.attn_q.weight"),
+                vec![width as u64, width as u64],
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_k.weight"),
+                vec![width as u64, width as u64],
+            ));
+            tensors.push((
+                format!("blk.{l}.attn_v.weight"),
+                vec![width as u64, width as u64],
+            ));
+            if qkv_bias {
+                tensors.push((format!("blk.{l}.attn_q.bias"), vec![width as u64]));
+                tensors.push((format!("blk.{l}.attn_k.bias"), vec![width as u64]));
+                tensors.push((format!("blk.{l}.attn_v.bias"), vec![width as u64]));
+            }
+            tensors.push((
+                format!("blk.{l}.attn_output.weight"),
+                vec![width as u64, width as u64],
+            ));
+            if qk_norm {
+                tensors.push((format!("blk.{l}.attn_q_norm.weight"), vec![width as u64]));
+                tensors.push((format!("blk.{l}.attn_k_norm.weight"), vec![width as u64]));
+            }
+            tensors.push((format!("blk.{l}.ffn_norm.weight"), vec![width as u64]));
+            tensors.push((
+                format!("blk.{l}.ffn_gate.weight"),
+                vec![width as u64, hidden as u64],
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_up.weight"),
+                vec![width as u64, hidden as u64],
+            ));
+            tensors.push((
+                format!("blk.{l}.ffn_down.weight"),
+                vec![hidden as u64, width as u64],
+            ));
+        }
+
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&kv_count.to_le_bytes());
+
+        gguf_string(&mut bytes, "general.architecture");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        gguf_string(&mut bytes, arch);
+
+        let ints = [
+            (format!("{arch}.embedding_length"), width),
+            (format!("{arch}.attention.head_count"), heads),
+            (format!("{arch}.attention.head_count_kv"), kv_heads),
+            (format!("{arch}.attention.key_length"), width),
+            (format!("{arch}.attention.value_length"), width),
+            (format!("{arch}.block_count"), layers),
+            (format!("{arch}.feed_forward_length"), hidden),
+            (format!("{arch}.context_length"), context),
+            (format!("{arch}.rope.dimension_count"), width),
+            ("tokenizer.ggml.eos_token_id".to_string(), 3u32),
+        ];
+        for (name, val) in ints {
+            gguf_string(&mut bytes, &name);
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        for (name, val) in [
+            (format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-5f32),
+            (format!("{arch}.rope.freq_base"), 10000.0f32),
+        ] {
+            gguf_string(&mut bytes, &name);
+            bytes.extend_from_slice(&6u32.to_le_bytes());
+            bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        if let Some(secs) = sections {
+            gguf_string(&mut bytes, &format!("{arch}.rope.dimension_sections"));
+            bytes.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+            bytes.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+            bytes.extend_from_slice(&(secs.len() as u64).to_le_bytes());
+            for s in secs {
+                bytes.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        if deepstack_layers > 0 {
+            gguf_string(&mut bytes, &format!("{arch}.n_deepstack_layers"));
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(&deepstack_layers.to_le_bytes());
+        }
+
+        let mut data = Vec::new();
+        for (t_idx, (name, dims)) in tensors.iter().enumerate() {
+            while data.len() % 32 != 0 {
+                data.push(0);
+            }
+            gguf_string(&mut bytes, name);
+            bytes.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for dim in dims {
+                bytes.extend_from_slice(&dim.to_le_bytes());
+            }
+            bytes.extend_from_slice(&0u32.to_le_bytes()); // F32
+            bytes.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            let count: u64 = dims.iter().product();
+            for index in 0..count {
+                let value = if dims.len() == 1 {
+                    1.0f32
+                } else {
+                    let seed = ((t_idx as u64 * 131 + index * 17 + 5) % 29) as f32;
+                    (seed - 14.0) / 32.0
+                };
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        while bytes.len() % 32 != 0 {
+            bytes.push(0);
+        }
+        bytes.extend(data);
+        bytes
+    }
+
+    struct TempGguf(PathBuf);
+
+    impl TempGguf {
+        fn new(name: &str, bytes: &[u8]) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "palito-mrope-cpu-{}-{name}.gguf",
+                std::process::id()
+            ));
+            std::fs::write(&path, bytes).expect("write temp gguf");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempGguf {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn test_config(prefill_chunk: u32) -> Config {
+        Config {
+            context_tokens: 64,
+            batch_tokens: 64,
+            prefill_chunk,
+            threads: 1,
+        }
+    }
+
+    #[test]
+    fn rotary_pair_mrope_3d_matches_1d_on_equal_axes_and_separates_row_col() {
+        let head_dim = 16usize;
+        let base = 10000.0f32;
+        let base_k: Vec<f32> = (0..head_dim).map(|i| (i as f32 + 1.0) * 0.13).collect();
+        let base_q: Vec<f32> = (0..head_dim).map(|i| (i as f32 - 5.0) * 0.17).collect();
+
+        for (sections, interleaved) in [([2, 3, 3], false), ([4, 2, 2], true)] {
+            // Identity when pos_3d = [s, s, s]
+            let mut k_1d = base_k.clone();
+            let mut q_1d = base_q.clone();
+            rotary_pair_with_factors(&mut k_1d, &mut q_1d, head_dim, 7, base, true, None, 1.0);
+
+            let mut k_3d = base_k.clone();
+            let mut q_3d = base_q.clone();
+            rotary_pair_mrope_3d(
+                &mut k_3d,
+                &mut q_3d,
+                head_dim,
+                [7, 7, 7],
+                sections,
+                interleaved,
+                base,
+                true,
+                None,
+                1.0,
+            );
+            assert_eq!(k_1d, k_3d, "K must match 1D RoPE bit-for-bit when pos_3d=[s,s,s]");
+            assert_eq!(q_1d, q_3d, "Q must match 1D RoPE bit-for-bit when pos_3d=[s,s,s]");
+
+            // Row vs col axis differentiation
+            let mut k_row = base_k.clone();
+            let mut q_row = base_q.clone();
+            rotary_pair_mrope_3d(
+                &mut k_row,
+                &mut q_row,
+                head_dim,
+                [4, 4 + 2, 4],
+                sections,
+                interleaved,
+                base,
+                true,
+                None,
+                1.0,
+            );
+            let mut k_col = base_k.clone();
+            let mut q_col = base_q.clone();
+            rotary_pair_mrope_3d(
+                &mut k_col,
+                &mut q_col,
+                head_dim,
+                [4, 4, 4 + 2],
+                sections,
+                interleaved,
+                base,
+                true,
+                None,
+                1.0,
+            );
+            assert_ne!(k_row, k_col, "row shift must differ from col shift");
+            assert_ne!(q_row, q_col, "row shift must differ from col shift");
+            assert_ne!(k_row, k_3d, "row shift must differ from uniform pos");
+        }
+    }
+
+    #[test]
+    fn multichunk_vision_prefill_rope_delta_deepstack_and_reset() {
+        for (arch, interleaved) in [("qwen2vl", false), ("qwen3vl", true)] {
+            let gguf = synthetic_vlm_gguf(arch, Some([2, 1, 1, 0]), 1);
+            let file = TempGguf::new(&format!("multichunk-{arch}"), &gguf);
+
+            let width = 8usize;
+            let grid_w = 2usize;
+            let grid_h = 3usize;
+            let total_tokens = grid_w * grid_h; // 6 tokens
+            let embeddings: Vec<f32> = (0..total_tokens * width)
+                .map(|i| ((i as f32) * 0.11 - 0.5).sin())
+                .collect();
+            let deepstack_l0: Vec<f32> = (0..total_tokens * width)
+                .map(|i| ((i as f32) * 0.07 + 0.3).cos() * 0.25)
+                .collect();
+
+            // Single-chunk evaluation via Executor (prefill_chunk = 64)
+            let mut backend_single = CpuBackend::open(&file.0, &test_config(64)).unwrap();
+            assert_eq!(backend_single.mrope_sections, Some([2, 1, 1]));
+            assert_eq!(backend_single.mrope_interleaved, interleaved);
+            assert_eq!(backend_single.rope_delta, 0);
+
+            backend_single.evaluate(&[1, 2], 0).unwrap();
+            assert_eq!(backend_single.position, 2);
+            assert_eq!(backend_single.rope_delta, 0);
+
+            let full_slice = VisionChunkSlice {
+                embeddings: &embeddings,
+                grid_w,
+                grid_h,
+                token_offset: 0,
+                total_tokens,
+                deepstack: std::slice::from_ref(&deepstack_l0),
+            };
+            backend_single
+                .evaluate_vision_embeddings(full_slice, 2)
+                .unwrap();
+            assert_eq!(backend_single.position, 8);
+            assert_eq!(
+                backend_single.rope_delta,
+                (grid_h.max(grid_w) as i32) - (total_tokens as i32),
+                "expected rope_delta = max(2, 3) - 6 = -3"
+            );
+            backend_single.evaluate(&[4, 5], 8).unwrap();
+            assert_eq!(backend_single.position, 10);
+            assert_eq!(backend_single.rope_delta, -3);
+            let single_logits = backend_single.logits().unwrap().to_vec();
+
+            // Multi-chunk evaluation (3 sub-chunks of 2 tokens each, prefill_chunk = 2)
+            let mut backend_chunked = CpuBackend::open(&file.0, &test_config(2)).unwrap();
+            backend_chunked.evaluate(&[1, 2], 0).unwrap();
+            let ds_slice = std::slice::from_ref(&deepstack_l0);
+            for sub_idx in 0..3 {
+                let tok_start = sub_idx * 2;
+                let tok_end = tok_start + 2;
+                let sub = &embeddings[tok_start * width..tok_end * width];
+                let slice = VisionChunkSlice {
+                    embeddings: sub,
+                    grid_w,
+                    grid_h,
+                    token_offset: tok_start,
+                    total_tokens,
+                    deepstack: ds_slice,
+                };
+                backend_chunked
+                    .evaluate_vision_embeddings(slice, (2 + tok_start) as u32)
+                    .unwrap();
+                if sub_idx < 2 {
+                    assert_eq!(
+                        backend_chunked.rope_delta, 0,
+                        "rope_delta must only update on final sub-chunk"
+                    );
+                } else {
+                    assert_eq!(backend_chunked.rope_delta, -3);
+                }
+            }
+            assert_eq!(backend_chunked.position, 8);
+            backend_chunked.evaluate(&[4, 5], 8).unwrap();
+            let chunked_logits = backend_chunked.logits().unwrap().to_vec();
+
+            assert_eq!(
+                single_logits, chunked_logits,
+                "multi-chunk prefill_chunk=2 must produce bit-identical logits to single-chunk for {arch}"
+            );
+
+            // Verify DeepStack actually affected logits compared to empty deepstack
+            let mut backend_no_ds = CpuBackend::open(&file.0, &test_config(64)).unwrap();
+            backend_no_ds.evaluate(&[1, 2], 0).unwrap();
+            backend_no_ds
+                .evaluate_vision_embeddings(
+                    VisionChunkSlice {
+                        embeddings: &embeddings,
+                        grid_w,
+                        grid_h,
+                        token_offset: 0,
+                        total_tokens,
+                        deepstack: &[],
+                    },
+                    2,
+                )
+                .unwrap();
+            backend_no_ds.evaluate(&[4, 5], 8).unwrap();
+            assert_ne!(
+                single_logits,
+                backend_no_ds.logits().unwrap(),
+                "DeepStack residual injection must change final logits"
+            );
+
+            // Verify reset() clears both rope_delta and position
+            backend_single.reset().unwrap();
+            assert_eq!(backend_single.position, 0);
+            assert_eq!(backend_single.rope_delta, 0);
+
+            // Verify non-spatial PromptChunk::embeddings_1d leaves rope_delta == 0
+            let chunk_1d = PromptChunk::embeddings_1d(embeddings.clone(), total_tokens);
+            let PromptChunk::Embeddings {
+                data,
+                count,
+                grid_w: gw0,
+                grid_h: gh0,
+                deepstack: ds0,
+            } = chunk_1d
+            else {
+                panic!("expected Embeddings");
+            };
+            backend_single
+                .evaluate_vision_embeddings(
+                    VisionChunkSlice {
+                        embeddings: &data,
+                        grid_w: gw0,
+                        grid_h: gh0,
+                        token_offset: 0,
+                        total_tokens: count,
+                        deepstack: &ds0,
+                    },
+                    0,
+                )
+                .unwrap();
+            assert_eq!(backend_single.position, total_tokens);
+            assert_eq!(backend_single.rope_delta, 0);
+        }
+    }
+
+    #[test]
+    fn sequential_prefill_and_text_only_mrope_identity() {
+        let gguf_mrope = synthetic_vlm_gguf("qwen3vl", Some([2, 1, 1, 0]), 1);
+        let gguf_1d = synthetic_vlm_gguf("qwen3vl", None, 0);
+        let file_mrope = TempGguf::new("seq-mrope", &gguf_mrope);
+        let file_1d = TempGguf::new("seq-1d", &gguf_1d);
+
+        // Text-only turn on M-RoPE VLM must match 1D RoPE bit-for-bit
+        let mut b_mrope = CpuBackend::open(&file_mrope.0, &test_config(64)).unwrap();
+        let mut b_1d = CpuBackend::open(&file_1d.0, &test_config(64)).unwrap();
+        b_mrope.evaluate(&[1, 2, 4, 5], 0).unwrap();
+        b_1d.evaluate(&[1, 2, 4, 5], 0).unwrap();
+        assert_eq!(b_mrope.rope_delta, 0);
+        assert_eq!(
+            b_mrope.logits().unwrap(),
+            b_1d.logits().unwrap(),
+            "text-only turn on M-RoPE VLM must match 1D RoPE bit-for-bit"
+        );
+
+        // sequential_prefill = true must match batched prefill for spatial + DeepStack
+        let width = 8usize;
+        let grid_w = 2usize;
+        let grid_h = 3usize;
+        let total_tokens = grid_w * grid_h;
+        let embeddings: Vec<f32> = (0..total_tokens * width)
+            .map(|i| ((i as f32) * 0.13 + 0.2).sin())
+            .collect();
+        let deepstack_l0: Vec<f32> = (0..total_tokens * width)
+            .map(|i| ((i as f32) * 0.09 - 0.1).cos() * 0.2)
+            .collect();
+
+        let mut batched = CpuBackend::open(&file_mrope.0, &test_config(64)).unwrap();
+        let mut seq = CpuBackend::open_with_options(
+            &file_mrope.0,
+            &test_config(64),
+            CpuOptions {
+                sequential_prefill: true,
+                ..CpuOptions::default()
+            },
+        )
+        .unwrap();
+
+        let slice = VisionChunkSlice {
+            embeddings: &embeddings,
+            grid_w,
+            grid_h,
+            token_offset: 0,
+            total_tokens,
+            deepstack: std::slice::from_ref(&deepstack_l0),
+        };
+        batched.evaluate(&[1, 2], 0).unwrap();
+        batched.evaluate_vision_embeddings(slice, 2).unwrap();
+        batched.evaluate(&[4, 5], 8).unwrap();
+
+        seq.evaluate(&[1, 2], 0).unwrap();
+        seq.evaluate_vision_embeddings(slice, 2).unwrap();
+        seq.evaluate(&[4, 5], 8).unwrap();
+
+        assert_eq!(batched.rope_delta, -3);
+        assert_eq!(seq.rope_delta, -3);
+        assert_eq!(
+            batched.logits().unwrap(),
+            seq.logits().unwrap(),
+            "sequential_prefill must produce bit-identical logits to batched M-RoPE + DeepStack"
+        );
+    }
+
+    #[test]
+    fn executor_prefill_chunks_and_for_sampling_preserve_mrope_rope_delta_and_deepstack() {
+        let gguf = synthetic_vlm_gguf("qwen3vl", Some([2, 1, 1, 0]), 1);
+        let file = TempGguf::new("executor-for-sampling", &gguf);
+
+        let width = 8usize;
+        let grid_w = 2usize;
+        let grid_h = 3usize;
+        let total_tokens = grid_w * grid_h;
+        let embeddings: Vec<f32> = (0..total_tokens * width)
+            .map(|i| ((i as f32) * 0.11 - 0.5).sin())
+            .collect();
+        let deepstack_l0: Vec<f32> = (0..total_tokens * width)
+            .map(|i| ((i as f32) * 0.07 + 0.3).cos() * 0.25)
+            .collect();
+
+        // Reference: single-chunk evaluate_vision_embeddings
+        let mut ref_backend = CpuBackend::open(&file.0, &test_config(64)).unwrap();
+        ref_backend.evaluate(&[1, 2], 0).unwrap();
+        ref_backend
+            .evaluate_vision_embeddings(
+                VisionChunkSlice {
+                    embeddings: &embeddings,
+                    grid_w,
+                    grid_h,
+                    token_offset: 0,
+                    total_tokens,
+                    deepstack: std::slice::from_ref(&deepstack_l0),
+                },
+                2,
+            )
+            .unwrap();
+        ref_backend.evaluate(&[4, 5], 8).unwrap();
+        let ref_logits = ref_backend.logits().unwrap().to_vec();
+        assert_eq!(ref_backend.rope_delta, -3);
+
+        // Multi-chunk via evaluate_vision_embeddings_for_sampling (the path used by prefill_chunks)
+        let mut sampling_backend = CpuBackend::open(&file.0, &test_config(2)).unwrap();
+        sampling_backend.evaluate_for_sampling(&[1, 2], 0).unwrap();
+        let ds_slice = std::slice::from_ref(&deepstack_l0);
+        for sub_idx in 0..3 {
+            let tok_start = sub_idx * 2;
+            let tok_end = tok_start + 2;
+            let sub = &embeddings[tok_start * width..tok_end * width];
+            let slice = VisionChunkSlice {
+                embeddings: sub,
+                grid_w,
+                grid_h,
+                token_offset: tok_start,
+                total_tokens,
+                deepstack: ds_slice,
+            };
+            sampling_backend
+                .evaluate_vision_embeddings_for_sampling(slice, (2 + tok_start) as u32)
+                .unwrap();
+        }
+        assert_eq!(
+            sampling_backend.rope_delta, -3,
+            "evaluate_vision_embeddings_for_sampling must update rope_delta"
+        );
+        sampling_backend.evaluate_for_sampling(&[4, 5], 8).unwrap();
+        assert_eq!(
+            ref_logits,
+            sampling_backend.logits().unwrap(),
+            "evaluate_vision_embeddings_for_sampling must preserve M-RoPE, rope_delta, and DeepStack"
+        );
+
+        // End-to-end Executor::generate_multimodal_streaming via Box<CpuBackend>
+        // with prefill_chunk = 2 vs prefill_chunk = 64
+        let chunks = vec![
+            PromptChunk::Tokens(vec![1, 2]),
+            PromptChunk::Embeddings {
+                data: embeddings,
+                count: total_tokens,
+                grid_w,
+                grid_h,
+                deepstack: vec![deepstack_l0],
+            },
+            PromptChunk::Tokens(vec![4, 5]),
+        ];
+        let cfg_single = test_config(64);
+        let cfg_chunked = test_config(2);
+        let mut exec_single = crate::Executor::new(
+            Box::new(CpuBackend::open(&file.0, &cfg_single).unwrap()),
+            cfg_single,
+        )
+        .unwrap();
+        let mut exec_chunked = crate::Executor::new(
+            Box::new(CpuBackend::open(&file.0, &cfg_chunked).unwrap()),
+            cfg_chunked,
+        )
+        .unwrap();
+        let sample_single = exec_single
+            .generate_multimodal_streaming(&chunks, 3, GenerationMode::FixedLength, |_| Ok(()))
+            .unwrap();
+        let sample_chunked = exec_chunked
+            .generate_multimodal_streaming(&chunks, 3, GenerationMode::FixedLength, |_| Ok(()))
+            .unwrap();
+        assert_eq!(
+            sample_single.generated_tokens, sample_chunked.generated_tokens,
+            "Executor multimodal generation must match between prefill_chunk=64 and prefill_chunk=2"
+        );
     }
 }

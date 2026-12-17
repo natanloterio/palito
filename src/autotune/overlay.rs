@@ -437,6 +437,53 @@ impl VaultReader {
         self.fingerprint
     }
 
+    /// Reads an entire 2D or 3D tensor from the verified read-only `.gguf` Vault.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn read_full_tensor(&self, tensor_name: &str) -> Result<Tensor> {
+        let loc = self
+            .locations
+            .get(tensor_name)
+            .ok_or_else(|| Error::Invalid(format!("missing Vault tensor {tensor_name}")))?;
+        if crate::gguf::qtip_symbol_bits(loc.kind).is_some() {
+            return Err(Error::Invalid(format!(
+                "surgical Vault read does not support QTIP tensor {tensor_name}"
+            )));
+        }
+        let (gguf_block, gguf_size, _) = crate::gguf::layout(loc.kind)?;
+        let elems: usize = loc
+            .dims
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| Error::Invalid("Vault tensor element count overflow".into()))?;
+        let mut file = self.open_verified()?;
+        file.seek(SeekFrom::Start(loc.file_offset))?;
+        let storage = if loc.kind == 0 {
+            let values = read_f32_exact(&mut file, elems, tensor_name)?;
+            Storage::F32(values)
+        } else {
+            let mut bytes = Vec::new();
+            bytes.reserve_exact(loc.byte_len);
+            bytes.resize(loc.byte_len, 0u8);
+            file.read_exact(&mut bytes)?;
+            if !crate::gguf::all_finite_packed(loc.kind, &bytes, gguf_size) {
+                return Err(Error::Invalid(format!(
+                    "non-finite packed weights in Vault tensor {tensor_name}"
+                )));
+            }
+            Storage::Packed {
+                kind: loc.kind,
+                bytes,
+            }
+        };
+        Ok(Tensor {
+            dims: loc.dims.clone(),
+            storage,
+            accelerated: crate::kernels::avx2_available(),
+            int8_kernels: false,
+            block_elements: if loc.kind == 0 { elems } else { gguf_block },
+        })
+    }
+
     fn open_verified(&self) -> Result<File> {
         let current = VaultFingerprint::from_file(&self.model_path)?;
         if current != self.fingerprint {

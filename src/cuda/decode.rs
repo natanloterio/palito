@@ -187,13 +187,13 @@ const REPLAYS_IN_FLIGHT: usize = 2;
 
 impl DecodeState {
     pub fn bytes(vocabulary: usize) -> u64 {
-        (12 + 2 * vocabulary.div_ceil(256)) as u64 * 4
+        (13 + 2 * vocabulary.div_ceil(256)) as u64 * 4
     }
 
     pub fn new(stream: &Arc<CudaStream>, vocabulary: usize) -> Result<Self> {
         Ok(Self {
             graph: None,
-            control: stream.alloc_zeros(3).map_err(failure)?,
+            control: stream.alloc_zeros(4).map_err(failure)?,
             scores: stream
                 .alloc_zeros(vocabulary.div_ceil(256))
                 .map_err(failure)?,
@@ -403,7 +403,10 @@ impl CudaBackend {
             .as_mut()
             .ok_or_else(|| failure("decode state missing"))?;
         self.stream
-            .memcpy_htod(&[token, position as i32, slot], &mut decode.control)
+            .memcpy_htod(
+                &[token, position as i32, slot, self.state.rope_delta],
+                &mut decode.control,
+            )
             .map_err(failure)
     }
 
@@ -1206,7 +1209,7 @@ mod tests {
                 let mut state = DecodeState::new(&harness.stream, count)?;
                 harness
                     .stream
-                    .memcpy_htod(&[0, 7, 0], &mut state.control)
+                    .memcpy_htod(&[0, 7, 0, 0], &mut state.control)
                     .map_err(failure)?;
                 let mut status = harness.stream.alloc_zeros::<i32>(1).map_err(failure)?;
                 let n = count as i32;
@@ -1239,7 +1242,7 @@ mod tests {
                     assert_eq!(actual[0], greedy(&values)?);
                     assert_eq!(
                         harness.stream.clone_dtoh(&state.control).map_err(failure)?,
-                        [actual[0], 8, 1]
+                        [actual[0], 8, 1, 0]
                     );
                 }
                 assert!(actual[1..8].iter().all(|&id| id == 0));

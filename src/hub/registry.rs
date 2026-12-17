@@ -5,7 +5,7 @@
 //! it from GitHub (cached for a day) so new models need no release.
 
 use super::valid_segment;
-use palito::{Error, Result};
+use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -115,7 +115,7 @@ impl Registry {
         self.models
             .iter()
             .flat_map(|e| std::iter::once(&e.name).chain(&e.aliases))
-            .map(|known| (crate::cli_ui::edit_distance(name, known), known))
+            .map(|known| (super::edit_distance(name, known), known))
             .filter(|(distance, known)| *distance <= 3.max(known.len() / 3))
             .min_by_key(|(distance, _)| *distance)
             .map(|(_, known)| known.as_str())
@@ -206,5 +206,62 @@ mod tests {
     fn min_version_compares_numerically() {
         assert!(version_tuple("0.15.0") > version_tuple("0.9.9"));
         assert!(version_tuple("1.0.0-rc1") >= version_tuple("1.0.0"));
+    }
+
+    #[test]
+    fn embedded_registry_resolves_tts_and_vocoder_entries() {
+        let registry = Registry::embedded();
+
+        let outetts_500m = registry
+            .find("outetts-0.3-500m")
+            .expect("outetts-0.3-500m must exist in embedded registry");
+        assert_eq!(registry.find("outetts"), Some(outetts_500m));
+        assert_eq!(registry.find("outetts-500m"), Some(outetts_500m));
+        assert_eq!(outetts_500m.repo, "OuteAI/OuteTTS-0.3-500M-GGUF");
+        assert_eq!(
+            outetts_500m.revision,
+            "ae0577d4386cfb6f442a610a1ec5f2a27d935fc4"
+        );
+        assert_eq!(outetts_500m.file, "OuteTTS-0.3-500M-Q4_K_M.gguf");
+        assert_eq!(outetts_500m.size, 403_406_592);
+        assert_eq!(
+            outetts_500m.sha256,
+            "b53906ffb95c7d7f14c658fd342e036c1f41bf3ff57eb79a9edb412d424d0129"
+        );
+        assert!(outetts_500m.supported());
+
+        let outetts_1b = registry
+            .find("outetts-1.0-1b")
+            .expect("outetts-1.0-1b must exist in embedded registry");
+        assert_eq!(registry.find("llama-outetts-1.0-1b"), Some(outetts_1b));
+        assert_eq!(outetts_1b.repo, "OuteAI/Llama-OuteTTS-1.0-1B-GGUF");
+        assert_eq!(
+            outetts_1b.revision,
+            "f0a131bce9ca77922d38da5af18db11d29b6b768"
+        );
+        assert_eq!(outetts_1b.file, "Llama-OuteTTS-1.0-1B-Q4_K_M.gguf");
+        assert_eq!(outetts_1b.size, 818_168_800);
+        assert_eq!(
+            outetts_1b.sha256,
+            "4713e9f50ec53500bb6cff56a95940d944ad5e637f6abc8a4780f07e2a71d41f"
+        );
+        assert!(outetts_1b.supported());
+
+        let wavtokenizer = registry
+            .find("wavtokenizer-large-75")
+            .expect("wavtokenizer-large-75 must exist in embedded registry");
+        assert_eq!(registry.find("wavtokenizer"), Some(wavtokenizer));
+        assert_eq!(wavtokenizer.repo, "ggml-org/WavTokenizer");
+        assert_eq!(
+            wavtokenizer.revision,
+            "0c97fdc098158ec9bf4e703cd5f81a5aa20520e6"
+        );
+        assert_eq!(wavtokenizer.file, "WavTokenizer-Large-75-F16.gguf");
+        assert_eq!(wavtokenizer.size, 130_186_688);
+        assert_eq!(
+            wavtokenizer.sha256,
+            "2356baa8631cc2995ea3465196a017a2733600d849a91180c0f97fa7fb375bbe"
+        );
+        assert!(wavtokenizer.supported());
     }
 }

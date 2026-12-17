@@ -2611,6 +2611,7 @@ impl CudaBackend {
             && self.kv_format == kv::KvFormat::F16
             && s.dim == 128
             && s.rotary_dim == s.dim
+            && s.mrope_sections.is_none()
             && s.experts == 0
             && s.kv_heads > 0
             && s.heads % s.kv_heads == 0

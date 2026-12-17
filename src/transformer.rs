@@ -551,6 +551,11 @@ pub(crate) struct Spec {
     pub residual_scale: f32,
     pub logit_scale: f32,
     pub neox: bool,
+    pub mrope_sections: Option<[usize; 3]>,
+    pub mrope_interleaved: bool,
+    #[allow(dead_code)]
+    pub n_deepstack_layers: usize,
+    #[allow(dead_code)]
     pub multi_slot: bool,
     pub eog: Vec<i32>,
     pub tokenizer: Result<std::sync::Arc<Tokenizer>>,
@@ -759,10 +764,10 @@ impl Weights<Tensor> {
         let arch = model.text("general.architecture")?.to_owned();
         let (qwen, moe) = match arch.as_str() {
             "llama" => (false, false),
-            "qwen3" => (true, false),
+            "qwen3" | "qwen3vl" => (true, false),
             "qwen3moe" => (true, true),
             "olmoe" => (false, true),
-            "gemma2" | "gemma3" | "phi3" | "qwen2" | "starcoder2" | "gpt2" | "bloom"
+            "gemma2" | "gemma3" | "phi3" | "qwen2" | "qwen2vl" | "starcoder2" | "gpt2" | "bloom"
             | "gptneox" | "olmo" | "olmo2" | "granite" => (false, false),
             _ => return Err(invalid(format!("unsupported architecture {arch}"))),
         };
@@ -775,7 +780,7 @@ impl Weights<Tensor> {
             && ["rope_factors_short.weight", "rope_factors_long.weight"]
                 .iter()
                 .any(|name| model.tensors.contains_key(*name));
-        let qwen2 = arch == "qwen2";
+        let qwen2 = arch == "qwen2" || arch == "qwen2vl";
         let starcoder2 = arch == "starcoder2";
         let gpt2 = arch == "gpt2";
         let bloom = arch == "bloom";
@@ -967,6 +972,8 @@ impl Weights<Tensor> {
         } else {
             dim
         };
+        let (mrope_sections, mrope_interleaved, n_deepstack_layers) =
+            parse_mrope_metadata(&model.metadata, &arch, rotary_dim)?;
         let q_width = heads
             .checked_mul(dim)
             .ok_or_else(|| invalid("query width overflow"))?;
@@ -1491,6 +1498,9 @@ impl Weights<Tensor> {
                     || gptneox
                     || olmo2
                     || olmoe,
+                mrope_sections,
+                mrope_interleaved,
+                n_deepstack_layers,
                 eog,
                 tokenizer,
             },
@@ -1560,6 +1570,74 @@ impl Weights<Tensor> {
     }
 }
 
+fn parse_mrope_metadata(
+    metadata: &std::collections::HashMap<String, Value>,
+    arch: &str,
+    rotary_dim: usize,
+) -> Result<(Option<[usize; 3]>, bool, usize)> {
+    let sections_key = format!("{arch}.rope.dimension_sections");
+    let mrope_sections = match metadata.get(&sections_key) {
+        None => None,
+        Some(Value::Integers(vals)) if vals.len() == 3 || (vals.len() == 4 && vals[3] == 0) => {
+            let s0 = usize::try_from(vals[0])
+                .map_err(|_| invalid(format!("invalid {sections_key}")))?;
+            let s1 = usize::try_from(vals[1])
+                .map_err(|_| invalid(format!("invalid {sections_key}")))?;
+            let s2 = usize::try_from(vals[2])
+                .map_err(|_| invalid(format!("invalid {sections_key}")))?;
+            let sum = s0
+                .checked_add(s1)
+                .and_then(|v| v.checked_add(s2))
+                .ok_or_else(|| invalid(format!("{sections_key} overflow")))?;
+            if sum > 0 {
+                if sum.checked_mul(2) != Some(rotary_dim) {
+                    return Err(invalid(format!(
+                        "{sections_key} sum {sum} * 2 != rotary_dim {rotary_dim}"
+                    )));
+                }
+                Some([s0, s1, s2])
+            } else {
+                None
+            }
+        }
+        Some(_) => return Err(invalid(format!("invalid {sections_key}"))),
+    };
+    let mrope_interleaved = arch == "qwen3vl" && mrope_sections.is_some();
+    let deepstack_key = format!("{arch}.n_deepstack_layers");
+    let n_deepstack_layers = match metadata.get(&deepstack_key) {
+        None => 0,
+        Some(Value::Integer(n)) => {
+            usize::try_from(*n).map_err(|_| invalid(format!("invalid {deepstack_key}")))?
+        }
+        Some(_) => return Err(invalid(format!("invalid {deepstack_key}"))),
+    };
+    Ok((mrope_sections, mrope_interleaved, n_deepstack_layers))
+}
+
+#[allow(dead_code)]
+pub(crate) fn mrope_pair_position(
+    pair: usize,
+    pos: [i32; 3],
+    sections: [usize; 3],
+    interleaved: bool,
+) -> i32 {
+    if interleaved {
+        if pair % 3 == 1 && pair < 3 * sections[1] {
+            pos[1]
+        } else if pair % 3 == 2 && pair < 3 * sections[2] {
+            pos[2]
+        } else {
+            pos[0]
+        }
+    } else if pair < sections[0] {
+        pos[0]
+    } else if pair < sections[0] + sections[1] {
+        pos[1]
+    } else {
+        pos[2]
+    }
+}
+
 pub(crate) fn route(scores: &[f32], used: usize) -> Result<Vec<(usize, f32)>> {
     route_softmax(scores, used, true)
 }
@@ -1604,5 +1682,97 @@ mod tests {
         assert!(route(&[f32::NAN], 1).is_err());
         assert!(route(&[0.0], 2).is_err());
         assert!(route(&[0.0], 0).is_err());
+    }
+}
+
+#[cfg(test)]
+mod mrope_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn contiguous_qwen2vl_sections_map_pairs_to_t_y_x() {
+        let sections = [16, 24, 24];
+        let pos = [10, 25, 42];
+        assert_eq!(mrope_pair_position(0, pos, sections, false), 10);
+        assert_eq!(mrope_pair_position(15, pos, sections, false), 10);
+        assert_eq!(mrope_pair_position(16, pos, sections, false), 25);
+        assert_eq!(mrope_pair_position(39, pos, sections, false), 25);
+        assert_eq!(mrope_pair_position(40, pos, sections, false), 42);
+        assert_eq!(mrope_pair_position(63, pos, sections, false), 42);
+    }
+
+    #[test]
+    fn interleaved_qwen3vl_imrope_sections_match_axis_quotas() {
+        let sections = [24, 20, 20];
+        let pos = [10, 25, 42];
+        assert_eq!(mrope_pair_position(0, pos, sections, true), 10);
+        assert_eq!(mrope_pair_position(1, pos, sections, true), 25);
+        assert_eq!(mrope_pair_position(2, pos, sections, true), 42);
+        assert_eq!(mrope_pair_position(57, pos, sections, true), 10);
+        assert_eq!(mrope_pair_position(58, pos, sections, true), 25);
+        assert_eq!(mrope_pair_position(59, pos, sections, true), 42);
+        for pair in 60..=63 {
+            assert_eq!(mrope_pair_position(pair, pos, sections, true), 10);
+        }
+
+        let mut counts = (0usize, 0usize, 0usize);
+        for pair in 0..64 {
+            match mrope_pair_position(pair, pos, sections, true) {
+                10 => counts.0 += 1,
+                25 => counts.1 += 1,
+                42 => counts.2 += 1,
+                other => panic!("unexpected position {other} at pair {pair}"),
+            }
+        }
+        assert_eq!(counts, (24, 20, 20));
+    }
+
+    #[test]
+    fn text_token_identity_for_both_layouts() {
+        let pos = [77, 77, 77];
+        for pair in 0..64 {
+            assert_eq!(mrope_pair_position(pair, pos, [16, 24, 24], false), 77);
+            assert_eq!(mrope_pair_position(pair, pos, [24, 20, 20], true), 77);
+        }
+    }
+
+    #[test]
+    fn parses_gguf_dimension_sections_and_deepstack_layers() {
+        let mut meta = HashMap::new();
+        meta.insert(
+            "qwen2vl.rope.dimension_sections".to_string(),
+            Value::Integers(vec![16, 24, 24, 0]),
+        );
+        let (sections, interleaved, deepstack) =
+            parse_mrope_metadata(&meta, "qwen2vl", 128).unwrap();
+        assert_eq!(sections, Some([16, 24, 24]));
+        assert!(!interleaved);
+        assert_eq!(deepstack, 0);
+
+        let mut meta3 = HashMap::new();
+        meta3.insert(
+            "qwen3vl.rope.dimension_sections".to_string(),
+            Value::Integers(vec![24, 20, 20, 0]),
+        );
+        meta3.insert(
+            "qwen3vl.n_deepstack_layers".to_string(),
+            Value::Integer(3),
+        );
+        let (sections, interleaved, deepstack) =
+            parse_mrope_metadata(&meta3, "qwen3vl", 128).unwrap();
+        assert_eq!(sections, Some([24, 20, 20]));
+        assert!(interleaved);
+        assert_eq!(deepstack, 3);
+
+        // Mismatched rotary_dim must fail
+        assert!(parse_mrope_metadata(&meta3, "qwen3vl", 64).is_err());
+
+        // Missing metadata returns None / false / 0
+        let empty = HashMap::new();
+        assert_eq!(
+            parse_mrope_metadata(&empty, "qwen3", 128).unwrap(),
+            (None, false, 0)
+        );
     }
 }

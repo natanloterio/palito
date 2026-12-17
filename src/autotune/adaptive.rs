@@ -1,7 +1,7 @@
 use crate::autotune::BIT1_BLOCK_COLS;
 use crate::autotune::bit1::Bit1Matrix;
 use crate::autotune::overlay::{OverlayEntry, VaultReader};
-use crate::gguf::Tensor;
+use crate::gguf::{Storage, Tensor};
 use crate::{Error, Result};
 
 /// Adaptive 2D dense projection: zero-overhead pass-through when `Untuned`,
@@ -746,6 +746,15 @@ impl AdaptiveMoe {
                 .collect(),
         };
         if cold_indices.is_empty() {
+            if let Self::Tuned {
+                experts,
+                width,
+                rows,
+            } = self
+            {
+                let merged = reassemble_moe_tensor(experts, *width, *rows)?;
+                *self = Self::Untuned(merged);
+            }
             return Ok(Vec::new());
         }
         self.heal_experts(&cold_indices, vault, tensor_name)?;
@@ -758,9 +767,13 @@ impl AdaptiveMoe {
         vault: &VaultReader,
         tensor_name: &str,
     ) -> Result<usize> {
-        let experts = match self {
+        let (experts, width, rows) = match self {
             Self::Untuned(_) => return Ok(0),
-            Self::Tuned { experts, .. } => experts,
+            Self::Tuned {
+                experts,
+                width,
+                rows,
+            } => (experts, *width, *rows),
         };
 
         let to_heal: Vec<usize> = heal
@@ -792,6 +805,12 @@ impl AdaptiveMoe {
         let healed_count = restored.len();
         for (e, t) in restored {
             experts[e] = ExpertSlot::Hot(t);
+        }
+
+        let all_hot = experts.iter().all(|s| matches!(s, ExpertSlot::Hot(_)));
+        if all_hot {
+            let merged = reassemble_moe_tensor(experts, width, rows)?;
+            *self = Self::Untuned(merged);
         }
         Ok(healed_count)
     }
@@ -840,6 +859,114 @@ impl AdaptiveMoe {
     }
 }
 
+fn reassemble_moe_tensor(experts: &[ExpertSlot], width: usize, rows: usize) -> Result<Tensor> {
+    let num_experts = experts.len();
+    let Some(ExpertSlot::Hot(first)) = experts.first() else {
+        return Err(Error::Invalid(
+            "cannot reassemble MoE tensor without hot experts".into(),
+        ));
+    };
+    let accelerated = first.accelerated;
+    let int8_kernels = first.int8_kernels;
+    let expert_elems = width
+        .checked_mul(rows)
+        .ok_or_else(|| Error::Invalid("MoE tensor reassembly element count overflow".into()))?;
+
+    match &first.storage {
+        Storage::F32(_) => {
+            let total_elems = expert_elems
+                .checked_mul(num_experts)
+                .ok_or_else(|| Error::Invalid("MoE tensor reassembly total size overflow".into()))?;
+            let mut values = Vec::with_capacity(total_elems);
+            for slot in experts {
+                let ExpertSlot::Hot(t) = slot else {
+                    return Err(Error::Invalid(
+                        "cannot reassemble MoE tensor with cold expert".into(),
+                    ));
+                };
+                if t.dims != [width, rows] {
+                    return Err(Error::Invalid(format!(
+                        "MoE expert shape mismatch: expected [{width}, {rows}], got {:?}",
+                        t.dims
+                    )));
+                }
+                let Storage::F32(v) = &t.storage else {
+                    return Err(Error::Invalid(
+                        "MoE expert storage variant mismatch during F32 reassembly".into(),
+                    ));
+                };
+                if v.len() != expert_elems {
+                    return Err(Error::Invalid(
+                        "F32 MoE expert storage length mismatch during reassembly".into(),
+                    ));
+                }
+                values.extend_from_slice(v);
+            }
+            values.shrink_to_fit();
+            Ok(Tensor {
+                dims: vec![width, rows, num_experts],
+                storage: Storage::F32(values),
+                accelerated,
+                int8_kernels,
+                block_elements: total_elems,
+            })
+        }
+        Storage::Packed { kind, .. } => {
+            let kind = *kind;
+            let (gguf_block, gguf_size, _) = crate::gguf::layout(kind)?;
+            if !width.is_multiple_of(gguf_block) {
+                return Err(Error::Invalid(format!(
+                    "MoE tensor width ({width}) is not divisible by GGUF block size ({gguf_block})"
+                )));
+            }
+            let expert_bytes = (expert_elems / gguf_block)
+                .checked_mul(gguf_size)
+                .ok_or_else(|| Error::Invalid("MoE tensor reassembly byte size overflow".into()))?;
+            let total_bytes = expert_bytes
+                .checked_mul(num_experts)
+                .ok_or_else(|| {
+                    Error::Invalid("MoE tensor reassembly total byte size overflow".into())
+                })?;
+            let mut bytes = Vec::with_capacity(total_bytes);
+            for slot in experts {
+                let ExpertSlot::Hot(t) = slot else {
+                    return Err(Error::Invalid(
+                        "cannot reassemble MoE tensor with cold expert".into(),
+                    ));
+                };
+                if t.dims != [width, rows] {
+                    return Err(Error::Invalid(format!(
+                        "MoE expert shape mismatch: expected [{width}, {rows}], got {:?}",
+                        t.dims
+                    )));
+                }
+                let Storage::Packed { kind: k, bytes: b } = &t.storage else {
+                    return Err(Error::Invalid(
+                        "MoE expert storage variant mismatch during Packed reassembly".into(),
+                    ));
+                };
+                if *k != kind || b.len() != expert_bytes {
+                    return Err(Error::Invalid(
+                        "packed MoE expert kind or byte length mismatch during reassembly".into(),
+                    ));
+                }
+                bytes.extend_from_slice(b);
+            }
+            bytes.shrink_to_fit();
+            Ok(Tensor {
+                dims: vec![width, rows, num_experts],
+                storage: Storage::Packed { kind, bytes },
+                accelerated,
+                int8_kernels,
+                block_elements: gguf_block,
+            })
+        }
+        Storage::DeferredPacked { .. } => Err(Error::Invalid(
+            "cannot reassemble deferred packed MoE tensor".into(),
+        )),
+    }
+}
+
 fn gather_col_blocks(
     input: &[f32],
     width: usize,
@@ -863,7 +990,7 @@ fn gather_col_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gguf::{QTIP2_KIND, QTIP3_KIND, Storage};
+    use crate::gguf::{QTIP2_KIND, QTIP3_KIND};
     use std::sync::{Arc, Mutex};
 
     fn dummy_tensor(dims: Vec<usize>, storage: Storage) -> Tensor {
@@ -992,5 +1119,204 @@ mod tests {
         // Calling with subset [3] is a no-op.
         assert_eq!(dense.demote_additional_blocks(&[3], &energy2).unwrap(), 0);
         assert_eq!(dense.allocated_bytes(), b50);
+    }
+
+    fn write_moe_vault_gguf(path: &std::path::Path) {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        bytes.extend_from_slice(&2u64.to_le_bytes()); // 2 tensors
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // 0 metadata
+
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+
+        let dims: [u64; 3] = [256, 256, 4];
+        let elems = (dims[0] * dims[1] * dims[2]) as usize;
+        let mut data = Vec::new();
+
+        // Tensor 0: F32 [256, 256, 4]
+        push_str(&mut bytes, "blk.0.ffn_gate_exps.weight");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        for d in dims {
+            bytes.extend_from_slice(&d.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // GGML_TYPE_F32
+        bytes.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        for i in 0..elems {
+            let v = (((i * 7 + 3) % 29) as f32 - 14.0) * 0.01;
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+
+        // Tensor 1: Q4_0 [256, 256, 4]
+        while !data.len().is_multiple_of(32) {
+            data.push(0);
+        }
+        push_str(&mut bytes, "blk.0.ffn_up_exps.weight");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        for d in dims {
+            bytes.extend_from_slice(&d.to_le_bytes());
+        }
+        bytes.extend_from_slice(&2u32.to_le_bytes()); // GGML_TYPE_Q4_0
+        bytes.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        let n_blocks = elems / 32;
+        for b in 0..n_blocks {
+            let scale = half::f16::from_f32(0.05 + (b % 13) as f32 * 0.01);
+            data.extend_from_slice(&scale.to_bits().to_le_bytes());
+            for j in 0..16u8 {
+                let lo = ((b as u8).wrapping_add(j)) & 0x0f;
+                let hi = ((b as u8).wrapping_mul(3).wrapping_add(j)) & 0x0f;
+                data.push(lo | (hi << 4));
+            }
+        }
+
+        while !bytes.len().is_multiple_of(32) {
+            bytes.push(0);
+        }
+        bytes.extend_from_slice(&data);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn adaptive_moe_collapses_back_to_untuned_when_all_cold_experts_are_healed() {
+        let vault_path = std::env::temp_dir().join(format!(
+            "palito-adaptive-moe-collapse-{}.gguf",
+            std::process::id()
+        ));
+        write_moe_vault_gguf(&vault_path);
+
+        let mut full = crate::gguf::Gguf::open(&vault_path, false).unwrap();
+        let vault = VaultReader::open(&vault_path).unwrap();
+        let energy = vec![1.0f64; 256];
+
+        let input: Vec<f32> = (0..256).map(|i| ((i as f32) * 0.031).sin() * 0.5).collect();
+        let active_experts = [0usize, 2usize];
+        let expert_offsets = [0usize, 1usize, 1usize, 2usize, 2usize];
+        let assign_tokens = [0u32, 0u32];
+
+        // Case 1: F32 tensor healed via `heal_experts` with all cold indices
+        {
+            let name = "blk.0.ffn_gate_exps.weight";
+            let orig = full.tensors.remove(name).unwrap();
+            let orig_dims = orig.dims.clone();
+            let orig_block_elements = orig.block_elements;
+            let orig_accelerated = orig.accelerated;
+            let orig_int8_kernels = orig.int8_kernels;
+            let mut expected_inter = vec![0.0f32; 2 * 256];
+            let mut expected_down = vec![0.0f32; 2 * 256];
+            let mut q_scratch =
+                crate::kernels::MoeQuantScratch::new(true, true, true, true, 1, 2, 256, 256);
+            Tensor::multiply_experts_grouped(
+                &orig,
+                &orig,
+                &orig,
+                &input,
+                1,
+                &active_experts,
+                &expert_offsets,
+                &assign_tokens,
+                false,
+                &mut expected_inter,
+                &mut expected_down,
+                &mut q_scratch,
+            );
+
+            let mut moe = AdaptiveMoe::from_tensor(orig);
+            moe.demote_experts(&[1, 3], &energy).unwrap();
+            assert!(moe.as_untuned().is_none());
+            assert!(!moe.supports_autotune());
+
+            assert_eq!(moe.heal_experts(&[1, 3], &vault, name).unwrap(), 2);
+            assert!(moe.as_untuned().is_some());
+            assert!(moe.supports_autotune());
+
+            let collapsed = moe.as_untuned().unwrap();
+            assert_eq!(collapsed.dims, orig_dims);
+            assert_eq!(collapsed.block_elements, orig_block_elements);
+            assert_eq!(collapsed.accelerated, orig_accelerated);
+            assert_eq!(collapsed.int8_kernels, orig_int8_kernels);
+
+            let mut actual_inter = vec![0.0f32; 2 * 256];
+            let mut actual_down = vec![0.0f32; 2 * 256];
+            Tensor::multiply_experts_grouped(
+                collapsed,
+                collapsed,
+                collapsed,
+                &input,
+                1,
+                &active_experts,
+                &expert_offsets,
+                &assign_tokens,
+                false,
+                &mut actual_inter,
+                &mut actual_down,
+                &mut q_scratch,
+            );
+            assert_eq!(actual_down, expected_down);
+        }
+
+        // Case 2: Packed Q4_0 tensor healed via `heal_all`
+        {
+            let name = "blk.0.ffn_up_exps.weight";
+            let orig = full.tensors.remove(name).unwrap();
+            let orig_dims = orig.dims.clone();
+            let orig_block_elements = orig.block_elements;
+            let orig_accelerated = orig.accelerated;
+            let orig_int8_kernels = orig.int8_kernels;
+            let mut expected_inter = vec![0.0f32; 2 * 256];
+            let mut expected_down = vec![0.0f32; 2 * 256];
+            let mut q_scratch =
+                crate::kernels::MoeQuantScratch::new(true, true, true, true, 1, 2, 256, 256);
+            Tensor::multiply_experts_grouped(
+                &orig,
+                &orig,
+                &orig,
+                &input,
+                1,
+                &active_experts,
+                &expert_offsets,
+                &assign_tokens,
+                false,
+                &mut expected_inter,
+                &mut expected_down,
+                &mut q_scratch,
+            );
+
+            let mut moe = AdaptiveMoe::from_tensor(orig);
+            moe.demote_experts(&[0, 2], &energy).unwrap();
+            assert!(moe.as_untuned().is_none());
+            assert!(!moe.supports_autotune());
+
+            assert_eq!(moe.heal_all(&vault, name).unwrap(), vec![0, 2]);
+            assert!(moe.as_untuned().is_some());
+            assert!(moe.supports_autotune());
+
+            let collapsed = moe.as_untuned().unwrap();
+            assert_eq!(collapsed.dims, orig_dims);
+            assert_eq!(collapsed.block_elements, orig_block_elements);
+            assert_eq!(collapsed.accelerated, orig_accelerated);
+            assert_eq!(collapsed.int8_kernels, orig_int8_kernels);
+
+            let mut actual_inter = vec![0.0f32; 2 * 256];
+            let mut actual_down = vec![0.0f32; 2 * 256];
+            Tensor::multiply_experts_grouped(
+                collapsed,
+                collapsed,
+                collapsed,
+                &input,
+                1,
+                &active_experts,
+                &expert_offsets,
+                &assign_tokens,
+                false,
+                &mut actual_inter,
+                &mut actual_down,
+                &mut q_scratch,
+            );
+            assert_eq!(actual_down, expected_down);
+        }
+
+        let _ = std::fs::remove_file(&vault_path);
     }
 }

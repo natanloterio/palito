@@ -1,6 +1,23 @@
-# Performance vs `llama.cpp` (NVIDIA RTX 5090 & Intel Core i9-14900K)
+# Performance vs The Big 5 (`Ollama`, `llama.cpp`, `ExLlamaV3`, `SGLang`, `vLLM`)
 
-All benchmarks strictly separate **Pure Single-Token Decode (`PALITO_NO_EAGLE3=1`)** from **Speculative Decode (`EAGLE-3` + `SuffixDecoding`, `exact_parity=true`)** under interleaved ABBA or identical HTTP SSE streaming runs.
+All benchmarks strictly separate **Pure Single-Token Decode (`PALITO_NO_EAGLE3=1`)** from **Speculative Decode (`EAGLE-3` + `SuffixDecoding`, `exact_parity=true`)** under interleaved ABBA or identical HTTP SSE streaming runs on an **NVIDIA GeForce RTX 5090 (32 GiB)** + **Intel Core i9-14900K (24C/32T)**.
+
+## 0. Latest Big 5 Benchmark Summary (`Palito 0.26.0` vs `Ollama`, `llama.cpp`, `ExLlamaV3`, `SGLang`, `vLLM`)
+
+Full tables, raw JSON telemetry, version digests, and reproduction instructions are in **[benchmarks/big5/README.md](../benchmarks/big5/README.md)**.
+
+- **Identical-Weights `FP8` & 8-Bit Class (`Qwen3-8B`, `ctx = 8192`):**
+  - **Single-user (`B = 1`):** **Palito Native `FP8`** (exact same `Qwen/Qwen3-8B-FP8` safetensors, WikiText-2 PPL `9.4754` vs vLLM `9.4870`) leads all engines at **`174.2 tok/s`** (`10.2 ms` TTFT, `3.56 s` ready, `+9,602 MiB` VRAM, `466 MiB` Host RSS) — beating `llama.cpp Q8_0` (`168.5 tok/s`), `SGLang 1.0.0 FP8` (`148.1 tok/s`, `110.2 s` ready), and `vLLM FP8` (`143.4 tok/s`, `100.9 s` ready). **Palito `Q8_0`** hits **`159.7 tok/s`**, **`9.9 ms` TTFT** (`#1`), **`0.86 s` ready**, and **`370 MiB` Host RSS** (`-95.8%` vs `llama.cpp` `8,746 MiB`).
+  - **Multi-client concurrency (`c = 1..16`):** **Palito Native `FP8`** sweeps every concurrency level `c = 1, 2, 4, 8, 16` on both **Prefix Cache ON** (**`2,264.2 tok/s`** / `28.3 ms` TTFT @ `c = 16`, ahead of Palito `Q8_0` `2,052.9`, SGLang `FP8` `2,035.0`, vLLM `FP8` `1,696.5`, and `llama.cpp Q8_0` `840.8`) and **Prefix Cache OFF** (**`830.1 tok/s`** vs SGLang `822.5` and vLLM `759.0`).
+  - **Strict JSON Schema (`strict: true`, 8-bit):** **Palito Native `FP8`** leads every metric (**`174.6 tok/s`**, **`12.7 ms` TTFT**, **`877.3 ms` wall** — `-11.5%` faster wall than SGLang `991.2 ms` and `-19.1%` faster than `llama.cpp Q8_0` `1,084.4 ms`).
+- **Smaller-Format Track (`PLT1` & `Q6_K` on `Qwen3-8B`):**
+  - **`PLT1` (`3.78 bpw`):** **`336.6 tok/s`** at `B = 1` (`0.51 s` ready), **`3,201.6 tok/s`** (`30.0 ms` TTFT) at `c = 16` PC ON, and scales to `c = 64` (**`3,194.0 tok/s`** with `--paged-kv`; **`3,222.1 tok/s`** concurrent strict JSON Schema).
+  - **Same-bytes `Q6_K`:** Sweeps `llama.cpp Q6_K` across `c = 1..16` on both PC ON (**`1,706.3 tok/s`** / `45.5 ms` TTFT vs `876.6 tok/s` / `813.9 ms` — **`1.95×` faster, `17.9×` lower TTFT**) and PC OFF (**`517.6`** vs `467.1 tok/s`).
+- **Llama-3.1-8B Sub-4-Bit Pareto (`3.0 bpw`, `ctx = 4096`):** Palito `PLT1` hits **`361.5 tok/s`**, **`0.95 s` ready**, **`+4,035 MiB` VRAM**, and **`8.2534` WikiText-2 PPL** — beating `llama.cpp IQ3_XXS` (`341.2 tok/s`, `9.0877` PPL) and `ExLlamaV3 3.0 bpw` (`216.8 tok/s`, `10.25 s` ready, `9.8579` PPL).
+- **Same-Bytes GGUF Sweep (`Suite 1`):** Palito beats `llama.cpp` and Ollama on `gemma4:e2b` (**`464.2`** vs `370.6` / `290.6 tok/s` @ 512), `qwen3.5:4b` (**`354.9`** vs `323.7` / `257.8 tok/s`), `Qwen3-8B Q6_K` (**`214.6`** vs `199.6` / `179.6 tok/s`, `-93.7%` Host RSS), and `Qwen3-30B-A3B Q4_K_M` (**`350.2`** vs `343.9` / `297.5 tok/s`, `472 MiB` vs `18,137 MiB` Host RSS, `-97.4%`).
+- **Batched Embeddings (`embeddinggemma-2:270m`), Speculative Decoding & 24T CPU:** Packed varlen INT8 MMQ hits **`13.93 ms` (`2,297.0 doc/s`)** at `b = 32` (**`3.21×`** vs `llama.cpp`); `EAGLE-3 + SuffixDecoding` hits **`572.2 tok/s`** on `Llama-3.1-8B` (**`1.66×`** vs `llama.cpp` spec) and **`432.2 tok/s`** on `Qwen3-8B` (**`2.09×`**); 24-thread `AVX-VNNI` CPU beats `llama.cpp` on `OLMoE-1B-7B` (**`59.1`** vs `48.3 tok/s`) and `Phi-3-mini` (**`20.4`** vs `19.5 tok/s`).
+
+---
 
 ## 1. Pure Single-Token Decode (No Speculative Decoding)
 

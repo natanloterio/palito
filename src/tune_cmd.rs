@@ -21,6 +21,20 @@ pub(crate) struct TuneArgs {
         value_name = "PCT"
     )]
     pub(crate) percentile: u8,
+    /// Optional override for dense block compression percentile (0 disables dense tuning).
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u8).range(0..=90),
+        value_name = "PCT"
+    )]
+    pub(crate) dense_percentile: Option<u8>,
+    /// Optional override for MoE expert compression percentile (0 disables MoE tuning).
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u8).range(0..=90),
+        value_name = "PCT"
+    )]
+    pub(crate) moe_percentile: Option<u8>,
     /// Minimum observed telemetry tokens required before tuning.
     #[arg(long, default_value_t = 1024, value_name = "N")]
     pub(crate) min_tokens: u64,
@@ -45,11 +59,19 @@ pub(crate) struct ResetArgs {
 pub(crate) fn tune(mut args: TuneArgs) -> Result<()> {
     crate::hub::commands::resolve_model(&mut args.model, false)?;
     cli_ui::check_model(&args.model)?;
-    if palito::plt1::is_plt1_file(&args.model) {
+    if palito::plt1::is_plt1_file(&args.model) || palito::plt1::is_plt2_file(&args.model) {
         return Err(Error::Invalid(
-            "--auto-tune currently supports GGUF models on --backend cpu".into(),
+            "--auto-tune currently supports GGUF models on --backend cpu or --backend cuda".into(),
         ));
     }
+    let policy = TunePolicy {
+        bottom_percentile: args.percentile,
+        dense_bottom_percentile: args.dense_percentile,
+        moe_bottom_percentile: args.moe_percentile,
+        min_tokens: args.min_tokens,
+        ..TunePolicy::default()
+    };
+    policy.validate()?;
     let sidecars = sidecar_paths(&args.model)?;
     if !sidecars.stats.exists() {
         return Err(Error::Invalid(format!(
@@ -57,11 +79,6 @@ pub(crate) fn tune(mut args: TuneArgs) -> Result<()> {
             args.model.display()
         )));
     }
-    let policy = TunePolicy {
-        bottom_percentile: args.percentile,
-        min_tokens: args.min_tokens,
-        ..TunePolicy::default()
-    };
     let report = tune_model(&args.model, &policy)?;
     if args.json {
         println!("{}", serde_json::to_string(&report)?);

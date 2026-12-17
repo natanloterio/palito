@@ -169,6 +169,20 @@ pub trait SlotTask {
     fn accept_embedded(&mut self, _vectors: Vec<Vec<f32>>) -> Result<Advance> {
         Err(Error::Backend("task cannot take batched embeddings".into()))
     }
+    /// Returns true while the task's output channel is full and cannot accept
+    /// more items without blocking. Tasks with a buffered item from a failed
+    /// `try_send` may attempt a non-blocking flush here; returning `false`
+    /// allows the scheduler to resume the slot.
+    fn poll_backpressure(&mut self) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotState {
+    Empty,
+    Active,
+    PausedBackpressure,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,6 +215,7 @@ pub const DEFAULT_PREFILL_INTERLEAVE_BUDGET: usize = 4096;
 
 pub struct Scheduler<T: SlotTask> {
     tasks: Vec<Option<T>>,
+    states: Vec<SlotState>,
     last_used: Vec<u64>,
     clock: u64,
     overlap: Option<PendingOverlap>,
@@ -230,12 +245,17 @@ impl<T: SlotTask> Scheduler<T> {
     pub fn with_overlap(slots: usize, overlap_allowed: bool) -> Self {
         Self {
             tasks: (0..slots).map(|_| None).collect(),
+            states: vec![SlotState::Empty; slots],
             last_used: vec![0; slots],
             clock: 0,
             overlap: None,
             overlap_allowed,
             prefill_interleave_budget: prefill_interleave_budget_env(),
         }
+    }
+
+    pub fn slot_state(&self, slot: usize) -> Option<SlotState> {
+        self.states.get(slot).copied()
     }
 
     /// Sets the maximum prefill tokens evaluated per round while decode slots are active
@@ -267,6 +287,7 @@ impl<T: SlotTask> Scheduler<T> {
             Some(slot) => {
                 self.touch(slot);
                 self.tasks[slot] = Some(task);
+                self.states[slot] = SlotState::Active;
             }
             None => task.fail("no free slot".into()),
         }
@@ -278,6 +299,7 @@ impl<T: SlotTask> Scheduler<T> {
         if self.is_idle() && self.overlap.is_none() {
             return Round::Idle;
         }
+        self.refresh_backpressure();
         let overlap_done = if let Some(pending) = self.overlap.take() {
             match self.step_pending_overlap(backend, pending) {
                 OverlapRoundResult::Continued => return Round::Ran,
@@ -314,6 +336,25 @@ impl<T: SlotTask> Scheduler<T> {
         Round::Ran
     }
 
+    /// Polls every occupied slot's backpressure state without blocking, allowing
+    /// paused slots to resume once their bounded channel drains.
+    fn refresh_backpressure(&mut self) {
+        for slot in 0..self.tasks.len() {
+            let Some(task) = self.tasks[slot].as_mut() else {
+                self.states[slot] = SlotState::Empty;
+                continue;
+            };
+            if task.abandoned() {
+                continue;
+            }
+            if task.poll_backpressure() {
+                self.states[slot] = SlotState::PausedBackpressure;
+            } else {
+                self.states[slot] = SlotState::Active;
+            }
+        }
+    }
+
     fn all_active_in_slots(&self, slots: &[usize]) -> bool {
         let active = self.tasks.iter().filter(|t| t.is_some()).count();
         active == slots.len() && slots.iter().all(|&s| self.tasks[s].is_some())
@@ -323,8 +364,11 @@ impl<T: SlotTask> Scheduler<T> {
         if overlap_done.iter().any(|&d| d) || batched.iter().any(|&d| d) {
             return true;
         }
-        self.tasks.iter().flatten().any(|t| {
-            !t.abandoned() && (t.can_batch_sampled() || t.batch_token().is_some())
+        self.tasks.iter().enumerate().any(|(slot, t)| {
+            self.states[slot] != SlotState::PausedBackpressure
+                && t.as_ref().is_some_and(|t| {
+                    !t.abandoned() && (t.can_batch_sampled() || t.batch_token().is_some())
+                })
         })
     }
 
@@ -343,9 +387,16 @@ impl<T: SlotTask> Scheduler<T> {
         match accepted {
             Ok(Advance::Working) => {
                 self.tasks[slot] = Some(task);
+                self.states[slot] = SlotState::Active;
+                Ok(true)
+            }
+            Ok(Advance::PausedBackpressure) => {
+                self.tasks[slot] = Some(task);
+                self.states[slot] = SlotState::PausedBackpressure;
                 Ok(true)
             }
             Ok(Advance::Finished) => {
+                self.states[slot] = SlotState::Empty;
                 self.touch(slot);
                 task.complete();
                 Ok(true)
@@ -389,6 +440,7 @@ impl<T: SlotTask> Scheduler<T> {
             && self.all_active_in_slots(&pending_slots)
             && pending.rows.iter().all(|&(slot, pos)| {
                 (pos as usize) + 2 <= context
+                    && self.states[slot] != SlotState::PausedBackpressure
                     && self.tasks[slot]
                         .as_ref()
                         .is_some_and(|t| !t.abandoned() && t.can_overlap_decode())
@@ -511,15 +563,17 @@ impl<T: SlotTask> Scheduler<T> {
         };
 
         for ((slot, _), token) in pending.rows.into_iter().zip(tokens) {
-            let keep = self.tasks[slot]
-                .as_ref()
-                .is_some_and(|t| !t.abandoned() && t.can_overlap_decode());
+            let keep = self.states[slot] != SlotState::PausedBackpressure
+                && self.tasks[slot]
+                    .as_ref()
+                    .is_some_and(|t| !t.abandoned() && t.can_overlap_decode());
             if !keep {
                 // Speculative token discarded: roll back the 1 extra KV step so slot position stays exact.
                 if let Some(task) = self.tasks[slot].as_ref()
                     && task.abandoned()
                 {
                     self.tasks[slot] = None;
+                    self.states[slot] = SlotState::Empty;
                     self.touch(slot);
                 }
                 if backend.rollback_slot_position(slot, 1).is_err() {
@@ -535,7 +589,6 @@ impl<T: SlotTask> Scheduler<T> {
         }
         OverlapRoundResult::Drained(done)
     }
-
     /// Evaluates active embedding requests together in a single `embed_batch` pass.
     fn embed_batch_turn(
         &mut self,
@@ -546,6 +599,7 @@ impl<T: SlotTask> Scheduler<T> {
         let ready: Vec<usize> = (0..self.tasks.len())
             .filter(|&slot| {
                 !already_done[slot]
+                    && self.states[slot] != SlotState::PausedBackpressure
                     && self.tasks[slot]
                         .as_ref()
                         .is_some_and(|t| !t.abandoned() && t.embed_inputs().is_some())
@@ -558,6 +612,7 @@ impl<T: SlotTask> Scheduler<T> {
         if let Err(error) = backend.select_slot(first_slot) {
             for slot in ready {
                 if let Some(task) = self.tasks[slot].take() {
+                    self.states[slot] = SlotState::Empty;
                     task.fail(error.to_string());
                 }
             }
@@ -590,8 +645,16 @@ impl<T: SlotTask> Scheduler<T> {
                     let count = task.embed_inputs().map_or(0, <[Vec<i32>]>::len);
                     let vectors: Vec<Vec<f32>> = iter.by_ref().take(count).collect();
                     match task.accept_embedded(vectors) {
-                        Ok(Advance::Working) => self.tasks[slot] = Some(task),
+                        Ok(Advance::Working) => {
+                            self.tasks[slot] = Some(task);
+                            self.states[slot] = SlotState::Active;
+                        }
+                        Ok(Advance::PausedBackpressure) => {
+                            self.tasks[slot] = Some(task);
+                            self.states[slot] = SlotState::PausedBackpressure;
+                        }
                         Ok(Advance::Finished) => {
+                            self.states[slot] = SlotState::Empty;
                             self.touch(slot);
                             task.complete();
                         }
@@ -632,7 +695,7 @@ impl<T: SlotTask> Scheduler<T> {
         let supports_sampled = backend.supports_sampled_batch();
         let ready: Vec<usize> = (0..self.tasks.len())
             .filter(|&slot| {
-                if already_done[slot] {
+                if already_done[slot] || self.states[slot] == SlotState::PausedBackpressure {
                     return false;
                 }
                 let Some(task) = self.tasks[slot].as_ref() else {
@@ -714,8 +777,16 @@ impl<T: SlotTask> Scheduler<T> {
                 for (row, token) in rows.iter().zip(next) {
                     let mut task = self.tasks[row.slot].take().expect("batched slot has a task");
                     match task.accept_batched(token) {
-                        Ok(Advance::Working) => self.tasks[row.slot] = Some(task),
+                        Ok(Advance::Working) => {
+                            self.tasks[row.slot] = Some(task);
+                            self.states[row.slot] = SlotState::Active;
+                        }
+                        Ok(Advance::PausedBackpressure) => {
+                            self.tasks[row.slot] = Some(task);
+                            self.states[row.slot] = SlotState::PausedBackpressure;
+                        }
                         Ok(Advance::Finished) => {
+                            self.states[row.slot] = SlotState::Empty;
                             self.touch(row.slot);
                             task.complete();
                         }
@@ -795,8 +866,16 @@ impl<T: SlotTask> Scheduler<T> {
                         _ => task.accept_sampled_batch(output),
                     };
                     match accepted {
-                        Ok(Advance::Working) => self.tasks[slot] = Some(task),
+                        Ok(Advance::Working) => {
+                            self.tasks[slot] = Some(task);
+                            self.states[slot] = SlotState::Active;
+                        }
+                        Ok(Advance::PausedBackpressure) => {
+                            self.tasks[slot] = Some(task);
+                            self.states[slot] = SlotState::PausedBackpressure;
+                        }
                         Ok(Advance::Finished) => {
+                            self.states[slot] = SlotState::Empty;
                             self.touch(slot);
                             task.complete();
                         }
@@ -963,7 +1042,9 @@ impl<T: SlotTask> Scheduler<T> {
         };
         let waiting: Vec<usize> = (0..self.tasks.len())
             .filter(|&slot| {
-                !already_done[slot] && self.tasks[slot].as_ref().is_some_and(eligible)
+                !already_done[slot]
+                    && self.states[slot] != SlotState::PausedBackpressure
+                    && self.tasks[slot].as_ref().is_some_and(eligible)
             })
             .collect();
         if capacity == 0 || waiting.is_empty() || (!allow_intermediate && waiting.len() < 2) {
@@ -1097,8 +1178,16 @@ impl<T: SlotTask> Scheduler<T> {
                     let accepted =
                         task.accept_prompt_chunk(backend, slot, allow_intermediate, token);
                     match accepted {
-                        Ok(Advance::Working) => self.tasks[slot] = Some(task),
+                        Ok(Advance::Working) => {
+                            self.tasks[slot] = Some(task);
+                            self.states[slot] = SlotState::Active;
+                        }
+                        Ok(Advance::PausedBackpressure) => {
+                            self.tasks[slot] = Some(task);
+                            self.states[slot] = SlotState::PausedBackpressure;
+                        }
                         Ok(Advance::Finished) => {
+                            self.states[slot] = SlotState::Empty;
                             self.touch(slot);
                             task.complete();
                         }
@@ -1187,8 +1276,16 @@ impl<T: SlotTask> Scheduler<T> {
                             ),
                         };
                         match accepted {
-                            Ok(Advance::Working) => self.tasks[slot] = Some(task),
+                            Ok(Advance::Working) => {
+                                self.tasks[slot] = Some(task);
+                                self.states[slot] = SlotState::Active;
+                            }
+                            Ok(Advance::PausedBackpressure) => {
+                                self.tasks[slot] = Some(task);
+                                self.states[slot] = SlotState::PausedBackpressure;
+                            }
                             Ok(Advance::Finished) => {
+                                self.states[slot] = SlotState::Empty;
                                 self.touch(slot);
                                 task.complete();
                             }
@@ -1211,12 +1308,17 @@ impl<T: SlotTask> Scheduler<T> {
             if interleave_cap.is_none() && allow_intermediate && g_idx == 0 && total_groups > 1 {
                 let remaining_waiting = (0..self.tasks.len())
                     .filter(|&s| {
-                        !done[s] && self.tasks[s].as_ref().is_some_and(eligible)
+                        !done[s]
+                            && self.states[s] != SlotState::PausedBackpressure
+                            && self.tasks[s].as_ref().is_some_and(eligible)
                     })
                     .count();
                 if remaining_waiting >= 2 {
                     for s in 0..self.tasks.len() {
-                        if !done[s] && self.tasks[s].as_ref().is_some_and(eligible) {
+                        if !done[s]
+                            && self.states[s] != SlotState::PausedBackpressure
+                            && self.tasks[s].as_ref().is_some_and(eligible)
+                        {
                             done[s] = true;
                         }
                     }
@@ -1231,7 +1333,10 @@ impl<T: SlotTask> Scheduler<T> {
                 if Some(s) == skipped_singleton {
                     continue;
                 }
-                if !done[s] && self.tasks[s].as_ref().is_some_and(eligible) {
+                if !done[s]
+                    && self.states[s] != SlotState::PausedBackpressure
+                    && self.tasks[s].as_ref().is_some_and(eligible)
+                {
                     done[s] = true;
                 }
             }
@@ -1244,6 +1349,7 @@ impl<T: SlotTask> Scheduler<T> {
         if let Some(task) = self.tasks[slot].take() {
             task.fail(error.to_owned());
         }
+        self.states[slot] = SlotState::Empty;
         self.touch(slot);
         backend.abandon_slot(slot).is_ok()
     }
@@ -1251,37 +1357,61 @@ impl<T: SlotTask> Scheduler<T> {
     /// Ends every active task with `error`.
     pub fn fail_all(&mut self, error: &str) {
         self.overlap = None;
-        for task in self.tasks.iter_mut().filter_map(Option::take) {
-            task.fail(error.to_owned());
+        for (slot, task) in self.tasks.iter_mut().enumerate() {
+            if let Some(task) = task.take() {
+                self.states[slot] = SlotState::Empty;
+                task.fail(error.to_owned());
+            }
         }
     }
 
     /// Returns false when the device is lost.
     fn turn(&mut self, backend: &mut dyn SlotBackend, slot: usize) -> bool {
-        let alone = self.tasks.iter().flatten().count() == 1;
+        let alone = self
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|&(idx, t)| t.is_some() && self.states[idx] != SlotState::PausedBackpressure)
+            .count()
+            == 1;
         let Some(mut task) = self.tasks[slot].take() else {
+            self.states[slot] = SlotState::Empty;
             return true;
         };
         if task.abandoned() {
             // Its K/V stays valid as this slot's prefix cache.
+            self.states[slot] = SlotState::Empty;
             self.touch(slot);
             return true;
         }
+        if self.states[slot] == SlotState::PausedBackpressure {
+            self.tasks[slot] = Some(task);
+            return true;
+        }
         if let Err(error) = backend.select_slot(slot) {
+            self.states[slot] = SlotState::Empty;
             task.fail(error.to_string());
             return false;
         }
         match task.advance(backend, alone) {
             Ok(Advance::Working) => {
                 self.tasks[slot] = Some(task);
+                self.states[slot] = SlotState::Active;
+                true
+            }
+            Ok(Advance::PausedBackpressure) => {
+                self.tasks[slot] = Some(task);
+                self.states[slot] = SlotState::PausedBackpressure;
                 true
             }
             Ok(Advance::Finished) => {
+                self.states[slot] = SlotState::Empty;
                 self.touch(slot);
                 task.complete();
                 true
             }
             Err(error) => {
+                self.states[slot] = SlotState::Empty;
                 task.fail(error.to_string());
                 self.touch(slot);
                 backend.abandon_slot(slot).is_ok() && backend.device_alive().is_ok()

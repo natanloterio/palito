@@ -6,6 +6,8 @@ pub(crate) struct State {
     pub(crate) position: usize,
     pub(crate) valid: bool,
     pub(crate) failed: bool,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) rope_delta: i32,
 }
 
 impl State {

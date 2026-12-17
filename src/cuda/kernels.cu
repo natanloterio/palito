@@ -3691,6 +3691,54 @@ extern "C" __global__ void rotary_factored_decode(float *x, int n, int dim, cons
     rotary_impl(x, n, dim, control[1], base, neox, factors, magnitude);
 }
 
+extern "C" __global__ void rotary_mrope_3d(float *x, int n, int dim, int pos_t, int pos_y,
+                                           int pos_x, float base, int s0, int s1, int s2,
+                                           int interleaved) {
+    x += (u64)blockIdx.y * n;
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= n / 2) return;
+    int half = dim / 2;
+    int pair = p % half, head = p / half;
+    int a = head * dim + pair;
+    int b = a + half;
+    int pos;
+    if (interleaved) {
+        if ((pair % 3) == 1 && pair < 3 * s1) {
+            pos = pos_y;
+        } else if ((pair % 3) == 2 && pair < 3 * s2) {
+            pos = pos_x;
+        } else {
+            pos = pos_t;
+        }
+    } else if (pair < s0) {
+        pos = pos_t;
+    } else if (pair < s0 + s1) {
+        pos = pos_y;
+    } else {
+        pos = pos_x;
+    }
+    float angle = (float)pos * powf(base, -(float)(2 * pair) / (float)dim);
+    float sine = sinf(angle), cosine = cosf(angle);
+    float u = x[a], v = x[b];
+    x[a] = u * cosine - v * sine;
+    x[b] = u * sine + v * cosine;
+}
+
+extern "C" __global__ void rotary_offset_decode(float *x, int n, int dim, const int *control,
+                                                float base, int neox) {
+    int pos = control[1] + control[3];
+    if (pos < 0) pos = 0;
+    rotary_impl(x, n, dim, pos, base, neox, nullptr, 1.0f);
+}
+
+extern "C" __global__ void rotary_factored_offset_decode(float *x, int n, int dim,
+                                                         const int *control, float base, int neox,
+                                                         const float *factors, float magnitude) {
+    int pos = control[1] + control[3];
+    if (pos < 0) pos = 0;
+    rotary_impl(x, n, dim, pos, base, neox, factors, magnitude);
+}
+
 // Fused factored RoPE (Q and K) + KV cache store for decode graphs (e.g. Phi-3-128k, Llama 3.2).
 // Grid: ceil((q_size/2 + k_size) / 256) blocks, 256 threads.
 template<typename KV>

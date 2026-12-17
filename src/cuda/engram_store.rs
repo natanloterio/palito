@@ -40,22 +40,33 @@ struct CacheTag {
 
 const _: () = assert!(std::mem::size_of::<CacheTag>() == 16);
 
+/// Storage format of rows in [`EngramBackingStore`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngramRowFormat {
+    /// Uncompressed FP16 (`u16`) rows (`row_bytes = row_elems * 2`).
+    Fp16,
+    /// GGML `IQ4_NL` (type 20) packed rows: 32 `f32` elements per 18-byte block
+    /// (`row_bytes = (row_dim / 32) * 18`, e.g. `144` bytes for `row_dim = 256`).
+    Iq4Nl { row_dim: usize },
+}
+
 /// 4-way set-associative open-addressed L1 row cache keyed by `(head_idx: u16, bucket_id: u64)`.
 ///
 /// Memory footprint is strictly bounded by `l1_budget_bytes` (`tags + row_data <= l1_budget_bytes`).
 struct RowL1Cache {
-    row_elems: usize,
+    row_bytes: usize,
     num_sets: usize,
     set_mask: usize,
     tags: Vec<CacheTag>,
-    /// Flat row payload `[num_sets * L1_WAYS, row_elems]` in `u16` (FP16).
-    data: Vec<u16>,
+    /// Flat row payload `[num_sets * L1_WAYS, row_bytes]` stored as raw little-endian bytes
+    /// (FP16 `u16` bytes for [`EngramRowFormat::Fp16`] or packed `IQ4_NL` blocks for
+    /// [`EngramRowFormat::Iq4Nl`]).
+    data: Vec<u8>,
     allocated_bytes: usize,
 }
 
 impl RowL1Cache {
     fn new(row_bytes: usize, l1_budget_bytes: usize) -> Self {
-        let row_elems = row_bytes / 2;
         let bytes_per_slot = row_bytes + std::mem::size_of::<CacheTag>();
         let bytes_per_set = L1_WAYS.saturating_mul(bytes_per_slot);
         let max_sets = if bytes_per_set == 0 {
@@ -71,12 +82,12 @@ impl RowL1Cache {
         };
         let total_slots = num_sets * L1_WAYS;
         let tags = vec![CacheTag::default(); total_slots];
-        let data = vec![0u16; total_slots * row_elems];
+        let data = vec![0u8; total_slots * row_bytes];
         let allocated_bytes = total_slots * bytes_per_slot;
         debug_assert!(allocated_bytes <= l1_budget_bytes);
 
         Self {
-            row_elems,
+            row_bytes,
             num_sets,
             set_mask: num_sets.saturating_sub(1),
             tags,
@@ -134,9 +145,9 @@ impl RowL1Cache {
         self.tags[base + hit_way].rank = 0;
     }
 
-    /// Probes L1 for `(head_idx, bucket_id)`. On hit, copies row into `dst` and updates 4-way LRU.
+    /// Probes L1 for `(head_idx, bucket_id)`. On hit, copies raw row bytes into `dst` and updates 4-way LRU.
     #[inline]
-    fn lookup_into(&mut self, head_idx: u16, bucket_id: u64, dst: &mut [u16]) -> bool {
+    fn lookup_into_bytes(&mut self, head_idx: u16, bucket_id: u64, dst: &mut [u8]) -> bool {
         if !self.is_enabled() {
             return false;
         }
@@ -146,8 +157,8 @@ impl RowL1Cache {
             let tag = self.tags[base + w];
             if tag.valid != 0 && tag.head_idx == head_idx && tag.bucket_id == bucket_id {
                 let slot = base + w;
-                let start = slot * self.row_elems;
-                dst.copy_from_slice(&self.data[start..start + self.row_elems]);
+                let start = slot * self.row_bytes;
+                dst.copy_from_slice(&self.data[start..start + self.row_bytes]);
                 self.touch_way(base, w);
                 return true;
             }
@@ -155,9 +166,9 @@ impl RowL1Cache {
         false
     }
 
-    /// Inserts or updates `(head_idx, bucket_id)` with `src` using exact 4-way LRU replacement.
+    /// Inserts or updates `(head_idx, bucket_id)` with raw row bytes `src` using exact 4-way LRU replacement.
     #[inline]
-    fn insert(&mut self, head_idx: u16, bucket_id: u64, src: &[u16]) {
+    fn insert_bytes(&mut self, head_idx: u16, bucket_id: u64, src: &[u8]) {
         if !self.is_enabled() {
             return;
         }
@@ -169,8 +180,8 @@ impl RowL1Cache {
             let tag = self.tags[base + w];
             if tag.valid != 0 && tag.head_idx == head_idx && tag.bucket_id == bucket_id {
                 let slot = base + w;
-                let start = slot * self.row_elems;
-                self.data[start..start + self.row_elems].copy_from_slice(src);
+                let start = slot * self.row_bytes;
+                self.data[start..start + self.row_bytes].copy_from_slice(src);
                 self.touch_way(base, w);
                 return;
             }
@@ -211,8 +222,8 @@ impl RowL1Cache {
             rank: 0,
             _pad: 0,
         };
-        let start = slot * self.row_elems;
-        self.data[start..start + self.row_elems].copy_from_slice(src);
+        let start = slot * self.row_bytes;
+        self.data[start..start + self.row_bytes].copy_from_slice(src);
     }
 }
 
@@ -718,11 +729,15 @@ fn pread_exact_with_retry(file: &File, buf: &mut [u8], offset: u64) -> Result<us
 pub struct EngramBackingStore {
     file: File,
     file_len: u64,
+    base_offset: u64,
+    num_rows: Option<u64>,
     row_bytes: usize,
     row_elems: usize,
     n_heads: u16,
+    format: EngramRowFormat,
     l1_budget_bytes: usize,
     l1: RowL1Cache,
+    raw_scratch: Vec<u8>,
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -774,17 +789,115 @@ impl EngramBackingStore {
         Ok(Self {
             file,
             file_len,
+            base_offset: 0,
+            num_rows: None,
             row_bytes,
             row_elems: row_bytes / 2,
             n_heads,
+            format: EngramRowFormat::Fp16,
             l1_budget_bytes,
             l1,
+            raw_scratch: Vec::new(),
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             uring,
         })
+    }
+
+    /// Opens an `IQ4_NL` (GGUF type 20) Engram/PLE backing table inside `path` starting at
+    /// 64-bit byte offset `base_offset` with `num_rows` rows of `row_dim` elements
+    /// (`row_bytes = (row_dim / 32) * 18`).
+    ///
+    /// All offset arithmetic uses `u64` throughout so tables exceeding 4 GiB (e.g. DeepSeek-V4.1's
+    /// 110.6 GB `per_layer_token_embd.weight`) stream without `u32`/`usize` truncation or full-table
+    /// host RAM allocation.
+    pub fn open_iq4_nl(
+        path: &Path,
+        base_offset: u64,
+        num_rows: u64,
+        row_dim: usize,
+        l1_budget_bytes: usize,
+    ) -> Result<Self> {
+        let file = File::open(path)?;
+        Self::from_file_iq4_nl(file, base_offset, num_rows, row_dim, l1_budget_bytes)
+    }
+
+    /// Constructs an `IQ4_NL` backing store from an already-opened [`File`] handle (e.g. cloned
+    /// from `Storage::DeferredPacked`).
+    pub fn from_file_iq4_nl(
+        file: File,
+        base_offset: u64,
+        num_rows: u64,
+        row_dim: usize,
+        l1_budget_bytes: usize,
+    ) -> Result<Self> {
+        if row_dim == 0 || !row_dim.is_multiple_of(32) {
+            return Err(Error::Invalid(format!(
+                "EngramBackingStore IQ4_NL requires non-zero row_dim multiple of 32, got {row_dim}"
+            )));
+        }
+        if num_rows == 0 {
+            return Err(Error::Invalid(
+                "EngramBackingStore IQ4_NL requires num_rows >= 1".into(),
+            ));
+        }
+        let row_bytes = (row_dim / 32) * 18;
+        let table_bytes = num_rows
+            .checked_mul(row_bytes as u64)
+            .ok_or_else(|| Error::Invalid("EngramBackingStore IQ4_NL table byte size overflow".into()))?;
+        let table_end = base_offset
+            .checked_add(table_bytes)
+            .ok_or_else(|| Error::Invalid("EngramBackingStore IQ4_NL table end offset overflow".into()))?;
+        let file_len = file.metadata()?.len();
+        if table_end > file_len {
+            return Err(Error::Invalid(format!(
+                "EngramBackingStore IQ4_NL table [{base_offset}..{table_end}) exceeds file length {file_len}"
+            )));
+        }
+
+        let l1 = RowL1Cache::new(row_bytes, l1_budget_bytes);
+
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        let uring = linux_uring::IoUringBatcher::try_new(256);
+
+        Ok(Self {
+            file,
+            file_len,
+            base_offset,
+            num_rows: Some(num_rows),
+            row_bytes,
+            row_elems: row_dim,
+            n_heads: 1,
+            format: EngramRowFormat::Iq4Nl { row_dim },
+            l1_budget_bytes,
+            l1,
+            raw_scratch: Vec::new(),
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            uring,
+        })
+    }
+
+    #[inline]
+    pub fn format(&self) -> EngramRowFormat {
+        self.format
+    }
+
+    #[inline]
+    pub fn base_offset(&self) -> u64 {
+        self.base_offset
+    }
+
+    #[inline]
+    pub fn num_rows(&self) -> Option<u64> {
+        self.num_rows
     }
 
     #[inline]
@@ -834,8 +947,9 @@ impl EngramBackingStore {
         self.l1.clear();
     }
 
+    /// Computes the exact 64-bit byte offset in the backing file for `(head_idx, bucket_id)`.
     #[inline]
-    fn row_file_offset(&self, head_idx: u16, bucket_id: u64) -> Result<u64> {
+    pub fn row_file_offset(&self, head_idx: u16, bucket_id: u64) -> Result<u64> {
         let linear_row = if self.n_heads == 1 {
             bucket_id
         } else {
@@ -850,9 +964,20 @@ impl EngramBackingStore {
                 .and_then(|v| v.checked_add(head_idx as u64))
                 .ok_or_else(|| Error::Invalid("EngramBackingStore row index overflow".into()))?
         };
-        let off = linear_row
+        if let Some(max_rows) = self.num_rows
+            && linear_row >= max_rows
+        {
+            return Err(Error::Invalid(format!(
+                "EngramBackingStore row {linear_row} >= num_rows {max_rows}"
+            )));
+        }
+        let rel_off = linear_row
             .checked_mul(self.row_bytes as u64)
             .ok_or_else(|| Error::Invalid("EngramBackingStore file offset overflow".into()))?;
+        let off = self
+            .base_offset
+            .checked_add(rel_off)
+            .ok_or_else(|| Error::Invalid("EngramBackingStore base_offset + rel_off overflow".into()))?;
         let end = off
             .checked_add(self.row_bytes as u64)
             .ok_or_else(|| Error::Invalid("EngramBackingStore file end overflow".into()))?;
@@ -865,27 +990,24 @@ impl EngramBackingStore {
         Ok(off)
     }
 
-    /// Gathers `keys.len()` FP16 rows into `dst_fp16` (`dst_fp16.len() == keys.len() * (row_bytes / 2)`).
-    ///
-    /// L1 hits are copied immediately; all L1 misses are batched into a single `io_uring_enter`
-    /// submission (with automatic short-read retry and `pread` fallback when `io_uring` is unavailable)
-    /// and promoted into L1.
-    pub fn gather_rows(
+    /// Shared raw-byte gather engine: probes L1, batches L3 misses via `io_uring` (or parallel
+    /// `pread` fallback), and promotes fetched rows into L1.
+    fn gather_raw_bytes(
         &mut self,
         keys: &[(u16, u64)],
-        dst_fp16: &mut [u16],
+        dst_raw: &mut [u8],
     ) -> Result<EngramGatherStats> {
-        let expected_elems = keys
+        let expected_bytes = keys
             .len()
-            .checked_mul(self.row_elems)
-            .ok_or_else(|| Error::Invalid("EngramBackingStore gather size overflow".into()))?;
-        if dst_fp16.len() != expected_elems {
+            .checked_mul(self.row_bytes)
+            .ok_or_else(|| Error::Invalid("EngramBackingStore gather byte size overflow".into()))?;
+        if dst_raw.len() != expected_bytes {
             return Err(Error::Invalid(format!(
-                "EngramBackingStore dst_fp16 len {} != expected {} ({} keys * {} elems)",
-                dst_fp16.len(),
-                expected_elems,
+                "EngramBackingStore dst_raw len {} != expected {} ({} keys * {} bytes)",
+                dst_raw.len(),
+                expected_bytes,
                 keys.len(),
-                self.row_elems
+                self.row_bytes
             )));
         }
         if keys.is_empty() {
@@ -894,18 +1016,18 @@ impl EngramBackingStore {
 
         let mut stats = EngramGatherStats::default();
         let mut misses: Vec<MissOp> = Vec::new();
-        let base_ptr = dst_fp16.as_mut_ptr();
+        let base_ptr = dst_raw.as_mut_ptr();
 
         // Pass 1: Probe 4-way set-associative L1 cache and collect all L3 misses.
         for (req_idx, &(head_idx, bucket_id)) in keys.iter().enumerate() {
-            let dst_row = &mut dst_fp16[req_idx * self.row_elems..(req_idx + 1) * self.row_elems];
-            if self.l1.lookup_into(head_idx, bucket_id, dst_row) {
+            let dst_row = &mut dst_raw[req_idx * self.row_bytes..(req_idx + 1) * self.row_bytes];
+            if self.l1.lookup_into_bytes(head_idx, bucket_id, dst_row) {
                 stats.l1_hits += 1;
             } else {
                 let file_off = self.row_file_offset(head_idx, bucket_id)?;
-                // SAFETY: each `req_idx` maps to a strictly disjoint `[req_idx * row_elems .. +row_elems]`
-                // subslice inside `dst_fp16`, and all I/O completes before `gather_rows` returns.
-                let buf_ptr = unsafe { base_ptr.add(req_idx * self.row_elems).cast::<u8>() };
+                // SAFETY: each `req_idx` maps to a strictly disjoint `[req_idx * row_bytes .. +row_bytes]`
+                // subslice inside `dst_raw`, and all I/O completes before `gather_raw_bytes` returns.
+                let buf_ptr = unsafe { base_ptr.add(req_idx * self.row_bytes) };
                 misses.push(MissOp {
                     req_idx,
                     head_idx,
@@ -955,7 +1077,7 @@ impl EngramBackingStore {
             {
                 use rayon::prelude::*;
                 let file = &self.file;
-                // Wrap raw pointer in a `Send` wrapper; every `MissOp` targets a disjoint slice of `dst_fp16`.
+                // Wrap raw pointer in a `Send` wrapper; every `MissOp` targets a disjoint slice of `dst_raw`.
                 struct SendBuf(*mut u8, usize, u64);
                 unsafe impl Send for SendBuf {}
                 let jobs: Vec<SendBuf> = misses
@@ -982,19 +1104,123 @@ impl EngramBackingStore {
             }
         }
 
-        // Convert little-endian bytes to native `u16` on big-endian hosts.
-        #[cfg(target_endian = "big")]
+        // Pass 3: Populate L1 cache with newly fetched raw rows.
         for m in &misses {
-            let row = &mut dst_fp16[m.req_idx * self.row_elems..(m.req_idx + 1) * self.row_elems];
-            for v in row.iter_mut() {
-                *v = u16::from_le(*v);
-            }
+            let row = &dst_raw[m.req_idx * self.row_bytes..(m.req_idx + 1) * self.row_bytes];
+            self.l1.insert_bytes(m.head_idx, m.bucket_id, row);
         }
 
-        // Pass 3: Populate L1 cache with newly fetched rows.
-        for m in &misses {
-            let row = &dst_fp16[m.req_idx * self.row_elems..(m.req_idx + 1) * self.row_elems];
-            self.l1.insert(m.head_idx, m.bucket_id, row);
+        Ok(stats)
+    }
+
+    /// Gathers `keys.len()` FP16 rows into `dst_fp16` (`dst_fp16.len() == keys.len() * (row_bytes / 2)`).
+    ///
+    /// L1 hits are copied immediately; all L1 misses are batched into a single `io_uring_enter`
+    /// submission (with automatic short-read retry and `pread` fallback when `io_uring` is unavailable)
+    /// and promoted into L1.
+    pub fn gather_rows(
+        &mut self,
+        keys: &[(u16, u64)],
+        dst_fp16: &mut [u16],
+    ) -> Result<EngramGatherStats> {
+        if self.format != EngramRowFormat::Fp16 {
+            return Err(Error::Invalid(
+                "EngramBackingStore::gather_rows requires EngramRowFormat::Fp16".into(),
+            ));
+        }
+        let expected_elems = keys
+            .len()
+            .checked_mul(self.row_elems)
+            .ok_or_else(|| Error::Invalid("EngramBackingStore gather size overflow".into()))?;
+        if dst_fp16.len() != expected_elems {
+            return Err(Error::Invalid(format!(
+                "EngramBackingStore dst_fp16 len {} != expected {} ({} keys * {} elems)",
+                dst_fp16.len(),
+                expected_elems,
+                keys.len(),
+                self.row_elems
+            )));
+        }
+        if keys.is_empty() {
+            return Ok(EngramGatherStats::default());
+        }
+
+        // SAFETY: `u16` has no padding and `dst_fp16` is exclusively borrowed for the duration of this call.
+        let dst_raw = unsafe {
+            std::slice::from_raw_parts_mut(dst_fp16.as_mut_ptr().cast::<u8>(), dst_fp16.len() * 2)
+        };
+        let stats = self.gather_raw_bytes(keys, dst_raw)?;
+
+        // Convert little-endian bytes to native `u16` on big-endian hosts.
+        #[cfg(target_endian = "big")]
+        for v in dst_fp16.iter_mut() {
+            *v = u16::from_le(*v);
+        }
+
+        Ok(stats)
+    }
+
+    /// Gathers `row_ids.len()` packed `IQ4_NL` rows (using 64-bit byte offsets) via L1 + batched
+    /// `io_uring`/`pread`, then dequantizes each row into `dst_f32` (`row_ids.len() * row_dim`).
+    pub fn gather_iq4_nl_rows(
+        &mut self,
+        row_ids: &[u64],
+        dst_f32: &mut [f32],
+    ) -> Result<EngramGatherStats> {
+        let EngramRowFormat::Iq4Nl { row_dim } = self.format else {
+            return Err(Error::Invalid(
+                "EngramBackingStore::gather_iq4_nl_rows requires EngramRowFormat::Iq4Nl".into(),
+            ));
+        };
+        let expected_elems = row_ids
+            .len()
+            .checked_mul(row_dim)
+            .ok_or_else(|| Error::Invalid("EngramBackingStore IQ4_NL gather size overflow".into()))?;
+        if dst_f32.len() != expected_elems {
+            return Err(Error::Invalid(format!(
+                "EngramBackingStore dst_f32 len {} != expected {} ({} rows * {} elems)",
+                dst_f32.len(),
+                expected_elems,
+                row_ids.len(),
+                row_dim
+            )));
+        }
+        if row_ids.is_empty() {
+            return Ok(EngramGatherStats::default());
+        }
+
+        let needed_bytes = row_ids
+            .len()
+            .checked_mul(self.row_bytes)
+            .ok_or_else(|| Error::Invalid("EngramBackingStore IQ4_NL scratch overflow".into()))?;
+        if self.raw_scratch.len() < needed_bytes {
+            self.raw_scratch.resize(needed_bytes, 0u8);
+        }
+        let mut raw_buf = std::mem::take(&mut self.raw_scratch);
+        let keys: Vec<(u16, u64)> = row_ids.iter().map(|&r| (0u16, r)).collect();
+        let gather_res = self.gather_raw_bytes(&keys, &mut raw_buf[..needed_bytes]);
+        let row_bytes = self.row_bytes;
+
+        let stats = match gather_res {
+            Ok(s) => s,
+            Err(e) => {
+                self.raw_scratch = raw_buf;
+                return Err(e);
+            }
+        };
+
+        for (raw_row, out_row) in raw_buf[..needed_bytes]
+            .chunks_exact(row_bytes)
+            .zip(dst_f32.chunks_exact_mut(row_dim))
+        {
+            crate::kernels::dequant_iq4_nl_row(raw_row, out_row);
+        }
+        self.raw_scratch = raw_buf;
+
+        if dst_f32.iter().any(|v| !v.is_finite()) {
+            return Err(Error::Invalid(
+                "EngramBackingStore: non-finite values decoded from IQ4_NL row".into(),
+            ));
         }
 
         Ok(stats)

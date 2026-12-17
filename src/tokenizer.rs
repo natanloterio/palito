@@ -236,7 +236,12 @@ impl Tokenizer {
         let llama3 =
             model == "gpt2" && matches!(pre, "llama-bpe" | "llama3" | "llama-v3" | "lfm2");
         let split_digits = matches!(pre, "smollm" | "starcoder");
-        let default_add_bos = gemma4_bpe || llama3 || matches!(pre, "pixtral" | "tekken");
+        let default_add_bos = gemma4_bpe
+            || llama3
+            || matches!(
+                pre,
+                "pixtral" | "tekken" | "joyai-llm" | "deepseek-v3" | "deepseek-llm" | "deepseek-coder"
+            );
         let default_ignore_merges =
             llama3 || matches!(pre, "qwen4" | "inkling2" | "pixtral" | "tekken");
         if !gemma
@@ -262,10 +267,14 @@ impl Tokenizer {
                             | "mpt"
                             | "olmo"
                             | "dbrx"
+                            | "joyai-llm"
+                            | "deepseek-v3"
+                            | "deepseek-llm"
+                            | "deepseek-coder"
                     )))
         {
             return Err(invalid(
-                "supported tokenizers: gemma4, gpt2/{gpt-2,granite-docling,bloom,mpt,olmo,dbrx,smollm,starcoder,qwen2,qwen35,qwen4,llama-bpe,lfm2,llama4,inkling2,pixtral,flint}, and Llama/Gemma 3/Phi-3 SentencePiece",
+                "supported tokenizers: gemma4, gpt2/{gpt-2,granite-docling,bloom,mpt,olmo,dbrx,smollm,starcoder,qwen2,qwen35,qwen4,llama-bpe,lfm2,llama4,inkling2,pixtral,flint,joyai-llm,deepseek-v3}, and Llama/Gemma 3/Phi-3 SentencePiece",
             ));
         }
         for (key, supported) in [
@@ -418,7 +427,10 @@ impl Tokenizer {
                 r" ?[^(\s|.,!?…。，、।۔،)]+"
             } else if matches!(pre, "qwen35" | "qwen4") {
                 r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-            } else if pre == "qwen2" {
+            } else if matches!(
+                pre,
+                "qwen2" | "joyai-llm" | "deepseek-v3" | "deepseek-llm" | "deepseek-coder"
+            ) {
                 r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
             } else if llama3 || pre == "dbrx" {
                 r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
@@ -909,6 +921,29 @@ mod tests {
                 "lfm2" | "llama4" | "inkling2" | "flint" => assert_eq!(d_ids.len(), 2, "{pre}"),
                 _ => unreachable!(),
             }
+        }
+    }
+
+    #[test]
+    fn joyai_llm_and_deepseek_v3_pre_tokenizer_and_default_bos() {
+        for pre in ["joyai-llm", "deepseek-v3", "deepseek-llm", "deepseek-coder"] {
+            let mut md = metadata(&[("1", "2"), ("12", "3"), ("123", "4"), ("a", "b")]);
+            md.insert("tokenizer.ggml.pre".into(), Value::Text(pre.into()));
+            md.insert("tokenizer.ggml.bos_token_id".into(), Value::Integer(256));
+            // When add_bos_token is absent, default_add_bos must prepend BOS.
+            let tok = Tokenizer::from_metadata(&md).expect(pre);
+            let sample = "Hello's WORLD 1234\n  next!";
+            let ids = tok.tokenize(sample).expect(pre);
+            assert_eq!(ids.first().copied(), Some(256), "{pre} default BOS");
+            assert_eq!(tok.detokenize(&ids).expect(pre), sample, "roundtrip {pre}");
+
+            // Explicit add_bos_token = false must be respected, and single-digit splitting applies.
+            md.insert("tokenizer.ggml.add_bos_token".into(), Value::Bool(false));
+            let tok_nb = Tokenizer::from_metadata(&md).expect(pre);
+            let d_ids = tok_nb.tokenize("1234").expect(pre);
+            assert_eq!(d_ids.len(), 4, "{pre} single-digit Qwen2/DeepSeek splitting");
+            let ws_ids = tok_nb.tokenize("a\n\nb").expect(pre);
+            assert_eq!(tok_nb.detokenize(&ws_ids).expect(pre), "a\n\nb", "newlines {pre}");
         }
     }
 }

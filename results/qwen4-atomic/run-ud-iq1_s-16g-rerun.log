@@ -1,0 +1,36 @@
+== llamacpp | ud-iq1_s | 16 GiB
+    C1 code      512 tok    196.8 tok/s (runs: 190, 197, 209)
+    C1 math      512 tok    213.3 tok/s (runs: 194, 215, 213)
+    C1 prose     512 tok    197.3 tok/s (runs: 166, 197, 207)
+    C1 explain   512 tok    213.8 tok/s (runs: 204, 214, 215)
+    C1: 512 tok in 2.5s -> 202.9 tok/s aggregate
+    C1: 512 tok in 2.4s -> 213.9 tok/s aggregate
+    C1: 512 tok in 2.4s -> 214.6 tok/s aggregate
+    C2: 1024 tok in 3.2s -> 315.8 tok/s aggregate
+    C2: 1024 tok in 3.3s -> 312.3 tok/s aggregate
+    C2: 1024 tok in 3.2s -> 315.7 tok/s aggregate
+    C4: 2048 tok in 6.1s -> 334.0 tok/s aggregate
+    C4: 2048 tok in 4.3s -> 473.2 tok/s aggregate
+    C4: 2048 tok in 4.3s -> 481.2 tok/s aggregate
+    C8: 4096 tok in 7.7s -> 533.9 tok/s aggregate
+    C8: 4096 tok in 5.8s -> 705.9 tok/s aggregate
+    C8: 4096 tok in 7.4s -> 554.1 tok/s aggregate
+  -> results/qwen4-atomic/raw/llamacpp__ud-iq1_s__16g.json [ok] vram_peak=10782 MiB
+== llamacpp-mtp | ud-iq1_s | 16 GiB
+    C1 code      512 tok    254.6 tok/s (runs: 262, 255, 121)
+    C1 math      512 tok    331.0 tok/s (runs: 328, 331, 334)
+    C1 prose     512 tok    254.5 tok/s (runs: 251, 254, 256)
+    C1 explain   512 tok    250.7 tok/s (runs: 249, 251, 254)
+    C1: 512 tok in 2.0s -> 259.1 tok/s aggregate
+    C1: 512 tok in 2.0s -> 262.0 tok/s aggregate
+    C1: 512 tok in 2.0s -> 251.5 tok/s aggregate
+    C2: 1024 tok in 2.4s -> 423.8 tok/s aggregate
+    C2: 1024 tok in 2.2s -> 464.7 tok/s aggregate
+    C2: 1024 tok in 3.1s -> 333.5 tok/s aggregate
+    C4: 2048 tok in 5.1s -> 402.8 tok/s aggregate
+    C4: 2048 tok in 5.3s -> 389.7 tok/s aggregate
+    C4: 2048 tok in 5.7s -> 357.6 tok/s aggregate
+    C8: 4096 tok in 7.3s -> 558.3 tok/s aggregate
+    C8: 4096 tok in 7.2s -> 565.6 tok/s aggregate
+    C8: 4096 tok in 7.3s -> 562.4 tok/s aggregate
+  -> results/qwen4-atomic/raw/llamacpp-mtp__ud-iq1_s__16g.json [ok] vram_peak=11780 MiB

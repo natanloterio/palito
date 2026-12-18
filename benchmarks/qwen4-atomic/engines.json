@@ -1,0 +1,58 @@
+{
+  "_comment": "Placeholders: {llama_dir} {palito_bin} {model} {host} {port} {ctx} {parallel} {n_cpu_moe} {cap_mib} {limit_mib}. llama_dir / palito_bin come from the paths block or the LLAMA_DIR / PALITO_BIN env vars. cap_mode 'n_cpu_moe' calibrates --n-cpu-moe so nvidia-smi stays under the cap; cap_mode 'flag' passes {limit_mib} (cap minus cap_margin_mib) to the engine.",
+  "paths": {
+    "llama_dir": "/media/loterio/workspace/workspace/gaia/local_inference_rust/llama.cpp-8b8662c",
+    "palito_bin": "palito"
+  },
+  "models": {
+    "ud-iq1_s": "/media/loterio/workspace/models/qwen4-35b-a3b-ud-iq1_s/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
+    "ad-iq3_s": "~/models/qwen4-35b-a3b-ad-iq3_s/Qwen4-35B-A3B-AD-IQ3_S-00001-of-00002.gguf"
+  },
+  "caps_gib": [8, 12, 16],
+  "server": {"host": "127.0.0.1", "port": 8391, "ctx": 32768, "parallel": 8, "gpu": 0},
+  "engines": {
+    "llamacpp": {
+      "label": "llama.cpp 8b8662c",
+      "cap_mode": "n_cpu_moe",
+      "n_layers": 40,
+      "cmd": ["{llama_dir}/build/bin/llama-server", "-m", "{model}",
+              "--host", "{host}", "--port", "{port}",
+              "-c", "{ctx}", "-np", "{parallel}", "-kvu",
+              "-ngl", "999", "--n-cpu-moe", "{n_cpu_moe}", "--fit", "off",
+              "-fa", "on", "--jinja", "--reasoning-format", "deepseek",
+              "--no-webui", "--seed", "0"]
+    },
+    "llamacpp-mtp": {
+      "label": "llama.cpp 8b8662c +MTP",
+      "cap_mode": "n_cpu_moe",
+      "n_layers": 40,
+      "cmd": ["{llama_dir}/build/bin/llama-server", "-m", "{model}",
+              "--host", "{host}", "--port", "{port}",
+              "-c", "{ctx}", "-np", "{parallel}", "-kvu",
+              "-ngl", "999", "--n-cpu-moe", "{n_cpu_moe}", "--fit", "off",
+              "-fa", "on", "--jinja", "--reasoning-format", "deepseek",
+              "--spec-type", "draft-mtp", "--spec-draft-n-max", "2",
+              "--no-webui", "--seed", "0"]
+    },
+    "palito": {
+      "label": "palito",
+      "cap_mode": "flag",
+      "cap_margin_mib": 0,
+      "cmd": ["{palito_bin}", "serve", "--model", "{model}",
+              "--host", "{host}", "--port", "{port}",
+              "--context", "{ctx}", "--parallel", "{parallel}",
+              "--backend", "cuda", "--gpu-memory-limit-bytes", "{limit_mib}MiB",
+              "--temperature", "0"]
+    },
+    "palito-mtp": {
+      "label": "palito +MTP",
+      "cap_mode": "flag",
+      "cap_margin_mib": 0,
+      "cmd": ["{palito_bin}", "serve", "--model", "{model}",
+              "--host", "{host}", "--port", "{port}",
+              "--context", "{ctx}", "--parallel", "{parallel}",
+              "--backend", "cuda", "--gpu-memory-limit-bytes", "{limit_mib}MiB",
+              "--temperature", "0", "--mtp"]
+    }
+  }
+}

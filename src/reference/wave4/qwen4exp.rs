@@ -256,6 +256,17 @@ pub(crate) struct Qwen4Layer {
     pub ffn: Qwen4Ffn,
 }
 
+/// The `nextn` multi-token-prediction block (llama.cpp `graph_mtp`): one QSA
+/// layer fed by `eh_proj([enorm(embed(token)); hnorm(h)_s])` per hc stream, with
+/// its own hyper-connection head and the shared output projection.
+pub(crate) struct Qwen4Mtp {
+    pub layer: Qwen4Layer,
+    pub eh_proj: Tensor,
+    pub enorm: Vec<f32>,
+    pub hnorm: Vec<f32>,
+    pub head: Qwen4HcHead,
+}
+
 pub(crate) struct Qwen4Exp {
     pub info: ModelInfo,
     pub tokenizer: Result<Tokenizer>,
@@ -267,6 +278,8 @@ pub(crate) struct Qwen4Exp {
     pub(crate) output: Option<Tensor>,
     pub(crate) layers: Vec<Qwen4Layer>,
     pub(crate) tok_history: Vec<i32>,
+    /// Loaded only when the caller asks for MTP drafting (`load_mtp`).
+    pub(crate) mtp: Option<Qwen4Mtp>,
 }
 
 #[inline]
@@ -458,7 +471,17 @@ fn load_hc_norm(gguf: &mut Gguf, name: &str, width: usize, hc: usize) -> Result<
 }
 
 impl Qwen4Exp {
-    pub fn load(mut gguf: Gguf, config: &Config, host_state: bool) -> Result<Self> {
+    pub fn load(gguf: Gguf, config: &Config, host_state: bool) -> Result<Self> {
+        Self::load_with_mtp(gguf, config, host_state, false)
+    }
+
+    /// `load`, also keeping the `nextn` MTP block when `load_mtp` and the file has one.
+    pub fn load_with_mtp(
+        mut gguf: Gguf,
+        config: &Config,
+        host_state: bool,
+        load_mtp: bool,
+    ) -> Result<Self> {
         config.validate()?;
         let arch = gguf.text("general.architecture")?.to_owned();
         if arch != "qwen4exp" {
@@ -716,8 +739,12 @@ impl Qwen4Exp {
         let kv_w = kv_heads * head_dim;
         let conv_ch = 2 * k_heads * state_dim + inner;
 
-        let mut layers = Vec::with_capacity(layers_count);
-        for il in 0..layers_count {
+        let mtp_blocks = usize::from(load_mtp && nextn > 0 && !host_state);
+        let mut is_recurrent = is_recurrent;
+        // The MTP block is one full-attention (QSA) layer.
+        is_recurrent.resize(layers_count + mtp_blocks, false);
+        let mut layers = Vec::with_capacity(layers_count + mtp_blocks);
+        for il in 0..layers_count + mtp_blocks {
             let load_hc_mixer = |gguf: &mut Gguf, tag: &str| -> Result<Qwen4HcMixer> {
                 let norm_vec =
                     load_hc_norm(gguf, &format!("blk.{il}.hc_{tag}_norm.weight"), width, hc)?;
@@ -982,6 +1009,35 @@ impl Qwen4Exp {
             });
         }
 
+        let mtp = if mtp_blocks == 1 {
+            let layer = layers.pop().expect("MTP layer loaded");
+            let il = layers_count;
+            let enorm = gguf
+                .tensor(&format!("blk.{il}.nextn.enorm.weight"), &[width])?
+                .to_f32_vec()?;
+            let hnorm = gguf
+                .tensor(&format!("blk.{il}.nextn.hnorm.weight"), &[hc_dim])?
+                .to_f32_vec()?;
+            Some(Qwen4Mtp {
+                layer,
+                eh_proj: gguf.tensor(&format!("blk.{il}.nextn.eh_proj.weight"), &[2 * width, width])?,
+                enorm,
+                hnorm,
+                head: Qwen4HcHead {
+                    norm: load_hc_norm(
+                        &mut gguf,
+                        &format!("blk.{il}.nextn.hc_head_norm.weight"),
+                        width,
+                        hc,
+                    )?,
+                    down: gguf.tensor(&format!("blk.{il}.nextn.hc_head_down.weight"), &[hc_dim, hc_lr])?,
+                    up: gguf.tensor(&format!("blk.{il}.nextn.hc_head_up.weight"), &[hc_lr, hc_dim])?,
+                },
+            })
+        } else {
+            None
+        };
+
         if nextn > 0 {
             gguf.tensors.remove("d2t");
             gguf.tensors.retain(|name, _| {
@@ -1060,6 +1116,7 @@ impl Qwen4Exp {
             output,
             layers,
             tok_history: Vec::with_capacity(if host_state { context } else { 0 }),
+            mtp,
         })
     }
 

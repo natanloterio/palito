@@ -284,6 +284,46 @@ impl DoublePinnedStaging {
         Ok(dev)
     }
 
+    pub(super) fn upload_bytes_async(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        src: &[u8],
+    ) -> Result<CudaSlice<u8>> {
+        #[cfg(feature = "qtip-research")]
+        {
+            self.upload_host_slice(stream, src)
+        }
+        #[cfg(not(feature = "qtip-research"))]
+        {
+            let mut dev = unsafe { stream.alloc::<u8>(src.len()) }.map_err(failure)?;
+            if src.is_empty() {
+                return Ok(dev);
+            }
+            if let Some(slots) = &mut self.slots
+                && src.len() <= PINNED_STAGE_BYTES
+            {
+                let slot = &mut slots[self.turn & 1];
+                self.turn += 1;
+                slot.done.synchronize().map_err(failure)?;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), slot.ptr, src.len());
+                }
+                let staged = unsafe { std::slice::from_raw_parts(slot.ptr, src.len()) };
+                {
+                    use cudarc::driver::DevicePtrMut;
+                    let (dst_ptr, _record_dst) = dev.device_ptr_mut(stream);
+                    stream.context().bind_to_thread().map_err(failure)?;
+                    unsafe { result::memcpy_htod_async(dst_ptr, staged, stream.cu_stream()) }
+                        .map_err(failure)?;
+                }
+                slot.done.record(stream).map_err(failure)?;
+                return Ok(dev);
+            }
+            stream.memcpy_htod(src, &mut dev).map_err(failure)?;
+            Ok(dev)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn upload_file_slice_q6k_soa(
         &mut self,
@@ -312,9 +352,10 @@ impl DoublePinnedStaging {
             {
                 use rayon::prelude::*;
                 use std::os::unix::fs::FileExt;
-                if buf.len() >= (2 << 20) && (buf.len() / BLOCK_BYTES) >= 8 {
-                    let total_blocks = buf.len() / BLOCK_BYTES;
-                    let blocks_per_worker = total_blocks.div_ceil(8);
+                let workers = rayon::current_num_threads().clamp(1, 16);
+                let total_blocks = buf.len() / BLOCK_BYTES;
+                if workers > 1 && buf.len() >= (512 << 10) && total_blocks >= workers * 16 {
+                    let blocks_per_worker = total_blocks.div_ceil(workers);
                     let worker_bytes = blocks_per_worker * BLOCK_BYTES;
                     buf.par_chunks_mut(worker_bytes)
                         .enumerate()
@@ -1016,6 +1057,30 @@ impl DeviceTensor {
                 Ok(Self {
                     bytes: dev_bytes,
                     kind: kind as i32,
+                    width: width as i32,
+                    rows: rows as i32,
+                    #[cfg(feature = "qtip-research")]
+                    qtip: None,
+                })
+            }
+            Storage::F32(values) => {
+                #[cfg(target_endian = "little")]
+                let dev_bytes = {
+                    // SAFETY: f32 is 4 bytes with no padding; `upload_bytes_async` copies into
+                    // pinned staging before returning so `values` need not outlive DMA.
+                    let raw = unsafe {
+                        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4)
+                    };
+                    staging.upload_bytes_async(stream, raw)?
+                };
+                #[cfg(target_endian = "big")]
+                let dev_bytes = {
+                    let raw: Vec<u8> = values.into_iter().flat_map(f32::to_le_bytes).collect();
+                    staging.upload_bytes_async(stream, &raw)?
+                };
+                Ok(Self {
+                    bytes: dev_bytes,
+                    kind: 0,
                     width: width as i32,
                     rows: rows as i32,
                     #[cfg(feature = "qtip-research")]
@@ -1926,6 +1991,8 @@ mod model_quality;
 mod model_replay;
 pub mod nvfp4;
 #[cfg(test)]
+mod iq_tests;
+#[cfg(test)]
 mod q6k_mma_tests;
 pub(crate) mod nvrtc;
 #[cfg(test)]
@@ -2047,7 +2114,7 @@ fn matvec_warps_per_row(kind: i32, rows: u32, selections: u32, width: u32) -> u3
 /// Grid for a 256-thread `matvec` launch. The `f32-tiled` profile dispatches
 /// `matvec_packed_rows` (8 warps per block, 1-8 warps per row); `f32` keeps one
 /// block per row. Tensor shapes are validated positive when the model is uploaded.
-fn matvec_grid(
+pub(in crate::cuda) fn matvec_grid(
     matmul: CudaMatmul,
     kind: i32,
     rows: i32,

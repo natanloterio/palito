@@ -31,7 +31,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from accuracy import run_gsm8k, run_tool_calls  # noqa: E402
-from servers import (Server, base_url, calibrate_n_cpu_moe, load_config,  # noqa: E402
+from ballast_ctl import Ballast  # noqa: E402
+from servers import (Server, base_url, calibrate_n_cpu_moe, engine_env, load_config,  # noqa: E402
                      render_cmd)
 from vram import PeakSampler, other_compute_apps, wait_settled  # noqa: E402
 from workloads import run_c1, run_concurrency_sweep, warmup  # noqa: E402
@@ -85,6 +86,8 @@ def gpu_info() -> str:
 def engine_version(cfg: dict, engine: str) -> str | None:
     if engine.startswith("llamacpp"):
         return git_rev(cfg["paths"]["llama_dir"])
+    if engine.startswith("atomic"):
+        return "atomic-v0.1.66-r5 " + (git_rev(cfg["paths"]["atomic_dir"] + "/src") or "")
     try:
         return subprocess.run([cfg["paths"]["palito_bin"], "--version"], capture_output=True,
                               text=True, check=True).stdout.strip()
@@ -140,8 +143,14 @@ def run_cell(cfg, args, engine, model, cap, calib: CalibrationCache) -> dict:
     cell["n_cpu_moe"] = n_cpu_moe
 
     log = logs / f"{engine}-{model}-{cap}g.log"
+    with Ballast.for_cap(spec, cap, gpu) as ballast:
+        cell["ballast_mib"] = ballast.mib
+        return _run_server_cell(cfg, args, engine, model, cap, cell, cmd, log, gpu)
+
+
+def _run_server_cell(cfg, args, engine, model, cap, cell, cmd, log, gpu) -> dict:
     t0 = time.time()
-    with Server(cmd, base_url(cfg), log) as srv:
+    with Server(cmd, base_url(cfg), log, engine_env(cfg, engine)) as srv:
         cell["load_s"] = time.time() - t0
         warmup(srv.base_url)
         cell["vram_idle_mib"] = wait_settled(srv.pid, gpu)

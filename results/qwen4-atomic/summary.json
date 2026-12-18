@@ -1,6 +1,120 @@
 [
   {
     "model": "ad-iq3_s",
+    "engine": "palito",
+    "cap_gib": 8,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 7926,
+    "within_cap": true,
+    "c1_tok_s": 56.0422427729271,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 51.75918815714746,
+      "math": 52.93726693732023,
+      "prose": 62.830372125172865,
+      "explain": 56.642143872067855
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ad-iq3_s",
+    "engine": "palito",
+    "cap_gib": 12,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 12022,
+    "within_cap": true,
+    "c1_tok_s": 95.45163607872819,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 92.41008209440365,
+      "math": 86.87179420618097,
+      "prose": 105.33863525635175,
+      "explain": 97.18603275797639
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ad-iq3_s",
+    "engine": "palito",
+    "cap_gib": 16,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 16118,
+    "within_cap": true,
+    "c1_tok_s": 132.36366365237143,
+    "c8_tok_s": 109.90432161435244,
+    "c1_per_prompt": {
+      "code": 130.65355043429622,
+      "math": 130.51924116211322,
+      "prose": 135.0760160343366,
+      "explain": 133.20584697873974
+    },
+    "gsm8k": 0.968,
+    "tool_calls": 1.0,
+    "status": "ok"
+  },
+  {
+    "model": "ad-iq3_s",
+    "engine": "palito-mtp",
+    "cap_gib": 8,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 8022,
+    "within_cap": true,
+    "c1_tok_s": 42.63051574401542,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 37.59630589522491,
+      "math": 48.79849273209639,
+      "prose": 42.552640401042176,
+      "explain": 41.5746239476982
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ad-iq3_s",
+    "engine": "palito-mtp",
+    "cap_gib": 12,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 12118,
+    "within_cap": true,
+    "c1_tok_s": 74.74796816603411,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 68.55464027176042,
+      "math": 82.80921736175112,
+      "prose": 73.79653101732283,
+      "explain": 73.83148401330206
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ad-iq3_s",
+    "engine": "palito-mtp",
+    "cap_gib": 16,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 16214,
+    "within_cap": true,
+    "c1_tok_s": 102.33127748842143,
+    "c8_tok_s": 102.89235633123118,
+    "c1_per_prompt": {
+      "code": 95.13900357286505,
+      "math": 122.18990814586913,
+      "prose": 92.67791743720767,
+      "explain": 99.3182807977439
+    },
+    "gsm8k": 0.968,
+    "tool_calls": 1.0,
+    "status": "ok"
+  },
+  {
+    "model": "ad-iq3_s",
     "engine": "llamacpp",
     "cap_gib": 8,
     "n_cpu_moe": 32,
@@ -114,6 +228,234 @@
     "status": "ok"
   },
   {
+    "model": "ad-iq3_s",
+    "engine": "atomic-nodraft",
+    "cap_gib": 8,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 6810,
+    "within_cap": true,
+    "c1_tok_s": 149.74089923302537,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 140.29587569941046,
+      "math": 144.9858330455628,
+      "prose": 162.34664706328704,
+      "explain": 151.3352411238412
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ad-iq3_s",
+    "engine": "atomic",
+    "cap_gib": 8,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 6788,
+    "within_cap": true,
+    "c1_tok_s": 168.60385540619774,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 149.92161794156087,
+      "math": 187.9352542100621,
+      "prose": 174.70946527925244,
+      "explain": 161.8490841939156
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ad-iq3_s",
+    "engine": "atomic-nodraft",
+    "cap_gib": 12,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 10906,
+    "within_cap": true,
+    "c1_tok_s": 190.99212512200558,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 185.83950058234888,
+      "math": 189.50243538183656,
+      "prose": 194.4765816255337,
+      "explain": 194.14998289830316
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ad-iq3_s",
+    "engine": "atomic",
+    "cap_gib": 12,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 10882,
+    "within_cap": true,
+    "c1_tok_s": 271.0994307188703,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 255.60888913117938,
+      "math": 326.03832304975924,
+      "prose": 250.0746683319782,
+      "explain": 252.67584236256434
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ad-iq3_s",
+    "engine": "atomic-nodraft",
+    "cap_gib": 16,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 15002,
+    "within_cap": true,
+    "c1_tok_s": 218.36108515352004,
+    "c8_tok_s": 201.70526574822,
+    "c1_per_prompt": {
+      "code": 217.92829929511277,
+      "math": 218.0000784237021,
+      "prose": 219.19448794992581,
+      "explain": 218.32147494533942
+    },
+    "gsm8k": 0.976,
+    "tool_calls": 0.9333333333333333,
+    "status": "ok"
+  },
+  {
+    "model": "ad-iq3_s",
+    "engine": "atomic",
+    "cap_gib": 16,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 14988,
+    "within_cap": true,
+    "c1_tok_s": 307.05475402044016,
+    "c8_tok_s": 272.2052491110637,
+    "c1_per_prompt": {
+      "code": 289.2484975520248,
+      "math": 362.6153320149841,
+      "prose": 281.51611607234616,
+      "explain": 294.83907044240556
+    },
+    "gsm8k": 0.968,
+    "tool_calls": 1.0,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "palito",
+    "cap_gib": 8,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 7926,
+    "within_cap": true,
+    "c1_tok_s": 166.19072418150364,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 162.69461450603416,
+      "math": 157.70295307670403,
+      "prose": 179.42229592285472,
+      "explain": 164.94303322042163
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "palito",
+    "cap_gib": 12,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 10742,
+    "within_cap": true,
+    "c1_tok_s": 191.19362089352393,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 191.7385884076211,
+      "math": 191.8750759672583,
+      "prose": 190.48296116791244,
+      "explain": 190.6778580313039
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "palito",
+    "cap_gib": 16,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 10742,
+    "within_cap": true,
+    "c1_tok_s": 192.41335952669212,
+    "c8_tok_s": 180.57516960147836,
+    "c1_per_prompt": {
+      "code": 192.35272964372044,
+      "math": 193.20900906317806,
+      "prose": 191.3397916332396,
+      "explain": 192.7519077666304
+    },
+    "gsm8k": 0.964,
+    "tool_calls": 1.0,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "palito-mtp",
+    "cap_gib": 8,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 8022,
+    "within_cap": true,
+    "c1_tok_s": 120.87338917604207,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 117.43236458615485,
+      "math": 138.5893761593788,
+      "prose": 118.39755622206144,
+      "explain": 109.07425973657318
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "palito-mtp",
+    "cap_gib": 12,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 11382,
+    "within_cap": true,
+    "c1_tok_s": 151.48310404839134,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 146.96478903016705,
+      "math": 190.50982700747224,
+      "prose": 134.49935748324995,
+      "explain": 133.95844267267606
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "palito-mtp",
+    "cap_gib": 16,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 11382,
+    "within_cap": true,
+    "c1_tok_s": 150.35212149010295,
+    "c8_tok_s": 173.38760087155907,
+    "c1_per_prompt": {
+      "code": 146.81987110488055,
+      "math": 188.7420603661489,
+      "prose": 132.78001074000161,
+      "explain": 133.06654374938074
+    },
+    "gsm8k": 0.964,
+    "tool_calls": 1.0,
+    "status": "ok"
+  },
+  {
     "model": "ud-iq1_s",
     "engine": "llamacpp",
     "cap_gib": 8,
@@ -224,6 +566,120 @@
       "explain": 250.7242395354868
     },
     "gsm8k": 0.964,
+    "tool_calls": 1.0,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "atomic-nodraft",
+    "cap_gib": 8,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 6846,
+    "within_cap": true,
+    "c1_tok_s": 163.38713545021488,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 162.0542845440238,
+      "math": 163.38066818195662,
+      "prose": 165.57686174239996,
+      "explain": 162.53672733247913
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "atomic",
+    "cap_gib": 8,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 6822,
+    "within_cap": true,
+    "c1_tok_s": 255.0642761201491,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 224.70415203990137,
+      "math": 331.90509849594997,
+      "prose": 232.54607662387974,
+      "explain": 231.1017773208653
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "atomic-nodraft",
+    "cap_gib": 12,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 10578,
+    "within_cap": true,
+    "c1_tok_s": 180.2657774070623,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 180.17360961350508,
+      "math": 180.24001048321006,
+      "prose": 180.31095621576557,
+      "explain": 180.3385333157685
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "atomic",
+    "cap_gib": 12,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 10462,
+    "within_cap": true,
+    "c1_tok_s": 293.6431609035755,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 265.84512801672656,
+      "math": 362.9382038012036,
+      "prose": 261.6135112834163,
+      "explain": 284.1758005129556
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "atomic-nodraft",
+    "cap_gib": 16,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 10578,
+    "within_cap": true,
+    "c1_tok_s": 180.43738450858885,
+    "c8_tok_s": 173.74938775547292,
+    "c1_per_prompt": {
+      "code": 180.66191866921238,
+      "math": 180.3795862971943,
+      "prose": 180.3289194126102,
+      "explain": 180.37911365533853
+    },
+    "gsm8k": 0.96,
+    "tool_calls": 1.0,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "atomic",
+    "cap_gib": 16,
+    "n_cpu_moe": null,
+    "vram_peak_mib": 11486,
+    "within_cap": true,
+    "c1_tok_s": 308.3821050761367,
+    "c8_tok_s": 289.0126406410491,
+    "c1_per_prompt": {
+      "code": 290.72224367651273,
+      "math": 368.5248868433697,
+      "prose": 277.88596750395067,
+      "explain": 296.39532228071374
+    },
+    "gsm8k": 0.956,
     "tool_calls": 1.0,
     "status": "ok"
   }

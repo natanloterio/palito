@@ -72,6 +72,11 @@ extern "C" __global__ void prefill_matmul(const u8 *w, int kind, const float *x,
         case 14: prompt_tile_workspace<14>(w, x, y, width, rows, tokens, partial); break;
         case 20: prompt_tile_workspace<20>(w, x, y, width, rows, tokens, partial); break;
         case 23: prompt_tile_workspace<23>(w, x, y, width, rows, tokens, partial); break;
+        case 16: prompt_tile_workspace<16>(w, x, y, width, rows, tokens, partial); break;
+        case 17: prompt_tile_workspace<17>(w, x, y, width, rows, tokens, partial); break;
+        case 19: prompt_tile_workspace<19>(w, x, y, width, rows, tokens, partial); break;
+        case 21: prompt_tile_workspace<21>(w, x, y, width, rows, tokens, partial); break;
+        case 29: prompt_tile_workspace<29>(w, x, y, width, rows, tokens, partial); break;
         case 30: prompt_tile_workspace<30>(w, x, y, width, rows, tokens, partial); break;
         case 39: prompt_tile_workspace<39>(w, x, y, width, rows, tokens, partial); break;
         case 42: prompt_tile_workspace<42>(w, x, y, width, rows, tokens, partial); break;
@@ -96,6 +101,11 @@ extern "C" __global__ void prefill_matmul_8(const u8 *w, int kind, const float *
         case 14: prompt_tile_workspace<14, false, 8>(w, x, y, width, rows, tokens, partial); break;
         case 20: prompt_tile_workspace<20, false, 8>(w, x, y, width, rows, tokens, partial); break;
         case 23: prompt_tile_workspace<23, false, 8>(w, x, y, width, rows, tokens, partial); break;
+        case 16: prompt_tile_workspace<16, false, 8>(w, x, y, width, rows, tokens, partial); break;
+        case 17: prompt_tile_workspace<17, false, 8>(w, x, y, width, rows, tokens, partial); break;
+        case 19: prompt_tile_workspace<19, false, 8>(w, x, y, width, rows, tokens, partial); break;
+        case 21: prompt_tile_workspace<21, false, 8>(w, x, y, width, rows, tokens, partial); break;
+        case 29: prompt_tile_workspace<29, false, 8>(w, x, y, width, rows, tokens, partial); break;
         case 30: prompt_tile_workspace<30, false, 8>(w, x, y, width, rows, tokens, partial); break;
         case 39: prompt_tile_workspace<39, false, 8>(w, x, y, width, rows, tokens, partial); break;
         case 42: prompt_tile_workspace<42, false, 8>(w, x, y, width, rows, tokens, partial); break;
@@ -170,6 +180,11 @@ extern "C" __global__ void grouped_matmul(const u8 *w, int kind, const float *x,
         case 14: prompt_tile_workspace<14, true>(w, x, y, width, rows, 0, partial, groups, used, batched); break;
         case 30: prompt_tile_workspace<30, true>(w, x, y, width, rows, 0, partial, groups, used, batched); break;
         case 23: prompt_tile_workspace<23, true>(w, x, y, width, rows, 0, partial, groups, used, batched); break;
+        case 16: prompt_tile_workspace<16, true>(w, x, y, width, rows, 0, partial, groups, used, batched); break;
+        case 17: prompt_tile_workspace<17, true>(w, x, y, width, rows, 0, partial, groups, used, batched); break;
+        case 19: prompt_tile_workspace<19, true>(w, x, y, width, rows, 0, partial, groups, used, batched); break;
+        case 21: prompt_tile_workspace<21, true>(w, x, y, width, rows, 0, partial, groups, used, batched); break;
+        case 29: prompt_tile_workspace<29, true>(w, x, y, width, rows, 0, partial, groups, used, batched); break;
         case 39: prompt_tile_workspace<39, true>(w, x, y, width, rows, 0, partial, groups, used, batched); break;
         case 42: prompt_tile_workspace<42, true>(w, x, y, width, rows, 0, partial, groups, used, batched); break;
     }

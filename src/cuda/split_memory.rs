@@ -431,6 +431,15 @@ unsafe impl<T: Copy + Sync> Sync for MappedHostBuffer<T> {}
 impl<T: Copy> MappedHostBuffer<T> {
     /// Allocates zero-initialized page-locked device-mapped host memory and resolves its GPU `CUdeviceptr`.
     pub fn alloc_zeroed(ctx: &Arc<CudaContext>, len: usize) -> Result<Self> {
+        let buffer = Self::alloc_uninit(ctx, len)?;
+        // SAFETY: the allocation holds at least `len * size_of::<T>()` bytes.
+        unsafe { std::ptr::write_bytes(buffer.host_ptr as *mut u8, 0, len * size_of::<T>()) };
+        Ok(buffer)
+    }
+
+    /// Like `alloc_zeroed` without the zero fill, for buffers the caller overwrites
+    /// completely (multi-GiB expert tables). `T` must accept any bit pattern.
+    pub fn alloc_uninit(ctx: &Arc<CudaContext>, len: usize) -> Result<Self> {
         ctx.bind_to_thread().map_err(split_err)?;
         let elem_size = size_of::<T>();
         let byte_len = len
@@ -441,7 +450,6 @@ impl<T: Copy> MappedHostBuffer<T> {
 
         // SAFETY: `ctx` is bound to the calling thread and `alloc_bytes >= 64`.
         let raw_ptr = unsafe { result::malloc_host(alloc_bytes, flags) }.map_err(split_err)?;
-        unsafe { std::ptr::write_bytes(raw_ptr as *mut u8, 0, alloc_bytes) };
 
         let mut pdptr = MaybeUninit::<sys::CUdeviceptr>::uninit();
         let device_ptr = unsafe {

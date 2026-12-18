@@ -16,7 +16,8 @@ use crate::reference::wave4::qwen4exp::{
 };
 use crate::{
     Config, Error, Result,
-    backend::{MemoryUsage, ModelInfo, l2_normalize},
+    backend::{MemoryUsage, ModelInfo, SpeculationStats, l2_normalize},
+    GenerationMode,
     gguf::{Gguf, Tensor},
     slots::SlotBackend,
     tokenizer::Tokenizer,
@@ -120,9 +121,23 @@ enum DevFfn {
     },
     Moe {
         router: DeviceTensor,
+        store: DevExpertStore,
+        shared: Option<DevSharedExpert>,
+    },
+}
+
+/// Where a MoE layer's routed experts live.
+enum DevExpertStore {
+    /// All experts resident in VRAM.
+    Device {
         experts: DevMoeExperts,
         down_exps: DeviceTensor,
-        shared: Option<DevSharedExpert>,
+    },
+    /// Experts in mapped host memory with a VRAM cache of the hottest ones
+    /// (`tensors` = `[gate_up, down]` when `fused`, else `[gate, up, down]`).
+    Offloaded {
+        cache: super::expert_cache::ExpertLayerCache,
+        fused: bool,
     },
 }
 
@@ -133,6 +148,42 @@ struct DevLayer {
     hc_ffn: DevHcMixer,
     ffn: DevFfn,
 }
+
+/// `nextn` MTP weights (`DevLayer` lives at `layers[params.layers]`).
+struct DevMtp {
+    eh_proj: DeviceTensor,
+    enorm: CudaSlice<f32>,
+    hnorm: CudaSlice<f32>,
+    head: DevHcHead,
+}
+
+/// MTP scratch: draft inputs, the swap residual, verify ids and the recurrent-state
+/// snapshot taken before a verification batch.
+struct MtpWork {
+    h_in: CudaSlice<f32>,
+    e_norm: CudaSlice<f32>,
+    h_norm: CudaSlice<f32>,
+    eh_in: CudaSlice<f32>,
+    res_alt: CudaSlice<f32>,
+    verify_ids: CudaSlice<i32>,
+    verify_logits: CudaSlice<f32>,
+    snap_conv: Vec<CudaSlice<f32>>,
+    snap_state: Vec<CudaSlice<f32>>,
+    snap_ple: Option<CudaSlice<f32>>,
+    snap_pending: CudaSlice<f32>,
+    proposed: u64,
+    accepted: u64,
+    batches: u64,
+    /// `PALITO_MTP_PROFILE=1`: synced wall time (ns) of draft, verify, re-eval.
+    profile: Option<[u64; 3]>,
+}
+
+/// Tokens whose routed experts go through one launch per expert matrix (MTP verify,
+/// short chunks); each selection is computed exactly as alone.
+const MOE_GROUP: usize = 4;
+
+/// Draft tokens per verification batch (llama.cpp `--spec-draft-n-max 2`).
+const MTP_DRAFT_MAX: usize = 2;
 
 struct SlotCache {
     keys: Vec<KvBuffer>,
@@ -146,6 +197,13 @@ struct SlotCache {
     logits: Vec<f32>,
     sampled_token: Option<i32>,
     state: State,
+    /// Trunk residual (`hc_dim`) of the last evaluated position, waiting for its
+    /// successor token to form the next MTP input pair.
+    mtp_pending_h: Option<CudaSlice<f32>>,
+    mtp_pending_pos: Option<usize>,
+    /// Drafting on or off, from measured tokens per second (`PALITO_MTP_ADAPTIVE=0`: always on).
+    mtp_policy: super::mtp_policy::MtpPolicy,
+    mtp_last_end: Option<std::time::Instant>,
 }
 
 struct Work {
@@ -229,6 +287,13 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     ple_host_emb: Vec<f32>,
     pinned_tok: PinnedHostSlice<i32>,
     capacity: usize,
+    /// `[layers * n_expert]` routing counts since the last expert-cache rebalance
+    /// (only when experts are offloaded).
+    expert_counts: Option<CudaSlice<u32>>,
+    routed_tokens_pending: usize,
+    mtp: Option<DevMtp>,
+    mtp_work: Option<MtpWork>,
+    mtp_adaptive: bool,
 }
 
 impl Drop for Qwen4ExpCuda {
@@ -237,8 +302,39 @@ impl Drop for Qwen4ExpCuda {
     }
 }
 
+/// Why `open_with` gave no backend.
+enum Opened {
+    Ready(Qwen4ExpCuda),
+    /// The experts do not all fit in VRAM with the MTP block loaded. Drafting
+    /// lost in every such case measured, and its weights would take VRAM from
+    /// the trunk's expert cache, so the model is opened again without it.
+    MtpNeedsOffload,
+}
+
 impl Qwen4ExpCuda {
     pub fn open(path: &Path, config: &Config, options: CudaOptions) -> Result<Self> {
+        let want_mtp = std::env::var("PALITO_MTP").is_ok_and(|v| v == "1");
+        match Self::open_with(path, config, options.clone(), want_mtp)? {
+            Opened::Ready(backend) => Ok(backend),
+            Opened::MtpNeedsOffload => {
+                eprintln!(
+                    "palito: qwen4exp MTP disabled: the experts do not all fit in VRAM \
+                     (PALITO_MTP_OFFLOAD=1 keeps it)"
+                );
+                match Self::open_with(path, config, options, false)? {
+                    Opened::Ready(backend) => Ok(backend),
+                    Opened::MtpNeedsOffload => unreachable!("opened without MTP"),
+                }
+            }
+        }
+    }
+
+    fn open_with(
+        path: &Path,
+        config: &Config,
+        options: CudaOptions,
+        want_mtp: bool,
+    ) -> Result<Opened> {
         config.validate()?;
         if options.sparse_kv_tokens.is_some() {
             return Err(invalid("--sparse-kv is not supported for qwen4exp"));
@@ -254,7 +350,8 @@ impl Qwen4ExpCuda {
         }
 
         let gguf = Gguf::open_deferred(path)?;
-        let mut model = Qwen4Exp::load(gguf, config, false)?;
+        let mut model = Qwen4Exp::load_with_mtp(gguf, config, false, want_mtp)?;
+        let mtp_model = model.mtp.take();
 
         // Compute GPU weight footprint (explicitly EXCLUDING host `ple_table`!)
         let mut weight_bytes_gpu = tensor_gpu_bytes(&model.embedding)
@@ -265,7 +362,15 @@ impl Qwen4ExpCuda {
 
         let mut num_qsa_layers = 0usize;
         let mut num_gdn_layers = 0usize;
-        for l in &model.layers {
+        let mut expert_bytes_gpu = 0u64;
+        let mut moe_layers = 0u64;
+        if let Some(m) = &mtp_model {
+            weight_bytes_gpu += tensor_gpu_bytes(&m.eh_proj)
+                + tensor_gpu_bytes(&m.head.down)
+                + tensor_gpu_bytes(&m.head.up)
+                + ((m.enorm.len() + m.hnorm.len() + m.head.norm.len()) * 4) as u64;
+        }
+        for l in model.layers.iter().chain(mtp_model.as_ref().map(|m| &m.layer)) {
             for hc_m in [&l.hc_attn, &l.hc_ffn] {
                 weight_bytes_gpu += (hc_m.norm.len() * 4) as u64 + tensor_gpu_bytes(&hc_m.up);
                 match &hc_m.down {
@@ -330,10 +435,16 @@ impl Qwen4ExpCuda {
                     shared,
                 } => {
                     weight_bytes_gpu += tensor_gpu_bytes(router) + tensor_gpu_bytes(down_exps);
+                    expert_bytes_gpu += tensor_gpu_bytes(down_exps);
+                    moe_layers += 1;
                     match experts {
-                        Qwen4MoeExperts::FusedGateUp(gu) => weight_bytes_gpu += tensor_gpu_bytes(gu),
+                        Qwen4MoeExperts::FusedGateUp(gu) => {
+                            weight_bytes_gpu += tensor_gpu_bytes(gu);
+                            expert_bytes_gpu += tensor_gpu_bytes(gu);
+                        }
                         Qwen4MoeExperts::Split { gate, up } => {
                             weight_bytes_gpu += tensor_gpu_bytes(gate) + tensor_gpu_bytes(up);
+                            expert_bytes_gpu += tensor_gpu_bytes(gate) + tensor_gpu_bytes(up);
                         }
                     }
                     if let Some(sh) = shared {
@@ -453,6 +564,23 @@ impl Qwen4ExpCuda {
         let mut slot_kv_bytes = calc_slot_bytes(context, kv_format);
         let mut work_bytes_gpu = calc_work_bytes(capacity, context);
 
+        // Experts that do not fit go to mapped host memory with a VRAM cache of the
+        // hottest ones (see `expert_cache`). `PALITO_EXPERT_OFFLOAD=1` forces it.
+        let force_offload = std::env::var("PALITO_EXPERT_OFFLOAD").is_ok_and(|v| v == "1");
+        let offload_experts = p.n_expert > 0
+            && (force_offload
+                || weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes
+                    > budget);
+        let keep_mtp_offloaded = std::env::var("PALITO_MTP_OFFLOAD").is_ok_and(|v| v == "1");
+        if offload_experts && mtp_model.is_some() && !keep_mtp_offloaded {
+            return Ok(Opened::MtpNeedsOffload);
+        }
+        if offload_experts {
+            weight_bytes_gpu -= expert_bytes_gpu;
+            // Per-tensor pointer tables: at most 3 expert tensors per MoE layer.
+            weight_bytes_gpu += moe_layers * 3 * p.n_expert as u64 * 8;
+        }
+
         if num_qsa_layers > 0
             && options.kv_cache == KvCacheType::Auto
             && kv_format == KvFormat::F16
@@ -496,6 +624,18 @@ impl Qwen4ExpCuda {
             }
         }
 
+        const OFFLOAD_MARGIN: u64 = 128 << 20;
+        let expert_slot_budget = if offload_experts {
+            budget.saturating_sub(
+                weight_bytes_gpu
+                    + work_bytes_gpu
+                    + (options.slots as u64) * slot_kv_bytes
+                    + OFFLOAD_MARGIN,
+            )
+        } else {
+            0
+        };
+
         model.info.context_tokens = context as u32;
         model.info.batch_tokens = model.info.batch_tokens.min(context as u32);
         model.info.backend = format!(
@@ -527,7 +667,12 @@ impl Qwen4ExpCuda {
         let mut qsa_cursor = 0usize;
         let mut gdn_cursor = 0usize;
 
-        for l in model.layers {
+        let (mtp_layer, mtp_rest) = match mtp_model {
+            Some(m) => (Some(m.layer), Some((m.eh_proj, m.enorm, m.hnorm, m.head))),
+            None => (None, None),
+        };
+        let has_mtp = mtp_rest.is_some();
+        for l in model.layers.into_iter().chain(mtp_layer) {
             let mut up_hc = |m: crate::reference::wave4::qwen4exp::Qwen4HcMixer| -> Result<DevHcMixer> {
                 let norm = stream.clone_htod(&m.norm).map_err(failure)?;
                 let down = match m.down {
@@ -616,12 +761,33 @@ impl Qwen4ExpCuda {
                     down_exps,
                     shared,
                 } => {
-                    let experts = match experts {
-                        Qwen4MoeExperts::FusedGateUp(gu) => DevMoeExperts::FusedGateUp(upload(gu)?),
-                        Qwen4MoeExperts::Split { gate, up } => DevMoeExperts::Split {
-                            gate: upload(gate)?,
-                            up: upload(up)?,
-                        },
+                    let store = if offload_experts {
+                        let (tensors, fused) = match experts {
+                            Qwen4MoeExperts::FusedGateUp(gu) => (vec![gu, down_exps], true),
+                            Qwen4MoeExperts::Split { gate, up } => {
+                                (vec![gate, up, down_exps], false)
+                            }
+                        };
+                        DevExpertStore::Offloaded {
+                            cache: super::expert_cache::ExpertLayerCache::new(
+                                tensors, &cuda, &stream,
+                            )?,
+                            fused,
+                        }
+                    } else {
+                        let experts = match experts {
+                            Qwen4MoeExperts::FusedGateUp(gu) => {
+                                DevMoeExperts::FusedGateUp(upload(gu)?)
+                            }
+                            Qwen4MoeExperts::Split { gate, up } => DevMoeExperts::Split {
+                                gate: upload(gate)?,
+                                up: upload(up)?,
+                            },
+                        };
+                        DevExpertStore::Device {
+                            experts,
+                            down_exps: upload(down_exps)?,
+                        }
                     };
                     let shared = if let Some(sh) = shared {
                         Some(DevSharedExpert {
@@ -635,8 +801,7 @@ impl Qwen4ExpCuda {
                     };
                     DevFfn::Moe {
                         router: upload(router)?,
-                        experts,
-                        down_exps: upload(down_exps)?,
+                        store,
                         shared,
                     }
                 }
@@ -650,7 +815,55 @@ impl Qwen4ExpCuda {
                 ffn,
             });
         }
+        let mtp = match mtp_rest {
+            Some((eh_proj, enorm, hnorm, head)) => Some(DevMtp {
+                eh_proj: upload(eh_proj)?,
+                enorm: stream.clone_htod(&enorm).map_err(failure)?,
+                hnorm: stream.clone_htod(&hnorm).map_err(failure)?,
+                head: DevHcHead {
+                    norm: stream.clone_htod(&head.norm).map_err(failure)?,
+                    down: upload(head.down)?,
+                    up: upload(head.up)?,
+                },
+            }),
+            None => None,
+        };
         drop(staging);
+
+        let mut expert_host_bytes = 0u64;
+        if offload_experts {
+            let caches: Vec<&mut super::expert_cache::ExpertLayerCache> = layers
+                .iter_mut()
+                .filter_map(|l| match &mut l.ffn {
+                    DevFfn::Moe {
+                        store: DevExpertStore::Offloaded { cache, .. },
+                        ..
+                    } => Some(cache),
+                    _ => None,
+                })
+                .collect();
+            let per_slot: Vec<u64> = caches.iter().map(|c| c.bytes_per_slot()).collect();
+            // The MTP block (last layer) gets no VRAM slots: with experts offloaded,
+            // drafting rarely pays, and its slots would come out of the trunk's.
+            let trunk = per_slot.len() - usize::from(has_mtp);
+            let mut plan =
+                super::expert_cache::plan_slots(&per_slot[..trunk], p.n_expert, expert_slot_budget);
+            plan.resize(per_slot.len(), 0);
+            let mut cached = 0usize;
+            for (cache, n) in caches.into_iter().zip(plan) {
+                cache.allocate_slots(n, &stream)?;
+                cached += cache.n_slots();
+                expert_host_bytes += cache.host_bytes();
+                weight_bytes_gpu += cache.bytes_per_slot() * cache.n_slots() as u64;
+            }
+            eprintln!(
+                "palito: qwen4exp expert offload: {cached} of {} experts cached in VRAM \
+                 ({:.2} GiB slots), {:.2} GiB in mapped host memory",
+                p.n_expert * per_slot.len(),
+                expert_slot_budget as f64 / (1u64 << 30) as f64,
+                expert_host_bytes as f64 / (1u64 << 30) as f64
+            );
+        }
 
         let alloc_f32 = |n: usize| stream.alloc_zeros::<f32>(n.max(1)).map_err(failure);
         let alloc_i32 = |n: usize| stream.alloc_zeros::<i32>(n.max(1)).map_err(failure);
@@ -706,6 +919,10 @@ impl Qwen4ExpCuda {
                 gdn_states,
                 ple_conv_hist,
                 tok_history: Vec::with_capacity(context.min(4096)),
+                mtp_pending_h: if has_mtp { Some(alloc_f32(hc_dim)?) } else { None },
+                mtp_pending_pos: None,
+                mtp_policy: super::mtp_policy::MtpPolicy::default(),
+                mtp_last_end: None,
                 logits: vec![0.0; p.vocab],
                 sampled_token: None,
                 state: State::default(),
@@ -847,16 +1064,16 @@ impl Qwen4ExpCuda {
                 1
             })?,
             moe_gate_up: alloc_f32(if has_moe {
-                p.n_expert_used * 2 * p.n_ff_exp
+                MOE_GROUP * p.n_expert_used * 2 * p.n_ff_exp
             } else {
                 1
             })?,
             moe_acts: alloc_f32(if has_moe {
-                p.n_expert_used * p.n_ff_exp
+                MOE_GROUP * p.n_expert_used * p.n_ff_exp
             } else {
                 1
             })?,
-            moe_downs: alloc_f32(if has_moe { p.n_expert_used * w } else { 1 })?,
+            moe_downs: alloc_f32(if has_moe { MOE_GROUP * p.n_expert_used * w } else { 1 })?,
             shexp_gate: alloc_f32(if has_moe { capacity } else { 1 })?,
             shexp_out: alloc_f32(if has_moe { capacity * w } else { 1 })?,
             logits: alloc_f32(p.vocab)?,
@@ -886,8 +1103,51 @@ impl Qwen4ExpCuda {
             numerical_reservation_bytes: weight_bytes_gpu + kv_allocated_bytes + work_bytes_gpu,
         };
 
+        let expert_counts = if offload_experts {
+            Some(
+                stream
+                    .alloc_zeros::<u32>((p.layers + usize::from(has_mtp)) * p.n_expert)
+                    .map_err(failure)?,
+            )
+        } else {
+            None
+        };
+        let mtp_work = if has_mtp {
+            Some(MtpWork {
+                h_in: alloc_f32(capacity * hc_dim)?,
+                e_norm: alloc_f32(capacity * w)?,
+                h_norm: alloc_f32(capacity * hc_dim)?,
+                eh_in: alloc_f32(capacity * hc_dim * 2)?,
+                res_alt: alloc_f32(capacity * hc_dim)?,
+                verify_ids: alloc_i32(MTP_DRAFT_MAX + 1)?,
+                verify_logits: alloc_f32((MTP_DRAFT_MAX + 1) * p.vocab)?,
+                snap_conv: (0..num_gdn_layers)
+                    .map(|_| alloc_f32(gdn_hist_elems))
+                    .collect::<Result<_>>()?,
+                snap_state: (0..num_gdn_layers)
+                    .map(|_| alloc_f32(gdn_state_elems))
+                    .collect::<Result<_>>()?,
+                snap_ple: if ple_hist_elems > 0 {
+                    Some(alloc_f32(ple_hist_elems)?)
+                } else {
+                    None
+                },
+                snap_pending: alloc_f32(hc_dim)?,
+                proposed: 0,
+                accepted: 0,
+                batches: 0,
+                profile: std::env::var("PALITO_MTP_PROFILE")
+                    .is_ok_and(|v| v == "1")
+                    .then_some([0; 3]),
+            })
+        } else {
+            None
+        };
+        if has_mtp {
+            eprintln!("palito: qwen4exp MTP drafting enabled (nextn block, {MTP_DRAFT_MAX} draft tokens)");
+        }
         stream.synchronize().map_err(failure)?;
-        Ok(Self {
+        Ok(Opened::Ready(Self {
             stream,
             functions,
             info: model.info,
@@ -911,7 +1171,33 @@ impl Qwen4ExpCuda {
             ple_host_emb: vec![0.0; capacity * ple_emb_dim],
             pinned_tok,
             capacity,
-        })
+            expert_counts,
+            routed_tokens_pending: 0,
+            mtp,
+            mtp_work,
+            mtp_adaptive: !std::env::var("PALITO_MTP_ADAPTIVE").is_ok_and(|v| v == "0"),
+        }))
+    }
+
+    /// Promotes the most-routed experts of every offloaded layer into VRAM.
+    fn rebalance_experts(&mut self) -> Result<()> {
+        let Some(counts_dev) = self.expert_counts.as_mut() else {
+            return Ok(());
+        };
+        let counts = self.stream.clone_dtoh(&*counts_dev).map_err(failure)?;
+        self.stream.memset_zeros(counts_dev).map_err(failure)?;
+        let n_expert = self.params.n_expert;
+        for (il, layer) in self.layers.iter_mut().enumerate() {
+            if let DevFfn::Moe {
+                store: DevExpertStore::Offloaded { cache, .. },
+                ..
+            } = &mut layer.ffn
+            {
+                cache.rebalance(&counts[il * n_expert..(il + 1) * n_expert], &self.stream)?;
+            }
+        }
+        self.routed_tokens_pending = 0;
+        Ok(())
     }
 
     fn reset_slot_state(&mut self, slot: usize) -> Result<()> {
@@ -927,6 +1213,8 @@ impl Qwen4ExpCuda {
         self.slots[slot].tok_history.clear();
         self.slots[slot].state = State::default();
         self.slots[slot].sampled_token = None;
+        self.slots[slot].mtp_pending_pos = None;
+        self.slots[slot].mtp_last_end = None;
         Ok(())
     }
 
@@ -1104,7 +1392,19 @@ impl Qwen4ExpCuda {
             &w_i32
         );
 
-        self.forward_chunk_from_emb(count, start_pos)
+        self.forward_chunk_from_emb(count, start_pos)?;
+        if self.mtp.is_some() {
+            let slot = &self.slots[self.active_slot];
+            // Prompt chunks and drafting windows feed the MTP block; a window
+            // without drafting only keeps the pending `h` (its KV gets a gap that
+            // costs some acceptance later, never correctness).
+            if count > 1 || !self.mtp_adaptive || slot.mtp_policy.draft() {
+                self.mtp_absorb(tokens, start_pos)?;
+            } else {
+                self.mtp_keep_pending(count, start_pos)?;
+            }
+        }
+        Ok(())
     }
 
     fn forward_chunk_embeddings(&mut self, embeddings: &[f32], start_pos: usize) -> Result<()> {
@@ -1115,6 +1415,7 @@ impl Qwen4ExpCuda {
         self.slots[slot_idx]
             .tok_history
             .resize(start_pos + count, 0);
+        self.slots[slot_idx].mtp_pending_pos = None;
         if let Some(ps) = &self.params.ple {
             let emb_elems = count * ps.emb_dim();
             self.stream
@@ -1128,16 +1429,15 @@ impl Qwen4ExpCuda {
     }
 
     fn forward_chunk_from_emb(&mut self, count: usize, start_pos: usize) -> Result<()> {
-        let count_i32 = count as i32;
+        const REBALANCE_EVERY_TOKENS: usize = 32;
+        if self.expert_counts.is_some() && self.routed_tokens_pending >= REBALANCE_EVERY_TOKENS {
+            self.rebalance_experts()?;
+        }
+        self.routed_tokens_pending += count;
         let w = self.params.width;
         let w_i32 = w as i32;
         let hc = self.params.hc;
         let hc_i32 = hc as i32;
-        let hc_dim = self.params.hc_dim();
-        let hc_dim_i32 = hc_dim as i32;
-        let eps = self.params.epsilon;
-        let slot_idx = self.active_slot;
-        let fast = self.matmul.f32_tiled();
 
         w4_launch!(
             self,
@@ -1150,519 +1450,545 @@ impl Qwen4ExpCuda {
         );
 
         for il in 0..self.params.layers {
-            // Optional PLE block on `ple.layers` (`il == 1`)
-            if let (Some(ple_l), Some(ps)) = (&self.layers[il].ple, &self.params.ple) {
-                w4_project!(
-                    self,
-                    &ple_l.key,
-                    &self.work.ple_emb,
-                    &mut self.work.ple_key,
-                    count_i32
-                );
-                w4_project!(
-                    self,
-                    &ple_l.value,
-                    &self.work.ple_emb,
-                    &mut self.work.ple_val,
-                    count_i32
-                );
-                w4_launch!(
-                    self,
-                    "w4_hc_grouped_rms_norm",
-                    (hc as u32, count as u32, 1),
-                    &self.work.ple_key,
-                    &ple_l.norm_key,
-                    &mut self.work.ple_key_n,
-                    &w_i32,
-                    &hc_i32,
-                    &eps
-                );
-                w4_launch!(
-                    self,
-                    "w4_hc_grouped_rms_norm",
-                    (hc as u32, count as u32, 1),
-                    &self.work.res_hc,
-                    &ple_l.norm_query,
-                    &mut self.work.ple_query_n,
-                    &w_i32,
-                    &hc_i32,
-                    &eps
-                );
-                w4_launch!(
-                    self,
-                    "w4_ple_gate_value",
-                    (hc as u32, count as u32, 1),
-                    &self.work.ple_key_n,
-                    &self.work.ple_query_n,
-                    &self.work.ple_val,
-                    &mut self.work.ple_gated,
-                    &w_i32,
-                    &hc_i32
-                );
-                w4_launch!(
-                    self,
-                    "w4_hc_grouped_rms_norm",
-                    (hc as u32, count as u32, 1),
-                    &self.work.ple_gated,
-                    &ple_l.norm_conv,
-                    &mut self.work.ple_norm_c,
-                    &w_i32,
-                    &hc_i32,
-                    &eps
-                );
+            self.run_layer(il, count, start_pos)?;
+        }
+        Ok(())
+    }
 
-                let kern_i32 = ps.conv_kernel as i32;
-                let dil_i32 = ps.ngram_size as i32;
-                let conv_w_ref = &self.layers[il].ple.as_ref().unwrap().conv1d;
-                let ple_hist = self.slots[slot_idx]
-                    .ple_conv_hist
-                    .as_mut()
-                    .expect("PLE conv_hist allocated");
-                let cfg_p = LaunchConfig {
-                    grid_dim: ((hc_dim as u32).div_ceil(256), 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                };
-                let mut args_p = self
-                    .stream
-                    .launch_builder(&self.functions["w4_ple_dilated_conv_add"]);
-                args_p.arg(&mut self.work.res_hc);
-                args_p.arg(&self.work.ple_gated);
-                args_p.arg(&self.work.ple_norm_c);
-                args_p.arg(conv_w_ref);
-                args_p.arg(ple_hist);
-                args_p.arg(&hc_dim_i32);
-                args_p.arg(&kern_i32);
-                args_p.arg(&dil_i32);
-                args_p.arg(&count_i32);
-                unsafe { args_p.launch(cfg_p) }.map_err(failure)?;
-            }
 
-            // 1. Token mixer HC pre-mix -> `self.work.mixed` + `self.work.hc_inject`
-            self.run_hc_mix_gpu(il, false, count)?;
+    /// One decoder layer (`self.layers[il]`) over the `count` rows of `work.res_hc`
+    /// at positions `start_pos..`. Also runs the MTP block (`il == params.layers`).
+    fn run_layer(&mut self, il: usize, count: usize, start_pos: usize) -> Result<()> {
+        let count_i32 = count as i32;
+        let w = self.params.width;
+        let w_i32 = w as i32;
+        let hc = self.params.hc;
+        let hc_i32 = hc as i32;
+        let hc_dim = self.params.hc_dim();
+        let hc_dim_i32 = hc_dim as i32;
+        let eps = self.params.epsilon;
+        let slot_idx = self.active_slot;
+        let fast = self.matmul.f32_tiled();
 
-            match &self.layers[il].mixer {
-                DevMixer::Gdn(g) => {
-                    let conv_ch = self.params.gdn_conv_channels();
-                    let conv_ch_i32 = conv_ch as i32;
-                    let inner_i32 = self.params.inner as i32;
-                    let k_heads_i32 = self.params.k_heads as i32;
-                    let v_heads_i32 = self.params.v_heads as i32;
-                    let state_dim_i32 = self.params.state_dim as i32;
-                    let kern_i32 = self.params.ssm_conv_kernel as i32;
-                    let g_idx = g.gdn_idx;
+        // Optional PLE block on `ple.layers` (`il == 1`)
+        if let (Some(ple_l), Some(ps)) = (&self.layers[il].ple, &self.params.ple) {
+            w4_project!(
+                self,
+                &ple_l.key,
+                &self.work.ple_emb,
+                &mut self.work.ple_key,
+                count_i32
+            );
+            w4_project!(
+                self,
+                &ple_l.value,
+                &self.work.ple_emb,
+                &mut self.work.ple_val,
+                count_i32
+            );
+            w4_launch!(
+                self,
+                "w4_hc_grouped_rms_norm",
+                (hc as u32, count as u32, 1),
+                &self.work.ple_key,
+                &ple_l.norm_key,
+                &mut self.work.ple_key_n,
+                &w_i32,
+                &hc_i32,
+                &eps
+            );
+            w4_launch!(
+                self,
+                "w4_hc_grouped_rms_norm",
+                (hc as u32, count as u32, 1),
+                &self.work.res_hc,
+                &ple_l.norm_query,
+                &mut self.work.ple_query_n,
+                &w_i32,
+                &hc_i32,
+                &eps
+            );
+            w4_launch!(
+                self,
+                "w4_ple_gate_value",
+                (hc as u32, count as u32, 1),
+                &self.work.ple_key_n,
+                &self.work.ple_query_n,
+                &self.work.ple_val,
+                &mut self.work.ple_gated,
+                &w_i32,
+                &hc_i32
+            );
+            w4_launch!(
+                self,
+                "w4_hc_grouped_rms_norm",
+                (hc as u32, count as u32, 1),
+                &self.work.ple_gated,
+                &ple_l.norm_conv,
+                &mut self.work.ple_norm_c,
+                &w_i32,
+                &hc_i32,
+                &eps
+            );
 
-                    match &g.qkvz {
-                        DevGdnQkvz::Merged(wqkvz) => {
-                            w4_project!(
-                                self,
-                                wqkvz,
-                                &self.work.mixed,
-                                &mut self.work.gdn_qkvz,
-                                count_i32
-                            );
-                            let stride_u = (conv_ch + self.params.inner) as u32;
-                            w4_launch!(
-                                self,
-                                "w4_gdn_unpack_qkvz",
-                                (stride_u.div_ceil(256), count as u32, 1),
-                                &self.work.gdn_qkvz,
-                                &mut self.work.gdn_qkv,
-                                &mut self.work.gdn_z,
-                                &conv_ch_i32,
-                                &inner_i32,
-                                &count_i32
-                            );
-                        }
-                        DevGdnQkvz::Split { qkv, z } => {
-                            w4_project!(
-                                self,
-                                qkv,
-                                &self.work.mixed,
-                                &mut self.work.gdn_qkv,
-                                count_i32
-                            );
-                            w4_project!(
-                                self,
-                                z,
-                                &self.work.mixed,
-                                &mut self.work.gdn_z,
-                                count_i32
-                            );
-                        }
-                    }
+            let kern_i32 = ps.conv_kernel as i32;
+            let dil_i32 = ps.ngram_size as i32;
+            let conv_w_ref = &self.layers[il].ple.as_ref().unwrap().conv1d;
+            let ple_hist = self.slots[slot_idx]
+                .ple_conv_hist
+                .as_mut()
+                .expect("PLE conv_hist allocated");
+            let cfg_p = LaunchConfig {
+                grid_dim: ((hc_dim as u32).div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut args_p = self
+                .stream
+                .launch_builder(&self.functions["w4_ple_dilated_conv_add"]);
+            args_p.arg(&mut self.work.res_hc);
+            args_p.arg(&self.work.ple_gated);
+            args_p.arg(&self.work.ple_norm_c);
+            args_p.arg(conv_w_ref);
+            args_p.arg(ple_hist);
+            args_p.arg(&hc_dim_i32);
+            args_p.arg(&kern_i32);
+            args_p.arg(&dil_i32);
+            args_p.arg(&count_i32);
+            unsafe { args_p.launch(cfg_p) }.map_err(failure)?;
+        }
 
-                    match &g.beta_alpha {
-                        DevGdnBetaAlpha::Merged(wba) => {
-                            w4_project!(
-                                self,
-                                wba,
-                                &self.work.mixed,
-                                &mut self.work.gdn_ba,
-                                count_i32
-                            );
-                            w4_launch!(
-                                self,
-                                "w4_gdn_gates",
-                                (count as u32, 1, 1); 64,
-                                &self.work.gdn_ba,
-                                &self.work.dummy_f32,
-                                &1i32,
-                                &g.dt_bias,
-                                &g.ssm_a,
-                                &mut self.work.gdn_decay,
-                                &mut self.work.gdn_beta,
-                                &v_heads_i32
-                            );
-                        }
-                        DevGdnBetaAlpha::Split { beta, alpha } => {
-                            w4_project!(
-                                self,
-                                beta,
-                                &self.work.mixed,
-                                &mut self.work.gdn_ba,
-                                count_i32
-                            );
-                            w4_project!(
-                                self,
-                                alpha,
-                                &self.work.mixed,
-                                &mut self.work.gdn_alpha,
-                                count_i32
-                            );
-                            w4_launch!(
-                                self,
-                                "w4_gdn_gates",
-                                (count as u32, 1, 1); 64,
-                                &self.work.gdn_ba,
-                                &self.work.gdn_alpha,
-                                &0i32,
-                                &g.dt_bias,
-                                &g.ssm_a,
-                                &mut self.work.gdn_decay,
-                                &mut self.work.gdn_beta,
-                                &v_heads_i32
-                            );
-                        }
-                    }
+        // 1. Token mixer HC pre-mix -> `self.work.mixed` + `self.work.hc_inject`
+        self.run_hc_mix_gpu(il, false, count)?;
 
-                    {
-                        let conv_hist = &mut self.slots[slot_idx].gdn_conv_hists[g_idx];
-                        let total_heads = (2 * self.params.k_heads + self.params.v_heads) as u32;
-                        let cfg_c = LaunchConfig {
-                            grid_dim: (total_heads, 1, 1),
-                            block_dim: (256, 1, 1),
-                            shared_mem_bytes: 0,
-                        };
-                        let mut args_c =
-                            self.stream.launch_builder(&self.functions["w4_gdn_conv_l2"]);
-                        args_c.arg(&mut self.work.gdn_qkv);
-                        args_c.arg(conv_hist);
-                        args_c.arg(&g.conv1d);
-                        args_c.arg(&k_heads_i32);
-                        args_c.arg(&v_heads_i32);
-                        args_c.arg(&state_dim_i32);
-                        args_c.arg(&kern_i32);
-                        args_c.arg(&count_i32);
-                        args_c.arg(&eps);
-                        unsafe { args_c.launch(cfg_c) }.map_err(failure)?;
-                    }
+        match &self.layers[il].mixer {
+            DevMixer::Gdn(g) => {
+                let conv_ch = self.params.gdn_conv_channels();
+                let conv_ch_i32 = conv_ch as i32;
+                let inner_i32 = self.params.inner as i32;
+                let k_heads_i32 = self.params.k_heads as i32;
+                let v_heads_i32 = self.params.v_heads as i32;
+                let state_dim_i32 = self.params.state_dim as i32;
+                let kern_i32 = self.params.ssm_conv_kernel as i32;
+                let g_idx = g.gdn_idx;
 
-                    {
-                        let gdn_state = &mut self.slots[slot_idx].gdn_states[g_idx];
-                        let cfg_u = LaunchConfig {
-                            grid_dim: (
-                                self.params.v_heads as u32,
-                                (self.params.state_dim as u32).div_ceil(16),
-                                1,
-                            ),
-                            block_dim: (128, 1, 1),
-                            shared_mem_bytes: 0,
-                        };
-                        let mut args_u =
-                            self.stream.launch_builder(&self.functions["w4_gdn_update"]);
-                        args_u.arg(&self.work.gdn_qkv);
-                        args_u.arg(&self.work.gdn_decay);
-                        args_u.arg(&self.work.gdn_beta);
-                        args_u.arg(gdn_state);
-                        args_u.arg(&mut self.work.gdn_out);
-                        args_u.arg(&k_heads_i32);
-                        args_u.arg(&v_heads_i32);
-                        args_u.arg(&state_dim_i32);
-                        args_u.arg(&count_i32);
-                        unsafe { args_u.launch(cfg_u) }.map_err(failure)?;
-                    }
-
-                    w4_launch!(
-                        self,
-                        "w4_gdn_norm_sigmoid_gate",
-                        ((self.params.v_heads * count) as u32, 1, 1),
-                        &mut self.work.gdn_out,
-                        &g.ssm_norm.bytes,
-                        &self.work.gdn_z,
-                        &state_dim_i32,
-                        &eps
-                    );
-
-                    w4_project!(
-                        self,
-                        &g.ssm_out,
-                        &self.work.gdn_out,
-                        &mut self.work.block_out,
-                        count_i32
-                    );
-                }
-                DevMixer::Qsa(qsa) => {
-                    let q_w = self.params.q_width();
-                    let heads = self.params.heads;
-                    let heads_i32 = heads as i32;
-                    let kv_heads = self.params.kv_heads;
-                    let kv_heads_i32 = kv_heads as i32;
-                    let hd = self.params.head_dim;
-                    let hd_i32 = hd as i32;
-                    let rot_i32 = self.params.rotary_dim as i32;
-                    let rope_base = self.params.rope_base;
-                    let start_pos_i32 = start_pos as i32;
-                    let q_idx = qsa.qsa_idx;
-                    let kpool = self.params.kpool;
-                    let use_qsa = kpool > 0 && self.params.compress_ratios[il] == kpool;
-
-                    // Update QSA indexer raw keys & newly completed pools
-                    let mut need_sparse = false;
-                    if use_qsa {
-                        let idx_dim = self.params.idx_head_dim;
-                        let idx_dim_i32 = idx_dim as i32;
-                        let kpool_i32 = kpool as i32;
-
+                match &g.qkvz {
+                    DevGdnQkvz::Merged(wqkvz) => {
                         w4_project!(
                             self,
-                            &qsa.idx_k_proj,
+                            wqkvz,
                             &self.work.mixed,
-                            &mut self.work.idx_k_batch,
+                            &mut self.work.gdn_qkvz,
                             count_i32
                         );
-
-                        {
-                            let raw_cache = &mut self.slots[slot_idx].idx_k_raw[q_idx];
-                            let cfg_r = LaunchConfig {
-                                grid_dim: (count as u32, 1, 1),
-                                block_dim: (256, 1, 1),
-                                shared_mem_bytes: 0,
-                            };
-                            let mut args_r = self
-                                .stream
-                                .launch_builder(&self.functions["w4_qsa_store_raw_k"]);
-                            args_r.arg(&self.work.idx_k_batch);
-                            args_r.arg(raw_cache);
-                            args_r.arg(&idx_dim_i32);
-                            args_r.arg(&start_pos_i32);
-                            unsafe { args_r.launch(cfg_r) }.map_err(failure)?;
-                        }
-
-                        // Completed pools before `start_pos`: `start_pos / kpool`;
-                        // completed pools after `start_pos + count`: `(start_pos + count) / kpool`!
-                        let prev_pools = start_pos / kpool;
-                        let cur_pools = (start_pos + count) / kpool;
-                        if cur_pools > prev_pools {
-                            let new_pools = cur_pools - prev_pools;
-                            let first_pool_i32 = prev_pools as i32;
-                            let slot = &mut self.slots[slot_idx];
-                            let raw_cache = &slot.idx_k_raw[q_idx];
-                            let pooled_cache = &mut slot.idx_k_pooled[q_idx];
-                            let cfg_b = LaunchConfig {
-                                grid_dim: (new_pools as u32, 1, 1),
-                                block_dim: (256, 1, 1),
-                                shared_mem_bytes: 0,
-                            };
-                            let mut args_b = self
-                                .stream
-                                .launch_builder(&self.functions["w4_qsa_build_pools"]);
-                            args_b.arg(raw_cache);
-                            args_b.arg(&qsa.idx_k_norm.bytes);
-                            args_b.arg(pooled_cache);
-                            args_b.arg(&first_pool_i32);
-                            args_b.arg(&kpool_i32);
-                            args_b.arg(&idx_dim_i32);
-                            args_b.arg(&rot_i32);
-                            args_b.arg(&eps);
-                            args_b.arg(&rope_base);
-                            unsafe { args_b.launch(cfg_b) }.map_err(failure)?;
-                        }
-
-                        let max_pools = self.params.idx_top_k / kpool;
-                        if cur_pools > max_pools {
-                            need_sparse = true;
-                            let idx_heads_i32 = self.params.idx_heads as i32;
-                            let n_pool_max_i32 = self.n_pool_max as i32;
-                            let max_pools_i32 = max_pools as i32;
-                            let sel_stride_i32 = self.sel_stride as i32;
-
-                            w4_project!(
-                                self,
-                                &qsa.idx_q_proj,
-                                &self.work.mixed,
-                                &mut self.work.idx_q_batch,
-                                count_i32
-                            );
-                            w4_launch!(
-                                self,
-                                "w4_qsa_prep_q",
-                                (self.params.idx_heads as u32, count as u32, 1),
-                                &mut self.work.idx_q_batch,
-                                &qsa.idx_q_norm.bytes,
-                                &start_pos_i32,
-                                &idx_heads_i32,
-                                &idx_dim_i32,
-                                &rot_i32,
-                                &eps,
-                                &rope_base
-                            );
-
-                            {
-                                let pooled_cache = &self.slots[slot_idx].idx_k_pooled[q_idx];
-                                let cfg_sc = LaunchConfig {
-                                    grid_dim: (
-                                        (cur_pools as u32).div_ceil(8),
-                                        count as u32,
-                                        1,
-                                    ),
-                                    block_dim: (256, 1, 1),
-                                    shared_mem_bytes: 0,
-                                };
-                                let mut args_sc = self
-                                    .stream
-                                    .launch_builder(&self.functions["w4_qsa_score_pools"]);
-                                args_sc.arg(&self.work.idx_q_batch);
-                                args_sc.arg(pooled_cache);
-                                args_sc.arg(&mut self.work.pool_scores);
-                                args_sc.arg(&start_pos_i32);
-                                args_sc.arg(&kpool_i32);
-                                args_sc.arg(&idx_heads_i32);
-                                args_sc.arg(&idx_dim_i32);
-                                args_sc.arg(&n_pool_max_i32);
-                                unsafe { args_sc.launch(cfg_sc) }.map_err(failure)?;
-                            }
-
-                            w4_launch!(
-                                self,
-                                "w4_qsa_select_tokens",
-                                (count as u32, 1, 1),
-                                &mut self.work.pool_scores,
-                                &mut self.work.sel_indices,
-                                &mut self.work.sel_counts,
-                                &start_pos_i32,
-                                &kpool_i32,
-                                &max_pools_i32,
-                                &n_pool_max_i32,
-                                &sel_stride_i32
-                            );
-                        }
+                        let stride_u = (conv_ch + self.params.inner) as u32;
+                        w4_launch!(
+                            self,
+                            "w4_gdn_unpack_qkvz",
+                            (stride_u.div_ceil(256), count as u32, 1),
+                            &self.work.gdn_qkvz,
+                            &mut self.work.gdn_qkv,
+                            &mut self.work.gdn_z,
+                            &conv_ch_i32,
+                            &inner_i32,
+                            &count_i32
+                        );
                     }
+                    DevGdnQkvz::Split { qkv, z } => {
+                        w4_project!(
+                            self,
+                            qkv,
+                            &self.work.mixed,
+                            &mut self.work.gdn_qkv,
+                            count_i32
+                        );
+                        w4_project!(
+                            self,
+                            z,
+                            &self.work.mixed,
+                            &mut self.work.gdn_z,
+                            count_i32
+                        );
+                    }
+                }
 
-                    // Main QG / K / V projections + prep
-                    if count == 1
-                        && fast
-                        && qsa.wq_full.width % 256 == 0
-                        && matches!(qsa.wq_full.kind, 8 | 12 | 13 | 14 | 42)
-                        && matches!(qsa.wk.kind, 8 | 12 | 13 | 14 | 42)
-                        && matches!(qsa.wv.kind, 8 | 12 | 13 | 14 | 42)
-                    {
-                        let grid = matvec_grid(
-                            self.matmul,
-                            qsa.wq_full.kind,
-                            qsa.wq_full.rows + qsa.wk.rows + qsa.wv.rows,
-                            1,
-                            qsa.wq_full.width,
+                match &g.beta_alpha {
+                    DevGdnBetaAlpha::Merged(wba) => {
+                        w4_project!(
+                            self,
+                            wba,
+                            &self.work.mixed,
+                            &mut self.work.gdn_ba,
+                            count_i32
                         );
                         w4_launch!(
                             self,
-                            "matvec_packed_qkv_rows",
-                            grid,
-                            &qsa.wq_full.bytes,
-                            &qsa.wq_full.kind,
-                            &qsa.wq_full.rows,
-                            &mut self.work.qg_full,
-                            &qsa.wk.bytes,
-                            &qsa.wk.kind,
-                            &qsa.wk.rows,
-                            &mut self.work.k,
-                            &qsa.wv.bytes,
-                            &qsa.wv.kind,
-                            &qsa.wv.rows,
-                            &mut self.work.v,
-                            &self.work.mixed,
-                            &qsa.wq_full.width
+                            "w4_gdn_gates",
+                            (count as u32, 1, 1); 64,
+                            &self.work.gdn_ba,
+                            &self.work.dummy_f32,
+                            &1i32,
+                            &g.dt_bias,
+                            &g.ssm_a,
+                            &mut self.work.gdn_decay,
+                            &mut self.work.gdn_beta,
+                            &v_heads_i32
                         );
-                    } else {
+                    }
+                    DevGdnBetaAlpha::Split { beta, alpha } => {
                         w4_project!(
                             self,
-                            &qsa.wq_full,
+                            beta,
                             &self.work.mixed,
-                            &mut self.work.qg_full,
+                            &mut self.work.gdn_ba,
                             count_i32
                         );
-                        w4_project!(self, &qsa.wk, &self.work.mixed, &mut self.work.k, count_i32);
-                        w4_project!(self, &qsa.wv, &self.work.mixed, &mut self.work.v, count_i32);
+                        w4_project!(
+                            self,
+                            alpha,
+                            &self.work.mixed,
+                            &mut self.work.gdn_alpha,
+                            count_i32
+                        );
+                        w4_launch!(
+                            self,
+                            "w4_gdn_gates",
+                            (count as u32, 1, 1); 64,
+                            &self.work.gdn_ba,
+                            &self.work.gdn_alpha,
+                            &0i32,
+                            &g.dt_bias,
+                            &g.ssm_a,
+                            &mut self.work.gdn_decay,
+                            &mut self.work.gdn_beta,
+                            &v_heads_i32
+                        );
                     }
+                }
+
+                {
+                    let conv_hist = &mut self.slots[slot_idx].gdn_conv_hists[g_idx];
+                    let total_heads = (2 * self.params.k_heads + self.params.v_heads) as u32;
+                    let cfg_c = LaunchConfig {
+                        grid_dim: (total_heads, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut args_c =
+                        self.stream.launch_builder(&self.functions["w4_gdn_conv_l2"]);
+                    args_c.arg(&mut self.work.gdn_qkv);
+                    args_c.arg(conv_hist);
+                    args_c.arg(&g.conv1d);
+                    args_c.arg(&k_heads_i32);
+                    args_c.arg(&v_heads_i32);
+                    args_c.arg(&state_dim_i32);
+                    args_c.arg(&kern_i32);
+                    args_c.arg(&count_i32);
+                    args_c.arg(&eps);
+                    unsafe { args_c.launch(cfg_c) }.map_err(failure)?;
+                }
+
+                {
+                    let gdn_state = &mut self.slots[slot_idx].gdn_states[g_idx];
+                    let cfg_u = LaunchConfig {
+                        grid_dim: (
+                            self.params.v_heads as u32,
+                            (self.params.state_dim as u32).div_ceil(16),
+                            1,
+                        ),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut args_u =
+                        self.stream.launch_builder(&self.functions["w4_gdn_update"]);
+                    args_u.arg(&self.work.gdn_qkv);
+                    args_u.arg(&self.work.gdn_decay);
+                    args_u.arg(&self.work.gdn_beta);
+                    args_u.arg(gdn_state);
+                    args_u.arg(&mut self.work.gdn_out);
+                    args_u.arg(&k_heads_i32);
+                    args_u.arg(&v_heads_i32);
+                    args_u.arg(&state_dim_i32);
+                    args_u.arg(&count_i32);
+                    unsafe { args_u.launch(cfg_u) }.map_err(failure)?;
+                }
+
+                w4_launch!(
+                    self,
+                    "w4_gdn_norm_sigmoid_gate",
+                    ((self.params.v_heads * count) as u32, 1, 1),
+                    &mut self.work.gdn_out,
+                    &g.ssm_norm.bytes,
+                    &self.work.gdn_z,
+                    &state_dim_i32,
+                    &eps
+                );
+
+                w4_project!(
+                    self,
+                    &g.ssm_out,
+                    &self.work.gdn_out,
+                    &mut self.work.block_out,
+                    count_i32
+                );
+            }
+            DevMixer::Qsa(qsa) => {
+                let q_w = self.params.q_width();
+                let heads = self.params.heads;
+                let heads_i32 = heads as i32;
+                let kv_heads = self.params.kv_heads;
+                let kv_heads_i32 = kv_heads as i32;
+                let hd = self.params.head_dim;
+                let hd_i32 = hd as i32;
+                let rot_i32 = self.params.rotary_dim as i32;
+                let rope_base = self.params.rope_base;
+                let start_pos_i32 = start_pos as i32;
+                let q_idx = qsa.qsa_idx;
+                let kpool = self.params.kpool;
+                let use_qsa = kpool > 0 && self.params.compress_ratios[il] == kpool;
+
+                // Update QSA indexer raw keys & newly completed pools
+                let mut need_sparse = false;
+                if use_qsa {
+                    let idx_dim = self.params.idx_head_dim;
+                    let idx_dim_i32 = idx_dim as i32;
+                    let kpool_i32 = kpool as i32;
+
+                    w4_project!(
+                        self,
+                        &qsa.idx_k_proj,
+                        &self.work.mixed,
+                        &mut self.work.idx_k_batch,
+                        count_i32
+                    );
 
                     {
-                        let slot = &mut self.slots[slot_idx];
-                        let k_cache = &mut slot.keys[q_idx];
-                        let v_cache = &mut slot.values[q_idx];
-                        let cfg_d = LaunchConfig {
-                            grid_dim: ((heads + kv_heads) as u32, count as u32, 1),
+                        let raw_cache = &mut self.slots[slot_idx].idx_k_raw[q_idx];
+                        let cfg_r = LaunchConfig {
+                            grid_dim: (count as u32, 1, 1),
                             block_dim: (256, 1, 1),
                             shared_mem_bytes: 0,
                         };
-                        let mut args_d = self
+                        let mut args_r = self
                             .stream
-                            .launch_builder(&self.functions["w4_qwen4_dense_prep"]);
-                        args_d.arg(&self.work.qg_full);
-                        args_d.arg(&self.work.k);
-                        args_d.arg(&self.work.v);
-                        args_d.arg(&qsa.q_norm.bytes);
-                        args_d.arg(&qsa.k_norm.bytes);
-                        args_d.arg(&mut self.work.q);
-                        args_d.arg(&mut self.work.q_gate);
-                        args_d.arg(k_cache);
-                        args_d.arg(v_cache);
-                        args_d.arg(&start_pos_i32);
-                        args_d.arg(&heads_i32);
-                        args_d.arg(&kv_heads_i32);
-                        args_d.arg(&hd_i32);
-                        args_d.arg(&rot_i32);
-                        args_d.arg(&eps);
-                        args_d.arg(&rope_base);
-                        unsafe { args_d.launch(cfg_d) }.map_err(failure)?;
+                            .launch_builder(&self.functions["w4_qsa_store_raw_k"]);
+                        args_r.arg(&self.work.idx_k_batch);
+                        args_r.arg(raw_cache);
+                        args_r.arg(&idx_dim_i32);
+                        args_r.arg(&start_pos_i32);
+                        unsafe { args_r.launch(cfg_r) }.map_err(failure)?;
                     }
 
-                    {
-                        let k_cache = &self.slots[slot_idx].keys[q_idx];
-                        let v_cache = &self.slots[slot_idx].values[q_idx];
-                        if need_sparse {
-                            let sel_stride_i32 = self.sel_stride as i32;
-                            let cfg_i = LaunchConfig {
-                                grid_dim: (heads as u32, count as u32, 1),
+                    // Completed pools before `start_pos`: `start_pos / kpool`;
+                    // completed pools after `start_pos + count`: `(start_pos + count) / kpool`!
+                    let prev_pools = start_pos / kpool;
+                    let cur_pools = (start_pos + count) / kpool;
+                    if cur_pools > prev_pools {
+                        let new_pools = cur_pools - prev_pools;
+                        let first_pool_i32 = prev_pools as i32;
+                        let slot = &mut self.slots[slot_idx];
+                        let raw_cache = &slot.idx_k_raw[q_idx];
+                        let pooled_cache = &mut slot.idx_k_pooled[q_idx];
+                        let cfg_b = LaunchConfig {
+                            grid_dim: (new_pools as u32, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut args_b = self
+                            .stream
+                            .launch_builder(&self.functions["w4_qsa_build_pools"]);
+                        args_b.arg(raw_cache);
+                        args_b.arg(&qsa.idx_k_norm.bytes);
+                        args_b.arg(pooled_cache);
+                        args_b.arg(&first_pool_i32);
+                        args_b.arg(&kpool_i32);
+                        args_b.arg(&idx_dim_i32);
+                        args_b.arg(&rot_i32);
+                        args_b.arg(&eps);
+                        args_b.arg(&rope_base);
+                        unsafe { args_b.launch(cfg_b) }.map_err(failure)?;
+                    }
+
+                    let max_pools = self.params.idx_top_k / kpool;
+                    if cur_pools > max_pools {
+                        need_sparse = true;
+                        let idx_heads_i32 = self.params.idx_heads as i32;
+                        let n_pool_max_i32 = self.n_pool_max as i32;
+                        let max_pools_i32 = max_pools as i32;
+                        let sel_stride_i32 = self.sel_stride as i32;
+
+                        w4_project!(
+                            self,
+                            &qsa.idx_q_proj,
+                            &self.work.mixed,
+                            &mut self.work.idx_q_batch,
+                            count_i32
+                        );
+                        w4_launch!(
+                            self,
+                            "w4_qsa_prep_q",
+                            (self.params.idx_heads as u32, count as u32, 1),
+                            &mut self.work.idx_q_batch,
+                            &qsa.idx_q_norm.bytes,
+                            &start_pos_i32,
+                            &idx_heads_i32,
+                            &idx_dim_i32,
+                            &rot_i32,
+                            &eps,
+                            &rope_base
+                        );
+
+                        {
+                            let pooled_cache = &self.slots[slot_idx].idx_k_pooled[q_idx];
+                            let cfg_sc = LaunchConfig {
+                                grid_dim: (
+                                    (cur_pools as u32).div_ceil(8),
+                                    count as u32,
+                                    1,
+                                ),
                                 block_dim: (256, 1, 1),
                                 shared_mem_bytes: 0,
                             };
-                            let mut args_i = self
+                            let mut args_sc = self
                                 .stream
-                                .launch_builder(&self.functions["w4_qsa_attend_indexed"]);
-                            args_i.arg(&self.work.q);
-                            args_i.arg(k_cache);
-                            args_i.arg(v_cache);
-                            args_i.arg(&self.work.sel_indices);
-                            args_i.arg(&self.work.sel_counts);
-                            args_i.arg(&sel_stride_i32);
-                            args_i.arg(&mut self.work.attended);
-                            args_i.arg(&heads_i32);
-                            args_i.arg(&kv_heads_i32);
-                            args_i.arg(&hd_i32);
-                            unsafe { args_i.launch(cfg_i) }.map_err(failure)?;
-                        } else if count == 1 && start_pos + 1 > 16 {
-                            let num_splits = (start_pos + 1).div_ceil(16).clamp(1, ATTN_MAX_SPLITS);
+                                .launch_builder(&self.functions["w4_qsa_score_pools"]);
+                            args_sc.arg(&self.work.idx_q_batch);
+                            args_sc.arg(pooled_cache);
+                            args_sc.arg(&mut self.work.pool_scores);
+                            args_sc.arg(&start_pos_i32);
+                            args_sc.arg(&kpool_i32);
+                            args_sc.arg(&idx_heads_i32);
+                            args_sc.arg(&idx_dim_i32);
+                            args_sc.arg(&n_pool_max_i32);
+                            unsafe { args_sc.launch(cfg_sc) }.map_err(failure)?;
+                        }
+
+                        w4_launch!(
+                            self,
+                            "w4_qsa_select_tokens",
+                            (count as u32, 1, 1),
+                            &mut self.work.pool_scores,
+                            &mut self.work.sel_indices,
+                            &mut self.work.sel_counts,
+                            &start_pos_i32,
+                            &kpool_i32,
+                            &max_pools_i32,
+                            &n_pool_max_i32,
+                            &sel_stride_i32
+                        );
+                    }
+                }
+
+                // Main QG / K / V projections + prep
+                if count == 1
+                    && fast
+                    && qsa.wq_full.width % 256 == 0
+                    && matches!(qsa.wq_full.kind, 8 | 12 | 13 | 14 | 42)
+                    && matches!(qsa.wk.kind, 8 | 12 | 13 | 14 | 42)
+                    && matches!(qsa.wv.kind, 8 | 12 | 13 | 14 | 42)
+                {
+                    let grid = matvec_grid(
+                        self.matmul,
+                        qsa.wq_full.kind,
+                        qsa.wq_full.rows + qsa.wk.rows + qsa.wv.rows,
+                        1,
+                        qsa.wq_full.width,
+                    );
+                    w4_launch!(
+                        self,
+                        "matvec_packed_qkv_rows",
+                        grid,
+                        &qsa.wq_full.bytes,
+                        &qsa.wq_full.kind,
+                        &qsa.wq_full.rows,
+                        &mut self.work.qg_full,
+                        &qsa.wk.bytes,
+                        &qsa.wk.kind,
+                        &qsa.wk.rows,
+                        &mut self.work.k,
+                        &qsa.wv.bytes,
+                        &qsa.wv.kind,
+                        &qsa.wv.rows,
+                        &mut self.work.v,
+                        &self.work.mixed,
+                        &qsa.wq_full.width
+                    );
+                } else {
+                    w4_project!(
+                        self,
+                        &qsa.wq_full,
+                        &self.work.mixed,
+                        &mut self.work.qg_full,
+                        count_i32
+                    );
+                    w4_project!(self, &qsa.wk, &self.work.mixed, &mut self.work.k, count_i32);
+                    w4_project!(self, &qsa.wv, &self.work.mixed, &mut self.work.v, count_i32);
+                }
+
+                {
+                    let slot = &mut self.slots[slot_idx];
+                    let k_cache = &mut slot.keys[q_idx];
+                    let v_cache = &mut slot.values[q_idx];
+                    let cfg_d = LaunchConfig {
+                        grid_dim: ((heads + kv_heads) as u32, count as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut args_d = self
+                        .stream
+                        .launch_builder(&self.functions["w4_qwen4_dense_prep"]);
+                    args_d.arg(&self.work.qg_full);
+                    args_d.arg(&self.work.k);
+                    args_d.arg(&self.work.v);
+                    args_d.arg(&qsa.q_norm.bytes);
+                    args_d.arg(&qsa.k_norm.bytes);
+                    args_d.arg(&mut self.work.q);
+                    args_d.arg(&mut self.work.q_gate);
+                    args_d.arg(k_cache);
+                    args_d.arg(v_cache);
+                    args_d.arg(&start_pos_i32);
+                    args_d.arg(&heads_i32);
+                    args_d.arg(&kv_heads_i32);
+                    args_d.arg(&hd_i32);
+                    args_d.arg(&rot_i32);
+                    args_d.arg(&eps);
+                    args_d.arg(&rope_base);
+                    unsafe { args_d.launch(cfg_d) }.map_err(failure)?;
+                }
+
+                {
+                    let k_cache = &self.slots[slot_idx].keys[q_idx];
+                    let v_cache = &self.slots[slot_idx].values[q_idx];
+                    if need_sparse {
+                        let sel_stride_i32 = self.sel_stride as i32;
+                        let cfg_i = LaunchConfig {
+                            grid_dim: (heads as u32, count as u32, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut args_i = self
+                            .stream
+                            .launch_builder(&self.functions["w4_qsa_attend_indexed"]);
+                        args_i.arg(&self.work.q);
+                        args_i.arg(k_cache);
+                        args_i.arg(v_cache);
+                        args_i.arg(&self.work.sel_indices);
+                        args_i.arg(&self.work.sel_counts);
+                        args_i.arg(&sel_stride_i32);
+                        args_i.arg(&mut self.work.attended);
+                        args_i.arg(&heads_i32);
+                        args_i.arg(&kv_heads_i32);
+                        args_i.arg(&hd_i32);
+                        unsafe { args_i.launch(cfg_i) }.map_err(failure)?;
+                    } else if count <= MOE_GROUP && start_pos + 1 > 16 {
+                        // Decode attention per row (MTP verify, short chunks): row r is
+                        // the query at position start_pos + r, as in sequential decode.
+                        for r in 0..count {
+                            let pos_r = start_pos + r;
+                            let pos_r_i32 = pos_r as i32;
+                            let num_splits = (pos_r + 1).div_ceil(16).clamp(1, ATTN_MAX_SPLITS);
                             let num_splits_i32 = num_splits as i32;
+                            let q_r = self.work.q.slice(r * q_w..(r + 1) * q_w);
                             let cfg_s = LaunchConfig {
                                 grid_dim: (heads as u32, num_splits as u32, 1),
                                 block_dim: (256, 1, 1),
@@ -1671,410 +1997,514 @@ impl Qwen4ExpCuda {
                             let mut args_s = self
                                 .stream
                                 .launch_builder(&self.functions["w4_attend_split_decode"]);
-                            args_s.arg(&self.work.q);
+                            args_s.arg(&q_r);
                             args_s.arg(k_cache);
                             args_s.arg(v_cache);
                             args_s.arg(&mut self.work.attn_partials);
                             args_s.arg(&heads_i32);
                             args_s.arg(&kv_heads_i32);
                             args_s.arg(&hd_i32);
-                            args_s.arg(&start_pos_i32);
+                            args_s.arg(&pos_r_i32);
                             args_s.arg(&num_splits_i32);
                             unsafe { args_s.launch(cfg_s) }.map_err(failure)?;
 
+                            let mut att_r = self.work.attended.slice_mut(r * q_w..(r + 1) * q_w);
                             w4_launch!(
                                 self,
                                 "w4_attend_combine_decode",
                                 (heads as u32, 1, 1),
                                 &self.work.attn_partials,
-                                &mut self.work.attended,
+                                &mut att_r,
                                 &hd_i32,
                                 &num_splits_i32,
                                 &0i32
                             );
-                        } else {
-                            let cfg_b = LaunchConfig {
-                                grid_dim: (heads as u32, count as u32, 1),
-                                block_dim: (256, 1, 1),
-                                shared_mem_bytes: 0,
-                            };
-                            let mut args_b = self
-                                .stream
-                                .launch_builder(&self.functions["w4_nope_attend_batch"]);
-                            args_b.arg(&self.work.q);
-                            args_b.arg(k_cache);
-                            args_b.arg(v_cache);
-                            args_b.arg(&mut self.work.attended);
-                            args_b.arg(&heads_i32);
-                            args_b.arg(&kv_heads_i32);
-                            args_b.arg(&hd_i32);
-                            args_b.arg(&start_pos_i32);
-                            unsafe { args_b.launch(cfg_b) }.map_err(failure)?;
                         }
+                    } else {
+                        let cfg_b = LaunchConfig {
+                            grid_dim: (heads as u32, count as u32, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut args_b = self
+                            .stream
+                            .launch_builder(&self.functions["w4_nope_attend_batch"]);
+                        args_b.arg(&self.work.q);
+                        args_b.arg(k_cache);
+                        args_b.arg(v_cache);
+                        args_b.arg(&mut self.work.attended);
+                        args_b.arg(&heads_i32);
+                        args_b.arg(&kv_heads_i32);
+                        args_b.arg(&hd_i32);
+                        args_b.arg(&start_pos_i32);
+                        unsafe { args_b.launch(cfg_b) }.map_err(failure)?;
                     }
-
-                    let tot_q = (count * q_w) as i32;
-                    w4_launch!(
-                        self,
-                        "w4_sigmoid_mul",
-                        ((tot_q as u32).div_ceil(256), 1, 1),
-                        &mut self.work.attended,
-                        &self.work.q_gate,
-                        &tot_q
-                    );
-                    w4_project!(
-                        self,
-                        &qsa.wo,
-                        &self.work.attended,
-                        &mut self.work.block_out,
-                        count_i32
-                    );
                 }
+
+                let tot_q = (count * q_w) as i32;
+                w4_launch!(
+                    self,
+                    "w4_sigmoid_mul",
+                    ((tot_q as u32).div_ceil(256), 1, 1),
+                    &mut self.work.attended,
+                    &self.work.q_gate,
+                    &tot_q
+                );
+                w4_project!(
+                    self,
+                    &qsa.wo,
+                    &self.work.attended,
+                    &mut self.work.block_out,
+                    count_i32
+                );
             }
+        }
 
-            w4_launch!(
-                self,
-                "w4_hc_post_combine",
-                ((w as u32).div_ceil(256), hc as u32, count as u32),
-                &mut self.work.res_hc,
-                &self.work.block_out,
-                &self.work.hc_inject,
-                &w_i32,
-                &hc_i32
-            );
+        w4_launch!(
+            self,
+            "w4_hc_post_combine",
+            ((w as u32).div_ceil(256), hc as u32, count as u32),
+            &mut self.work.res_hc,
+            &self.work.block_out,
+            &self.work.hc_inject,
+            &w_i32,
+            &hc_i32
+        );
 
-            // 2. FFN HC pre-mix -> `self.work.mixed` + `self.work.hc_inject`
-            self.run_hc_mix_gpu(il, true, count)?;
+        // 2. FFN HC pre-mix -> `self.work.mixed` + `self.work.hc_inject`
+        self.run_hc_mix_gpu(il, true, count)?;
 
-            match &self.layers[il].ffn {
-                DevFfn::Dense { gate, up, down } => {
-                    let ff_elems = count_i32 * gate.rows;
+        match &self.layers[il].ffn {
+            DevFfn::Dense { gate, up, down } => {
+                let ff_elems = count_i32 * gate.rows;
+                w4_project!(
+                    self,
+                    gate,
+                    &self.work.mixed,
+                    &mut self.work.ffn_gate,
+                    count_i32
+                );
+                w4_project!(self, up, &self.work.mixed, &mut self.work.ffn_up, count_i32);
+                w4_launch!(
+                    self,
+                    "w4_swiglu",
+                    ((ff_elems as u32).div_ceil(256), 1, 1),
+                    &mut self.work.ffn_gate,
+                    &self.work.ffn_up,
+                    &ff_elems
+                );
+                w4_project!(
+                    self,
+                    down,
+                    &self.work.ffn_gate,
+                    &mut self.work.block_out,
+                    count_i32
+                );
+            }
+            DevFfn::Moe {
+                router,
+                store,
+                shared,
+            } => {
+                let n_exp_i32 = self.params.n_expert as i32;
+                let k_used = self.params.n_expert_used;
+                let k_used_i32 = k_used as i32;
+                let n_ff_exp = self.params.n_ff_exp;
+                let n_ff_exp_i32 = n_ff_exp as i32;
+                let w_scale = self.params.expert_weights_scale;
+                let zero_eps = 0.0f32;
+                let moe_kernel = if fast { "w4_matvec_fast" } else { "matvec" };
+
+                w4_project!(
+                    self,
+                    router,
+                    &self.work.mixed,
+                    &mut self.work.router_logits,
+                    count_i32
+                );
+                w4_launch!(
+                    self,
+                    "w4_moe_router_topk",
+                    (count as u32, 1, 1); 32,
+                    &self.work.router_logits,
+                    &self.work.dummy_f32,
+                    &0i32,
+                    &mut self.work.selected_ids,
+                    &mut self.work.selected_weights,
+                    &n_exp_i32,
+                    &k_used_i32,
+                    &1i32,
+                    &1i32,
+                    &w_scale,
+                    &zero_eps
+                );
+                if let (DevExpertStore::Offloaded { .. }, Some(counts)) =
+                    (store, self.expert_counts.as_mut())
+                {
+                    let n_sel = count_i32 * k_used_i32;
+                    let ne = self.params.n_expert;
+                    let mut counts_l = counts.slice_mut(il * ne..(il + 1) * ne);
+                    let cfg = LaunchConfig {
+                        grid_dim: ((n_sel as u32).div_ceil(256), 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut args = self.stream.launch_builder(&self.functions["w4_expert_count"]);
+                    args.arg(&self.work.selected_ids).arg(&n_sel).arg(&mut counts_l);
+                    unsafe { args.launch(cfg) }.map_err(failure)?;
+                }
+
+                let has_shexp = shared.is_some();
+                if let Some(sh) = shared {
+                    if count == 1
+                        && fast
+                        && sh.gate.kind == sh.up.kind
+                        && sh.gate.width == sh.up.width
+                        && sh.gate.rows == sh.up.rows
+                        && sh.gate.width % 256 == 0
+                        && matches!(sh.gate.kind, 8 | 12 | 13 | 14 | 42)
+                    {
+                        let grid = matvec_grid(
+                            self.matmul,
+                            sh.gate.kind,
+                            sh.gate.rows,
+                            1,
+                            sh.gate.width,
+                        );
+                        w4_launch!(
+                            self,
+                            "matvec_packed_gate_up_rows",
+                            grid,
+                            &sh.gate.bytes,
+                            &sh.gate.kind,
+                            &sh.up.bytes,
+                            &sh.up.kind,
+                            &self.work.mixed,
+                            &mut self.work.ffn_gate,
+                            &sh.gate.width,
+                            &sh.gate.rows,
+                            &self.work.zero_ids,
+                            &0i32
+                        );
+                    } else {
+                        let sh_elems = count_i32 * sh.gate.rows;
+                        w4_project!(
+                            self,
+                            &sh.gate,
+                            &self.work.mixed,
+                            &mut self.work.ffn_gate,
+                            count_i32
+                        );
+                        w4_project!(
+                            self,
+                            &sh.up,
+                            &self.work.mixed,
+                            &mut self.work.ffn_up,
+                            count_i32
+                        );
+                        w4_launch!(
+                            self,
+                            "w4_swiglu",
+                            ((sh_elems as u32).div_ceil(256), 1, 1),
+                            &mut self.work.ffn_gate,
+                            &self.work.ffn_up,
+                            &sh_elems
+                        );
+                    }
                     w4_project!(
                         self,
-                        gate,
-                        &self.work.mixed,
-                        &mut self.work.ffn_gate,
+                        &sh.down,
+                        &self.work.ffn_gate,
+                        &mut self.work.shexp_out,
                         count_i32
                     );
-                    w4_project!(self, up, &self.work.mixed, &mut self.work.ffn_up, count_i32);
-                    w4_launch!(
-                        self,
-                        "w4_swiglu",
-                        ((ff_elems as u32).div_ceil(256), 1, 1),
-                        &mut self.work.ffn_gate,
-                        &self.work.ffn_up,
-                        &ff_elems
-                    );
                     w4_project!(
                         self,
-                        down,
-                        &self.work.ffn_gate,
-                        &mut self.work.block_out,
+                        &sh.gate_inp,
+                        &self.work.mixed,
+                        &mut self.work.shexp_gate,
                         count_i32
                     );
                 }
-                DevFfn::Moe {
-                    router,
-                    experts,
-                    down_exps,
-                    shared,
-                } => {
-                    let n_exp_i32 = self.params.n_expert as i32;
-                    let k_used = self.params.n_expert_used;
-                    let k_used_i32 = k_used as i32;
-                    let n_ff_exp = self.params.n_ff_exp;
-                    let n_ff_exp_i32 = n_ff_exp as i32;
-                    let w_scale = self.params.expert_weights_scale;
-                    let zero_eps = 0.0f32;
-                    let moe_kernel = if fast { "w4_matvec_fast" } else { "matvec" };
 
-                    w4_project!(
-                        self,
-                        router,
-                        &self.work.mixed,
-                        &mut self.work.router_logits,
-                        count_i32
-                    );
-                    w4_launch!(
-                        self,
-                        "w4_moe_router_topk",
-                        (count as u32, 1, 1); 32,
-                        &self.work.router_logits,
-                        &self.work.dummy_f32,
-                        &0i32,
-                        &mut self.work.selected_ids,
-                        &mut self.work.selected_weights,
-                        &n_exp_i32,
-                        &k_used_i32,
-                        &1i32,
-                        &1i32,
-                        &w_scale,
-                        &zero_eps
-                    );
+                // The packed gate/up kernel and the non-fast path take one token at a time.
+                let packed_split = matches!(
+                    store,
+                    DevExpertStore::Device { experts: DevMoeExperts::Split { gate, up }, .. }
+                        if gate.kind == up.kind
+                            && gate.width == up.width
+                            && gate.rows == up.rows
+                            && gate.width % 256 == 0
+                            && matches!(gate.kind, 8 | 12 | 13 | 14 | 42)
+                );
+                let group = if fast && !packed_split { MOE_GROUP } else { 1 };
+                for t0 in (0..count).step_by(group) {
+                    let g = group.min(count - t0);
+                    let sel = g * k_used;
+                    let sel_u32 = sel as u32;
+                    let sel_i32 = sel as i32;
+                    let k_used_i32_g = k_used_i32;
+                    // gate/up: `k_used` consecutive selections share a token's input.
+                    let in_batched = if g > 1 { k_used_i32_g } else { 0 };
+                    let in_t = self.work.mixed.slice(t0 * w..(t0 + g) * w);
+                    let ids_t = self.work.selected_ids.slice(t0 * k_used..(t0 + g) * k_used);
 
-                    let has_shexp = shared.is_some();
-                    if let Some(sh) = shared {
-                        if count == 1
-                            && fast
-                            && sh.gate.kind == sh.up.kind
-                            && sh.gate.width == sh.up.width
-                            && sh.gate.rows == sh.up.rows
-                            && sh.gate.width % 256 == 0
-                            && matches!(sh.gate.kind, 8 | 12 | 13 | 14 | 42)
-                        {
-                            let grid = matvec_grid(
+                    match store {
+                        DevExpertStore::Device { experts, down_exps } => {
+                            match experts {
+                                DevMoeExperts::FusedGateUp(gu) => {
+                                    let grid = matvec_grid(
+                                        self.matmul,
+                                        gu.kind,
+                                        gu.rows,
+                                        sel_u32,
+                                        gu.width,
+                                    );
+                                    w4_launch!(
+                                        self,
+                                        moe_kernel,
+                                        grid,
+                                        &gu.bytes,
+                                        &gu.kind,
+                                        &in_t,
+                                        &mut self.work.moe_gate_up,
+                                        &gu.width,
+                                        &gu.rows,
+                                        &ids_t,
+                                        &1i32,
+                                        &in_batched
+                                    );
+                                    w4_launch!(
+                                        self,
+                                        "w4_fused_swiglu",
+                                        ((n_ff_exp as u32).div_ceil(256), sel_u32, 1),
+                                        &self.work.moe_gate_up,
+                                        &mut self.work.moe_acts,
+                                        &n_ff_exp_i32,
+                                        &sel_i32
+                                    );
+                                }
+                                DevMoeExperts::Split { gate, up } => {
+                                    if fast
+                                        && gate.kind == up.kind
+                                        && gate.width == up.width
+                                        && gate.rows == up.rows
+                                        && gate.width % 256 == 0
+                                        && matches!(gate.kind, 8 | 12 | 13 | 14 | 42)
+                                    {
+                                        let grid = matvec_grid(
+                                            self.matmul,
+                                            gate.kind,
+                                            gate.rows,
+                                            sel_u32,
+                                            gate.width,
+                                        );
+                                        w4_launch!(
+                                            self,
+                                            "matvec_packed_gate_up_rows",
+                                            grid,
+                                            &gate.bytes,
+                                            &gate.kind,
+                                            &up.bytes,
+                                            &up.kind,
+                                            &in_t,
+                                            &mut self.work.moe_acts,
+                                            &gate.width,
+                                            &gate.rows,
+                                            &ids_t,
+                                            &1i32
+                                        );
+                                    } else {
+                                        let grid_g = matvec_grid(
+                                            self.matmul,
+                                            gate.kind,
+                                            gate.rows,
+                                            sel_u32,
+                                            gate.width,
+                                        );
+                                        w4_launch!(
+                                            self,
+                                            moe_kernel,
+                                            grid_g,
+                                            &gate.bytes,
+                                            &gate.kind,
+                                            &in_t,
+                                            &mut self.work.moe_acts,
+                                            &gate.width,
+                                            &gate.rows,
+                                            &ids_t,
+                                            &1i32,
+                                            &in_batched
+                                        );
+                                        let grid_u = matvec_grid(
+                                            self.matmul,
+                                            up.kind,
+                                            up.rows,
+                                            sel_u32,
+                                            up.width,
+                                        );
+                                        w4_launch!(
+                                            self,
+                                            moe_kernel,
+                                            grid_u,
+                                            &up.bytes,
+                                            &up.kind,
+                                            &in_t,
+                                            &mut self.work.moe_gate_up,
+                                            &up.width,
+                                            &up.rows,
+                                            &ids_t,
+                                            &1i32,
+                                            &in_batched
+                                        );
+                                        let tot_exp = (sel * n_ff_exp) as i32;
+                                        w4_launch!(
+                                            self,
+                                            "w4_swiglu",
+                                            ((tot_exp as u32).div_ceil(256), 1, 1),
+                                            &mut self.work.moe_acts,
+                                            &self.work.moe_gate_up,
+                                            &tot_exp
+                                        );
+                                    }
+                                }
+                            }
+
+                            let grid_d = matvec_grid(
                                 self.matmul,
-                                sh.gate.kind,
-                                sh.gate.rows,
-                                1,
-                                sh.gate.width,
+                                down_exps.kind,
+                                down_exps.rows,
+                                sel_u32,
+                                down_exps.width,
                             );
                             w4_launch!(
                                 self,
-                                "matvec_packed_gate_up_rows",
-                                grid,
-                                &sh.gate.bytes,
-                                &sh.gate.kind,
-                                &sh.up.bytes,
-                                &sh.up.kind,
-                                &self.work.mixed,
-                                &mut self.work.ffn_gate,
-                                &sh.gate.width,
-                                &sh.gate.rows,
-                                &self.work.zero_ids,
-                                &0i32
-                            );
-                        } else {
-                            let sh_elems = count_i32 * sh.gate.rows;
-                            w4_project!(
-                                self,
-                                &sh.gate,
-                                &self.work.mixed,
-                                &mut self.work.ffn_gate,
-                                count_i32
-                            );
-                            w4_project!(
-                                self,
-                                &sh.up,
-                                &self.work.mixed,
-                                &mut self.work.ffn_up,
-                                count_i32
-                            );
-                            w4_launch!(
-                                self,
-                                "w4_swiglu",
-                                ((sh_elems as u32).div_ceil(256), 1, 1),
-                                &mut self.work.ffn_gate,
-                                &self.work.ffn_up,
-                                &sh_elems
+                                moe_kernel,
+                                grid_d,
+                                &down_exps.bytes,
+                                &down_exps.kind,
+                                &self.work.moe_acts,
+                                &mut self.work.moe_downs,
+                                &down_exps.width,
+                                &down_exps.rows,
+                                &ids_t,
+                                &1i32,
+                                &1i32
                             );
                         }
-                        w4_project!(
-                            self,
-                            &sh.down,
-                            &self.work.ffn_gate,
-                            &mut self.work.shexp_out,
-                            count_i32
-                        );
-                        w4_project!(
-                            self,
-                            &sh.gate_inp,
-                            &self.work.mixed,
-                            &mut self.work.shexp_gate,
-                            count_i32
-                        );
-                    }
-
-                    for t in 0..count {
-                        let in_t = self.work.mixed.slice(t * w..(t + 1) * w);
-                        let ids_t = self.work.selected_ids.slice(t * k_used..(t + 1) * k_used);
-                        let w_t = self
-                            .work
-                            .selected_weights
-                            .slice(t * k_used..(t + 1) * k_used);
-
-                        match experts {
-                            DevMoeExperts::FusedGateUp(gu) => {
-                                let grid = matvec_grid(
-                                    self.matmul,
-                                    gu.kind,
-                                    gu.rows,
-                                    k_used as u32,
-                                    gu.width,
+                        DevExpertStore::Offloaded { cache, fused } => {
+                            let ptr_fn = &self.functions["w4_matvec_fast_ptrs"];
+                            let stream = &self.stream;
+                            let launch_ptrs = |t: &super::expert_cache::OffloadTensor,
+                                               x: &cudarc::driver::CudaView<f32>,
+                                               y: &mut CudaSlice<f32>,
+                                               batched: i32|
+                             -> Result<()> {
+                                let warps = crate::cuda::matvec_warps_per_row(
+                                    t.kind,
+                                    t.rows as u32,
+                                    sel_u32,
+                                    t.width as u32,
                                 );
-                                w4_launch!(
-                                    self,
-                                    moe_kernel,
-                                    grid,
-                                    &gu.bytes,
-                                    &gu.kind,
-                                    &in_t,
-                                    &mut self.work.moe_gate_up,
-                                    &gu.width,
-                                    &gu.rows,
-                                    &ids_t,
-                                    &1i32,
-                                    &0i32
-                                );
+                                let cfg = LaunchConfig {
+                                    grid_dim: ((t.rows as u32 * warps).div_ceil(8), sel_u32, 1),
+                                    block_dim: (256, 1, 1),
+                                    shared_mem_bytes: 0,
+                                };
+                                let mut args = stream.launch_builder(ptr_fn);
+                                args.arg(&t.ptrs)
+                                    .arg(&t.kind)
+                                    .arg(x)
+                                    .arg(y)
+                                    .arg(&t.width)
+                                    .arg(&t.rows)
+                                    .arg(&ids_t)
+                                    .arg(&1i32)
+                                    .arg(&batched);
+                                unsafe { args.launch(cfg) }.map_err(failure)?;
+                                Ok(())
+                            };
+                            if *fused {
+                                launch_ptrs(&cache.tensors[0], &in_t, &mut self.work.moe_gate_up, in_batched)?;
                                 w4_launch!(
                                     self,
                                     "w4_fused_swiglu",
-                                    ((n_ff_exp as u32).div_ceil(256), k_used as u32, 1),
+                                    ((n_ff_exp as u32).div_ceil(256), sel_u32, 1),
                                     &self.work.moe_gate_up,
                                     &mut self.work.moe_acts,
                                     &n_ff_exp_i32,
-                                    &k_used_i32
+                                    &sel_i32
+                                );
+                            } else {
+                                launch_ptrs(&cache.tensors[0], &in_t, &mut self.work.moe_acts, in_batched)?;
+                                launch_ptrs(&cache.tensors[1], &in_t, &mut self.work.moe_gate_up, in_batched)?;
+                                let tot_exp = (sel * n_ff_exp) as i32;
+                                w4_launch!(
+                                    self,
+                                    "w4_swiglu",
+                                    ((tot_exp as u32).div_ceil(256), 1, 1),
+                                    &mut self.work.moe_acts,
+                                    &self.work.moe_gate_up,
+                                    &tot_exp
                                 );
                             }
-                            DevMoeExperts::Split { gate, up } => {
-                                if fast
-                                    && gate.kind == up.kind
-                                    && gate.width == up.width
-                                    && gate.rows == up.rows
-                                    && gate.width % 256 == 0
-                                    && matches!(gate.kind, 8 | 12 | 13 | 14 | 42)
-                                {
-                                    let grid = matvec_grid(
-                                        self.matmul,
-                                        gate.kind,
-                                        gate.rows,
-                                        k_used as u32,
-                                        gate.width,
-                                    );
-                                    w4_launch!(
-                                        self,
-                                        "matvec_packed_gate_up_rows",
-                                        grid,
-                                        &gate.bytes,
-                                        &gate.kind,
-                                        &up.bytes,
-                                        &up.kind,
-                                        &in_t,
-                                        &mut self.work.moe_acts,
-                                        &gate.width,
-                                        &gate.rows,
-                                        &ids_t,
-                                        &1i32
-                                    );
-                                } else {
-                                    let grid_g = matvec_grid(
-                                        self.matmul,
-                                        gate.kind,
-                                        gate.rows,
-                                        k_used as u32,
-                                        gate.width,
-                                    );
-                                    w4_launch!(
-                                        self,
-                                        moe_kernel,
-                                        grid_g,
-                                        &gate.bytes,
-                                        &gate.kind,
-                                        &in_t,
-                                        &mut self.work.moe_acts,
-                                        &gate.width,
-                                        &gate.rows,
-                                        &ids_t,
-                                        &1i32,
-                                        &0i32
-                                    );
-                                    let grid_u = matvec_grid(
-                                        self.matmul,
-                                        up.kind,
-                                        up.rows,
-                                        k_used as u32,
-                                        up.width,
-                                    );
-                                    w4_launch!(
-                                        self,
-                                        moe_kernel,
-                                        grid_u,
-                                        &up.bytes,
-                                        &up.kind,
-                                        &in_t,
-                                        &mut self.work.moe_gate_up,
-                                        &up.width,
-                                        &up.rows,
-                                        &ids_t,
-                                        &1i32,
-                                        &0i32
-                                    );
-                                    let tot_exp = (k_used * n_ff_exp) as i32;
-                                    w4_launch!(
-                                        self,
-                                        "w4_swiglu",
-                                        ((tot_exp as u32).div_ceil(256), 1, 1),
-                                        &mut self.work.moe_acts,
-                                        &self.work.moe_gate_up,
-                                        &tot_exp
-                                    );
-                                }
-                            }
+                            let down = cache.tensors.last().expect("down_exps");
+                            let acts = self.work.moe_acts.slice(..);
+                            launch_ptrs(down, &acts, &mut self.work.moe_downs, 1)?;
                         }
+                    }
 
-                        let grid_d = matvec_grid(
-                            self.matmul,
-                            down_exps.kind,
-                            down_exps.rows,
-                            k_used as u32,
-                            down_exps.width,
-                        );
-                        w4_launch!(
-                            self,
-                            moe_kernel,
-                            grid_d,
-                            &down_exps.bytes,
-                            &down_exps.kind,
-                            &self.work.moe_acts,
-                            &mut self.work.moe_downs,
-                            &down_exps.width,
-                            &down_exps.rows,
-                            &ids_t,
-                            &1i32,
-                            &1i32
-                        );
-
-                        let sh_t = if has_shexp {
-                            self.work.shexp_out.slice(t * w..(t + 1) * w)
-                        } else {
-                            self.work.dummy_f32.slice(0..1)
-                        };
-                        let sh_g = if has_shexp {
-                            self.work.shexp_gate.slice(t..t + 1)
-                        } else {
-                            self.work.dummy_f32.slice(0..1)
-                        };
-                        let has_sh_i32 = i32::from(has_shexp);
-                        let mut out_t = self.work.block_out.slice_mut(t * w..(t + 1) * w);
-                        w4_launch!(
-                            self,
-                            "w4_moe_combine",
-                            ((w as u32).div_ceil(256), 1, 1),
-                            &self.work.moe_downs,
-                            &w_t,
-                            &sh_t,
-                            &sh_g,
-                            &has_sh_i32,
-                            &has_sh_i32,
-                            &mut out_t,
-                            &w_i32,
-                            &k_used_i32
-                        );
+                    for t in t0..t0 + g {
+                    let w_t = self
+                        .work
+                        .selected_weights
+                        .slice(t * k_used..(t + 1) * k_used);
+                    let downs_t = self
+                        .work
+                        .moe_downs
+                        .slice((t - t0) * k_used * w..(t - t0 + 1) * k_used * w);
+                    let sh_t = if has_shexp {
+                        self.work.shexp_out.slice(t * w..(t + 1) * w)
+                    } else {
+                        self.work.dummy_f32.slice(0..1)
+                    };
+                    let sh_g = if has_shexp {
+                        self.work.shexp_gate.slice(t..t + 1)
+                    } else {
+                        self.work.dummy_f32.slice(0..1)
+                    };
+                    let has_sh_i32 = i32::from(has_shexp);
+                    let mut out_t = self.work.block_out.slice_mut(t * w..(t + 1) * w);
+                    w4_launch!(
+                        self,
+                        "w4_moe_combine",
+                        ((w as u32).div_ceil(256), 1, 1),
+                        &downs_t,
+                        &w_t,
+                        &sh_t,
+                        &sh_g,
+                        &has_sh_i32,
+                        &has_sh_i32,
+                        &mut out_t,
+                        &w_i32,
+                        &k_used_i32
+                    );
                     }
                 }
             }
-
-            w4_launch!(
-                self,
-                "w4_hc_post_combine",
-                ((w as u32).div_ceil(256), hc as u32, count as u32),
-                &mut self.work.res_hc,
-                &self.work.block_out,
-                &self.work.hc_inject,
-                &w_i32,
-                &hc_i32
-            );
         }
+
+        w4_launch!(
+            self,
+            "w4_hc_post_combine",
+            ((w as u32).div_ceil(256), hc as u32, count as u32),
+            &mut self.work.res_hc,
+            &self.work.block_out,
+            &self.work.hc_inject,
+            &w_i32,
+            &hc_i32
+        );
+    
         Ok(())
     }
 
@@ -2253,6 +2683,466 @@ impl Qwen4ExpCuda {
     }
 }
 
+impl Qwen4ExpCuda {
+    /// Feeds the MTP block the pairs `(h_{t-1}, x_t)` of the tokens just evaluated
+    /// by the trunk, so its own KV cache covers every position, and keeps the last
+    /// trunk residual as the pending `h` for the next draft.
+    fn mtp_absorb(&mut self, tokens: &[i32], start_pos: usize) -> Result<()> {
+        let count = tokens.len();
+        let hc_dim = self.params.hc_dim();
+        let slot_idx = self.active_slot;
+        let mw = self.mtp_work.as_mut().expect("mtp work");
+        let slot = &mut self.slots[slot_idx];
+        let pending_ok = start_pos > 0 && slot.mtp_pending_pos == Some(start_pos - 1);
+        let pending = slot.mtp_pending_h.as_mut().expect("mtp pending buffer");
+        let (pairs, first_pos, first_tok) = if pending_ok {
+            self.stream
+                .memcpy_dtod(&pending.slice(..), &mut mw.h_in.slice_mut(0..hc_dim))
+                .map_err(failure)?;
+            if count > 1 {
+                self.stream
+                    .memcpy_dtod(
+                        &self.work.res_hc.slice(0..(count - 1) * hc_dim),
+                        &mut mw.h_in.slice_mut(hc_dim..count * hc_dim),
+                    )
+                    .map_err(failure)?;
+            }
+            (count, start_pos, 0usize)
+        } else {
+            if count > 1 {
+                self.stream
+                    .memcpy_dtod(
+                        &self.work.res_hc.slice(0..(count - 1) * hc_dim),
+                        &mut mw.h_in.slice_mut(0..(count - 1) * hc_dim),
+                    )
+                    .map_err(failure)?;
+            }
+            (count - 1, start_pos + 1, 1usize)
+        };
+        self.stream
+            .memcpy_dtod(
+                &self.work.res_hc.slice((count - 1) * hc_dim..count * hc_dim),
+                &mut pending.slice_mut(..),
+            )
+            .map_err(failure)?;
+        slot.mtp_pending_pos = Some(start_pos + count - 1);
+        if pairs > 0 {
+            self.mtp_forward(&tokens[first_tok..], first_pos, false)?;
+        }
+        Ok(())
+    }
+
+    /// Stores the last trunk residual as the pending MTP `h` without running the block.
+    fn mtp_keep_pending(&mut self, count: usize, start_pos: usize) -> Result<()> {
+        let hc_dim = self.params.hc_dim();
+        let slot = &mut self.slots[self.active_slot];
+        let pending = slot.mtp_pending_h.as_mut().expect("mtp pending buffer");
+        self.stream
+            .memcpy_dtod(
+                &self.work.res_hc.slice((count - 1) * hc_dim..count * hc_dim),
+                &mut pending.slice_mut(..),
+            )
+            .map_err(failure)?;
+        slot.mtp_pending_pos = Some(start_pos + count - 1);
+        Ok(())
+    }
+
+    /// Runs the MTP block on `tokens.len()` pairs whose `h` rows are in
+    /// `mtp_work.h_in`, at positions `pos0..`. With `draft`, also returns the
+    /// greedy token after the last pair and leaves that pair's output residual in
+    /// `h_in` row 0 for the next chained draft. The trunk's `work.res_hc` is kept.
+    fn mtp_forward(&mut self, tokens: &[i32], pos0: usize, draft: bool) -> Result<Option<i32>> {
+        let n = tokens.len();
+        let w = self.params.width;
+        let w_i32 = w as i32;
+        let hc = self.params.hc;
+        let hc_dim = self.params.hc_dim();
+        let hc_dim_i32 = hc_dim as i32;
+        let hc_i32 = hc as i32;
+        let eps = self.params.epsilon;
+        let n_i32 = n as i32;
+        self.stream
+            .memcpy_htod(tokens, &mut self.work.tokens.slice_mut(0..n))
+            .map_err(failure)?;
+        w4_launch!(
+            self,
+            "prefill_embedding",
+            ((w as u32).div_ceil(256), n as u32, 1),
+            &self.embedding.bytes,
+            &self.embedding.kind,
+            &self.work.tokens,
+            &mut self.work.emb,
+            &w_i32
+        );
+        {
+            let mtp = self.mtp.as_ref().expect("mtp");
+            let mw = self.mtp_work.as_mut().expect("mtp work");
+            w4_launch!(
+                self,
+                "w4_hc_grouped_rms_norm",
+                (1, n as u32, 1),
+                &self.work.emb,
+                &mtp.enorm,
+                &mut mw.e_norm,
+                &w_i32,
+                &1i32,
+                &eps
+            );
+            w4_launch!(
+                self,
+                "w4_hc_grouped_rms_norm",
+                (1, n as u32, 1),
+                &mw.h_in,
+                &mtp.hnorm,
+                &mut mw.h_norm,
+                &hc_dim_i32,
+                &1i32,
+                &eps
+            );
+            w4_launch!(
+                self,
+                "w4_mtp_concat",
+                ((2 * w as u32).div_ceil(256), hc as u32, n as u32),
+                &mw.e_norm,
+                &mw.h_norm,
+                &mut mw.eh_in,
+                &w_i32,
+                &hc_i32
+            );
+        }
+        // The MTP layer runs on its own residual; the trunk's stays intact.
+        std::mem::swap(
+            &mut self.work.res_hc,
+            &mut self.mtp_work.as_mut().expect("mtp work").res_alt,
+        );
+        let result = self.mtp_layer_and_head(n, n_i32, hc, pos0, draft);
+        std::mem::swap(
+            &mut self.work.res_hc,
+            &mut self.mtp_work.as_mut().expect("mtp work").res_alt,
+        );
+        result
+    }
+
+    fn mtp_layer_and_head(
+        &mut self,
+        n: usize,
+        n_i32: i32,
+        hc: usize,
+        pos0: usize,
+        draft: bool,
+    ) -> Result<Option<i32>> {
+        let hc_dim = self.params.hc_dim();
+        {
+            let mtp = self.mtp.as_ref().expect("mtp");
+            let mw = self.mtp_work.as_ref().expect("mtp work");
+            w4_project!(self, &mtp.eh_proj, &mw.eh_in, &mut self.work.res_hc, n_i32 * hc as i32);
+        }
+        self.run_layer(self.params.layers, n, pos0)?;
+        if !draft {
+            return Ok(None);
+        }
+        {
+            let mw = self.mtp_work.as_mut().expect("mtp work");
+            self.stream
+                .memcpy_dtod(
+                    &self.work.res_hc.slice((n - 1) * hc_dim..n * hc_dim),
+                    &mut mw.h_in.slice_mut(0..hc_dim),
+                )
+                .map_err(failure)?;
+        }
+        self.hc_head_mix(n - 1, true)?;
+        let tok = self.argmax_from_mixed(None)?;
+        Ok(Some(tok))
+    }
+
+    /// The hyper-connection head over row `row` of `work.res_hc` into `work.mixed`,
+    /// with the trunk head or (`mtp_head`) the MTP block's own.
+    fn hc_head_mix(&mut self, row: usize, mtp_head: bool) -> Result<()> {
+        self.hc_head_mix_into(row, mtp_head, 0)
+    }
+
+    /// `hc_head_mix` writing `work.mixed` row `out_row`.
+    fn hc_head_mix_into(&mut self, row: usize, mtp_head: bool, out_row: usize) -> Result<()> {
+        let w = self.params.width;
+        let w_i32 = w as i32;
+        let hc = self.params.hc;
+        let hc_i32 = hc as i32;
+        let hc_dim = self.params.hc_dim();
+        let hc_lr_i32 = self.params.hc_lr as i32;
+        let eps = self.params.epsilon;
+        let inv_hc = 1.0f32 / hc as f32;
+        let head = if mtp_head {
+            &self.mtp.as_ref().expect("mtp").head
+        } else {
+            &self.hc_head
+        };
+        let row_hc = self.work.res_hc.slice(row * hc_dim..(row + 1) * hc_dim);
+        w4_launch!(
+            self,
+            "w4_hc_grouped_rms_norm",
+            (hc as u32, 1, 1),
+            &row_hc,
+            &head.norm,
+            &mut self.work.hc_xn,
+            &w_i32,
+            &hc_i32,
+            &eps
+        );
+        w4_project!(self, &head.down, &self.work.hc_xn, &mut self.work.hc_lo, 1);
+        w4_launch!(
+            self,
+            "w4_hc_scale_silu",
+            ((hc_lr_i32 as u32).div_ceil(256), 1, 1),
+            &mut self.work.hc_lo,
+            &hc_lr_i32,
+            &inv_hc
+        );
+        w4_project!(self, &head.up, &self.work.hc_lo, &mut self.work.hc_gate, 1);
+        let mut mixed_row = self.work.mixed.slice_mut(out_row * w..(out_row + 1) * w);
+        w4_launch!(
+            self,
+            "w4_hc_pre_mix",
+            ((w as u32).div_ceil(256), 1, 1),
+            &self.work.hc_xn,
+            &self.work.hc_gate,
+            &mut mixed_row,
+            &w_i32,
+            &hc_i32
+        );
+        Ok(())
+    }
+
+    /// Output projection of `work.mixed` and its argmax. With `store`, the id is
+    /// copied on the device to `mtp_work.verify_ids[store]` and not read back.
+    fn argmax_from_mixed(&mut self, store: Option<usize>) -> Result<i32> {
+        let vocab_i32 = self.params.vocab as i32;
+        let last_hidden = self.work.mixed.slice(0..self.params.width);
+        let head = self.output.as_ref().unwrap_or(&self.embedding);
+        w4_project!(self, head, &last_hidden, &mut self.work.logits, 1);
+        let n_parts = ARGMAX_BLOCKS as i32;
+        w4_launch!(
+            self,
+            "w4_argmax_stage1",
+            (ARGMAX_BLOCKS as u32, 1, 1),
+            &self.work.logits,
+            &vocab_i32,
+            &mut self.work.argmax_scores,
+            &mut self.work.argmax_ids
+        );
+        w4_launch!(
+            self,
+            "w4_argmax_stage2",
+            (1, 1, 1),
+            &self.work.argmax_scores,
+            &self.work.argmax_ids,
+            &n_parts,
+            &mut self.work.argmax_out
+        );
+        if let Some(i) = store {
+            let mw = self.mtp_work.as_mut().expect("mtp work");
+            self.stream
+                .memcpy_dtod(&self.work.argmax_out.slice(0..1), &mut mw.verify_ids.slice_mut(i..i + 1))
+                .map_err(failure)?;
+            return Ok(-1);
+        }
+        self.stream
+            .memcpy_dtoh(&self.work.argmax_out, &mut self.pinned_tok)
+            .map_err(failure)?;
+        let tok = self.pinned_tok.as_slice().map_err(failure)?[0];
+        if tok < 0 || tok as usize >= self.params.vocab {
+            return Err(Error::Backend("nonfinite qwen4exp CUDA logits during argmax".into()));
+        }
+        Ok(tok)
+    }
+
+    /// Greedy token after each of the first `rows` trunk rows, into
+    /// `mtp_work.verify_ids`: per-row hc heads, then one output projection.
+    fn verify_argmax(&mut self, rows: usize) -> Result<()> {
+        for r in 0..rows {
+            self.hc_head_mix_into(r, false, r)?;
+        }
+        let vocab = self.params.vocab;
+        let vocab_i32 = vocab as i32;
+        let n_parts = ARGMAX_BLOCKS as i32;
+        let head = self.output.as_ref().unwrap_or(&self.embedding);
+        let mw = self.mtp_work.as_mut().expect("mtp work");
+        w4_project!(self, head, &self.work.mixed, &mut mw.verify_logits, rows as i32);
+        for r in 0..rows {
+            let logits_r = mw.verify_logits.slice(r * vocab..(r + 1) * vocab);
+            w4_launch!(
+                self,
+                "w4_argmax_stage1",
+                (ARGMAX_BLOCKS as u32, 1, 1),
+                &logits_r,
+                &vocab_i32,
+                &mut self.work.argmax_scores,
+                &mut self.work.argmax_ids
+            );
+            let mut id_r = mw.verify_ids.slice_mut(r..r + 1);
+            w4_launch!(
+                self,
+                "w4_argmax_stage2",
+                (1, 1, 1),
+                &self.work.argmax_scores,
+                &self.work.argmax_ids,
+                &n_parts,
+                &mut id_r
+            );
+        }
+        Ok(())
+    }
+
+    /// Copies the active slot's recurrent state (GDN, PLE conv, MTP pending `h`)
+    /// aside, or (`restore`) back.
+    fn mtp_snapshot(&mut self, restore: bool) -> Result<()> {
+        let slot = &mut self.slots[self.active_slot];
+        let mw = self.mtp_work.as_mut().expect("mtp work");
+        let pairs = slot
+            .gdn_conv_hists
+            .iter_mut()
+            .zip(mw.snap_conv.iter_mut())
+            .chain(slot.gdn_states.iter_mut().zip(mw.snap_state.iter_mut()))
+            .chain(slot.ple_conv_hist.iter_mut().zip(mw.snap_ple.iter_mut()))
+            .chain(slot.mtp_pending_h.iter_mut().zip(std::iter::once(&mut mw.snap_pending)));
+        for (live, snap) in pairs {
+            if restore {
+                self.stream.memcpy_dtod(&*snap, live).map_err(failure)?;
+            } else {
+                self.stream.memcpy_dtod(&*live, snap).map_err(failure)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Greedy speculative step: drafts up to `MTP_DRAFT_MAX` tokens with the MTP
+    /// block, verifies `[g0, drafts]` in one trunk batch, and returns the accepted
+    /// tokens plus the trunk's next token. Output equals plain greedy decoding.
+    fn mtp_sample_tokens(&mut self, maximum: usize, mode: GenerationMode) -> Result<Vec<i32>> {
+        let slot_idx = self.active_slot;
+        let g0 = self.sample_greedy()?;
+        let position = self.slots[slot_idx].state.position;
+        let stop = |this: &Self, t: i32| mode == GenerationMode::UntilEog && this.eog.contains(&t);
+        let room = (self.info.context_tokens as usize).saturating_sub(position + 1);
+        let n_draft = MTP_DRAFT_MAX
+            .min(maximum.saturating_sub(1))
+            .min(room.saturating_sub(1))
+            .min(self.capacity.saturating_sub(1));
+        if n_draft == 0
+            || stop(self, g0)
+            || self.slots[slot_idx].mtp_pending_pos != Some(position - 1)
+        {
+            return Ok(vec![g0]);
+        }
+
+        // Draft: the chain starts from the trunk residual of the last position.
+        let hc_dim = self.params.hc_dim();
+        {
+            let slot = &self.slots[slot_idx];
+            let mw = self.mtp_work.as_mut().expect("mtp work");
+            self.stream
+                .memcpy_dtod(
+                    &slot.mtp_pending_h.as_ref().expect("pending").slice(..),
+                    &mut mw.h_in.slice_mut(0..hc_dim),
+                )
+                .map_err(failure)?;
+        }
+        let profiling = self.mtp_work.as_ref().is_some_and(|m| m.profile.is_some());
+        let mut t0 = std::time::Instant::now();
+        let mut lap = |this: &mut Self, i: usize| -> Result<()> {
+            if profiling {
+                this.stream.synchronize().map_err(failure)?;
+                let now = std::time::Instant::now();
+                if let Some(p) = this.mtp_work.as_mut().and_then(|m| m.profile.as_mut()) {
+                    p[i] += (now - t0).as_nanos() as u64;
+                }
+                t0 = now;
+            }
+            Ok(())
+        };
+        let mut drafts = Vec::with_capacity(n_draft);
+        let mut tok = g0;
+        for k in 0..n_draft {
+            let next = self
+                .mtp_forward(&[tok], position + k, true)?
+                .expect("draft token");
+            drafts.push(next);
+            if stop(self, next) {
+                break;
+            }
+            tok = next;
+        }
+
+        lap(self, 0)?;
+        // Verify `[g0, drafts]` at `position..` with one trunk batch.
+        self.mtp_snapshot(false)?;
+        let history_len = self.slots[slot_idx].tok_history.len();
+        let mut batch = Vec::with_capacity(drafts.len() + 1);
+        batch.push(g0);
+        batch.extend_from_slice(&drafts);
+        self.slots[slot_idx].state.begin(&batch, position as u32, &self.info)?;
+        self.slots[slot_idx].sampled_token = None;
+        self.forward_chunk(&batch, position)?;
+        self.verify_argmax(batch.len())?;
+        let mut ids = vec![0i32; batch.len()];
+        {
+            let mw = self.mtp_work.as_ref().expect("mtp work");
+            self.stream
+                .memcpy_dtoh(&mw.verify_ids.slice(0..batch.len()), &mut ids)
+                .map_err(failure)?;
+        }
+        if ids.iter().any(|&t| t < 0 || t as usize >= self.params.vocab) {
+            self.slots[slot_idx].state.failed = true;
+            return Err(Error::Backend("nonfinite qwen4exp CUDA logits during verify".into()));
+        }
+
+        lap(self, 1)?;
+        // ids[r] is the trunk's token after batch[r].
+        let mut out = vec![g0];
+        let mut accepted = 0usize;
+        for (r, &d) in drafts.iter().enumerate() {
+            if ids[r] != d || out.len() >= maximum {
+                break;
+            }
+            out.push(d);
+            accepted += 1;
+            if stop(self, d) {
+                break;
+            }
+        }
+        let last_is_stop = stop(self, *out.last().expect("g0"));
+        if !last_is_stop && out.len() < maximum {
+            out.push(ids[accepted]);
+        }
+        let mw = self.mtp_work.as_mut().expect("mtp work");
+        mw.proposed += drafts.len() as u64;
+        mw.accepted += accepted as u64;
+        mw.batches += 1;
+
+        // Every returned token but the last must be evaluated.
+        let evaluated = out.len() - 1;
+        if evaluated == batch.len() {
+            self.slots[slot_idx].state.finish(batch.len());
+            self.slots[slot_idx].sampled_token = None;
+            return Ok(out);
+        }
+        self.mtp_snapshot(true)?;
+        let slot = &mut self.slots[slot_idx];
+        slot.tok_history.truncate(history_len);
+        slot.mtp_pending_pos = Some(position - 1);
+        slot.state = State {
+            position,
+            valid: true,
+            failed: false,
+        };
+        slot.sampled_token = Some(g0);
+        if evaluated > 0 {
+            self.run_eval(&out[..evaluated], position as u32, false)?;
+        }
+        lap(self, 2)?;
+        Ok(out)
+    }
+}
+
 impl Backend for Qwen4ExpCuda {
     fn info(&self) -> &ModelInfo {
         &self.info
@@ -2325,6 +3215,44 @@ impl Backend for Qwen4ExpCuda {
 
     fn is_eog(&self, token: i32) -> bool {
         self.eog.contains(&token)
+    }
+
+    fn sample_tokens(&mut self, maximum: usize, mode: GenerationMode) -> Result<Vec<i32>> {
+        if maximum == 0 {
+            return Err(Error::Invalid("sample maximum must be positive".into()));
+        }
+        let slot = self.active_slot;
+        if self.mtp.is_none() || self.slots[slot].sampled_token.is_none() {
+            return Ok(vec![self.sample_greedy()?]);
+        }
+        let out = if !self.mtp_adaptive || self.slots[slot].mtp_policy.draft() {
+            self.mtp_sample_tokens(maximum, mode)?
+        } else {
+            vec![self.sample_greedy()?]
+        };
+        let now = std::time::Instant::now();
+        let s = &mut self.slots[slot];
+        if let Some(prev) = s.mtp_last_end {
+            s.mtp_policy.record(out.len(), (now - prev).as_nanos() as u64);
+        }
+        s.mtp_last_end = Some(now);
+        Ok(out)
+    }
+
+    fn speculation_stats(&self) -> Option<SpeculationStats> {
+        if let Some(p) = self.mtp_work.as_ref().and_then(|m| m.profile) {
+            eprintln!(
+                "palito: mtp profile ms draft={:.1} verify={:.1} reeval={:.1}",
+                p[0] as f64 / 1e6,
+                p[1] as f64 / 1e6,
+                p[2] as f64 / 1e6
+            );
+        }
+        self.mtp_work.as_ref().map(|mw| SpeculationStats {
+            proposed_tokens: mw.proposed,
+            accepted_tokens: mw.accepted,
+            verification_batches: mw.batches,
+        })
     }
 
     fn memory_usage(&self) -> Option<MemoryUsage> {

@@ -2,6 +2,10 @@ use crate::{Error, Result};
 use half::f16;
 use std::{collections::HashMap, fs, path::Path};
 
+mod iq;
+mod iq_tables;
+mod shards;
+
 fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(format!("GGUF: {}", message.into()))
 }
@@ -396,7 +400,7 @@ pub(crate) fn layout(kind: u32) -> Result<(usize, usize, &'static str)> {
         30 => Ok((1, 2, "BF16")),
         39 => Ok((32, 17, "MXFP4")),
         42 => Ok((64, 18, "Q2_0")),
-        _ => Err(invalid(format!("unsupported tensor type {kind}"))),
+        _ => iq::layout(kind).ok_or_else(|| invalid(format!("unsupported tensor type {kind}"))),
     }
 }
 
@@ -422,6 +426,9 @@ pub(crate) fn finite_packed(kind: u32, bytes: &[u8]) -> bool {
     if kind == 39 {
         return bytes[0] != 0xff;
     }
+    if kind == iq::IQ1_M {
+        return (iq::iq1m_scale_bits(bytes) & 0x7c00) != 0x7c00;
+    }
     // Integer quants/scales are bounded: finite F16 scales cannot overflow F32 products.
     half_bits_finite(
         bytes,
@@ -435,10 +442,62 @@ pub(crate) fn finite_packed(kind: u32, bytes: &[u8]) -> bool {
         && (kind != 10 || half_bits_finite(bytes, 82))
 }
 
+#[inline(always)]
+fn half_nonfinite_bit(bytes: &[u8], offset: usize) -> u16 {
+    (u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) & 0x7c00)
+        .wrapping_add(0x0400)
+        & 0x8000
+}
+
+#[inline(always)]
+fn all_finite_single_half_stride<const STRIDE: usize, const OFF: usize>(bytes: &[u8]) -> bool {
+    let mut bad = 0u16;
+    let blocks = bytes.chunks_exact(STRIDE);
+    let mut iter = blocks;
+    while iter.len() >= 4 {
+        let b0 = iter.next().unwrap();
+        let b1 = iter.next().unwrap();
+        let b2 = iter.next().unwrap();
+        let b3 = iter.next().unwrap();
+        bad |= half_nonfinite_bit(b0, OFF)
+            | half_nonfinite_bit(b1, OFF)
+            | half_nonfinite_bit(b2, OFF)
+            | half_nonfinite_bit(b3, OFF);
+    }
+    for b in iter {
+        bad |= half_nonfinite_bit(b, OFF);
+    }
+    bad == 0
+}
+
+#[inline(always)]
+fn all_finite_pair_half_stride<const STRIDE: usize>(bytes: &[u8]) -> bool {
+    let mut bad = 0u16;
+    let mut iter = bytes.chunks_exact(STRIDE);
+    while iter.len() >= 4 {
+        let b0 = iter.next().unwrap();
+        let b1 = iter.next().unwrap();
+        let b2 = iter.next().unwrap();
+        let b3 = iter.next().unwrap();
+        bad |= half_nonfinite_bit(b0, 0)
+            | half_nonfinite_bit(b0, 2)
+            | half_nonfinite_bit(b1, 0)
+            | half_nonfinite_bit(b1, 2)
+            | half_nonfinite_bit(b2, 0)
+            | half_nonfinite_bit(b2, 2)
+            | half_nonfinite_bit(b3, 0)
+            | half_nonfinite_bit(b3, 2);
+    }
+    for b in iter {
+        bad |= half_nonfinite_bit(b, 0) | half_nonfinite_bit(b, 2);
+    }
+    bad == 0
+}
+
 /// Validates that every `block_bytes`-sized block in `bytes` has finite scale/elements.
 /// Uses SWAR 64-bit integer lane checks for dense `F16` (`kind == 1`) and `BF16` (`kind == 30`)
-/// (~50+ GB/s/core vs ~0.8 GB/s scalar `chunks_exact(2)`), and constant-stride loops for
-/// quantized block formats.
+/// (~50+ GB/s/core vs ~0.8 GB/s scalar `chunks_exact(2)`), and branchless 4x-unrolled
+/// constant-stride loops for quantized block formats.
 pub(crate) fn all_finite_packed(kind: u32, bytes: &[u8], block_bytes: usize) -> bool {
     if qtip_symbol_bits(kind).is_some() {
         return true;
@@ -471,15 +530,11 @@ pub(crate) fn all_finite_packed(kind: u32, bytes: &[u8], block_bytes: usize) -> 
             rem.chunks_exact(2)
                 .all(|b| (u16::from_le_bytes([b[0], b[1]]) & 0x7f80) != 0x7f80)
         }
-        2 | 20 | 42 => bytes.chunks_exact(18).all(|b| half_bits_finite(b, 0)),
-        8 => bytes.chunks_exact(34).all(|b| half_bits_finite(b, 0)),
-        12 => bytes
-            .chunks_exact(144)
-            .all(|b| half_bits_finite(b, 0) && half_bits_finite(b, 2)),
-        13 => bytes
-            .chunks_exact(176)
-            .all(|b| half_bits_finite(b, 0) && half_bits_finite(b, 2)),
-        14 => bytes.chunks_exact(210).all(|b| half_bits_finite(b, 208)),
+        2 | 20 | 42 => all_finite_single_half_stride::<18, 0>(bytes),
+        8 => all_finite_single_half_stride::<34, 0>(bytes),
+        12 => all_finite_pair_half_stride::<144>(bytes),
+        13 => all_finite_pair_half_stride::<176>(bytes),
+        14 => all_finite_single_half_stride::<210, 208>(bytes),
         39 => bytes.chunks_exact(17).all(|b| b[0] != 0xff),
         _ => bytes
             .chunks_exact(block_bytes)
@@ -658,6 +713,7 @@ pub(crate) fn decode(kind: u32, bytes: &[u8], output: &mut [f32]) {
                 *value = scale * (i32::from(quant) - 1) as f32;
             }
         }
+        iq::IQ2_XXS | iq::IQ2_XS | iq::IQ1_S | iq::IQ3_S | iq::IQ1_M => iq::decode(kind, bytes, output),
         _ => unreachable!("tensor type checked before decoding"),
     }
 }
@@ -980,7 +1036,33 @@ impl Gguf {
         Self::open_inner(path, false, true, true)
     }
 
-    fn open_inner(
+    /// Opens `path` and, for a split GGUF (`-00001-of-0000N.gguf`), every sibling shard,
+    /// merging their tensors into one model. Metadata comes from shard 1.
+    fn open_inner(path: &Path, expand: bool, defer_packed: bool, defer_ple: bool) -> Result<Self> {
+        let mut model = Self::open_single(path, expand, defer_packed, defer_ple)?;
+        let Some(siblings) = shards::sibling_paths(path, &model.metadata)? else {
+            return Ok(model);
+        };
+        let count = siblings.len() + 1;
+        for (i, shard) in siblings.iter().enumerate() {
+            let part = Self::open_single(shard, expand, defer_packed, defer_ple)?;
+            shards::check_shard(shard, i + 1, count, &part.metadata)?;
+            for (name, tensor) in part.tensors {
+                if model.tensors.insert(name.clone(), tensor).is_some() {
+                    return Err(invalid(format!("tensor {name} appears in more than one shard")));
+                }
+            }
+            // Shard-relative offsets would be ambiguous: only shard 1 keeps `data_locations`.
+            model.tensor_types.extend(part.tensor_types);
+            model.file_bytes += part.file_bytes;
+            model.parameters += part.parameters;
+        }
+        model.tensor_types.sort();
+        model.tensor_types.dedup();
+        Ok(model)
+    }
+
+    fn open_single(
         path: &Path,
         expand: bool,
         mut defer_packed: bool,
@@ -1157,6 +1239,16 @@ impl Gguf {
 
     /// Header metadata and tensor names, without reading tensor data.
     pub fn read_layout(path: &Path) -> Result<(HashMap<String, Value>, Vec<String>)> {
+        let (metadata, mut names) = Self::read_layout_single(path)?;
+        if let Some(siblings) = shards::sibling_paths(path, &metadata)? {
+            for shard in siblings {
+                names.extend(Self::read_layout_single(&shard)?.1);
+            }
+        }
+        Ok((metadata, names))
+    }
+
+    fn read_layout_single(path: &Path) -> Result<(HashMap<String, Value>, Vec<String>)> {
         Self::read_prefix(path, |reader| {
             let (tensor_count, metadata) = reader.header()?;
             let mut names = Vec::new();

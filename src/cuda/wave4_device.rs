@@ -57,6 +57,42 @@ macro_rules! w4_project {
                 &t.rows,
                 &n_i32
             );
+        } else if n_i32 <= 4
+            && $self.matmul.f32_tiled()
+            && t.kind == 12
+            && t.width % 256 == 0
+            && t.width > 512
+        {
+            // Short Q4_K batches (MTP verification): each weight decoded once for all
+            // inputs, every column bit-identical to its single-input decode.
+            let grid = matvec_grid($self.matmul, t.kind, t.rows, 1, t.width);
+            w4_launch!(
+                $self,
+                "w4_matvec_q4k_cols",
+                grid,
+                &t.bytes,
+                $x,
+                $y,
+                &t.width,
+                &t.rows,
+                &n_i32
+            );
+        } else if n_i32 <= 4 && $self.matmul.f32_tiled() {
+            // Short batches (MTP verification): decode numerics per row, weights
+            // read once (column blocks of a row block are adjacent).
+            let (gx, gy, gz) = matvec_grid($self.matmul, t.kind, t.rows, 1, t.width);
+            w4_launch!(
+                $self,
+                "w4_matvec_cols",
+                (gx * n_i32 as u32, gy, gz),
+                &t.bytes,
+                &t.kind,
+                $x,
+                $y,
+                &t.width,
+                &t.rows,
+                &n_i32
+            );
         } else {
             w4_launch!(
                 $self,
@@ -76,6 +112,8 @@ macro_rules! w4_project {
 
 mod inkling2;
 mod nemotron_h;
+mod expert_cache;
+mod mtp_policy;
 mod qwen4exp;
 
 use crate::cuda::{
@@ -99,6 +137,11 @@ pub(in crate::cuda) const WAVE4_KERNELS: &[&str] = &[
     "prefill_matmul",
     "prefill_matmul_8",
     "w4_matvec_fast",
+    "w4_matvec_fast_ptrs",
+    "w4_expert_count",
+    "w4_mtp_concat",
+    "w4_matvec_cols",
+    "w4_matvec_q4k_cols",
     "w4_add_inplace",
     "w4_add_row_bias",
     "w4_rms_norm",

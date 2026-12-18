@@ -82,10 +82,25 @@ class Templates(unittest.TestCase):
         self.assertIn("17", cmd)
         self.assertIn("draft-mtp", cmd)
         pal = render_cmd(cfg, "palito", "ud-iq1_s", 12, None)
-        self.assertIn("12288MiB", pal)
+        margin = int(cfg["engines"]["palito"].get("cap_margin_mib", 0))
+        self.assertIn(f"{12288 - margin}MiB", pal)
         for c in (cmd, pal):
             self.assertFalse(any("{" in part for part in c), c)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_ballast_leaves_exactly_the_cap_free():
+    from ballast_ctl import ballast_mib
+    assert ballast_mib(32607, 600, 8) == 32607 - 600 - 8192
+    assert ballast_mib(32607, 600, 32) == 0
+
+
+def test_atomic_command_gets_the_pack_name():
+    from servers import load_config, render_cmd
+    cfg = load_config(Path(__file__).resolve().parent / "engines.json")
+    cmd = render_cmd(cfg, "atomic", "ud-iq1_s", 8, None)
+    assert cmd[cmd.index("--pack") + 1] == "ud-iq1_s"
+    assert cmd[cmd.index("--draft") + 1] == "auto"

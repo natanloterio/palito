@@ -27,6 +27,11 @@ def load_config(path: Path) -> dict:
     return cfg
 
 
+def engine_env(cfg: dict, engine: str) -> dict:
+    """Extra environment variables for an engine's server process (`env` in engines.json)."""
+    return {k: str(v) for k, v in cfg["engines"][engine].get("env", {}).items()}
+
+
 def render_cmd(cfg: dict, engine: str, model: str, cap_gib: int, n_cpu_moe: int | None) -> list[str]:
     spec = cfg["engines"][engine]
     srv = cfg["server"]
@@ -34,6 +39,7 @@ def render_cmd(cfg: dict, engine: str, model: str, cap_gib: int, n_cpu_moe: int 
     values = {
         **cfg["paths"],
         "model": cfg["models"][model],
+        "model_key": model,
         "host": srv["host"], "port": srv["port"],
         "ctx": srv["ctx"], "parallel": srv["parallel"],
         "n_cpu_moe": n_cpu_moe if n_cpu_moe is not None else 0,
@@ -48,6 +54,7 @@ class Server:
     cmd: list[str]
     base_url: str
     log_path: Path
+    env: dict | None = None
     proc: subprocess.Popen | None = None
 
     def __enter__(self) -> "Server":
@@ -55,8 +62,12 @@ class Server:
         log = open(self.log_path, "w")
         log.write(" ".join(self.cmd) + "\n\n")
         log.flush()
+        env = {**os.environ, **(self.env or {})}
+        if self.env:
+            log.write("env: " + " ".join(f"{k}={v}" for k, v in self.env.items()) + "\n\n")
+            log.flush()
         self.proc = subprocess.Popen(self.cmd, stdout=log, stderr=subprocess.STDOUT,
-                                     start_new_session=True)
+                                     start_new_session=True, env=env)
         try:
             wait_ready(self.base_url, proc=self.proc)
         except Exception:
@@ -93,7 +104,7 @@ def probe_vram(cfg: dict, engine: str, model: str, cap_gib: int, n: int, log_dir
     cmd = render_cmd(cfg, engine, model, cap_gib, n)
     log = log_dir / f"calib-{engine}-{model}-{cap_gib}g-ncmoe{n}.log"
     try:
-        with Server(cmd, base_url(cfg), log) as srv:
+        with Server(cmd, base_url(cfg), log, engine_env(cfg, engine)) as srv:
             warmup(srv.base_url)
             mib = wait_settled(srv.pid, cfg["server"].get("gpu", 0))
     except Exception as exc:  # OOM at load is a valid "does not fit" answer

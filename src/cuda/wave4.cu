@@ -74,18 +74,113 @@ __device__ __forceinline__ float iq4_nl_row_part(const u8 *w, const float *x, u6
     return warp_sum(acc);
 }
 
-extern "C" __global__ void w4_matvec_fast(const u8 *w, int kind, const float *x, float *y,
-                                          int width, int rows, const int *ids,
-                                          int moe, int batched) {
+// IQ super-block row part (IQ2_XXS 16, IQ2_XS 17, IQ1_S 19, IQ3_S 21, IQ1_M 29):
+// one warp covers a 256-element super-block, lane = 8-element group (ib, l), so
+// each lane does one grid lookup and eight multiply-adds.
+__device__ __forceinline__ float iq_row_part(const u8 *w, int kind, const float *x, u64 offset,
+                                             int width, int lane, int part, int warps) {
+    int bs = kind == 16 ? 66 : kind == 17 ? 74 : kind == 19 ? 50 : kind == 21 ? 110 : 56;
+    int nsb = width >> 8;
+    const u8 *row = w + (offset >> 8) * bs;
+    int ib = lane >> 2, l = lane & 3;
+    float acc = 0.0f;
+    for (int sb = part; sb < nsb; sb += warps) {
+        const u8 *p = row + (u64)sb * bs;
+        const float *xs = x + ((u64)sb << 8) + ib * 32 + l * 8;
+        float4 xa = *(const float4 *)xs, xb = *(const float4 *)(xs + 4);
+        float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+        float dot = 0.0f;
+        if (kind == 19 || kind == 29) {
+            float dl, delta;
+            unsigned int idx;
+            if (kind == 19) {
+                unsigned int qh = iq_u16(p + 34 + 2 * ib);
+                dl = half_value(p) * (float)(2 * ((qh >> 12) & 7) + 1);
+                delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+                idx = (unsigned int)p[2 + 4 * ib + l] | (((qh >> (3 * l)) & 7u) << 8);
+            } else {
+                unsigned int s0 = iq_u16(p + 48), s1 = iq_u16(p + 50);
+                unsigned int s2 = iq_u16(p + 52), s3 = iq_u16(p + 54);
+                unsigned int dbits = (s0 >> 12) | ((s1 >> 8) & 0x00f0u) | ((s2 >> 4) & 0x0f00u)
+                    | (s3 & 0xf000u);
+                unsigned int sc = iq_u16(p + 48 + 2 * (ib >> 1));
+                int shift = 6 * (ib & 1) + 3 * (l >> 1);
+                dl = half_value_bits(dbits) * (float)(2 * ((sc >> shift) & 7) + 1);
+                unsigned int qh = p[32 + 2 * ib + (l >> 1)];
+                unsigned int hi = (l & 1) ? ((qh << 4) & 0x700u) : ((qh << 8) & 0x700u);
+                idx = (unsigned int)p[4 * ib + l] | hi;
+                delta = (qh & ((l & 1) ? 0x80u : 0x08u)) ? -0.125f : 0.125f;
+            }
+            unsigned long long g = iq1s_grid[idx];
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                dot += ((float)(signed char)((g >> (8 * j)) & 255u) + delta) * xv[j];
+            acc += dl * dot;
+            continue;
+        }
+        float db;
+        unsigned int grid_lo, grid_hi, signs;
+        if (kind == 16) {
+            const u8 *q = p + 2 + 8 * ib;
+            unsigned int aux1 = (unsigned int)q[4] | ((unsigned int)q[5] << 8)
+                | ((unsigned int)q[6] << 16) | ((unsigned int)q[7] << 24);
+            db = half_value(p) * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+            unsigned long long g = iq2xxs_grid[q[l]];
+            grid_lo = (unsigned int)g;
+            grid_hi = (unsigned int)(g >> 32);
+            signs = ksigns_iq2xs[(aux1 >> (7 * l)) & 127];
+        } else if (kind == 17) {
+            unsigned int sc = p[66 + ib];
+            db = half_value(p) * (0.5f + (float)((sc >> (4 * (l >> 1))) & 15)) * 0.25f;
+            unsigned int q = iq_u16(p + 2 + 2 * (4 * ib + l));
+            unsigned long long g = iq2xs_grid[q & 511];
+            grid_lo = (unsigned int)g;
+            grid_hi = (unsigned int)(g >> 32);
+            signs = ksigns_iq2xs[q >> 9];
+        } else {
+            unsigned int sc = p[106 + (ib >> 1)];
+            db = half_value(p) * (float)(1 + 2 * ((sc >> (4 * (ib & 1))) & 15));
+            unsigned int qh = p[66 + ib];
+            unsigned int i1 = (unsigned int)p[2 + 8 * ib + 2 * l] | ((qh << (8 - 2 * l)) & 256u);
+            unsigned int i2 = (unsigned int)p[3 + 8 * ib + 2 * l] | ((qh << (7 - 2 * l)) & 256u);
+            grid_lo = iq3s_grid[i1];
+            grid_hi = iq3s_grid[i2];
+            signs = p[74 + 4 * ib + l];
+        }
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            unsigned int g = ((j < 4 ? grid_lo : grid_hi) >> (8 * (j & 3))) & 255u;
+            float v = (float)g * xv[j];
+            dot += (signs & (1u << j)) ? -v : v;
+        }
+        acc += db * dot;
+    }
+    return warp_sum(acc);
+}
+
+// `ptrs != nullptr`: per-expert base pointers (VRAM cache slot or device-mapped
+// pinned host memory for offloaded experts); each expert's rows start at offset 0.
+__device__ __forceinline__ void w4_matvec_impl(const u8 *w_dense, const u8 *const *ptrs, int kind,
+                                               const float *x, float *y, int width, int rows,
+                                               const int *ids, int moe, int batched,
+                                               int ncols) {
     __shared__ float partial[8];
     int lane = threadIdx.x & 31, warp = threadIdx.x / 32, selected = blockIdx.y;
     int warps = matvec_warps_per_row(kind, rows, gridDim.y, width);
-    int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
+    // ncols > 1: `ncols` independent inputs share each row block; their blocks are
+    // adjacent so the weights come from DRAM once and from L2 after that.
+    int col = blockIdx.x % ncols;
+    x += (u64)col * width;
+    y += (u64)col * rows;
+    int part = warp % warps, row = (blockIdx.x / ncols) * (8 / warps) + warp / warps;
     float sum = 0.0f;
     if (row < rows) {
         int expert = moe ? ids[selected] : 0;
-        u64 offset = ((u64)expert * rows + row) * width;
-        const float *input = x + (batched ? (u64)selected * width : 0);
+        const u8 *w = ptrs ? ptrs[expert] : w_dense;
+        u64 offset = ((u64)(ptrs ? 0 : expert) * rows + row) * width;
+        // batched = 1: one input per selection; batched = n > 1: n consecutive selections
+        // share an input (the experts of one token when several tokens go together).
+        const float *input = x + (batched ? (u64)(selected / batched) * width : 0);
         if (kind == 12 && width % 256 == 0) {
             sum = q4k_wide_row_part(w, input, offset, width, lane, part, warps);
         } else if (kind == 13 && width % 256 == 0) {
@@ -98,6 +193,8 @@ extern "C" __global__ void w4_matvec_fast(const u8 *w, int kind, const float *x,
             sum = q8_0_row_part(w, input, offset, width, lane, part, warps);
         } else if (kind == 20 && width % 32 == 0) {
             sum = iq4_nl_row_part(w, input, offset, width, lane, part, warps);
+        } else if (PALITO_IQ_KIND(kind) && width % 256 == 0) {
+            sum = iq_row_part(w, kind, input, offset, width, lane, part, warps);
         } else if (kind == 42 && width % 64 == 0) {
             sum = q2_0_row_part(w, input, offset, width, lane, part, warps);
         } else if (kind == 1 && width % 256 == 0) {
@@ -121,6 +218,11 @@ extern "C" __global__ void w4_matvec_fast(const u8 *w, int kind, const float *x,
                 case 14: sum = W4_SCALAR_ROW(14); break;
                 case 20: sum = W4_SCALAR_ROW(20); break;
                 case 23: sum = W4_SCALAR_ROW(23); break;
+                case 16: sum = W4_SCALAR_ROW(16); break;
+                case 17: sum = W4_SCALAR_ROW(17); break;
+                case 19: sum = W4_SCALAR_ROW(19); break;
+                case 21: sum = W4_SCALAR_ROW(21); break;
+                case 29: sum = W4_SCALAR_ROW(29); break;
                 case 30: sum = W4_SCALAR_ROW(30); break;
                 case 39: sum = W4_SCALAR_ROW(39); break;
                 case 42: sum = W4_SCALAR_ROW(42); break;
@@ -136,6 +238,128 @@ extern "C" __global__ void w4_matvec_fast(const u8 *w, int kind, const float *x,
         for (int i = 1; i < warps; i++) sum += partial[warp + i];
     }
     if (lane == 0 && row < rows) y[(u64)selected * rows + row] = sum;
+}
+
+extern "C" __global__ void w4_matvec_fast(const u8 *w, int kind, const float *x, float *y,
+                                          int width, int rows, const int *ids,
+                                          int moe, int batched) {
+    w4_matvec_impl(w, nullptr, kind, x, y, width, rows, ids, moe, batched, 1);
+}
+
+// `w4_matvec_fast` over `ncols` inputs `x[ncols][width]` -> `y[ncols][rows]`, each
+// column with exactly the single-input reduction order. Grid.x = row blocks * ncols.
+extern "C" __global__ void w4_matvec_cols(const u8 *w, int kind, const float *x, float *y,
+                                          int width, int rows, int ncols) {
+    w4_matvec_impl(w, nullptr, kind, x, y, width, rows, nullptr, 0, 0, ncols);
+}
+
+extern "C" __global__ void w4_matvec_fast_ptrs(const u8 *const *ptrs, int kind, const float *x,
+                                               float *y, int width, int rows, const int *ids,
+                                               int moe, int batched) {
+    w4_matvec_impl(nullptr, ptrs, kind, x, y, width, rows, ids, moe, batched, 1);
+}
+
+// Q4_K block of `q4k_wide_block` against NC inputs (x + c * stride): each weight is
+// decoded once and every column gets exactly the single-input operations.
+template <int NC>
+__device__ __forceinline__ void q4k_wide_block_n(const u8 *p, const float *x, int stride, int sub,
+                                                 float (*parts)[8]) {
+    uint4 qv = __ldg((const uint4 *)(p + 16 + sub * 16));
+    unsigned int dd = __ldg((const unsigned int *)p);
+    float d = half_value_bits(dd & 0xffff), dm = half_value_bits(dd >> 16);
+    const unsigned int *sw = (const unsigned int *)(p + 4);
+    unsigned int s0 = __ldg(sw), s1 = __ldg(sw + 1), s2 = __ldg(sw + 2);
+    unsigned int qw[4] = {qv.x, qv.y, qv.z, qv.w};
+    int pair = sub >> 1;
+#pragma unroll
+    for (int half = 0; half < 2; half++) {
+        int group = 2 * pair + half, shift = 8 * (group & 3);
+        unsigned int lo = (s0 >> shift) & 255, mid = (s1 >> shift) & 255;
+        unsigned int hi = (s2 >> shift) & 255;
+        int scale = group < 4 ? lo & 63 : (hi & 15) | ((lo >> 6) << 4);
+        int minimum = group < 4 ? mid & 63 : (hi >> 4) | ((mid >> 6) << 4);
+        float ds = d * (float)scale, ms = dm * (float)minimum;
+        int xo = 32 * group + (sub & 1) * 16;
+#pragma unroll
+        for (int word = 0; word < 4; word++) {
+            float decoded[4];
+#pragma unroll
+            for (int b = 0; b < 4; b++)
+                decoded[b] = ds * small_uint_float((qw[word] >> (8 * b + 4 * half)) & 15) - ms;
+#pragma unroll
+            for (int c = 0; c < NC; c++) {
+                float4 xv = __ldg((const float4 *)(x + (u64)c * stride + xo + 4 * word));
+                float xs[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+                for (int b = 0; b < 4; b++) parts[c][half * 4 + b] += decoded[b] * xs[b];
+            }
+        }
+    }
+}
+
+// `w4_matvec_fast` for Q4_K rows wider than 512 over NC inputs x[NC][width] ->
+// y[NC][rows], weights read and decoded once; bit-identical to NC single launches.
+template <int NC>
+__device__ __forceinline__ void w4_matvec_q4k_cols_impl(const u8 *w, const float *x, float *y,
+                                                        int width, int rows) {
+    __shared__ float partial[8][4];
+    int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+    int warps = matvec_warps_per_row(12, rows, 1, width);
+    int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
+    float sum[NC];
+#pragma unroll
+    for (int c = 0; c < NC; c++) sum[c] = 0.0f;
+    if (row < rows) {
+        u64 offset = (u64)row * width;
+        float parts[NC][8];
+#pragma unroll
+        for (int c = 0; c < NC; c++)
+#pragma unroll
+            for (int i = 0; i < 8; i++) parts[c][i] = 0.0f;
+        for (int first = (part * 4 + (lane >> 3)) * 256; first < width; first += warps * 1024)
+            q4k_wide_block_n<NC>(w + ((offset + first) / 256) * 144, x + first, width, lane & 7, parts);
+#pragma unroll
+        for (int c = 0; c < NC; c++) sum[c] = warp_sum(fold_parts(parts[c]));
+    }
+    if (warps > 1) {
+        if (lane == 0)
+#pragma unroll
+            for (int c = 0; c < NC; c++) partial[warp][c] = sum[c];
+        __syncthreads();
+        if (part != 0) return;
+        for (int i = 1; i < warps; i++)
+#pragma unroll
+            for (int c = 0; c < NC; c++) sum[c] += partial[warp + i][c];
+    }
+    if (lane == 0 && row < rows)
+#pragma unroll
+        for (int c = 0; c < NC; c++) y[(u64)c * rows + row] = sum[c];
+}
+
+extern "C" __global__ void w4_matvec_q4k_cols(const u8 *w, const float *x, float *y, int width,
+                                              int rows, int ncols) {
+    switch (ncols) {
+        case 2: w4_matvec_q4k_cols_impl<2>(w, x, y, width, rows); break;
+        case 3: w4_matvec_q4k_cols_impl<3>(w, x, y, width, rows); break;
+        default: w4_matvec_q4k_cols_impl<4>(w, x, y, width, rows); break;
+    }
+}
+
+// MTP input rows: out[t][s] = [e_norm[t] ; h_norm[t][s]] (2 * width).
+// Grid: (ceil(2 * width / 256), hc, tokens), Block: 256
+extern "C" __global__ void w4_mtp_concat(const float *e, const float *h, float *out,
+                                         int width, int hc) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2 * width) return;
+    u64 row = (u64)blockIdx.z * hc + blockIdx.y;
+    out[row * 2 * width + i] = i < width ? e[(u64)blockIdx.z * width + i]
+                                         : h[row * width + (i - width)];
+}
+
+// Routing histogram for the expert cache: counts[ids[i]] += 1.
+extern "C" __global__ void w4_expert_count(const int *ids, int n, unsigned int *counts) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) atomicAdd(&counts[ids[i]], 1u);
 }
 
 // ============================================================================

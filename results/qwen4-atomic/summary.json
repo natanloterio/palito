@@ -1,0 +1,230 @@
+[
+  {
+    "model": "ad-iq3_s",
+    "engine": "llamacpp",
+    "cap_gib": 8,
+    "n_cpu_moe": 32,
+    "vram_peak_mib": 7772,
+    "within_cap": true,
+    "c1_tok_s": 43.127878147871584,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 45.78662933204778,
+      "math": 44.4074287794103,
+      "prose": 40.73285624883631,
+      "explain": 41.58459823119193
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ad-iq3_s",
+    "engine": "llamacpp",
+    "cap_gib": 12,
+    "n_cpu_moe": 21,
+    "vram_peak_mib": 11688,
+    "within_cap": true,
+    "c1_tok_s": 63.70345510625781,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 65.83700661779024,
+      "math": 66.17273434159122,
+      "prose": 64.06133455501524,
+      "explain": 58.74274491063456
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ad-iq3_s",
+    "engine": "llamacpp",
+    "cap_gib": 16,
+    "n_cpu_moe": 9,
+    "vram_peak_mib": 16052,
+    "within_cap": true,
+    "c1_tok_s": 107.93034177940804,
+    "c8_tok_s": 215.53927915655322,
+    "c1_per_prompt": {
+      "code": 113.95678671514062,
+      "math": 108.4631673085025,
+      "prose": 110.06333193131621,
+      "explain": 99.23808116267281
+    },
+    "gsm8k": 0.96,
+    "tool_calls": 1.0,
+    "status": "ok"
+  },
+  {
+    "model": "ad-iq3_s",
+    "engine": "llamacpp-mtp",
+    "cap_gib": 8,
+    "n_cpu_moe": 35,
+    "vram_peak_mib": 7574,
+    "within_cap": true,
+    "c1_tok_s": 50.61841814216792,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 50.32790595095296,
+      "math": 59.640963514477065,
+      "prose": 43.24215393711044,
+      "explain": 49.26264916613121
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ad-iq3_s",
+    "engine": "llamacpp-mtp",
+    "cap_gib": 12,
+    "n_cpu_moe": 23,
+    "vram_peak_mib": 11966,
+    "within_cap": true,
+    "c1_tok_s": 71.59043478749297,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 73.07357999038621,
+      "math": 85.77674307251137,
+      "prose": 61.7448272994654,
+      "explain": 65.76658878760891
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ad-iq3_s",
+    "engine": "llamacpp-mtp",
+    "cap_gib": 16,
+    "n_cpu_moe": 12,
+    "vram_peak_mib": 15982,
+    "within_cap": true,
+    "c1_tok_s": 111.92485977635577,
+    "c8_tok_s": 186.2040574297333,
+    "c1_per_prompt": {
+      "code": 114.86602225944668,
+      "math": 137.50762664826854,
+      "prose": 97.47980100437059,
+      "explain": 97.84598919333727
+    },
+    "gsm8k": 0.964,
+    "tool_calls": 0.9666666666666667,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "llamacpp",
+    "cap_gib": 8,
+    "n_cpu_moe": 18,
+    "vram_peak_mib": 7794,
+    "within_cap": true,
+    "c1_tok_s": 92.44690291392708,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 93.14835509327719,
+      "math": 92.43548113376384,
+      "prose": 92.35546852104899,
+      "explain": 91.84830690761828
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "llamacpp",
+    "cap_gib": 12,
+    "n_cpu_moe": 0,
+    "vram_peak_mib": 10768,
+    "within_cap": true,
+    "c1_tok_s": 214.1584836454702,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 213.94220343172051,
+      "math": 214.43709347536847,
+      "prose": 213.90087029140878,
+      "explain": 214.35376738338306
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "llamacpp",
+    "cap_gib": 16,
+    "n_cpu_moe": 0,
+    "vram_peak_mib": 10782,
+    "within_cap": true,
+    "c1_tok_s": 205.27761831791892,
+    "c8_tok_s": 554.0903080472093,
+    "c1_per_prompt": {
+      "code": 196.7602671164569,
+      "math": 213.27253134658645,
+      "prose": 197.2968369634452,
+      "explain": 213.7808378451871
+    },
+    "gsm8k": 0.968,
+    "tool_calls": 0.9666666666666667,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "llamacpp-mtp",
+    "cap_gib": 8,
+    "n_cpu_moe": 24,
+    "vram_peak_mib": 7788,
+    "within_cap": true,
+    "c1_tok_s": 81.70175202744227,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 75.32110935855466,
+      "math": 97.91425816094599,
+      "prose": 74.35530284863081,
+      "explain": 79.21633774163762
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "llamacpp-mtp",
+    "cap_gib": 12,
+    "n_cpu_moe": 0,
+    "vram_peak_mib": 11756,
+    "within_cap": true,
+    "c1_tok_s": 277.2234192641896,
+    "c8_tok_s": null,
+    "c1_per_prompt": {
+      "code": 264.3850618721312,
+      "math": 333.2702835077701,
+      "prose": 257.896372838097,
+      "explain": 253.34195883876006
+    },
+    "gsm8k": null,
+    "tool_calls": null,
+    "status": "ok"
+  },
+  {
+    "model": "ud-iq1_s",
+    "engine": "llamacpp-mtp",
+    "cap_gib": 16,
+    "n_cpu_moe": 0,
+    "vram_peak_mib": 11780,
+    "within_cap": true,
+    "c1_tok_s": 272.70374658808464,
+    "c8_tok_s": 562.4449713041862,
+    "c1_per_prompt": {
+      "code": 254.57013256833883,
+      "math": 331.0281333102821,
+      "prose": 254.49248093823073,
+      "explain": 250.7242395354868
+    },
+    "gsm8k": 0.964,
+    "tool_calls": 1.0,
+    "status": "ok"
+  }
+]

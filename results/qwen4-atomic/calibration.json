@@ -1,0 +1,143 @@
+{
+  "llamacpp-mtp|ad-iq3_s|12g|ctx32768|np8": {
+    "feasible": true,
+    "n_cpu_moe": 23,
+    "probes": {
+      "20": 13020,
+      "22": 12308,
+      "23": 11952,
+      "40": 5480
+    },
+    "target_mib": 12032,
+    "vram_mib": 11952
+  },
+  "llamacpp-mtp|ad-iq3_s|16g|ctx32768|np8": {
+    "feasible": true,
+    "n_cpu_moe": 12,
+    "probes": {
+      "11": 16272,
+      "12": 15908,
+      "20": 13020,
+      "40": 5480
+    },
+    "target_mib": 16128,
+    "vram_mib": 15908
+  },
+  "llamacpp-mtp|ad-iq3_s|8g|ctx32768|np8": {
+    "feasible": true,
+    "n_cpu_moe": 35,
+    "probes": {
+      "20": 13020,
+      "34": 7976,
+      "35": 7560,
+      "40": 5480
+    },
+    "target_mib": 7936,
+    "vram_mib": 7560
+  },
+  "llamacpp-mtp|ud-iq1_s|12g|ctx32768|np8": {
+    "feasible": true,
+    "n_cpu_moe": 0,
+    "probes": {
+      "0": 11742,
+      "1": 11602,
+      "20": 8438,
+      "40": 4702
+    },
+    "target_mib": 12032,
+    "vram_mib": 11742
+  },
+  "llamacpp-mtp|ud-iq1_s|16g|ctx32768|np8": {
+    "feasible": true,
+    "n_cpu_moe": 0,
+    "probes": {
+      "0": 11742,
+      "20": 8438,
+      "40": 4702
+    },
+    "target_mib": 16128,
+    "vram_mib": 11742
+  },
+  "llamacpp-mtp|ud-iq1_s|8g|ctx32768|np8": {
+    "feasible": true,
+    "n_cpu_moe": 24,
+    "probes": {
+      "20": 8438,
+      "23": 7940,
+      "24": 7774,
+      "40": 4702
+    },
+    "target_mib": 7936,
+    "vram_mib": 7774
+  },
+  "llamacpp|ad-iq3_s|12g|ctx32768|np8": {
+    "feasible": true,
+    "n_cpu_moe": 21,
+    "probes": {
+      "20": 12038,
+      "21": 11682,
+      "40": 4498
+    },
+    "target_mib": 12032,
+    "vram_mib": 11682
+  },
+  "llamacpp|ad-iq3_s|16g|ctx32768|np8": {
+    "feasible": true,
+    "n_cpu_moe": 9,
+    "probes": {
+      "8": 16416,
+      "9": 16000,
+      "10": 15652,
+      "20": 12038,
+      "40": 4498
+    },
+    "target_mib": 16128,
+    "vram_mib": 16000
+  },
+  "llamacpp|ad-iq3_s|8g|ctx32768|np8": {
+    "feasible": true,
+    "n_cpu_moe": 32,
+    "probes": {
+      "20": 12038,
+      "31": 8122,
+      "32": 7766,
+      "40": 4498
+    },
+    "target_mib": 7936,
+    "vram_mib": 7766
+  },
+  "llamacpp|ud-iq1_s|12g|ctx32768|np8": {
+    "feasible": true,
+    "n_cpu_moe": 0,
+    "probes": {
+      "0": 10760,
+      "20": 7456,
+      "40": 3720
+    },
+    "target_mib": 12032,
+    "vram_mib": 10760
+  },
+  "llamacpp|ud-iq1_s|16g|ctx32768|np8": {
+    "feasible": true,
+    "n_cpu_moe": 0,
+    "probes": {
+      "0": 10760,
+      "20": 7456,
+      "40": 3720
+    },
+    "target_mib": 16128,
+    "vram_mib": 10760
+  },
+  "llamacpp|ud-iq1_s|8g|ctx32768|np8": {
+    "feasible": true,
+    "n_cpu_moe": 18,
+    "probes": {
+      "17": 7952,
+      "18": 7786,
+      "20": 7456,
+      "40": 3720
+    },
+    "target_mib": 7936,
+    "vram_mib": 7786
+  }
+}

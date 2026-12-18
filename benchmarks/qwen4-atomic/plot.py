@@ -80,6 +80,7 @@ def draw_c1(ax, by, model, caps, engines):
 
 
 def draw_concurrency(ax, by, model, cap, engines):
+    ends = []
     for eng in engines:
         sweep = (by.get((model, eng, cap)) or {}).get("concurrency") or []
         pts = [(s["concurrency"], s["aggregate_tok_s"]) for s in sweep if s.get("aggregate_tok_s")]
@@ -88,13 +89,20 @@ def draw_concurrency(ax, by, model, cap, engines):
         xs, ys = zip(*pts)
         ax.plot(xs, ys, color=COLORS[eng], linewidth=2, marker=MARKERS[eng], markersize=6,
                 label=LABELS[eng])
-        ax.annotate(f"{ys[-1]:.0f}", (xs[-1], ys[-1]), textcoords="offset points",
-                    xytext=(6, 0), va="center", fontsize=8, color=TEXT)
+        ends.append((xs[-1], ys[-1]))
     ax.set_xscale("log", base=2)
     ax.set_xticks([1, 2, 4, 8], ["C1", "C2", "C4", "C8"])
     ax.set_ylabel("aggregate tok/s", color=TEXT2, fontsize=9)
     ax.set_title(f"Concurrency · {cap} GiB", color=TEXT, fontsize=10, loc="left")
     ax.set_ylim(bottom=0)
+    # End labels, pushed apart when two lines finish close together.
+    gap = 0.05 * ax.get_ylim()[1]
+    placed = []
+    for x, y in sorted(ends, key=lambda p: p[1]):
+        ty = max(y, placed[-1] + gap) if placed else y
+        placed.append(ty)
+        ax.annotate(f"{y:.0f}", (x, y), xytext=(x * 1.08, ty), va="center", fontsize=8,
+                    color=TEXT, annotation_clip=False)
     style_axis(ax)
 
 

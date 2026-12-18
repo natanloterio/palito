@@ -1,0 +1,62 @@
+== llamacpp | ud-iq1_s | 8 GiB
+    C1 code      512 tok     93.1 tok/s (runs: 93, 93, 93)
+    C1 math      512 tok     92.4 tok/s (runs: 93, 92, 92)
+    C1 prose     512 tok     92.4 tok/s (runs: 92, 94, 92)
+    C1 explain   512 tok     91.8 tok/s (runs: 90, 92, 92)
+  -> results/qwen4-atomic/raw/llamacpp__ud-iq1_s__8g.json [ok] vram_peak=7794 MiB
+== llamacpp | ud-iq1_s | 12 GiB
+    C1 code      512 tok    213.9 tok/s (runs: 210, 214, 214)
+    C1 math      512 tok    214.4 tok/s (runs: 210, 215, 214)
+    C1 prose     512 tok    213.9 tok/s (runs: 209, 215, 214)
+    C1 explain   512 tok    214.4 tok/s (runs: 210, 215, 214)
+  -> results/qwen4-atomic/raw/llamacpp__ud-iq1_s__12g.json [ok] vram_peak=10768 MiB
+== llamacpp | ud-iq1_s | 16 GiB
+    C1 code      512 tok    211.1 tok/s (runs: 210, 214, 211)
+    C1 math      512 tok    213.4 tok/s (runs: 212, 213, 215)
+    C1 prose     512 tok    211.9 tok/s (runs: 212, 212, 211)
+    C1 explain   512 tok    210.6 tok/s (runs: 211, 210, 213)
+    C1: 512 tok in 2.5s -> 208.9 tok/s aggregate
+    C2: 1024 tok in 3.9s -> 259.4 tok/s aggregate
+    C4: 2048 tok in 4.4s -> 468.0 tok/s aggregate
+    C8: 4096 tok in 5.6s -> 727.0 tok/s aggregate
+    GSM8K 242/250 = 96.8%
+    tool calls 29/30
+  -> results/qwen4-atomic/raw/llamacpp__ud-iq1_s__16g.json [ok] vram_peak=10806 MiB
+== llamacpp-mtp | ud-iq1_s | 8 GiB
+  calibrating --n-cpu-moe for 8 GiB
+      n_cpu_moe=40: 4702 MiB
+      n_cpu_moe=20: 8438 MiB
+      n_cpu_moe=23: 7940 MiB
+      n_cpu_moe=24: 7774 MiB
+    C1 code      512 tok     75.3 tok/s (runs: 75, 64, 75)
+    C1 math      512 tok     97.9 tok/s (runs: 98, 93, 100)
+    C1 prose     512 tok     74.4 tok/s (runs: 74, 74, 76)
+    C1 explain   512 tok     79.2 tok/s (runs: 79, 80, 79)
+  -> results/qwen4-atomic/raw/llamacpp-mtp__ud-iq1_s__8g.json [ok] vram_peak=7788 MiB
+== llamacpp-mtp | ud-iq1_s | 12 GiB
+  calibrating --n-cpu-moe for 12 GiB
+      n_cpu_moe=40: 4702 MiB
+      n_cpu_moe=20: 8438 MiB
+      n_cpu_moe=1: 11602 MiB
+      n_cpu_moe=0: 11742 MiB
+    C1 code      512 tok    264.4 tok/s (runs: 262, 264, 269)
+    C1 math      512 tok    333.3 tok/s (runs: 330, 336, 333)
+    C1 prose     512 tok    257.9 tok/s (runs: 252, 258, 258)
+    C1 explain   512 tok    253.3 tok/s (runs: 248, 253, 255)
+  -> results/qwen4-atomic/raw/llamacpp-mtp__ud-iq1_s__12g.json [ok] vram_peak=11756 MiB
+== llamacpp-mtp | ud-iq1_s | 16 GiB
+  calibrating --n-cpu-moe for 16 GiB
+      n_cpu_moe=40: 4702 MiB
+      n_cpu_moe=20: 8438 MiB
+      n_cpu_moe=0: 11742 MiB
+    C1 code      512 tok    228.0 tok/s (runs: 228, 228, 251)
+    C1 math      512 tok    312.5 tok/s (runs: 310, 312, 322)
+    C1 prose     512 tok    238.3 tok/s (runs: 245, 238, 225)
+    C1 explain   512 tok    230.5 tok/s (runs: 206, 230, 238)
+    C1: 512 tok in 2.1s -> 244.8 tok/s aggregate
+    C2: 1024 tok in 2.5s -> 413.0 tok/s aggregate
+    C4: 2048 tok in 5.3s -> 387.2 tok/s aggregate
+    C8: 4096 tok in 7.2s -> 571.8 tok/s aggregate
+    GSM8K 241/250 = 96.4%
+    tool calls 30/30
+  -> results/qwen4-atomic/raw/llamacpp-mtp__ud-iq1_s__16g.json [ok] vram_peak=11806 MiB

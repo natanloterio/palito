@@ -162,6 +162,7 @@ def run_cell(cfg, args, engine, model, cap, calib: CalibrationCache) -> dict:
                                                     workers=workers)
         cell["vram_peak_mib"] = max(peak.peak_mib, cell["vram_idle_mib"])
         cell["other_gpu_apps_end"] = other_compute_apps(srv.pid, gpu)
+        cell["other_gpu_apps_during"] = list(peak.others_seen.values())
         cell["loadavg_end"] = os.getloadavg()
     cell["within_cap"] = cell["vram_peak_mib"] <= cap * 1024
     cell["status"] = "ok"

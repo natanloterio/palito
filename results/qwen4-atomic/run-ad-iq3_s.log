@@ -1,0 +1,94 @@
+== llamacpp | ad-iq3_s | 8 GiB
+  calibrating --n-cpu-moe for 8 GiB
+      n_cpu_moe=40: 4498 MiB
+      n_cpu_moe=20: 12038 MiB
+      n_cpu_moe=31: 8122 MiB
+      n_cpu_moe=32: 7766 MiB
+    C1 code      512 tok     45.8 tok/s (runs: 39, 46, 46)
+    C1 math      512 tok     44.4 tok/s (runs: 45, 44, 41)
+    C1 prose     512 tok     40.7 tok/s (runs: 41, 39, 42)
+    C1 explain   512 tok     41.6 tok/s (runs: 42, 40, 45)
+  -> results/qwen4-atomic/raw/llamacpp__ad-iq3_s__8g.json [ok] vram_peak=7772 MiB
+== llamacpp | ad-iq3_s | 12 GiB
+  calibrating --n-cpu-moe for 12 GiB
+      n_cpu_moe=40: 4498 MiB
+      n_cpu_moe=20: 12038 MiB
+      n_cpu_moe=21: 11682 MiB
+    C1 code      512 tok     65.8 tok/s (runs: 53, 66, 68)
+    C1 math      512 tok     66.2 tok/s (runs: 64, 67, 66)
+    C1 prose     512 tok     64.1 tok/s (runs: 64, 65, 64)
+    C1 explain   512 tok     58.7 tok/s (runs: 61, 56, 59)
+  -> results/qwen4-atomic/raw/llamacpp__ad-iq3_s__12g.json [ok] vram_peak=11688 MiB
+== llamacpp | ad-iq3_s | 16 GiB
+  calibrating --n-cpu-moe for 16 GiB
+      n_cpu_moe=40: 4498 MiB
+      n_cpu_moe=20: 12038 MiB
+      n_cpu_moe=10: 15652 MiB
+      n_cpu_moe=9: 16000 MiB
+      n_cpu_moe=8: 16416 MiB
+    C1 code      512 tok    114.0 tok/s (runs: 109, 119, 114)
+    C1 math      512 tok    108.5 tok/s (runs: 111, 108, 94)
+    C1 prose     512 tok    110.1 tok/s (runs: 104, 112, 110)
+    C1 explain   512 tok     99.2 tok/s (runs: 87, 99, 110)
+    C1: 512 tok in 4.8s -> 107.6 tok/s aggregate
+    C1: 512 tok in 4.5s -> 113.8 tok/s aggregate
+    C1: 512 tok in 4.6s -> 111.2 tok/s aggregate
+    C2: 1024 tok in 7.3s -> 140.7 tok/s aggregate
+    C2: 1024 tok in 6.8s -> 151.2 tok/s aggregate
+    C2: 1024 tok in 6.8s -> 151.4 tok/s aggregate
+    C4: 2048 tok in 11.4s -> 179.0 tok/s aggregate
+    C4: 2048 tok in 13.7s -> 149.9 tok/s aggregate
+    C4: 2048 tok in 12.8s -> 160.4 tok/s aggregate
+    C8: 4096 tok in 20.3s -> 201.7 tok/s aggregate
+    C8: 4096 tok in 17.8s -> 229.9 tok/s aggregate
+    C8: 4096 tok in 19.0s -> 215.5 tok/s aggregate
+    GSM8K 240/250 = 96.0%
+    tool calls 30/30
+  -> results/qwen4-atomic/raw/llamacpp__ad-iq3_s__16g.json [ok] vram_peak=16052 MiB
+== llamacpp-mtp | ad-iq3_s | 8 GiB
+  calibrating --n-cpu-moe for 8 GiB
+      n_cpu_moe=40: 5480 MiB
+      n_cpu_moe=20: 13020 MiB
+      n_cpu_moe=34: 7976 MiB
+      n_cpu_moe=35: 7560 MiB
+    C1 code      512 tok     50.3 tok/s (runs: 48, 50, 51)
+    C1 math      512 tok     59.6 tok/s (runs: 60, 61, 58)
+    C1 prose     512 tok     43.2 tok/s (runs: 43, 44, 43)
+    C1 explain   512 tok     49.3 tok/s (runs: 49, 50, 48)
+  -> results/qwen4-atomic/raw/llamacpp-mtp__ad-iq3_s__8g.json [ok] vram_peak=7574 MiB
+== llamacpp-mtp | ad-iq3_s | 12 GiB
+  calibrating --n-cpu-moe for 12 GiB
+      n_cpu_moe=40: 5480 MiB
+      n_cpu_moe=20: 13020 MiB
+      n_cpu_moe=23: 11952 MiB
+      n_cpu_moe=22: 12308 MiB
+    C1 code      512 tok     73.1 tok/s (runs: 73, 73, 73)
+    C1 math      512 tok     85.8 tok/s (runs: 86, 86, 86)
+    C1 prose     512 tok     61.7 tok/s (runs: 62, 63, 59)
+    C1 explain   512 tok     65.8 tok/s (runs: 67, 65, 66)
+  -> results/qwen4-atomic/raw/llamacpp-mtp__ad-iq3_s__12g.json [ok] vram_peak=11966 MiB
+== llamacpp-mtp | ad-iq3_s | 16 GiB
+  calibrating --n-cpu-moe for 16 GiB
+      n_cpu_moe=40: 5480 MiB
+      n_cpu_moe=20: 13020 MiB
+      n_cpu_moe=12: 15908 MiB
+      n_cpu_moe=11: 16272 MiB
+    C1 code      512 tok    114.9 tok/s (runs: 115, 113, 115)
+    C1 math      512 tok    137.5 tok/s (runs: 141, 138, 136)
+    C1 prose     512 tok     97.5 tok/s (runs: 97, 100, 97)
+    C1 explain   512 tok     97.8 tok/s (runs: 98, 100, 95)
+    C1: 512 tok in 5.1s -> 101.0 tok/s aggregate
+    C1: 512 tok in 4.5s -> 112.6 tok/s aggregate
+    C1: 512 tok in 4.5s -> 113.3 tok/s aggregate
+    C2: 1024 tok in 7.3s -> 139.3 tok/s aggregate
+    C2: 1024 tok in 7.4s -> 138.4 tok/s aggregate
+    C2: 1024 tok in 6.9s -> 148.4 tok/s aggregate
+    C4: 2048 tok in 13.1s -> 155.9 tok/s aggregate
+    C4: 2048 tok in 13.0s -> 157.0 tok/s aggregate
+    C4: 2048 tok in 13.5s -> 151.8 tok/s aggregate
+    C8: 4096 tok in 21.1s -> 193.7 tok/s aggregate
+    C8: 4096 tok in 22.0s -> 186.2 tok/s aggregate
+    C8: 4096 tok in 22.7s -> 180.7 tok/s aggregate
+    GSM8K 241/250 = 96.4%
+    tool calls 29/30
+  -> results/qwen4-atomic/raw/llamacpp-mtp__ad-iq3_s__16g.json [ok] vram_peak=15982 MiB

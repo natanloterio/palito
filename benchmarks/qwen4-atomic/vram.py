@@ -72,6 +72,7 @@ class PeakSampler:
         self.pid, self.gpu, self.period_s = pid, gpu, period_s
         self.peak_mib = 0
         self.samples = 0
+        self.others_seen: dict[int, dict] = {}  # other GPU processes > 1 GiB, by pid
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
@@ -80,6 +81,11 @@ class PeakSampler:
             try:
                 self.peak_mib = max(self.peak_mib, process_vram_mib(self.pid, self.gpu))
                 self.samples += 1
+                if self.samples % 4 == 0:
+                    for app in other_compute_apps(self.pid, self.gpu):
+                        prev = self.others_seen.get(app["pid"])
+                        if prev is None or app["mib"] > prev["mib"]:
+                            self.others_seen[app["pid"]] = app
             except (subprocess.SubprocessError, OSError):
                 pass
             self._stop.wait(self.period_s)

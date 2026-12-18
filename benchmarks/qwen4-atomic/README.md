@@ -8,8 +8,8 @@ Matrix: {UD-IQ1_S, AD-IQ3_S} × {8, 12, 16 GiB} × {palito, palito +MTP, llama.c
 
 | Workload | What is measured | Where |
 |---|---|---|
-| C1 | 4 prompts (code, math, prose, explanation) run one at a time, thinking on, 512 generated tokens (`ignore_eos`), temperature 0. Decode tok/s per prompt and the mean. | every cap |
-| Concurrency | C1, C2, C4, C8: N requests released together (the 4 prompts in rotation), 512 tokens each. Aggregate tok/s = all generated tokens / wall time from the first request to the last token. | 16 GiB |
+| C1 | 4 prompts (code, math, prose, explanation) run one at a time, thinking on, 512 generated tokens (`ignore_eos`), temperature 0, each 3 times (`--c1-repeats`). Decode tok/s per prompt (median run) and the mean over the 4 prompts. | every cap |
+| Concurrency | C1, C2, C4, C8: N requests released together (the 4 prompts in rotation), 512 tokens each. Aggregate tok/s = all generated tokens / wall time from the first request to the last token. Each level 3 times (`--conc-repeats`), median kept. | 16 GiB |
 | GSM8K | 250 questions, fixed subset (seed `20261218`) of the 1319-question test set, in `data/gsm8k_test_250.jsonl`. Exact match of the final number (`#### N`, else `\boxed{N}`, else the last number). | 16 GiB |
 | Tool calls | 30 single-call prompts over 8 tools (`tool_cases.py`). A pass needs a tool call with the right name, arguments that parse as a JSON object, and the expected values. | 16 GiB |
 
@@ -110,6 +110,10 @@ python3 run_matrix.py --dry-run --engines llamacpp llamacpp-mtp palito palito-mt
 python3 run_matrix.py --engines llamacpp llamacpp-mtp
 python3 plot.py                                 # chart + summary table
 ```
+
+Re-measuring one phase: `--skip` leaves that phase out, and the phases a run skipped are
+copied from the cell's previous JSON (listed under `phases_from_previous_run`). For example,
+`--caps 16 --skip c1 accuracy` redoes only the concurrency sweep.
 
 Useful flags: `--models ud-iq1_s`, `--caps 8 12`, `--skip accuracy`, `--gsm8k-limit 20` (smoke
 test), `--accuracy-thinking` (see below), `--concurrency-caps 8 12 16`. Paths can also come

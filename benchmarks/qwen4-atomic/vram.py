@@ -12,6 +12,7 @@ import os
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 MIB = 1024 * 1024
 
@@ -105,3 +106,27 @@ def wait_settled(pid: int, gpu: int = 0, settle_s: float = 3.0, timeout_s: float
             return cur
         time.sleep(0.5)
     return last
+
+
+def other_compute_apps(exclude_pid: int, gpu: int = 0, min_mib: int = 1024) -> list[dict]:
+    """Other processes holding at least min_mib on the GPU (a sign of a busy GPU)."""
+    out = subprocess.run(
+        ["nvidia-smi", "-i", str(gpu), "--query-compute-apps=pid,used_memory",
+         "--format=csv,noheader,nounits"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    mine = _descendants(exclude_pid)
+    apps = []
+    for line in out.strip().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        pid, mib = int(parts[0]), int(parts[1])
+        if pid in mine or mib < min_mib:
+            continue
+        try:
+            name = Path(f"/proc/{pid}/comm").read_text().strip()
+        except OSError:
+            name = "?"
+        apps.append({"pid": pid, "name": name, "mib": mib})
+    return apps

@@ -37,19 +37,26 @@ def warmup(base_url: str) -> None:
     _one(base_url, "Say hello in five words.", thinking=False, max_tokens=16)
 
 
-def run_c1(base_url: str, thinking: bool = True) -> dict:
-    """Each prompt alone, one after another; decode tok/s per prompt."""
+def run_c1(base_url: str, thinking: bool = True, repeats: int = 3) -> dict:
+    """Each prompt alone, one after another, `repeats` times; the median run per
+    prompt is reported (one sample can be off by 20% when the GPU clocks shift)."""
     per_prompt = []
     for name, prompt in C1_PROMPTS:
-        comp = _one(base_url, prompt, thinking)
-        row = {"prompt": name, **comp.to_json()}
+        runs = [_one(base_url, prompt, thinking).to_json() for _ in range(repeats)]
+        speeds = sorted(r["decode_tok_s"] or 0 for r in runs)
+        median = speeds[len(speeds) // 2]
+        best = next(r for r in runs if (r["decode_tok_s"] or 0) == median)
+        row = {"prompt": name, **best,
+               "decode_tok_s_runs": [r["decode_tok_s"] for r in runs], "runs": runs}
         per_prompt.append(row)
         print(f"    C1 {name:8s} {row['completion_tokens']:4d} tok  "
-              f"{row['decode_tok_s'] or 0:7.1f} tok/s  ttft {row['ttft_s'] or 0:.2f}s", flush=True)
+              f"{row['decode_tok_s'] or 0:7.1f} tok/s (runs: "
+              f"{', '.join(f'{x or 0:.0f}' for x in row['decode_tok_s_runs'])})", flush=True)
     speeds = [r["decode_tok_s"] for r in per_prompt if r["decode_tok_s"]]
     return {
         "thinking": thinking,
         "gen_tokens": GEN_TOKENS,
+        "repeats": repeats,
         "per_prompt": per_prompt,
         "decode_tok_s_mean": statistics.fmean(speeds) if speeds else None,
     }
@@ -96,9 +103,21 @@ def run_concurrent(base_url: str, concurrency: int, thinking: bool = True) -> di
     return out
 
 
-def run_concurrency_sweep(base_url: str, levels=(1, 2, 4, 8), thinking: bool = True) -> list:
+def run_concurrency_sweep(base_url: str, levels=(1, 2, 4, 8), thinking: bool = True,
+                          repeats: int = 3) -> list:
+    """Each level `repeats` times; the run with the median aggregate tok/s is kept."""
     sweep = []
     for level in levels:
-        sweep.append(run_concurrent(base_url, level, thinking))
-        time.sleep(1)
+        runs = []
+        for _ in range(repeats):
+            runs.append(run_concurrent(base_url, level, thinking))
+            time.sleep(1)
+        ok = sorted((r for r in runs if r.get("aggregate_tok_s")),
+                    key=lambda r: r["aggregate_tok_s"])
+        if not ok:
+            sweep.append(runs[-1])
+            continue
+        chosen = dict(ok[len(ok) // 2])
+        chosen["aggregate_tok_s_runs"] = [r.get("aggregate_tok_s") for r in runs]
+        sweep.append(chosen)
     return sweep

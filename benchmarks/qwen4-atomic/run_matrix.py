@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import re
 import subprocess
@@ -32,7 +33,7 @@ sys.path.insert(0, str(HERE))
 from accuracy import run_gsm8k, run_tool_calls  # noqa: E402
 from servers import (Server, base_url, calibrate_n_cpu_moe, load_config,  # noqa: E402
                      render_cmd)
-from vram import PeakSampler, wait_settled  # noqa: E402
+from vram import PeakSampler, other_compute_apps, wait_settled  # noqa: E402
 from workloads import run_c1, run_concurrency_sweep, warmup  # noqa: E402
 
 REPO = HERE.parent.parent
@@ -50,6 +51,8 @@ def parse_args(argv=None):
     p.add_argument("--accuracy-caps", nargs="+", type=int, default=[16],
                    help="caps at which GSM8K + tool calls run (default: 16; the weights "
                         "are the same at every cap, so once per model/engine is enough)")
+    p.add_argument("--c1-repeats", type=int, default=3, help="runs per C1 prompt (median kept)")
+    p.add_argument("--conc-repeats", type=int, default=3, help="runs per concurrency level (median kept)")
     p.add_argument("--levels", nargs="+", type=int, default=[1, 2, 4, 8])
     p.add_argument("--skip", nargs="*", default=[], choices=["c1", "concurrency", "accuracy"])
     p.add_argument("--gsm8k-limit", type=int, default=None, help="first N of the 250 (smoke tests)")
@@ -142,11 +145,13 @@ def run_cell(cfg, args, engine, model, cap, calib: CalibrationCache) -> dict:
         cell["load_s"] = time.time() - t0
         warmup(srv.base_url)
         cell["vram_idle_mib"] = wait_settled(srv.pid, gpu)
+        cell["other_gpu_apps_start"] = other_compute_apps(srv.pid, gpu)
+        cell["loadavg_start"] = os.getloadavg()
         with PeakSampler(srv.pid, gpu) as peak:
             if "c1" not in args.skip:
-                cell["c1"] = run_c1(srv.base_url, thinking=True)
+                cell["c1"] = run_c1(srv.base_url, thinking=True, repeats=args.c1_repeats)
             if "concurrency" not in args.skip and cap in args.concurrency_caps:
-                cell["concurrency"] = run_concurrency_sweep(srv.base_url, args.levels)
+                cell["concurrency"] = run_concurrency_sweep(srv.base_url, args.levels, repeats=args.conc_repeats)
             if "accuracy" not in args.skip and cap in args.accuracy_caps:
                 workers = int(cfg["server"]["parallel"])
                 cell["gsm8k"] = run_gsm8k(srv.base_url, thinking=args.accuracy_thinking,
@@ -156,10 +161,29 @@ def run_cell(cfg, args, engine, model, cap, calib: CalibrationCache) -> dict:
                                                     max_tokens=1024 if args.accuracy_thinking else 256,
                                                     workers=workers)
         cell["vram_peak_mib"] = max(peak.peak_mib, cell["vram_idle_mib"])
+        cell["other_gpu_apps_end"] = other_compute_apps(srv.pid, gpu)
+        cell["loadavg_end"] = os.getloadavg()
     cell["within_cap"] = cell["vram_peak_mib"] <= cap * 1024
     cell["status"] = "ok"
     cell["finished_at"] = datetime.now(timezone.utc).isoformat()
     return cell
+
+
+PHASES = ("c1", "concurrency", "gsm8k", "tool_calls")
+
+
+def merge_previous(path: Path, cell: dict) -> dict:
+    """Keep phases from an earlier run of the same cell that this run skipped,
+    so a cell can be re-measured one phase at a time (--skip ...)."""
+    if cell.get("status") != "ok" or not path.exists():
+        return cell
+    old = json.loads(path.read_text())
+    kept = [k for k in PHASES if k not in cell and k in old]
+    if not kept:
+        return cell
+    merged = {**cell, **{k: old[k] for k in kept}}
+    merged["phases_from_previous_run"] = {"phases": kept, "started_at": old.get("started_at")}
+    return merged
 
 
 def model_ready(path: str) -> str | None:
@@ -215,6 +239,7 @@ def main(argv=None) -> int:
                             "status": "error", "error": str(exc)}
                     print(f"  ERROR: {exc}", flush=True)
                 out = raw / f"{engine}__{model}__{cap}g.json"
+                cell = merge_previous(out, cell)
                 out.write_text(json.dumps(cell, indent=2))
                 print(f"  -> {out.relative_to(REPO) if out.is_relative_to(REPO) else out} "
                       f"[{cell['status']}] vram_peak={cell.get('vram_peak_mib')} MiB", flush=True)

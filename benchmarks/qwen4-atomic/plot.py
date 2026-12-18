@@ -107,14 +107,14 @@ def render(cells, out: Path, caps, conc_cap) -> Path:
     for r, model in enumerate(models):
         draw_c1(axes[r][0], by, model, caps, engines)
         draw_concurrency(axes[r][1], by, model, conc_cap, engines)
-        axes[r][0].annotate(MODEL_TITLES[model], (0, 1.13), xycoords="axes fraction",
-                            fontsize=12, fontweight="bold", color=TEXT)
+        for ax in axes[r]:
+            ax.set_title(f"{MODEL_TITLES[model]}\n{ax.get_title(loc='left')}", loc="left",
+                         color=TEXT, fontsize=10)
     handles, labels = axes[0][0].get_legend_handles_labels()
+    fig.suptitle("Qwen4-35B-A3B on RTX 5090 with an emulated VRAM cap", color=TEXT, fontsize=13)
     fig.legend(handles, labels, loc="upper center", ncol=len(engines), frameon=False,
-               fontsize=9, bbox_to_anchor=(0.5, 1.0))
-    fig.suptitle("Qwen4-35B-A3B on RTX 5090 with an emulated VRAM cap", y=1.04,
-                 color=TEXT, fontsize=13)
-    fig.tight_layout(rect=(0, 0, 1, 0.95))
+               fontsize=9, bbox_to_anchor=(0.5, 0.965))
+    fig.tight_layout(rect=(0, 0, 1, 0.93 if len(models) == 1 else 0.955), h_pad=2.5)
     path = out / "qwen4-atomic.png"
     fig.savefig(path, dpi=150, bbox_inches="tight", facecolor="white")
     plt.close(fig)

@@ -240,10 +240,15 @@ struct SlotCache {
     logits: Vec<f32>,
     sampled_token: Option<i32>,
     state: State,
-    /// Trunk residual (`hc_dim`) of the last evaluated position, waiting for its
-    /// successor token to form the next MTP input pair.
+    /// Trunk residuals (`(mtp_unabsorbed.len() + 1) * hc_dim`) waiting to feed the MTP block.
     mtp_pending_h: Option<CudaSlice<f32>>,
     mtp_pending_pos: Option<usize>,
+    /// Verified tokens before `mtp_pending_pos` whose trunk residuals are in `mtp_pending_h`
+    /// but have not yet been absorbed into the MTP KV cache.
+    mtp_unabsorbed: Vec<i32>,
+    /// Single token deferred from `evaluate_for_sampling(&[tok], pos)` to be folded as
+    /// `batch[0]` of the next speculative verification batch.
+    deferred_token: Option<i32>,
     /// Drafting on or off, from measured tokens per second (`PALITO_MTP_ADAPTIVE=0`: always on).
     draft_policy: super::draft_policy::DraftPolicy,
     mtp_last_end: Option<std::time::Instant>,
@@ -986,8 +991,14 @@ impl Qwen4ExpCuda {
                 idx_k_pooled,
                 recurrent_state: alloc_f32(rec_elems)?,
                 tok_history: Vec::with_capacity(context.min(4096)),
-                mtp_pending_h: if has_mtp { Some(alloc_f32(hc_dim)?) } else { None },
+                mtp_pending_h: if has_mtp {
+                    Some(alloc_f32(verify_max.max(1) * hc_dim)?)
+                } else {
+                    None
+                },
                 mtp_pending_pos: None,
+                mtp_unabsorbed: Vec::with_capacity(verify_max),
+                deferred_token: None,
                 draft_policy: super::draft_policy::DraftPolicy::new(draft_arms.len()),
                 mtp_last_end: None,
                 logits: vec![0.0; p.vocab],
@@ -1301,6 +1312,8 @@ impl Qwen4ExpCuda {
         self.slots[slot].state = State::default();
         self.slots[slot].sampled_token = None;
         self.slots[slot].mtp_pending_pos = None;
+        self.slots[slot].mtp_unabsorbed.clear();
+        self.slots[slot].deferred_token = None;
         self.slots[slot].mtp_last_end = None;
         Ok(())
     }
@@ -1513,6 +1526,8 @@ impl Qwen4ExpCuda {
             .tok_history
             .resize(start_pos + count, 0);
         self.slots[slot_idx].mtp_pending_pos = None;
+        self.slots[slot_idx].mtp_unabsorbed.clear();
+        self.slots[slot_idx].deferred_token = None;
         if let Some(ps) = &self.params.ple {
             let emb_elems = count * ps.emb_dim();
             self.stream
@@ -1561,6 +1576,17 @@ impl Qwen4ExpCuda {
     /// One decoder layer (`self.layers[il]`) over the `count` rows of `work.res_hc`
     /// at positions `start_pos..`. Also runs the MTP block (`il == params.layers`).
     fn run_layer(
+        &mut self,
+        il: usize,
+        count: usize,
+        start_pos: usize,
+        save_snaps: bool,
+    ) -> Result<()> {
+        self.run_layer_attn(il, count, start_pos, save_snaps)?;
+        self.run_layer_ffn(il, count)
+    }
+
+    fn run_layer_attn(
         &mut self,
         il: usize,
         count: usize,
@@ -2233,6 +2259,16 @@ impl Qwen4ExpCuda {
             &w_i32,
             &hc_i32
         );
+        Ok(())
+    }
+
+    fn run_layer_ffn(&mut self, il: usize, count: usize) -> Result<()> {
+        let count_i32 = count as i32;
+        let w = self.params.width;
+        let w_i32 = w as i32;
+        let hc = self.params.hc;
+        let hc_i32 = hc as i32;
+        let fast = self.matmul.f32_tiled();
 
         // 2. FFN HC pre-mix -> `self.work.mixed` + `self.work.hc_inject`
         self.run_hc_mix_gpu(il, true, count)?;
@@ -2875,21 +2911,49 @@ impl Qwen4ExpCuda {
         let mw = self.mtp_work.as_mut().expect("mtp work");
         let slot = &mut self.slots[slot_idx];
         let pending_ok = start_pos > 0 && slot.mtp_pending_pos == Some(start_pos - 1);
+        let u = if pending_ok { slot.mtp_unabsorbed.len() } else { 0 };
         let pending = slot.mtp_pending_h.as_mut().expect("mtp pending buffer");
-        let (pairs, first_pos, first_tok) = if pending_ok {
-            self.stream
-                .memcpy_dtod(&pending.slice(..), &mut mw.h_in.slice_mut(0..hc_dim))
-                .map_err(failure)?;
-            if count > 1 {
+        let mut absorb_toks = Vec::new();
+        let first_pos = if pending_ok {
+            if u + count > mw.h_in.len() / hc_dim {
+                slot.mtp_unabsorbed.clear();
                 self.stream
                     .memcpy_dtod(
-                        &self.work.res_hc.slice(0..(count - 1) * hc_dim),
-                        &mut mw.h_in.slice_mut(hc_dim..count * hc_dim),
+                        &pending.slice(u * hc_dim..(u + 1) * hc_dim),
+                        &mut mw.h_in.slice_mut(0..hc_dim),
                     )
                     .map_err(failure)?;
+                if count > 1 {
+                    self.stream
+                        .memcpy_dtod(
+                            &self.work.res_hc.slice(0..(count - 1) * hc_dim),
+                            &mut mw.h_in.slice_mut(hc_dim..count * hc_dim),
+                        )
+                        .map_err(failure)?;
+                }
+                absorb_toks.extend_from_slice(tokens);
+                start_pos
+            } else {
+                self.stream
+                    .memcpy_dtod(
+                        &pending.slice(0..(u + 1) * hc_dim),
+                        &mut mw.h_in.slice_mut(0..(u + 1) * hc_dim),
+                    )
+                    .map_err(failure)?;
+                if count > 1 {
+                    self.stream
+                        .memcpy_dtod(
+                            &self.work.res_hc.slice(0..(count - 1) * hc_dim),
+                            &mut mw.h_in.slice_mut((u + 1) * hc_dim..(u + count) * hc_dim),
+                        )
+                        .map_err(failure)?;
+                }
+                absorb_toks.append(&mut slot.mtp_unabsorbed);
+                absorb_toks.extend_from_slice(tokens);
+                start_pos - u
             }
-            (count, start_pos, 0usize)
         } else {
+            slot.mtp_unabsorbed.clear();
             if count > 1 {
                 self.stream
                     .memcpy_dtod(
@@ -2897,18 +2961,19 @@ impl Qwen4ExpCuda {
                         &mut mw.h_in.slice_mut(0..(count - 1) * hc_dim),
                     )
                     .map_err(failure)?;
+                absorb_toks.extend_from_slice(&tokens[1..]);
             }
-            (count - 1, start_pos + 1, 1usize)
+            start_pos + 1
         };
         self.stream
             .memcpy_dtod(
                 &self.work.res_hc.slice((count - 1) * hc_dim..count * hc_dim),
-                &mut pending.slice_mut(..),
+                &mut pending.slice_mut(0..hc_dim),
             )
             .map_err(failure)?;
         slot.mtp_pending_pos = Some(start_pos + count - 1);
-        if pairs > 0 {
-            self.mtp_forward(&tokens[first_tok..], first_pos, false)?;
+        if !absorb_toks.is_empty() {
+            self.mtp_forward(&absorb_toks, first_pos, false)?;
         }
         Ok(())
     }
@@ -2917,11 +2982,12 @@ impl Qwen4ExpCuda {
     fn mtp_keep_pending(&mut self, count: usize, start_pos: usize) -> Result<()> {
         let hc_dim = self.params.hc_dim();
         let slot = &mut self.slots[self.active_slot];
+        slot.mtp_unabsorbed.clear();
         let pending = slot.mtp_pending_h.as_mut().expect("mtp pending buffer");
         self.stream
             .memcpy_dtod(
                 &self.work.res_hc.slice((count - 1) * hc_dim..count * hc_dim),
-                &mut pending.slice_mut(..),
+                &mut pending.slice_mut(0..hc_dim),
             )
             .map_err(failure)?;
         slot.mtp_pending_pos = Some(start_pos + count - 1);
@@ -3013,16 +3079,25 @@ impl Qwen4ExpCuda {
         draft: bool,
     ) -> Result<Option<i32>> {
         let hc_dim = self.params.hc_dim();
+        let eh_w = 2 * self.params.width;
         {
             let mtp = self.mtp.as_ref().expect("mtp");
             let mw = self.mtp_work.as_ref().expect("mtp work");
-            w4_project!(self, &mtp.eh_proj, &mw.eh_in, &mut self.work.res_hc, n_i32 * hc as i32);
+            if n <= 4 && self.matmul.f32_tiled() {
+                for r in 0..n {
+                    let eh_r = mw.eh_in.slice(r * hc * eh_w..(r + 1) * hc * eh_w);
+                    let mut res_r = self.work.res_hc.slice_mut(r * hc_dim..(r + 1) * hc_dim);
+                    w4_project!(self, &mtp.eh_proj, &eh_r, &mut res_r, hc as i32);
+                }
+            } else {
+                w4_project!(self, &mtp.eh_proj, &mw.eh_in, &mut self.work.res_hc, n_i32 * hc as i32);
+            }
         }
-        self.run_layer(self.params.layers, n, pos0, false)?;
+        self.run_layer_attn(self.params.layers, n, pos0, false)?;
         if !draft {
             return Ok(None);
         }
-        {
+        if n > 1 {
             let mw = self.mtp_work.as_mut().expect("mtp work");
             self.stream
                 .memcpy_dtod(
@@ -3030,8 +3105,24 @@ impl Qwen4ExpCuda {
                     &mut mw.h_in.slice_mut(0..hc_dim),
                 )
                 .map_err(failure)?;
+            self.stream
+                .memcpy_dtod(
+                    &mw.h_in.slice(0..hc_dim),
+                    &mut self.work.res_hc.slice_mut(0..hc_dim),
+                )
+                .map_err(failure)?;
         }
-        self.hc_head_mix(n - 1, true)?;
+        self.run_layer_ffn(self.params.layers, 1)?;
+        {
+            let mw = self.mtp_work.as_mut().expect("mtp work");
+            self.stream
+                .memcpy_dtod(
+                    &self.work.res_hc.slice(0..hc_dim),
+                    &mut mw.h_in.slice_mut(0..hc_dim),
+                )
+                .map_err(failure)?;
+        }
+        self.hc_head_mix(0, true)?;
         let tok = self.argmax_from_mixed(None)?;
         Ok(Some(tok))
     }
@@ -3229,10 +3320,81 @@ impl Qwen4ExpCuda {
         }
     }
 
-    /// Greedy speculative step: drafts tokens with `arm` (lookup in the sequence
-    /// first when the arm has it, else the MTP block), verifies `[g0, drafts]` in
-    /// one trunk batch, and returns the accepted tokens plus the trunk's next
-    /// token. Output equals plain greedy decoding.
+    fn flush_deferred_eval(&mut self) -> Result<()> {
+        let slot_idx = self.active_slot;
+        if let Some(tok) = self.slots[slot_idx].deferred_token.take() {
+            let pos = self.slots[slot_idx].state.position as u32;
+            self.run_eval(&[tok], pos, false)?;
+        }
+        Ok(())
+    }
+
+    /// Greedy speculative step from a deferred 1-token `anchor` (the bonus token of
+    /// the previous window, or the first token after prefill): drafts tokens after
+    /// `anchor` with `arm` (joined with any unabsorbed MTP rows), verifies
+    /// `[anchor, drafts]` in one trunk batch, and returns the accepted draft tokens
+    /// plus the trunk's next token.
+    fn speculative_step_from_anchor(
+        &mut self,
+        arm: DraftArm,
+        anchor: i32,
+        maximum: usize,
+        mode: GenerationMode,
+    ) -> Result<Vec<i32>> {
+        let slot_idx = self.active_slot;
+        let position = self.slots[slot_idx].state.position;
+        let stop = |this: &Self, t: i32| mode == GenerationMode::UntilEog && this.eog.contains(&t);
+        let room = (self.info.context_tokens as usize).saturating_sub(position + 1);
+        let limit = |n: usize| {
+            n.min(maximum)
+                .min(room)
+                .min(self.capacity.saturating_sub(1))
+        };
+        if stop(self, anchor) || room == 0 {
+            self.flush_deferred_eval()?;
+            return Ok(vec![self.sample_greedy()?]);
+        }
+        let profiling = self.mtp_work.as_ref().is_some_and(|m| m.profile.is_some());
+        let mut t0 = std::time::Instant::now();
+        let mut lap = |this: &mut Self, i: usize| -> Result<()> {
+            if profiling {
+                this.stream.synchronize().map_err(failure)?;
+                let now = std::time::Instant::now();
+                if let Some(p) = this.mtp_work.as_mut().and_then(|m| m.profile.as_mut()) {
+                    p[i] += (now - t0).as_nanos() as u64;
+                }
+                t0 = now;
+            }
+            Ok(())
+        };
+        let lookup_drafts = if arm.uses_lookup() {
+            super::lookup::draft(
+                &self.slots[slot_idx].tok_history,
+                anchor,
+                limit(self.lookup_draft_max),
+            )
+        } else {
+            Vec::new()
+        };
+        let from_lookup = !lookup_drafts.is_empty();
+        let drafts = if from_lookup {
+            lookup_drafts
+        } else if arm.uses_mtp()
+            && limit(self.mtp_draft_max) > 0
+            && self.slots[slot_idx].mtp_pending_pos == Some(position - 1)
+        {
+            self.mtp_draft(anchor, position, limit(self.mtp_draft_max), &stop)?
+        } else {
+            self.flush_deferred_eval()?;
+            return Ok(vec![self.sample_greedy()?]);
+        };
+        self.slots[slot_idx].deferred_token = None;
+        lap(self, 0)?;
+        self.verify_drafts(anchor, drafts, from_lookup, maximum, true, &stop, &mut lap)
+    }
+
+    /// Greedy speculative step when `g0` was already evaluated: drafts tokens with
+    /// `arm`, verifies `[g0, drafts]` in one trunk batch, and returns `[g0, ..]`.
     fn speculative_step(
         &mut self,
         arm: DraftArm,
@@ -3286,10 +3448,11 @@ impl Qwen4ExpCuda {
             return Ok(vec![g0]);
         };
         lap(self, 0)?;
-        self.verify_drafts(g0, drafts, from_lookup, maximum, &stop, &mut lap)
+        self.verify_drafts(g0, drafts, from_lookup, maximum, false, &stop, &mut lap)
     }
 
-    /// Up to `n_draft` tokens after `g0` from the MTP block, stopping after a stop token.
+    /// Up to `n_draft` tokens after `g0` from the MTP block, joining any unabsorbed
+    /// verified tokens from the previous window into the first MTP pass.
     fn mtp_draft(
         &mut self,
         g0: i32,
@@ -3298,41 +3461,52 @@ impl Qwen4ExpCuda {
         stop: &dyn Fn(&Self, i32) -> bool,
     ) -> Result<Vec<i32>> {
         let slot_idx = self.active_slot;
-        // Draft: the chain starts from the trunk residual of the last position.
         let hc_dim = self.params.hc_dim();
-        {
-            let slot = &self.slots[slot_idx];
+        let mut first_toks = {
+            let slot = &mut self.slots[slot_idx];
+            let u = slot.mtp_unabsorbed.len();
             let mw = self.mtp_work.as_mut().expect("mtp work");
             self.stream
                 .memcpy_dtod(
-                    &slot.mtp_pending_h.as_ref().expect("pending").slice(..),
-                    &mut mw.h_in.slice_mut(0..hc_dim),
+                    &slot.mtp_pending_h.as_ref().expect("pending").slice(0..(u + 1) * hc_dim),
+                    &mut mw.h_in.slice_mut(0..(u + 1) * hc_dim),
                 )
                 .map_err(failure)?;
-        }
+            std::mem::take(&mut slot.mtp_unabsorbed)
+        };
+        let first_pos = position - first_toks.len();
+        first_toks.push(g0);
         let mut drafts = Vec::with_capacity(n_draft);
-        let mut tok = g0;
-        for k in 0..n_draft {
-            let next = self
-                .mtp_forward(&[tok], position + k, true)?
-                .expect("draft token");
-            drafts.push(next);
-            if stop(self, next) {
-                break;
+        let first_next = self
+            .mtp_forward(&first_toks, first_pos, true)?
+            .expect("draft token");
+        drafts.push(first_next);
+        if !stop(self, first_next) {
+            let mut tok = first_next;
+            for k in 1..n_draft {
+                let next = self
+                    .mtp_forward(&[tok], position + k, true)?
+                    .expect("draft token");
+                drafts.push(next);
+                if stop(self, next) {
+                    break;
+                }
+                tok = next;
             }
-            tok = next;
         }
         Ok(drafts)
     }
 
     /// Verifies `[g0, drafts]` at the slot's position with one trunk batch and
     /// keeps the trunk's state at the last accepted token via per-row snapshots.
+    #[allow(clippy::too_many_arguments)]
     fn verify_drafts(
         &mut self,
         g0: i32,
         drafts: Vec<i32>,
         from_lookup: bool,
         maximum: usize,
+        anchor_already_emitted: bool,
         stop: &dyn Fn(&Self, i32) -> bool,
         lap: &mut dyn FnMut(&mut Self, usize) -> Result<()>,
     ) -> Result<Vec<i32>> {
@@ -3358,7 +3532,11 @@ impl Qwen4ExpCuda {
         }
 
         // ids[r] is the trunk's token after batch[r].
-        let mut out = vec![g0];
+        let mut out = if anchor_already_emitted {
+            Vec::with_capacity(drafts.len() + 1)
+        } else {
+            vec![g0]
+        };
         let mut accepted = 0usize;
         for (r, &d) in drafts.iter().enumerate() {
             if ids[r] != d || out.len() >= maximum {
@@ -3370,8 +3548,8 @@ impl Qwen4ExpCuda {
                 break;
             }
         }
-        let last_is_stop = stop(self, *out.last().expect("g0"));
-        if !last_is_stop && out.len() < maximum {
+        let last_is_stop = out.last().copied().unwrap_or(g0);
+        if !stop(self, last_is_stop) && out.len() < maximum {
             out.push(ids[accepted]);
         }
         {
@@ -3385,47 +3563,49 @@ impl Qwen4ExpCuda {
             }
         }
 
-        // Every returned token but the last must be evaluated (`1 <= evaluated <= batch.len()`).
-        let evaluated = out.len() - 1;
-        if evaluated == batch.len() {
-            if self.mtp.is_some() {
-                let uses_mtp = self.slot_arm(&self.slots[slot_idx]).is_some_and(DraftArm::uses_mtp);
-                if uses_mtp {
-                    self.mtp_absorb(&out[..evaluated], position)?;
-                } else {
-                    self.mtp_keep_pending(evaluated, position)?;
-                }
-            }
-            let new_pos = position + evaluated;
-            self.memory.kv_live_bytes =
-                (self.num_qsa_layers * 2 * new_pos * self.params.kv_width() * 4) as u64;
-            self.slots[slot_idx].state.finish(evaluated);
-            self.slots[slot_idx].sampled_token = None;
+        // Every token in `batch[..evaluated]` (all returned tokens except the bonus token at
+        // the end of `out`, plus `g0` when `anchor_already_emitted`) is evaluated.
+        let evaluated = if anchor_already_emitted {
+            out.len()
+        } else {
+            out.len() - 1
+        };
+
+        if evaluated < batch.len() {
             lap(self, 1)?;
-            return Ok(out);
+            if self.rec_elems > 0 {
+                let snap_off = (evaluated - 1) * self.rec_elems;
+                let mw = self.mtp_work.as_ref().expect("mtp work");
+                self.stream
+                    .memcpy_dtod(
+                        &mw.snap_recurrent.slice(snap_off..snap_off + self.rec_elems),
+                        &mut self.slots[slot_idx].recurrent_state,
+                    )
+                    .map_err(failure)?;
+            }
+            self.slots[slot_idx].tok_history.truncate(position + evaluated);
         }
 
-        lap(self, 1)?;
-        // Restore recurrent state after token `evaluated - 1` (`0 <= evaluated - 1 < batch.len() - 1`)
-        // with one device-to-device memcpy; no trunk re-evaluation needed.
-        if self.rec_elems > 0 {
-            let snap_off = (evaluated - 1) * self.rec_elems;
-            let mw = self.mtp_work.as_ref().expect("mtp work");
-            self.stream
-                .memcpy_dtod(
-                    &mw.snap_recurrent.slice(snap_off..snap_off + self.rec_elems),
-                    &mut self.slots[slot_idx].recurrent_state,
-                )
-                .map_err(failure)?;
-        }
-        self.slots[slot_idx].tok_history.truncate(position + evaluated);
         if self.mtp.is_some() {
             let uses_mtp = self.slot_arm(&self.slots[slot_idx]).is_some_and(DraftArm::uses_mtp);
-            if !from_lookup && evaluated == 1 {
-                // `mtp_draft` step k=0 already absorbed `(h_{pos-1}, g0)` at `position`.
-                self.mtp_keep_pending(1, position)?;
+            if !from_lookup {
+                // `mtp_draft` step k=0 already absorbed `g0` at `position`; queue any
+                // accepted draft tokens `batch[1..evaluated]` and their trunk residuals
+                // `res_hc[0..evaluated * hc_dim]` to join the next `mtp_draft` pass.
+                let hc_dim = self.params.hc_dim();
+                let slot = &mut self.slots[slot_idx];
+                slot.mtp_unabsorbed.clear();
+                slot.mtp_unabsorbed.extend_from_slice(&batch[1..evaluated]);
+                let pending = slot.mtp_pending_h.as_mut().expect("mtp pending buffer");
+                self.stream
+                    .memcpy_dtod(
+                        &self.work.res_hc.slice(0..evaluated * hc_dim),
+                        &mut pending.slice_mut(0..evaluated * hc_dim),
+                    )
+                    .map_err(failure)?;
+                slot.mtp_pending_pos = Some(position + evaluated - 1);
             } else if uses_mtp {
-                self.mtp_absorb(&out[..evaluated], position)?;
+                self.mtp_absorb(&batch[..evaluated], position)?;
             } else {
                 self.mtp_keep_pending(evaluated, position)?;
             }
@@ -3435,7 +3615,11 @@ impl Qwen4ExpCuda {
             (self.num_qsa_layers * 2 * new_pos * self.params.kv_width() * 4) as u64;
         self.slots[slot_idx].state.finish(evaluated);
         self.slots[slot_idx].sampled_token = None;
-        lap(self, 2)?;
+        if evaluated == batch.len() {
+            lap(self, 1)?;
+        } else {
+            lap(self, 2)?;
+        }
         Ok(out)
     }
 }
@@ -3447,7 +3631,7 @@ impl Backend for Qwen4ExpCuda {
 
     fn logits(&self) -> Result<&[f32]> {
         let slot = &self.slots[self.active_slot];
-        if slot.sampled_token.is_some() {
+        if slot.sampled_token.is_some() || slot.deferred_token.is_some() {
             return Err(Error::Invalid(
                 "logits were not copied during evaluate_for_sampling; call evaluate()".into(),
             ));
@@ -3476,10 +3660,22 @@ impl Backend for Qwen4ExpCuda {
     }
 
     fn evaluate(&mut self, tokens: &[i32], position: u32) -> Result<()> {
+        self.slots[self.active_slot].deferred_token = None;
         self.run_eval(tokens, position, true)
     }
 
     fn evaluate_for_sampling(&mut self, tokens: &[i32], position: u32) -> Result<()> {
+        let slot_idx = self.active_slot;
+        self.slots[slot_idx].deferred_token = None;
+        if tokens.len() == 1 && !self.draft_arms.is_empty() {
+            self.slots[slot_idx]
+                .state
+                .begin(tokens, position, &self.info)?;
+            self.slots[slot_idx].state.failed = false;
+            self.slots[slot_idx].sampled_token = None;
+            self.slots[slot_idx].deferred_token = Some(tokens[0]);
+            return Ok(());
+        }
         self.run_eval(tokens, position, false)
     }
 
@@ -3488,6 +3684,7 @@ impl Backend for Qwen4ExpCuda {
     }
 
     fn evaluate_embeddings(&mut self, embeddings: &[f32], position: u32) -> Result<()> {
+        self.slots[self.active_slot].deferred_token = None;
         self.run_eval_embeddings(embeddings, position, true)
     }
 
@@ -3496,10 +3693,12 @@ impl Backend for Qwen4ExpCuda {
         embeddings: &[f32],
         position: u32,
     ) -> Result<()> {
+        self.slots[self.active_slot].deferred_token = None;
         self.run_eval_embeddings(embeddings, position, false)
     }
 
     fn sample_greedy(&mut self) -> Result<i32> {
+        self.flush_deferred_eval()?;
         let slot = &self.slots[self.active_slot];
         if slot.state.failed || slot.state.position == 0 {
             return Err(Error::Invalid("no valid evaluation to sample from".into()));
@@ -3519,12 +3718,21 @@ impl Backend for Qwen4ExpCuda {
             return Err(Error::Invalid("sample maximum must be positive".into()));
         }
         let slot = self.active_slot;
-        if self.draft_arms.is_empty() || self.slots[slot].sampled_token.is_none() {
+        if self.draft_arms.is_empty() {
             return Ok(vec![self.sample_greedy()?]);
         }
-        let out = match self.slot_arm(&self.slots[slot]) {
-            Some(arm) => self.speculative_step(arm, maximum, mode)?,
-            None => vec![self.sample_greedy()?],
+        let out = if let Some(anchor) = self.slots[slot].deferred_token {
+            match self.slot_arm(&self.slots[slot]) {
+                Some(arm) => self.speculative_step_from_anchor(arm, anchor, maximum, mode)?,
+                None => vec![self.sample_greedy()?],
+            }
+        } else if self.slots[slot].sampled_token.is_some() {
+            match self.slot_arm(&self.slots[slot]) {
+                Some(arm) => self.speculative_step(arm, maximum, mode)?,
+                None => vec![self.sample_greedy()?],
+            }
+        } else {
+            return Ok(vec![self.sample_greedy()?]);
         };
         let now = std::time::Instant::now();
         let s = &mut self.slots[slot];

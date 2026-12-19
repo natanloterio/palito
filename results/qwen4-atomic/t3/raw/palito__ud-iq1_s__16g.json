@@ -1,0 +1,2697 @@
+{
+  "engine": "palito",
+  "engine_label": "palito",
+  "engine_version": "palito 0.21.0 (backends: cpu, cuda)",
+  "model": "ud-iq1_s",
+  "model_path": "/media/loterio/workspace/models/qwen4-35b-a3b-ud-iq1_s/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
+  "cap_gib": 16,
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8391,
+    "ctx": 32768,
+    "parallel": 8,
+    "gpu": 0
+  },
+  "gpu": "NVIDIA GeForce RTX 5090, 620.70.10, 32607 MiB",
+  "host": "loterio-Z790-AORUS-ELITE-AX",
+  "started_at": "2026-12-18T23:39:14.699680+00:00",
+  "cmd": [
+    "../../target/release/palito",
+    "serve",
+    "--model",
+    "/media/loterio/workspace/models/qwen4-35b-a3b-ud-iq1_s/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "8391",
+    "--context",
+    "32768",
+    "--parallel",
+    "8",
+    "--backend",
+    "cuda",
+    "--gpu-memory-limit-bytes",
+    "15744MiB",
+    "--temperature",
+    "0"
+  ],
+  "n_cpu_moe": null,
+  "ballast_mib": 0,
+  "load_s": 2.0053067207336426,
+  "vram_idle_mib": 10742,
+  "other_gpu_apps_start": [],
+  "loadavg_start": [
+    0.82373046875,
+    1.76025390625,
+    1.9716796875
+  ],
+  "c1": {
+    "thinking": true,
+    "gen_tokens": 512,
+    "repeats": 3,
+    "per_prompt": [
+      {
+        "prompt": "code",
+        "prompt_tokens": 73,
+        "completion_tokens": 512,
+        "finish_reason": "length",
+        "ttft_s": 0.1471078890008357,
+        "decode_tok_s": 204.92065469446536,
+        "wall_s": 2.6407559830004175,
+        "t_start": 13102.059430038,
+        "t_first_token": 13102.206537927,
+        "t_last_token": 13104.700186021,
+        "server_timings": {},
+        "decode_tok_s_runs": [
+          204.30209198153875,
+          204.92065469446536,
+          205.73405408237736
+        ],
+        "runs": [
+          {
+            "prompt_tokens": 73,
+            "completion_tokens": 512,
+            "finish_reason": "length",
+            "ttft_s": 0.1463121159995353,
+            "decode_tok_s": 204.30209198153875,
+            "wall_s": 2.6475101949999953,
+            "t_start": 13099.411750343,
+            "t_first_token": 13099.558062459,
+            "t_last_token": 13102.059260538,
+            "server_timings": {}
+          },
+          {
+            "prompt_tokens": 73,
+            "completion_tokens": 512,
+            "finish_reason": "length",
+            "ttft_s": 0.1471078890008357,
+            "decode_tok_s": 204.92065469446536,
+            "wall_s": 2.6407559830004175,
+            "t_start": 13102.059430038,
+            "t_first_token": 13102.206537927,
+            "t_last_token": 13104.700186021,
+            "server_timings": {}
+          },
+          {
+            "prompt_tokens": 73,
+            "completion_tokens": 512,
+            "finish_reason": "length",
+            "ttft_s": 0.14715983099995356,
+            "decode_tok_s": 205.73405408237736,
+            "wall_s": 2.630948926000201,
+            "t_start": 13104.700373636,
+            "t_first_token": 13104.847533467,
+            "t_last_token": 13107.331322562,
+            "server_timings": {}
+          }
+        ]
+      },
+      {
+        "prompt": "math",
+        "prompt_tokens": 82,
+        "completion_tokens": 512,
+        "finish_reason": "length",
+        "ttft_s": 0.16276288799963368,
+        "decode_tok_s": 205.3437944125272,
+        "wall_s": 2.651272470000549,
+        "t_start": 13109.980184443,
+        "t_first_token": 13110.142947331,
+        "t_last_token": 13112.631456913,
+        "server_timings": {},
+        "decode_tok_s_runs": [
+          205.8392646129532,
+          205.3437944125272,
+          205.19163482635722
+        ],
+        "runs": [
+          {
+            "prompt_tokens": 82,
+            "completion_tokens": 512,
+            "finish_reason": "length",
+            "ttft_s": 0.16309944900058326,
+            "decode_tok_s": 205.8392646129532,
+            "wall_s": 2.6456190059998335,
+            "t_start": 13107.334399652,
+            "t_first_token": 13107.497499101,
+            "t_last_token": 13109.980018658,
+            "server_timings": {}
+          },
+          {
+            "prompt_tokens": 82,
+            "completion_tokens": 512,
+            "finish_reason": "length",
+            "ttft_s": 0.16276288799963368,
+            "decode_tok_s": 205.3437944125272,
+            "wall_s": 2.651272470000549,
+            "t_start": 13109.980184443,
+            "t_first_token": 13110.142947331,
+            "t_last_token": 13112.631456913,
+            "server_timings": {}
+          },
+          {
+            "prompt_tokens": 82,
+            "completion_tokens": 512,
+            "finish_reason": "length",
+            "ttft_s": 0.1627705020000576,
+            "decode_tok_s": 205.19163482635722,
+            "wall_s": 2.6531254349993105,
+            "t_start": 13112.631688173,
+            "t_first_token": 13112.794458675,
+            "t_last_token": 13115.284813608,
+            "server_timings": {}
+          }
+        ]
+      },
+      {
+        "prompt": "prose",
+        "prompt_tokens": 54,
+        "completion_tokens": 512,
+        "finish_reason": "length",
+        "ttft_s": 0.11142453399952501,
+        "decode_tok_s": 205.7204007575123,
+        "wall_s": 2.595378473999517,
+        "t_start": 13115.28527084,
+        "t_first_token": 13115.396695374,
+        "t_last_token": 13117.880649314,
+        "server_timings": {},
+        "decode_tok_s_runs": [
+          205.7204007575123,
+          205.02094932736264,
+          205.7439888651464
+        ],
+        "runs": [
+          {
+            "prompt_tokens": 54,
+            "completion_tokens": 512,
+            "finish_reason": "length",
+            "ttft_s": 0.11142453399952501,
+            "decode_tok_s": 205.7204007575123,
+            "wall_s": 2.595378473999517,
+            "t_start": 13115.28527084,
+            "t_first_token": 13115.396695374,
+            "t_last_token": 13117.880649314,
+            "server_timings": {}
+          },
+          {
+            "prompt_tokens": 54,
+            "completion_tokens": 512,
+            "finish_reason": "length",
+            "ttft_s": 0.108363063998695,
+            "decode_tok_s": 205.02094932736264,
+            "wall_s": 2.600791285000014,
+            "t_start": 13117.880791756,
+            "t_first_token": 13117.98915482,
+            "t_last_token": 13120.481583041,
+            "server_timings": {}
+          },
+          {
+            "prompt_tokens": 54,
+            "completion_tokens": 512,
+            "finish_reason": "length",
+            "ttft_s": 0.10848859299949254,
+            "decode_tok_s": 205.7439888651464,
+            "wall_s": 2.59215775300072,
+            "t_start": 13120.481750502,
+            "t_first_token": 13120.590239095,
+            "t_last_token": 13123.073908255,
+            "server_timings": {}
+          }
+        ]
+      },
+      {
+        "prompt": "explain",
+        "prompt_tokens": 64,
+        "completion_tokens": 512,
+        "finish_reason": "length",
+        "ttft_s": 0.1269577120001486,
+        "decode_tok_s": 205.1124436330693,
+        "wall_s": 2.6182741379998333,
+        "t_start": 13125.701250284,
+        "t_first_token": 13125.828207996,
+        "t_last_token": 13128.319524422,
+        "server_timings": {},
+        "decode_tok_s_runs": [
+          204.4182771199164,
+          205.1124436330693,
+          205.262229942103
+        ],
+        "runs": [
+          {
+            "prompt_tokens": 64,
+            "completion_tokens": 512,
+            "finish_reason": "length",
+            "ttft_s": 0.12710956699993403,
+            "decode_tok_s": 204.4182771199164,
+            "wall_s": 2.6268860410000343,
+            "t_start": 13123.074185981,
+            "t_first_token": 13123.201295548,
+            "t_last_token": 13125.701072022,
+            "server_timings": {}
+          },
+          {
+            "prompt_tokens": 64,
+            "completion_tokens": 512,
+            "finish_reason": "length",
+            "ttft_s": 0.1269577120001486,
+            "decode_tok_s": 205.1124436330693,
+            "wall_s": 2.6182741379998333,
+            "t_start": 13125.701250284,
+            "t_first_token": 13125.828207996,
+            "t_last_token": 13128.319524422,
+            "server_timings": {}
+          },
+          {
+            "prompt_tokens": 64,
+            "completion_tokens": 512,
+            "finish_reason": "length",
+            "ttft_s": 0.1268599600007292,
+            "decode_tok_s": 205.262229942103,
+            "wall_s": 2.6163583939996897,
+            "t_start": 13128.319790336,
+            "t_first_token": 13128.446650296,
+            "t_last_token": 13130.93614873,
+            "server_timings": {}
+          }
+        ]
+      }
+    ],
+    "decode_tok_s_mean": 205.27432337439353
+  },
+  "gsm8k": {
+    "n": 250,
+    "correct": 241,
+    "accuracy": 0.964,
+    "thinking": false,
+    "max_tokens": 1024,
+    "items": [
+      {
+        "id": 3,
+        "expected": "540",
+        "predicted": "540",
+        "correct": true,
+        "completion_tokens": 73,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 5,
+        "expected": "64",
+        "predicted": "64",
+        "correct": true,
+        "completion_tokens": 279,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 14,
+        "expected": "60",
+        "predicted": "60",
+        "correct": true,
+        "completion_tokens": 282,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 19,
+        "expected": "6",
+        "predicted": "6",
+        "correct": true,
+        "completion_tokens": 236,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 22,
+        "expected": "7",
+        "predicted": "7",
+        "correct": true,
+        "completion_tokens": 94,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 29,
+        "expected": "104",
+        "predicted": "104",
+        "correct": true,
+        "completion_tokens": 164,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 33,
+        "expected": "70",
+        "predicted": "70",
+        "correct": true,
+        "completion_tokens": 90,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 34,
+        "expected": "23",
+        "predicted": "23",
+        "correct": true,
+        "completion_tokens": 89,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 35,
+        "expected": "9",
+        "predicted": "9",
+        "correct": true,
+        "completion_tokens": 110,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 37,
+        "expected": "2",
+        "predicted": "2",
+        "correct": true,
+        "completion_tokens": 361,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 47,
+        "expected": "800",
+        "predicted": "800",
+        "correct": true,
+        "completion_tokens": 243,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 55,
+        "expected": "14",
+        "predicted": "14",
+        "correct": true,
+        "completion_tokens": 79,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 57,
+        "expected": "83",
+        "predicted": "83",
+        "correct": true,
+        "completion_tokens": 192,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 69,
+        "expected": "60",
+        "predicted": "60",
+        "correct": true,
+        "completion_tokens": 84,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 80,
+        "expected": "10",
+        "predicted": "10",
+        "correct": true,
+        "completion_tokens": 215,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 81,
+        "expected": "17",
+        "predicted": "17",
+        "correct": true,
+        "completion_tokens": 96,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 82,
+        "expected": "623",
+        "predicted": "623",
+        "correct": true,
+        "completion_tokens": 74,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 95,
+        "expected": "40",
+        "predicted": "40",
+        "correct": true,
+        "completion_tokens": 86,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 110,
+        "expected": "45",
+        "predicted": "45",
+        "correct": true,
+        "completion_tokens": 178,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 113,
+        "expected": "25",
+        "predicted": "25",
+        "correct": true,
+        "completion_tokens": 69,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 118,
+        "expected": "4",
+        "predicted": "4",
+        "correct": true,
+        "completion_tokens": 289,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 120,
+        "expected": "240",
+        "predicted": "240",
+        "correct": true,
+        "completion_tokens": 91,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 130,
+        "expected": "30",
+        "predicted": "30",
+        "correct": true,
+        "completion_tokens": 113,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 136,
+        "expected": "6",
+        "predicted": "6",
+        "correct": true,
+        "completion_tokens": 109,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 140,
+        "expected": "20",
+        "predicted": "20",
+        "correct": true,
+        "completion_tokens": 61,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 142,
+        "expected": "140",
+        "predicted": "140",
+        "correct": true,
+        "completion_tokens": 200,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 145,
+        "expected": "4000",
+        "predicted": "4000",
+        "correct": true,
+        "completion_tokens": 174,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 146,
+        "expected": "2125",
+        "predicted": "2125",
+        "correct": true,
+        "completion_tokens": 164,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 148,
+        "expected": "30",
+        "predicted": "30",
+        "correct": true,
+        "completion_tokens": 109,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 156,
+        "expected": "1400",
+        "predicted": "1400",
+        "correct": true,
+        "completion_tokens": 104,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 163,
+        "expected": "50",
+        "predicted": "54",
+        "correct": false,
+        "completion_tokens": 228,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 170,
+        "expected": "150",
+        "predicted": "150",
+        "correct": true,
+        "completion_tokens": 172,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 180,
+        "expected": "20",
+        "predicted": "20",
+        "correct": true,
+        "completion_tokens": 258,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 183,
+        "expected": "2",
+        "predicted": "2",
+        "correct": true,
+        "completion_tokens": 168,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 185,
+        "expected": "30",
+        "predicted": "30",
+        "correct": true,
+        "completion_tokens": 61,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 192,
+        "expected": "91",
+        "predicted": "91",
+        "correct": true,
+        "completion_tokens": 177,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 202,
+        "expected": "100",
+        "predicted": "100",
+        "correct": true,
+        "completion_tokens": 82,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 209,
+        "expected": "145",
+        "predicted": "145",
+        "correct": true,
+        "completion_tokens": 352,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 212,
+        "expected": "5",
+        "predicted": "5",
+        "correct": true,
+        "completion_tokens": 139,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 222,
+        "expected": "140",
+        "predicted": "140",
+        "correct": true,
+        "completion_tokens": 61,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 228,
+        "expected": "1",
+        "predicted": "1",
+        "correct": true,
+        "completion_tokens": 326,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 241,
+        "expected": "6",
+        "predicted": "6",
+        "correct": true,
+        "completion_tokens": 217,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 243,
+        "expected": "250",
+        "predicted": "250",
+        "correct": true,
+        "completion_tokens": 134,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 250,
+        "expected": "17",
+        "predicted": "17",
+        "correct": true,
+        "completion_tokens": 155,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 254,
+        "expected": "84",
+        "predicted": "84",
+        "correct": true,
+        "completion_tokens": 130,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 257,
+        "expected": "5600",
+        "predicted": "5600",
+        "correct": true,
+        "completion_tokens": 179,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 260,
+        "expected": "11",
+        "predicted": "11",
+        "correct": true,
+        "completion_tokens": 134,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 263,
+        "expected": "8",
+        "predicted": "8",
+        "correct": true,
+        "completion_tokens": 86,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 276,
+        "expected": "9",
+        "predicted": "9",
+        "correct": true,
+        "completion_tokens": 167,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 283,
+        "expected": "68",
+        "predicted": "68",
+        "correct": true,
+        "completion_tokens": 291,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 284,
+        "expected": "360",
+        "predicted": "360",
+        "correct": true,
+        "completion_tokens": 184,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 285,
+        "expected": "21",
+        "predicted": "21",
+        "correct": true,
+        "completion_tokens": 57,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 291,
+        "expected": "2",
+        "predicted": "2",
+        "correct": true,
+        "completion_tokens": 72,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 292,
+        "expected": "75",
+        "predicted": "75",
+        "correct": true,
+        "completion_tokens": 133,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 294,
+        "expected": "3",
+        "predicted": "3",
+        "correct": true,
+        "completion_tokens": 163,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 296,
+        "expected": "3",
+        "predicted": "3",
+        "correct": true,
+        "completion_tokens": 171,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 308,
+        "expected": "6",
+        "predicted": "6",
+        "correct": true,
+        "completion_tokens": 224,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 312,
+        "expected": "32",
+        "predicted": "32",
+        "correct": true,
+        "completion_tokens": 54,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 322,
+        "expected": "9",
+        "predicted": "9",
+        "correct": true,
+        "completion_tokens": 127,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 330,
+        "expected": "31",
+        "predicted": "31",
+        "correct": true,
+        "completion_tokens": 164,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 340,
+        "expected": "4",
+        "predicted": "4",
+        "correct": true,
+        "completion_tokens": 170,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 348,
+        "expected": "10",
+        "predicted": "10",
+        "correct": true,
+        "completion_tokens": 282,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 349,
+        "expected": "2640",
+        "predicted": "2640",
+        "correct": true,
+        "completion_tokens": 234,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 350,
+        "expected": "8",
+        "predicted": "8",
+        "correct": true,
+        "completion_tokens": 121,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 351,
+        "expected": "10",
+        "predicted": "10",
+        "correct": true,
+        "completion_tokens": 90,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 353,
+        "expected": "20",
+        "predicted": "20",
+        "correct": true,
+        "completion_tokens": 190,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 359,
+        "expected": "4",
+        "predicted": "4",
+        "correct": true,
+        "completion_tokens": 238,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 375,
+        "expected": "48",
+        "predicted": "48",
+        "correct": true,
+        "completion_tokens": 85,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 377,
+        "expected": "50",
+        "predicted": "50",
+        "correct": true,
+        "completion_tokens": 212,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 383,
+        "expected": "2",
+        "predicted": "2",
+        "correct": true,
+        "completion_tokens": 342,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 390,
+        "expected": "12",
+        "predicted": "12",
+        "correct": true,
+        "completion_tokens": 178,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 404,
+        "expected": "22",
+        "predicted": "22",
+        "correct": true,
+        "completion_tokens": 121,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 409,
+        "expected": "168000",
+        "predicted": "168000",
+        "correct": true,
+        "completion_tokens": 284,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 411,
+        "expected": "1110",
+        "predicted": "1110",
+        "correct": true,
+        "completion_tokens": 180,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 420,
+        "expected": "17000",
+        "predicted": "17000",
+        "correct": true,
+        "completion_tokens": 175,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 422,
+        "expected": "284",
+        "predicted": "284",
+        "correct": true,
+        "completion_tokens": 210,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 427,
+        "expected": "150",
+        "predicted": "150",
+        "correct": true,
+        "completion_tokens": 298,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 444,
+        "expected": "20",
+        "predicted": "20",
+        "correct": true,
+        "completion_tokens": 87,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 464,
+        "expected": "6",
+        "predicted": "6",
+        "correct": true,
+        "completion_tokens": 87,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 465,
+        "expected": "30",
+        "predicted": "30",
+        "correct": true,
+        "completion_tokens": 363,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 502,
+        "expected": "26",
+        "predicted": "26",
+        "correct": true,
+        "completion_tokens": 148,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 506,
+        "expected": "144",
+        "predicted": "144",
+        "correct": true,
+        "completion_tokens": 243,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 514,
+        "expected": "90000",
+        "predicted": "90000",
+        "correct": true,
+        "completion_tokens": 87,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 521,
+        "expected": "39",
+        "predicted": "39",
+        "correct": true,
+        "completion_tokens": 108,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 522,
+        "expected": "29",
+        "predicted": "29",
+        "correct": true,
+        "completion_tokens": 192,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 523,
+        "expected": "74",
+        "predicted": "74",
+        "correct": true,
+        "completion_tokens": 137,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 525,
+        "expected": "12",
+        "predicted": "12",
+        "correct": true,
+        "completion_tokens": 109,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 532,
+        "expected": "25",
+        "predicted": "25",
+        "correct": true,
+        "completion_tokens": 182,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 536,
+        "expected": "8",
+        "predicted": "8",
+        "correct": true,
+        "completion_tokens": 73,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 537,
+        "expected": "188",
+        "predicted": "188",
+        "correct": true,
+        "completion_tokens": 110,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 539,
+        "expected": "35",
+        "predicted": "35",
+        "correct": true,
+        "completion_tokens": 193,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 548,
+        "expected": "100",
+        "predicted": "100",
+        "correct": true,
+        "completion_tokens": 66,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 553,
+        "expected": "92",
+        "predicted": "92",
+        "correct": true,
+        "completion_tokens": 86,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 563,
+        "expected": "12",
+        "predicted": "12",
+        "correct": true,
+        "completion_tokens": 260,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 570,
+        "expected": "23",
+        "predicted": "23",
+        "correct": true,
+        "completion_tokens": 245,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 571,
+        "expected": "308",
+        "predicted": "308",
+        "correct": true,
+        "completion_tokens": 96,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 574,
+        "expected": "37",
+        "predicted": "37",
+        "correct": true,
+        "completion_tokens": 236,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 575,
+        "expected": "36",
+        "predicted": "36",
+        "correct": true,
+        "completion_tokens": 162,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 581,
+        "expected": "215",
+        "predicted": "215",
+        "correct": true,
+        "completion_tokens": 115,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 584,
+        "expected": "2",
+        "predicted": "2.00",
+        "correct": true,
+        "completion_tokens": 222,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 589,
+        "expected": "15",
+        "predicted": "15",
+        "correct": true,
+        "completion_tokens": 404,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 594,
+        "expected": "42",
+        "predicted": "42",
+        "correct": true,
+        "completion_tokens": 81,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 595,
+        "expected": "13",
+        "predicted": "13",
+        "correct": true,
+        "completion_tokens": 132,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 597,
+        "expected": "90",
+        "predicted": "90",
+        "correct": true,
+        "completion_tokens": 124,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 604,
+        "expected": "12",
+        "predicted": "12",
+        "correct": true,
+        "completion_tokens": 68,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 605,
+        "expected": "42",
+        "predicted": "42",
+        "correct": true,
+        "completion_tokens": 169,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 609,
+        "expected": "7",
+        "predicted": "7",
+        "correct": true,
+        "completion_tokens": 212,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 611,
+        "expected": "1450000",
+        "predicted": "25.62890625",
+        "correct": false,
+        "completion_tokens": 1024,
+        "finish_reason": "length"
+      },
+      {
+        "id": 614,
+        "expected": "312",
+        "predicted": "312",
+        "correct": true,
+        "completion_tokens": 119,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 620,
+        "expected": "1509",
+        "predicted": "1509",
+        "correct": true,
+        "completion_tokens": 258,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 622,
+        "expected": "7",
+        "predicted": "7",
+        "correct": true,
+        "completion_tokens": 207,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 623,
+        "expected": "8",
+        "predicted": "8",
+        "correct": true,
+        "completion_tokens": 52,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 631,
+        "expected": "4800",
+        "predicted": null,
+        "correct": false,
+        "error": "Unterminated string starting at: line 1 column 180 (char 179)"
+      },
+      {
+        "id": 642,
+        "expected": "10800",
+        "predicted": "10800",
+        "correct": true,
+        "completion_tokens": 236,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 644,
+        "expected": "29",
+        "predicted": "29",
+        "correct": true,
+        "completion_tokens": 147,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 646,
+        "expected": "79",
+        "predicted": "79",
+        "correct": true,
+        "completion_tokens": 191,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 650,
+        "expected": "142",
+        "predicted": "142",
+        "correct": true,
+        "completion_tokens": 209,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 653,
+        "expected": "80",
+        "predicted": "80",
+        "correct": true,
+        "completion_tokens": 86,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 654,
+        "expected": "2",
+        "predicted": "2",
+        "correct": true,
+        "completion_tokens": 133,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 662,
+        "expected": "7",
+        "predicted": "7",
+        "correct": true,
+        "completion_tokens": 145,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 669,
+        "expected": "132",
+        "predicted": "132",
+        "correct": true,
+        "completion_tokens": 278,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 675,
+        "expected": "33",
+        "predicted": "33",
+        "correct": true,
+        "completion_tokens": 257,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 676,
+        "expected": "240",
+        "predicted": "240",
+        "correct": true,
+        "completion_tokens": 419,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 679,
+        "expected": "576",
+        "predicted": "576",
+        "correct": true,
+        "completion_tokens": 54,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 681,
+        "expected": "298",
+        "predicted": "298",
+        "correct": true,
+        "completion_tokens": 248,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 695,
+        "expected": "5",
+        "predicted": "5",
+        "correct": true,
+        "completion_tokens": 66,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 696,
+        "expected": "145",
+        "predicted": "145",
+        "correct": true,
+        "completion_tokens": 249,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 703,
+        "expected": "50",
+        "predicted": "50",
+        "correct": true,
+        "completion_tokens": 201,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 707,
+        "expected": "8",
+        "predicted": "8",
+        "correct": true,
+        "completion_tokens": 309,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 708,
+        "expected": "168",
+        "predicted": "168",
+        "correct": true,
+        "completion_tokens": 137,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 710,
+        "expected": "45",
+        "predicted": "45",
+        "correct": true,
+        "completion_tokens": 219,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 721,
+        "expected": "2450",
+        "predicted": "2450",
+        "correct": true,
+        "completion_tokens": 303,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 726,
+        "expected": "10",
+        "predicted": "10",
+        "correct": true,
+        "completion_tokens": 351,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 740,
+        "expected": "25",
+        "predicted": "25",
+        "correct": true,
+        "completion_tokens": 78,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 744,
+        "expected": "4",
+        "predicted": "4",
+        "correct": true,
+        "completion_tokens": 156,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 759,
+        "expected": "60000",
+        "predicted": "60000",
+        "correct": true,
+        "completion_tokens": 108,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 765,
+        "expected": "490",
+        "predicted": "490",
+        "correct": true,
+        "completion_tokens": 86,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 766,
+        "expected": "12",
+        "predicted": "12",
+        "correct": true,
+        "completion_tokens": 67,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 769,
+        "expected": "110",
+        "predicted": "110",
+        "correct": true,
+        "completion_tokens": 169,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 775,
+        "expected": "276",
+        "predicted": "276",
+        "correct": true,
+        "completion_tokens": 287,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 776,
+        "expected": "800",
+        "predicted": "800",
+        "correct": true,
+        "completion_tokens": 160,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 780,
+        "expected": "25",
+        "predicted": "25",
+        "correct": true,
+        "completion_tokens": 358,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 789,
+        "expected": "4",
+        "predicted": "4",
+        "correct": true,
+        "completion_tokens": 154,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 795,
+        "expected": "20",
+        "predicted": "20",
+        "correct": true,
+        "completion_tokens": 226,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 804,
+        "expected": "20",
+        "predicted": "20",
+        "correct": true,
+        "completion_tokens": 234,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 805,
+        "expected": "1170",
+        "predicted": "1170",
+        "correct": true,
+        "completion_tokens": 218,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 807,
+        "expected": "4",
+        "predicted": "4",
+        "correct": true,
+        "completion_tokens": 307,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 812,
+        "expected": "79",
+        "predicted": "79",
+        "correct": true,
+        "completion_tokens": 207,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 813,
+        "expected": "7",
+        "predicted": "7",
+        "correct": true,
+        "completion_tokens": 293,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 816,
+        "expected": "4500",
+        "predicted": "4500",
+        "correct": true,
+        "completion_tokens": 90,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 817,
+        "expected": "15",
+        "predicted": "15",
+        "correct": true,
+        "completion_tokens": 69,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 822,
+        "expected": "1260",
+        "predicted": "1260",
+        "correct": true,
+        "completion_tokens": 154,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 826,
+        "expected": "27",
+        "predicted": "27",
+        "correct": true,
+        "completion_tokens": 144,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 828,
+        "expected": "60",
+        "predicted": "60",
+        "correct": true,
+        "completion_tokens": 152,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 829,
+        "expected": "14000",
+        "predicted": "14000",
+        "correct": true,
+        "completion_tokens": 383,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 834,
+        "expected": "80",
+        "predicted": "80",
+        "correct": true,
+        "completion_tokens": 64,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 837,
+        "expected": "120",
+        "predicted": "120",
+        "correct": true,
+        "completion_tokens": 327,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 840,
+        "expected": "16",
+        "predicted": "16",
+        "correct": true,
+        "completion_tokens": 390,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 846,
+        "expected": "11",
+        "predicted": "11",
+        "correct": true,
+        "completion_tokens": 170,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 861,
+        "expected": "30",
+        "predicted": "30",
+        "correct": true,
+        "completion_tokens": 212,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 887,
+        "expected": "34",
+        "predicted": "34",
+        "correct": true,
+        "completion_tokens": 117,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 892,
+        "expected": "1",
+        "predicted": "1",
+        "correct": true,
+        "completion_tokens": 179,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 901,
+        "expected": "1",
+        "predicted": "1",
+        "correct": true,
+        "completion_tokens": 250,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 903,
+        "expected": "16",
+        "predicted": "16",
+        "correct": true,
+        "completion_tokens": 199,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 905,
+        "expected": "5",
+        "predicted": "5",
+        "correct": true,
+        "completion_tokens": 106,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 906,
+        "expected": "10",
+        "predicted": "10",
+        "correct": true,
+        "completion_tokens": 127,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 908,
+        "expected": "14",
+        "predicted": "14",
+        "correct": true,
+        "completion_tokens": 93,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 914,
+        "expected": "3",
+        "predicted": "3",
+        "correct": true,
+        "completion_tokens": 81,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 918,
+        "expected": "56",
+        "predicted": "56",
+        "correct": true,
+        "completion_tokens": 132,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 926,
+        "expected": "1",
+        "predicted": "1",
+        "correct": true,
+        "completion_tokens": 255,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 927,
+        "expected": "85000",
+        "predicted": "85000",
+        "correct": true,
+        "completion_tokens": 273,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 929,
+        "expected": "60",
+        "predicted": "60",
+        "correct": true,
+        "completion_tokens": 117,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 943,
+        "expected": "50",
+        "predicted": "50",
+        "correct": true,
+        "completion_tokens": 481,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 945,
+        "expected": "17",
+        "predicted": "17",
+        "correct": true,
+        "completion_tokens": 213,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 946,
+        "expected": "450",
+        "predicted": "450",
+        "correct": true,
+        "completion_tokens": 77,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 949,
+        "expected": "42",
+        "predicted": "42",
+        "correct": true,
+        "completion_tokens": 58,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 950,
+        "expected": "5",
+        "predicted": "5",
+        "correct": true,
+        "completion_tokens": 350,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 957,
+        "expected": "45",
+        "predicted": "45",
+        "correct": true,
+        "completion_tokens": 109,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 958,
+        "expected": "40",
+        "predicted": "40",
+        "correct": true,
+        "completion_tokens": 85,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 959,
+        "expected": "7",
+        "predicted": "7",
+        "correct": true,
+        "completion_tokens": 159,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 960,
+        "expected": "11",
+        "predicted": "11",
+        "correct": true,
+        "completion_tokens": 238,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 966,
+        "expected": "48",
+        "predicted": "48",
+        "correct": true,
+        "completion_tokens": 229,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 969,
+        "expected": "1800",
+        "predicted": "1800",
+        "correct": true,
+        "completion_tokens": 195,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 978,
+        "expected": "160",
+        "predicted": "160",
+        "correct": true,
+        "completion_tokens": 86,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 985,
+        "expected": "63",
+        "predicted": "63",
+        "correct": true,
+        "completion_tokens": 63,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 992,
+        "expected": "52",
+        "predicted": "52",
+        "correct": true,
+        "completion_tokens": 124,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 995,
+        "expected": "12",
+        "predicted": "12",
+        "correct": true,
+        "completion_tokens": 190,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 997,
+        "expected": "6600",
+        "predicted": "6000",
+        "correct": false,
+        "completion_tokens": 219,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 999,
+        "expected": "25",
+        "predicted": "25",
+        "correct": true,
+        "completion_tokens": 292,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1004,
+        "expected": "8",
+        "predicted": "8",
+        "correct": true,
+        "completion_tokens": 283,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1013,
+        "expected": "2",
+        "predicted": "2",
+        "correct": true,
+        "completion_tokens": 200,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1018,
+        "expected": "60",
+        "predicted": "60",
+        "correct": true,
+        "completion_tokens": 54,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1024,
+        "expected": "300",
+        "predicted": "300",
+        "correct": true,
+        "completion_tokens": 142,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1026,
+        "expected": "43200",
+        "predicted": "43200",
+        "correct": true,
+        "completion_tokens": 209,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1035,
+        "expected": "35",
+        "predicted": "40",
+        "correct": false,
+        "completion_tokens": 223,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1040,
+        "expected": "736",
+        "predicted": "736",
+        "correct": true,
+        "completion_tokens": 124,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1043,
+        "expected": "130000",
+        "predicted": "130000",
+        "correct": true,
+        "completion_tokens": 190,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1047,
+        "expected": "10",
+        "predicted": "10",
+        "correct": true,
+        "completion_tokens": 234,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1059,
+        "expected": "2",
+        "predicted": "6",
+        "correct": false,
+        "completion_tokens": 118,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1060,
+        "expected": "31",
+        "predicted": "31",
+        "correct": true,
+        "completion_tokens": 149,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1082,
+        "expected": "2",
+        "predicted": "2",
+        "correct": true,
+        "completion_tokens": 111,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1083,
+        "expected": "2",
+        "predicted": "2",
+        "correct": true,
+        "completion_tokens": 202,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1086,
+        "expected": "131250",
+        "predicted": "131250",
+        "correct": true,
+        "completion_tokens": 261,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1089,
+        "expected": "32",
+        "predicted": "32",
+        "correct": true,
+        "completion_tokens": 312,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1094,
+        "expected": "25",
+        "predicted": "25",
+        "correct": true,
+        "completion_tokens": 407,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1099,
+        "expected": "2",
+        "predicted": "2",
+        "correct": true,
+        "completion_tokens": 118,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1116,
+        "expected": "60",
+        "predicted": "60",
+        "correct": true,
+        "completion_tokens": 54,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1134,
+        "expected": "7",
+        "predicted": "7",
+        "correct": true,
+        "completion_tokens": 80,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1135,
+        "expected": "32",
+        "predicted": "32",
+        "correct": true,
+        "completion_tokens": 120,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1136,
+        "expected": "26",
+        "predicted": "26",
+        "correct": true,
+        "completion_tokens": 128,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1137,
+        "expected": "68",
+        "predicted": "68",
+        "correct": true,
+        "completion_tokens": 410,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1153,
+        "expected": "20",
+        "predicted": "20",
+        "correct": true,
+        "completion_tokens": 122,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1161,
+        "expected": "170",
+        "predicted": "170",
+        "correct": true,
+        "completion_tokens": 353,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1165,
+        "expected": "1248",
+        "predicted": "1248",
+        "correct": true,
+        "completion_tokens": 238,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1170,
+        "expected": "2",
+        "predicted": "2",
+        "correct": true,
+        "completion_tokens": 68,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1171,
+        "expected": "3160",
+        "predicted": "3160",
+        "correct": true,
+        "completion_tokens": 204,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1180,
+        "expected": "5600",
+        "predicted": "5600",
+        "correct": true,
+        "completion_tokens": 299,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1182,
+        "expected": "1800",
+        "predicted": "1800",
+        "correct": true,
+        "completion_tokens": 140,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1185,
+        "expected": "6",
+        "predicted": "6",
+        "correct": true,
+        "completion_tokens": 215,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1189,
+        "expected": "6",
+        "predicted": "6",
+        "correct": true,
+        "completion_tokens": 135,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1191,
+        "expected": "100",
+        "predicted": "100",
+        "correct": true,
+        "completion_tokens": 84,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1203,
+        "expected": "240",
+        "predicted": "240",
+        "correct": true,
+        "completion_tokens": 500,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1206,
+        "expected": "40000",
+        "predicted": "40000",
+        "correct": true,
+        "completion_tokens": 252,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1209,
+        "expected": "29",
+        "predicted": "29",
+        "correct": true,
+        "completion_tokens": 168,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1210,
+        "expected": "288",
+        "predicted": "288",
+        "correct": true,
+        "completion_tokens": 60,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1213,
+        "expected": "31",
+        "predicted": "31",
+        "correct": true,
+        "completion_tokens": 188,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1216,
+        "expected": "20",
+        "predicted": "20",
+        "correct": true,
+        "completion_tokens": 122,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1225,
+        "expected": "3",
+        "predicted": "3",
+        "correct": true,
+        "completion_tokens": 243,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1226,
+        "expected": "90",
+        "predicted": "72",
+        "correct": false,
+        "completion_tokens": 227,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1227,
+        "expected": "66",
+        "predicted": "5",
+        "correct": false,
+        "completion_tokens": 156,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1230,
+        "expected": "440",
+        "predicted": "440",
+        "correct": true,
+        "completion_tokens": 169,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1231,
+        "expected": "70",
+        "predicted": "70",
+        "correct": true,
+        "completion_tokens": 250,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1236,
+        "expected": "84",
+        "predicted": "84",
+        "correct": true,
+        "completion_tokens": 160,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1238,
+        "expected": "520",
+        "predicted": "520",
+        "correct": true,
+        "completion_tokens": 155,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1244,
+        "expected": "35",
+        "predicted": "35",
+        "correct": true,
+        "completion_tokens": 275,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1245,
+        "expected": "96",
+        "predicted": "96",
+        "correct": true,
+        "completion_tokens": 162,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1247,
+        "expected": "7",
+        "predicted": "7",
+        "correct": true,
+        "completion_tokens": 93,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1252,
+        "expected": "70",
+        "predicted": "70",
+        "correct": true,
+        "completion_tokens": 154,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1255,
+        "expected": "12",
+        "predicted": "12",
+        "correct": true,
+        "completion_tokens": 155,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1260,
+        "expected": "5",
+        "predicted": "5",
+        "correct": true,
+        "completion_tokens": 185,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1265,
+        "expected": "36",
+        "predicted": "36",
+        "correct": true,
+        "completion_tokens": 210,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1272,
+        "expected": "296",
+        "predicted": "296",
+        "correct": true,
+        "completion_tokens": 187,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1273,
+        "expected": "27",
+        "predicted": "27",
+        "correct": true,
+        "completion_tokens": 65,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1276,
+        "expected": "70",
+        "predicted": "70",
+        "correct": true,
+        "completion_tokens": 257,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1282,
+        "expected": "12",
+        "predicted": "12",
+        "correct": true,
+        "completion_tokens": 135,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1286,
+        "expected": "105",
+        "predicted": "105",
+        "correct": true,
+        "completion_tokens": 237,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1288,
+        "expected": "34",
+        "predicted": "2040",
+        "correct": false,
+        "completion_tokens": 201,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1289,
+        "expected": "101",
+        "predicted": "101",
+        "correct": true,
+        "completion_tokens": 223,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1301,
+        "expected": "23",
+        "predicted": "23",
+        "correct": true,
+        "completion_tokens": 259,
+        "finish_reason": "stop"
+      },
+      {
+        "id": 1310,
+        "expected": "64",
+        "predicted": "64",
+        "correct": true,
+        "completion_tokens": 222,
+        "finish_reason": "stop"
+      }
+    ]
+  },
+  "tool_calls": {
+    "n": 30,
+    "passed": 30,
+    "accuracy": 1.0,
+    "thinking": false,
+    "items": [
+      {
+        "prompt": "What's the weather like in Lisbon right now?",
+        "expected": "get_weather",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "get_weather",
+            "arguments": "{\"city\": \"Lisbon\", \"unit\": \"celsius\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Is it cold in Oslo today? Give me the temperature in celsius.",
+        "expected": "get_weather",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "get_weather",
+            "arguments": "{\"city\": \"Oslo\", \"unit\": \"celsius\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Tell me the current weather in Chicago, in fahrenheit please.",
+        "expected": "get_weather",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "get_weather",
+            "arguments": "{\"city\": \"Chicago\", \"unit\": \"fahrenheit\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Do I need an umbrella in Tokyo today?",
+        "expected": "get_weather",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "get_weather",
+            "arguments": "{\"city\": \"Tokyo\", \"unit\": \"celsius\"}"
+          }
+        ],
+        "content": "Let me check the current weather in Tokyo for you."
+      },
+      {
+        "prompt": "How much is 250 US dollars in euros?",
+        "expected": "convert_currency",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "convert_currency",
+            "arguments": "{\"amount\": 250, \"from_currency\": \"USD\", \"to_currency\": \"EUR\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Convert 1000 Japanese yen to British pounds.",
+        "expected": "convert_currency",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "convert_currency",
+            "arguments": "{\"amount\": 1000, \"from_currency\": \"JPY\", \"to_currency\": \"GBP\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "I have 75.5 Swiss francs, how many Brazilian reais is that?",
+        "expected": "convert_currency",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "convert_currency",
+            "arguments": "{\"amount\": 75.5, \"from_currency\": \"CHF\", \"to_currency\": \"BRL\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Set a timer for 25 minutes.",
+        "expected": "set_timer",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "set_timer",
+            "arguments": "{\"minutes\": 25}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Start a 10 minute timer called tea.",
+        "expected": "set_timer",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "set_timer",
+            "arguments": "{\"minutes\": 10, \"label\": \"tea\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Remind me in an hour and a half with a timer.",
+        "expected": "set_timer",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "set_timer",
+            "arguments": "{\"minutes\": 90, \"label\": \"Reminder\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "What's Apple's stock trading at?",
+        "expected": "get_stock_price",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "get_stock_price",
+            "arguments": "{\"ticker\": \"AAPL\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Give me the latest NVDA price.",
+        "expected": "get_stock_price",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "get_stock_price",
+            "arguments": "{\"ticker\": \"NVDA\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "How is Microsoft stock doing right now?",
+        "expected": "get_stock_price",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "get_stock_price",
+            "arguments": "{\"ticker\": \"MSFT\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Find flights from JFK to LHR on 2027-03-14.",
+        "expected": "search_flights",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "search_flights",
+            "arguments": "{\"origin\": \"JFK\", \"destination\": \"LHR\", \"date\": \"2027-03-14\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Search for flights from San Francisco (SFO) to Tokyo Haneda (HND) on 2027-01-05 for 2 passengers.",
+        "expected": "search_flights",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "search_flights",
+            "arguments": "{\"origin\": \"SFO\", \"destination\": \"HND\", \"date\": \"2027-01-05\", \"passengers\": 2}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "I need to fly from GRU to LIS on 2027-02-20.",
+        "expected": "search_flights",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "search_flights",
+            "arguments": "{\"origin\": \"GRU\", \"destination\": \"LIS\", \"date\": \"2027-02-20\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Book-search: CDG to FCO, 2027-06-01, 3 people.",
+        "expected": "search_flights",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "search_flights",
+            "arguments": "{\"origin\": \"CDG\", \"destination\": \"FCO\", \"date\": \"2027-06-01\", \"passengers\": 3}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Email alice@example.com with subject 'Lunch' and tell her I'm running 10 minutes late.",
+        "expected": "send_email",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "send_email",
+            "arguments": "{\"to\": \"alice@example.com\", \"subject\": \"Lunch\", \"body\": \"Hi Alice,\\n\\nJust wanted to let you know I'm running 10 minutes late for our lunch today. Sorry about that!\\n\\nSee you soon,\\n[Your Name]\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Send bob@example.org an email titled 'Report ready' saying the Q3 report is uploaded.",
+        "expected": "send_email",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "send_email",
+            "arguments": "{\"to\": \"bob@example.org\", \"subject\": \"Report ready\", \"body\": \"Hi Bob,\\n\\nThe Q3 report has been uploaded and is ready for your review.\\n\\nBest regards\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Write to team@example.net, subject 'Standup moved', body: standup is at 10:30 tomorrow.",
+        "expected": "send_email",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "send_email",
+            "arguments": "{\"to\": \"team@example.net\", \"subject\": \"Standup moved\", \"body\": \"standup is at 10:30 tomorrow.\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Create an event 'Dentist' on 2027-01-12 at 15:30.",
+        "expected": "create_event",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "create_event",
+            "arguments": "{\"title\": \"Dentist\", \"date\": \"2027-01-12\", \"time\": \"15:30\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Put 'Project kickoff' in my calendar for 2027-02-01 at 09:00, lasting 60 minutes.",
+        "expected": "create_event",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "create_event",
+            "arguments": "{\"title\": \"Project kickoff\", \"date\": \"2027-02-01\", \"time\": \"09:00\", \"duration_minutes\": 60}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Schedule 'Gym' on 2027-01-08 at 18:00 for 45 minutes.",
+        "expected": "create_event",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "create_event",
+            "arguments": "{\"title\": \"Gym\", \"date\": \"2027-01-08\", \"time\": \"18:00\", \"duration_minutes\": 45}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Add a calendar event called 'Call mom' on 2027-03-03 at 20:15.",
+        "expected": "create_event",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "create_event",
+            "arguments": "{\"title\": \"Call mom\", \"date\": \"2027-03-03\", \"time\": \"20:15\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Translate 'good morning, how are you?' to Portuguese.",
+        "expected": "translate",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "translate",
+            "arguments": "{\"text\": \"good morning, how are you?\", \"target_language\": \"pt\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "How do you say 'where is the train station' in German?",
+        "expected": "translate",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "translate",
+            "arguments": "{\"text\": \"where is the train station\", \"target_language\": \"de\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Translate 'thank you very much' into Japanese.",
+        "expected": "translate",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "translate",
+            "arguments": "{\"text\": \"thank you very much\", \"target_language\": \"ja\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Please translate 'the meeting is cancelled' to French.",
+        "expected": "translate",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "translate",
+            "arguments": "{\"text\": \"the meeting is cancelled\", \"target_language\": \"fr\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "What's the weather in Buenos Aires? Use celsius.",
+        "expected": "get_weather",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "get_weather",
+            "arguments": "{\"city\": \"Buenos Aires\", \"unit\": \"celsius\"}"
+          }
+        ],
+        "content": ""
+      },
+      {
+        "prompt": "Convert 42 euros to US dollars.",
+        "expected": "convert_currency",
+        "passed": true,
+        "reason": "ok",
+        "tool_calls": [
+          {
+            "name": "convert_currency",
+            "arguments": "{\"amount\": 42, \"from_currency\": \"EUR\", \"to_currency\": \"USD\"}"
+          }
+        ],
+        "content": ""
+      }
+    ]
+  },
+  "vram_peak_mib": 10742,
+  "other_gpu_apps_end": [],
+  "other_gpu_apps_during": [],
+  "loadavg_end": [
+    0.88232421875,
+    1.0791015625,
+    1.57470703125
+  ],
+  "within_cap": true,
+  "status": "ok",
+  "finished_at": "2026-12-18T23:45:23.963585+00:00"
+}

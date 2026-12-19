@@ -74,6 +74,81 @@ __device__ __forceinline__ float iq4_nl_row_part(const u8 *w, const float *x, u6
     return warp_sum(acc);
 }
 
+// Q8_0 row part for wave4 decode: like `q8_0_row_part`, with four blocks per lane
+// in flight per step (independent loads before the multiply-adds), since a single
+// 4-byte load per lane leaves the memory system half idle.
+__device__ __forceinline__ float w4_q8_0_row_part(const u8 *w, const float *x, u64 offset,
+                                                  int width, int lane, int part, int warps) {
+    int num_blocks = width / 32;
+    const u8 *row_ptr = w + (offset / 32) * 34;
+    int sub = lane >> 3;
+    int elem = (lane & 7) * 4;
+    int stride = warps * 4;
+    float acc = 0.0f;
+    int b = part * 4 + sub;
+    for (; b + 3 * stride < num_blocks; b += 4 * stride) {
+        float d[4];
+        unsigned int q[4];
+        float4 xv[4];
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+            const u8 *p = row_ptr + (u64)(b + u * stride) * 34;
+            d[u] = half_value(p);
+            q[u] = (unsigned int)*(const unsigned short *)(p + 2 + elem)
+                | ((unsigned int)*(const unsigned short *)(p + 4 + elem) << 16);
+            xv[u] = *(const float4 *)(x + (b + u * stride) * 32 + elem);
+        }
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+            acc += d[u] * ((float)(signed char)(q[u] & 0xff) * xv[u].x
+                + (float)(signed char)((q[u] >> 8) & 0xff) * xv[u].y
+                + (float)(signed char)((q[u] >> 16) & 0xff) * xv[u].z
+                + (float)(signed char)(q[u] >> 24) * xv[u].w);
+        }
+    }
+    for (; b < num_blocks; b += stride) {
+        const u8 *p = row_ptr + (u64)b * 34;
+        float d = half_value(p);
+        unsigned short lo = *(const unsigned short *)(p + 2 + elem);
+        unsigned short hi = *(const unsigned short *)(p + 4 + elem);
+        float4 xv = *(const float4 *)(x + b * 32 + elem);
+        acc += d * ((float)(signed char)(lo & 0xff) * xv.x + (float)(signed char)(lo >> 8) * xv.y
+            + (float)(signed char)(hi & 0xff) * xv.z + (float)(signed char)(hi >> 8) * xv.w);
+    }
+    return warp_sum(acc);
+}
+
+// IQ4_XS row part (kind 23): one warp covers a 256-element super-block of 136 bytes
+// (f16 d, 2-byte high scale bits, 4 bytes of low scale nibbles, 128 bytes of codes).
+// Lane = (sub-block ib, quarter l): four code bytes give elements 4l..4l+3 (low
+// nibbles) and 16+4l..16+4l+3 (high nibbles) of the 32-element sub-block.
+__device__ __forceinline__ float iq4_xs_row_part(const u8 *w, const float *x, u64 offset,
+                                                 int width, int lane, int part, int warps) {
+    constexpr signed char cb[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
+    int nsb = width >> 8;
+    const u8 *row = w + (offset >> 8) * 136;
+    int ib = lane >> 2, l = lane & 3;
+    float acc = 0.0f;
+    for (int sb = part; sb < nsb; sb += warps) {
+        const u8 *p = row + (u64)sb * 136;
+        unsigned int scales_h = (unsigned int)p[2] | ((unsigned int)p[3] << 8);
+        int lo = (p[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15;
+        int hi = (scales_h >> (2 * ib)) & 3;
+        float dl = half_value(p) * (float)((lo | (hi << 4)) - 32);
+        unsigned int q = *(const unsigned int *)(p + 8 + ib * 16 + l * 4);
+        const float *xs = x + ((u64)sb << 8) + ib * 32 + l * 4;
+        float4 xa = *(const float4 *)xs, xb = *(const float4 *)(xs + 16);
+        float dot = (float)cb[q & 15] * xa.x + (float)cb[(q >> 8) & 15] * xa.y
+            + (float)cb[(q >> 16) & 15] * xa.z + (float)cb[(q >> 24) & 15] * xa.w
+            + (float)cb[(q >> 4) & 15] * xb.x + (float)cb[(q >> 12) & 15] * xb.y
+            + (float)cb[(q >> 20) & 15] * xb.z + (float)cb[q >> 28] * xb.w;
+        acc += dl * dot;
+    }
+    return warp_sum(acc);
+}
+
 // IQ super-block row part (IQ2_XXS 16, IQ2_XS 17, IQ1_S 19, IQ3_S 21, IQ1_M 29):
 // one warp covers a 256-element super-block, lane = 8-element group (ib, l), so
 // each lane does one grid lookup and eight multiply-adds.
@@ -158,6 +233,21 @@ __device__ __forceinline__ float iq_row_part(const u8 *w, int kind, const float 
     return warp_sum(acc);
 }
 
+// Warps per row for per-expert pointer launches, where some experts sit in
+// device-mapped host memory: the more warps per row, the more PCIe reads in
+// flight, which matters more there than the instruction cost of i-quants.
+// Must match `expert_cache::offload_warps_per_row`.
+__device__ __forceinline__ int w4_offload_warps_per_row(int kind, int rows, int selections,
+                                                        int width) {
+    if (q4k_wide(kind, width)) return matvec_warps_per_row(kind, rows, selections, width);
+    // 1-2 bit i-quants carry few bytes per weight: decoding, not PCIe, limits them.
+    if (kind == 16 || kind == 17 || kind == 19 || kind == 29)
+        return matvec_warps_per_row(kind, rows, selections, width);
+    int blocks = width / 256 > 0 ? width / 256 : 1, warps = 1;
+    while (warps < 8 && warps < blocks && rows * selections * warps < 16384) warps *= 2;
+    return warps;
+}
+
 // `ptrs != nullptr`: per-expert base pointers (VRAM cache slot or device-mapped
 // pinned host memory for offloaded experts); each expert's rows start at offset 0.
 __device__ __forceinline__ void w4_matvec_impl(const u8 *w_dense, const u8 *const *ptrs, int kind,
@@ -166,7 +256,8 @@ __device__ __forceinline__ void w4_matvec_impl(const u8 *w_dense, const u8 *cons
                                                int ncols) {
     __shared__ float partial[8];
     int lane = threadIdx.x & 31, warp = threadIdx.x / 32, selected = blockIdx.y;
-    int warps = matvec_warps_per_row(kind, rows, gridDim.y, width);
+    int warps = ptrs ? w4_offload_warps_per_row(kind, rows, gridDim.y, width)
+                     : matvec_warps_per_row(kind, rows, gridDim.y, width);
     // ncols > 1: `ncols` independent inputs share each row block; their blocks are
     // adjacent so the weights come from DRAM once and from L2 after that.
     int col = blockIdx.x % ncols;
@@ -190,9 +281,11 @@ __device__ __forceinline__ void w4_matvec_impl(const u8 *w_dense, const u8 *cons
         } else if (kind == 6 && width % 32 == 0) {
             sum = q5_0_row_part(w, input, offset, width, lane, part, warps);
         } else if (kind == 8 && width % 32 == 0) {
-            sum = q8_0_row_part(w, input, offset, width, lane, part, warps);
+            sum = w4_q8_0_row_part(w, input, offset, width, lane, part, warps);
         } else if (kind == 20 && width % 32 == 0) {
             sum = iq4_nl_row_part(w, input, offset, width, lane, part, warps);
+        } else if (kind == 23 && width % 256 == 0) {
+            sum = iq4_xs_row_part(w, input, offset, width, lane, part, warps);
         } else if (PALITO_IQ_KIND(kind) && width % 256 == 0) {
             sum = iq_row_part(w, kind, input, offset, width, lane, part, warps);
         } else if (kind == 42 && width % 64 == 0) {
@@ -466,11 +559,23 @@ extern "C" __global__ void w4_moe_router_topk(const float *logits, const float *
     int n_local = 0;
     float max_l = neg_inf;
 
-    for (int e = lane; e < n_expert; e += 32) {
-        float v = __ldg(row + e);
-        if (n_local < 16) vals[n_local] = v;
-        if (v > max_l) max_l = v;
-        ++n_local;
+    // `vals`/`sels` are indexed only by unrolled constants so they stay in
+    // registers (a runtime index would put them in local memory).
+    if (n_expert <= 512) {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            int e = lane + (j << 5);
+            float v = e < n_expert ? __ldg(row + e) : neg_inf;
+            vals[j] = v;
+            if (v > max_l) max_l = v;
+        }
+        n_local = (n_expert - lane + 31) >> 5;
+    } else {
+        for (int e = lane; e < n_expert; e += 32) {
+            float v = __ldg(row + e);
+            if (v > max_l) max_l = v;
+            ++n_local;
+        }
     }
 
     float inv_all = 1.0f;
@@ -481,10 +586,13 @@ extern "C" __global__ void w4_moe_router_topk(const float *logits, const float *
         }
         float sum_all = 0.0f;
         if (n_expert <= 512) {
-            for (int j = 0; j < n_local; ++j) {
-                float p = expf(vals[j] - max_l);
-                vals[j] = p;
-                sum_all += p;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                if (j < n_local) {
+                    float p = expf(vals[j] - max_l);
+                    vals[j] = p;
+                    sum_all += p;
+                }
             }
         } else {
             for (int e = lane; e < n_expert; e += 32) {
@@ -496,7 +604,9 @@ extern "C" __global__ void w4_moe_router_topk(const float *logits, const float *
     }
 
     if (n_expert <= 512) {
-        for (int j = 0; j < n_local; ++j) {
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            if (j >= n_local) { sels[j] = neg_inf; continue; }
             int e = lane + (j << 5);
             float prob = (gating_func == 2) ? (1.0f / (1.0f + expf(-vals[j])))
                                             : (vals[j] * inv_all);
@@ -509,8 +619,9 @@ extern "C" __global__ void w4_moe_router_topk(const float *logits, const float *
             int b_id = -1;
             float b_sel = neg_inf;
             float b_prob = 0.0f;
-            for (int j = 0; j < n_local; ++j) {
-                if (used_mask & (1u << j)) continue;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                if (j >= n_local || (used_mask & (1u << j))) continue;
                 float s = sels[j];
                 int e = lane + (j << 5);
                 if (b_id < 0 || s > b_sel) {
@@ -539,6 +650,7 @@ extern "C" __global__ void w4_moe_router_topk(const float *logits, const float *
         }
         float denom = (norm_eps > 0.0f) ? (sum_sel + norm_eps) : fmaxf(sum_sel, 6.103515625e-5f);
         float factor = norm_w ? (w_scale / denom) : w_scale;
+        __syncwarp();
         for (int k = lane; k < k_used; k += 32) {
             out_w[k] *= factor;
         }

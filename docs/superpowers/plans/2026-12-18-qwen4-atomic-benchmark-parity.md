@@ -155,3 +155,28 @@ What changed: grouped MoE in verify, per-row decode attention in verify, Q4_K mu
 adaptive drafting (`mtp_policy.rs`: probe both modes, watch drafting while it runs, stop after 2 losing
 windows), and MTP is not loaded when the experts do not all fit in VRAM (`PALITO_MTP_OFFLOAD=1` keeps it).
 Left: drafting still costs ~3% on code/prose when on; drafting wins big only on "math".
+
+## T2/T3 result (2026-12-19)
+
+Harness C1 tok/s (`results/qwen4-atomic/t3/`), palito / palito +MTP, before -> after:
+
+| Model | Cap | palito | palito +MTP |
+|---|---|---|---|
+| UD-IQ1_S | 8 GiB | 166 -> 192 | 166 -> 191 |
+| UD-IQ1_S | 12 GiB | 194 -> 206 | 196 -> 208 |
+| UD-IQ1_S | 16 GiB | 193 -> 205 | 196 -> 208 |
+| AD-IQ3_S | 8 GiB | 64 -> 78 | 63 -> 78 |
+| AD-IQ3_S | 12 GiB | 103 -> 138 | 102 -> 138 |
+| AD-IQ3_S | 16 GiB | 130 -> 179 | 129 -> 180 |
+
+GSM8K and tool calls unchanged (UD-IQ1_S 241/250, AD-IQ3_S 242/250, 30/30).
+
+- IQ4_XS had no fast path in `w4_matvec_fast` (scalar fallback, 95 GB/s); `iq4_xs_row_part` does 538-674 GB/s.
+- I-quants in VRAM: one warp per row (IQ3_S 446 -> 543 GB/s). Offloaded IQ3_S/IQ4_XS keep more warps
+  (PCIe-bound), see `offload_warps_per_row`.
+- Wave4 Q8_0 with four blocks in flight per lane: 914 -> 1245 GB/s (AD-IQ3_S reads ~2 GB of dense Q8_0 per token).
+- Expert cache: decay 0.95, rebalance every 16 tokens (hits 83% -> 86% at 8 GiB).
+- Router top-k arrays kept in registers (7.3 -> 5.6 us).
+- CPU compute of offloaded experts not done: GPU already reads host memory at ~17 GB/s vs 55 GB/s CPU DRAM,
+  no fast CPU i-quant kernels exist, and it needs 40 host syncs per token.
+- Left: ~2 ms/token in small kernels (hc norms, router, GDN) -> fusion / CUDA graphs.

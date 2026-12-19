@@ -85,6 +85,9 @@ pub(super) struct ExpertLayerCache {
     slot_of: Vec<i32>,
     /// Decayed routing frequency per expert.
     score: Vec<f32>,
+    /// Expert reads served from VRAM, and all expert reads, since load.
+    pub hits: u64,
+    pub routed: u64,
 }
 
 impl ExpertLayerCache {
@@ -113,6 +116,8 @@ impl ExpertLayerCache {
             owner: Vec::new(),
             slot_of: vec![-1; n_expert],
             score: vec![0.0; n_expert],
+            hits: 0,
+            routed: 0,
         })
     }
 
@@ -151,7 +156,15 @@ impl ExpertLayerCache {
     /// when the hottest experts changed, promotes them into the VRAM slots.
     /// Returns the number of experts copied.
     pub fn rebalance(&mut self, counts: &[u32], stream: &Arc<CudaStream>) -> Result<usize> {
-        const DECAY: f32 = 0.75;
+        // Slow decay with frequent rebalances (see `REBALANCE_EVERY_TOKENS`): measured on
+        // AD-IQ3_S at 8 GiB, 0.95 every 16 tokens beat 0.75 every 32 by 5% (86% vs 83% hits).
+        const DECAY: f32 = 0.95;
+        for (e, &c) in counts.iter().enumerate() {
+            if self.slot_of[e] >= 0 {
+                self.hits += u64::from(c);
+            }
+            self.routed += u64::from(c);
+        }
         for (s, &c) in self.score.iter_mut().zip(counts) {
             *s = *s * DECAY + c as f32;
         }
@@ -216,6 +229,22 @@ impl ExpertLayerCache {
     }
 }
 
+/// Warps per row of `w4_matvec_fast_ptrs` (must match `w4_offload_warps_per_row`
+/// in wave4.cu): experts in host memory want more PCIe reads in flight than the
+/// VRAM-only rule gives i-quants.
+pub(super) fn offload_warps_per_row(kind: i32, rows: u32, selections: u32, width: u32) -> u32 {
+    // 1-2 bit i-quants carry few bytes per weight: decoding, not PCIe, limits them.
+    if matches!(kind, 16 | 17 | 19 | 29) || (matches!(kind, 12 | 13) && width % 256 == 0) {
+        return crate::cuda::matvec_warps_per_row(kind, rows, selections, width);
+    }
+    let blocks = (width / 256).max(1);
+    let mut warps = 1;
+    while warps < 8 && warps < blocks && rows * selections * warps < 16384 {
+        warps *= 2;
+    }
+    warps
+}
+
 /// Splits `slot_budget` bytes of VRAM over the layers, one expert at a time to
 /// the layer with the fewest slots so far, so every layer gets an equal share.
 pub(super) fn plan_slots(per_slot_bytes: &[u64], n_expert: usize, slot_budget: u64) -> Vec<usize> {
@@ -238,6 +267,15 @@ pub(super) fn plan_slots(per_slot_bytes: &[u64], n_expert: usize, slot_budget: u
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn offloaded_wide_iquants_get_more_warps_than_in_vram() {
+        // IQ3_S expert, 512 rows x 8 selected, width 2048.
+        assert_eq!(super::offload_warps_per_row(21, 512, 8, 2048), 4);
+        assert_eq!(crate::cuda::matvec_warps_per_row(21, 512, 8, 2048), 1);
+        // IQ1_S keeps the VRAM rule.
+        assert_eq!(super::offload_warps_per_row(19, 512, 8, 2048), 1);
+    }
+
     use super::plan_slots;
 
     #[test]

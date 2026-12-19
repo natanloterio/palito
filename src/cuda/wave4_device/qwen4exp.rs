@@ -290,6 +290,7 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     /// `[layers * n_expert]` routing counts since the last expert-cache rebalance
     /// (only when experts are offloaded).
     expert_counts: Option<CudaSlice<u32>>,
+    experts_moved: usize,
     routed_tokens_pending: usize,
     mtp: Option<DevMtp>,
     mtp_work: Option<MtpWork>,
@@ -1172,6 +1173,7 @@ impl Qwen4ExpCuda {
             pinned_tok,
             capacity,
             expert_counts,
+            experts_moved: 0,
             routed_tokens_pending: 0,
             mtp,
             mtp_work,
@@ -1193,10 +1195,28 @@ impl Qwen4ExpCuda {
                 ..
             } = &mut layer.ffn
             {
-                cache.rebalance(&counts[il * n_expert..(il + 1) * n_expert], &self.stream)?;
+                self.experts_moved += cache.rebalance(&counts[il * n_expert..(il + 1) * n_expert], &self.stream)?;
             }
         }
         self.routed_tokens_pending = 0;
+        if std::env::var("PALITO_EXPERT_STATS").is_ok_and(|v| v == "1") {
+            let (mut hits, mut routed) = (0u64, 0u64);
+            for layer in &self.layers {
+                if let DevFfn::Moe {
+                    store: DevExpertStore::Offloaded { cache, .. },
+                    ..
+                } = &layer.ffn
+                {
+                    hits += cache.hits;
+                    routed += cache.routed;
+                }
+            }
+            eprintln!(
+                "palito: expert cache hit rate {:.1}% ({hits} of {routed} expert reads), {} experts moved",
+                100.0 * hits as f64 / routed.max(1) as f64,
+                self.experts_moved
+            );
+        }
         Ok(())
     }
 
@@ -1429,7 +1449,7 @@ impl Qwen4ExpCuda {
     }
 
     fn forward_chunk_from_emb(&mut self, count: usize, start_pos: usize) -> Result<()> {
-        const REBALANCE_EVERY_TOKENS: usize = 32;
+        const REBALANCE_EVERY_TOKENS: usize = 16;
         if self.expert_counts.is_some() && self.routed_tokens_pending >= REBALANCE_EVERY_TOKENS {
             self.rebalance_experts()?;
         }
@@ -2400,7 +2420,7 @@ impl Qwen4ExpCuda {
                                                y: &mut CudaSlice<f32>,
                                                batched: i32|
                              -> Result<()> {
-                                let warps = crate::cuda::matvec_warps_per_row(
+                                let warps = super::expert_cache::offload_warps_per_row(
                                     t.kind,
                                     t.rows as u32,
                                     sel_u32,

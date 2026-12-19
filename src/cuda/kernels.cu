@@ -1860,7 +1860,10 @@ __device__ __forceinline__ int matvec_warps_per_row(int kind, int rows, int sele
         while (warps < 8 && warps * 4 < blocks && rows * selections * warps < 2048) warps *= 2;
         return warps;
     }
-    while (warps < 8 && warps < blocks && rows * selections * warps < 16384) warps *= 2;
+    // I-quants spend more instructions per byte: more warps per row keep more loads in flight.
+    int limit = (kind == 16 || kind == 17 || kind == 19 || kind == 21 || kind == 23 || kind == 29)
+        ? 4096 : 16384;
+    while (warps < 8 && warps < blocks && rows * selections * warps < limit) warps *= 2;
     return warps;
 }
 

@@ -2104,8 +2104,10 @@ fn matvec_warps_per_row(kind: i32, rows: u32, selections: u32, width: u32) -> u3
         }
         return warps;
     }
+    // I-quants spend more instructions per byte: more warps per row keep more loads in flight.
+    let limit = if matches!(kind, 16 | 17 | 19 | 21 | 23 | 29) { 4096 } else { 16384 };
     let mut warps = 1;
-    while warps < 8 && warps < blocks && rows * selections * warps < 16384 {
+    while warps < 8 && warps < blocks && rows * selections * warps < limit {
         warps *= 2;
     }
     warps

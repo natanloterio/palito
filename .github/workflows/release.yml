@@ -246,7 +246,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "22"
-          server-id: central
+          server-id: central-portal
           server-username: MAVEN_CENTRAL_USERNAME
           server-password: MAVEN_CENTRAL_PASSWORD
           gpg-private-key: ${{ env.PUBLISH == 'true' && secrets.GPG_PRIVATE_KEY || '' }}

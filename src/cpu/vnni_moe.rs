@@ -1174,6 +1174,14 @@ pub struct VnniExecStats {
     pub isa: VnniIsaKernel,
 }
 
+/// Single `(token_idx, expert_id, weight)` routing assignment for batched cold-expert execution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BatchedExpertAssign {
+    pub token_idx: usize,
+    pub expert_id: usize,
+    pub weight: f32,
+}
+
 /// DDR5 cold-expert pool evaluated in-place on `8P` P-cores via `HybridCpuDispatcher::global()`.
 pub struct VnniColdExpertPool {
     d_model: usize,
@@ -1422,6 +1430,207 @@ impl VnniColdExpertPool {
             isa: resolved_isa,
         })
     }
+
+    /// Evaluates batched routed cold experts across `m = x_batch.len() / d_model` tokens using
+    /// runtime-dispatched `AVX-VNNI` / `AVX2` on `HybridCpuDispatcher::global()` and accumulates
+    /// into `out_batch` (`[m, d_model]`).
+    ///
+    /// Groups `(token_idx, weight)` by `expert_id` so each active cold expert's `W_gate / W_up /
+    /// W_down` is streamed from DDR5 once for all tokens assigned to it. Unlocks all 24 P+E cores
+    /// when `m > 1 && touched_bytes >= 8 MiB`.
+    pub fn forward_routed_batched(
+        &self,
+        x_batch: &[f32],
+        assignments: &[BatchedExpertAssign],
+        out_batch: &mut [f32],
+    ) -> Result<VnniExecStats> {
+        self.forward_routed_batched_with_isa(
+            x_batch,
+            assignments,
+            out_batch,
+            VnniIsaKernel::Auto,
+            HybridCpuDispatcher::global(),
+        )
+    }
+
+    /// Evaluates batched routed cold experts with explicit `VnniIsaKernel` and `HybridCpuDispatcher`.
+    pub fn forward_routed_batched_with_isa(
+        &self,
+        x_batch: &[f32],
+        assignments: &[BatchedExpertAssign],
+        out_batch: &mut [f32],
+        isa: VnniIsaKernel,
+        dispatcher: &HybridCpuDispatcher,
+    ) -> Result<VnniExecStats> {
+        let d_model = self.d_model;
+        let inter_dim = self.inter_dim;
+        if !x_batch.len().is_multiple_of(d_model) || out_batch.len() != x_batch.len() {
+            return Err(Error::Invalid(format!(
+                "VnniColdExpertPool::forward_routed_batched x_batch ({}) / out_batch ({}) not a multiple of d_model ({d_model})",
+                x_batch.len(),
+                out_batch.len()
+            )));
+        }
+        let m = x_batch.len() / d_model;
+        let resolved_isa = resolve_vnni_isa(isa);
+        if m == 0 || assignments.is_empty() {
+            return Ok(VnniExecStats {
+                active_experts: 0,
+                touched_bytes: 0,
+                quant_ns: 0,
+                used_e_cores: false,
+                isa: resolved_isa,
+            });
+        }
+
+        let mut token_used = vec![false; m];
+        for a in assignments {
+            if a.token_idx >= m {
+                return Err(Error::Invalid(format!(
+                    "batched cold expert token_idx {} out of bounds for batch size {m}",
+                    a.token_idx
+                )));
+            }
+            if a.expert_id >= self.experts.len() {
+                return Err(Error::Invalid(format!(
+                    "cold expert index {} out of bounds for pool of {} experts",
+                    a.expert_id,
+                    self.experts.len()
+                )));
+            }
+            token_used[a.token_idx] = true;
+        }
+
+        // Group `(token_idx, weight)` by `expert_id` deterministically (preserving original order
+        // within each expert) so each active expert's DDR5 weights are streamed once for all tokens.
+        let mut sorted: Vec<(usize, usize, usize, f32)> = assignments
+            .iter()
+            .enumerate()
+            .map(|(orig_idx, a)| (a.expert_id, orig_idx, a.token_idx, a.weight))
+            .collect();
+        sorted.sort_unstable_by_key(|&(eid, orig_idx, _, _)| (eid, orig_idx));
+
+        // `(expert_id, group_start, group_len)`
+        let mut groups: Vec<(usize, usize, usize)> = Vec::new();
+        let mut touched_bytes = 0usize;
+        let mut idx = 0usize;
+        while idx < sorted.len() {
+            let eid = sorted[idx].0;
+            let start = idx;
+            while idx < sorted.len() && sorted[idx].0 == eid {
+                idx += 1;
+            }
+            groups.push((eid, start, idx - start));
+            touched_bytes += self.experts[eid].byte_footprint();
+        }
+
+        // Quantize each referenced token's activation once into 64B-aligned `i8`.
+        let t_quant = Instant::now();
+        let mut q_x_batch: Vec<Option<QuantizedActI8>> = (0..m).map(|_| None).collect();
+        for (tok, used) in token_used.iter().enumerate() {
+            if *used {
+                q_x_batch[tok] = Some(QuantizedActI8::quantize_with_isa(
+                    &x_batch[tok * d_model..(tok + 1) * d_model],
+                    resolved_isa,
+                ));
+            }
+        }
+        let quant_ns = t_quant.elapsed().as_nanos() as u64;
+
+        // Unlock all 24 P+E threads when batched (`m > 1`) and cold weight footprint >= 8 MiB;
+        // otherwise remain strictly pinned to `8P` P-cores to avoid E-core wakeup tail latency.
+        let dispatch_bytes = if m > 1 && touched_bytes >= TOUCHED_BYTES_THRESHOLD {
+            touched_bytes
+        } else {
+            touched_bytes.min(TOUCHED_BYTES_THRESHOLD - 1)
+        };
+
+        let n_groups = groups.len();
+        let total_assigns = sorted.len();
+        let n_inter_rgs = inter_dim.div_ceil(VNNI_ROW_GROUP);
+        let n_down_rgs = d_model.div_ceil(VNNI_ROW_GROUP);
+
+        // Stage 1: Weight-stationary `Gate + Up + SwiGLU` per `(active_expert, row_group)`.
+        let mut inter_all = vec![0.0f32; total_assigns * inter_dim];
+        let inter_base_addr = inter_all.as_mut_ptr() as usize;
+        let total_inter_rgs = n_groups * n_inter_rgs;
+        let rgs_per_s1_tile = (total_inter_rgs / 64).clamp(1, 4);
+        let num_s1_tiles = total_inter_rgs.div_ceil(rgs_per_s1_tile);
+
+        let used_e1 = dispatcher.dispatch_tiles(dispatch_bytes, num_s1_tiles, |tile_idx| {
+            let start_global_rg = tile_idx * rgs_per_s1_tile;
+            let end_global_rg = (start_global_rg + rgs_per_s1_tile).min(total_inter_rgs);
+            for global_rg in start_global_rg..end_global_rg {
+                let g_idx = global_rg / n_inter_rgs;
+                let rg = global_rg % n_inter_rgs;
+                let (exp_idx, g_start, g_len) = groups[g_idx];
+                let exp = &self.experts[exp_idx];
+                let r0 = rg * VNNI_ROW_GROUP;
+                let valid = (inter_dim - r0).min(VNNI_ROW_GROUP);
+                for slot in g_start..g_start + g_len {
+                    let tok = sorted[slot].2;
+                    let q_x = q_x_batch[tok].as_ref().expect("referenced token quantized");
+                    let (gv, uv) = exp.eval_gate_up_row_group(rg, q_x, resolved_isa);
+                    // SAFETY: Each `(g_idx, rg)` is claimed by exactly one worker and every `slot`
+                    // belongs to one `g_idx`, so `inter_all[slot * inter_dim + r0 .. + valid]` is
+                    // strictly disjoint across workers.
+                    unsafe {
+                        let dst = (inter_base_addr as *mut f32).add(slot * inter_dim + r0);
+                        for j in 0..valid {
+                            *dst.add(j) = silu(gv[j]) * uv[j];
+                        }
+                    }
+                }
+            }
+        });
+
+        // Quantize each assignment's SwiGLU intermediate vector into `i8`.
+        let mut q_inters = Vec::with_capacity(total_assigns);
+        for slot in 0..total_assigns {
+            q_inters.push(QuantizedActI8::quantize_with_isa(
+                &inter_all[slot * inter_dim..(slot + 1) * inter_dim],
+                resolved_isa,
+            ));
+        }
+
+        // Stage 2: Weight-stationary `W_down` + router-weighted accumulation into disjoint row-groups
+        // of `out_batch[tok * d_model .. (tok + 1) * d_model]`.
+        let out_base_addr = out_batch.as_mut_ptr() as usize;
+        let rgs_per_s2_tile = (n_down_rgs / 64).clamp(1, 4);
+        let num_s2_tiles = n_down_rgs.div_ceil(rgs_per_s2_tile);
+
+        let used_e2 = dispatcher.dispatch_tiles(dispatch_bytes, num_s2_tiles, |tile_idx| {
+            let rg_start = tile_idx * rgs_per_s2_tile;
+            let rg_end = (rg_start + rgs_per_s2_tile).min(n_down_rgs);
+            for rg in rg_start..rg_end {
+                let r0 = rg * VNNI_ROW_GROUP;
+                let valid = (d_model - r0).min(VNNI_ROW_GROUP);
+                for &(exp_idx, g_start, g_len) in &groups {
+                    let down = &self.experts[exp_idx].down;
+                    for slot in g_start..g_start + g_len {
+                        let (_, _, tok, router_w) = sorted[slot];
+                        let dv = down.eval_row_group(rg, &q_inters[slot], resolved_isa);
+                        // SAFETY: `rg` is uniquely owned by `tile_idx`, so rows `r0..r0+valid`
+                        // across every token `tok` in `out_batch` are strictly disjoint across workers.
+                        unsafe {
+                            let y_ptr = (out_base_addr as *mut f32).add(tok * d_model + r0);
+                            for (j, &val) in dv.iter().enumerate().take(valid) {
+                                *y_ptr.add(j) = val.mul_add(router_w, *y_ptr.add(j));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(VnniExecStats {
+            active_experts: n_groups,
+            touched_bytes,
+            quant_ns,
+            used_e_cores: used_e1 || used_e2,
+            isa: resolved_isa,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1651,6 +1860,170 @@ mod tests {
         assert!(
             cos_vs_f32 > 0.996,
             "expected cosine > 0.996 vs FP32 SwiGLU, got {cos_vs_f32}"
+        );
+    }
+
+    #[test]
+    fn forward_routed_batched_matches_serial_and_handles_zero_and_duplicate_experts() {
+        let d_model = 128usize;
+        let inter_dim = 96usize;
+        let n_cold_experts = 16usize;
+        let m = 5usize;
+        let mut rng = 0x2026_1215_BA7C_0002u64;
+
+        let gu_stride = inter_dim * d_model;
+        let gate_stack: Vec<f32> = (0..n_cold_experts * gu_stride)
+            .map(|_| rand_normal(&mut rng) * 0.08)
+            .collect();
+        let up_stack: Vec<f32> = (0..n_cold_experts * gu_stride)
+            .map(|_| rand_normal(&mut rng) * 0.08)
+            .collect();
+        let down_stack: Vec<f32> = (0..n_cold_experts * gu_stride)
+            .map(|_| rand_normal(&mut rng) * 0.08)
+            .collect();
+
+        let pool = VnniColdExpertPool::quantize_stack(
+            &gate_stack,
+            &up_stack,
+            &down_stack,
+            n_cold_experts,
+            d_model,
+            inter_dim,
+        )
+        .expect("quantize VNNI cold expert pool");
+
+        let x_batch: Vec<f32> = (0..m * d_model).map(|_| rand_normal(&mut rng)).collect();
+
+        // 1. Empty assignments (0 cold experts) -> out_batch remains all zeros, no panic.
+        let mut out_empty = vec![0.0f32; m * d_model];
+        let empty_stats = pool
+            .forward_routed_batched(&x_batch, &[], &mut out_empty)
+            .expect("empty batched call");
+        assert_eq!(empty_stats.active_experts, 0);
+        assert_eq!(empty_stats.touched_bytes, 0);
+        assert!(out_empty.iter().all(|&v| v == 0.0));
+
+        // 2. M = 5 tokens where tokens 0, 2, 4 share cold expert e = 7 and tokens 1, 3 hit e = 12,
+        //    plus extra overlapping assignments to verify multi-expert accumulation per token.
+        let assignments = vec![
+            BatchedExpertAssign { token_idx: 0, expert_id: 7, weight: 0.45 },
+            BatchedExpertAssign { token_idx: 1, expert_id: 12, weight: 0.60 },
+            BatchedExpertAssign { token_idx: 2, expert_id: 7, weight: 0.35 },
+            BatchedExpertAssign { token_idx: 3, expert_id: 12, weight: 0.50 },
+            BatchedExpertAssign { token_idx: 4, expert_id: 7, weight: 0.80 },
+            BatchedExpertAssign { token_idx: 0, expert_id: 12, weight: 0.55 },
+            BatchedExpertAssign { token_idx: 2, expert_id: 3, weight: 0.25 },
+        ];
+
+        let mut out_batched = vec![0.0f32; m * d_model];
+        let stats = pool
+            .forward_routed_batched(&x_batch, &assignments, &mut out_batched)
+            .expect("forward_routed_batched");
+        assert_eq!(stats.active_experts, 3);
+
+        // Reference: M serial calls to forward_routed.
+        let mut out_serial = vec![0.0f32; m * d_model];
+        for tok in 0..m {
+            let routed: Vec<(usize, f32)> = assignments
+                .iter()
+                .filter(|a| a.token_idx == tok)
+                .map(|a| (a.expert_id, a.weight))
+                .collect();
+            pool.forward_routed(
+                &x_batch[tok * d_model..(tok + 1) * d_model],
+                &routed,
+                &mut out_serial[tok * d_model..(tok + 1) * d_model],
+            )
+            .expect("serial forward_routed");
+        }
+
+        let mut max_abs_diff = 0.0f32;
+        for (&vb, &vs) in out_batched.iter().zip(out_serial.iter()) {
+            max_abs_diff = max_abs_diff.max((vb - vs).abs());
+        }
+        assert!(
+            max_abs_diff < 1e-4,
+            "batched vs serial max abs diff {max_abs_diff} >= 1e-4"
+        );
+    }
+
+    #[test]
+    fn forward_routed_batched_unlocks_e_cores_above_8mib_for_m_gt_1() {
+        // Construct 5 zeroed experts of shape (d_model=1024, inter_dim=1024):
+        // each expert is ~1.73 MiB, so 5 unique active experts touch ~8.64 MiB >= 8 MiB.
+        let d_model = 1024usize;
+        let inter_dim = 1024usize;
+        let make_zero_mat = |rows: usize, cols: usize| -> VnniPackedMatrix {
+            let n_row_groups = rows / VNNI_ROW_GROUP;
+            let n_blocks = cols / VNNI_BLK_SIZE;
+            VnniPackedMatrix {
+                rows,
+                cols,
+                padded_rows: rows,
+                padded_cols: cols,
+                n_row_groups,
+                n_blocks,
+                packed_u4: Aligned64Bytes::zeroed(n_row_groups * n_blocks * TILE_PACKED_BYTES),
+                scales_f16: Aligned64U16::zeroed(n_row_groups * n_blocks * VNNI_ROW_GROUP),
+            }
+        };
+        let experts: Vec<VnniExpertWeights> = (0..5)
+            .map(|_| VnniExpertWeights {
+                d_model,
+                inter_dim,
+                gate: make_zero_mat(inter_dim, d_model),
+                up: make_zero_mat(inter_dim, d_model),
+                down: make_zero_mat(d_model, inter_dim),
+            })
+            .collect();
+        let pool = VnniColdExpertPool::new(experts, d_model, inter_dim).unwrap();
+        let dispatcher = HybridCpuDispatcher::global();
+        let has_e_cores = !dispatcher.topology().e_cores.is_empty();
+
+        // M = 1 with >= 8 MiB touched stays strictly on 8P P-cores.
+        let x1 = vec![0.1f32; d_model];
+        let mut out1 = vec![0.0f32; d_model];
+        let assigns_m1: Vec<BatchedExpertAssign> = (0..5)
+            .map(|e| BatchedExpertAssign {
+                token_idx: 0,
+                expert_id: e,
+                weight: 0.2,
+            })
+            .collect();
+        let st1 = pool
+            .forward_routed_batched_with_isa(
+                &x1,
+                &assigns_m1,
+                &mut out1,
+                VnniIsaKernel::Auto,
+                dispatcher,
+            )
+            .unwrap();
+        assert!(st1.touched_bytes >= TOUCHED_BYTES_THRESHOLD);
+        assert!(!st1.used_e_cores, "M=1 must remain pinned to 8P P-cores");
+
+        // M = 2 with >= 8 MiB touched unlocks all 24 P+E threads when host has E-cores.
+        let x2 = vec![0.1f32; 2 * d_model];
+        let mut out2 = vec![0.0f32; 2 * d_model];
+        let mut assigns_m2 = assigns_m1;
+        assigns_m2.push(BatchedExpertAssign {
+            token_idx: 1,
+            expert_id: 0,
+            weight: 0.5,
+        });
+        let st2 = pool
+            .forward_routed_batched_with_isa(
+                &x2,
+                &assigns_m2,
+                &mut out2,
+                VnniIsaKernel::Auto,
+                dispatcher,
+            )
+            .unwrap();
+        assert!(st2.touched_bytes >= TOUCHED_BYTES_THRESHOLD);
+        assert_eq!(
+            st2.used_e_cores, has_e_cores,
+            "M>1 with touched_bytes >= 8 MiB must unlock E-cores when present"
         );
     }
 }

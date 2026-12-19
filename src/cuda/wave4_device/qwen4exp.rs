@@ -7,7 +7,7 @@ use crate::cuda::{
     Backend, CudaContext, CudaFunction, CudaMatmul, CudaOptions, CudaSlice, CudaStream,
     DeviceTensor, HashMap, KvCacheType, LaunchConfig, PushKernelArg, failure,
     kv::{KvBuffer, KvFormat},
-    matvec_grid, result as cuda_result, sys,
+    generic_matvec_kernel, matvec_grid, result as cuda_result, sys,
 };
 use crate::reference::state::{State, greedy};
 use crate::reference::wave4::qwen4exp::{
@@ -2381,7 +2381,7 @@ impl Qwen4ExpCuda {
                                     );
                                     w4_launch!(
                                         self,
-                                        moe_kernel,
+                                        generic_matvec_kernel(moe_kernel, gu.kind),
                                         grid,
                                         &gu.bytes,
                                         &gu.kind,
@@ -2443,7 +2443,7 @@ impl Qwen4ExpCuda {
                                         );
                                         w4_launch!(
                                             self,
-                                            moe_kernel,
+                                            generic_matvec_kernel(moe_kernel, gate.kind),
                                             grid_g,
                                             &gate.bytes,
                                             &gate.kind,
@@ -2464,7 +2464,7 @@ impl Qwen4ExpCuda {
                                         );
                                         w4_launch!(
                                             self,
-                                            moe_kernel,
+                                            generic_matvec_kernel(moe_kernel, up.kind),
                                             grid_u,
                                             &up.bytes,
                                             &up.kind,
@@ -2498,7 +2498,7 @@ impl Qwen4ExpCuda {
                             );
                             w4_launch!(
                                 self,
-                                moe_kernel,
+                                generic_matvec_kernel(moe_kernel, down_exps.kind),
                                 grid_d,
                                 &down_exps.bytes,
                                 &down_exps.kind,
@@ -3316,6 +3316,7 @@ impl Qwen4ExpCuda {
             position,
             valid: true,
             failed: false,
+            rope_delta: 0,
         };
         slot.sampled_token = Some(g0);
         if evaluated > 0 {

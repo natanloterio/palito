@@ -1,5 +1,5 @@
 use super::*;
-use cudarc::driver::PinnedHostSlice;
+use cudarc::driver::{DevicePtr, PinnedHostSlice};
 use std::ffi::CStr;
 
 pub(super) struct CapturedGraph {
@@ -8,6 +8,7 @@ pub(super) struct CapturedGraph {
     stream: Arc<CudaStream>,
     pub node_count: usize,
     pub pdl_edge_count: usize,
+    partials_ptr: u64,
 }
 
 unsafe impl Send for CapturedGraph {}
@@ -177,6 +178,8 @@ pub(super) struct DecodeState {
     ring: Vec<PinnedHostSlice<i32>>,
     step_done: cudarc::driver::CudaEvent,
     pub sampled: Option<i32>,
+    /// Successor table of Token Recycling, kept across requests.
+    recycler: crate::speculative::TokenRecycler,
 }
 
 /// Replays the host lets run ahead of the tokens it has read back.
@@ -184,13 +187,13 @@ const REPLAYS_IN_FLIGHT: usize = 2;
 
 impl DecodeState {
     pub fn bytes(vocabulary: usize) -> u64 {
-        (12 + 2 * vocabulary.div_ceil(256)) as u64 * 4
+        (13 + 2 * vocabulary.div_ceil(256)) as u64 * 4
     }
 
     pub fn new(stream: &Arc<CudaStream>, vocabulary: usize) -> Result<Self> {
         Ok(Self {
             graph: None,
-            control: stream.alloc_zeros(3).map_err(failure)?,
+            control: stream.alloc_zeros(4).map_err(failure)?,
             scores: stream
                 .alloc_zeros(vocabulary.div_ceil(256))
                 .map_err(failure)?,
@@ -209,6 +212,7 @@ impl DecodeState {
                 .new_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))
                 .map_err(failure)?,
             sampled: None,
+            recycler: Default::default(),
         })
     }
 
@@ -372,6 +376,11 @@ impl CudaBackend {
         if std::env::var("PALITO_GRAPH_STATS").is_ok_and(|v| !v.is_empty() && v != "0") {
             eprintln!("[palito-graph] nodes={node_count} pdl_edges={pdl_edge_count}");
         }
+        let partials_ptr = self
+            .work
+            .attention_partials
+            .as_ref()
+            .map_or(0, |p| p.device_ptr(&self.stream).0);
         self.decode
             .as_mut()
             .ok_or_else(|| failure("decode state missing"))?
@@ -381,6 +390,7 @@ impl CudaBackend {
             stream: self.stream.clone(),
             node_count,
             pdl_edge_count,
+            partials_ptr,
         });
         Ok(())
     }
@@ -393,11 +403,36 @@ impl CudaBackend {
             .as_mut()
             .ok_or_else(|| failure("decode state missing"))?;
         self.stream
-            .memcpy_htod(&[token, position as i32, slot], &mut decode.control)
+            .memcpy_htod(
+                &[token, position as i32, slot, self.state.rope_delta],
+                &mut decode.control,
+            )
             .map_err(failure)
     }
 
+    /// Whether the captured decode graph still holds the address of an `attention_partials`
+    /// buffer that a short batched prefill or a tree verification has since replaced.
+    pub(super) fn decode_graph_is_stale(&self) -> bool {
+        let current_partials_ptr = self
+            .work
+            .attention_partials
+            .as_ref()
+            .map_or(0, |p| p.device_ptr(&self.stream).0);
+        self.decode
+            .as_ref()
+            .and_then(|d| d.graph.as_ref())
+            .is_some_and(|g| g.partials_ptr != current_partials_ptr)
+    }
+
+    pub(super) fn ensure_decode_graph_current(&mut self) -> Result<()> {
+        if self.decode_graph_is_stale() {
+            self.capture_decode_graph()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn replay_decode(&mut self, token: i32, position: usize) -> Result<()> {
+        self.ensure_decode_graph_current()?;
         if let Some(def) = &mut self.deferred_embedding {
             self.stream.synchronize().map_err(failure)?;
             def.stage_decode_token(token)?;
@@ -491,8 +526,31 @@ impl CudaBackend {
         // Automatic Hybrid EAGLE-3 + SuffixDecoding when a `.palito` bundle with
         // an embedded EAGLE-3 draft head is loaded (100% lossless greedy parity),
         // gated off at long context where pipelined CUDA Graph single-token decode is faster.
-        if self.auto_eagle3_active(self.state.position) && !self.prompt_history.is_empty() {
+        // The draft K/V cache needs every target row's token, so `prompt_history` must
+        // cover the whole cache.
+        if self.auto_eagle3_active(self.state.position)
+            && !self.prompt_history.is_empty()
+            && self.prompt_history.len() == self.state.position
+        {
             return self.sample_eagle3_hybrid_tokens(first, count, until_eog, sink);
+        }
+        if self.token_recycling_enabled() {
+            return self.sample_recycled_tokens(first, count, until_eog, sink);
+        }
+        self.sample_plain_tokens(first, count, until_eog, sink)
+    }
+
+    /// Token-by-token greedy decoding of `count` tokens including `first`, which the caller
+    /// has already passed to `sink`.
+    fn sample_plain_tokens(
+        &mut self,
+        first: i32,
+        count: usize,
+        until_eog: bool,
+        sink: &mut dyn FnMut(i32) -> Result<()>,
+    ) -> Result<Vec<i32>> {
+        if count <= 1 {
+            return Ok(vec![first]);
         }
         // Uncaptured PLT1 without EAGLE-3: step token-by-token.
         if self
@@ -515,6 +573,8 @@ impl CudaBackend {
             }
             return Ok(tokens);
         }
+        // The loops below launch the graph without going through `replay_decode`.
+        self.ensure_decode_graph_current()?;
         self.state.valid = false;
         self.state.failed = true;
         if let Some(prefix) = &mut self.prefix {
@@ -666,9 +726,9 @@ impl CudaBackend {
         Ok(tokens)
     }
 
-    /// Automatic zero-sync Hybrid EAGLE-3 + SuffixDecoding generation loop used
-    /// whenever a `.palito` bundle with an embedded EAGLE-3 head is loaded.
-    /// Produces 100% identical greedy output while streaming every accepted token.
+    /// Automatic EAGLE-3 + SuffixDecoding generation loop used whenever a `.palito` bundle
+    /// with an embedded EAGLE-3 head is loaded. Drafts a Top-2 tree unless
+    /// `PALITO_EAGLE3_TREE=0` asks for plain chains (see [`crate::speculative::speculate`]).
     fn sample_eagle3_hybrid_tokens(
         &mut self,
         first: i32,
@@ -676,7 +736,7 @@ impl CudaBackend {
         until_eog: bool,
         sink: &mut dyn FnMut(i32) -> Result<()>,
     ) -> Result<Vec<i32>> {
-        use crate::speculative::{SpecTree, SuffixDrafter};
+        use crate::speculative::{SpeculateOptions, SuffixDrafter, TreeCost, speculate};
         const DRAFT_LEN: usize = 7;
 
         let mut suffix = SuffixDrafter::new(8);
@@ -684,87 +744,261 @@ impl CudaBackend {
         suffix.push_tokens(&hist_u32);
         suffix.push_tokens(&[first as u32]);
 
-        let mut pos = self.state.position as u32;
+        let position = self.state.position;
         let pending_start = self.eagle3_pending_start;
-        let pending_len = self.prompt_history.len().saturating_sub(pending_start);
-        if pending_len > 0 {
-            let mut init_toks = Vec::with_capacity(pending_len);
-            if pending_len > 1 {
-                init_toks.extend_from_slice(&self.prompt_history[pending_start + 1..]);
-            }
+        if pending_start < self.prompt_history.len() {
+            let mut init_toks = self.prompt_history[pending_start + 1..].to_vec();
             init_toks.push(first);
             self.eagle3_ingest_tapped_to_dev(&init_toks, pending_start)?;
+            self.eagle3_pending_start = self.prompt_history.len();
         }
-        let mut eagle_pos = self.prompt_history.len();
+        let tree = !std::env::var("PALITO_EAGLE3_TREE").is_ok_and(|v| v == "0");
+        let options = SpeculateOptions {
+            max_draft: DRAFT_LEN,
+            remaining: count - 1,
+            tree: tree.then_some(TreeCost::PLT1_DENSE),
+            give_up: None,
+        };
+        let eog = self.weights.spec.eog.clone();
         let mut tokens = vec![first];
-        let mut root = first;
-        let mut eagle_k: usize = 4;
+        speculate(
+            self,
+            &mut suffix,
+            first as u32,
+            position,
+            &options,
+            |token| until_eog && eog.contains(&(token as i32)),
+            &mut |token| {
+                tokens.push(token as i32);
+                sink(token as i32)
+            },
+        )?;
+        Ok(tokens)
+    }
 
-        while tokens.len() < count {
-            let remaining = count - tokens.len();
-            let suffix_k = DRAFT_LEN.min(remaining);
-            let suffix_draft = suffix.draft(suffix_k);
-            let used_suffix = suffix_draft.len() >= 3;
-            let k_used = if used_suffix {
-                suffix_draft.len()
-            } else {
-                eagle_k.min(remaining)
-            };
-            let tree = if used_suffix {
-                SpecTree::from_chain(root as u32, &suffix_draft)
-            } else {
-                let draft = self.eagle3_draft_chain_from_slot0(eagle_pos, k_used)?;
-                let draft_u32: Vec<u32> = draft.iter().map(|&t| t as u32).collect();
-                SpecTree::from_chain(root as u32, &draft_u32)
-            };
-            let chain_i32: Vec<i32> = tree.tokens.iter().map(|&t| t as i32).collect();
-            let target_i32 = self.verify_chain_greedy(&chain_i32, pos)?;
-            let target_u32: Vec<u32> = target_i32.iter().map(|&t| t as u32).collect();
-            let (accepted_u32, _) = tree.verify_greedy(&target_u32);
+    /// Opt-in (`PALITO_TOKEN_RECYCLING=1`) speculation without a draft model. Limited to the
+    /// plain causal transformers whose tree attention and positions `verify_tree_greedy`
+    /// implements, and to PLT1 projections: GGUF projections may quantize activations to INT8
+    /// in batches but not in single-token decoding, so verification could pick other tokens.
+    pub(super) fn token_recycling_enabled(&self) -> bool {
+        let s = &self.weights.spec;
+        std::env::var("PALITO_TOKEN_RECYCLING").is_ok_and(|v| v == "1")
+            && self.has_plt1_projections()
+            && self.eagle3.is_none()
+            && self.decode.as_ref().is_some_and(|d| d.has_graph())
+            && self.functions.contains_key("greedy_batch_argmax")
+            && !s.multi_slot
+            && s.rotary_dim == s.dim
+            && s.info.batch_tokens >= 16
+            && self.diagnostic.is_none()
+            && self.weights.gemma.is_none()
+            && self.weights.embedding_norm.is_none()
+            && self.weights.position_embedding.is_none()
+    }
 
-            let mut accepted_i32 = Vec::with_capacity(accepted_u32.len());
-            let mut hit_eog = false;
-            for &tok_u32 in &accepted_u32 {
-                if tokens.len() >= count {
-                    break;
-                }
-                let tok = tok_u32 as i32;
-                tokens.push(tok);
-                sink(tok)?;
-                suffix.push_tokens(&[tok_u32]);
-                accepted_i32.push(tok);
-                root = tok;
-                if until_eog && self.is_eog(tok) {
-                    hit_eog = true;
-                    break;
-                }
-            }
-            let pushed = accepted_i32.len();
-            if !used_suffix {
-                eagle_k = if pushed == k_used + 1 {
-                    (eagle_k + 2).min(DRAFT_LEN)
-                } else {
-                    (pushed.saturating_sub(1) + 2).clamp(3, DRAFT_LEN)
-                };
-            }
-            pos += pushed as u32;
-            self.rewind_to(pos)?;
-            self.prompt_history.extend_from_slice(&accepted_i32);
-            if hit_eog || tokens.len() >= count {
-                break;
-            }
-            let need_eagle_next = suffix.draft(DRAFT_LEN.min(count - tokens.len())).len() < 3;
-            if need_eagle_next {
-                self.eagle3_ingest_tapped_to_dev(&accepted_i32, eagle_pos)?;
-            } else {
-                self.eagle3_ingest_tapped_opt(&accepted_i32, eagle_pos, false)?;
-            }
-            eagle_pos += pushed;
+    fn has_plt1_projections(&self) -> bool {
+        #[cfg(feature = "qtip-research")]
+        {
+            self.plt1_hyb.is_some()
         }
+        #[cfg(not(feature = "qtip-research"))]
+        false
+    }
+
+    /// Speculates with Token Recycling + SuffixDecoding, and finishes with plain decoding once
+    /// a window of steps accepts too little.
+    fn sample_recycled_tokens(
+        &mut self,
+        first: i32,
+        count: usize,
+        until_eog: bool,
+        sink: &mut dyn FnMut(i32) -> Result<()>,
+    ) -> Result<Vec<i32>> {
+        use crate::speculative::{GiveUp, SpeculateOptions, SuffixDrafter, TreeCost, speculate};
+
+        // Batched prefill or tree verification can reallocate `attention_partials` after the
+        // initial decode graph capture. Ensure tree capacity and recapture `decode.graph` whenever
+        // the buffer pointer no longer matches the captured graph.
+        self.stream.synchronize().map_err(failure)?;
+        self.ensure_tree_attention_partials()?;
+        self.ensure_decode_graph_current()?;
+
+        let position = self.state.position;
+        let mut suffix = SuffixDrafter::new(8);
+        let mut table = match &mut self.decode {
+            Some(decode) => std::mem::take(&mut decode.recycler),
+            None => Default::default(),
+        };
+        // The prompt is only known when the backend recorded it (`prompt_history`).
+        if self.prompt_history.len() == position {
+            let mut prompt: Vec<u32> = self.prompt_history.iter().map(|&t| t as u32).collect();
+            prompt.push(first as u32);
+            table.observe_text(&prompt);
+            suffix.push_tokens(&prompt);
+        } else {
+            suffix.push_tokens(&[first as u32]);
+        }
+        let options = SpeculateOptions {
+            max_draft: 7,
+            remaining: count - 1,
+            tree: Some(TreeCost::PLT1_DENSE),
+            // A verification costs about 1.3 single-token steps on PLT1 (3.9 ms against
+            // 3.0 ms on Qwen3-8B).
+            give_up: Some(GiveUp {
+                steps: 24,
+                min_tokens_per_step: 1.35,
+            }),
+        };
+        let eog = self.weights.spec.eog.clone();
+        let mut tokens = vec![first];
+        let mut device = Recycling {
+            backend: self,
+            table,
+            root: first as u32,
+        };
+        let left = speculate(
+            &mut device,
+            &mut suffix,
+            first as u32,
+            position,
+            &options,
+            |token| until_eog && eog.contains(&(token as i32)),
+            &mut |token| {
+                tokens.push(token as i32);
+                sink(token as i32)
+            },
+        );
+        let table = device.table;
         if let Some(decode) = &mut self.decode {
-            decode.sampled = tokens.last().copied();
+            decode.recycler = table;
+        }
+        let left = left?;
+        if left > 0 {
+            let last = *tokens.last().expect("starts with `first`");
+            let rest = self.sample_plain_tokens(last, left + 1, until_eog, sink)?;
+            tokens.extend_from_slice(&rest[1..]);
         }
         Ok(tokens)
+    }
+}
+
+/// [`CudaBackend`] drafting from a [`crate::speculative::TokenRecycler`].
+struct Recycling<'a> {
+    backend: &'a mut CudaBackend,
+    table: crate::speculative::TokenRecycler,
+    root: u32,
+}
+
+impl crate::speculative::TreeSpeculator for Recycling<'_> {
+    fn draft_levels(
+        &mut self,
+        _position: usize,
+        count: usize,
+    ) -> Result<Vec<crate::speculative::DraftLevel>> {
+        Ok(self.table.draft(self.root, count))
+    }
+
+    fn verify_tree(
+        &mut self,
+        tree: &crate::speculative::SpecTree,
+        position: usize,
+    ) -> Result<Vec<u32>> {
+        let target = self.backend.verify_tree(tree, position)?;
+        self.table.score(tree.tokens[0], target[0]);
+        // Single-node steps replay the decode graph, which keeps no batched logits.
+        if tree.len() > 1 {
+            let candidates = self.backend.verified_top2(tree.len())?;
+            for (&token, level) in tree.tokens.iter().zip(candidates) {
+                self.table.observe(token, level);
+            }
+        } else {
+            self.table.observe_text(&[tree.tokens[0], target[0]]);
+        }
+        Ok(target)
+    }
+
+    fn commit(
+        &mut self,
+        tree: &crate::speculative::SpecTree,
+        accepted: &crate::speculative::AcceptedPath,
+        position: usize,
+    ) -> Result<()> {
+        if let Some(&last) = accepted.tokens.last() {
+            self.root = last;
+        }
+        self.backend.commit(tree, accepted, position)
+    }
+
+    fn ingest(&mut self, _accepted: &[u32], _position: usize, _draft_next: bool) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl crate::speculative::TreeSpeculator for CudaBackend {
+    fn draft_levels(
+        &mut self,
+        position: usize,
+        count: usize,
+    ) -> Result<Vec<crate::speculative::DraftLevel>> {
+        self.eagle3_draft_levels_from_slot0(position, count)
+    }
+
+    fn verify_tree(
+        &mut self,
+        tree: &crate::speculative::SpecTree,
+        position: usize,
+    ) -> Result<Vec<u32>> {
+        let target = if tree.is_chain() && (tree.len() == 1 || self.deferred_embedding.is_none()) {
+            let chain: Vec<i32> = tree.tokens.iter().map(|&t| t as i32).collect();
+            self.verify_chain_greedy(&chain, position as u32)?
+        } else {
+            self.verify_tree_greedy_graphed(tree, position as u32)?
+        };
+        let vocab = self.weights.spec.info.vocab_tokens;
+        target
+            .into_iter()
+            .map(|t| {
+                u32::try_from(t)
+                    .ok()
+                    .filter(|&t| t < vocab)
+                    .ok_or_else(|| failure("nonfinite logits in speculative verification"))
+            })
+            .collect()
+    }
+
+    fn commit(
+        &mut self,
+        tree: &crate::speculative::SpecTree,
+        accepted: &crate::speculative::AcceptedPath,
+        position: usize,
+    ) -> Result<()> {
+        // Moves rows only if the path left the chain; also sets the K/V position.
+        self.compact_tree_kv(position as u32, &accepted.path_nodes)?;
+        // `prompt_history` mirrors the committed K/V rows. Single-node verification
+        // (`evaluate_for_sampling`) has already appended its row.
+        if self.prompt_history.len() >= position {
+            self.prompt_history.truncate(position);
+            self.prompt_history
+                .extend(accepted.path_nodes.iter().map(|&n| tree.tokens[n] as i32));
+        }
+        // The tapped hidden states of these rows wait for `ingest`. If generation ends here,
+        // the next evaluation flushes them.
+        self.eagle3_pending_start = position;
+        if let Some(decode) = &mut self.decode {
+            decode.sampled = accepted.tokens.last().map(|&t| t as i32);
+        }
+        Ok(())
+    }
+
+    fn ingest(&mut self, accepted: &[u32], position: usize, draft_next: bool) -> Result<()> {
+        let accepted: Vec<i32> = accepted.iter().map(|&t| t as i32).collect();
+        if draft_next {
+            self.eagle3_ingest_tapped_to_dev(&accepted, position)?;
+        } else {
+            self.eagle3_ingest_tapped_opt(&accepted, position, false)?;
+        }
+        self.eagle3_pending_start = position + accepted.len();
+        Ok(())
     }
 }
 
@@ -975,7 +1209,7 @@ mod tests {
                 let mut state = DecodeState::new(&harness.stream, count)?;
                 harness
                     .stream
-                    .memcpy_htod(&[0, 7, 0], &mut state.control)
+                    .memcpy_htod(&[0, 7, 0, 0], &mut state.control)
                     .map_err(failure)?;
                 let mut status = harness.stream.alloc_zeros::<i32>(1).map_err(failure)?;
                 let n = count as i32;
@@ -1008,7 +1242,7 @@ mod tests {
                     assert_eq!(actual[0], greedy(&values)?);
                     assert_eq!(
                         harness.stream.clone_dtoh(&state.control).map_err(failure)?,
-                        [actual[0], 8, 1]
+                        [actual[0], 8, 1, 0]
                     );
                 }
                 assert!(actual[1..8].iter().all(|&id| id == 0));

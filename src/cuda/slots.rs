@@ -3,10 +3,42 @@
 //! graph. The active slot's state lives in the backend's own fields, so the
 //! numerical code does not know slots exist.
 
-use super::{CudaBackend, State, decode, failure, invalid, kv, prefix};
+use super::{CudaBackend, State, decode, failure, invalid, kv, paged_kv, prefix};
 use crate::{Result, slots::SlotBackend};
 use cudarc::driver::{CudaSlice, CudaStream};
 use std::{mem::swap, sync::Arc};
+
+/// Partition `n` decode rows into chunks of size `<= cap` (with `cap >= 2`).
+///
+/// - For `n <= cap`: single chunk `[n]` (zero-overhead pass-through).
+/// - For `n > cap`: splits into chunks of at most `cap` while avoiding a 1-row tail
+///   (since `decode_slots` / `decode_slots_sampled` require `chunk.len() >= 2`).
+///   When `n % cap == 1` and `cap >= 3`, the final two chunks become `[cap - 1, 2]`
+///   (e.g. `17 -> [15, 2]`, `32 -> [16, 16]`, `33 -> [16, 15, 2]`, `64 -> [16, 16, 16, 16]`).
+pub(super) fn tile_decode_batch_lens(n: usize, cap: usize) -> Vec<usize> {
+    if n == 0 || cap == 0 {
+        return Vec::new();
+    }
+    if n <= cap {
+        return vec![n];
+    }
+    let full = n / cap;
+    let rem = n % cap;
+    if rem == 0 {
+        return vec![cap; full];
+    }
+    if rem == 1 && cap >= 3 {
+        let mut out = Vec::with_capacity(full + 1);
+        out.resize(full - 1, cap);
+        out.push(cap - 1);
+        out.push(2);
+        return out;
+    }
+    let mut out = Vec::with_capacity(full + 1);
+    out.resize(full, cap);
+    out.push(rem);
+    out
+}
 
 /// The state of a slot that is not active.
 pub(super) struct ParkedSlot {
@@ -14,6 +46,7 @@ pub(super) struct ParkedSlot {
     pub(super) decode: Option<decode::DecodeState>,
     pub(super) keys: Vec<kv::KvBuffer>,
     pub(super) values: Vec<kv::KvBuffer>,
+    pub(super) paged_seq: Option<paged_kv::SequenceKvState>,
     k_bounds: Vec<CudaSlice<u16>>,
     quest_built_pages: usize,
     logits: Vec<f32>,
@@ -38,20 +71,30 @@ pub(super) struct SlotShape {
 pub(super) fn park_slots(
     stream: &Arc<CudaStream>,
     shape: &SlotShape,
+    paged_arena: Option<&paged_kv::PagedKvArena>,
 ) -> Result<Vec<Option<ParkedSlot>>> {
     let mut parked = vec![];
     parked.push(None);
     for _ in 1..shape.slots {
-        parked.push(Some(new_slot(stream, shape)?));
+        parked.push(Some(new_slot(stream, shape, paged_arena)?));
     }
     Ok(parked)
 }
 
-fn new_slot(stream: &Arc<CudaStream>, shape: &SlotShape) -> Result<ParkedSlot> {
-    let buffers = || {
-        (0..shape.layers)
-            .map(|_| kv::KvBuffer::zeros(stream, shape.kv_elements, shape.kv_format))
-            .collect::<Result<Vec<_>>>()
+fn new_slot(
+    stream: &Arc<CudaStream>,
+    shape: &SlotShape,
+    paged_arena: Option<&paged_kv::PagedKvArena>,
+) -> Result<ParkedSlot> {
+    let (keys, values, paged_seq) = if let Some(arena) = paged_arena {
+        (Vec::new(), Vec::new(), Some(arena.new_sequence()?))
+    } else {
+        let buffers = || {
+            (0..shape.layers)
+                .map(|_| kv::KvBuffer::zeros(stream, shape.kv_elements, shape.kv_format))
+                .collect::<Result<Vec<_>>>()
+        };
+        (buffers()?, buffers()?, None)
     };
     let k_bounds = if shape.k_bounds_elements > 0 {
         (0..shape.layers)
@@ -65,29 +108,30 @@ fn new_slot(stream: &Arc<CudaStream>, shape: &SlotShape) -> Result<ParkedSlot> {
             .decode_graph
             .then(|| decode::DecodeState::new(stream, shape.vocabulary))
             .transpose()?,
-        keys: buffers()?,
-        values: buffers()?,
+        keys,
+        values,
+        paged_seq,
         k_bounds,
         quest_built_pages: 0,
         logits: vec![0.0; shape.vocabulary],
         state: State::default(),
-        prefix: shape.prefix_cache.then(prefix::PrefixCache::default),
+        prefix: (shape.prefix_cache && paged_arena.is_none()).then(prefix::PrefixCache::default),
         prompt_open: false,
     })
 }
 
 impl CudaBackend {
-    /// Waits for the device and makes `slot` the active one.
+    /// Makes `slot` the active one, latching any unread status failure on actual switches.
     fn activate(&mut self, slot: usize) -> Result<()> {
         if slot >= self.parked.len() {
             return Err(invalid("slot out of range"));
         }
-        self.stream.synchronize().map_err(failure)?;
         if slot == self.active_slot {
             return Ok(());
         }
         // An unread speculative replay may have set the shared status word after the
         // outgoing slot's last turn; latch it onto that slot and clear before switching.
+        // The DtoH + synchronize below orders all prior work on `self.stream`.
         let mut status = [0i32];
         self.stream
             .memcpy_dtoh(&self.work.status, &mut status[..])
@@ -98,7 +142,6 @@ impl CudaBackend {
             self.stream
                 .memset_zeros(&mut self.work.status)
                 .map_err(failure)?;
-            self.stream.synchronize().map_err(failure)?;
         }
         let mut next = self.parked[slot]
             .take()
@@ -106,6 +149,7 @@ impl CudaBackend {
         swap(&mut self.decode, &mut next.decode);
         swap(&mut self.keys, &mut next.keys);
         swap(&mut self.values, &mut next.values);
+        swap(&mut self.paged_seq, &mut next.paged_seq);
         swap(&mut self.k_bounds, &mut next.k_bounds);
         swap(&mut self.quest_built_pages, &mut next.quest_built_pages);
         swap(&mut self.logits, &mut next.logits);
@@ -166,12 +210,54 @@ impl CudaBackend {
             return Err(invalid("slot out of range"));
         }
         self.clear_slot_live_prompt(slot);
+        if self.paged_kv.is_some() {
+            let use_radix = self.paged_prefix_cache;
+            if slot == self.active_slot {
+                self.stream
+                    .memset_zeros(&mut self.work.status)
+                    .map_err(failure)?;
+                self.state = State::default();
+                self.diagnostic = None;
+                if let Some(decode) = &mut self.decode {
+                    decode.sampled = None;
+                }
+                self.quest_built_pages = 0;
+                self.prompt_history.clear();
+                self.eagle3_pending_start = 0;
+                self.prompt_open = true;
+                let arena = self.paged_kv.as_mut().unwrap();
+                let seq = self
+                    .paged_seq
+                    .as_mut()
+                    .ok_or_else(|| failure("active slot paged KV state missing"))?;
+                let restored = arena.restore_sequence_from_prefix_into(seq, prompt, use_radix)?;
+                self.state.position = restored;
+                return Ok(restored);
+            }
+            let arena = self.paged_kv.as_mut().unwrap();
+            let parked = self.parked[slot]
+                .as_mut()
+                .ok_or_else(|| failure("slot state missing"))?;
+            parked.state = State::default();
+            if let Some(decode) = &mut parked.decode {
+                decode.sampled = None;
+            }
+            parked.quest_built_pages = 0;
+            parked.prompt_open = true;
+            let seq = parked
+                .paged_seq
+                .as_mut()
+                .ok_or_else(|| failure("parked slot paged KV state missing"))?;
+            let restored = arena.restore_sequence_from_prefix_into(seq, prompt, use_radix)?;
+            parked.state.position = restored;
+            return Ok(restored);
+        }
         if !self.k_bounds.is_empty() || self.eagle3.is_some() {
             self.activate(slot)?;
             crate::backend::Backend::reset(self)?;
             return crate::backend::Backend::restore_prefix(self, prompt);
         }
-        let exact = self.exact_slot_prefix();
+        let exact = self.slot_prefix_is_exact();
         if slot == self.active_slot {
             self.stream
                 .memset_zeros(&mut self.work.status)
@@ -348,14 +434,21 @@ impl SlotBackend for CudaBackend {
             self.ensure_slot_batch_outputs()?;
         }
         self.activate(slot)?;
-        // Slot 0's graph is captured at open, the others on first use.
-        if self.decode.as_ref().is_some_and(|d| !d.has_graph()) {
+        // Slot 0's graph is captured at open, the others on first use (skipped in paged-KV mode).
+        if self.paged_kv.is_none() && self.decode.as_ref().is_some_and(|d| !d.has_graph()) {
             self.capture_decode_graph()?;
         }
         Ok(())
     }
 
     fn restorable(&self, slot: usize, prompt: &[i32]) -> usize {
+        if let Some(arena) = &self.paged_kv {
+            return if self.paged_prefix_cache {
+                arena.radix.restorable_prefix_len(prompt)
+            } else {
+                0
+            };
+        }
         let cache = if slot == self.active_slot {
             self.prefix.as_ref()
         } else {
@@ -364,7 +457,7 @@ impl SlotBackend for CudaBackend {
                 .and_then(Option::as_ref)
                 .and_then(|parked| parked.prefix.as_ref())
         };
-        let exact = self.exact_slot_prefix();
+        let exact = self.slot_prefix_is_exact();
         cache.map_or(0, |cache| cache.restorable(prompt, exact))
     }
 
@@ -383,11 +476,47 @@ impl SlotBackend for CudaBackend {
     }
 
     fn batch_capacity(&self) -> usize {
-        self.slot_batch_capacity()
+        let cap = self.slot_batch_capacity();
+        if cap >= 2 {
+            self.parked.len().min(crate::slots::MAX_SLOTS as usize)
+        } else {
+            cap
+        }
     }
 
     fn decode_batch(&mut self, rows: &[crate::slots::BatchRow]) -> Result<Vec<i32>> {
-        self.decode_slots(rows)
+        let cap = self.slot_batch_capacity();
+        if cap < 2 || rows.len() <= cap {
+            return self.decode_slots(rows);
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        let mut offset = 0;
+        for len in tile_decode_batch_lens(rows.len(), cap) {
+            out.extend(self.decode_slots(&rows[offset..offset + len])?);
+            offset += len;
+        }
+        Ok(out)
+    }
+
+    fn supports_sampled_batch(&self) -> bool {
+        self.slot_sample_supported()
+    }
+
+    fn decode_batch_sampled(
+        &mut self,
+        rows: &[crate::slots::SampledBatchRow<'_>],
+    ) -> Result<Vec<crate::slots::BatchOutput>> {
+        let cap = self.slot_batch_capacity();
+        if cap < 2 || rows.len() <= cap {
+            return self.decode_slots_sampled(rows);
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        let mut offset = 0;
+        for len in tile_decode_batch_lens(rows.len(), cap) {
+            out.extend(self.decode_slots_sampled(&rows[offset..offset + len])?);
+            offset += len;
+        }
+        Ok(out)
     }
 
     fn prompt_batch_capacity(&self) -> usize {
@@ -407,7 +536,7 @@ impl SlotBackend for CudaBackend {
     }
 
     fn prompt_chunk_invariant_slots(&self) -> bool {
-        self.exact_slot_prefix()
+        self.slot_prefix_is_exact()
     }
 
     fn supports_prompt_chunks(&self) -> bool {
@@ -419,5 +548,84 @@ impl SlotBackend for CudaBackend {
         chunks: &[crate::slots::PromptChunk],
     ) -> Result<Vec<Option<i32>>> {
         self.prefill_slot_chunks(chunks)
+    }
+
+    fn prefill_chunks_sampled(
+        &mut self,
+        chunks: &[crate::slots::SampledPromptChunk<'_>],
+    ) -> Result<Vec<Option<crate::slots::BatchOutput>>> {
+        self.prefill_slot_chunks_sampled(chunks)
+    }
+
+    fn peek_prefix_len(&self, prompt: &[i32]) -> usize {
+        if let Some(arena) = &self.paged_kv {
+            return if self.paged_prefix_cache {
+                arena.peek_prefix_len(prompt)
+            } else {
+                0
+            };
+        }
+        let exact = self.slot_prefix_is_exact();
+        let mut best = self
+            .prefix
+            .as_ref()
+            .map_or(0, |cache| cache.restorable(prompt, exact));
+        for parked in self.parked.iter().flatten() {
+            if let Some(cache) = &parked.prefix {
+                best = best.max(cache.restorable(prompt, exact));
+            }
+        }
+        best
+    }
+
+    fn supports_overlap_decode(&self) -> bool {
+        self.slot_overlap_supported()
+    }
+
+    fn launch_decode_batch_overlap(
+        &mut self,
+        rows: &[crate::slots::SampledBatchRow<'_>],
+        from_prev_ring: Option<usize>,
+    ) -> Result<crate::slots::OverlapStep> {
+        self.launch_decode_slots_overlap(rows, from_prev_ring)
+    }
+
+    fn collect_decode_batch_overlap(
+        &mut self,
+        step: crate::slots::OverlapStep,
+    ) -> Result<Vec<i32>> {
+        self.collect_decode_slots_overlap(step)
+    }
+
+    fn rollback_slot_position(&mut self, slot: usize, steps: usize) -> Result<()> {
+        self.rollback_slot_pos(slot, steps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tile_decode_batch_lens;
+
+    #[test]
+    fn tile_decode_batch_lens_covers_2_to_64_without_singleton_tails() {
+        for n in 2..=64 {
+            let chunks = tile_decode_batch_lens(n, 16);
+            assert!(!chunks.is_empty(), "n={n}");
+            assert_eq!(chunks.iter().sum::<usize>(), n, "n={n}, chunks={chunks:?}");
+            for &len in &chunks {
+                assert!(
+                    (2..=16).contains(&len),
+                    "n={n} produced invalid chunk len {len} in {chunks:?}"
+                );
+            }
+            if n <= 16 {
+                assert_eq!(chunks, vec![n], "n={n} must be single pass-through chunk");
+            }
+        }
+        assert_eq!(tile_decode_batch_lens(17, 16), vec![15, 2]);
+        assert_eq!(tile_decode_batch_lens(32, 16), vec![16, 16]);
+        assert_eq!(tile_decode_batch_lens(33, 16), vec![16, 15, 2]);
+        assert_eq!(tile_decode_batch_lens(49, 16), vec![16, 16, 15, 2]);
+        assert_eq!(tile_decode_batch_lens(64, 16), vec![16, 16, 16, 16]);
     }
 }

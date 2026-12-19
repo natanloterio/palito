@@ -29,10 +29,22 @@ LABEL_W, BAR_W, RIGHT, BAR_H, GAP = 235, 430, 85, 17, 4
 
 
 def bar_chart(title: str, legend: list[tuple[str, str]], groups: list, vmax: float, ticks: list[int]) -> str:
+    width = LABEL_W + BAR_W + RIGHT
+    lx, ly, leg = 16.0, 34, []
+    for name, color in legend:
+        item_w = 24.0 + 6.8 * len(name)
+        if lx > 16.0 and lx + item_w > width - 12:
+            lx = 16.0
+            ly += 18
+        leg.append(
+            f'<rect x="{lx:.1f}" y="{ly}" width="11" height="11" rx="2" fill="{color}"/><text x="{lx+16:.1f}" y="{ly+10}" font-size="12">{xml_escape(name)}</text>'
+        )
+        lx += item_w
+    y0 = ly + 32
     rows = []
-    y = 66
+    y = y0
     for label, sub, bars, note in groups:
-        if label and y > 66:
+        if label and y > y0:
             y += 14
         h = len(bars) * (BAR_H + GAP) - GAP
         rows.append(
@@ -57,15 +69,8 @@ def bar_chart(title: str, legend: list[tuple[str, str]], groups: list, vmax: flo
     grid = []
     for t in ticks:
         x = LABEL_W + BAR_W * t / vmax
-        grid.append(f'<line x1="{x:.1f}" y1="58" x2="{x:.1f}" y2="{y-10}" class="grid" stroke-width="1"/>')
+        grid.append(f'<line x1="{x:.1f}" y1="{y0-8}" x2="{x:.1f}" y2="{y-10}" class="grid" stroke-width="1"/>')
         grid.append(f'<text x="{x:.1f}" y="{y+6}" text-anchor="middle" font-size="11" class="muted">{t:,}</text>')
-    lx, leg = LABEL_W, []
-    for name, color in legend:
-        leg.append(
-            f'<rect x="{lx}" y="34" width="11" height="11" rx="2" fill="{color}"/><text x="{lx+16}" y="44" font-size="12">{xml_escape(name)}</text>'
-        )
-        lx += 28 + 6.8 * len(name)
-    width = LABEL_W + BAR_W + RIGHT
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">{STYLE}'
         f'<text x="16" y="22" font-size="15" font-weight="700">{xml_escape(title)}</text>'
@@ -91,7 +96,8 @@ def gen_suite1():
         if key not in d:
             continue
         engs = d[key]["engines"]
-        p_v = engs["palito_v0.20_pure"]["sizes"]["512"]["decode_tps_median"]
+        p_eng = engs.get("palito_pure_decode") or engs["palito_v0.20_pure"]
+        p_v = p_eng["sizes"]["512"]["decode_tps_median"]
         l_v = engs["llamacpp_cuda13_fa_on"]["sizes"]["512"]["decode_tps_median"]
         o_v = engs["ollama_0.30.7_fa_on"]["sizes"]["512"]["decode_tps_median"]
         ratio = p_v / max(o_v, 1e-6)
@@ -102,7 +108,7 @@ def gen_suite1():
         ))
     svg = bar_chart(
         "Suite 1: Identical-SHA256 GGUF Pure Decode on RTX 5090 (tok/s, higher is better)",
-        [("Palito 0.20.0 (pure)", ORANGE), ("llama.cpp CUDA 13 (-fa on)", BLUE), ("Ollama 0.30.7 (-fa on)", GRAY)],
+        [("Palito 0.26.0 (pure)", ORANGE), ("llama.cpp CUDA 13 (-fa on)", BLUE), ("Ollama 0.30.7 (-fa on)", GRAY)],
         groups, 500, [0, 100, 200, 300, 400, 500],
     )
     (OUT / "suite1-same-bytes-gguf.svg").write_text(svg)
@@ -118,7 +124,8 @@ def gen_suite1():
         if key not in d:
             continue
         engs = d[key]["engines"]
-        pr = engs["palito_v0.20_pure"]["telemetry"]["peak_rss_mib"]
+        p_eng = engs.get("palito_pure_decode") or engs["palito_v0.20_pure"]
+        pr = p_eng["telemetry"]["peak_rss_mib"]
         lr = engs["llamacpp_cuda13_fa_on"]["telemetry"]["peak_rss_mib"]
         orr = engs["ollama_0.30.7_fa_on"]["telemetry"]["peak_rss_mib"]
         save = (1.0 - pr / max(lr, 1.0)) * 100.0
@@ -129,7 +136,7 @@ def gen_suite1():
         ))
     svg_rss = bar_chart(
         "Peak Host RAM (VmHWM MiB) — Zero-Copy Streaming vs mmap/Full-Load (lower is better)",
-        [("Palito 0.20.0", ORANGE), ("llama.cpp CUDA 13", BLUE), ("Ollama 0.30.7", GRAY)],
+        [("Palito 0.26.0", ORANGE), ("llama.cpp CUDA 13", BLUE), ("Ollama 0.30.7", GRAY)],
         rss_groups, 20000, [0, 5000, 10000, 15000, 20000],
     )
     (OUT / "suite1-host-rss.svg").write_text(svg_rss)
@@ -144,41 +151,45 @@ def gen_suite2():
     q8 = d.get("qwen3_8b", {})
     l8 = d.get("llama31_8b", {})
 
-    # Qwen3-8B across Palito PLT1, Palito Q6_K, llama.cpp Q6_K, vLLM FP8, SGLang FP8
-    q_bars = []
-    best_palito_q8 = None
-    vllm_q8 = None
-    if "palito_qwen3_8b_plt1_3bpw" in q8 and "summary" in q8["palito_qwen3_8b_plt1_3bpw"]:
-        v = q8["palito_qwen3_8b_plt1_3bpw"]["summary"]["decode_tps_median"]
-        best_palito_q8 = v
-        q_bars.append((v, ORANGE, f"Palito PLT1 3.0bpw: {v:.1f}"))
-    if "palito_qwen3_8b_q6k" in q8 and "summary" in q8["palito_qwen3_8b_q6k"]:
-        v = q8["palito_qwen3_8b_q6k"]["summary"]["decode_tps_median"]
-        best_palito_q8 = max(best_palito_q8 or 0.0, v)
-        q_bars.append((v, AMBER, f"Palito Q6_K: {v:.1f}"))
-    if "llamacpp_qwen3_8b_q6k" in q8 and "summary" in q8["llamacpp_qwen3_8b_q6k"]:
-        v = q8["llamacpp_qwen3_8b_q6k"]["summary"]["decode_tps_median"]
-        q_bars.append((v, BLUE, f"llama.cpp Q6_K: {v:.1f}"))
-    if "sglang_qwen3_8b_fp8" in q8 and "summary" in q8["sglang_qwen3_8b_fp8"]:
-        v = q8["sglang_qwen3_8b_fp8"]["summary"]["decode_tps_median"]
-        q_bars.append((v, GREEN, f"SGLang FP8: {v:.1f}"))
-    if "vllm_0.26_qwen3_8b_fp8" in q8 and "summary" in q8["vllm_0.26_qwen3_8b_fp8"]:
-        v = q8["vllm_0.26_qwen3_8b_fp8"]["summary"]["decode_tps_median"]
-        vllm_q8 = v
-        q_bars.append((v, PURPLE, f"vLLM 0.26 FP8: {v:.1f}"))
-    if q_bars:
-        q_note = (
-            f"{best_palito_q8 / vllm_q8:.1f}× vs vLLM"
-            if best_palito_q8 and vllm_q8
-            else ""
-        )
-        groups.append(("Qwen3-8B (B=1 Pure)", "PLT1 3.0bpw vs Q6_K vs FP8", q_bars, q_note))
+    # 1. Qwen3-8B 8-bit class head-to-head (Native FP8 & Q8_0)
+    q8bit_bars = []
+    for key, col, lbl in [
+        ("palito_qwen3_8b_fp8", ORANGE, "Palito FP8"),
+        ("palito_qwen3_8b_q8_0", AMBER, "Palito Q8_0"),
+        ("llamacpp_qwen3_8b_q8_0", BLUE, "llama.cpp Q8_0"),
+        ("sglang_qwen3_8b_fp8", GREEN, "SGLang FP8"),
+        ("vllm_0.26_qwen3_8b_fp8", PURPLE, "vLLM FP8"),
+    ]:
+        row = q8.get(key, {})
+        if "summary" in row:
+            v = row["summary"]["decode_tps_median"]
+            ppl = row.get("wikitext2_ppl")
+            ppl_s = f", PPL {ppl:.2f}" if isinstance(ppl, (int, float)) else ""
+            q8bit_bars.append((v, col, f"{lbl}{ppl_s}: {v:.1f}"))
+    if q8bit_bars:
+        groups.append(("Qwen3-8B 8-Bit Class", "Native FP8 (9.22 bpw) & Q8_0 (8.51 bpw)", q8bit_bars, "Palito FP8 #1"))
 
-    # Llama-3.1-8B sub-4-bit
+    # 2. Qwen3-8B smaller formats (separate from 8-bit class)
+    qsmall_bars = []
+    for key, col, lbl in [
+        ("palito_qwen3_8b_plt1_3bpw", AMBER, "Palito PLT1 (3.78 bpw)"),
+        ("palito_qwen3_8b_q6k", TEAL, "Palito Q6_K (6.57 bpw)"),
+        ("llamacpp_qwen3_8b_q6k", GRAY, "llama.cpp Q6_K (6.57 bpw)"),
+    ]:
+        row = q8.get(key, {})
+        if "summary" in row:
+            v = row["summary"]["decode_tps_median"]
+            ppl = row.get("wikitext2_ppl")
+            ppl_s = f", PPL {ppl:.2f}" if isinstance(ppl, (int, float)) else ""
+            qsmall_bars.append((v, col, f"{lbl}{ppl_s}: {v:.1f}"))
+    if qsmall_bars:
+        groups.append(("Qwen3-8B Smaller Formats", "Sub-8-bit (PPL + tok/s)", qsmall_bars, "Lower bpw"))
+
+    # 3. Llama-3.1-8B sub-4-bit
     l_bars = []
     if "palito_llama31_plt1_3bpw" in l8 and "summary" in l8["palito_llama31_plt1_3bpw"]:
         v = l8["palito_llama31_plt1_3bpw"]["summary"]["decode_tps_median"]
-        l_bars.append((v, ORANGE, f"Palito PLT1 3.0bpw (PPL 8.25): {v:.1f}"))
+        l_bars.append((v, AMBER, f"Palito PLT1 3.0bpw (PPL 8.25): {v:.1f}"))
     if "llamacpp_llama31_iq3xxs" in l8 and "summary" in l8["llamacpp_llama31_iq3xxs"]:
         v = l8["llamacpp_llama31_iq3xxs"]["summary"]["decode_tps_median"]
         l_bars.append((v, BLUE, f"llama.cpp IQ3_XXS (PPL 9.09): {v:.1f}"))
@@ -192,8 +203,8 @@ def gen_suite2():
         groups.append(("Llama-3.1-8B Sub-4-Bit", "3.0 bpw Pareto (PPL + tok/s)", l_bars, "Best PPL+Speed"))
 
     svg = bar_chart(
-        "Suite 2: 8B Pure Decode Across Formats & Engines on RTX 5090 (tok/s, higher is better)",
-        [("Palito PLT1", ORANGE), ("Palito GGUF", AMBER), ("llama.cpp", BLUE), ("ExLlamaV3", TEAL), ("SGLang", GREEN), ("vLLM", PURPLE)],
+        "Suite 2: 8B Pure Decode — 8-Bit Class & Sub-8-Bit Formats on RTX 5090 (tok/s, higher is better)",
+        [("Palito FP8", ORANGE), ("Palito Q8_0 / PLT1", AMBER), ("llama.cpp", BLUE), ("SGLang FP8", GREEN), ("vLLM FP8", PURPLE)],
         groups, 450, [0, 100, 200, 300, 400, 450],
     )
     (OUT / "suite2-pareto-8b.svg").write_text(svg)
@@ -288,36 +299,66 @@ def gen_suite5():
     if not p.exists():
         return
     d = json.loads(p.read_text()).get("concurrency", {})
-    groups = []
-    has_palito_q6k = "palito_qwen3_8b_q6k_pc_on" in d and "results" in d["palito_qwen3_8b_q6k_pc_on"]
+
+    # 1. Primary 8-bit class concurrency chart (Palito FP8 & Q8_0 vs SGLang FP8 vs vLLM FP8 vs llama.cpp Q8_0)
+    g8 = []
+    specs_8bit = [
+        ("palito_qwen3_8b_fp8_pc_on", ORANGE, "Palito FP8"),
+        ("palito_qwen3_8b_q8_0_pc_on", AMBER, "Palito Q8_0"),
+        ("sglang_qwen3_8b_fp8_pc_on", GREEN, "SGLang FP8"),
+        ("vllm_0.26_qwen3_8b_fp8_pc_on", PURPLE, "vLLM FP8"),
+        ("llamacpp_qwen3_8b_q8_0_pc_on", BLUE, "llama.cpp Q8_0"),
+    ]
+    present_8bit = [s for s in specs_8bit if s[0] in d and "results" in d[s[0]]]
     for c in ("1", "2", "4", "8", "16"):
         bars = []
-        for k, col, nm in [
-            ("palito_qwen3_8b_plt1_pc_on", ORANGE, "Palito PLT1"),
-            ("palito_qwen3_8b_q6k_pc_on", AMBER, "Palito Q6_K"),
-            ("sglang_qwen3_8b_fp8_pc_on", GREEN, "SGLang FP8"),
-            ("vllm_0.26_qwen3_8b_fp8_pc_on", PURPLE, "vLLM FP8"),
-            ("llamacpp_qwen3_8b_q6k_pc_on", BLUE, "llama.cpp Q6_K"),
-        ]:
-            if k in d and "results" in d[k] and c in d[k]["results"]:
-                v = d[k]["results"][c]["aggregate_tok_s"]
+        for k, col, _ in present_8bit:
+            if c in d[k]["results"]:
+                rc = d[k]["results"][c]
+                v = rc.get("aggregate_tok_s_median", rc["aggregate_tok_s"])
                 bars.append((v, col, f"{v:.0f}"))
         if bars:
-            groups.append((f"c = {c}", "shared prefix ON (aggregate)", bars, ""))
+            note = "Palito #1" if c == "16" else ""
+            g8.append((f"c = {c}", "8-bit class, prefix cache ON", bars, note))
+    if g8:
+        vmax = max(b[0] for _, _, bs, _ in g8 for b in bs) * 1.15
+        vmax = max(500, int((vmax // 500 + 1) * 500))
+        ticks = [0, vmax // 4, vmax // 2, (3 * vmax) // 4, vmax]
+        svg8 = bar_chart(
+            "Suite 5 (8-Bit Class): Qwen3-8B Aggregate tok/s, Prefix Cache ON (v0.26.0)",
+            [(nm, col) for _, col, nm in present_8bit],
+            g8, vmax, ticks,
+        )
+        (OUT / "suite5-8bit-concurrency.svg").write_text(svg8)
+
+    # 2. All-formats overview chart (8-bit class + smaller formats PLT1 / Q6_K clearly labeled)
+    groups = []
+    specs = [
+        ("palito_qwen3_8b_plt1_pc_on", ORANGE, "Palito PLT1 (3.78 bpw)"),
+        ("palito_qwen3_8b_fp8_pc_on", AMBER, "Palito FP8"),
+        ("palito_qwen3_8b_q8_0_pc_on", TEAL, "Palito Q8_0"),
+        ("sglang_qwen3_8b_fp8_pc_on", GREEN, "SGLang FP8"),
+        ("vllm_0.26_qwen3_8b_fp8_pc_on", PURPLE, "vLLM FP8"),
+        ("palito_qwen3_8b_q6k_pc_on", BLUE, "Palito Q6_K"),
+        ("llamacpp_qwen3_8b_q8_0_pc_on", GRAY, "llama.cpp Q8_0"),
+    ]
+    present = [s for s in specs if s[0] in d and "results" in d[s[0]]]
+    for c in ("1", "2", "4", "8", "16"):
+        bars = []
+        for k, col, _ in present:
+            if c in d[k]["results"]:
+                rc = d[k]["results"][c]
+                v = rc.get("aggregate_tok_s_median", rc["aggregate_tok_s"])
+                bars.append((v, col, f"{v:.0f}"))
+        if bars:
+            groups.append((f"c = {c}", "prefix cache ON (aggregate)", bars, ""))
     if groups:
         vmax = max(b[0] for _, _, bs, _ in groups for b in bs) * 1.15
         vmax = max(500, int((vmax // 500 + 1) * 500))
         ticks = [0, vmax // 4, vmax // 2, (3 * vmax) // 4, vmax]
-        legend = [("Palito PLT1", ORANGE)]
-        if has_palito_q6k:
-            legend.append(("Palito Q6_K", AMBER))
-        legend.extend([
-            ("SGLang FP8", GREEN),
-            ("vLLM 0.26 FP8", PURPLE),
-            ("llama.cpp Q6_K", BLUE),
-        ])
+        legend = [(nm, col) for _, col, nm in present]
         svg = bar_chart(
-            "Suite 5: Multi-Client Concurrency Scaling (Qwen3-8B, Aggregate tok/s, Prefix Cache ON)",
+            "Suite 5: Multi-Client Concurrency Scaling (Qwen3-8B, v0.26.0, PC ON)",
             legend,
             groups, vmax, ticks,
         )

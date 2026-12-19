@@ -216,7 +216,209 @@ impl DeviceHadamard {
     }
 }
 
+struct Qwen35StagingSlot {
+    dense_attn: Option<[CudaSlice<u8>; 4]>, // qg, k, v, output
+    delta_attn: Option<[CudaSlice<u8>; 5]>, // qkv, z, alpha, beta, output
+    ffn: [CudaSlice<u8>; 3],                // gate, up, down
+}
+
+struct Qwen35LayerOffload {
+    gpu_layers: usize,
+    slabs: Vec<(bool, crate::cuda::layer_offload::OffloadedLayerSlab)>, // (is_dense_attn, slab)
+    staging: [Qwen35StagingSlot; 2],
+    dma_stream: Arc<CudaStream>,
+    dma_done: [cudarc::driver::CudaEvent; 2],
+    compute_done: [cudarc::driver::CudaEvent; 2],
+    slot_used: [bool; 2],
+    bounce_host: [crate::cuda::layer_offload::HostSlabBacking; 2],
+}
+
+impl Qwen35LayerOffload {
+    fn new(
+        ctx: &Arc<CudaContext>,
+        stream: &Arc<CudaStream>,
+        gpu_layers: usize,
+        slabs: Vec<(bool, crate::cuda::layer_offload::OffloadedLayerSlab)>,
+        max_dense: Option<[usize; 4]>,
+        max_delta: Option<[usize; 5]>,
+        max_ffn: [usize; 3],
+    ) -> Result<Self> {
+        let alloc_u8 = |n: usize| stream.alloc_zeros::<u8>(n.max(1)).map_err(failure);
+        let mk_slot = || -> Result<Qwen35StagingSlot> {
+            Ok(Qwen35StagingSlot {
+                dense_attn: match max_dense {
+                    Some([a, b, c, d]) => Some([alloc_u8(a)?, alloc_u8(b)?, alloc_u8(c)?, alloc_u8(d)?]),
+                    None => None,
+                },
+                delta_attn: match max_delta {
+                    Some([a, b, c, d, e]) => {
+                        Some([alloc_u8(a)?, alloc_u8(b)?, alloc_u8(c)?, alloc_u8(d)?, alloc_u8(e)?])
+                    }
+                    None => None,
+                },
+                ffn: [alloc_u8(max_ffn[0])?, alloc_u8(max_ffn[1])?, alloc_u8(max_ffn[2])?],
+            })
+        };
+        let staging = [mk_slot()?, mk_slot()?];
+        let dma_stream = ctx.new_stream().map_err(failure)?;
+        let flags = Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING);
+        let mk_ev = || ctx.new_event(flags).map_err(failure);
+        let dma_done = [mk_ev()?, mk_ev()?];
+        let compute_done = [mk_ev()?, mk_ev()?];
+        let max_slab = slabs
+            .iter()
+            .map(|(_, s)| s.layout.total_bytes)
+            .max()
+            .unwrap_or(0);
+        let needs_bounce = slabs.iter().any(|(_, s)| {
+            matches!(
+                s.backing,
+                crate::cuda::layer_offload::HostSlabBacking::Ssd { .. }
+            )
+        });
+        let bounce_len = if needs_bounce { max_slab } else { 0 };
+        let bounce_host = [
+            crate::cuda::layer_offload::HostSlabBacking::alloc_host(bounce_len, true),
+            crate::cuda::layer_offload::HostSlabBacking::alloc_host(bounce_len, true),
+        ];
+        Ok(Self {
+            gpu_layers,
+            slabs,
+            staging,
+            dma_stream,
+            dma_done,
+            compute_done,
+            slot_used: [false, false],
+            bounce_host,
+        })
+    }
+
+    fn prefetch_layer(&mut self, layer_idx: usize) -> Result<()> {
+        use cudarc::driver::DevicePtr;
+        let rel = layer_idx
+            .checked_sub(self.gpu_layers)
+            .ok_or_else(|| invalid("qwen35 prefetch_layer for resident layer"))?;
+        let (is_dense, slab) = &self.slabs[rel];
+        let slot = rel % 2;
+        if self.slot_used[slot] {
+            self.dma_stream
+                .wait(&self.compute_done[slot])
+                .map_err(failure)?;
+        }
+        let base_ptr: *const u8 = match &slab.backing {
+            crate::cuda::layer_offload::HostSlabBacking::Pinned { ptr, .. } => *ptr,
+            crate::cuda::layer_offload::HostSlabBacking::Pageable(v) => v.as_ptr(),
+            crate::cuda::layer_offload::HostSlabBacking::Ssd { .. } => {
+                if self.slot_used[slot] {
+                    self.dma_done[slot].synchronize().map_err(failure)?;
+                }
+                let dst = self.bounce_host[slot]
+                    .as_mut_slice()
+                    .ok_or_else(|| invalid("qwen35 bounce buffer missing"))?;
+                slab.copy_into_host_buf(dst)?;
+                dst.as_ptr()
+            }
+        };
+        let st = &self.staging[slot];
+        let mut dsts: Vec<&CudaSlice<u8>> = Vec::with_capacity(8);
+        if *is_dense {
+            let arr = st.dense_attn.as_ref().unwrap();
+            dsts.extend(arr.iter());
+        } else {
+            let arr = st.delta_attn.as_ref().unwrap();
+            dsts.extend(arr.iter());
+        }
+        dsts.extend(st.ffn.iter());
+        for (span, dst_slice) in slab.layout.spans.iter().zip(dsts.into_iter()) {
+            let (dst_ptr, _g) = dst_slice.device_ptr(&self.dma_stream);
+            let src_ptr = unsafe { base_ptr.add(span.offset) }.cast::<std::ffi::c_void>();
+            let status = unsafe {
+                sys::cuMemcpyHtoDAsync_v2(
+                    dst_ptr,
+                    src_ptr,
+                    span.len,
+                    self.dma_stream.cu_stream(),
+                )
+            };
+            if status != sys::cudaError_enum::CUDA_SUCCESS {
+                return Err(crate::Error::Backend(format!(
+                    "qwen35 layer_offload H2D failed: {status:?} (layer={layer_idx} slot={slot} dst_len={} span_len={} is_dense={})",
+                    dst_slice.len(),
+                    span.len,
+                    *is_dense
+                )));
+            }
+        }
+        self.dma_done[slot].record(&self.dma_stream).map_err(failure)?;
+        Ok(())
+    }
+
+    fn swap_into_layer(&mut self, slot: usize, layer: &mut DeviceLayer) {
+        let st = &mut self.staging[slot];
+        match &mut layer.attention {
+            DeviceAttention::Dense { qg, k, v, output, .. } => {
+                let arr = st.dense_attn.as_mut().unwrap();
+                std::mem::swap(&mut qg.bytes, &mut arr[0]);
+                std::mem::swap(&mut k.bytes, &mut arr[1]);
+                std::mem::swap(&mut v.bytes, &mut arr[2]);
+                std::mem::swap(&mut output.bytes, &mut arr[3]);
+            }
+            DeviceAttention::Delta { qkv, z, alpha, beta, output, .. } => {
+                let arr = st.delta_attn.as_mut().unwrap();
+                std::mem::swap(&mut qkv.bytes, &mut arr[0]);
+                std::mem::swap(&mut z.bytes, &mut arr[1]);
+                std::mem::swap(&mut alpha.bytes, &mut arr[2]);
+                std::mem::swap(&mut beta.bytes, &mut arr[3]);
+                std::mem::swap(&mut output.bytes, &mut arr[4]);
+            }
+        }
+        if let DeviceFfn::Dense { gate, up, down, .. } = &mut layer.ffn {
+            std::mem::swap(&mut gate.bytes, &mut st.ffn[0]);
+            std::mem::swap(&mut up.bytes, &mut st.ffn[1]);
+            std::mem::swap(&mut down.bytes, &mut st.ffn[2]);
+        }
+    }
+
+    fn begin_layer(
+        &mut self,
+        idx: usize,
+        n_layers: usize,
+        layer: &mut DeviceLayer,
+        compute_stream: &CudaStream,
+    ) -> Result<()> {
+        if idx + 1 == self.gpu_layers {
+            self.prefetch_layer(self.gpu_layers)?;
+        } else if idx >= self.gpu_layers {
+            let slot = (idx - self.gpu_layers) % 2;
+            compute_stream.wait(&self.dma_done[slot]).map_err(failure)?;
+            self.swap_into_layer(slot, layer);
+            if idx + 1 < n_layers {
+                self.prefetch_layer(idx + 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn end_layer(
+        &mut self,
+        idx: usize,
+        layer: &mut DeviceLayer,
+        compute_stream: &CudaStream,
+    ) -> Result<()> {
+        if idx >= self.gpu_layers {
+            let slot = (idx - self.gpu_layers) % 2;
+            self.swap_into_layer(slot, layer);
+            self.compute_done[slot]
+                .record(compute_stream)
+                .map_err(failure)?;
+            self.slot_used[slot] = true;
+        }
+        Ok(())
+    }
+}
+
 struct Hybrid {
+    layer_offload: Option<Qwen35LayerOffload>,
     decode_graph: Option<CudaGraph>,
     stream: Arc<CudaStream>,
     functions: HashMap<&'static str, CudaFunction>,
@@ -1006,15 +1208,77 @@ pub(in crate::cuda) fn open(
         }
     }
 
+    let is_dense_only = model
+        .layers
+        .iter()
+        .all(|l| matches!(l.ffn, LayerFfn::Dense { .. }));
     if options.fit_context {
-        while context > 64 && calc_required(context, kv_format).2 > headroom_budget {
-            context = (context / 2).max(64);
+        let min_req = calc_required(64, kv_format).2;
+        if is_dense_only && (options.gpu_layers.is_some() || min_req > headroom_budget) {
+            if context > 16384 {
+                context = 16384;
+            }
+        } else {
+            while context > 64 && calc_required(context, kv_format).2 > headroom_budget {
+                context = (context / 2).max(64);
+            }
         }
         model.info.context_tokens = context as u32;
         model.info.batch_tokens = model.info.batch_tokens.min(context as u32);
     }
     let (capacity, dense_kv_bytes, required) = calc_required(context, kv_format);
-    if required > hard_budget {
+    let qwen35_offload_plan = if is_dense_only
+        && (options.gpu_layers.is_some() || required > hard_budget)
+    {
+        let layer_bytes: Vec<u64> = model
+            .layers
+            .iter()
+            .map(|l| {
+                let attn_b = match &l.attention {
+                    Attention::Dense(t) => {
+                        super::tensor_packed_bytes(&t.qg)
+                            + super::tensor_packed_bytes(&t.k)
+                            + super::tensor_packed_bytes(&t.v)
+                            + super::tensor_packed_bytes(&t.output)
+                    }
+                    Attention::Delta(t) => {
+                        super::tensor_packed_bytes(&t.qkv)
+                            + super::tensor_packed_bytes(&t.z)
+                            + super::tensor_packed_bytes(&t.alpha)
+                            + super::tensor_packed_bytes(&t.beta)
+                            + super::tensor_packed_bytes(&t.output)
+                    }
+                };
+                let ffn_b = match &l.ffn {
+                    LayerFfn::Dense { gate, up, down, .. } => {
+                        super::tensor_packed_bytes(gate)
+                            + super::tensor_packed_bytes(up)
+                            + super::tensor_packed_bytes(down)
+                    }
+                    LayerFfn::Moe(_) => 0,
+                };
+                attn_b + ffn_b
+            })
+            .collect();
+        let total_layer_b: u64 = layer_bytes.iter().copied().sum();
+        let fixed_b = required.saturating_sub(total_layer_b);
+        let vram_for_layers = hard_budget.saturating_sub(fixed_b);
+        let ram_avail = super::layer_offload::available_host_ram_bytes(4u64 << 30);
+        let plan = super::layer_offload::plan_layer_tiers(
+            &layer_bytes,
+            vram_for_layers,
+            ram_avail,
+            options.gpu_layers,
+        )?;
+        if !plan.is_all_gpu() {
+            Some(plan)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if qwen35_offload_plan.is_none() && required > hard_budget {
         return Err(invalid(format!(
             "Qwen3.5 CUDA requires {required} device bytes (budget {hard_budget})"
         )));
@@ -1217,44 +1481,161 @@ pub(in crate::cuda) fn open(
     let mut upload =
         |tensor| DeviceTensor::upload_with_staging(tensor, &stream, &mut upload_staging);
     let kv = p.kv_heads * p.head_dim * context;
+    let offload_gpu_layers = qwen35_offload_plan
+        .as_ref()
+        .map_or(model.layers.len(), |pl| pl.gpu_layers);
+    let offload_ram_layers = qwen35_offload_plan
+        .as_ref()
+        .map_or(0, |pl| pl.ram_layers);
+    let placeholder_tensor = |t: &crate::gguf::Tensor, stream: &Arc<CudaStream>| -> Result<DeviceTensor> {
+        let width = t.dims[0];
+        let rows = t.dims.get(1).copied().unwrap_or(1);
+        let kind = match &t.storage {
+            crate::gguf::Storage::F32(_) => 0i32,
+            crate::gguf::Storage::Packed { kind, .. }
+            | crate::gguf::Storage::DeferredPacked { kind, .. } => *kind as i32,
+        };
+        Ok(DeviceTensor {
+            bytes: stream.alloc_zeros::<u8>(1).map_err(failure)?,
+            kind,
+            width: width as i32,
+            rows: rows as i32,
+            #[cfg(feature = "qtip-research")]
+            qtip: None,
+        })
+    };
+    let mut offload_slabs: Vec<(bool, crate::cuda::layer_offload::OffloadedLayerSlab)> = Vec::new();
+    let mut max_dense_sizes: Option<[usize; 4]> = None;
+    let mut max_delta_sizes: Option<[usize; 5]> = None;
+    let mut max_ffn_sizes = [0usize; 3];
+
     let mut layers = Vec::with_capacity(model.layers.len());
-    for layer in model.layers {
+    for (layer_idx, layer) in model.layers.into_iter().enumerate() {
+        let is_offloaded = layer_idx >= offload_gpu_layers;
+        let mut off_mats: Vec<crate::gguf::Tensor> = Vec::new();
+        let mut off_is_dense = false;
         let attention = match layer.attention {
-            Attention::Dense(t) => DeviceAttention::Dense {
-                qg: upload(t.qg)?,
-                k: upload(t.k)?,
-                v: upload(t.v)?,
-                q_norm: upload(t.q_norm)?,
-                k_norm: upload(t.k_norm)?,
-                output: upload(t.output)?,
-                qg_rot: t.qg_rot,
-                k_rot: t.k_rot,
-                v_rot: t.v_rot,
-                output_rot: t.output_rot,
-                keys: KvBuffer::zeros(&stream, kv, kv_format)?,
-                values: KvBuffer::zeros(&stream, kv, kv_format)?,
-            },
+            Attention::Dense(t) => {
+                if is_offloaded {
+                    off_is_dense = true;
+                    let sz = [
+                        super::tensor_packed_bytes(&t.qg) as usize,
+                        super::tensor_packed_bytes(&t.k) as usize,
+                        super::tensor_packed_bytes(&t.v) as usize,
+                        super::tensor_packed_bytes(&t.output) as usize,
+                    ];
+                    max_dense_sizes = Some(match max_dense_sizes {
+                        Some(m) => [m[0].max(sz[0]), m[1].max(sz[1]), m[2].max(sz[2]), m[3].max(sz[3])],
+                        None => sz,
+                    });
+                    let qg_p = placeholder_tensor(&t.qg, &stream)?;
+                    let k_p = placeholder_tensor(&t.k, &stream)?;
+                    let v_p = placeholder_tensor(&t.v, &stream)?;
+                    let out_p = placeholder_tensor(&t.output, &stream)?;
+                    off_mats.push(t.qg);
+                    off_mats.push(t.k);
+                    off_mats.push(t.v);
+                    off_mats.push(t.output);
+                    DeviceAttention::Dense {
+                        qg: qg_p,
+                        k: k_p,
+                        v: v_p,
+                        q_norm: upload(t.q_norm)?,
+                        k_norm: upload(t.k_norm)?,
+                        output: out_p,
+                        qg_rot: t.qg_rot,
+                        k_rot: t.k_rot,
+                        v_rot: t.v_rot,
+                        output_rot: t.output_rot,
+                        keys: KvBuffer::zeros(&stream, kv, kv_format)?,
+                        values: KvBuffer::zeros(&stream, kv, kv_format)?,
+                    }
+                } else {
+                    DeviceAttention::Dense {
+                        qg: upload(t.qg)?,
+                        k: upload(t.k)?,
+                        v: upload(t.v)?,
+                        q_norm: upload(t.q_norm)?,
+                        k_norm: upload(t.k_norm)?,
+                        output: upload(t.output)?,
+                        qg_rot: t.qg_rot,
+                        k_rot: t.k_rot,
+                        v_rot: t.v_rot,
+                        output_rot: t.output_rot,
+                        keys: KvBuffer::zeros(&stream, kv, kv_format)?,
+                        values: KvBuffer::zeros(&stream, kv, kv_format)?,
+                    }
+                }
+            }
             Attention::Delta(t) => {
                 if !matches!(t.conv.storage, crate::gguf::Storage::F32(_)) {
                     return Err(invalid("Qwen3.5 CUDA convolution requires F32 weights"));
                 }
-                DeviceAttention::Delta {
-                    qkv: upload(t.qkv)?,
-                    z: upload(t.z)?,
-                    alpha: upload(t.alpha)?,
-                    beta: upload(t.beta)?,
-                    dt: upload(t.dt)?,
-                    decay: upload(t.decay)?,
-                    conv: upload(t.conv)?,
-                    norm: upload(t.norm)?,
-                    output: upload(t.output)?,
-                    qkv_rot: t.qkv_rot,
-                    z_rot: t.z_rot,
-                    alpha_rot: t.alpha_rot,
-                    beta_rot: t.beta_rot,
-                    output_rot: t.output_rot,
-                    history: alloc(history_elems)?,
-                    state: alloc(state_elems)?,
+                if is_offloaded {
+                    let sz = [
+                        super::tensor_packed_bytes(&t.qkv) as usize,
+                        super::tensor_packed_bytes(&t.z) as usize,
+                        super::tensor_packed_bytes(&t.alpha) as usize,
+                        super::tensor_packed_bytes(&t.beta) as usize,
+                        super::tensor_packed_bytes(&t.output) as usize,
+                    ];
+                    max_delta_sizes = Some(match max_delta_sizes {
+                        Some(m) => [
+                            m[0].max(sz[0]),
+                            m[1].max(sz[1]),
+                            m[2].max(sz[2]),
+                            m[3].max(sz[3]),
+                            m[4].max(sz[4]),
+                        ],
+                        None => sz,
+                    });
+                    let qkv_p = placeholder_tensor(&t.qkv, &stream)?;
+                    let z_p = placeholder_tensor(&t.z, &stream)?;
+                    let a_p = placeholder_tensor(&t.alpha, &stream)?;
+                    let b_p = placeholder_tensor(&t.beta, &stream)?;
+                    let out_p = placeholder_tensor(&t.output, &stream)?;
+                    off_mats.push(t.qkv);
+                    off_mats.push(t.z);
+                    off_mats.push(t.alpha);
+                    off_mats.push(t.beta);
+                    off_mats.push(t.output);
+                    DeviceAttention::Delta {
+                        qkv: qkv_p,
+                        z: z_p,
+                        alpha: a_p,
+                        beta: b_p,
+                        dt: upload(t.dt)?,
+                        decay: upload(t.decay)?,
+                        conv: upload(t.conv)?,
+                        norm: upload(t.norm)?,
+                        output: out_p,
+                        qkv_rot: t.qkv_rot,
+                        z_rot: t.z_rot,
+                        alpha_rot: t.alpha_rot,
+                        beta_rot: t.beta_rot,
+                        output_rot: t.output_rot,
+                        history: alloc(history_elems)?,
+                        state: alloc(state_elems)?,
+                    }
+                } else {
+                    DeviceAttention::Delta {
+                        qkv: upload(t.qkv)?,
+                        z: upload(t.z)?,
+                        alpha: upload(t.alpha)?,
+                        beta: upload(t.beta)?,
+                        dt: upload(t.dt)?,
+                        decay: upload(t.decay)?,
+                        conv: upload(t.conv)?,
+                        norm: upload(t.norm)?,
+                        output: upload(t.output)?,
+                        qkv_rot: t.qkv_rot,
+                        z_rot: t.z_rot,
+                        alpha_rot: t.alpha_rot,
+                        beta_rot: t.beta_rot,
+                        output_rot: t.output_rot,
+                        history: alloc(history_elems)?,
+                        state: alloc(state_elems)?,
+                    }
                 }
             }
         };
@@ -1266,14 +1647,83 @@ pub(in crate::cuda) fn open(
                 gate_rot,
                 up_rot,
                 down_rot,
-            } => DeviceFfn::Dense {
-                gate: upload(gate)?,
-                up: upload(up)?,
-                down: upload(down)?,
-                gate_rot,
-                up_rot,
-                down_rot,
-            },
+            } => {
+                if is_offloaded {
+                    max_ffn_sizes[0] = max_ffn_sizes[0].max(super::tensor_packed_bytes(&gate) as usize);
+                    max_ffn_sizes[1] = max_ffn_sizes[1].max(super::tensor_packed_bytes(&up) as usize);
+                    max_ffn_sizes[2] = max_ffn_sizes[2].max(super::tensor_packed_bytes(&down) as usize);
+                    let g_p = placeholder_tensor(&gate, &stream)?;
+                    let u_p = placeholder_tensor(&up, &stream)?;
+                    let d_p = placeholder_tensor(&down, &stream)?;
+                    off_mats.push(gate);
+                    off_mats.push(up);
+                    off_mats.push(down);
+                    let rel = layer_idx - offload_gpu_layers;
+                    let dims_kinds: Vec<(usize, u32)> = off_mats
+                        .iter()
+                        .map(|t| {
+                            let kind = match &t.storage {
+                                crate::gguf::Storage::F32(_) => 0,
+                                crate::gguf::Storage::Packed { kind, .. }
+                                | crate::gguf::Storage::DeferredPacked { kind, .. } => *kind,
+                            };
+                            (super::tensor_packed_bytes(t) as usize, kind)
+                        })
+                        .collect();
+                    let layout = super::layer_offload::build_layer_slab_layout(&dims_kinds, 256);
+                    let all_deferred = off_mats
+                        .iter()
+                        .all(|t| matches!(t.storage, crate::gguf::Storage::DeferredPacked { .. }));
+                    let slab = if rel >= offload_ram_layers && all_deferred {
+                        let sources = off_mats
+                            .into_iter()
+                            .map(|t| match t.storage {
+                                crate::gguf::Storage::DeferredPacked {
+                                    file,
+                                    offset,
+                                    length,
+                                    ..
+                                } => super::layer_offload::SsdMatrixSource {
+                                    file,
+                                    file_offset: offset,
+                                    len: length,
+                                },
+                                _ => unreachable!(),
+                            })
+                            .collect();
+                        super::layer_offload::OffloadedLayerSlab::from_ssd(layout, sources)
+                    } else {
+                        let mut buf = vec![0u8; layout.total_bytes];
+                        for (span, t) in layout.spans.iter().zip(off_mats.into_iter()) {
+                            let (_, bytes) = super::extract_tensor_bytes(&t)?;
+                            buf[span.offset..span.offset + span.len].copy_from_slice(&bytes);
+                        }
+                        super::layer_offload::OffloadedLayerSlab::from_ram_bytes(
+                            layout,
+                            buf,
+                            rel < offload_ram_layers,
+                        )
+                    };
+                    offload_slabs.push((off_is_dense, slab));
+                    DeviceFfn::Dense {
+                        gate: g_p,
+                        up: u_p,
+                        down: d_p,
+                        gate_rot,
+                        up_rot,
+                        down_rot,
+                    }
+                } else {
+                    DeviceFfn::Dense {
+                        gate: upload(gate)?,
+                        up: upload(up)?,
+                        down: upload(down)?,
+                        gate_rot,
+                        up_rot,
+                        down_rot,
+                    }
+                }
+            }
             LayerFfn::Moe(m) => {
                 let experts = match m.experts {
                     Qwen35MoeExperts::FusedGateUp(gu) => {
@@ -1500,7 +1950,21 @@ pub(in crate::cuda) fn open(
     } else {
         None
     };
+    let layer_offload = if !offload_slabs.is_empty() {
+        Some(Qwen35LayerOffload::new(
+            &cuda,
+            &stream,
+            offload_gpu_layers,
+            offload_slabs,
+            max_dense_sizes,
+            max_delta_sizes,
+            max_ffn_sizes,
+        )?)
+    } else {
+        None
+    };
     let mut hybrid = Hybrid {
+        layer_offload,
         decode_graph: None,
         embedding,
         output_norm,
@@ -1539,7 +2003,9 @@ pub(in crate::cuda) fn open(
     };
     hybrid.stream.synchronize().map_err(failure)?;
     if options.decode_graph {
-        hybrid.capture_decode_graph()?;
+        if hybrid.layer_offload.is_none() {
+            hybrid.capture_decode_graph()?;
+        }
         // Reset DeltaNet recurrent state mutated during dummy graph capture!
         hybrid.reset()?;
     }
@@ -2144,7 +2610,15 @@ impl Hybrid {
 
         let gdn_grouped = self.hadamard.as_ref().is_some_and(|h| h.gdn_v_grouped);
         let n_layers = self.layers.len();
+        if let Some(off) = &mut self.layer_offload
+            && off.gpu_layers == 0
+        {
+            off.prefetch_layer(0)?;
+        }
         for idx in 0..n_layers {
+            if let Some(off) = &mut self.layer_offload {
+                off.begin_layer(idx, n_layers, &mut self.layers[idx], &self.stream)?;
+            }
             let (
                 any_dense_rot,
                 any_delta_rot,
@@ -3462,6 +3936,9 @@ impl Hybrid {
                     &self.epsilon
                 );
             }
+            if let Some(off) = &mut self.layer_offload {
+                off.end_layer(idx, &mut self.layers[idx], &self.stream)?;
+            }
         }
 
         let out_rot = self.hadamard.as_ref().is_some_and(|h| h.output_rot);
@@ -3607,7 +4084,15 @@ impl Hybrid {
         }
 
         let n_layers = self.layers.len();
+        if let Some(off) = &mut self.layer_offload
+            && off.gpu_layers == 0
+        {
+            off.prefetch_layer(0)?;
+        }
         for idx in 0..n_layers {
+            if let Some(off) = &mut self.layer_offload {
+                off.begin_layer(idx, n_layers, &mut self.layers[idx], &self.stream)?;
+            }
             let (any_dense_rot, any_delta_rot, ssm_out_rot) = match &self.layers[idx].attention {
                 DeviceAttention::Dense {
                     qg_rot,
@@ -3732,6 +4217,9 @@ impl Hybrid {
                             &self.base
                         );
                         let Some(r) = readout_row else {
+                            if let Some(off) = &mut self.layer_offload {
+                                off.end_layer(idx, &mut self.layers[idx], &self.stream)?;
+                            }
                             return Ok(None);
                         };
                         if r > 0 {
@@ -3895,6 +4383,9 @@ impl Hybrid {
                             &self.work.projected,
                             &w
                         );
+                        if let Some(off) = &mut self.layer_offload {
+                            off.end_layer(idx, &mut self.layers[idx], &self.stream)?;
+                        }
                         return Ok(Some(0));
                     }
 
@@ -4804,6 +5295,9 @@ impl Hybrid {
                                 &elements
                             );
                         }
+                        if let Some(off) = &mut self.layer_offload {
+                            off.end_layer(idx, &mut self.layers[idx], &self.stream)?;
+                        }
                         continue;
                     } else {
                         if gate_rot {
@@ -5160,6 +5654,9 @@ impl Hybrid {
                     src_proj,
                     &elements
                 );
+            }
+            if let Some(off) = &mut self.layer_offload {
+                off.end_layer(idx, &mut self.layers[idx], &self.stream)?;
             }
         }
         Ok(readout_row)

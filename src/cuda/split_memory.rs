@@ -21,7 +21,7 @@
 
 use crate::{
     Error, Result,
-    cpu::vnni_moe::{VnniColdExpertPool, VnniExecStats},
+    cpu::vnni_moe::{BatchedExpertAssign, VnniColdExpertPool, VnniExecStats},
     cuda::nvfp4::{CudaNvFp4MoeTensor, CudaNvFp4Runtime},
     nvfp4::NvFp4MoeTensorHost,
 };
@@ -681,6 +681,38 @@ struct SplitMoeScratch {
     max_top_k: usize,
 }
 
+impl SplitMoeScratch {
+    fn ensure_batch_capacity(
+        &mut self,
+        ctx: &Arc<CudaContext>,
+        gpu_stream: &Arc<CudaStream>,
+        dma_stream: &Arc<CudaStream>,
+        elems: usize,
+        assigns: usize,
+    ) -> Result<()> {
+        let grow_elems = self.h_x_pinned.len() < elems;
+        let grow_assigns = self.h_routed_ids.len() < assigns;
+        if grow_elems || grow_assigns {
+            // Drain any in-flight async H2D/D2H or GPU kernels referencing the previous scratch
+            // buffers before reallocating and dropping them.
+            dma_stream.synchronize().map_err(split_err)?;
+            gpu_stream.synchronize().map_err(split_err)?;
+        }
+        if grow_elems {
+            self.h_x_pinned = MappedHostBuffer::alloc_zeroed(ctx, elems)?;
+            self.h_y_cold_pinned = MappedHostBuffer::alloc_zeroed(ctx, elems)?;
+            self.d_y_cold = gpu_stream.alloc_zeros::<f32>(elems).map_err(split_err)?;
+        }
+        if grow_assigns {
+            self.h_routed_ids = MappedHostBuffer::alloc_zeroed(ctx, assigns)?;
+            self.h_routed_weights = MappedHostBuffer::alloc_zeroed(ctx, assigns)?;
+            self.d_hot_ids = gpu_stream.alloc_zeros::<i32>(assigns).map_err(split_err)?;
+            self.d_hot_weights = gpu_stream.alloc_zeros::<f32>(assigns).map_err(split_err)?;
+        }
+        Ok(())
+    }
+}
+
 /// Concurrent `GPU (NVFP4 GDDR7) + 8P CPU (AVX-VNNI DDR5)` Split-MoE layer coordinator.
 pub struct SplitMoeLayerRuntime {
     ctx: Arc<CudaContext>,
@@ -1150,6 +1182,283 @@ impl SplitMoeLayerRuntime {
         Ok(SplitMoeStepStats {
             hot_routed: hot_ids.len(),
             cold_routed: cold_routed.len(),
+            cpu_stats,
+        })
+    }
+
+    /// Executes a batched `M = K` concurrent `GPU (NVFP4 GDDR7) + 24T CPU (AVX-VNNI DDR5)`
+    /// split-MoE layer step:
+    /// 1) Transfers `[m, d_model]` hidden states and `[m, top_k]` router `(ids, weights)` in a
+    ///    single pinned D2H burst on `dma_stream`.
+    /// 2) Launches grouped batched hot-expert Tensor Core MMA (`nvfp4_moe_grouped_batched`)
+    ///    asynchronously on `gpu_stream`.
+    /// 3) Concurrently evaluates all cold-expert assignments in-place on DDR5 via
+    ///    `VnniColdExpertPool::forward_routed_batched` (unlocking all 24 P+E cores when
+    ///    `m > 1 && touched_bytes >= 8 MiB`), uploads `[m, d_model]` cold partials in a single
+    ///    pinned H2D burst on `dma_stream`, and fuses `out_d += y_cold` on `gpu_stream`.
+    pub fn forward_batched(
+        &self,
+        m: usize,
+        x_d: &CudaSlice<f32>,
+        router_ids_d: &CudaSlice<i32>,
+        router_w_d: &CudaSlice<f32>,
+        out_d: &mut CudaSlice<f32>,
+    ) -> Result<SplitMoeStepStats> {
+        if m == 0 {
+            return Ok(SplitMoeStepStats {
+                hot_routed: 0,
+                cold_routed: 0,
+                cpu_stats: None,
+            });
+        }
+        if router_ids_d.len() != router_w_d.len() || !router_ids_d.len().is_multiple_of(m) {
+            return Err(Error::Invalid(format!(
+                "SplitMoeLayerRuntime::forward_batched router length mismatch: ids={}, weights={}, m={m}",
+                router_ids_d.len(),
+                router_w_d.len()
+            )));
+        }
+        let top_k = router_ids_d.len() / m;
+        self.forward_batched_with_topk(m, top_k, x_d, router_ids_d, router_w_d, out_d)
+    }
+
+    /// Zero-allocation variant of [`Self::forward_batched`] accepting caller-owned scratch
+    /// buffers `router_ids_d` / `router_w_d` with capacity `>= m * top_k`.
+    pub fn forward_batched_with_topk(
+        &self,
+        m: usize,
+        top_k: usize,
+        x_d: &CudaSlice<f32>,
+        router_ids_d: &CudaSlice<i32>,
+        router_w_d: &CudaSlice<f32>,
+        out_d: &mut CudaSlice<f32>,
+    ) -> Result<SplitMoeStepStats> {
+        if m == 0 {
+            return Ok(SplitMoeStepStats {
+                hot_routed: 0,
+                cold_routed: 0,
+                cpu_stats: None,
+            });
+        }
+        let total_elems = m
+            .checked_mul(self.d_model)
+            .ok_or_else(|| Error::Invalid("SplitMoeLayerRuntime::forward_batched elem overflow".into()))?;
+        if x_d.len() < total_elems || out_d.len() < total_elems {
+            return Err(Error::Invalid(format!(
+                "SplitMoeLayerRuntime::forward_batched buffer too small: x_d={}, out_d={}, need {total_elems}",
+                x_d.len(),
+                out_d.len()
+            )));
+        }
+        let total_assigns = m
+            .checked_mul(top_k)
+            .ok_or_else(|| Error::Invalid("SplitMoeLayerRuntime::forward_batched assign overflow".into()))?;
+        if router_ids_d.len() < total_assigns || router_w_d.len() < total_assigns {
+            return Err(Error::Invalid(format!(
+                "SplitMoeLayerRuntime::forward_batched router buffer too small: ids={}, weights={}, need {total_assigns}",
+                router_ids_d.len(),
+                router_w_d.len()
+            )));
+        }
+        self.ctx.bind_to_thread().map_err(split_err)?;
+        if top_k == 0 {
+            self.launch_zero_f32(out_d, total_elems)?;
+            return Ok(SplitMoeStepStats {
+                hot_routed: 0,
+                cold_routed: 0,
+                cpu_stats: None,
+            });
+        }
+
+        let gpu_stream = self.nvfp4_rt.stream();
+        let mut scratch = self.scratch.lock().unwrap();
+        scratch.ensure_batch_capacity(
+            &self.ctx,
+            gpu_stream,
+            &self.dma_stream,
+            total_elems,
+            total_assigns,
+        )?;
+
+        let x_ptr = {
+            let (p, _g) = x_d.device_ptr(gpu_stream);
+            p
+        };
+        let ids_ptr = {
+            let (p, _g) = router_ids_d.device_ptr(gpu_stream);
+            p
+        };
+        let w_ptr = {
+            let (p, _g) = router_w_d.device_ptr(gpu_stream);
+            p
+        };
+
+        scratch.ev_x_ready.record(gpu_stream).map_err(split_err)?;
+        self.dma_stream
+            .wait(&scratch.ev_x_ready)
+            .map_err(split_err)?;
+
+        // Single `[m, d_model]` + `[m, top_k]` pinned PCIe 5.0 D2H burst on `dma_stream`.
+        unsafe {
+            sys::cuMemcpyDtoHAsync_v2(
+                scratch.h_x_pinned.host_ptr() as *mut c_void,
+                x_ptr,
+                total_elems * size_of::<f32>(),
+                self.dma_stream.cu_stream(),
+            )
+            .result()
+            .map_err(split_err)?;
+            sys::cuMemcpyDtoHAsync_v2(
+                scratch.h_routed_ids.host_ptr() as *mut c_void,
+                ids_ptr,
+                total_assigns * size_of::<i32>(),
+                self.dma_stream.cu_stream(),
+            )
+            .result()
+            .map_err(split_err)?;
+            sys::cuMemcpyDtoHAsync_v2(
+                scratch.h_routed_weights.host_ptr() as *mut c_void,
+                w_ptr,
+                total_assigns * size_of::<f32>(),
+                self.dma_stream.cu_stream(),
+            )
+            .result()
+            .map_err(split_err)?;
+        }
+        self.dma_stream.synchronize().map_err(split_err)?;
+
+        // Partition `[m, top_k]` assignments into per-token hot GPU slots and flat cold CPU assigns.
+        let h_ids = &scratch.h_routed_ids.as_slice()[..total_assigns];
+        let h_ws = &scratch.h_routed_weights.as_slice()[..total_assigns];
+        let mut per_tok_hot: Vec<Vec<(i32, f32)>> = vec![Vec::new(); m];
+        let mut cold_assigns: Vec<BatchedExpertAssign> = Vec::new();
+        let mut hot_routed = 0usize;
+        let mut first_hot_slot: Option<i32> = None;
+
+        for (tok, hot_list) in per_tok_hot.iter_mut().enumerate() {
+            for k in 0..top_k {
+                let flat = tok * top_k + k;
+                let eid = h_ids[flat];
+                if eid < 0 {
+                    continue;
+                }
+                let eid_u = eid as usize;
+                if eid_u >= self.placement.n_experts {
+                    return Err(Error::Invalid(format!(
+                        "device router emitted out-of-range expert id {eid} (n_experts={})",
+                        self.placement.n_experts
+                    )));
+                }
+                let w = h_ws[flat];
+                let g_slot = self.placement.gpu_slot_of_expert[eid_u];
+                if g_slot >= 0 {
+                    if first_hot_slot.is_none() {
+                        first_hot_slot = Some(g_slot);
+                    }
+                    hot_list.push((g_slot, w));
+                    hot_routed += 1;
+                } else {
+                    let c_slot = self.placement.cpu_slot_of_expert[eid_u];
+                    debug_assert!(c_slot >= 0);
+                    cold_assigns.push(BatchedExpertAssign {
+                        token_idx: tok,
+                        expert_id: c_slot as usize,
+                        weight: w,
+                    });
+                }
+            }
+        }
+        let cold_routed = cold_assigns.len();
+        let max_hot_k = per_tok_hot.iter().map(Vec::len).max().unwrap_or(0);
+
+        // Step 2a: Launch grouped batched hot experts asynchronously on `gpu_stream`.
+        if max_hot_k > 0 {
+            let hot = self
+                .hot_gpu
+                .as_ref()
+                .expect("hot_gpu present when hot_routed > 0");
+            let pad_slot = first_hot_slot.expect("first_hot_slot set when max_hot_k > 0");
+            let hot_flat_len = m * max_hot_k;
+            let mut hot_ids_flat = vec![pad_slot; hot_flat_len];
+            let mut hot_w_flat = vec![0.0f32; hot_flat_len];
+            for (tok, hot_list) in per_tok_hot.iter().enumerate() {
+                for (slot, &(g_slot, w)) in hot_list.iter().enumerate() {
+                    hot_ids_flat[tok * max_hot_k + slot] = g_slot;
+                    hot_w_flat[tok * max_hot_k + slot] = w;
+                }
+            }
+            gpu_stream
+                .memcpy_htod(&hot_ids_flat, &mut scratch.d_hot_ids.slice_mut(0..hot_flat_len))
+                .map_err(split_err)?;
+            gpu_stream
+                .memcpy_htod(&hot_w_flat, &mut scratch.d_hot_weights.slice_mut(0..hot_flat_len))
+                .map_err(split_err)?;
+            self.nvfp4_rt.nvfp4_moe_grouped_batched(
+                &hot.gate,
+                &hot.up,
+                &hot.down,
+                x_d,
+                &scratch.d_hot_ids,
+                &scratch.d_hot_weights,
+                out_d,
+                m,
+                max_hot_k,
+            )?;
+        } else {
+            self.launch_zero_f32(out_d, total_elems)?;
+        }
+
+        // Step 2b & 3: Concurrently evaluate cold experts on DDR5 (`forward_routed_batched`),
+        // upload `[m, d_model]` cold partials in a single H2D burst on `dma_stream`, and fuse on `gpu_stream`.
+        let cpu_stats = if !cold_assigns.is_empty() {
+            let scratch_ref = &mut *scratch;
+            scratch_ref.h_y_cold_pinned.as_mut_slice()[..total_elems].fill(0.0);
+            let stats = self.cold_cpu.forward_routed_batched(
+                &scratch_ref.h_x_pinned.as_slice()[..total_elems],
+                &cold_assigns,
+                &mut scratch_ref.h_y_cold_pinned.as_mut_slice()[..total_elems],
+            )?;
+
+            let d_cold_ptr = {
+                let (p, _g) = scratch.d_y_cold.device_ptr(gpu_stream);
+                p
+            };
+            unsafe {
+                sys::cuMemcpyHtoDAsync_v2(
+                    d_cold_ptr,
+                    scratch.h_y_cold_pinned.host_ptr() as *const c_void,
+                    total_elems * size_of::<f32>(),
+                    self.dma_stream.cu_stream(),
+                )
+                .result()
+                .map_err(split_err)?;
+            }
+            scratch
+                .ev_cold_done
+                .record(&self.dma_stream)
+                .map_err(split_err)?;
+            gpu_stream.wait(&scratch.ev_cold_done).map_err(split_err)?;
+
+            let n_i = total_elems as i32;
+            let mut b = gpu_stream.launch_builder(&self.kernels.residual_add_f32);
+            b.arg(out_d).arg(&scratch.d_y_cold).arg(&n_i);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (total_elems.div_ceil(256) as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(split_err)?;
+
+            Some(stats)
+        } else {
+            None
+        };
+
+        Ok(SplitMoeStepStats {
+            hot_routed,
+            cold_routed,
             cpu_stats,
         })
     }
@@ -1910,6 +2219,196 @@ mod tests {
         let cos_dev = cosine_similarity(&y_ref_f32, &y_dev_routed);
         println!("Split-MoE device-routed D2H burst: cos_vs_unified_f32={cos_dev:.6}");
         assert!(cos_dev > 0.995, "expected device-routed cos > 0.995, got {cos_dev}");
+    }
+
+    #[test]
+    fn batched_split_moe_matches_unified_reference_and_handles_zero_and_all_cold() {
+        let ctx = CudaContext::new(0).expect("RTX 5090 CUDA context");
+        let nvfp4_rt =
+            Arc::new(CudaNvFp4Runtime::for_context(&ctx, None).expect("compile sm_120a nvfp4"));
+
+        let n_experts = 16usize;
+        let n_hot_gpu = 12usize;
+        let d_model = 512usize;
+        let inter_dim = 384usize;
+        let m = 5usize;
+        let top_k = 4usize;
+        let mut rng = 0x5090_BA7C_1490_0002u64;
+
+        let rank = 16usize;
+        let basis_in: Vec<f32> = (0..rank * d_model)
+            .map(|_| rand_normal(&mut rng) * (1.0 / (d_model as f32).sqrt()))
+            .collect();
+        let basis_mid: Vec<f32> = (0..rank * inter_dim)
+            .map(|_| rand_normal(&mut rng).abs() * (1.0 / (inter_dim as f32).sqrt()))
+            .collect();
+
+        let exp_stride = inter_dim * d_model;
+        let mut gate_all = vec![0.0f32; n_experts * exp_stride];
+        let mut up_all = vec![0.0f32; n_experts * exp_stride];
+        let mut down_all = vec![0.0f32; n_experts * exp_stride];
+
+        for e in 0..n_experts {
+            let mix_g: Vec<f32> = (0..rank).map(|_| 0.8 + 0.4 * rand_normal(&mut rng).abs()).collect();
+            let mix_u: Vec<f32> = (0..rank).map(|_| 0.8 + 0.4 * rand_normal(&mut rng).abs()).collect();
+            let ud: Vec<f32> = (0..d_model * rank).map(|_| rand_normal(&mut rng) * 0.12).collect();
+            for k in 0..inter_dim {
+                for c in 0..d_model {
+                    let mut sg = rand_normal(&mut rng) * 0.015;
+                    let mut su = rand_normal(&mut rng) * 0.015;
+                    for r in 0..rank {
+                        let bm = basis_mid[r * inter_dim + k];
+                        let vin = basis_in[r * d_model + c];
+                        sg += mix_g[r] * bm * vin;
+                        su += mix_u[r] * bm * vin;
+                    }
+                    gate_all[e * exp_stride + k * d_model + c] = sg;
+                    up_all[e * exp_stride + k * d_model + c] = su;
+                }
+            }
+            for row in 0..d_model {
+                for k in 0..inter_dim {
+                    let mut sd = rand_normal(&mut rng) * 0.015;
+                    for r in 0..rank {
+                        sd += ud[row * rank + r] * basis_mid[r * inter_dim + k];
+                    }
+                    down_all[e * exp_stride + row * inter_dim + k] = sd;
+                }
+            }
+        }
+
+        let placement = SplitExpertPlacement::leading_hot(n_experts, n_hot_gpu).unwrap();
+        let split_rt = SplitMoeLayerRuntime::from_f32_experts(
+            &ctx,
+            Arc::clone(&nvfp4_rt),
+            placement,
+            &gate_all,
+            &up_all,
+            &down_all,
+            d_model,
+            inter_dim,
+            None,
+        )
+        .expect("build SplitMoeLayerRuntime");
+
+        let mut x_batch = vec![0.0f32; m * d_model];
+        for t in 0..m {
+            let coeffs: Vec<f32> = (0..rank).map(|_| 1.5 + rand_normal(&mut rng).abs()).collect();
+            for c in 0..d_model {
+                let mut v = rand_normal(&mut rng) * 0.4;
+                for r in 0..rank {
+                    v += coeffs[r] * basis_in[r * d_model + c];
+                }
+                x_batch[t * d_model + c] = v;
+            }
+        }
+
+        let gpu_stream = split_rt.gpu_stream();
+        let d_x = gpu_stream.clone_htod(&x_batch).unwrap();
+        let mut d_out = gpu_stream.alloc_zeros::<f32>(m * d_model).unwrap();
+
+        let ref_f32 = |ids: &[i32], ws: &[f32]| -> Vec<f32> {
+            let mut y_ref = vec![0.0f32; m * d_model];
+            for t in 0..m {
+                let xt = &x_batch[t * d_model..(t + 1) * d_model];
+                for k in 0..top_k {
+                    let e = ids[t * top_k + k];
+                    if e < 0 {
+                        continue;
+                    }
+                    let e = e as usize;
+                    let rw = ws[t * top_k + k];
+                    let wg = &gate_all[e * exp_stride..(e + 1) * exp_stride];
+                    let wu = &up_all[e * exp_stride..(e + 1) * exp_stride];
+                    let wd = &down_all[e * exp_stride..(e + 1) * exp_stride];
+                    let mut inter = vec![0.0f32; inter_dim];
+                    for ki in 0..inter_dim {
+                        let g: f32 = (0..d_model).map(|c| wg[ki * d_model + c] * xt[c]).sum();
+                        let u: f32 = (0..d_model).map(|c| wu[ki * d_model + c] * xt[c]).sum();
+                        inter[ki] = silu(g) * u;
+                    }
+                    for r in 0..d_model {
+                        let d: f32 = (0..inter_dim).map(|ki| wd[r * inter_dim + ki] * inter[ki]).sum();
+                        y_ref[t * d_model + r] += rw * d;
+                    }
+                }
+            }
+            y_ref
+        };
+
+        // Case 1: Mixed hot + cold with uneven hot counts per token and shared cold experts (12, 15).
+        let ids_mixed: Vec<i32> = vec![
+            0, 2, 5, 11,    // tok 0: 4 hot, 0 cold
+            1, 12, 15, 7,   // tok 1: 2 hot, 2 cold
+            12, 13, 14, 15, // tok 2: 0 hot, 4 cold
+            3, 9, 12, 15,   // tok 3: 2 hot, 2 cold
+            0, 12, 4, 8,    // tok 4: 3 hot, 1 cold
+        ];
+        let w_mixed: Vec<f32> = vec![0.35, 0.25, 0.22, 0.18].repeat(m);
+        let d_ids = gpu_stream.clone_htod(&ids_mixed).unwrap();
+        let d_w = gpu_stream.clone_htod(&w_mixed).unwrap();
+        let st_mixed = split_rt
+            .forward_batched(m, &d_x, &d_ids, &d_w, &mut d_out)
+            .expect("forward_batched mixed");
+        assert_eq!(st_mixed.hot_routed, 11);
+        assert_eq!(st_mixed.cold_routed, 9);
+        assert!(st_mixed.cpu_stats.is_some());
+
+        let y_mixed = gpu_stream.clone_dtoh(&d_out).unwrap();
+        let y_ref_mixed = ref_f32(&ids_mixed, &w_mixed);
+        for t in 0..m {
+            let cos = cosine_similarity(
+                &y_ref_mixed[t * d_model..(t + 1) * d_model],
+                &y_mixed[t * d_model..(t + 1) * d_model],
+            );
+            assert!(cos > 0.995, "mixed tok {t}: cos={cos} <= 0.995");
+        }
+
+        // Case 2: Zero cold experts (all hot).
+        let ids_hot: Vec<i32> = vec![
+            0, 1, 2, 3,
+            4, 5, 6, 7,
+            8, 9, 10, 11,
+            0, 4, 8, 11,
+            2, 5, 7, 9,
+        ];
+        let d_ids_hot = gpu_stream.clone_htod(&ids_hot).unwrap();
+        let st_hot = split_rt
+            .forward_batched(m, &d_x, &d_ids_hot, &d_w, &mut d_out)
+            .expect("forward_batched all hot");
+        assert_eq!(st_hot.hot_routed, m * top_k);
+        assert_eq!(st_hot.cold_routed, 0);
+        assert!(st_hot.cpu_stats.is_none());
+
+        let y_hot = gpu_stream.clone_dtoh(&d_out).unwrap();
+        let y_ref_hot = ref_f32(&ids_hot, &w_mixed);
+        for t in 0..m {
+            let cos = cosine_similarity(
+                &y_ref_hot[t * d_model..(t + 1) * d_model],
+                &y_hot[t * d_model..(t + 1) * d_model],
+            );
+            assert!(cos > 0.995, "all-hot tok {t}: cos={cos} <= 0.995");
+        }
+
+        // Case 3: All cold experts (zero hot).
+        let ids_cold: Vec<i32> = vec![12, 13, 14, 15].repeat(m);
+        let d_ids_cold = gpu_stream.clone_htod(&ids_cold).unwrap();
+        let st_cold = split_rt
+            .forward_batched(m, &d_x, &d_ids_cold, &d_w, &mut d_out)
+            .expect("forward_batched all cold");
+        assert_eq!(st_cold.hot_routed, 0);
+        assert_eq!(st_cold.cold_routed, m * top_k);
+        assert!(st_cold.cpu_stats.is_some());
+
+        let y_cold = gpu_stream.clone_dtoh(&d_out).unwrap();
+        let y_ref_cold = ref_f32(&ids_cold, &w_mixed);
+        for t in 0..m {
+            let cos = cosine_similarity(
+                &y_ref_cold[t * d_model..(t + 1) * d_model],
+                &y_cold[t * d_model..(t + 1) * d_model],
+            );
+            assert!(cos > 0.995, "all-cold tok {t}: cos={cos} <= 0.995");
+        }
     }
 
     #[test]

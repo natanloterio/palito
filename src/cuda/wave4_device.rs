@@ -27,7 +27,7 @@ macro_rules! w4_project {
             let kernel = if $self.matmul.f32_tiled() {
                 "w4_matvec_fast"
             } else {
-                "matvec"
+                crate::cuda::generic_matvec_kernel("matvec", t.kind)
             };
             let grid = matvec_grid($self.matmul, t.kind, t.rows, 1, t.width);
             w4_launch!(
@@ -133,6 +133,7 @@ pub(in crate::cuda) const ARGMAX_BLOCKS: usize = 248;
 pub(in crate::cuda) const WAVE4_KERNELS: &[&str] = &[
     "prefill_embedding",
     "matvec",
+    "matvec_iq",
     "matvec_packed_qkv_rows",
     "matvec_packed_gate_up_rows",
     "w4_packed_qkv_rows",
@@ -163,9 +164,12 @@ pub(in crate::cuda) const WAVE4_KERNELS: &[&str] = &[
     "w4_mamba2_scan",
     "w4_grouped_rms_norm_inplace",
     "w4_store_kv_nope",
+    "w4_store_kv_nope_graph",
     "w4_nope_attend_batch",
     "w4_attend_split_decode",
+    "w4_attend_split_decode_graph",
     "w4_attend_combine_decode",
+    "w4_attend_combine_decode_graph",
     "w4_inkling_norm_into_stack",
     "w4_inkling_mix",
     "w4_inkling_ctrl_prep",

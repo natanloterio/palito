@@ -4,10 +4,530 @@ use crate::{
     gguf::{Gguf, Storage, Tensor, Value},
     tokenizer::Tokenizer,
 };
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 pub(crate) fn invalid(message: impl std::fmt::Display) -> Error {
     Error::Invalid(format!("Rust transformer: {message}"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum Arch {
+    Llama,
+    Qwen2,
+    Qwen3,
+    Qwen3Moe,
+    Qwen4Exp,
+    Gemma2,
+    Gemma3,
+    Gemma4,
+    Phi3,
+    Starcoder2,
+    Gpt2,
+    Bloom,
+    GptNeoX,
+    Olmo,
+    Olmo2,
+    Olmoe,
+    Granite,
+    DeepSeek2,
+    DeepSeek41,
+}
+
+#[allow(dead_code)]
+impl Arch {
+    pub fn parse(name: &str) -> Result<Self> {
+        match name {
+            "llama" => Ok(Self::Llama),
+            "qwen2" => Ok(Self::Qwen2),
+            "qwen3" => Ok(Self::Qwen3),
+            "qwen3moe" => Ok(Self::Qwen3Moe),
+            "qwen4exp" => Ok(Self::Qwen4Exp),
+            "gemma2" => Ok(Self::Gemma2),
+            "gemma3" => Ok(Self::Gemma3),
+            "gemma4" => Ok(Self::Gemma4),
+            "phi3" => Ok(Self::Phi3),
+            "starcoder2" => Ok(Self::Starcoder2),
+            "gpt2" => Ok(Self::Gpt2),
+            "bloom" => Ok(Self::Bloom),
+            "gptneox" => Ok(Self::GptNeoX),
+            "olmo" => Ok(Self::Olmo),
+            "olmo2" => Ok(Self::Olmo2),
+            "olmoe" => Ok(Self::Olmoe),
+            "granite" => Ok(Self::Granite),
+            "deepseek2" => Ok(Self::DeepSeek2),
+            "deepseek41" => Ok(Self::DeepSeek41),
+            other => Err(invalid(format!("unsupported architecture {other}"))),
+        }
+    }
+
+    pub fn from_metadata(metadata: &HashMap<String, Value>) -> Result<Self> {
+        match metadata.get("general.architecture") {
+            Some(Value::Text(name)) => Self::parse(name),
+            _ => Err(invalid("missing general.architecture")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Llama => "llama",
+            Self::Qwen2 => "qwen2",
+            Self::Qwen3 => "qwen3",
+            Self::Qwen3Moe => "qwen3moe",
+            Self::Qwen4Exp => "qwen4exp",
+            Self::Gemma2 => "gemma2",
+            Self::Gemma3 => "gemma3",
+            Self::Gemma4 => "gemma4",
+            Self::Phi3 => "phi3",
+            Self::Starcoder2 => "starcoder2",
+            Self::Gpt2 => "gpt2",
+            Self::Bloom => "bloom",
+            Self::GptNeoX => "gptneox",
+            Self::Olmo => "olmo",
+            Self::Olmo2 => "olmo2",
+            Self::Olmoe => "olmoe",
+            Self::Granite => "granite",
+            Self::DeepSeek2 => "deepseek2",
+            Self::DeepSeek41 => "deepseek41",
+        }
+    }
+}
+
+/// Parsed GGUF configuration for `general.architecture = "deepseek41"`
+/// (`DeepSeek-V4.1-Flash-1214`, 40 blocks, 384-expert top-6 MoE, 4-stream Sinkhorn-20 mHC,
+/// CSA2/MLA with cross-layer KV sharing, sparse indexer, and Engram/PLE tables).
+#[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
+pub(crate) struct DeepSeek41Config {
+    pub block_count: usize,
+    pub nextn_predict_layers: usize,
+    pub context_length: usize,
+    pub embedding_length: usize,
+    pub vocab_size: usize,
+    pub feed_forward_length: usize,
+    pub leading_dense_block_count: usize,
+    // Attention / CSA2 / MLA
+    pub head_count: usize,
+    pub head_count_kv: usize,
+    pub key_length: usize,
+    pub value_length: usize,
+    pub q_lora_rank: usize,
+    pub kv_lora_rank: usize,
+    pub layer_norm_rms_epsilon: f32,
+    pub sliding_window: usize,
+    pub kv_source_layers: Vec<usize>,
+    pub indexer_source_layers: Vec<usize>,
+    // Sparse Indexer
+    pub indexer_head_count: usize,
+    pub indexer_key_length: usize,
+    pub indexer_top_k: usize,
+    // RoPE
+    pub rope_dimension_count: usize,
+    pub rope_freq_base: f32,
+    pub compress_rope_freq_base: f32,
+    pub compress_ratios: Vec<usize>,
+    pub rope_scaling_type: Option<String>,
+    pub rope_scaling_factor: f32,
+    pub rope_original_context_length: Option<usize>,
+    // MoE + SwiGLU clamp
+    pub expert_count: usize,
+    pub expert_used_count: usize,
+    pub expert_shared_count: usize,
+    pub expert_feed_forward_length: usize,
+    pub expert_shared_feed_forward_length: usize,
+    pub expert_group_count: usize,
+    pub expert_group_used_count: usize,
+    pub expert_weights_scale: f32,
+    pub expert_weights_norm: bool,
+    pub expert_gating_func: usize,
+    pub swiglu_clamp_exp: f32,
+    pub swiglu_clamp_shexp: f32,
+    // Hyper-Connections (mHC) + Sinkhorn
+    pub hyper_connection_count: usize,
+    pub sinkhorn_iterations: usize,
+    pub sinkhorn_epsilon: f32,
+    // Engram / PLE (Per-Layer Embeddings)
+    pub ple_layers: Vec<usize>,
+    pub ple_embedding_length: usize,
+    pub ple_ngram_size: usize,
+    pub ple_heads_per_ngram: usize,
+    pub ple_conv_kernel: usize,
+    pub ple_eos_token_id: i32,
+    pub ple_layer_multipliers: Vec<u64>,
+    pub ple_head_offsets: Vec<u64>,
+    pub ple_head_vocab_sizes: Vec<u64>,
+    pub engram_token_map: Vec<u32>,
+}
+
+#[allow(dead_code)]
+impl DeepSeek41Config {
+    pub fn from_gguf(gguf: &Gguf) -> Result<Self> {
+        Self::from_metadata(&gguf.metadata)
+    }
+
+    pub fn from_metadata(metadata: &HashMap<String, Value>) -> Result<Self> {
+        let arch = Arch::from_metadata(metadata)?;
+        if arch != Arch::DeepSeek41 {
+            return Err(invalid(format!(
+                "expected deepseek41 architecture, got {}",
+                arch.as_str()
+            )));
+        }
+
+        let req_usize = |key: &str| -> Result<usize> {
+            match metadata.get(key) {
+                Some(Value::Integer(v)) => {
+                    usize::try_from(*v).map_err(|_| invalid(format!("{key} exceeds address space")))
+                }
+                _ => Err(invalid(format!("missing integer {key}"))),
+            }
+        };
+        let opt_usize_any = |keys: &[&str]| -> Result<Option<usize>> {
+            for &key in keys {
+                if let Some(val) = metadata.get(key) {
+                    return match val {
+                        Value::Integer(v) => usize::try_from(*v)
+                            .map(Some)
+                            .map_err(|_| invalid(format!("{key} exceeds address space"))),
+                        _ => Err(invalid(format!("invalid integer {key}"))),
+                    };
+                }
+            }
+            Ok(None)
+        };
+        let opt_f32_any = |keys: &[&str]| -> Result<Option<f32>> {
+            for &key in keys {
+                if let Some(val) = metadata.get(key) {
+                    return match val {
+                        Value::Float(v) if v.is_finite() => Ok(Some(*v)),
+                        Value::Floats(items) => {
+                            let first = items.iter().copied().find(|v| v.is_finite());
+                            Ok(first)
+                        }
+                        _ => Err(invalid(format!("invalid float {key}"))),
+                    };
+                }
+            }
+            Ok(None)
+        };
+        let opt_bool_any = |keys: &[&str]| -> Result<Option<bool>> {
+            for &key in keys {
+                if let Some(val) = metadata.get(key) {
+                    return match val {
+                        Value::Bool(v) => Ok(Some(*v)),
+                        Value::Integer(v) => Ok(Some(*v != 0)),
+                        _ => Err(invalid(format!("invalid bool {key}"))),
+                    };
+                }
+            }
+            Ok(None)
+        };
+        let opt_usize_vec_any = |keys: &[&str]| -> Result<Vec<usize>> {
+            for &key in keys {
+                if let Some(val) = metadata.get(key) {
+                    return match val {
+                        Value::Integers(arr) => arr
+                            .iter()
+                            .map(|&v| {
+                                usize::try_from(v)
+                                    .map_err(|_| invalid(format!("{key} entry exceeds address space")))
+                            })
+                            .collect(),
+                        _ => Err(invalid(format!("invalid integer array {key}"))),
+                    };
+                }
+            }
+            Ok(Vec::new())
+        };
+        let opt_u64_vec_any = |keys: &[&str]| -> Result<Vec<u64>> {
+            for &key in keys {
+                if let Some(val) = metadata.get(key) {
+                    return match val {
+                        Value::Integers(arr) => Ok(arr.clone()),
+                        _ => Err(invalid(format!("invalid integer array {key}"))),
+                    };
+                }
+            }
+            Ok(Vec::new())
+        };
+        let opt_u32_vec_any = |keys: &[&str]| -> Result<Vec<u32>> {
+            for &key in keys {
+                if let Some(val) = metadata.get(key) {
+                    return match val {
+                        Value::Integers(arr) => Ok(arr.iter().map(|&v| v as u32).collect()),
+                        _ => Err(invalid(format!("invalid integer array {key}"))),
+                    };
+                }
+            }
+            Ok(Vec::new())
+        };
+
+        let block_count = req_usize("deepseek41.block_count")?;
+        let nextn_predict_layers = opt_usize_any(&["deepseek41.nextn_predict_layers"])?.unwrap_or(0);
+        if block_count == 0 || nextn_predict_layers >= block_count {
+            return Err(invalid("deepseek41: invalid block_count or nextn_predict_layers"));
+        }
+        let context_length = req_usize("deepseek41.context_length")?;
+        let embedding_length = req_usize("deepseek41.embedding_length")?;
+        if context_length == 0 || embedding_length == 0 {
+            return Err(invalid("deepseek41: context_length and embedding_length must be > 0"));
+        }
+        let vocab_size = match opt_usize_any(&["deepseek41.vocab_size"])? {
+            Some(v) => v,
+            None => match metadata.get("tokenizer.ggml.tokens") {
+                Some(Value::Strings(tokens)) => tokens.len(),
+                _ => 0,
+            },
+        };
+        let feed_forward_length = opt_usize_any(&["deepseek41.feed_forward_length"])?.unwrap_or(0);
+        let leading_dense_block_count =
+            opt_usize_any(&["deepseek41.leading_dense_block_count"])?.unwrap_or(0);
+
+        let head_count = req_usize("deepseek41.attention.head_count")?;
+        let head_count_kv = opt_usize_any(&["deepseek41.attention.head_count_kv"])?.unwrap_or(head_count);
+        if head_count == 0 || head_count_kv == 0 {
+            return Err(invalid("deepseek41: head_count and head_count_kv must be > 0"));
+        }
+        let key_length = opt_usize_any(&[
+            "deepseek41.attention.key_length_mla",
+            "deepseek41.attention.key_length",
+        ])?
+        .unwrap_or(embedding_length / head_count);
+        let value_length = opt_usize_any(&[
+            "deepseek41.attention.value_length_mla",
+            "deepseek41.attention.value_length",
+        ])?
+        .unwrap_or(key_length);
+        let q_lora_rank = opt_usize_any(&["deepseek41.attention.q_lora_rank"])?.unwrap_or(0);
+        let kv_lora_rank = opt_usize_any(&["deepseek41.attention.kv_lora_rank"])?.unwrap_or(key_length);
+        let layer_norm_rms_epsilon =
+            opt_f32_any(&["deepseek41.attention.layer_norm_rms_epsilon"])?.unwrap_or(1e-20);
+        if !layer_norm_rms_epsilon.is_finite() || layer_norm_rms_epsilon <= 0.0 {
+            return Err(invalid("deepseek41: layer_norm_rms_epsilon must be positive and finite"));
+        }
+        let sliding_window = opt_usize_any(&["deepseek41.attention.sliding_window"])?.unwrap_or(0);
+        let kv_source_layers = opt_usize_vec_any(&[
+            "deepseek41.attention.kv_source_layers",
+            "deepseek41.kv_source_layers",
+        ])?;
+        let indexer_source_layers = opt_usize_vec_any(&[
+            "deepseek41.attention.indexer.source_layers",
+            "deepseek41.attention.indexer_source_layers",
+            "deepseek41.indexer_source_layers",
+        ])?;
+        if kv_source_layers.iter().any(|&l| l >= block_count) {
+            return Err(invalid("deepseek41: kv_source_layers entry out of range"));
+        }
+        if indexer_source_layers.iter().any(|&l| l >= block_count) {
+            return Err(invalid("deepseek41: indexer_source_layers entry out of range"));
+        }
+
+        let indexer_head_count = opt_usize_any(&[
+            "deepseek41.attention.indexer.head_count",
+            "deepseek41.indexer.head_count",
+        ])?
+        .unwrap_or(0);
+        let indexer_key_length = opt_usize_any(&[
+            "deepseek41.attention.indexer.key_length",
+            "deepseek41.indexer.key_length",
+        ])?
+        .unwrap_or(0);
+        let indexer_top_k = opt_usize_any(&[
+            "deepseek41.attention.indexer.top_k",
+            "deepseek41.indexer.top_k",
+        ])?
+        .unwrap_or(0);
+
+        let rope_dimension_count =
+            opt_usize_any(&["deepseek41.rope.dimension_count"])?.unwrap_or(64);
+        let rope_freq_base = opt_f32_any(&["deepseek41.rope.freq_base"])?.unwrap_or(10000.0);
+        let compress_rope_freq_base = opt_f32_any(&[
+            "deepseek41.attention.compress_rope_freq_base",
+            "deepseek41.rope.freq_base",
+        ])?
+        .unwrap_or(rope_freq_base);
+        let compress_ratios = opt_usize_vec_any(&["deepseek41.attention.compress_ratios"])?;
+        let rope_scaling_type = match metadata.get("deepseek41.rope.scaling.type") {
+            Some(Value::Text(s)) => Some(s.clone()),
+            None => None,
+            _ => return Err(invalid("invalid deepseek41.rope.scaling.type")),
+        };
+        let rope_scaling_factor =
+            opt_f32_any(&["deepseek41.rope.scaling.factor"])?.unwrap_or(1.0);
+        let rope_original_context_length =
+            opt_usize_any(&["deepseek41.rope.scaling.original_context_length"])?;
+
+        let expert_count = req_usize("deepseek41.expert_count")?;
+        let expert_used_count = req_usize("deepseek41.expert_used_count")?;
+        if expert_used_count > expert_count {
+            return Err(invalid("deepseek41: expert_used_count exceeds expert_count"));
+        }
+        let expert_shared_count = opt_usize_any(&["deepseek41.expert_shared_count"])?.unwrap_or(1);
+        let expert_feed_forward_length =
+            opt_usize_any(&["deepseek41.expert_feed_forward_length"])?.unwrap_or(0);
+        let expert_shared_feed_forward_length =
+            opt_usize_any(&["deepseek41.expert_shared_feed_forward_length"])?
+                .unwrap_or(expert_feed_forward_length);
+        let expert_group_count = opt_usize_any(&["deepseek41.expert_group_count"])?.unwrap_or(1);
+        let expert_group_used_count =
+            opt_usize_any(&["deepseek41.expert_group_used_count"])?.unwrap_or(1);
+        let expert_weights_scale =
+            opt_f32_any(&["deepseek41.expert_weights_scale"])?.unwrap_or(1.0);
+        let expert_weights_norm =
+            opt_bool_any(&["deepseek41.expert_weights_norm"])?.unwrap_or(true);
+        let expert_gating_func =
+            opt_usize_any(&["deepseek41.expert_gating_func"])?.unwrap_or(2);
+        let swiglu_clamp_exp = opt_f32_any(&[
+            "deepseek41.swiglu_clamp_exp",
+            "deepseek41.expert_swiglu_clamp",
+            "deepseek41.swiglu_clamp",
+        ])?
+        .unwrap_or(0.0);
+        let swiglu_clamp_shexp = opt_f32_any(&[
+            "deepseek41.swiglu_clamp_shexp",
+            "deepseek41.shared_expert_swiglu_clamp",
+        ])?
+        .unwrap_or(0.0);
+        if swiglu_clamp_exp < 0.0 || swiglu_clamp_shexp < 0.0 {
+            return Err(invalid("deepseek41: swiglu_clamp must be >= 0"));
+        }
+
+        let hyper_connection_count = opt_usize_any(&[
+            "deepseek41.hyper_connection.count",
+            "deepseek41.hyper_connection_count",
+            "deepseek41.mhc.count",
+        ])?
+        .unwrap_or(4);
+        let sinkhorn_iterations = opt_usize_any(&[
+            "deepseek41.hyper_connection.sinkhorn_iterations",
+            "deepseek41.sinkhorn_iterations",
+            "deepseek41.mhc.sinkhorn_iterations",
+        ])?
+        .unwrap_or(20);
+        let sinkhorn_epsilon = opt_f32_any(&[
+            "deepseek41.hyper_connection.sinkhorn_epsilon",
+            "deepseek41.hyper_connection.epsilon",
+            "deepseek41.sinkhorn_epsilon",
+            "deepseek41.mhc.sinkhorn_epsilon",
+        ])?
+        .unwrap_or(1e-6);
+        if hyper_connection_count == 0
+            || sinkhorn_iterations == 0
+            || !sinkhorn_epsilon.is_finite()
+            || sinkhorn_epsilon <= 0.0
+        {
+            return Err(invalid("deepseek41: invalid hyper-connection / Sinkhorn parameters"));
+        }
+
+        let ple_layers = opt_usize_vec_any(&[
+            "deepseek41.ple.layers",
+            "deepseek41.engram.layers",
+            "deepseek41.ple_layers",
+        ])?;
+        if ple_layers.iter().any(|&l| l >= block_count) {
+            return Err(invalid("deepseek41: ple_layers entry out of range"));
+        }
+        let ple_embedding_length = opt_usize_any(&[
+            "deepseek41.embedding_length_per_layer_input",
+            "deepseek41.ple.embedding_length",
+            "deepseek41.engram.embedding_length",
+        ])?
+        .unwrap_or(0);
+        let ple_ngram_size = opt_usize_any(&[
+            "deepseek41.ple.ngram_size",
+            "deepseek41.engram.ngram_size",
+        ])?
+        .unwrap_or(0);
+        let ple_heads_per_ngram = opt_usize_any(&[
+            "deepseek41.ple.heads_per_ngram",
+            "deepseek41.engram.heads_per_ngram",
+        ])?
+        .unwrap_or(0);
+        let ple_conv_kernel = opt_usize_any(&[
+            "deepseek41.ple.conv_kernel",
+            "deepseek41.engram.conv_kernel",
+        ])?
+        .unwrap_or(0);
+        let ple_eos_token_id = opt_usize_any(&[
+            "deepseek41.ple.eos_token_id",
+            "deepseek41.engram.eos_token_id",
+            "deepseek41.engram.pad_token_id",
+        ])?
+        .map(|v| v as u32 as i32)
+        .unwrap_or(-1);
+        let ple_layer_multipliers = opt_u64_vec_any(&[
+            "deepseek41.ple.layer_multipliers",
+            "deepseek41.engram.layer_multipliers",
+        ])?;
+        let ple_head_offsets = opt_u64_vec_any(&[
+            "deepseek41.ple.head_offsets",
+            "deepseek41.engram.head_offsets",
+        ])?;
+        let ple_head_vocab_sizes = opt_u64_vec_any(&[
+            "deepseek41.ple.head_vocab_sizes",
+            "deepseek41.engram.head_vocab_sizes",
+        ])?;
+        let engram_token_map = opt_u32_vec_any(&[
+            "deepseek41.engram.token_map",
+            "deepseek41.ple.token_map",
+            "deepseek41.engram_token_map",
+        ])?;
+
+        Ok(Self {
+            block_count,
+            nextn_predict_layers,
+            context_length,
+            embedding_length,
+            vocab_size,
+            feed_forward_length,
+            leading_dense_block_count,
+            head_count,
+            head_count_kv,
+            key_length,
+            value_length,
+            q_lora_rank,
+            kv_lora_rank,
+            layer_norm_rms_epsilon,
+            sliding_window,
+            kv_source_layers,
+            indexer_source_layers,
+            indexer_head_count,
+            indexer_key_length,
+            indexer_top_k,
+            rope_dimension_count,
+            rope_freq_base,
+            compress_rope_freq_base,
+            compress_ratios,
+            rope_scaling_type,
+            rope_scaling_factor,
+            rope_original_context_length,
+            expert_count,
+            expert_used_count,
+            expert_shared_count,
+            expert_feed_forward_length,
+            expert_shared_feed_forward_length,
+            expert_group_count,
+            expert_group_used_count,
+            expert_weights_scale,
+            expert_weights_norm,
+            expert_gating_func,
+            swiglu_clamp_exp,
+            swiglu_clamp_shexp,
+            hyper_connection_count,
+            sinkhorn_iterations,
+            sinkhorn_epsilon,
+            ple_layers,
+            ple_embedding_length,
+            ple_ngram_size,
+            ple_heads_per_ngram,
+            ple_conv_kernel,
+            ple_eos_token_id,
+            ple_layer_multipliers,
+            ple_head_offsets,
+            ple_head_vocab_sizes,
+            engram_token_map,
+        })
+    }
 }
 
 pub(crate) const BLOOM_ALIBI_MAX: f32 = 8.0;
@@ -31,9 +551,14 @@ pub(crate) struct Spec {
     pub residual_scale: f32,
     pub logit_scale: f32,
     pub neox: bool,
+    pub mrope_sections: Option<[usize; 3]>,
+    pub mrope_interleaved: bool,
+    #[allow(dead_code)]
+    pub n_deepstack_layers: usize,
+    #[allow(dead_code)]
     pub multi_slot: bool,
     pub eog: Vec<i32>,
-    pub tokenizer: Result<Tokenizer>,
+    pub tokenizer: Result<std::sync::Arc<Tokenizer>>,
 }
 
 pub(crate) struct Layer<T> {
@@ -167,7 +692,11 @@ impl Weights<Tensor> {
         Self::from_gguf_inner(Gguf::open(path, false)?, config, crate::plt1::is_plt1_file(path))
     }
 
-    #[cfg(any(feature = "cuda", feature = "vulkan"))]
+    #[cfg(any(
+        feature = "cuda",
+        feature = "vulkan",
+        all(feature = "metal", target_os = "macos")
+    ))]
     #[cfg_attr(
         all(feature = "cuda", feature = "qtip-research", not(feature = "vulkan")),
         allow(dead_code)
@@ -235,10 +764,10 @@ impl Weights<Tensor> {
         let arch = model.text("general.architecture")?.to_owned();
         let (qwen, moe) = match arch.as_str() {
             "llama" => (false, false),
-            "qwen3" => (true, false),
+            "qwen3" | "qwen3vl" => (true, false),
             "qwen3moe" => (true, true),
             "olmoe" => (false, true),
-            "gemma2" | "gemma3" | "phi3" | "qwen2" | "starcoder2" | "gpt2" | "bloom"
+            "gemma2" | "gemma3" | "phi3" | "qwen2" | "qwen2vl" | "starcoder2" | "gpt2" | "bloom"
             | "gptneox" | "olmo" | "olmo2" | "granite" => (false, false),
             _ => return Err(invalid(format!("unsupported architecture {arch}"))),
         };
@@ -251,7 +780,7 @@ impl Weights<Tensor> {
             && ["rope_factors_short.weight", "rope_factors_long.weight"]
                 .iter()
                 .any(|name| model.tensors.contains_key(*name));
-        let qwen2 = arch == "qwen2";
+        let qwen2 = arch == "qwen2" || arch == "qwen2vl";
         let starcoder2 = arch == "starcoder2";
         let gpt2 = arch == "gpt2";
         let bloom = arch == "bloom";
@@ -443,6 +972,8 @@ impl Weights<Tensor> {
         } else {
             dim
         };
+        let (mrope_sections, mrope_interleaved, n_deepstack_layers) =
+            parse_mrope_metadata(&model.metadata, &arch, rotary_dim)?;
         let q_width = heads
             .checked_mul(dim)
             .ok_or_else(|| invalid("query width overflow"))?;
@@ -648,7 +1179,7 @@ impl Weights<Tensor> {
             if tokenizer.vocab_tokens() != vocab {
                 return Err(invalid("tokenizer vocabulary mismatch"));
             }
-            Ok(tokenizer)
+            Ok(std::sync::Arc::new(tokenizer))
         });
         let info = ModelInfo {
             backend: "rust-cpu-transformer-reference".into(),
@@ -967,6 +1498,9 @@ impl Weights<Tensor> {
                     || gptneox
                     || olmo2
                     || olmoe,
+                mrope_sections,
+                mrope_interleaved,
+                n_deepstack_layers,
                 eog,
                 tokenizer,
             },
@@ -1036,6 +1570,74 @@ impl Weights<Tensor> {
     }
 }
 
+fn parse_mrope_metadata(
+    metadata: &std::collections::HashMap<String, Value>,
+    arch: &str,
+    rotary_dim: usize,
+) -> Result<(Option<[usize; 3]>, bool, usize)> {
+    let sections_key = format!("{arch}.rope.dimension_sections");
+    let mrope_sections = match metadata.get(&sections_key) {
+        None => None,
+        Some(Value::Integers(vals)) if vals.len() == 3 || (vals.len() == 4 && vals[3] == 0) => {
+            let s0 = usize::try_from(vals[0])
+                .map_err(|_| invalid(format!("invalid {sections_key}")))?;
+            let s1 = usize::try_from(vals[1])
+                .map_err(|_| invalid(format!("invalid {sections_key}")))?;
+            let s2 = usize::try_from(vals[2])
+                .map_err(|_| invalid(format!("invalid {sections_key}")))?;
+            let sum = s0
+                .checked_add(s1)
+                .and_then(|v| v.checked_add(s2))
+                .ok_or_else(|| invalid(format!("{sections_key} overflow")))?;
+            if sum > 0 {
+                if sum.checked_mul(2) != Some(rotary_dim) {
+                    return Err(invalid(format!(
+                        "{sections_key} sum {sum} * 2 != rotary_dim {rotary_dim}"
+                    )));
+                }
+                Some([s0, s1, s2])
+            } else {
+                None
+            }
+        }
+        Some(_) => return Err(invalid(format!("invalid {sections_key}"))),
+    };
+    let mrope_interleaved = arch == "qwen3vl" && mrope_sections.is_some();
+    let deepstack_key = format!("{arch}.n_deepstack_layers");
+    let n_deepstack_layers = match metadata.get(&deepstack_key) {
+        None => 0,
+        Some(Value::Integer(n)) => {
+            usize::try_from(*n).map_err(|_| invalid(format!("invalid {deepstack_key}")))?
+        }
+        Some(_) => return Err(invalid(format!("invalid {deepstack_key}"))),
+    };
+    Ok((mrope_sections, mrope_interleaved, n_deepstack_layers))
+}
+
+#[allow(dead_code)]
+pub(crate) fn mrope_pair_position(
+    pair: usize,
+    pos: [i32; 3],
+    sections: [usize; 3],
+    interleaved: bool,
+) -> i32 {
+    if interleaved {
+        if pair % 3 == 1 && pair < 3 * sections[1] {
+            pos[1]
+        } else if pair % 3 == 2 && pair < 3 * sections[2] {
+            pos[2]
+        } else {
+            pos[0]
+        }
+    } else if pair < sections[0] {
+        pos[0]
+    } else if pair < sections[0] + sections[1] {
+        pos[1]
+    } else {
+        pos[2]
+    }
+}
+
 pub(crate) fn route(scores: &[f32], used: usize) -> Result<Vec<(usize, f32)>> {
     route_softmax(scores, used, true)
 }
@@ -1080,5 +1682,97 @@ mod tests {
         assert!(route(&[f32::NAN], 1).is_err());
         assert!(route(&[0.0], 2).is_err());
         assert!(route(&[0.0], 0).is_err());
+    }
+}
+
+#[cfg(test)]
+mod mrope_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn contiguous_qwen2vl_sections_map_pairs_to_t_y_x() {
+        let sections = [16, 24, 24];
+        let pos = [10, 25, 42];
+        assert_eq!(mrope_pair_position(0, pos, sections, false), 10);
+        assert_eq!(mrope_pair_position(15, pos, sections, false), 10);
+        assert_eq!(mrope_pair_position(16, pos, sections, false), 25);
+        assert_eq!(mrope_pair_position(39, pos, sections, false), 25);
+        assert_eq!(mrope_pair_position(40, pos, sections, false), 42);
+        assert_eq!(mrope_pair_position(63, pos, sections, false), 42);
+    }
+
+    #[test]
+    fn interleaved_qwen3vl_imrope_sections_match_axis_quotas() {
+        let sections = [24, 20, 20];
+        let pos = [10, 25, 42];
+        assert_eq!(mrope_pair_position(0, pos, sections, true), 10);
+        assert_eq!(mrope_pair_position(1, pos, sections, true), 25);
+        assert_eq!(mrope_pair_position(2, pos, sections, true), 42);
+        assert_eq!(mrope_pair_position(57, pos, sections, true), 10);
+        assert_eq!(mrope_pair_position(58, pos, sections, true), 25);
+        assert_eq!(mrope_pair_position(59, pos, sections, true), 42);
+        for pair in 60..=63 {
+            assert_eq!(mrope_pair_position(pair, pos, sections, true), 10);
+        }
+
+        let mut counts = (0usize, 0usize, 0usize);
+        for pair in 0..64 {
+            match mrope_pair_position(pair, pos, sections, true) {
+                10 => counts.0 += 1,
+                25 => counts.1 += 1,
+                42 => counts.2 += 1,
+                other => panic!("unexpected position {other} at pair {pair}"),
+            }
+        }
+        assert_eq!(counts, (24, 20, 20));
+    }
+
+    #[test]
+    fn text_token_identity_for_both_layouts() {
+        let pos = [77, 77, 77];
+        for pair in 0..64 {
+            assert_eq!(mrope_pair_position(pair, pos, [16, 24, 24], false), 77);
+            assert_eq!(mrope_pair_position(pair, pos, [24, 20, 20], true), 77);
+        }
+    }
+
+    #[test]
+    fn parses_gguf_dimension_sections_and_deepstack_layers() {
+        let mut meta = HashMap::new();
+        meta.insert(
+            "qwen2vl.rope.dimension_sections".to_string(),
+            Value::Integers(vec![16, 24, 24, 0]),
+        );
+        let (sections, interleaved, deepstack) =
+            parse_mrope_metadata(&meta, "qwen2vl", 128).unwrap();
+        assert_eq!(sections, Some([16, 24, 24]));
+        assert!(!interleaved);
+        assert_eq!(deepstack, 0);
+
+        let mut meta3 = HashMap::new();
+        meta3.insert(
+            "qwen3vl.rope.dimension_sections".to_string(),
+            Value::Integers(vec![24, 20, 20, 0]),
+        );
+        meta3.insert(
+            "qwen3vl.n_deepstack_layers".to_string(),
+            Value::Integer(3),
+        );
+        let (sections, interleaved, deepstack) =
+            parse_mrope_metadata(&meta3, "qwen3vl", 128).unwrap();
+        assert_eq!(sections, Some([24, 20, 20]));
+        assert!(interleaved);
+        assert_eq!(deepstack, 3);
+
+        // Mismatched rotary_dim must fail
+        assert!(parse_mrope_metadata(&meta3, "qwen3vl", 64).is_err());
+
+        // Missing metadata returns None / false / 0
+        let empty = HashMap::new();
+        assert_eq!(
+            parse_mrope_metadata(&empty, "qwen3", 128).unwrap(),
+            (None, false, 0)
+        );
     }
 }

@@ -63,7 +63,7 @@ fn iq_matvec_and_prefill_match_cpu_dequant() -> Result<()> {
         )
         .map_err(failure)?;
     let stream = context.default_stream();
-    let matvec = module.load_function("matvec").map_err(failure)?;
+    let matvec = module.load_function("matvec_iq").map_err(failure)?;
     let prefill = module.load_function("prefill_matmul").map_err(failure)?;
     let (width, rows, tokens) = (512usize, 40usize, 3usize);
     let x: Vec<f32> = (0..tokens * width)

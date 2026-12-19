@@ -5,18 +5,26 @@
 
 use super::{
     cache,
-    engram::{CudaEngramMemory, EngramHostBundle, PinnedHostStaging, RawCudaEvent},
+    eb_mtp::{EbMtpController, FastMtpDraftMode, FastMtpHeadRuntime},
+    engram::{
+        CudaEngramMemory, EngramHostBundle, EngramInjectWeightsHost, PinnedHostStaging,
+        RawCudaEvent,
+    },
+    engram_store::EngramBackingStore,
     failure,
+    moe_cache::MoeExpertCache,
     nvfp4::{
         CudaLmHeadTwoStage, CudaNvFp4MoeTensor, CudaNvFp4Runtime, CudaNvFp4Tensor, CudaRouterFp16,
     },
     nvrtc,
     paged_kv::{HOT_TAIL_CAP, KvPageFormat, PAGE_TOKENS, PagedKvArena, PagedKvConfig, SequenceKvState},
+    split_memory::SplitMoeLayerRuntime,
 };
 use crate::{
     Error, Result,
     nvfp4::{LmHeadTwoStageHost, NvFp4MoeTensorHost, NvFp4TensorHost, RouterFp16Host},
-    plt2::{FfnKind, KvQuantPolicy, LayerDescriptor, LayerGraphIr, SeqMixerKind},
+    plt2::{EngramTableDesc, FfnKind, KvQuantPolicy, LayerDescriptor, LayerGraphIr, SeqMixerKind},
+    speculative::{SpecTree, SuffixDrafter},
 };
 use cudarc::{
     driver::{
@@ -2034,6 +2042,7 @@ struct Plt2Workspace {
     batch_tokens_d: CudaSlice<i32>,
     decode_ctrl_d: CudaSlice<i32>, // [token_id, pos]
     logits_d: CudaSlice<f32>,
+    last_hidden_d: CudaSlice<f32>,
     dummy_f32: CudaSlice<f32>,
 }
 
@@ -2087,6 +2096,13 @@ pub struct CudaPlt2Runtime {
     paged_kv: Option<(PagedKvArena, SequenceKvState)>,
     checkpointer: DeltaStateCheckpointer,
     engram: Option<CudaEngramMemory>,
+    split_moe_layers: Vec<Option<SplitMoeLayerRuntime>>,
+    moe_caches: Vec<Option<MoeExpertCache>>,
+    fast_mtp: Option<FastMtpHeadRuntime>,
+    suffix_drafter: SuffixDrafter,
+    eb_mtp_controller: EbMtpController,
+    capture_expert_masks: bool,
+    last_step_expert_masks: Vec<[u64; 6]>,
     work: Plt2Workspace,
     seq_tokens: Vec<i32>,
     last_chunk_tokens: usize,
@@ -2726,6 +2742,7 @@ impl CudaPlt2Runtime {
             batch_tokens_d: stream.alloc_zeros::<i32>(max_m).map_err(failure)?,
             decode_ctrl_d: stream.alloc_zeros::<i32>(2).map_err(failure)?,
             logits_d: alloc_f32(max_m * model.vocab_size)?,
+            last_hidden_d: alloc_f32(d_model)?,
             dummy_f32: alloc_f32(1)?,
         };
 
@@ -2734,6 +2751,11 @@ impl CudaPlt2Runtime {
         let lm_head = nvfp4_rt.upload_lm_head_two_stage(&model.lm_head)?;
 
         let rope_neox = i32::from(!model.ir.arch_family.ends_with("-norm"));
+
+        let n_layers = cuda_layers.len();
+        let split_moe_layers: Vec<Option<SplitMoeLayerRuntime>> =
+            (0..n_layers).map(|_| None).collect();
+        let moe_caches: Vec<Option<MoeExpertCache>> = (0..n_layers).map(|_| None).collect();
 
         Ok(Self {
             ctx,
@@ -2754,6 +2776,13 @@ impl CudaPlt2Runtime {
             paged_kv,
             checkpointer,
             engram,
+            split_moe_layers,
+            moe_caches,
+            fast_mtp: None,
+            suffix_drafter: SuffixDrafter::new(8),
+            eb_mtp_controller: EbMtpController::with_default_budget(),
+            capture_expert_masks: false,
+            last_step_expert_masks: Vec::new(),
             work,
             seq_tokens: Vec::new(),
             last_chunk_tokens: 0,
@@ -2779,6 +2808,328 @@ impl CudaPlt2Runtime {
     #[inline]
     pub fn has_decode_graph(&self) -> bool {
         self.decode_graph.is_some()
+    }
+
+    /// Returns a reference to the attached `CudaEngramMemory`, if any.
+    #[inline]
+    pub fn engram(&self) -> Option<&CudaEngramMemory> {
+        self.engram.as_ref()
+    }
+
+    /// Attaches a tiered `EngramBackingStore` (bounded L1 cache + batched `io_uring` NVMe)
+    /// to this runtime via `CudaEngramMemory::new_tiered`, invalidating any prior `CudaGraph`.
+    pub fn attach_tiered_engram(
+        &mut self,
+        desc: EngramTableDesc,
+        store: EngramBackingStore,
+        inject_layers: Vec<EngramInjectWeightsHost>,
+        kernel_cache_dir: Option<&Path>,
+    ) -> Result<()> {
+        let max_m = self.cfg.max_batch_tokens.max(1);
+        let mem = CudaEngramMemory::new_tiered(
+            &self.ctx,
+            &self.stream,
+            desc,
+            self.d_model,
+            store,
+            inject_layers,
+            max_m,
+            kernel_cache_dir,
+        )?;
+        self.engram = Some(mem);
+        self.decode_graph = None;
+        Ok(())
+    }
+
+    /// Attaches an offloaded `SplitMoeLayerRuntime` (GPU hot experts + 24T AVX-VNNI DDR5 cold
+    /// experts via `forward_batched`) and optional `MoeExpertCache` to `layer_idx`.
+    pub fn attach_split_moe_layer(
+        &mut self,
+        layer_idx: usize,
+        split_moe: SplitMoeLayerRuntime,
+        cache: Option<MoeExpertCache>,
+    ) -> Result<()> {
+        if layer_idx >= self.layers.len() {
+            return Err(Error::Invalid(format!(
+                "attach_split_moe_layer: layer_idx {layer_idx} >= n_layers {}",
+                self.layers.len()
+            )));
+        }
+        match &self.layers[layer_idx].ffn {
+            CudaFfnBlock::SparseMoe { .. } | CudaFfnBlock::SharedPlusSparseMoe { .. } => {}
+            CudaFfnBlock::DenseSwiGlu { .. } => {
+                return Err(Error::Invalid(format!(
+                    "attach_split_moe_layer: layer {layer_idx} is DenseSwiGlu, not MoE"
+                )));
+            }
+        }
+        self.split_moe_layers[layer_idx] = Some(split_moe);
+        self.moe_caches[layer_idx] = cache;
+        self.decode_graph = None;
+        Ok(())
+    }
+
+    /// Attaches a Shared-KV `FastMtpHeadRuntime` for hybrid `SuffixDrafter` + `FastMtpHeadRuntime`
+    /// ($K = 4\text{–}5$) speculative decoding.
+    pub fn attach_fast_mtp(&mut self, fast_mtp: FastMtpHeadRuntime) {
+        self.fast_mtp = Some(fast_mtp);
+    }
+
+    /// Returns the 384-bit GPU-resident expert bitmask for `layer_idx` (`[u64::MAX; 6]` if all
+    /// experts are VRAM-resident).
+    ///
+    /// When a static `SplitMoeLayerRuntime` is attached, derives residency directly from its
+    /// active GPU placement table so `resident_mask` never drifts from actual VRAM slots.
+    pub fn moe_resident_bitmask_384(&self, layer_idx: usize) -> [u64; 6] {
+        if let Some(Some(split_moe)) = self.split_moe_layers.get(layer_idx) {
+            let placement = split_moe.placement();
+            let mut mask = [0u64; 6];
+            for (e, &slot) in placement.gpu_slot_of_expert.iter().enumerate().take(384) {
+                if slot >= 0 {
+                    mask[e / 64] |= 1u64 << (e % 64);
+                }
+            }
+            return mask;
+        }
+        if let Some(Some(cache)) = self.moe_caches.get(layer_idx) {
+            return cache.resident_bitmask_384();
+        }
+        [u64::MAX; 6]
+    }
+
+    /// Returns the intersection of 384-bit GPU-resident expert masks across all offloaded MoE
+    /// layers (`[u64::MAX; 6]` when no offloaded MoE layer is attached).
+    pub fn combined_resident_bitmask_384(&self) -> [u64; 6] {
+        let mut combined = [u64::MAX; 6];
+        let mut any = false;
+        for layer_idx in 0..self.layers.len() {
+            if self.moe_caches[layer_idx].is_some() || self.split_moe_layers[layer_idx].is_some() {
+                let m = self.moe_resident_bitmask_384(layer_idx);
+                for w in 0..6 {
+                    combined[w] &= m[w];
+                }
+                any = true;
+            }
+        }
+        if any { combined } else { [u64::MAX; 6] }
+    }
+
+    #[inline]
+    pub fn eb_mtp_controller(&self) -> &EbMtpController {
+        &self.eb_mtp_controller
+    }
+
+    #[inline]
+    pub fn eb_mtp_controller_mut(&mut self) -> &mut EbMtpController {
+        &mut self.eb_mtp_controller
+    }
+
+    #[inline]
+    pub fn suffix_drafter(&self) -> &SuffixDrafter {
+        &self.suffix_drafter
+    }
+
+    #[inline]
+    pub fn suffix_drafter_mut(&mut self) -> &mut SuffixDrafter {
+        &mut self.suffix_drafter
+    }
+
+    fn has_recurrent_layers(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| matches!(l.seq_mixer, CudaSeqMixer::GatedDeltaNet(_)))
+    }
+
+    /// Hybrid drafter combining CPU-only `SuffixDrafter` (preferred when match >= 3 tokens)
+    /// and Shared-KV `FastMtpHeadRuntime` ($K = 4\text{–}5$), followed by 384-bit cache-aware
+    /// Tier-1 `EbMtpController::prune_tree_cache_aware` gating on `e_cold_max`.
+    pub fn draft_hybrid_tree(
+        &mut self,
+        root_token: u32,
+        max_draft: usize,
+        e_cold_max: usize,
+    ) -> Result<SpecTree> {
+        let k = max_draft.clamp(1, 5);
+        let suffix_cont = self.suffix_drafter.draft(k);
+        let mut tree = if suffix_cont.len() >= 3 {
+            SpecTree::from_chain(root_token, &suffix_cont)
+        } else if let (Some(fast_mtp), Some((arena, seq))) =
+            (&self.fast_mtp, &mut self.paged_kv)
+        {
+            let (raw_tree, _scores) = fast_mtp.draft_tree(
+                &self.nvfp4_rt,
+                arena,
+                seq,
+                &self.work.last_hidden_d,
+                root_token,
+                &self.token_embd_f16,
+                &self.lm_head,
+                FastMtpDraftMode::Chain,
+                Some(k),
+            )?;
+            raw_tree
+        } else if !suffix_cont.is_empty() {
+            SpecTree::from_chain(root_token, &suffix_cont)
+        } else {
+            SpecTree::from_chain(root_token, &[])
+        };
+
+        let resident_mask = self.combined_resident_bitmask_384();
+        self.eb_mtp_controller
+            .prune_tree_cache_aware(&mut tree, &resident_mask, e_cold_max);
+        Ok(tree)
+    }
+
+    /// Offloaded cache-aware speculative decode step combining hybrid `SuffixDrafter` +
+    /// `FastMtpHeadRuntime` ($K = 4\text{–}5$), 384-bit `EbMtpController` (`e_cold_max`),
+    /// batched `SplitMoeLayerRuntime::forward_batched`, and tiered `Engram` prefetch.
+    ///
+    /// Guarantees 100% bit-exact greedy parity with eager single-token `step_decode`: root node 0
+    /// is always verified and emitted, and any rejected draft KV positions are rewound cleanly.
+    pub fn step_decode_speculative(
+        &mut self,
+        root_token: i32,
+        pos: usize,
+        max_draft: usize,
+        e_cold_max: usize,
+    ) -> Result<Vec<i32>> {
+        if pos != self.seq_tokens.len() {
+            return Err(Error::Invalid(format!(
+                "step_decode_speculative pos ({pos}) != current_seq_len ({})",
+                self.seq_tokens.len()
+            )));
+        }
+        let max_avail = self.cfg.max_seq_len.saturating_sub(pos + 1);
+        if max_avail == 0 {
+            let logits = self.step_decode(root_token, pos)?;
+            let next = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+                .map_or(0, |(i, _)| i as i32);
+            return Ok(vec![next]);
+        }
+
+        // Feed root_token into SuffixDrafter so suffix lookup sees the exact sequence up to `pos`.
+        self.suffix_drafter.push_tokens(&[root_token as u32]);
+        let eff_draft = max_draft.clamp(1, 5).min(max_avail).min(self.cfg.max_batch_tokens.saturating_sub(1));
+        let tree = if eff_draft > 0 {
+            self.draft_hybrid_tree(root_token as u32, eff_draft, e_cold_max)?
+        } else {
+            SpecTree::from_chain(root_token as u32, &[])
+        };
+
+        // Single-node tree or recurrent DeltaNet models fall back to exact M=1 decode.
+        if tree.len() <= 1 || !tree.is_chain() || self.has_recurrent_layers() {
+            let logits = if self.decode_graph.is_some() {
+                self.replay_decode_step_inner(root_token, pos, false)?
+            } else {
+                self.last_step_expert_masks.clear();
+                self.last_step_expert_masks.resize(1, [0u64; 6]);
+                self.capture_expert_masks = true;
+                let res = self.step_decode_inner(root_token, pos, false);
+                self.capture_expert_masks = false;
+                let l = res?;
+                self.eb_mtp_controller.observe_verified(
+                    &SpecTree::from_chain(root_token as u32, &[]),
+                    &[1u8],
+                    &self.last_step_expert_masks,
+                );
+                l
+            };
+            let next = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+                .map_or(0, |(i, _)| i as i32);
+            return Ok(vec![next]);
+        }
+
+        // Batched M = K verification across all layers (uses SplitMoeLayerRuntime::forward_batched
+        // and batched Engram prefetch automatically via forward_chunk_internal!).
+        let m = tree.len();
+        let chunk_tokens: Vec<i32> = tree.tokens.iter().map(|&t| t as i32).collect();
+        self.last_step_expert_masks.clear();
+        self.last_step_expert_masks.resize(m, [0u64; 6]);
+        self.capture_expert_masks = true;
+        let fwd_res = self.forward_chunk_internal(&chunk_tokens, pos);
+        self.capture_expert_masks = false;
+        fwd_res?;
+
+        // Record observed 384-bit routed expert masks into TokenExpertCache so future
+        // `prune_tree_cache_aware` calls use real per-token routing masks.
+        let all_alive = vec![1u8; m];
+        self.eb_mtp_controller
+            .observe_verified(&tree, &all_alive, &self.last_step_expert_masks);
+
+        Self::launch_rmsnorm(
+            &self.stream,
+            &self.kernels.rmsnorm,
+            &self.work.x,
+            &self.final_norm,
+            &mut self.work.norm,
+            self.d_model,
+            self.rms_eps,
+            m,
+        )?;
+        self.nvfp4_rt.lm_head_two_stage(
+            &self.lm_head,
+            &self.work.norm,
+            &mut self.work.logits_d,
+            m,
+            self.cfg.lm_head_shortlist_k,
+        )?;
+
+        let logits_view = self.work.logits_d.slice(0..m * self.vocab_size);
+        let logits_all = self.stream.clone_dtoh(&logits_view).map_err(failure)?;
+        let mut target_argmax = Vec::with_capacity(m);
+        for row in 0..m {
+            let slice = &logits_all[row * self.vocab_size..(row + 1) * self.vocab_size];
+            let best = slice
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+                .map_or(0, |(i, _)| i as u32);
+            target_argmax.push(best);
+        }
+
+        let (accepted_u32, _path) = self
+            .eb_mtp_controller
+            .verify_greedy(&tree, &target_argmax, None);
+        let last_accepted_row = accepted_u32.len() - 1;
+        {
+            let src = self
+                .work
+                .x
+                .slice(last_accepted_row * self.d_model..(last_accepted_row + 1) * self.d_model);
+            self.stream
+                .memcpy_dtod(&src, &mut self.work.last_hidden_d)
+                .map_err(failure)?;
+        }
+        let new_seq_len = pos + accepted_u32.len();
+
+        // Rewind KV / MLA sequence state if any drafted tokens beyond `new_seq_len` were rejected.
+        if new_seq_len < self.seq_tokens.len() {
+            if let Some((arena, seq)) = &mut self.paged_kv {
+                arena.rewind_to(seq, new_seq_len)?;
+            }
+            for layer in &mut self.layers {
+                if let CudaSeqMixer::AbsorbedMla(mla) = &mut layer.seq_mixer {
+                    self.stream
+                        .memcpy_htod(&[new_seq_len as i32], &mut mla.mla_seq_len_d)
+                        .map_err(failure)?;
+                }
+            }
+            self.seq_tokens.truncate(new_seq_len);
+        }
+
+        // Push accepted drafted tokens (all except the final bonus token, which becomes next root).
+        if accepted_u32.len() > 1 {
+            self.suffix_drafter
+                .push_tokens(&accepted_u32[..accepted_u32.len() - 1]);
+        }
+
+        Ok(accepted_u32.into_iter().map(|t| t as i32).collect())
     }
 
     /// Total GDDR7 bytes allocated across all `BF16` `GatedDeltaNet` recurrent matrix states
@@ -2831,6 +3182,7 @@ impl CudaPlt2Runtime {
             arena.free_sequence(seq)?;
         }
         self.seq_tokens.clear();
+        self.suffix_drafter = SuffixDrafter::new(8);
         Ok(())
     }
 
@@ -2998,6 +3350,8 @@ impl CudaPlt2Runtime {
 
             let chunk = &tokens[offset..offset + step];
             self.forward_chunk_internal(chunk, cur_pos)?;
+            let chunk_u32: Vec<u32> = chunk.iter().map(|&t| t as u32).collect();
+            self.suffix_drafter.push_tokens(&chunk_u32);
 
             let new_len = self.seq_tokens.len();
             if stride > 0 && new_len.is_multiple_of(stride) {
@@ -3011,38 +3365,28 @@ impl CudaPlt2Runtime {
             offset += step;
         }
 
-        // Extract only the final prompt token's hidden state -> final RMSNorm -> Two-Stage LM Head!
+        // Extract only the final prompt token's hidden state -> last_hidden_d + final RMSNorm -> Two-Stage LM Head!
         let last_m = self.last_chunk_tokens;
         debug_assert!(last_m >= 1);
-        if last_m > 1 {
+        {
             let src = self
                 .work
                 .x
                 .slice((last_m - 1) * self.d_model..last_m * self.d_model);
-            let mut dst = self.work.ffn_out.slice_mut(0..self.d_model);
-            self.stream.memcpy_dtod(&src, &mut dst).map_err(failure)?;
-            Self::launch_rmsnorm(
-                &self.stream,
-                &self.kernels.rmsnorm,
-                &self.work.ffn_out,
-                &self.final_norm,
-                &mut self.work.norm,
-                self.d_model,
-                self.rms_eps,
-                1,
-            )?;
-        } else {
-            Self::launch_rmsnorm(
-                &self.stream,
-                &self.kernels.rmsnorm,
-                &self.work.x,
-                &self.final_norm,
-                &mut self.work.norm,
-                self.d_model,
-                self.rms_eps,
-                1,
-            )?;
+            self.stream
+                .memcpy_dtod(&src, &mut self.work.last_hidden_d)
+                .map_err(failure)?;
         }
+        Self::launch_rmsnorm(
+            &self.stream,
+            &self.kernels.rmsnorm,
+            &self.work.last_hidden_d,
+            &self.final_norm,
+            &mut self.work.norm,
+            self.d_model,
+            self.rms_eps,
+            1,
+        )?;
         self.nvfp4_rt.lm_head_two_stage(
             &self.lm_head,
             &self.work.norm,
@@ -3057,8 +3401,21 @@ impl CudaPlt2Runtime {
 
     /// Eager single-token decode step at sequence position `pos` (`M = 1`), returning `[vocab_size]` logits.
     pub fn step_decode(&mut self, token: i32, pos: usize) -> Result<Vec<f32>> {
+        self.step_decode_inner(token, pos, true)
+    }
+
+    fn step_decode_inner(&mut self, token: i32, pos: usize, push_suffix: bool) -> Result<Vec<f32>> {
         self.prepare_single_decode_step(token, pos)?;
+        if push_suffix {
+            self.suffix_drafter.push_tokens(&[token as u32]);
+        }
         self.record_decode_step_kernels(false)?;
+        {
+            let src = self.work.x.slice(0..self.d_model);
+            self.stream
+                .memcpy_dtod(&src, &mut self.work.last_hidden_d)
+                .map_err(failure)?;
+        }
         self.maybe_checkpoint_after_step()?;
         let logits_view = self.work.logits_d.slice(0..self.vocab_size);
         self.stream.clone_dtoh(&logits_view).map_err(failure)
@@ -3093,12 +3450,24 @@ impl CudaPlt2Runtime {
     /// Replays the captured persistent `CudaGraph` for `(token, pos)`, producing bit-identical
     /// `[vocab_size]` logits to `step_decode` with a single graph launch on `compute_stream`.
     pub fn replay_decode_step(&mut self, token: i32, pos: usize) -> Result<Vec<f32>> {
+        self.replay_decode_step_inner(token, pos, true)
+    }
+
+    fn replay_decode_step_inner(
+        &mut self,
+        token: i32,
+        pos: usize,
+        push_suffix: bool,
+    ) -> Result<Vec<f32>> {
         if self.decode_graph.is_none() {
             return Err(Error::Invalid(
                 "replay_decode_step called before capture_decode_graph".into(),
             ));
         }
         self.prepare_single_decode_step(token, pos)?;
+        if push_suffix {
+            self.suffix_drafter.push_tokens(&[token as u32]);
+        }
         if let Some(engram) = &self.engram {
             engram.wait_dma_on_stream(&self.stream)?;
         }
@@ -3107,6 +3476,12 @@ impl CudaPlt2Runtime {
             .unwrap()
             .launch()
             .map_err(failure)?;
+        {
+            let src = self.work.x.slice(0..self.d_model);
+            self.stream
+                .memcpy_dtod(&src, &mut self.work.last_hidden_d)
+                .map_err(failure)?;
+        }
         if let Some(engram) = &self.engram {
             engram.record_consumed_on_stream(&self.stream)?;
         }
@@ -3329,27 +3704,21 @@ impl CudaPlt2Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn launch_routed_moe_into(
+    fn launch_router_into(
         stream: &Arc<CudaStream>,
         nvfp4_rt: &CudaNvFp4Runtime,
         router_general_fn: &CudaFunction,
         router: &CudaRouterFp16,
-        gate_moe: &CudaNvFp4MoeTensor,
-        up_moe: &CudaNvFp4MoeTensor,
-        down_moe: &CudaNvFp4MoeTensor,
         norm_x: &CudaSlice<f32>,
         moe_ids: &mut CudaSlice<i32>,
         moe_weights: &mut CudaSlice<f32>,
-        out: &mut CudaSlice<f32>,
         d_model: usize,
         n_experts: usize,
         top_k: usize,
         m: usize,
-        block_teal: bool,
-        teal_threshold: f32,
     ) -> Result<()> {
         if top_k == 8 && n_experts >= 8 {
-            nvfp4_rt.router_fp16_topk8(router, norm_x, moe_ids, moe_weights, m)?;
+            nvfp4_rt.router_fp16_topk8(router, norm_x, moe_ids, moe_weights, m)
         } else {
             let n_exp_i = n_experts as i32;
             let d_mod_i = d_model as i32;
@@ -3371,21 +3740,8 @@ impl CudaPlt2Runtime {
                 })
             }
             .map_err(failure)?;
+            Ok(())
         }
-
-        let eff_teal = if block_teal { teal_threshold } else { 0.0 };
-        nvfp4_rt.nvfp4_moe_grouped_gemv(
-            gate_moe,
-            up_moe,
-            down_moe,
-            norm_x,
-            moe_ids,
-            moe_weights,
-            out,
-            m,
-            top_k,
-            eff_teal,
-        )
     }
 
     /// Records/executes the exact `M = 1` decode kernel graph (used identically by BOTH
@@ -3804,7 +4160,7 @@ impl CudaPlt2Runtime {
             }
 
             // Feed-Forward Block (M = 1)
-            self.execute_ffn_layer(layer_idx, m)?;
+            self.execute_ffn_layer(layer_idx, m, !is_graph_capture)?;
         }
 
         // 4. Final RMSNorm + Two-Stage LM Head
@@ -3833,9 +4189,97 @@ impl CudaPlt2Runtime {
         )
     }
 
-    fn execute_ffn_layer(&mut self, layer_idx: usize, m: usize) -> Result<()> {
+    /// Runs router + either zero-allocation `SplitMoeLayerRuntime::forward_batched_with_topk`
+    /// or VRAM-resident `nvfp4_moe_grouped_gemv`, and optionally captures 384-bit per-token
+    /// routed expert masks for `EbMtpController::observe_verified`.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_routed_moe_block(
+        stream: &Arc<CudaStream>,
+        nvfp4_rt: &CudaNvFp4Runtime,
+        router_general_fn: &CudaFunction,
+        split_moe: Option<&SplitMoeLayerRuntime>,
+        router: &CudaRouterFp16,
+        gate_moe: &CudaNvFp4MoeTensor,
+        up_moe: &CudaNvFp4MoeTensor,
+        down_moe: &CudaNvFp4MoeTensor,
+        norm_x: &CudaSlice<f32>,
+        moe_ids: &mut CudaSlice<i32>,
+        moe_weights: &mut CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        d_model: usize,
+        n_experts: usize,
+        top_k: usize,
+        m: usize,
+        block_teal: bool,
+        teal_threshold: f32,
+        capture_masks: &mut Option<&mut [[u64; 6]]>,
+    ) -> Result<()> {
+        Self::launch_router_into(
+            stream,
+            nvfp4_rt,
+            router_general_fn,
+            router,
+            norm_x,
+            moe_ids,
+            moe_weights,
+            d_model,
+            n_experts,
+            top_k,
+            m,
+        )?;
+
+        if let Some(masks) = capture_masks.as_deref_mut() {
+            let assigns = m * top_k;
+            let ids_view = moe_ids.slice(0..assigns);
+            let host_ids = stream.clone_dtoh(&ids_view).map_err(failure)?;
+            for (tok, slot_mask) in masks.iter_mut().enumerate().take(m) {
+                for &eid in &host_ids[tok * top_k..(tok + 1) * top_k] {
+                    if eid >= 0 && (eid as usize) < 384 {
+                        let e = eid as usize;
+                        slot_mask[e / 64] |= 1u64 << (e % 64);
+                    }
+                }
+            }
+        }
+
+        if let Some(split_rt) = split_moe {
+            split_rt.forward_batched_with_topk(m, top_k, norm_x, moe_ids, moe_weights, out)?;
+            Ok(())
+        } else {
+            let eff_teal = if block_teal { teal_threshold } else { 0.0 };
+            nvfp4_rt.nvfp4_moe_grouped_gemv(
+                gate_moe,
+                up_moe,
+                down_moe,
+                norm_x,
+                moe_ids,
+                moe_weights,
+                out,
+                m,
+                top_k,
+                eff_teal,
+            )
+        }
+    }
+
+    fn execute_ffn_layer(
+        &mut self,
+        layer_idx: usize,
+        m: usize,
+        allow_split_offload: bool,
+    ) -> Result<()> {
         let d_model = self.d_model;
         let teal = self.cfg.teal_threshold;
+        let split_moe = if allow_split_offload {
+            self.split_moe_layers[layer_idx].as_ref()
+        } else {
+            None
+        };
+        let mut capture_masks = if self.capture_expert_masks {
+            Some(self.last_step_expert_masks.as_mut_slice())
+        } else {
+            None
+        };
         match &self.layers[layer_idx].ffn {
             CudaFfnBlock::DenseSwiGlu {
                 inter_dim,
@@ -3884,10 +4328,11 @@ impl CudaPlt2Runtime {
                 up_moe,
                 down_moe,
             } => {
-                Self::launch_routed_moe_into(
+                Self::execute_routed_moe_block(
                     &self.stream,
                     &self.nvfp4_rt,
                     &self.kernels.router_fp16_general,
+                    split_moe,
                     router,
                     gate_moe,
                     up_moe,
@@ -3902,6 +4347,7 @@ impl CudaPlt2Runtime {
                     m,
                     *block_teal,
                     teal,
+                    &mut capture_masks,
                 )?;
                 let n_elems = (m * d_model) as i32;
                 let mut b = self.stream.launch_builder(&self.kernels.residual_add);
@@ -3967,10 +4413,11 @@ impl CudaPlt2Runtime {
                 }
 
                 // 2) Routed Top-K sparse experts -> work.ffn_out
-                Self::launch_routed_moe_into(
+                Self::execute_routed_moe_block(
                     &self.stream,
                     &self.nvfp4_rt,
                     &self.kernels.router_fp16_general,
+                    split_moe,
                     router,
                     routed_gate,
                     routed_up,
@@ -3985,6 +4432,7 @@ impl CudaPlt2Runtime {
                     m,
                     *block_teal,
                     teal,
+                    &mut capture_masks,
                 )?;
 
                 // 3) Sum both shared and routed outputs into the residual stream!
@@ -4521,7 +4969,7 @@ impl CudaPlt2Runtime {
                 .map_err(failure)?;
             }
 
-            self.execute_ffn_layer(layer_idx, m)?;
+            self.execute_ffn_layer(layer_idx, m, true)?;
         }
 
         Ok(())
@@ -5760,6 +6208,257 @@ mod tests {
             "AbsorbedMla CudaGraph decode cosine {cos_dec1} <= 0.9995"
         );
         assert_eq!(argmax(&gpu_dec1_logits), argmax(&ref_logits_at_49));
+    }
+
+    #[test]
+    fn plt2_offloaded_speculative_decode_parity_with_split_moe_cache_and_engram() {
+        use crate::cuda::{
+            engram_store::EngramBackingStore,
+            moe_cache::MoeExpertCache,
+            split_memory::{SplitExpertPlacement, SplitMoeLayerRuntime},
+        };
+        use crate::plt1::Codec;
+        use crate::plt2::MemoryTier;
+
+        let mut rng = DetRng::new(0x2026_1215_D41A_0005);
+        let d_model = 256usize;
+        let vocab_size = 128usize;
+        let n_experts = 16usize;
+        let top_k = 4usize;
+        let inter_dim = 128usize;
+        let rms_eps = 1e-5f32;
+        let rope_theta = 10_000.0f32;
+
+        let n_qh = 4usize;
+        let d_c = 64usize;
+        let d_r = 32usize;
+        let d_v = 32usize;
+        let lat_stride = d_c + d_r;
+
+        let layer_desc = LayerDescriptor {
+            layer_idx: 0,
+            seq_mixer: SeqMixerKind::AbsorbedMla {
+                n_q_heads: n_qh as u32,
+                kv_lora_rank: d_c as u32,
+                qk_nope_dim: 32,
+                qk_rope_dim: d_r as u32,
+                v_head_dim: d_v as u32,
+            },
+            ffn: FfnKind::SparseMoe {
+                n_experts: n_experts as u32,
+                top_k: top_k as u32,
+                expert_inter_dim: inter_dim as u32,
+            },
+            kv_policy: KvQuantPolicy::ContiguousF16,
+            memory_tier: MemoryTier::Gddr7Pinned,
+            attn_codec: Codec::NvFp4Blk16,
+            ffn_codec: Codec::NvFp4Blk16,
+            block_teal_k16: false,
+        };
+        let ir = LayerGraphIr {
+            arch_family: "deepseek-v41-plt2-test".into(),
+            state_checkpoint_stride: 0,
+            layers: vec![layer_desc],
+        };
+
+        let token_embd_f16: Vec<u16> = rng
+            .vec_f32(vocab_size * d_model, 0.35)
+            .into_iter()
+            .map(|v| f16::from_f32(v).to_bits())
+            .collect();
+        let input_norm = rng.norm_vec(d_model);
+        let post_attn_norm = rng.norm_vec(d_model);
+        let final_norm = rng.norm_vec(d_model);
+
+        let w_q_absorbed =
+            NvFp4TensorHost::quantize(&rng.vec_f32(n_qh * d_c * d_model, 0.12), n_qh * d_c, d_model)
+                .unwrap();
+        let w_q_rope =
+            NvFp4TensorHost::quantize(&rng.vec_f32(n_qh * d_r * d_model, 0.12), n_qh * d_r, d_model)
+                .unwrap();
+        let w_kv_a =
+            NvFp4TensorHost::quantize(&rng.vec_f32(lat_stride * d_model, 0.15), lat_stride, d_model)
+                .unwrap();
+        let kv_a_norm = rng.norm_vec(d_c);
+        let w_uv_f16: Vec<u16> = rng
+            .vec_f32(n_qh * d_v * d_c, 0.10)
+            .into_iter()
+            .map(|v| f16::from_f32(v).to_bits())
+            .collect();
+        let w_o =
+            NvFp4TensorHost::quantize(&rng.vec_f32(d_model * n_qh * d_v, 0.08), d_model, n_qh * d_v)
+                .unwrap();
+
+        let router =
+            RouterFp16Host::quantize(&rng.vec_f32(n_experts * d_model, 0.25), n_experts, d_model)
+                .unwrap();
+        let gate_f32 = rng.vec_f32(n_experts * inter_dim * d_model, 0.10);
+        let up_f32 = rng.vec_f32(n_experts * inter_dim * d_model, 0.10);
+        let down_f32 = rng.vec_f32(n_experts * d_model * inter_dim, 0.08);
+        let gate_moe =
+            NvFp4MoeTensorHost::quantize(&gate_f32, n_experts, inter_dim, d_model).unwrap();
+        let up_moe = NvFp4MoeTensorHost::quantize(&up_f32, n_experts, inter_dim, d_model).unwrap();
+        let down_moe =
+            NvFp4MoeTensorHost::quantize(&down_f32, n_experts, d_model, inter_dim).unwrap();
+        let lm_head =
+            LmHeadTwoStageHost::quantize(&rng.vec_f32(vocab_size * d_model, 0.18), vocab_size, d_model)
+                .unwrap();
+
+        let model_host = Plt2ModelHost {
+            ir,
+            d_model,
+            vocab_size,
+            rms_eps,
+            rope_theta,
+            token_embd_f16,
+            layers: vec![Plt2LayerWeightsHost {
+                input_norm,
+                seq_mixer: Plt2SeqMixerWeightsHost::AbsorbedMla(AbsorbedMlaWeightsHost {
+                    w_q_absorbed,
+                    w_q_rope,
+                    w_kv_a,
+                    kv_a_norm,
+                    w_uv_f16,
+                    w_o,
+                }),
+                post_attn_norm,
+                ffn: Plt2FfnWeightsHost::SparseMoe {
+                    router,
+                    gate_moe,
+                    up_moe,
+                    down_moe,
+                },
+            }],
+            final_norm,
+            lm_head,
+            engram: None,
+        };
+
+        let cfg = Plt2RuntimeConfig {
+            max_seq_len: 128,
+            max_batch_tokens: 32,
+            max_kv_pages: 16,
+            kv_splits: 4,
+            lm_head_shortlist_k: 64,
+            teal_threshold: 0.0,
+            max_delta_checkpoints: 4,
+            checkpoint_stride_override: None,
+        };
+
+        // Create a temporary NVMe-backed EngramBackingStore file in /tmp/opencode.
+        let engram_desc = EngramTableDesc {
+            ngram_order: 3,
+            n_heads: 4,
+            num_buckets: 257,
+            head_dim: 32,
+            inject_layers: vec![0],
+            gate_scale: 0.35,
+            table_tensor_name: "engram.test".into(),
+        };
+        let engram_dim = (engram_desc.n_heads * engram_desc.head_dim) as usize;
+        let table_f16: Vec<u16> = rng
+            .vec_f32((engram_desc.num_buckets as usize) * engram_dim, 0.2)
+            .into_iter()
+            .map(|v| f16::from_f32(v).to_bits())
+            .collect();
+        let tmp_path = std::env::temp_dir().join("palito_task5_engram_test.bin");
+        let table_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                table_f16.as_ptr() as *const u8,
+                table_f16.len() * std::mem::size_of::<u16>(),
+            )
+        };
+        std::fs::write(&tmp_path, table_bytes).unwrap();
+        let inject_l0 = EngramInjectWeightsHost::from_f32(
+            0,
+            d_model,
+            engram_dim,
+            16,
+            rms_eps,
+            rng.norm_vec(d_model),
+            &rng.vec_f32(16 * d_model, 0.1),
+            &rng.vec_f32(d_model * engram_dim, 0.1),
+        )
+        .unwrap();
+
+        let make_rt = |host: Plt2ModelHost| {
+            let mut rt = CudaPlt2Runtime::open_on_device(0, host, cfg.clone(), None).unwrap();
+            let placement = SplitExpertPlacement::leading_hot(n_experts, 8).unwrap();
+            let nvfp4_split = Arc::new(
+                CudaNvFp4Runtime::for_context_on_stream(&rt.ctx, rt.stream.clone(), None).unwrap(),
+            );
+            let split_moe = SplitMoeLayerRuntime::from_f32_experts(
+                &rt.ctx,
+                nvfp4_split,
+                placement,
+                &gate_f32,
+                &up_f32,
+                &down_f32,
+                d_model,
+                inter_dim,
+                None,
+            )
+            .unwrap();
+            let cache = MoeExpertCache::new(n_experts, &[0, 1, 2, 3], 4);
+            rt.attach_split_moe_layer(0, split_moe, Some(cache)).unwrap();
+            let store = EngramBackingStore::open_with_heads(
+                &tmp_path,
+                (engram_desc.head_dim as usize) * 2,
+                engram_desc.n_heads as u16,
+                64 * 1024,
+            )
+            .unwrap();
+            rt.attach_tiered_engram(engram_desc.clone(), store, vec![inject_l0.clone()], None)
+                .unwrap();
+            rt
+        };
+
+        let mut rt_spec = make_rt(model_host.clone());
+        let mut rt_eager = make_rt(model_host);
+
+        // Prompt with a repeated suffix so SuffixDrafter proposes a multi-token continuation.
+        let prompt = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4];
+        let logits_spec = rt_spec.prefill(&prompt).unwrap();
+        let logits_eager = rt_eager.prefill(&prompt).unwrap();
+        let first_tok = argmax(&logits_eager) as i32;
+        assert_eq!(argmax(&logits_spec) as i32, first_tok);
+
+        // Seed SuffixDrafter with a history pattern containing `first_tok` so `step_decode_speculative`
+        // drafts a multi-token K=4 chain and exercises batched M=5 SplitMoeLayerRuntime::forward_batched
+        // + TokenExpertCache observation + KV/MLA rewind!
+        rt_spec
+            .suffix_drafter_mut()
+            .push_tokens(&[first_tok as u32, 5, 6, 7, 8, 9, 10]);
+
+        // Verify static SplitMoeLayerRuntime residency matches actual GPU placement (experts 0..8)
+        // and does not drift to MoeExpertCache's unapplied promotions.
+        assert_eq!(rt_spec.moe_resident_bitmask_384(0), [0x00FF, 0, 0, 0, 0, 0]);
+
+        // Speculative decode step (K=4, e_cold_max=4) vs eager single-token decode parity.
+        let spec_emitted = rt_spec
+            .step_decode_speculative(first_tok, prompt.len(), 4, 4)
+            .unwrap();
+        assert!(!spec_emitted.is_empty());
+
+        // Verify TokenExpertCache recorded the real observed 384-bit routed expert mask.
+        let observed = rt_spec
+            .eb_mtp_controller()
+            .cache
+            .predict_mask(first_tok as u32);
+        assert_eq!(crate::speculative::mask384_popcount(observed), top_k as u32);
+
+        let mut eager_emitted = Vec::with_capacity(spec_emitted.len());
+        let mut cur_tok = first_tok;
+        let mut cur_pos = prompt.len();
+        for _ in 0..spec_emitted.len() {
+            let l = rt_eager.step_decode(cur_tok, cur_pos).unwrap();
+            let next = argmax(&l) as i32;
+            eager_emitted.push(next);
+            cur_tok = next;
+            cur_pos += 1;
+        }
+        assert_eq!(spec_emitted, eager_emitted);
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }
 

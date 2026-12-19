@@ -110,6 +110,9 @@ pub(crate) struct RuntimeArgs {
     /// CPU threads for host-side work.
     #[arg(long, default_value_t = 4, value_name = "N", help_heading = "Backend")]
     threads: u32,
+    /// Usage-driven 1-bit auto-tuning, telemetry, and auto-healing (CPU/CUDA GGUF).
+    #[arg(long, help_heading = "Backend")]
+    pub(crate) auto_tune: bool,
     /// Prefill batch capacity [default: 128; chat on CUDA: 4096, capped by --context].
     #[arg(
         long,
@@ -209,6 +212,15 @@ pub(crate) struct RuntimeArgs {
         help_heading = "CUDA"
     )]
     sparse_kv: Option<u32>,
+    /// Force number of resident GPU layers for dense layer-by-layer offloading
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        value_name = "LAYERS",
+        env = "PALITO_GPU_LAYERS",
+        help_heading = "CUDA"
+    )]
+    gpu_layers: Option<usize>,
     /// Captured decode with token-only greedy output (f32: context <= 1024). On by
     /// default for chat with f32-tiled, int8-prefill and int8-fast.
     #[cfg(feature = "cuda")]
@@ -254,12 +266,16 @@ impl RuntimeArgs {
             speculative_window: self.speculative_window,
             scalar_kernels: self.scalar_kernels,
             int8_kernels: !self.f32_weights && !self.scalar_kernels,
+            auto_tune: self.auto_tune.then(palito::autotune::AutoTuneConfig::default),
         }
     }
 
     fn resolved_backend(&self) -> LocalBackend {
         if let Some(backend) = self.backend {
             return backend;
+        }
+        if self.auto_tune && !palito::plt1::is_plt1_file(&self.model) {
+            return LocalBackend::Cpu;
         }
         #[cfg(feature = "cuda")]
         if palito::plt1::is_plt1_file(&self.model) {
@@ -273,7 +289,35 @@ impl RuntimeArgs {
         LocalBackend::Cpu
     }
 
+    fn check_auto_tune(&self) -> Result<()> {
+        if !self.auto_tune {
+            return Ok(());
+        }
+        let supported_backend = match self.resolved_backend() {
+            LocalBackend::Cpu => true,
+            #[cfg(feature = "cuda")]
+            LocalBackend::Cuda => true,
+            #[cfg(feature = "cuda")]
+            LocalBackend::Reference => false,
+            #[cfg(feature = "vulkan")]
+            LocalBackend::Vulkan => false,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            LocalBackend::Metal => false,
+        };
+        if !supported_backend
+            || palito::plt1::is_plt1_file(&self.model)
+            || palito::plt1::is_plt2_file(&self.model)
+        {
+            return Err(palito::Error::Invalid(
+                "--auto-tune currently supports GGUF models on --backend cpu or --backend cuda"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn open(&self) -> Result<Box<dyn Backend>> {
+        self.check_auto_tune()?;
         #[allow(unused_variables)]
         let backend = self.resolved_backend();
         #[cfg(feature = "cuda")]
@@ -345,6 +389,11 @@ impl RuntimeArgs {
     /// Layouts without the fast path run on the reference backend, which has
     /// none of the fast path's policy options.
     fn open_cpu_reference(&self) -> Result<Box<dyn Backend>> {
+        if self.auto_tune {
+            return Err(palito::Error::Invalid(
+                "--auto-tune is not supported for this model architecture".into(),
+            ));
+        }
         if self.f32_weights
             || self.sequential_prefill
             || self.memory_limit_bytes.is_some()
@@ -386,9 +435,11 @@ impl RuntimeArgs {
         });
         options.kv_cache = self.kv_cache.unwrap_or_default();
         options.sparse_kv_tokens = self.sparse_kv;
-        options.decode_graph = self.cuda_decode_graph || (is_plt1 && !self.no_cuda_decode_graph);
+        options.decode_graph =
+            !self.auto_tune && (self.cuda_decode_graph || (is_plt1 && !self.no_cuda_decode_graph));
         options.fit_context = self.model_context;
         options.draft = self.draft.options();
+        options.auto_tune = self.auto_tune.then(palito::autotune::AutoTuneConfig::default);
         options
     }
 
@@ -417,6 +468,7 @@ impl RuntimeArgs {
     /// context, fastest profile that opens, decode graph, 4096-token prefill).
     #[cfg(feature = "cuda")]
     pub(crate) fn cuda_engine_options(&self) -> Result<palito::engine::EngineOptions> {
+        self.check_auto_tune()?;
         self.check_cpu_policy()?;
         Ok(palito::engine::EngineOptions {
             device: palito::engine::Device::Cuda,
@@ -430,10 +482,11 @@ impl RuntimeArgs {
             cuda_matmul: self.cuda_matmul,
             kv_cache: self.kv_cache.unwrap_or_default(),
             sparse_kv_tokens: self.sparse_kv,
-            decode_graph: if self.cuda_decode_graph {
-                Some(true)
-            } else if self.no_cuda_decode_graph {
+            gpu_layers: self.gpu_layers,
+            decode_graph: if self.auto_tune || self.no_cuda_decode_graph {
                 Some(false)
+            } else if self.cuda_decode_graph {
+                Some(true)
             } else {
                 None
             },
@@ -441,6 +494,8 @@ impl RuntimeArgs {
             mmproj: None,
             prefix_cache: !self.no_prefix_cache,
             draft: self.draft.options(),
+            auto_tune: self.auto_tune.then(palito::autotune::AutoTuneConfig::default),
+            ..palito::engine::EngineOptions::default()
         })
     }
 

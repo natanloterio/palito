@@ -31,6 +31,12 @@ __device__ __forceinline__ void mmq_ldmatrix4(unsigned int (&r)[4], const void *
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
         : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
 }
+
+// Exact IEEE-754 int-to-float on full-rate INT32/FP32 ALU pipes for |x| <= 4,194,303
+// (Q6_K m16n8k16 max dot is 16 * 32 * 127 = 65,024).
+__device__ __forceinline__ float mmq_s22_to_f32(int x) {
+    return __int_as_float(x + 0x4b400000) - 12582912.0f;
+}
 // Prefetch: load the next K tile into registers during the MMAs (more registers);
 // without it the block loads, stores and computes in turn and relies on occupancy.
 // SplitK (dense only): blockIdx.z covers width / gridDim.z columns (a multiple of
@@ -288,10 +294,10 @@ __device__ void mmq_tile(const u8 *weights, const signed char *values, const flo
                             for (int m = 0; m < 2; m++) {
                                 int dot[4] = {0, 0, 0, 0};
                                 residual_mma_group<Kind>(a_both[m][2 * half], a_both[m][2 * half + 1], 0u, 0u, b0, 0u, dot);
-                                acc[m][n + u][0] += coef[m][0][half] * ((float)dot[0] * s0);
-                                acc[m][n + u][1] += coef[m][0][half] * ((float)dot[1] * s1);
-                                acc[m][n + u][2] += coef[m][1][half] * ((float)dot[2] * s0);
-                                acc[m][n + u][3] += coef[m][1][half] * ((float)dot[3] * s1);
+                                acc[m][n + u][0] = fmaf(coef[m][0][half] * s0, mmq_s22_to_f32(dot[0]), acc[m][n + u][0]);
+                                acc[m][n + u][1] = fmaf(coef[m][0][half] * s1, mmq_s22_to_f32(dot[1]), acc[m][n + u][1]);
+                                acc[m][n + u][2] = fmaf(coef[m][1][half] * s0, mmq_s22_to_f32(dot[2]), acc[m][n + u][2]);
+                                acc[m][n + u][3] = fmaf(coef[m][1][half] * s1, mmq_s22_to_f32(dot[3]), acc[m][n + u][3]);
                             }
                         }
                     }
@@ -416,9 +422,8 @@ __device__ __forceinline__ void mmq_copy(void *dst, const void *src, bool valid,
 
 template<int BN, int KS>
 struct __align__(16) MmqPipeShared {
-    // Raw nibble words per row (KS / 2 bytes) and s8 activations (KS bytes), XOR-swizzled
-    // for zero bank conflicts with zero padding waste (fits 2 CTAs/SM for BN=128, KS=64).
-    static constexpr int GROUPS = KS / 32, WSTRIDE = KS / 8, XSTRIDE = KS / 4;
+    // Raw nibble words per row (KS / 2 bytes) padded to a conflict-free 16B-aligned stride.
+    static constexpr int GROUPS = KS / 32, WSTRIDE = KS / 8 + 4, XSTRIDE = KS / 4 + 4;
     unsigned int w[2][MMQ_ROWS][WSTRIDE];
     uint4 header[2][MMQ_ROWS];
     unsigned int x[2][BN][XSTRIDE];
@@ -436,8 +441,6 @@ __device__ void mmq_pipe_q4(const u8 *weights, const signed char *values, const 
     constexpr int THREADS = 256, NT = BN / 16, GROUPS = KS / 32;
     static_assert(NT % 2 == 0, "even warp token tiles");
     constexpr int WCHUNKS = KS / 32, XCHUNKS = KS / 16, SBYTES = GROUPS * 4;
-    constexpr int W_SWZ_SHIFT = (KS == 64) ? 2 : 1;
-    constexpr int X_SWZ_SHIFT = (KS == 64) ? 1 : 0;
     int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     int group = lane / 4, thread = lane % 4;
     int expert = grouped ? groups[blockIdx.y * (BN + 1)] : 0;
@@ -470,8 +473,7 @@ __device__ void mmq_pipe_q4(const u8 *weights, const signed char *values, const 
             bool valid = first_row + row < rows;
             const u8 *p = weights + (((u64)expert * rows + first_row + (valid ? row : 0)) * width + k)
                 / 256 * 144;
-            int c_swz = c ^ ((row >> W_SWZ_SHIFT) & (WCHUNKS - 1));
-            mmq_copy(&sh.w[stage][row][c_swz * 4], p + 16 + (k % 256) / 2 + c * 16, valid, 16);
+            mmq_copy(&sh.w[stage][row][c * 4], p + 16 + (k % 256) / 2 + c * 16, valid, 16);
         }
         if (tid < MMQ_ROWS) {
             bool valid = first_row + tid < rows;
@@ -484,8 +486,7 @@ __device__ void mmq_pipe_q4(const u8 *weights, const signed char *values, const 
             int i = tid + j * THREADS;
             if (BN * XCHUNKS % THREADS == 0 || i < BN * XCHUNKS) {
                 int t = i / XCHUNKS, c = i % XCHUNKS, s = sh.source[t];
-                int c_swz = c ^ ((t >> X_SWZ_SHIFT) & (XCHUNKS - 1));
-                mmq_copy(&sh.x[stage][t][c_swz * 4], values + (u64)(s < 0 ? 0 : s) * width + k + c * 16, s >= 0, 16);
+                mmq_copy(&sh.x[stage][t][c * 4], values + (u64)(s < 0 ? 0 : s) * width + k + c * 16, s >= 0, 16);
             }
         }
         for (int i = tid; i < 2 * BN; i += THREADS) {
@@ -500,27 +501,26 @@ __device__ void mmq_pipe_q4(const u8 *weights, const signed char *values, const 
     int k_end = SplitK ? k_begin + width / gridDim.z : width;
     if (SplitK) output += (u64)blockIdx.z * tokens * rows;
     int steps = (k_end - k_begin) / KS;
-    if (steps > 0) {
-        issue(0, k_begin);
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
-        __syncthreads();
-    }
+    issue(0, k_begin);
     for (int step = 0; step < steps; step++) {
         int stage = step & 1, k = k_begin + step * KS;
-        bool more = step + 1 < steps;
-        if (more) issue(stage ^ 1, k + KS);
+        if (step + 1 < steps) {
+            issue(stage ^ 1, k + KS);
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+        }
+        __syncthreads();
         #pragma unroll 1
         for (int g = 0; g < GROUPS; g++) {
             unsigned int a[2][4];
             float coef[2][2], mins[2][2];
             int gi = ((k & 255) >> 5) + g;
-            int w_c = (g >> 1) * 2 + (lane >> 4);
+            int w_off = (g / 2) * 8 + (lane >> 4) * 4;
             int shift = (g & 1) * 4;
             #pragma unroll
             for (int m = 0; m < 2; m++) {
-                int r_ld = warp_row + m * 16 + (lane & 15);
-                int w_swz = w_c ^ ((r_ld >> W_SWZ_SHIFT) & (WCHUNKS - 1));
-                mmq_ldmatrix4(a[m], &sh.w[stage][r_ld][w_swz * 4]);
+                mmq_ldmatrix4(a[m], &sh.w[stage][warp_row + m * 16 + (lane & 15)][w_off]);
                 #pragma unroll
                 for (int i = 0; i < 4; i++) a[m][i] = (a[m][i] >> shift) & 0x0f0f0f0fu;
                 #pragma unroll
@@ -539,10 +539,8 @@ __device__ void mmq_pipe_q4(const u8 *weights, const signed char *values, const 
             #pragma unroll
             for (int n = 0; n < NT; n += 2) {
                 int tb = warp_token + n * 8;
-                int t_ld = tb + (lane >> 4) * 8 + (lane & 7);
-                int x_swz = (g * 2 + ((lane >> 3) & 1)) ^ ((t_ld >> X_SWZ_SHIFT) & (XCHUNKS - 1));
                 unsigned int bx[4];
-                mmq_ldmatrix4(bx, &sh.x[stage][t_ld][x_swz * 4]);
+                mmq_ldmatrix4(bx, &sh.x[stage][tb + (lane >> 4) * 8 + (lane & 7)][g * 8 + ((lane >> 3) & 1) * 4]);
                 #pragma unroll
                 for (int u = 0; u < 2; u++) {
                     int t0 = tb + u * 8 + thread * 2;
@@ -562,10 +560,7 @@ __device__ void mmq_pipe_q4(const u8 *weights, const signed char *values, const 
                 }
             }
         }
-        if (more) {
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
-            __syncthreads();
-        }
+        __syncthreads();
     }
     #pragma unroll
     for (int m = 0; m < 2; m++) {
@@ -600,11 +595,11 @@ __device__ void mmq_pipe_q4(const u8 *weights, const signed char *values, const 
     extern __shared__ __align__(16) unsigned char raw[]; \
     MMQ_PIPE_DISPATCH(BN, KQ, KS, SK, PF)
 #define MMQ_PIPE_DISPATCH(BN, KQ, KS, SK, PF) \
-    if (kind == 12) { mmq_pipe_q4<BN, KQ, SK>(weights, values, scales, sums, output, width, rows, tokens, groups, used, grouped, assignment_major, status, *reinterpret_cast<MmqPipeShared<BN, KQ> *>(raw)); return; } \
-    if (kind == 13) { mmq_tile<13, 1, BN, KS, false, PF, SK>(weights, values, scales, sums, output, width, rows, tokens, groups, used, grouped, assignment_major, status, *reinterpret_cast<MmqShared<1, BN, KS, 1> *>(raw)); return; } \
-    if (kind == 14) { mmq_tile<14, 1, BN, KS, false, PF, SK>(weights, values, scales, sums, output, width, rows, tokens, groups, used, grouped, assignment_major, status, *reinterpret_cast<MmqShared<1, BN, KS, 1> *>(raw)); return; } \
-    if (kind == 8) { mmq_tile<8, 1, BN, KS, false, PF, SK>(weights, values, scales, sums, output, width, rows, tokens, groups, used, grouped, assignment_major, status, *reinterpret_cast<MmqShared<1, BN, KS, 1> *>(raw)); return; } \
-    if (threadIdx.x == 0) atomicOr(status, 8);
+    if (kind == 12) mmq_pipe_q4<BN, KQ, SK>(weights, values, scales, sums, output, width, rows, tokens, groups, used, grouped, assignment_major, status, *reinterpret_cast<MmqPipeShared<BN, KQ> *>(raw)); \
+    if (kind == 13) mmq_tile<13, 1, BN, KS, false, PF, SK>(weights, values, scales, sums, output, width, rows, tokens, groups, used, grouped, assignment_major, status, *reinterpret_cast<MmqShared<1, BN, KS, 1> *>(raw)); \
+    if (kind == 14) mmq_tile<14, 1, BN, KS, false, PF, SK>(weights, values, scales, sums, output, width, rows, tokens, groups, used, grouped, assignment_major, status, *reinterpret_cast<MmqShared<1, BN, KS, 1> *>(raw)); \
+    if (kind == 8) mmq_tile<8, 1, BN, KS, false, PF, SK>(weights, values, scales, sums, output, width, rows, tokens, groups, used, grouped, assignment_major, status, *reinterpret_cast<MmqShared<1, BN, KS, 1> *>(raw)); \
+    if (kind != 12 && kind != 13 && kind != 14 && kind != 8 && threadIdx.x == 0) atomicOr(status, 8);
 #else
 #define MMQ_PIPE_BODY(BN, KQ, KS, SK, PF) if (threadIdx.x == 0) atomicOr(status, 16);
 #define MMQ_PIPE_BODY_DYNAMIC(BN, KQ, KS, SK, PF) if (threadIdx.x == 0) atomicOr(status, 16);
@@ -674,10 +669,9 @@ MMQ_KERNEL_BLOCKS(mmq_c3_grouped, 3, 32, 128, false, MMQ_C3_GROUPED_BLOCKS)
 // Q4_K takes 128-wide K steps (half the barriers of 64; Qwen3-30B 0.5k TTFT
 // 48 -> 44 ms for the 32-token tiles), Q6_K (mmq_tile) 64. The 64/128-token tiles
 // exceed 48 KB of shared memory: dynamic, sized by mmq_dynamic_shared.
-// BN=128 with KS=64 XOR-swizzled SMEM uses 33.0 KB, fitting 2 blocks/SM (16 warps/SM).
-MMQ_PIPE_KERNEL_DYNAMIC_BLOCKS(mmq_c1_pipe128, 128, 64, 64, false, 2)
-MMQ_PIPE_KERNEL_DYNAMIC_BLOCKS(mmq_c1_pipe128_splitk, 128, 64, 64, true, 2)
-// BN=64 with KS=128 XOR-swizzled SMEM uses 40.5 KB, fitting 2 blocks/SM (16 warps/SM) on sm_86/89/120.
+MMQ_PIPE_KERNEL_DYNAMIC(mmq_c1_pipe128, 128, 128, 64, false)
+MMQ_PIPE_KERNEL_DYNAMIC(mmq_c1_pipe128_splitk, 128, 128, 64, true)
+// BN=64 uses 46.5 KB shared memory, fitting 2 blocks/SM (16 warps/SM) on sm_86/89/120.
 MMQ_PIPE_KERNEL_DYNAMIC_BLOCKS(mmq_c1_pipe64, 64, 128, 64, false, 2)
 MMQ_PIPE_KERNEL_BLOCKS(mmq_c1_pipe32, 32, 128, 64, false, 2, false)
 MMQ_PIPE_KERNEL_BLOCKS(mmq_c1_pipe32_splitk, 32, 128, 64, true, 2, false)
@@ -873,8 +867,8 @@ mmq_q6_fast64_b3(const u8 *weights, const signed char *values, const float *scal
 
 // Dynamic shared bytes of mmq_c1_pipe128, mmq_c1_pipe128_splitk, mmq_c1_pipe64.
 extern "C" __global__ void mmq_dynamic_shared(int *bytes) {
-    bytes[0] = (int)MMQ_PIPE_SIZE(128, 64, 64);
-    bytes[1] = (int)MMQ_PIPE_SIZE(128, 64, 64);
+    bytes[0] = (int)MMQ_PIPE_SIZE(128, 128, 64);
+    bytes[1] = (int)MMQ_PIPE_SIZE(128, 128, 64);
     bytes[2] = (int)MMQ_PIPE_SIZE(64, 128, 64);
 }
 

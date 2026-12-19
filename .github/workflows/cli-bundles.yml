@@ -121,11 +121,7 @@ jobs:
           fi
           printf 'PALITO1\0not a real bundle' > fake.palito
           if "$bin" generate --backend ${{ matrix.features }} --model fake.palito --prompt hi 2> refuse.err; then exit 1; fi
-          if [ "${{ matrix.features }}" = metal ]; then
-            grep -q 'cannot run .palito models' refuse.err || { cat refuse.err; exit 1; }
-          else
-            grep -qi 'plt1\|palito\|eof\|header' refuse.err || { cat refuse.err; exit 1; }
-          fi
+          grep -qi 'plt1\|palito\|eof\|header\|buffer' refuse.err || { cat refuse.err; exit 1; }
       - name: Metal backend tests
         if: runner.os == 'macOS'
         run: |

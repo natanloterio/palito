@@ -12,11 +12,12 @@ mod chat_repl;
 mod cli_ui;
 mod convert;
 mod help_text;
-mod hub;
+use palito::hub;
 #[cfg(feature = "cuda")]
 mod jit_cache;
 mod runtime_args;
 mod server;
+mod tune_cmd;
 
 use help_text::*;
 pub(crate) use runtime_args::RuntimeArgs;
@@ -55,7 +56,7 @@ enum Command {
         #[command(flatten)]
         args: chat_repl::ChatArgs,
     },
-    /// OpenAI- and Anthropic-compatible HTTP server (/v1/chat/completions, /v1/messages).
+    /// OpenAI- and Anthropic-compatible HTTP/UDS server (--model or --config).
     #[command(after_help = SERVE_EXAMPLES)]
     Serve {
         #[command(flatten)]
@@ -84,6 +85,18 @@ enum Command {
     Convert {
         #[command(flatten)]
         args: convert::ConvertArgs,
+    },
+    /// Compress cold dense blocks and MoE experts to 1-bit using usage telemetry.
+    #[command(after_help = TUNE_EXAMPLES)]
+    Tune {
+        #[command(flatten)]
+        args: tune_cmd::TuneArgs,
+    },
+    /// Remove auto-tune overlay (and optionally telemetry) to restore the Vault.
+    #[command(after_help = RESET_EXAMPLES)]
+    Reset {
+        #[command(flatten)]
+        args: tune_cmd::ResetArgs,
     },
     /// Greedy completion, stopping at EOG. No chat template is applied.
     #[command(after_help = GENERATE_EXAMPLES)]
@@ -147,6 +160,18 @@ enum Command {
     Logits {
         #[command(flatten)]
         model: ModelArgs,
+    },
+    /// Validate a palito.toml manifest and run a pre-flight VRAM dry-run check.
+    Check {
+        /// Estimate VRAM usage and validate hardware fit without loading model weights.
+        #[arg(long)]
+        dry_run: bool,
+        /// Path to a palito.toml manifest (defaults to ./palito.toml if present, else embedded default).
+        #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
+        manifest: Option<PathBuf>,
+        /// Override hardware profile selection (e.g. compact_8gb, dual_24gb).
+        #[arg(long, value_name = "NAME")]
+        profile: Option<String>,
     },
     /// Print a shell completion script (bash, zsh, fish, powershell, elvish).
     #[command(after_help = "Examples:\n  palito completions bash > ~/.local/share/bash-completion/completions/palito\n  palito completions zsh > \"${fpath[1]}/_palito\"\n  palito completions fish > ~/.config/fish/completions/palito.fish")]
@@ -335,8 +360,49 @@ fn parse_cli() -> Cli {
     Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
 }
 
+fn run_check(dry_run: bool, manifest_path: Option<PathBuf>, profile: Option<String>) -> Result<()> {
+    use palito::manager::manifest::{
+        DefaultMetadataResolver, HardwareProbe, Manifest, PreflightStatus, estimate_vram,
+    };
+
+    let _ = dry_run;
+    let manifest = match manifest_path {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path)?;
+            Manifest::from_toml_str(&text)?
+        }
+        None => {
+            let default_path = std::path::Path::new("palito.toml");
+            if default_path.is_file() {
+                let text = std::fs::read_to_string(default_path)?;
+                Manifest::from_toml_str(&text)?
+            } else {
+                Manifest::embedded_default()
+            }
+        }
+    };
+
+    let device = manifest.runtime.device.unwrap_or(0);
+    let hw = HardwareProbe::detect(manifest.runtime.backend.as_deref(), device);
+    let resolved = manifest.resolve_profile(&hw, profile.as_deref())?;
+    let report = estimate_vram(&resolved, &hw, &DefaultMetadataResolver);
+    print!("{}", report.format_table());
+
+    if report.status == PreflightStatus::Fail {
+        return Err(palito::Error::Invalid(
+            "pre-flight VRAM check failed".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn execute() -> Result<()> {
     match parse_cli().command {
+        Command::Check {
+            dry_run,
+            manifest,
+            profile,
+        } => run_check(dry_run, manifest, profile)?,
         Command::Completions { shell } => {
             clap_complete::generate(shell, &mut Cli::command(), "palito", &mut std::io::stdout());
         }
@@ -346,6 +412,8 @@ fn execute() -> Result<()> {
         Command::Chat { args } => chat_repl::run(args)?,
         Command::Serve { args } => server::run(args)?,
         Command::Convert { args } => convert::run(args)?,
+        Command::Tune { args } => tune_cmd::tune(args)?,
+        Command::Reset { args } => tune_cmd::reset(args)?,
         Command::Pull { args } => hub::commands::pull(args)?,
         Command::List { args } => hub::commands::list(args)?,
         Command::Rm { args } => hub::commands::rm(args)?,
@@ -626,6 +694,31 @@ mod tests {
     }
 
     #[test]
+    fn check_subcommand_accepts_dry_run_manifest_and_profile() {
+        let parsed = Cli::try_parse_from([
+            "palito",
+            "check",
+            "--dry-run",
+            "--manifest",
+            "palito.toml",
+            "--profile",
+            "compact_8gb",
+        ])
+        .expect("palito check --dry-run should parse");
+        let Command::Check {
+            dry_run,
+            manifest,
+            profile,
+        } = parsed.command
+        else {
+            unreachable!()
+        };
+        assert!(dry_run);
+        assert_eq!(manifest, Some(PathBuf::from("palito.toml")));
+        assert_eq!(profile.as_deref(), Some("compact_8gb"));
+    }
+
+    #[test]
     fn cli_definition_is_consistent() {
         Cli::command().debug_assert();
     }
@@ -636,6 +729,36 @@ mod tests {
         assert!(Cli::try_parse_from([&base[..], &["64"]].concat()).is_ok());
         assert!(Cli::try_parse_from([&base[..], &["0"]].concat()).is_err());
         assert!(Cli::try_parse_from([&base[..], &["65"]].concat()).is_err());
+    }
+
+    #[test]
+    fn serve_accepts_config_and_uds_or_single_model() {
+        assert!(
+            Cli::try_parse_from([
+                "palito",
+                "serve",
+                "--config",
+                "palito.toml",
+                "--uds",
+                "/tmp/palito.sock",
+                "--profile",
+                "compact_8gb",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["palito", "serve", "--model", "m.gguf"]).is_ok());
+        // Neither --model nor --config should fail (unless PALITO_MODEL is set; use env-safe check via conflicts).
+        assert!(
+            Cli::try_parse_from([
+                "palito",
+                "serve",
+                "--model",
+                "m.gguf",
+                "--config",
+                "palito.toml",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

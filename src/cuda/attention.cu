@@ -3441,167 +3441,59 @@ __device__ __forceinline__ void kv_copy_async(void *shared, const void *global) 
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(address), "l"(global));
 }
 
-// Combine for attention_decode_mma: 4x-ILP sequential accumulation for fallback / single-block paths.
+// Combine for attention_decode_mma: grid = (heads), block = 1024, dim == 128.
 __device__ __forceinline__ float attention_combine_elem(const float *base, const float *weights,
                                                         int dim, int active, int d) {
-    const int stride = dim + 2;
-    const float *col = base + d;
-    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-    int j = 0;
-    for (; j + 3 < active; j += 4) {
-        float w0 = weights[j], w1 = weights[j + 1];
-        float w2 = weights[j + 2], w3 = weights[j + 3];
-        float v0 = __ldg(col + (u64)j * stride);
-        float v1 = __ldg(col + (u64)(j + 1) * stride);
-        float v2 = __ldg(col + (u64)(j + 2) * stride);
-        float v3 = __ldg(col + (u64)(j + 3) * stride);
-        acc0 = fmaf(w0, v0, acc0);
-        acc1 = fmaf(w1, v1, acc1);
-        acc2 = fmaf(w2, v2, acc2);
-        acc3 = fmaf(w3, v3, acc3);
-    }
-    float value = (acc0 + acc1) + (acc2 + acc3);
-    for (; j < active; j++) {
-        value = fmaf(weights[j], __ldg(col + (u64)j * stride), value);
+    float value = 0.0f;
+    if (active <= 32) {
+        for (int j = 0; j < active; j++) {
+            float prod = __fmul_rn(weights[j], base[(u64)j * (dim + 2) + d]);
+            value = __fadd_rn(value, prod);
+        }
+    } else {
+        for (int w = 0; w < 32; w++) {
+            float acc = 0.0f;
+            for (int j = w; j < active; j += 32)
+                acc = fmaf(weights[j], base[(u64)j * (dim + 2) + d], acc);
+            value = __fadd_rn(value, acc);
+        }
     }
     return value;
 }
 
-// High-parallelism tiled combine (grid = (heads, 4, 1), block = 256 -> 128 SMs x 8 warps = 1,024
-// warps, 4x-ILP coalesced loads & float2 stats), with automatic fallback to single-block mode for
-// gridDim.y == 1 callers (eagle3, slots, unit tests). Negative `chunks` signals balanced tiles.
-template<bool UNROTATE_Q4 = false, bool TILED = true>
+// Direct 1-barrier combine (eliminates 16 KB reduce[32][128] SMEM and 28 idle warps at
+// blockDim.x == 128 while preserving 100% IEEE-754 bit-exactness for all active >= 1).
+template<bool UNROTATE_Q4 = false>
 __device__ __forceinline__ void attention_combine_rows_impl(const float *partial, float *output,
                                                            int chunks, int count) {
     __shared__ float weights[1024];
-    __shared__ float reduce[8][32];
-    __shared__ float warp_stat[8];
-    __shared__ float shared_max;
-    __shared__ float inv_denom;
+    __shared__ float denominator;
     const int dim = ATTENTION_KV_DIM;
-    const int stride = dim + 2;
-    const bool balanced = (chunks < 0);
-    const int nchunks = balanced ? -chunks : chunks;
-    int active;
-    if (balanced) {
-        active = min(nchunks, max(1, (count + 31) >> 5));
-    } else {
-        int chunk = attention_row_chunk(count, nchunks);
-        active = (count + chunk - 1) / chunk;
-    }
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const float *base = partial + (u64)blockIdx.x * nchunks * stride;
-
-    if constexpr (TILED) {
-        if (gridDim.y == 4 && blockDim.x == 256 && dim == 128) {
-            const int tile = blockIdx.y;
-            float local_max = -__int_as_float(0x7f800000);
-            float2 st0 = make_float2(-__int_as_float(0x7f800000), 0.0f);
-            if (tid < active) {
-                st0 = __ldg(reinterpret_cast<const float2 *>(base + (u64)tid * stride + dim));
-                local_max = st0.x;
-            }
-            for (int j = tid + 256; j < active; j += 256) {
-                float m = __ldg(base + (u64)j * stride + dim);
-                local_max = fmaxf(local_max, m);
-            }
-            #pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1)
-                local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, offset));
-            if (lane == 0) warp_stat[warp] = local_max;
-            __syncthreads();
-            if (warp == 0) {
-                float m = (lane < 8) ? warp_stat[lane] : -__int_as_float(0x7f800000);
-                #pragma unroll
-                for (int offset = 4; offset > 0; offset >>= 1)
-                    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, offset));
-                if (lane == 0) shared_max = m;
-            }
-            __syncthreads();
-            float maximum = shared_max;
-
-            float local_sum = 0.0f;
-            if (tid < active) {
-                float w = expf(st0.x - maximum);
-                weights[tid] = w;
-                local_sum = w * st0.y;
-            }
-            for (int j = tid + 256; j < active; j += 256) {
-                float2 st = __ldg(reinterpret_cast<const float2 *>(base + (u64)j * stride + dim));
-                float w = expf(st.x - maximum);
-                weights[j] = w;
-                local_sum = fmaf(w, st.y, local_sum);
-            }
-            local_sum = warp_sum(local_sum);
-            if (lane == 0) warp_stat[warp] = local_sum;
-            __syncthreads();
-            if (warp == 0) {
-                float s = (lane < 8) ? warp_stat[lane] : 0.0f;
-                #pragma unroll
-                for (int offset = 4; offset > 0; offset >>= 1)
-                    s += __shfl_xor_sync(0xffffffffu, s, offset);
-                if (lane == 0) inv_denom = 1.0f / s;
-            }
-            __syncthreads();
-
-            int d = tile * 32 + lane;
-            const float *col = base + d;
-            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-            int j = warp;
-            for (; j + 24 < active; j += 32) {
-                float w0 = weights[j];
-                float w1 = weights[j + 8];
-                float w2 = weights[j + 16];
-                float w3 = weights[j + 24];
-                float v0 = __ldg(col + (u64)j * stride);
-                float v1 = __ldg(col + (u64)(j + 8) * stride);
-                float v2 = __ldg(col + (u64)(j + 16) * stride);
-                float v3 = __ldg(col + (u64)(j + 24) * stride);
-                acc0 = fmaf(w0, v0, acc0);
-                acc1 = fmaf(w1, v1, acc1);
-                acc2 = fmaf(w2, v2, acc2);
-                acc3 = fmaf(w3, v3, acc3);
-            }
-            float acc = (acc0 + acc1) + (acc2 + acc3);
-            for (; j < active; j += 8) {
-                acc = fmaf(weights[j], __ldg(col + (u64)j * stride), acc);
-            }
-            reduce[warp][lane] = acc;
-            __syncthreads();
-
-            if (warp == 0) {
-                float value = ((reduce[0][lane] + reduce[1][lane]) + (reduce[2][lane] + reduce[3][lane]))
-                            + ((reduce[4][lane] + reduce[5][lane]) + (reduce[6][lane] + reduce[7][lane]));
-                value *= inv_denom;
-                if constexpr (UNROTATE_Q4) value = fwht32_unit(value);
-                output[(u64)blockIdx.x * dim + d] = value;
-            }
-            return;
-        }
-    }
-
+    int chunk = attention_row_chunk(count, chunks), active = (count + chunk - 1) / chunk;
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const float *base = partial + (u64)blockIdx.x * chunks * (dim + 2);
     if (warp == 0) {
         float maximum = -__int_as_float(0x7f800000);
         for (int j = lane; j < active; j += 32)
-            maximum = fmaxf(maximum, __ldg(base + (u64)j * stride + dim));
+            maximum = fmaxf(maximum, base[(u64)j * (dim + 2) + dim]);
         #pragma unroll
         for (int offset = 16; offset > 0; offset /= 2)
             maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, offset));
         float total = 0.0f;
         for (int j = lane; j < active; j += 32) {
-            float2 st = __ldg(reinterpret_cast<const float2 *>(base + (u64)j * stride + dim));
-            float weight = expf(st.x - maximum);
+            const float *stats = base + (u64)j * (dim + 2) + dim;
+            float weight = expf(stats[0] - maximum);
             weights[j] = weight;
-            total = fmaf(weight, st.y, total);
+            total += weight * stats[1];
         }
         total = warp_sum(total);
-        if (lane == 0) inv_denom = 1.0f / total;
+        if (lane == 0) denominator = total;
     }
     __syncthreads();
-    if (tid < dim) {
-        float value = attention_combine_elem(base, weights, dim, active, tid) * inv_denom;
+    if (threadIdx.x < dim) {
+        float value = attention_combine_elem(base, weights, dim, active, threadIdx.x) / denominator;
         if constexpr (UNROTATE_Q4) value = fwht32_unit(value);
-        output[(u64)blockIdx.x * dim + tid] = value;
+        output[(u64)blockIdx.x * dim + threadIdx.x] = value;
     }
 }
 
@@ -3640,35 +3532,28 @@ __device__ __forceinline__ void attention_combine_rows_o_prep_decode_impl(
     __shared__ float smem_att[256];
     const int dim = ATTENTION_KV_DIM;
     const int count = control[1] + 1;
-    const bool balanced = (chunks < 0);
-    const int nchunks = balanced ? -chunks : chunks;
-    int active;
-    if (balanced) {
-        active = min(nchunks, max(1, (count + 31) >> 5));
-    } else {
-        const int chunk = attention_row_chunk(count, nchunks);
-        active = (count + chunk - 1) / chunk;
-    }
+    const int chunk = attention_row_chunk(count, chunks);
+    const int active = (count + chunk - 1) / chunk;
     const int tid = threadIdx.x;
     const int sub = tid >> 7;
     const int local_tid = tid & 127;
     const int lane = tid & 31;
     const int head = (int)blockIdx.x * 2 + sub;
-    const float *base = partial + (u64)head * nchunks * (dim + 2);
+    const float *base = partial + (u64)head * chunks * (dim + 2);
 
     if (local_tid < 32) {
         float maximum = -__int_as_float(0x7f800000);
         for (int j = lane; j < active; j += 32)
-            maximum = fmaxf(maximum, __ldg(base + (u64)j * (dim + 2) + dim));
+            maximum = fmaxf(maximum, base[(u64)j * (dim + 2) + dim]);
         #pragma unroll
         for (int offset = 16; offset > 0; offset /= 2)
             maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffff, maximum, offset));
         float total = 0.0f;
         for (int j = lane; j < active; j += 32) {
-            float2 st = __ldg(reinterpret_cast<const float2 *>(base + (u64)j * (dim + 2) + dim));
-            float weight = expf(st.x - maximum);
+            const float *stats = base + (u64)j * (dim + 2) + dim;
+            float weight = expf(stats[0] - maximum);
             weights[sub][j] = weight;
-            total = fmaf(weight, st.y, total);
+            total += weight * stats[1];
         }
         total = warp_sum(total);
         if (lane == 0) denom[sub] = total;
@@ -3726,9 +3611,9 @@ extern "C" __global__ void __launch_bounds__(1024)
 attention_combine_rows_slots(const float *partial, float *output, int heads, int chunks,
                              const int *positions) {
     const int r = blockIdx.y;
-    attention_combine_rows_impl<false, false>(
-        partial + (u64)r * heads * chunks * (ATTENTION_KV_DIM + 2),
-        output + (u64)r * heads * ATTENTION_KV_DIM, chunks, positions[r] + 1);
+    attention_combine_rows_impl<false>(partial + (u64)r * heads * chunks * (ATTENTION_KV_DIM + 2),
+                                       output + (u64)r * heads * ATTENTION_KV_DIM, chunks,
+                                       positions[r] + 1);
 }
 
 // Combine for attention_slots_prefix_f16 + attention_slots_suffix_f16: grid = (heads,
@@ -3830,6 +3715,82 @@ attention_combine_rows_sparse_decode_q4(const float *partial, float *output, int
                                         const int *control, int budget_tokens) {
     attention_combine_rows_impl<true>(partial, output, chunks,
                                       quest_effective_count(control[1] + 1, budget_tokens));
+}
+#endif
+
+#ifdef CUDA_KV_F16
+// 8x parallel split-K combine for attention_decode_mma_v2_f16 (dim == 128, block = 1024):
+// 8 sub-blocks x 128 threads (32 warps/SM) reduce `active = min(chunks, ceil(count / 16))`
+// partials in parallel with zero stride-32 serialization, then optionally fuse dp4a_q8_1.
+template<bool WriteQ8>
+__device__ __forceinline__ void attention_combine_rows_v2_impl(
+    const float *partial, float *output, dp4a_q8_1 *q8_out, int chunks, int count, int *status) {
+    __shared__ float weights[1024];
+    __shared__ float reduce[8][128];
+    __shared__ float denominator;
+    constexpr int dim = 128;
+    const int tiles16 = (count + 15) >> 4;
+    const int active = (chunks < tiles16) ? chunks : tiles16;
+    const int tid = (int)threadIdx.x;
+    const float *base = partial + (u64)blockIdx.x * (u64)chunks * (dim + 2);
+
+    if (tid < 32) {
+        float maximum = -__int_as_float(0x7f800000);
+        for (int j = tid; j < active; j += 32)
+            maximum = fmaxf(maximum, base[(u64)j * (dim + 2) + dim]);
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, offset));
+        float total = 0.0f;
+        for (int j = tid; j < active; j += 32) {
+            const float *stats = base + (u64)j * (dim + 2) + dim;
+            float w = expf(stats[0] - maximum);
+            weights[j] = w;
+            total += w * stats[1];
+        }
+        total = warp_sum(total);
+        if (tid == 0) denominator = total;
+    }
+    __syncthreads();
+
+    const int sub = tid >> 7;
+    const int d = tid & 127;
+    float acc = 0.0f;
+    for (int j = sub; j < active; j += 8) {
+        acc = fmaf(weights[j], base[(u64)j * (dim + 2) + d], acc);
+    }
+    reduce[sub][d] = acc;
+    __syncthreads();
+
+    if (tid < dim) {
+        float sum = ((reduce[0][d] + reduce[1][d]) + (reduce[2][d] + reduce[3][d]))
+                  + ((reduce[4][d] + reduce[5][d]) + (reduce[6][d] + reduce[7][d]));
+        float value = sum / denominator;
+        output[(u64)blockIdx.x * dim + d] = value;
+        if constexpr (WriteQ8) {
+            store_dp4a_q8_1_warp(q8_out, (u64)blockIdx.x * 4ull + (u64)(d >> 5), value, d & 31,
+                                 status);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+attention_combine_rows_v2(const float *partial, float *output, int dim, int chunks, int count) {
+    (void)dim;
+    attention_combine_rows_v2_impl<false>(partial, output, nullptr, chunks, count, nullptr);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+attention_combine_rows_v2_decode(const float *partial, float *output, int dim, int chunks,
+                                 const int *control) {
+    (void)dim;
+    attention_combine_rows_v2_impl<false>(partial, output, nullptr, chunks, control[1] + 1, nullptr);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+attention_combine_rows_v2_q8_1_decode(const float *partial, float *output, dp4a_q8_1 *q8_out,
+                                      int chunks, const int *control, int *status) {
+    attention_combine_rows_v2_impl<true>(partial, output, q8_out, chunks, control[1] + 1, status);
 }
 #endif
 #endif

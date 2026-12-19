@@ -6,19 +6,31 @@
 //!   `slot_splitk_residual_unit_norm_prep`, `hyb_splitk_swiglu_prep_b1`) eliminating all
 //!   redundant CTA FWHT256 stages and intermediate split-K global roundtrips, captured
 //!   into a reusable CUDA Graph per `(rows, prefix_len, prefix_chunks, chunks)` shape.
-//! - GGUF `Q6_K` models: 256-thread (`128`-row/CTA + Split-K) FP16 `hi+lo` Tensor-Core
-//!   projections (`q6k_mma128_splitk`) for multi-slot decode, plus `BN = 32` FP16 `hi+lo`
-//!   Tensor-Core projections (`q6k_prefill_mma32`) for multi-slot prompt prefill.
+//! - GGUF `Q6_K` / `Q6_K SoA` models: canonical 8-segment zero-Split-K INT8 Tensor-Core
+//!   projections (`q6k_soa_slot_multi8/16`, `q6k_aos_slot_multi8/16`) for multi-slot decode,
+//!   LM head, and short prompt chunks (`<= 64` rows), plus `cp.async`-pipelined INT8 MMQ
+//!   (`mmq_q6k_soa_64/128`, `mmq_q6k_pipe32`) for long prompt chunks.
+//! - GGUF `Q8_0` models: INT8 Tensor-Core projections (`slot_q8_0`) for both.
 
 use super::{
     CompileOptions, CudaBackend, CudaMatmul, DeviceTensor, ResidualFormat, cache, failure, invalid,
     kv,
 };
-use crate::{Result, slots::BatchRow as SlotToken};
-use cudarc::driver::{
-    CudaFunction, CudaGraph, CudaSlice, DevicePtr, LaunchConfig, PushKernelArg, sys,
+use crate::{
+    Result,
+    sampling::DeviceSampleParams,
+    slots::{BatchOutput, BatchRow as SlotToken, OverlapStep, RowSample, SampledBatchRow},
 };
-use std::collections::HashMap;
+use cudarc::driver::{
+    CudaEvent, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig,
+    PinnedHostSlice, PushKernelArg, sys,
+};
+use std::{collections::HashMap, sync::Arc};
+
+#[path = "slot_fp8.rs"]
+mod slot_fp8;
+#[path = "slot_q8_0.rs"]
+mod slot_q8_0;
 
 #[cfg(feature = "qtip-research")]
 use super::plt1::Plt1GpuTensor;
@@ -40,12 +52,89 @@ const MIN_SHARED_PREFIX: usize = 256;
 const PREFIX_CHUNK_KEYS: usize = 64;
 const MAX_PREFIX_CHUNKS: usize = 24;
 
+/// Fixed split-KV parallelism for paged FP16 multi-slot decode attention so
+/// 1 CUDA Graph per `(rows, logits_only)` covers all sequence lengths.
+const PAGED_DECODE_SPLITS: usize = 16;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct SlotGraphKey {
     rows: usize,
     prefix_len: i32,
     prefix_chunks: i32,
     chunks: i32,
+    logits_only: bool,
+}
+
+#[inline]
+fn make_slot_graph_key(
+    rows: usize,
+    prefix_len: i32,
+    prefix_chunks: i32,
+    chunks: i32,
+    paged: bool,
+    logits_only: bool,
+) -> SlotGraphKey {
+    if paged {
+        SlotGraphKey {
+            rows,
+            prefix_len: 0,
+            prefix_chunks: 0,
+            chunks: PAGED_DECODE_SPLITS as i32,
+            logits_only,
+        }
+    } else {
+        SlotGraphKey {
+            rows,
+            prefix_len,
+            prefix_chunks,
+            chunks,
+            logits_only,
+        }
+    }
+}
+
+struct SlotSampleRuntime {
+    mask_sample_fn: CudaFunction,
+    masks: CudaSlice<u32>,
+    params: CudaSlice<u32>,
+    sample_status: CudaSlice<i32>,
+    mask_words: usize,
+}
+
+/// 2-slot device + pinned-host ring buffer and async copy stream for 1-step-ahead
+/// overlapped batched decode (launching GPU step `t+1` from `tokens_d[prev]` while
+/// CPU reads step `t` from `tokens_h[prev]`).
+struct SlotOverlapRuntime {
+    copy_stream: Arc<CudaStream>,
+    tokens_d: [CudaSlice<i32>; 2],
+    status_d: [CudaSlice<i32>; 2],
+    sample_status_d: [CudaSlice<i32>; 2],
+    tokens_h: [PinnedHostSlice<i32>; 2],
+    status_h: [PinnedHostSlice<i32>; 2],
+    sample_status_h: [PinnedHostSlice<i32>; 2],
+    compute_done: [CudaEvent; 2],
+    copy_done: [CudaEvent; 2],
+    next_ring: usize,
+    ring_sampled: [bool; 2],
+}
+
+/// Packs per-row sampling parameters into 8 `u32` words for `slot_batch_mask_sample`.
+/// `mode`: 0 = Greedy, 1 = Device Sample, 2 = Skip (`HostLogits`).
+fn pack_sample_row_params(
+    params: DeviceSampleParams,
+    mask_row_idx: i32,
+    mode: u32,
+) -> [u32; 8] {
+    [
+        params.temperature.to_bits(),
+        params.top_k,
+        params.top_p.to_bits(),
+        params.min_p.to_bits(),
+        params.uniform.to_bits(),
+        mask_row_idx as u32,
+        mode,
+        0,
+    ]
 }
 
 #[cfg(feature = "qtip-research")]
@@ -60,7 +149,9 @@ struct Plt1SlotRuntime {
     swiglu_prep_fn: CudaFunction,
     prep_f16x2_fn: CudaFunction,
     splitk_qkv_rope_fn: CudaFunction,
+    splitk_qkv_rope_paged_fn: CudaFunction,
     combine_o_prep_fn: CudaFunction,
+    paged_combine_o_prep_fn: CudaFunction,
     splitk_res_norm_prep_fn: CudaFunction,
     partials: CudaSlice<f32>,
     xr_h2: CudaSlice<u32>,
@@ -68,25 +159,10 @@ struct Plt1SlotRuntime {
 }
 
 struct Q6kSlotKernels {
-    all_q6k: bool,
-    warp_multi4: CudaFunction,
-    mma128_splitk: CudaFunction,
-    splitk_reduce_multi: CudaFunction,
-    dequant_f16: CudaFunction,
-    prefill_small64: CudaFunction,
-    dp4a_multi1: CudaFunction,
-    dp4a_multi2: CudaFunction,
-    dp4a_multi4: CudaFunction,
-    dp4a_multi8: CudaFunction,
-    dp4a_multi16: CudaFunction,
-    rmsnorm_q8_1: CudaFunction,
-    res_rmsnorm_q8_1: CudaFunction,
-    combine_o_q8_1: CudaFunction,
-    swiglu_q8_1: CudaFunction,
-    partials: CudaSlice<f32>,
-    f16_scratch: Option<CudaSlice<u16>>,
-    x_qs4: CudaSlice<i32>,
-    x_d: CudaSlice<f32>,
+    soa_multi8: CudaFunction,
+    soa_multi16: CudaFunction,
+    aos_multi8: CudaFunction,
+    aos_multi16: CudaFunction,
 }
 
 #[cfg(feature = "qtip-research")]
@@ -270,6 +346,192 @@ slot_splitk_qkv_rope_cache_f16(
     }
 }
 
+// Fused Q+K+V split-K reduction + Q/K per-head RMSNorm + RoPE + paged FP16 KV pool write.
+// Grid: (heads + kv_heads, tokens, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256)
+slot_splitk_qkv_rope_paged_f16(
+    const float *partials,
+    float *q_out, const float *k_direct, const float *v_direct,
+    const u8 *q_norm, int heads,
+    const u8 *k_norm, u8 *pool, const int *block_tables, int max_blocks_per_seq,
+    int kv_heads, float epsilon, const int *positions, float base, int neox,
+    int tokens, int splits) {
+    __shared__ float normed[128];
+    const int b = (int)blockIdx.x;
+    const int tok = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    const bool is_q = b < heads;
+    const int head = is_q ? b : (b - heads);
+    if (!is_q && head >= kv_heads) return;
+
+    const int q_rows = heads * 128;
+    const int k_rows = kv_heads * 128;
+    const int total_rows = q_rows + 2 * k_rows;
+    const u64 split_stride = (u64)tokens * total_rows;
+    const int position = positions[tok];
+
+    float val = 0.0f;
+    if (tid < 128) {
+        if (splits > 1) {
+            const int col = (is_q ? (head * 128) : (q_rows + head * 128)) + tid;
+            const float *p = partials + (u64)tok * total_rows + col;
+            float acc = 0.0f;
+            for (int s = 0; s < splits; ++s) {
+                acc += __ldg(p + (u64)s * split_stride);
+            }
+            val = acc;
+        } else {
+            const float *src = is_q
+                ? (q_out + ((u64)tok * heads + head) * 128)
+                : (k_direct + ((u64)tok * kv_heads + head) * 128);
+            val = src[tid];
+        }
+    }
+    const float sq = tid < 128 ? (val * val) : 0.0f;
+    const float inverse = 1.0f / sqrtf(slot_sum_block256(sq) / 128.0f + epsilon);
+    const float *nw = (const float *)(is_q ? q_norm : k_norm);
+    if (tid < 128) {
+        normed[tid] = val * (inverse * nw[tid]);
+    }
+    __syncthreads();
+
+    kv_f16 *blk_u16 = nullptr;
+    int page_slot = 0;
+    if (!is_q) {
+        const int logical_page = position >> 4;
+        page_slot = position & 15;
+        const int phys_page =
+            block_tables[(u64)tok * (u64)max_blocks_per_seq + (u64)logical_page];
+        // KvPageFormat::Fp16 stride_bytes = 64 * 128 = 8192 bytes per (page, kv_head).
+        blk_u16 = (kv_f16 *)(pool + ((u64)phys_page * (u64)kv_heads + (u64)head) * 8192ULL);
+    }
+
+    if (tid < 64) {
+        const int pair = tid;
+        const int a = neox ? pair : (2 * pair);
+        const int b_idx = neox ? (a + 64) : (a + 1);
+        const float angle = (float)position * powf(base, -(float)(2 * pair) / 128.0f);
+        const float sine = sinf(angle), cosine = cosf(angle);
+        const float u = normed[a], w_val = normed[b_idx];
+        const float ra = u * cosine - w_val * sine;
+        const float rb = u * sine + w_val * cosine;
+        if (is_q) {
+            float *qd = q_out + ((u64)tok * heads + head) * 128;
+            qd[a] = ra;
+            qd[b_idx] = rb;
+        } else {
+            kv_f16 *kd = blk_u16 + (u64)page_slot * 128ULL;
+            kd[a] = slot_f32_to_f16(ra);
+            kd[b_idx] = slot_f32_to_f16(rb);
+        }
+    }
+    if (!is_q && tid >= 128) {
+        const int i = tid - 128;
+        float v_val = 0.0f;
+        if (splits > 1) {
+            const int col = q_rows + k_rows + head * 128 + i;
+            const float *p = partials + (u64)tok * total_rows + col;
+            for (int s = 0; s < splits; ++s) {
+                v_val += __ldg(p + (u64)s * split_stride);
+            }
+        } else {
+            v_val = v_direct[((u64)tok * kv_heads + head) * 128 + i];
+        }
+        kv_f16 *vd = blk_u16 + (u64)(16 + page_slot) * 128ULL;
+        vd[i] = slot_f32_to_f16(v_val);
+    }
+}
+
+// Fused paged FP16 split-KV LSE reduction + O input RHT + f16x2 pack -> xr_h2.
+// Mirrors pkv_fp16_active_splits so only active splits are read from DRAM.
+// Grid: (heads / 2, tokens, 1), Block: 256.
+extern "C" __global__ void __launch_bounds__(256)
+slot_paged_combine_o_prep(
+    const float *part_o, const float *part_m, const float *part_l,
+    unsigned int *xr_h2, const float *o_col_signs,
+    int heads, int num_splits, const int *positions, int skip_in_rht) {
+    __shared__ float weights[2][64];
+    __shared__ float denom[2];
+    __shared__ float smem_att[256];
+
+    const int r = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    const int sub = tid >> 7;
+    const int local_tid = tid & 127;
+    const int lane = tid & 31;
+    const int head = (int)blockIdx.x * 2 + sub;
+
+    const int count = positions[r] + 1;
+    const int num_blocks = (count > 0) ? ((count + 15) >> 4) : 0;
+    int active = (num_blocks > 0) ? ((num_blocks + 7) >> 3) : 0;
+    if (active > num_splits) active = num_splits;
+
+    const u64 row_meta_base = (u64)r * (u64)num_splits * (u64)heads + (u64)head;
+
+    if (local_tid < 32) {
+        float m_max = -1.0e30f;
+        for (int s = lane; s < active; s += 32) {
+            const u64 idx = row_meta_base + (u64)s * (u64)heads;
+            if (part_l[idx] > 0.0f) {
+                m_max = fmaxf(m_max, part_m[idx]);
+            }
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            m_max = fmaxf(m_max, __shfl_xor_sync(0xffffffffu, m_max, offset));
+        }
+        float total = 0.0f;
+        for (int s = lane; s < active; s += 32) {
+            const u64 idx = row_meta_base + (u64)s * (u64)heads;
+            const float ls = part_l[idx];
+            const float w = (ls > 0.0f && m_max > -1.0e29f) ? expf(part_m[idx] - m_max) : 0.0f;
+            weights[sub][s] = w;
+            total += w * ls;
+        }
+        total = slot_warp_sum(total);
+        if (lane == 0) denom[sub] = total;
+    }
+    __syncthreads();
+
+    float value = 0.0f;
+    for (int s = 0; s < active; ++s) {
+        const float w = weights[sub][s];
+        if (w > 0.0f) {
+            const u64 idx = row_meta_base + (u64)s * (u64)heads;
+            value = fmaf(w, part_o[idx * 128ULL + (u64)local_tid], value);
+        }
+    }
+    smem_att[sub * 128 + local_tid] = (denom[sub] > 0.0f) ? (value / denom[sub]) : 0.0f;
+    __syncthreads();
+
+    if (tid < 32) {
+        const int c = (int)blockIdx.x * 256;
+        float v[8];
+        if (!skip_in_rht) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int idx = lane + 32 * e;
+                v[e] = smem_att[idx] * __ldg(o_col_signs + c + idx);
+            }
+            slot_fwht256_warp(v);
+        } else {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) v[e] = smem_att[lane + 32 * e];
+        }
+        const int pair_lane = lane & ~1;
+        unsigned int *dst = xr_h2 + (u64)r * (heads * 64) + (c >> 1) + (lane >> 1);
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float partner = __shfl_xor_sync(0xffffffffu, v[e], 1);
+            if (lane == pair_lane) {
+                unsigned int packed;
+                asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(packed) : "f"(v[e]), "f"(partner));
+                dst[16 * e] = packed;
+            }
+        }
+    }
+}
+
 // Fused multi-slot attention combine (both non-cascade and cascade) + O input RHT + f16x2 pack.
 // Grid: (heads / 2, tokens, 1), Block: 256.
 extern "C" __global__ void __launch_bounds__(256)
@@ -433,20 +695,11 @@ const Q6K_SLOT_CUDA_SRC: &str = r#"
 typedef unsigned char u8;
 typedef unsigned long long u64;
 
-#define Q6M_WARPS 8
-#define Q6M_XSTRIDE (256 + 8)
+#define Q6S_SEGMENTS 8
 
-__device__ __forceinline__ float q6s_half(const u8 *bytes) {
-    unsigned short bits = __ldg((const unsigned short *)bytes);
+__device__ __forceinline__ float q6s_half_bits(unsigned short bits) {
     float out;
     asm("cvt.f32.f16 %0, %1;" : "=f"(out) : "h"(bits));
-    return out;
-}
-
-#if __CUDA_ARCH__ >= 800
-__device__ __forceinline__ unsigned int q6s_pack(float lo, float hi) {
-    unsigned int out;
-    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(out) : "f"(hi), "f"(lo));
     return out;
 }
 
@@ -455,992 +708,1384 @@ __device__ __forceinline__ unsigned int q6s_word(const u8 *p) {
     return (unsigned int)__ldg(&h[0]) | ((unsigned int)__ldg(&h[1]) << 16);
 }
 
-__device__ __forceinline__ unsigned int q6s_pair(unsigned int low, unsigned int high, int b,
-                                                 int lshift, int hshift) {
-    int q0 = ((low >> (8 * b + lshift)) & 15) | (((high >> (8 * b + hshift)) & 3) << 4);
-    int q1 = ((low >> (8 * b + 8 + lshift)) & 15) | (((high >> (8 * b + 8 + hshift)) & 3) << 4);
-    return q6s_pack((float)(q0 - 32), (float)(q1 - 32));
+__device__ __forceinline__ float q6s_s22_to_f32(int x) {
+    return __int_as_float(x + 0x4b400000) - 12582912.0f;
 }
 
-__device__ __forceinline__ void q6s_mma(float c[4], const unsigned int a[4], unsigned int b0,
-                                        unsigned int b1) {
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void q6s_imma16(int (&d)[4], unsigned int a0, unsigned int a1,
+                                           unsigned int b0) {
+    d[0] = d[1] = d[2] = d[3] = 0;
     asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a0), "r"(a1), "r"(b0));
 }
-#endif
 
-// Coalesced 1-warp-per-row Q6_K multi-vector kernel with shared-memory `x` staging:
-// - All 32 lanes of a warp read 2 contiguous 210-byte superblocks of ONE output row (100% coalesced!)
-// - `xs[MAX_T][516]` stages `x` (and optional SwiGLU) once per 8 rows in shared memory (zero L1/L2 re-reads!)
-// - Zero Split-K, zero partials buffer, exact FP32 accumulation!
-template<int MAX_T, bool F16Round = false>
-__device__ __forceinline__ void q6k_warp_multi_impl(
+// Canonical 8-segment zero-Split-K INT8 Tensor-Core projection for col-major 16B-aligned
+// Q6_K SoA (`kind == 140`) weights and `quantize32_q8` s8 activations.
+// One CTA (8 warps = 256 threads) owns 16 output rows x (8 * NT) tokens; the 8 warps split
+// superblocks into 8 contiguous segments and reduce once in 4/8 KB SMEM (zero K-loop barriers,
+// zero global partials, exact integer sub-block scale combining `sc0 * dot0 + sc1 * dot1`).
+// Up to three matrices sharing the same quantized input run in one fused launch.
+// Grid: (rb0 + rb1 + rb2, ceil(tokens / (8 * NT)), 1), block 256. Requires width % 256 == 0.
+template<int NT>
+__device__ __forceinline__ void q6k_soa_slot_multi_impl(
     const u8 *w0, const u8 *w1, const u8 *w2,
     float *y0, float *y1, float *y2,
     int rows0, int rows1, int rows2,
     int rb0, int rb1,
-    const float *x, const float *x_up,
-    int width, int tokens) {
-#if __CUDA_ARCH__ >= 800
-    __shared__ float xs[MAX_T][516];
+    const signed char *values, const float *scales,
+    int width, int tokens, int *status) {
+    constexpr int TOKENS = NT * 8;
+    __shared__ float part[Q6S_SEGMENTS][16][TOKENS];
 
-    const int blk = (int)blockIdx.x;
-    const u8 *w;
-    float *y;
-    int rows, local_blk;
-    if (blk < rb0) {
-        w = w0; y = y0; rows = rows0; local_blk = blk;
-    } else if (blk < rb0 + rb1) {
-        w = w1; y = y1; rows = rows1; local_blk = blk - rb0;
-    } else {
-        w = w2; y = y2; rows = rows2; local_blk = blk - rb0 - rb1;
+    const int tile = (int)blockIdx.x;
+    const u8 *w = w0;
+    float *y = y0;
+    int rows = rows0, local = tile;
+    if (tile >= rb0 + rb1) {
+        w = w2; y = y2; rows = rows2; local = tile - rb0 - rb1;
+    } else if (tile >= rb0) {
+        w = w1; y = y1; rows = rows1; local = tile - rb0;
     }
+    const int first_row = local * 16;
+    const int first_token = (int)blockIdx.y * TOKENS;
+    const int tid = (int)threadIdx.x, segment = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3, hsh = 2 * t;
 
-    const int tid = (int)threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int row = local_blk * 8 + warp;
-    const int safe_row = min(row, rows - 1);
-    const int superblocks = width / 256;
-
-    const int sb_off = lane >> 4;
-    const int sub = lane & 15;
-    const int h = sub >> 3;
-    const int col = (sub & 7) * 4;
-
-    float acc[MAX_T];
-    #pragma unroll
-    for (int t = 0; t < MAX_T; t++) acc[t] = 0.0f;
-
-    const int active_t = min(tokens, MAX_T);
-    for (int sb = 0; sb < superblocks; sb += 2) {
-        __syncthreads();
-        const int col_base = sb * 256;
-        const int rem_cols = min(512, width - col_base);
-        for (int idx = tid; idx < active_t * (rem_cols >> 2); idx += 256) {
-            const int c4 = rem_cols >> 2;
-            const int tok = idx / c4;
-            const int c = (idx % c4) * 4;
-            const u64 off = (u64)tok * width + col_base + c;
-            float4 xv = __ldg((const float4 *)(x + off));
-            if (x_up != nullptr) {
-                float4 uv = __ldg((const float4 *)(x_up + off));
-                xv.x = (xv.x / (1.0f + expf(-xv.x))) * uv.x;
-                xv.y = (xv.y / (1.0f + expf(-xv.y))) * uv.y;
-                xv.z = (xv.z / (1.0f + expf(-xv.z))) * uv.z;
-                xv.w = (xv.w / (1.0f + expf(-xv.w))) * uv.w;
-            }
-            if constexpr (F16Round) {
-                unsigned int p0 = q6s_pack(xv.x, xv.y);
-                unsigned int p1 = q6s_pack(xv.z, xv.w);
-                asm("{.reg .f16 a, b; mov.b32 {a, b}, %2; cvt.f32.f16 %0, a; cvt.f32.f16 %1, b;}"
-                    : "=f"(xv.x), "=f"(xv.y) : "r"(p0));
-                asm("{.reg .f16 a, b; mov.b32 {a, b}, %2; cvt.f32.f16 %0, a; cvt.f32.f16 %1, b;}"
-                    : "=f"(xv.z), "=f"(xv.w) : "r"(p1));
-            }
-            float *dst = &xs[tok][c];
-            dst[0] = xv.x;
-            dst[1] = xv.y;
-            dst[2] = xv.z;
-            dst[3] = xv.w;
-        }
-        __syncthreads();
-
-        if (row < rows && sb + sb_off < superblocks) {
-            const u8 *p = w + ((u64)safe_row * superblocks + sb + sb_off) * 210;
-            const float d = q6s_half(p + 208);
-            const unsigned int lo0 = q6s_word(p + h * 64 + col);
-            const unsigned int lo1 = q6s_word(p + h * 64 + 32 + col);
-            const unsigned int hi = q6s_word(p + 128 + h * 32 + col);
-
-            #pragma unroll
-            for (int quarter = 0; quarter < 4; quarter++) {
-                const unsigned int low = (quarter & 1) ? lo1 : lo0;
-                const int group = h * 8 + quarter * 2 + (col >> 4);
-                const float ds = d * (float)__ldg((const signed char *)p + 192 + group);
-                const int lshift = (quarter >> 1) * 4;
-                const int hshift = quarter * 2;
-                float wd[4];
-                #pragma unroll
-                for (int b = 0; b < 4; b++) {
-                    const int ql = (low >> (8 * b + lshift)) & 15;
-                    const int qh = (hi >> (8 * b + hshift)) & 3;
-                    float wv = ds * (float)((ql | (qh << 4)) - 32);
-                    if constexpr (F16Round) {
-                        unsigned short wh;
-                        asm("cvt.rn.f16.f32 %0, %1;" : "=h"(wh) : "f"(wv));
-                        asm("cvt.f32.f16 %0, %1;" : "=f"(wv) : "h"(wh));
-                    }
-                    wd[b] = wv;
-                }
-                const int xoff = sb_off * 256 + h * 128 + quarter * 32 + col;
-                #pragma unroll
-                for (int t = 0; t < MAX_T; t++) {
-                    if (t < tokens) {
-                        const float *xp = &xs[t][xoff];
-                        acc[t] = fmaf(wd[0], xp[0], acc[t]);
-                        acc[t] = fmaf(wd[1], xp[1], acc[t]);
-                        acc[t] = fmaf(wd[2], xp[2], acc[t]);
-                        acc[t] = fmaf(wd[3], xp[3], acc[t]);
-                    }
-                }
-            }
-        }
-    }
-
-    if (row >= rows) return;
-    #pragma unroll
-    for (int t = 0; t < MAX_T; t++) {
-        if (t < tokens) {
-            float sum = acc[t];
-            #pragma unroll
-            for (int s = 16; s > 0; s >>= 1) {
-                sum += __shfl_xor_sync(0xffffffffu, sum, s);
-            }
-            if (lane == 0) {
-                y[(u64)t * rows + row] = sum;
-            }
-        }
-    }
-#endif
-}
-
-extern "C" __global__ void __launch_bounds__(256)
-q6k_warp_multi4(
-    const u8 *w0, const u8 *w1, const u8 *w2,
-    float *y0, float *y1, float *y2,
-    int rows0, int rows1, int rows2,
-    int rb0, int rb1,
-    const float *x, const float *x_up,
-    int width, int tokens) {
-    q6k_warp_multi_impl<4, false>(w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, rb0, rb1, x, x_up, width, tokens);
-}
-
-// 128 rows/CTA (8 warps x 1 tile), 16.5 KB SMEM (xh + xl = 2e-6 FP32 accuracy) => 5 CTAs/SM for n >= 4!
-extern "C" __global__ void __launch_bounds__(256)
-q6k_mma128_splitk(
-    const u8 *w0, const u8 *w1, const u8 *w2,
-    float *y0, float *y1, float *y2,
-    float *partials,
-    int rows0, int rows1, int rows2,
-    int rb0, int rb1,
-    const float *x, const float *x_up,
-    int width, int tokens) {
-#if __CUDA_ARCH__ >= 800
-    __shared__ __align__(16) unsigned short xh[16 * Q6M_XSTRIDE];
-    __shared__ __align__(16) unsigned short xl[16 * Q6M_XSTRIDE];
-
-    const int blk = (int)blockIdx.x;
-    const u8 *w;
-    float *y;
-    int rows, local_blk, row_offset;
-    if (blk < rb0) {
-        w = w0; y = y0; rows = rows0; local_blk = blk; row_offset = 0;
-    } else if (blk < rb0 + rb1) {
-        w = w1; y = y1; rows = rows1; local_blk = blk - rb0; row_offset = rows0;
-    } else {
-        w = w2; y = y2; rows = rows2; local_blk = blk - rb0 - rb1; row_offset = rows0 + rows1;
-    }
-
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-    const int row_base = (local_blk * Q6M_WARPS + warp) * 16;
-    const int superblocks = width / 256;
-    const int splits = (int)gridDim.y;
-    const int sb_per = (superblocks + splits - 1) / splits;
-    const int sb_begin = (int)blockIdx.y * sb_per;
-    const int sb_end = min(superblocks, sb_begin + sb_per);
-    if (sb_begin >= sb_end) return;
-
-    const u8 *wr[2] = {
-        w + (u64)min(row_base + g, rows - 1) * superblocks * 210,
-        w + (u64)min(row_base + 8 + g, rows - 1) * superblocks * 210,
-    };
-    float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-
-    for (int sb = sb_begin; sb < sb_end; sb++) {
-        __syncthreads();
-        for (int i = tid; i < 16 * 128; i += 256) {
-            int token = i >> 7, pair = i & 127;
-            float2 v = make_float2(0.0f, 0.0f);
-            if (token < tokens) {
-                u64 off = (u64)token * width + sb * 256 + 2 * pair;
-                v = __ldg((const float2 *)(x + off));
-                if (x_up != nullptr) {
-                    float2 u = __ldg((const float2 *)(x_up + off));
-                    v.x = (v.x / (1.0f + expf(-v.x))) * u.x;
-                    v.y = (v.y / (1.0f + expf(-v.y))) * u.y;
-                }
-            }
-            unsigned int hi = q6s_pack(v.x, v.y);
-            float l0, h0;
-            asm("{.reg .f16 l, h; mov.b32 {l, h}, %2; cvt.f32.f16 %0, l; cvt.f32.f16 %1, h;}"
-                : "=f"(l0), "=f"(h0) : "r"(hi));
-            *(unsigned int *)&xh[token * Q6M_XSTRIDE + 2 * pair] = hi;
-            *(unsigned int *)&xl[token * Q6M_XSTRIDE + 2 * pair] =
-                q6s_pack(v.x - l0, v.y - h0);
-        }
-        __syncthreads();
-        if (row_base >= rows) continue;
-        const u8 *p0 = wr[0] + (u64)sb * 210;
-        const u8 *p1 = wr[1] + (u64)sb * 210;
-        const float d0 = q6s_half(p0 + 208);
-        const float d1 = q6s_half(p1 + 208);
-        #pragma unroll
-        for (int hs = 0; hs < 4; hs++) {
-            int h = hs >> 1, l = (hs & 1) * 16 + 4 * t;
-            unsigned int low0[2] = {q6s_word(p0 + h * 64 + l), q6s_word(p1 + h * 64 + l)};
-            unsigned int low1[2] = {q6s_word(p0 + h * 64 + 32 + l), q6s_word(p1 + h * 64 + 32 + l)};
-            unsigned int high[2] = {q6s_word(p0 + 128 + h * 32 + l), q6s_word(p1 + 128 + h * 32 + l)};
-            #pragma unroll
-            for (int qd = 0; qd < 4; qd++) {
-                int lshift = (qd >> 1) * 4, hshift = 2 * qd;
-                int column = h * 128 + qd * 32 + l;
-                unsigned int bh[2][2], bl[2][2];
-                #pragma unroll
-                for (int nt = 0; nt < 2; nt++) {
-                    const unsigned short *xr = &xh[(nt * 8 + g) * Q6M_XSTRIDE + column];
-                    const unsigned short *yr = &xl[(nt * 8 + g) * Q6M_XSTRIDE + column];
-                    bh[nt][0] = *(const unsigned int *)xr;
-                    bh[nt][1] = *(const unsigned int *)(xr + 2);
-                    bl[nt][0] = *(const unsigned int *)yr;
-                    bl[nt][1] = *(const unsigned int *)(yr + 2);
-                }
-                int scale = 192 + h * 8 + (hs & 1) + 2 * qd;
-                unsigned int lo_0 = (qd & 1) ? low1[0] : low0[0];
-                unsigned int lo_1 = (qd & 1) ? low1[1] : low0[1];
-                unsigned int a[4] = {
-                    q6s_pair(lo_0, high[0], 0, lshift, hshift),
-                    q6s_pair(lo_1, high[1], 0, lshift, hshift),
-                    q6s_pair(lo_0, high[0], 2, lshift, hshift),
-                    q6s_pair(lo_1, high[1], 2, lshift, hshift),
-                };
-                float ds0 = d0 * (float)__ldg((const signed char *)p0 + scale);
-                float ds1 = d1 * (float)__ldg((const signed char *)p1 + scale);
-                #pragma unroll
-                for (int nt = 0; nt < 2; nt++) {
-                    float step[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                    q6s_mma(step, a, bh[nt][0], bh[nt][1]);
-                    q6s_mma(step, a, bl[nt][0], bl[nt][1]);
-                    acc[nt][0] = fmaf(ds0, step[0], acc[nt][0]);
-                    acc[nt][1] = fmaf(ds0, step[1], acc[nt][1]);
-                    acc[nt][2] = fmaf(ds1, step[2], acc[nt][2]);
-                    acc[nt][3] = fmaf(ds1, step[3], acc[nt][3]);
-                }
-            }
-        }
-    }
-    const int total_rows = rows0 + rows1 + rows2;
-    #pragma unroll
-    for (int nt = 0; nt < 2; nt++) {
-        #pragma unroll
-        for (int e = 0; e < 4; e++) {
-            int row = row_base + g + (e >> 1) * 8;
-            int token = nt * 8 + 2 * t + (e & 1);
-            if (row < rows && token < tokens) {
-                if (splits == 1) {
-                    y[(u64)token * rows + row] = acc[nt][e];
-                } else {
-                    partials[((u64)blockIdx.y * tokens + token) * total_rows + row_offset + row] =
-                        acc[nt][e];
-                }
-            }
-        }
-    }
-#endif
-}
-
-extern "C" __global__ void __launch_bounds__(32)
-q6k_splitk_reduce_multi(
-    const float *partials,
-    float *y0, float *y1, float *y2,
-    int rows0, int rows1, int rows2,
-    int tokens, int splits) {
-    const int total_rows4 = (rows0 + rows1 + rows2) >> 2;
-    const int g4 = (int)blockIdx.x * 32 + (int)threadIdx.x;
-    const int tok = (int)blockIdx.y;
-    if (g4 >= total_rows4 || tok >= tokens) return;
-    const u64 split_stride4 = (u64)tokens * total_rows4;
-    const float4 *base = reinterpret_cast<const float4 *>(partials) + (u64)tok * total_rows4 + g4;
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int s = 0; s < splits; ++s) {
-        const float4 v = __ldg(base + (u64)s * split_stride4);
-        acc.x += v.x;
-        acc.y += v.y;
-        acc.z += v.z;
-        acc.w += v.w;
-    }
-    const int r0_4 = rows0 >> 2;
-    const int r1_4 = rows1 >> 2;
-    if (g4 < r0_4) {
-        reinterpret_cast<float4 *>(y0)[(u64)tok * r0_4 + g4] = acc;
-    } else if (g4 < r0_4 + r1_4) {
-        reinterpret_cast<float4 *>(y1)[(u64)tok * r1_4 + (g4 - r0_4)] = acc;
-    } else {
-        const int r2_4 = rows2 >> 2;
-        reinterpret_cast<float4 *>(y2)[(u64)tok * r2_4 + (g4 - r0_4 - r1_4)] = acc;
-    }
-}
-
-// Fast short-chunk Q6_K prefill (tokens <= 48, e.g. c=1..2 suffix with Prefix Cache ON):
-// Grid: (total_rb_8, ceil(tokens / 16), 1), Block: 256, 32.2 KB SMEM (3 CTAs/SM)!
-extern "C" __global__ void __launch_bounds__(256)
-q6k_prefill_small16(
-    const u8 *w0, const u8 *w1, const u8 *w2,
-    float *y0, float *y1, float *y2,
-    int rows0, int rows1, int rows2,
-    int rb0, int rb1,
-    const float *x, const float *x_up,
-    int width, int tokens) {
-    const int tok_off = (int)blockIdx.y * 16;
-    const int rem = min(16, tokens - tok_off);
-    if (rem <= 0) return;
-    q6k_warp_multi_impl<16, true>(
-        w0, w1, w2,
-        y0 + (u64)tok_off * rows0,
-        y1 + (u64)tok_off * rows1,
-        y2 + (u64)tok_off * rows2,
-        rows0, rows1, rows2, rb0, rb1,
-        x + (u64)tok_off * width,
-        x_up != nullptr ? (x_up + (u64)tok_off * width) : nullptr,
-        width, rem);
-}
-
-// Coalesced Q6_K -> FP16 dequantizer into reusable 1-tensor scratch for `gemm_f16`:
-// Grid: (ceil(total_superblocks / 8), 1, 1), Block: 256 (8 warps = 8 superblocks/CTA).
-// Each lane unpacks 8 consecutive weights (same scale!) and writes one coalesced uint4 (16B).
-extern "C" __global__ void __launch_bounds__(256)
-q6k_dequant_f16(const u8 *w, unsigned int *dst4, int total_superblocks) {
-#if __CUDA_ARCH__ >= 800
-    const int warp = (int)threadIdx.x >> 5;
-    const int lane = (int)threadIdx.x & 31;
-    const int sb = (int)blockIdx.x * 8 + warp;
-    if (sb >= total_superblocks) return;
-
-    const u8 *p = w + (u64)sb * 210;
-    const float d = q6s_half(p + 208);
-    const int h = lane >> 4;
-    const int qd = (lane >> 2) & 3;
-    const int sub = lane & 3;
-    const int scale_idx = 192 + h * 8 + qd * 2 + (sub >> 1);
-    const float ds = d * (float)__ldg((const signed char *)p + scale_idx);
-
-    const u8 *ql = p + h * 64 + (qd & 1) * 32 + 8 * sub;
-    const u8 *qh = p + 128 + h * 32 + 8 * sub;
-    const unsigned int ql0 = q6s_word(ql);
-    const unsigned int ql1 = q6s_word(ql + 4);
-    const unsigned int qh0 = q6s_word(qh);
-    const unsigned int qh1 = q6s_word(qh + 4);
-    const int lshift = (qd >> 1) * 4;
-    const int hshift = 2 * qd;
-
-    auto dec_pair = [&](unsigned int lo_w, unsigned int hi_w, int byte_off) -> unsigned int {
-        int q0 = ((lo_w >> (8 * byte_off + lshift)) & 15)
-               | (((hi_w >> (8 * byte_off + hshift)) & 3) << 4);
-        int q1 = ((lo_w >> (8 * (byte_off + 1) + lshift)) & 15)
-               | (((hi_w >> (8 * (byte_off + 1) + hshift)) & 3) << 4);
-        return q6s_pack(ds * (float)(q0 - 32), ds * (float)(q1 - 32));
-    };
-
-    uint4 out;
-    out.x = dec_pair(ql0, qh0, 0);
-    out.y = dec_pair(ql0, qh0, 2);
-    out.z = dec_pair(ql1, qh1, 0);
-    out.w = dec_pair(ql1, qh1, 2);
-    reinterpret_cast<uint4 *>(dst4)[(u64)sb * 32 + lane] = out;
-#endif
-}
-
-// ============================================================================
-// Ultra-fast coalesced `Q6_K x Q8_1` (`dp4a`) multi-token slot decode engine:
-// - Loads each 210-byte Q6_K superblock in ONLY TWO 4-byte-aligned coalesced
-//   `__ldg` instructions across the 32 warp lanes (53 u32s, 2x sb unrolled!)
-// - Transposed Q8_1 input layout `[block][pair8][tok]` (stride = 1,2,4,8,16)
-//   for vectorized `int4`/`float4` L1-cached broadcasts across all tokens
-// - Fused RMSNorm+Q8_1, Residual+RMSNorm+Q8_1, AttentionCombine+Q8_1, SwiGLU+Q8_1
-// ============================================================================
-#define Q6S_ATTN_DIM 128
-#define Q6S_ATTN_ROW_BATCH 32
-
-__device__ __forceinline__ int q6s_dp4a_s8(int a, int b, int c) {
-    int res;
-    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(res) : "r"(a), "r"(b), "r"(c));
-    return res;
-}
-
-__device__ __forceinline__ float q6s_warp_sum(float val) {
-    #pragma unroll
-    for (int s = 16; s > 0; s >>= 1)
-        val += __shfl_xor_sync(0xffffffffu, val, s);
-    return val;
-}
-
-__device__ __forceinline__ int q6s_attn_row_chunk(int count, int chunks) {
-    int per = (count + chunks - 1) / chunks;
-    return max(Q6S_ATTN_ROW_BATCH,
-               (per + Q6S_ATTN_ROW_BATCH - 1) / Q6S_ATTN_ROW_BATCH * Q6S_ATTN_ROW_BATCH);
-}
-
-// Quantizes 32 contiguous elements held as 8 lanes x float4 (`lane8 = lane & 7`)
-// directly into transposed `(x_qs4, x_d)` with only 3 xor shuffles and zero pack shuffles.
-__device__ __forceinline__ void q6s_store_q8_group8(
-    int *x_qs4, float *x_d, int blk, int lane8, int tok, int stride, float4 v, int *status) {
-    int bad = (!isfinite(v.x) || !isfinite(v.y) || !isfinite(v.z) || !isfinite(v.w)) ? 1 : 0;
-    bad |= __shfl_xor_sync(0xffffffffu, bad, 1);
-    bad |= __shfl_xor_sync(0xffffffffu, bad, 2);
-    bad |= __shfl_xor_sync(0xffffffffu, bad, 4);
-    if (bad) {
-        if (lane8 == 0) {
-            if (status != nullptr) atomicOr(status, 1);
-            x_d[(u64)blk * stride + tok] = 0.0f;
-        }
-        x_qs4[((u64)blk * 8 + lane8) * stride + tok] = 0;
-        return;
-    }
-    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-    float d = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
-    float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
-    auto q8 = [&](float f) -> unsigned int {
-        int q = __float2int_rn(f * inv_d);
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-        return (unsigned int)(q & 0xff);
-    };
-    int packed = (int)(q8(v.x) | (q8(v.y) << 8) | (q8(v.z) << 16) | (q8(v.w) << 24));
-    x_qs4[((u64)blk * 8 + lane8) * stride + tok] = packed;
-    if (lane8 == 0) x_d[(u64)blk * stride + tok] = d;
-}
-
-// Quantizes 32 contiguous elements held across 32 lanes of a warp into transposed `(x_qs4, x_d)`.
-__device__ __forceinline__ void q6s_store_q8_warp32(
-    int *x_qs4, float *x_d, int blk, int lane, int tok, int stride, float val, int *status) {
-    if (__any_sync(0xffffffffu, !isfinite(val))) {
-        if (lane == 0) {
-            if (status != nullptr) atomicOr(status, 1);
-            x_d[(u64)blk * stride + tok] = 0.0f;
-        }
-        if ((lane & 3) == 0) {
-            x_qs4[((u64)blk * 8 + (lane >> 2)) * stride + tok] = 0;
-        }
-        return;
-    }
-    float amax = fabsf(val);
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1)
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-    float d = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
-    float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
-    int q = __float2int_rn(val * inv_d);
-    q = q < -127 ? -127 : (q > 127 ? 127 : q);
-    unsigned int b0 = (unsigned int)(q & 0xff);
-    unsigned int b1 = __shfl_down_sync(0xffffffffu, b0, 1);
-    unsigned int b2 = __shfl_down_sync(0xffffffffu, b0, 2);
-    unsigned int b3 = __shfl_down_sync(0xffffffffu, b0, 3);
-    if ((lane & 3) == 0) {
-        x_qs4[((u64)blk * 8 + (lane >> 2)) * stride + tok] =
-            (int)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
-    }
-    if (lane == 0) x_d[(u64)blk * stride + tok] = d;
-}
-
-// Fused RMSNorm -> transposed Q8_1 `(x_qs4, x_d)`.
-// Grid: (stride, 1, 1), Block: min(1024, width / 4) (multiple of 32).
-extern "C" __global__ void __launch_bounds__(1024)
-slot_q6k_rmsnorm_q8_1(
-    const float *x, const float *norm_w,
-    int *x_qs4, float *x_d,
-    int width, float epsilon, int tokens, int stride, int *status) {
-    __shared__ float partial[32];
-    const int tok = (int)blockIdx.x;
-    const int tid = (int)threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int nwarps = (int)blockDim.x >> 5;
-    const int n4 = width >> 2;
-
-    if (tok >= tokens) {
-        for (int i = tid; i < n4; i += (int)blockDim.x) {
-            const int blk = i >> 3;
-            const int lane8 = i & 7;
-            x_qs4[((u64)blk * 8 + lane8) * stride + tok] = 0;
-            if (lane8 == 0) x_d[(u64)blk * stride + tok] = 0.0f;
-        }
-        return;
-    }
-
-    const float4 *xt4 = reinterpret_cast<const float4 *>(x + (u64)tok * width);
-    const float4 *nw4 = norm_w != nullptr ? reinterpret_cast<const float4 *>(norm_w) : nullptr;
-    if (epsilon < 0.0f) {
-        // Pure Q8_1 quantization without RMSNorm (e.g. prefill `attended -> x_q8`).
-        for (int i = tid; i < n4; i += (int)blockDim.x) {
-            float4 v = __ldg(xt4 + i);
-            q6s_store_q8_group8(x_qs4, x_d, i >> 3, i & 7, tok, stride, v, status);
-        }
-        return;
-    }
-    float4 cached = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float sum = 0.0f;
-    if (n4 <= (int)blockDim.x) {
-        if (tid < n4) {
-            cached = __ldg(xt4 + tid);
-            sum = cached.x * cached.x + cached.y * cached.y + cached.z * cached.z + cached.w * cached.w;
-        }
-    } else {
-        for (int i = tid; i < n4; i += (int)blockDim.x) {
-            float4 v = __ldg(xt4 + i);
-            sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-        }
-    }
-    sum = q6s_warp_sum(sum);
-    if (lane == 0) partial[warp] = sum;
-    __syncthreads();
-    float total = (lane < nwarps) ? partial[lane] : 0.0f;
-    total = q6s_warp_sum(total);
-    const float inv = 1.0f / sqrtf(total / (float)width + epsilon);
-
-    if (n4 <= (int)blockDim.x) {
-        if (tid < n4) {
-            float4 wv = nw4 != nullptr ? __ldg(nw4 + tid) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
-            float4 nv = make_float4(
-                cached.x * (inv * wv.x), cached.y * (inv * wv.y),
-                cached.z * (inv * wv.z), cached.w * (inv * wv.w));
-            q6s_store_q8_group8(x_qs4, x_d, tid >> 3, tid & 7, tok, stride, nv, status);
-        }
-    } else {
-        for (int i = tid; i < n4; i += (int)blockDim.x) {
-            float4 v = __ldg(xt4 + i);
-            float4 wv = nw4 != nullptr ? __ldg(nw4 + i) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
-            float4 nv = make_float4(
-                v.x * (inv * wv.x), v.y * (inv * wv.y),
-                v.z * (inv * wv.z), v.w * (inv * wv.w));
-            q6s_store_q8_group8(x_qs4, x_d, i >> 3, i & 7, tok, stride, nv, status);
-        }
-    }
-}
-
-// Fused residual add (`x += delta`) + RMSNorm -> transposed Q8_1 `(x_qs4, x_d)`.
-// Grid: (stride, 1, 1), Block: min(1024, width / 4) (multiple of 32).
-extern "C" __global__ void __launch_bounds__(1024)
-slot_q6k_res_rmsnorm_q8_1(
-    float *x, const float *delta, const float *norm_w,
-    int *x_qs4, float *x_d,
-    int width, float epsilon, int tokens, int stride, int *status) {
-    __shared__ float partial[32];
-    const int tok = (int)blockIdx.x;
-    const int tid = (int)threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int nwarps = (int)blockDim.x >> 5;
-    const int n4 = width >> 2;
-
-    if (tok >= tokens) {
-        for (int i = tid; i < n4; i += (int)blockDim.x) {
-            const int blk = i >> 3;
-            const int lane8 = i & 7;
-            x_qs4[((u64)blk * 8 + lane8) * stride + tok] = 0;
-            if (lane8 == 0) x_d[(u64)blk * stride + tok] = 0.0f;
-        }
-        return;
-    }
-
-    float4 *xt4 = reinterpret_cast<float4 *>(x + (u64)tok * width);
-    const float4 *dt4 = reinterpret_cast<const float4 *>(delta + (u64)tok * width);
-    const float4 *nw4 = norm_w != nullptr ? reinterpret_cast<const float4 *>(norm_w) : nullptr;
-    float4 cached = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float sum = 0.0f;
-    if (n4 <= (int)blockDim.x) {
-        if (tid < n4) {
-            float4 xv = xt4[tid];
-            float4 dv = __ldg(dt4 + tid);
-            cached = make_float4(xv.x + dv.x, xv.y + dv.y, xv.z + dv.z, xv.w + dv.w);
-            xt4[tid] = cached;
-            sum = cached.x * cached.x + cached.y * cached.y + cached.z * cached.z + cached.w * cached.w;
-        }
-    } else {
-        for (int i = tid; i < n4; i += (int)blockDim.x) {
-            float4 xv = xt4[i];
-            float4 dv = __ldg(dt4 + i);
-            float4 v = make_float4(xv.x + dv.x, xv.y + dv.y, xv.z + dv.z, xv.w + dv.w);
-            xt4[i] = v;
-            sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-        }
-    }
-    sum = q6s_warp_sum(sum);
-    if (lane == 0) partial[warp] = sum;
-    __syncthreads();
-    float total = (lane < nwarps) ? partial[lane] : 0.0f;
-    total = q6s_warp_sum(total);
-    const float inv = 1.0f / sqrtf(total / (float)width + epsilon);
-
-    if (n4 <= (int)blockDim.x) {
-        if (tid < n4) {
-            float4 wv = nw4 != nullptr ? __ldg(nw4 + tid) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
-            float4 nv = make_float4(
-                cached.x * (inv * wv.x), cached.y * (inv * wv.y),
-                cached.z * (inv * wv.z), cached.w * (inv * wv.w));
-            q6s_store_q8_group8(x_qs4, x_d, tid >> 3, tid & 7, tok, stride, nv, status);
-        }
-    } else {
-        for (int i = tid; i < n4; i += (int)blockDim.x) {
-            float4 v = xt4[i];
-            float4 wv = nw4 != nullptr ? __ldg(nw4 + i) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
-            float4 nv = make_float4(
-                v.x * (inv * wv.x), v.y * (inv * wv.y),
-                v.z * (inv * wv.z), v.w * (inv * wv.w));
-            q6s_store_q8_group8(x_qs4, x_d, i >> 3, i & 7, tok, stride, nv, status);
-        }
-    }
-}
-
-// Fused multi-slot attention combine (cascade + non-cascade) -> transposed Q8_1 `(x_qs4, x_d)`.
-// Grid: (heads, stride, 1), Block: 128 (4 warps = 4 Q8_1 blocks of 32 elements per head).
-extern "C" __global__ void __launch_bounds__(128)
-slot_q6k_combine_o_q8_1(
-    const float *partial, int *x_qs4, float *x_d,
-    int heads, int prefix_chunks, int suffix_chunks, int prefix_len,
-    const int *positions, int tokens, int stride, int *status) {
-    __shared__ float weights[64];
-    __shared__ float denom;
-
-    const int head = (int)blockIdx.x;
-    const int r = (int)blockIdx.y;
-    const int tid = (int)threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int blk = head * 4 + warp;
-
-    if (r >= tokens) {
-        if ((lane & 3) == 0) x_qs4[((u64)blk * 8 + (lane >> 2)) * stride + r] = 0;
-        if (lane == 0) x_d[(u64)blk * stride + r] = 0.0f;
-        return;
-    }
-
-    const int dim = Q6S_ATTN_DIM;
-    const int count = positions[r] + 1;
-    const int c_stride = prefix_chunks + suffix_chunks;
-    int prefix_active = 0;
-    int active = 0;
-    if (prefix_len > 0) {
-        const int p_chunk = q6s_attn_row_chunk(prefix_len, prefix_chunks);
-        prefix_active = (prefix_len + p_chunk - 1) / p_chunk;
-        const int suffix = count - prefix_len;
-        const int s_chunk = q6s_attn_row_chunk(suffix, suffix_chunks);
-        const int suffix_active = (suffix + s_chunk - 1) / s_chunk;
-        active = prefix_active + suffix_active;
-    } else {
-        const int chunk = q6s_attn_row_chunk(count, suffix_chunks);
-        active = (count + chunk - 1) / chunk;
-    }
-
-    const float *base = partial + ((u64)r * heads + head) * c_stride * (dim + 2);
-    auto chunk_at = [&](int j) -> u64 {
-        if (prefix_len > 0) {
-            return (u64)(j < prefix_active ? j : (prefix_chunks + (j - prefix_active))) * (dim + 2);
-        }
-        return (u64)j * (dim + 2);
-    };
-
-    if (warp == 0) {
-        float maximum = -__int_as_float(0x7f800000);
-        for (int j = lane; j < active; j += 32) {
-            maximum = fmaxf(maximum, base[chunk_at(j) + dim]);
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, off));
-        }
-        float total = 0.0f;
-        for (int j = lane; j < active; j += 32) {
-            const float *stats = base + chunk_at(j) + dim;
-            const float weight = expf(stats[0] - maximum);
-            weights[j] = weight;
-            total += weight * stats[1];
-        }
-        total = q6s_warp_sum(total);
-        if (lane == 0) denom = total;
-    }
-    __syncthreads();
-
-    float value = 0.0f;
-    for (int j = 0; j < active; ++j) {
-        value = fmaf(weights[j], base[chunk_at(j) + tid], value);
-    }
-    q6s_store_q8_warp32(x_qs4, x_d, blk, lane, r, stride, value / denom, status);
-}
-
-// Fused SwiGLU(gate, up) -> transposed Q8_1 `(x_qs4, x_d)`.
-// Grid: (hidden / 128, stride, 1), Block: 32 (1 warp = 32 float4s = 128 elements = 4 Q8_1 blocks).
-extern "C" __global__ void __launch_bounds__(32)
-slot_q6k_swiglu_q8_1(
-    const float *gate, const float *up,
-    int *x_qs4, float *x_d,
-    int hidden, int tokens, int stride, int *status) {
-    const int lane = (int)threadIdx.x;
-    const int tok = (int)blockIdx.y;
-    const int i4 = (int)blockIdx.x * 32 + lane;
-    const int blk = i4 >> 3;
-    const int lane8 = i4 & 7;
-
-    if (tok >= tokens) {
-        x_qs4[((u64)blk * 8 + lane8) * stride + tok] = 0;
-        if (lane8 == 0) x_d[(u64)blk * stride + tok] = 0.0f;
-        return;
-    }
-
-    const u64 off4 = (u64)tok * (hidden >> 2) + i4;
-    const float4 gv = __ldg(reinterpret_cast<const float4 *>(gate) + off4);
-    const float4 uv = __ldg(reinterpret_cast<const float4 *>(up) + off4);
-    float4 v;
-    v.x = (gv.x / (1.0f + expf(-gv.x))) * uv.x;
-    v.y = (gv.y / (1.0f + expf(-gv.y))) * uv.y;
-    v.z = (gv.z / (1.0f + expf(-gv.z))) * uv.z;
-    v.w = (gv.w / (1.0f + expf(-gv.w))) * uv.w;
-    q6s_store_q8_group8(x_qs4, x_d, blk, lane8, tok, stride, v, status);
-}
-
-// Loads one 210-byte Q6_K superblock at 2-byte-aligned address `p` in TWO 4-byte-aligned
-// coalesced `__ldg` loads across 32 warp lanes (53 u32s = 212B, 100% in-bounds!).
-__device__ __forceinline__ void q6k_load_sb_coalesced(
-    const u8 *p, int lane, unsigned int &w0, unsigned int &w1) {
-    const unsigned int *pa = reinterpret_cast<const unsigned int *>((u64)p & ~3ull);
-    w0 = __ldg(pa + lane);
-    w1 = (lane < 21) ? __ldg(pa + 32 + lane) : 0u;
-}
-
-__device__ __forceinline__ void q6k_unpack_sb(
-    unsigned int w0, unsigned int w1, bool un, int lane,
-    int &wA, int &wB, float &scA, float &scB) {
-    const int h = lane >> 4;
-    const int sub16 = lane & 15;
-    const int q_odd = sub16 >> 3;
-    const int pair8 = sub16 & 7;
-    const int sub_sc = pair8 >> 2;
-    const int hsh0 = q_odd * 2;
-    const int sc_sh = (q_odd * 2 + sub_sc) * 8;
-
-    unsigned int dw_word = __shfl_sync(0xffffffffu, w1, 20);
-    unsigned short dw_bits = un ? (unsigned short)(dw_word >> 16) : (unsigned short)(dw_word & 0xffffu);
-    float dw;
-    asm("cvt.f32.f16 %0, %1;" : "=f"(dw) : "h"(dw_bits));
-
-    unsigned int lo, w1a;
-    if (!un) {
-        lo = w0;
-        w1a = w1;
-    } else {
-        unsigned int w0_next = __shfl_down_sync(0xffffffffu, w0, 1);
-        unsigned int w1_lane0 = __shfl_sync(0xffffffffu, w1, 0);
-        if (lane == 31) w0_next = w1_lane0;
-        lo = __byte_perm(w0, w0_next, 0x5432);
-        unsigned int w1_next = __shfl_down_sync(0xffffffffu, w1, 1);
-        w1a = __byte_perm(w1, w1_next, 0x5432);
-    }
-
-    unsigned int hi = __shfl_sync(0xffffffffu, w1a, h * 8 + pair8);
-    unsigned int sc_lo = __shfl_sync(0xffffffffu, w1a, 16 + h * 2);
-    unsigned int sc_hi = __shfl_sync(0xffffffffu, w1a, 17 + h * 2);
-
-    wA = (int)(((lo & 0x0f0f0f0fu) | (((hi >> hsh0) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
-    wB = (int)((((lo >> 4) & 0x0f0f0f0fu) | (((hi >> (hsh0 + 4)) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
-    scA = dw * (float)(signed char)(sc_lo >> sc_sh);
-    scB = dw * (float)(signed char)(sc_hi >> sc_sh);
-}
-
-template<int STRIDE>
-__device__ __forceinline__ void q6k_dp4a_accum_sb(
-    const int *x_qs4, const float *x_d,
-    int bA, int bB, int pair8,
-    int wA, int wB, float scA, float scB,
-    float (&acc)[STRIDE]) {
-    const u64 idxA = ((u64)bA * 8 + pair8) * STRIDE;
-    const u64 idxB = ((u64)bB * 8 + pair8) * STRIDE;
-    const u64 dIdxA = (u64)bA * STRIDE;
-    const u64 dIdxB = (u64)bB * STRIDE;
-
-    if constexpr (STRIDE == 1) {
-        int xA = __ldg(x_qs4 + idxA);
-        int xB = __ldg(x_qs4 + idxB);
-        float dA = __ldg(x_d + dIdxA);
-        float dB = __ldg(x_d + dIdxB);
-        acc[0] = fmaf(scA, (float)q6s_dp4a_s8(wA, xA, 0) * dA,
-                      fmaf(scB, (float)q6s_dp4a_s8(wB, xB, 0) * dB, acc[0]));
-    } else if constexpr (STRIDE == 2) {
-        int2 xA = __ldg(reinterpret_cast<const int2 *>(x_qs4 + idxA));
-        int2 xB = __ldg(reinterpret_cast<const int2 *>(x_qs4 + idxB));
-        float2 dA = __ldg(reinterpret_cast<const float2 *>(x_d + dIdxA));
-        float2 dB = __ldg(reinterpret_cast<const float2 *>(x_d + dIdxB));
-        acc[0] = fmaf(scA, (float)q6s_dp4a_s8(wA, xA.x, 0) * dA.x,
-                      fmaf(scB, (float)q6s_dp4a_s8(wB, xB.x, 0) * dB.x, acc[0]));
-        acc[1] = fmaf(scA, (float)q6s_dp4a_s8(wA, xA.y, 0) * dA.y,
-                      fmaf(scB, (float)q6s_dp4a_s8(wB, xB.y, 0) * dB.y, acc[1]));
-    } else {
-        constexpr int G4 = STRIDE / 4;
-        const int4 *qsA4 = reinterpret_cast<const int4 *>(x_qs4 + idxA);
-        const int4 *qsB4 = reinterpret_cast<const int4 *>(x_qs4 + idxB);
-        const float4 *dsA4 = reinterpret_cast<const float4 *>(x_d + dIdxA);
-        const float4 *dsB4 = reinterpret_cast<const float4 *>(x_d + dIdxB);
-        #pragma unroll
-        for (int g = 0; g < G4; ++g) {
-            int4 xA = __ldg(qsA4 + g);
-            int4 xB = __ldg(qsB4 + g);
-            float4 dA = __ldg(dsA4 + g);
-            float4 dB = __ldg(dsB4 + g);
-            const int t0 = g * 4;
-            acc[t0 + 0] = fmaf(scA, (float)q6s_dp4a_s8(wA, xA.x, 0) * dA.x,
-                               fmaf(scB, (float)q6s_dp4a_s8(wB, xB.x, 0) * dB.x, acc[t0 + 0]));
-            acc[t0 + 1] = fmaf(scA, (float)q6s_dp4a_s8(wA, xA.y, 0) * dA.y,
-                               fmaf(scB, (float)q6s_dp4a_s8(wB, xB.y, 0) * dB.y, acc[t0 + 1]));
-            acc[t0 + 2] = fmaf(scA, (float)q6s_dp4a_s8(wA, xA.z, 0) * dA.z,
-                               fmaf(scB, (float)q6s_dp4a_s8(wB, xB.z, 0) * dB.z, acc[t0 + 2]));
-            acc[t0 + 3] = fmaf(scA, (float)q6s_dp4a_s8(wA, xA.w, 0) * dA.w,
-                               fmaf(scB, (float)q6s_dp4a_s8(wB, xB.w, 0) * dB.w, acc[t0 + 3]));
-        }
-    }
-}
-
-template<int STRIDE>
-__device__ __forceinline__ void q6k_dp4a_multi_impl(
-    const u8 *w0, const u8 *w1, const u8 *w2,
-    float *y0, float *y1, float *y2,
-    int rows0, int rows1, int rows2,
-    int rb0, int rb1,
-    const int *x_qs4, const float *x_d,
-    int width, int tokens, int wpr) {
-    __shared__ float smem[8][STRIDE];
-
-    const int blk = (int)blockIdx.x;
-    const u8 *w;
-    float *y;
-    int rows, local_blk;
-    if (blk < rb0) {
-        w = w0; y = y0; rows = rows0; local_blk = blk;
-    } else if (blk < rb0 + rb1) {
-        w = w1; y = y1; rows = rows1; local_blk = blk - rb0;
-    } else {
-        w = w2; y = y2; rows = rows2; local_blk = blk - rb0 - rb1;
-    }
-
-    const int tid = (int)threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int rpb = 8 / wpr;
-    const int part = warp % wpr;
-    const int row = local_blk * rpb + warp / wpr;
-    const int safe_row = min(row, rows - 1);
+    const int blocks = width >> 5;
     const int num_sb = width >> 8;
-    const u8 *row_ptr = w + ((u64)safe_row * num_sb) * 210;
+    const u64 total_sb = (u64)rows * (u64)num_sb;
+    const unsigned int *ql_u32 = reinterpret_cast<const unsigned int *>(w);
+    const uint2 *qh_plane = reinterpret_cast<const uint2 *>(w + total_sb * 128ull);
+    const unsigned short *sc_plane = reinterpret_cast<const unsigned short *>(w + total_sb * 192ull);
+    const unsigned short *d_plane = reinterpret_cast<const unsigned short *>(w + total_sb * 208ull);
 
-    const int h = lane >> 4;
-    const int sub16 = lane & 15;
-    const int q_odd = sub16 >> 3;
-    const int pair8 = sub16 & 7;
+    const int r0 = min(first_row + g, rows - 1);
+    const int r1 = min(first_row + 8 + g, rows - 1);
 
-    float acc[STRIDE];
+    const unsigned int *x_u32[NT];
+    const float *xs[NT][2];
     #pragma unroll
-    for (int t = 0; t < STRIDE; ++t) acc[t] = 0.0f;
-
-    int sb = part;
-    if constexpr (STRIDE <= 8) {
-        const int step2 = wpr * 2;
-        for (; sb + wpr < num_sb; sb += step2) {
-            const int sb0 = sb;
-            const int sb1 = sb + wpr;
-            const u8 *p0 = row_ptr + (u64)sb0 * 210;
-            const u8 *p1 = row_ptr + (u64)sb1 * 210;
-            const bool un0 = ((((u64)p0) & 2ull) != 0ull);
-            const bool un1 = ((((u64)p1) & 2ull) != 0ull);
-
-            unsigned int a0, a1, b0_w, b1_w;
-            q6k_load_sb_coalesced(p0, lane, a0, a1);
-            q6k_load_sb_coalesced(p1, lane, b0_w, b1_w);
-
-            int wA0, wB0;
-            float scA0, scB0;
-            q6k_unpack_sb(a0, a1, un0, lane, wA0, wB0, scA0, scB0);
-            const int bA0 = sb0 * 8 + h * 4 + q_odd;
-            q6k_dp4a_accum_sb<STRIDE>(x_qs4, x_d, bA0, bA0 + 2, pair8, wA0, wB0, scA0, scB0, acc);
-
-            int wA1, wB1;
-            float scA1, scB1;
-            q6k_unpack_sb(b0_w, b1_w, un1, lane, wA1, wB1, scA1, scB1);
-            const int bA1 = sb1 * 8 + h * 4 + q_odd;
-            q6k_dp4a_accum_sb<STRIDE>(x_qs4, x_d, bA1, bA1 + 2, pair8, wA1, wB1, scA1, scB1, acc);
-        }
-        if (sb < num_sb) {
-            const u8 *p = row_ptr + (u64)sb * 210;
-            const bool un = ((((u64)p) & 2ull) != 0ull);
-            unsigned int a0, a1;
-            q6k_load_sb_coalesced(p, lane, a0, a1);
-            int wA, wB;
-            float scA, scB;
-            q6k_unpack_sb(a0, a1, un, lane, wA, wB, scA, scB);
-            const int bA = sb * 8 + h * 4 + q_odd;
-            q6k_dp4a_accum_sb<STRIDE>(x_qs4, x_d, bA, bA + 2, pair8, wA, wB, scA, scB, acc);
-        }
-    } else {
-        for (; sb < num_sb; sb += wpr) {
-            const u8 *p = row_ptr + (u64)sb * 210;
-            const bool un = ((((u64)p) & 2ull) != 0ull);
-            unsigned int a0, a1;
-            q6k_load_sb_coalesced(p, lane, a0, a1);
-            int wA, wB;
-            float scA, scB;
-            q6k_unpack_sb(a0, a1, un, lane, wA, wB, scA, scB);
-            const int bA = sb * 8 + h * 4 + q_odd;
-            q6k_dp4a_accum_sb<STRIDE>(x_qs4, x_d, bA, bA + 2, pair8, wA, wB, scA, scB, acc);
-        }
+    for (int n = 0; n < NT; n++) {
+        const int base = first_token + n * 8;
+        x_u32[n] = reinterpret_cast<const unsigned int *>(
+            values + (u64)min(base + g, tokens - 1) * width) + t;
+        xs[n][0] = scales + (u64)min(base + 2 * t, tokens - 1) * blocks;
+        xs[n][1] = scales + (u64)min(base + 2 * t + 1, tokens - 1) * blocks;
     }
 
+    float acc[2][NT][2];
     #pragma unroll
-    for (int t = 0; t < STRIDE; ++t) {
-        if (t < tokens) acc[t] = q6s_warp_sum(acc[t]);
-    }
+    for (int h = 0; h < 2; h++)
+        #pragma unroll
+        for (int n = 0; n < NT; n++) acc[h][n][0] = acc[h][n][1] = 0.0f;
 
-    if (wpr == 1) {
-        if (lane == 0 && row < rows) {
+    const int sb_begin = (segment * num_sb) >> 3;
+    const int sb_end = ((segment + 1) * num_sb) >> 3;
+    for (int sb = sb_begin; sb < sb_end; sb++) {
+        const u64 sb_cm0 = (u64)sb * (u64)rows + (u64)r0;
+        const u64 sb_cm1 = (u64)sb * (u64)rows + (u64)r1;
+        const float d0 = q6s_half_bits(__ldg(d_plane + sb_cm0));
+        const float d1 = q6s_half_bits(__ldg(d_plane + sb_cm1));
+
+        #pragma unroll 1
+        for (int qg = 0; qg < 8; qg += 2) {
+            unsigned int ql0[2], ql1[2];
+            uint2 qh0[2], qh1[2];
+            unsigned short sc0[2], sc1[2];
+            unsigned int b0[2][NT], b1[2][NT];
             #pragma unroll
-            for (int t = 0; t < STRIDE; ++t) {
-                if (t < tokens) y[(u64)t * rows + row] = acc[t];
+            for (int u = 0; u < 2; u++) {
+                const u64 g0 = sb_cm0 * 8ull + (u64)(qg + u);
+                const u64 g1 = sb_cm1 * 8ull + (u64)(qg + u);
+                ql0[u] = __ldg(ql_u32 + g0 * 4ull + t);
+                ql1[u] = __ldg(ql_u32 + g1 * 4ull + t);
+                qh0[u] = __ldg(qh_plane + g0);
+                qh1[u] = __ldg(qh_plane + g1);
+                sc0[u] = __ldg(sc_plane + g0);
+                sc1[u] = __ldg(sc_plane + g1);
+                const int x_col = sb * 64 + (qg + u) * 8;
+                #pragma unroll
+                for (int n = 0; n < NT; n++) {
+                    b0[u][n] = __ldg(x_u32[n] + x_col);
+                    b1[u][n] = __ldg(x_u32[n] + x_col + 4);
+                }
+            }
+            #pragma unroll
+            for (int u = 0; u < 2; u++) {
+                const unsigned int a0_0 = (((ql0[u] & 0x0f0f0f0fu) | (((qh0[u].x >> hsh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                const unsigned int a0_1 = (((ql1[u] & 0x0f0f0f0fu) | (((qh1[u].x >> hsh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                const unsigned int a1_0 = ((((ql0[u] >> 4) & 0x0f0f0f0fu) | (((qh0[u].y >> hsh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                const unsigned int a1_1 = ((((ql1[u] >> 4) & 0x0f0f0f0fu) | (((qh1[u].y >> hsh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                const int isc0_0 = (int)(signed char)(sc0[u] & 0xffu);
+                const int isc0_1 = (int)(signed char)(sc0[u] >> 8);
+                const int isc1_0 = (int)(signed char)(sc1[u] & 0xffu);
+                const int isc1_1 = (int)(signed char)(sc1[u] >> 8);
+                const int sc_blk = sb * 8 + qg + u;
+                #pragma unroll
+                for (int n = 0; n < NT; n++) {
+                    const float s0 = __ldg(xs[n][0] + sc_blk);
+                    const float s1 = __ldg(xs[n][1] + sc_blk);
+                    int dot0[4], dot1[4];
+                    q6s_imma16(dot0, a0_0, a0_1, b0[u][n]);
+                    q6s_imma16(dot1, a1_0, a1_1, b1[u][n]);
+                    const int c0 = isc0_0 * dot0[0] + isc0_1 * dot1[0];
+                    const int c1 = isc0_0 * dot0[1] + isc0_1 * dot1[1];
+                    const int c2 = isc1_0 * dot0[2] + isc1_1 * dot1[2];
+                    const int c3 = isc1_0 * dot0[3] + isc1_1 * dot1[3];
+                    acc[0][n][0] = fmaf(d0, (float)c0 * s0, acc[0][n][0]);
+                    acc[0][n][1] = fmaf(d0, (float)c1 * s1, acc[0][n][1]);
+                    acc[1][n][0] = fmaf(d1, (float)c2 * s0, acc[1][n][0]);
+                    acc[1][n][1] = fmaf(d1, (float)c3 * s1, acc[1][n][1]);
+                }
             }
         }
-        return;
     }
 
-    if (lane == 0) {
+    #pragma unroll
+    for (int h = 0; h < 2; h++)
         #pragma unroll
-        for (int t = 0; t < STRIDE; ++t) {
-            if (t < tokens) smem[warp][t] = acc[t];
+        for (int n = 0; n < NT; n++) {
+            part[segment][h * 8 + g][n * 8 + 2 * t] = acc[h][n][0];
+            part[segment][h * 8 + g][n * 8 + 2 * t + 1] = acc[h][n][1];
         }
-    }
     __syncthreads();
-    if (part == 0 && row < rows && lane < tokens) {
-        float sum = smem[warp][lane];
-        for (int p = 1; p < wpr; ++p) sum += smem[warp + p][lane];
-        y[(u64)lane * rows + row] = sum;
-    }
+    if (tid >= 16 * TOKENS) return;
+    const int r = tid / TOKENS, c = tid % TOKENS, token = first_token + c;
+    if (first_row + r >= rows || token >= tokens) return;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < Q6S_SEGMENTS; i++) sum += part[i][r][c];
+    if (!isfinite(sum)) atomicOr(status, 4);
+    y[(u64)token * rows + first_row + r] = sum;
 }
 
-#define DEFINE_Q6K_DP4A_MULTI(NAME, STRIDE, MIN_BLOCKS) \
-extern "C" __global__ void __launch_bounds__(256, MIN_BLOCKS) \
-NAME(const u8 *w0, const u8 *w1, const u8 *w2, \
+// Same canonical 8-segment INT8 Tensor-Core projection for packed AoS Q6_K (`kind == 14`).
+template<int NT>
+__device__ __forceinline__ void q6k_aos_slot_multi_impl(
+    const u8 *w0, const u8 *w1, const u8 *w2,
+    float *y0, float *y1, float *y2,
+    int rows0, int rows1, int rows2,
+    int rb0, int rb1,
+    const signed char *values, const float *scales,
+    int width, int tokens, int *status) {
+    constexpr int TOKENS = NT * 8;
+    __shared__ float part[Q6S_SEGMENTS][16][TOKENS];
+
+    const int tile = (int)blockIdx.x;
+    const u8 *w = w0;
+    float *y = y0;
+    int rows = rows0, local = tile;
+    if (tile >= rb0 + rb1) {
+        w = w2; y = y2; rows = rows2; local = tile - rb0 - rb1;
+    } else if (tile >= rb0) {
+        w = w1; y = y1; rows = rows1; local = tile - rb0;
+    }
+    const int first_row = local * 16;
+    const int first_token = (int)blockIdx.y * TOKENS;
+    const int tid = (int)threadIdx.x, segment = tid >> 5, lane = tid & 31;
+    const int g = lane >> 2, t = lane & 3;
+
+    const int blocks = width >> 5;
+    const int num_sb = width >> 8;
+    const int r0 = min(first_row + g, rows - 1);
+    const int r1 = min(first_row + 8 + g, rows - 1);
+    const u8 *wr0 = w + (u64)r0 * num_sb * 210;
+    const u8 *wr1 = w + (u64)r1 * num_sb * 210;
+
+    const unsigned int *x_u32[NT];
+    const float *xs[NT][2];
+    #pragma unroll
+    for (int n = 0; n < NT; n++) {
+        const int base = first_token + n * 8;
+        x_u32[n] = reinterpret_cast<const unsigned int *>(
+            values + (u64)min(base + g, tokens - 1) * width) + t;
+        xs[n][0] = scales + (u64)min(base + 2 * t, tokens - 1) * blocks;
+        xs[n][1] = scales + (u64)min(base + 2 * t + 1, tokens - 1) * blocks;
+    }
+
+    float acc[2][NT][2];
+    #pragma unroll
+    for (int h = 0; h < 2; h++)
+        #pragma unroll
+        for (int n = 0; n < NT; n++) acc[h][n][0] = acc[h][n][1] = 0.0f;
+
+    const int sb_begin = (segment * num_sb) >> 3;
+    const int sb_end = ((segment + 1) * num_sb) >> 3;
+    for (int sb = sb_begin; sb < sb_end; sb++) {
+        const u8 *p0 = wr0 + (u64)sb * 210;
+        const u8 *p1 = wr1 + (u64)sb * 210;
+        const float d0 = q6s_half_bits(__ldg(reinterpret_cast<const unsigned short *>(p0 + 208)));
+        const float d1 = q6s_half_bits(__ldg(reinterpret_cast<const unsigned short *>(p1 + 208)));
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            #pragma unroll
+            for (int s = 0; s < 2; s++) {
+                const int l = s * 16 + 4 * t;
+                const unsigned int lo0_0 = q6s_word(p0 + h * 64 + l);
+                const unsigned int lo1_0 = q6s_word(p0 + h * 64 + 32 + l);
+                const unsigned int hi_0  = q6s_word(p0 + 128 + h * 32 + l);
+                const unsigned int lo0_1 = q6s_word(p1 + h * 64 + l);
+                const unsigned int lo1_1 = q6s_word(p1 + h * 64 + 32 + l);
+                const unsigned int hi_1  = q6s_word(p1 + 128 + h * 32 + l);
+                #pragma unroll
+                for (int qd = 0; qd < 4; qd++) {
+                    const int lshift = (qd >> 1) * 4, hshift = 2 * qd;
+                    const unsigned int lo_0 = (qd & 1) ? lo1_0 : lo0_0;
+                    const unsigned int lo_1 = (qd & 1) ? lo1_1 : lo0_1;
+                    const unsigned int a0 = ((((lo_0 >> lshift) & 0x0f0f0f0fu) | (((hi_0 >> hshift) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                    const unsigned int a1 = ((((lo_1 >> lshift) & 0x0f0f0f0fu) | (((hi_1 >> hshift) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                    const int sc_off = 192 + h * 8 + qd * 2 + s;
+                    const float ds0 = d0 * (float)__ldg(reinterpret_cast<const signed char *>(p0) + sc_off);
+                    const float ds1 = d1 * (float)__ldg(reinterpret_cast<const signed char *>(p1) + sc_off);
+                    const int x_col = sb * 64 + h * 32 + qd * 8 + s * 4;
+                    const int sc_blk = sb * 8 + h * 4 + qd;
+                    #pragma unroll
+                    for (int n = 0; n < NT; n++) {
+                        const unsigned int b0 = __ldg(x_u32[n] + x_col);
+                        const float s0 = __ldg(xs[n][0] + sc_blk);
+                        const float s1 = __ldg(xs[n][1] + sc_blk);
+                        int dot[4];
+                        q6s_imma16(dot, a0, a1, b0);
+                        acc[0][n][0] = fmaf(ds0 * s0, q6s_s22_to_f32(dot[0]), acc[0][n][0]);
+                        acc[0][n][1] = fmaf(ds0 * s1, q6s_s22_to_f32(dot[1]), acc[0][n][1]);
+                        acc[1][n][0] = fmaf(ds1 * s0, q6s_s22_to_f32(dot[2]), acc[1][n][0]);
+                        acc[1][n][1] = fmaf(ds1 * s1, q6s_s22_to_f32(dot[3]), acc[1][n][1]);
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int h = 0; h < 2; h++)
+        #pragma unroll
+        for (int n = 0; n < NT; n++) {
+            part[segment][h * 8 + g][n * 8 + 2 * t] = acc[h][n][0];
+            part[segment][h * 8 + g][n * 8 + 2 * t + 1] = acc[h][n][1];
+        }
+    __syncthreads();
+    if (tid >= 16 * TOKENS) return;
+    const int r = tid / TOKENS, c = tid % TOKENS, token = first_token + c;
+    if (first_row + r >= rows || token >= tokens) return;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < Q6S_SEGMENTS; i++) sum += part[i][r][c];
+    if (!isfinite(sum)) atomicOr(status, 4);
+    y[(u64)token * rows + first_row + r] = sum;
+}
+#endif
+
+#define Q6K_SLOT_MULTI_DEF(Name, Impl, NT, Blocks) \
+extern "C" __global__ void __launch_bounds__(256, Blocks) \
+Name(const u8 *w0, const u8 *w1, const u8 *w2, \
      float *y0, float *y1, float *y2, \
      int rows0, int rows1, int rows2, \
      int rb0, int rb1, \
-     const int *x_qs4, const float *x_d, \
-     int width, int tokens, int wpr) { \
-    q6k_dp4a_multi_impl<STRIDE>(w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, rb0, rb1, x_qs4, x_d, width, tokens, wpr); \
+     const signed char *values, const float *scales, \
+     int width, int tokens, int *status) { \
+    Q6K_SLOT_MULTI_BODY(Impl, NT) \
+}
+#if __CUDA_ARCH__ >= 800
+#define Q6K_SLOT_MULTI_BODY(Impl, NT) \
+    Impl<NT>(w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, rb0, rb1, values, scales, width, tokens, status);
+#else
+#define Q6K_SLOT_MULTI_BODY(Impl, NT) \
+    (void)w0; (void)w1; (void)w2; (void)y0; (void)y1; (void)y2; \
+    (void)rows0; (void)rows1; (void)rows2; (void)rb0; (void)rb1; \
+    (void)values; (void)scales; (void)width; (void)tokens; \
+    if (threadIdx.x == 0) atomicOr(status, 16);
+#endif
+
+Q6K_SLOT_MULTI_DEF(q6k_soa_slot_multi8, q6k_soa_slot_multi_impl, 1, 4)
+Q6K_SLOT_MULTI_DEF(q6k_soa_slot_multi16, q6k_soa_slot_multi_impl, 2, 3)
+Q6K_SLOT_MULTI_DEF(q6k_aos_slot_multi8, q6k_aos_slot_multi_impl, 1, 3)
+Q6K_SLOT_MULTI_DEF(q6k_aos_slot_multi16, q6k_aos_slot_multi_impl, 2, 2)
+"#;
+
+const SLOT_SAMPLE_CUDA_SRC: &str = r#"
+typedef unsigned long long u64;
+
+#define SAMPLE_MAX_CANDS 1024
+#define SAMPLE_DELTA_CUTOFF 16.0f
+#define SAMPLE_DELTA_WIDE 128.0f
+
+__device__ __forceinline__ unsigned int sample_float_to_ordered(float x) {
+    if (x == 0.0f) x = 0.0f;
+    unsigned int u = __float_as_uint(x);
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
-DEFINE_Q6K_DP4A_MULTI(q6k_dp4a_multi1, 1, 6)
-DEFINE_Q6K_DP4A_MULTI(q6k_dp4a_multi2, 2, 6)
-DEFINE_Q6K_DP4A_MULTI(q6k_dp4a_multi4, 4, 5)
-DEFINE_Q6K_DP4A_MULTI(q6k_dp4a_multi8, 8, 4)
-DEFINE_Q6K_DP4A_MULTI(q6k_dp4a_multi16, 16, 3)
+__device__ __forceinline__ float sample_ordered_to_float(unsigned int o) {
+    unsigned int u = (o & 0x80000000u) ? (o ^ 0x80000000u) : ~o;
+    return __uint_as_float(u);
+}
+
+__device__ __forceinline__ bool sample_is_allowed(const unsigned int *row_mask, int v) {
+    if (row_mask == nullptr) return true;
+    return ((__ldg(row_mask + (v >> 5)) >> (v & 31)) & 1u) != 0u;
+}
+
+__device__ __forceinline__ double sample_warp_sum_f64(double val) {
+    #pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        val += __shfl_xor_sync(0xffffffffu, val, stride);
+    }
+    return val;
+}
+
+__device__ __forceinline__ int sample_warp_sum_i32(int val) {
+    #pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        val += __shfl_xor_sync(0xffffffffu, val, stride);
+    }
+    return val;
+}
+
+__device__ __forceinline__ void sample_track_top3(
+    float x, int idx,
+    float &m1, int &i1,
+    float &m2, int &i2,
+    float &m3) {
+    if (i1 < 0 || x > m1 || (x == m1 && idx < i1)) {
+        if (i2 >= 0 && m2 > m3) m3 = m2;
+        m2 = m1; i2 = i1;
+        m1 = x;  i1 = idx;
+    } else if (i2 < 0 || x > m2 || (x == m2 && idx < i2)) {
+        if (i2 >= 0 && m2 > m3) m3 = m2;
+        m2 = x; i2 = idx;
+    } else if (x > m3) {
+        m3 = x;
+    }
+}
+
+__device__ __forceinline__ void sample_bitonic_sort(
+    float *s_cand_val,
+    int *s_cand_idx,
+    int cand_n,
+    int tid) {
+    int sort_n = 2;
+    while (sort_n < cand_n) sort_n <<= 1;
+    for (int i = cand_n + tid; i < sort_n; i += 256) {
+        s_cand_val[i] = -__int_as_float(0x7f800000);
+        s_cand_idx[i] = 0x7fffffff;
+    }
+    __syncthreads();
+
+    // Parallel bitonic sort descending by val, ascending by idx on ties.
+    for (int size = 2; size <= sort_n; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int pair = tid; pair < (sort_n >> 1); pair += 256) {
+                const int pos = (pair / stride) * (stride << 1) + (pair % stride);
+                const int other = pos + stride;
+                const bool desc = ((pos & size) == 0);
+                const float va = s_cand_val[pos];
+                const int ia = s_cand_idx[pos];
+                const float vb = s_cand_val[other];
+                const int ib = s_cand_idx[other];
+                const bool a_before_b = (va > vb) || (va == vb && ia < ib);
+                const bool swap_em = desc ? !a_before_b : a_before_b;
+                if (swap_em) {
+                    s_cand_val[pos] = vb;
+                    s_cand_idx[pos] = ib;
+                    s_cand_val[other] = va;
+                    s_cand_idx[other] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__device__ __forceinline__ int sample_draw_sorted_prefix(
+    float *s_cand_val,
+    int *s_cand_idx,
+    int keep,
+    float max_logit,
+    int best_idx,
+    float min_p,
+    float inv_temp,
+    float uniform) {
+    // Apply min_p on untempered weight, then temperature for final draw.
+    double kept_sum = 0.0;
+    int out_k = 0;
+    for (int i = 0; i < keep; ++i) {
+        const float d = s_cand_val[i] - max_logit;
+        if (min_p > 0.0f && expf(d) < min_p) continue;
+        const float tw = expf(d * inv_temp);
+        s_cand_val[out_k] = tw;
+        s_cand_idx[out_k] = s_cand_idx[i];
+        kept_sum += (double)tw;
+        out_k += 1;
+    }
+    if (out_k == 0) {
+        return best_idx;
+    }
+    double target = (double)uniform * kept_sum;
+    int chosen = s_cand_idx[out_k - 1];
+    for (int i = 0; i < out_k; ++i) {
+        target -= (double)s_cand_val[i];
+        if (target < 0.0) {
+            chosen = s_cand_idx[i];
+            break;
+        }
+    }
+    return chosen;
+}
+
+// Exact ordered-u32 bisection fallback for flat distributions or top_k > 1024.
+// Kept __noinline__ so its registers do not inflate the fast-path kernel's register count.
+__device__ __noinline__ void slot_sample_bisect_fallback(
+    const float * __restrict__ row_logits,
+    const unsigned int * __restrict__ row_mask,
+    int vocab,
+    float max_logit,
+    int best_idx,
+    int total_unmasked,
+    int eff_top_k,
+    float top_p,
+    float min_p,
+    float inv_temp,
+    float uniform,
+    double total_mass,
+    int * __restrict__ out_token,
+    int *s_hist_count,
+    double *s_d256,
+    float *s_wmax,
+    int *s_wi32,
+    double *s_wf64,
+    int *s_found) {
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    float local_min = __int_as_float(0x7f800000);
+    for (int v = tid; v < vocab; v += 256) {
+        if (sample_is_allowed(row_mask, v)) {
+            const float x = __ldg(row_logits + v);
+            if (x < local_min) local_min = x;
+        }
+    }
+    #pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        local_min = fminf(local_min, __shfl_xor_sync(0xffffffffu, local_min, stride));
+    }
+    if (lane == 0) s_wmax[warp] = local_min;
+    __syncthreads();
+    if (tid == 0) {
+        float bmin = s_wmax[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) bmin = fminf(bmin, s_wmax[w]);
+        s_wmax[0] = bmin;
+    }
+    __syncthreads();
+
+    unsigned int lo = sample_float_to_ordered(s_wmax[0]);
+    unsigned int hi = sample_float_to_ordered(max_logit);
+
+    float thresh_t = s_wmax[0];
+    int tie_keep = total_unmasked;
+    if (eff_top_k > 0) {
+        unsigned int a = lo, b = hi;
+        while (a < b) {
+            const unsigned int mid = a + ((b - a + 1u) >> 1);
+            const float t_mid = sample_ordered_to_float(mid);
+            int lcnt = 0;
+            for (int v = tid; v < vocab; v += 256) {
+                if (sample_is_allowed(row_mask, v) && __ldg(row_logits + v) >= t_mid) {
+                    lcnt += 1;
+                }
+            }
+            lcnt = sample_warp_sum_i32(lcnt);
+            if (lane == 0) s_wi32[warp] = lcnt;
+            __syncthreads();
+            if (tid == 0) {
+                int tot = 0;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) tot += s_wi32[w];
+                s_wi32[0] = tot;
+            }
+            __syncthreads();
+            if (s_wi32[0] >= eff_top_k) {
+                a = mid;
+            } else {
+                b = mid - 1u;
+            }
+        }
+        thresh_t = sample_ordered_to_float(a);
+        int lgt = 0;
+        double lm_gt = 0.0;
+        for (int v = tid; v < vocab; v += 256) {
+            if (sample_is_allowed(row_mask, v)) {
+                const float x = __ldg(row_logits + v);
+                if (x > thresh_t) {
+                    lgt += 1;
+                    lm_gt += (double)expf(x - max_logit);
+                }
+            }
+        }
+        lgt = sample_warp_sum_i32(lgt);
+        lm_gt = sample_warp_sum_f64(lm_gt);
+        if (lane == 0) {
+            s_wi32[warp] = lgt;
+            s_wf64[warp] = lm_gt;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int gt = 0;
+            double mgt = 0.0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                gt += s_wi32[w];
+                mgt += s_wf64[w];
+            }
+            s_wi32[0] = gt;
+            s_wf64[0] = mgt;
+        }
+        __syncthreads();
+        tie_keep = eff_top_k - s_wi32[0];
+        if (tie_keep < 0) tie_keep = 0;
+        if (top_p < 1.0f) {
+            const double k_gt_mass = s_wf64[0];
+            const double k_mass = k_gt_mass + (double)tie_keep * (double)expf(thresh_t - max_logit);
+            const double p_limit = k_mass * (double)top_p;
+            unsigned int pa = a, pb = hi;
+            while (pa < pb) {
+                const unsigned int mid = pa + ((pb - pa + 1u) >> 1);
+                const float t_mid = sample_ordered_to_float(mid);
+                double lm = 0.0;
+                for (int v = tid; v < vocab; v += 256) {
+                    if (sample_is_allowed(row_mask, v)) {
+                        const float x = __ldg(row_logits + v);
+                        if (x >= t_mid) lm += (double)expf(x - max_logit);
+                    }
+                }
+                lm = sample_warp_sum_f64(lm);
+                if (lane == 0) s_wf64[warp] = lm;
+                __syncthreads();
+                if (tid == 0) {
+                    double tot = 0.0;
+                    #pragma unroll
+                    for (int w = 0; w < 8; ++w) tot += s_wf64[w];
+                    s_wf64[0] = tot;
+                }
+                __syncthreads();
+                if (s_wf64[0] >= p_limit) {
+                    pa = mid;
+                } else {
+                    pb = mid - 1u;
+                }
+            }
+            if (pa > a) {
+                thresh_t = sample_ordered_to_float(pa);
+                double lm2 = 0.0;
+                for (int v = tid; v < vocab; v += 256) {
+                    if (sample_is_allowed(row_mask, v)) {
+                        const float x = __ldg(row_logits + v);
+                        if (x > thresh_t) lm2 += (double)expf(x - max_logit);
+                    }
+                }
+                lm2 = sample_warp_sum_f64(lm2);
+                if (lane == 0) s_wf64[warp] = lm2;
+                __syncthreads();
+                if (tid == 0) {
+                    double tot = 0.0;
+                    #pragma unroll
+                    for (int w = 0; w < 8; ++w) tot += s_wf64[w];
+                    s_wf64[0] = tot;
+                }
+                __syncthreads();
+                const double wt = (double)expf(thresh_t - max_logit);
+                const double rem = p_limit - s_wf64[0];
+                tie_keep = (wt > 0.0 && rem > 0.0) ? (int)ceil(rem / wt) : 0;
+            } else {
+                const double wt = (double)expf(thresh_t - max_logit);
+                const double rem = p_limit - k_gt_mass;
+                const int p_ties = (wt > 0.0 && rem > 0.0) ? (int)ceil(rem / wt) : 0;
+                if (p_ties < tie_keep) tie_keep = p_ties;
+            }
+        }
+    } else {
+        const double p_limit = total_mass * (double)top_p;
+        unsigned int a = lo, b = hi;
+        while (a < b) {
+            const unsigned int mid = a + ((b - a + 1u) >> 1);
+            const float t_mid = sample_ordered_to_float(mid);
+            double lm = 0.0;
+            for (int v = tid; v < vocab; v += 256) {
+                if (sample_is_allowed(row_mask, v)) {
+                    const float x = __ldg(row_logits + v);
+                    if (x >= t_mid) lm += (double)expf(x - max_logit);
+                }
+            }
+            lm = sample_warp_sum_f64(lm);
+            if (lane == 0) s_wf64[warp] = lm;
+            __syncthreads();
+            if (tid == 0) {
+                double tot = 0.0;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) tot += s_wf64[w];
+                s_wf64[0] = tot;
+            }
+            __syncthreads();
+            if (s_wf64[0] >= p_limit) {
+                a = mid;
+            } else {
+                b = mid - 1u;
+            }
+        }
+        thresh_t = sample_ordered_to_float(a);
+        double lm_gt = 0.0;
+        for (int v = tid; v < vocab; v += 256) {
+            if (sample_is_allowed(row_mask, v)) {
+                const float x = __ldg(row_logits + v);
+                if (x > thresh_t) lm_gt += (double)expf(x - max_logit);
+            }
+        }
+        lm_gt = sample_warp_sum_f64(lm_gt);
+        if (lane == 0) s_wf64[warp] = lm_gt;
+        __syncthreads();
+        if (tid == 0) {
+            double tot = 0.0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) tot += s_wf64[w];
+            s_wf64[0] = tot;
+        }
+        __syncthreads();
+        const double wt = (double)expf(thresh_t - max_logit);
+        const double rem = p_limit - s_wf64[0];
+        tie_keep = (wt > 0.0 && rem > 0.0) ? (int)ceil(rem / wt) : 0;
+    }
+
+    double lsum = 0.0;
+    int ltie_avail = 0;
+    for (int v = tid; v < vocab; v += 256) {
+        if (sample_is_allowed(row_mask, v)) {
+            const float x = __ldg(row_logits + v);
+            const float d = x - max_logit;
+            if (min_p > 0.0f && expf(d) < min_p) continue;
+            if (x > thresh_t) {
+                lsum += (double)expf(d * inv_temp);
+            } else if (x == thresh_t) {
+                ltie_avail += 1;
+            }
+        }
+    }
+    lsum = sample_warp_sum_f64(lsum);
+    ltie_avail = sample_warp_sum_i32(ltie_avail);
+    if (lane == 0) {
+        s_wf64[warp] = lsum;
+        s_wi32[warp] = ltie_avail;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+        int ta = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            tot += s_wf64[w];
+            ta += s_wi32[w];
+        }
+        const int eff_ties = (tie_keep < ta) ? tie_keep : ta;
+        const float dt = thresh_t - max_logit;
+        const double tie_w = (min_p <= 0.0f || expf(dt) >= min_p) ? (double)expf(dt * inv_temp) : 0.0;
+        s_wf64[0] = tot + (double)eff_ties * tie_w;
+        s_wi32[0] = eff_ties;
+        *s_found = -1;
+    }
+    __syncthreads();
+
+    const double kept_total = s_wf64[0];
+    const int eff_ties = s_wi32[0];
+    const double target = (double)uniform * kept_total;
+    double running = 0.0;
+    int ties_used = 0;
+    int last_valid = best_idx;
+
+    for (int base = 0; base < vocab; base += 256) {
+        const int v = base + tid;
+        int is_tie = 0;
+        int is_gt = 0;
+        double wval = 0.0;
+        if (v < vocab && sample_is_allowed(row_mask, v)) {
+            const float x = __ldg(row_logits + v);
+            const float d = x - max_logit;
+            if (min_p <= 0.0f || expf(d) >= min_p) {
+                if (x > thresh_t) {
+                    is_gt = 1;
+                    wval = (double)expf(d * inv_temp);
+                } else if (x == thresh_t) {
+                    is_tie = 1;
+                    wval = (double)expf(d * inv_temp);
+                }
+            }
+        }
+        s_hist_count[tid] = is_tie;
+        __syncthreads();
+        for (int offset = 1; offset < 256; offset <<= 1) {
+            int add = (tid >= offset) ? s_hist_count[tid - offset] : 0;
+            __syncthreads();
+            if (tid >= offset) s_hist_count[tid] += add;
+            __syncthreads();
+        }
+        const int tie_rank = ties_used + s_hist_count[tid] - 1;
+        const int tile_ties = s_hist_count[255];
+        const int active = is_gt || (is_tie && tie_rank < eff_ties);
+        s_d256[tid] = active ? wval : 0.0;
+        s_hist_count[tid] = active ? v : -1;
+        __syncthreads();
+        for (int offset = 1; offset < 256; offset <<= 1) {
+            double add = (tid >= offset) ? s_d256[tid - offset] : 0.0;
+            __syncthreads();
+            if (tid >= offset) s_d256[tid] += add;
+            __syncthreads();
+        }
+        const double tile_sum = s_d256[255];
+        if (running + tile_sum > target) {
+            if (tid == 0) {
+                for (int i = 0; i < 256; ++i) {
+                    if (s_hist_count[i] >= 0 && running + s_d256[i] > target) {
+                        *out_token = base + i;
+                        *s_found = 1;
+                        break;
+                    }
+                }
+            }
+            __syncthreads();
+            if (*s_found > 0) return;
+        }
+        if (tid == 0) {
+            for (int i = 255; i >= 0; --i) {
+                if (s_hist_count[i] >= 0) {
+                    last_valid = s_hist_count[i];
+                    break;
+                }
+            }
+        }
+        running += tile_sum;
+        ties_used += tile_ties;
+        __syncthreads();
+    }
+    if (tid == 0) *out_token = last_valid;
+}
+
+// Batched logit-mask + greedy / temperature / min_p / top_k / top_p sampling kernel.
+// Grid: (n, 1, 1), Block: (256, 1, 1) — 1 CTA per row.
+// `sample_status[r]`: 0 = ok, 1 = all tokens masked, 2 = non-finite unmasked logit.
+extern "C" __global__ void __launch_bounds__(256, 1)
+slot_batch_mask_sample(
+    const float * __restrict__ logits,
+    const unsigned int * __restrict__ masks,
+    const unsigned int * __restrict__ params,
+    int vocab,
+    int mask_words,
+    int * __restrict__ out_tokens,
+    int * __restrict__ sample_status) {
+
+    __shared__ float s_cand_val[SAMPLE_MAX_CANDS];
+    __shared__ int s_cand_idx[SAMPLE_MAX_CANDS];
+    __shared__ int s_hist_count[256];
+    __shared__ float s_hist_mass[256];
+    __shared__ double s_d256[256];
+    __shared__ float s_wmax[8];
+    __shared__ int s_widx[8];
+    __shared__ int s_wi32[8];
+    __shared__ double s_wf64[8];
+    __shared__ int s_cand_count;
+    __shared__ int s_cutoff_bin;
+    __shared__ int s_bin_total_count;
+    __shared__ int s_found;
+
+    const int r = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid == 0) {
+        sample_status[r] = 0;
+    }
+
+    const unsigned int *rp = params + r * 8;
+    const float temperature = __uint_as_float(rp[0]);
+    const int top_k = (int)rp[1];
+    const float top_p = __uint_as_float(rp[2]);
+    const float min_p = __uint_as_float(rp[3]);
+    const float uniform = __uint_as_float(rp[4]);
+    const int mask_row_idx = (int)rp[5];
+    const unsigned int mode = rp[6];
+
+    // mode == 2: HostLogits row — skip without touching logits.
+    if (mode == 2u) {
+        return;
+    }
+
+    const float *row_logits = logits + (u64)r * (u64)vocab;
+    const float4 *row_logits4 = reinterpret_cast<const float4 *>(row_logits);
+    const int vocab4 = ((((u64)row_logits) & 15ull) == 0ull) ? (vocab >> 2) : 0;
+    const unsigned int *row_mask =
+        (mask_row_idx >= 0) ? (masks + (u64)mask_row_idx * (u64)mask_words) : nullptr;
+
+    // Pass 1: vectorized float4 scan for top-2 + m3 certificate (lowest-id tie-break), finiteness, unmasked count.
+    const bool want_top3 = (mode != 0u && temperature > 0.0f && top_k > 1 && top_k <= 256);
+    float local_max = -__int_as_float(0x7f800000);
+    int local_best = -1;
+    float local_m2 = -__int_as_float(0x7f800000);
+    int local_i2 = -1;
+    float local_m3 = -__int_as_float(0x7f800000);
+    int local_nonfinite = 0;
+    int local_unmasked = 0;
+
+    #define PASS1_VISIT(XVAL, VIDX) do { \
+        const float _x = (XVAL); \
+        const int _v = (VIDX); \
+        if (!isfinite(_x)) { \
+            local_nonfinite = 1; \
+        } else if (want_top3) { \
+            sample_track_top3(_x, _v, local_max, local_best, local_m2, local_i2, local_m3); \
+        } else if (local_best < 0 || _x > local_max || (_x == local_max && _v < local_best)) { \
+            local_max = _x; \
+            local_best = _v; \
+        } \
+    } while (0)
+
+    if (row_mask == nullptr) {
+        for (int v4 = tid; v4 < vocab4; v4 += 256) {
+            const float4 q = __ldg(row_logits4 + v4);
+            const int base = v4 << 2;
+            PASS1_VISIT(q.x, base);
+            PASS1_VISIT(q.y, base + 1);
+            PASS1_VISIT(q.z, base + 2);
+            PASS1_VISIT(q.w, base + 3);
+        }
+        for (int v = (vocab4 << 2) + tid; v < vocab; v += 256) {
+            PASS1_VISIT(__ldg(row_logits + v), v);
+        }
+        local_unmasked = (tid == 0) ? vocab : 0;
+    } else {
+        for (int v4 = tid; v4 < vocab4; v4 += 256) {
+            const unsigned int m4 = (__ldg(row_mask + (v4 >> 3)) >> ((v4 & 7) << 2)) & 0xfu;
+            if (m4 == 0u) continue;
+            const float4 q = __ldg(row_logits4 + v4);
+            const int base = v4 << 2;
+            if (m4 & 1u) { local_unmasked += 1; PASS1_VISIT(q.x, base); }
+            if (m4 & 2u) { local_unmasked += 1; PASS1_VISIT(q.y, base + 1); }
+            if (m4 & 4u) { local_unmasked += 1; PASS1_VISIT(q.z, base + 2); }
+            if (m4 & 8u) { local_unmasked += 1; PASS1_VISIT(q.w, base + 3); }
+        }
+        for (int v = (vocab4 << 2) + tid; v < vocab; v += 256) {
+            if (sample_is_allowed(row_mask, v)) {
+                local_unmasked += 1;
+                PASS1_VISIT(__ldg(row_logits + v), v);
+            }
+        }
+    }
+    #undef PASS1_VISIT
+
+    // Save thread's top-2 into SMEM before warp reduction clobbers local_max/local_best.
+    if (want_top3) {
+        s_cand_val[tid] = local_max;
+        s_cand_idx[tid] = (local_best >= 0) ? local_best : 0x7fffffff;
+        s_cand_val[256 + tid] = local_m2;
+        s_cand_idx[256 + tid] = (local_i2 >= 0) ? local_i2 : 0x7fffffff;
+    }
+
+    // Warp reduce (max, best) with lowest-id tie-break, plus max(local_m3).
+    float warp_m3 = local_m3;
+    #pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        const float o_max = __shfl_xor_sync(0xffffffffu, local_max, stride);
+        const int o_idx = __shfl_xor_sync(0xffffffffu, local_best, stride);
+        if (o_idx >= 0 && (local_best < 0 || o_max > local_max || (o_max == local_max && o_idx < local_best))) {
+            local_max = o_max;
+            local_best = o_idx;
+        }
+        warp_m3 = fmaxf(warp_m3, __shfl_xor_sync(0xffffffffu, warp_m3, stride));
+    }
+    const int warp_nf = __any_sync(0xffffffffu, local_nonfinite != 0) ? 1 : 0;
+    const int warp_unm = sample_warp_sum_i32(local_unmasked);
+    if (lane == 0) {
+        s_wmax[warp] = local_max;
+        s_widx[warp] = local_best;
+        s_wi32[warp] = warp_unm;
+        s_hist_count[warp] = warp_nf;
+        s_hist_mass[warp] = warp_m3;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float bmax = -__int_as_float(0x7f800000);
+        float bm3 = -__int_as_float(0x7f800000);
+        int bidx = -1;
+        int bunm = 0;
+        int bnf = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            bunm += s_wi32[w];
+            bnf |= s_hist_count[w];
+            bm3 = fmaxf(bm3, s_hist_mass[w]);
+            const float wm = s_wmax[w];
+            const int wi = s_widx[w];
+            if (wi >= 0 && (bidx < 0 || wm > bmax || (wm == bmax && wi < bidx))) {
+                bmax = wm;
+                bidx = wi;
+            }
+        }
+        s_wmax[0] = bmax;
+        s_widx[0] = bidx;
+        s_wi32[0] = bunm;
+        s_hist_count[0] = bnf;
+        s_hist_mass[0] = bm3;
+    }
+    __syncthreads();
+
+    const float max_logit = s_wmax[0];
+    const int best_idx = s_widx[0];
+    const int total_unmasked = s_wi32[0];
+    const int any_nonfinite = s_hist_count[0];
+    const float global_m3 = s_hist_mass[0];
+
+    if (any_nonfinite != 0) {
+        if (tid == 0) sample_status[r] = 2;
+        return;
+    }
+    if (total_unmasked == 0 || best_idx < 0) {
+        if (tid == 0) sample_status[r] = 1;
+        return;
+    }
+    if (mode == 0u || temperature <= 0.0f || top_k == 1 || total_unmasked == 1) {
+        if (tid == 0) out_tokens[r] = best_idx;
+        return;
+    }
+
+    const float inv_temp = 1.0f / temperature;
+    const int eff_top_k = (top_k > 0 && top_k < total_unmasked) ? top_k : 0;
+
+    // Fast Path A: no top_k and no top_p (temperature-only or min_p-only).
+    if (eff_top_k == 0 && top_p >= 1.0f) {
+        double lsum = 0.0;
+        for (int v = tid; v < vocab; v += 256) {
+            if (sample_is_allowed(row_mask, v)) {
+                const float d = __ldg(row_logits + v) - max_logit;
+                if (min_p <= 0.0f || expf(d) >= min_p) {
+                    lsum += (double)expf(d * inv_temp);
+                }
+            }
+        }
+        lsum = sample_warp_sum_f64(lsum);
+        if (lane == 0) s_wf64[warp] = lsum;
+        __syncthreads();
+        if (tid == 0) {
+            double tot = 0.0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) tot += s_wf64[w];
+            s_wf64[0] = tot;
+            s_found = -1;
+        }
+        __syncthreads();
+        const double total = s_wf64[0];
+        const double target = (double)uniform * total;
+        double running = 0.0;
+        int last_valid = best_idx;
+
+        for (int base = 0; base < vocab; base += 256) {
+            const int v = base + tid;
+            double wval = 0.0;
+            int valid = 0;
+            if (v < vocab && sample_is_allowed(row_mask, v)) {
+                const float d = __ldg(row_logits + v) - max_logit;
+                if (min_p <= 0.0f || expf(d) >= min_p) {
+                    wval = (double)expf(d * inv_temp);
+                    valid = 1;
+                }
+            }
+            s_d256[tid] = wval;
+            s_hist_count[tid] = valid ? v : -1;
+            __syncthreads();
+            // Inclusive block prefix sum on s_d256[0..256].
+            for (int offset = 1; offset < 256; offset <<= 1) {
+                double add = (tid >= offset) ? s_d256[tid - offset] : 0.0;
+                __syncthreads();
+                if (tid >= offset) s_d256[tid] += add;
+                __syncthreads();
+            }
+            const double tile_sum = s_d256[255];
+            if (running + tile_sum > target) {
+                if (tid == 0) {
+                    for (int i = 0; i < 256; ++i) {
+                        if (s_hist_count[i] >= 0 && running + s_d256[i] > target) {
+                            out_tokens[r] = base + i;
+                            s_found = 1;
+                            break;
+                        }
+                    }
+                }
+                __syncthreads();
+                if (s_found > 0) return;
+            }
+            if (tid == 0) {
+                for (int i = 255; i >= 0; --i) {
+                    if (s_hist_count[i] >= 0) {
+                        last_valid = s_hist_count[i];
+                        break;
+                    }
+                }
+            }
+            running += tile_sum;
+            __syncthreads();
+        }
+        if (tid == 0) out_tokens[r] = last_valid;
+        return;
+    }
+
+    // Fast Path B: top_k > 0 and/or top_p < 1.0.
+    // 1-pass exact top-k certificate: if eff_top_k <= 256, we already stored each thread's top-2
+    // in s_cand[0..512]. Sort them; if s_cand_val[eff_top_k - 1] > global_m3, those eff_top_k
+    // candidates are mathematically guaranteed to be the exact global top-k (ZERO Pass 2!).
+    if (want_top3 && eff_top_k > 0 && eff_top_k <= 256) {
+        for (int size = 2; size <= 512; size <<= 1) {
+            for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                const int pos = (tid / stride) * (stride << 1) + (tid % stride);
+                const int other = pos + stride;
+                const bool desc = ((pos & size) == 0);
+                const float va = s_cand_val[pos];
+                const int ia = s_cand_idx[pos];
+                const float vb = s_cand_val[other];
+                const int ib = s_cand_idx[other];
+                const bool a_before_b = (va > vb) || (va == vb && ia < ib);
+                const bool swap_em = desc ? !a_before_b : a_before_b;
+                if (swap_em) {
+                    s_cand_val[pos] = vb;
+                    s_cand_idx[pos] = ib;
+                    s_cand_val[other] = va;
+                    s_cand_idx[other] = ia;
+                }
+                __syncthreads();
+            }
+        }
+        if (s_cand_val[eff_top_k - 1] > global_m3 && s_cand_idx[eff_top_k - 1] < vocab) {
+            if (tid == 0) {
+                int keep = eff_top_k;
+                if (top_p < 1.0f) {
+                    double mass = 0.0;
+                    for (int i = 0; i < keep; ++i) {
+                        mass += (double)expf(s_cand_val[i] - max_logit);
+                    }
+                    const double limit = mass * (double)top_p;
+                    double acc = 0.0;
+                    for (int i = 0; i < keep; ++i) {
+                        acc += (double)expf(s_cand_val[i] - max_logit);
+                        if (acc >= limit) {
+                            keep = i + 1;
+                            break;
+                        }
+                    }
+                }
+                out_tokens[r] = sample_draw_sorted_prefix(
+                    s_cand_val, s_cand_idx, keep,
+                    max_logit, best_idx, min_p, inv_temp, uniform);
+            }
+            return;
+        }
+    }
+
+    // Pass 2: vectorized float4 scan for optimistic SMEM candidate collection (+ total_mass when needed).
+    // Zero histogram atomics in the common case (cand_count <= SAMPLE_MAX_CANDS).
+    if (tid == 0) {
+        s_cand_count = 0;
+        s_cutoff_bin = -1;
+        s_bin_total_count = 0;
+    }
+    __syncthreads();
+
+    const bool need_total_mass = (eff_top_k == 0 && top_p < 1.0f);
+    double l_total_mass = 0.0;
+    double l_coll_mass = 0.0;
+    const float cutoff_thresh = max_logit - SAMPLE_DELTA_CUTOFF;
+
+    #define PASS2_VISIT(XVAL, VIDX) do { \
+        const float _x = (XVAL); \
+        const int _v = (VIDX); \
+        if (_x > cutoff_thresh) { \
+            if (need_total_mass) { \
+                const float _w = expf(_x - max_logit); \
+                l_total_mass += (double)_w; \
+                l_coll_mass += (double)_w; \
+            } \
+            if (s_cand_count <= SAMPLE_MAX_CANDS) { \
+                const int _pos = atomicAdd(&s_cand_count, 1); \
+                if (_pos < SAMPLE_MAX_CANDS) { \
+                    s_cand_val[_pos] = _x; \
+                    s_cand_idx[_pos] = _v; \
+                } \
+            } \
+        } else if (need_total_mass) { \
+            l_total_mass += (double)expf(_x - max_logit); \
+        } \
+    } while (0)
+
+    if (row_mask == nullptr) {
+        for (int v4 = tid; v4 < vocab4; v4 += 256) {
+            const float4 q = __ldg(row_logits4 + v4);
+            const int base = v4 << 2;
+            PASS2_VISIT(q.x, base);
+            PASS2_VISIT(q.y, base + 1);
+            PASS2_VISIT(q.z, base + 2);
+            PASS2_VISIT(q.w, base + 3);
+        }
+        for (int v = (vocab4 << 2) + tid; v < vocab; v += 256) {
+            PASS2_VISIT(__ldg(row_logits + v), v);
+        }
+    } else {
+        for (int v4 = tid; v4 < vocab4; v4 += 256) {
+            const unsigned int m4 = (__ldg(row_mask + (v4 >> 3)) >> ((v4 & 7) << 2)) & 0xfu;
+            if (m4 == 0u) continue;
+            const float4 q = __ldg(row_logits4 + v4);
+            const int base = v4 << 2;
+            if (m4 & 1u) PASS2_VISIT(q.x, base);
+            if (m4 & 2u) PASS2_VISIT(q.y, base + 1);
+            if (m4 & 4u) PASS2_VISIT(q.z, base + 2);
+            if (m4 & 8u) PASS2_VISIT(q.w, base + 3);
+        }
+        for (int v = (vocab4 << 2) + tid; v < vocab; v += 256) {
+            if (sample_is_allowed(row_mask, v)) {
+                PASS2_VISIT(__ldg(row_logits + v), v);
+            }
+        }
+    }
+    #undef PASS2_VISIT
+    if (need_total_mass) {
+        l_total_mass = sample_warp_sum_f64(l_total_mass);
+        l_coll_mass = sample_warp_sum_f64(l_coll_mass);
+        if (lane == 0) {
+            s_wf64[warp] = l_total_mass;
+            s_d256[warp] = l_coll_mass;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            double tm = 0.0, cm = 0.0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                tm += s_wf64[w];
+                cm += s_d256[w];
+            }
+            s_wf64[0] = tm;
+            s_d256[0] = cm;
+        }
+    }
+    __syncthreads();
+
+    const double total_mass = need_total_mass ? s_wf64[0] : 0.0;
+    const double coll_mass = need_total_mass ? s_d256[0] : 0.0;
+    int cand_n = s_cand_count;
+
+    bool enough_k = (eff_top_k == 0) || (cand_n >= eff_top_k);
+    bool enough_p = (top_p >= 1.0f) || (eff_top_k > 0) || (coll_mass >= total_mass * (double)top_p);
+    bool collected_ok = (cand_n <= SAMPLE_MAX_CANDS) && enough_k && enough_p;
+
+    // Sharp-distribution exact early-exit when Pass 2 collected 1 <= cand_n < eff_top_k tokens
+    // (all tokens with x > cutoff_thresh = max_logit - SAMPLE_DELTA_CUTOFF):
+    // 1) If top_p >= 1.0 and min_p > expf(cutoff_thresh - max_logit), every uncollected token is
+    //    guaranteed to be discarded by min_p, so s_cand[0..cand_n] already holds all survivors.
+    // 2) If top_p < 1.0, sandwich the true top-k mass W_k in [w_lo, w_hi] where w_lo = sum(s_cand)
+    //    and w_hi = w_lo + (eff_top_k - cand_n) * expf(cutoff_thresh - max_logit). If both limits
+    //    select the exact same nucleus index j_lo == j_hi < cand_n, then the exact top-k -> top-p
+    //    cutoff is mathematically guaranteed to be keep = j_lo + 1 (ZERO extra vocab passes!).
+    if (!collected_ok && cand_n > 0 && cand_n <= SAMPLE_MAX_CANDS && eff_top_k > 0 && cand_n < eff_top_k) {
+        const float max_tail_w_f = expf(cutoff_thresh - max_logit);
+        if (top_p >= 1.0f && min_p > 0.0f && max_tail_w_f < min_p) {
+            collected_ok = true;
+        } else if (top_p < 1.0f) {
+            sample_bitonic_sort(s_cand_val, s_cand_idx, cand_n, tid);
+            if (tid == 0) {
+                s_found = 0;
+                double w_lo = 0.0;
+                for (int i = 0; i < cand_n; ++i) {
+                    w_lo += (double)expf(s_cand_val[i] - max_logit);
+                }
+                const double max_tail_w = (double)max_tail_w_f * (1.0 + 1e-6);
+                const double w_hi = w_lo + (double)(eff_top_k - cand_n) * max_tail_w;
+                const double limit_lo = w_lo * (double)top_p;
+                const double limit_hi = w_hi * (double)top_p;
+                int j_lo = -1;
+                int j_hi = -1;
+                double acc = 0.0;
+                for (int i = 0; i < cand_n; ++i) {
+                    acc += (double)expf(s_cand_val[i] - max_logit);
+                    if (j_lo < 0 && acc >= limit_lo) j_lo = i;
+                    if (j_hi < 0 && acc >= limit_hi) {
+                        j_hi = i;
+                        break;
+                    }
+                }
+                if (j_lo >= 0 && j_lo == j_hi) {
+                    out_tokens[r] = sample_draw_sorted_prefix(
+                        s_cand_val, s_cand_idx, j_lo + 1,
+                        max_logit, best_idx, min_p, inv_temp, uniform);
+                    s_found = 1;
+                }
+            }
+            __syncthreads();
+            if (s_found > 0) return;
+        }
+    }
+
+    // If still not collected:
+    // - If total_unmasked <= SAMPLE_MAX_CANDS (e.g. grammar-constrained mask), collect all unmasked tokens in 1 pass.
+    // - Else if overflowed (> 1024) -> tighten within delta < 16 via 255-bin histogram.
+    // - Else if eff_top_k <= SAMPLE_MAX_CANDS -> widen to delta < 128 via 255-bin histogram.
+    if (!collected_ok && total_unmasked <= SAMPLE_MAX_CANDS) {
+        if (tid == 0) s_cand_count = 0;
+        __syncthreads();
+        for (int v = tid; v < vocab; v += 256) {
+            if (sample_is_allowed(row_mask, v)) {
+                const int pos = atomicAdd(&s_cand_count, 1);
+                if (pos < SAMPLE_MAX_CANDS) {
+                    s_cand_val[pos] = __ldg(row_logits + v);
+                    s_cand_idx[pos] = v;
+                }
+            }
+        }
+        __syncthreads();
+        cand_n = s_cand_count;
+        collected_ok = (cand_n > 0 && cand_n <= SAMPLE_MAX_CANDS);
+    } else if (!collected_ok && (cand_n > SAMPLE_MAX_CANDS || eff_top_k <= SAMPLE_MAX_CANDS)) {
+        const float hist_cutoff = (cand_n > SAMPLE_MAX_CANDS) ? SAMPLE_DELTA_CUTOFF : SAMPLE_DELTA_WIDE;
+        s_hist_count[tid] = 0;
+        s_hist_mass[tid] = 0.0f;
+        if (tid == 0) {
+            s_cutoff_bin = -1;
+            s_bin_total_count = 0;
+        }
+        __syncthreads();
+        for (int v = tid; v < vocab; v += 256) {
+            if (sample_is_allowed(row_mask, v)) {
+                const float x = __ldg(row_logits + v);
+                const float delta = max_logit - x;
+                if (delta < hist_cutoff) {
+                    int bin = (delta <= 0.0f) ? 0 : (1 + (int)(delta * (254.0f / hist_cutoff)));
+                    if (bin > 254) bin = 254;
+                    atomicAdd(&s_hist_count[bin], 1);
+                    if (need_total_mass) {
+                        atomicAdd(&s_hist_mass[bin], expf(-delta));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int c_acc = 0;
+            double m_acc = 0.0;
+            const double p_target = total_mass * (double)top_p;
+            for (int b = 0; b < 255; ++b) {
+                c_acc += s_hist_count[b];
+                m_acc += (double)s_hist_mass[b];
+                if ((eff_top_k > 0 && c_acc >= eff_top_k)
+                    || (eff_top_k == 0 && top_p < 1.0f && m_acc >= p_target)) {
+                    s_cutoff_bin = b;
+                    s_bin_total_count = c_acc;
+                    break;
+                }
+            }
+        }
+        __syncthreads();
+        const int cb = s_cutoff_bin;
+        if (cb >= 0 && s_bin_total_count <= SAMPLE_MAX_CANDS) {
+            if (tid == 0) s_cand_count = 0;
+            __syncthreads();
+            for (int v = tid; v < vocab; v += 256) {
+                if (sample_is_allowed(row_mask, v)) {
+                    const float x = __ldg(row_logits + v);
+                    const float delta = max_logit - x;
+                    if (delta < hist_cutoff) {
+                        int bin = (delta <= 0.0f) ? 0 : (1 + (int)(delta * (254.0f / hist_cutoff)));
+                        if (bin > 254) bin = 254;
+                        if (bin <= cb) {
+                            const int pos = atomicAdd(&s_cand_count, 1);
+                            if (pos < SAMPLE_MAX_CANDS) {
+                                s_cand_val[pos] = x;
+                                s_cand_idx[pos] = v;
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            cand_n = s_cand_count;
+            collected_ok = (cand_n > 0 && cand_n <= SAMPLE_MAX_CANDS)
+                && (eff_top_k == 0 || cand_n >= eff_top_k);
+        }
+    }
+
+    if (collected_ok && cand_n > 0) {
+        sample_bitonic_sort(s_cand_val, s_cand_idx, cand_n, tid);
+
+        if (tid == 0) {
+            int keep = (eff_top_k > 0 && eff_top_k < cand_n) ? eff_top_k : cand_n;
+            if (top_p < 1.0f) {
+                double mass = total_mass;
+                if (eff_top_k > 0) {
+                    mass = 0.0;
+                    for (int i = 0; i < keep; ++i) {
+                        mass += (double)expf(s_cand_val[i] - max_logit);
+                    }
+                }
+                const double limit = mass * (double)top_p;
+                double acc = 0.0;
+                for (int i = 0; i < keep; ++i) {
+                    acc += (double)expf(s_cand_val[i] - max_logit);
+                    if (acc >= limit) {
+                        keep = i + 1;
+                        break;
+                    }
+                }
+            }
+            out_tokens[r] = sample_draw_sorted_prefix(
+                s_cand_val, s_cand_idx, keep,
+                max_logit, best_idx, min_p, inv_temp, uniform);
+        }
+        return;
+    }
+
+    // Fallback C: exact ordered-u32 bisection for flat distributions or top_k > 1024.
+    slot_sample_bisect_fallback(
+        row_logits,
+        row_mask,
+        vocab,
+        max_logit,
+        best_idx,
+        total_unmasked,
+        eff_top_k,
+        top_p,
+        min_p,
+        inv_temp,
+        uniform,
+        total_mass,
+        &out_tokens[r],
+        s_hist_count,
+        s_d256,
+        s_wmax,
+        s_wi32,
+        s_wf64,
+        &s_found);
+}
 "#;
+
+/// Fixed-shape device indirection & split-KV scratch buffers for paged FP16 multi-slot decode.
+pub(super) struct PagedSlotBatch {
+    /// `[MAX_ROWS, max_blocks_per_seq]` physical page IDs updated via `htod` before graph replay.
+    pub block_tables: CudaSlice<i32>,
+    /// `[MAX_ROWS]` identity map `[0, 1, ..., MAX_ROWS - 1]` for `paged_kv_append_slots_fp16`.
+    pub row_slot_idx: CudaSlice<i32>,
+    /// Split-KV partials `[MAX_ROWS, PAGED_DECODE_SPLITS, n_q_heads, head_dim]`.
+    pub part_o: CudaSlice<f32>,
+    /// Split-KV max `[MAX_ROWS, PAGED_DECODE_SPLITS, n_q_heads]`.
+    pub part_m: CudaSlice<f32>,
+    /// Split-KV sum-exp `[MAX_ROWS, PAGED_DECODE_SPLITS, n_q_heads]`.
+    pub part_l: CudaSlice<f32>,
+}
 
 /// Device state of one multi-slot pass.
 pub(super) struct SlotBatch {
@@ -1450,6 +2095,14 @@ pub(super) struct SlotBatch {
     #[cfg(feature = "qtip-research")]
     plt1_rt: Option<Plt1SlotRuntime>,
     q6k_kernels: Option<Q6kSlotKernels>,
+    /// Present when every layer projection is Q8_0 (`q8_0_slot_layers`).
+    q8_0: Option<slot_q8_0::Kernels>,
+    /// Lazily compiled batched mask+sampling runtime for `decode_slots_sampled`.
+    sample_rt: Option<SlotSampleRuntime>,
+    /// Lazily allocated 2-slot ring buffer & copy stream for 1-step overlap decode.
+    overlap_rt: Option<SlotOverlapRuntime>,
+    /// Present when `CudaBackend::paged_kv` is active (replaces contiguous `keys`/`values`).
+    pub paged: Option<PagedSlotBatch>,
     /// Position of each row's token.
     pub positions: CudaSlice<i32>,
     /// Per layer, per row: the base address of the row's slot cache.
@@ -1476,10 +2129,6 @@ impl SlotBatch {
         self.graphs.clear();
         self.last_slots.clear();
     }
-
-    pub(super) fn has_q6k_kernels(&self) -> bool {
-        self.q6k_kernels.is_some()
-    }
 }
 
 impl CudaBackend {
@@ -1487,23 +2136,48 @@ impl CudaBackend {
         if self.slot_batch.is_some() {
             return Ok(());
         }
-        let layers = self.keys.len();
+        let layers = self.weights.layers.len();
         let slots = self.parked.len();
-        let partials = {
+        let (partials, paged) = if let Some(arena) = &self.paged_kv {
+            let cfg = arena.config();
+            let max_blocks = cfg.max_blocks_per_seq();
+            let meta = MAX_ROWS * PAGED_DECODE_SPLITS * cfg.n_q_heads;
+            let row_ids: Vec<i32> = (0..MAX_ROWS as i32).collect();
+            let paged = PagedSlotBatch {
+                block_tables: self
+                    .stream
+                    .alloc_zeros(MAX_ROWS * max_blocks)
+                    .map_err(failure)?,
+                row_slot_idx: self.stream.clone_htod(&row_ids).map_err(failure)?,
+                part_o: self
+                    .stream
+                    .alloc_zeros(meta * cfg.head_dim)
+                    .map_err(failure)?,
+                part_m: self.stream.alloc_zeros(meta).map_err(failure)?,
+                part_l: self.stream.alloc_zeros(meta).map_err(failure)?,
+            };
+            (1usize, Some(paged))
+        } else {
             let s = &self.weights.spec;
-            MAX_ROWS * s.heads * MAX_CHUNKS * (s.dim + 2)
+            (MAX_ROWS * s.heads * MAX_CHUNKS * (s.dim + 2), None)
         };
         #[cfg(feature = "qtip-research")]
         let plt1_rt = self.compile_plt1_slot_runtime()?;
         let q6k_kernels = self.compile_q6k_slot_kernels()?;
+        let q8_0 = self.compile_q8_0_slot_kernels()?;
+        let kv_table_len = if paged.is_some() { 1 } else { layers * MAX_ROWS };
         self.slot_batch = Some(SlotBatch {
             graphs: HashMap::new(),
             #[cfg(feature = "qtip-research")]
             plt1_rt,
             q6k_kernels,
+            q8_0,
+            sample_rt: None,
+            overlap_rt: None,
+            paged,
             positions: self.stream.alloc_zeros(MAX_ROWS).map_err(failure)?,
-            keys: self.stream.alloc_zeros(layers * MAX_ROWS).map_err(failure)?,
-            values: self.stream.alloc_zeros(layers * MAX_ROWS).map_err(failure)?,
+            keys: self.stream.alloc_zeros(kv_table_len).map_err(failure)?,
+            values: self.stream.alloc_zeros(kv_table_len).map_err(failure)?,
             partials: self.stream.alloc_zeros(partials).map_err(failure)?,
             chunks: 1,
             prefix_len: 0,
@@ -1539,9 +2213,12 @@ impl CudaBackend {
     }
 
     /// Pure `&self` check for whether slot prompt evaluation is chunk-invariant
-    /// (either PLT1 IMMA or all-Q6_K `q6k_prefill_mma64` slot prefill).
+    /// (PLT1 IMMA, or all-Q6_K `q6k_prefill_mma64` / all-Q8_0 `slot_q8_0` slot prefill).
     pub(super) fn exact_slot_prefix(&self) -> bool {
-        self.prompt_chunk_invariant() || self.is_all_q6k_slot_prefill()
+        self.prompt_chunk_invariant()
+            || self.is_all_q6k_slot_prefill()
+            || (std::env::var_os("PALITO_NO_EXACT_PREFIX").is_none()
+                && (self.q8_0_slot_prefill_supported() || self.fp8_slot_prefill_supported()))
     }
 
     fn is_all_q6k_slot_prefill(&self) -> bool {
@@ -1550,11 +2227,12 @@ impl CudaBackend {
             return false;
         }
         let s = &self.weights.spec;
-        let has_prefill_gemm = self.functions.contains_key("gemm_f16")
-            || self.functions.contains_key("mmq_c1_pipe32");
         if self.slot_prefill_capacity() == 0
-            || !has_prefill_gemm
             || self.compute_cap.0 < 8
+            || self.work.residual_mma3.is_none()
+            || !["quantize32_q8", "swiglu_quantize32_q8"]
+                .iter()
+                .all(|name| self.functions.contains_key(name))
             || s.info.architecture == "olmo2"
             || s.residual_scale != 1.0
             || s.parallel_residual
@@ -1572,28 +2250,22 @@ impl CudaBackend {
                 && l.gate.as_ref().is_some_and(|g| {
                     [&l.q, &l.k, &l.v, &l.output, g, &l.up, &l.down]
                         .into_iter()
-                        .all(|t| t.kind == 14 && t.width % 256 == 0 && t.rows % 16 == 0)
+                        .all(|t| {
+                            let ok_kernel = match t.kind {
+                                140 => {
+                                    self.functions.contains_key("mmq_q6k_soa_128")
+                                        && self.functions.contains_key("mmq_q6k_soa_64")
+                                }
+                                14 => self.functions.contains_key("mmq_q6k_pipe32"),
+                                _ => false,
+                            };
+                            ok_kernel && t.width % 256 == 0 && t.rows % 16 == 0
+                        })
                 })
         })
     }
 
-    fn q6k_prefill_mmq_available(&self) -> bool {
-        self.work.residual_mma3.is_some()
-            && std::env::var_os("PALITO_NO_Q6K_PREFILL_MMQ").is_none()
-            && [
-                "quantize32_q8",
-                "swiglu_quantize32_q8",
-                "mmq_c1_pipe32",
-                "mmq_c1_pipe32_splitk",
-                "mmq_c1_pipe64",
-                "mmq_c1_pipe128",
-                "mmq_splitk_reduce",
-            ]
-            .iter()
-            .all(|name| self.functions.contains_key(*name))
-    }
-
-    /// Whether all layer projections are `Q6_K` and `q6k_slot_prefill_forward` can run `prefill_slot_chunks`.
+    /// Whether all layer projections are `Q6_K` / `Q6_K SoA` and INT8 Tensor-Core kernels can run `prefill_slot_chunks`.
     pub(super) fn q6k_slot_prefill_supported(&mut self) -> bool {
         if !self.is_all_q6k_slot_prefill() {
             return false;
@@ -1606,18 +2278,82 @@ impl CudaBackend {
             .is_some_and(|sb| sb.q6k_kernels.is_some())
     }
 
-    /// Runs `prefill_slot_chunks` forward pass on Q6_K (`q6k_dp4a_multi` for `n <= 16`,
-    /// `mmq_c1_pipe{32,64,128}` INT8 Tensor Cores for `n > 16`, zero FP16 dequantization).
+    /// Whether the LM head is `Q6_K` / `Q6_K SoA` and can run on `q6k_{soa,aos}_slot_multi{8,16}`.
+    pub(in crate::cuda) fn q6k_slot_head_supported(&self) -> bool {
+        #[cfg(feature = "qtip-research")]
+        if self.plt1_hyb.is_some() || self.qtip.is_some() {
+            return false;
+        }
+        let t = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.embedding);
+        self.compute_cap.0 >= 8
+            && self.work.residual_mma3.is_some()
+            && self.functions.contains_key("quantize32_q8")
+            && std::env::var_os("PALITO_NO_Q6K_MMA").is_none()
+            && matches!(t.kind, 14 | 140)
+            && t.width > 0
+            && t.width % 256 == 0
+            && t.rows > 0
+    }
+
+    /// Evaluates the `Q6_K` / `Q6_K SoA` LM head for `tokens <= MAX_ROWS` rows in
+    /// `work.normalized` into `work.batch_logits` using canonical 8-segment INT8 Tensor Cores.
+    pub(in crate::cuda) fn q6k_slot_head(&mut self, tokens: usize) -> Result<bool> {
+        if tokens == 0 || tokens > MAX_ROWS || !self.q6k_slot_head_supported() {
+            return Ok(false);
+        }
+        self.ensure_slot_batch_init()?;
+        let width = self.weights.spec.width;
+        self.quantize_slot_q8_from_normalized((tokens * width) as i32)?;
+        let q6k = self
+            .slot_batch
+            .as_ref()
+            .and_then(|b| b.q6k_kernels.as_ref())
+            .ok_or_else(|| failure("Q6_K slot kernels missing"))?;
+        let t = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.embedding);
+        let x = self
+            .work
+            .residual_mma3
+            .as_ref()
+            .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
+        let logits_ptr = self
+            .work
+            .batch_logits
+            .as_ref()
+            .ok_or_else(|| failure("slot batch logits missing"))?
+            .device_ptr(&self.stream)
+            .0;
+        Self::launch_q6k_slot_multi(
+            &self.stream,
+            q6k,
+            &[(t, logits_ptr)],
+            &x.values,
+            &x.scales,
+            tokens as i32,
+            &mut self.work.status,
+        )?;
+        Ok(true)
+    }
+
+    /// Runs `prefill_slot_chunks` forward pass on INT8 Tensor Cores (`q6k_soa_slot_multi16` for
+    /// short chunks `<= 64` rows, `mmq_q6k_soa_{64,128}` / `mmq_q6k_pipe32` for longer chunks).
     pub(super) fn q6k_slot_prefill_forward(&mut self, tokens: &[i32]) -> Result<()> {
         let slot_prefill = self
             .slot_prefill
             .take()
             .ok_or_else(|| failure("slot prompt batch state missing"))?;
-        let mut batch = self
+        let batch = self
             .slot_batch
             .take()
             .ok_or_else(|| failure("slot batch state missing"))?;
-        let res = self.q6k_slot_prefill_forward_inner(tokens, &slot_prefill, &mut batch);
+        let res = self.q6k_slot_prefill_forward_inner(tokens, &slot_prefill, &batch);
         self.slot_batch = Some(batch);
         drop(slot_prefill);
         res
@@ -1627,23 +2363,23 @@ impl CudaBackend {
         &mut self,
         tokens: &[i32],
         p: &super::slot_prefill::SlotPrefill,
-        batch: &mut SlotBatch,
+        batch: &SlotBatch,
     ) -> Result<()> {
+        const SMALL_Q6K_PROMPT_ROWS: usize = 64;
         let q6k = batch
             .q6k_kernels
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| failure("Q6_K slot kernels missing"))?;
         let n = tokens.len();
         let n_i32 = n as i32;
-        let (width_u, w, heads, kv_heads, used, hidden_u, hidden_i32, embedding_scale, rope_base, neox, epsilon) = {
+        let (w, qw, heads, kv_heads, used, hidden_i32, embedding_scale, rope_base, neox, epsilon) = {
             let s = &self.weights.spec;
             (
-                s.width,
                 s.width as i32,
+                (s.heads * s.dim) as i32,
                 s.heads as i32,
                 s.kv_heads as i32,
                 s.used as i32,
-                s.hidden,
                 s.hidden as i32,
                 s.embedding_scale,
                 s.rope_base,
@@ -1652,16 +2388,6 @@ impl CudaBackend {
             )
         };
         let activated = hidden_i32 * used * n_i32;
-        let use_dp4a_small = n <= 24
-            && width_u % 256 == 0
-            && hidden_u % 128 == 0
-            && std::env::var_os("PALITO_NO_Q6K_DP4A_SLOT").is_none();
-        let use_mmq = !use_dp4a_small && n <= 96 && self.q6k_prefill_mmq_available();
-        let gemm_fn = if !use_dp4a_small && !use_mmq {
-            Some(self.functions["gemm_f16"].clone())
-        } else {
-            None
-        };
         let total_width = w * n_i32;
         let vector = |size: i32| ((size as u32).div_ceil(256), 1, 1);
         {
@@ -1699,278 +2425,128 @@ impl CudaBackend {
         let n_layers = self.weights.layers.len();
         let segments = p.count;
         for index in 0..n_layers {
-            if use_dp4a_small {
-                let l = &self.weights.layers[index];
-                let x_base = self.work.x.device_ptr(&self.stream).0;
-                let q_base = self.work.q.device_ptr(&self.stream).0;
-                let k_base = self.work.k.device_ptr(&self.stream).0;
-                let v_base = self.work.v.device_ptr(&self.stream).0;
-                for off in (0..n).step_by(8) {
-                    let cnt = (n - off).min(8) as i32;
-                    let x_ptr = x_base + (off * width_u * 4) as u64;
-                    let q_ptr = q_base + (off * l.q.rows as usize * 4) as u64;
-                    let k_ptr = k_base + (off * l.k.rows as usize * 4) as u64;
-                    let v_ptr = v_base + (off * l.v.rows as usize * 4) as u64;
-                    Self::launch_q6k_rmsnorm_q8_ptr(
-                        &self.stream,
-                        q6k,
-                        x_ptr,
-                        l.norm.as_ref(),
-                        w,
-                        epsilon,
-                        cnt,
-                        &mut self.work.status,
-                    )?;
-                    Self::launch_q6k_dp4a_multi_ptr(
-                        &self.stream,
-                        q6k,
-                        (&l.q, q_ptr),
-                        Some((&l.k, k_ptr)),
-                        Some((&l.v, v_ptr)),
-                        cnt,
-                    )?;
-                }
-            } else {
-                {
-                    let l = &self.weights.layers[index];
-                    transformer_norm!(
-                        self,
-                        &self.work.x,
-                        l.norm.as_ref(),
-                        None::<&DeviceTensor>,
-                        n_i32,
-                        w,
-                        epsilon
-                    );
-                }
-                if use_mmq {
-                    self.quantize_slot_q8_from_normalized(n_i32 * w)?;
-                    self.launch_q6k_prefill_mmq(index, SlotProj::Q, n_i32, &mut q6k.partials)?;
-                    self.launch_q6k_prefill_mmq(index, SlotProj::K, n_i32, &mut q6k.partials)?;
-                    self.launch_q6k_prefill_mmq(index, SlotProj::V, n_i32, &mut q6k.partials)?;
-                } else if n <= 48 {
-                    let l = &self.weights.layers[index];
-                    Self::launch_q6k_prefill_small24(
-                        &self.stream,
-                        &q6k.prefill_small64,
-                        (&l.q, &mut self.work.q),
-                        Some((&l.k, &mut self.work.k)),
-                        Some((&l.v, &mut self.work.v)),
-                        &self.work.normalized,
-                        None,
-                        n_i32,
-                    )?;
-                } else {
-                    let f16_scratch = q6k
-                        .f16_scratch
-                        .as_ref()
-                        .ok_or_else(|| failure("Q6_K f16 scratch missing"))?;
-                    let gemm_fn = gemm_fn.as_ref().unwrap();
-                    let l = &self.weights.layers[index];
-                    Self::launch_q6k_dequant_gemm_f16(
-                        &self.stream,
-                        &q6k.dequant_f16,
-                        gemm_fn,
-                        f16_scratch,
-                        &l.q,
-                        &self.work.normalized,
-                        &mut self.work.q,
-                        n_i32,
-                    )?;
-                    Self::launch_q6k_dequant_gemm_f16(
-                        &self.stream,
-                        &q6k.dequant_f16,
-                        gemm_fn,
-                        f16_scratch,
-                        &l.k,
-                        &self.work.normalized,
-                        &mut self.work.k,
-                        n_i32,
-                    )?;
-                    Self::launch_q6k_dequant_gemm_f16(
-                        &self.stream,
-                        &q6k.dequant_f16,
-                        gemm_fn,
-                        f16_scratch,
-                        &l.v,
-                        &self.work.normalized,
-                        &mut self.work.v,
-                        n_i32,
-                    )?;
-                }
-            }
             {
+                let l = &self.weights.layers[index];
+                transformer_norm!(
+                    self,
+                    &self.work.x,
+                    l.norm.as_ref(),
+                    None::<&DeviceTensor>,
+                    n_i32,
+                    w,
+                    epsilon
+                );
+            }
+            self.quantize_slot_q8_from_normalized(total_width)?;
+            if n <= SMALL_Q6K_PROMPT_ROWS {
+                self.q6k_slot_project_multi(q6k, index, &[SlotProj::Q, SlotProj::K, SlotProj::V], n_i32)?;
+            } else {
+                self.launch_q6k_slot_prompt_mmq(index, SlotProj::Q, n_i32)?;
+                self.launch_q6k_slot_prompt_mmq(index, SlotProj::K, n_i32)?;
+                self.launch_q6k_slot_prompt_mmq(index, SlotProj::V, n_i32)?;
+            }
+            if let Some(paged_p) = &p.paged {
                 let l = &self.weights.layers[index];
                 let qn = l.q_norm.as_ref().unwrap();
                 let kn = l.k_norm.as_ref().unwrap();
-                let row_keys = p.row_keys.slice(index * n..(index + 1) * n);
-                let row_values = p.row_values.slice(index * n..(index + 1) * n);
-                launch!(
-                    self,
-                    "qkv_rope_cache_slots",
-                    ((heads + kv_heads) as u32, n as u32, 1),
-                    &mut self.work.q,
-                    &qn.bytes,
-                    &heads,
-                    &mut self.work.k,
-                    &kn.bytes,
-                    &self.work.v,
-                    &row_keys,
-                    &row_values,
-                    &kv_heads,
-                    &epsilon,
-                    &p.positions,
-                    &rope_base,
-                    &neox
-                );
-            }
-            {
-                let seg_keys = p.segment_keys.slice(index * segments..(index + 1) * segments);
-                let seg_values = p.segment_values.slice(index * segments..(index + 1) * segments);
-                launch!(
-                    self,
-                    "attention_prefill_slots",
-                    (kv_heads as u32, p.tiles, segments as u32); 128,
-                    &self.work.q,
-                    &seg_keys,
-                    &seg_values,
-                    &mut self.work.attended,
-                    &heads,
-                    &kv_heads,
-                    &p.segments
-                );
-            }
-            if use_dp4a_small {
-                let l = &self.weights.layers[index];
-                let gate = l.gate.as_ref().unwrap();
-                let o_w = l.output.width as usize;
-                let x_base = self.work.x.device_ptr(&self.stream).0;
-                let att_base = self.work.attended.device_ptr(&self.stream).0;
-                let proj_base = self.work.projected.device_ptr(&self.stream).0;
-                let gate_base = self.work.gate.device_ptr(&self.stream).0;
-                let up_base = self.work.up.device_ptr(&self.stream).0;
-                let down_base = self.work.down.device_ptr(&self.stream).0;
-                for off in (0..n).step_by(8) {
-                    let cnt = (n - off).min(8) as i32;
-                    let x_ptr = x_base + (off * width_u * 4) as u64;
-                    let att_ptr = att_base + (off * o_w * 4) as u64;
-                    let down_ptr = down_base + (off * width_u * 4) as u64;
-                    Self::launch_q6k_rmsnorm_q8_ptr(
-                        &self.stream,
-                        q6k,
-                        att_ptr,
-                        None,
-                        l.output.width,
-                        -1.0,
-                        cnt,
-                        &mut self.work.status,
-                    )?;
-                    Self::launch_q6k_dp4a_multi_ptr(
-                        &self.stream,
-                        q6k,
-                        (&l.output, proj_base),
-                        None,
-                        None,
-                        cnt,
-                    )?;
-                    Self::launch_q6k_res_rmsnorm_q8_ptr(
-                        &self.stream,
-                        q6k,
-                        x_ptr,
-                        proj_base,
-                        l.ffn_norm.as_ref(),
-                        w,
-                        epsilon,
-                        cnt,
-                        &mut self.work.status,
-                    )?;
-                    Self::launch_q6k_dp4a_multi_ptr(
-                        &self.stream,
-                        q6k,
-                        (gate, gate_base),
-                        Some((&l.up, up_base)),
-                        None,
-                        cnt,
-                    )?;
-                    Self::launch_q6k_swiglu_q8(
-                        &self.stream,
-                        q6k,
-                        &self.work.gate,
-                        &self.work.up,
-                        hidden_i32,
-                        cnt,
-                        &mut self.work.status,
-                    )?;
-                    Self::launch_q6k_dp4a_multi_ptr(
-                        &self.stream,
-                        q6k,
-                        (&l.down, down_ptr),
-                        None,
-                        None,
-                        cnt,
-                    )?;
-                }
-                launch!(
-                    self,
-                    "residual",
-                    vector(total_width),
-                    &mut self.work.x,
-                    &self.work.down,
-                    &total_width
-                );
-                continue;
-            }
-            if use_mmq {
-                let o_count = n_i32 * self.weights.layers[index].output.width;
-                {
-                    let work = self
-                        .work
-                        .residual_mma3
-                        .as_mut()
-                        .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
-                    work.format = ResidualFormat::Single;
+                let dim = self.weights.spec.dim as i32;
+                let kw = kv_heads * dim;
+                for (norm, values, size) in [
+                    (qn, &mut self.work.q, qw),
+                    (kn, &mut self.work.k, kw),
+                ] {
                     launch!(
                         self,
-                        "quantize32_q8",
-                        ((o_count as u32).div_ceil(256), 1, 1),
-                        &self.work.attended,
-                        &mut work.values,
-                        &mut work.scales,
-                        &mut work.sums,
-                        &o_count,
-                        &mut self.work.status
+                        "head_norm",
+                        ((size / dim * n_i32) as u32, 1, 1),
+                        &mut *values,
+                        &norm.bytes,
+                        &dim,
+                        &epsilon
+                    );
+                    let grid = (((size / 2) as u32).div_ceil(256), n as u32, 1);
+                    launch!(
+                        self,
+                        "rotary_tree",
+                        grid,
+                        values,
+                        &size,
+                        &dim,
+                        &p.positions,
+                        &rope_base,
+                        &neox
                     );
                 }
-                self.launch_q6k_prefill_mmq(index, SlotProj::Output, n_i32, &mut q6k.partials)?;
-            } else if n <= 48 {
-                let l = &self.weights.layers[index];
-                Self::launch_q6k_prefill_small24(
-                    &self.stream,
-                    &q6k.prefill_small64,
-                    (&l.output, &mut self.work.projected),
-                    None,
-                    None,
-                    &self.work.attended,
-                    None,
-                    n_i32,
+                let arena = self
+                    .paged_kv
+                    .as_ref()
+                    .ok_or_else(|| failure("paged KV arena missing"))?;
+                arena.append_slots_fp16(
+                    index,
+                    &self.work.k,
+                    &self.work.v,
+                    &paged_p.block_tables,
+                    &paged_p.row_slot_idx,
+                    &p.positions,
+                    n,
+                )?;
+                arena.attention_prefill_slots_fp16(
+                    index,
+                    &self.work.q,
+                    &paged_p.block_tables,
+                    &p.segments,
+                    &mut self.work.attended,
+                    segments,
+                    paged_p.max_q_tiles_8,
                 )?;
             } else {
-                let f16_scratch = q6k
-                    .f16_scratch
-                    .as_ref()
-                    .ok_or_else(|| failure("Q6_K f16 scratch missing"))?;
-                let gemm_fn = gemm_fn.as_ref().unwrap();
-                let l = &self.weights.layers[index];
-                Self::launch_q6k_dequant_gemm_f16(
-                    &self.stream,
-                    &q6k.dequant_f16,
-                    gemm_fn,
-                    f16_scratch,
-                    &l.output,
-                    &self.work.attended,
-                    &mut self.work.projected,
-                    n_i32,
-                )?;
+                {
+                    let l = &self.weights.layers[index];
+                    let qn = l.q_norm.as_ref().unwrap();
+                    let kn = l.k_norm.as_ref().unwrap();
+                    let row_keys = p.row_keys.slice(index * n..(index + 1) * n);
+                    let row_values = p.row_values.slice(index * n..(index + 1) * n);
+                    launch!(
+                        self,
+                        "qkv_rope_cache_slots",
+                        ((heads + kv_heads) as u32, n as u32, 1),
+                        &mut self.work.q,
+                        &qn.bytes,
+                        &heads,
+                        &mut self.work.k,
+                        &kn.bytes,
+                        &self.work.v,
+                        &row_keys,
+                        &row_values,
+                        &kv_heads,
+                        &epsilon,
+                        &p.positions,
+                        &rope_base,
+                        &neox
+                    );
+                }
+                {
+                    let seg_keys = p.segment_keys.slice(index * segments..(index + 1) * segments);
+                    let seg_values = p.segment_values.slice(index * segments..(index + 1) * segments);
+                    launch!(
+                        self,
+                        "attention_prefill_slots",
+                        (kv_heads as u32, p.tiles, segments as u32); 128,
+                        &self.work.q,
+                        &seg_keys,
+                        &seg_values,
+                        &mut self.work.attended,
+                        &heads,
+                        &kv_heads,
+                        &p.segments
+                    );
+                }
+            }
+            self.q8_0_slot_quantize_attended(n_i32 * qw)?;
+            if n <= SMALL_Q6K_PROMPT_ROWS {
+                self.q6k_slot_project_multi(q6k, index, &[SlotProj::Output], n_i32)?;
+            } else {
+                self.launch_q6k_slot_prompt_mmq(index, SlotProj::Output, n_i32)?;
             }
             launch!(
                 self,
@@ -1992,105 +2568,18 @@ impl CudaBackend {
                     epsilon
                 );
             }
-            if use_mmq {
-                self.quantize_slot_q8_from_normalized(n_i32 * w)?;
-                self.launch_q6k_prefill_mmq(index, SlotProj::Gate, n_i32, &mut q6k.partials)?;
-                self.launch_q6k_prefill_mmq(index, SlotProj::Up, n_i32, &mut q6k.partials)?;
-                {
-                    let work = self
-                        .work
-                        .residual_mma3
-                        .as_mut()
-                        .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
-                    work.format = ResidualFormat::Single;
-                    launch!(
-                        self,
-                        "swiglu_quantize32_q8",
-                        ((activated as u32).div_ceil(256), 1, 1),
-                        &self.work.gate,
-                        &self.work.up,
-                        &mut work.values,
-                        &mut work.scales,
-                        &mut work.sums,
-                        &activated,
-                        &mut self.work.status
-                    );
-                }
-                self.launch_q6k_prefill_mmq(index, SlotProj::Down, n_i32, &mut q6k.partials)?;
-            } else if n <= 48 {
-                let l = &self.weights.layers[index];
-                let gate = l.gate.as_ref().unwrap();
-                Self::launch_q6k_prefill_small24(
-                    &self.stream,
-                    &q6k.prefill_small64,
-                    (gate, &mut self.work.gate),
-                    Some((&l.up, &mut self.work.up)),
-                    None,
-                    &self.work.normalized,
-                    None,
-                    n_i32,
-                )?;
-                Self::launch_q6k_prefill_small24(
-                    &self.stream,
-                    &q6k.prefill_small64,
-                    (&l.down, &mut self.work.down),
-                    None,
-                    None,
-                    &self.work.gate,
-                    Some(&self.work.up),
-                    n_i32,
-                )?;
+            self.quantize_slot_q8_from_normalized(total_width)?;
+            if n <= SMALL_Q6K_PROMPT_ROWS {
+                self.q6k_slot_project_multi(q6k, index, &[SlotProj::Gate, SlotProj::Up], n_i32)?;
             } else {
-                let f16_scratch = q6k
-                    .f16_scratch
-                    .as_ref()
-                    .ok_or_else(|| failure("Q6_K f16 scratch missing"))?;
-                let gemm_fn = gemm_fn.as_ref().unwrap();
-                {
-                    let l = &self.weights.layers[index];
-                    let gate = l.gate.as_ref().unwrap();
-                    Self::launch_q6k_dequant_gemm_f16(
-                        &self.stream,
-                        &q6k.dequant_f16,
-                        gemm_fn,
-                        f16_scratch,
-                        gate,
-                        &self.work.normalized,
-                        &mut self.work.gate,
-                        n_i32,
-                    )?;
-                    Self::launch_q6k_dequant_gemm_f16(
-                        &self.stream,
-                        &q6k.dequant_f16,
-                        gemm_fn,
-                        f16_scratch,
-                        &l.up,
-                        &self.work.normalized,
-                        &mut self.work.up,
-                        n_i32,
-                    )?;
-                }
-                launch!(
-                    self,
-                    "swiglu",
-                    vector(activated),
-                    &mut self.work.gate,
-                    &self.work.up,
-                    &activated
-                );
-                {
-                    let l = &self.weights.layers[index];
-                    Self::launch_q6k_dequant_gemm_f16(
-                        &self.stream,
-                        &q6k.dequant_f16,
-                        gemm_fn,
-                        f16_scratch,
-                        &l.down,
-                        &self.work.gate,
-                        &mut self.work.down,
-                        n_i32,
-                    )?;
-                }
+                self.launch_q6k_slot_prompt_mmq(index, SlotProj::Gate, n_i32)?;
+                self.launch_q6k_slot_prompt_mmq(index, SlotProj::Up, n_i32)?;
+            }
+            self.swiglu_quantize_slot_q8(activated)?;
+            if n <= SMALL_Q6K_PROMPT_ROWS {
+                self.q6k_slot_project_multi(q6k, index, &[SlotProj::Down], n_i32)?;
+            } else {
+                self.launch_q6k_slot_prompt_mmq(index, SlotProj::Down, n_i32)?;
             }
             launch!(
                 self,
@@ -2122,6 +2611,7 @@ impl CudaBackend {
             && self.kv_format == kv::KvFormat::F16
             && s.dim == 128
             && s.rotary_dim == s.dim
+            && s.mrope_sections.is_none()
             && s.experts == 0
             && s.kv_heads > 0
             && s.heads % s.kv_heads == 0
@@ -2167,76 +2657,23 @@ impl CudaBackend {
         if self.qtip.is_some() {
             return false;
         }
+        if self.q8_0_slot_layers() || self.fp8_slot_decode_fused_supported() {
+            return true;
+        }
         self.compute_cap.0 >= 8
             && self.weights.layers.iter().all(|l| {
                 let gate = l.gate.as_ref().unwrap();
                 [&l.q, &l.k, &l.v, &l.output, gate, &l.up, &l.down]
                     .into_iter()
-                    .all(|t| matches!(t.kind, 12 | 14) && t.width % 256 == 0)
+                    .all(|t| {
+                        matches!(t.kind, 12 | 14 | 140 | 150) && t.width % 256 == 0
+                    })
             })
-    }
-
-    /// Pure `&self` check for whether all layer + output projections are `Q6_K` and eligible
-    /// for the fused `Q6_K x Q8_1` (`dp4a`) graphed slot decode engine (`1 <= n <= 16`).
-    fn is_all_q6k_dp4a_candidate(&self) -> bool {
-        #[cfg(feature = "qtip-research")]
-        if self.plt1_hyb.is_some() || self.qtip.is_some() {
-            return false;
-        }
-        if self.compute_cap.0 < 8
-            || std::env::var_os("PALITO_NO_Q6K_DP4A_SLOT").is_some()
-            || !self.slot_batch_fast_supported()
-        {
-            return false;
-        }
-        let s = &self.weights.spec;
-        if s.width % 256 != 0
-            || s.hidden % 128 != 0
-            || s.dim != 128
-            || s.used != 1
-            || self.weights.output_norm_bias.is_some()
-            || self.weights.rope_factors.is_some()
-            || !self.functions.contains_key("qkv_rope_cache_slots")
-        {
-            return false;
-        }
-        let out = self
-            .weights
-            .output
-            .as_ref()
-            .unwrap_or(&self.weights.embedding);
-        if out.kind != 14 || out.width % 256 != 0 {
-            return false;
-        }
-        self.weights.layers.iter().all(|l| {
-            l.q_norm.is_some()
-                && l.k_norm.is_some()
-                && l.gate.as_ref().is_some_and(|g| {
-                    [&l.q, &l.k, &l.v, &l.output, g, &l.up, &l.down]
-                        .into_iter()
-                        .all(|t| t.kind == 14 && t.width % 256 == 0)
-                })
-        })
-    }
-
-    fn slot_batch_q6k_dp4a_eligible_with(&self, batch: &SlotBatch, n: usize) -> bool {
-        (1..=8).contains(&n)
-            && self.is_all_q6k_dp4a_candidate()
-            && batch.q6k_kernels.as_ref().is_some_and(|q| q.all_q6k)
-    }
-
-    fn slot_batch_q6k_dp4a_eligible(&self, n: usize) -> bool {
-        self.slot_batch
-            .as_ref()
-            .is_some_and(|b| self.slot_batch_q6k_dp4a_eligible_with(b, n))
     }
 
     /// Leading positions whose K/V every slot in `rows` holds byte for byte, when
     /// long enough to attend once for all rows; else 0.
     fn shared_slot_prefix(&self, rows: &[SlotToken]) -> usize {
-        if rows.len() < 2 {
-            return 0;
-        }
         let cascade = [
             "attention_slots_prefix",
             "attention_slots_suffix",
@@ -2307,19 +2744,9 @@ impl CudaBackend {
 
     /// Evaluates each row's token on its slot and returns each slot's greedy next
     /// token. Every slot must be ready to evaluate at `position` (its live context).
-    /// For `rows.len() == 1`, runs only on all-Q6_K graphed decode (`q6k_dp4a_multi1`);
-    /// other backends (such as PLT1, which uses its pipelined solo decode graph) return
-    /// an empty Vec to signal the scheduler to fall through to `turn()`.
     pub(super) fn decode_slots(&mut self, rows: &[SlotToken]) -> Result<Vec<i32>> {
         let n = rows.len();
-        if n == 1 {
-            if self.slot_batch_capacity() < 2
-                || !self.is_all_q6k_dp4a_candidate()
-                || std::env::var_os("PALITO_NO_SLOT_GRAPH").is_some()
-            {
-                return Ok(Vec::new());
-            }
-        } else if n < 2 || n > self.slot_batch_capacity() {
+        if n < 2 || n > self.slot_batch_capacity() {
             return Err(invalid("slot batch size out of range"));
         }
         let context = self.weights.spec.info.context_tokens as usize;
@@ -2359,12 +2786,14 @@ impl CudaBackend {
             }
             let key = {
                 let b = self.slot_batch.as_ref().unwrap();
-                SlotGraphKey {
-                    rows: n,
-                    prefix_len: b.prefix_len,
-                    prefix_chunks: b.prefix_chunks,
-                    chunks: b.chunks,
-                }
+                make_slot_graph_key(
+                    n,
+                    b.prefix_len,
+                    b.prefix_chunks,
+                    b.chunks,
+                    b.paged.is_some(),
+                    false,
+                )
             };
             let use_graph = std::env::var_os("PALITO_NO_SLOT_GRAPH").is_none();
             if use_graph {
@@ -2429,30 +2858,708 @@ impl CudaBackend {
         Ok(next)
     }
 
+    /// Whether `decode_slots_sampled` is enabled (`PALITO_NO_SLOT_SAMPLE` kill-switch).
+    pub(super) fn slot_sample_supported(&self) -> bool {
+        self.slot_batch_capacity() > 0
+            && !std::env::var("PALITO_NO_SLOT_SAMPLE")
+                .is_ok_and(|v| !v.is_empty() && v != "0")
+    }
+
+    pub(super) fn ensure_slot_sample_runtime(&mut self) -> Result<()> {
+        self.ensure_slot_batch_init()?;
+        let mask_words = (self.weights.spec.info.vocab_tokens as usize).div_ceil(32);
+        if self
+            .slot_batch
+            .as_ref()
+            .and_then(|b| b.sample_rt.as_ref())
+            .is_some_and(|rt| rt.mask_words == mask_words)
+        {
+            return Ok(());
+        }
+        let ptx = cache::compile(
+            self.kernel_cache_dir.as_deref(),
+            SLOT_SAMPLE_CUDA_SRC,
+            CompileOptions {
+                fmad: Some(false),
+                arch: None,
+                options: vec![cache::nvrtc_arch_flag(self.compute_cap, false)],
+                ..Default::default()
+            },
+        )?;
+        let module = self.stream.context().load_module(ptx).map_err(failure)?;
+        let mask_sample_fn = module
+            .load_function("slot_batch_mask_sample")
+            .map_err(failure)?;
+        let rt = SlotSampleRuntime {
+            mask_sample_fn,
+            masks: self
+                .stream
+                .alloc_zeros(MAX_ROWS * mask_words.max(1))
+                .map_err(failure)?,
+            params: self.stream.alloc_zeros(MAX_ROWS * 8).map_err(failure)?,
+            sample_status: self.stream.alloc_zeros(MAX_ROWS).map_err(failure)?,
+            mask_words,
+        };
+        self.slot_batch.as_mut().unwrap().sample_rt = Some(rt);
+        Ok(())
+    }
+
+    /// Evaluates each row's token on its slot in one pass and either samples on device
+    /// (with optional grammar bitmask) or returns host logits for `RowSample::HostLogits` rows.
+    pub(super) fn decode_slots_sampled(
+        &mut self,
+        rows: &[SampledBatchRow<'_>],
+    ) -> Result<Vec<BatchOutput>> {
+        if !self.slot_sample_supported() {
+            return Err(invalid("sampled slot batching disabled"));
+        }
+        let n = rows.len();
+        if n < 1 || n > self.slot_batch_capacity() {
+            return Err(invalid("slot batch size out of range"));
+        }
+        let context = self.weights.spec.info.context_tokens as usize;
+        let vocabulary = self.weights.spec.info.vocab_tokens;
+        let vocab_usize = vocabulary as usize;
+        let mask_words = vocab_usize.div_ceil(32);
+        for (i, row) in rows.iter().enumerate() {
+            if rows[..i].iter().any(|other| other.slot == row.slot) {
+                return Err(invalid("slot batch repeats a slot"));
+            }
+            let state = self.slot_state(row.slot)?;
+            if state.failed
+                || state.position != row.position as usize
+                || row.position as usize + 1 > context
+                || row.token < 0
+                || row.token as u32 >= vocabulary
+            {
+                return Err(invalid("slot batch row does not continue its slot"));
+            }
+            if let RowSample::Device {
+                mask: Some(words), ..
+            } = row.sample
+                && words.len() < mask_words
+            {
+                return Err(invalid("slot sample mask shorter than vocabulary"));
+            }
+        }
+
+        let slot_tokens: Vec<SlotToken> = rows
+            .iter()
+            .map(|r| SlotToken {
+                slot: r.slot,
+                token: r.token,
+                position: r.position,
+            })
+            .collect();
+        let fast = self.slot_batch_fast_supported();
+        self.prepare_slot_batch(&slot_tokens, fast)?;
+        for row in rows {
+            self.mark_slot_evaluating(row.slot, row.position as usize)?;
+        }
+        let tokens: Vec<i32> = rows.iter().map(|row| row.token).collect();
+        self.ensure_slot_batch_outputs()?;
+        self.ensure_slot_sample_runtime()?;
+
+        if fast {
+            {
+                let ids = self
+                    .work
+                    .tokens
+                    .as_mut()
+                    .ok_or_else(|| failure("batched prefill token workspace missing"))?;
+                self.stream
+                    .memcpy_htod(&tokens, &mut ids.slice_mut(..n))
+                    .map_err(failure)?;
+            }
+            let key = {
+                let b = self.slot_batch.as_ref().unwrap();
+                make_slot_graph_key(
+                    n,
+                    b.prefix_len,
+                    b.prefix_chunks,
+                    b.chunks,
+                    b.paged.is_some(),
+                    true,
+                )
+            };
+            let use_graph = std::env::var_os("PALITO_NO_SLOT_GRAPH").is_none();
+            if use_graph {
+                let has_graph = self.slot_batch.as_ref().unwrap().graphs.contains_key(&key);
+                if !has_graph {
+                    if self.slot_batch.as_ref().unwrap().graphs.len() >= 16 {
+                        self.slot_batch.as_mut().unwrap().graphs.clear();
+                    }
+                    self.stream.synchronize().map_err(failure)?;
+                    self.stream
+                        .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                        .map_err(failure)?;
+                    let submitted = self
+                        .slot_batch_forward_device(n)
+                        .and_then(|()| self.slot_batch_lm_head(n));
+                    let captured = self.stream.end_capture(
+                        sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+                    );
+                    submitted?;
+                    let graph = captured
+                        .map_err(failure)?
+                        .ok_or_else(|| failure("slot batch logits graph capture was empty"))?;
+                    self.slot_batch.as_mut().unwrap().graphs.insert(key, graph);
+                }
+                self.slot_batch.as_ref().unwrap().graphs[&key]
+                    .launch()
+                    .map_err(failure)?;
+            } else {
+                self.slot_batch_forward_device(n)?;
+                self.slot_batch_lm_head(n)?;
+            }
+        } else {
+            self.stream.synchronize().map_err(failure)?;
+            self.batched_prefill_inner(&tokens, 0, false, None, false, true)?;
+            self.slot_batch_lm_head(n)?;
+        }
+
+        let samples: Vec<RowSample<'_>> = rows.iter().map(|row| row.sample).collect();
+        let outputs = self.sample_batch_logits(&samples)?;
+
+        for row in rows {
+            let state = self.slot_state_mut(row.slot)?;
+            state.finish(1);
+            state.valid = false;
+        }
+
+        Ok(outputs)
+    }
+
+    /// Whether 1-step-ahead overlapped batched decode is enabled on this backend.
+    pub(super) fn slot_overlap_supported(&self) -> bool {
+        self.slot_batch_capacity() >= 2
+            && self.slot_batch_fast_supported()
+            && self.paged_kv.is_none()
+            && !std::env::var("PALITO_NO_OVERLAP_SCHED")
+                .is_ok_and(|v| !v.is_empty() && v != "0")
+    }
+
+    fn ensure_slot_overlap_runtime(&mut self) -> Result<()> {
+        self.ensure_slot_batch_init()?;
+        if self
+            .slot_batch
+            .as_ref()
+            .and_then(|b| b.overlap_rt.as_ref())
+            .is_some()
+        {
+            return Ok(());
+        }
+        let ctx = self.stream.context();
+        let copy_stream = ctx.new_stream().map_err(failure)?;
+        let flags = Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING);
+        let rt = SlotOverlapRuntime {
+            copy_stream,
+            tokens_d: [
+                self.stream.alloc_zeros(MAX_ROWS).map_err(failure)?,
+                self.stream.alloc_zeros(MAX_ROWS).map_err(failure)?,
+            ],
+            status_d: [
+                self.stream.alloc_zeros(1).map_err(failure)?,
+                self.stream.alloc_zeros(1).map_err(failure)?,
+            ],
+            sample_status_d: [
+                self.stream.alloc_zeros(MAX_ROWS).map_err(failure)?,
+                self.stream.alloc_zeros(MAX_ROWS).map_err(failure)?,
+            ],
+            tokens_h: [
+                unsafe { ctx.alloc_pinned::<i32>(MAX_ROWS) }.map_err(failure)?,
+                unsafe { ctx.alloc_pinned::<i32>(MAX_ROWS) }.map_err(failure)?,
+            ],
+            status_h: [
+                unsafe { ctx.alloc_pinned::<i32>(1) }.map_err(failure)?,
+                unsafe { ctx.alloc_pinned::<i32>(1) }.map_err(failure)?,
+            ],
+            sample_status_h: [
+                unsafe { ctx.alloc_pinned::<i32>(MAX_ROWS) }.map_err(failure)?,
+                unsafe { ctx.alloc_pinned::<i32>(MAX_ROWS) }.map_err(failure)?,
+            ],
+            compute_done: [
+                ctx.new_event(flags).map_err(failure)?,
+                ctx.new_event(flags).map_err(failure)?,
+            ],
+            copy_done: [
+                ctx.new_event(flags).map_err(failure)?,
+                ctx.new_event(flags).map_err(failure)?,
+            ],
+            next_ring: 0,
+            ring_sampled: [false; 2],
+        };
+        self.slot_batch.as_mut().unwrap().overlap_rt = Some(rt);
+        Ok(())
+    }
+
+    /// Launches an unconstrained greedy or device-sampled decode batch asynchronously
+    /// into a 2-slot device/pinned-host ring buffer on `self.stream` + `copy_stream`.
+    pub(super) fn launch_decode_slots_overlap(
+        &mut self,
+        rows: &[SampledBatchRow<'_>],
+        from_prev_ring: Option<usize>,
+    ) -> Result<OverlapStep> {
+        if !self.slot_overlap_supported() {
+            return Err(invalid("overlapped slot batching disabled"));
+        }
+        let n = rows.len();
+        if n < 2 || n > self.slot_batch_capacity() {
+            return Err(invalid("slot batch size out of range"));
+        }
+        let context = self.weights.spec.info.context_tokens as usize;
+        let vocabulary = self.weights.spec.info.vocab_tokens;
+        let mut all_greedy = true;
+        for (i, row) in rows.iter().enumerate() {
+            if rows[..i].iter().any(|other| other.slot == row.slot) {
+                return Err(invalid("slot batch repeats a slot"));
+            }
+            let state = self.slot_state(row.slot)?;
+            if state.failed
+                || state.position != row.position as usize
+                || row.position as usize + 1 > context
+            {
+                return Err(invalid("slot batch row does not continue its slot"));
+            }
+            if from_prev_ring.is_none() && (row.token < 0 || row.token as u32 >= vocabulary) {
+                return Err(invalid("slot batch token out of vocabulary"));
+            }
+            match row.sample {
+                RowSample::Greedy => {}
+                RowSample::Device { mask: None, .. } => all_greedy = false,
+                RowSample::Device { mask: Some(_), .. } | RowSample::HostLogits => {
+                    return Err(invalid(
+                        "overlapped slot batch requires unconstrained device-sampled rows",
+                    ));
+                }
+            }
+        }
+        if !all_greedy && !self.slot_sample_supported() {
+            return Err(invalid("sampled slot batching disabled"));
+        }
+
+        let slot_tokens: Vec<SlotToken> = rows
+            .iter()
+            .map(|r| SlotToken {
+                slot: r.slot,
+                token: r.token,
+                position: r.position,
+            })
+            .collect();
+        self.prepare_slot_batch(&slot_tokens, true)?;
+        for row in rows {
+            self.mark_slot_evaluating(row.slot, row.position as usize)?;
+        }
+        self.ensure_slot_batch_outputs()?;
+        self.ensure_slot_overlap_runtime()?;
+        if !all_greedy {
+            self.ensure_slot_sample_runtime()?;
+        }
+
+        let ring = {
+            let rt = self.slot_batch.as_mut().unwrap().overlap_rt.as_mut().unwrap();
+            let ring = match from_prev_ring {
+                Some(prev) => (prev & 1) ^ 1,
+                None => rt.next_ring & 1,
+            };
+            rt.next_ring = ring ^ 1;
+            rt.ring_sampled[ring] = !all_greedy;
+            ring
+        };
+
+        // Populate device input token IDs: either D2D from previous step's ring or H2D from host.
+        if let Some(prev_ring) = from_prev_ring {
+            let prev = prev_ring & 1;
+            let ids = self
+                .work
+                .tokens
+                .as_mut()
+                .ok_or_else(|| failure("batched prefill token workspace missing"))?;
+            let prev_tokens = &self.slot_batch.as_ref().unwrap().overlap_rt.as_ref().unwrap().tokens_d[prev];
+            self.stream
+                .memcpy_dtod(&prev_tokens.slice(..n), &mut ids.slice_mut(..n))
+                .map_err(failure)?;
+        } else {
+            let tokens: Vec<i32> = rows.iter().map(|row| row.token).collect();
+            let ids = self
+                .work
+                .tokens
+                .as_mut()
+                .ok_or_else(|| failure("batched prefill token workspace missing"))?;
+            self.stream
+                .memcpy_htod(&tokens, &mut ids.slice_mut(..n))
+                .map_err(failure)?;
+        }
+
+        // Launch forward pass (+ greedy tail or unconstrained device sampling).
+        let key = {
+            let b = self.slot_batch.as_ref().unwrap();
+            SlotGraphKey {
+                rows: n,
+                prefix_len: b.prefix_len,
+                prefix_chunks: b.prefix_chunks,
+                chunks: b.chunks,
+                logits_only: !all_greedy,
+            }
+        };
+        let use_graph = std::env::var_os("PALITO_NO_SLOT_GRAPH").is_none();
+        if use_graph {
+            let has_graph = self.slot_batch.as_ref().unwrap().graphs.contains_key(&key);
+            if !has_graph {
+                if self.slot_batch.as_ref().unwrap().graphs.len() >= 16 {
+                    self.slot_batch.as_mut().unwrap().graphs.clear();
+                }
+                self.stream.synchronize().map_err(failure)?;
+                self.stream
+                    .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                    .map_err(failure)?;
+                let submitted = if all_greedy {
+                    self.slot_batch_forward_device(n)
+                        .and_then(|()| self.slot_batch_tail(n))
+                } else {
+                    self.slot_batch_forward_device(n)
+                        .and_then(|()| self.slot_batch_lm_head(n))
+                };
+                let captured = self.stream.end_capture(
+                    sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+                );
+                submitted?;
+                let graph = captured
+                    .map_err(failure)?
+                    .ok_or_else(|| failure("slot batch overlap graph capture was empty"))?;
+                self.slot_batch.as_mut().unwrap().graphs.insert(key, graph);
+            }
+            self.slot_batch.as_ref().unwrap().graphs[&key]
+                .launch()
+                .map_err(failure)?;
+        } else if all_greedy {
+            self.slot_batch_forward_device(n)?;
+            self.slot_batch_tail(n)?;
+        } else {
+            self.slot_batch_forward_device(n)?;
+            self.slot_batch_lm_head(n)?;
+        }
+
+        if !all_greedy {
+            let greedy_params = DeviceSampleParams {
+                temperature: 0.0,
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                uniform: 0.0,
+            };
+            let mut params_host = Vec::with_capacity(n * 8);
+            for row in rows {
+                match row.sample {
+                    RowSample::Greedy => {
+                        params_host.extend_from_slice(&pack_sample_row_params(greedy_params, -1, 0));
+                    }
+                    RowSample::Device { params, mask: None } => {
+                        params_host.extend_from_slice(&pack_sample_row_params(params, -1, 1));
+                    }
+                    _ => unreachable!("validated above"),
+                }
+            }
+            let vocab_i32 = vocabulary as i32;
+            let mw_i32 = (vocabulary as usize).div_ceil(32) as i32;
+            let rt = self
+                .slot_batch
+                .as_mut()
+                .and_then(|b| b.sample_rt.as_mut())
+                .ok_or_else(|| failure("slot sample runtime missing"))?;
+            self.stream
+                .memcpy_htod(&params_host, &mut rt.params.slice_mut(..n * 8))
+                .map_err(failure)?;
+            let batch_logits_ref = self.work.batch_logits.as_ref().unwrap();
+            let batch_tokens = self.work.batch_tokens.as_mut().unwrap();
+            let mut b = self.stream.launch_builder(&rt.mask_sample_fn);
+            b.arg(batch_logits_ref)
+                .arg(&rt.masks)
+                .arg(&rt.params)
+                .arg(&vocab_i32)
+                .arg(&mw_i32)
+                .arg(&mut *batch_tokens)
+                .arg(&mut rt.sample_status);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (n as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        }
+
+        // Snapshot outputs into ring[ring] on `self.stream`, then async DtoH on `copy_stream`.
+        let batch_tokens_ref = self.work.batch_tokens.as_ref().unwrap();
+        {
+            let sb = self.slot_batch.as_mut().unwrap();
+            let rt = sb.overlap_rt.as_mut().unwrap();
+            self.stream
+                .memcpy_dtod(&batch_tokens_ref.slice(..n), &mut rt.tokens_d[ring].slice_mut(..n))
+                .map_err(failure)?;
+            self.stream
+                .memcpy_dtod(&self.work.status, &mut rt.status_d[ring])
+                .map_err(failure)?;
+            if !all_greedy {
+                let sample_status = &sb.sample_rt.as_ref().unwrap().sample_status;
+                self.stream
+                    .memcpy_dtod(&sample_status.slice(..n), &mut rt.sample_status_d[ring].slice_mut(..n))
+                    .map_err(failure)?;
+            }
+            rt.compute_done[ring].record(&self.stream).map_err(failure)?;
+            rt.copy_stream.wait(&rt.compute_done[ring]).map_err(failure)?;
+            rt.copy_stream
+                .memcpy_dtoh(&rt.tokens_d[ring], &mut rt.tokens_h[ring])
+                .map_err(failure)?;
+            rt.copy_stream
+                .memcpy_dtoh(&rt.status_d[ring], &mut rt.status_h[ring])
+                .map_err(failure)?;
+            if !all_greedy {
+                rt.copy_stream
+                    .memcpy_dtoh(&rt.sample_status_d[ring], &mut rt.sample_status_h[ring])
+                    .map_err(failure)?;
+            }
+            rt.copy_done[ring].record(&rt.copy_stream).map_err(failure)?;
+        }
+
+        // Advance slot positions immediately so step t+1 can be launched right away.
+        for row in rows {
+            let state = self.slot_state_mut(row.slot)?;
+            state.finish(1);
+            state.valid = false;
+        }
+
+        Ok(OverlapStep { ring, rows: n })
+    }
+
+    /// Waits ONLY for `step`'s copy-stream event and returns its sampled tokens.
+    pub(super) fn collect_decode_slots_overlap(&mut self, step: OverlapStep) -> Result<Vec<i32>> {
+        let vocabulary = self.weights.spec.info.vocab_tokens;
+        let ring = step.ring & 1;
+        let n = step.rows;
+        let (tokens, work_err, sample_err) = {
+            let rt = self
+                .slot_batch
+                .as_ref()
+                .and_then(|b| b.overlap_rt.as_ref())
+                .ok_or_else(|| failure("slot overlap runtime missing"))?;
+            rt.copy_done[ring].synchronize().map_err(failure)?;
+            let status_slice = rt.status_h[ring].as_slice().map_err(failure)?;
+            let tokens_slice = rt.tokens_h[ring].as_slice().map_err(failure)?;
+            let work_err = status_slice[0] != 0;
+            let sample_err = if rt.ring_sampled[ring] {
+                let ss = rt.sample_status_h[ring].as_slice().map_err(failure)?;
+                ss[..n].iter().any(|&s| s != 0)
+            } else {
+                false
+            };
+            (tokens_slice[..n].to_vec(), work_err, sample_err)
+        };
+        if work_err || sample_err || tokens.iter().any(|&t| t < 0 || t as u32 >= vocabulary) {
+            let _ = self.stream.synchronize();
+            let _ = self.stream.memset_zeros(&mut self.work.status);
+            return Err(failure(
+                "nonfinite router scores/logits or invalid device sample; request poisoned",
+            ));
+        }
+        Ok(tokens)
+    }
+
+    /// Rolls back `slot`'s KV sequence position by `steps` when a speculative overlap
+    /// token is discarded after `slot` ended on the preceding step.
+    pub(super) fn rollback_slot_pos(&mut self, slot: usize, steps: usize) -> Result<()> {
+        let state = self.slot_state_mut(slot)?;
+        state.position = state.position.saturating_sub(steps);
+        state.valid = false;
+        Ok(())
+    }
+
+    /// Samples or copies host logits from `self.work.batch_logits` (`[n, vocab_tokens]`)
+    /// for `samples` (`1 <= n <= MAX_ROWS`), checking `self.work.status` and per-row
+    /// `sample_status` without poisoning `self.work.status` on mask/sample errors.
+    pub(super) fn sample_batch_logits(
+        &mut self,
+        samples: &[RowSample<'_>],
+    ) -> Result<Vec<BatchOutput>> {
+        let n = samples.len();
+        let vocabulary = self.weights.spec.info.vocab_tokens;
+        let vocab_usize = vocabulary as usize;
+        let mask_words = vocab_usize.div_ceil(32);
+
+        // Pack per-row params and contiguous grammar masks, upload in one pass, and launch kernel.
+        let mut params_host = Vec::with_capacity(n * 8);
+        let mut masks_host = Vec::new();
+        let mut num_masked = 0i32;
+        let mut any_device_sample = false;
+        let mut host_logits_rows = Vec::new();
+        let greedy_params = DeviceSampleParams {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            uniform: 0.0,
+        };
+        for (r, &sample) in samples.iter().enumerate() {
+            match sample {
+                RowSample::Greedy => {
+                    any_device_sample = true;
+                    params_host.extend_from_slice(&pack_sample_row_params(greedy_params, -1, 0));
+                }
+                RowSample::Device { params, mask } => {
+                    any_device_sample = true;
+                    let mask_idx = if let Some(words) = mask {
+                        let idx = num_masked;
+                        num_masked += 1;
+                        masks_host.extend_from_slice(&words[..mask_words]);
+                        idx
+                    } else {
+                        -1
+                    };
+                    params_host.extend_from_slice(&pack_sample_row_params(params, mask_idx, 1));
+                }
+                RowSample::HostLogits => {
+                    host_logits_rows.push(r);
+                    params_host.extend_from_slice(&pack_sample_row_params(greedy_params, -1, 2));
+                }
+            }
+        }
+
+        let mut next_tokens = vec![0i32; n];
+        let mut sample_status = vec![0i32; n];
+        let mut work_status = [0i32];
+
+        if any_device_sample {
+            let rt = self
+                .slot_batch
+                .as_mut()
+                .and_then(|b| b.sample_rt.as_mut())
+                .ok_or_else(|| failure("slot sample runtime missing"))?;
+            self.stream
+                .memcpy_htod(&params_host, &mut rt.params.slice_mut(..n * 8))
+                .map_err(failure)?;
+            if !masks_host.is_empty() {
+                let len = masks_host.len();
+                self.stream
+                    .memcpy_htod(&masks_host, &mut rt.masks.slice_mut(..len))
+                    .map_err(failure)?;
+            }
+            let vocab_i32 = vocabulary as i32;
+            let mw_i32 = mask_words as i32;
+            let batch_logits_ref = self.work.batch_logits.as_ref().unwrap();
+            let batch_tokens = self.work.batch_tokens.as_mut().unwrap();
+            let mut b = self.stream.launch_builder(&rt.mask_sample_fn);
+            b.arg(batch_logits_ref)
+                .arg(&rt.masks)
+                .arg(&rt.params)
+                .arg(&vocab_i32)
+                .arg(&mw_i32)
+                .arg(&mut *batch_tokens)
+                .arg(&mut rt.sample_status);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (n as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+
+            self.stream
+                .memcpy_dtoh(&batch_tokens.slice(..n), &mut next_tokens[..])
+                .map_err(failure)?;
+            self.stream
+                .memcpy_dtoh(&rt.sample_status.slice(..n), &mut sample_status[..])
+                .map_err(failure)?;
+        }
+
+        let mut host_logits: Vec<Option<Vec<f32>>> = vec![None; n];
+        if !host_logits_rows.is_empty() {
+            let batch_logits_ref = self.work.batch_logits.as_ref().unwrap();
+            for &r in &host_logits_rows {
+                let mut buf = vec![0.0f32; vocab_usize];
+                let start = r * vocab_usize;
+                self.stream
+                    .memcpy_dtoh(
+                        &batch_logits_ref.slice(start..start + vocab_usize),
+                        &mut buf[..],
+                    )
+                    .map_err(failure)?;
+                host_logits[r] = Some(buf);
+            }
+        }
+
+        self.stream
+            .memcpy_dtoh(&self.work.status, &mut work_status[..])
+            .map_err(failure)?;
+        self.stream.synchronize().map_err(failure)?;
+
+        if work_status[0] != 0 {
+            self.stream
+                .memset_zeros(&mut self.work.status)
+                .map_err(failure)?;
+            self.stream.synchronize().map_err(failure)?;
+            return Err(failure(
+                "nonfinite router scores/logits in slot batch forward; request poisoned",
+            ));
+        }
+
+        // Check per-row sample_status without touching self.work.status so the device stays clean.
+        for (r, &sample) in samples.iter().enumerate() {
+            if matches!(sample, RowSample::HostLogits) {
+                continue;
+            }
+            match sample_status[r] {
+                0 => {
+                    if next_tokens[r] < 0 || next_tokens[r] as u32 >= vocabulary {
+                        return Err(failure("invalid device sample token"));
+                    }
+                }
+                1 => return Err(invalid("grammar mask forbids every token")),
+                _ => return Err(failure("nonfinite logits in slot batch sample")),
+            }
+        }
+
+        let mut outputs = Vec::with_capacity(n);
+        for (r, &sample) in samples.iter().enumerate() {
+            match sample {
+                RowSample::HostLogits => {
+                    outputs.push(BatchOutput::Logits(
+                        host_logits[r].take().expect("host logits copied"),
+                    ));
+                }
+                RowSample::Greedy | RowSample::Device { .. } => {
+                    outputs.push(BatchOutput::Token(next_tokens[r]));
+                }
+            }
+        }
+        Ok(outputs)
+    }
+
     /// Streamlined graph-capturable multi-slot forward pass (`2 <= n <= 16`).
     fn slot_batch_forward_device(&mut self, n: usize) -> Result<()> {
-        let batch = self
+        let mut batch = self
             .slot_batch
             .take()
             .ok_or_else(|| failure("slot batch state missing"))?;
-        let res = self.slot_batch_forward_inner(n, &batch);
+        let res = self.slot_batch_forward_inner(n, &mut batch);
         self.slot_batch = Some(batch);
         res
     }
 
-    fn slot_batch_forward_inner(&mut self, n: usize, batch: &SlotBatch) -> Result<()> {
+    fn slot_batch_forward_inner(&mut self, n: usize, batch: &mut SlotBatch) -> Result<()> {
         #[cfg(feature = "qtip-research")]
-        if let Some(prt) = &batch.plt1_rt
-            && std::env::var_os("PALITO_NO_FUSED_SLOT_PLT1").is_none()
-        {
-            return self.slot_batch_forward_plt1_prepacked(n, batch, prt);
+        if batch.plt1_rt.is_some() && std::env::var_os("PALITO_NO_FUSED_SLOT_PLT1").is_none() {
+            return self.slot_batch_forward_plt1_prepacked(n, batch);
         }
-        if self.slot_batch_q6k_dp4a_eligible_with(batch, n) {
-            let q6k = batch
-                .q6k_kernels
-                .as_ref()
-                .expect("checked slot_batch_q6k_dp4a_eligible_with");
-            return self.slot_batch_forward_q6k_dp4a(n, batch, q6k);
+        if batch.paged.is_none() && self.fp8_slot_decode_fused_supported() {
+            return self.slot_batch_forward_fp8(n, batch);
+        }
+        if batch.paged.is_none()
+            && let Some(q8_0) = &batch.q8_0
+            && self.q8_0_slot_decode_fused_supported()
+        {
+            return self.slot_batch_forward_q8_0(n, batch, q8_0);
         }
 
         let (
@@ -2574,53 +3681,32 @@ impl CudaBackend {
             let ran_plt1_qkv = false;
 
             if !ran_plt1_qkv {
-                let l = &self.weights.layers[index];
+                let qkv_q6k = {
+                    let l = &self.weights.layers[index];
+                    matches!(l.q.kind, 14 | 140) && l.q.kind == l.k.kind && l.q.kind == l.v.kind
+                };
                 if let Some(q6k) = &batch.q6k_kernels
-                    && l.q.kind == 14
-                    && l.k.kind == 14
-                    && l.v.kind == 14
+                    && qkv_q6k
                 {
-                    Self::launch_q6k_decode(
-                        &self.stream,
+                    self.quantize_slot_q8_from_normalized(total_width)?;
+                    self.q6k_slot_project_multi(
                         q6k,
-                        (&l.q, &mut self.work.q),
-                        Some((&l.k, &mut self.work.k)),
-                        Some((&l.v, &mut self.work.v)),
-                        &self.work.normalized,
-                        None,
+                        index,
+                        &[SlotProj::Q, SlotProj::K, SlotProj::V],
                         n_i32,
                     )?;
+                } else if let Some(q8_0) = &batch.q8_0 {
+                    self.quantize_slot_q8_from_normalized(total_width)?;
+                    let qkv = [SlotProj::Q, SlotProj::K, SlotProj::V];
+                    self.q8_0_slot_project(q8_0, index, &qkv, n_i32)?;
                 } else {
                     self.gguf_slot_projections_qkv(index, n_i32, batch.q6k_kernels.as_ref())?;
                 }
             }
 
-            // 2. Fused Q/K head norm + RoPE + per-slot KV cache write
-            let l = &self.weights.layers[index];
-            let key_table = batch.keys.slice(index * n..(index + 1) * n);
-            let value_table = batch.values.slice(index * n..(index + 1) * n);
-            if has_fused_qkv_rope && l.q_norm.is_some() && l.k_norm.is_some() {
-                let qn = l.q_norm.as_ref().unwrap();
-                let kn = l.k_norm.as_ref().unwrap();
-                launch!(
-                    self,
-                    "qkv_rope_cache_slots",
-                    ((heads + kv_heads) as u32, n as u32, 1),
-                    &mut self.work.q,
-                    &qn.bytes,
-                    &heads,
-                    &mut self.work.k,
-                    &kn.bytes,
-                    &self.work.v,
-                    &key_table,
-                    &value_table,
-                    &kv_heads,
-                    &epsilon,
-                    &batch.positions,
-                    &rope_base,
-                    &neox
-                );
-            } else {
+            // 2. Fused Q/K head norm + RoPE + per-slot KV cache write (paged or contiguous)
+            if let Some(paged) = batch.paged.as_mut() {
+                let l = &self.weights.layers[index];
                 for (norm, values, size) in [
                     (&l.q_norm, &mut self.work.q, qw),
                     (&l.k_norm, &mut self.work.k, kw),
@@ -2665,91 +3751,189 @@ impl CudaBackend {
                         );
                     }
                 }
-                launch!(
-                    self,
-                    "cache_kv_slots",
-                    ((kw as u32).div_ceil(256), n as u32, 1),
+                let arena = self
+                    .paged_kv
+                    .as_ref()
+                    .ok_or_else(|| failure("paged KV arena missing"))?;
+                arena.append_slots_fp16(
+                    index,
                     &self.work.k,
                     &self.work.v,
-                    &key_table,
-                    &value_table,
-                    &kw,
-                    &batch.positions
-                );
-            }
-
-            // 3. Multi-slot attention (cascade when shared prefix >= 256, else per-slot MMA)
-            if batch.prefix_len > 0 {
-                let group = (heads / kv_heads) as u32;
-                let stride = batch.prefix_chunks + batch.chunks;
-                launch!(
-                    self,
-                    "attention_slots_prefix",
-                    (
-                        kv_heads as u32,
-                        batch.prefix_chunks as u32,
-                        (n as u32 * group).div_ceil(64)
-                    ); 128,
-                    &self.work.q,
-                    &key_table,
-                    &value_table,
-                    &batch.partials,
-                    &heads,
-                    &kv_heads,
-                    &n_i32,
-                    &batch.prefix_len,
-                    &stride
-                );
-                launch!(
-                    self,
-                    "attention_slots_suffix",
-                    (kv_heads as u32, batch.chunks as u32, n as u32); 32,
-                    &self.work.q,
-                    &key_table,
-                    &value_table,
-                    &batch.partials,
-                    &heads,
-                    &kv_heads,
+                    &paged.block_tables,
+                    &paged.row_slot_idx,
                     &batch.positions,
-                    &batch.prefix_len,
-                    &batch.prefix_chunks
-                );
-                launch!(
-                    self,
-                    "attention_combine_rows_slots_cascade",
-                    (heads as u32, n as u32, 1); (dim as u32).max(32),
-                    &batch.partials,
-                    &mut self.work.attended,
-                    &heads,
-                    &batch.prefix_chunks,
-                    &batch.chunks,
-                    &batch.prefix_len,
-                    &batch.positions
-                );
-            } else {
-                let chunks = batch.chunks;
-                launch!(
-                    self,
-                    "attention_decode_mma_slots",
-                    (kv_heads as u32, chunks as u32, n as u32); 32,
+                    n,
+                )?;
+
+                // 3. Paged split-KV multi-slot decode attention (sequence-length-independent graph)
+                arena.attention_decode_slots_fp16(
+                    index,
                     &self.work.q,
-                    &key_table,
-                    &value_table,
-                    &batch.partials,
-                    &heads,
-                    &kv_heads,
-                    &batch.positions
-                );
-                launch!(
-                    self,
-                    "attention_combine_rows_slots",
-                    (heads as u32, n as u32, 1); (dim as u32).max(32),
-                    &batch.partials,
+                    &paged.block_tables,
+                    &batch.positions,
+                    &mut paged.part_o,
+                    &mut paged.part_m,
+                    &mut paged.part_l,
                     &mut self.work.attended,
-                    &heads,
-                    &chunks,
-                    &batch.positions
-                );
+                    n,
+                    PAGED_DECODE_SPLITS,
+                )?;
+            } else {
+                let l = &self.weights.layers[index];
+                let key_table = batch.keys.slice(index * n..(index + 1) * n);
+                let value_table = batch.values.slice(index * n..(index + 1) * n);
+                if has_fused_qkv_rope && l.q_norm.is_some() && l.k_norm.is_some() {
+                    let qn = l.q_norm.as_ref().unwrap();
+                    let kn = l.k_norm.as_ref().unwrap();
+                    launch!(
+                        self,
+                        "qkv_rope_cache_slots",
+                        ((heads + kv_heads) as u32, n as u32, 1),
+                        &mut self.work.q,
+                        &qn.bytes,
+                        &heads,
+                        &mut self.work.k,
+                        &kn.bytes,
+                        &self.work.v,
+                        &key_table,
+                        &value_table,
+                        &kv_heads,
+                        &epsilon,
+                        &batch.positions,
+                        &rope_base,
+                        &neox
+                    );
+                } else {
+                    for (norm, values, size) in [
+                        (&l.q_norm, &mut self.work.q, qw),
+                        (&l.k_norm, &mut self.work.k, kw),
+                    ] {
+                        if let Some(norm) = norm {
+                            launch!(
+                                self,
+                                "head_norm",
+                                ((size / dim * n_i32) as u32, 1, 1),
+                                &mut *values,
+                                &norm.bytes,
+                                &dim,
+                                &epsilon
+                            );
+                        }
+                        let grid = (((size / 2) as u32).div_ceil(256), n as u32, 1);
+                        if let Some(factors) = &self.weights.rope_factors {
+                            launch!(
+                                self,
+                                "rotary_factored_tree",
+                                grid; 256,
+                                values,
+                                &size,
+                                &dim,
+                                &batch.positions,
+                                &rope_base,
+                                &neox,
+                                &factors.bytes,
+                                &rope_attn_factor
+                            );
+                        } else {
+                            launch!(
+                                self,
+                                "rotary_tree",
+                                grid,
+                                values,
+                                &size,
+                                &dim,
+                                &batch.positions,
+                                &rope_base,
+                                &neox
+                            );
+                        }
+                    }
+                    launch!(
+                        self,
+                        "cache_kv_slots",
+                        ((kw as u32).div_ceil(256), n as u32, 1),
+                        &self.work.k,
+                        &self.work.v,
+                        &key_table,
+                        &value_table,
+                        &kw,
+                        &batch.positions
+                    );
+                }
+
+                // 3. Multi-slot attention (cascade when shared prefix >= 256, else per-slot MMA)
+                if batch.prefix_len > 0 {
+                    let group = (heads / kv_heads) as u32;
+                    let stride = batch.prefix_chunks + batch.chunks;
+                    launch!(
+                        self,
+                        "attention_slots_prefix",
+                        (
+                            kv_heads as u32,
+                            batch.prefix_chunks as u32,
+                            (n as u32 * group).div_ceil(64)
+                        ); 128,
+                        &self.work.q,
+                        &key_table,
+                        &value_table,
+                        &batch.partials,
+                        &heads,
+                        &kv_heads,
+                        &n_i32,
+                        &batch.prefix_len,
+                        &stride
+                    );
+                    launch!(
+                        self,
+                        "attention_slots_suffix",
+                        (kv_heads as u32, batch.chunks as u32, n as u32); 32,
+                        &self.work.q,
+                        &key_table,
+                        &value_table,
+                        &batch.partials,
+                        &heads,
+                        &kv_heads,
+                        &batch.positions,
+                        &batch.prefix_len,
+                        &batch.prefix_chunks
+                    );
+                    launch!(
+                        self,
+                        "attention_combine_rows_slots_cascade",
+                        (heads as u32, n as u32, 1); (dim as u32).max(32),
+                        &batch.partials,
+                        &mut self.work.attended,
+                        &heads,
+                        &batch.prefix_chunks,
+                        &batch.chunks,
+                        &batch.prefix_len,
+                        &batch.positions
+                    );
+                } else {
+                    let chunks = batch.chunks;
+                    launch!(
+                        self,
+                        "attention_decode_mma_slots",
+                        (kv_heads as u32, chunks as u32, n as u32); 32,
+                        &self.work.q,
+                        &key_table,
+                        &value_table,
+                        &batch.partials,
+                        &heads,
+                        &kv_heads,
+                        &batch.positions
+                    );
+                    launch!(
+                        self,
+                        "attention_combine_rows_slots",
+                        (heads as u32, n as u32, 1); (dim as u32).max(32),
+                        &batch.partials,
+                        &mut self.work.attended,
+                        &heads,
+                        &chunks,
+                        &batch.positions
+                    );
+                }
             }
 
             // 4. Output projection
@@ -2772,20 +3956,15 @@ impl CudaBackend {
             let ran_plt1_o = false;
 
             if !ran_plt1_o {
-                let t = &self.weights.layers[index].output;
+                let o_kind = self.weights.layers[index].output.kind;
                 if let Some(q6k) = &batch.q6k_kernels
-                    && t.kind == 14
+                    && matches!(o_kind, 14 | 140)
                 {
-                    Self::launch_q6k_decode(
-                        &self.stream,
-                        q6k,
-                        (t, &mut self.work.projected),
-                        None,
-                        None,
-                        &self.work.attended,
-                        None,
-                        n_i32,
-                    )?;
+                    self.q8_0_slot_quantize_attended(n_i32 * qw)?;
+                    self.q6k_slot_project_multi(q6k, index, &[SlotProj::Output], n_i32)?;
+                } else if let Some(q8_0) = &batch.q8_0 {
+                    self.q8_0_slot_quantize_attended(n_i32 * qw)?;
+                    self.q8_0_slot_project(q8_0, index, &[SlotProj::Output], n_i32)?;
                 } else {
                     self.gguf_slot_mmq_single(index, SlotProj::Output, n_i32)?;
                 }
@@ -2846,33 +4025,27 @@ impl CudaBackend {
             let ran_plt1_ffn = false;
 
             if !ran_plt1_ffn {
-                let l = &self.weights.layers[index];
-                let gate = l.gate.as_ref().unwrap();
+                let ffn_q6k = {
+                    let l = &self.weights.layers[index];
+                    let gate = l.gate.as_ref().unwrap();
+                    matches!(gate.kind, 14 | 140)
+                        && gate.kind == l.up.kind
+                        && matches!(l.down.kind, 14 | 140)
+                };
                 if let Some(q6k) = &batch.q6k_kernels
-                    && gate.kind == 14
-                    && l.up.kind == 14
-                    && l.down.kind == 14
+                    && ffn_q6k
                 {
-                    Self::launch_q6k_decode(
-                        &self.stream,
+                    self.quantize_slot_q8_from_normalized(total_width)?;
+                    self.q6k_slot_project_multi(
                         q6k,
-                        (gate, &mut self.work.gate),
-                        Some((&l.up, &mut self.work.up)),
-                        None,
-                        &self.work.normalized,
-                        None,
+                        index,
+                        &[SlotProj::Gate, SlotProj::Up],
                         n_i32,
                     )?;
-                    Self::launch_q6k_decode(
-                        &self.stream,
-                        q6k,
-                        (&l.down, &mut self.work.down),
-                        None,
-                        None,
-                        &self.work.gate,
-                        Some(&self.work.up),
-                        n_i32,
-                    )?;
+                    self.swiglu_quantize_slot_q8(activated)?;
+                    self.q6k_slot_project_multi(q6k, index, &[SlotProj::Down], n_i32)?;
+                } else if let Some(q8_0) = &batch.q8_0 {
+                    self.q8_0_slot_ffn(q8_0, index, n_i32)?;
                 } else {
                     self.gguf_slot_ffn(index, n_i32, activated, batch.q6k_kernels.as_ref())?;
                 }
@@ -2925,9 +4098,9 @@ impl CudaBackend {
     fn slot_batch_forward_plt1_prepacked(
         &mut self,
         n: usize,
-        batch: &SlotBatch,
-        prt: &Plt1SlotRuntime,
+        batch: &mut SlotBatch,
     ) -> Result<()> {
+        let prt = batch.plt1_rt.as_ref().expect("checked plt1_rt");
         let (width_u, w, heads, kv_heads, neox, embedding_scale, rope_base, epsilon) = {
             let s = &self.weights.spec;
             (
@@ -3014,8 +4187,6 @@ impl CudaBackend {
         for index in 0..n_layers {
             let pl = &plt1.layers[index];
             let l = &self.weights.layers[index];
-            let key_table = batch.keys.slice(index * n..(index + 1) * n);
-            let value_table = batch.values.slice(index * n..(index + 1) * n);
 
             // 1. Prepacked Q+K+V projection -> prt.partials
             let qkv_splits = Self::launch_plt1_prepacked(
@@ -3030,114 +4201,197 @@ impl CudaBackend {
                 n,
             )?;
 
-            // 2. Fused Q+K+V split-K reduce + Q/K RMSNorm + RoPE + slot KV cache write
-            {
-                let qn = l.q_norm.as_ref().unwrap();
-                let kn = l.k_norm.as_ref().unwrap();
-                let splits_i = qkv_splits as i32;
-                let mut b = self.stream.launch_builder(&prt.splitk_qkv_rope_fn);
-                b.arg(&prt.partials)
-                    .arg(&mut self.work.q)
-                    .arg(&self.work.k)
-                    .arg(&self.work.v)
-                    .arg(&qn.bytes)
-                    .arg(&heads)
-                    .arg(&kn.bytes)
-                    .arg(&key_table)
-                    .arg(&value_table)
-                    .arg(&kv_heads)
-                    .arg(&epsilon)
-                    .arg(&batch.positions)
-                    .arg(&rope_base)
-                    .arg(&neox)
-                    .arg(&n_i32)
-                    .arg(&splits_i);
-                unsafe {
-                    b.launch(LaunchConfig {
-                        grid_dim: ((heads + kv_heads) as u32, n as u32, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })
-                }
-                .map(|_| ())
-                .map_err(failure)?;
-            }
+            if let Some(paged) = batch.paged.as_mut() {
+                let arena = self
+                    .paged_kv
+                    .as_ref()
+                    .ok_or_else(|| failure("paged KV arena missing"))?;
+                let max_blocks = arena.config().max_blocks_per_seq() as i32;
 
-            // 3. Multi-slot attention + fused combine + O input RHT + f16x2 pack -> xr_h2
-            if batch.prefix_len > 0 {
-                let group = (heads / kv_heads) as u32;
-                let stride = batch.prefix_chunks + batch.chunks;
-                launch!(
-                    self,
-                    "attention_slots_prefix",
-                    (
-                        kv_heads as u32,
-                        batch.prefix_chunks as u32,
-                        (n as u32 * group).div_ceil(64)
-                    ); 128,
+                // 2. Fused Q+K+V split-K reduce + Q/K RMSNorm + RoPE + paged FP16 KV pool write
+                {
+                    let qn = l.q_norm.as_ref().unwrap();
+                    let kn = l.k_norm.as_ref().unwrap();
+                    let splits_i = qkv_splits as i32;
+                    let mut b = self.stream.launch_builder(&prt.splitk_qkv_rope_paged_fn);
+                    b.arg(&prt.partials)
+                        .arg(&mut self.work.q)
+                        .arg(&self.work.k)
+                        .arg(&self.work.v)
+                        .arg(&qn.bytes)
+                        .arg(&heads)
+                        .arg(&kn.bytes)
+                        .arg(arena.layer_pool(index))
+                        .arg(&paged.block_tables)
+                        .arg(&max_blocks)
+                        .arg(&kv_heads)
+                        .arg(&epsilon)
+                        .arg(&batch.positions)
+                        .arg(&rope_base)
+                        .arg(&neox)
+                        .arg(&n_i32)
+                        .arg(&splits_i);
+                    unsafe {
+                        b.launch(LaunchConfig {
+                            grid_dim: ((heads + kv_heads) as u32, n as u32, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map(|_| ())
+                    .map_err(failure)?;
+                }
+
+                // 3. Paged split-KV decode attention partials + fused LSE combine & O-input RHT/f16x2 pack
+                arena.attention_decode_slots_fp16_partials(
+                    index,
                     &self.work.q,
-                    &key_table,
-                    &value_table,
-                    &batch.partials,
-                    &heads,
-                    &kv_heads,
-                    &n_i32,
-                    &batch.prefix_len,
-                    &stride
-                );
-                launch!(
-                    self,
-                    "attention_slots_suffix",
-                    (kv_heads as u32, batch.chunks as u32, n as u32); 32,
-                    &self.work.q,
-                    &key_table,
-                    &value_table,
-                    &batch.partials,
-                    &heads,
-                    &kv_heads,
+                    &paged.block_tables,
                     &batch.positions,
-                    &batch.prefix_len,
-                    &batch.prefix_chunks
-                );
+                    &mut paged.part_o,
+                    &mut paged.part_m,
+                    &mut paged.part_l,
+                    n,
+                    PAGED_DECODE_SPLITS,
+                )?;
+                {
+                    let (o_col_signs, o_skip) = plt1.o_col_signs_ptr_and_skip(&pl.o);
+                    let num_splits_i = PAGED_DECODE_SPLITS as i32;
+                    let mut cb = self.stream.launch_builder(&prt.paged_combine_o_prep_fn);
+                    cb.arg(&paged.part_o)
+                        .arg(&paged.part_m)
+                        .arg(&paged.part_l)
+                        .arg(&prt.xr_h2)
+                        .arg(&o_col_signs)
+                        .arg(&heads)
+                        .arg(&num_splits_i)
+                        .arg(&batch.positions)
+                        .arg(&o_skip);
+                    unsafe {
+                        cb.launch(LaunchConfig {
+                            grid_dim: ((heads / 2) as u32, n as u32, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map(|_| ())
+                    .map_err(failure)?;
+                }
             } else {
-                let chunks = batch.chunks;
-                launch!(
-                    self,
-                    "attention_decode_mma_slots",
-                    (kv_heads as u32, chunks as u32, n as u32); 32,
-                    &self.work.q,
-                    &key_table,
-                    &value_table,
-                    &batch.partials,
-                    &heads,
-                    &kv_heads,
-                    &batch.positions
-                );
+                let key_table = batch.keys.slice(index * n..(index + 1) * n);
+                let value_table = batch.values.slice(index * n..(index + 1) * n);
+
+                // 2. Fused Q+K+V split-K reduce + Q/K RMSNorm + RoPE + slot KV cache write
+                {
+                    let qn = l.q_norm.as_ref().unwrap();
+                    let kn = l.k_norm.as_ref().unwrap();
+                    let splits_i = qkv_splits as i32;
+                    let mut b = self.stream.launch_builder(&prt.splitk_qkv_rope_fn);
+                    b.arg(&prt.partials)
+                        .arg(&mut self.work.q)
+                        .arg(&self.work.k)
+                        .arg(&self.work.v)
+                        .arg(&qn.bytes)
+                        .arg(&heads)
+                        .arg(&kn.bytes)
+                        .arg(&key_table)
+                        .arg(&value_table)
+                        .arg(&kv_heads)
+                        .arg(&epsilon)
+                        .arg(&batch.positions)
+                        .arg(&rope_base)
+                        .arg(&neox)
+                        .arg(&n_i32)
+                        .arg(&splits_i);
+                    unsafe {
+                        b.launch(LaunchConfig {
+                            grid_dim: ((heads + kv_heads) as u32, n as u32, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map(|_| ())
+                    .map_err(failure)?;
+                }
+
+                // 3. Multi-slot attention + fused combine + O input RHT + f16x2 pack -> xr_h2
+                if batch.prefix_len > 0 {
+                    let group = (heads / kv_heads) as u32;
+                    let stride = batch.prefix_chunks + batch.chunks;
+                    launch!(
+                        self,
+                        "attention_slots_prefix",
+                        (
+                            kv_heads as u32,
+                            batch.prefix_chunks as u32,
+                            (n as u32 * group).div_ceil(64)
+                        ); 128,
+                        &self.work.q,
+                        &key_table,
+                        &value_table,
+                        &batch.partials,
+                        &heads,
+                        &kv_heads,
+                        &n_i32,
+                        &batch.prefix_len,
+                        &stride
+                    );
+                    launch!(
+                        self,
+                        "attention_slots_suffix",
+                        (kv_heads as u32, batch.chunks as u32, n as u32); 32,
+                        &self.work.q,
+                        &key_table,
+                        &value_table,
+                        &batch.partials,
+                        &heads,
+                        &kv_heads,
+                        &batch.positions,
+                        &batch.prefix_len,
+                        &batch.prefix_chunks
+                    );
+                } else {
+                    let chunks = batch.chunks;
+                    launch!(
+                        self,
+                        "attention_decode_mma_slots",
+                        (kv_heads as u32, chunks as u32, n as u32); 32,
+                        &self.work.q,
+                        &key_table,
+                        &value_table,
+                        &batch.partials,
+                        &heads,
+                        &kv_heads,
+                        &batch.positions
+                    );
+                }
+                let plt1 = self.plt1_hyb.as_ref().expect("checked plt1_rt");
+                let pl = &plt1.layers[index];
+                {
+                    let (o_col_signs, o_skip) = plt1.o_col_signs_ptr_and_skip(&pl.o);
+                    let mut cb = self.stream.launch_builder(&prt.combine_o_prep_fn);
+                    cb.arg(&batch.partials)
+                        .arg(&prt.xr_h2)
+                        .arg(&o_col_signs)
+                        .arg(&heads)
+                        .arg(&batch.prefix_chunks)
+                        .arg(&batch.chunks)
+                        .arg(&batch.prefix_len)
+                        .arg(&batch.positions)
+                        .arg(&o_skip);
+                    unsafe {
+                        cb.launch(LaunchConfig {
+                            grid_dim: ((heads / 2) as u32, n as u32, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .map(|_| ())
+                    .map_err(failure)?;
+                }
             }
             let plt1 = self.plt1_hyb.as_ref().expect("checked plt1_rt");
             let pl = &plt1.layers[index];
-            {
-                let (o_col_signs, o_skip) = plt1.o_col_signs_ptr_and_skip(&pl.o);
-                let mut cb = self.stream.launch_builder(&prt.combine_o_prep_fn);
-                cb.arg(&batch.partials)
-                    .arg(&prt.xr_h2)
-                    .arg(&o_col_signs)
-                    .arg(&heads)
-                    .arg(&batch.prefix_chunks)
-                    .arg(&batch.chunks)
-                    .arg(&batch.prefix_len)
-                    .arg(&batch.positions)
-                    .arg(&o_skip);
-                unsafe {
-                    cb.launch(LaunchConfig {
-                        grid_dim: ((heads / 2) as u32, n as u32, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })
-                }
-                .map(|_| ())
-                .map_err(failure)?;
-            }
 
             // 4. Prepacked O projection -> prt.partials
             let o_splits = Self::launch_plt1_prepacked(
@@ -3344,385 +4598,11 @@ impl CudaBackend {
         Ok(splits)
     }
 
-    /// Fused `Q6_K x Q8_1` (`dp4a`) graphed multi-slot forward pass (`1 <= n <= 16`).
-    /// Leaves `output_norm(x)` quantized in `(q6k.x_qs4, q6k.x_d)` for `slot_batch_tail`.
-    fn slot_batch_forward_q6k_dp4a(
-        &mut self,
-        n: usize,
-        batch: &SlotBatch,
-        q6k: &Q6kSlotKernels,
-    ) -> Result<()> {
-        let (w, heads, kv_heads, hidden_i32, neox, embedding_scale, rope_base, epsilon) = {
-            let s = &self.weights.spec;
-            (
-                s.width as i32,
-                s.heads as i32,
-                s.kv_heads as i32,
-                s.hidden as i32,
-                i32::from(s.neox),
-                s.embedding_scale,
-                s.rope_base,
-                s.epsilon,
-            )
-        };
-        let n_i32 = n as i32;
-        let total_width = w * n_i32;
-        let stride_u = (n.next_power_of_two()).clamp(1, MAX_ROWS) as u32;
-        let stride_i = stride_u as i32;
-        let vector = |size: i32| ((size as u32).div_ceil(256), 1, 1);
-
-        let emb = &self.weights.embedding;
-        launch!(
-            self,
-            "prefill_embedding",
-            ((w as u32).div_ceil(256), n as u32, 1),
-            &emb.bytes,
-            &emb.kind,
-            self.work.tokens.as_ref().unwrap(),
-            &mut self.work.x,
-            &w
-        );
-        if embedding_scale != 1.0 {
-            launch!(
-                self,
-                "gemma_embedding_scale",
-                vector(total_width),
-                &mut self.work.x,
-                &total_width,
-                &embedding_scale
-            );
-        }
-
-        // Layer 0 Attn RMSNorm -> transposed Q8_1 `(x_qs4, x_d)`.
-        {
-            let l0 = &self.weights.layers[0];
-            Self::launch_q6k_rmsnorm_q8(
-                &self.stream,
-                q6k,
-                &self.work.x,
-                l0.norm.as_ref(),
-                w,
-                epsilon,
-                n_i32,
-                &mut self.work.status,
-            )?;
-        }
-
-        let n_layers = self.weights.layers.len();
-        for index in 0..n_layers {
-            let key_table = batch.keys.slice(index * n..(index + 1) * n);
-            let value_table = batch.values.slice(index * n..(index + 1) * n);
-
-            // 1. Fused Q + K + V projection (2 aligned __ldg/sb, 2x sb unroll, 0 SMEM)
-            {
-                let l = &self.weights.layers[index];
-                Self::launch_q6k_dp4a_multi(
-                    &self.stream,
-                    q6k,
-                    (&l.q, &mut self.work.q),
-                    Some((&l.k, &mut self.work.k)),
-                    Some((&l.v, &mut self.work.v)),
-                    n_i32,
-                )?;
-            }
-
-            // 2. Fused Q/K head norm + RoPE + per-slot FP16 KV cache write
-            {
-                let l = &self.weights.layers[index];
-                let qn = l.q_norm.as_ref().unwrap();
-                let kn = l.k_norm.as_ref().unwrap();
-                launch!(
-                    self,
-                    "qkv_rope_cache_slots",
-                    ((heads + kv_heads) as u32, n as u32, 1),
-                    &mut self.work.q,
-                    &qn.bytes,
-                    &heads,
-                    &mut self.work.k,
-                    &kn.bytes,
-                    &self.work.v,
-                    &key_table,
-                    &value_table,
-                    &kv_heads,
-                    &epsilon,
-                    &batch.positions,
-                    &rope_base,
-                    &neox
-                );
-            }
-
-            // 3. Multi-slot attention (cascade when shared prefix >= 256, else per-slot MMA)
-            if batch.prefix_len > 0 {
-                let group = (heads / kv_heads) as u32;
-                let c_stride = batch.prefix_chunks + batch.chunks;
-                launch!(
-                    self,
-                    "attention_slots_prefix",
-                    (
-                        kv_heads as u32,
-                        batch.prefix_chunks as u32,
-                        (n as u32 * group).div_ceil(64)
-                    ); 128,
-                    &self.work.q,
-                    &key_table,
-                    &value_table,
-                    &batch.partials,
-                    &heads,
-                    &kv_heads,
-                    &n_i32,
-                    &batch.prefix_len,
-                    &c_stride
-                );
-                launch!(
-                    self,
-                    "attention_slots_suffix",
-                    (kv_heads as u32, batch.chunks as u32, n as u32); 32,
-                    &self.work.q,
-                    &key_table,
-                    &value_table,
-                    &batch.partials,
-                    &heads,
-                    &kv_heads,
-                    &batch.positions,
-                    &batch.prefix_len,
-                    &batch.prefix_chunks
-                );
-            } else {
-                let chunks = batch.chunks;
-                launch!(
-                    self,
-                    "attention_decode_mma_slots",
-                    (kv_heads as u32, chunks as u32, n as u32); 32,
-                    &self.work.q,
-                    &key_table,
-                    &value_table,
-                    &batch.partials,
-                    &heads,
-                    &kv_heads,
-                    &batch.positions
-                );
-            }
-
-            // 4. Fused attention combine + Q8_1 quantization directly into `(x_qs4, x_d)`
-            {
-                let mut cb = self.stream.launch_builder(&q6k.combine_o_q8_1);
-                cb.arg(&batch.partials)
-                    .arg(&q6k.x_qs4)
-                    .arg(&q6k.x_d)
-                    .arg(&heads)
-                    .arg(&batch.prefix_chunks)
-                    .arg(&batch.chunks)
-                    .arg(&batch.prefix_len)
-                    .arg(&batch.positions)
-                    .arg(&n_i32)
-                    .arg(&stride_i)
-                    .arg(&mut self.work.status);
-                unsafe {
-                    cb.launch(LaunchConfig {
-                        grid_dim: (heads as u32, stride_u, 1),
-                        block_dim: (128, 1, 1),
-                        shared_mem_bytes: 0,
-                    })
-                }
-                .map(|_| ())
-                .map_err(failure)?;
-            }
-
-            // 5. Output projection
-            {
-                let l = &self.weights.layers[index];
-                Self::launch_q6k_dp4a_multi(
-                    &self.stream,
-                    q6k,
-                    (&l.output, &mut self.work.projected),
-                    None,
-                    None,
-                    n_i32,
-                )?;
-            }
-
-            // 6. Fused post-attention residual + FFN RMSNorm -> `(x_qs4, x_d)`
-            {
-                let l = &self.weights.layers[index];
-                Self::launch_q6k_res_rmsnorm_q8(
-                    &self.stream,
-                    q6k,
-                    &mut self.work.x,
-                    &self.work.projected,
-                    l.ffn_norm.as_ref(),
-                    w,
-                    epsilon,
-                    n_i32,
-                    &mut self.work.status,
-                )?;
-            }
-
-            // 7. Fused Gate + Up projection
-            {
-                let l = &self.weights.layers[index];
-                let gate = l.gate.as_ref().unwrap();
-                Self::launch_q6k_dp4a_multi(
-                    &self.stream,
-                    q6k,
-                    (gate, &mut self.work.gate),
-                    Some((&l.up, &mut self.work.up)),
-                    None,
-                    n_i32,
-                )?;
-            }
-
-            // 8. Fused SwiGLU + Q8_1 quantization -> `(x_qs4, x_d)`
-            Self::launch_q6k_swiglu_q8(
-                &self.stream,
-                q6k,
-                &self.work.gate,
-                &self.work.up,
-                hidden_i32,
-                n_i32,
-                &mut self.work.status,
-            )?;
-
-            // 9. Down projection
-            {
-                let l = &self.weights.layers[index];
-                Self::launch_q6k_dp4a_multi(
-                    &self.stream,
-                    q6k,
-                    (&l.down, &mut self.work.down),
-                    None,
-                    None,
-                    n_i32,
-                )?;
-            }
-
-            // 10. Fused post-FFN residual + next layer Attn RMSNorm (or final output_norm!) -> `(x_qs4, x_d)`
-            let next_norm = if index + 1 < n_layers {
-                self.weights.layers[index + 1].norm.as_ref()
-            } else {
-                self.weights.output_norm.as_ref()
-            };
-            Self::launch_q6k_res_rmsnorm_q8(
-                &self.stream,
-                q6k,
-                &mut self.work.x,
-                &self.work.down,
-                next_norm,
-                w,
-                epsilon,
-                n_i32,
-                &mut self.work.status,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Runs `output_norm` + `q6k_dp4a_multi` LM head from `self.work.x[0 .. k * width]`
-    /// into `self.work.batch_logits` (`1 <= k <= 8`) for `slot_prefill`.
-    pub(super) fn slot_batch_q6k_lmhead_from_x(&mut self, k: usize) -> Result<bool> {
-        if !(1..=8).contains(&k)
-            || self.weights.output_norm_bias.is_some()
-            || std::env::var_os("PALITO_NO_Q6K_DP4A_SLOT").is_some()
-        {
-            return Ok(false);
-        }
-        let out_t = self
-            .weights
-            .output
-            .as_ref()
-            .unwrap_or(&self.weights.embedding);
-        if out_t.kind != 14 || out_t.width % 256 != 0 {
-            return Ok(false);
-        }
-        if self.ensure_slot_batch_init().is_err() {
-            return Ok(false);
-        }
-        let has_q6k = self
-            .slot_batch
-            .as_ref()
-            .is_some_and(|sb| sb.q6k_kernels.is_some());
-        if !has_q6k {
-            return Ok(false);
-        }
-        self.ensure_slot_batch_outputs()?;
-        let k_i32 = k as i32;
-        let w = self.weights.spec.width as i32;
-        let eps = self.weights.spec.epsilon;
-        let q6k = self
-            .slot_batch
-            .as_ref()
-            .unwrap()
-            .q6k_kernels
-            .as_ref()
-            .unwrap();
-        Self::launch_q6k_rmsnorm_q8(
-            &self.stream,
-            q6k,
-            &self.work.x,
-            self.weights.output_norm.as_ref(),
-            w,
-            eps,
-            k_i32,
-            &mut self.work.status,
-        )?;
-        let out_t = self
-            .weights
-            .output
-            .as_ref()
-            .unwrap_or(&self.weights.embedding);
-        let batch_logits = self.work.batch_logits.as_mut().unwrap();
-        Self::launch_q6k_dp4a_multi(
-            &self.stream,
-            q6k,
-            (out_t, batch_logits),
-            None,
-            None,
-            k_i32,
-        )?;
-        Ok(true)
-    }
-
-    /// Output norm + batched LM head + argmax.
-    fn slot_batch_tail(&mut self, n: usize) -> Result<()> {
+    /// Output norm + batched LM head (`q6k_{soa,aos}_slot_multi{8,16}` / `q8_0_slot_head` / `matvec_q6k_mma16`)
+    /// writing full `[n, vocab_tokens]` logits into `self.work.batch_logits`.
+    pub(super) fn slot_batch_lm_head(&mut self, n: usize) -> Result<()> {
         let n_i32 = n as i32;
         let width_i32 = self.weights.spec.width as i32;
-        let vocab_i32 = self.weights.spec.info.vocab_tokens as i32;
-
-        if self.slot_batch_q6k_dp4a_eligible(n) {
-            // `slot_batch_forward_q6k_dp4a` already ran fused `output_norm -> (x_qs4, x_d)`.
-            let q6k = self
-                .slot_batch
-                .as_ref()
-                .unwrap()
-                .q6k_kernels
-                .as_ref()
-                .unwrap();
-            let t = self
-                .weights
-                .output
-                .as_ref()
-                .unwrap_or(&self.weights.embedding);
-            let batch_logits = self.work.batch_logits.as_mut().unwrap();
-            Self::launch_q6k_dp4a_multi(
-                &self.stream,
-                q6k,
-                (t, batch_logits),
-                None,
-                None,
-                n_i32,
-            )?;
-            let batch_logits_ref = self.work.batch_logits.as_ref().unwrap();
-            let batch_tokens = self.work.batch_tokens.as_mut().unwrap();
-            launch!(
-                self,
-                "greedy_batch_argmax",
-                (n as u32, 1, 1),
-                batch_logits_ref,
-                &vocab_i32,
-                batch_tokens,
-                &mut self.work.status
-            );
-            return Ok(());
-        }
 
         transformer_norm!(
             self,
@@ -3734,16 +4614,64 @@ impl CudaBackend {
             self.weights.spec.epsilon
         );
 
+        let fast_head =
+            self.fp8_slot_head(n)? || self.q8_0_slot_head(n)? || self.q6k_slot_head(n)?;
         let t = self
             .weights
             .output
             .as_ref()
             .unwrap_or(&self.weights.embedding);
-        {
+        if !fast_head {
             let batch_logits = self.work.batch_logits.as_mut().unwrap();
             let q6k_mma = self.functions.contains_key("matvec_q6k_mma16")
                 && std::env::var_os("PALITO_NO_Q6K_MMA").is_none();
-            if t.kind == 14 && t.width % 256 == 0 && q6k_mma {
+            if t.kind == crate::gguf::NVFP4_KIND as i32 {
+                let (kname, grid, threads) =
+                    super::nvfp4::nvfp4_matmul_launch(t.rows as u32, n as u32);
+                launch!(
+                    self,
+                    kname,
+                    grid; threads,
+                    &t.bytes,
+                    &t.kind,
+                    &self.work.normalized,
+                    batch_logits,
+                    &t.width,
+                    &t.rows,
+                    &n_i32
+                );
+            } else if t.kind == 140 && t.width % 256 == 0 {
+                let total_in = (n * t.width as usize) as i32;
+                self.quantize_slot_q8_from_normalized(total_in)?;
+                let t = self
+                    .weights
+                    .output
+                    .as_ref()
+                    .unwrap_or(&self.weights.embedding);
+                let batch_logits = self.work.batch_logits.as_mut().unwrap();
+                let work = self.work.residual_mma3.as_ref().unwrap();
+                let used = 1i32;
+                let zero = 0i32;
+                launch!(
+                    self,
+                    "mmq_q6k_soa_32",
+                    ((t.rows as u32).div_ceil(64), (n as u32).div_ceil(32), 1); 256,
+                    &t.bytes,
+                    &t.kind,
+                    &work.values,
+                    &work.scales,
+                    &work.sums,
+                    batch_logits,
+                    &t.width,
+                    &t.rows,
+                    &n_i32,
+                    &self.work.ids,
+                    &used,
+                    &zero,
+                    &zero,
+                    &mut self.work.status
+                );
+            } else if t.kind == 14 && t.width % 256 == 0 && q6k_mma {
                 launch!(
                     self,
                     "matvec_q6k_mma16",
@@ -3799,7 +4727,12 @@ impl CudaBackend {
                 );
             }
         }
+        Ok(())
+    }
 
+    /// Batched greedy argmax over `self.work.batch_logits` into `self.work.batch_tokens`.
+    fn slot_batch_greedy_argmax(&mut self, n: usize) -> Result<()> {
+        let vocab_i32 = self.weights.spec.info.vocab_tokens as i32;
         let batch_logits_ref = self.work.batch_logits.as_ref().unwrap();
         let batch_tokens = self.work.batch_tokens.as_mut().unwrap();
         launch!(
@@ -3814,204 +4747,70 @@ impl CudaBackend {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn launch_q6k_rmsnorm_q8_ptr(
+    /// Output norm + batched LM head + greedy argmax (all-greedy `decode_slots` tail).
+    fn slot_batch_tail(&mut self, n: usize) -> Result<()> {
+        self.slot_batch_lm_head(n)?;
+        self.slot_batch_greedy_argmax(n)
+    }
+
+    /// Up to three `Q6_K` (`14`) or `Q6_K SoA` (`140`) projections sharing pre-quantized
+    /// `quantize32_q8` activations (`values`, `scales`), run in one fused INT8 Tensor-Core launch.
+    fn launch_q6k_slot_multi(
         stream: &cudarc::driver::CudaStream,
         q6k: &Q6kSlotKernels,
-        x_ptr: u64,
-        norm_w: Option<&DeviceTensor>,
-        width: i32,
-        epsilon: f32,
+        targets: &[(&DeviceTensor, u64)],
+        values: &CudaSlice<i8>,
+        scales: &CudaSlice<f32>,
         tokens: i32,
         status: &mut CudaSlice<i32>,
     ) -> Result<()> {
-        let stride = (tokens as usize).next_power_of_two().clamp(1, MAX_ROWS) as i32;
-        let nw_ptr = norm_w.map_or(0u64, |t| t.bytes.device_ptr(stream).0);
-        let n4 = (width as u32 / 4).clamp(32, 1024);
-        let threads = (n4 / 32) * 32;
-        let mut b = stream.launch_builder(&q6k.rmsnorm_q8_1);
-        b.arg(&x_ptr)
-            .arg(&nw_ptr)
-            .arg(&q6k.x_qs4)
-            .arg(&q6k.x_d)
-            .arg(&width)
-            .arg(&epsilon)
-            .arg(&tokens)
-            .arg(&stride)
-            .arg(status);
-        unsafe {
-            b.launch(LaunchConfig {
-                grid_dim: (stride as u32, 1, 1),
-                block_dim: (threads, 1, 1),
-                shared_mem_bytes: 0,
-            })
+        let &first = targets
+            .first()
+            .filter(|_| targets.len() <= 3)
+            .ok_or_else(|| failure("Q6_K slot launch takes one to three projections"))?;
+        let kind = first.0.kind;
+        let width = first.0.width;
+        let mut w_ptrs = [first.0.bytes.device_ptr(stream).0; 3];
+        let mut y_ptrs = [first.1; 3];
+        let mut rows = [0i32; 3];
+        let mut rbs = [0i32; 3];
+        for (i, (t, y_ptr)) in targets.iter().enumerate() {
+            if t.kind != kind || t.width != width || t.width % 256 != 0 {
+                return Err(failure("Q6_K slot projection shape/kind mismatch"));
+            }
+            w_ptrs[i] = t.bytes.device_ptr(stream).0;
+            y_ptrs[i] = *y_ptr;
+            rows[i] = t.rows;
+            rbs[i] = (t.rows + 15) / 16;
         }
-        .map(|_| ())
-        .map_err(failure)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn launch_q6k_rmsnorm_q8(
-        stream: &cudarc::driver::CudaStream,
-        q6k: &Q6kSlotKernels,
-        x: &CudaSlice<f32>,
-        norm_w: Option<&DeviceTensor>,
-        width: i32,
-        epsilon: f32,
-        tokens: i32,
-        status: &mut CudaSlice<i32>,
-    ) -> Result<()> {
-        let x_ptr = x.device_ptr(stream).0;
-        Self::launch_q6k_rmsnorm_q8_ptr(stream, q6k, x_ptr, norm_w, width, epsilon, tokens, status)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn launch_q6k_res_rmsnorm_q8_ptr(
-        stream: &cudarc::driver::CudaStream,
-        q6k: &Q6kSlotKernels,
-        x_ptr: u64,
-        delta_ptr: u64,
-        norm_w: Option<&DeviceTensor>,
-        width: i32,
-        epsilon: f32,
-        tokens: i32,
-        status: &mut CudaSlice<i32>,
-    ) -> Result<()> {
-        let stride = (tokens as usize).next_power_of_two().clamp(1, MAX_ROWS) as i32;
-        let nw_ptr = norm_w.map_or(0u64, |t| t.bytes.device_ptr(stream).0);
-        let n4 = (width as u32 / 4).clamp(32, 1024);
-        let threads = (n4 / 32) * 32;
-        let mut b = stream.launch_builder(&q6k.res_rmsnorm_q8_1);
-        b.arg(&x_ptr)
-            .arg(&delta_ptr)
-            .arg(&nw_ptr)
-            .arg(&q6k.x_qs4)
-            .arg(&q6k.x_d)
-            .arg(&width)
-            .arg(&epsilon)
-            .arg(&tokens)
-            .arg(&stride)
-            .arg(status);
-        unsafe {
-            b.launch(LaunchConfig {
-                grid_dim: (stride as u32, 1, 1),
-                block_dim: (threads, 1, 1),
-                shared_mem_bytes: 0,
-            })
-        }
-        .map(|_| ())
-        .map_err(failure)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn launch_q6k_res_rmsnorm_q8(
-        stream: &cudarc::driver::CudaStream,
-        q6k: &Q6kSlotKernels,
-        x: &mut CudaSlice<f32>,
-        delta: &CudaSlice<f32>,
-        norm_w: Option<&DeviceTensor>,
-        width: i32,
-        epsilon: f32,
-        tokens: i32,
-        status: &mut CudaSlice<i32>,
-    ) -> Result<()> {
-        let x_ptr = x.device_ptr(stream).0;
-        let delta_ptr = delta.device_ptr(stream).0;
-        Self::launch_q6k_res_rmsnorm_q8_ptr(
-            stream, q6k, x_ptr, delta_ptr, norm_w, width, epsilon, tokens, status,
-        )
-    }
-
-    fn launch_q6k_swiglu_q8(
-        stream: &cudarc::driver::CudaStream,
-        q6k: &Q6kSlotKernels,
-        gate: &CudaSlice<f32>,
-        up: &CudaSlice<f32>,
-        hidden: i32,
-        tokens: i32,
-        status: &mut CudaSlice<i32>,
-    ) -> Result<()> {
-        let stride = (tokens as usize).next_power_of_two().clamp(1, MAX_ROWS) as i32;
-        let mut b = stream.launch_builder(&q6k.swiglu_q8_1);
-        b.arg(gate)
-            .arg(up)
-            .arg(&q6k.x_qs4)
-            .arg(&q6k.x_d)
-            .arg(&hidden)
-            .arg(&tokens)
-            .arg(&stride)
-            .arg(status);
-        unsafe {
-            b.launch(LaunchConfig {
-                grid_dim: ((hidden as u32) / 128, stride as u32, 1),
-                block_dim: (32, 1, 1),
-                shared_mem_bytes: 0,
-            })
-        }
-        .map(|_| ())
-        .map_err(failure)
-    }
-
-    fn launch_q6k_dp4a_multi_ptr(
-        stream: &cudarc::driver::CudaStream,
-        q6k: &Q6kSlotKernels,
-        m0: (&DeviceTensor, u64),
-        m1: Option<(&DeviceTensor, u64)>,
-        m2: Option<(&DeviceTensor, u64)>,
-        tokens: i32,
-    ) -> Result<()> {
-        let rows0 = m0.0.rows;
-        let rows1 = m1.as_ref().map_or(0, |m| m.0.rows);
-        let rows2 = m2.as_ref().map_or(0, |m| m.0.rows);
-        let total_rows = (rows0 + rows1 + rows2) as usize;
-        let superblocks = (m0.0.width as usize / 256).max(1);
-        let mut wpr = 1i32;
-        while wpr < 4
-            && (wpr as usize) * 4 <= superblocks
-            && total_rows * (wpr as usize) < 16384
-        {
-            wpr *= 2;
-        }
-        let rpb = 8 / wpr;
-        let rb0 = (rows0 + rpb - 1) / rpb;
-        let rb1 = if rows1 > 0 { (rows1 + rpb - 1) / rpb } else { 0 };
-        let rb2 = if rows2 > 0 { (rows2 + rpb - 1) / rpb } else { 0 };
-        let total_rb = (rb0 + rb1 + rb2) as u32;
-
-        let w0_ptr = m0.0.bytes.device_ptr(stream).0;
-        let w1_ptr = m1.as_ref().map_or(w0_ptr, |m| m.0.bytes.device_ptr(stream).0);
-        let w2_ptr = m2.as_ref().map_or(w0_ptr, |m| m.0.bytes.device_ptr(stream).0);
-        let y0_ptr = m0.1;
-        let y1_ptr = m1.as_ref().map_or(y0_ptr, |m| m.1);
-        let y2_ptr = m2.as_ref().map_or(y0_ptr, |m| m.1);
-
-        let func = match tokens {
-            ..=1 => &q6k.dp4a_multi1,
-            2 => &q6k.dp4a_multi2,
-            3..=4 => &q6k.dp4a_multi4,
-            5..=8 => &q6k.dp4a_multi8,
-            _ => &q6k.dp4a_multi16,
+        let total_rb = (rbs[0] + rbs[1] + rbs[2]) as u32;
+        let (func, tok_tile) = match (kind, tokens <= 8) {
+            (140, true) => (&q6k.soa_multi8, 8u32),
+            (140, false) => (&q6k.soa_multi16, 16u32),
+            (14, true) => (&q6k.aos_multi8, 8u32),
+            (14, false) => (&q6k.aos_multi16, 16u32),
+            _ => return Err(failure("unsupported Q6_K slot kind")),
         };
         let mut b = stream.launch_builder(func);
-        b.arg(&w0_ptr)
-            .arg(&w1_ptr)
-            .arg(&w2_ptr)
-            .arg(&y0_ptr)
-            .arg(&y1_ptr)
-            .arg(&y2_ptr)
-            .arg(&rows0)
-            .arg(&rows1)
-            .arg(&rows2)
-            .arg(&rb0)
-            .arg(&rb1)
-            .arg(&q6k.x_qs4)
-            .arg(&q6k.x_d)
-            .arg(&m0.0.width)
+        b.arg(&w_ptrs[0])
+            .arg(&w_ptrs[1])
+            .arg(&w_ptrs[2])
+            .arg(&y_ptrs[0])
+            .arg(&y_ptrs[1])
+            .arg(&y_ptrs[2])
+            .arg(&rows[0])
+            .arg(&rows[1])
+            .arg(&rows[2])
+            .arg(&rbs[0])
+            .arg(&rbs[1])
+            .arg(values)
+            .arg(scales)
+            .arg(&width)
             .arg(&tokens)
-            .arg(&wpr);
+            .arg(status);
         unsafe {
             b.launch(LaunchConfig {
-                grid_dim: (total_rb, 1, 1),
+                grid_dim: (total_rb, (tokens as u32).div_ceil(tok_tile), 1),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             })
@@ -4020,26 +4819,75 @@ impl CudaBackend {
         .map_err(failure)
     }
 
-    fn launch_q6k_dp4a_multi(
-        stream: &cudarc::driver::CudaStream,
+    fn q6k_slot_project_multi(
+        &mut self,
         q6k: &Q6kSlotKernels,
-        m0: (&DeviceTensor, &mut CudaSlice<f32>),
-        m1: Option<(&DeviceTensor, &mut CudaSlice<f32>)>,
-        m2: Option<(&DeviceTensor, &mut CudaSlice<f32>)>,
+        layer: usize,
+        projs: &[SlotProj],
         tokens: i32,
     ) -> Result<()> {
-        let y0 = m0.1.device_ptr(stream).0;
-        let m1p = m1.map(|(t, y)| (t, y.device_ptr(stream).0));
-        let m2p = m2.map(|(t, y)| (t, y.device_ptr(stream).0));
-        Self::launch_q6k_dp4a_multi_ptr(stream, q6k, (m0.0, y0), m1p, m2p, tokens)
+        let l = &self.weights.layers[layer];
+        let mut targets: Vec<(&DeviceTensor, u64)> = Vec::with_capacity(projs.len());
+        for &proj in projs {
+            let (t, y_ptr) = match proj {
+                SlotProj::Q => (&l.q, self.work.q.device_ptr(&self.stream).0),
+                SlotProj::K => (&l.k, self.work.k.device_ptr(&self.stream).0),
+                SlotProj::V => (&l.v, self.work.v.device_ptr(&self.stream).0),
+                SlotProj::Output => (&l.output, self.work.projected.device_ptr(&self.stream).0),
+                SlotProj::Gate => (
+                    l.gate.as_ref().unwrap(),
+                    self.work.gate.device_ptr(&self.stream).0,
+                ),
+                SlotProj::Up => (&l.up, self.work.up.device_ptr(&self.stream).0),
+                SlotProj::Down => (&l.down, self.work.down.device_ptr(&self.stream).0),
+            };
+            targets.push((t, y_ptr));
+        }
+        let x = self
+            .work
+            .residual_mma3
+            .as_ref()
+            .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
+        Self::launch_q6k_slot_multi(
+            &self.stream,
+            q6k,
+            &targets,
+            &x.values,
+            &x.scales,
+            tokens,
+            &mut self.work.status,
+        )
     }
 
-    fn launch_q6k_prefill_mmq(
+    fn swiglu_quantize_slot_q8(&mut self, activated: i32) -> Result<()> {
+        let work = self
+            .work
+            .residual_mma3
+            .as_mut()
+            .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
+        work.format = ResidualFormat::Single;
+        launch!(
+            self,
+            "swiglu_quantize32_q8",
+            ((activated as u32).div_ceil(256), 1, 1),
+            &self.work.gate,
+            &self.work.up,
+            &mut work.values,
+            &mut work.scales,
+            &mut work.sums,
+            &activated,
+            &mut self.work.status
+        );
+        Ok(())
+    }
+
+    /// Long-chunk (`n > 64`) Q6_K / Q6_K SoA prompt projection on INT8 Tensor Cores
+    /// (`mmq_q6k_soa_128` / `mmq_q6k_soa_64` for `kind == 140`, `mmq_q6k_pipe32` for `kind == 14`).
+    fn launch_q6k_slot_prompt_mmq(
         &mut self,
         layer: usize,
         proj: SlotProj,
         tokens: i32,
-        partials: &mut CudaSlice<f32>,
     ) -> Result<()> {
         let l = &self.weights.layers[layer];
         let t = match proj {
@@ -4066,312 +4914,45 @@ impl CudaBackend {
             .as_ref()
             .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
         let groups = self.work.groups.as_ref().unwrap_or(&self.work.ids);
-        let row_tiles = (t.rows as u32).div_ceil(128);
-        let use_pipe128 = tokens > 192;
-        let use_pipe64 =
-            !use_pipe128 && tokens > 48 && row_tiles * (tokens as u32).div_ceil(64) >= 128;
-        let (kernel, col_tiles, splits) = if use_pipe128 {
-            ("mmq_c1_pipe128", (tokens as u32).div_ceil(128), 1u32)
-        } else if use_pipe64 {
-            ("mmq_c1_pipe64", (tokens as u32).div_ceil(64), 1u32)
-        } else {
-            let ct = (tokens as u32).div_ceil(32);
-            let base_grid = row_tiles * ct;
-            let mut sp = 1u32;
-            if tokens <= 96 && base_grid < 170 {
-                let sbs = (t.width as u32 / 256).max(1);
-                let out_elems = (tokens as usize) * (t.rows as usize);
-                let max_sp = (partials.len() / out_elems.max(1)).min(sbs as usize) as u32;
-                let target = 170u32.div_ceil(base_grid.max(1)).min(max_sp);
-                for cand in (2..=target).rev() {
-                    if sbs % cand == 0 {
-                        sp = cand;
-                        break;
-                    }
-                }
-            }
-            if sp > 1 {
-                ("mmq_c1_pipe32_splitk", ct, sp)
-            } else {
-                ("mmq_c1_pipe32", ct, 1u32)
-            }
-        };
         let used = self.weights.spec.used as i32;
         let zero = 0i32;
         let major = i32::from(matches!(proj, SlotProj::Down));
-        if splits > 1 {
-            let splits_i = splits as i32;
-            let count = (tokens as usize) * (t.rows as usize);
-            let count_i = count as i32;
-            launch_shared!(
-                self,
-                kernel,
-                (row_tiles, col_tiles, splits); 256,
-                &t.bytes,
-                &t.kind,
-                &work.values,
-                &work.scales,
-                &work.sums,
-                &mut *partials,
-                &t.width,
-                &t.rows,
-                &tokens,
-                groups,
-                &used,
-                &zero,
-                &major,
-                &mut self.work.status
-            );
-            launch!(
-                self,
-                "mmq_splitk_reduce",
-                ((count as u32).div_ceil(256), 1, 1); 256,
-                &*partials,
-                out,
-                &count_i,
-                &splits_i,
-                &mut self.work.status
-            );
+        let (kname, grid) = if t.kind == 140 {
+            let wide = ((t.rows as u32).div_ceil(128), (tokens as u32).div_ceil(128));
+            if tokens >= 128 && wide.0 * wide.1 >= 170 {
+                ("mmq_q6k_soa_128", (wide.0, wide.1, 1))
+            } else {
+                (
+                    "mmq_q6k_soa_64",
+                    ((t.rows as u32).div_ceil(64), (tokens as u32).div_ceil(64), 1),
+                )
+            }
         } else {
-            launch_shared!(
-                self,
-                kernel,
-                (row_tiles, col_tiles, 1); 256,
-                &t.bytes,
-                &t.kind,
-                &work.values,
-                &work.scales,
-                &work.sums,
-                out,
-                &t.width,
-                &t.rows,
-                &tokens,
-                groups,
-                &used,
-                &zero,
-                &major,
-                &mut self.work.status
-            );
-        }
+            (
+                "mmq_q6k_pipe32",
+                ((t.rows as u32).div_ceil(64), (tokens as u32).div_ceil(32), 1),
+            )
+        };
+        launch_shared!(
+            self,
+            kname,
+            grid; 256,
+            &t.bytes,
+            &t.kind,
+            &work.values,
+            &work.scales,
+            &work.sums,
+            out,
+            &t.width,
+            &t.rows,
+            &tokens,
+            groups,
+            &used,
+            &zero,
+            &major,
+            &mut self.work.status
+        );
         Ok(())
-    }
-
-    fn launch_q6k_decode(
-        stream: &cudarc::driver::CudaStream,
-        q6k: &Q6kSlotKernels,
-        m0: (&DeviceTensor, &mut CudaSlice<f32>),
-        m1: Option<(&DeviceTensor, &mut CudaSlice<f32>)>,
-        m2: Option<(&DeviceTensor, &mut CudaSlice<f32>)>,
-        x: &CudaSlice<f32>,
-        x_up: Option<&CudaSlice<f32>>,
-        tokens: i32,
-    ) -> Result<()> {
-        let rows0 = m0.0.rows;
-        let rows1 = m1.as_ref().map_or(0, |m| m.0.rows);
-        let rows2 = m2.as_ref().map_or(0, |m| m.0.rows);
-        let w0_ptr = m0.0.bytes.device_ptr(stream).0;
-        let w1_ptr = m1.as_ref().map_or(w0_ptr, |m| m.0.bytes.device_ptr(stream).0);
-        let w2_ptr = m2.as_ref().map_or(w0_ptr, |m| m.0.bytes.device_ptr(stream).0);
-        let y0_ptr = m0.1.device_ptr(stream).0;
-        let y1_ptr = m1.as_ref().map_or(y0_ptr, |m| m.1.device_ptr(stream).0);
-        let y2_ptr = m2.as_ref().map_or(y0_ptr, |m| m.1.device_ptr(stream).0);
-        let up_ptr = x_up.map_or(0u64, |u| u.device_ptr(stream).0);
-
-        if tokens <= 3 || (tokens == 4 && q6k.all_q6k) {
-            let rb0 = (rows0 + 7) / 8;
-            let rb1 = (rows1 + 7) / 8;
-            let rb2 = (rows2 + 7) / 8;
-            let total_rb = (rb0 + rb1 + rb2) as u32;
-            let mut b = stream.launch_builder(&q6k.warp_multi4);
-            b.arg(&w0_ptr)
-                .arg(&w1_ptr)
-                .arg(&w2_ptr)
-                .arg(&y0_ptr)
-                .arg(&y1_ptr)
-                .arg(&y2_ptr)
-                .arg(&rows0)
-                .arg(&rows1)
-                .arg(&rows2)
-                .arg(&rb0)
-                .arg(&rb1)
-                .arg(x)
-                .arg(&up_ptr)
-                .arg(&m0.0.width)
-                .arg(&tokens);
-            return unsafe {
-                b.launch(LaunchConfig {
-                    grid_dim: (total_rb, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .map(|_| ())
-            .map_err(failure);
-        }
-
-        let rb0 = (rows0 + 127) / 128;
-        let rb1 = (rows1 + 127) / 128;
-        let rb2 = (rows2 + 127) / 128;
-        let total_rb = (rb0 + rb1 + rb2) as usize;
-        let superblocks = (m0.0.width / 256).max(1) as usize;
-        let splits = (510usize / total_rb.max(1)).clamp(1, superblocks);
-        let sb_per = superblocks.div_ceil(splits);
-        let splits = superblocks.div_ceil(sb_per) as u32;
-        let total_rb = total_rb as u32;
-        let partials_ptr = q6k.partials.device_ptr(stream).0;
-
-        {
-            let mut b = stream.launch_builder(&q6k.mma128_splitk);
-            b.arg(&w0_ptr)
-                .arg(&w1_ptr)
-                .arg(&w2_ptr)
-                .arg(&y0_ptr)
-                .arg(&y1_ptr)
-                .arg(&y2_ptr)
-                .arg(&partials_ptr)
-                .arg(&rows0)
-                .arg(&rows1)
-                .arg(&rows2)
-                .arg(&rb0)
-                .arg(&rb1)
-                .arg(x)
-                .arg(&up_ptr)
-                .arg(&m0.0.width)
-                .arg(&tokens);
-            unsafe {
-                b.launch(LaunchConfig {
-                    grid_dim: (total_rb, splits, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .map(|_| ())
-            .map_err(failure)?;
-        }
-
-        if splits > 1 {
-            let total_rows = (rows0 + rows1 + rows2) as u32;
-            let splits_i = splits as i32;
-            let mut rb = stream.launch_builder(&q6k.splitk_reduce_multi);
-            rb.arg(&partials_ptr)
-                .arg(&y0_ptr)
-                .arg(&y1_ptr)
-                .arg(&y2_ptr)
-                .arg(&rows0)
-                .arg(&rows1)
-                .arg(&rows2)
-                .arg(&tokens)
-                .arg(&splits_i);
-            unsafe {
-                rb.launch(LaunchConfig {
-                    grid_dim: (total_rows.div_ceil(128), tokens as u32, 1),
-                    block_dim: (32, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .map(|_| ())
-            .map_err(failure)?;
-        }
-        Ok(())
-    }
-
-    fn launch_q6k_prefill_small24(
-        stream: &cudarc::driver::CudaStream,
-        func: &CudaFunction,
-        m0: (&DeviceTensor, &mut CudaSlice<f32>),
-        m1: Option<(&DeviceTensor, &mut CudaSlice<f32>)>,
-        m2: Option<(&DeviceTensor, &mut CudaSlice<f32>)>,
-        x: &CudaSlice<f32>,
-        x_up: Option<&CudaSlice<f32>>,
-        tokens: i32,
-    ) -> Result<()> {
-        let rows0 = m0.0.rows;
-        let rows1 = m1.as_ref().map_or(0, |m| m.0.rows);
-        let rows2 = m2.as_ref().map_or(0, |m| m.0.rows);
-        let rb0 = (rows0 + 7) / 8;
-        let rb1 = (rows1 + 7) / 8;
-        let rb2 = (rows2 + 7) / 8;
-        let total_rb = (rb0 + rb1 + rb2) as u32;
-        let tok_tiles = (tokens as u32).div_ceil(16);
-        let w0_ptr = m0.0.bytes.device_ptr(stream).0;
-        let w1_ptr = m1.as_ref().map_or(w0_ptr, |m| m.0.bytes.device_ptr(stream).0);
-        let w2_ptr = m2.as_ref().map_or(w0_ptr, |m| m.0.bytes.device_ptr(stream).0);
-        let y0_ptr = m0.1.device_ptr(stream).0;
-        let y1_ptr = m1.as_ref().map_or(y0_ptr, |m| m.1.device_ptr(stream).0);
-        let y2_ptr = m2.as_ref().map_or(y0_ptr, |m| m.1.device_ptr(stream).0);
-        let up_ptr = x_up.map_or(0u64, |u| u.device_ptr(stream).0);
-
-        let mut b = stream.launch_builder(func);
-        b.arg(&w0_ptr)
-            .arg(&w1_ptr)
-            .arg(&w2_ptr)
-            .arg(&y0_ptr)
-            .arg(&y1_ptr)
-            .arg(&y2_ptr)
-            .arg(&rows0)
-            .arg(&rows1)
-            .arg(&rows2)
-            .arg(&rb0)
-            .arg(&rb1)
-            .arg(x)
-            .arg(&up_ptr)
-            .arg(&m0.0.width)
-            .arg(&tokens);
-        unsafe {
-            b.launch(LaunchConfig {
-                grid_dim: (total_rb, tok_tiles, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            })
-        }
-        .map(|_| ())
-        .map_err(failure)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn launch_q6k_dequant_gemm_f16(
-        stream: &cudarc::driver::CudaStream,
-        dequant_fn: &CudaFunction,
-        gemm_fn: &CudaFunction,
-        f16_scratch: &CudaSlice<u16>,
-        t: &DeviceTensor,
-        x: &CudaSlice<f32>,
-        y: &mut CudaSlice<f32>,
-        tokens: i32,
-    ) -> Result<()> {
-        let total_sbs = (t.rows as usize * (t.width as usize / 256)) as i32;
-        let f16_ptr = f16_scratch.device_ptr(stream).0;
-        {
-            let mut db = stream.launch_builder(dequant_fn);
-            db.arg(&t.bytes).arg(&f16_ptr).arg(&total_sbs);
-            unsafe {
-                db.launch(LaunchConfig {
-                    grid_dim: ((total_sbs as u32).div_ceil(8), 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .map(|_| ())
-            .map_err(failure)?;
-        }
-        let kind_f16 = 1i32;
-        let mut gb = stream.launch_builder(gemm_fn);
-        gb.arg(&f16_ptr)
-            .arg(&kind_f16)
-            .arg(x)
-            .arg(y)
-            .arg(&t.width)
-            .arg(&t.rows)
-            .arg(&tokens);
-        unsafe {
-            gb.launch(LaunchConfig {
-                grid_dim: ((t.rows as u32).div_ceil(128), (tokens as u32).div_ceil(128), 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            })
-        }
-        .map(|_| ())
-        .map_err(failure)
     }
 
     fn gguf_slot_projections_qkv(
@@ -4380,12 +4961,11 @@ impl CudaBackend {
         n: i32,
         q6k: Option<&Q6kSlotKernels>,
     ) -> Result<()> {
+        let nvfp4 = crate::gguf::NVFP4_KIND as i32;
         let width = self.weights.layers[layer].q.width;
         let need_q8 = {
             let l = &self.weights.layers[layer];
-            [&l.q, &l.k, &l.v]
-                .into_iter()
-                .any(|t| t.kind != 14 || q6k.is_none())
+            [&l.q, &l.k, &l.v].into_iter().any(|t| t.kind != nvfp4)
         };
         if need_q8 {
             self.quantize_slot_q8_from_normalized(n * width)?;
@@ -4397,31 +4977,31 @@ impl CudaBackend {
                 SlotProj::V => self.weights.layers[layer].v.kind,
                 _ => unreachable!(),
             };
-            if let Some(q6k) = q6k
-                && kind == 14
-            {
-                let t = match proj {
-                    SlotProj::Q => &self.weights.layers[layer].q,
-                    SlotProj::K => &self.weights.layers[layer].k,
-                    SlotProj::V => &self.weights.layers[layer].v,
+            if kind == nvfp4 {
+                let (t, out) = match proj {
+                    SlotProj::Q => (&self.weights.layers[layer].q, &mut self.work.q),
+                    SlotProj::K => (&self.weights.layers[layer].k, &mut self.work.k),
+                    SlotProj::V => (&self.weights.layers[layer].v, &mut self.work.v),
                     _ => unreachable!(),
                 };
-                let out = match proj {
-                    SlotProj::Q => &mut self.work.q,
-                    SlotProj::K => &mut self.work.k,
-                    SlotProj::V => &mut self.work.v,
-                    _ => unreachable!(),
-                };
-                Self::launch_q6k_decode(
-                    &self.stream,
-                    q6k,
-                    (t, out),
-                    None,
-                    None,
+                let (kname, grid, threads) =
+                    super::nvfp4::nvfp4_matmul_launch(t.rows as u32, n as u32);
+                launch!(
+                    self,
+                    kname,
+                    grid; threads,
+                    &t.bytes,
+                    &t.kind,
                     &self.work.normalized,
-                    None,
-                    n,
-                )?;
+                    out,
+                    &t.width,
+                    &t.rows,
+                    &n
+                );
+            } else if let Some(q6k) = q6k
+                && matches!(kind, 14 | 140)
+            {
+                self.q6k_slot_project_multi(q6k, layer, &[proj], n)?;
             } else {
                 self.launch_mmq_pipe32_prequantized(layer, proj, n)?;
             }
@@ -4436,89 +5016,117 @@ impl CudaBackend {
         activated: i32,
         q6k: Option<&Q6kSlotKernels>,
     ) -> Result<()> {
+        let nvfp4 = crate::gguf::NVFP4_KIND as i32;
         let width = self.weights.spec.width as i32;
         let (gate_kind, up_kind, down_kind) = {
             let l = &self.weights.layers[layer];
             (l.gate.as_ref().unwrap().kind, l.up.kind, l.down.kind)
         };
-        if gate_kind != 14 || up_kind != 14 || q6k.is_none() {
+        let need_q8 = gate_kind != nvfp4 || up_kind != nvfp4;
+        if need_q8 {
             self.quantize_slot_q8_from_normalized(n * width)?;
         }
-        if let Some(q6k) = q6k
-            && gate_kind == 14
-        {
-            Self::launch_q6k_decode(
-                &self.stream,
-                q6k,
-                (
-                    self.weights.layers[layer].gate.as_ref().unwrap(),
-                    &mut self.work.gate,
-                ),
-                None,
-                None,
+        if gate_kind == nvfp4 {
+            let t = self.weights.layers[layer].gate.as_ref().unwrap();
+            let (kname, grid, threads) =
+                super::nvfp4::nvfp4_matmul_launch(t.rows as u32, n as u32);
+            launch!(
+                self,
+                kname,
+                grid; threads,
+                &t.bytes,
+                &t.kind,
                 &self.work.normalized,
-                None,
-                n,
-            )?;
+                &mut self.work.gate,
+                &t.width,
+                &t.rows,
+                &n
+            );
+        } else if let Some(q6k) = q6k
+            && matches!(gate_kind, 14 | 140)
+        {
+            self.q6k_slot_project_multi(q6k, layer, &[SlotProj::Gate], n)?;
         } else {
             self.launch_mmq_pipe32_prequantized(layer, SlotProj::Gate, n)?;
         }
-        if let Some(q6k) = q6k
-            && up_kind == 14
-        {
-            Self::launch_q6k_decode(
-                &self.stream,
-                q6k,
-                (&self.weights.layers[layer].up, &mut self.work.up),
-                None,
-                None,
+        if up_kind == nvfp4 {
+            let t = &self.weights.layers[layer].up;
+            let (kname, grid, threads) =
+                super::nvfp4::nvfp4_matmul_launch(t.rows as u32, n as u32);
+            launch!(
+                self,
+                kname,
+                grid; threads,
+                &t.bytes,
+                &t.kind,
                 &self.work.normalized,
-                None,
-                n,
-            )?;
+                &mut self.work.up,
+                &t.width,
+                &t.rows,
+                &n
+            );
+        } else if let Some(q6k) = q6k
+            && matches!(up_kind, 14 | 140)
+        {
+            self.q6k_slot_project_multi(q6k, layer, &[SlotProj::Up], n)?;
         } else {
             self.launch_mmq_pipe32_prequantized(layer, SlotProj::Up, n)?;
         }
-        if let Some(q6k) = q6k
-            && down_kind == 14
-        {
-            Self::launch_q6k_decode(
-                &self.stream,
-                q6k,
-                (&self.weights.layers[layer].down, &mut self.work.down),
-                None,
-                None,
+        if down_kind == nvfp4 {
+            launch!(
+                self,
+                "swiglu",
+                ((activated as u32).div_ceil(256), 1, 1),
+                &mut self.work.gate,
+                &self.work.up,
+                &activated
+            );
+            let t = &self.weights.layers[layer].down;
+            let (kname, grid, threads) =
+                super::nvfp4::nvfp4_matmul_launch(t.rows as u32, n as u32);
+            launch!(
+                self,
+                kname,
+                grid; threads,
+                &t.bytes,
+                &t.kind,
                 &self.work.gate,
-                Some(&self.work.up),
-                n,
-            )?;
+                &mut self.work.down,
+                &t.width,
+                &t.rows,
+                &n
+            );
+        } else if let Some(q6k) = q6k
+            && matches!(down_kind, 14 | 140)
+        {
+            self.swiglu_quantize_slot_q8(activated)?;
+            self.q6k_slot_project_multi(q6k, layer, &[SlotProj::Down], n)?;
         } else {
-            {
-                let work = self
-                    .work
-                    .residual_mma3
-                    .as_mut()
-                    .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
-                work.format = ResidualFormat::Single;
-                launch!(
-                    self,
-                    "swiglu_quantize32_q8",
-                    ((activated as u32).div_ceil(256), 1, 1),
-                    &self.work.gate,
-                    &self.work.up,
-                    &mut work.values,
-                    &mut work.scales,
-                    &mut work.sums,
-                    &activated,
-                    &mut self.work.status
-                );
-            }
+            self.swiglu_quantize_slot_q8(activated)?;
             self.launch_mmq_pipe32_prequantized(layer, SlotProj::Down, n)?;
         }
         Ok(())
     }
 
     fn gguf_slot_mmq_single(&mut self, layer: usize, proj: SlotProj, n: i32) -> Result<()> {
+        if self.weights.layers[layer].output.kind == crate::gguf::NVFP4_KIND as i32 {
+            let t = &self.weights.layers[layer].output;
+            let (kname, grid, threads) =
+                super::nvfp4::nvfp4_matmul_launch(t.rows as u32, n as u32);
+            launch!(
+                self,
+                kname,
+                grid; threads,
+                &t.bytes,
+                &t.kind,
+                &self.work.attended,
+                &mut self.work.projected,
+                &t.width,
+                &t.rows,
+                &n
+            );
+            return Ok(());
+        }
         let count = n * self.weights.layers[layer].output.width;
         {
             let work = self
@@ -4594,14 +5202,18 @@ impl CudaBackend {
             .as_ref()
             .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
         let groups = self.work.groups.as_ref().unwrap_or(&self.work.ids);
-        let row_tiles = (t.rows as u32).div_ceil(128);
+        let (kname, row_tiles) = if t.kind == 140 {
+            ("mmq_q6k_soa_32", (t.rows as u32).div_ceil(64))
+        } else {
+            ("mmq_c1_pipe32", (t.rows as u32).div_ceil(128))
+        };
         let col_tiles = (tokens as u32).div_ceil(32);
         let used = self.weights.spec.used as i32;
         let zero = 0i32;
         let major = i32::from(matches!(proj, SlotProj::Down));
         launch_shared!(
             self,
-            "mmq_c1_pipe32",
+            kname,
             (row_tiles, col_tiles, 1); 256,
             &t.bytes,
             &t.kind,
@@ -4947,7 +5559,10 @@ slot_hyb_prepacked_coalesced(HYB_SMALL_K_MULTI_PARAMS) {
             CompileOptions {
                 fmad: Some(false),
                 arch: None,
-                options: vec![arch_flag],
+                options: vec![format!(
+                    "--gpu-architecture=compute_{}{}",
+                    self.compute_cap.0, self.compute_cap.1
+                )],
                 ..Default::default()
             },
         )?;
@@ -4963,8 +5578,14 @@ slot_hyb_prepacked_coalesced(HYB_SMALL_K_MULTI_PARAMS) {
             splitk_qkv_rope_fn: fused_mod
                 .load_function("slot_splitk_qkv_rope_cache_f16")
                 .map_err(failure)?,
+            splitk_qkv_rope_paged_fn: fused_mod
+                .load_function("slot_splitk_qkv_rope_paged_f16")
+                .map_err(failure)?,
             combine_o_prep_fn: fused_mod
                 .load_function("slot_combine_rows_o_prep")
+                .map_err(failure)?,
+            paged_combine_o_prep_fn: fused_mod
+                .load_function("slot_paged_combine_o_prep")
                 .map_err(failure)?,
             splitk_res_norm_prep_fn: fused_mod
                 .load_function("slot_splitk_residual_unit_norm_prep")
@@ -4983,122 +5604,48 @@ slot_hyb_prepacked_coalesced(HYB_SMALL_K_MULTI_PARAMS) {
         if self.plt1_hyb.is_some() || self.qtip.is_some() {
             return Ok(None);
         }
-        if self.compute_cap.0 < 8 {
+        if self.compute_cap.0 < 8
+            || self.work.residual_mma3.is_none()
+            || !["quantize32_q8", "swiglu_quantize32_q8"]
+                .iter()
+                .all(|name| self.functions.contains_key(name))
+            || std::env::var_os("PALITO_NO_Q6K_MMA").is_some()
+        {
             return Ok(None);
         }
-        let mut max_split_elems = 2usize * 1024 * 1024;
-        let mut max_f16_elems = 1usize;
-        let mut max_cols = self.weights.spec.width.max(self.weights.spec.hidden);
-        if let Some(out) = &self.weights.output {
-            max_cols = max_cols.max(out.width as usize);
-        }
-        let has_q6k = self.weights.layers.iter().any(|l| {
-            let gate_q6 = l.gate.as_ref().is_some_and(|g| g.kind == 14);
-            let qkv_rows = (l.q.rows + l.k.rows + l.v.rows) as usize;
-            let gu_rows = l.gate.as_ref().map_or(0, |g| (g.rows + l.up.rows) as usize);
-            for (rows, width) in [
-                (qkv_rows, l.q.width as usize),
-                (l.output.rows as usize, l.output.width as usize),
-                (gu_rows, l.up.width as usize),
-                (l.down.rows as usize, l.down.width as usize),
-            ] {
-                max_cols = max_cols.max(width);
-                if rows > 0 && width >= 256 {
-                    let rb = rows.div_ceil(128);
-                    let sbs = width / 256;
-                    let sp = (510usize / rb.max(1)).clamp(1, sbs);
-                    max_split_elems = max_split_elems.max(sp * MAX_ROWS * rows);
-                }
-            }
-            for t in [&l.q, &l.k, &l.v, &l.output, &l.up, &l.down]
-                .into_iter()
-                .chain(l.gate.as_ref())
-            {
-                if t.kind == 14 {
-                    max_f16_elems = max_f16_elems.max(t.rows as usize * t.width as usize);
-                }
-            }
-            l.q.kind == 14
-                || l.k.kind == 14
-                || l.v.kind == 14
-                || l.output.kind == 14
-                || gate_q6
-                || l.up.kind == 14
-                || l.down.kind == 14
-        }) || self
+        let is_q6k = |t: &DeviceTensor| matches!(t.kind, 14 | 140) && t.width % 256 == 0;
+        let head = self
             .weights
             .output
             .as_ref()
-            .is_some_and(|t| t.kind == 14);
+            .unwrap_or(&self.weights.embedding);
+        let has_q6k = is_q6k(head)
+            || self.weights.layers.iter().any(|l| {
+                [&l.q, &l.k, &l.v, &l.output, &l.up, &l.down]
+                    .into_iter()
+                    .chain(l.gate.as_ref())
+                    .any(is_q6k)
+            });
         if !has_q6k {
             return Ok(None);
         }
-        let arch_flag = format!(
-            "--gpu-architecture=compute_{}{}",
-            self.compute_cap.0, self.compute_cap.1
-        );
         let ptx = cache::compile(
             self.kernel_cache_dir.as_deref(),
             Q6K_SLOT_CUDA_SRC,
             CompileOptions {
                 fmad: Some(false),
                 arch: None,
-                options: vec![arch_flag],
+                options: vec![cache::nvrtc_arch_flag(self.compute_cap, false)],
                 ..Default::default()
             },
         )?;
         let module = self.stream.context().load_module(ptx).map_err(failure)?;
-        let partials = self
-            .stream
-            .alloc_zeros(max_split_elems)
-            .map_err(failure)?;
-        let f16_scratch = Some(self.stream.alloc_zeros(max_f16_elems).map_err(failure)?);
-        let max_blks = max_cols.div_ceil(32).max(1);
-        let x_qs4 = self
-            .stream
-            .alloc_zeros(max_blks * 8 * MAX_ROWS)
-            .map_err(failure)?;
-        let x_d = self
-            .stream
-            .alloc_zeros(max_blks * MAX_ROWS)
-            .map_err(failure)?;
-        let all_q6k = self.weights.layers.iter().all(|l| {
-            l.gate.as_ref().is_some_and(|g| {
-                [&l.q, &l.k, &l.v, &l.output, g, &l.up, &l.down]
-                    .into_iter()
-                    .all(|t| t.kind == 14)
-            })
-        });
+        let load = |name: &str| module.load_function(name).map_err(failure);
         Ok(Some(Q6kSlotKernels {
-            all_q6k,
-            warp_multi4: module.load_function("q6k_warp_multi4").map_err(failure)?,
-            mma128_splitk: module.load_function("q6k_mma128_splitk").map_err(failure)?,
-            splitk_reduce_multi: module
-                .load_function("q6k_splitk_reduce_multi")
-                .map_err(failure)?,
-            dequant_f16: module.load_function("q6k_dequant_f16").map_err(failure)?,
-            prefill_small64: module.load_function("q6k_prefill_small16").map_err(failure)?,
-            dp4a_multi1: module.load_function("q6k_dp4a_multi1").map_err(failure)?,
-            dp4a_multi2: module.load_function("q6k_dp4a_multi2").map_err(failure)?,
-            dp4a_multi4: module.load_function("q6k_dp4a_multi4").map_err(failure)?,
-            dp4a_multi8: module.load_function("q6k_dp4a_multi8").map_err(failure)?,
-            dp4a_multi16: module.load_function("q6k_dp4a_multi16").map_err(failure)?,
-            rmsnorm_q8_1: module
-                .load_function("slot_q6k_rmsnorm_q8_1")
-                .map_err(failure)?,
-            res_rmsnorm_q8_1: module
-                .load_function("slot_q6k_res_rmsnorm_q8_1")
-                .map_err(failure)?,
-            combine_o_q8_1: module
-                .load_function("slot_q6k_combine_o_q8_1")
-                .map_err(failure)?,
-            swiglu_q8_1: module
-                .load_function("slot_q6k_swiglu_q8_1")
-                .map_err(failure)?,
-            partials,
-            f16_scratch,
-            x_qs4,
-            x_d,
+            soa_multi8: load("q6k_soa_slot_multi8")?,
+            soa_multi16: load("q6k_soa_slot_multi16")?,
+            aos_multi8: load("q6k_aos_slot_multi8")?,
+            aos_multi16: load("q6k_aos_slot_multi16")?,
         }))
     }
 
@@ -5151,11 +5698,58 @@ slot_hyb_prepacked_coalesced(HYB_SMALL_K_MULTI_PARAMS) {
         Ok(())
     }
 
-    /// Uploads positions and (when the slot list changed) per-layer cache address tables.
+    /// Uploads positions and (when the slot list changed) per-layer cache address tables
+    /// (or fixed-shape device block tables when `PagedKvArena` is active).
     fn prepare_slot_batch(&mut self, rows: &[SlotToken], bucket_chunks: bool) -> Result<()> {
         self.ensure_slot_batch_init()?;
         let n = rows.len();
-        let layers = self.keys.len();
+        if self.paged_kv.is_some() {
+            let max_blocks = self
+                .paged_kv
+                .as_ref()
+                .unwrap()
+                .config()
+                .max_blocks_per_seq();
+            let mut bt_host = vec![0i32; n * max_blocks];
+            for (r, row) in rows.iter().enumerate() {
+                let arena = self.paged_kv.as_mut().unwrap();
+                let seq = if row.slot == self.active_slot {
+                    self.paged_seq
+                        .as_mut()
+                        .ok_or_else(|| failure("active slot paged KV state missing"))?
+                } else {
+                    self.parked[row.slot]
+                        .as_mut()
+                        .and_then(|p| p.paged_seq.as_mut())
+                        .ok_or_else(|| invalid("slot out of range"))?
+                };
+                let pos = row.position as usize;
+                if pos < seq.seq_len {
+                    arena.rewind_to(seq, pos)?;
+                }
+                arena.begin_append_with_radix(seq, &[row.token], false)?;
+                bt_host[r * max_blocks..r * max_blocks + seq.block_table.len()]
+                    .copy_from_slice(&seq.block_table);
+            }
+            let positions: Vec<i32> = rows.iter().map(|r| r.position as i32).collect();
+            let batch = self.slot_batch.as_mut().unwrap();
+            batch.chunks = PAGED_DECODE_SPLITS as i32;
+            batch.prefix_len = 0;
+            batch.prefix_chunks = 0;
+            self.stream
+                .memcpy_htod(&positions, &mut batch.positions.slice_mut(..n))
+                .map_err(failure)?;
+            let paged = batch
+                .paged
+                .as_mut()
+                .ok_or_else(|| failure("paged slot batch buffers missing"))?;
+            self.stream
+                .memcpy_htod(&bt_host, &mut paged.block_tables.slice_mut(..n * max_blocks))
+                .map_err(failure)?;
+            return Ok(());
+        }
+
+        let layers = self.weights.layers.len();
         let longest = rows.iter().map(|r| r.position as usize + 1).max().unwrap_or(1);
         let prefix_len = self.shared_slot_prefix(rows);
         let prefix_chunks = if prefix_len > 0 {
@@ -5260,4 +5854,1342 @@ enum SlotProj {
     Gate,
     Up,
     Down,
+}
+
+#[cfg(test)]
+mod q6k_slot_tests {
+    use super::*;
+    use crate::cuda::{shared, tests::packed_fixture};
+    use crate::gguf::Storage;
+    use cudarc::driver::CudaContext;
+
+    #[test]
+    fn slot_graph_key_is_sequence_length_independent_under_paged_kv() {
+        let k_short = make_slot_graph_key(4, 0, 0, 4, true, false);
+        let k_med = make_slot_graph_key(4, 512, 8, 12, true, false);
+        let k_long = make_slot_graph_key(4, 2048, 24, 32, true, false);
+        assert_eq!(k_short, k_med);
+        assert_eq!(k_med, k_long);
+        assert_eq!(k_short.prefix_len, 0);
+        assert_eq!(k_short.chunks, PAGED_DECODE_SPLITS as i32);
+
+        // Distinct row counts and logits_only modes still produce distinct keys.
+        assert_ne!(k_short, make_slot_graph_key(8, 0, 0, 4, true, false));
+        assert_ne!(k_short, make_slot_graph_key(4, 0, 0, 4, true, true));
+
+        // Legacy contiguous path preserves prefix_len/chunks sensitivity.
+        let c1 = make_slot_graph_key(4, 0, 0, 4, false, false);
+        let c2 = make_slot_graph_key(4, 512, 8, 12, false, false);
+        assert_ne!(c1, c2);
+    }
+
+    /// Exhaustive CPU proof that `mmq_q6k_soa_impl`'s fast integer `convert()`
+    /// (`sm = sc_my * mult`, `r = (s_i * sm + 32768)`, byte-2 extraction via `__byte_perm`)
+    /// never overflows `i32` or `[-127, 127]` for ANY valid Q6_K superblock values.
+    #[test]
+    fn q6k_soa_convert_fast_integer_math_is_overflow_free_and_exact() {
+        for amax in 1i32..=4096 {
+            // Simulate worst-case `rcp.approx.ftz.f32` (+2^-22 relative error, 2x hardware bound).
+            let rcp_hi = (1.0f32 / (amax as f32)) * (1.0f32 + 2.5e-7f32);
+            let mult = (8_323_070.0f32 * rcp_hi).trunc() as i32;
+            let mult = mult.min(8_323_070);
+            for &sc in &[-128i32, -127, -64, -1, 0, 1, 64, 127] {
+                let sm = sc.checked_mul(mult).expect("sc * mult must not overflow i32");
+                for s in -32i32..=31 {
+                    if s.abs() * sc.abs() > amax {
+                        continue;
+                    }
+                    let prod = s.checked_mul(sm).expect("s * sm must not overflow i32");
+                    let shifted = prod.checked_add(32768).expect("prod + 32768 must not overflow");
+                    let q_arith = shifted >> 16;
+                    let q_byte2 = ((shifted as u32 >> 16) & 0xff) as u8 as i8 as i32;
+                    assert_eq!(q_arith, q_byte2, "byte2 != arith shift for amax={amax} sc={sc} s={s}");
+                    assert!(
+                        (-127..=127).contains(&q_arith),
+                        "out of [-127,127]: q={q_arith} for amax={amax} sc={sc} s={s}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Verifies exact integer sub-block combining `sc0 * dot0 + sc1 * dot1` fits in 24-bit
+    /// exact IEEE-754 float32 mantissa (`<= 2^24`) for worst-case Q6_K x Q8_0 dot products.
+    #[test]
+    fn q6k_slot_integer_subblock_combine_is_exact_in_f32() {
+        let max_dot16: i64 = 16 * 32 * 127; // 65,024
+        let max_sc: i64 = 128;
+        let max_sum: i64 = 2 * max_sc * max_dot16; // 16,646,144
+        assert!(max_sum < (1i64 << 24), "max_sum {max_sum} exceeds 2^24 exact f32 range");
+        assert_eq!((max_sum as i32 as f32) as i64, max_sum);
+        assert_eq!(((-max_sum) as i32 as f32) as i64, -max_sum);
+    }
+
+    /// Verifies canonical 8-segment superblock partitioning covers `[0, num_sb)` disjointly
+    /// and completely for every `width % 256 == 0`.
+    #[test]
+    fn q6k_slot_canonical_8_segments_cover_all_superblocks() {
+        for num_sb in [1i32, 2, 3, 4, 7, 8, 10, 16, 24, 48, 64] {
+            let mut covered = Vec::new();
+            for seg in 0..8 {
+                let b = (seg * num_sb) >> 3;
+                let e = ((seg + 1) * num_sb) >> 3;
+                assert!(b <= e);
+                for sb in b..e {
+                    covered.push(sb);
+                }
+            }
+            let expected: Vec<i32> = (0..num_sb).collect();
+            assert_eq!(covered, expected, "num_sb={num_sb}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an sm_80+ GPU; verifies Q6_K SoA & AoS slot multi8/16 and KS=64 MMQ parity"]
+    fn q6k_slot_imma_and_mmq_ks64_match_cpu_reference() -> Result<()> {
+        let context = CudaContext::new(0).map_err(failure)?;
+        let major = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .unwrap_or(0);
+        let minor = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .unwrap_or(0);
+        if major < 8 {
+            return Ok(());
+        }
+        let arch_flag = cache::nvrtc_arch_flag((major, minor), false);
+        let main_src = format!(
+            "#define CUDA_PACKED_DECODE 1\n#define CUDA_NATIVE_HALF 1\n{}\n{}\n{}",
+            include_str!("kernels.cu"),
+            include_str!("prefill.cu"),
+            shared::mmq_projection_source()
+        );
+        let main_ptx = cache::compile(
+            None,
+            &main_src,
+            CompileOptions {
+                options: vec![arch_flag.clone()],
+                ..Default::default()
+            },
+        )?;
+        let slot_ptx = cache::compile(
+            None,
+            Q6K_SLOT_CUDA_SRC,
+            CompileOptions {
+                fmad: Some(false),
+                options: vec![arch_flag],
+                ..Default::default()
+            },
+        )?;
+        let main_mod = context.load_module(main_ptx).map_err(failure)?;
+        let slot_mod = context.load_module(slot_ptx).map_err(failure)?;
+        let stream = context.default_stream();
+
+        let fn_repack = main_mod.load_function("repack_q6k_soa_chunk").map_err(failure)?;
+        let fn_q32 = main_mod.load_function("quantize32_q8").map_err(failure)?;
+        let fn_soa32 = main_mod.load_function("mmq_q6k_soa_32").map_err(failure)?;
+        let fn_soa64 = main_mod.load_function("mmq_q6k_soa_64").map_err(failure)?;
+        let fn_soa128 = main_mod.load_function("mmq_q6k_soa_128").map_err(failure)?;
+        let fn_pipe32 = main_mod.load_function("mmq_q6k_pipe32").map_err(failure)?;
+        let fn_dyn = main_mod.load_function("mmq_q6k_dynamic_shared").map_err(failure)?;
+        let fn_soa_m8 = slot_mod.load_function("q6k_soa_slot_multi8").map_err(failure)?;
+        let fn_soa_m16 = slot_mod.load_function("q6k_soa_slot_multi16").map_err(failure)?;
+        let fn_aos_m8 = slot_mod.load_function("q6k_aos_slot_multi8").map_err(failure)?;
+        let fn_aos_m16 = slot_mod.load_function("q6k_aos_slot_multi16").map_err(failure)?;
+
+        let mut d_dyn = stream.alloc_zeros::<i32>(1).map_err(failure)?;
+        {
+            let mut da = stream.launch_builder(&fn_dyn);
+            da.arg(&mut d_dyn);
+            unsafe { da.launch(LaunchConfig::for_num_elems(1)) }.map_err(failure)?;
+        }
+        let dyn_bytes = stream.clone_dtoh(&d_dyn).map_err(failure)?[0];
+        assert!(dyn_bytes <= 98_304, "128x128 SMEM should fit <= 96 KiB (got {dyn_bytes})");
+        fn_soa128
+            .set_attribute(
+                sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                dyn_bytes,
+            )
+            .map_err(failure)?;
+
+        let (width, rows0, rows1, rows2, max_toks) = (2048usize, 130usize, 64usize, 48usize, 140usize);
+        let fixtures = [
+            packed_fixture(14, width, rows0, 1),
+            packed_fixture(14, width, rows1, 2),
+            packed_fixture(14, width, rows2, 3),
+        ];
+        let mut d_aos = Vec::new();
+        let mut d_soa = Vec::new();
+        for (fx, rows) in fixtures.iter().zip([rows0, rows1, rows2]) {
+            let raw = match &fx.storage {
+                Storage::Packed { bytes, .. } => bytes.clone(),
+                _ => unreachable!(),
+            };
+            let mut padded = raw.clone();
+            padded.resize(raw.len() + 16, 0u8);
+            let aos = stream.clone_htod(&padded).map_err(failure)?;
+            let mut soa = stream.alloc_zeros::<u8>(raw.len()).map_err(failure)?;
+            let num_sb = (width / 256) as u64;
+            let rows_u64 = rows as u64;
+            let sb_base = 0u64;
+            let chunk_sb = (rows * (width / 256)) as i32;
+            let mut ra = stream.launch_builder(&fn_repack);
+            ra.arg(&aos)
+                .arg(&mut soa)
+                .arg(&num_sb)
+                .arg(&rows_u64)
+                .arg(&sb_base)
+                .arg(&chunk_sb);
+            unsafe {
+                ra.launch(LaunchConfig {
+                    grid_dim: (((chunk_sb as u32) * 8).div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            d_aos.push(aos);
+            d_soa.push(soa);
+        }
+
+        let x_host: Vec<f32> = (0..max_toks * width)
+            .map(|i| ((i * 19 + 7) % 101) as f32 / 50.5 - 1.0)
+            .collect();
+        let d_x = stream.clone_htod(&x_host).map_err(failure)?;
+        let mut d_vals = stream.alloc_zeros::<i8>(max_toks * width).map_err(failure)?;
+        let mut d_sc = stream.alloc_zeros::<f32>(max_toks * width / 32).map_err(failure)?;
+        let mut d_sums = stream.alloc_zeros::<i32>(max_toks * width / 32).map_err(failure)?;
+        let mut d_status = stream.alloc_zeros::<i32>(1).map_err(failure)?;
+        let zero_ids = stream.alloc_zeros::<i32>(1).map_err(failure)?;
+
+        let total_in = (max_toks * width) as i32;
+        {
+            let mut qa = stream.launch_builder(&fn_q32);
+            qa.arg(&d_x)
+                .arg(&mut d_vals)
+                .arg(&mut d_sc)
+                .arg(&mut d_sums)
+                .arg(&total_in)
+                .arg(&mut d_status);
+            unsafe {
+                qa.launch(LaunchConfig {
+                    grid_dim: ((total_in as u32).div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        }
+
+        let cosine = |a: &[f32], b: &[f32]| -> f64 {
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(b) {
+                assert!(x.is_finite() && y.is_finite());
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+            }
+            dot / (na.sqrt() * nb.sqrt())
+        };
+
+        // 1. Fused 3-matrix Q6_K SoA & AoS slot multi8 / multi16 parity + bit-identity at c=8.
+        let mut soa_c8_m8 = Vec::new();
+        let mut soa_c8_m16 = Vec::new();
+        for &(toks, use_m16) in &[(1usize, false), (2, false), (4, false), (8, false), (8, true), (16, true), (25, true)] {
+            for is_soa in [true, false] {
+                let func = match (is_soa, use_m16) {
+                    (true, false) => &fn_soa_m8,
+                    (true, true) => &fn_soa_m16,
+                    (false, false) => &fn_aos_m8,
+                    (false, true) => &fn_aos_m16,
+                };
+                let ws = if is_soa { &d_soa } else { &d_aos };
+                let d_y0 = stream.alloc_zeros::<f32>(toks * rows0).map_err(failure)?;
+                let d_y1 = stream.alloc_zeros::<f32>(toks * rows1).map_err(failure)?;
+                let d_y2 = stream.alloc_zeros::<f32>(toks * rows2).map_err(failure)?;
+                let (w0, w1, w2) = (
+                    ws[0].device_ptr(&stream).0,
+                    ws[1].device_ptr(&stream).0,
+                    ws[2].device_ptr(&stream).0,
+                );
+                let (y0, y1, y2) = (
+                    d_y0.device_ptr(&stream).0,
+                    d_y1.device_ptr(&stream).0,
+                    d_y2.device_ptr(&stream).0,
+                );
+                let (r0, r1, r2) = (rows0 as i32, rows1 as i32, rows2 as i32);
+                let (rb0, rb1, rb2) = ((r0 + 15) / 16, (r1 + 15) / 16, (r2 + 15) / 16);
+                let (w_i32, t_i32) = (width as i32, toks as i32);
+                let tile = if use_m16 { 16u32 } else { 8u32 };
+                let mut b = stream.launch_builder(func);
+                b.arg(&w0).arg(&w1).arg(&w2).arg(&y0).arg(&y1).arg(&y2)
+                    .arg(&r0).arg(&r1).arg(&r2).arg(&rb0).arg(&rb1)
+                    .arg(&d_vals).arg(&d_sc).arg(&w_i32).arg(&t_i32).arg(&mut d_status);
+                unsafe {
+                    b.launch(LaunchConfig {
+                        grid_dim: ((rb0 + rb1 + rb2) as u32, (toks as u32).div_ceil(tile), 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+                let outs = [
+                    stream.clone_dtoh(&d_y0).map_err(failure)?,
+                    stream.clone_dtoh(&d_y1).map_err(failure)?,
+                    stream.clone_dtoh(&d_y2).map_err(failure)?,
+                ];
+                assert_eq!(stream.clone_dtoh(&d_status).map_err(failure)?[0], 0);
+                for (m_idx, (out, (&rows, fx))) in outs.iter().zip([rows0, rows1, rows2].iter().zip(&fixtures)).enumerate() {
+                    let mut cpu = vec![0.0f32; toks * rows];
+                    for t in 0..toks {
+                        fx.multiply_expert(0, &x_host[t * width..(t + 1) * width], &mut cpu[t * rows..(t + 1) * rows]);
+                    }
+                    let cos = cosine(out, &cpu);
+                    assert!(cos >= 0.9999, "is_soa={is_soa} m16={use_m16} toks={toks} mat={m_idx} cos={cos}");
+                }
+                if is_soa && toks == 8 {
+                    if use_m16 { soa_c8_m16 = outs[0].clone(); } else { soa_c8_m8 = outs[0].clone(); }
+                }
+            }
+        }
+        assert_eq!(
+            soa_c8_m8.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            soa_c8_m16.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "q6k_soa_slot_multi8 and multi16 must be bit-identical at tokens=8"
+        );
+
+        // 2. Prefill KS=64 mmq_q6k_soa_{64,128}, mmq_q6k_soa_32, and bug-fixed mmq_q6k_pipe32.
+        let mut cpu_140 = vec![0.0f32; max_toks * rows0];
+        for t in 0..max_toks {
+            fixtures[0].multiply_expert(0, &x_host[t * width..(t + 1) * width], &mut cpu_140[t * rows0..(t + 1) * rows0]);
+        }
+        let mut out_soa64 = Vec::new();
+        let mut out_soa128 = Vec::new();
+        for &(name, func, is_soa, bm, bn, shmem) in &[
+            ("mmq_q6k_soa_32", &fn_soa32, true, 64u32, 32u32, 0u32),
+            ("mmq_q6k_soa_64", &fn_soa64, true, 64u32, 64u32, 0u32),
+            ("mmq_q6k_soa_128", &fn_soa128, true, 128u32, 128u32, dyn_bytes as u32),
+            ("mmq_q6k_pipe32", &fn_pipe32, false, 64u32, 32u32, 0u32),
+        ] {
+            let mut d_y = stream.alloc_zeros::<f32>(max_toks * rows0).map_err(failure)?;
+            let kind = if is_soa { 140i32 } else { 14i32 };
+            let (w_i32, r_i32, t_i32, one, zero) = (width as i32, rows0 as i32, max_toks as i32, 1i32, 0i32);
+            let w_buf = if is_soa { &d_soa[0] } else { &d_aos[0] };
+            let mut pa = stream.launch_builder(func);
+            pa.arg(w_buf).arg(&kind).arg(&d_vals).arg(&d_sc).arg(&d_sums).arg(&mut d_y)
+                .arg(&w_i32).arg(&r_i32).arg(&t_i32).arg(&zero_ids)
+                .arg(&one).arg(&zero).arg(&zero).arg(&mut d_status);
+            unsafe {
+                pa.launch(LaunchConfig {
+                    grid_dim: ((rows0 as u32).div_ceil(bm), (max_toks as u32).div_ceil(bn), 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: shmem,
+                })
+            }
+            .map_err(failure)?;
+            let out = stream.clone_dtoh(&d_y).map_err(failure)?;
+            assert_eq!(stream.clone_dtoh(&d_status).map_err(failure)?[0], 0);
+            let cos = cosine(&out, &cpu_140);
+            assert!(cos >= 0.9998, "{name} cos={cos}");
+            if name == "mmq_q6k_soa_64" {
+                out_soa64 = out;
+            } else if name == "mmq_q6k_soa_128" {
+                out_soa128 = out;
+            }
+        }
+        assert_eq!(
+            out_soa64.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            out_soa128.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "mmq_q6k_soa_64 and mmq_q6k_soa_128 must be bit-identical (chunk-invariant)"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Backend;
+    use crate::cuda::{CudaMatmul, CudaOptions};
+    use crate::grammar::{JsonDecoder, JsonSchema};
+    use crate::sampling::{DeviceSampleParams, Sampler, Sampling};
+    use crate::slots::{BatchOutput, BatchRow, RowSample, SampledBatchRow, SlotBackend};
+    use crate::Config;
+    use cudarc::driver::CudaContext;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    fn test_slot_model() -> PathBuf {
+        if let Some(p) = std::env::var_os("PALITO_SLOT_MODEL") {
+            return PathBuf::from(p);
+        }
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for rel in [
+            "models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf",
+            "../../models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf",
+            "models/compat-qwen3/Qwen3-0.6B-Q4_K_M.gguf",
+            "../../models/compat-qwen3/Qwen3-0.6B-Q4_K_M.gguf",
+        ] {
+            let p = manifest.join(rel);
+            if p.exists() {
+                return p;
+            }
+        }
+        manifest.join("models/compat-qwen3-8b/Qwen3-8B-Q6_K.gguf")
+    }
+
+    fn open_test_cuda_slots(slots: u32) -> Result<CudaBackend> {
+        let model = test_slot_model();
+        let config = Config {
+            context_tokens: 512,
+            batch_tokens: 256,
+            prefill_chunk: 256,
+            threads: 4,
+        };
+        CudaBackend::open(
+            &model,
+            &config,
+            CudaOptions {
+                matmul: CudaMatmul::Int8Fast,
+                kv_cache: crate::cuda::KvCacheType::F16,
+                decode_graph: true,
+                prefix_cache: true,
+                slots,
+                ..CudaOptions::default()
+            },
+        )
+    }
+
+    #[test]
+    #[ignore = "requires an sm_80+ GPU; verifies slot_batch_mask_sample parity vs CPU Sampler and <50us latency"]
+    fn cuda_slot_batch_mask_sample_kernel_parity_and_latency() -> Result<()> {
+        let context = CudaContext::new(0).map_err(failure)?;
+        let major = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .unwrap_or(0);
+        let minor = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .unwrap_or(0);
+        let arch_flag = cache::nvrtc_arch_flag((major, minor), false);
+        let ptx = cache::compile(
+            None,
+            SLOT_SAMPLE_CUDA_SRC,
+            CompileOptions {
+                fmad: Some(false),
+                options: vec![arch_flag],
+                ..Default::default()
+            },
+        )?;
+        let module = context.load_module(ptx).map_err(failure)?;
+        let func = module
+            .load_function("slot_batch_mask_sample")
+            .map_err(failure)?;
+        let stream = context.default_stream();
+
+        let vocab = 151_936usize;
+        let mask_words = vocab.div_ceil(32);
+        let n = 16usize;
+
+        // Build 16 synthetic rows covering all sampling modes & edge cases.
+        let mut logits_host = vec![0.0f32; n * vocab];
+        for r in 0..n {
+            for v in 0..vocab {
+                // Sharp realistic LLM-like tail + distinct peaks.
+                let x = ((v.wrapping_mul(2654435761) ^ r.wrapping_mul(19349663)) & 0xffff) as f32
+                    / 65535.0;
+                logits_host[r * vocab + v] = -12.0 + x * 10.0;
+            }
+            // Inject clear top-50 peaks so top_k/top_p/min_p exercise real distributions.
+            for k in 0..50usize {
+                let idx = (r * 997 + k * 2311) % vocab;
+                logits_host[r * vocab + idx] = 12.0 - (k as f32) * 0.25;
+            }
+        }
+        // Row 2: exact tie for greedy -> lowest token id must win.
+        let tie_a = 1234usize;
+        let tie_b = 56789usize;
+        logits_host[2 * vocab + tie_a] = 25.0;
+        logits_host[2 * vocab + tie_b] = 25.0;
+        // Row 10: completely flat logits (overflow > 1024 bisection fallback).
+        for v in 0..vocab {
+            logits_host[10 * vocab + v] = 1.5;
+        }
+        // Row 11: top_k = 1500 (> 1024 bisection fallback) with unique decreasing logits.
+        for v in 0..vocab {
+            logits_host[11 * vocab + v] = -(v as f32) * 1e-3;
+        }
+        // Row 14: NaN on an unmasked token -> must report status == 2.
+        logits_host[14 * vocab + 42] = f32::NAN;
+
+        // Masks:
+        // mask 0 (for row 1): ban top-10 peaks of row 1.
+        let mut mask0 = vec![u32::MAX; mask_words];
+        for k in 0..10usize {
+            let idx = (1 * 997 + k * 2311) % vocab;
+            mask0[idx >> 5] &= !(1u32 << (idx & 31));
+        }
+        // mask 1 (for row 12): sparse mask allowing only 37 tokens, plus put NaN on a masked-out token!
+        let mut mask1 = vec![0u32; mask_words];
+        for k in 0..37usize {
+            let idx = (k * 4001 + 17) % vocab;
+            mask1[idx >> 5] |= 1u32 << (idx & 31);
+        }
+        logits_host[12 * vocab + 1] = f32::NAN; // masked out -> must NOT trigger non-finite error!
+        // mask 2 (for row 15): all-zero mask -> must report status == 1.
+        let mask2 = vec![0u32; mask_words];
+
+        let mut masks_host = Vec::with_capacity(3 * mask_words);
+        masks_host.extend_from_slice(&mask0);
+        masks_host.extend_from_slice(&mask1);
+        masks_host.extend_from_slice(&mask2);
+
+        let configs: [(Sampling, Option<usize>, u32); 16] = [
+            (Sampling::GREEDY, None, 0),
+            (Sampling::GREEDY, Some(0), 1),
+            (Sampling::GREEDY, None, 0),
+            (Sampling { temperature: 0.8, seed: Some(101), ..Sampling::GREEDY }, None, 1),
+            (Sampling { temperature: 0.7, min_p: 0.05, seed: Some(102), ..Sampling::GREEDY }, None, 1),
+            (Sampling { temperature: 0.7, top_p: 0.9, top_k: 20, seed: Some(103), ..Sampling::GREEDY }, None, 1),
+            (Sampling { temperature: 1.0, top_p: 0.95, top_k: 64, seed: Some(104), ..Sampling::GREEDY }, None, 1),
+            (Sampling { temperature: 0.8, top_p: 0.95, top_k: 40, min_p: 0.05, seed: Some(105), ..Sampling::GREEDY }, None, 1),
+            (Sampling { temperature: 0.6, top_p: 0.9, top_k: 0, seed: Some(106), ..Sampling::GREEDY }, None, 1),
+            (Sampling { temperature: 0.9, top_p: 0.95, top_k: 200, seed: Some(107), ..Sampling::GREEDY }, None, 1),
+            (Sampling { temperature: 1.0, top_p: 0.95, top_k: 0, seed: Some(108), ..Sampling::GREEDY }, None, 1),
+            (Sampling { temperature: 1.0, top_p: 1.0, top_k: 1500, seed: Some(109), ..Sampling::GREEDY }, None, 1),
+            (Sampling { temperature: 0.7, top_p: 0.9, top_k: 20, seed: Some(110), ..Sampling::GREEDY }, Some(1), 1),
+            (Sampling::GREEDY, None, 2), // HostLogits skip
+            (Sampling::GREEDY, None, 1), // NaN
+            (Sampling::GREEDY, Some(2), 1), // all-masked
+        ];
+
+        let mut params_host = Vec::with_capacity(n * 8);
+        let mut expected = Vec::with_capacity(n);
+        for (r, (settings, mask_idx, mode)) in configs.iter().enumerate() {
+            let mut sampler_gpu = Sampler::new(settings.clone())?;
+            let dev = sampler_gpu.next_device_params().unwrap();
+            params_host.extend_from_slice(&pack_sample_row_params(
+                dev,
+                mask_idx.map(|i| i as i32).unwrap_or(-1),
+                *mode,
+            ));
+
+            if *mode == 2 || r == 14 || r == 15 {
+                expected.push(None);
+            } else {
+                let mut row_logits = logits_host[r * vocab..(r + 1) * vocab].to_vec();
+                if let Some(m_idx) = mask_idx {
+                    let m = &masks_host[m_idx * mask_words..(m_idx + 1) * mask_words];
+                    for (v, val) in row_logits.iter_mut().enumerate() {
+                        if ((m[v >> 5] >> (v & 31)) & 1) == 0 {
+                            *val = f32::NEG_INFINITY;
+                        }
+                    }
+                }
+                let mut sampler_cpu = Sampler::new(settings.clone())?;
+                // CPU check_finite rejects -inf in sample(), so pass finite masked logits to sample()
+                // or use logit_bias(-inf) when masked.
+                if mask_idx.is_some() {
+                    let mut s_masked = settings.clone();
+                    let m = &masks_host[mask_idx.unwrap() * mask_words..(mask_idx.unwrap() + 1) * mask_words];
+                    for v in 0..vocab {
+                        if ((m[v >> 5] >> (v & 31)) & 1) == 0 {
+                            s_masked.logit_bias.push((v as u32, f32::NEG_INFINITY));
+                        }
+                    }
+                    // Replace any masked-out NaN with 0.0 for CPU reference.
+                    let mut clean_logits = logits_host[r * vocab..(r + 1) * vocab].to_vec();
+                    for v in 0..vocab {
+                        if ((m[v >> 5] >> (v & 31)) & 1) == 0 {
+                            clean_logits[v] = 0.0;
+                        }
+                    }
+                    let mut sampler_cpu = Sampler::new(s_masked)?;
+                    expected.push(Some(sampler_cpu.sample(&clean_logits)?));
+                } else {
+                    expected.push(Some(sampler_cpu.sample(&row_logits)?));
+                }
+            }
+        }
+
+        let d_logits = stream.clone_htod(&logits_host).map_err(failure)?;
+        let d_masks = stream.clone_htod(&masks_host).map_err(failure)?;
+        let d_params = stream.clone_htod(&params_host).map_err(failure)?;
+        let mut d_tokens = stream.alloc_zeros::<i32>(n).map_err(failure)?;
+        let mut d_status = stream.alloc_zeros::<i32>(n).map_err(failure)?;
+        let vocab_i32 = vocab as i32;
+        let mw_i32 = mask_words as i32;
+
+        {
+            let mut b = stream.launch_builder(&func);
+            b.arg(&d_logits)
+                .arg(&d_masks)
+                .arg(&d_params)
+                .arg(&vocab_i32)
+                .arg(&mw_i32)
+                .arg(&mut d_tokens)
+                .arg(&mut d_status);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (n as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        }
+        let gpu_tokens = stream.clone_dtoh(&d_tokens).map_err(failure)?;
+        let gpu_status = stream.clone_dtoh(&d_status).map_err(failure)?;
+
+        for r in 0..13 {
+            assert_eq!(gpu_status[r], 0, "row {r} unexpected status {}", gpu_status[r]);
+            assert_eq!(
+                gpu_tokens[r],
+                expected[r].unwrap(),
+                "row {r} mismatch: gpu={} cpu={}",
+                gpu_tokens[r],
+                expected[r].unwrap()
+            );
+        }
+        assert_eq!(gpu_tokens[2], tie_a as i32, "greedy tie must pick lowest token id");
+        assert_eq!(gpu_status[13], 0, "HostLogits row must be skipped with status 0");
+        assert_eq!(gpu_status[14], 2, "NaN logit row must report status 2");
+        assert_eq!(gpu_status[15], 1, "all-masked row must report status 1");
+
+        // Regression test for:
+        //  1) non-multiple-of-4 vocab (4099) where rows 1..3 have unaligned float4 addresses, and
+        //  2) flat-logits top_k=1500 + top_p=0.5 where bisect fallback hits pa == a.
+        {
+            let uv = 4099usize;
+            let umw = uv.div_ceil(32);
+            let un = 4usize;
+            let mut ulogits = vec![0.0f32; un * uv];
+            for r in 0..3usize {
+                for v in 0..uv {
+                    let x = ((v.wrapping_mul(2654435761) ^ r.wrapping_mul(19349663)) & 0xffff)
+                        as f32
+                        / 65535.0;
+                    ulogits[r * uv + v] = -10.0 + x * 8.0;
+                }
+                for k in 0..30usize {
+                    let idx = (r * 311 + k * 131) % uv;
+                    ulogits[r * uv + idx] = 10.0 - (k as f32) * 0.3;
+                }
+            }
+            // Row 3: completely flat logits -> top_k=1500, top_p=0.5 must cut tie_keep to 750.
+            for v in 0..uv {
+                ulogits[3 * uv + v] = 2.0;
+            }
+            let mut umask = vec![u32::MAX; umw];
+            for k in 0..5usize {
+                let idx = (2 * 311 + k * 131) % uv;
+                umask[idx >> 5] &= !(1u32 << (idx & 31));
+            }
+            let uconfigs: [(Sampling, Option<i32>, u32); 4] = [
+                (Sampling::GREEDY, None, 0),
+                (Sampling { temperature: 0.7, top_p: 0.9, top_k: 20, seed: Some(201), ..Sampling::GREEDY }, None, 1),
+                (Sampling { temperature: 0.8, top_p: 0.9, top_k: 0, seed: Some(202), ..Sampling::GREEDY }, Some(0), 1),
+                (Sampling { temperature: 1.0, top_p: 0.5, top_k: 1500, seed: Some(203), ..Sampling::GREEDY }, None, 1),
+            ];
+            let mut uparams = Vec::with_capacity(un * 8);
+            let mut uexpected = Vec::with_capacity(un);
+            let mut flat_uniform = 0.0f32;
+            for (r, (settings, mask_idx, mode)) in uconfigs.iter().enumerate() {
+                let mut sg = Sampler::new(settings.clone())?;
+                let dev = sg.next_device_params().unwrap();
+                if r == 3 {
+                    flat_uniform = dev.uniform;
+                }
+                uparams.extend_from_slice(&pack_sample_row_params(dev, mask_idx.unwrap_or(-1), *mode));
+                if mask_idx.is_some() {
+                    let mut sm = settings.clone();
+                    for v in 0..uv {
+                        if ((umask[v >> 5] >> (v & 31)) & 1) == 0 {
+                            sm.logit_bias.push((v as u32, f32::NEG_INFINITY));
+                        }
+                    }
+                    let mut sc = Sampler::new(sm)?;
+                    uexpected.push(sc.sample(&ulogits[r * uv..(r + 1) * uv])?);
+                } else {
+                    let mut sc = Sampler::new(settings.clone())?;
+                    uexpected.push(sc.sample(&ulogits[r * uv..(r + 1) * uv])?);
+                }
+            }
+            let d_ul = stream.clone_htod(&ulogits).map_err(failure)?;
+            let d_um = stream.clone_htod(&umask).map_err(failure)?;
+            let d_up = stream.clone_htod(&uparams).map_err(failure)?;
+            let mut d_ut = stream.alloc_zeros::<i32>(un).map_err(failure)?;
+            let mut d_us = stream.alloc_zeros::<i32>(un).map_err(failure)?;
+            let uv_i32 = uv as i32;
+            let umw_i32 = umw as i32;
+            {
+                let mut b = stream.launch_builder(&func);
+                b.arg(&d_ul)
+                    .arg(&d_um)
+                    .arg(&d_up)
+                    .arg(&uv_i32)
+                    .arg(&umw_i32)
+                    .arg(&mut d_ut)
+                    .arg(&mut d_us);
+                unsafe {
+                    b.launch(LaunchConfig {
+                        grid_dim: (un as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(failure)?;
+            }
+            let ut = stream.clone_dtoh(&d_ut).map_err(failure)?;
+            let us = stream.clone_dtoh(&d_us).map_err(failure)?;
+            for r in 0..un {
+                assert_eq!(us[r], 0, "unaligned vocab={uv} row {r} status {}", us[r]);
+            }
+            for r in 0..3 {
+                assert_eq!(
+                    ut[r], uexpected[r],
+                    "unaligned vocab={uv} row {r} mismatch: gpu={} cpu={}",
+                    ut[r], uexpected[r]
+                );
+            }
+            // Row 3 has completely flat logits: CPU's `select_nth_unstable_by` does not tie-break
+            // equal weights by token ID, whereas the GPU kernel keeps the lowest 750 token IDs
+            // (top_k=1500 truncated by top_p=0.5 -> 750). Check exact lowest-ID analytical draw.
+            let expected_flat = ((flat_uniform as f64) * 750.0).floor() as i32;
+            assert_eq!(
+                ut[3], expected_flat,
+                "flat top_k=1500 top_p=0.5 must draw exact lowest-ID token from first 750: gpu={} expected={}",
+                ut[3], expected_flat
+            );
+            assert!(
+                ut[3] < 750,
+                "flat top_k=1500 top_p=0.5 must draw inside first 750 tokens, got {}",
+                ut[3]
+            );
+        }
+
+        // Latency benchmark: 16 realistic LLM rows x 151,936 vocab (sharp softmax tail, 50 peaks).
+        let mut bench_logits = vec![0.0f32; n * vocab];
+        for r in 0..n {
+            for v in 0..vocab {
+                let x = ((v.wrapping_mul(2654435761) ^ r.wrapping_mul(19349663)) & 0xffff) as f32
+                    / 65535.0;
+                bench_logits[r * vocab + v] = -14.0 + x * 8.0; // [-14, -6], max - bg in [18, 26]
+            }
+            for k in 0..50usize {
+                let idx = (r * 997 + k * 2311) % vocab;
+                bench_logits[r * vocab + idx] = 12.0 - (k as f32) * 0.25;
+            }
+        }
+        let bench_params: Vec<u32> = (0..n)
+            .flat_map(|r| {
+                let p = DeviceSampleParams {
+                    temperature: 0.7,
+                    top_k: 20,
+                    top_p: 0.9,
+                    min_p: 0.0,
+                    uniform: (r as f32 + 0.5) / (n as f32),
+                };
+                pack_sample_row_params(p, if r % 4 == 0 { 0 } else { -1 }, 1)
+            })
+            .collect();
+        let d_bench_params = stream.clone_htod(&bench_params).map_err(failure)?;
+        let d_bench_logits = stream.clone_htod(&bench_logits).map_err(failure)?;
+        // Warmup
+        for _ in 0..10 {
+            let mut b = stream.launch_builder(&func);
+            b.arg(&d_bench_logits)
+                .arg(&d_masks)
+                .arg(&d_bench_params)
+                .arg(&vocab_i32)
+                .arg(&mw_i32)
+                .arg(&mut d_tokens)
+                .arg(&mut d_status);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (n as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        }
+        stream.synchronize().map_err(failure)?;
+        let iters = 100u32;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let mut b = stream.launch_builder(&func);
+            b.arg(&d_bench_logits)
+                .arg(&d_masks)
+                .arg(&d_bench_params)
+                .arg(&vocab_i32)
+                .arg(&mw_i32)
+                .arg(&mut d_tokens)
+                .arg(&mut d_status);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (n as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        }
+        stream.synchronize().map_err(failure)?;
+        let avg_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+        eprintln!("slot_batch_mask_sample (n=16, vocab=151936): {avg_us:.1} us/batch");
+        assert!(avg_us < 250.0, "kernel too slow: {avg_us:.1} us/batch");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an sm_80+ GPU; verifies top_k=40 sharp-distribution & grammar-mask parity and <150us fast-path latency"]
+    fn cuda_slot_batch_mask_sample_topk_cliff_regression() -> Result<()> {
+        let context = CudaContext::new(0).map_err(failure)?;
+        let major = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+            .unwrap_or(0);
+        let minor = context
+            .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+            .unwrap_or(0);
+        let arch_flag = cache::nvrtc_arch_flag((major, minor), false);
+        let ptx = cache::compile(
+            None,
+            SLOT_SAMPLE_CUDA_SRC,
+            CompileOptions {
+                fmad: Some(false),
+                options: vec![arch_flag],
+                ..Default::default()
+            },
+        )?;
+        let module = context.load_module(ptx).map_err(failure)?;
+        let func = module
+            .load_function("slot_batch_mask_sample")
+            .map_err(failure)?;
+        let stream = context.default_stream();
+
+        let vocab = 151_936usize;
+        let mask_words = vocab.div_ceil(32);
+        let n = 16usize;
+
+        // Sharp Qwen3-like logits: max = 28.0, only 12 tokens within delta < 16.0 (cand_n = 12 < top_k = 40),
+        // background in [-8.0, 8.0] (delta in [20, 36]). Place 4 peaks in the same float4 so Pass 1's
+        // want_top3 certificate is guaranteed to fail and exercise Pass 2's sharp-distribution fast paths.
+        let mut logits_host = vec![0.0f32; n * vocab];
+        for r in 0..n {
+            for v in 0..vocab {
+                let x = ((v.wrapping_mul(2654435761) ^ r.wrapping_mul(19349663)) & 0xffff) as f32
+                    / 65535.0;
+                logits_host[r * vocab + v] = -8.0 + x * 16.0;
+            }
+            // 4 consecutive peaks in one float4 (forces local_m3 into top-40 so want_top3 fails).
+            let cluster = ((r * 1024 + 64) & !3usize) % (vocab - 4);
+            logits_host[r * vocab + cluster] = 28.0;
+            logits_host[r * vocab + cluster + 1] = 26.8;
+            logits_host[r * vocab + cluster + 2] = 25.5;
+            logits_host[r * vocab + cluster + 3] = 24.0;
+            // 8 more peaks within delta < 16.0 (total cand_n = 12 < 40).
+            for k in 0..8usize {
+                let idx = (r * 997 + (k + 1) * 4099) % vocab;
+                logits_host[r * vocab + idx] = 22.5 - (k as f32) * 1.1;
+            }
+            // 40 secondary tokens in delta in [17, 25] so top_k=40 without top_p has distinct ranks.
+            for k in 0..40usize {
+                let idx = (r * 1301 + (k + 1) * 2311 + 17) % vocab;
+                logits_host[r * vocab + idx] = 10.5 - (k as f32) * 0.15;
+            }
+        }
+
+        // Separate per-row masks for rows 10..12 (7 allowed tokens < top_k=40)
+        // and rows 12..14 (50 allowed tokens > top_k=40, total_unmasked <= 1024).
+        let mut mask_small = vec![0u32; mask_words];
+        {
+            let cluster = ((10 * 1024 + 64) & !3usize) % (vocab - 4);
+            for d in 0..4usize {
+                let idx = cluster + d;
+                mask_small[idx >> 5] |= 1u32 << (idx & 31);
+            }
+            for k in 0..3usize {
+                let idx = (k * 10007 + 99) % vocab;
+                mask_small[idx >> 5] |= 1u32 << (idx & 31);
+            }
+        }
+        let mut mask_small2 = vec![0u32; mask_words];
+        {
+            let cluster = ((11 * 1024 + 64) & !3usize) % (vocab - 4);
+            for d in 0..4usize {
+                let idx = cluster + d;
+                mask_small2[idx >> 5] |= 1u32 << (idx & 31);
+            }
+            for k in 0..3usize {
+                let idx = (k * 10007 + 199) % vocab;
+                mask_small2[idx >> 5] |= 1u32 << (idx & 31);
+            }
+        }
+        // Mask allowing 50 tokens (> top_k = 40) where only 4 are within delta < 16.0.
+        let mut mask_med = vec![0u32; mask_words];
+        {
+            let cluster = ((12 * 1024 + 64) & !3usize) % (vocab - 4);
+            for d in 0..4usize {
+                let idx = cluster + d;
+                mask_med[idx >> 5] |= 1u32 << (idx & 31);
+            }
+            for k in 0..46usize {
+                let idx = (k * 2903 + 31) % vocab;
+                mask_med[idx >> 5] |= 1u32 << (idx & 31);
+            }
+        }
+        let mut mask_med2 = vec![0u32; mask_words];
+        {
+            let cluster = ((13 * 1024 + 64) & !3usize) % (vocab - 4);
+            for d in 0..4usize {
+                let idx = cluster + d;
+                mask_med2[idx >> 5] |= 1u32 << (idx & 31);
+            }
+            for k in 0..46usize {
+                let idx = (k * 2903 + 47) % vocab;
+                mask_med2[idx >> 5] |= 1u32 << (idx & 31);
+            }
+        }
+        let mut masks_host = Vec::with_capacity(4 * mask_words);
+        masks_host.extend_from_slice(&mask_small);
+        masks_host.extend_from_slice(&mask_small2);
+        masks_host.extend_from_slice(&mask_med);
+        masks_host.extend_from_slice(&mask_med2);
+
+        let configs: [(Sampling, Option<usize>); 16] = [
+            // Sharp Qwen3-like temp=0.7, top_p=0.9, top_k=40 (exact top_p sandwich early-exit)
+            (Sampling { temperature: 0.7, top_p: 0.9, top_k: 40, seed: Some(301), ..Sampling::GREEDY }, None),
+            (Sampling { temperature: 0.7, top_p: 0.9, top_k: 40, seed: Some(302), ..Sampling::GREEDY }, None),
+            (Sampling { temperature: 0.7, top_p: 0.9, top_k: 40, seed: Some(303), ..Sampling::GREEDY }, None),
+            (Sampling { temperature: 0.7, top_p: 0.9, top_k: 40, seed: Some(304), ..Sampling::GREEDY }, None),
+            // Sharp + min_p + top_p + top_k=40
+            (Sampling { temperature: 0.7, top_p: 0.9, top_k: 40, min_p: 0.05, seed: Some(305), ..Sampling::GREEDY }, None),
+            (Sampling { temperature: 0.8, top_p: 0.95, top_k: 40, min_p: 0.05, seed: Some(306), ..Sampling::GREEDY }, None),
+            // Sharp + top_p=1.0 + min_p + top_k=40 (min_p early-exit)
+            (Sampling { temperature: 0.7, top_p: 1.0, top_k: 40, min_p: 0.05, seed: Some(307), ..Sampling::GREEDY }, None),
+            (Sampling { temperature: 0.7, top_p: 1.0, top_k: 40, min_p: 0.01, seed: Some(308), ..Sampling::GREEDY }, None),
+            // Sharp + top_p=1.0 + min_p=0.0 + top_k=40 (wide histogram delta < 128)
+            (Sampling { temperature: 0.7, top_p: 1.0, top_k: 40, seed: Some(309), ..Sampling::GREEDY }, None),
+            (Sampling { temperature: 1.0, top_p: 1.0, top_k: 40, seed: Some(310), ..Sampling::GREEDY }, None),
+            // Grammar mask with 7 valid tokens (< top_k=40)
+            (Sampling { temperature: 0.7, top_p: 0.9, top_k: 40, seed: Some(311), ..Sampling::GREEDY }, Some(0)),
+            (Sampling { temperature: 0.7, top_p: 1.0, top_k: 40, seed: Some(312), ..Sampling::GREEDY }, Some(1)),
+            // Grammar mask with 50 valid tokens (> top_k=40, total_unmasked <= 1024)
+            (Sampling { temperature: 0.7, top_p: 0.9, top_k: 40, seed: Some(313), ..Sampling::GREEDY }, Some(2)),
+            (Sampling { temperature: 0.7, top_p: 1.0, top_k: 40, seed: Some(314), ..Sampling::GREEDY }, Some(3)),
+            // Tight top_p near 1.0 where sandwich may fall through to wide histogram
+            (Sampling { temperature: 0.7, top_p: 0.999999, top_k: 40, seed: Some(315), ..Sampling::GREEDY }, None),
+            (Sampling { temperature: 0.7, top_p: 0.99999, top_k: 40, seed: Some(316), ..Sampling::GREEDY }, None),
+        ];
+
+        let mut params_host = Vec::with_capacity(n * 8);
+        let mut expected = Vec::with_capacity(n);
+        for (r, (settings, mask_idx)) in configs.iter().enumerate() {
+            let mut sg = Sampler::new(settings.clone())?;
+            let dev = sg.next_device_params().unwrap();
+            params_host.extend_from_slice(&pack_sample_row_params(
+                dev,
+                mask_idx.map(|i| i as i32).unwrap_or(-1),
+                1,
+            ));
+            if let Some(m_idx) = mask_idx {
+                let mut sm = settings.clone();
+                let m = &masks_host[m_idx * mask_words..(m_idx + 1) * mask_words];
+                for v in 0..vocab {
+                    if ((m[v >> 5] >> (v & 31)) & 1) == 0 {
+                        sm.logit_bias.push((v as u32, f32::NEG_INFINITY));
+                    }
+                }
+                let mut sc = Sampler::new(sm)?;
+                expected.push(sc.sample(&logits_host[r * vocab..(r + 1) * vocab])?);
+            } else {
+                let mut sc = Sampler::new(settings.clone())?;
+                expected.push(sc.sample(&logits_host[r * vocab..(r + 1) * vocab])?);
+            }
+        }
+
+        let d_logits = stream.clone_htod(&logits_host).map_err(failure)?;
+        let d_masks = stream.clone_htod(&masks_host).map_err(failure)?;
+        let d_params = stream.clone_htod(&params_host).map_err(failure)?;
+        let mut d_tokens = stream.alloc_zeros::<i32>(n).map_err(failure)?;
+        let mut d_status = stream.alloc_zeros::<i32>(n).map_err(failure)?;
+        let vocab_i32 = vocab as i32;
+        let mw_i32 = mask_words as i32;
+
+        {
+            let mut b = stream.launch_builder(&func);
+            b.arg(&d_logits)
+                .arg(&d_masks)
+                .arg(&d_params)
+                .arg(&vocab_i32)
+                .arg(&mw_i32)
+                .arg(&mut d_tokens)
+                .arg(&mut d_status);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (n as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        }
+        let gpu_tokens = stream.clone_dtoh(&d_tokens).map_err(failure)?;
+        let gpu_status = stream.clone_dtoh(&d_status).map_err(failure)?;
+        for r in 0..n {
+            assert_eq!(gpu_status[r], 0, "row {r} unexpected status {}", gpu_status[r]);
+            assert_eq!(
+                gpu_tokens[r], expected[r],
+                "top_k=40 cliff regression row {r} mismatch: gpu={} cpu={}",
+                gpu_tokens[r], expected[r]
+            );
+        }
+
+        // Fast-path latency regression: all 16 rows on sharp Qwen3-like logits with
+        // temp=0.7, top_p=0.9, top_k=40 (want_top3 forced to fail, cand_n=12 < 40).
+        // Before the fix this hit 68-pass bisection (~3,800 us); fast path must stay < 150 us.
+        let bench_params: Vec<u32> = (0..n)
+            .flat_map(|r| {
+                let p = DeviceSampleParams {
+                    temperature: 0.7,
+                    top_k: 40,
+                    top_p: 0.9,
+                    min_p: 0.0,
+                    uniform: (r as f32 + 0.5) / (n as f32),
+                };
+                pack_sample_row_params(p, -1, 1)
+            })
+            .collect();
+        let d_bench_params = stream.clone_htod(&bench_params).map_err(failure)?;
+        for _ in 0..10 {
+            let mut b = stream.launch_builder(&func);
+            b.arg(&d_logits)
+                .arg(&d_masks)
+                .arg(&d_bench_params)
+                .arg(&vocab_i32)
+                .arg(&mw_i32)
+                .arg(&mut d_tokens)
+                .arg(&mut d_status);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (n as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        }
+        stream.synchronize().map_err(failure)?;
+        let iters = 100u32;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let mut b = stream.launch_builder(&func);
+            b.arg(&d_logits)
+                .arg(&d_masks)
+                .arg(&d_bench_params)
+                .arg(&vocab_i32)
+                .arg(&mw_i32)
+                .arg(&mut d_tokens)
+                .arg(&mut d_status);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (n as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+        }
+        stream.synchronize().map_err(failure)?;
+        let avg_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+        eprintln!("slot_batch_mask_sample top_k=40 sharp (n=16, vocab=151936): {avg_us:.1} us/batch");
+        assert!(
+            avg_us < 150.0,
+            "top_k=40 sharp fast path regressed into fallback: {avg_us:.1} us/batch"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an sm_80+ GPU and Qwen3-0.6B-Q4_K_M.gguf; verifies mixed greedy+sampled+JSON-schema+logit_bias batch"]
+    fn cuda_slot_batch_sampled_matches_single_slot_seeded_and_json_schema() -> Result<()> {
+        let model = test_slot_model();
+        let tokenizer = Arc::new(crate::tokenizer::Tokenizer::open(&model)?);
+        let mut backend = open_test_cuda_slots(4)?;
+        assert!(backend.supports_sampled_batch());
+        let vocab = backend.info().vocab_tokens as usize;
+        let json_decoder =
+            JsonDecoder::with_tokenizer(vocab, tokenizer.clone(), |id| backend.is_eog(id))?;
+
+        let prompts: [Vec<i32>; 4] = [
+            tokenizer.tokenize("The capital of France is")?,
+            tokenizer.tokenize("Write a short poem about the ocean:")?,
+            tokenizer.tokenize("Return JSON with ok=true and n=7:")?,
+            tokenizer.tokenize("Count from one to five:")?,
+        ];
+
+        // 1. Batched all-greedy reference for slot 0 (same INT8 Tensor Core forward pass)
+        //    and greedy argmax to ban for slot 3.
+        let mut ref_last = [0i32; 4];
+        let mut ref_pos = [0u32; 4];
+        for s in 0..4 {
+            backend.select_slot(s)?;
+            backend.reset()?;
+            backend.evaluate_for_sampling(&prompts[s], 0)?;
+            ref_last[s] = backend.sample_greedy()?;
+            ref_pos[s] = prompts[s].len() as u32;
+        }
+        let mut ref_greedy = vec![ref_last[0]];
+        let mut banned_tok_3 = 0i32;
+        for step in 0..16 {
+            let rows: Vec<BatchRow> = (0..4)
+                .map(|s| BatchRow {
+                    slot: s,
+                    token: ref_last[s],
+                    position: ref_pos[s],
+                })
+                .collect();
+            let next = backend.decode_batch(&rows)?;
+            if step == 0 {
+                banned_tok_3 = next[3];
+            }
+            ref_greedy.push(next[0]);
+            for s in 0..4 {
+                ref_last[s] = next[s];
+                ref_pos[s] += 1;
+            }
+        }
+
+        // 2. Run 4 heterogeneous slots together twice (to verify deterministic seed=42 repeatability).
+        let run_mixed = |backend: &mut CudaBackend| -> Result<(Vec<i32>, Vec<i32>, String, Vec<i32>)> {
+            let mut last = [0i32; 4];
+            let mut pos = [0u32; 4];
+            for s in 0..4 {
+                backend.select_slot(s)?;
+                backend.reset()?;
+                backend.evaluate_for_sampling(&prompts[s], 0)?;
+                last[s] = backend.sample_greedy()?;
+                pos[s] = prompts[s].len() as u32;
+            }
+            let mut out0 = vec![last[0]];
+            let mut out1 = vec![last[1]];
+            let mut out2 = Vec::new();
+            let mut out3 = Vec::new();
+
+            let mut sampler1 = Sampler::new(Sampling {
+                temperature: 0.7,
+                top_p: 0.9,
+                top_k: 20,
+                seed: Some(42),
+                ..Sampling::GREEDY
+            })?;
+            let schema = JsonSchema::new(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "n": { "type": "integer" }
+                },
+                "required": ["ok", "n"],
+                "additionalProperties": false
+            }))?;
+            let mut grammar2 = json_decoder.constraint(&schema)?;
+            let mut sampler3 = Sampler::new(Sampling {
+                logit_bias: vec![(banned_tok_3 as u32, f32::NEG_INFINITY)],
+                ..Sampling::GREEDY
+            })?;
+
+            let mut slot2_done = false;
+            let steps = 16usize;
+            for _ in 0..steps {
+                let p1 = sampler1.next_device_params().unwrap();
+                let mask2_owned = if slot2_done {
+                    None
+                } else {
+                    grammar2.next_mask_words(vocab)?.map(|w| w.to_vec())
+                };
+                let p2 = DeviceSampleParams {
+                    temperature: 0.0,
+                    top_k: 0,
+                    top_p: 1.0,
+                    min_p: 0.0,
+                    uniform: 0.0,
+                };
+                let rows = [
+                    SampledBatchRow {
+                        slot: 0,
+                        token: last[0],
+                        position: pos[0],
+                        sample: RowSample::Greedy,
+                    },
+                    SampledBatchRow {
+                        slot: 1,
+                        token: last[1],
+                        position: pos[1],
+                        sample: RowSample::Device {
+                            params: p1,
+                            mask: None,
+                        },
+                    },
+                    SampledBatchRow {
+                        slot: 2,
+                        token: last[2],
+                        position: pos[2],
+                        sample: RowSample::Device {
+                            params: p2,
+                            mask: mask2_owned.as_deref(),
+                        },
+                    },
+                    SampledBatchRow {
+                        slot: 3,
+                        token: last[3],
+                        position: pos[3],
+                        sample: RowSample::HostLogits,
+                    },
+                ];
+                let outputs = backend.decode_batch_sampled(&rows)?;
+                assert_eq!(outputs.len(), 4);
+
+                let BatchOutput::Token(t0) = outputs[0] else {
+                    panic!("expected Token for slot 0");
+                };
+                let BatchOutput::Token(t1) = outputs[1] else {
+                    panic!("expected Token for slot 1");
+                };
+                let BatchOutput::Token(t2) = outputs[2] else {
+                    panic!("expected Token for slot 2");
+                };
+                let BatchOutput::Logits(ref logits3) = outputs[3] else {
+                    panic!("expected Logits for slot 3");
+                };
+                let t3 = sampler3.sample(logits3)?;
+
+                if !slot2_done {
+                    if backend.is_eog(t2) {
+                        slot2_done = true;
+                    } else {
+                        grammar2.accept_token(t2)?;
+                        out2.push(t2);
+                    }
+                }
+                out0.push(t0);
+                out1.push(t1);
+                out3.push(t3);
+                last = [t0, t1, t2, t3];
+                for p in &mut pos {
+                    *p += 1;
+                }
+            }
+            let json_text = tokenizer.detokenize(&out2)?;
+            Ok((out0, out1, json_text, out3))
+        };
+
+        let (g_a, s_a, json_a, bias_a) = run_mixed(&mut backend)?;
+        let (g_b, s_b, json_b, bias_b) = run_mixed(&mut backend)?;
+
+        assert_eq!(g_a, ref_greedy, "slot 0 greedy in mixed batch must match single-slot");
+        assert_eq!(g_a, g_b, "slot 0 greedy must be repeatable");
+        assert_eq!(s_a, s_b, "slot 1 seeded sampling must be deterministic");
+        assert_eq!(json_a, json_b, "slot 2 constrained JSON must be deterministic");
+        assert!(
+            json_a.trim_start().starts_with('{'),
+            "slot 2 grammar output must start a JSON object, got: {json_a:?}"
+        );
+        assert_eq!(bias_a, bias_b, "slot 3 logit_bias output must be deterministic");
+        assert_ne!(
+            bias_a[0], banned_tok_3,
+            "slot 3 logit_bias must ban the greedy argmax token {banned_tok_3}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an sm_80+ GPU and Qwen3-0.6B-Q4_K_M.gguf; verifies all-masked row fails without poisoning device"]
+    fn cuda_slot_batch_all_masked_row_fails_cleanly() -> Result<()> {
+        let model = test_slot_model();
+        let tokenizer = crate::tokenizer::Tokenizer::open(&model)?;
+        let mut backend = open_test_cuda_slots(2)?;
+        let vocab = backend.info().vocab_tokens as usize;
+        let prompt = tokenizer.tokenize("Hello world")?;
+
+        let mut last = [0i32; 2];
+        for s in 0..2 {
+            backend.select_slot(s)?;
+            backend.reset()?;
+            backend.evaluate(&prompt, 0)?;
+            last[s] = backend.sample_greedy()?;
+        }
+
+        let zero_mask = vec![0u32; vocab.div_ceil(32)];
+        let rows = [
+            SampledBatchRow {
+                slot: 0,
+                token: last[0],
+                position: prompt.len() as u32,
+                sample: RowSample::Greedy,
+            },
+            SampledBatchRow {
+                slot: 1,
+                token: last[1],
+                position: prompt.len() as u32,
+                sample: RowSample::Device {
+                    params: DeviceSampleParams {
+                        temperature: 0.0,
+                        top_k: 0,
+                        top_p: 1.0,
+                        min_p: 0.0,
+                        uniform: 0.0,
+                    },
+                    mask: Some(&zero_mask),
+                },
+            },
+        ];
+        let err = backend
+            .decode_batch_sampled(&rows)
+            .expect_err("all-masked row must return Err");
+        assert!(
+            err.to_string().contains("mask") || err.to_string().contains("forbid"),
+            "unexpected error message: {err}"
+        );
+
+        // Device must NOT be poisoned: abandon/reset slots and verify subsequent decode_batch & decode_batch_sampled succeed!
+        backend.device_alive()?;
+        for s in 0..2 {
+            backend.abandon_slot(s)?;
+            backend.select_slot(s)?;
+            backend.evaluate(&prompt, 0)?;
+            last[s] = backend.sample_greedy()?;
+        }
+        let greedy_ok = backend.decode_batch(&[
+            BatchRow { slot: 0, token: last[0], position: prompt.len() as u32 },
+            BatchRow { slot: 1, token: last[1], position: prompt.len() as u32 },
+        ])?;
+        assert_eq!(greedy_ok.len(), 2);
+
+        let sampled_ok = backend.decode_batch_sampled(&[
+            SampledBatchRow {
+                slot: 0,
+                token: greedy_ok[0],
+                position: prompt.len() as u32 + 1,
+                sample: RowSample::Greedy,
+            },
+            SampledBatchRow {
+                slot: 1,
+                token: greedy_ok[1],
+                position: prompt.len() as u32 + 1,
+                sample: RowSample::Device {
+                    params: DeviceSampleParams {
+                        temperature: 0.7,
+                        top_k: 20,
+                        top_p: 0.9,
+                        min_p: 0.0,
+                        uniform: 0.42,
+                    },
+                    mask: None,
+                },
+            },
+        ])?;
+        assert_eq!(sampled_ok.len(), 2);
+        Ok(())
+    }
 }

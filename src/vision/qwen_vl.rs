@@ -11,9 +11,108 @@ use super::{
 };
 use crate::{
     Error, Result,
-    gguf::{Gguf, Tensor},
+    gguf::{Gguf, Storage, Tensor},
 };
 use rayon::prelude::*;
+
+/// Host-side FP32 weights for a Qwen3-VL Deepstack spatial merger head.
+#[derive(Clone, Debug)]
+pub struct VisionDeepstackWeights {
+    pub norm_w: Vec<f32>,
+    pub norm_b: Option<Vec<f32>>,
+    pub fc1_w: Vec<f32>,
+    pub fc1_b: Option<Vec<f32>>,
+    pub fc2_w: Vec<f32>,
+    pub fc2_b: Option<Vec<f32>>,
+}
+
+/// Host-side FP32 attention QKV projection weights (fused or split).
+#[derive(Clone, Debug)]
+pub enum VisionQkvWeights {
+    Fused {
+        /// Row-major `[3 * n_embd, n_embd]`.
+        w: Vec<f32>,
+        b: Option<Vec<f32>>,
+    },
+    Split {
+        /// Row-major `[n_embd, n_embd]`.
+        q_w: Vec<f32>,
+        q_b: Option<Vec<f32>>,
+        k_w: Vec<f32>,
+        k_b: Option<Vec<f32>>,
+        v_w: Vec<f32>,
+        v_b: Option<Vec<f32>>,
+    },
+}
+
+/// Host-side FP32 weights for a single Qwen-VL ViT transformer block.
+#[derive(Clone, Debug)]
+pub struct VisionLayerWeights {
+    pub ln1_w: Vec<f32>,
+    pub ln1_b: Option<Vec<f32>>,
+    pub qkv: VisionQkvWeights,
+    pub o_w: Vec<f32>,
+    pub o_b: Option<Vec<f32>>,
+    pub ln2_w: Vec<f32>,
+    pub ln2_b: Option<Vec<f32>>,
+    pub ff_up_w: Vec<f32>,
+    pub ff_up_b: Option<Vec<f32>>,
+    pub ff_gate_w: Option<Vec<f32>>,
+    pub ff_gate_b: Option<Vec<f32>>,
+    pub ff_down_w: Vec<f32>,
+    pub ff_down_b: Option<Vec<f32>>,
+    pub deepstack: Option<VisionDeepstackWeights>,
+}
+
+/// Complete host-side FP32 weights for a Qwen2/2.5/3-VL vision encoder + spatial merger.
+#[derive(Clone, Debug)]
+pub struct VisionWeights {
+    pub meta: VisionMetadata,
+    pub use_rms_norm: bool,
+    pub n_wa_pattern: usize,
+    /// Fused Conv2D patch kernel `[n_embd, 3 * patch_size * patch_size]`.
+    pub patch_kernel: Vec<f32>,
+    pub patch_bias: Option<Vec<f32>>,
+    /// Learned 2D position table `(data: [side * side * n_embd], side)`.
+    pub pos_embd: Option<(Vec<f32>, usize)>,
+    pub pre_ln_w: Option<Vec<f32>>,
+    pub pre_ln_b: Option<Vec<f32>>,
+    pub layers: Vec<VisionLayerWeights>,
+    pub post_ln_w: Option<Vec<f32>>,
+    pub post_ln_b: Option<Vec<f32>>,
+    pub mm_0_w: Vec<f32>,
+    pub mm_0_b: Option<Vec<f32>>,
+    pub mm_1_w: Vec<f32>,
+    pub mm_1_b: Option<Vec<f32>>,
+}
+
+fn tensor_from_f32(dims: &[usize], values: Vec<f32>, name: &str) -> Result<Tensor> {
+    let expected: usize = dims.iter().product();
+    if values.len() != expected {
+        return Err(Error::Invalid(format!(
+            "{name}: expected {expected} elements for dims {dims:?}, got {}",
+            values.len()
+        )));
+    }
+    Ok(Tensor {
+        dims: dims.to_vec(),
+        storage: Storage::F32(values),
+        accelerated: false,
+        int8_kernels: false,
+        block_elements: 1,
+    })
+}
+
+fn opt_tensor_from_f32(
+    dims: &[usize],
+    values: &Option<Vec<f32>>,
+    name: &str,
+) -> Result<Option<Tensor>> {
+    match values {
+        Some(v) => Ok(Some(tensor_from_f32(dims, v.clone(), name)?)),
+        None => Ok(None),
+    }
+}
 
 struct DeepstackMerger {
     norm_w: Tensor,
@@ -248,6 +347,197 @@ impl QwenVlEncoder {
 
     pub(crate) fn metadata(&self) -> &VisionMetadata {
         &self.meta
+    }
+
+    pub(crate) fn extract_weights(&self) -> Result<VisionWeights> {
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let qkv = match &layer.qkv {
+                QkvWeights::Fused { w, b } => VisionQkvWeights::Fused {
+                    w: w.to_f32_vec()?,
+                    b: b.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+                },
+                QkvWeights::Split {
+                    q_w,
+                    q_b,
+                    k_w,
+                    k_b,
+                    v_w,
+                    v_b,
+                } => VisionQkvWeights::Split {
+                    q_w: q_w.to_f32_vec()?,
+                    q_b: q_b.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+                    k_w: k_w.to_f32_vec()?,
+                    k_b: k_b.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+                    v_w: v_w.to_f32_vec()?,
+                    v_b: v_b.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+                },
+            };
+            let deepstack = match &layer.deepstack {
+                Some(ds) => Some(VisionDeepstackWeights {
+                    norm_w: ds.norm_w.to_f32_vec()?,
+                    norm_b: ds.norm_b.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+                    fc1_w: ds.fc1_w.to_f32_vec()?,
+                    fc1_b: ds.fc1_b.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+                    fc2_w: ds.fc2_w.to_f32_vec()?,
+                    fc2_b: ds.fc2_b.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+                }),
+                None => None,
+            };
+            layers.push(VisionLayerWeights {
+                ln1_w: layer.ln1_w.to_f32_vec()?,
+                ln1_b: layer.ln1_b.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+                qkv,
+                o_w: layer.o_w.to_f32_vec()?,
+                o_b: layer.o_b.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+                ln2_w: layer.ln2_w.to_f32_vec()?,
+                ln2_b: layer.ln2_b.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+                ff_up_w: layer.ff_up_w.to_f32_vec()?,
+                ff_up_b: layer.ff_up_b.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+                ff_gate_w: layer.ff_gate_w.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+                ff_gate_b: layer.ff_gate_b.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+                ff_down_w: layer.ff_down_w.to_f32_vec()?,
+                ff_down_b: layer.ff_down_b.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+                deepstack,
+            });
+        }
+        Ok(VisionWeights {
+            meta: self.meta.clone(),
+            use_rms_norm: self.use_rms_norm,
+            n_wa_pattern: self.n_wa_pattern,
+            patch_kernel: self.patch_kernel.clone(),
+            patch_bias: self.patch_bias.clone(),
+            pos_embd: self.pos_embd.clone(),
+            pre_ln_w: self.pre_ln_w.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+            pre_ln_b: self.pre_ln_b.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+            layers,
+            post_ln_w: self.post_ln_w.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+            post_ln_b: self.post_ln_b.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+            mm_0_w: self.mm_0_w.to_f32_vec()?,
+            mm_0_b: self.mm_0_b.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+            mm_1_w: self.mm_1_w.to_f32_vec()?,
+            mm_1_b: self.mm_1_b.as_ref().map(|t| t.to_f32_vec()).transpose()?,
+        })
+    }
+
+    pub(crate) fn from_weights(weights: &VisionWeights) -> Result<Self> {
+        let meta = weights.meta.clone();
+        let n_embd = meta.n_embd;
+        let n_ff = meta.n_ff;
+        let merge_dim = n_embd * meta.n_merge * meta.n_merge;
+        let proj_dim = meta.projection_dim;
+        let patch_dim = 3 * meta.patch_size * meta.patch_size;
+
+        if weights.patch_kernel.len() != n_embd * patch_dim {
+            return Err(Error::Invalid(format!(
+                "patch_kernel: expected {} elements, got {}",
+                n_embd * patch_dim,
+                weights.patch_kernel.len()
+            )));
+        }
+        if let Some(pb) = &weights.patch_bias
+            && pb.len() != n_embd
+        {
+            return Err(Error::Invalid(format!(
+                "patch_bias: expected {n_embd} elements, got {}",
+                pb.len()
+            )));
+        }
+        if let Some((pos, side)) = &weights.pos_embd
+            && pos.len() != side * side * n_embd
+        {
+            return Err(Error::Invalid(format!(
+                "pos_embd: expected {} elements for side={side}, got {}",
+                side * side * n_embd,
+                pos.len()
+            )));
+        }
+
+        let mut layers = Vec::with_capacity(weights.layers.len());
+        for (il, l) in weights.layers.iter().enumerate() {
+            let qkv = match &l.qkv {
+                VisionQkvWeights::Fused { w, b } => QkvWeights::Fused {
+                    w: tensor_from_f32(&[n_embd, 3 * n_embd], w.clone(), &format!("blk.{il}.qkv.w"))?,
+                    b: opt_tensor_from_f32(&[3 * n_embd], b, &format!("blk.{il}.qkv.b"))?,
+                },
+                VisionQkvWeights::Split {
+                    q_w,
+                    q_b,
+                    k_w,
+                    k_b,
+                    v_w,
+                    v_b,
+                } => QkvWeights::Split {
+                    q_w: tensor_from_f32(&[n_embd, n_embd], q_w.clone(), &format!("blk.{il}.q.w"))?,
+                    q_b: opt_tensor_from_f32(&[n_embd], q_b, &format!("blk.{il}.q.b"))?,
+                    k_w: tensor_from_f32(&[n_embd, n_embd], k_w.clone(), &format!("blk.{il}.k.w"))?,
+                    k_b: opt_tensor_from_f32(&[n_embd], k_b, &format!("blk.{il}.k.b"))?,
+                    v_w: tensor_from_f32(&[n_embd, n_embd], v_w.clone(), &format!("blk.{il}.v.w"))?,
+                    v_b: opt_tensor_from_f32(&[n_embd], v_b, &format!("blk.{il}.v.b"))?,
+                },
+            };
+            let deepstack = match &l.deepstack {
+                Some(ds) => Some(DeepstackMerger {
+                    norm_w: tensor_from_f32(&[merge_dim], ds.norm_w.clone(), &format!("ds.{il}.norm.w"))?,
+                    norm_b: opt_tensor_from_f32(&[merge_dim], &ds.norm_b, &format!("ds.{il}.norm.b"))?,
+                    fc1_w: tensor_from_f32(
+                        &[merge_dim, merge_dim],
+                        ds.fc1_w.clone(),
+                        &format!("ds.{il}.fc1.w"),
+                    )?,
+                    fc1_b: opt_tensor_from_f32(&[merge_dim], &ds.fc1_b, &format!("ds.{il}.fc1.b"))?,
+                    fc2_w: tensor_from_f32(
+                        &[merge_dim, proj_dim],
+                        ds.fc2_w.clone(),
+                        &format!("ds.{il}.fc2.w"),
+                    )?,
+                    fc2_b: opt_tensor_from_f32(&[proj_dim], &ds.fc2_b, &format!("ds.{il}.fc2.b"))?,
+                }),
+                None => None,
+            };
+            layers.push(QwenVlLayer {
+                ln1_w: tensor_from_f32(&[n_embd], l.ln1_w.clone(), &format!("blk.{il}.ln1.w"))?,
+                ln1_b: opt_tensor_from_f32(&[n_embd], &l.ln1_b, &format!("blk.{il}.ln1.b"))?,
+                qkv,
+                o_w: tensor_from_f32(&[n_embd, n_embd], l.o_w.clone(), &format!("blk.{il}.o.w"))?,
+                o_b: opt_tensor_from_f32(&[n_embd], &l.o_b, &format!("blk.{il}.o.b"))?,
+                ln2_w: tensor_from_f32(&[n_embd], l.ln2_w.clone(), &format!("blk.{il}.ln2.w"))?,
+                ln2_b: opt_tensor_from_f32(&[n_embd], &l.ln2_b, &format!("blk.{il}.ln2.b"))?,
+                ff_up_w: tensor_from_f32(&[n_embd, n_ff], l.ff_up_w.clone(), &format!("blk.{il}.up.w"))?,
+                ff_up_b: opt_tensor_from_f32(&[n_ff], &l.ff_up_b, &format!("blk.{il}.up.b"))?,
+                ff_gate_w: opt_tensor_from_f32(
+                    &[n_embd, n_ff],
+                    &l.ff_gate_w,
+                    &format!("blk.{il}.gate.w"),
+                )?,
+                ff_gate_b: opt_tensor_from_f32(&[n_ff], &l.ff_gate_b, &format!("blk.{il}.gate.b"))?,
+                ff_down_w: tensor_from_f32(
+                    &[n_ff, n_embd],
+                    l.ff_down_w.clone(),
+                    &format!("blk.{il}.down.w"),
+                )?,
+                ff_down_b: opt_tensor_from_f32(&[n_embd], &l.ff_down_b, &format!("blk.{il}.down.b"))?,
+                deepstack,
+            });
+        }
+
+        Ok(Self {
+            meta,
+            use_rms_norm: weights.use_rms_norm,
+            n_wa_pattern: weights.n_wa_pattern,
+            patch_kernel: weights.patch_kernel.clone(),
+            patch_bias: weights.patch_bias.clone(),
+            pos_embd: weights.pos_embd.clone(),
+            pre_ln_w: opt_tensor_from_f32(&[n_embd], &weights.pre_ln_w, "pre_ln.w")?,
+            pre_ln_b: opt_tensor_from_f32(&[n_embd], &weights.pre_ln_b, "pre_ln.b")?,
+            layers,
+            post_ln_w: opt_tensor_from_f32(&[n_embd], &weights.post_ln_w, "post_ln.w")?,
+            post_ln_b: opt_tensor_from_f32(&[n_embd], &weights.post_ln_b, "post_ln.b")?,
+            mm_0_w: tensor_from_f32(&[merge_dim, merge_dim], weights.mm_0_w.clone(), "mm.0.w")?,
+            mm_0_b: opt_tensor_from_f32(&[merge_dim], &weights.mm_0_b, "mm.0.b")?,
+            mm_1_w: tensor_from_f32(&[merge_dim, proj_dim], weights.mm_1_w.clone(), "mm.2.w")?,
+            mm_1_b: opt_tensor_from_f32(&[proj_dim], &weights.mm_1_b, "mm.2.b")?,
+        })
     }
 
     fn apply_norm(

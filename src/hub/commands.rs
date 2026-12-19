@@ -4,13 +4,14 @@
 //! (or `--json`), so `palito chat --model "$(palito pull qwen3-8b)"` works.
 
 use super::{
-    ModelRef, exit,
+    ModelRef, error_message, exit, fail, human_size,
     registry::{self, Entry, Registry},
     store::{Installed, Store},
 };
-use crate::cli_ui::{self, fail, human_size};
+#[cfg(feature = "hub")]
+use super::warn;
 use clap::Args;
-use palito::{Error, Result};
+use crate::{Error, Result};
 use serde_json::json;
 use std::{
     io::{BufRead, IsTerminal, Write},
@@ -20,7 +21,7 @@ use std::{
 const MODEL_EXTENSIONS: [&str; 2] = [".palito", ".gguf"];
 
 #[derive(Args)]
-pub(crate) struct PullArgs {
+pub struct PullArgs {
     /// Model name (see 'palito list --available'), user/repo, user/repo:Q4_K_M or user/repo:file.
     #[arg(value_name = "MODEL")]
     model: String,
@@ -45,7 +46,7 @@ pub(crate) struct PullArgs {
 }
 
 #[derive(Args)]
-pub(crate) struct ListArgs {
+pub struct ListArgs {
     /// List every model in the registry, not only downloaded ones.
     #[arg(short, long)]
     available: bool,
@@ -58,7 +59,7 @@ pub(crate) struct ListArgs {
 }
 
 #[derive(Args)]
-pub(crate) struct RmArgs {
+pub struct RmArgs {
     /// Downloaded models to delete (names from 'palito list').
     #[arg(value_name = "MODEL", required = true)]
     models: Vec<String>,
@@ -186,7 +187,7 @@ fn pull_model(model: &ModelRef, options: &PullOptions) -> Result<(Installed, Sta
                         return Ok((installed.clone(), Status::UpToDate));
                     }
                     if !intact && !options.quiet {
-                        cli_ui::warn(&format!(
+                        warn(&format!(
                             "{} does not match its checksum; downloading it again",
                             installed.manifest.file
                         ));
@@ -226,7 +227,7 @@ fn pull_model(model: &ModelRef, options: &PullOptions) -> Result<(Installed, Sta
                         return Ok((installed.clone(), Status::UpToDate));
                     }
                     if !intact && !options.quiet {
-                        cli_ui::warn(&format!(
+                        warn(&format!(
                             "{} does not match its checksum; assembling it again",
                             installed.manifest.file
                         ));
@@ -314,7 +315,7 @@ fn pull_model(model: &ModelRef, options: &PullOptions) -> Result<(Installed, Sta
             return Ok((installed.clone(), Status::UpToDate));
         }
         if !intact && !options.quiet {
-            cli_ui::warn(&format!("{} does not match its checksum; downloading it again", installed.manifest.file));
+            warn(&format!("{} does not match its checksum; downloading it again", installed.manifest.file));
         }
     }
     let mut remote = hub.head(&repo, &revision, &file)?;
@@ -328,7 +329,7 @@ fn pull_model(model: &ModelRef, options: &PullOptions) -> Result<(Installed, Sta
         eprintln!("Pulling {name} from {repo} (rev {})", short(&commit));
     }
     if expected_sha.is_none() && !options.quiet {
-        cli_ui::warn("no checksum published for this file; it will not be verified");
+        warn("no checksum published for this file; it will not be verified");
     }
     let dir = store.repo_dir(&repo);
     let mut progress = Progress::new(&file, options.quiet);
@@ -343,7 +344,7 @@ fn pull_model(model: &ModelRef, options: &PullOptions) -> Result<(Installed, Sta
         if let Err(error) = fetched
             && !options.quiet
         {
-            cli_ui::warn(&format!("could not download {extra}: {}", cli_ui::message(&error)));
+            warn(&format!("could not download {extra}: {}", error_message(&error)));
         }
     }
     let mut manifest = match &entry {
@@ -396,7 +397,7 @@ fn print_license(installed: &Installed) {
     }
 }
 
-pub(crate) fn pull(args: PullArgs) -> Result<()> {
+pub fn pull(args: PullArgs) -> Result<()> {
     let model = ModelRef::parse(&args.model)?;
     let options = PullOptions {
         force: args.force,
@@ -407,7 +408,7 @@ pub(crate) fn pull(args: PullArgs) -> Result<()> {
     let (installed, status) = pull_model(&model, &options)?;
     let manifest = &installed.manifest;
     let optimized_tensors = if args.optimize_host {
-        let count = palito::cpu::tmac::HostIsaCache::optimize_palito_file(
+        let count = crate::cpu::tmac::HostIsaCache::optimize_palito_file(
             &installed.path,
             manifest.sha256.as_deref(),
             3,
@@ -415,8 +416,8 @@ pub(crate) fn pull(args: PullArgs) -> Result<()> {
         if !options.quiet && count > 0 {
             eprintln!(
                 "Optimized {count} tensor(s) for host ISA '{}' in {}",
-                palito::cpu::tmac::HostIsaCache::host_isa_tag(),
-                palito::cpu::tmac::HostIsaCache::base_dir().display()
+                crate::cpu::tmac::HostIsaCache::host_isa_tag(),
+                crate::cpu::tmac::HostIsaCache::base_dir().display()
             );
         }
         Some(count)
@@ -482,7 +483,7 @@ fn table(rows: &[Vec<String>]) {
     }
 }
 
-pub(crate) fn list(args: ListArgs) -> Result<()> {
+pub fn list(args: ListArgs) -> Result<()> {
     let store = Store::from_env();
     let installed = store.installed();
     if args.available {
@@ -565,7 +566,7 @@ fn interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
-pub(crate) fn rm(args: RmArgs) -> Result<()> {
+pub fn rm(args: RmArgs) -> Result<()> {
     let store = Store::from_env();
     let mut targets = Vec::new();
     for text in &args.models {
@@ -618,11 +619,60 @@ fn current_downloads(store: &Store, reference: &ModelRef) -> Vec<super::store::I
     if current.len() == 1 { current } else { found }
 }
 
+/// Resolves a model reference (registry name, `user/repo[:file]`, or `ollama:...`)
+/// into a local file path, checking the local store cache first and automatically
+/// pulling via Hugging Face / Ollama if not cached yet.
+#[cfg(feature = "hub")]
+pub fn resolve_and_pull(reference: &str) -> Result<PathBuf> {
+    let model_ref = ModelRef::parse(reference)?;
+    let store = Store::from_env();
+    match current_downloads(&store, &model_ref).as_slice() {
+        [one] => return Ok(one.path.clone()),
+        [] => {}
+        many => {
+            return Err(Error::Invalid(format!(
+                "'{model_ref}' matches {} downloads; specify an exact file:{}",
+                many.len(),
+                many.iter()
+                    .map(|i| format!("\n  {}:{}", i.manifest.repo, i.manifest.file))
+                    .collect::<String>()
+            )));
+        }
+    }
+    let options = PullOptions {
+        force: false,
+        verify: false,
+        revision: None,
+        quiet: false,
+    };
+    let (installed, _) = pull_model(&model_ref, &options)?;
+    Ok(installed.path)
+}
+
 /// Turns `--model <value>` into a file path. An existing path always wins;
 /// otherwise a downloaded model name or `user/repo` is looked up, and a
 /// known but missing model is downloaded (asking first on a terminal,
 /// without asking with `--pull`).
-pub(crate) fn resolve_model(model: &mut PathBuf, pull: bool) -> Result<()> {
+pub fn resolve_model(model: &mut PathBuf, pull: bool) -> Result<()> {
+    if model.is_dir()
+        && model.join("config.json").is_file()
+        && (model.join("model.safetensors.index.json").is_file()
+            || model.join("model.safetensors").is_file())
+    {
+        #[cfg(feature = "hub")]
+        {
+            let cache_dir = Store::from_env().root().join("local-hf");
+            *model = super::safetensors::assemble_local_hf_safetensors(model, &cache_dir, false)?;
+            return Ok(());
+        }
+        #[cfg(not(feature = "hub"))]
+        {
+            return Err(Error::Invalid(
+                "loading local Hugging Face safetensors directories requires --features hub"
+                    .into(),
+            ));
+        }
+    }
     if model.exists() {
         return Ok(());
     }
@@ -703,7 +753,7 @@ fn not_found_or_file(reference: &ModelRef, registry: &Registry) -> Error {
     let error = not_found(reference, registry);
     Error::Invalid(format!(
         "{}\n  hint: or pass a .gguf or .palito file with --model (or set PALITO_MODEL)",
-        cli_ui::message(&error)
+        error_message(&error)
     ))
 }
 
@@ -736,10 +786,10 @@ mod tests {
     #[test]
     fn missing_palito_file_points_at_the_registry_name() {
         let error = missing_file_with_hint("models/qwen3-8b.palito");
-        let text = cli_ui::message(&error);
+        let text = error_message(&error);
         assert!(text.starts_with("model file not found: models/qwen3-8b.palito"));
         assert!(text.contains("palito pull qwen3-8b"));
-        let other = cli_ui::message(&missing_file_with_hint("x.gguf"));
+        let other = error_message(&missing_file_with_hint("x.gguf"));
         assert!(!other.contains("palito pull"));
     }
 

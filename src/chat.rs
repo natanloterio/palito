@@ -183,7 +183,10 @@ impl ChatTemplate {
         override_source: Option<&str>,
         tokenizer_adds_bos: bool,
     ) -> Result<Self> {
-        let metadata = Gguf::read_metadata(path)?;
+        let metadata = Gguf::read_metadata_excluding(
+            path,
+            &["tokenizer.ggml.merges", "tokenizer.ggml.scores"],
+        )?;
         let source = match (override_source, metadata.get(TEMPLATE_KEY)) {
             (Some(source), _) => source.to_owned(),
             (None, Some(Value::Text(source))) if !source.trim().is_empty() => source.clone(),
@@ -491,7 +494,9 @@ fn fallback_chat_template(metadata: &HashMap<String, Value>) -> Option<&'static 
             if matches!(
                 arch.as_str(),
                 "qwen2"
+                    | "qwen2vl"
                     | "qwen3"
+                    | "qwen3vl"
                     | "qwen3moe"
                     | "qwen35"
                     | "qwen35moe"

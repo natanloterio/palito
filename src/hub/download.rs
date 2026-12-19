@@ -7,12 +7,12 @@
 //! stale login never blocks a public model.
 
 use super::{
-    DEFAULT_ENDPOINT, exit,
+    DEFAULT_ENDPOINT, exit, fail, human_size,
     progress::Progress,
     store::{lock_name, partial_name},
+    warn,
 };
-use crate::cli_ui::{fail, human_size};
-use palito::{Error, Result};
+use crate::{Error, Result};
 use reqwest::{
     StatusCode,
     blocking::{Client, RequestBuilder, Response},
@@ -672,7 +672,7 @@ impl Hub {
                     attempt += 1;
                     let wait = Duration::from_secs(1 << (attempt - 1));
                     progress.suspend(|| {
-                        crate::cli_ui::warn(&format!(
+                        warn(&format!(
                             "{error} at {}, retrying ({attempt}/{RETRIES}) in {}s...",
                             human_size(have),
                             wait.as_secs()

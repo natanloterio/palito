@@ -367,6 +367,35 @@ fn row_tile_size_int8(rows: usize, count: usize) -> usize {
     }
 }
 
+/// Dequantizes a contiguous row of `IQ4_NL` blocks (32 elements / 18 bytes per block) into `dst`.
+pub(crate) fn dequant_iq4_nl_row(src: &[u8], dst: &mut [f32]) {
+    debug_assert_eq!(dst.len() % 32, 0);
+    debug_assert_eq!(src.len(), (dst.len() / 32) * 18);
+    for (block, out) in src.chunks_exact(18).zip(dst.chunks_exact_mut(32)) {
+        decode(20, block, out);
+    }
+}
+
+/// Dequantizes a contiguous row of `IQ2_XXS` blocks (256 elements / 66 bytes per block) into `dst`.
+#[cfg(test)]
+pub(crate) fn dequant_iq2_xxs_row(src: &[u8], dst: &mut [f32]) {
+    debug_assert_eq!(dst.len() % 256, 0);
+    debug_assert_eq!(src.len(), (dst.len() / 256) * 66);
+    for (block, out) in src.chunks_exact(66).zip(dst.chunks_exact_mut(256)) {
+        decode(16, block, out);
+    }
+}
+
+/// Dequantizes a contiguous row of `IQ1_S` blocks (256 elements / 50 bytes per block) into `dst`.
+#[cfg(test)]
+pub(crate) fn dequant_iq1_s_row(src: &[u8], dst: &mut [f32]) {
+    debug_assert_eq!(dst.len() % 256, 0);
+    debug_assert_eq!(src.len(), (dst.len() / 256) * 50);
+    for (block, out) in src.chunks_exact(50).zip(dst.chunks_exact_mut(256)) {
+        decode(19, block, out);
+    }
+}
+
 #[inline(always)]
 fn packed_row_scalar(kind: u32, bytes: &[u8], input: &[f32], width: usize, sums: &mut [f32]) {
     let (block, size, _) = layout(kind).expect("validated tensor type");
@@ -3754,7 +3783,7 @@ mod tests {
 
     #[test]
     fn packed_matmul_matches_expansion_across_formats_batches_and_rows() {
-        for kind in [1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 20, 23, 30, 39, 42] {
+        for kind in [1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 19, 20, 23, 30, 39, 42] {
             let (block, size, _) = layout(kind).unwrap();
             let blocks_per_row = if block == 1 { 67 } else { 2 };
             let width = block * blocks_per_row;
@@ -4138,6 +4167,269 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn iq4_nl_reference_block_decode() {
+        use crate::gguf::GgufType;
+
+        assert_eq!(GgufType::Iq4Nl.kind(), 20);
+        assert_eq!(GgufType::from_kind(20), Some(GgufType::Iq4Nl));
+        assert_eq!(GgufType::Iq4Nl.layout(), (32, 18, "IQ4_NL"));
+        assert_eq!(layout(20).unwrap(), (32, 18, "IQ4_NL"));
+
+        // Pin all 16 kvalues_iq4nl entries across low and high nibbles with d = 0.5.
+        const KVALUES_IQ4NL: [i8; 16] = [
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        ];
+        let mut block = [0u8; 18];
+        block[..2].copy_from_slice(&f16::from_f32(0.5).to_bits().to_le_bytes());
+        for j in 0..16usize {
+            let lo = j as u8;
+            let hi = (15 - j) as u8;
+            block[2 + j] = lo | (hi << 4);
+        }
+        let mut out = [0.0f32; 32];
+        dequant_iq4_nl_row(&block, &mut out);
+        for j in 0..16usize {
+            assert_eq!(out[j], 0.5 * f32::from(KVALUES_IQ4NL[j]), "lo j={j}");
+            assert_eq!(
+                out[16 + j],
+                0.5 * f32::from(KVALUES_IQ4NL[15 - j]),
+                "hi j={j}"
+            );
+        }
+    }
+
+    #[test]
+    fn iq2_xxs_reference_block_decode() {
+        use crate::gguf::GgufType;
+
+        assert_eq!(GgufType::Iq2Xxs.kind(), 16);
+        assert_eq!(GgufType::from_kind(16), Some(GgufType::Iq2Xxs));
+        assert_eq!(GgufType::Iq2Xxs.layout(), (256, 66, "IQ2_XXS"));
+        assert_eq!(layout(16).unwrap(), (256, 66, "IQ2_XXS"));
+
+        let mut block = [0u8; 66];
+        block[..2].copy_from_slice(&f16::from_f32(0.5).to_bits().to_le_bytes());
+
+        // Sub-block 0: aux8 = [1, 255, 2, 0], scale = 3 (db = 0.5 * 3.5 * 0.25 = 0.4375),
+        // sign indices: l=0 -> 1 (ksigns=129), l=1 -> 3 (ksigns=3), l=2 -> 0 (ksigns=0), l=3 -> 127 (ksigns=255).
+        block[2..6].copy_from_slice(&[1, 255, 2, 0]);
+        let aux32_1: u32 = (3u32 << 28) | (127u32 << 21) | (0u32 << 14) | (3u32 << 7) | 1u32;
+        block[6..10].copy_from_slice(&aux32_1.to_le_bytes());
+
+        // Sub-block 7: aux8 = [1, 0, 0, 0], scale = 15 (db = 0.5 * 15.5 * 0.25 = 1.9375), sign_idx = 0.
+        let sb7 = 2 + 7 * 8;
+        block[sb7..sb7 + 4].copy_from_slice(&[1, 0, 0, 0]);
+        let aux32_1_sb7: u32 = 15u32 << 28;
+        block[sb7 + 4..sb7 + 8].copy_from_slice(&aux32_1_sb7.to_le_bytes());
+
+        let mut out = [0.0f32; 256];
+        dequant_iq2_xxs_row(&block, &mut out);
+
+        // l=0: iq2xxs_grid[1] = [43, 8, 8, 8, 8, 8, 8, 8], signs = 0b1000_0001
+        assert_eq!(out[0], -18.8125);
+        for j in 1..7 {
+            assert_eq!(out[j], 3.5, "sb0 l=0 j={j}");
+        }
+        assert_eq!(out[7], -3.5);
+
+        // l=1: iq2xxs_grid[255] = [8, 25, 8, 8, 25, 43, 43, 43], signs = 0b0000_0011
+        let expected_l1 = [-3.5, -10.9375, 3.5, 3.5, 10.9375, 18.8125, 18.8125, 18.8125];
+        assert_eq!(&out[8..16], &expected_l1);
+
+        // l=2: iq2xxs_grid[2] = [25, 25, 8, 8, 8, 8, 8, 8], signs = 0
+        let expected_l2 = [10.9375, 10.9375, 3.5, 3.5, 3.5, 3.5, 3.5, 3.5];
+        assert_eq!(&out[16..24], &expected_l2);
+
+        // l=3: iq2xxs_grid[0] = [8; 8], signs = 0xff
+        assert_eq!(&out[24..32], &[-3.5; 8]);
+
+        // Sub-block 7, l=0: db = 1.9375, grid[1] = [43, 8, ...]
+        assert_eq!(out[7 * 32], 1.9375 * 43.0);
+        assert_eq!(out[7 * 32 + 1], 1.9375 * 8.0);
+    }
+
+    #[test]
+    fn iq1_s_reference_block_decode() {
+        use crate::gguf::GgufType;
+
+        assert_eq!(GgufType::Iq1S.kind(), 19);
+        assert_eq!(GgufType::from_kind(19), Some(GgufType::Iq1S));
+        assert_eq!(GgufType::Iq1S.layout(), (256, 50, "IQ1_S"));
+        assert_eq!(layout(19).unwrap(), (256, 50, "IQ1_S"));
+
+        let mut block = [0u8; 50];
+        block[..2].copy_from_slice(&f16::from_f32(0.5).to_bits().to_le_bytes());
+
+        // Sub-block 0: ls = 2*2 + 1 = 5 -> dl = 2.5, delta = +0.125 (bit 15 = 0)
+        // l=0: idx=0 (all -1), l=1: idx=1 ([+1, -1..]), l=2: idx=2 ([0, 0, -1..]), l=3: idx=2047 (all +1)
+        block[2..6].copy_from_slice(&[0, 1, 2, 255]);
+        let qh0: u16 = (2u16 << 12) | (7u16 << 9);
+        block[34..36].copy_from_slice(&qh0.to_le_bytes());
+
+        // Sub-block 7: ls = 2*7 + 1 = 15 -> dl = 7.5, delta = -0.125 (bit 15 = 1)
+        // l=0: idx=2 ([0, 0, -1..]), l=3: idx=2047 (all +1)
+        block[2 + 7 * 4] = 2;
+        block[2 + 7 * 4 + 3] = 255;
+        let qh7: u16 = 0x8000u16 | (7u16 << 12) | (7u16 << 9);
+        block[34 + 7 * 2..34 + 8 * 2].copy_from_slice(&qh7.to_le_bytes());
+
+        let mut out = [0.0f32; 256];
+        dequant_iq1_s_row(&block, &mut out);
+
+        // sb0 l=0: dl=2.5, delta=+0.125, grid=[-1; 8] -> -2.1875
+        assert_eq!(&out[0..8], &[-2.1875; 8]);
+        // sb0 l=1: grid=[+1, -1, -1, ...]
+        assert_eq!(out[8], 2.8125);
+        assert_eq!(&out[9..16], &[-2.1875; 7]);
+        // sb0 l=2: grid=[0, 0, -1, ...]
+        assert_eq!(&out[16..18], &[0.3125, 0.3125]);
+        assert_eq!(&out[18..24], &[-2.1875; 6]);
+        // sb0 l=3: grid=[+1; 8]
+        assert_eq!(&out[24..32], &[2.8125; 8]);
+
+        // sb7 l=0: dl=7.5, delta=-0.125, grid=[0, 0, -1, ...]
+        assert_eq!(&out[7 * 32..7 * 32 + 2], &[-0.9375, -0.9375]);
+        assert_eq!(&out[7 * 32 + 2..7 * 32 + 8], &[-8.4375; 6]);
+        // sb7 l=3: grid=[+1; 8]
+        assert_eq!(&out[7 * 32 + 24..7 * 32 + 32], &[6.5625; 8]);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn iq4_nl_iq2_xxs_iq1_s_cuda_dequant_and_matvec_match_cpu() {
+        use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
+        use cudarc::nvrtc::{CompileOptions, compile_ptx_with_opts};
+
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        let stream = ctx.default_stream();
+        let (major, minor) = ctx.compute_capability().expect("compute capability");
+        let source = format!(
+            "#define CUDA_PACKED_DECODE 1\n{}",
+            include_str!("cuda/kernels.cu")
+        );
+        let ptx = compile_ptx_with_opts(
+            &source,
+            CompileOptions {
+                fmad: Some(false),
+                options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+                ..Default::default()
+            },
+        )
+        .expect("NVRTC compile kernels.cu");
+        let module = ctx.load_module(ptx).expect("load CUDA module");
+        let emb_fn = module.load_function("embedding").expect("embedding kernel");
+        let mv_fn = module.load_function("matvec").expect("matvec kernel");
+
+        for kind in [20u32, 16u32, 19u32] {
+            let (block, size, name) = layout(kind).unwrap();
+            let blocks_per_row = if block == 32 { 8 } else { 2 };
+            let width = block * blocks_per_row;
+            let rows = 5usize;
+
+            let mut bytes = vec![0u8; size * blocks_per_row * rows];
+            for (idx, packed) in bytes.chunks_exact_mut(size).enumerate() {
+                for (i, b) in packed.iter_mut().enumerate() {
+                    *b = ((i * 17 + idx * 11 + 23) % 251) as u8;
+                }
+                let d_val = if idx % 3 == 0 { -0.25f32 } else { 0.125f32 };
+                packed[0..2].copy_from_slice(&f16::from_f32(d_val).to_bits().to_le_bytes());
+            }
+
+            let d_w = stream.clone_htod(&bytes).unwrap();
+            let mut d_row = stream.alloc_zeros::<f32>(width).unwrap();
+            let kind_i32 = kind as i32;
+            let width_i32 = width as i32;
+            let rows_i32 = rows as i32;
+
+            // Verify GPU dequantization via `embedding` matches CPU `dequant_*_row` for every row.
+            let mut cpu_row = vec![0.0f32; width];
+            for r in 0..rows {
+                let row_bytes = &bytes[r * blocks_per_row * size..(r + 1) * blocks_per_row * size];
+                match kind {
+                    20 => dequant_iq4_nl_row(row_bytes, &mut cpu_row),
+                    16 => dequant_iq2_xxs_row(row_bytes, &mut cpu_row),
+                    19 => dequant_iq1_s_row(row_bytes, &mut cpu_row),
+                    _ => unreachable!(),
+                }
+                let token_i32 = r as i32;
+                unsafe {
+                    stream
+                        .launch_builder(&emb_fn)
+                        .arg(&d_w)
+                        .arg(&kind_i32)
+                        .arg(&mut d_row)
+                        .arg(&width_i32)
+                        .arg(&token_i32)
+                        .launch(LaunchConfig {
+                            grid_dim: ((width as u32).div_ceil(256), 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                        .unwrap();
+                }
+                let gpu_row = stream.clone_dtoh(&d_row).unwrap();
+                let max_err = cpu_row
+                    .iter()
+                    .zip(&gpu_row)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err <= 1e-6,
+                    "{name} row {r} CUDA dequant max_err={max_err}"
+                );
+            }
+
+            // Verify GPU `matvec` matches CPU `Tensor::multiply`.
+            let x: Vec<f32> = (0..width)
+                .map(|i| ((i * 13 + 5) % 31) as f32 / 32.0 - 0.5)
+                .collect();
+            let d_x = stream.clone_htod(&x).unwrap();
+            let mut d_y = stream.alloc_zeros::<f32>(rows).unwrap();
+            let d_ids = stream.clone_htod(&[0i32]).unwrap();
+            let moe_i32 = 0i32;
+            let batched_i32 = 0i32;
+            unsafe {
+                stream
+                    .launch_builder(&mv_fn)
+                    .arg(&d_w)
+                    .arg(&kind_i32)
+                    .arg(&d_x)
+                    .arg(&mut d_y)
+                    .arg(&width_i32)
+                    .arg(&rows_i32)
+                    .arg(&d_ids)
+                    .arg(&moe_i32)
+                    .arg(&batched_i32)
+                    .launch(LaunchConfig {
+                        grid_dim: (rows as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                    .unwrap();
+            }
+            let gpu_y = stream.clone_dtoh(&d_y).unwrap();
+            let tensor = Tensor {
+                dims: vec![width, rows],
+                storage: Storage::Packed { kind, bytes },
+                accelerated: avx2_available(),
+                int8_kernels: false,
+                block_elements: block,
+            };
+            let mut cpu_y = vec![0.0f32; rows];
+            tensor.multiply(&x, 1, &mut cpu_y, &mut []);
+            let max_mv_err = cpu_y
+                .iter()
+                .zip(&gpu_y)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_mv_err <= 1e-4,
+                "{name} CUDA matvec max_err={max_mv_err} cpu={cpu_y:?} gpu={gpu_y:?}"
+            );
         }
     }
 }

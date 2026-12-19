@@ -390,3 +390,104 @@ fn batched_tokens_stop_at_the_budget() {
     assert_eq!(run.accept_batched(9).unwrap(), Advance::Finished);
     assert_eq!(record.tokens.borrow().len(), 2);
 }
+
+struct MaskTrackingConstraint {
+    mask: Option<Vec<u32>>,
+    forced: std::collections::VecDeque<Option<i32>>,
+    accepted: Rc<RefCell<Vec<i32>>>,
+}
+
+impl LogitConstraint for MaskTrackingConstraint {
+    fn sample(
+        &mut self,
+        logits: &[f32],
+        pick: &mut dyn FnMut(&[f32]) -> Result<i32>,
+    ) -> Result<i32> {
+        let tok = pick(logits)?;
+        self.accepted.borrow_mut().push(tok);
+        Ok(tok)
+    }
+
+    fn forced_next(&mut self) -> Result<Option<i32>> {
+        Ok(self.forced.pop_front().flatten())
+    }
+
+    fn next_mask_words(&mut self, _vocab_tokens: usize) -> Result<Option<&[u32]>> {
+        Ok(self.mask.as_deref())
+    }
+
+    fn accept_token(&mut self, token: i32) -> Result<()> {
+        self.accepted.borrow_mut().push(token);
+        Ok(())
+    }
+}
+
+#[test]
+fn prepare_and_accept_sampled_batch_rows_cover_all_modes() {
+    use super::super::{BatchOutput, RowSample};
+
+    // 1. Plain greedy -> RowSample::Greedy
+    let (mut fake, mut greedy, _) = ready_to_generate(8);
+    let row = greedy.prepare_sampled_row(0, VOCABULARY).unwrap();
+    assert_eq!(row.sample, RowSample::Greedy);
+    assert_eq!(greedy.accept_sampled_batch(BatchOutput::Token(9)).unwrap(), Advance::Working);
+
+    // 2. Sampled without penalties/bias -> RowSample::Device { mask: None }
+    let sampling = Sampling { temperature: 0.7, top_p: 0.9, top_k: 20, seed: Some(7), ..Sampling::GREEDY };
+    let (mut sampled, sampled_rec) = run_with(prompt_of(4), 8, sampling, None);
+    sampled.advance(&mut FakeSlots::new(), false).unwrap();
+    let row = sampled.prepare_sampled_row(1, VOCABULARY).unwrap();
+    assert!(matches!(row.sample, RowSample::Device { mask: None, params } if params.temperature == 0.7));
+    assert_eq!(sampled.accept_sampled_batch(BatchOutput::Token(12)).unwrap(), Advance::Working);
+    assert_eq!(*sampled_rec.tokens.borrow().last().unwrap(), 12);
+
+    // 3. Constrained with mask -> RowSample::Device { mask: Some(_) }, and forced_next -> Greedy override without double-accept
+    let accepted = Rc::new(RefCell::new(Vec::new()));
+    let constraint = MaskTrackingConstraint {
+        mask: Some(vec![0b1111_1111]),
+        forced: [None, Some(15), None].into(),
+        accepted: accepted.clone(),
+    };
+    let constrained_rec = Record::default();
+    let mut constrained = SlotRun::new(
+        prompt_of(4),
+        8,
+        Sampler::new(Sampling { temperature: 0.6, seed: Some(3), ..Sampling::GREEDY }).unwrap(),
+        Some(Box::new(constraint)),
+        Box::new(RecordOutput { record: constrained_rec.clone(), cancel_at: None }),
+        Arc::from([EOG]),
+    );
+    constrained.advance(&mut FakeSlots::new(), false).unwrap();
+    // Step 1: forced_next() == Some(15) -> RowSample::Greedy, batch token ignored, 15 emitted, NOT double-accepted.
+    let row = constrained.prepare_sampled_row(2, VOCABULARY).unwrap();
+    assert_eq!(row.sample, RowSample::Greedy);
+    assert_eq!(constrained.accept_sampled_batch(BatchOutput::Token(99)).unwrap(), Advance::Working);
+    assert_eq!(*constrained_rec.tokens.borrow().last().unwrap(), 15);
+    assert_eq!(accepted.borrow().len(), 1, "only prompt's first token was accepted via sample, forced token not double-accepted");
+    // Step 2: forced_next() == None -> RowSample::Device { mask: Some(...) }, accepted via accept_token.
+    let row = constrained.prepare_sampled_row(2, VOCABULARY).unwrap();
+    assert!(matches!(row.sample, RowSample::Device { mask: Some(&[0b1111_1111]), .. }));
+    assert_eq!(constrained.accept_sampled_batch(BatchOutput::Token(7)).unwrap(), Advance::Working);
+    assert_eq!(*constrained_rec.tokens.borrow().last().unwrap(), 7);
+    assert_eq!(*accepted.borrow().last().unwrap(), 7);
+
+    // 4. Penalty / logit_bias -> RowSample::HostLogits, matches single-slot Sampler::sample
+    let penalty_sampling = Sampling {
+        temperature: 0.0,
+        repeat_penalty: 1.1,
+        repeat_last_n: 16,
+        logit_bias: vec![(5, -100.0)],
+        ..Sampling::GREEDY
+    };
+    let (mut host_run, host_rec) = run_with(prompt_of(4), 8, penalty_sampling.clone(), None);
+    host_run.advance(&mut FakeSlots::new(), false).unwrap();
+    assert_eq!(host_run.batch_token(), None, "penalized/biased greedy must not take token_only fast path");
+    let row = host_run.prepare_sampled_row(3, VOCABULARY).unwrap();
+    assert_eq!(row.sample, RowSample::HostLogits);
+    let mut logits = vec![0.0f32; VOCABULARY];
+    logits[5] = 10.0; // banned by logit_bias
+    logits[8] = 5.0;  // should win
+    assert_eq!(host_run.accept_sampled_batch(BatchOutput::Logits(logits)).unwrap(), Advance::Working);
+    assert_eq!(*host_rec.tokens.borrow().last().unwrap(), 8);
+    let _ = &mut fake;
+}

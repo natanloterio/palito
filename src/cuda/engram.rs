@@ -9,7 +9,11 @@
 //! `engram_gated_inject_k`:
 //! `x += gate_scale * sigmoid(gate_proj · RMSNorm(x)) * value_proj(engram_vec)`.
 
-use super::{cache, failure, nvrtc};
+use super::{
+    cache,
+    engram_store::{EngramBackingStore, EngramGatherStats},
+    failure, nvrtc,
+};
 use crate::{Error, Result, plt2::EngramTableDesc};
 use cudarc::{
     driver::{
@@ -506,8 +510,17 @@ struct CudaEngramInjectLayer {
     value_proj_d: CudaSlice<u16>,
 }
 
-/// Live GPU + DDR5 `Engram` Conditional Memory engine:
-/// - Keeps `[num_buckets, n_heads * head_dim]` `FP16` table in host DDR5,
+/// Backing source for [`CudaEngramMemory`] N-gram FP16 table rows.
+pub enum EngramSource {
+    /// Full `[num_buckets, n_heads * head_dim]` FP16 table resident in host DDR5.
+    InMemory(Vec<u16>),
+    /// Bounded row-level L1 cache + batched `io_uring` L3 NVMe backing store for 110+ GB tables.
+    Tiered(EngramBackingStore),
+}
+
+/// Live GPU + DDR5/Tiered `Engram` Conditional Memory engine:
+/// - Keeps `[num_buckets, n_heads * head_dim]` `FP16` table either in host DDR5 (`InMemory`)
+///   or streamed via bounded L1 + batched `io_uring` (`Tiered`),
 /// - Double-buffers `cuMemHostAlloc` pinned staging slots for zero-stall CPU gather (`~3–5 µs`),
 /// - Streams prefetched `FP16` rows asynchronously on a dedicated non-blocking `dma_stream`
 ///   and synchronizes `compute_stream` at `inject_layer` solely via `CUevent` (`cuStreamWaitEvent`).
@@ -518,7 +531,9 @@ pub struct CudaEngramMemory {
     d_model: usize,
     engram_dim: usize,
     max_batch_tokens: usize,
-    table_ddr5_f16: Vec<u16>,
+    source: EngramSource,
+    gather_keys_scratch: Vec<(u16, u64)>,
+    last_gather_stats: Option<EngramGatherStats>,
     staging_slots: [PinnedHostStaging<u16>; 2],
     slot_events: [RawCudaEvent; 2],
     slot_used: [bool; 2],
@@ -543,10 +558,92 @@ impl CudaEngramMemory {
         max_batch_tokens: usize,
         kernel_cache_dir: Option<&Path>,
     ) -> Result<Self> {
+        let d_model = bundle.d_model;
+        Self::from_source(
+            ctx,
+            upload_stream,
+            bundle.desc,
+            d_model,
+            EngramSource::InMemory(bundle.table_f16),
+            bundle.inject_layers,
+            max_batch_tokens,
+            kernel_cache_dir,
+        )
+    }
+
+    /// Creates a `CudaEngramMemory` backed by a tiered [`EngramBackingStore`] (bounded L1 cache +
+    /// batched `io_uring` L3 NVMe streaming) without loading the full table into host RAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_tiered(
+        ctx: &Arc<CudaContext>,
+        upload_stream: &Arc<CudaStream>,
+        desc: EngramTableDesc,
+        d_model: usize,
+        store: EngramBackingStore,
+        inject_layers: Vec<EngramInjectWeightsHost>,
+        max_batch_tokens: usize,
+        kernel_cache_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let expected_row_bytes = (desc.head_dim as usize) * std::mem::size_of::<u16>();
+        if store.row_bytes() != expected_row_bytes {
+            return Err(Error::Invalid(format!(
+                "CudaEngramMemory::new_tiered store row_bytes {} != head_dim * 2 ({expected_row_bytes})",
+                store.row_bytes()
+            )));
+        }
+        if desc.n_heads > u16::MAX as u32 {
+            return Err(Error::Invalid(format!(
+                "CudaEngramMemory::new_tiered desc.n_heads {} exceeds u16::MAX",
+                desc.n_heads
+            )));
+        }
+        if u32::from(store.n_heads()) != desc.n_heads {
+            return Err(Error::Invalid(format!(
+                "CudaEngramMemory::new_tiered store n_heads {} != desc.n_heads {}",
+                store.n_heads(),
+                desc.n_heads
+            )));
+        }
+        Self::from_source(
+            ctx,
+            upload_stream,
+            desc,
+            d_model,
+            EngramSource::Tiered(store),
+            inject_layers,
+            max_batch_tokens,
+            kernel_cache_dir,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_source(
+        ctx: &Arc<CudaContext>,
+        upload_stream: &Arc<CudaStream>,
+        desc: EngramTableDesc,
+        d_model: usize,
+        source: EngramSource,
+        inject_layers_host: Vec<EngramInjectWeightsHost>,
+        max_batch_tokens: usize,
+        kernel_cache_dir: Option<&Path>,
+    ) -> Result<Self> {
         if max_batch_tokens == 0 {
             return Err(Error::Invalid(
                 "CudaEngramMemory requires max_batch_tokens >= 1".into(),
             ));
+        }
+        let engram_dim = (desc.n_heads as usize) * (desc.head_dim as usize);
+        if engram_dim == 0 || desc.num_buckets == 0 {
+            return Err(Error::Invalid(
+                "CudaEngramMemory requires non-zero engram_dim and num_buckets".into(),
+            ));
+        }
+        for w in &inject_layers_host {
+            if w.d_model != d_model || w.engram_dim != engram_dim {
+                return Err(Error::Invalid(
+                    "EngramInjectWeightsHost dims do not match CudaEngramMemory".into(),
+                ));
+            }
         }
         nvrtc::ensure_libraries().map_err(failure)?;
         let major = ctx
@@ -570,8 +667,6 @@ impl CudaEngramMemory {
             .load_function("engram_gated_inject_k")
             .map_err(failure)?;
 
-        let engram_dim = bundle.engram_dim();
-        let d_model = bundle.d_model;
         let smem_bytes = (d_model + engram_dim + 8) * std::mem::size_of::<f32>();
         if smem_bytes > 48 * 1024 {
             fn_gated_inject
@@ -596,8 +691,8 @@ impl CudaEngramMemory {
         let compute_consumed_event = RawCudaEvent::new(ctx)?;
         let engram_dev_f16 = upload_stream.alloc_zeros::<u16>(max_elems).map_err(failure)?;
 
-        let mut inject_layers = HashMap::with_capacity(bundle.inject_layers.len());
-        for lw in bundle.inject_layers {
+        let mut inject_layers = HashMap::with_capacity(inject_layers_host.len());
+        for lw in inject_layers_host {
             let norm_weight_d = upload_stream.clone_htod(&lw.norm_weight).map_err(failure)?;
             let gate_proj_d = upload_stream
                 .clone_htod(&lw.gate_proj_f16)
@@ -617,14 +712,17 @@ impl CudaEngramMemory {
             );
         }
 
+        let max_keys = max_batch_tokens.saturating_mul(desc.n_heads as usize);
         Ok(Self {
             ctx: Arc::clone(ctx),
             dma_stream,
-            desc: bundle.desc,
+            desc,
             d_model,
             engram_dim,
             max_batch_tokens,
-            table_ddr5_f16: bundle.table_f16,
+            source,
+            gather_keys_scratch: Vec::with_capacity(max_keys),
+            last_gather_stats: None,
             staging_slots,
             slot_events,
             slot_used: [false; 2],
@@ -638,6 +736,11 @@ impl CudaEngramMemory {
             inject_layers,
             fn_gated_inject,
         })
+    }
+
+    #[inline]
+    pub fn last_gather_stats(&self) -> Option<EngramGatherStats> {
+        self.last_gather_stats
     }
 
     #[inline]
@@ -703,13 +806,29 @@ impl CudaEngramMemory {
 
         {
             let dst = self.staging_slots[slot].as_mut_slice(total_elems);
-            for (m, &win) in token_windows.iter().enumerate() {
-                let dst_m = &mut dst[m * engram_dim..(m + 1) * engram_dim];
-                for h in 0..n_heads {
-                    let bucket = self.desc.bucket_for_tokens(win, h as u32) as usize;
-                    let src_off = bucket * engram_dim + h * head_dim;
-                    dst_m[h * head_dim..(h + 1) * head_dim]
-                        .copy_from_slice(&self.table_ddr5_f16[src_off..src_off + head_dim]);
+            match &mut self.source {
+                EngramSource::InMemory(table_ddr5_f16) => {
+                    for (m, &win) in token_windows.iter().enumerate() {
+                        let dst_m = &mut dst[m * engram_dim..(m + 1) * engram_dim];
+                        for h in 0..n_heads {
+                            let bucket = self.desc.bucket_for_tokens(win, h as u32) as usize;
+                            let src_off = bucket * engram_dim + h * head_dim;
+                            dst_m[h * head_dim..(h + 1) * head_dim]
+                                .copy_from_slice(&table_ddr5_f16[src_off..src_off + head_dim]);
+                        }
+                    }
+                    self.last_gather_stats = None;
+                }
+                EngramSource::Tiered(store) => {
+                    self.gather_keys_scratch.clear();
+                    for &win in token_windows {
+                        for h in 0..n_heads {
+                            let bucket = self.desc.bucket_for_tokens(win, h as u32) as u64;
+                            self.gather_keys_scratch.push((h as u16, bucket));
+                        }
+                    }
+                    let stats = store.gather_rows(&self.gather_keys_scratch, dst)?;
+                    self.last_gather_stats = Some(stats);
                 }
             }
         }
@@ -1137,6 +1256,161 @@ mod tests {
                 "M={m_tokens} max_err_vs_fp16_ref {max_err_vs_fp16_ref} >= 1e-5"
             );
         }
+    }
+
+    #[test]
+    fn engram_tiered_store_matches_in_memory_bit_exact() {
+        use std::io::Write;
+
+        let ctx = CudaContext::new(0).expect("CUDA device 0");
+        unsafe {
+            ctx.disable_event_tracking();
+        }
+        let compute_stream = ctx.new_stream().expect("compute_stream");
+
+        let d_model = 256usize;
+        let n_heads = 8u32;
+        let head_dim = 64u32;
+        let engram_dim = (n_heads * head_dim) as usize;
+        let num_buckets = 1024u32;
+        let rms_eps = 1.0e-6f32;
+        let gate_scale = 0.75f32;
+
+        let desc = EngramTableDesc {
+            ngram_order: 3,
+            n_heads,
+            num_buckets,
+            head_dim,
+            inject_layers: vec![1],
+            gate_scale,
+            table_tensor_name: "engram.table.weight".into(),
+        };
+
+        let mut rng = DetRng::new(0xD541_2026_1214);
+        let table_f16: Vec<u16> = (0..(num_buckets as usize) * engram_dim)
+            .map(|_| f16::from_f32(rng.next_f32_sym(0.35)).to_bits())
+            .collect();
+
+        let norm_w: Vec<f32> = (0..d_model).map(|_| 0.9 + rng.next_f32_sym(0.2)).collect();
+        let gate_f32: Vec<f32> = (0..d_model * d_model)
+            .map(|_| rng.next_f32_sym(0.15))
+            .collect();
+        let val_f32: Vec<f32> = (0..d_model * engram_dim)
+            .map(|_| rng.next_f32_sym(0.12))
+            .collect();
+        let layer1 = EngramInjectWeightsHost::from_f32(
+            1, d_model, engram_dim, d_model, rms_eps, norm_w, &gate_f32, &val_f32,
+        )
+        .expect("layer1");
+
+        // Write raw little-endian FP16 table to a temporary file for the tiered backing store.
+        let path = std::env::temp_dir().join(format!(
+            "palito_cuda_engram_tiered_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let mut f = std::fs::File::create(&path).expect("create temp tiered table");
+            let mut bytes = Vec::with_capacity(table_f16.len() * 2);
+            for &h in &table_f16 {
+                bytes.extend_from_slice(&h.to_le_bytes());
+            }
+            f.write_all(&bytes).expect("write tiered table");
+            f.sync_all().expect("sync tiered table");
+        }
+
+        let host_bundle =
+            EngramHostBundle::new(desc.clone(), d_model, table_f16, vec![layer1.clone()])
+                .expect("bundle");
+        let mut engram_inmem =
+            CudaEngramMemory::new(&ctx, &compute_stream, host_bundle, 16, None)
+                .expect("CudaEngramMemory::new");
+
+        let store = EngramBackingStore::open_with_heads(
+            &path,
+            (head_dim as usize) * 2,
+            n_heads as u16,
+            128 * 1024,
+        )
+        .expect("open tiered store");
+        let uses_uring = store.uses_io_uring();
+        let mut engram_tiered = CudaEngramMemory::new_tiered(
+            &ctx,
+            &compute_stream,
+            desc,
+            d_model,
+            store,
+            vec![layer1],
+            16,
+            None,
+        )
+        .expect("CudaEngramMemory::new_tiered");
+
+        // M = 6 tokens * 8 heads = 48 simultaneous rows at L_inj = 1.
+        let m_tokens = 6usize;
+        let history: Vec<u32> = (0..(m_tokens + 4))
+            .map(|i| ((i as u32).wrapping_mul(10_007) ^ 0x2468_ACE1) % 151_936)
+            .collect();
+        let x_init: Vec<f32> = (0..m_tokens * d_model)
+            .map(|_| rng.next_f32_sym(1.0))
+            .collect();
+
+        // Pass 1: cold miss storm (48 rows in 1 batched io_uring submit).
+        let mut x_inmem_d = compute_stream.clone_htod(&x_init).expect("htod inmem");
+        let mut x_tiered_d = compute_stream.clone_htod(&x_init).expect("htod tiered");
+
+        engram_inmem
+            .prefetch_trailing_tokens(&history, m_tokens)
+            .expect("prefetch inmem");
+        engram_tiered
+            .prefetch_trailing_tokens(&history, m_tokens)
+            .expect("prefetch tiered cold");
+        let cold_stats = engram_tiered
+            .last_gather_stats()
+            .expect("tiered cold stats");
+        assert_eq!(cold_stats.l1_hits, 0);
+        assert_eq!(cold_stats.l3_misses, 48);
+        if uses_uring {
+            assert_eq!(cold_stats.io_uring_submits, 1);
+        }
+
+        engram_inmem
+            .inject_at_layer(1, &compute_stream, &mut x_inmem_d, m_tokens)
+            .expect("inject inmem");
+        engram_tiered
+            .inject_at_layer(1, &compute_stream, &mut x_tiered_d, m_tokens)
+            .expect("inject tiered cold");
+
+        let out_inmem = compute_stream.clone_dtoh(&x_inmem_d).expect("dtoh inmem");
+        let out_tiered_cold = compute_stream
+            .clone_dtoh(&x_tiered_d)
+            .expect("dtoh tiered cold");
+        assert_eq!(out_tiered_cold, out_inmem, "tiered cold output must be bit-exact with InMemory");
+
+        // Pass 2: warm L1 hits (48/48 hits, 0 L3 misses).
+        let mut x_tiered_warm_d = compute_stream.clone_htod(&x_init).expect("htod tiered warm");
+        engram_tiered
+            .prefetch_trailing_tokens(&history, m_tokens)
+            .expect("prefetch tiered warm");
+        let warm_stats = engram_tiered
+            .last_gather_stats()
+            .expect("tiered warm stats");
+        assert_eq!(warm_stats.l1_hits, 48);
+        assert_eq!(warm_stats.l3_misses, 0);
+        assert_eq!(warm_stats.io_uring_submits, 0);
+
+        engram_tiered
+            .inject_at_layer(1, &compute_stream, &mut x_tiered_warm_d, m_tokens)
+            .expect("inject tiered warm");
+        let out_tiered_warm = compute_stream
+            .clone_dtoh(&x_tiered_warm_d)
+            .expect("dtoh tiered warm");
+        assert_eq!(out_tiered_warm, out_inmem, "tiered warm output must be bit-exact with InMemory");
+
+        let _ = std::fs::remove_file(&path);
     }
 }
 

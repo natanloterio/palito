@@ -1,7 +1,7 @@
 //! Download progress on stderr: a bar on a terminal, a line every 10% (or
 //! 30 s) otherwise, nothing with `--quiet`.
 
-use crate::cli_ui::human_size;
+use super::human_size;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use std::{
     io::IsTerminal,

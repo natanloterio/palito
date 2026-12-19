@@ -10,7 +10,8 @@ use palito::{
     backend::Backend,
     chat::{ChatTemplate, Message, ToolFormat},
     engine::{
-        Completion, Engine, EngineOptions, FinishReason, GenerationOptions, SlotEngine,
+        Completion, Engine, EngineOptions, FinishReason, GenerationOptions, PreparedSlotRun,
+        PromptPreparer, SlotEngine,
     },
     tokenizer::Tokenizer,
     tools::{ToolEvent, ToolSpec},
@@ -73,6 +74,13 @@ pub(super) struct Job {
     pub(super) permit: Option<OwnedSemaphorePermit>,
 }
 
+pub(super) struct PreparedJob {
+    pub(super) prepared: PreparedSlotRun,
+    pub(super) opened: Option<Option<&'static str>>,
+    pub(super) events: UnboundedSender<Event>,
+    pub(super) permit: Option<OwnedSemaphorePermit>,
+}
+
 pub(super) struct EmbedJob {
     pub(super) inputs: Vec<Vec<i32>>,
     pub(super) reply: tokio::sync::oneshot::Sender<Result<Vec<Vec<f32>>, String>>,
@@ -81,6 +89,7 @@ pub(super) struct EmbedJob {
 
 pub(super) enum WorkerItem {
     Generate(Job),
+    Prepared(PreparedJob),
     Embed(EmbedJob),
 }
 
@@ -106,6 +115,9 @@ pub struct Worker {
     jobs: SyncSender<WorkerItem>,
     /// Caps active + queued requests at `slots + queue` when `--parallel > 1`.
     permits: Option<Arc<Semaphore>>,
+    /// Immutable `Send + Sync` preparer for `--parallel > 1` so tokenization,
+    /// chat rendering, and `llguidance` grammar compilation run off the GPU thread.
+    preparer: Option<Arc<PromptPreparer>>,
 }
 
 pub enum SubmitError {
@@ -130,7 +142,7 @@ impl Worker {
             (queue, None)
         };
         let (jobs, inbox) = sync_channel::<WorkerItem>(capacity);
-        let (ready, opened) = sync_channel(1);
+        let (ready, opened) = sync_channel::<palito::Result<(ModelReport, Option<Arc<PromptPreparer>>)>>(1);
         thread::Builder::new()
             .name("palito-engine".into())
             .spawn(move || {
@@ -142,7 +154,8 @@ impl Worker {
                             return;
                         }
                     };
-                    let _ = ready.send(Ok(report(&engine, parallel)));
+                    let preparer = engine.prompt_preparer();
+                    let _ = ready.send(Ok((report(&engine, parallel), Some(preparer))));
                     return slot_worker::serve_slots(engine, inbox);
                 }
                 let mut engine = match Engine::open(&path, &options) {
@@ -152,18 +165,24 @@ impl Worker {
                         return;
                     }
                 };
-                let _ = ready.send(Ok(report(&engine, 1)));
+                let _ = ready.send(Ok((report(&engine, 1), None)));
                 for item in inbox {
                     match item {
                         WorkerItem::Generate(job) => run(&mut engine, job),
+                        WorkerItem::Prepared(job) => {
+                            drop(job.permit);
+                            let _ = job.events.send(Event::Done(Err(
+                                "prepared jobs require --parallel > 1".into(),
+                            )));
+                        }
                         WorkerItem::Embed(job) => run_embed(&mut engine, job),
                     }
                 }
             })?;
-        let report = opened
+        let (report, preparer) = opened
             .recv()
             .map_err(|_| Error::Backend("engine thread exited while opening".into()))??;
-        Ok((Self { jobs, permits }, report))
+        Ok((Self { jobs, permits, preparer }, report))
     }
 
     /// `split_reasoning` applies to chat prompts only.
@@ -181,6 +200,42 @@ impl Worker {
             None => None,
         };
         let (events, receiver) = unbounded_channel();
+        if let Some(preparer) = &self.preparer {
+            // Run chat-template rendering, tokenization, and grammar compilation OFF the GPU thread.
+            let prepared = match &prompt {
+                Prompt::Chat(messages) => preparer.prepare_chat(messages, &options),
+                Prompt::ChatTools(messages, spec) => {
+                    preparer.prepare_chat_tools(messages, spec, &options)
+                }
+                Prompt::Text(text) => preparer.prepare_complete(text, &options),
+            };
+            let mut prepared = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    drop(permit);
+                    let _ = events.send(Event::Done(Err(error.to_string())));
+                    return Ok(receiver);
+                }
+            };
+            let opened = match (&prompt, split_reasoning) {
+                (Prompt::Chat(_) | Prompt::ChatTools(_, _), true) => Some(
+                    prepared
+                        .take_rendered_prompt()
+                        .as_deref()
+                        .and_then(reasoning::prompt_opened_close_tag),
+                ),
+                _ => {
+                    let _ = prepared.take_rendered_prompt();
+                    None
+                }
+            };
+            let job = PreparedJob { prepared, opened, events, permit };
+            return match self.jobs.try_send(WorkerItem::Prepared(job)) {
+                Ok(()) => Ok(receiver),
+                Err(TrySendError::Full(_)) => Err(SubmitError::Busy),
+                Err(TrySendError::Disconnected(_)) => Err(SubmitError::Stopped),
+            };
+        }
         let job = Job {
             prompt,
             options,

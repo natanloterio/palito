@@ -72,8 +72,8 @@ impl Sampling {
     /// llama.cpp's defaults. Greedy decoding makes reasoning models loop.
     pub fn recommended(architecture: &str, thinking: bool) -> Self {
         let (temperature, top_p, top_k, min_p) = match architecture {
-            "qwen3" | "qwen3moe" if thinking => (0.6, 0.95, 20, 0.0),
-            "qwen3" | "qwen3moe" => (0.7, 0.8, 20, 0.0),
+            "qwen3" | "qwen3vl" | "qwen3moe" if thinking => (0.6, 0.95, 20, 0.0),
+            "qwen3" | "qwen3vl" | "qwen3moe" => (0.7, 0.8, 20, 0.0),
             "qwen35" | "qwen35moe" | "qwen4exp" | "flint" => (1.0, 0.95, 20, 0.0),
             "nemotron_h" | "nemotron_h_moe" => (1.0, 0.95, 0, 0.0),
             "inkling2" | "inkling2_loop" => (1.0, 1.0, 50, 0.0),
@@ -145,6 +145,16 @@ impl Sampling {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeviceSampleParams {
+    pub temperature: f32,
+    pub top_k: u32,
+    pub top_p: f32,
+    pub min_p: f32,
+    /// Uniform draw in `[0, 1)` pre-sampled from `Sampler::rng` on CPU for exact reproducibility.
+    pub uniform: f32,
+}
+
 pub struct Sampler {
     settings: Sampling,
     rng: SplitMix64,
@@ -178,6 +188,11 @@ impl Sampler {
         self.settings.needs_host_logits()
     }
 
+    /// True when this sampler can run on device (no penalties, no `logit_bias`).
+    pub fn supports_device_sample(&self) -> bool {
+        !self.settings.penalizes() && self.settings.logit_bias.is_empty()
+    }
+
     pub fn check_vocabulary(&self, vocab_tokens: u32) -> Result<()> {
         self.settings.check_vocabulary(vocab_tokens)
     }
@@ -194,6 +209,26 @@ impl Sampler {
     /// Records a generated token for the penalties.
     pub fn accept(&mut self, token: i32) {
         self.history.accept(token);
+    }
+
+    /// Returns `Some(params)` when this sampler can run on device (no penalties, no `logit_bias`),
+    /// advancing `self.rng` once for `uniform`. Returns `None` when host logits are required.
+    pub fn next_device_params(&mut self) -> Option<DeviceSampleParams> {
+        if self.settings.penalizes() || !self.settings.logit_bias.is_empty() {
+            return None;
+        }
+        let uniform = if self.is_greedy() {
+            0.0
+        } else {
+            (self.rng.unit() as f32).min(f32::from_bits(0x3f7f_ffff))
+        };
+        Some(DeviceSampleParams {
+            temperature: self.settings.temperature,
+            top_k: self.settings.top_k,
+            top_p: self.settings.top_p,
+            min_p: self.settings.min_p,
+            uniform,
+        })
     }
 
     /// Draws the next token from `logits` (one score per vocabulary entry).

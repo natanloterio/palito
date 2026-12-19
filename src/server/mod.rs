@@ -9,6 +9,7 @@
 mod anthropic;
 mod audit;
 mod embeddings;
+pub(crate) mod facade;
 mod openai;
 mod reasoning;
 mod responses;
@@ -56,10 +57,17 @@ enum ServeBackend {
 }
 
 #[derive(Args)]
+#[command(group(clap::ArgGroup::new("model_source").required(true).args(["model", "config"])))]
 pub(crate) struct ServeArgs {
     /// Model: a .palito/.gguf file or a downloaded model name (see 'palito list').
     #[arg(short, long, env = "PALITO_MODEL", value_name = "MODEL", value_hint = ValueHint::FilePath)]
-    model: PathBuf,
+    model: Option<PathBuf>,
+    /// Multi-model palito.toml manifest routed through ModelManager roles.
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath, conflicts_with = "model")]
+    config: Option<PathBuf>,
+    /// Override hardware profile when using --config (e.g. compact_8gb).
+    #[arg(long, value_name = "NAME", requires = "config")]
+    profile: Option<String>,
     /// Multimodal vision projector GGUF (`mmproj-*.gguf`) for image_url / image inputs.
     #[arg(long, env = "PALITO_MMPROJ", value_name = "FILE", value_hint = ValueHint::FilePath)]
     mmproj: Option<PathBuf>,
@@ -72,6 +80,9 @@ pub(crate) struct ServeArgs {
     /// TCP port to listen on.
     #[arg(long, default_value_t = 8080, help_heading = "Network")]
     port: u16,
+    /// Optional Unix domain socket path to listen on alongside TCP.
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath, help_heading = "Network")]
+    uds: Option<PathBuf>,
     /// Execution backend [default: cuda when built with CUDA, else cpu].
     #[arg(long, env = "PALITO_BACKEND", value_enum, help_heading = "Backend")]
     backend: Option<ServeBackend>,
@@ -82,6 +93,9 @@ pub(crate) struct ServeArgs {
     /// CPU threads for host-side work.
     #[arg(long, default_value_t = 4, value_name = "N", help_heading = "Backend")]
     threads: u32,
+    /// Usage-driven 1-bit auto-tuning, telemetry, and auto-healing (CPU/CUDA GGUF, --parallel 1).
+    #[arg(long, help_heading = "Backend")]
+    auto_tune: bool,
     /// GPU index to run on.
     #[arg(
         long,
@@ -121,6 +135,30 @@ pub(crate) struct ServeArgs {
     #[cfg(feature = "cuda")]
     #[command(flatten)]
     draft: crate::runtime_args::DraftArgs,
+    /// Force number of resident GPU layers for dense layer-by-layer offloading
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        value_name = "LAYERS",
+        env = "PALITO_GPU_LAYERS",
+        help_heading = "Backend"
+    )]
+    gpu_layers: Option<usize>,
+    /// Enable shared 16-token paged FP16 KV arena + zero-copy radix prefix sharing
+    /// across --parallel > 1 slots (CUDA).
+    #[cfg(feature = "cuda")]
+    #[arg(long, env = "PALITO_PAGED_KV", help_heading = "Backend")]
+    paged_kv: bool,
+    /// Fraction of available VRAM (0.1..0.9) to reserve for the shared paged KV pool
+    /// (implicitly enables --paged-kv; default sizes the pool from --context).
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long,
+        value_name = "FRACTION",
+        env = "PALITO_KV_POOL_FRACTION",
+        help_heading = "Backend"
+    )]
+    kv_pool_fraction: Option<f32>,
     /// Require `Authorization: Bearer <key>` or `x-api-key: <key>` on /v1 routes.
     #[arg(long, env = "PALITO_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
@@ -163,6 +201,17 @@ struct AppState {
 }
 
 pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
+    let sampling = args.sampling.sampling(&Sampling::GREEDY);
+    sampling.validate()?;
+
+    if let Some(config_path) = args.config.clone() {
+        return run_config(args, config_path, sampling);
+    }
+
+    let mut model_path = args.model.take().ok_or_else(|| {
+        palito::Error::Invalid("specify either --model <MODEL> or --config <PATH>".into())
+    })?;
+
     let options = EngineOptions {
         device: match args.backend {
             Some(ServeBackend::Cpu) => Device::Cpu,
@@ -172,6 +221,16 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
             Some(ServeBackend::Vulkan) => Device::Vulkan,
             #[cfg(all(feature = "metal", target_os = "macos"))]
             Some(ServeBackend::Metal) => Device::Metal,
+            None if args.auto_tune => {
+                #[cfg(feature = "cuda")]
+                {
+                    Device::Cuda
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    Device::Cpu
+                }
+            }
             None => EngineOptions::default().device,
         },
         context_tokens: args.context,
@@ -183,12 +242,40 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
         kv_cache: args.kv_cache.unwrap_or_default(),
         #[cfg(feature = "cuda")]
         sparse_kv_tokens: args.sparse_kv,
+        #[cfg(feature = "cuda")]
+        gpu_layers: args.gpu_layers,
+        #[cfg(feature = "cuda")]
+        paged_kv: args.paged_kv || args.kv_pool_fraction.is_some(),
+        #[cfg(feature = "cuda")]
+        kv_pool_fraction: args
+            .kv_pool_fraction
+            .map(palito::cuda::paged_kv::validate_kv_pool_fraction)
+            .transpose()?,
         mmproj: args.mmproj.clone(),
         prefix_cache: !args.no_prefix_cache,
         #[cfg(feature = "cuda")]
         draft: args.draft.options(),
+        auto_tune: args.auto_tune.then(palito::autotune::AutoTuneConfig::default),
         ..EngineOptions::default()
     };
+    if options.auto_tune.is_some() {
+        let supported_device = match options.device {
+            Device::Cpu => true,
+            Device::Cuda => cfg!(feature = "cuda"),
+            Device::Vulkan | Device::Metal => false,
+        };
+        if !supported_device {
+            return Err(palito::Error::Invalid(
+                "--auto-tune currently supports GGUF models on --backend cpu or --backend cuda"
+                    .into(),
+            ));
+        }
+        if args.parallel > 1 {
+            return Err(palito::Error::Invalid(
+                "--auto-tune currently requires --parallel 1".into(),
+            ));
+        }
+    }
     let sampling = args.sampling.sampling(&Sampling::GREEDY);
     sampling.validate()?;
     if args.parallel > 1 && (options.device != Device::Cuda || !cfg!(feature = "cuda")) {
@@ -196,40 +283,41 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
             "--parallel above 1 requires the CUDA backend".into(),
         ));
     }
-    // A local file is checked before binding, as before; a model name may need
-    // a download, which happens after binding so a busy port fails first.
-    let local = args.model.exists();
+    // A local file is checked before binding, as before; a model name or local
+    // Hugging Face safetensors directory is resolved/assembled after binding so
+    // a busy port fails first.
+    let local = model_path.is_file();
     if local {
-        crate::cli_ui::check_model(&args.model)?;
+        crate::cli_ui::check_model(&model_path)?;
     }
     // Bind before loading: a busy port should fail in milliseconds, not after
     // loading a 30B model.
     let listener = bind(args.host, args.port)?;
     if !local {
-        let name = args.model.clone();
-        crate::hub::commands::resolve_model(&mut args.model, args.pull)?;
-        crate::cli_ui::check_model(&args.model)?;
-        if args.model_name.is_none() && args.model != name {
+        let name = model_path.clone();
+        crate::hub::commands::resolve_model(&mut model_path, args.pull)?;
+        crate::cli_ui::check_model(&model_path)?;
+        if args.model_name.is_none() && model_path != name {
             args.model_name = name.to_str().map(str::to_owned);
         }
     }
     let model = args.model_name.clone().unwrap_or_else(|| {
-        args.model
+        model_path
             .file_stem()
             .map_or("model".into(), |stem| stem.to_string_lossy().into_owned())
     });
     crate::banner::print();
     if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-        let size = std::fs::metadata(&args.model).map_or(0, |m| m.len());
+        let size = std::fs::metadata(&model_path).map_or(0, |m| m.len());
         eprintln!(
             "Loading {} ({})...",
-            args.model.display(),
+            model_path.display(),
             crate::cli_ui::human_size(size)
         );
     }
     let start = Instant::now();
     let (worker, report) = Worker::start(
-        args.model.clone(),
+        model_path,
         options,
         args.queue.max(1),
         args.parallel,
@@ -271,7 +359,57 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
         .worker_threads(http_threads)
         .enable_all()
         .build()?;
-    runtime.block_on(serve(state, listener))
+    runtime.block_on(serve(state, listener, args.uds))
+}
+
+fn run_config(args: ServeArgs, config_path: PathBuf, sampling: Sampling) -> palito::Result<()> {
+    use palito::manager::{HardwareProbe, Manifest, ModelManager};
+
+    let manifest_text = std::fs::read_to_string(&config_path)?;
+    let manifest = Manifest::from_toml_str(&manifest_text)?;
+    let device = manifest.runtime.device.unwrap_or(args.gpu_device);
+    let hw = HardwareProbe::detect(manifest.runtime.backend.as_deref(), device);
+    let resolved = manifest.resolve_profile(&hw, args.profile.as_deref())?;
+
+    // Bind TCP before initializing ModelManager so busy ports fail immediately.
+    let listener = bind(args.host, args.port)?;
+    let profile_name = resolved
+        .profile
+        .clone()
+        .unwrap_or_else(|| "default".into());
+    let model_count = resolved.models.len();
+    let role_count = resolved.roles.len();
+
+    let manager = ModelManager::from_manifest(resolved)
+        .map_err(|err| palito::Error::Invalid(err.to_string()))?;
+
+    crate::banner::print();
+    eprintln!(
+        "Loaded manifest {} (profile '{}', {} model(s), {} role(s)).",
+        config_path.display(),
+        profile_name,
+        model_count,
+        role_count,
+    );
+
+    let api_key = args.api_key.filter(|key| !key.is_empty());
+    if !args.host.is_loopback() && api_key.is_none() {
+        eprintln!(
+            "warning: listening on {} without --api-key; anyone who can reach this port can use the model",
+            args.host
+        );
+    }
+
+    let state = facade::FacadeState::with_options(manager, api_key.map(Into::into), sampling);
+    let app = facade::build_router(state);
+
+    let http_threads = std::thread::available_parallelism()
+        .map_or(2, |n| n.get().clamp(2, 4));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(http_threads)
+        .enable_all()
+        .build()?;
+    runtime.block_on(facade::serve_tcp_and_uds(app, listener, args.uds))
 }
 
 fn bind(host: IpAddr, port: u16) -> palito::Result<std::net::TcpListener> {
@@ -292,7 +430,11 @@ fn bind(host: IpAddr, port: u16) -> palito::Result<std::net::TcpListener> {
     Ok(listener)
 }
 
-async fn serve(state: AppState, listener: std::net::TcpListener) -> palito::Result<()> {
+async fn serve(
+    state: AppState,
+    listener: std::net::TcpListener,
+    uds_path: Option<PathBuf>,
+) -> palito::Result<()> {
     let v1 = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
@@ -308,15 +450,7 @@ async fn serve(state: AppState, listener: std::net::TcpListener) -> palito::Resu
         .merge(v1)
         .layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES))
         .with_state(state);
-    let listener = tokio::net::TcpListener::from_std(listener)?;
-    let address = listener.local_addr()?;
-    eprintln!("Serving OpenAI & Anthropic APIs at http://{address}/v1 (Ctrl-C stops).");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
-    Ok(())
+    facade::serve_tcp_and_uds(app, listener, uds_path).await
 }
 
 async fn require_key(State(state): State<AppState>, request: Request, next: Next) -> Response {

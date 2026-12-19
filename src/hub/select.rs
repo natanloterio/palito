@@ -5,9 +5,8 @@
 //! names. Without a tag: the repo's only `.palito` file, else its only GGUF,
 //! else its `Q4_K_M` GGUF (llama.cpp's default).
 
-use super::exit;
-use crate::cli_ui::fail;
-use palito::{Error, Result};
+use super::{exit, fail};
+use crate::{Error, Result};
 
 /// Quantization picked when a repo has several GGUF files and no tag is given.
 pub(crate) const DEFAULT_QUANT: &str = "Q4_K_M";
@@ -135,7 +134,7 @@ fn quant_matches_part(file: &str, tag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli_ui;
+    use super::super::error_message;
 
     fn files(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| s.to_string()).collect()
@@ -170,7 +169,7 @@ mod tests {
         assert_eq!(pick_file("b/q", &files, Some("q4_k")).unwrap(), "Qwen3-8B-Q4_K.gguf");
         assert_eq!(pick_file("b/q", &files, Some("IQ4_XS")).unwrap(), "Qwen3-8B-IQ4_XS.gguf");
         let missing = pick_file("b/q", &files, Some("Q2_K")).unwrap_err();
-        let text = cli_ui::message(&missing);
+        let text = error_message(&missing);
         assert!(text.contains("b/q has no Q2_K GGUF file"), "{text}");
         assert!(text.contains("palito pull b/q:Q4_K_M") && !text.contains("mmproj"), "{text}");
     }
@@ -180,10 +179,10 @@ mod tests {
         assert_eq!(pick_file("u/r", &files(&["m.palito", "m-Q8_0.gguf"]), None).unwrap(), "m.palito");
         assert_eq!(pick_file("u/r", &files(&["README.md", "m-Q8_0.gguf"]), None).unwrap(), "m-Q8_0.gguf");
         assert_eq!(pick_file("b/q", &files(BARTOWSKI), None).unwrap(), "Qwen3-8B-Q4_K_M.gguf");
-        let many = cli_ui::message(&pick_file("u/r", &files(&["m-Q8_0.gguf", "m-Q6_K.gguf"]), None).unwrap_err());
+        let many = error_message(&pick_file("u/r", &files(&["m-Q8_0.gguf", "m-Q6_K.gguf"]), None).unwrap_err());
         assert!(many.contains("choose a quantization: Q8_0, Q6_K") && many.contains("palito pull u/r:Q8_0"), "{many}");
         assert!(pick_file("u/r", &files(&["README.md"]), None).is_err());
-        let two = cli_ui::message(&pick_file("u/r", &files(&["a.palito", "b.palito"]), None).unwrap_err());
+        let two = error_message(&pick_file("u/r", &files(&["a.palito", "b.palito"]), None).unwrap_err());
         assert!(two.contains("palito pull u/r:a.palito"));
     }
 
@@ -191,7 +190,7 @@ mod tests {
     fn split_ggufs_are_refused_with_alternatives() {
         let repo = files(&["m-Q8_0-00001-of-00002.gguf", "m-Q8_0-00002-of-00002.gguf", "m-Q4_K_M.gguf"]);
         assert!(is_split_part("m-Q8_0-00001-of-00002.gguf") && !is_split_part("m-Q8_0.gguf"));
-        let text = cli_ui::message(&pick_file("u/r", &repo, Some("Q8_0")).unwrap_err());
+        let text = error_message(&pick_file("u/r", &repo, Some("Q8_0")).unwrap_err());
         assert!(text.contains("split into 2 files") && text.contains("palito pull u/r:Q4_K_M"), "{text}");
     }
 }

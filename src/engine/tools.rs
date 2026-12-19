@@ -22,12 +22,12 @@ use crate::{
 };
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
-const CALL_OPEN: &str = "<tool_call>";
-const CALL_CLOSE: &str = "</tool_call>";
-const LLAMA_PYTHON_TAG: &str = "<|python_tag|>";
-const MISTRAL_TOOL_CALLS: &str = "[TOOL_CALLS]";
-const THINK_OPEN: &str = "<think>";
-const THINK_CLOSE: &str = "</think>";
+pub(super) const CALL_OPEN: &str = "<tool_call>";
+pub(super) const CALL_CLOSE: &str = "</tool_call>";
+pub(super) const LLAMA_PYTHON_TAG: &str = "<|python_tag|>";
+pub(super) const MISTRAL_TOOL_CALLS: &str = "[TOOL_CALLS]";
+pub(super) const THINK_OPEN: &str = "<think>";
+pub(super) const THINK_CLOSE: &str = "</think>";
 
 #[derive(Clone, Debug)]
 pub struct ToolCompletion {
@@ -50,8 +50,8 @@ pub(super) struct ToolVocab {
 /// Publishes each token's role to the token callback, which runs while the
 /// executor holds the gate.
 pub(super) struct RoleGate {
-    gate: ToolGate,
-    role: Rc<Cell<TokenRole>>,
+    pub(super) gate: ToolGate,
+    pub(super) role: Rc<Cell<TokenRole>>,
 }
 
 impl LogitConstraint for RoleGate {
@@ -173,7 +173,10 @@ impl<B: Backend + ?Sized> Engine<B> {
         };
         let sample = match result {
             Ok(sample) => Some(sample),
-            Err(Error::Cancelled) => None,
+            Err(Error::Cancelled) => {
+                self.executor.on_request_complete()?;
+                None
+            }
             Err(error) => return Err(error),
         };
         if sample.is_some() {

@@ -1021,9 +1021,9 @@ extern "C" __global__ void w4_grouped_rms_norm_inplace(float *y, const float *no
 }
 
 // Copy K/V batch `[count, kv_w]` into KV cache at `start_pos`.
-extern "C" __global__ void w4_store_kv_nope(const float *k_in, const float *v_in,
-                                            w4_kv_t *k_cache, w4_kv_t *v_cache,
-                                            int kv_w, int start_pos, int count) {
+__device__ __forceinline__ void w4_store_kv_nope_impl(const float *k_in, const float *v_in,
+                                                      w4_kv_t *k_cache, w4_kv_t *v_cache,
+                                                      int kv_w, int start_pos, int count) {
     int c = blockIdx.x * 256 + threadIdx.x;
     int t = blockIdx.y;
     if (t >= count) return;
@@ -1050,6 +1050,26 @@ extern "C" __global__ void w4_store_kv_nope(const float *k_in, const float *v_in
         kv_store(v_cache, dst, v_in[src]);
     }
 #endif
+}
+
+extern "C" __global__ void w4_store_kv_nope(const float *k_in, const float *v_in,
+                                            w4_kv_t *k_cache, w4_kv_t *v_cache,
+                                            int kv_w, int start_pos, int count) {
+    w4_store_kv_nope_impl(k_in, v_in, k_cache, v_cache, kv_w, start_pos, count);
+}
+
+// CudaGraph decode variants (`*_graph`): the launch parameters are frozen at capture, so the
+// position comes from `pos` in device memory, uploaded before each replay.
+// Grid: (ceil(kv_w / 256), 1, 1), Block: 256
+extern "C" __global__ void w4_store_kv_nope_graph(const float *k_in, const float *v_in,
+                                                  w4_kv_t *k_cache, w4_kv_t *v_cache,
+                                                  int kv_w, const int *pos) {
+    w4_store_kv_nope_impl(k_in, v_in, k_cache, v_cache, kv_w, *pos, 1);
+}
+
+// Splits of one decode step over `pos + 1` keys: `decode_splits` in nemotron_h.rs.
+__device__ __forceinline__ int w4_decode_splits(int pos, int max_splits) {
+    return min((pos + 16) / 16, max_splits);
 }
 
 // Batched causal NoPE GQA attention (`head_dim <= 256`).
@@ -1152,10 +1172,9 @@ extern "C" __global__ void w4_nope_attend_batch(const float *q, const w4_kv_t *k
 
 // Split-K decode for NoPE / QSA dense attention (`count == 1`).
 // Grid: (heads, num_splits, 1), Block: 256
-extern "C" __global__ void w4_attend_split_decode(const float *q, const w4_kv_t *k_cache,
-                                                  const w4_kv_t *v_cache, float *partials,
-                                                  int heads, int kv_heads, int head_dim,
-                                                  int pos, int num_splits) {
+__device__ __forceinline__ void w4_attend_split_decode_impl(
+    const float *q, const w4_kv_t *k_cache, const w4_kv_t *v_cache, float *partials, int heads,
+    int kv_heads, int head_dim, int pos, int num_splits) {
     __shared__ float sh_q[256];
     __shared__ float sh_m[8];
     __shared__ float sh_l[8];
@@ -1262,12 +1281,32 @@ extern "C" __global__ void w4_attend_split_decode(const float *q, const w4_kv_t 
     }
 }
 
+extern "C" __global__ void w4_attend_split_decode(const float *q, const w4_kv_t *k_cache,
+                                                  const w4_kv_t *v_cache, float *partials,
+                                                  int heads, int kv_heads, int head_dim,
+                                                  int pos, int num_splits) {
+    w4_attend_split_decode_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim, pos,
+                                num_splits);
+}
+
+// Grid: (heads, max_splits, 1), Block: 256. Blocks past the live split count return at once, so
+// the partials and their layout are those of w4_attend_split_decode.
+extern "C" __global__ void w4_attend_split_decode_graph(const float *q, const w4_kv_t *k_cache,
+                                                        const w4_kv_t *v_cache, float *partials,
+                                                        int heads, int kv_heads, int head_dim,
+                                                        const int *pos, int max_splits) {
+    int num_splits = w4_decode_splits(*pos, max_splits);
+    if (blockIdx.y >= num_splits) return;
+    w4_attend_split_decode_impl(q, k_cache, v_cache, partials, heads, kv_heads, head_dim, *pos,
+                                num_splits);
+}
+
 // Split-K combine with optional constant `zero_sink` (`has_zero_sink != 0` adds `exp(0 - m_max)`
 // for Inkling-2's token-dependent sink trick!).
 // Grid: (heads, 1, 1), Block: 256
-extern "C" __global__ void w4_attend_combine_decode(const float *partials, float *out,
-                                                    int head_dim, int num_splits,
-                                                    int has_zero_sink) {
+__device__ __forceinline__ void w4_attend_combine_decode_impl(const float *partials, float *out,
+                                                              int head_dim, int num_splits,
+                                                              int has_zero_sink) {
     __shared__ float sh_m[256];
     __shared__ float sh_l[256];
     __shared__ float sh_w[256];
@@ -1313,6 +1352,19 @@ extern "C" __global__ void w4_attend_combine_decode(const float *partials, float
         }
         out_h[d] = acc;
     }
+}
+
+extern "C" __global__ void w4_attend_combine_decode(const float *partials, float *out,
+                                                    int head_dim, int num_splits,
+                                                    int has_zero_sink) {
+    w4_attend_combine_decode_impl(partials, out, head_dim, num_splits, has_zero_sink);
+}
+
+// Grid: (heads, 1, 1), Block: 256
+extern "C" __global__ void w4_attend_combine_decode_graph(const float *partials, float *out,
+                                                          int head_dim, const int *pos,
+                                                          int max_splits) {
+    w4_attend_combine_decode_impl(partials, out, head_dim, w4_decode_splits(*pos, max_splits), 0);
 }
 
 // ============================================================================

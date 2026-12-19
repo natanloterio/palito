@@ -1,87 +1,107 @@
 <p align="center">
-  <img src="docs/palito_logo.png" alt="Palito: fast local LLM inference" width="480">
+  <img src="docs/palito_logo.png" alt="Palito: Fast local AI Inference" width="480">
 </p>
 
 # Palito
 
-Fast local LLM inference in a single Rust binary. Runs GGUF models and its own GPU-native `.palito` format on CUDA, Vulkan, Metal or CPU, with an OpenAI-compatible server. No Python, no `llama.cpp`.
+Fast local AI Inference from a single Rust binary — no Python, no `llama.cpp`, no setup headaches.
 
-## Install
+Palito runs **GGUF**, **Ollama**, and its own GPU-native **`.palito`** models on **NVIDIA (CUDA)**, **Apple Silicon (Metal)**, **AMD / Intel (Vulkan)**, or **CPU**, and includes a built-in **OpenAI & Anthropic-compatible API server**.
 
-**Linux and macOS**
+---
+
+## 1. Install
+
+**Linux & macOS**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/natanloterio/palito/master/install.sh | sh
 ```
 
-**Windows** (PowerShell)
+**Windows (PowerShell)**
 
 ```powershell
 irm https://raw.githubusercontent.com/natanloterio/palito/master/install.ps1 | iex
 ```
 
-The installer picks the bundle for your system from the [latest release](https://github.com/natanloterio/palito/releases/latest), checks its sha256 and puts `palito` on your `PATH` (if it cannot do that for the current terminal, its last line says what to run). `PALITO_VERSION=0.20.0` installs a given version; running it again upgrades.
+The installer downloads the right binary for your machine from the [latest release](https://github.com/natanloterio/palito/releases/latest), verifies its SHA-256 checksum, and adds `palito` to your `PATH`. Run it again anytime to upgrade (or set `PALITO_VERSION=0.28.0` for a specific version).
 
-| System | GPU | Notes |
+| Platform | GPU Support | Requirements |
 |---|---|---|
-| Linux x86_64 | NVIDIA (CUDA) | CUDA 13 runtime compiler bundled; only the NVIDIA driver is needed. Without a GPU it runs on the CPU. |
-| macOS Apple Silicon | Metal | GGUF models on the GPU by default (`--backend metal`). |
-| Windows x86_64 | Vulkan (AMD, Intel, NVIDIA) | Both `.palito` (`PLT1`) and GGUF models on the GPU (`--backend vulkan`). |
+| **Linux x86_64** | NVIDIA (CUDA) | Only the NVIDIA driver (CUDA 13 runtime is bundled). Falls back to CPU automatically if no GPU is found. |
+| **macOS Apple Silicon** | Metal | Works out of the box on M1/M2/M3/M4 Macs (`--backend metal`). |
+| **Windows x86_64** | Vulkan (AMD, Intel, NVIDIA) | Works out of the box with `.palito` and GGUF models (`--backend vulkan`). |
 
-`.palito` models run on CUDA, Vulkan or the CPU (`vpshufb + F16C` / `T-MAC` SIMD). On Linux with AMD or Intel GPUs (or any other Vulkan platform), install from source with `cargo install palito --features vulkan` — see [building from source](docs/building.md). The bundles are also on the [releases page](https://github.com/natanloterio/palito/releases).
+> **Linux with AMD or Intel GPU?** Build with Vulkan support via `cargo install palito --features vulkan` — see [building from source](docs/building.md).
 
-### Libraries
+---
 
-[Python](bindings/README.md) · [Node.js](bindings/README.md) · [Java](bindings/README.md) · [C#](bindings/README.md) · [Go](bindings/README.md) · [Rust](https://crates.io/crates/palito) · [C](examples/c/chat.c)
+## 2. Run Your First Model
 
-## Get started
-
-Run a ready-made `.palito` model in one command (auto-pulls if needed, uses CUDA when available):
+You don't need to download anything manually — `palito run` pulls the model automatically on first use:
 
 ```sh
+# Start an interactive chat with Qwen 3 8B
 palito run qwen3-8b
+
+# Or ask a single question
 palito run llama3.1 "Explain Rust ownership in two sentences."
 ```
 
-Or pull and chat explicitly:
+**No GPU or low RAM?** Try a tiny 105 MB model that runs on any CPU:
 
 ```sh
-palito pull qwen3-8b
-palito chat --model qwen3-8b
+palito run bartowski/SmolLM2-135M-Instruct-GGUF:Q4_K_M
 ```
 
-`palito list --available` shows curated models (`qwen3-8b` / `qwen3` and `llama-3.1-8b` / `llama3.1`), `palito list` the ones you have, and `palito rm <model>` deletes one (`palito rm --yes <model>` skips confirmation in scripts). Models are stored in `~/.local/share/palito/models` (set `PALITO_MODELS` to use another disk); downloads resume where they stopped and are checked against their sha256. Gated repos use the token from `hf auth login` (or `HF_TOKEN`). The Llama model is Built with Llama and comes with the Llama 3.1 Community License.
+> Inside interactive chat, type `/help` for commands and press `Ctrl-C` to stop a reply.
 
-Or pull and run directly from the **Ollama** library (`ollama:<model>[:<tag>]`, supporting both GGUF v3 blobs and streaming conversion of Ollama v2 `NVFP4` / `MXFP8` / `BF16` sharded safetensors):
+### Where to Get Models
+
+Palito works with models from four sources out of the box:
+
+- **Curated models:** `palito run qwen3-8b` or `palito run llama3.1` (run `palito list --available` to see all shortcuts)
+- **Ollama library:** `palito run ollama:qwen3.5:4b` or `palito run ollama:gemma4:e2b`
+- **Hugging Face GGUF:** `palito run unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M` (omit `:Q4_K_M` to auto-pick `.palito` or `Q4_K_M`)
+- **Local files:** `palito run ./path/to/model.gguf` (including multi-shard GGUFs like `model-00001-of-00002.gguf`)
+
+### Common Commands
+
+| Command | What it does |
+|---|---|
+| `palito run <model> [prompt]` | Download (if needed) and chat or answer a one-shot prompt |
+| `palito pull <model>` | Download a model without starting a chat |
+| `palito list` | List models downloaded on your machine |
+| `palito list --available` | Show curated ready-to-run models |
+| `palito rm <model>` | Delete a local model (`--yes` skips confirmation) |
+| `palito serve --model <model>` | Start the OpenAI & Anthropic-compatible API server |
+| `palito convert -i in.gguf -o out.palito` | Convert a GGUF model to the faster, smaller `.palito` format |
+| `palito tune <model>` | Compress rarely used GGUF weights/experts to 1-bit in an active overlay |
+| `palito reset <model>` | Remove the active 1-bit overlay and restore original Vault weights |
+
+<details>
+<summary>Storage location, resume, and gated Hugging Face repos</summary>
+
+- Models are saved in `~/.local/share/palito/models` (override with `PALITO_MODELS=/path/to/dir`).
+- Interrupted downloads resume automatically and are verified with SHA-256.
+- For gated Hugging Face repos, log in with `hf auth login` or set `HF_TOKEN`.
+- Llama 3.1 models are Built with Llama under the Llama 3.1 Community License.
+
+</details>
+
+---
+
+## 3. Use with Your Favorite Apps & Code Editors
+
+Start the local server:
 
 ```sh
-palito run ollama:qwen3.5:4b "Explain Rust ownership in two sentences."
-palito run ollama:gemma4:e2b
-palito pull ollama:molmo3:4b
+palito serve --model qwen3-8b --parallel 2
 ```
 
-Or any GGUF model on Hugging Face, by repo and quantization (the same form as llama.cpp `-hf` and Ollama's `hf.co/`):
+By default, it listens on `http://127.0.0.1:8080` and speaks **both the OpenAI API and the Anthropic Messages API** natively — no proxy needed.
 
-```sh
-palito pull unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M
-palito chat --model unsloth/Qwen3-30B-A3B-GGUF:Q4_K_M
-```
-
-Without a tag, `palito pull user/repo` takes the repo's `.palito` file, its only GGUF, or its `Q4_K_M` one; an unknown tag lists the quantizations the repo has. `user/repo:file.gguf` names a file exactly, and a local path works too: `palito chat --model models/model.gguf`.
-
-No GPU? Try a 105 MB model that runs on any CPU:
-
-```sh
-palito chat --pull --model bartowski/SmolLM2-135M-Instruct-GGUF:Q4_K_M
-```
-
-In the chat, `/help` lists the commands and Ctrl-C stops a reply.
-
-## OpenAI & Anthropic-compatible API
-
-```sh
-palito serve --model models/Qwen3-30B-A3B-Q4_K_M.gguf --parallel 2
-```
+**Test with `curl`**
 
 ```sh
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -89,7 +109,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"messages": [{"role": "user", "content": "Why is the sky blue?"}]}'
 ```
 
-Any OpenAI or Anthropic client (including **Claude Code**, **Codex CLI**, **OpenCode**, **Continue** and **Cline**) works directly with zero proxy:
+**Use with Python (OpenAI SDK)**
 
 ```python
 from openai import OpenAI
@@ -102,89 +122,126 @@ reply = client.chat.completions.create(
 print(reply.choices[0].message.content)
 ```
 
-Endpoints:
-- `POST /v1/chat/completions` and `POST /v1/completions` (streaming, `cached_tokens`, universal tool calling, jump-forward JSON schemas)
-- `POST /v1/responses` (OpenAI Responses API with SSE, `function_call`, `json_schema` and reasoning)
-- `POST /v1/embeddings` (`float` & `base64`, batch inputs, Matryoshka `dimensions`)
-- `POST /v1/messages` and `POST /v1/messages/count_tokens` (native Anthropic Messages API for Claude Code via `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`)
-- `GET /v1/models`, `GET /health`, and `--log-file <path.jsonl>` zero-latency audit logging
+**Use with Claude Code**
 
-See the [server reference](docs/plt1-format.md) and [`PLT2` architecture guide](docs/plt2-architecture.md).
+```sh
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=unused claude
+```
 
-## The `.palito` format (`PLT1` & `PLT2`)
+### Supported Endpoints
 
-GGUF was designed for CPUs; on a GPU much of the time goes to unpacking weights. `.palito` stores weights already laid out for GPU tensor cores — either `PLT1` (`3.0 bpw` `HYB Q=5` warp-register LUT) or `PLT2` (`--codec nvfp4` Blackwell `sm_120a` `NVFP4` + `PagedK4V4` + `LayerGraphIr`) — in one self-contained file with the tokenizer and an optional `EAGLE-3` / `FastMTP` draft head:
+- **OpenAI API:** `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `GET /v1/models`, `GET /health`
+- **Anthropic API:** `POST /v1/messages`, `/v1/messages/count_tokens`
+- **Features:** Streaming, universal tool calling across all chat families, strict JSON schemas (`1.46×` faster via jump-forward decoding), and `--log-file <path.jsonl>` audit logging.
+
+See [Works with OpenAI & Anthropic-compatible apps](#works-with-openai--anthropic-compatible-apps) below for the full list of supported UIs, editors, and frameworks.
+
+### Language Bindings
+
+Embed Palito directly in your own applications:
+
+[Python](bindings/README.md) · [Node.js](bindings/README.md) · [Java](bindings/README.md) · [C#](bindings/README.md) · [Go](bindings/README.md) · [Rust](https://crates.io/crates/palito) · [C](examples/c/chat.c)
+
+---
+
+## Why Palito?
+
+- **Fast out of the box:** Beats `llama.cpp` on pure decode, time-to-first-token, and long-context workloads on RTX 5090 — and starts in **~1 second** (100× faster than vLLM/SGLang).
+- **Tiny memory footprint:** Streams weights straight to VRAM with **<500 MiB of host RAM** (up to **98% less RAM** than `llama.cpp` on 30B–40B models).
+- **Runs models larger than your GPU:** Automatic 3-tier offloading (VRAM → Pinned RAM → SSD) with an adaptive MoE expert cache runs 56 GB models like `Qwen4-35B-A3B Q8_0` at **97.8 tok/s** on a single 32 GiB GPU.
+- **Living Model 1-bit auto-tuning (`--auto-tune`):** Monitors which MoE experts and 256-column blocks fire during your workload, shrinks cold paths to ~1.07 bits/weight in RAM (**-37.5% / -1.5 GiB** on `OLMoE-1B-7B`), and surgically auto-heals from the untouched `.gguf` Vault when you switch topics — see the [Living Model report & charts](docs/living-model-autotune.md).
+- **Optional `.palito` format:** Convert any GGUF into a GPU-native `.palito` file to shrink weights (~3.7 GiB for 8B, ~11.1 GiB for 30B-A3B) and unlock even higher speeds.
 
 ```sh
 palito convert -i models/Qwen3-8B-Q6_K.gguf -o models/qwen3-8b.palito
 palito run models/qwen3-8b.palito
 ```
 
-Qwen 3 8B fits in 3.7 GiB and Qwen3-30B-A3B in 11.1 GiB (down from 18.6 GiB as `Q4_K_M`), streaming straight to VRAM in ~0.6–1.5 s with `<405 MiB` of host RAM. Speculative decoding (`EAGLE-3` + `SuffixDecoding`) runs all the way up to 64k context on dense models via Shared-KV Tree FlashAttention and gives 100% identical output to token-by-token decoding. See the [`PLT1` guide](docs/plt1-format.md) and [`PLT2` architecture](docs/plt2-architecture.md).
+---
 
 ## Performance
 
-Pure decode on an RTX 5090 (`PALITO_NO_EAGLE3=1`), against `llama.cpp` CUDA (`-fa on`):
+Pure decode speed on an RTX 5090 (`palito` vs `llama.cpp` CUDA `-fa on`):
 
 <p align="center">
-  <img src="docs/charts/decode-vs-llama-cpp.svg" alt="Pure decode speed on RTX 5090: Qwen3-30B-A3B MoE 434 vs 362 tok/s, OLMoE-1B-7B Q4_K_M 1,017 vs 964, Qwen3.5-0.8B Hybrid 1,045 vs 695, Qwen 3 8B 319 vs 200, Llama 3.1 8B 369 vs 347 (Palito 0.20.0 vs llama.cpp)" width="720">
+  <img src="docs/charts/decode-vs-llama-cpp.svg" alt="Pure decode speed on RTX 5090: Palito vs llama.cpp" width="720">
 </p>
 
-Long-context pure decode at 24k–48k tokens with Walsh-Hadamard `Q4_0` KV cache (`-68.75%` KV VRAM, automatic `F16 -> Q8_0 -> Q4_0` VRAM cascade) and `Quest` GQA Hyper-Rectangle Sparse Attention (`--sparse-kv 2048`):
-
-<p align="center">
-  <img src="docs/charts/long-context-decode.svg" alt="Long-context Llama 3.1 8B pure decode: 277.7 vs 195.2 tok/s (+42%) vs llama.cpp at 24k, 202.9 vs 141.4 (+43%) with Q4_0 KV at 46k, 237.1 vs 141.4 (+68%) with Quest sparse KV at 46k, and Qwen3-30B-A3B 189.9 vs 127.8 (+49% vs q8kv) at 40k" width="720">
-</p>
-
-End-to-end time to first token (`palito serve` vs `llama-server -fa on`, no prompt cache):
-
-<p align="center">
-  <img src="docs/charts/prefill-ttft-vs-llama-cpp.svg" alt="Time to first token on RTX 5090: Qwen3-30B-A3B .palito 43/168/543 ms vs llama.cpp Q4_K_M 72/294/838 ms at 1k/4k/10k tokens; Llama 3.1 8B .palito 54/207/588 ms vs llama.cpp IQ3_XXS 71/266/738 ms" width="720">
-</p>
-
-Across all **22** top recent local model families on Ollama (`palito` `0.20.0` vs `llama-server -ngl 99 -fa on` on a single 32 GiB RTX 5090), Palito runs **22 / 22 (`100%`)** with **339–572 MiB** of host RAM (**-97.8% to -98.5%** RSS on 30B–40B models) and **100% `F16`/`Q8_0`/`Q4_0` KV quantization + `O(W)` SWA ring buffers** across every CUDA runtime — beating `llama-server` on **`qwen3.5:0.8b`** (**796.5** vs 675.3 tok/s), **`bonsai-2:2b`** (**679.4** vs 645.5 tok/s via fused `Hadamard+Q8_1` `__dp4a`), **`lfm3:1.7b`** (**641.6** vs 534.2 tok/s via `CudaGraph`), **`gemma4:e2b`** (**464.2** vs 389.8 tok/s in **2.1 GiB VRAM** via lazy `pread` PLE + `CudaGraph`), **`granite4.2:3b`** (**420.1** vs 396.0 tok/s), and **`qwen3.5:4b`** (**336.7** vs 326.3 tok/s), while running **36.1 GB `ollama:qwen4`** in **20.7 GiB VRAM** (where `llama-server` OOMs), **`ollama:inkling-2-mini`**, and Ollama's v2 `NVFP4` / `MXFP8` sharded-safetensor models (`molmo3`, `pplx-decider-flash`, `autotrust-jev`):
-
-<p align="center">
-  <img src="docs/charts/ollama-recent-vs-llama-cpp.svg" alt="Ollama recent local models on RTX 5090: Palito 0.20.0 runs 22/22 families beating llama-server on qwen3.5:0.8b (797 vs 675 tok/s), bonsai-2:2b (679 vs 646 tok/s), lfm3:1.7b (642 vs 534 tok/s), gemma4:e2b (464 vs 390 tok/s in 2.1 GiB VRAM), granite4.2:3b (420 vs 396 tok/s), qwen3.5:4b (337 vs 326 tok/s), plus qwen4 36GB in 20.7 GiB VRAM and molmo3:4b NVFP4 (256 tok/s)" width="720">
-</p>
-
-With lossless speculative decoding (`EAGLE-3` + `SuffixDecoding`, `exact_parity=true`), Llama 3.1 8B reaches **468 tok/s** on general prompts (**402 / 356 / 330 / 379 tok/s** at **1k / 4k / 10k / 24k** context — **1.94×** vs `llama.cpp` at 24k — and **1,116 tok/s** on code refactoring) and Qwen 3 8B reaches **463 / 393 / 323 tok/s** at **1k / 4k / 10k** context (**1.90×–2.31×** vs `llama.cpp` `Q6_K`, and **787 tok/s** on refactoring).
-
-### Palito vs The Big 5 (`Ollama`, `llama.cpp`, `ExLlamaV3`, `SGLang`, `vLLM`)
-
-We benchmarked Palito `0.20.0` head-to-head against all five major inference engines on the same RTX 5090 + Core i9-14900K workstation across 6 suites — full tables, raw JSON telemetry, and step-by-step instructions to replicate on your own machine are in **[benchmarks/big5/README.md](benchmarks/big5/README.md)**.
+Head-to-head against **Ollama, llama.cpp, ExLlamaV3, SGLang, and vLLM** on 8B models (RTX 5090):
 
 <p align="center">
   <img src="benchmarks/big5/charts/suite2-pareto-8b.svg" alt="Palito vs llama.cpp, ExLlamaV3, SGLang, and vLLM on 8B models (RTX 5090)" width="720">
 </p>
 
-Key findings:
-- **Same-bytes GGUF (`Qwen3-30B-A3B Q4_K_M`, 18.6 GB):** Palito hits **365.1 tok/s** (`47 ms` TTFT) vs Ollama **300.2** (`+22%`) and `llama.cpp` CUDA 13 **225.2** (`+62%`), with **704 MiB Host RAM** vs **18,139 MiB** (**-96.1% RSS**).
-- **8B single-user (`B=1` pure decode) & cold start:** Palito `PLT1 3.0 bpw` hits **347.7 tok/s** in **1.35 s** (`+6.1 GiB` VRAM) — **2.32× faster** than **SGLang FP8** (`150.0 tok/s`, `112.7 s` startup) and **2.40× faster** than **vLLM FP8** (`145.1 tok/s`, `101.1 s` startup). On `Llama-3.1-8B` at 3.0 bpw, `PLT1` leads the quality/speed Pareto (**367.1 tok/s**, `8.25` PPL) over `llama.cpp IQ3_XXS` (`344.8 tok/s`, `9.09` PPL) and `ExLlamaV3 3.0 bpw` (`218.5 tok/s`).
-- **Zero-overhead JSON Schema (`strict: true`):** Palito runs at **347.2 tok/s** (`371 ms` wall, `llguidance` jump-forward) vs `llama.cpp` (`188.4 tok/s`, `846 ms`) and SGLang (`150.2 tok/s`, `988 ms`).
-- **65k Long-Context & 100% RULER 32k:** Quest `--sparse-kv 2048` hits **295.0 tok/s @ 32k** / **193.5 tok/s @ 65k** with **100.0% (6/6)** RULER 32k recall, while Walsh-Hadamard `Q4_0` KV saves **-4.22 GiB VRAM** with zero recall drop vs `FP16`.
-- **29.5 MB binary & 24T CPU AVX-VNNI:** Palito beats `llama.cpp` on CPU (`OLMoE-1B-7B`: **61.0** vs `48.2 tok/s`, `+26.6%`; `Phi-3-mini`: **20.6** vs `19.8 tok/s`, `2.05×` faster TTFT).
-- **Honest concurrency crossover (`c >= 4..16`):** Palito leads at `c = 1` (**269 tok/s**, `0.7 s` ready), while **SGLang** (`1,951 tok/s` @ `c=16`), **vLLM** (`1,651 tok/s`), and **`llama.cpp -np 8`** (`879 tok/s`) pull ahead under high multi-client concurrency where continuous batching shines (Palito `PLT1` currently serializes slots at `~244 tok/s`).
+<details>
+<summary>More benchmarks: long context, time-to-first-token, 22 Ollama families & Big 5 details</summary>
 
-Full tables and methodology: [Big 5 Benchmark Report](benchmarks/big5/README.md) · [Performance Summary](docs/performance.md) · [Identical-GGUF vs llama.cpp](benchmarks/vs-llama-cpp/README.md).
+#### Long-Context Decode (24k–48k tokens)
 
-## Supported models
+With automatic `F16 → Q8_0 → Q4_0` KV cache quantization and Quest sparse attention (`--sparse-kv 2048`):
 
-- **Qwen:** Qwen 2 / 2.5 / 2.5-Coder, Qwen 3 (dense, `30B-A3B` MoE, `Qwen3-Embedding`), Qwen 3.5 / 3.6 / 3.8 (`GQA-DeltaNet` dense & `35B-A3B` shared-expert MoE), and **Qwen 4** (`qwen4exp`: 4-stream Hyper-Connections + Query-Sparse Lightning Indexer + lazy 160M-row N-gram PLE)
-- **Google Gemma:** Gemma 2, Gemma 3, **Gemma 4** (`e2b`–`26b`, PLE + `shared_kv_layers` KV aliasing + parallel Dense/MoE), **MedGemma 2**, and **EmbeddingGemma 2** (`/v1/embeddings`)
-- **Meta, NVIDIA, IBM & Liquid AI:** Llama 3 / 3.1 / 3.2, **Muse-Glimmer** (`30B`), **NVIDIA Nemotron 3.5 Lightning** (`nemotron_h_moe` Mamba-2 + `ReLU²` MoE), **IBM Granite 4.2**, and **Liquid AI LFM3** (`ShortConv` + gated GQA)
-- **Frontier Agentic, Ternary & Sharded-Safetensor Models:** **Inkling-2-Mini** (`inkling2_loop` 3-pass looped MoE), **Flint 1.1** (`40B-A2.5B` MoE + learned attention sinks), **Ripple** (`ricursive`), **Bonsai 2** (`Q2_0` + Walsh-Hadamard), **Ornith 1.5**, **MiMo v2.6**, **Molmo 3** (`NVFP4`), **pplx-decider-flash** (`MXFP8`), **AutoTrust-JEV** (`MXFP8`), **d3**, **tev1**
-- **Additional GGUF & Native Architectures:** `HYPERSPHERE-RESOLVENT` (O(1) spectral-guarded recurrent + absorbed `MLA`), Mistral, SmolLM2, Phi-3 (4K & 128K LongRoPE), StarCoder2, OLMo / OLMo 2 / OLMoE, GPT-2, Pythia, BLOOM, and Mamba. See the [compatibility matrix](docs/technical-reference.md).
+<p align="center">
+  <img src="docs/charts/long-context-decode.svg" alt="Long-context pure decode: Palito vs llama.cpp" width="720">
+</p>
+
+#### Time to First Token (`palito serve` vs `llama-server`)
+
+<p align="center">
+  <img src="docs/charts/prefill-ttft-vs-llama-cpp.svg" alt="Time to first token on RTX 5090: Palito vs llama.cpp" width="720">
+</p>
+
+#### 22 Recent Ollama Model Families (100% pass rate)
+
+<p align="center">
+  <img src="docs/charts/ollama-recent-vs-llama-cpp.svg" alt="Ollama recent local models on RTX 5090: Palito vs llama-server" width="720">
+</p>
+
+#### Key Highlights from the Big 5 Benchmark Suite
+
+- **Identical-Weights `FP8` & 8-Bit Class (`Qwen3-8B` vs SGLang, vLLM, `llama.cpp`):**
+  - **Single-user (`B = 1`):** Palito Native `FP8` (running the exact same `Qwen/Qwen3-8B-FP8` safetensors) leads all engines at **174.2 tok/s** (`10.2 ms` TTFT, `3.56 s` ready, `466 MiB` Host RSS) — beating `llama.cpp Q8_0` (`168.5`), SGLang `1.0.0 FP8` (`148.1`, `110.2 s` ready), and vLLM `FP8` (`143.4`, `100.9 s` ready). Palito `Q8_0` hits **159.7 tok/s**, **9.9 ms TTFT** (`#1`), **0.86 s ready**, and **370 MiB Host RSS** (**-95.8%** vs `llama.cpp` `8,746 MiB`).
+  - **Multi-client concurrency (`c = 1..16`):** Palito Native `FP8` sweeps every concurrency level on both Prefix Cache ON (**2,264.2 tok/s** / `28.3 ms` TTFT @ `c = 16`, ahead of Palito `Q8_0` `2,052.9`, SGLang `FP8` `2,035.0`, vLLM `FP8` `1,696.5`, and `llama.cpp Q8_0` `840.8`) and Prefix Cache OFF (**830.1 tok/s** vs SGLang `822.5` and vLLM `759.0`).
+  - **Strict JSON Schema (`strict: true`, 8-bit):** Palito Native `FP8` leads every metric (**174.6 tok/s**, `12.7 ms` TTFT, `877.3 ms` wall — **-11.5%** faster wall than SGLang `991.2 ms` and **-19.1%** faster than `llama.cpp Q8_0` `1,084.4 ms`).
+- **`.palito` (`PLT1`) & `Q6_K`:** `PLT1` reaches **336.6 tok/s** at `B = 1` (`0.51 s` ready), **3,201.6 tok/s** (`30.0 ms` TTFT) at `c = 16` with prefix caching, and scales to `c = 64` (**3,194.0 tok/s** with `--paged-kv`; **3,222.1 tok/s** concurrent strict JSON Schema). On identical `Q6_K` bytes, Palito sweeps `llama.cpp` at `B = 1` (**214.6** vs `199.6 tok/s`) and `c = 16` (**1,706.3 tok/s** / `45.5 ms` TTFT vs `876.6 tok/s` / `813.9 ms` — **1.95× faster, 17.9× lower TTFT**).
+- **Llama-3.1-8B Sub-4-Bit Pareto (`3.0 bpw`):** Palito `PLT1` hits **361.5 tok/s** (`0.95 s` ready, `+4,035 MiB` VRAM, **8.25** WikiText-2 PPL) — beating `llama.cpp IQ3_XXS` (`341.2 tok/s`, `9.09` PPL) and ExLlamaV3 `3.0 bpw` (`216.8 tok/s`, `10.25 s` ready, `9.86` PPL).
+- **Same-bytes GGUF (`gemma4:e2b`, `qwen3.5:4b`, `Qwen3-30B-A3B Q4_K_M`):** Palito beats `llama.cpp` and Ollama on `gemma4:e2b` (**464.2** vs `370.6` / `290.6 tok/s` @ 512), `qwen3.5:4b` (**354.9** vs `323.7` / `257.8 tok/s`), and `Qwen3-30B-A3B Q4_K_M` (**350.2** vs `343.9` / `297.5 tok/s`, using **472 MiB Host RSS** vs `18,137 MiB`, **-97.4%**).
+- **Batched Embeddings (`embeddinggemma-2:270m`):** Packed varlen INT8 MMQ hits **13.93 ms (`2,297 doc/s`)** at `batch = 32` — **3.21× faster** than `llama.cpp` (`44.67 ms`, `716 doc/s`).
+- **Lossless speculative decoding (`EAGLE-3` + `SuffixDecoding`):** On Spec-Bench, Palito hits **572.2 tok/s** on `Llama-3.1-8B` (**1.66×** vs `llama.cpp` spec `345.5`), **432.2 tok/s** on `Qwen3-8B` (**2.09×** vs `207.0`), and **427.9 tok/s** on `Qwen3-30B-A3B` (**1.21×** vs `355.0`).
+- **65k Long-Context & 100% RULER 32k:** Quest `--sparse-kv 2048` hits **295.0 tok/s @ 32k** / **193.5 tok/s @ 65k** with **100% (6/6)** RULER 32k recall.
+- **CPU (24T AVX-VNNI):** Beats `llama.cpp` on `OLMoE-1B-7B` (**59.1** vs `48.3 tok/s`) and `Phi-3-mini` (**20.4** vs `19.5 tok/s`).
+- **Hybrid 3-tier offloading:** Runs `Qwen4-35B-A3B Q8_0` (55.9 GB) at **97.8 tok/s** (`199.6 ms` TTFT) on a 32 GiB RTX 5090 with 100% bit-exact greedy parity.
+
+</details>
+
+Full reports and reproduction steps: [Big 5 Benchmark Report](benchmarks/big5/README.md) · [Performance Summary](docs/performance.md) · [Identical-GGUF vs llama.cpp](benchmarks/vs-llama-cpp/README.md).
+
+---
+
+## Supported Models
+
+Palito supports most popular open-weight model families out of the box:
+
+- **Qwen:** Qwen 2 / 2.5 / 2.5-Coder, Qwen 3 (dense, `30B-A3B` MoE, `Qwen3-Embedding`), Qwen 3.5 / 3.6 / 3.8, and **Qwen 4**
+- **Google Gemma:** Gemma 2, Gemma 3, **Gemma 4** (`e2b`–`26b`), MedGemma 2, EmbeddingGemma 2
+- **Meta, NVIDIA, IBM & Liquid AI:** Llama 3 / 3.1 / 3.2, Muse-Glimmer, NVIDIA Nemotron 3.5 Lightning, IBM Granite 4.2, Liquid AI LFM3
+- **Other families:** Mistral, SmolLM2, Phi-3, StarCoder2, OLMo / OLMo 2 / OLMoE, Inkling-2-Mini, Flint 1.1, Bonsai 2, Molmo 3, MiMo v2.6, GPT-2, Pythia, BLOOM, Mamba
+
+See the full [compatibility matrix](docs/technical-reference.md) for architecture-level details.
+
+---
 
 ## Documentation
 
 - [`.palito` (`PLT1`) format, CLI and server reference](docs/plt1-format.md)
 - [`.palito v2` (`PLT2`) Blackwell `NVFP4`, Paged `K4V4` & `LayerGraphIr` architecture](docs/plt2-architecture.md)
+- [Living Model 1-bit auto-tuning, Vault auto-healing & memory lifecycle charts](docs/living-model-autotune.md)
 - [Performance](docs/performance.md) and [benchmarks vs `llama.cpp`](benchmarks/vs-llama-cpp/README.md)
 - [Language bindings](bindings/README.md)
 - [Building from source](docs/building.md)
 - [Technical reference](docs/technical-reference.md) and [architecture](docs/architecture.md)
 - [Releasing](docs/releasing.md)
+
+---
 
 ## Works with OpenAI & Anthropic-compatible apps
 
@@ -234,6 +291,8 @@ Universal grammar-constrained tool calling works out of the box across **all** s
 - [Langfuse](https://github.com/langfuse/langfuse)
 - [OpenLIT](https://github.com/openlit/openlit)
 
+---
+
 ## License
 
-Dual-licensed under **GNU AGPL-3.0-only** ([LICENSE](LICENSE)) for open-source and community use, and a **Commercial / OEM License** ([COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)) for embedding `libpalito` or redistributing Palito in closed-source software, appliances, or proprietary deployments. (Releases up to `v0.20.0` were published under MIT.)
+Dual-licensed under **GNU AGPL-3.0-only** ([LICENSE](LICENSE)) for open-source and community use, and a **Commercial / OEM License** ([COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md)) for embedding `libpalito` or redistributing Palito in closed-source software, appliances, or proprietary deployments. *(Releases up to `v0.20.0` were published under MIT.)*

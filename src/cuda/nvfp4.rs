@@ -190,7 +190,56 @@ pub struct CudaNvFp4Runtime {
     router_fp16_topk8_fn: CudaFunction,
     lm_head_topk_shortlist_fn: CudaFunction,
     lm_head_rescore_fp16_fn: CudaFunction,
+    mxfp4_zero_f32_fn: CudaFunction,
+    mxfp4_moe_indirect_gate_up_swiglu: CudaFunction,
+    mxfp4_moe_indirect_down_accum: CudaFunction,
     scratch: Mutex<NvFp4Scratch>,
+}
+
+/// Warps `nvfp4_matvec` spreads over one row; must match `nvfp4_warps_per_row` in nvfp4.cu.
+pub(super) fn nvfp4_warps_per_row(rows: u32, width: u32) -> u32 {
+    let mut warps = 1;
+    while warps < 2 && warps * 64 <= width / 32 && rows * warps < 4096 {
+        warps *= 2;
+    }
+    warps
+}
+
+/// Kernel name, grid dimensions, and block threads for batched NVFP4 W4A16 GEMM.
+pub(super) fn nvfp4_matmul_launch(rows: u32, tokens: u32) -> (&'static str, (u32, u32, u32), u32) {
+    if tokens <= 16 {
+        ("nvfp4_matmul", (rows.div_ceil(16), tokens.div_ceil(16), 1), 128)
+    } else if tokens <= 32 || rows.div_ceil(128) * tokens.div_ceil(64) < 128 {
+        ("nvfp4_matmul_32", (rows.div_ceil(64), tokens.div_ceil(32), 1), 128)
+    } else {
+        ("nvfp4_matmul_64x128", (rows.div_ceil(128), tokens.div_ceil(64), 1), 256)
+    }
+}
+
+/// Compiles `nvfp4.cu` and returns the dense projection kernels of the main decoder.
+pub(super) fn projection_kernels(
+    ctx: &Arc<CudaContext>,
+    compute_cap: (i32, i32),
+    kernel_cache_dir: Option<&Path>,
+) -> Result<[(&'static str, CudaFunction); 6]> {
+    let ptx = super::cache::compile(
+        kernel_cache_dir,
+        include_str!("nvfp4.cu"),
+        CompileOptions {
+            options: vec![super::cache::nvrtc_arch_flag(compute_cap, true)],
+            ..Default::default()
+        },
+    )?;
+    let module = ctx.load_module(ptx).map_err(cuda_err)?;
+    let load = |name: &str| module.load_function(name).map_err(cuda_err);
+    Ok([
+        ("nvfp4_matvec", load("nvfp4_matvec")?),
+        ("nvfp4_matvec_qkv", load("nvfp4_matvec_qkv")?),
+        ("nvfp4_matvec_gate_up_swiglu", load("nvfp4_matvec_gate_up_swiglu")?),
+        ("nvfp4_matmul", load("nvfp4_matmul")?),
+        ("nvfp4_matmul_32", load("nvfp4_matmul_32")?),
+        ("nvfp4_matmul_64x128", load("nvfp4_matmul_64x128")?),
+    ])
 }
 
 impl CudaNvFp4Runtime {
@@ -237,6 +286,21 @@ impl CudaNvFp4Runtime {
         let lm_head_topk_shortlist_fn = load("nvfp4_lm_head_topk_shortlist")?;
         let lm_head_rescore_fp16_fn = load("nvfp4_lm_head_rescore_fp16")?;
 
+        let mxfp4_ptx = super::cache::compile(
+            kernel_cache_dir,
+            include_str!("mxfp4.cu"),
+            CompileOptions {
+                options: vec![super::cache::nvrtc_arch_flag(compute_cap, true)],
+                ..Default::default()
+            },
+        )?;
+        let mxfp4_module = ctx.load_module(mxfp4_ptx).map_err(cuda_err)?;
+        let load_mx = |name: &str| mxfp4_module.load_function(name).map_err(cuda_err);
+        let mxfp4_zero_f32_fn = load_mx("mxfp4_zero_f32")?;
+        let mxfp4_moe_indirect_gate_up_swiglu =
+            load_mx("mxfp4_moe_grouped_indirect_gate_up_swiglu")?;
+        let mxfp4_moe_indirect_down_accum = load_mx("mxfp4_moe_grouped_indirect_down_accum")?;
+
         let scratch = Mutex::new(NvFp4Scratch::new(&stream)?);
 
         Ok(Self {
@@ -259,6 +323,9 @@ impl CudaNvFp4Runtime {
             router_fp16_topk8_fn,
             lm_head_topk_shortlist_fn,
             lm_head_rescore_fp16_fn,
+            mxfp4_zero_f32_fn,
+            mxfp4_moe_indirect_gate_up_swiglu,
+            mxfp4_moe_indirect_down_accum,
             scratch,
         })
     }
@@ -266,13 +333,23 @@ impl CudaNvFp4Runtime {
     /// Queries the device's `(major, minor)` compute capability and initializes `CudaNvFp4Runtime`
     /// on the context's default stream.
     pub fn for_context(ctx: &Arc<CudaContext>, kernel_cache_dir: Option<&Path>) -> Result<Self> {
+        Self::for_context_on_stream(ctx, ctx.default_stream(), kernel_cache_dir)
+    }
+
+    /// Queries the device's `(major, minor)` compute capability and initializes `CudaNvFp4Runtime`
+    /// on a caller-provided stream (e.g. a dedicated non-default stream for `CudaGraph` capture).
+    pub fn for_context_on_stream(
+        ctx: &Arc<CudaContext>,
+        stream: Arc<CudaStream>,
+        kernel_cache_dir: Option<&Path>,
+    ) -> Result<Self> {
         let major = ctx
             .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
             .map_err(cuda_err)?;
         let minor = ctx
             .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
             .map_err(cuda_err)?;
-        Self::new(ctx, ctx.default_stream(), (major, minor), kernel_cache_dir)
+        Self::new(ctx, stream, (major, minor), kernel_cache_dir)
     }
 
     pub fn stream(&self) -> &Arc<CudaStream> {
@@ -600,6 +677,136 @@ impl CudaNvFp4Runtime {
             unsafe {
                 b.launch(LaunchConfig {
                     grid_dim: (d_model.div_ceil(256) as u32, m as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+
+        Ok(())
+    }
+
+    /// Pre-allocates internal `moe_inter` scratch space for `mxfp4_moe_grouped_indirect` so
+    /// subsequent launches inside a `CudaGraph` stream capture perform zero device allocations.
+    pub fn ensure_mxfp4_moe_scratch(&self, total_assigns: usize, inter_dim: usize) -> Result<()> {
+        let mut scratch = self.scratch.lock().unwrap();
+        let inter_elems = total_assigns * inter_dim;
+        if inter_elems > scratch.moe_cap_inter_elems {
+            scratch.moe_inter = self
+                .stream
+                .alloc_zeros::<f32>(inter_elems)
+                .map_err(cuda_err)?;
+            scratch.moe_cap_inter_elems = inter_elems;
+        }
+        Ok(())
+    }
+
+    /// Indirect-pointer native `sm_120a` `MXFP4` (`E2M1 + UE8M0` block-32) grouped MoE execution:
+    /// reads per-expert VRAM / UVA pointers from `slot_table` (`IndirectExpertTable`) so dynamic
+    /// LRU / UVA slot swaps never require `CudaGraph` re-capture.
+    ///
+    /// Schedules cold UVA CTAs (`tier_flag == TIER_UVA_PINNED`) first in `blockIdx.y` to overlap
+    /// PCIe 5.0 reads with GDDR7 hot-expert warps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mxfp4_moe_grouped_indirect(
+        &self,
+        slot_table: &super::moe_cache::IndirectExpertTable,
+        x: &CudaSlice<f32>,
+        expert_ids: &CudaSlice<i32>,
+        expert_weights: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        inter_dim: usize,
+        d_model: usize,
+        m: usize,
+        top_k: usize,
+    ) -> Result<()> {
+        if m == 0 || top_k == 0 {
+            return Ok(());
+        }
+        let total_assigns = m * top_k;
+        if total_assigns > 64 {
+            return Err(Error::Invalid(format!(
+                "mxfp4_moe_grouped_indirect supports m * top_k <= 64, got {total_assigns}"
+            )));
+        }
+        if !d_model.is_multiple_of(32) || !inter_dim.is_multiple_of(32) {
+            return Err(Error::Invalid(format!(
+                "mxfp4_moe_grouped_indirect requires d_model ({d_model}) and inter_dim ({inter_dim}) multiples of 32"
+            )));
+        }
+
+        let mut scratch = self.scratch.lock().unwrap();
+        let inter_elems = total_assigns * inter_dim;
+        if inter_elems > scratch.moe_cap_inter_elems {
+            scratch.moe_inter = self
+                .stream
+                .alloc_zeros::<f32>(inter_elems)
+                .map_err(cuda_err)?;
+            scratch.moe_cap_inter_elems = inter_elems;
+        }
+
+        let inter_i = inter_dim as i32;
+        let d_model_i = d_model as i32;
+        let m_i = m as i32;
+        let topk_i = top_k as i32;
+        let out_elems_i = (m * d_model) as i32;
+        let slot_slice = slot_table.device_slice();
+
+        // Stage 0: Zero output accumulator y [m, d_model] (CudaGraph-safe kernel node).
+        {
+            let mut bz = self.stream.launch_builder(&self.mxfp4_zero_f32_fn);
+            bz.arg(&mut *y).arg(&out_elems_i);
+            unsafe {
+                bz.launch(LaunchConfig {
+                    grid_dim: ((m * d_model).div_ceil(256) as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+
+        // Stage 1: Indirect grouped MXFP4 Gate + Up + inline SwiGLU (UVA CTAs first in blockIdx.y).
+        {
+            let mut bgu = self
+                .stream
+                .launch_builder(&self.mxfp4_moe_indirect_gate_up_swiglu);
+            bgu.arg(slot_slice)
+                .arg(x)
+                .arg(expert_ids)
+                .arg(&mut scratch.moe_inter)
+                .arg(&inter_i)
+                .arg(&d_model_i)
+                .arg(&m_i)
+                .arg(&topk_i);
+            unsafe {
+                bgu.launch(LaunchConfig {
+                    grid_dim: (inter_dim.div_ceil(8) as u32, total_assigns as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(cuda_err)?;
+        }
+
+        // Stage 2: Indirect grouped MXFP4 Down + weighted atomic accumulation into y [m, d_model].
+        {
+            let mut bd = self
+                .stream
+                .launch_builder(&self.mxfp4_moe_indirect_down_accum);
+            bd.arg(slot_slice)
+                .arg(&scratch.moe_inter)
+                .arg(expert_ids)
+                .arg(expert_weights)
+                .arg(y)
+                .arg(&d_model_i)
+                .arg(&inter_i)
+                .arg(&m_i)
+                .arg(&topk_i);
+            unsafe {
+                bd.launch(LaunchConfig {
+                    grid_dim: (d_model.div_ceil(8) as u32, total_assigns as u32, 1),
                     block_dim: (256, 1, 1),
                     shared_mem_bytes: 0,
                 })
@@ -1539,6 +1746,168 @@ mod tests {
         );
         assert_eq!(top1_matches, n_lm_tok, "expected 100% Top-1 exact match");
         assert_eq!(top5_matches, n_lm_tok, "expected 100% Top-5 exact match");
+    }
+
+    #[test]
+    fn warps_per_row_fill_the_gpu_without_idle_warps() {
+        assert_eq!(nvfp4_warps_per_row(4096, 2560), 1);
+        assert_eq!(nvfp4_warps_per_row(1024, 2560), 2);
+        assert_eq!(nvfp4_warps_per_row(2560, 4096), 2);
+        assert_eq!(nvfp4_warps_per_row(2560, 9728), 2);
+        assert_eq!(nvfp4_warps_per_row(9728, 2560), 1);
+        assert_eq!(nvfp4_warps_per_row(64, 256), 1);
+    }
+
+    /// All 6 projection kernels against the host reference, for every warp split, fused QKV,
+    /// fused Gate+Up+SwiGLU, and small/medium/large W4A16 GEMMs across molmo3 shapes.
+    #[test]
+    #[ignore = "requires a free CUDA GPU; run serially in release mode"]
+    fn cuda_nvfp4_projection_kernels_match_host_reference() {
+        let ctx = CudaContext::new(0).expect("CUDA context");
+        let rt = CudaNvFp4Runtime::for_context(&ctx, None).unwrap();
+        let stream = rt.stream().clone();
+        let kernels = projection_kernels(&ctx, rt.compute_cap(), None).unwrap();
+        let by_name = |name: &str| {
+            kernels
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, f)| f)
+                .unwrap()
+        };
+        let mut seed = 0x51EE_D150u64;
+        for (rows, width) in [
+            (67usize, 256usize),
+            (1024, 2560),
+            (2560, 4096),
+            (130, 9728),
+            (4096, 512),
+        ] {
+            let weights: Vec<f32> = (0..rows * width).map(|_| rand_normal(&mut seed) * 0.02).collect();
+            let host = NvFp4TensorHost::quantize(&weights, rows, width).unwrap();
+            let planes = [
+                &host.packed_e2m1[..],
+                &host.block_scales_ue4m3[..],
+                &host.global_scale.to_le_bytes()[..],
+            ]
+            .concat();
+            let w = stream.clone_htod(&planes).unwrap();
+            let ids = stream.clone_htod(&[0i32]).unwrap();
+            let (w_i, r_i) = (width as i32, rows as i32);
+            for tokens in [1usize, 2, 16, 17, 32, 33, 130] {
+                let x: Vec<f32> = (0..tokens * width).map(|_| rand_normal(&mut seed)).collect();
+                let want = host.reference_matmul(&x, tokens, 0.0);
+                let dx = stream.clone_htod(&x).unwrap();
+                let mut dy = stream.alloc_zeros::<f32>(tokens * rows).unwrap();
+                let t_i = tokens as i32;
+                if tokens == 1 {
+                    let warps = nvfp4_warps_per_row(rows as u32, width as u32);
+                    let mut b = stream.launch_builder(by_name("nvfp4_matvec"));
+                    b.arg(&w).arg(&150i32).arg(&dx).arg(&mut dy).arg(&w_i).arg(&r_i);
+                    b.arg(&ids).arg(&0i32).arg(&0i32);
+                    unsafe {
+                        b.launch(LaunchConfig {
+                            grid_dim: ((rows as u32 * warps).div_ceil(8), 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                    }
+                    .unwrap();
+                    let got = stream.clone_dtoh(&dy).unwrap();
+                    let (err, cos) = rel_err_and_cos(&want, &got);
+                    assert!(err < 2e-3 && cos > 0.999_99, "matvec {rows}x{width}: {err:e}");
+                }
+                let (kname, grid_dim, threads) = nvfp4_matmul_launch(rows as u32, tokens as u32);
+                let mut b = stream.launch_builder(by_name(kname));
+                b.arg(&w).arg(&150i32).arg(&dx).arg(&mut dy).arg(&w_i).arg(&r_i).arg(&t_i);
+                unsafe {
+                    b.launch(LaunchConfig {
+                        grid_dim,
+                        block_dim: (threads, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
+                let got = stream.clone_dtoh(&dy).unwrap();
+                let (err, cos) = rel_err_and_cos(&want, &got);
+                assert!(
+                    err < 2e-3 && cos > 0.999_99,
+                    "{kname} {rows}x{width}x{tokens}: {err:e}"
+                );
+            }
+        }
+
+        // Verify fused nvfp4_matvec_qkv and nvfp4_matvec_gate_up_swiglu on molmo3-like widths.
+        let width = 2560usize;
+        let (q_rows, k_rows, v_rows) = (4096usize, 1024usize, 1024usize);
+        let mk_tensor = |rows: usize, seed: &mut u64| {
+            let weights: Vec<f32> = (0..rows * width).map(|_| rand_normal(seed) * 0.02).collect();
+            let host = NvFp4TensorHost::quantize(&weights, rows, width).unwrap();
+            let planes = [
+                &host.packed_e2m1[..],
+                &host.block_scales_ue4m3[..],
+                &host.global_scale.to_le_bytes()[..],
+            ]
+            .concat();
+            let dev = stream.clone_htod(&planes).unwrap();
+            (host, dev)
+        };
+        let (hq, dq) = mk_tensor(q_rows, &mut seed);
+        let (hk, dk) = mk_tensor(k_rows, &mut seed);
+        let (hv, dv) = mk_tensor(v_rows, &mut seed);
+        let x: Vec<f32> = (0..width).map(|_| rand_normal(&mut seed)).collect();
+        let dx = stream.clone_htod(&x).unwrap();
+        let mut yq = stream.alloc_zeros::<f32>(q_rows).unwrap();
+        let mut yk = stream.alloc_zeros::<f32>(k_rows).unwrap();
+        let mut yv = stream.alloc_zeros::<f32>(v_rows).unwrap();
+        let (qi, ki, vi, wi) = (q_rows as i32, k_rows as i32, v_rows as i32, width as i32);
+        let mut b = stream.launch_builder(by_name("nvfp4_matvec_qkv"));
+        b.arg(&dq).arg(&qi).arg(&mut yq);
+        b.arg(&dk).arg(&ki).arg(&mut yk);
+        b.arg(&dv).arg(&vi).arg(&mut yv);
+        b.arg(&dx).arg(&wi);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (((q_rows + k_rows + v_rows) as u32).div_ceil(8), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .unwrap();
+        for (tag, host, got) in [
+            ("Q", &hq, stream.clone_dtoh(&yq).unwrap()),
+            ("K", &hk, stream.clone_dtoh(&yk).unwrap()),
+            ("V", &hv, stream.clone_dtoh(&yv).unwrap()),
+        ] {
+            let want = host.reference_matmul(&x, 1, 0.0);
+            let (err, cos) = rel_err_and_cos(&want, &got);
+            assert!(err < 2e-3 && cos > 0.999_99, "qkv {tag}: {err:e}");
+        }
+
+        let ffn_rows = 1029usize;
+        let (hg, dg) = mk_tensor(ffn_rows, &mut seed);
+        let (hu, du) = mk_tensor(ffn_rows, &mut seed);
+        let mut y_ffn = stream.alloc_zeros::<f32>(ffn_rows).unwrap();
+        let fi = ffn_rows as i32;
+        let mut b = stream.launch_builder(by_name("nvfp4_matvec_gate_up_swiglu"));
+        b.arg(&dg).arg(&du).arg(&dx).arg(&mut y_ffn).arg(&wi).arg(&fi);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: ((ffn_rows as u32).div_ceil(8), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .unwrap();
+        let got_ffn = stream.clone_dtoh(&y_ffn).unwrap();
+        let wg_ref = hg.reference_matmul(&x, 1, 0.0);
+        let wu_ref = hu.reference_matmul(&x, 1, 0.0);
+        let want_ffn: Vec<f32> = wg_ref
+            .iter()
+            .zip(&wu_ref)
+            .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+            .collect();
+        let (err, cos) = rel_err_and_cos(&want_ffn, &got_ffn);
+        assert!(err < 2e-3 && cos > 0.999_99, "gate_up_swiglu: {err:e}");
     }
 }
 

@@ -614,7 +614,7 @@ impl Qwen4ExpCuda {
                     + 2 * p.hc
                     + 2 * max_dense_ff)
                 + p.vocab
-                + ARGMAX_BLOCKS
+                + MOE_GROUP * ARGMAX_BLOCKS
                 + verify_floats;
             if mtp_model.is_some() {
                 // MTP block inputs: `h_in`, `h_norm`, `res_alt`, `eh_in` and `e_norm`.
@@ -634,7 +634,7 @@ impl Qwen4ExpCuda {
                         + n_pool
                         + sel_str
                         + 1)
-                    + p.heads * ATTN_MAX_SPLITS * (p.head_dim + 2);
+                    + MOE_GROUP * p.heads * ATTN_MAX_SPLITS * (p.head_dim + 2);
             }
             if p.n_expert > 0 {
                 floats += cap * (p.n_expert + p.n_expert_used + w + 1)
@@ -1103,7 +1103,7 @@ impl Qwen4ExpCuda {
                 1
             })?,
             attn_partials: alloc_f32(if num_qsa_layers > 0 {
-                p.heads * ATTN_MAX_SPLITS * (p.head_dim + 2)
+                MOE_GROUP * p.heads * ATTN_MAX_SPLITS * (p.head_dim + 2)
             } else {
                 1
             })?,
@@ -1159,8 +1159,8 @@ impl Qwen4ExpCuda {
             shexp_gate: alloc_f32(if has_moe { capacity } else { 1 })?,
             shexp_out: alloc_f32(if has_moe { capacity * w } else { 1 })?,
             logits: alloc_f32(p.vocab)?,
-            argmax_scores: alloc_f32(ARGMAX_BLOCKS)?,
-            argmax_ids: alloc_i32(ARGMAX_BLOCKS)?,
+            argmax_scores: alloc_f32(MOE_GROUP * ARGMAX_BLOCKS)?,
+            argmax_ids: alloc_i32(MOE_GROUP * ARGMAX_BLOCKS)?,
             argmax_out: alloc_i32(1)?,
             dummy_f32: alloc_f32(1)?,
         };
@@ -1999,14 +1999,14 @@ impl Qwen4ExpCuda {
                 }
 
                 // Main QG / K / V projections + prep
-                if count == 1
+                if count <= 4
                     && fast
                     && qsa.wq_full.width % 256 == 0
                     && matches!(qsa.wq_full.kind, 8 | 12 | 13 | 14 | 42)
                     && matches!(qsa.wk.kind, 8 | 12 | 13 | 14 | 42)
                     && matches!(qsa.wv.kind, 8 | 12 | 13 | 14 | 42)
                 {
-                    let grid = matvec_grid(
+                    let (gx, _, gz) = matvec_grid(
                         self.matmul,
                         qsa.wq_full.kind,
                         qsa.wq_full.rows + qsa.wk.rows + qsa.wv.rows,
@@ -2016,7 +2016,7 @@ impl Qwen4ExpCuda {
                     w4_launch!(
                         self,
                         "w4_packed_qkv_rows",
-                        grid,
+                        (gx, count as u32, gz),
                         &qsa.wq_full.bytes,
                         &qsa.wq_full.kind,
                         &qsa.wq_full.rows,
@@ -2101,44 +2101,45 @@ impl Qwen4ExpCuda {
                         unsafe { args_i.launch(cfg_i) }.map_err(failure)?;
                     } else if count <= MOE_GROUP && start_pos + 1 > 16 {
                         // Decode attention per row (MTP verify, short chunks): row r is
-                        // the query at position start_pos + r, as in sequential decode.
-                        for r in 0..count {
-                            let pos_r = start_pos + r;
-                            let pos_r_i32 = pos_r as i32;
-                            let num_splits = (pos_r + 1).div_ceil(16).clamp(1, ATTN_MAX_SPLITS);
-                            let num_splits_i32 = num_splits as i32;
-                            let q_r = self.work.q.slice(r * q_w..(r + 1) * q_w);
-                            let cfg_s = LaunchConfig {
-                                grid_dim: (heads as u32, num_splits as u32, 1),
-                                block_dim: (256, 1, 1),
-                                shared_mem_bytes: 0,
-                            };
-                            let mut args_s = self
-                                .stream
-                                .launch_builder(&self.functions["w4_attend_split_decode"]);
-                            args_s.arg(&q_r);
-                            args_s.arg(k_cache);
-                            args_s.arg(v_cache);
-                            args_s.arg(&mut self.work.attn_partials);
-                            args_s.arg(&heads_i32);
-                            args_s.arg(&kv_heads_i32);
-                            args_s.arg(&hd_i32);
-                            args_s.arg(&pos_r_i32);
-                            args_s.arg(&num_splits_i32);
-                            unsafe { args_s.launch(cfg_s) }.map_err(failure)?;
+                        // the query at position start_pos + r, launched in one grid.
+                        let pos_i32 = start_pos as i32;
+                        let max_splits =
+                            (start_pos + count).div_ceil(16).clamp(1, ATTN_MAX_SPLITS);
+                        let max_splits_i32 = max_splits as i32;
+                        let cfg_s = LaunchConfig {
+                            grid_dim: (heads as u32, max_splits as u32, count as u32),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: 0,
+                        };
+                        let mut args_s = self
+                            .stream
+                            .launch_builder(&self.functions["w4_attend_split_decode"]);
+                        args_s.arg(&self.work.q);
+                        args_s.arg(k_cache);
+                        args_s.arg(v_cache);
+                        args_s.arg(&mut self.work.attn_partials);
+                        args_s.arg(&heads_i32);
+                        args_s.arg(&kv_heads_i32);
+                        args_s.arg(&hd_i32);
+                        args_s.arg(&pos_i32);
+                        args_s.arg(&max_splits_i32);
+                        unsafe { args_s.launch(cfg_s) }.map_err(failure)?;
 
-                            let mut att_r = self.work.attended.slice_mut(r * q_w..(r + 1) * q_w);
-                            w4_launch!(
-                                self,
-                                "w4_attend_combine_decode",
-                                (heads as u32, 1, 1),
-                                &self.work.attn_partials,
-                                &mut att_r,
-                                &hd_i32,
-                                &num_splits_i32,
-                                &0i32
-                            );
-                        }
+                        let combine_splits = if count == 1 {
+                            max_splits_i32
+                        } else {
+                            -(pos_i32 + 1)
+                        };
+                        w4_launch!(
+                            self,
+                            "w4_attend_combine_decode",
+                            (heads as u32, count as u32, 1),
+                            &self.work.attn_partials,
+                            &mut self.work.attended,
+                            &hd_i32,
+                            &combine_splits,
+                            &0i32
+                        );
                     } else {
                         let cfg_b = LaunchConfig {
                             grid_dim: (heads as u32, count as u32, 1),
@@ -2275,7 +2276,7 @@ impl Qwen4ExpCuda {
 
                 let has_shexp = shared.is_some();
                 if let Some(sh) = shared {
-                    if count == 1
+                    if count <= 4
                         && fast
                         && sh.gate.kind == sh.up.kind
                         && sh.gate.width == sh.up.width
@@ -2283,17 +2284,18 @@ impl Qwen4ExpCuda {
                         && sh.gate.width % 256 == 0
                         && matches!(sh.gate.kind, 8 | 12 | 13 | 14 | 42)
                     {
-                        let grid = matvec_grid(
+                        let (gx, _, gz) = matvec_grid(
                             self.matmul,
                             sh.gate.kind,
                             sh.gate.rows,
                             1,
                             sh.gate.width,
                         );
+                        let sh_batched = if count > 1 { 1i32 } else { 0i32 };
                         w4_launch!(
                             self,
                             "w4_packed_gate_up_rows",
-                            grid,
+                            (gx, count as u32, gz),
                             &sh.gate.bytes,
                             &sh.gate.kind,
                             &sh.up.bytes,
@@ -2303,7 +2305,8 @@ impl Qwen4ExpCuda {
                             &sh.gate.width,
                             &sh.gate.rows,
                             &self.work.zero_ids,
-                            &0i32
+                            &0i32,
+                            &sh_batched
                         );
                     } else {
                         let sh_elems = count_i32 * sh.gate.rows;
@@ -2346,17 +2349,7 @@ impl Qwen4ExpCuda {
                     );
                 }
 
-                // The packed gate/up kernel and the non-fast path take one token at a time.
-                let packed_split = matches!(
-                    store,
-                    DevExpertStore::Device { experts: DevMoeExperts::Split { gate, up }, .. }
-                        if gate.kind == up.kind
-                            && gate.width == up.width
-                            && gate.rows == up.rows
-                            && gate.width % 256 == 0
-                            && matches!(gate.kind, 8 | 12 | 13 | 14 | 42)
-                );
-                let group = if fast && !packed_split { MOE_GROUP } else { 1 };
+                let group = if fast { MOE_GROUP } else { 1 };
                 for t0 in (0..count).step_by(group) {
                     let g = group.min(count - t0);
                     let sel = g * k_used;
@@ -2431,7 +2424,38 @@ impl Qwen4ExpCuda {
                                             &gate.width,
                                             &gate.rows,
                                             &ids_t,
-                                            &1i32
+                                            &1i32,
+                                            &in_batched
+                                        );
+                                    } else if g > 1
+                                        && fast
+                                        && gate.kind == up.kind
+                                        && gate.width == up.width
+                                        && gate.rows == up.rows
+                                        && gate.width % 256 == 0
+                                        && matches!(gate.kind, 16 | 17 | 19 | 21 | 23 | 29)
+                                    {
+                                        let grid = matvec_grid(
+                                            self.matmul,
+                                            gate.kind,
+                                            gate.rows,
+                                            sel_u32,
+                                            gate.width,
+                                        );
+                                        w4_launch!(
+                                            self,
+                                            "w4_iq_gate_up_rows",
+                                            grid,
+                                            &gate.bytes,
+                                            &up.bytes,
+                                            &gate.kind,
+                                            &in_t,
+                                            &mut self.work.moe_acts,
+                                            &gate.width,
+                                            &gate.rows,
+                                            &ids_t,
+                                            &1i32,
+                                            &in_batched
                                         );
                                     } else {
                                         let grid_g = matvec_grid(
@@ -2573,31 +2597,27 @@ impl Qwen4ExpCuda {
                         }
                     }
 
-                    for t in t0..t0 + g {
                     let w_t = self
                         .work
                         .selected_weights
-                        .slice(t * k_used..(t + 1) * k_used);
-                    let downs_t = self
-                        .work
-                        .moe_downs
-                        .slice((t - t0) * k_used * w..(t - t0 + 1) * k_used * w);
+                        .slice(t0 * k_used..(t0 + g) * k_used);
+                    let downs_t = self.work.moe_downs.slice(0..g * k_used * w);
                     let sh_t = if has_shexp {
-                        self.work.shexp_out.slice(t * w..(t + 1) * w)
+                        self.work.shexp_out.slice(t0 * w..(t0 + g) * w)
                     } else {
                         self.work.dummy_f32.slice(0..1)
                     };
                     let sh_g = if has_shexp {
-                        self.work.shexp_gate.slice(t..t + 1)
+                        self.work.shexp_gate.slice(t0..t0 + g)
                     } else {
                         self.work.dummy_f32.slice(0..1)
                     };
                     let has_sh_i32 = i32::from(has_shexp);
-                    let mut out_t = self.work.block_out.slice_mut(t * w..(t + 1) * w);
+                    let mut out_t = self.work.block_out.slice_mut(t0 * w..(t0 + g) * w);
                     w4_launch!(
                         self,
                         "w4_moe_combine",
-                        ((w as u32).div_ceil(256), 1, 1),
+                        ((w as u32).div_ceil(256), g as u32, 1),
                         &downs_t,
                         &w_t,
                         &sh_t,
@@ -2608,7 +2628,6 @@ impl Qwen4ExpCuda {
                         &w_i32,
                         &k_used_i32
                     );
-                    }
                 }
             }
         }
@@ -3075,39 +3094,84 @@ impl Qwen4ExpCuda {
     }
 
     /// Greedy token after each of the first `rows` trunk rows, into
-    /// `mtp_work.verify_ids`: per-row hc heads, then one output projection.
+    /// `mtp_work.verify_ids`: batched hc head, then one output projection and batched argmax.
     fn verify_argmax(&mut self, rows: usize) -> Result<()> {
-        for r in 0..rows {
-            self.hc_head_mix_into(r, false, r)?;
-        }
-        let vocab = self.params.vocab;
-        let vocab_i32 = vocab as i32;
+        let rows_i32 = rows as i32;
+        let w = self.params.width;
+        let w_i32 = w as i32;
+        let hc = self.params.hc;
+        let hc_i32 = hc as i32;
+        let hc_lr = self.params.hc_lr;
+        let tot_lo = (rows * hc_lr) as i32;
+        let eps = self.params.epsilon;
+        let inv_hc = 1.0f32 / hc as f32;
+        w4_launch!(
+            self,
+            "w4_hc_grouped_rms_norm",
+            (hc as u32, rows as u32, 1),
+            &self.work.res_hc,
+            &self.hc_head.norm,
+            &mut self.work.hc_xn,
+            &w_i32,
+            &hc_i32,
+            &eps
+        );
+        w4_project!(
+            self,
+            &self.hc_head.down,
+            &self.work.hc_xn,
+            &mut self.work.hc_lo,
+            rows_i32
+        );
+        w4_launch!(
+            self,
+            "w4_hc_scale_silu",
+            ((tot_lo as u32).div_ceil(256), 1, 1),
+            &mut self.work.hc_lo,
+            &tot_lo,
+            &inv_hc
+        );
+        w4_project!(
+            self,
+            &self.hc_head.up,
+            &self.work.hc_lo,
+            &mut self.work.hc_gate,
+            rows_i32
+        );
+        w4_launch!(
+            self,
+            "w4_hc_pre_mix",
+            ((w as u32).div_ceil(256), rows as u32, 1),
+            &self.work.hc_xn,
+            &self.work.hc_gate,
+            &mut self.work.mixed,
+            &w_i32,
+            &hc_i32
+        );
+
+        let vocab_i32 = self.params.vocab as i32;
         let n_parts = ARGMAX_BLOCKS as i32;
         let head = self.output.as_ref().unwrap_or(&self.embedding);
         let mw = self.mtp_work.as_mut().expect("mtp work");
-        w4_project!(self, head, &self.work.mixed, &mut mw.verify_logits, rows as i32);
-        for r in 0..rows {
-            let logits_r = mw.verify_logits.slice(r * vocab..(r + 1) * vocab);
-            w4_launch!(
-                self,
-                "w4_argmax_stage1",
-                (ARGMAX_BLOCKS as u32, 1, 1),
-                &logits_r,
-                &vocab_i32,
-                &mut self.work.argmax_scores,
-                &mut self.work.argmax_ids
-            );
-            let mut id_r = mw.verify_ids.slice_mut(r..r + 1);
-            w4_launch!(
-                self,
-                "w4_argmax_stage2",
-                (1, 1, 1),
-                &self.work.argmax_scores,
-                &self.work.argmax_ids,
-                &n_parts,
-                &mut id_r
-            );
-        }
+        w4_project!(self, head, &self.work.mixed, &mut mw.verify_logits, rows_i32);
+        w4_launch!(
+            self,
+            "w4_argmax_stage1",
+            (ARGMAX_BLOCKS as u32, rows as u32, 1),
+            &mw.verify_logits,
+            &vocab_i32,
+            &mut self.work.argmax_scores,
+            &mut self.work.argmax_ids
+        );
+        w4_launch!(
+            self,
+            "w4_argmax_stage2",
+            (1, rows as u32, 1),
+            &self.work.argmax_scores,
+            &self.work.argmax_ids,
+            &n_parts,
+            &mut mw.verify_ids
+        );
         Ok(())
     }
 

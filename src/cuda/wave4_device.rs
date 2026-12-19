@@ -61,7 +61,6 @@ macro_rules! w4_project {
             && $self.matmul.f32_tiled()
             && t.kind == 12
             && t.width % 256 == 0
-            && t.width > 512
         {
             // Short Q4_K batches (MTP verification): each weight decoded once for all
             // inputs, every column bit-identical to its single-input decode.
@@ -139,6 +138,7 @@ pub(in crate::cuda) const WAVE4_KERNELS: &[&str] = &[
     "w4_packed_qkv_rows",
     "w4_gdn_update_regs",
     "w4_packed_gate_up_rows",
+    "w4_iq_gate_up_rows",
     "prefill_matmul",
     "prefill_matmul_8",
     "w4_matvec_fast",

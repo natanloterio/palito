@@ -462,3 +462,110 @@ fn wave4_q8_0_matches_cpu_dequant() -> Result<()> {
     }
     Ok(())
 }
+
+/// `w4_moe_router_topk` against a CPU top-k: highest score first, lowest expert
+/// id on ties, softmax and biased sigmoid gating, renormalized weights.
+#[test]
+fn router_topk_matches_cpu() -> Result<()> {
+    let Ok(context) = CudaContext::new(0) else {
+        return Ok(());
+    };
+    let module = wave4_module(&context, false)?;
+    let stream = context.default_stream();
+    let topk = module.load_function("w4_moe_router_topk").map_err(failure)?;
+    for (n_expert, k_used, gating, has_bias) in [(256usize, 8usize, 1i32, 0i32), (256, 8, 2, 1), (200, 6, 2, 1), (64, 4, 1, 0)] {
+        let tokens = 5usize;
+        let mut logits: Vec<f32> = (0..tokens * n_expert)
+            .map(|i| (((i * 2654435761usize) >> 7) % 1000) as f32 / 250.0 - 2.0)
+            .collect();
+        // Ties: copy the largest logit of token 0 onto a higher and a lower expert.
+        logits[17] = 3.5;
+        logits[130 % n_expert] = 3.5;
+        logits[3] = 3.5;
+        let bias: Vec<f32> = (0..n_expert).map(|e| if e % 7 == 0 { 0.25 } else { 0.0 }).collect();
+        let d_logits = stream.clone_htod(&logits).map_err(failure)?;
+        let d_bias = stream.clone_htod(&bias).map_err(failure)?;
+        let mut d_ids = stream.alloc_zeros::<i32>(tokens * k_used).map_err(failure)?;
+        let mut d_w = stream.alloc_zeros::<f32>(tokens * k_used).map_err(failure)?;
+        let (n_i32, k_i32) = (n_expert as i32, k_used as i32);
+        let mut args = stream.launch_builder(&topk);
+        args.arg(&d_logits).arg(&d_bias).arg(&has_bias).arg(&mut d_ids).arg(&mut d_w)
+            .arg(&n_i32).arg(&k_i32).arg(&gating).arg(&1i32).arg(&1.0f32).arg(&0.0f32);
+        unsafe {
+            args.launch(LaunchConfig { grid_dim: (tokens as u32, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 })
+        }
+        .map_err(failure)?;
+        let ids = stream.clone_dtoh(&d_ids).map_err(failure)?;
+        let ws = stream.clone_dtoh(&d_w).map_err(failure)?;
+        for t in 0..tokens {
+            let row = &logits[t * n_expert..(t + 1) * n_expert];
+            let max = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = row.iter().map(|v| (v - max).exp()).sum();
+            let prob: Vec<f32> = row
+                .iter()
+                .map(|&v| if gating == 2 { 1.0 / (1.0 + (-v).exp()) } else { (v - max).exp() / sum })
+                .collect();
+            let sel: Vec<f32> = (0..n_expert).map(|e| prob[e] + if has_bias == 1 { bias[e] } else { 0.0 }).collect();
+            let mut order: Vec<usize> = (0..n_expert).collect();
+            order.sort_by(|&a, &b| sel[b].total_cmp(&sel[a]).then(a.cmp(&b)));
+            let want: Vec<i32> = order[..k_used].iter().map(|&e| e as i32).collect();
+            assert_eq!(&ids[t * k_used..(t + 1) * k_used], &want[..], "ids n={n_expert} gating={gating} token {t}");
+            let total: f32 = order[..k_used].iter().map(|&e| prob[e]).sum();
+            for (k, &e) in order[..k_used].iter().enumerate() {
+                let w = prob[e] / total;
+                assert!((ws[t * k_used + k] - w).abs() <= 1e-5 * w.max(1.0), "weight {k} token {t}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `w4_gdn_update_regs` gives the state and outputs of `w4_gdn_update`, for one
+/// token and several, at state_dim 128 and 64, with grouped K heads.
+#[test]
+fn gdn_update_regs_matches_reference_kernel() -> Result<()> {
+    let Ok(context) = CudaContext::new(0) else {
+        return Ok(());
+    };
+    let module = wave4_module(&context, false)?;
+    let stream = context.default_stream();
+    let reference = module.load_function("w4_gdn_update").map_err(failure)?;
+    let regs = module.load_function("w4_gdn_update_regs").map_err(failure)?;
+    let noise = |n: usize, seed: usize, scale: f32| -> Vec<f32> {
+        (0..n).map(|i| ((((i + seed) * 2654435761usize) >> 9) % 2001) as f32 / 1000.0 - 1.0).map(|v| v * scale).collect()
+    };
+    for (k_heads, v_heads, state_dim, count) in [(4usize, 8usize, 128usize, 1usize), (4, 8, 128, 3), (2, 4, 64, 2)] {
+        let conv_ch = 2 * k_heads * state_dim + v_heads * state_dim;
+        let qkv = noise(count * conv_ch, 1, 0.3);
+        let decay: Vec<f32> = noise(count * v_heads, 2, 0.1).iter().map(|v| 0.9 + v).collect();
+        let beta: Vec<f32> = noise(count * v_heads, 3, 0.4).iter().map(|v| 0.5 + v).collect();
+        let state0 = noise(v_heads * state_dim * state_dim, 4, 0.2);
+        let d_qkv = stream.clone_htod(&qkv).map_err(failure)?;
+        let d_decay = stream.clone_htod(&decay).map_err(failure)?;
+        let d_beta = stream.clone_htod(&beta).map_err(failure)?;
+        let (k_i32, v_i32, s_i32, c_i32) = (k_heads as i32, v_heads as i32, state_dim as i32, count as i32);
+        let mut results = Vec::new();
+        for f in [&reference, &regs] {
+            let mut d_state = stream.clone_htod(&state0).map_err(failure)?;
+            let mut d_out = stream.alloc_zeros::<f32>(count * v_heads * state_dim).map_err(failure)?;
+            let mut args = stream.launch_builder(f);
+            args.arg(&d_qkv).arg(&d_decay).arg(&d_beta).arg(&mut d_state).arg(&mut d_out)
+                .arg(&k_i32).arg(&v_i32).arg(&s_i32).arg(&c_i32);
+            unsafe {
+                args.launch(LaunchConfig {
+                    grid_dim: (v_heads as u32, (state_dim as u32).div_ceil(16), 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+            }
+            .map_err(failure)?;
+            results.push((stream.clone_dtoh(&d_state).map_err(failure)?, stream.clone_dtoh(&d_out).map_err(failure)?));
+        }
+        for (what, a, b) in [("state", &results[0].0, &results[1].0), ("output", &results[0].1, &results[1].1)] {
+            for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                assert!((x - y).abs() <= 2e-5 * x.abs().max(1.0), "{what}[{i}] sd={state_dim} count={count}: {x} vs {y}");
+            }
+        }
+    }
+    Ok(())
+}

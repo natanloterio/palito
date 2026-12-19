@@ -1719,8 +1719,13 @@ impl Qwen4ExpCuda {
                         block_dim: (128, 1, 1),
                         shared_mem_bytes: 0,
                     };
-                    let mut args_u =
-                        self.stream.launch_builder(&self.functions["w4_gdn_update"]);
+                    let sd = self.params.state_dim;
+                    let update_fn = if sd % 32 == 0 && sd <= 128 {
+                        "w4_gdn_update_regs"
+                    } else {
+                        "w4_gdn_update"
+                    };
+                    let mut args_u = self.stream.launch_builder(&self.functions[update_fn]);
                     args_u.arg(&self.work.gdn_qkv);
                     args_u.arg(&self.work.gdn_decay);
                     args_u.arg(&self.work.gdn_beta);
@@ -1916,7 +1921,7 @@ impl Qwen4ExpCuda {
                     );
                     w4_launch!(
                         self,
-                        "matvec_packed_qkv_rows",
+                        "w4_packed_qkv_rows",
                         grid,
                         &qsa.wq_full.bytes,
                         &qsa.wq_full.kind,
@@ -2193,7 +2198,7 @@ impl Qwen4ExpCuda {
                         );
                         w4_launch!(
                             self,
-                            "matvec_packed_gate_up_rows",
+                            "w4_packed_gate_up_rows",
                             grid,
                             &sh.gate.bytes,
                             &sh.gate.kind,
@@ -2321,7 +2326,7 @@ impl Qwen4ExpCuda {
                                         );
                                         w4_launch!(
                                             self,
-                                            "matvec_packed_gate_up_rows",
+                                            "w4_packed_gate_up_rows",
                                             grid,
                                             &gate.bytes,
                                             &gate.kind,

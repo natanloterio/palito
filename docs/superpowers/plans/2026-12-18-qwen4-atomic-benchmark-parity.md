@@ -180,3 +180,16 @@ GSM8K and tool calls unchanged (UD-IQ1_S 241/250, AD-IQ3_S 242/250, 30/30).
 - CPU compute of offloaded experts not done: GPU already reads host memory at ~17 GB/s vs 55 GB/s CPU DRAM,
   no fast CPU i-quant kernels exist, and it needs 40 host syncs per token.
 - Left: ~2 ms/token in small kernels (hc norms, router, GDN) -> fusion / CUDA graphs.
+
+## T3 round 2 (2026-12-19)
+
+Harness C1 tok/s (`results/qwen4-atomic/t3b/`), palito, round 1 -> round 2:
+UD-IQ1_S 192 -> 207 (8 GiB), 206 -> 221 (12 GiB), 205 -> 221 (16 GiB);
+AD-IQ3_S 78 -> 82 (8 GiB), 138 -> 146 (12 GiB), 179 -> 195 (16 GiB). palito +MTP follows, except
+UD-IQ1_S 12 GiB (209, drafting probes).
+
+- `w4_packed_qkv_rows` / `w4_packed_gate_up_rows`: wave4 copies of the packed kernels with the fast Q8_0 path (QKV 20 -> 15 us).
+- `w4_hc_grouped_rms_norm`: one pass from registers, warp-shuffle sum (4.3 -> 1.9 us, 84 per token).
+- Router top-k: 64-bit keys, only the winning lane rescans (GPU test vs CPU, also covers nemotron_h/inkling2 gating).
+- `w4_gdn_update_regs`: GDN state read and written once, coalesced, in registers (test vs the old kernel).
+- Left: `w4_matvec_fast` ~3 ms/token; ~1 us hyper-connection kernels need fusion.

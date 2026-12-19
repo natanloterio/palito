@@ -247,19 +247,33 @@ impl CudaBackend {
         }
 
         let width = self.weights.spec.width;
-        let out_tensor = self
-            .weights
-            .output
-            .as_ref()
-            .unwrap_or(&self.weights.embedding);
+        let (out_kind, out_width) = {
+            let out_tensor = self
+                .weights
+                .output
+                .as_ref()
+                .unwrap_or(&self.weights.embedding);
+            (out_tensor.kind, out_tensor.width)
+        };
         let k = sampled_positions.len();
-        let can_batch_mma = (2..=super::slot_batch::MAX_ROWS).contains(&k)
-            && out_tensor.kind == 14
-            && out_tensor.width % 256 == 0
+        let can_dp4a_head = (1..=8).contains(&k)
+            && out_kind == 14
+            && out_width % 256 == 0
+            && self.weights.output_norm_bias.is_none()
+            && std::env::var_os("PALITO_NO_Q6K_DP4A_SLOT").is_none()
+            && self.ensure_slot_batch_init().is_ok()
+            && self
+                .slot_batch
+                .as_ref()
+                .is_some_and(super::slot_batch::SlotBatch::has_q6k_kernels);
+        let can_batch_mma = !can_dp4a_head
+            && (2..=super::slot_batch::MAX_ROWS).contains(&k)
+            && out_kind == 14
+            && out_width % 256 == 0
             && self.functions.contains_key("matvec_q6k_mma16")
             && std::env::var_os("PALITO_NO_Q6K_MMA").is_none();
 
-        if can_batch_mma {
+        if can_dp4a_head || can_batch_mma {
             self.ensure_slot_batch_outputs()?;
             // Gather the k final hidden states into work.x[0 .. k * width].
             // Since src_row >= dst_idx always (every chunk has >= 1 token), ascending
@@ -275,21 +289,22 @@ impl CudaBackend {
             let k_i32 = k as i32;
             let width_i32 = width as i32;
             let vocab_i32 = vocabulary as i32;
-            transformer_norm!(
-                self,
-                &self.work.x,
-                self.weights.output_norm.as_ref(),
-                self.weights.output_norm_bias.as_ref(),
-                k_i32,
-                width_i32,
-                self.weights.spec.epsilon
-            );
-            let t = self
-                .weights
-                .output
-                .as_ref()
-                .unwrap_or(&self.weights.embedding);
-            {
+            let ran_dp4a = can_dp4a_head && self.slot_batch_q6k_lmhead_from_x(k)?;
+            if !ran_dp4a {
+                transformer_norm!(
+                    self,
+                    &self.work.x,
+                    self.weights.output_norm.as_ref(),
+                    self.weights.output_norm_bias.as_ref(),
+                    k_i32,
+                    width_i32,
+                    self.weights.spec.epsilon
+                );
+                let t = self
+                    .weights
+                    .output
+                    .as_ref()
+                    .unwrap_or(&self.weights.embedding);
                 let batch_logits = self.work.batch_logits.as_mut().unwrap();
                 launch!(
                     self,

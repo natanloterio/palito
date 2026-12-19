@@ -46,33 +46,62 @@ fn packed_gemm_shape(matmul: CudaMatmul, tensor: &DeviceTensor, tokens: i32) -> 
 }
 
 /// FP16 / BF16 tensor-core GEMM (gemm_f16.cu) for F16 or BF16 weights in the relaxed
-/// tensor-core profiles (`tokens >= 128`).
+/// tensor-core profiles (`tokens > 128`, non-split-K path; `2..=128` uses `launch_f16_small_or!`).
 fn f16_tensor_shape(matmul: CudaMatmul, tensor: &DeviceTensor, tokens: i32) -> bool {
     matmul.tensor_prefill()
-        && tokens >= 128
+        && tokens > 128
         && matches!(tensor.kind, 1 | 30)
         && tensor.width % 32 == 0
 }
 
-/// Small-M (`2 <= tokens < 128`) FP16 / BF16 64x32 Tensor-Core GEMM with Split-K.
+/// Short-prompt (`2 <= tokens <= 128`) FP16 / BF16 Tensor-Core GEMM with exact Split-K.
+/// Uses `gemm_f16_small` (`64x32` for `2..=32`, `64x64` for `33..=64`) and `gemm_f16`
+/// (`128x128` with Split-K for `65..=128`) so `gy == 1` and weights are read once from DRAM.
 fn f16_small_tensor_shape(matmul: CudaMatmul, tensor: &DeviceTensor, tokens: i32) -> bool {
     matmul.tensor_prefill()
-        && (2..128).contains(&tokens)
+        && (2..=128).contains(&tokens)
         && matches!(tensor.kind, 1 | 30)
         && tensor.width % 32 == 0
 }
 
-fn f16_small_splits(width: i32, rows: i32, tokens: i32, blocks: u32, scratch_floats: usize) -> u32 {
-    let max_blocks: u32 = 340;
-    let mut splits = 1u32;
-    while width > 0
-        && (width as u32) % (splits * 2 * 64) == 0
-        && blocks * splits * 2 <= max_blocks
-        && (splits as usize * 2) * tokens.max(0) as usize * rows.max(0) as usize <= scratch_floats
-    {
-        splits *= 2;
+fn f16_small_splits(
+    width: i32,
+    rows: i32,
+    tokens: i32,
+    blocks: u32,
+    scratch_floats: usize,
+    use_small_cta: bool,
+) -> u32 {
+    if width <= 0 || rows <= 0 || tokens <= 0 || blocks == 0 {
+        return 1;
     }
-    splits
+    // Target 2 resident CTAs/SM (340 CTAs on 170-SM RTX 5090) for gemm_f16 (and up to 4 CTAs/SM
+    // = 680 CTAs for 128-thread gemm_f16_small when blocks in 171..339) to hide GDDR7 latency
+    // across all SMs (e.g. Gate/Up 112 -> 336 CTAs, Q/O/Down 32 -> 320 CTAs, K/V 8 -> 128 CTAs).
+    let target = if use_small_cta {
+        if blocks <= 170 {
+            340u32
+        } else if blocks < 340 {
+            680u32
+        } else {
+            blocks
+        }
+    } else {
+        340u32
+    };
+    if blocks >= target {
+        return 1;
+    }
+    let total_kt = (width as u32) / 32;
+    let max_by_k = (total_kt / 8).max(1);
+    let elem_per_split = (tokens as usize).saturating_mul(rows as usize);
+    let max_by_scratch = if elem_per_split == 0 {
+        1
+    } else {
+        (scratch_floats / elem_per_split).min(u32::MAX as usize) as u32
+    };
+    let desired = (target / blocks).max(1);
+    desired.min(max_by_k).min(max_by_scratch).min(16).max(1)
 }
 
 macro_rules! launch_f16_small_or {
@@ -80,11 +109,24 @@ macro_rules! launch_f16_small_or {
         let t = $tensor;
         let n_tok: i32 = $tokens;
         if f16_small_tensor_shape($backend.matmul, t, n_tok) {
-            let gx = (t.rows as u32).div_ceil(64);
-            let gy = (n_tok as u32).div_ceil(32);
+            let use_small_cta = n_tok <= 64;
+            let (kernel_name, block_threads, gx, gy) = if n_tok <= 32 {
+                ("gemm_f16_small", 128u32, (t.rows as u32).div_ceil(64), (n_tok as u32).div_ceil(32))
+            } else if n_tok <= 64 {
+                ("gemm_f16_small", 128u32, (t.rows as u32).div_ceil(64), (n_tok as u32).div_ceil(64))
+            } else {
+                ("gemm_f16", 256u32, (t.rows as u32).div_ceil(128), (n_tok as u32).div_ceil(128))
+            };
             let scratch_opt: Option<&mut CudaSlice<f32>> = $scratch;
             let scratch_len = scratch_opt.as_ref().map_or(0, |b| b.len());
-            let splits = f16_small_splits(t.width, t.rows, n_tok, gx * gy, scratch_len);
+            let splits = f16_small_splits(
+                t.width,
+                t.rows,
+                n_tok,
+                gx * gy,
+                scratch_len,
+                use_small_cta,
+            );
             if splits > 1 {
                 let partials = scratch_opt.unwrap();
                 let splits_i32 = splits as i32;
@@ -92,8 +134,8 @@ macro_rules! launch_f16_small_or {
                 let count_i32 = count as i32;
                 launch!(
                     $backend,
-                    "gemm_f16_small",
-                    (gx, gy, splits); 128,
+                    kernel_name,
+                    (gx, gy, splits); block_threads,
                     &t.bytes,
                     &t.kind,
                     $input,
@@ -115,8 +157,8 @@ macro_rules! launch_f16_small_or {
             } else {
                 launch!(
                     $backend,
-                    "gemm_f16_small",
-                    (gx, gy, 1); 128,
+                    kernel_name,
+                    (gx, gy, 1); block_threads,
                     &t.bytes,
                     &t.kind,
                     $input,
@@ -300,7 +342,7 @@ macro_rules! project_residual {
                         let scratch_cap = scratch.as_ref().map_or(0, |b| b.len());
                         let out_elems = (tokens.max(0) as usize) * (tensor.rows.max(0) as usize);
                         let b128 = (tensor.rows as u32).div_ceil(128) * tiles(128);
-                        if tokens >= 128 && (b128 >= 170 || (b128 >= 128 && scratch_cap >= 2 * out_elems)) {
+                        if tokens > 512 && (b128 >= 170 || (b128 >= 128 && scratch_cap >= 2 * out_elems)) {
                             let row_tiles = (tensor.rows as u32).div_ceil(128);
                             ("mmq_q6k_soa_128", (row_tiles, tiles(128), 1), 256)
                         } else if tokens > 48 {
@@ -341,27 +383,40 @@ macro_rules! project_residual {
                 };
                 let scratch_floats = scratch.as_ref().map_or(0, |buf| buf.len());
                 let splits = match kernel {
-                    "mmq_c1_pipe32"
-                    | "mmq_q6k_pipe32"
-                    | "mmq_q6k_soa_32"
-                    | "mmq_q6k_soa_64"
-                        if grouped == 0 =>
-                    {
-                        fast_splits(
-                            tensor.width,
-                            tensor.rows,
-                            tokens,
-                            grid.0 * grid.1,
-                            scratch_floats,
-                        )
-                    }
-                    "mmq_c1_pipe128" | "mmq_q6k_soa_128" if grouped == 0 => {
+                    "mmq_c1_pipe32" | "mmq_q6k_pipe32" if grouped == 0 => fast_splits(
+                        tensor.width,
+                        tensor.rows,
+                        tokens,
+                        grid.0 * grid.1,
+                        scratch_floats,
+                        340,
+                    ),
+                    "mmq_q6k_soa_32" | "mmq_q6k_soa_64" if grouped == 0 => fast_splits(
+                        tensor.width,
+                        tensor.rows,
+                        tokens,
+                        grid.0 * grid.1,
+                        scratch_floats,
+                        512,
+                    ),
+                    "mmq_c1_pipe128" if grouped == 0 => {
                         wave_splits(
                             tensor.width,
                             tensor.rows,
                             tokens,
                             grid.0 * grid.1,
                             scratch_floats,
+                            340,
+                        )
+                    }
+                    "mmq_q6k_soa_128" if grouped == 0 => {
+                        wave_splits(
+                            tensor.width,
+                            tensor.rows,
+                            tokens,
+                            grid.0 * grid.1,
+                            scratch_floats,
+                            170,
                         )
                     }
                     _ => 1,
@@ -794,7 +849,11 @@ impl CudaBackend {
                                 &self.work.normalized,
                                 &mut *output,
                                 n,
-                                Some(&mut self.work.down),
+                                if alias_attn {
+                                    Some(&mut self.work.attended)
+                                } else {
+                                    Some(&mut self.work.down)
+                                },
                                 {
                                     launch!(
                                         self,
@@ -2349,7 +2408,12 @@ impl CudaBackend {
                     )?;
                 }
             } else {
-                for (t, out) in [(gate, &mut self.work.gate), (&l.up, &mut self.work.up)] {
+                for (is_gate, t) in [(true, gate), (false, &l.up)] {
+                    let out = if is_gate {
+                        &mut self.work.gate
+                    } else {
+                        &mut self.work.up
+                    };
                     if integer_groups || (s.experts == 0 && residual_projection(matmul, t, n)) {
                         project_residual!(
                             self,
@@ -2385,13 +2449,20 @@ impl CudaBackend {
                     } else {
                         let (projection, row_tile, token_tile) = dense_projection(t);
                         qtip_or!(self, t, &self.work.normalized, &mut *out, n, {
+                            let (out, scratch) = if is_gate {
+                                (&mut self.work.gate, Some(&mut self.work.up))
+                            } else if self.work.down.len() >= self.work.k.len() {
+                                (&mut self.work.up, Some(&mut self.work.down))
+                            } else {
+                                (&mut self.work.up, Some(&mut self.work.k))
+                            };
                             launch_f16_small_or!(
                                 self,
                                 t,
                                 &self.work.normalized,
                                 &mut *out,
                                 n,
-                                Some(&mut self.work.down),
+                                scratch,
                                 {
                                     launch!(
                                         self,
@@ -2541,7 +2612,11 @@ impl CudaBackend {
                             &self.work.gate,
                             &mut self.work.down,
                             n,
-                            Some(&mut self.work.projected),
+                            if !alias_down && self.work.up.len() >= self.work.normalized.len() {
+                                Some(&mut self.work.up)
+                            } else {
+                                Some(&mut self.work.normalized)
+                            },
                             {
                                 launch!(
                                     self,
@@ -2708,20 +2783,27 @@ const MIX_LARGE: usize = 96;
 const ROUTER_WIDE_BLOCKS: u32 = 512;
 
 /// Mixed expert tiles once experts average MIX_MIN_AVERAGE assignments; below,
-/// 32-tiles (128-wide Q4_K K steps). Qwen3-30B TTFT, 32-tiles / mixed: 0.5k 37 / 44,
-/// 1k 63 / 65, 1.5k 87 / 88, 2.9k 169 / 158 ms. GROUP_FAST_EXPERTS bounds
-/// group_experts_mixed.
-const MIX_MIN_AVERAGE: usize = 128;
+/// 32-tiles (128-wide Q4_K K steps). At 1024-token chunks (avg 64 on 128-expert top-8
+/// MoE), 2-block/SM pipe128 + pipe64 + pipe32 halves redundant expert weight reads;
+/// at 512 tokens (avg 32), 32-tiles avoids 3-launch tail drain. GROUP_FAST_EXPERTS
+/// bounds group_experts_mixed.
+const MIX_MIN_AVERAGE: usize = 64;
 
 fn mixed_expert_tiles(s: &Spec, tokens: i32) -> bool {
     s.experts <= 256 && tokens as usize * s.used / s.experts.max(1) >= MIX_MIN_AVERAGE
 }
 
-/// K splits for int8-fast few-block dense MMQ (short prompts): double while the grid
-/// stays under two waves of 170 SMs, each split keeps whole 256-value Q4_K/Q6_K
-/// blocks, and the partials fit the scratch buffer.
-fn fast_splits(width: i32, rows: i32, tokens: i32, blocks: u32, scratch_floats: usize) -> u32 {
-    let max_blocks: u32 = 340;
+/// K splits for int8-fast few-block dense MMQ (short prompts / narrow K/V): double
+/// while the grid stays within `max_blocks` (1 full wave = 170 * blocks_per_sm),
+/// each split keeps whole 256-value Q4_K/Q6_K blocks, and partials fit scratch.
+fn fast_splits(
+    width: i32,
+    rows: i32,
+    tokens: i32,
+    blocks: u32,
+    scratch_floats: usize,
+    max_blocks: u32,
+) -> u32 {
     let mut splits = 1u32;
     while width > 0
         && (width as u32) % (splits * 2 * 256) == 0
@@ -2733,12 +2815,18 @@ fn fast_splits(width: i32, rows: i32, tokens: i32, blocks: u32, scratch_floats: 
     splits
 }
 
-/// K splits that fill the last wave of 1-block/SM 128-token MMQ tiles (RTX 5090:
-/// 170 SMs; the 2.9k-prompt O projection has 368 blocks = 2.2 waves): the split
-/// count minimizing waves / splits, ties to fewer splits, partials in scratch.
-fn wave_splits(width: i32, rows: i32, tokens: i32, blocks: u32, scratch_floats: usize) -> u32 {
-    let sms: u32 = 170;
-    let mut best = (blocks.div_ceil(sms) as f32, 1u32);
+/// K splits that fill waves of 128-token MMQ tiles (`wave` = 170 * blocks_per_sm
+/// on RTX 5090): the split count minimizing waves / splits, ties to fewer splits,
+/// partials in scratch.
+fn wave_splits(
+    width: i32,
+    rows: i32,
+    tokens: i32,
+    blocks: u32,
+    scratch_floats: usize,
+    wave: u32,
+) -> u32 {
+    let mut best = (blocks.div_ceil(wave) as f32, 1u32);
     for splits in [2u32, 4] {
         if width <= 0
             || (width as u32) % (splits * 256) != 0
@@ -2746,7 +2834,7 @@ fn wave_splits(width: i32, rows: i32, tokens: i32, blocks: u32, scratch_floats: 
         {
             continue;
         }
-        let cost = (blocks * splits).div_ceil(sms) as f32 / splits as f32 * 1.05;
+        let cost = (blocks * splits).div_ceil(wave) as f32 / splits as f32 * 1.05;
         if cost < best.0 {
             best = (cost, splits);
         }

@@ -246,13 +246,24 @@ impl<T: SlotTask> Scheduler<T> {
                 Some(BatchRow { slot, token, position })
             })
             .collect();
-        for rows in ready.chunks(capacity).filter(|rows| rows.len() >= 2) {
-            for row in rows {
-                done[row.slot] = true;
-            }
+        let allow_solo =
+            backend.supports_prompt_chunks() && backend.prompt_chunk_invariant_slots();
+        for rows in ready
+            .chunks(capacity)
+            .filter(|rows| rows.len() >= 2 || (allow_solo && rows.len() == 1))
+        {
             let next = match backend.decode_batch(rows) {
-                Ok(next) if next.len() == rows.len() => next,
+                Ok(next) if rows.len() == 1 && next.is_empty() => continue,
+                Ok(next) if next.len() == rows.len() => {
+                    for row in rows {
+                        done[row.slot] = true;
+                    }
+                    next
+                }
                 result => {
+                    for row in rows {
+                        done[row.slot] = true;
+                    }
                     let error = match result {
                         Err(error) => error.to_string(),
                         Ok(_) => "batched decode returned the wrong number of tokens".into(),

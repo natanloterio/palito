@@ -48,9 +48,32 @@ __device__ __forceinline__ void gemm_f16_bf16_impl(
     unsigned short (&b_tile)[2][GF16_BN][GF16_STRIDE]) {
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     const int group = lane / 4, thread = lane % 4;
-    const int row0 = blockIdx.x * GF16_BM, token0 = blockIdx.y * GF16_BN;
+    const bool split_k = gridDim.z > 1;
+    int row0, token0;
+    if (!split_k && gridDim.y > 1) {
+        const int m_tiles = (int)gridDim.x, n_tiles = (int)gridDim.y;
+        const int bid = (int)blockIdx.y * m_tiles + (int)blockIdx.x;
+        const int group_blocks = 8 * n_tiles;
+        const int group_id = bid / group_blocks;
+        const int first_m = group_id * 8;
+        const int gs = min(m_tiles - first_m, 8);
+        const int rem = bid - group_id * group_blocks;
+        row0 = (first_m + (rem % gs)) * GF16_BM;
+        token0 = (rem / gs) * GF16_BN;
+    } else {
+        row0 = blockIdx.x * GF16_BM;
+        token0 = blockIdx.y * GF16_BN;
+    }
     const int warp_row = (warp % 2) * 64, warp_token = (warp / 2) * 32;
     const unsigned short *weights = (const unsigned short *)w;
+    int k_begin = 0, k_end = width;
+    if (split_k) {
+        const int total_kt = width >> 5;
+        k_begin = ((total_kt * (int)blockIdx.z) / (int)gridDim.z) << 5;
+        k_end = ((total_kt * ((int)blockIdx.z + 1)) / (int)gridDim.z) << 5;
+        if (k_begin >= k_end) return;
+        y += (u64)blockIdx.z * tokens * rows;
+    }
 
     auto load_weights = [&](int k, int buffer) {
         #pragma unroll
@@ -101,62 +124,69 @@ __device__ __forceinline__ void gemm_f16_bf16_impl(
             #pragma unroll
             for (int i = 0; i < 4; i++) acc[m][n][i] = 0.0f;
 
-    load_weights(0, 0);
-    fetch_inputs(0);
+    load_weights(k_begin, 0);
+    fetch_inputs(k_begin);
     store_inputs(0);
     asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
-    for (int k = 0; k < width; k += GF16_BK) {
-        const int current = (k / GF16_BK) % 2;
-        const bool more = k + GF16_BK < width;
+    const bool warp_active = (token0 + warp_token) < tokens;
+    for (int k = k_begin; k < k_end; k += GF16_BK) {
+        const int current = ((k - k_begin) >> 5) & 1;
+        const bool more = k + GF16_BK < k_end;
         if (more) {
             load_weights(k + GF16_BK, current ^ 1);
             fetch_inputs(k + GF16_BK);
         }
-        #pragma unroll
-        for (int kk = 0; kk < GF16_BK; kk += 16) {
-            unsigned int a[4][4], b[2][4];
+        if (warp_active) {
             #pragma unroll
-            for (int m = 0; m < 4; m++)
-                gf16_ldmatrix(a[m], &a_tile[current][warp_row + m * 16 + lane % 16][kk + (lane / 16) * 8]);
-            #pragma unroll
-            for (int p = 0; p < 2; p++)
-                gf16_ldmatrix(b[p], &b_tile[current][warp_token + p * 16 + (lane / 16) * 8 + lane % 8]
-                                           [kk + ((lane / 8) % 2) * 8]);
-            #pragma unroll
-            for (int m = 0; m < 4; m++)
+            for (int kk = 0; kk < GF16_BK; kk += 16) {
+                unsigned int a[4][4], b[2][4];
                 #pragma unroll
-                for (int n = 0; n < 4; n++) {
-                    if constexpr (IsBf16) {
-                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                                : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
-                                : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]),
-                                  "r"(b[n / 2][(n % 2) * 2]), "r"(b[n / 2][(n % 2) * 2 + 1]));
-                    } else {
-                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                                : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
-                                : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]),
-                                  "r"(b[n / 2][(n % 2) * 2]), "r"(b[n / 2][(n % 2) * 2 + 1]));
+                for (int m = 0; m < 4; m++)
+                    gf16_ldmatrix(a[m], &a_tile[current][warp_row + m * 16 + lane % 16][kk + (lane / 16) * 8]);
+                #pragma unroll
+                for (int p = 0; p < 2; p++)
+                    gf16_ldmatrix(b[p], &b_tile[current][warp_token + p * 16 + (lane / 16) * 8 + lane % 8]
+                                               [kk + ((lane / 8) % 2) * 8]);
+                #pragma unroll
+                for (int m = 0; m < 4; m++)
+                    #pragma unroll
+                    for (int n = 0; n < 4; n++) {
+                        if constexpr (IsBf16) {
+                            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                    : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
+                                    : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]),
+                                      "r"(b[n / 2][(n % 2) * 2]), "r"(b[n / 2][(n % 2) * 2 + 1]));
+                        } else {
+                            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                    : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
+                                    : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]),
+                                      "r"(b[n / 2][(n % 2) * 2]), "r"(b[n / 2][(n % 2) * 2 + 1]));
+                        }
                     }
-                }
+            }
         }
-        if (more) store_inputs(current ^ 1);
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
-        __syncthreads();
+        if (more) {
+            store_inputs(current ^ 1);
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+        }
     }
-    #pragma unroll
-    for (int m = 0; m < 4; m++) {
+    if (warp_active) {
         #pragma unroll
-        for (int n = 0; n < 4; n++) {
+        for (int m = 0; m < 4; m++) {
             #pragma unroll
-            for (int i = 0; i < 4; i++) {
-                int row = row0 + warp_row + m * 16 + group + (i / 2) * 8;
-                int token = token0 + warp_token + n * 8 + thread * 2 + i % 2;
-                if (row < rows && token < tokens) {
-                    if constexpr (Lo) y[(u64)token * rows + row] += acc[m][n][i];
-                    else y[(u64)token * rows + row] = acc[m][n][i];
+            for (int n = 0; n < 4; n++) {
+                #pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    int row = row0 + warp_row + m * 16 + group + (i / 2) * 8;
+                    int token = token0 + warp_token + n * 8 + thread * 2 + i % 2;
+                    if (row < rows && token < tokens) {
+                        if constexpr (Lo) y[(u64)token * rows + row] += acc[m][n][i];
+                        else y[(u64)token * rows + row] = acc[m][n][i];
+                    }
                 }
             }
         }
@@ -164,7 +194,7 @@ __device__ __forceinline__ void gemm_f16_bf16_impl(
 }
 #endif
 
-extern "C" __global__ void __launch_bounds__(256)
+extern "C" __global__ void __launch_bounds__(256, 2)
 gemm_f16(const u8 *w, int kind, const float *x, float *y, int width, int rows, int tokens) {
 #if __CUDA_ARCH__ >= 800
     __shared__ __align__(16) unsigned short a_tile[2][GF16_BM][GF16_STRIDE];

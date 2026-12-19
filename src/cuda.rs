@@ -4313,7 +4313,17 @@ impl CudaBackend {
                     && self.kv_format.is_sub_f32()
                     && dim == 128
                     && (2..=8).contains(&group);
-                let max_row_chunks = if s.info.context_tokens > 8192 && self.eagle3.is_none() {
+                let use_mw_f16 = rows && self.kv_format == kv::KvFormat::F16;
+                let max_row_chunks = if use_mw_f16 {
+                    // 4-warp XOR-swizzled FP16 Pass 1 fits 3 CTAs/SM (510 CTAs/wave on RTX 5090).
+                    // Size chunks for 1 balanced wave at 12 warps/SM across all kv_heads.
+                    let wave_chunks = (510 / kv_heads.max(1)).clamp(32, 127);
+                    if s.info.context_tokens > 8192 && self.eagle3.is_none() {
+                        wave_chunks
+                    } else {
+                        ATTENTION_ROW_CHUNKS.min(wave_chunks)
+                    }
+                } else if s.info.context_tokens > 8192 && self.eagle3.is_none() {
                     192
                 } else {
                     ATTENTION_ROW_CHUNKS
@@ -4447,16 +4457,18 @@ impl CudaBackend {
                         ),
                     }
                 } else {
-                    let (split, combine, grid, blocks) = if rows && row_chunks >= 1 {
-                        // FP16 / Q8_0 cache: one warp per key range, the group's heads as MMA rows,
-                        // so each K/V row is read once per step (attention_decode_mma).
-                        threads = 32;
-                        combine_threads = (dim as u32).max(32);
+                    let mut combine_grid = (heads as u32, 1, 1);
+                    let (split, combine, grid, combine_blocks) = if rows && row_chunks >= 1 {
+                        // FP16 cache: 4-warp XOR-swizzled MMA (128 threads, balanced tiles);
+                        // Q8_0 / Q4 cache: 1-warp MMA (32 threads, attention_row_chunk).
+                        threads = if use_mw_f16 { 128 } else { 32 };
+                        combine_grid = (heads as u32, 4, 1);
+                        combine_threads = 256;
                         (
                             pick("attention_decode_mma_decode", "attention_decode_mma"),
                             pick("attention_combine_rows_decode", "attention_combine_rows"),
                             (kv_heads as u32, row_chunks as u32, 1),
-                            row_chunks,
+                            if use_mw_f16 { -row_chunks } else { row_chunks },
                         )
                     } else if vector && (2..=8).contains(&group) {
                         // Grouped-query attention: one block per KV head and chunk, one warp
@@ -4494,7 +4506,7 @@ impl CudaBackend {
                         )
                     };
                     // Both split kernels take (q, keys, values, partial, dim, heads, kv_heads,
-                    // count | control); both combines take (partial, out, dim, blocks, ...).
+                    // count | control); both combines take (partial, out, dim, combine_blocks, ...).
                     match control {
                         Some(control) => launch!(
                             self, split, grid; threads, &self.work.q, &self.keys[index],
@@ -4525,7 +4537,7 @@ impl CudaBackend {
                                     &*partials,
                                     &mut self.work.attended,
                                     &o_col_signs_ptr,
-                                    &blocks,
+                                    &combine_blocks,
                                     control,
                                     &o_skip_in
                                 );
@@ -4541,19 +4553,20 @@ impl CudaBackend {
                                 launch!(
                                     self,
                                     "attention_combine_rows_q8_1_decode",
-                                    (heads as u32, 1, 1); 128,
+                                    (heads as u32, 4, 1); 256,
                                     &*partials,
                                     &mut self.work.attended,
                                     q8_buf,
-                                    &blocks,
+                                    &combine_blocks,
                                     control,
                                     &mut self.work.status
                                 );
                                 o_q8_ready = true;
                             } else {
                                 launch!(
-                                    self, combine, (heads as u32, 1, 1); combine_threads,
-                                    &*partials, &mut self.work.attended, &dim, &blocks, control
+                                    self, combine, combine_grid; combine_threads,
+                                    &*partials, &mut self.work.attended, &dim, &combine_blocks,
+                                    control
                                 );
                             }
                             #[cfg(not(feature = "qtip-research"))]
@@ -4568,25 +4581,25 @@ impl CudaBackend {
                                 launch!(
                                     self,
                                     "attention_combine_rows_q8_1_decode",
-                                    (heads as u32, 1, 1); 128,
+                                    (heads as u32, 4, 1); 256,
                                     &*partials,
                                     &mut self.work.attended,
                                     q8_buf,
-                                    &blocks,
+                                    &combine_blocks,
                                     control,
                                     &mut self.work.status
                                 );
                                 o_q8_ready = true;
                             } else {
                                 launch!(
-                                    self, combine, (heads as u32, 1, 1); combine_threads, &*partials,
-                                    &mut self.work.attended, &dim, &blocks, control
+                                    self, combine, combine_grid; combine_threads, &*partials,
+                                    &mut self.work.attended, &dim, &combine_blocks, control
                                 );
                             }
                         }
                         None => launch!(
-                            self, combine, (heads as u32, 1, 1); combine_threads, &*partials,
-                            &mut self.work.attended, &dim, &blocks, &count
+                            self, combine, combine_grid; combine_threads, &*partials,
+                            &mut self.work.attended, &dim, &combine_blocks, &count
                         ),
                     }
                 }

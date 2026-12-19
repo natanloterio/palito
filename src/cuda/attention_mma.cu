@@ -438,11 +438,38 @@ __device__ __forceinline__ void attention_prefill_fast_impl(
     int span = count + min(tokens - 1, first + BLOCK_TOKENS - 1);
     if (span <= 0) return;
     // Keys past the span are zero-filled (masked scores, finite V).
+    constexpr int COLS_PER_KEY = DIM / 8;
+    constexpr int KEYS_PER_STEP = THREADS / COLS_PER_KEY;
     auto issue_plane = [&](unsigned short *plane, const kv_f16 *src, int base) {
-        if (base + K <= span) {
+        if constexpr (SWIZZLE128 && (KEYS_PER_STEP % 8 == 0)) {
+            int init_key = tid / COLS_PER_KEY;
+            int col_c = tid % COLS_PER_KEY;
+            int c_dst = col_c ^ (init_key & 7);
+            u64 row_stride = (u64)kv_heads * DIM;
+            unsigned short *dst_p = &plane[init_key * K_STRIDE + 8 * c_dst];
+            const kv_f16 *src_p = src + ((u64)(base + init_key) * kv_heads + kv_head) * DIM + 8 * col_c;
+            if (base + K <= span) {
+                #pragma unroll
+                for (int s = 0; s < PIECES; s++) {
+                    kv_copy_async(dst_p + s * KEYS_PER_STEP * K_STRIDE, src_p + (u64)s * KEYS_PER_STEP * row_stride);
+                }
+            } else {
+                int n = span - base;
+                #pragma unroll
+                for (int s = 0; s < PIECES; s++) {
+                    int key = init_key + s * KEYS_PER_STEP;
+                    unsigned short *dst = dst_p + s * KEYS_PER_STEP * K_STRIDE;
+                    if (key < n) {
+                        kv_copy_async(dst, src_p + (u64)s * KEYS_PER_STEP * row_stride);
+                    } else {
+                        *(uint4 *)dst = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                }
+            }
+        } else if (base + K <= span) {
             #pragma unroll 1
             for (int s = 0; s < PIECES; s++) {
-                int i = tid + s * THREADS, key = i / (DIM / 8), c = i % (DIM / 8);
+                int i = tid + s * THREADS, key = i / COLS_PER_KEY, c = i % COLS_PER_KEY;
                 int c_dst = SWIZZLE128 ? (c ^ (key & 7)) : c;
                 u64 at = ((u64)(base + key) * kv_heads + kv_head) * DIM + 8 * c;
                 kv_copy_async(&plane[key * K_STRIDE + 8 * c_dst], src + at);
@@ -451,7 +478,7 @@ __device__ __forceinline__ void attention_prefill_fast_impl(
             int n = span - base;
             #pragma unroll 1
             for (int s = 0; s < PIECES; s++) {
-                int i = tid + s * THREADS, key = i / (DIM / 8), c = i % (DIM / 8);
+                int i = tid + s * THREADS, key = i / COLS_PER_KEY, c = i % COLS_PER_KEY;
                 int c_dst = SWIZZLE128 ? (c ^ (key & 7)) : c;
                 unsigned short *dst = &plane[key * K_STRIDE + 8 * c_dst];
                 if (key < n) {
@@ -502,29 +529,31 @@ __device__ __forceinline__ void attention_prefill_fast_impl(
         float tile_alpha[2] = {0.0f, 0.0f};
         if (base < warp_limit) {
             constexpr int HALF_STEPS = (DIM / 16 >= 2) ? (DIM / 16 / 2) : 1;
-            float sf[K / 16][8] = {};
+            float sf[K / 16][8];
             #pragma unroll
-            for (int h_step = 0; h_step < DIM / 16; h_step += HALF_STEPS) {
-                unsigned int th[K / 16][4] = {};
+            for (int m = 0; m < K / 16; m++) {
+                const unsigned short *kpm = &ks[(k_row_base + 16 * m) * K_STRIDE];
                 #pragma unroll
-                for (int u = 0; u < HALF_STEPS; u++) {
-                    int ku = h_step + u;
-                    int c_k = SWIZZLE128 ? ((2 * ku + k_col_bit) ^ lane_swz) : (2 * ku + k_col_bit);
-                    const unsigned short *kp = &ks[k_row_base * K_STRIDE + 8 * c_k];
+                for (int h_step = 0; h_step < DIM / 16; h_step += HALF_STEPS) {
+                    unsigned int th[4] = {0u, 0u, 0u, 0u};
                     #pragma unroll
-                    for (int m = 0; m < K / 16; m++) {
+                    for (int u = 0; u < HALF_STEPS; u++) {
+                        int ku = h_step + u;
+                        int c_k = SWIZZLE128 ? ((2 * ku + k_col_bit) ^ lane_swz) : (2 * ku + k_col_bit);
                         unsigned int b[4];
-                        fa_ldmatrix_x4(b, kp + 16 * m * K_STRIDE);
-                        fa_mma_h(&th[m][0], qf[ku], b[0], b[1]);
-                        fa_mma_h(&th[m][2], qf[ku], b[2], b[3]);
+                        fa_ldmatrix_x4(b, kpm + 8 * c_k);
+                        fa_mma_h(&th[0], qf[ku], b[0], b[1]);
+                        fa_mma_h(&th[2], qf[ku], b[2], b[3]);
                     }
-                }
-                #pragma unroll
-                for (int m = 0; m < K / 16; m++) {
-                    float2 t0 = fa_unpack(th[m][0]), b0 = fa_unpack(th[m][1]);
-                    float2 t1 = fa_unpack(th[m][2]), b1 = fa_unpack(th[m][3]);
-                    sf[m][0] += t0.x; sf[m][1] += t0.y; sf[m][2] += b0.x; sf[m][3] += b0.y;
-                    sf[m][4] += t1.x; sf[m][5] += t1.y; sf[m][6] += b1.x; sf[m][7] += b1.y;
+                    float2 t0 = fa_unpack(th[0]), b0 = fa_unpack(th[1]);
+                    float2 t1 = fa_unpack(th[2]), b1 = fa_unpack(th[3]);
+                    if (h_step == 0) {
+                        sf[m][0] = t0.x; sf[m][1] = t0.y; sf[m][2] = b0.x; sf[m][3] = b0.y;
+                        sf[m][4] = t1.x; sf[m][5] = t1.y; sf[m][6] = b1.x; sf[m][7] = b1.y;
+                    } else {
+                        sf[m][0] += t0.x; sf[m][1] += t0.y; sf[m][2] += b0.x; sf[m][3] += b0.y;
+                        sf[m][4] += t1.x; sf[m][5] += t1.y; sf[m][6] += b1.x; sf[m][7] += b1.y;
+                    }
                 }
             }
             float step[2] = {FA_NEG_INF, FA_NEG_INF};
@@ -553,21 +582,31 @@ __device__ __forceinline__ void attention_prefill_fast_impl(
             for (int r = 0; r < 2; r++) {
                 step[r] = fmaxf(step[r], __shfl_xor_sync(0xffffffff, step[r], 1));
                 step[r] = fmaxf(step[r], __shfl_xor_sync(0xffffffff, step[r], 2));
-                float updated = fmaxf(maximum[r], step[r]);
-                // updated is finite: every row sees key 0 in the first tile.
-                rescale[r] = exp2f(maximum[r] - updated);
-                maximum[r] = updated;
-                total[r] *= rescale[r];
+                if (step[r] > maximum[r]) {
+                    rescale[r] = exp2f(maximum[r] - step[r]);
+                    maximum[r] = step[r];
+                    total[r] *= rescale[r];
+                } else {
+                    rescale[r] = 1.0f;
+                }
+                float updated = maximum[r];
                 float safe_step = (step[r] == FA_NEG_INF) ? updated : (step[r] + 1.0f);
                 local_bias[r] = safe_step;
                 tile_alpha[r] = (step[r] == FA_NEG_INF) ? 0.0f : exp2f(safe_step - updated);
             }
-            #pragma unroll
-            for (int j = 0; j < DIM / 8; j++) {
-                o[j][0] *= rescale[0];
-                o[j][1] *= rescale[0];
-                o[j][2] *= rescale[1];
-                o[j][3] *= rescale[1];
+            if (rescale[0] != 1.0f) {
+                #pragma unroll
+                for (int j = 0; j < DIM / 8; j++) {
+                    o[j][0] *= rescale[0];
+                    o[j][1] *= rescale[0];
+                }
+            }
+            if (rescale[1] != 1.0f) {
+                #pragma unroll
+                for (int j = 0; j < DIM / 8; j++) {
+                    o[j][2] *= rescale[1];
+                    o[j][3] *= rescale[1];
+                }
             }
             float tile_sum0 = 0.0f, tile_sum1 = 0.0f;
             if (base + K <= min_limit) {

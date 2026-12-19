@@ -74,8 +74,19 @@ struct Q6kSlotKernels {
     splitk_reduce_multi: CudaFunction,
     dequant_f16: CudaFunction,
     prefill_small64: CudaFunction,
+    dp4a_multi1: CudaFunction,
+    dp4a_multi2: CudaFunction,
+    dp4a_multi4: CudaFunction,
+    dp4a_multi8: CudaFunction,
+    dp4a_multi16: CudaFunction,
+    rmsnorm_q8_1: CudaFunction,
+    res_rmsnorm_q8_1: CudaFunction,
+    combine_o_q8_1: CudaFunction,
+    swiglu_q8_1: CudaFunction,
     partials: CudaSlice<f32>,
-    f16_scratch: CudaSlice<u16>,
+    f16_scratch: Option<CudaSlice<u16>>,
+    x_qs4: CudaSlice<i32>,
+    x_d: CudaSlice<f32>,
 }
 
 #[cfg(feature = "qtip-research")]
@@ -841,6 +852,594 @@ q6k_dequant_f16(const u8 *w, unsigned int *dst4, int total_superblocks) {
     reinterpret_cast<uint4 *>(dst4)[(u64)sb * 32 + lane] = out;
 #endif
 }
+
+// ============================================================================
+// Ultra-fast coalesced `Q6_K x Q8_1` (`dp4a`) multi-token slot decode engine:
+// - Loads each 210-byte Q6_K superblock in ONLY TWO 4-byte-aligned coalesced
+//   `__ldg` instructions across the 32 warp lanes (53 u32s, 2x sb unrolled!)
+// - Transposed Q8_1 input layout `[block][pair8][tok]` (stride = 1,2,4,8,16)
+//   for vectorized `int4`/`float4` L1-cached broadcasts across all tokens
+// - Fused RMSNorm+Q8_1, Residual+RMSNorm+Q8_1, AttentionCombine+Q8_1, SwiGLU+Q8_1
+// ============================================================================
+#define Q6S_ATTN_DIM 128
+#define Q6S_ATTN_ROW_BATCH 32
+
+__device__ __forceinline__ int q6s_dp4a_s8(int a, int b, int c) {
+    int res;
+    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(res) : "r"(a), "r"(b), "r"(c));
+    return res;
+}
+
+__device__ __forceinline__ float q6s_warp_sum(float val) {
+    #pragma unroll
+    for (int s = 16; s > 0; s >>= 1)
+        val += __shfl_xor_sync(0xffffffffu, val, s);
+    return val;
+}
+
+__device__ __forceinline__ int q6s_attn_row_chunk(int count, int chunks) {
+    int per = (count + chunks - 1) / chunks;
+    return max(Q6S_ATTN_ROW_BATCH,
+               (per + Q6S_ATTN_ROW_BATCH - 1) / Q6S_ATTN_ROW_BATCH * Q6S_ATTN_ROW_BATCH);
+}
+
+// Quantizes 32 contiguous elements held as 8 lanes x float4 (`lane8 = lane & 7`)
+// directly into transposed `(x_qs4, x_d)` with only 3 xor shuffles and zero pack shuffles.
+__device__ __forceinline__ void q6s_store_q8_group8(
+    int *x_qs4, float *x_d, int blk, int lane8, int tok, int stride, float4 v, int *status) {
+    int bad = (!isfinite(v.x) || !isfinite(v.y) || !isfinite(v.z) || !isfinite(v.w)) ? 1 : 0;
+    bad |= __shfl_xor_sync(0xffffffffu, bad, 1);
+    bad |= __shfl_xor_sync(0xffffffffu, bad, 2);
+    bad |= __shfl_xor_sync(0xffffffffu, bad, 4);
+    if (bad) {
+        if (lane8 == 0) {
+            if (status != nullptr) atomicOr(status, 1);
+            x_d[(u64)blk * stride + tok] = 0.0f;
+        }
+        x_qs4[((u64)blk * 8 + lane8) * stride + tok] = 0;
+        return;
+    }
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    float d = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
+    float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    auto q8 = [&](float f) -> unsigned int {
+        int q = __float2int_rn(f * inv_d);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        return (unsigned int)(q & 0xff);
+    };
+    int packed = (int)(q8(v.x) | (q8(v.y) << 8) | (q8(v.z) << 16) | (q8(v.w) << 24));
+    x_qs4[((u64)blk * 8 + lane8) * stride + tok] = packed;
+    if (lane8 == 0) x_d[(u64)blk * stride + tok] = d;
+}
+
+// Quantizes 32 contiguous elements held across 32 lanes of a warp into transposed `(x_qs4, x_d)`.
+__device__ __forceinline__ void q6s_store_q8_warp32(
+    int *x_qs4, float *x_d, int blk, int lane, int tok, int stride, float val, int *status) {
+    if (__any_sync(0xffffffffu, !isfinite(val))) {
+        if (lane == 0) {
+            if (status != nullptr) atomicOr(status, 1);
+            x_d[(u64)blk * stride + tok] = 0.0f;
+        }
+        if ((lane & 3) == 0) {
+            x_qs4[((u64)blk * 8 + (lane >> 2)) * stride + tok] = 0;
+        }
+        return;
+    }
+    float amax = fabsf(val);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    float d = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
+    float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(val * inv_d);
+    q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    unsigned int b0 = (unsigned int)(q & 0xff);
+    unsigned int b1 = __shfl_down_sync(0xffffffffu, b0, 1);
+    unsigned int b2 = __shfl_down_sync(0xffffffffu, b0, 2);
+    unsigned int b3 = __shfl_down_sync(0xffffffffu, b0, 3);
+    if ((lane & 3) == 0) {
+        x_qs4[((u64)blk * 8 + (lane >> 2)) * stride + tok] =
+            (int)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+    }
+    if (lane == 0) x_d[(u64)blk * stride + tok] = d;
+}
+
+// Fused RMSNorm -> transposed Q8_1 `(x_qs4, x_d)`.
+// Grid: (stride, 1, 1), Block: min(1024, width / 4) (multiple of 32).
+extern "C" __global__ void __launch_bounds__(1024)
+slot_q6k_rmsnorm_q8_1(
+    const float *x, const float *norm_w,
+    int *x_qs4, float *x_d,
+    int width, float epsilon, int tokens, int stride, int *status) {
+    __shared__ float partial[32];
+    const int tok = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nwarps = (int)blockDim.x >> 5;
+    const int n4 = width >> 2;
+
+    if (tok >= tokens) {
+        for (int i = tid; i < n4; i += (int)blockDim.x) {
+            const int blk = i >> 3;
+            const int lane8 = i & 7;
+            x_qs4[((u64)blk * 8 + lane8) * stride + tok] = 0;
+            if (lane8 == 0) x_d[(u64)blk * stride + tok] = 0.0f;
+        }
+        return;
+    }
+
+    const float4 *xt4 = reinterpret_cast<const float4 *>(x + (u64)tok * width);
+    const float4 *nw4 = norm_w != nullptr ? reinterpret_cast<const float4 *>(norm_w) : nullptr;
+    if (epsilon < 0.0f) {
+        // Pure Q8_1 quantization without RMSNorm (e.g. prefill `attended -> x_q8`).
+        for (int i = tid; i < n4; i += (int)blockDim.x) {
+            float4 v = __ldg(xt4 + i);
+            q6s_store_q8_group8(x_qs4, x_d, i >> 3, i & 7, tok, stride, v, status);
+        }
+        return;
+    }
+    float4 cached = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float sum = 0.0f;
+    if (n4 <= (int)blockDim.x) {
+        if (tid < n4) {
+            cached = __ldg(xt4 + tid);
+            sum = cached.x * cached.x + cached.y * cached.y + cached.z * cached.z + cached.w * cached.w;
+        }
+    } else {
+        for (int i = tid; i < n4; i += (int)blockDim.x) {
+            float4 v = __ldg(xt4 + i);
+            sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    }
+    sum = q6s_warp_sum(sum);
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    float total = (lane < nwarps) ? partial[lane] : 0.0f;
+    total = q6s_warp_sum(total);
+    const float inv = 1.0f / sqrtf(total / (float)width + epsilon);
+
+    if (n4 <= (int)blockDim.x) {
+        if (tid < n4) {
+            float4 wv = nw4 != nullptr ? __ldg(nw4 + tid) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            float4 nv = make_float4(
+                cached.x * (inv * wv.x), cached.y * (inv * wv.y),
+                cached.z * (inv * wv.z), cached.w * (inv * wv.w));
+            q6s_store_q8_group8(x_qs4, x_d, tid >> 3, tid & 7, tok, stride, nv, status);
+        }
+    } else {
+        for (int i = tid; i < n4; i += (int)blockDim.x) {
+            float4 v = __ldg(xt4 + i);
+            float4 wv = nw4 != nullptr ? __ldg(nw4 + i) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            float4 nv = make_float4(
+                v.x * (inv * wv.x), v.y * (inv * wv.y),
+                v.z * (inv * wv.z), v.w * (inv * wv.w));
+            q6s_store_q8_group8(x_qs4, x_d, i >> 3, i & 7, tok, stride, nv, status);
+        }
+    }
+}
+
+// Fused residual add (`x += delta`) + RMSNorm -> transposed Q8_1 `(x_qs4, x_d)`.
+// Grid: (stride, 1, 1), Block: min(1024, width / 4) (multiple of 32).
+extern "C" __global__ void __launch_bounds__(1024)
+slot_q6k_res_rmsnorm_q8_1(
+    float *x, const float *delta, const float *norm_w,
+    int *x_qs4, float *x_d,
+    int width, float epsilon, int tokens, int stride, int *status) {
+    __shared__ float partial[32];
+    const int tok = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nwarps = (int)blockDim.x >> 5;
+    const int n4 = width >> 2;
+
+    if (tok >= tokens) {
+        for (int i = tid; i < n4; i += (int)blockDim.x) {
+            const int blk = i >> 3;
+            const int lane8 = i & 7;
+            x_qs4[((u64)blk * 8 + lane8) * stride + tok] = 0;
+            if (lane8 == 0) x_d[(u64)blk * stride + tok] = 0.0f;
+        }
+        return;
+    }
+
+    float4 *xt4 = reinterpret_cast<float4 *>(x + (u64)tok * width);
+    const float4 *dt4 = reinterpret_cast<const float4 *>(delta + (u64)tok * width);
+    const float4 *nw4 = norm_w != nullptr ? reinterpret_cast<const float4 *>(norm_w) : nullptr;
+    float4 cached = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float sum = 0.0f;
+    if (n4 <= (int)blockDim.x) {
+        if (tid < n4) {
+            float4 xv = xt4[tid];
+            float4 dv = __ldg(dt4 + tid);
+            cached = make_float4(xv.x + dv.x, xv.y + dv.y, xv.z + dv.z, xv.w + dv.w);
+            xt4[tid] = cached;
+            sum = cached.x * cached.x + cached.y * cached.y + cached.z * cached.z + cached.w * cached.w;
+        }
+    } else {
+        for (int i = tid; i < n4; i += (int)blockDim.x) {
+            float4 xv = xt4[i];
+            float4 dv = __ldg(dt4 + i);
+            float4 v = make_float4(xv.x + dv.x, xv.y + dv.y, xv.z + dv.z, xv.w + dv.w);
+            xt4[i] = v;
+            sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    }
+    sum = q6s_warp_sum(sum);
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    float total = (lane < nwarps) ? partial[lane] : 0.0f;
+    total = q6s_warp_sum(total);
+    const float inv = 1.0f / sqrtf(total / (float)width + epsilon);
+
+    if (n4 <= (int)blockDim.x) {
+        if (tid < n4) {
+            float4 wv = nw4 != nullptr ? __ldg(nw4 + tid) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            float4 nv = make_float4(
+                cached.x * (inv * wv.x), cached.y * (inv * wv.y),
+                cached.z * (inv * wv.z), cached.w * (inv * wv.w));
+            q6s_store_q8_group8(x_qs4, x_d, tid >> 3, tid & 7, tok, stride, nv, status);
+        }
+    } else {
+        for (int i = tid; i < n4; i += (int)blockDim.x) {
+            float4 v = xt4[i];
+            float4 wv = nw4 != nullptr ? __ldg(nw4 + i) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            float4 nv = make_float4(
+                v.x * (inv * wv.x), v.y * (inv * wv.y),
+                v.z * (inv * wv.z), v.w * (inv * wv.w));
+            q6s_store_q8_group8(x_qs4, x_d, i >> 3, i & 7, tok, stride, nv, status);
+        }
+    }
+}
+
+// Fused multi-slot attention combine (cascade + non-cascade) -> transposed Q8_1 `(x_qs4, x_d)`.
+// Grid: (heads, stride, 1), Block: 128 (4 warps = 4 Q8_1 blocks of 32 elements per head).
+extern "C" __global__ void __launch_bounds__(128)
+slot_q6k_combine_o_q8_1(
+    const float *partial, int *x_qs4, float *x_d,
+    int heads, int prefix_chunks, int suffix_chunks, int prefix_len,
+    const int *positions, int tokens, int stride, int *status) {
+    __shared__ float weights[64];
+    __shared__ float denom;
+
+    const int head = (int)blockIdx.x;
+    const int r = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int blk = head * 4 + warp;
+
+    if (r >= tokens) {
+        if ((lane & 3) == 0) x_qs4[((u64)blk * 8 + (lane >> 2)) * stride + r] = 0;
+        if (lane == 0) x_d[(u64)blk * stride + r] = 0.0f;
+        return;
+    }
+
+    const int dim = Q6S_ATTN_DIM;
+    const int count = positions[r] + 1;
+    const int c_stride = prefix_chunks + suffix_chunks;
+    int prefix_active = 0;
+    int active = 0;
+    if (prefix_len > 0) {
+        const int p_chunk = q6s_attn_row_chunk(prefix_len, prefix_chunks);
+        prefix_active = (prefix_len + p_chunk - 1) / p_chunk;
+        const int suffix = count - prefix_len;
+        const int s_chunk = q6s_attn_row_chunk(suffix, suffix_chunks);
+        const int suffix_active = (suffix + s_chunk - 1) / s_chunk;
+        active = prefix_active + suffix_active;
+    } else {
+        const int chunk = q6s_attn_row_chunk(count, suffix_chunks);
+        active = (count + chunk - 1) / chunk;
+    }
+
+    const float *base = partial + ((u64)r * heads + head) * c_stride * (dim + 2);
+    auto chunk_at = [&](int j) -> u64 {
+        if (prefix_len > 0) {
+            return (u64)(j < prefix_active ? j : (prefix_chunks + (j - prefix_active))) * (dim + 2);
+        }
+        return (u64)j * (dim + 2);
+    };
+
+    if (warp == 0) {
+        float maximum = -__int_as_float(0x7f800000);
+        for (int j = lane; j < active; j += 32) {
+            maximum = fmaxf(maximum, base[chunk_at(j) + dim]);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, off));
+        }
+        float total = 0.0f;
+        for (int j = lane; j < active; j += 32) {
+            const float *stats = base + chunk_at(j) + dim;
+            const float weight = expf(stats[0] - maximum);
+            weights[j] = weight;
+            total += weight * stats[1];
+        }
+        total = q6s_warp_sum(total);
+        if (lane == 0) denom = total;
+    }
+    __syncthreads();
+
+    float value = 0.0f;
+    for (int j = 0; j < active; ++j) {
+        value = fmaf(weights[j], base[chunk_at(j) + tid], value);
+    }
+    q6s_store_q8_warp32(x_qs4, x_d, blk, lane, r, stride, value / denom, status);
+}
+
+// Fused SwiGLU(gate, up) -> transposed Q8_1 `(x_qs4, x_d)`.
+// Grid: (hidden / 128, stride, 1), Block: 32 (1 warp = 32 float4s = 128 elements = 4 Q8_1 blocks).
+extern "C" __global__ void __launch_bounds__(32)
+slot_q6k_swiglu_q8_1(
+    const float *gate, const float *up,
+    int *x_qs4, float *x_d,
+    int hidden, int tokens, int stride, int *status) {
+    const int lane = (int)threadIdx.x;
+    const int tok = (int)blockIdx.y;
+    const int i4 = (int)blockIdx.x * 32 + lane;
+    const int blk = i4 >> 3;
+    const int lane8 = i4 & 7;
+
+    if (tok >= tokens) {
+        x_qs4[((u64)blk * 8 + lane8) * stride + tok] = 0;
+        if (lane8 == 0) x_d[(u64)blk * stride + tok] = 0.0f;
+        return;
+    }
+
+    const u64 off4 = (u64)tok * (hidden >> 2) + i4;
+    const float4 gv = __ldg(reinterpret_cast<const float4 *>(gate) + off4);
+    const float4 uv = __ldg(reinterpret_cast<const float4 *>(up) + off4);
+    float4 v;
+    v.x = (gv.x / (1.0f + expf(-gv.x))) * uv.x;
+    v.y = (gv.y / (1.0f + expf(-gv.y))) * uv.y;
+    v.z = (gv.z / (1.0f + expf(-gv.z))) * uv.z;
+    v.w = (gv.w / (1.0f + expf(-gv.w))) * uv.w;
+    q6s_store_q8_group8(x_qs4, x_d, blk, lane8, tok, stride, v, status);
+}
+
+// Loads one 210-byte Q6_K superblock at 2-byte-aligned address `p` in TWO 4-byte-aligned
+// coalesced `__ldg` loads across 32 warp lanes (53 u32s = 212B, 100% in-bounds!).
+__device__ __forceinline__ void q6k_load_sb_coalesced(
+    const u8 *p, int lane, unsigned int &w0, unsigned int &w1) {
+    const unsigned int *pa = reinterpret_cast<const unsigned int *>((u64)p & ~3ull);
+    w0 = __ldg(pa + lane);
+    w1 = (lane < 21) ? __ldg(pa + 32 + lane) : 0u;
+}
+
+__device__ __forceinline__ void q6k_unpack_sb(
+    unsigned int w0, unsigned int w1, bool un, int lane,
+    int &wA, int &wB, float &scA, float &scB) {
+    const int h = lane >> 4;
+    const int sub16 = lane & 15;
+    const int q_odd = sub16 >> 3;
+    const int pair8 = sub16 & 7;
+    const int sub_sc = pair8 >> 2;
+    const int hsh0 = q_odd * 2;
+    const int sc_sh = (q_odd * 2 + sub_sc) * 8;
+
+    unsigned int dw_word = __shfl_sync(0xffffffffu, w1, 20);
+    unsigned short dw_bits = un ? (unsigned short)(dw_word >> 16) : (unsigned short)(dw_word & 0xffffu);
+    float dw;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(dw) : "h"(dw_bits));
+
+    unsigned int lo, w1a;
+    if (!un) {
+        lo = w0;
+        w1a = w1;
+    } else {
+        unsigned int w0_next = __shfl_down_sync(0xffffffffu, w0, 1);
+        unsigned int w1_lane0 = __shfl_sync(0xffffffffu, w1, 0);
+        if (lane == 31) w0_next = w1_lane0;
+        lo = __byte_perm(w0, w0_next, 0x5432);
+        unsigned int w1_next = __shfl_down_sync(0xffffffffu, w1, 1);
+        w1a = __byte_perm(w1, w1_next, 0x5432);
+    }
+
+    unsigned int hi = __shfl_sync(0xffffffffu, w1a, h * 8 + pair8);
+    unsigned int sc_lo = __shfl_sync(0xffffffffu, w1a, 16 + h * 2);
+    unsigned int sc_hi = __shfl_sync(0xffffffffu, w1a, 17 + h * 2);
+
+    wA = (int)(((lo & 0x0f0f0f0fu) | (((hi >> hsh0) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+    wB = (int)((((lo >> 4) & 0x0f0f0f0fu) | (((hi >> (hsh0 + 4)) & 0x03030303u) << 4)) + 0x60606060u) ^ (int)0x80808080u;
+    scA = dw * (float)(signed char)(sc_lo >> sc_sh);
+    scB = dw * (float)(signed char)(sc_hi >> sc_sh);
+}
+
+template<int STRIDE>
+__device__ __forceinline__ void q6k_dp4a_accum_sb(
+    const int *x_qs4, const float *x_d,
+    int bA, int bB, int pair8,
+    int wA, int wB, float scA, float scB,
+    float (&acc)[STRIDE]) {
+    const u64 idxA = ((u64)bA * 8 + pair8) * STRIDE;
+    const u64 idxB = ((u64)bB * 8 + pair8) * STRIDE;
+    const u64 dIdxA = (u64)bA * STRIDE;
+    const u64 dIdxB = (u64)bB * STRIDE;
+
+    if constexpr (STRIDE == 1) {
+        int xA = __ldg(x_qs4 + idxA);
+        int xB = __ldg(x_qs4 + idxB);
+        float dA = __ldg(x_d + dIdxA);
+        float dB = __ldg(x_d + dIdxB);
+        acc[0] = fmaf(scA, (float)q6s_dp4a_s8(wA, xA, 0) * dA,
+                      fmaf(scB, (float)q6s_dp4a_s8(wB, xB, 0) * dB, acc[0]));
+    } else if constexpr (STRIDE == 2) {
+        int2 xA = __ldg(reinterpret_cast<const int2 *>(x_qs4 + idxA));
+        int2 xB = __ldg(reinterpret_cast<const int2 *>(x_qs4 + idxB));
+        float2 dA = __ldg(reinterpret_cast<const float2 *>(x_d + dIdxA));
+        float2 dB = __ldg(reinterpret_cast<const float2 *>(x_d + dIdxB));
+        acc[0] = fmaf(scA, (float)q6s_dp4a_s8(wA, xA.x, 0) * dA.x,
+                      fmaf(scB, (float)q6s_dp4a_s8(wB, xB.x, 0) * dB.x, acc[0]));
+        acc[1] = fmaf(scA, (float)q6s_dp4a_s8(wA, xA.y, 0) * dA.y,
+                      fmaf(scB, (float)q6s_dp4a_s8(wB, xB.y, 0) * dB.y, acc[1]));
+    } else {
+        constexpr int G4 = STRIDE / 4;
+        const int4 *qsA4 = reinterpret_cast<const int4 *>(x_qs4 + idxA);
+        const int4 *qsB4 = reinterpret_cast<const int4 *>(x_qs4 + idxB);
+        const float4 *dsA4 = reinterpret_cast<const float4 *>(x_d + dIdxA);
+        const float4 *dsB4 = reinterpret_cast<const float4 *>(x_d + dIdxB);
+        #pragma unroll
+        for (int g = 0; g < G4; ++g) {
+            int4 xA = __ldg(qsA4 + g);
+            int4 xB = __ldg(qsB4 + g);
+            float4 dA = __ldg(dsA4 + g);
+            float4 dB = __ldg(dsB4 + g);
+            const int t0 = g * 4;
+            acc[t0 + 0] = fmaf(scA, (float)q6s_dp4a_s8(wA, xA.x, 0) * dA.x,
+                               fmaf(scB, (float)q6s_dp4a_s8(wB, xB.x, 0) * dB.x, acc[t0 + 0]));
+            acc[t0 + 1] = fmaf(scA, (float)q6s_dp4a_s8(wA, xA.y, 0) * dA.y,
+                               fmaf(scB, (float)q6s_dp4a_s8(wB, xB.y, 0) * dB.y, acc[t0 + 1]));
+            acc[t0 + 2] = fmaf(scA, (float)q6s_dp4a_s8(wA, xA.z, 0) * dA.z,
+                               fmaf(scB, (float)q6s_dp4a_s8(wB, xB.z, 0) * dB.z, acc[t0 + 2]));
+            acc[t0 + 3] = fmaf(scA, (float)q6s_dp4a_s8(wA, xA.w, 0) * dA.w,
+                               fmaf(scB, (float)q6s_dp4a_s8(wB, xB.w, 0) * dB.w, acc[t0 + 3]));
+        }
+    }
+}
+
+template<int STRIDE>
+__device__ __forceinline__ void q6k_dp4a_multi_impl(
+    const u8 *w0, const u8 *w1, const u8 *w2,
+    float *y0, float *y1, float *y2,
+    int rows0, int rows1, int rows2,
+    int rb0, int rb1,
+    const int *x_qs4, const float *x_d,
+    int width, int tokens, int wpr) {
+    __shared__ float smem[8][STRIDE];
+
+    const int blk = (int)blockIdx.x;
+    const u8 *w;
+    float *y;
+    int rows, local_blk;
+    if (blk < rb0) {
+        w = w0; y = y0; rows = rows0; local_blk = blk;
+    } else if (blk < rb0 + rb1) {
+        w = w1; y = y1; rows = rows1; local_blk = blk - rb0;
+    } else {
+        w = w2; y = y2; rows = rows2; local_blk = blk - rb0 - rb1;
+    }
+
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rpb = 8 / wpr;
+    const int part = warp % wpr;
+    const int row = local_blk * rpb + warp / wpr;
+    const int safe_row = min(row, rows - 1);
+    const int num_sb = width >> 8;
+    const u8 *row_ptr = w + ((u64)safe_row * num_sb) * 210;
+
+    const int h = lane >> 4;
+    const int sub16 = lane & 15;
+    const int q_odd = sub16 >> 3;
+    const int pair8 = sub16 & 7;
+
+    float acc[STRIDE];
+    #pragma unroll
+    for (int t = 0; t < STRIDE; ++t) acc[t] = 0.0f;
+
+    int sb = part;
+    if constexpr (STRIDE <= 8) {
+        const int step2 = wpr * 2;
+        for (; sb + wpr < num_sb; sb += step2) {
+            const int sb0 = sb;
+            const int sb1 = sb + wpr;
+            const u8 *p0 = row_ptr + (u64)sb0 * 210;
+            const u8 *p1 = row_ptr + (u64)sb1 * 210;
+            const bool un0 = ((((u64)p0) & 2ull) != 0ull);
+            const bool un1 = ((((u64)p1) & 2ull) != 0ull);
+
+            unsigned int a0, a1, b0_w, b1_w;
+            q6k_load_sb_coalesced(p0, lane, a0, a1);
+            q6k_load_sb_coalesced(p1, lane, b0_w, b1_w);
+
+            int wA0, wB0;
+            float scA0, scB0;
+            q6k_unpack_sb(a0, a1, un0, lane, wA0, wB0, scA0, scB0);
+            const int bA0 = sb0 * 8 + h * 4 + q_odd;
+            q6k_dp4a_accum_sb<STRIDE>(x_qs4, x_d, bA0, bA0 + 2, pair8, wA0, wB0, scA0, scB0, acc);
+
+            int wA1, wB1;
+            float scA1, scB1;
+            q6k_unpack_sb(b0_w, b1_w, un1, lane, wA1, wB1, scA1, scB1);
+            const int bA1 = sb1 * 8 + h * 4 + q_odd;
+            q6k_dp4a_accum_sb<STRIDE>(x_qs4, x_d, bA1, bA1 + 2, pair8, wA1, wB1, scA1, scB1, acc);
+        }
+        if (sb < num_sb) {
+            const u8 *p = row_ptr + (u64)sb * 210;
+            const bool un = ((((u64)p) & 2ull) != 0ull);
+            unsigned int a0, a1;
+            q6k_load_sb_coalesced(p, lane, a0, a1);
+            int wA, wB;
+            float scA, scB;
+            q6k_unpack_sb(a0, a1, un, lane, wA, wB, scA, scB);
+            const int bA = sb * 8 + h * 4 + q_odd;
+            q6k_dp4a_accum_sb<STRIDE>(x_qs4, x_d, bA, bA + 2, pair8, wA, wB, scA, scB, acc);
+        }
+    } else {
+        for (; sb < num_sb; sb += wpr) {
+            const u8 *p = row_ptr + (u64)sb * 210;
+            const bool un = ((((u64)p) & 2ull) != 0ull);
+            unsigned int a0, a1;
+            q6k_load_sb_coalesced(p, lane, a0, a1);
+            int wA, wB;
+            float scA, scB;
+            q6k_unpack_sb(a0, a1, un, lane, wA, wB, scA, scB);
+            const int bA = sb * 8 + h * 4 + q_odd;
+            q6k_dp4a_accum_sb<STRIDE>(x_qs4, x_d, bA, bA + 2, pair8, wA, wB, scA, scB, acc);
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < STRIDE; ++t) {
+        if (t < tokens) acc[t] = q6s_warp_sum(acc[t]);
+    }
+
+    if (wpr == 1) {
+        if (lane == 0 && row < rows) {
+            #pragma unroll
+            for (int t = 0; t < STRIDE; ++t) {
+                if (t < tokens) y[(u64)t * rows + row] = acc[t];
+            }
+        }
+        return;
+    }
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int t = 0; t < STRIDE; ++t) {
+            if (t < tokens) smem[warp][t] = acc[t];
+        }
+    }
+    __syncthreads();
+    if (part == 0 && row < rows && lane < tokens) {
+        float sum = smem[warp][lane];
+        for (int p = 1; p < wpr; ++p) sum += smem[warp + p][lane];
+        y[(u64)lane * rows + row] = sum;
+    }
+}
+
+#define DEFINE_Q6K_DP4A_MULTI(NAME, STRIDE, MIN_BLOCKS) \
+extern "C" __global__ void __launch_bounds__(256, MIN_BLOCKS) \
+NAME(const u8 *w0, const u8 *w1, const u8 *w2, \
+     float *y0, float *y1, float *y2, \
+     int rows0, int rows1, int rows2, \
+     int rb0, int rb1, \
+     const int *x_qs4, const float *x_d, \
+     int width, int tokens, int wpr) { \
+    q6k_dp4a_multi_impl<STRIDE>(w0, w1, w2, y0, y1, y2, rows0, rows1, rows2, rb0, rb1, x_qs4, x_d, width, tokens, wpr); \
+}
+
+DEFINE_Q6K_DP4A_MULTI(q6k_dp4a_multi1, 1, 6)
+DEFINE_Q6K_DP4A_MULTI(q6k_dp4a_multi2, 2, 6)
+DEFINE_Q6K_DP4A_MULTI(q6k_dp4a_multi4, 4, 5)
+DEFINE_Q6K_DP4A_MULTI(q6k_dp4a_multi8, 8, 4)
+DEFINE_Q6K_DP4A_MULTI(q6k_dp4a_multi16, 16, 3)
 "#;
 
 /// Device state of one multi-slot pass.
@@ -876,6 +1475,10 @@ impl SlotBatch {
     pub(super) fn clear_graphs(&mut self) {
         self.graphs.clear();
         self.last_slots.clear();
+    }
+
+    pub(super) fn has_q6k_kernels(&self) -> bool {
+        self.q6k_kernels.is_some()
     }
 }
 
@@ -947,8 +1550,10 @@ impl CudaBackend {
             return false;
         }
         let s = &self.weights.spec;
+        let has_prefill_gemm = self.functions.contains_key("gemm_f16")
+            || self.functions.contains_key("mmq_c1_pipe32");
         if self.slot_prefill_capacity() == 0
-            || !self.functions.contains_key("gemm_f16")
+            || !has_prefill_gemm
             || self.compute_cap.0 < 8
             || s.info.architecture == "olmo2"
             || s.residual_scale != 1.0
@@ -972,7 +1577,23 @@ impl CudaBackend {
         })
     }
 
-    /// Whether all layer projections are `Q6_K` and `q6k_prefill_mma64` can run `prefill_slot_chunks`.
+    fn q6k_prefill_mmq_available(&self) -> bool {
+        self.work.residual_mma3.is_some()
+            && std::env::var_os("PALITO_NO_Q6K_PREFILL_MMQ").is_none()
+            && [
+                "quantize32_q8",
+                "swiglu_quantize32_q8",
+                "mmq_c1_pipe32",
+                "mmq_c1_pipe32_splitk",
+                "mmq_c1_pipe64",
+                "mmq_c1_pipe128",
+                "mmq_splitk_reduce",
+            ]
+            .iter()
+            .all(|name| self.functions.contains_key(*name))
+    }
+
+    /// Whether all layer projections are `Q6_K` and `q6k_slot_prefill_forward` can run `prefill_slot_chunks`.
     pub(super) fn q6k_slot_prefill_supported(&mut self) -> bool {
         if !self.is_all_q6k_slot_prefill() {
             return false;
@@ -985,17 +1606,18 @@ impl CudaBackend {
             .is_some_and(|sb| sb.q6k_kernels.is_some())
     }
 
-    /// Runs `prefill_slot_chunks` forward pass on FP16 `hi+lo` Tensor Cores (`q6k_prefill_mma32`).
+    /// Runs `prefill_slot_chunks` forward pass on Q6_K (`q6k_dp4a_multi` for `n <= 16`,
+    /// `mmq_c1_pipe{32,64,128}` INT8 Tensor Cores for `n > 16`, zero FP16 dequantization).
     pub(super) fn q6k_slot_prefill_forward(&mut self, tokens: &[i32]) -> Result<()> {
         let slot_prefill = self
             .slot_prefill
             .take()
             .ok_or_else(|| failure("slot prompt batch state missing"))?;
-        let batch = self
+        let mut batch = self
             .slot_batch
             .take()
             .ok_or_else(|| failure("slot batch state missing"))?;
-        let res = self.q6k_slot_prefill_forward_inner(tokens, &slot_prefill, &batch);
+        let res = self.q6k_slot_prefill_forward_inner(tokens, &slot_prefill, &mut batch);
         self.slot_batch = Some(batch);
         drop(slot_prefill);
         res
@@ -1005,21 +1627,23 @@ impl CudaBackend {
         &mut self,
         tokens: &[i32],
         p: &super::slot_prefill::SlotPrefill,
-        batch: &SlotBatch,
+        batch: &mut SlotBatch,
     ) -> Result<()> {
         let q6k = batch
             .q6k_kernels
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| failure("Q6_K slot kernels missing"))?;
         let n = tokens.len();
         let n_i32 = n as i32;
-        let (w, heads, kv_heads, used, hidden_i32, embedding_scale, rope_base, neox, epsilon) = {
+        let (width_u, w, heads, kv_heads, used, hidden_u, hidden_i32, embedding_scale, rope_base, neox, epsilon) = {
             let s = &self.weights.spec;
             (
+                s.width,
                 s.width as i32,
                 s.heads as i32,
                 s.kv_heads as i32,
                 s.used as i32,
+                s.hidden,
                 s.hidden as i32,
                 s.embedding_scale,
                 s.rope_base,
@@ -1028,7 +1652,16 @@ impl CudaBackend {
             )
         };
         let activated = hidden_i32 * used * n_i32;
-        let gemm_fn = self.functions["gemm_f16"].clone();
+        let use_dp4a_small = n <= 24
+            && width_u % 256 == 0
+            && hidden_u % 128 == 0
+            && std::env::var_os("PALITO_NO_Q6K_DP4A_SLOT").is_none();
+        let use_mmq = !use_dp4a_small && n <= 96 && self.q6k_prefill_mmq_available();
+        let gemm_fn = if !use_dp4a_small && !use_mmq {
+            Some(self.functions["gemm_f16"].clone())
+        } else {
+            None
+        };
         let total_width = w * n_i32;
         let vector = |size: i32| ((size as u32).div_ceil(256), 1, 1);
         {
@@ -1066,62 +1699,105 @@ impl CudaBackend {
         let n_layers = self.weights.layers.len();
         let segments = p.count;
         for index in 0..n_layers {
-            {
+            if use_dp4a_small {
                 let l = &self.weights.layers[index];
-                transformer_norm!(
-                    self,
-                    &self.work.x,
-                    l.norm.as_ref(),
-                    None::<&DeviceTensor>,
-                    n_i32,
-                    w,
-                    epsilon
-                );
-            }
-            if n <= 48 {
-                let l = &self.weights.layers[index];
-                Self::launch_q6k_prefill_small24(
-                    &self.stream,
-                    &q6k.prefill_small64,
-                    (&l.q, &mut self.work.q),
-                    Some((&l.k, &mut self.work.k)),
-                    Some((&l.v, &mut self.work.v)),
-                    &self.work.normalized,
-                    None,
-                    n_i32,
-                )?;
+                let x_base = self.work.x.device_ptr(&self.stream).0;
+                let q_base = self.work.q.device_ptr(&self.stream).0;
+                let k_base = self.work.k.device_ptr(&self.stream).0;
+                let v_base = self.work.v.device_ptr(&self.stream).0;
+                for off in (0..n).step_by(8) {
+                    let cnt = (n - off).min(8) as i32;
+                    let x_ptr = x_base + (off * width_u * 4) as u64;
+                    let q_ptr = q_base + (off * l.q.rows as usize * 4) as u64;
+                    let k_ptr = k_base + (off * l.k.rows as usize * 4) as u64;
+                    let v_ptr = v_base + (off * l.v.rows as usize * 4) as u64;
+                    Self::launch_q6k_rmsnorm_q8_ptr(
+                        &self.stream,
+                        q6k,
+                        x_ptr,
+                        l.norm.as_ref(),
+                        w,
+                        epsilon,
+                        cnt,
+                        &mut self.work.status,
+                    )?;
+                    Self::launch_q6k_dp4a_multi_ptr(
+                        &self.stream,
+                        q6k,
+                        (&l.q, q_ptr),
+                        Some((&l.k, k_ptr)),
+                        Some((&l.v, v_ptr)),
+                        cnt,
+                    )?;
+                }
             } else {
-                let l = &self.weights.layers[index];
-                Self::launch_q6k_dequant_gemm_f16(
-                    &self.stream,
-                    &q6k.dequant_f16,
-                    &gemm_fn,
-                    &q6k.f16_scratch,
-                    &l.q,
-                    &self.work.normalized,
-                    &mut self.work.q,
-                    n_i32,
-                )?;
-                Self::launch_q6k_dequant_gemm_f16(
-                    &self.stream,
-                    &q6k.dequant_f16,
-                    &gemm_fn,
-                    &q6k.f16_scratch,
-                    &l.k,
-                    &self.work.normalized,
-                    &mut self.work.k,
-                    n_i32,
-                )?;
-                Self::launch_q6k_dequant_gemm_f16(
-                    &self.stream,
-                    &q6k.dequant_f16,
-                    &gemm_fn,
-                    &q6k.f16_scratch,
-                    &l.v,
-                    &self.work.normalized,
-                    &mut self.work.v,
-                    n_i32,
-                )?;
+                {
+                    let l = &self.weights.layers[index];
+                    transformer_norm!(
+                        self,
+                        &self.work.x,
+                        l.norm.as_ref(),
+                        None::<&DeviceTensor>,
+                        n_i32,
+                        w,
+                        epsilon
+                    );
+                }
+                if use_mmq {
+                    self.quantize_slot_q8_from_normalized(n_i32 * w)?;
+                    self.launch_q6k_prefill_mmq(index, SlotProj::Q, n_i32, &mut q6k.partials)?;
+                    self.launch_q6k_prefill_mmq(index, SlotProj::K, n_i32, &mut q6k.partials)?;
+                    self.launch_q6k_prefill_mmq(index, SlotProj::V, n_i32, &mut q6k.partials)?;
+                } else if n <= 48 {
+                    let l = &self.weights.layers[index];
+                    Self::launch_q6k_prefill_small24(
+                        &self.stream,
+                        &q6k.prefill_small64,
+                        (&l.q, &mut self.work.q),
+                        Some((&l.k, &mut self.work.k)),
+                        Some((&l.v, &mut self.work.v)),
+                        &self.work.normalized,
+                        None,
+                        n_i32,
+                    )?;
+                } else {
+                    let f16_scratch = q6k
+                        .f16_scratch
+                        .as_ref()
+                        .ok_or_else(|| failure("Q6_K f16 scratch missing"))?;
+                    let gemm_fn = gemm_fn.as_ref().unwrap();
+                    let l = &self.weights.layers[index];
+                    Self::launch_q6k_dequant_gemm_f16(
+                        &self.stream,
+                        &q6k.dequant_f16,
+                        gemm_fn,
+                        f16_scratch,
+                        &l.q,
+                        &self.work.normalized,
+                        &mut self.work.q,
+                        n_i32,
+                    )?;
+                    Self::launch_q6k_dequant_gemm_f16(
+                        &self.stream,
+                        &q6k.dequant_f16,
+                        gemm_fn,
+                        f16_scratch,
+                        &l.k,
+                        &self.work.normalized,
+                        &mut self.work.k,
+                        n_i32,
+                    )?;
+                    Self::launch_q6k_dequant_gemm_f16(
+                        &self.stream,
+                        &q6k.dequant_f16,
+                        gemm_fn,
+                        f16_scratch,
+                        &l.v,
+                        &self.work.normalized,
+                        &mut self.work.v,
+                        n_i32,
+                    )?;
+                }
             }
             {
                 let l = &self.weights.layers[index];
@@ -1164,7 +1840,109 @@ impl CudaBackend {
                     &p.segments
                 );
             }
-            if n <= 48 {
+            if use_dp4a_small {
+                let l = &self.weights.layers[index];
+                let gate = l.gate.as_ref().unwrap();
+                let o_w = l.output.width as usize;
+                let x_base = self.work.x.device_ptr(&self.stream).0;
+                let att_base = self.work.attended.device_ptr(&self.stream).0;
+                let proj_base = self.work.projected.device_ptr(&self.stream).0;
+                let gate_base = self.work.gate.device_ptr(&self.stream).0;
+                let up_base = self.work.up.device_ptr(&self.stream).0;
+                let down_base = self.work.down.device_ptr(&self.stream).0;
+                for off in (0..n).step_by(8) {
+                    let cnt = (n - off).min(8) as i32;
+                    let x_ptr = x_base + (off * width_u * 4) as u64;
+                    let att_ptr = att_base + (off * o_w * 4) as u64;
+                    let down_ptr = down_base + (off * width_u * 4) as u64;
+                    Self::launch_q6k_rmsnorm_q8_ptr(
+                        &self.stream,
+                        q6k,
+                        att_ptr,
+                        None,
+                        l.output.width,
+                        -1.0,
+                        cnt,
+                        &mut self.work.status,
+                    )?;
+                    Self::launch_q6k_dp4a_multi_ptr(
+                        &self.stream,
+                        q6k,
+                        (&l.output, proj_base),
+                        None,
+                        None,
+                        cnt,
+                    )?;
+                    Self::launch_q6k_res_rmsnorm_q8_ptr(
+                        &self.stream,
+                        q6k,
+                        x_ptr,
+                        proj_base,
+                        l.ffn_norm.as_ref(),
+                        w,
+                        epsilon,
+                        cnt,
+                        &mut self.work.status,
+                    )?;
+                    Self::launch_q6k_dp4a_multi_ptr(
+                        &self.stream,
+                        q6k,
+                        (gate, gate_base),
+                        Some((&l.up, up_base)),
+                        None,
+                        cnt,
+                    )?;
+                    Self::launch_q6k_swiglu_q8(
+                        &self.stream,
+                        q6k,
+                        &self.work.gate,
+                        &self.work.up,
+                        hidden_i32,
+                        cnt,
+                        &mut self.work.status,
+                    )?;
+                    Self::launch_q6k_dp4a_multi_ptr(
+                        &self.stream,
+                        q6k,
+                        (&l.down, down_ptr),
+                        None,
+                        None,
+                        cnt,
+                    )?;
+                }
+                launch!(
+                    self,
+                    "residual",
+                    vector(total_width),
+                    &mut self.work.x,
+                    &self.work.down,
+                    &total_width
+                );
+                continue;
+            }
+            if use_mmq {
+                let o_count = n_i32 * self.weights.layers[index].output.width;
+                {
+                    let work = self
+                        .work
+                        .residual_mma3
+                        .as_mut()
+                        .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
+                    work.format = ResidualFormat::Single;
+                    launch!(
+                        self,
+                        "quantize32_q8",
+                        ((o_count as u32).div_ceil(256), 1, 1),
+                        &self.work.attended,
+                        &mut work.values,
+                        &mut work.scales,
+                        &mut work.sums,
+                        &o_count,
+                        &mut self.work.status
+                    );
+                }
+                self.launch_q6k_prefill_mmq(index, SlotProj::Output, n_i32, &mut q6k.partials)?;
+            } else if n <= 48 {
                 let l = &self.weights.layers[index];
                 Self::launch_q6k_prefill_small24(
                     &self.stream,
@@ -1177,12 +1955,17 @@ impl CudaBackend {
                     n_i32,
                 )?;
             } else {
+                let f16_scratch = q6k
+                    .f16_scratch
+                    .as_ref()
+                    .ok_or_else(|| failure("Q6_K f16 scratch missing"))?;
+                let gemm_fn = gemm_fn.as_ref().unwrap();
                 let l = &self.weights.layers[index];
                 Self::launch_q6k_dequant_gemm_f16(
                     &self.stream,
                     &q6k.dequant_f16,
-                    &gemm_fn,
-                    &q6k.f16_scratch,
+                    gemm_fn,
+                    f16_scratch,
                     &l.output,
                     &self.work.attended,
                     &mut self.work.projected,
@@ -1209,7 +1992,32 @@ impl CudaBackend {
                     epsilon
                 );
             }
-            if n <= 48 {
+            if use_mmq {
+                self.quantize_slot_q8_from_normalized(n_i32 * w)?;
+                self.launch_q6k_prefill_mmq(index, SlotProj::Gate, n_i32, &mut q6k.partials)?;
+                self.launch_q6k_prefill_mmq(index, SlotProj::Up, n_i32, &mut q6k.partials)?;
+                {
+                    let work = self
+                        .work
+                        .residual_mma3
+                        .as_mut()
+                        .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
+                    work.format = ResidualFormat::Single;
+                    launch!(
+                        self,
+                        "swiglu_quantize32_q8",
+                        ((activated as u32).div_ceil(256), 1, 1),
+                        &self.work.gate,
+                        &self.work.up,
+                        &mut work.values,
+                        &mut work.scales,
+                        &mut work.sums,
+                        &activated,
+                        &mut self.work.status
+                    );
+                }
+                self.launch_q6k_prefill_mmq(index, SlotProj::Down, n_i32, &mut q6k.partials)?;
+            } else if n <= 48 {
                 let l = &self.weights.layers[index];
                 let gate = l.gate.as_ref().unwrap();
                 Self::launch_q6k_prefill_small24(
@@ -1233,14 +2041,19 @@ impl CudaBackend {
                     n_i32,
                 )?;
             } else {
+                let f16_scratch = q6k
+                    .f16_scratch
+                    .as_ref()
+                    .ok_or_else(|| failure("Q6_K f16 scratch missing"))?;
+                let gemm_fn = gemm_fn.as_ref().unwrap();
                 {
                     let l = &self.weights.layers[index];
                     let gate = l.gate.as_ref().unwrap();
                     Self::launch_q6k_dequant_gemm_f16(
                         &self.stream,
                         &q6k.dequant_f16,
-                        &gemm_fn,
-                        &q6k.f16_scratch,
+                        gemm_fn,
+                        f16_scratch,
                         gate,
                         &self.work.normalized,
                         &mut self.work.gate,
@@ -1249,8 +2062,8 @@ impl CudaBackend {
                     Self::launch_q6k_dequant_gemm_f16(
                         &self.stream,
                         &q6k.dequant_f16,
-                        &gemm_fn,
-                        &q6k.f16_scratch,
+                        gemm_fn,
+                        f16_scratch,
                         &l.up,
                         &self.work.normalized,
                         &mut self.work.up,
@@ -1270,8 +2083,8 @@ impl CudaBackend {
                     Self::launch_q6k_dequant_gemm_f16(
                         &self.stream,
                         &q6k.dequant_f16,
-                        &gemm_fn,
-                        &q6k.f16_scratch,
+                        gemm_fn,
+                        f16_scratch,
                         &l.down,
                         &self.work.gate,
                         &mut self.work.down,
@@ -1363,9 +2176,67 @@ impl CudaBackend {
             })
     }
 
+    /// Pure `&self` check for whether all layer + output projections are `Q6_K` and eligible
+    /// for the fused `Q6_K x Q8_1` (`dp4a`) graphed slot decode engine (`1 <= n <= 16`).
+    fn is_all_q6k_dp4a_candidate(&self) -> bool {
+        #[cfg(feature = "qtip-research")]
+        if self.plt1_hyb.is_some() || self.qtip.is_some() {
+            return false;
+        }
+        if self.compute_cap.0 < 8
+            || std::env::var_os("PALITO_NO_Q6K_DP4A_SLOT").is_some()
+            || !self.slot_batch_fast_supported()
+        {
+            return false;
+        }
+        let s = &self.weights.spec;
+        if s.width % 256 != 0
+            || s.hidden % 128 != 0
+            || s.dim != 128
+            || s.used != 1
+            || self.weights.output_norm_bias.is_some()
+            || self.weights.rope_factors.is_some()
+            || !self.functions.contains_key("qkv_rope_cache_slots")
+        {
+            return false;
+        }
+        let out = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.embedding);
+        if out.kind != 14 || out.width % 256 != 0 {
+            return false;
+        }
+        self.weights.layers.iter().all(|l| {
+            l.q_norm.is_some()
+                && l.k_norm.is_some()
+                && l.gate.as_ref().is_some_and(|g| {
+                    [&l.q, &l.k, &l.v, &l.output, g, &l.up, &l.down]
+                        .into_iter()
+                        .all(|t| t.kind == 14 && t.width % 256 == 0)
+                })
+        })
+    }
+
+    fn slot_batch_q6k_dp4a_eligible_with(&self, batch: &SlotBatch, n: usize) -> bool {
+        (1..=8).contains(&n)
+            && self.is_all_q6k_dp4a_candidate()
+            && batch.q6k_kernels.as_ref().is_some_and(|q| q.all_q6k)
+    }
+
+    fn slot_batch_q6k_dp4a_eligible(&self, n: usize) -> bool {
+        self.slot_batch
+            .as_ref()
+            .is_some_and(|b| self.slot_batch_q6k_dp4a_eligible_with(b, n))
+    }
+
     /// Leading positions whose K/V every slot in `rows` holds byte for byte, when
     /// long enough to attend once for all rows; else 0.
     fn shared_slot_prefix(&self, rows: &[SlotToken]) -> usize {
+        if rows.len() < 2 {
+            return 0;
+        }
         let cascade = [
             "attention_slots_prefix",
             "attention_slots_suffix",
@@ -1436,9 +2307,19 @@ impl CudaBackend {
 
     /// Evaluates each row's token on its slot and returns each slot's greedy next
     /// token. Every slot must be ready to evaluate at `position` (its live context).
+    /// For `rows.len() == 1`, runs only on all-Q6_K graphed decode (`q6k_dp4a_multi1`);
+    /// other backends (such as PLT1, which uses its pipelined solo decode graph) return
+    /// an empty Vec to signal the scheduler to fall through to `turn()`.
     pub(super) fn decode_slots(&mut self, rows: &[SlotToken]) -> Result<Vec<i32>> {
         let n = rows.len();
-        if n < 2 || n > self.slot_batch_capacity() {
+        if n == 1 {
+            if self.slot_batch_capacity() < 2
+                || !self.is_all_q6k_dp4a_candidate()
+                || std::env::var_os("PALITO_NO_SLOT_GRAPH").is_some()
+            {
+                return Ok(Vec::new());
+            }
+        } else if n < 2 || n > self.slot_batch_capacity() {
             return Err(invalid("slot batch size out of range"));
         }
         let context = self.weights.spec.info.context_tokens as usize;
@@ -1565,6 +2446,13 @@ impl CudaBackend {
             && std::env::var_os("PALITO_NO_FUSED_SLOT_PLT1").is_none()
         {
             return self.slot_batch_forward_plt1_prepacked(n, batch, prt);
+        }
+        if self.slot_batch_q6k_dp4a_eligible_with(batch, n) {
+            let q6k = batch
+                .q6k_kernels
+                .as_ref()
+                .expect("checked slot_batch_q6k_dp4a_eligible_with");
+            return self.slot_batch_forward_q6k_dp4a(n, batch, q6k);
         }
 
         let (
@@ -2456,11 +3344,385 @@ impl CudaBackend {
         Ok(splits)
     }
 
-    /// Output norm + batched LM head (`matvec_q6k_mma16` for all `n >= 2` on Q6_K!) + argmax.
+    /// Fused `Q6_K x Q8_1` (`dp4a`) graphed multi-slot forward pass (`1 <= n <= 16`).
+    /// Leaves `output_norm(x)` quantized in `(q6k.x_qs4, q6k.x_d)` for `slot_batch_tail`.
+    fn slot_batch_forward_q6k_dp4a(
+        &mut self,
+        n: usize,
+        batch: &SlotBatch,
+        q6k: &Q6kSlotKernels,
+    ) -> Result<()> {
+        let (w, heads, kv_heads, hidden_i32, neox, embedding_scale, rope_base, epsilon) = {
+            let s = &self.weights.spec;
+            (
+                s.width as i32,
+                s.heads as i32,
+                s.kv_heads as i32,
+                s.hidden as i32,
+                i32::from(s.neox),
+                s.embedding_scale,
+                s.rope_base,
+                s.epsilon,
+            )
+        };
+        let n_i32 = n as i32;
+        let total_width = w * n_i32;
+        let stride_u = (n.next_power_of_two()).clamp(1, MAX_ROWS) as u32;
+        let stride_i = stride_u as i32;
+        let vector = |size: i32| ((size as u32).div_ceil(256), 1, 1);
+
+        let emb = &self.weights.embedding;
+        launch!(
+            self,
+            "prefill_embedding",
+            ((w as u32).div_ceil(256), n as u32, 1),
+            &emb.bytes,
+            &emb.kind,
+            self.work.tokens.as_ref().unwrap(),
+            &mut self.work.x,
+            &w
+        );
+        if embedding_scale != 1.0 {
+            launch!(
+                self,
+                "gemma_embedding_scale",
+                vector(total_width),
+                &mut self.work.x,
+                &total_width,
+                &embedding_scale
+            );
+        }
+
+        // Layer 0 Attn RMSNorm -> transposed Q8_1 `(x_qs4, x_d)`.
+        {
+            let l0 = &self.weights.layers[0];
+            Self::launch_q6k_rmsnorm_q8(
+                &self.stream,
+                q6k,
+                &self.work.x,
+                l0.norm.as_ref(),
+                w,
+                epsilon,
+                n_i32,
+                &mut self.work.status,
+            )?;
+        }
+
+        let n_layers = self.weights.layers.len();
+        for index in 0..n_layers {
+            let key_table = batch.keys.slice(index * n..(index + 1) * n);
+            let value_table = batch.values.slice(index * n..(index + 1) * n);
+
+            // 1. Fused Q + K + V projection (2 aligned __ldg/sb, 2x sb unroll, 0 SMEM)
+            {
+                let l = &self.weights.layers[index];
+                Self::launch_q6k_dp4a_multi(
+                    &self.stream,
+                    q6k,
+                    (&l.q, &mut self.work.q),
+                    Some((&l.k, &mut self.work.k)),
+                    Some((&l.v, &mut self.work.v)),
+                    n_i32,
+                )?;
+            }
+
+            // 2. Fused Q/K head norm + RoPE + per-slot FP16 KV cache write
+            {
+                let l = &self.weights.layers[index];
+                let qn = l.q_norm.as_ref().unwrap();
+                let kn = l.k_norm.as_ref().unwrap();
+                launch!(
+                    self,
+                    "qkv_rope_cache_slots",
+                    ((heads + kv_heads) as u32, n as u32, 1),
+                    &mut self.work.q,
+                    &qn.bytes,
+                    &heads,
+                    &mut self.work.k,
+                    &kn.bytes,
+                    &self.work.v,
+                    &key_table,
+                    &value_table,
+                    &kv_heads,
+                    &epsilon,
+                    &batch.positions,
+                    &rope_base,
+                    &neox
+                );
+            }
+
+            // 3. Multi-slot attention (cascade when shared prefix >= 256, else per-slot MMA)
+            if batch.prefix_len > 0 {
+                let group = (heads / kv_heads) as u32;
+                let c_stride = batch.prefix_chunks + batch.chunks;
+                launch!(
+                    self,
+                    "attention_slots_prefix",
+                    (
+                        kv_heads as u32,
+                        batch.prefix_chunks as u32,
+                        (n as u32 * group).div_ceil(64)
+                    ); 128,
+                    &self.work.q,
+                    &key_table,
+                    &value_table,
+                    &batch.partials,
+                    &heads,
+                    &kv_heads,
+                    &n_i32,
+                    &batch.prefix_len,
+                    &c_stride
+                );
+                launch!(
+                    self,
+                    "attention_slots_suffix",
+                    (kv_heads as u32, batch.chunks as u32, n as u32); 32,
+                    &self.work.q,
+                    &key_table,
+                    &value_table,
+                    &batch.partials,
+                    &heads,
+                    &kv_heads,
+                    &batch.positions,
+                    &batch.prefix_len,
+                    &batch.prefix_chunks
+                );
+            } else {
+                let chunks = batch.chunks;
+                launch!(
+                    self,
+                    "attention_decode_mma_slots",
+                    (kv_heads as u32, chunks as u32, n as u32); 32,
+                    &self.work.q,
+                    &key_table,
+                    &value_table,
+                    &batch.partials,
+                    &heads,
+                    &kv_heads,
+                    &batch.positions
+                );
+            }
+
+            // 4. Fused attention combine + Q8_1 quantization directly into `(x_qs4, x_d)`
+            {
+                let mut cb = self.stream.launch_builder(&q6k.combine_o_q8_1);
+                cb.arg(&batch.partials)
+                    .arg(&q6k.x_qs4)
+                    .arg(&q6k.x_d)
+                    .arg(&heads)
+                    .arg(&batch.prefix_chunks)
+                    .arg(&batch.chunks)
+                    .arg(&batch.prefix_len)
+                    .arg(&batch.positions)
+                    .arg(&n_i32)
+                    .arg(&stride_i)
+                    .arg(&mut self.work.status);
+                unsafe {
+                    cb.launch(LaunchConfig {
+                        grid_dim: (heads as u32, stride_u, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map(|_| ())
+                .map_err(failure)?;
+            }
+
+            // 5. Output projection
+            {
+                let l = &self.weights.layers[index];
+                Self::launch_q6k_dp4a_multi(
+                    &self.stream,
+                    q6k,
+                    (&l.output, &mut self.work.projected),
+                    None,
+                    None,
+                    n_i32,
+                )?;
+            }
+
+            // 6. Fused post-attention residual + FFN RMSNorm -> `(x_qs4, x_d)`
+            {
+                let l = &self.weights.layers[index];
+                Self::launch_q6k_res_rmsnorm_q8(
+                    &self.stream,
+                    q6k,
+                    &mut self.work.x,
+                    &self.work.projected,
+                    l.ffn_norm.as_ref(),
+                    w,
+                    epsilon,
+                    n_i32,
+                    &mut self.work.status,
+                )?;
+            }
+
+            // 7. Fused Gate + Up projection
+            {
+                let l = &self.weights.layers[index];
+                let gate = l.gate.as_ref().unwrap();
+                Self::launch_q6k_dp4a_multi(
+                    &self.stream,
+                    q6k,
+                    (gate, &mut self.work.gate),
+                    Some((&l.up, &mut self.work.up)),
+                    None,
+                    n_i32,
+                )?;
+            }
+
+            // 8. Fused SwiGLU + Q8_1 quantization -> `(x_qs4, x_d)`
+            Self::launch_q6k_swiglu_q8(
+                &self.stream,
+                q6k,
+                &self.work.gate,
+                &self.work.up,
+                hidden_i32,
+                n_i32,
+                &mut self.work.status,
+            )?;
+
+            // 9. Down projection
+            {
+                let l = &self.weights.layers[index];
+                Self::launch_q6k_dp4a_multi(
+                    &self.stream,
+                    q6k,
+                    (&l.down, &mut self.work.down),
+                    None,
+                    None,
+                    n_i32,
+                )?;
+            }
+
+            // 10. Fused post-FFN residual + next layer Attn RMSNorm (or final output_norm!) -> `(x_qs4, x_d)`
+            let next_norm = if index + 1 < n_layers {
+                self.weights.layers[index + 1].norm.as_ref()
+            } else {
+                self.weights.output_norm.as_ref()
+            };
+            Self::launch_q6k_res_rmsnorm_q8(
+                &self.stream,
+                q6k,
+                &mut self.work.x,
+                &self.work.down,
+                next_norm,
+                w,
+                epsilon,
+                n_i32,
+                &mut self.work.status,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Runs `output_norm` + `q6k_dp4a_multi` LM head from `self.work.x[0 .. k * width]`
+    /// into `self.work.batch_logits` (`1 <= k <= 8`) for `slot_prefill`.
+    pub(super) fn slot_batch_q6k_lmhead_from_x(&mut self, k: usize) -> Result<bool> {
+        if !(1..=8).contains(&k)
+            || self.weights.output_norm_bias.is_some()
+            || std::env::var_os("PALITO_NO_Q6K_DP4A_SLOT").is_some()
+        {
+            return Ok(false);
+        }
+        let out_t = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.embedding);
+        if out_t.kind != 14 || out_t.width % 256 != 0 {
+            return Ok(false);
+        }
+        if self.ensure_slot_batch_init().is_err() {
+            return Ok(false);
+        }
+        let has_q6k = self
+            .slot_batch
+            .as_ref()
+            .is_some_and(|sb| sb.q6k_kernels.is_some());
+        if !has_q6k {
+            return Ok(false);
+        }
+        self.ensure_slot_batch_outputs()?;
+        let k_i32 = k as i32;
+        let w = self.weights.spec.width as i32;
+        let eps = self.weights.spec.epsilon;
+        let q6k = self
+            .slot_batch
+            .as_ref()
+            .unwrap()
+            .q6k_kernels
+            .as_ref()
+            .unwrap();
+        Self::launch_q6k_rmsnorm_q8(
+            &self.stream,
+            q6k,
+            &self.work.x,
+            self.weights.output_norm.as_ref(),
+            w,
+            eps,
+            k_i32,
+            &mut self.work.status,
+        )?;
+        let out_t = self
+            .weights
+            .output
+            .as_ref()
+            .unwrap_or(&self.weights.embedding);
+        let batch_logits = self.work.batch_logits.as_mut().unwrap();
+        Self::launch_q6k_dp4a_multi(
+            &self.stream,
+            q6k,
+            (out_t, batch_logits),
+            None,
+            None,
+            k_i32,
+        )?;
+        Ok(true)
+    }
+
+    /// Output norm + batched LM head + argmax.
     fn slot_batch_tail(&mut self, n: usize) -> Result<()> {
         let n_i32 = n as i32;
         let width_i32 = self.weights.spec.width as i32;
         let vocab_i32 = self.weights.spec.info.vocab_tokens as i32;
+
+        if self.slot_batch_q6k_dp4a_eligible(n) {
+            // `slot_batch_forward_q6k_dp4a` already ran fused `output_norm -> (x_qs4, x_d)`.
+            let q6k = self
+                .slot_batch
+                .as_ref()
+                .unwrap()
+                .q6k_kernels
+                .as_ref()
+                .unwrap();
+            let t = self
+                .weights
+                .output
+                .as_ref()
+                .unwrap_or(&self.weights.embedding);
+            let batch_logits = self.work.batch_logits.as_mut().unwrap();
+            Self::launch_q6k_dp4a_multi(
+                &self.stream,
+                q6k,
+                (t, batch_logits),
+                None,
+                None,
+                n_i32,
+            )?;
+            let batch_logits_ref = self.work.batch_logits.as_ref().unwrap();
+            let batch_tokens = self.work.batch_tokens.as_mut().unwrap();
+            launch!(
+                self,
+                "greedy_batch_argmax",
+                (n as u32, 1, 1),
+                batch_logits_ref,
+                &vocab_i32,
+                batch_tokens,
+                &mut self.work.status
+            );
+            return Ok(());
+        }
 
         transformer_norm!(
             self,
@@ -2549,6 +3811,348 @@ impl CudaBackend {
             batch_tokens,
             &mut self.work.status
         );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_q6k_rmsnorm_q8_ptr(
+        stream: &cudarc::driver::CudaStream,
+        q6k: &Q6kSlotKernels,
+        x_ptr: u64,
+        norm_w: Option<&DeviceTensor>,
+        width: i32,
+        epsilon: f32,
+        tokens: i32,
+        status: &mut CudaSlice<i32>,
+    ) -> Result<()> {
+        let stride = (tokens as usize).next_power_of_two().clamp(1, MAX_ROWS) as i32;
+        let nw_ptr = norm_w.map_or(0u64, |t| t.bytes.device_ptr(stream).0);
+        let n4 = (width as u32 / 4).clamp(32, 1024);
+        let threads = (n4 / 32) * 32;
+        let mut b = stream.launch_builder(&q6k.rmsnorm_q8_1);
+        b.arg(&x_ptr)
+            .arg(&nw_ptr)
+            .arg(&q6k.x_qs4)
+            .arg(&q6k.x_d)
+            .arg(&width)
+            .arg(&epsilon)
+            .arg(&tokens)
+            .arg(&stride)
+            .arg(status);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (stride as u32, 1, 1),
+                block_dim: (threads, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map(|_| ())
+        .map_err(failure)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_q6k_rmsnorm_q8(
+        stream: &cudarc::driver::CudaStream,
+        q6k: &Q6kSlotKernels,
+        x: &CudaSlice<f32>,
+        norm_w: Option<&DeviceTensor>,
+        width: i32,
+        epsilon: f32,
+        tokens: i32,
+        status: &mut CudaSlice<i32>,
+    ) -> Result<()> {
+        let x_ptr = x.device_ptr(stream).0;
+        Self::launch_q6k_rmsnorm_q8_ptr(stream, q6k, x_ptr, norm_w, width, epsilon, tokens, status)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_q6k_res_rmsnorm_q8_ptr(
+        stream: &cudarc::driver::CudaStream,
+        q6k: &Q6kSlotKernels,
+        x_ptr: u64,
+        delta_ptr: u64,
+        norm_w: Option<&DeviceTensor>,
+        width: i32,
+        epsilon: f32,
+        tokens: i32,
+        status: &mut CudaSlice<i32>,
+    ) -> Result<()> {
+        let stride = (tokens as usize).next_power_of_two().clamp(1, MAX_ROWS) as i32;
+        let nw_ptr = norm_w.map_or(0u64, |t| t.bytes.device_ptr(stream).0);
+        let n4 = (width as u32 / 4).clamp(32, 1024);
+        let threads = (n4 / 32) * 32;
+        let mut b = stream.launch_builder(&q6k.res_rmsnorm_q8_1);
+        b.arg(&x_ptr)
+            .arg(&delta_ptr)
+            .arg(&nw_ptr)
+            .arg(&q6k.x_qs4)
+            .arg(&q6k.x_d)
+            .arg(&width)
+            .arg(&epsilon)
+            .arg(&tokens)
+            .arg(&stride)
+            .arg(status);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (stride as u32, 1, 1),
+                block_dim: (threads, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map(|_| ())
+        .map_err(failure)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_q6k_res_rmsnorm_q8(
+        stream: &cudarc::driver::CudaStream,
+        q6k: &Q6kSlotKernels,
+        x: &mut CudaSlice<f32>,
+        delta: &CudaSlice<f32>,
+        norm_w: Option<&DeviceTensor>,
+        width: i32,
+        epsilon: f32,
+        tokens: i32,
+        status: &mut CudaSlice<i32>,
+    ) -> Result<()> {
+        let x_ptr = x.device_ptr(stream).0;
+        let delta_ptr = delta.device_ptr(stream).0;
+        Self::launch_q6k_res_rmsnorm_q8_ptr(
+            stream, q6k, x_ptr, delta_ptr, norm_w, width, epsilon, tokens, status,
+        )
+    }
+
+    fn launch_q6k_swiglu_q8(
+        stream: &cudarc::driver::CudaStream,
+        q6k: &Q6kSlotKernels,
+        gate: &CudaSlice<f32>,
+        up: &CudaSlice<f32>,
+        hidden: i32,
+        tokens: i32,
+        status: &mut CudaSlice<i32>,
+    ) -> Result<()> {
+        let stride = (tokens as usize).next_power_of_two().clamp(1, MAX_ROWS) as i32;
+        let mut b = stream.launch_builder(&q6k.swiglu_q8_1);
+        b.arg(gate)
+            .arg(up)
+            .arg(&q6k.x_qs4)
+            .arg(&q6k.x_d)
+            .arg(&hidden)
+            .arg(&tokens)
+            .arg(&stride)
+            .arg(status);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: ((hidden as u32) / 128, stride as u32, 1),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map(|_| ())
+        .map_err(failure)
+    }
+
+    fn launch_q6k_dp4a_multi_ptr(
+        stream: &cudarc::driver::CudaStream,
+        q6k: &Q6kSlotKernels,
+        m0: (&DeviceTensor, u64),
+        m1: Option<(&DeviceTensor, u64)>,
+        m2: Option<(&DeviceTensor, u64)>,
+        tokens: i32,
+    ) -> Result<()> {
+        let rows0 = m0.0.rows;
+        let rows1 = m1.as_ref().map_or(0, |m| m.0.rows);
+        let rows2 = m2.as_ref().map_or(0, |m| m.0.rows);
+        let total_rows = (rows0 + rows1 + rows2) as usize;
+        let superblocks = (m0.0.width as usize / 256).max(1);
+        let mut wpr = 1i32;
+        while wpr < 4
+            && (wpr as usize) * 4 <= superblocks
+            && total_rows * (wpr as usize) < 16384
+        {
+            wpr *= 2;
+        }
+        let rpb = 8 / wpr;
+        let rb0 = (rows0 + rpb - 1) / rpb;
+        let rb1 = if rows1 > 0 { (rows1 + rpb - 1) / rpb } else { 0 };
+        let rb2 = if rows2 > 0 { (rows2 + rpb - 1) / rpb } else { 0 };
+        let total_rb = (rb0 + rb1 + rb2) as u32;
+
+        let w0_ptr = m0.0.bytes.device_ptr(stream).0;
+        let w1_ptr = m1.as_ref().map_or(w0_ptr, |m| m.0.bytes.device_ptr(stream).0);
+        let w2_ptr = m2.as_ref().map_or(w0_ptr, |m| m.0.bytes.device_ptr(stream).0);
+        let y0_ptr = m0.1;
+        let y1_ptr = m1.as_ref().map_or(y0_ptr, |m| m.1);
+        let y2_ptr = m2.as_ref().map_or(y0_ptr, |m| m.1);
+
+        let func = match tokens {
+            ..=1 => &q6k.dp4a_multi1,
+            2 => &q6k.dp4a_multi2,
+            3..=4 => &q6k.dp4a_multi4,
+            5..=8 => &q6k.dp4a_multi8,
+            _ => &q6k.dp4a_multi16,
+        };
+        let mut b = stream.launch_builder(func);
+        b.arg(&w0_ptr)
+            .arg(&w1_ptr)
+            .arg(&w2_ptr)
+            .arg(&y0_ptr)
+            .arg(&y1_ptr)
+            .arg(&y2_ptr)
+            .arg(&rows0)
+            .arg(&rows1)
+            .arg(&rows2)
+            .arg(&rb0)
+            .arg(&rb1)
+            .arg(&q6k.x_qs4)
+            .arg(&q6k.x_d)
+            .arg(&m0.0.width)
+            .arg(&tokens)
+            .arg(&wpr);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (total_rb, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map(|_| ())
+        .map_err(failure)
+    }
+
+    fn launch_q6k_dp4a_multi(
+        stream: &cudarc::driver::CudaStream,
+        q6k: &Q6kSlotKernels,
+        m0: (&DeviceTensor, &mut CudaSlice<f32>),
+        m1: Option<(&DeviceTensor, &mut CudaSlice<f32>)>,
+        m2: Option<(&DeviceTensor, &mut CudaSlice<f32>)>,
+        tokens: i32,
+    ) -> Result<()> {
+        let y0 = m0.1.device_ptr(stream).0;
+        let m1p = m1.map(|(t, y)| (t, y.device_ptr(stream).0));
+        let m2p = m2.map(|(t, y)| (t, y.device_ptr(stream).0));
+        Self::launch_q6k_dp4a_multi_ptr(stream, q6k, (m0.0, y0), m1p, m2p, tokens)
+    }
+
+    fn launch_q6k_prefill_mmq(
+        &mut self,
+        layer: usize,
+        proj: SlotProj,
+        tokens: i32,
+        partials: &mut CudaSlice<f32>,
+    ) -> Result<()> {
+        let l = &self.weights.layers[layer];
+        let t = match proj {
+            SlotProj::Q => &l.q,
+            SlotProj::K => &l.k,
+            SlotProj::V => &l.v,
+            SlotProj::Output => &l.output,
+            SlotProj::Gate => l.gate.as_ref().unwrap(),
+            SlotProj::Up => &l.up,
+            SlotProj::Down => &l.down,
+        };
+        let out = match proj {
+            SlotProj::Q => &mut self.work.q,
+            SlotProj::K => &mut self.work.k,
+            SlotProj::V => &mut self.work.v,
+            SlotProj::Output => &mut self.work.projected,
+            SlotProj::Gate => &mut self.work.gate,
+            SlotProj::Up => &mut self.work.up,
+            SlotProj::Down => &mut self.work.down,
+        };
+        let work = self
+            .work
+            .residual_mma3
+            .as_ref()
+            .ok_or_else(|| failure("residual MMA3 workspace missing"))?;
+        let groups = self.work.groups.as_ref().unwrap_or(&self.work.ids);
+        let row_tiles = (t.rows as u32).div_ceil(128);
+        let use_pipe128 = tokens > 192;
+        let use_pipe64 =
+            !use_pipe128 && tokens > 48 && row_tiles * (tokens as u32).div_ceil(64) >= 128;
+        let (kernel, col_tiles, splits) = if use_pipe128 {
+            ("mmq_c1_pipe128", (tokens as u32).div_ceil(128), 1u32)
+        } else if use_pipe64 {
+            ("mmq_c1_pipe64", (tokens as u32).div_ceil(64), 1u32)
+        } else {
+            let ct = (tokens as u32).div_ceil(32);
+            let base_grid = row_tiles * ct;
+            let mut sp = 1u32;
+            if tokens <= 96 && base_grid < 170 {
+                let sbs = (t.width as u32 / 256).max(1);
+                let out_elems = (tokens as usize) * (t.rows as usize);
+                let max_sp = (partials.len() / out_elems.max(1)).min(sbs as usize) as u32;
+                let target = 170u32.div_ceil(base_grid.max(1)).min(max_sp);
+                for cand in (2..=target).rev() {
+                    if sbs % cand == 0 {
+                        sp = cand;
+                        break;
+                    }
+                }
+            }
+            if sp > 1 {
+                ("mmq_c1_pipe32_splitk", ct, sp)
+            } else {
+                ("mmq_c1_pipe32", ct, 1u32)
+            }
+        };
+        let used = self.weights.spec.used as i32;
+        let zero = 0i32;
+        let major = i32::from(matches!(proj, SlotProj::Down));
+        if splits > 1 {
+            let splits_i = splits as i32;
+            let count = (tokens as usize) * (t.rows as usize);
+            let count_i = count as i32;
+            launch_shared!(
+                self,
+                kernel,
+                (row_tiles, col_tiles, splits); 256,
+                &t.bytes,
+                &t.kind,
+                &work.values,
+                &work.scales,
+                &work.sums,
+                &mut *partials,
+                &t.width,
+                &t.rows,
+                &tokens,
+                groups,
+                &used,
+                &zero,
+                &major,
+                &mut self.work.status
+            );
+            launch!(
+                self,
+                "mmq_splitk_reduce",
+                ((count as u32).div_ceil(256), 1, 1); 256,
+                &*partials,
+                out,
+                &count_i,
+                &splits_i,
+                &mut self.work.status
+            );
+        } else {
+            launch_shared!(
+                self,
+                kernel,
+                (row_tiles, col_tiles, 1); 256,
+                &t.bytes,
+                &t.kind,
+                &work.values,
+                &work.scales,
+                &work.sums,
+                out,
+                &t.width,
+                &t.rows,
+                &tokens,
+                groups,
+                &used,
+                &zero,
+                &major,
+                &mut self.work.status
+            );
+        }
         Ok(())
     }
 
@@ -3342,7 +4946,8 @@ slot_hyb_prepacked_coalesced(HYB_SMALL_K_MULTI_PARAMS) {
             PLT1_FUSED_SLOT_CUDA_SRC,
             CompileOptions {
                 fmad: Some(false),
-                arch: Some("compute_80"),
+                arch: None,
+                options: vec![arch_flag],
                 ..Default::default()
             },
         )?;
@@ -3381,8 +4986,12 @@ slot_hyb_prepacked_coalesced(HYB_SMALL_K_MULTI_PARAMS) {
         if self.compute_cap.0 < 8 {
             return Ok(None);
         }
-        let mut max_split_elems = 1usize;
+        let mut max_split_elems = 2usize * 1024 * 1024;
         let mut max_f16_elems = 1usize;
+        let mut max_cols = self.weights.spec.width.max(self.weights.spec.hidden);
+        if let Some(out) = &self.weights.output {
+            max_cols = max_cols.max(out.width as usize);
+        }
         let has_q6k = self.weights.layers.iter().any(|l| {
             let gate_q6 = l.gate.as_ref().is_some_and(|g| g.kind == 14);
             let qkv_rows = (l.q.rows + l.k.rows + l.v.rows) as usize;
@@ -3393,6 +5002,7 @@ slot_hyb_prepacked_coalesced(HYB_SMALL_K_MULTI_PARAMS) {
                 (gu_rows, l.up.width as usize),
                 (l.down.rows as usize, l.down.width as usize),
             ] {
+                max_cols = max_cols.max(width);
                 if rows > 0 && width >= 256 {
                     let rb = rows.div_ceil(128);
                     let sbs = width / 256;
@@ -3415,16 +5025,25 @@ slot_hyb_prepacked_coalesced(HYB_SMALL_K_MULTI_PARAMS) {
                 || gate_q6
                 || l.up.kind == 14
                 || l.down.kind == 14
-        });
+        }) || self
+            .weights
+            .output
+            .as_ref()
+            .is_some_and(|t| t.kind == 14);
         if !has_q6k {
             return Ok(None);
         }
+        let arch_flag = format!(
+            "--gpu-architecture=compute_{}{}",
+            self.compute_cap.0, self.compute_cap.1
+        );
         let ptx = cache::compile(
             self.kernel_cache_dir.as_deref(),
             Q6K_SLOT_CUDA_SRC,
             CompileOptions {
                 fmad: Some(false),
-                arch: Some("compute_80"),
+                arch: None,
+                options: vec![arch_flag],
                 ..Default::default()
             },
         )?;
@@ -3433,9 +5052,15 @@ slot_hyb_prepacked_coalesced(HYB_SMALL_K_MULTI_PARAMS) {
             .stream
             .alloc_zeros(max_split_elems)
             .map_err(failure)?;
-        let f16_scratch = self
+        let f16_scratch = Some(self.stream.alloc_zeros(max_f16_elems).map_err(failure)?);
+        let max_blks = max_cols.div_ceil(32).max(1);
+        let x_qs4 = self
             .stream
-            .alloc_zeros(max_f16_elems)
+            .alloc_zeros(max_blks * 8 * MAX_ROWS)
+            .map_err(failure)?;
+        let x_d = self
+            .stream
+            .alloc_zeros(max_blks * MAX_ROWS)
             .map_err(failure)?;
         let all_q6k = self.weights.layers.iter().all(|l| {
             l.gate.as_ref().is_some_and(|g| {
@@ -3453,8 +5078,27 @@ slot_hyb_prepacked_coalesced(HYB_SMALL_K_MULTI_PARAMS) {
                 .map_err(failure)?,
             dequant_f16: module.load_function("q6k_dequant_f16").map_err(failure)?,
             prefill_small64: module.load_function("q6k_prefill_small16").map_err(failure)?,
+            dp4a_multi1: module.load_function("q6k_dp4a_multi1").map_err(failure)?,
+            dp4a_multi2: module.load_function("q6k_dp4a_multi2").map_err(failure)?,
+            dp4a_multi4: module.load_function("q6k_dp4a_multi4").map_err(failure)?,
+            dp4a_multi8: module.load_function("q6k_dp4a_multi8").map_err(failure)?,
+            dp4a_multi16: module.load_function("q6k_dp4a_multi16").map_err(failure)?,
+            rmsnorm_q8_1: module
+                .load_function("slot_q6k_rmsnorm_q8_1")
+                .map_err(failure)?,
+            res_rmsnorm_q8_1: module
+                .load_function("slot_q6k_res_rmsnorm_q8_1")
+                .map_err(failure)?,
+            combine_o_q8_1: module
+                .load_function("slot_q6k_combine_o_q8_1")
+                .map_err(failure)?,
+            swiglu_q8_1: module
+                .load_function("slot_q6k_swiglu_q8_1")
+                .map_err(failure)?,
             partials,
             f16_scratch,
+            x_qs4,
+            x_d,
         }))
     }
 

@@ -114,6 +114,9 @@ struct Plt1KernelSet {
     prefill_imma32: CudaFunction,
     prefill_imma64: CudaFunction,
     prefill_imma128: CudaFunction,
+    prefill_imma32_splitk: CudaFunction,
+    prefill_imma64_splitk: CudaFunction,
+    prefill_imma128_splitk: CudaFunction,
     moe_prefill_imma_gate_up: CudaFunction,
     moe_prefill_imma_down: CudaFunction,
 }
@@ -148,42 +151,185 @@ pub struct Plt1HybRuntime {
     kernels: HashMap<(u8, bool, bool), Plt1KernelSet>,
 }
 
-fn read_u32_slice_le(file: &mut File, dst: &mut [u32]) -> Result<()> {
-    #[cfg(target_endian = "little")]
+fn read_u32_slice_le_at(file: &mut File, offset: u64, dst: &mut [u32]) -> Result<()> {
+    #[cfg(all(unix, target_endian = "little"))]
     {
+        use std::os::unix::fs::FileExt;
         // SAFETY: u32 has size 4, no invalid bit patterns, and `dst` is uniquely borrowed.
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len() * 4) };
-        file.read_exact(bytes)?;
+        file.read_exact_at(bytes, offset)?;
     }
-    #[cfg(target_endian = "big")]
+    #[cfg(not(all(unix, target_endian = "little")))]
     {
-        let mut raw = vec![0u8; dst.len() * 4];
-        file.read_exact(&mut raw)?;
-        for (out, chunk) in dst.iter_mut().zip(raw.chunks_exact(4)) {
-            *out = u32::from_le_bytes(chunk.try_into().unwrap());
+        file.seek(SeekFrom::Start(offset))?;
+        #[cfg(target_endian = "little")]
+        {
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len() * 4)
+            };
+            file.read_exact(bytes)?;
+        }
+        #[cfg(target_endian = "big")]
+        {
+            let mut raw = vec![0u8; dst.len() * 4];
+            file.read_exact(&mut raw)?;
+            for (out, chunk) in dst.iter_mut().zip(raw.chunks_exact(4)) {
+                *out = u32::from_le_bytes(chunk.try_into().unwrap());
+            }
         }
     }
     Ok(())
 }
 
-fn read_f32_slice_le(file: &mut File, dst: &mut [f32]) -> Result<()> {
-    #[cfg(target_endian = "little")]
+fn read_f32_slice_le_at(file: &mut File, offset: u64, dst: &mut [f32]) -> Result<()> {
+    #[cfg(all(unix, target_endian = "little"))]
     {
+        use std::os::unix::fs::FileExt;
         // SAFETY: f32 has size 4, no invalid bit patterns, and `dst` is uniquely borrowed.
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len() * 4) };
-        file.read_exact(bytes)?;
+        file.read_exact_at(bytes, offset)?;
     }
-    #[cfg(target_endian = "big")]
+    #[cfg(not(all(unix, target_endian = "little")))]
     {
-        let mut raw = vec![0u8; dst.len() * 4];
-        file.read_exact(&mut raw)?;
-        for (out, chunk) in dst.iter_mut().zip(raw.chunks_exact(4)) {
-            *out = f32::from_le_bytes(chunk.try_into().unwrap());
+        file.seek(SeekFrom::Start(offset))?;
+        #[cfg(target_endian = "little")]
+        {
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len() * 4)
+            };
+            file.read_exact(bytes)?;
+        }
+        #[cfg(target_endian = "big")]
+        {
+            let mut raw = vec![0u8; dst.len() * 4];
+            file.read_exact(&mut raw)?;
+            for (out, chunk) in dst.iter_mut().zip(raw.chunks_exact(4)) {
+                *out = f32::from_le_bytes(chunk.try_into().unwrap());
+            }
         }
     }
     Ok(())
+}
+
+/// Double-buffered 2x2 MiB pinned bump allocator for small PLT1 metadata (`lut`, `lut_i8`,
+/// `signs`, `scales`) so tiny async HtoD copies never consume the 32 MiB tile DMA slots or
+/// synchronize on large weight transfers.
+struct PinnedSmallStaging {
+    ptr: *mut u8,
+    half: usize,
+    used: usize,
+    done: Option<[cudarc::driver::CudaEvent; 2]>,
+}
+
+const SMALL_HALF_BYTES: usize = 2 << 20;
+
+impl PinnedSmallStaging {
+    fn new(stream: &Arc<CudaStream>) -> Self {
+        use cudarc::driver::sys;
+        let ctx = stream.context();
+        let alloc = || -> Option<(*mut u8, [cudarc::driver::CudaEvent; 2])> {
+            ctx.bind_to_thread().ok()?;
+            let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            if unsafe { sys::cuMemAllocHost_v2(&mut ptr, SMALL_HALF_BYTES * 2) }
+                != sys::CUresult::CUDA_SUCCESS
+                || ptr.is_null()
+            {
+                return None;
+            }
+            let e0 = ctx
+                .new_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))
+                .ok()?;
+            let e1 = match ctx.new_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)) {
+                Ok(e) => e,
+                Err(_) => {
+                    let _ = unsafe { sys::cuMemFreeHost(ptr) };
+                    return None;
+                }
+            };
+            Some((ptr.cast::<u8>(), [e0, e1]))
+        };
+        match alloc() {
+            Some((ptr, done)) => Self {
+                ptr,
+                half: 0,
+                used: 0,
+                done: Some(done),
+            },
+            None => Self {
+                ptr: std::ptr::null_mut(),
+                half: 0,
+                used: 0,
+                done: None,
+            },
+        }
+    }
+
+    fn upload<T: Copy + cudarc::driver::DeviceRepr>(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        src: &[T],
+    ) -> Result<CudaSlice<T>> {
+        use cudarc::driver::{DevicePtrMut, result};
+        let mut dev = unsafe { stream.alloc::<T>(src.len()) }.map_err(cuda_err)?;
+        let byte_len = std::mem::size_of_val(src);
+        if byte_len == 0 {
+            return Ok(dev);
+        }
+        if let Some(done) = &mut self.done
+            && !self.ptr.is_null()
+            && byte_len <= SMALL_HALF_BYTES
+        {
+            let align = std::mem::align_of::<T>().max(16);
+            let mut off = (self.used + align - 1) & !(align - 1);
+            if off + byte_len > SMALL_HALF_BYTES {
+                done[self.half].record(stream).map_err(cuda_err)?;
+                self.half ^= 1;
+                done[self.half].synchronize().map_err(cuda_err)?;
+                self.used = 0;
+                off = 0;
+            }
+            let dst_host = unsafe { self.ptr.add(self.half * SMALL_HALF_BYTES + off) };
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), dst_host, byte_len);
+            }
+            let staged = unsafe { std::slice::from_raw_parts(dst_host.cast::<T>(), src.len()) };
+            {
+                let (dst_ptr, _record_dst) = dev.device_ptr_mut(stream);
+                stream.context().bind_to_thread().map_err(cuda_err)?;
+                unsafe { result::memcpy_htod_async(dst_ptr, staged, stream.cu_stream()) }
+                    .map_err(cuda_err)?;
+            }
+            self.used = off + byte_len;
+            return Ok(dev);
+        }
+        stream.memcpy_htod(src, &mut dev).map_err(cuda_err)?;
+        Ok(dev)
+    }
+
+    fn record_pending(&mut self, stream: &Arc<CudaStream>) -> Result<()> {
+        if let Some(done) = &mut self.done
+            && self.used > 0
+        {
+            done[self.half].record(stream).map_err(cuda_err)?;
+            self.used = 0;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PinnedSmallStaging {
+    fn drop(&mut self) {
+        if let Some(done) = &self.done {
+            let _ = done[0].synchronize();
+            let _ = done[1].synchronize();
+        }
+        if !self.ptr.is_null() {
+            let _ = unsafe { cudarc::driver::sys::cuMemFreeHost(self.ptr.cast()) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
 }
 
 /// Activation input of a small-batch projection launch (device pointers).
@@ -222,6 +368,7 @@ impl Plt1HybRuntime {
             .collect();
 
         let mut uploader = super::DoublePinnedStaging::new(&stream);
+        let mut small_staging = PinnedSmallStaging::new(&stream);
         let mut f32_staging: Vec<f32> = Vec::new();
 
         let read_f32_into = |file: &mut File,
@@ -241,13 +388,12 @@ impl Plt1HybRuntime {
             if buf.len() < n {
                 buf.resize(n, 0.0f32);
             }
-            file.seek(SeekFrom::Start(desc.data_offset))?;
-            read_f32_slice_le(file, &mut buf[..n])?;
+            read_f32_slice_le_at(file, desc.data_offset, &mut buf[..n])?;
             Ok(Some(n))
         };
 
         let r1_signs = match read_f32_into(&mut file, "plt1.r1_signs", &mut f32_staging)? {
-            Some(n) => Some(uploader.upload_host_slice(&stream, &f32_staging[..n])?),
+            Some(n) => Some(small_staging.upload(&stream, &f32_staging[..n])?),
             None => None,
         };
         let folded_rmsnorm = (index.header.flags & flags::FOLDED_RMSNORM) != 0;
@@ -287,42 +433,41 @@ impl Plt1HybRuntime {
             let tiles = uploader.upload_u32_slice(&stream, file, desc.data_offset, n_words)?;
 
             let lut_entries = 1usize << desc.lut_bits;
-            file.seek(SeekFrom::Start(desc.lut_offset))?;
             let mut lut_stack = [0u32; 64];
             let mut lut_heap = Vec::new();
             let lut_words: &[u32] = if lut_entries <= lut_stack.len() {
-                read_u32_slice_le(file, &mut lut_stack[..lut_entries])?;
+                read_u32_slice_le_at(file, desc.lut_offset, &mut lut_stack[..lut_entries])?;
                 &lut_stack[..lut_entries]
             } else {
                 lut_heap.resize(lut_entries, 0u32);
-                read_u32_slice_le(file, &mut lut_heap)?;
+                read_u32_slice_le_at(file, desc.lut_offset, &mut lut_heap)?;
                 &lut_heap
             };
             let (lut_i8_words, lut_i8_scale) = pack_lut_i8(lut_words);
-            let lut = uploader.upload_host_slice(&stream, lut_words)?;
-            let lut_i8 = uploader.upload_host_slice(&stream, &lut_i8_words)?;
+            let lut = small_staging.upload(&stream, lut_words)?;
+            let lut_i8 = small_staging.upload(&stream, &lut_i8_words)?;
             let i8_scale = desc.scale * lut_i8_scale;
 
             let signs_name = format!("{name}.signs");
             let signs = match read_f32_into(file, &signs_name, &mut f32_staging)? {
-                Some(n) => uploader.upload_host_slice(&stream, &f32_staging[..n])?,
+                Some(n) => small_staging.upload(&stream, &f32_staging[..n])?,
                 None => {
                     let total_signs = (desc.rows + desc.cols) as usize;
                     if f32_staging.len() < total_signs {
                         f32_staging.resize(total_signs, 1.0f32);
                     }
                     f32_staging[..total_signs].fill(1.0f32);
-                    uploader.upload_host_slice(&stream, &f32_staging[..total_signs])?
+                    small_staging.upload(&stream, &f32_staging[..total_signs])?
                 }
             };
             let (scales, scales_i8) =
                 match read_f32_into(file, &format!("{name}.scales"), &mut f32_staging)? {
                     Some(n) => {
-                        let d_scales = uploader.upload_host_slice(&stream, &f32_staging[..n])?;
+                        let d_scales = small_staging.upload(&stream, &f32_staging[..n])?;
                         for v in &mut f32_staging[..n] {
                             *v *= lut_i8_scale;
                         }
-                        let d_scales_i8 = uploader.upload_host_slice(&stream, &f32_staging[..n])?;
+                        let d_scales_i8 = small_staging.upload(&stream, &f32_staging[..n])?;
                         (Some(d_scales), Some(d_scales_i8))
                     }
                     None => (None, None),
@@ -377,8 +522,10 @@ impl Plt1HybRuntime {
 
         drop(load_hyb);
         drop(tensor_map);
-        drop(uploader);
         drop(f32_staging);
+        // Record pending small-buffer DMAs but keep both pinned staging buffers alive while
+        // compiling/loading CUDA modules below so final PCIe DMAs overlap with CPU module load.
+        small_staging.record_pending(&stream)?;
 
         let sm_count = ctx
             .attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
@@ -394,189 +541,140 @@ impl Plt1HybRuntime {
             moe_group: CudaFunction,
             splitk_reduce: CudaFunction,
         }
-        struct ExtraKernels {
-            b1_plain: CudaFunction,
-            b1_swiglu: CudaFunction,
-            b1_prepacked: CudaFunction,
-            moe_b1_plain: CudaFunction,
-            moe_b1_swiglu: CudaFunction,
-            moe_b1_prepacked: CudaFunction,
-            moe_plain: CudaFunction,
-            moe_swiglu: CudaFunction,
-            prep_input: CudaFunction,
-            prep_input_swiglu: CudaFunction,
-            prefill_mma32: CudaFunction,
-            prefill_mma64: CudaFunction,
-            moe_prefill_gate_up: CudaFunction,
-            moe_prefill_down: CudaFunction,
-            prep_input_i8: CudaFunction,
-            prep_input_i8_swiglu: CudaFunction,
-            prefill_imma32: CudaFunction,
-            prefill_imma64: CudaFunction,
-            prefill_imma128: CudaFunction,
-            moe_prefill_imma_gate_up: CudaFunction,
-            moe_prefill_imma_down: CudaFunction,
-        }
-        for (pair_bits, skip_in, skip_out) in kernel_keys {
-            let compile_max_k = |max_k: u32,
-                                 want_r1: bool,
-                                 want_extra: bool|
-             -> Result<(
-                CudaFunction,
-                CudaFunction,
-                CudaFunction,
-                Option<SharedR1Kernels>,
-                Option<ExtraKernels>,
-            )> {
-                let src = format!(
-                    "#define HYB_L {state_bits}\n#define HYB_B {pair_bits}\n#define HYB_Q 5\n#define HYB_UNROLL 4\n\
-                     #define HYB_SKIP_IN_RHT {}\n#define HYB_SKIP_OUT_RHT {}\n\
-                     #define HYB_MAX_K {max_k}\n#define HYB_VEC_K 8\n{}",
-                    usize::from(skip_in),
-                    usize::from(skip_out),
-                    include_str!("../qtip/hyb_matvec.cu")
-                );
-                let ptx = super::cache::compile(
-                    kernel_cache_dir,
-                    &src,
-                    CompileOptions {
-                        options: vec![arch_flag.clone()],
-                        ..Default::default()
-                    },
-                )?;
-                let module = ctx.load_module(ptx).map_err(cuda_err)?;
-                let r1 = if want_r1 {
-                    Some(SharedR1Kernels {
-                        r1_enter: module.load_function("hyb_r1_enter").map_err(cuda_err)?,
-                        r1_exit: module.load_function("hyb_r1_exit").map_err(cuda_err)?,
-                        splitk_swiglu_prep_b1: module
-                            .load_function("hyb_splitk_swiglu_prep_b1")
-                            .map_err(cuda_err)?,
-                        moe_group: module
-                            .load_function("hyb_moe_group_assignments")
-                            .map_err(cuda_err)?,
-                        splitk_reduce: module
-                            .load_function("hyb_splitk_reduce_multi")
-                            .map_err(cuda_err)?,
-                    })
-                } else {
-                    None
-                };
-                let extra = if want_extra {
-                    Some(ExtraKernels {
-                        b1_plain: module.load_function("hyb_b1_multi").map_err(cuda_err)?,
-                        b1_swiglu: module
-                            .load_function("hyb_b1_multi_swiglu")
-                            .map_err(cuda_err)?,
-                        b1_prepacked: module
-                            .load_function("hyb_b1_prepacked")
-                            .map_err(cuda_err)?,
-                        moe_b1_plain: module.load_function("hyb_moe_b1").map_err(cuda_err)?,
-                        moe_b1_swiglu: module
-                            .load_function("hyb_moe_b1_swiglu")
-                            .map_err(cuda_err)?,
-                        moe_b1_prepacked: module
-                            .load_function("hyb_moe_b1_prepacked")
-                            .map_err(cuda_err)?,
-                        moe_plain: module.load_function("hyb_moe_small_k").map_err(cuda_err)?,
-                        moe_swiglu: module
-                            .load_function("hyb_moe_small_k_swiglu")
-                            .map_err(cuda_err)?,
-                        prep_input: module
-                            .load_function("hyb_prep_input_f16")
-                            .map_err(cuda_err)?,
-                        prep_input_swiglu: module
-                            .load_function("hyb_prep_input_f16_swiglu")
-                            .map_err(cuda_err)?,
-                        prefill_mma32: module
-                            .load_function("hyb_matmul_mma32_multi")
-                            .map_err(cuda_err)?,
-                        prefill_mma64: module
-                            .load_function("hyb_matmul_mma64_multi")
-                            .map_err(cuda_err)?,
-                        moe_prefill_gate_up: module
-                            .load_function("hyb_moe_mma32_gate_up")
-                            .map_err(cuda_err)?,
-                        moe_prefill_down: module
-                            .load_function("hyb_moe_mma32_down")
-                            .map_err(cuda_err)?,
-                        prep_input_i8: module
-                            .load_function("hyb_prep_input_i8")
-                            .map_err(cuda_err)?,
-                        prep_input_i8_swiglu: module
-                            .load_function("hyb_prep_input_i8_swiglu")
-                            .map_err(cuda_err)?,
-                        prefill_imma32: module
-                            .load_function("hyb_matmul_imma32_multi")
-                            .map_err(cuda_err)?,
-                        prefill_imma64: module
-                            .load_function("hyb_matmul_imma64_multi")
-                            .map_err(cuda_err)?,
-                        prefill_imma128: module
-                            .load_function("hyb_matmul_imma128_multi")
-                            .map_err(cuda_err)?,
-                        moe_prefill_imma_gate_up: module
-                            .load_function("hyb_moe_imma32_gate_up")
-                            .map_err(cuda_err)?,
-                        moe_prefill_imma_down: module
-                            .load_function("hyb_moe_imma32_down")
-                            .map_err(cuda_err)?,
-                    })
-                } else {
-                    None
-                };
-                Ok((
-                    module.load_function("hyb_small_k_multi").map_err(cuda_err)?,
-                    module
-                        .load_function("hyb_small_k_multi_swiglu")
-                        .map_err(cuda_err)?,
-                    module
-                        .load_function("hyb_small_k_multi_prepacked")
-                        .map_err(cuda_err)?,
-                    r1,
-                    extra,
-                ))
-            };
-            let (k8_plain, k8_swiglu, k8_prepacked, r1, extra) =
-                compile_max_k(8, r1_fns.is_none(), true)?;
+        // Compile/read cached CUBINs for all distinct (pair_bits, skip_in, skip_out) keys in
+        // parallel on CPU (1 unified module per key containing both K=8 and K=16 small_k kernels).
+        let compiled_ptx: Vec<((u8, bool, bool), cudarc::nvrtc::Ptx)> = {
+            use rayon::prelude::*;
+            kernel_keys
+                .par_iter()
+                .map(|&(pair_bits, skip_in, skip_out)| -> Result<_> {
+                    let src = format!(
+                        "#define HYB_L {state_bits}\n#define HYB_B {pair_bits}\n#define HYB_Q 5\n#define HYB_UNROLL 4\n\
+                         #define HYB_SKIP_IN_RHT {}\n#define HYB_SKIP_OUT_RHT {}\n\
+                         #define HYB_MAX_K 8\n#define HYB_VEC_K 8\n{}",
+                        usize::from(skip_in),
+                        usize::from(skip_out),
+                        include_str!("../qtip/hyb_matvec.cu")
+                    );
+                    let ptx = super::cache::compile(
+                        kernel_cache_dir,
+                        &src,
+                        CompileOptions {
+                            options: vec![arch_flag.clone()],
+                            ..Default::default()
+                        },
+                    )?;
+                    Ok(((pair_bits, skip_in, skip_out), ptx))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        for ((pair_bits, skip_in, skip_out), ptx) in compiled_ptx {
+            let module = ctx.load_module(ptx).map_err(cuda_err)?;
             if r1_fns.is_none() {
-                r1_fns = r1;
+                r1_fns = Some(SharedR1Kernels {
+                    r1_enter: module.load_function("hyb_r1_enter").map_err(cuda_err)?,
+                    r1_exit: module.load_function("hyb_r1_exit").map_err(cuda_err)?,
+                    splitk_swiglu_prep_b1: module
+                        .load_function("hyb_splitk_swiglu_prep_b1")
+                        .map_err(cuda_err)?,
+                    moe_group: module
+                        .load_function("hyb_moe_group_assignments")
+                        .map_err(cuda_err)?,
+                    splitk_reduce: module
+                        .load_function("hyb_splitk_reduce_multi")
+                        .map_err(cuda_err)?,
+                });
             }
-            let extra = extra.unwrap();
-            let (k16_plain, k16_swiglu, k16_prepacked, _, _) = compile_max_k(16, false, false)?;
             kernels.insert(
                 (pair_bits, skip_in, skip_out),
                 Plt1KernelSet {
-                    b1_plain: extra.b1_plain,
-                    b1_swiglu: extra.b1_swiglu,
-                    b1_prepacked: extra.b1_prepacked,
-                    k8_plain,
-                    k8_swiglu,
-                    k16_plain,
-                    k16_swiglu,
-                    k8_prepacked,
-                    k16_prepacked,
-                    moe_b1_plain: extra.moe_b1_plain,
-                    moe_b1_swiglu: extra.moe_b1_swiglu,
-                    moe_b1_prepacked: extra.moe_b1_prepacked,
-                    moe_plain: extra.moe_plain,
-                    moe_swiglu: extra.moe_swiglu,
-                    prep_input: extra.prep_input,
-                    prep_input_swiglu: extra.prep_input_swiglu,
-                    prefill_mma32: extra.prefill_mma32,
-                    prefill_mma64: extra.prefill_mma64,
-                    moe_prefill_gate_up: extra.moe_prefill_gate_up,
-                    moe_prefill_down: extra.moe_prefill_down,
-                    prep_input_i8: extra.prep_input_i8,
-                    prep_input_i8_swiglu: extra.prep_input_i8_swiglu,
-                    prefill_imma32: extra.prefill_imma32,
-                    prefill_imma64: extra.prefill_imma64,
-                    prefill_imma128: extra.prefill_imma128,
-                    moe_prefill_imma_gate_up: extra.moe_prefill_imma_gate_up,
-                    moe_prefill_imma_down: extra.moe_prefill_imma_down,
+                    b1_plain: module.load_function("hyb_b1_multi").map_err(cuda_err)?,
+                    b1_swiglu: module
+                        .load_function("hyb_b1_multi_swiglu")
+                        .map_err(cuda_err)?,
+                    b1_prepacked: module
+                        .load_function("hyb_b1_prepacked")
+                        .map_err(cuda_err)?,
+                    k8_plain: module.load_function("hyb_small_k_multi").map_err(cuda_err)?,
+                    k8_swiglu: module
+                        .load_function("hyb_small_k_multi_swiglu")
+                        .map_err(cuda_err)?,
+                    k16_plain: module
+                        .load_function("hyb_small_k16_multi")
+                        .map_err(cuda_err)?,
+                    k16_swiglu: module
+                        .load_function("hyb_small_k16_multi_swiglu")
+                        .map_err(cuda_err)?,
+                    k8_prepacked: module
+                        .load_function("hyb_small_k_multi_prepacked")
+                        .map_err(cuda_err)?,
+                    k16_prepacked: module
+                        .load_function("hyb_small_k16_multi_prepacked")
+                        .map_err(cuda_err)?,
+                    moe_b1_plain: module.load_function("hyb_moe_b1").map_err(cuda_err)?,
+                    moe_b1_swiglu: module
+                        .load_function("hyb_moe_b1_swiglu")
+                        .map_err(cuda_err)?,
+                    moe_b1_prepacked: module
+                        .load_function("hyb_moe_b1_prepacked")
+                        .map_err(cuda_err)?,
+                    moe_plain: module.load_function("hyb_moe_small_k").map_err(cuda_err)?,
+                    moe_swiglu: module
+                        .load_function("hyb_moe_small_k_swiglu")
+                        .map_err(cuda_err)?,
+                    prep_input: module
+                        .load_function("hyb_prep_input_f16")
+                        .map_err(cuda_err)?,
+                    prep_input_swiglu: module
+                        .load_function("hyb_prep_input_f16_swiglu")
+                        .map_err(cuda_err)?,
+                    prefill_mma32: module
+                        .load_function("hyb_matmul_mma32_multi")
+                        .map_err(cuda_err)?,
+                    prefill_mma64: module
+                        .load_function("hyb_matmul_mma64_multi")
+                        .map_err(cuda_err)?,
+                    moe_prefill_gate_up: module
+                        .load_function("hyb_moe_mma32_gate_up")
+                        .map_err(cuda_err)?,
+                    moe_prefill_down: module
+                        .load_function("hyb_moe_mma32_down")
+                        .map_err(cuda_err)?,
+                    prep_input_i8: module
+                        .load_function("hyb_prep_input_i8")
+                        .map_err(cuda_err)?,
+                    prep_input_i8_swiglu: module
+                        .load_function("hyb_prep_input_i8_swiglu")
+                        .map_err(cuda_err)?,
+                    prefill_imma32: module
+                        .load_function("hyb_matmul_imma32_multi")
+                        .map_err(cuda_err)?,
+                    prefill_imma64: module
+                        .load_function("hyb_matmul_imma64_multi")
+                        .map_err(cuda_err)?,
+                    prefill_imma128: module
+                        .load_function("hyb_matmul_imma128_multi")
+                        .map_err(cuda_err)?,
+                    prefill_imma32_splitk: module
+                        .load_function("hyb_matmul_imma32_multi_splitk")
+                        .map_err(cuda_err)?,
+                    prefill_imma64_splitk: module
+                        .load_function("hyb_matmul_imma64_multi_splitk")
+                        .map_err(cuda_err)?,
+                    prefill_imma128_splitk: module
+                        .load_function("hyb_matmul_imma128_multi_splitk")
+                        .map_err(cuda_err)?,
+                    moe_prefill_imma_gate_up: module
+                        .load_function("hyb_moe_imma32_gate_up")
+                        .map_err(cuda_err)?,
+                    moe_prefill_imma_down: module
+                        .load_function("hyb_moe_imma32_down")
+                        .map_err(cuda_err)?,
                 },
             );
         }
+        drop(small_staging);
+        drop(uploader);
         let shared_r1 =
             r1_fns.ok_or_else(|| Error::Invalid("PLT1 file contained no HYB layers".into()))?;
         let r1_enter_fn = shared_r1.r1_enter;
@@ -1762,6 +1860,16 @@ impl Plt1HybRuntime {
         Ok(self.prefill_xr_f16.device_ptr(&self.stream).0)
     }
 
+    fn ensure_splitk_scratch(&mut self, elements: usize) -> Result<u64> {
+        if self.splitk_scratch.len() < elements {
+            self.splitk_scratch = self
+                .stream
+                .alloc_zeros::<f32>(elements)
+                .map_err(cuda_err)?;
+        }
+        Ok(self.splitk_scratch.device_ptr(&self.stream).0)
+    }
+
     fn ensure_prefill_xr_i8(&mut self, elements: usize, scale_elements: usize) -> Result<(u64, u64)> {
         if self.prefill_xr_i8.len() < elements {
             self.prefill_xr_i8 = self
@@ -1873,33 +1981,100 @@ impl Plt1HybRuntime {
                 .map_err(cuda_err)?;
             }
 
-            let (bn, func) = if tokens < 64 || total_rb * tokens.div_ceil(32) <= sm_count {
-                (32usize, &kset.prefill_imma32)
-            } else if tokens < 128 || total_rb * tokens.div_ceil(64) <= sm_count {
-                (64usize, &kset.prefill_imma64)
+            // Pick the smallest BN that keeps gy == 1 for all tokens <= 128 so trellis weights are
+            // decoded exactly once, and use Split-K to fill all SMs instead of duplicating weight
+            // decode across multiple N-tiles.
+            let bn = if tokens <= 32 {
+                32usize
+            } else if tokens <= 64 {
+                64usize
             } else {
-                (128usize, &kset.prefill_imma128)
+                128usize
             };
-            let mut b = self.stream.launch_builder(func);
-            for g in [&tiles, &luts, &row_signs, &ys] {
-                b.arg(&g[0]).arg(&g[1]).arg(&g[2]);
+            let gy = tokens.div_ceil(bn);
+            let base_ctas = total_rb * gy;
+            let steps = (cols / 64).max(1);
+            let splits = if base_ctas < sm_count && steps >= 8 {
+                let desired = if base_ctas * 2 <= sm_count {
+                    sm_count / base_ctas
+                } else if tokens <= 128 {
+                    (2 * sm_count) / base_ctas
+                } else {
+                    1
+                };
+                desired.min((steps / 4).max(1)).max(1)
+            } else {
+                1usize
+            };
+            let total_rows = total_rb * 256;
+            if splits > 1 {
+                let partials_ptr = self.ensure_splitk_scratch(splits * tokens * total_rows)?;
+                let kset = &self.kernels[&(first.desc.pair_bits, skip_in, skip_out)];
+                let func = match bn {
+                    32 => &kset.prefill_imma32_splitk,
+                    64 => &kset.prefill_imma64_splitk,
+                    _ => &kset.prefill_imma128_splitk,
+                };
+                let mut b = self.stream.launch_builder(func);
+                for g in [&tiles, &luts, &row_signs, &ys] {
+                    b.arg(&g[0]).arg(&g[1]).arg(&g[2]);
+                }
+                b.arg(&scales[0]).arg(&scales[1]).arg(&scales[2]);
+                b.arg(&rows_arr[0]).arg(&rows_arr[1]).arg(&rows_arr[2]);
+                b.arg(&rb0)
+                    .arg(&rb1)
+                    .arg(&xr_ptr)
+                    .arg(&xr_sc_ptr)
+                    .arg(&cols_i)
+                    .arg(&tokens_i)
+                    .arg(&partials_ptr);
+                unsafe {
+                    b.launch(LaunchConfig {
+                        grid_dim: (total_rb as u32, gy as u32, splits as u32),
+                        block_dim: (512, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(cuda_err)?;
+                self.launch_splitk_reduce(
+                    partials_ptr,
+                    ys[0],
+                    ys[1],
+                    ys[2],
+                    rows_arr[0],
+                    rows_arr[1],
+                    rows_arr[2],
+                    tokens,
+                    splits,
+                )?;
+            } else {
+                let kset = &self.kernels[&(first.desc.pair_bits, skip_in, skip_out)];
+                let func = match bn {
+                    32 => &kset.prefill_imma32,
+                    64 => &kset.prefill_imma64,
+                    _ => &kset.prefill_imma128,
+                };
+                let mut b = self.stream.launch_builder(func);
+                for g in [&tiles, &luts, &row_signs, &ys] {
+                    b.arg(&g[0]).arg(&g[1]).arg(&g[2]);
+                }
+                b.arg(&scales[0]).arg(&scales[1]).arg(&scales[2]);
+                b.arg(&rows_arr[0]).arg(&rows_arr[1]).arg(&rows_arr[2]);
+                b.arg(&rb0)
+                    .arg(&rb1)
+                    .arg(&xr_ptr)
+                    .arg(&xr_sc_ptr)
+                    .arg(&cols_i)
+                    .arg(&tokens_i);
+                unsafe {
+                    b.launch(LaunchConfig {
+                        grid_dim: (total_rb as u32, gy as u32, 1),
+                        block_dim: (512, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .map_err(cuda_err)?;
             }
-            b.arg(&scales[0]).arg(&scales[1]).arg(&scales[2]);
-            b.arg(&rows_arr[0]).arg(&rows_arr[1]).arg(&rows_arr[2]);
-            b.arg(&rb0)
-                .arg(&rb1)
-                .arg(&xr_ptr)
-                .arg(&xr_sc_ptr)
-                .arg(&cols_i)
-                .arg(&tokens_i);
-            unsafe {
-                b.launch(LaunchConfig {
-                    grid_dim: (total_rb as u32, tokens.div_ceil(bn) as u32, 1),
-                    block_dim: (512, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-            }
-            .map_err(cuda_err)?;
             return Ok(());
         }
 

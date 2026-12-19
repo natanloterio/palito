@@ -1358,19 +1358,19 @@ __device__ void mmq_q6k_k32_impl(
     if (SplitK) output += (u64)blockIdx.z * tokens * rows;
     int steps = (k_end - k_begin) / KS;
 
-    issue(0, k_begin);
+    if (steps > 0) {
+        issue(0, k_begin);
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        convert(0, (k_begin >> 7) & 1);
+        __syncthreads();
+    }
     for (int step = 0; step < steps; step++) {
         int stage = step & 1, k = k_begin + step * KS;
-        int h = (k >> 7) & 1;
-        if (step + 1 < steps) {
+        bool more = step + 1 < steps;
+        if (more) {
             issue(stage ^ 1, k + KS);
-            asm volatile("cp.async.wait_group 1;" ::: "memory");
-        } else {
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
         }
-        __syncthreads();
-        convert(stage, h);
-        __syncthreads();
 
         #pragma unroll
         for (int q = 0; q < 4; q++) {
@@ -1403,7 +1403,6 @@ __device__ void mmq_q6k_k32_impl(
                         : "+r"(dot[0]), "+r"(dot[1]), "+r"(dot[2]), "+r"(dot[3])
                         : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]),
                           "r"(b0), "r"(b1));
-                    acc[m][n][0] = fmaf(ws_r[m][0] * xs0, (float)dot[0], acc[m][n][0]);
                     acc[m][n][0] = fmaf(ws_r[m][0] * xs0, fast_s22_to_f32(dot[0]), acc[m][n][0]);
                     acc[m][n][1] = fmaf(ws_r[m][0] * xs1, fast_s22_to_f32(dot[1]), acc[m][n][1]);
                     acc[m][n][2] = fmaf(ws_r[m][1] * xs0, fast_s22_to_f32(dot[2]), acc[m][n][2]);
@@ -1411,7 +1410,12 @@ __device__ void mmq_q6k_k32_impl(
                 }
             }
         }
-        __syncthreads();
+        if (more) {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+            convert(stage ^ 1, ((k + KS) >> 7) & 1);
+            __syncthreads();
+        }
     }
     #pragma unroll
     for (int m = 0; m < M_TILES; m++) {
@@ -1455,8 +1459,10 @@ MMQ_Q6K_K32_STATIC(mmq_q6k_pipe32, 64, 32, 2, false)
 MMQ_Q6K_K32_STATIC(mmq_q6k_pipe32_splitk, 64, 32, 2, true)
 
 // ============================================================================
-// Col-major (`sb * rows + row`) + `ldmatrix.m8n8.x4` + Full-Rate `m16n8k32.s8`
-// (for BN = 64, 128) + Zero-Convert `m16n8k16.s8` (for short-prompt BN = 32)!
+// Col-major (`sb * rows + row`) Q6_K SoA Tensor-Core Prefill MMQ:
+// - `mmq_q6k_soa_128` (`BM=128, BN=128, KS=128`): full-rate `m16n8k32.s8`
+// - `mmq_q6k_soa_{64,32}` (`BM=64, BN=64/32, KS=128`): 3-CTA/SM (24 warps/SM)
+//   zero-convert exact `m16n8k16.s8` (1 barrier/128K, `ldmatrix.x4`, 0-way conflicts).
 // ============================================================================
 template<int BM, int BN>
 struct MmqQ6kSoaShared {
@@ -1483,7 +1489,6 @@ struct MmqQ6kSoaSmallShared {
     unsigned int wd_u32[2][BM];
     unsigned int xq[2][BN][32];
     float xs[2][BN][4];
-    int destination[BN], source[BN];
 };
 
 extern "C" __global__ void mmq_q6k_dynamic_shared(int *out_bytes) {
@@ -1491,8 +1496,14 @@ extern "C" __global__ void mmq_q6k_dynamic_shared(int *out_bytes) {
 }
 
 #if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void q6k_ldmatrix4(unsigned int (&r)[4], const void *p) {
+    unsigned int addr = (unsigned int)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
+}
+
 template<int BM, int BN, bool SplitK>
-__device__ void mmq_q6k_soa_impl(
+__device__ void mmq_q6k_soa_k32_impl(
     const u8 *weights, const signed char *values, const float *scales,
     float *output, int width, int rows, int tokens, int *status,
     MmqQ6kSoaShared<BM, BN> &sh) {
@@ -1703,64 +1714,112 @@ __device__ void mmq_q6k_soa_impl(
     }
 }
 
-template<bool SplitK>
-__device__ void mmq_q6k_soa_small32_impl(
+template<int BM, int BN, bool SplitK>
+__device__ void mmq_q6k_soa_small_impl(
     const u8 *weights, const signed char *values, const float *scales,
     float *output, int width, int rows, int tokens, int *status,
-    MmqQ6kSoaSmallShared<64, 32> &sh) {
-    constexpr int BM = 64, BN = 32, KS = 128, NT = 2;
+    MmqQ6kSoaSmallShared<BM, BN> &sh) {
+    constexpr int THREADS = 256, KS = 128;
+    constexpr int M_TILES = BM / 64, NT = BN / 16;
+    static_assert(NT % 2 == 0, "even warp token tiles for ldmatrix4");
+    constexpr int X_U4_PER_THREAD = (BN * 8) / THREADS;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int group = lane >> 2, thread = lane & 3;
-    int first_row = blockIdx.x * BM;
-    if (tid < BN) {
-        int token = blockIdx.y * BN + tid;
-        int assignment = (token < tokens) ? token : -1;
-        sh.destination[tid] = assignment;
-        sh.source[tid] = assignment;
-    }
-    int warp_row = (warp >> 1) * 16, warp_token = (warp & 1) * 16;
-    float acc[NT][4];
+    int m_tiles = (int)gridDim.x, n_tiles = (int)gridDim.y;
+    int bid = (int)blockIdx.y * m_tiles + (int)blockIdx.x;
+    int group_blocks = 8 * n_tiles;
+    int group_id = bid / group_blocks;
+    int first_m = group_id * 8;
+    int gs = min(m_tiles - first_m, 8);
+    int rem = bid - group_id * group_blocks;
+    int first_row = (first_m + (rem % gs)) * BM;
+    int first_tok = (rem / gs) * BN;
+    int warp_row = (warp >> 1) * (16 * M_TILES), warp_token = (warp & 1) * (BN / 2);
+    float acc[M_TILES][NT][4];
     #pragma unroll
-    for (int n = 0; n < NT; n++) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
-    __syncthreads();
+    for (int m = 0; m < M_TILES; m++)
+        #pragma unroll
+        for (int n = 0; n < NT; n++)
+            acc[m][n][0] = acc[m][n][1] = acc[m][n][2] = acc[m][n][3] = 0.0f;
 
     int num_sb = width >> 8;
     u64 total_sb = (u64)rows * (u64)num_sb;
     const u8 *ql_plane = weights;
     const u8 *qh_plane = weights + total_sb * 128ull;
     const u8 *sc_plane = weights + total_sb * 192ull;
-    const unsigned short *d_plane = reinterpret_cast<const unsigned short *>(weights + total_sb * 208ull);
 
     auto issue = [&](int stage, int k) {
+        const unsigned short *d_plane = reinterpret_cast<const unsigned short *>(sc_plane + total_sb * 16ull);
         int sb = k >> 8, h = (k >> 7) & 1;
         u64 sb_row_base = (u64)sb * (u64)rows + (u64)first_row;
-        int r_ql = tid >> 2, g_ql = tid & 3;
-        bool valid_ql = (first_row + r_ql) < rows;
-        u64 g_idx_ql = (sb_row_base + (u64)(valid_ql ? r_ql : 0)) * 8ull + (u64)(h * 4 + g_ql);
-        q6k_cp_async16(&sh.ql[stage][r_ql][(g_ql ^ (r_ql & 3)) * 4], ql_plane + g_idx_ql * 16ull, valid_ql);
-        if (tid < 128) {
-            int r = tid >> 1, c16 = tid & 1;
+        #pragma unroll
+        for (int j = 0; j < (BM * 4) / THREADS; j++) {
+            int idx = tid + j * THREADS, r = idx >> 2, g = idx & 3;
             bool valid = (first_row + r) < rows;
-            u64 g_idx = (sb_row_base + (u64)(valid ? r : 0)) * 8ull + (u64)(h * 4 + c16 * 2);
-            q6k_cp_async16(&sh.qh[stage][r][(c16 ^ ((r >> 2) & 1)) * 2], qh_plane + g_idx * 8ull, valid);
-        } else if (tid < 192) {
-            int r = tid - 128;
-            bool valid = (first_row + r) < rows;
-            u64 sb_cm = sb_row_base + (u64)(valid ? r : 0);
-            unsigned int dst_sc = (unsigned int)__cvta_generic_to_shared(&sh.sc[stage][r][0]);
-            unsigned int dst_wd = (unsigned int)__cvta_generic_to_shared(&sh.wd_u32[stage][r]);
-            int sz8 = valid ? 8 : 0, sz4 = valid ? 4 : 0;
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;"
-                :: "r"(dst_sc), "l"(sc_plane + sb_cm * 16ull + (u64)(h * 8)), "r"(sz8) : "memory");
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
-                :: "r"(dst_wd), "l"(d_plane + (sb_cm & ~1ull)), "r"(sz4) : "memory");
-        } else if (tid < 224) {
-            int t_x = tid - 192, s = sh.source[t_x];
-            q6k_cp_async16(sh.xs[stage][t_x], scales + (((u64)(s < 0 ? 0 : s) * width + k) >> 5), s >= 0);
+            u64 g_idx = (sb_row_base + (u64)(valid ? r : 0)) * 8ull + (u64)(h * 4 + g);
+            int g_swz = g ^ ((r >> 1) & 3);
+            q6k_cp_async16(&sh.ql[stage][r][g_swz * 4], ql_plane + g_idx * 16ull, valid);
         }
-        int t_xq = tid >> 3, c_xq = tid & 7, s_xq = sh.source[t_xq];
-        q6k_cp_async16(&sh.xq[stage][t_xq][(c_xq ^ (t_xq & 7)) * 4],
-                       values + (u64)(s_xq < 0 ? 0 : s_xq) * width + k + c_xq * 16, s_xq >= 0);
+        if constexpr (BM == 64) {
+            // Balance qh / sc+wd / xs across disjoint warps (0..3, 4..5, 6..7).
+            if (tid < 128) {
+                int r = tid >> 1, c16 = tid & 1;
+                bool valid = (first_row + r) < rows;
+                u64 g_idx = (sb_row_base + (u64)(valid ? r : 0)) * 8ull + (u64)(h * 4 + c16 * 2);
+                int c16_swz = c16 ^ ((r >> 2) & 1);
+                q6k_cp_async16(&sh.qh[stage][r][c16_swz * 2], qh_plane + g_idx * 8ull, valid);
+            } else if (tid < 192) {
+                int r = tid - 128;
+                bool valid = (first_row + r) < rows;
+                u64 sb_cm = sb_row_base + (u64)(valid ? r : 0);
+                unsigned int dst_sc = (unsigned int)__cvta_generic_to_shared(&sh.sc[stage][r][0]);
+                unsigned int dst_wd = (unsigned int)__cvta_generic_to_shared(&sh.wd_u32[stage][r]);
+                int sz8 = valid ? 8 : 0, sz4 = valid ? 4 : 0;
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;"
+                    :: "r"(dst_sc), "l"(sc_plane + sb_cm * 16ull + (u64)(h * 8)), "r"(sz8) : "memory");
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
+                    :: "r"(dst_wd), "l"(d_plane + (sb_cm & ~1ull)), "r"(sz4) : "memory");
+            } else if (tid < 192 + BN) {
+                int t_x = tid - 192;
+                int s = first_tok + t_x;
+                bool ok = s < tokens;
+                q6k_cp_async16(sh.xs[stage][t_x], scales + (((u64)(ok ? s : 0) * width + k) >> 5), ok);
+            }
+        } else {
+            if (tid < BM * 2) {
+                int r = tid >> 1, c16 = tid & 1;
+                bool valid = (first_row + r) < rows;
+                u64 g_idx = (sb_row_base + (u64)(valid ? r : 0)) * 8ull + (u64)(h * 4 + c16 * 2);
+                int c16_swz = c16 ^ ((r >> 2) & 1);
+                q6k_cp_async16(&sh.qh[stage][r][c16_swz * 2], qh_plane + g_idx * 8ull, valid);
+            }
+            if (tid < BM) {
+                bool valid = (first_row + tid) < rows;
+                u64 sb_cm = sb_row_base + (u64)(valid ? tid : 0);
+                unsigned int dst_sc = (unsigned int)__cvta_generic_to_shared(&sh.sc[stage][tid][0]);
+                unsigned int dst_wd = (unsigned int)__cvta_generic_to_shared(&sh.wd_u32[stage][tid]);
+                int sz8 = valid ? 8 : 0, sz4 = valid ? 4 : 0;
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;"
+                    :: "r"(dst_sc), "l"(sc_plane + sb_cm * 16ull + (u64)(h * 8)), "r"(sz8) : "memory");
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
+                    :: "r"(dst_wd), "l"(d_plane + (sb_cm & ~1ull)), "r"(sz4) : "memory");
+            }
+            if (tid >= (THREADS - BN)) {
+                int t_x = tid - (THREADS - BN);
+                int s = first_tok + t_x;
+                bool ok = s < tokens;
+                q6k_cp_async16(sh.xs[stage][t_x], scales + (((u64)(ok ? s : 0) * width + k) >> 5), ok);
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < X_U4_PER_THREAD; j++) {
+            int idx = tid + j * THREADS;
+            int t = idx >> 3, c = idx & 7;
+            int s = first_tok + t;
+            bool ok = s < tokens;
+            int c_swz = c ^ (t & 7);
+            q6k_cp_async16(&sh.xq[stage][t][c_swz * 4], values + (u64)(ok ? s : 0) * width + k + c * 16, ok);
+        }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
 
@@ -1769,81 +1828,109 @@ __device__ void mmq_q6k_soa_small32_impl(
     if (SplitK) output += (u64)blockIdx.z * tokens * rows;
     int steps = (k_end - k_begin) / KS;
 
-    issue(0, k_begin);
+    if (steps > 0) {
+        issue(0, k_begin);
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+    }
     for (int step = 0; step < steps; step++) {
         int stage = step & 1, k = k_begin + step * KS;
         int sb = k >> 8;
-        if (step + 1 < steps) {
+        bool more = step + 1 < steps;
+        if (more) {
             issue(stage ^ 1, k + KS);
-            asm volatile("cp.async.wait_group 1;" ::: "memory");
-        } else {
-            asm volatile("cp.async.wait_group 0;" ::: "memory");
         }
-        __syncthreads();
 
-        int r0 = warp_row + group, r8 = r0 + 8;
-        u64 sb0 = (u64)sb * (u64)rows + (u64)(first_row + r0);
-        u64 sb8 = sb0 + 8ull;
-        unsigned int wd0 = sh.wd_u32[stage][r0], wd8 = sh.wd_u32[stage][r8];
-        float dr0 = half_value_bits((unsigned short)((sb0 & 1ull) ? (wd0 >> 16) : (wd0 & 0xffffu)));
-        float dr8 = half_value_bits((unsigned short)((sb8 & 1ull) ? (wd8 >> 16) : (wd8 & 0xffffu)));
-        unsigned int sc0_0 = sh.sc[stage][r0][0], sc1_0 = sh.sc[stage][r0][1];
-        unsigned int sc0_8 = sh.sc[stage][r8][0], sc1_8 = sh.sc[stage][r8][1];
-        int hsh = 2 * thread;
-
+        float dr[M_TILES][2];
+        unsigned int sc0_m[M_TILES][2], sc1_m[M_TILES][2];
         #pragma unroll
-        for (int g = 0; g < 4; g++) {
-            unsigned int ql0 = sh.ql[stage][r0][(g ^ (r0 & 3)) * 4 + thread];
-            unsigned int ql8 = sh.ql[stage][r8][(g ^ (r8 & 3)) * 4 + thread];
-            uint2 qh0 = sh.qh[stage][r0][g ^ (((r0 >> 2) & 1) * 2)];
-            uint2 qh8 = sh.qh[stage][r8][g ^ (((r8 >> 2) & 1) * 2)];
-            unsigned int ah0_0 = (((ql0 & 0x0f0f0f0fu) | (((qh0.x >> hsh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
-            unsigned int ah0_8 = (((ql8 & 0x0f0f0f0fu) | (((qh8.x >> hsh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
-            unsigned int ah1_0 = ((((ql0 >> 4) & 0x0f0f0f0fu) | (((qh0.y >> hsh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
-            unsigned int ah1_8 = ((((ql8 >> 4) & 0x0f0f0f0fu) | (((qh8.y >> hsh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
-            unsigned int scw0 = (g < 2) ? sc0_0 : sc1_0;
-            unsigned int scw8 = (g < 2) ? sc0_8 : sc1_8;
-            int ssh0 = ((2 * g) & 3) * 8, ssh1 = ssh0 + 8;
-            float fsc0_0 = dr0 * (float)(int)(signed char)(scw0 >> ssh0);
-            float fsc1_0 = dr0 * (float)(int)(signed char)(scw0 >> ssh1);
-            float fsc0_8 = dr8 * (float)(int)(signed char)(scw8 >> ssh0);
-            float fsc1_8 = dr8 * (float)(int)(signed char)(scw8 >> ssh1);
+        for (int m = 0; m < M_TILES; m++) {
+            int r0 = warp_row + m * 16 + group, r8 = r0 + 8;
+            u64 sb0 = (u64)sb * (u64)rows + (u64)(first_row + r0);
+            u64 sb8 = sb0 + 8ull;
+            unsigned int wd0 = sh.wd_u32[stage][r0], wd8 = sh.wd_u32[stage][r8];
+            dr[m][0] = half_value_bits((unsigned short)((sb0 & 1ull) ? (wd0 >> 16) : (wd0 & 0xffffu)));
+            dr[m][1] = half_value_bits((unsigned short)((sb8 & 1ull) ? (wd8 >> 16) : (wd8 & 0xffffu)));
+            sc0_m[m][0] = sh.sc[stage][r0][0];
+            sc1_m[m][0] = sh.sc[stage][r0][1];
+            sc0_m[m][1] = sh.sc[stage][r8][0];
+            sc1_m[m][1] = sh.sc[stage][r8][1];
+        }
 
-            int xsw0 = ((2 * g + 0) ^ group) * 4 + thread;
-            int xsw1 = ((2 * g + 1) ^ group) * 4 + thread;
+        #pragma unroll 1
+        for (int g = 0; g < 4; g++) {
+            unsigned int ah0[M_TILES][2], ah1[M_TILES][2];
+            float fsc0[M_TILES][2], fsc1[M_TILES][2];
+            int sh0 = ((2 * g) & 3) * 8, sh1 = sh0 + 8;
             #pragma unroll
-            for (int n = 0; n < NT; n++) {
-                int tb = warp_token + n * 8, t0 = tb + thread * 2;
-                unsigned int bh0 = sh.xq[stage][tb + group][xsw0];
-                unsigned int bh1 = sh.xq[stage][tb + group][xsw1];
-                float xs0 = sh.xs[stage][t0][g], xs1 = sh.xs[stage][t0 + 1][g];
-                int dot0[4] = {0, 0, 0, 0}, dot1[4] = {0, 0, 0, 0};
-                asm volatile(
-                    "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
-                    : "+r"(dot0[0]), "+r"(dot0[1]), "+r"(dot0[2]), "+r"(dot0[3])
-                    : "r"(ah0_0), "r"(ah0_8), "r"(bh0));
-                asm volatile(
-                    "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
-                    : "+r"(dot1[0]), "+r"(dot1[1]), "+r"(dot1[2]), "+r"(dot1[3])
-                    : "r"(ah1_0), "r"(ah1_8), "r"(bh1));
-                acc[n][0] = fmaf(fmaf(fsc0_0, fast_s22_to_f32(dot0[0]), fsc1_0 * fast_s22_to_f32(dot1[0])), xs0, acc[n][0]);
-                acc[n][1] = fmaf(fmaf(fsc0_0, fast_s22_to_f32(dot0[1]), fsc1_0 * fast_s22_to_f32(dot1[1])), xs1, acc[n][1]);
-                acc[n][2] = fmaf(fmaf(fsc0_8, fast_s22_to_f32(dot0[2]), fsc1_8 * fast_s22_to_f32(dot1[2])), xs0, acc[n][2]);
-                acc[n][3] = fmaf(fmaf(fsc0_8, fast_s22_to_f32(dot0[3]), fsc1_8 * fast_s22_to_f32(dot1[3])), xs1, acc[n][3]);
+            for (int m = 0; m < M_TILES; m++) {
+                int r0 = warp_row + m * 16 + group, r8 = r0 + 8;
+                unsigned int ql0 = sh.ql[stage][r0][(g ^ ((r0 >> 1) & 3)) * 4 + thread];
+                unsigned int ql8 = sh.ql[stage][r8][(g ^ ((r8 >> 1) & 3)) * 4 + thread];
+                uint2 qh0 = sh.qh[stage][r0][g ^ (((r0 >> 2) & 1) * 2)];
+                uint2 qh8 = sh.qh[stage][r8][g ^ (((r8 >> 2) & 1) * 2)];
+                int hsh = 2 * thread;
+                ah0[m][0] = (((ql0 & 0x0f0f0f0fu) | (((qh0.x >> hsh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                ah0[m][1] = (((ql8 & 0x0f0f0f0fu) | (((qh8.x >> hsh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                ah1[m][0] = ((((ql0 >> 4) & 0x0f0f0f0fu) | (((qh0.y >> hsh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                ah1[m][1] = ((((ql8 >> 4) & 0x0f0f0f0fu) | (((qh8.y >> hsh) & 0x03030303u) << 4)) + 0x60606060u) ^ 0x80808080u;
+                unsigned int scw0 = (g < 2) ? sc0_m[m][0] : sc1_m[m][0];
+                unsigned int scw8 = (g < 2) ? sc0_m[m][1] : sc1_m[m][1];
+                fsc0[m][0] = dr[m][0] * fast_s22_to_f32((int)(signed char)(scw0 >> sh0));
+                fsc1[m][0] = dr[m][0] * fast_s22_to_f32((int)(signed char)(scw0 >> sh1));
+                fsc0[m][1] = dr[m][1] * fast_s22_to_f32((int)(signed char)(scw8 >> sh0));
+                fsc1[m][1] = dr[m][1] * fast_s22_to_f32((int)(signed char)(scw8 >> sh1));
+            }
+
+            #pragma unroll
+            for (int n = 0; n < NT; n += 2) {
+                int tb = warp_token + n * 8;
+                int t_ld = tb + (lane >> 4) * 8 + (lane & 7);
+                int x_swz = (2 * g + ((lane >> 3) & 1)) ^ (t_ld & 7);
+                unsigned int bx[4];
+                q6k_ldmatrix4(bx, &sh.xq[stage][t_ld][x_swz * 4]);
+                #pragma unroll
+                for (int u = 0; u < 2; u++) {
+                    int t0 = tb + u * 8 + thread * 2;
+                    unsigned int bh0 = bx[2 * u], bh1 = bx[2 * u + 1];
+                    float xs0 = sh.xs[stage][t0][g], xs1 = sh.xs[stage][t0 + 1][g];
+                    #pragma unroll
+                    for (int m = 0; m < M_TILES; m++) {
+                        int dot0[4] = {0, 0, 0, 0}, dot1[4] = {0, 0, 0, 0};
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                            : "+r"(dot0[0]), "+r"(dot0[1]), "+r"(dot0[2]), "+r"(dot0[3])
+                            : "r"(ah0[m][0]), "r"(ah0[m][1]), "r"(bh0));
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                            : "+r"(dot1[0]), "+r"(dot1[1]), "+r"(dot1[2]), "+r"(dot1[3])
+                            : "r"(ah1[m][0]), "r"(ah1[m][1]), "r"(bh1));
+                        acc[m][n + u][0] = fmaf(fmaf(fsc0[m][0], fast_s22_to_f32(dot0[0]), fsc1[m][0] * fast_s22_to_f32(dot1[0])), xs0, acc[m][n + u][0]);
+                        acc[m][n + u][1] = fmaf(fmaf(fsc0[m][0], fast_s22_to_f32(dot0[1]), fsc1[m][0] * fast_s22_to_f32(dot1[1])), xs1, acc[m][n + u][1]);
+                        acc[m][n + u][2] = fmaf(fmaf(fsc0[m][1], fast_s22_to_f32(dot0[2]), fsc1[m][1] * fast_s22_to_f32(dot1[2])), xs0, acc[m][n + u][2]);
+                        acc[m][n + u][3] = fmaf(fmaf(fsc0[m][1], fast_s22_to_f32(dot0[3]), fsc1[m][1] * fast_s22_to_f32(dot1[3])), xs1, acc[m][n + u][3]);
+                    }
+                }
             }
         }
-        __syncthreads();
+        if (more) {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+        }
     }
     #pragma unroll
-    for (int n = 0; n < NT; n++) {
+    for (int m = 0; m < M_TILES; m++) {
         #pragma unroll
-        for (int i = 0; i < 4; i++) {
-            int row = first_row + warp_row + group + (i >> 1) * 8;
-            int assignment = sh.destination[warp_token + n * 8 + thread * 2 + (i & 1)];
-            if (row < rows && assignment >= 0) {
-                float result = acc[n][i];
-                if (!isfinite(result)) atomicOr(status, 4);
-                output[(u64)assignment * rows + row] = result;
+        for (int n = 0; n < NT; n++) {
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                int row = first_row + warp_row + m * 16 + group + (i >> 1) * 8;
+                int assignment = first_tok + warp_token + n * 8 + thread * 2 + (i & 1);
+                if (row < rows && assignment < tokens) {
+                    float result = acc[m][n][i];
+                    if (!isfinite(result)) atomicOr(status, 4);
+                    output[(u64)assignment * rows + row] = result;
+                }
             }
         }
     }
@@ -1858,16 +1945,8 @@ Name(const u8 *weights, int kind, const signed char *values, const float *scales
     (void)kind; (void)sums; (void)groups; (void)used; (void)grouped; (void)assignment_major; \
     MMQ_Q6K_SOA_STATIC_BODY(BM, BN, SK) \
 }
-#define MMQ_Q6K_SOA_SMALL32(Name, Blocks, SK) \
+#define MMQ_Q6K_SOA_DYNAMIC(Name, BM, BN, Blocks, SK) \
 extern "C" __global__ void __launch_bounds__(256, Blocks) \
-Name(const u8 *weights, int kind, const signed char *values, const float *scales, \
-     const int *sums, float *output, int width, int rows, int tokens, const int *groups, \
-     int used, int grouped, int assignment_major, int *status) { \
-    (void)kind; (void)sums; (void)groups; (void)used; (void)grouped; (void)assignment_major; \
-    MMQ_Q6K_SOA_SMALL32_BODY(SK) \
-}
-#define MMQ_Q6K_SOA_DYNAMIC(Name, BM, BN, SK) \
-extern "C" __global__ void __launch_bounds__(256, 1) \
 Name(const u8 *weights, int kind, const signed char *values, const float *scales, \
      const int *sums, float *output, int width, int rows, int tokens, const int *groups, \
      int used, int grouped, int assignment_major, int *status) { \
@@ -1876,48 +1955,54 @@ Name(const u8 *weights, int kind, const signed char *values, const float *scales
 }
 #if __CUDA_ARCH__ >= 800
 #define MMQ_Q6K_SOA_STATIC_BODY(BM, BN, SK) \
-    __shared__ __align__(16) MmqQ6kSoaShared<BM, BN> sh; \
-    mmq_q6k_soa_impl<BM, BN, SK>(weights, values, scales, output, width, rows, tokens, status, sh);
-#define MMQ_Q6K_SOA_SMALL32_BODY(SK) \
-    __shared__ __align__(16) MmqQ6kSoaSmallShared<64, 32> sh; \
-    mmq_q6k_soa_small32_impl<SK>(weights, values, scales, output, width, rows, tokens, status, sh);
+    __shared__ __align__(16) MmqQ6kSoaSmallShared<BM, BN> sh; \
+    mmq_q6k_soa_small_impl<BM, BN, SK>(weights, values, scales, output, width, rows, tokens, status, sh);
 #define MMQ_Q6K_SOA_DYNAMIC_BODY(BM, BN, SK) \
     extern __shared__ __align__(16) unsigned char q6k_soa_dyn[]; \
-    mmq_q6k_soa_impl<BM, BN, SK>(weights, values, scales, output, width, rows, tokens, status, *reinterpret_cast<MmqQ6kSoaShared<BM, BN> *>(q6k_soa_dyn));
+    mmq_q6k_soa_k32_impl<BM, BN, SK>(weights, values, scales, output, width, rows, tokens, status, *reinterpret_cast<MmqQ6kSoaShared<BM, BN> *>(q6k_soa_dyn));
 #else
 #define MMQ_Q6K_SOA_STATIC_BODY(BM, BN, SK) \
     (void)weights; (void)values; (void)scales; (void)output; (void)width; (void)rows; \
     (void)tokens; if (threadIdx.x == 0) atomicOr(status, 16);
-#define MMQ_Q6K_SOA_SMALL32_BODY(SK) MMQ_Q6K_SOA_STATIC_BODY(64, 32, SK)
 #define MMQ_Q6K_SOA_DYNAMIC_BODY(BM, BN, SK) MMQ_Q6K_SOA_STATIC_BODY(BM, BN, SK)
 #endif
 
-MMQ_Q6K_SOA_DYNAMIC(mmq_q6k_soa_128, 128, 128, false)
-MMQ_Q6K_SOA_DYNAMIC(mmq_q6k_soa_128_splitk, 128, 128, true)
-MMQ_Q6K_SOA_STATIC(mmq_q6k_soa_64, 64, 64, 2, false)
-MMQ_Q6K_SOA_STATIC(mmq_q6k_soa_64_splitk, 64, 64, 2, true)
-MMQ_Q6K_SOA_SMALL32(mmq_q6k_soa_32, 3, false)
-MMQ_Q6K_SOA_SMALL32(mmq_q6k_soa_32_splitk, 3, true)
+// - soa_128: full-rate m16n8k32.s8, KS=128 (baseline), 74.0 KB SMEM -> 1 block/SM
+// - soa_64:  zero-convert exact m16n8k16.s8, KS=128, 1 barrier/128K, 31.5 KB SMEM -> 3 blocks/SM
+// - soa_32:  zero-convert exact m16n8k16.s8, KS=128, 1 barrier/128K, 22.5 KB SMEM -> 3 blocks/SM
+MMQ_Q6K_SOA_DYNAMIC(mmq_q6k_soa_128, 128, 128, 1, false)
+MMQ_Q6K_SOA_DYNAMIC(mmq_q6k_soa_128_splitk, 128, 128, 1, true)
+MMQ_Q6K_SOA_STATIC(mmq_q6k_soa_64, 64, 64, 3, false)
+MMQ_Q6K_SOA_STATIC(mmq_q6k_soa_64_splitk, 64, 64, 3, true)
+MMQ_Q6K_SOA_STATIC(mmq_q6k_soa_32, 64, 32, 3, false)
+MMQ_Q6K_SOA_STATIC(mmq_q6k_soa_32_splitk, 64, 32, 3, true)
 
 // ============================================================================
 // Small-M (2 <= tokens <= 64) FP16 / BF16 Tensor-Core GEMM with Split-K (sm_80+).
-// 64 rows x 32 tokens per CTA (128 threads = 4 warps, 15 KB static SMEM -> 4 CTAs/SM),
-// eliminating the 4x wasted columns and low SM occupancy of 128x128 gemm_f16 on short prompts.
+// 64 rows x {32, 64} tokens per CTA (128 threads = 4 warps, 20 KB static SMEM -> 4 CTAs/SM),
+// so gy == 1 across all 2..=64 tokens and every weight matrix is read exactly once from DRAM.
 // ============================================================================
 #if __CUDA_ARCH__ >= 800
-template<bool IsBf16, bool SplitK>
+template<bool IsBf16, int BN>
 __device__ __forceinline__ void gemm_f16_small_impl(
     const u8 *w, const float *x, float *y, int width, int rows, int tokens,
     unsigned short (&a_tile)[2][64][40],
-    unsigned short (&b_tile)[2][32][40]) {
+    unsigned short (&b_tile)[2][64][40]) {
+    constexpr int NT = BN / 16;      // 2 (BN=32) or 4 (BN=64) m16n8 tiles per warp
+    constexpr int ITERS_B = BN / 16; // float4 loads per thread per K-step
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int group = lane >> 2, thread = lane & 3;
-    const int row0 = blockIdx.x * 64, token0 = blockIdx.y * 32;
-    const int warp_row = (warp & 1) * 32, warp_token = (warp >> 1) * 16;
+    const int row0 = blockIdx.x * 64, token0 = blockIdx.y * BN;
+    const int warp_row = (warp & 1) * 32, warp_token = (warp >> 1) * (BN / 2);
     const unsigned short *weights = reinterpret_cast<const unsigned short *>(w);
-    const int k_begin = SplitK ? blockIdx.z * (width / gridDim.z) : 0;
-    const int k_end = SplitK ? k_begin + (width / gridDim.z) : width;
-    if (SplitK) y += (u64)blockIdx.z * tokens * rows;
+    int k_begin = 0, k_end = width;
+    if (gridDim.z > 1) {
+        const int total_kt = width >> 5;
+        k_begin = ((total_kt * (int)blockIdx.z) / (int)gridDim.z) << 5;
+        k_end = ((total_kt * ((int)blockIdx.z + 1)) / (int)gridDim.z) << 5;
+        if (k_begin >= k_end) return;
+        y += (u64)blockIdx.z * tokens * rows;
+    }
 
     auto sh_addr = [](const void *p) -> unsigned int {
         return (unsigned int)__cvta_generic_to_shared(p);
@@ -1947,10 +2032,10 @@ __device__ __forceinline__ void gemm_f16_small_impl(
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
-    float4 staged[2];
+    float4 staged[ITERS_B];
     auto fetch_inputs = [&](int k) {
         #pragma unroll
-        for (int j = 0; j < 2; j++) {
+        for (int j = 0; j < ITERS_B; j++) {
             int item = tid + j * 128, token = item >> 3, column = (item & 7) * 4;
             staged[j] = (token0 + token < tokens)
                 ? *reinterpret_cast<const float4 *>(x + (u64)(token0 + token) * width + k + column)
@@ -1959,7 +2044,7 @@ __device__ __forceinline__ void gemm_f16_small_impl(
     };
     auto store_inputs = [&](int buffer) {
         #pragma unroll
-        for (int j = 0; j < 2; j++) {
+        for (int j = 0; j < ITERS_B; j++) {
             int item = tid + j * 128, token = item >> 3, column = (item & 7) * 4;
             if constexpr (IsBf16) {
                 *reinterpret_cast<uint2 *>(&b_tile[buffer][token][column]) = make_uint2(
@@ -1971,11 +2056,11 @@ __device__ __forceinline__ void gemm_f16_small_impl(
         }
     };
 
-    float acc[2][2][4];
+    float acc[2][NT][4];
     #pragma unroll
     for (int m = 0; m < 2; m++)
         #pragma unroll
-        for (int n = 0; n < 2; n++)
+        for (int n = 0; n < NT; n++)
             acc[m][n][0] = acc[m][n][1] = acc[m][n][2] = acc[m][n][3] = 0.0f;
 
     load_weights(k_begin, 0);
@@ -1993,38 +2078,42 @@ __device__ __forceinline__ void gemm_f16_small_impl(
         }
         #pragma unroll
         for (int kk = 0; kk < 32; kk += 16) {
-            unsigned int a[2][4], b[4];
+            unsigned int a[2][4], b[NT / 2][4];
             #pragma unroll
             for (int m = 0; m < 2; m++)
                 ldmat4(a[m], &a_tile[current][warp_row + m * 16 + (lane & 15)][kk + (lane >> 4) * 8]);
-            ldmat4(b, &b_tile[current][warp_token + (lane >> 4) * 8 + (lane & 7)][kk + ((lane >> 3) & 1) * 8]);
+            #pragma unroll
+            for (int p = 0; p < NT / 2; p++)
+                ldmat4(b[p], &b_tile[current][warp_token + p * 16 + (lane >> 4) * 8 + (lane & 7)][kk + ((lane >> 3) & 1) * 8]);
             #pragma unroll
             for (int m = 0; m < 2; m++)
                 #pragma unroll
-                for (int n = 0; n < 2; n++) {
+                for (int n = 0; n < NT; n++) {
                     if constexpr (IsBf16) {
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                                 : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
                                 : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]),
-                                  "r"(b[n * 2]), "r"(b[n * 2 + 1]));
+                                  "r"(b[n >> 1][(n & 1) * 2]), "r"(b[n >> 1][(n & 1) * 2 + 1]));
                     } else {
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                                 : "+f"(acc[m][n][0]), "+f"(acc[m][n][1]), "+f"(acc[m][n][2]), "+f"(acc[m][n][3])
                                 : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]),
-                                  "r"(b[n * 2]), "r"(b[n * 2 + 1]));
+                                  "r"(b[n >> 1][(n & 1) * 2]), "r"(b[n >> 1][(n & 1) * 2 + 1]));
                     }
                 }
         }
-        if (more) store_inputs(current ^ 1);
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
-        __syncthreads();
+        if (more) {
+            store_inputs(current ^ 1);
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+        }
     }
     #pragma unroll
     for (int m = 0; m < 2; m++) {
         #pragma unroll
-        for (int n = 0; n < 2; n++) {
+        for (int n = 0; n < NT; n++) {
             #pragma unroll
             for (int i = 0; i < 4; i++) {
                 int row = row0 + warp_row + m * 16 + group + (i >> 1) * 8;
@@ -2040,13 +2129,13 @@ extern "C" __global__ void __launch_bounds__(128, 4)
 gemm_f16_small(const u8 *w, int kind, const float *x, float *y, int width, int rows, int tokens) {
 #if __CUDA_ARCH__ >= 800
     __shared__ __align__(16) unsigned short a_tile[2][64][40];
-    __shared__ __align__(16) unsigned short b_tile[2][32][40];
-    if (gridDim.z > 1) {
-        if (kind == 30) gemm_f16_small_impl<true, true>(w, x, y, width, rows, tokens, a_tile, b_tile);
-        else gemm_f16_small_impl<false, true>(w, x, y, width, rows, tokens, a_tile, b_tile);
+    __shared__ __align__(16) unsigned short b_tile[2][64][40];
+    if (tokens <= 32) {
+        if (kind == 30) gemm_f16_small_impl<true, 32>(w, x, y, width, rows, tokens, a_tile, b_tile);
+        else gemm_f16_small_impl<false, 32>(w, x, y, width, rows, tokens, a_tile, b_tile);
     } else {
-        if (kind == 30) gemm_f16_small_impl<true, false>(w, x, y, width, rows, tokens, a_tile, b_tile);
-        else gemm_f16_small_impl<false, false>(w, x, y, width, rows, tokens, a_tile, b_tile);
+        if (kind == 30) gemm_f16_small_impl<true, 64>(w, x, y, width, rows, tokens, a_tile, b_tile);
+        else gemm_f16_small_impl<false, 64>(w, x, y, width, rows, tokens, a_tile, b_tile);
     }
 #else
     (void)w; (void)kind; (void)x; (void)y; (void)width; (void)rows; (void)tokens;

@@ -5816,24 +5816,54 @@ matvec_q6k_soa_lmhead(const u8 *w, const dp4a_q8_1 *xq, float *y, int width, int
 
 #ifdef CUDA_KV_F16
 // ============================================================================
-// High-occupancy ping-pong `B = 32` FP16 Tensor-Core GQA decode attention:
-// Uses 17,408 bytes (17.0 KB) static SMEM per warp (`ks[32*136] + vs[32*136]`)
-// instead of 34.8 KB, raising SM occupancy from 1 warp/SM to 5 warps/SM on sm_120!
+// High-occupancy 4-warp XOR-swizzled `B_W = 16` FP16 Tensor-Core GQA decode:
+// - 4 warps/CTA (128 threads) split each chunk's keys across warps with ZERO
+//   __syncthreads() inside the KV loop, merging once via a union over KV SMEM.
+// - XOR swizzle `c ^ (key & 7)` eliminates padding (`K_STRIDE = 128`) and bank
+//   conflicts in cp.async, QK MMA, and ldmatrix.x4.trans -> 32.0 KB static SMEM
+//   per CTA -> 3 CTAs/SM = 12 warps/SM on sm_120 (up from 4-5 warps/SM!).
+// - Ephemeral upper-half MMA outputs cut persistent accumulators in half
+//   (`o[16][2]` + `s[2][2]`), ensuring zero spills at 3 CTAs/SM.
+// - Also supports `blockDim.x == 32` (1-warp path for EAGLE-3 draft attention).
 // ============================================================================
 __device__ __forceinline__ void attention_decode_mma_fast_f16_impl(
     const float *q, const kv_f16 *keys, const kv_f16 *values, float *partial,
     int heads, int kv_heads, int count) {
 #if __CUDA_ARCH__ >= 800
-    constexpr int B = 32, DIM = 128, K_STRIDE = 136;
+    constexpr int NW = 4, B_W = 16, DIM = 128;
     const float NEG_INF = __int_as_float(0xff800000);
-    __shared__ __align__(16) unsigned short ks[B * K_STRIDE];
-    __shared__ __align__(16) unsigned short vs[B * K_STRIDE];
-    int kv_head = blockIdx.x, group = heads / kv_heads, lane = threadIdx.x;
+    union Smem {
+        struct {
+            unsigned short ks[NW][B_W * DIM];
+            unsigned short vs[NW][B_W * DIM];
+        } kv;
+        struct {
+            float o[NW][8][DIM + 8];
+            float m[NW][8];
+            float l[NW][8];
+        } red;
+    };
+    __shared__ __align__(16) Smem smem;
+    int kv_head = blockIdx.x, group = heads / kv_heads;
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int nwarps = blockDim.x >> 5;
     int g = lane >> 2, t = lane & 3;
     int chunks = gridDim.y, index = blockIdx.y;
-    int per = (count + chunks - 1) / chunks;
-    int chunk = max(32, ((per + 31) >> 5) << 5);
-    int begin = index * chunk, end = min(count, begin + chunk);
+    int begin, end;
+    if (nwarps == 4) {
+        int active = min(chunks, max(1, (count + 31) >> 5));
+        if (index >= active) return;
+        int n_tiles = (count + B_W - 1) / B_W;
+        int t0 = (int)(((u64)index * (u64)n_tiles) / (u64)active);
+        int t1 = (int)(((u64)(index + 1) * (u64)n_tiles) / (u64)active);
+        begin = t0 * B_W;
+        end = min(count, t1 * B_W);
+    } else {
+        int per = (count + chunks - 1) / chunks;
+        int chunk = max(32, ((per + 31) >> 5) << 5);
+        begin = index * chunk;
+        end = min(count, begin + chunk);
+    }
     if (begin >= end) return;
 
     auto pack_f16x2 = [](float lo, float hi) -> unsigned int {
@@ -5841,12 +5871,15 @@ __device__ __forceinline__ void attention_decode_mma_fast_f16_impl(
         asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(out) : "f"(hi), "f"(lo));
         return out;
     };
-    auto mma_f16_f32 = [](float (&c)[4], const unsigned int (&a)[4], unsigned int b0, unsigned int b1) {
+    auto mma_f16_f32_half = [](float &c0, float &c1, const unsigned int (&a)[4], unsigned int b0, unsigned int b1) {
+        float d2, d3;
+        float z = 0.0f;
         asm volatile(
             "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%10,%10};\n"
+            : "+f"(c0), "+f"(c1), "=f"(d2), "=f"(d3)
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(z));
+        (void)d2; (void)d3;
     };
 
     const float qscale = 1.4426950408889634f * rsqrtf((float)DIM);
@@ -5856,131 +5889,182 @@ __device__ __forceinline__ void attention_decode_mma_fast_f16_impl(
     #pragma unroll
     for (int s = 0; s < DIM / 16; s++) {
         int d = 16 * s + 2 * t;
-        float2 x = row_ok ? *(const float2 *)(query + d) : make_float2(0.0f, 0.0f);
-        float2 y = row_ok ? *(const float2 *)(query + d + 8) : make_float2(0.0f, 0.0f);
+        float2 x = row_ok ? __ldg((const float2 *)(query + d)) : make_float2(0.0f, 0.0f);
+        float2 y = row_ok ? __ldg((const float2 *)(query + d + 8)) : make_float2(0.0f, 0.0f);
         qf[s][0] = pack_f16x2(x.x * qscale, x.y * qscale);
         qf[s][1] = pack_f16x2(y.x * qscale, y.y * qscale);
     }
 
-    float o[DIM / 8][4];
+    float o[DIM / 8][2];
     #pragma unroll
-    for (int j = 0; j < DIM / 8; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
+    for (int j = 0; j < DIM / 8; j++) o[j][0] = o[j][1] = 0.0f;
     float maximum = NEG_INF, total = 0.0f;
     u64 stride = (u64)kv_heads * DIM;
     const kv_f16 *key_base = keys + (u64)kv_head * DIM;
     const kv_f16 *val_base = values + (u64)kv_head * DIM;
+    unsigned short *ks = smem.kv.ks[warp];
+    unsigned short *vs = smem.kv.vs[warp];
 
     auto issue_plane = [&](unsigned short *dst_plane, const kv_f16 *src_base, int first) {
-        int n = min(B, end - first);
+        int n = min(B_W, end - first);
+        int c = lane & 15;
+        int k0 = lane >> 4;
+        const kv_f16 *base_ptr = src_base + (u64)first * stride + 8 * c;
         #pragma unroll
-        for (int i = lane; i < B * (DIM / 8); i += 32) {
-            int key = i >> 4, c = i & 15;
-            unsigned short *dst = &dst_plane[key * K_STRIDE + 8 * c];
-            unsigned int addr = (unsigned int)__cvta_generic_to_shared(dst);
+        for (int r = 0; r < B_W / 2; r++) {
+            int key = k0 + 2 * r;
+            int swiz_c = c ^ (key & 7);
+            unsigned int addr = (unsigned int)__cvta_generic_to_shared(&dst_plane[key * DIM + 8 * swiz_c]);
             int sz = (key < n) ? 16 : 0;
-            const kv_f16 *src = src_base + (u64)(first + (key < n ? key : 0)) * stride + 8 * c;
+            const kv_f16 *src = base_ptr + (u64)(key < n ? key : 0) * stride;
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                 :: "r"(addr), "l"(src), "r"(sz) : "memory");
         }
         asm volatile("cp.async.commit_group;\n" ::: "memory");
     };
 
-    issue_plane(ks, key_base, begin);
-    issue_plane(vs, val_base, begin);
+    int step_k = nwarps * B_W;
+    int w_begin = begin + warp * B_W;
+    if (w_begin < end) {
+        issue_plane(ks, key_base, w_begin);
+        issue_plane(vs, val_base, w_begin);
 
-    for (int base = begin; base < end; base += B) {
-        int n = min(B, end - base);
-        bool more = (base + B) < end;
-        asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-        __syncwarp();
-
-        float s[B / 8][4];
-        #pragma unroll
-        for (int j = 0; j < B / 8; j++) {
-            s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
-            const unsigned int *krow = (const unsigned int *)&ks[(8 * j + g) * K_STRIDE];
-            #pragma unroll
-            for (int k = 0; k < DIM / 16; k++) {
-                unsigned int a[4] = {qf[k][0], 0u, qf[k][1], 0u};
-                mma_f16_f32(s[j], a, krow[8 * k + t], krow[8 * k + 4 + t]);
-            }
-        }
-        __syncwarp();
-        if (more) issue_plane(ks, key_base, base + B);
-
-        float step = NEG_INF;
-        #pragma unroll
-        for (int j = 0; j < B / 8; j++) {
-            #pragma unroll
-            for (int e = 0; e < 2; e++) {
-                if (8 * j + 2 * t + e >= n) s[j][e] = NEG_INF;
-                step = fmaxf(step, s[j][e]);
-            }
-        }
-        step = fmaxf(step, __shfl_xor_sync(0xffffffffu, step, 1));
-        step = fmaxf(step, __shfl_xor_sync(0xffffffffu, step, 2));
-        float updated = fmaxf(maximum, step), rescale = exp2f(maximum - updated);
-        maximum = updated;
-        total *= rescale;
-        #pragma unroll
-        for (int j = 0; j < DIM / 8; j++) {
-            o[j][0] *= rescale;
-            o[j][1] *= rescale;
-        }
-        #pragma unroll
-        for (int j = 0; j < B / 8; j++) {
-            s[j][0] = exp2f(s[j][0] - maximum);
-            s[j][1] = exp2f(s[j][1] - maximum);
-            total += s[j][0] + s[j][1];
-        }
-
-        if (more) {
+        for (int base = w_begin; base < end; base += step_k) {
+            int n = min(B_W, end - base);
+            bool more = (base + step_k) < end;
             asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-        } else {
-            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
-        }
-        __syncwarp();
+            __syncwarp();
 
-        #pragma unroll
-        for (int k = 0; k < B / 16; k++) {
+            float s[B_W / 8][2];
+            #pragma unroll
+            for (int j = 0; j < B_W / 8; j++) {
+                s[j][0] = s[j][1] = 0.0f;
+                const unsigned int *krow = (const unsigned int *)&ks[(8 * j + g) * DIM];
+                #pragma unroll
+                for (int k = 0; k < DIM / 16; k++) {
+                    int c0 = (2 * k) ^ g;
+                    int c1 = (2 * k + 1) ^ g;
+                    unsigned int a[4] = {qf[k][0], 0u, qf[k][1], 0u};
+                    mma_f16_f32_half(s[j][0], s[j][1], a, krow[4 * c0 + t], krow[4 * c1 + t]);
+                }
+            }
+            __syncwarp();
+            if (more) issue_plane(ks, key_base, base + step_k);
+
+            float step = NEG_INF;
+            #pragma unroll
+            for (int j = 0; j < B_W / 8; j++) {
+                #pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    if (8 * j + 2 * t + e >= n) s[j][e] = NEG_INF;
+                    step = fmaxf(step, s[j][e]);
+                }
+            }
+            step = fmaxf(step, __shfl_xor_sync(0xffffffffu, step, 1));
+            step = fmaxf(step, __shfl_xor_sync(0xffffffffu, step, 2));
+            float updated = fmaxf(maximum, step), rescale = exp2f(maximum - updated);
+            maximum = updated;
+            total *= rescale;
+            #pragma unroll
+            for (int j = 0; j < DIM / 8; j++) {
+                o[j][0] *= rescale;
+                o[j][1] *= rescale;
+            }
+            #pragma unroll
+            for (int j = 0; j < B_W / 8; j++) {
+                s[j][0] = exp2f(s[j][0] - maximum);
+                s[j][1] = exp2f(s[j][1] - maximum);
+                total += s[j][0] + s[j][1];
+            }
+
+            if (more) {
+                asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            } else {
+                asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            }
+            __syncwarp();
+
             unsigned int pa[4] = {
-                pack_f16x2(s[2 * k][0], s[2 * k][1]), 0u,
-                pack_f16x2(s[2 * k + 1][0], s[2 * k + 1][1]), 0u
+                pack_f16x2(s[0][0], s[0][1]), 0u,
+                pack_f16x2(s[1][0], s[1][1]), 0u
             };
-            const unsigned short *vrow = &vs[(16 * k + (lane & 15)) * K_STRIDE + 8 * (lane >> 4)];
+            int v_row = lane & 15;
+            int v_hi = lane >> 4;
+            int v_swiz_mask = v_row & 7;
+            const unsigned short *vbase = &vs[v_row * DIM];
             #pragma unroll
             for (int j = 0; j < DIM / 8; j += 2) {
                 unsigned int b[4];
-                unsigned int vaddr = (unsigned int)__cvta_generic_to_shared(vrow + 8 * j);
+                int vc = (j + v_hi) ^ v_swiz_mask;
+                unsigned int vaddr = (unsigned int)__cvta_generic_to_shared(vbase + 8 * vc);
                 asm volatile(
                     "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                     : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(vaddr));
-                mma_f16_f32(o[j], pa, b[0], b[1]);
-                mma_f16_f32(o[j + 1], pa, b[2], b[3]);
+                mma_f16_f32_half(o[j][0], o[j][1], pa, b[0], b[1]);
+                mma_f16_f32_half(o[j + 1][0], o[j + 1][1], pa, b[2], b[3]);
             }
+            __syncwarp();
+            if (more) issue_plane(vs, val_base, base + step_k);
         }
-        __syncwarp();
-        if (more) issue_plane(vs, val_base, base + B);
     }
 
     total += __shfl_xor_sync(0xffffffffu, total, 1);
     total += __shfl_xor_sync(0xffffffffu, total, 2);
-    if (!row_ok) return;
-    float *out = partial + ((u64)(kv_head * group + g) * chunks + index) * (DIM + 2);
-    #pragma unroll
-    for (int j = 0; j < DIM / 8; j++) {
-        *(float2 *)(out + 8 * j + 2 * t) = make_float2(o[j][0], o[j][1]);
+
+    if (nwarps == 1) {
+        if (!row_ok) return;
+        float *out = partial + ((u64)(kv_head * group + g) * chunks + index) * (DIM + 2);
+        #pragma unroll
+        for (int j = 0; j < DIM / 8; j++) {
+            *(float2 *)(out + 8 * j + 2 * t) = make_float2(o[j][0], o[j][1]);
+        }
+        if (t == 0) {
+            out[DIM] = maximum * 0.6931471805599453f;
+            out[DIM + 1] = total;
+        }
+        return;
     }
-    if (t == 0) {
-        out[DIM] = maximum * 0.6931471805599453f;
-        out[DIM + 1] = total;
+
+    __syncthreads();
+    if (row_ok) {
+        #pragma unroll
+        for (int j = 0; j < DIM / 8; j++) {
+            *(float2 *)&smem.red.o[warp][g][8 * j + 2 * t] = make_float2(o[j][0], o[j][1]);
+        }
+        if (t == 0) {
+            smem.red.m[warp][g] = maximum;
+            smem.red.l[warp][g] = total;
+        }
+    }
+    __syncthreads();
+
+    for (int h = 0; h < group; h++) {
+        float m0 = smem.red.m[0][h], m1 = smem.red.m[1][h];
+        float m2 = smem.red.m[2][h], m3 = smem.red.m[3][h];
+        float l0 = smem.red.l[0][h], l1 = smem.red.l[1][h];
+        float l2 = smem.red.l[2][h], l3 = smem.red.l[3][h];
+        float m_max = fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
+        float w0 = (l0 > 0.0f) ? exp2f(m0 - m_max) : 0.0f;
+        float w1 = (l1 > 0.0f) ? exp2f(m1 - m_max) : 0.0f;
+        float w2 = (l2 > 0.0f) ? exp2f(m2 - m_max) : 0.0f;
+        float w3 = (l3 > 0.0f) ? exp2f(m3 - m_max) : 0.0f;
+        float val = w0 * smem.red.o[0][h][tid]
+                  + w1 * smem.red.o[1][h][tid]
+                  + w2 * smem.red.o[2][h][tid]
+                  + w3 * smem.red.o[3][h][tid];
+        float *out = partial + ((u64)(kv_head * group + h) * chunks + index) * (DIM + 2);
+        out[tid] = val;
+        if (tid == 0) {
+            out[DIM] = m_max * 0.6931471805599453f;
+            out[DIM + 1] = w0 * l0 + w1 * l1 + w2 * l2 + w3 * l3;
+        }
     }
 #else
     (void)q; (void)keys; (void)values; (void)partial; (void)heads; (void)kv_heads; (void)count;
 #endif
 }
 
-extern "C" __global__ void __launch_bounds__(32, 5)
+extern "C" __global__ void __launch_bounds__(128, 3)
 attention_decode_mma_fast_f16(
     const float *q, const kv_f16 *keys, const kv_f16 *values,
     float *partial, int dim, int heads, int kv_heads, int count) {
@@ -5988,7 +6072,7 @@ attention_decode_mma_fast_f16(
     attention_decode_mma_fast_f16_impl(q, keys, values, partial, heads, kv_heads, count);
 }
 
-extern "C" __global__ void __launch_bounds__(32, 5)
+extern "C" __global__ void __launch_bounds__(128, 3)
 attention_decode_mma_fast_decode_f16(
     const float *q, const kv_f16 *keys, const kv_f16 *values,
     float *partial, int dim, int heads, int kv_heads, const int *control) {
@@ -5997,55 +6081,115 @@ attention_decode_mma_fast_decode_f16(
 }
 #endif
 
-// Fused `attention_combine_rows_decode` + `store_dp4a_q8_1_warp` (`dim == 128`, `block = 128`):
-// Writes both `output[head * 128 + d]` and `q8_out[head * 4 + warp]` in a single kernel!
-extern "C" __global__ void __launch_bounds__(128)
+// Fused `attention_combine_rows_decode` + `store_dp4a_q8_1_warp` (`dim == 128`):
+// Grid = (heads, 4, 1), Block = 256 (8 warps cooperatively reduce one 32-dim tile per CTA
+// across 128 SMs with 4x-ILP loads and float2 stats; negative `chunks` signals balanced tiles).
+extern "C" __global__ void __launch_bounds__(256, 4)
 attention_combine_rows_q8_1_decode(
     const float *partial, float *output, dp4a_q8_1 *q8_out,
     int chunks, const int *control, int *status) {
     __shared__ float weights[1024];
-    __shared__ float denominator;
+    __shared__ float reduce[8][32];
+    __shared__ float warp_stat[8];
+    __shared__ float shared_max;
+    __shared__ float inv_denom;
     constexpr int dim = 128;
+    constexpr int stride = dim + 2;
     int count = control[1] + 1;
-    int per = (count + chunks - 1) / chunks;
-    int chunk = max(32, ((per + 31) >> 5) << 5);
-    int active = (count + chunk - 1) / chunk;
-    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const float *base = partial + (u64)blockIdx.x * chunks * (dim + 2);
+    bool balanced = (chunks < 0);
+    int nchunks = balanced ? -chunks : chunks;
+    int active;
+    if (balanced) {
+        active = min(nchunks, max(1, (count + 31) >> 5));
+    } else {
+        int per = (count + nchunks - 1) / nchunks;
+        int chunk = max(32, ((per + 31) >> 5) << 5);
+        active = (count + chunk - 1) / chunk;
+    }
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int head = blockIdx.x, tile = blockIdx.y;
+    const float *base = partial + (u64)head * nchunks * stride;
+
+    float local_max = -__int_as_float(0x7f800000);
+    float2 st0 = make_float2(-__int_as_float(0x7f800000), 0.0f);
+    if (tid < active) {
+        st0 = __ldg(reinterpret_cast<const float2 *>(base + (u64)tid * stride + dim));
+        local_max = st0.x;
+    }
+    for (int j = tid + 256; j < active; j += 256) {
+        float m = __ldg(base + (u64)j * stride + dim);
+        local_max = fmaxf(local_max, m);
+    }
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, offset));
+    if (lane == 0) warp_stat[warp] = local_max;
+    __syncthreads();
     if (warp == 0) {
-        float maximum = -__int_as_float(0x7f800000);
-        for (int j = lane; j < active; j += 32)
-            maximum = fmaxf(maximum, base[(u64)j * (dim + 2) + dim]);
+        float m = (lane < 8) ? warp_stat[lane] : -__int_as_float(0x7f800000);
         #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1)
-            maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, offset));
-        float total = 0.0f;
-        for (int j = lane; j < active; j += 32) {
-            const float *stats = base + (u64)j * (dim + 2) + dim;
-            float weight = expf(stats[0] - maximum);
-            weights[j] = weight;
-            total += weight * stats[1];
-        }
-        total = warp_sum(total);
-        if (lane == 0) denominator = total;
+        for (int offset = 4; offset > 0; offset >>= 1)
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, offset));
+        if (lane == 0) shared_max = m;
     }
     __syncthreads();
-    int d = threadIdx.x;
-    float value = 0.0f;
-    if (active <= 32) {
-        for (int j = 0; j < active; j++) {
-            value = __fadd_rn(value, __fmul_rn(weights[j], base[(u64)j * (dim + 2) + d]));
-        }
-    } else {
-        for (int w = 0; w < 32; w++) {
-            float acc = 0.0f;
-            for (int j = w; j < active; j += 32)
-                acc = fmaf(weights[j], base[(u64)j * (dim + 2) + d], acc);
-            value = __fadd_rn(value, acc);
-        }
+    float maximum = shared_max;
+
+    float local_sum = 0.0f;
+    if (tid < active) {
+        float w = expf(st0.x - maximum);
+        weights[tid] = w;
+        local_sum = w * st0.y;
     }
-    value /= denominator;
-    output[(u64)blockIdx.x * dim + d] = value;
-    store_dp4a_q8_1_warp(q8_out, (u64)blockIdx.x * 4ull + (u64)warp, value, lane, status);
+    for (int j = tid + 256; j < active; j += 256) {
+        float2 st = __ldg(reinterpret_cast<const float2 *>(base + (u64)j * stride + dim));
+        float w = expf(st.x - maximum);
+        weights[j] = w;
+        local_sum = fmaf(w, st.y, local_sum);
+    }
+    local_sum = warp_sum(local_sum);
+    if (lane == 0) warp_stat[warp] = local_sum;
+    __syncthreads();
+    if (warp == 0) {
+        float s = (lane < 8) ? warp_stat[lane] : 0.0f;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1)
+            s += __shfl_xor_sync(0xffffffffu, s, offset);
+        if (lane == 0) inv_denom = 1.0f / s;
+    }
+    __syncthreads();
+
+    int d = tile * 32 + lane;
+    const float *col = base + d;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    int j = warp;
+    for (; j + 24 < active; j += 32) {
+        float w0 = weights[j];
+        float w1 = weights[j + 8];
+        float w2 = weights[j + 16];
+        float w3 = weights[j + 24];
+        float v0 = __ldg(col + (u64)j * stride);
+        float v1 = __ldg(col + (u64)(j + 8) * stride);
+        float v2 = __ldg(col + (u64)(j + 16) * stride);
+        float v3 = __ldg(col + (u64)(j + 24) * stride);
+        acc0 = fmaf(w0, v0, acc0);
+        acc1 = fmaf(w1, v1, acc1);
+        acc2 = fmaf(w2, v2, acc2);
+        acc3 = fmaf(w3, v3, acc3);
+    }
+    float acc = (acc0 + acc1) + (acc2 + acc3);
+    for (; j < active; j += 8) {
+        acc = fmaf(weights[j], __ldg(col + (u64)j * stride), acc);
+    }
+    reduce[warp][lane] = acc;
+    __syncthreads();
+
+    if (warp == 0) {
+        float value = ((reduce[0][lane] + reduce[1][lane]) + (reduce[2][lane] + reduce[3][lane]))
+                    + ((reduce[4][lane] + reduce[5][lane]) + (reduce[6][lane] + reduce[7][lane]));
+        value *= inv_denom;
+        output[(u64)head * dim + d] = value;
+        store_dp4a_q8_1_warp(q8_out, (u64)head * 4ull + (u64)tile, value, lane, status);
+    }
 }
 #endif

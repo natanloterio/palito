@@ -74,6 +74,10 @@ impl OffloadTensor {
     }
 }
 
+/// Static per-`(layer, expert)` routing-count prior across all 41 Qwen4-35B-A3B
+/// MoE layers (40 trunk + 1 MTP), calibrated with `PALITO_DUMP_EXPERT_PROFILE`.
+pub(super) static QWEN4_ROUTER_PRIOR: [[u16; 256]; 41] = include!("qwen4_router_prior.inc");
+
 /// The offloaded experts of one MoE layer and its VRAM slot cache.
 pub(super) struct ExpertLayerCache {
     pub tensors: Vec<OffloadTensor>,
@@ -83,6 +87,8 @@ pub(super) struct ExpertLayerCache {
     owner: Vec<i32>,
     /// expert -> slot, or -1 when the expert is read from host memory.
     slot_of: Vec<i32>,
+    /// Static calibration routing count per expert.
+    prior: Vec<u16>,
     /// Decayed routing frequency per expert.
     score: Vec<f32>,
     /// Expert reads served from VRAM, and all expert reads, since load.
@@ -115,6 +121,7 @@ impl ExpertLayerCache {
             n_slots: 0,
             owner: Vec::new(),
             slot_of: vec![-1; n_expert],
+            prior: vec![0; n_expert],
             score: vec![0.0; n_expert],
             hits: 0,
             routed: 0,
@@ -134,12 +141,19 @@ impl ExpertLayerCache {
         self.n_slots
     }
 
-    /// Allocates `n_slots` VRAM slots (at most `n_expert`) and fills them with
-    /// experts `0..n_slots` until routing statistics arrive.
-    pub fn allocate_slots(&mut self, n_slots: usize, stream: &Arc<CudaStream>) -> Result<()> {
-        let n_slots = n_slots.min(self.n_expert);
+    /// Allocates VRAM slots for `initial` (at most `n_expert` expert IDs), seeds
+    /// initial frequency scores from `prior`, and places `initial` into VRAM.
+    pub fn allocate_slots(
+        &mut self,
+        initial: &[usize],
+        prior: &[u16],
+        stream: &Arc<CudaStream>,
+    ) -> Result<()> {
+        let n_slots = initial.len().min(self.n_expert);
         self.n_slots = n_slots;
         self.owner = vec![-1; n_slots];
+        let copy_n = prior.len().min(self.n_expert);
+        self.prior[..copy_n].copy_from_slice(&prior[..copy_n]);
         if n_slots == 0 {
             return Ok(());
         }
@@ -148,8 +162,7 @@ impl ExpertLayerCache {
                 unsafe { stream.alloc::<u8>(n_slots * t.expert_bytes) }.map_err(failure)?,
             );
         }
-        let initial: Vec<usize> = (0..n_slots).collect();
-        self.place(&initial, stream)
+        self.place(&initial[..n_slots], stream)
     }
 
     /// Adds this layer's routing counts (`counts[e]`, since the last call) and,
@@ -172,7 +185,12 @@ impl ExpertLayerCache {
             return Ok(0);
         }
         let mut order: Vec<usize> = (0..self.n_expert).collect();
-        order.sort_by(|&a, &b| self.score[b].total_cmp(&self.score[a]).then(a.cmp(&b)));
+        order.sort_by(|&a, &b| {
+            self.score[b]
+                .total_cmp(&self.score[a])
+                .then_with(|| self.prior[b].cmp(&self.prior[a]))
+                .then_with(|| a.cmp(&b))
+        });
         let hot = &order[..self.n_slots];
         let missing = hot.iter().filter(|&&e| self.slot_of[e] < 0).count();
         if missing == 0 {
@@ -247,22 +265,123 @@ pub(super) fn offload_warps_per_row(kind: i32, rows: u32, selections: u32, width
 
 /// Splits `slot_budget` bytes of VRAM over the layers, one expert at a time to
 /// the layer with the fewest slots so far, so every layer gets an equal share.
+#[cfg(test)]
 pub(super) fn plan_slots(per_slot_bytes: &[u64], n_expert: usize, slot_budget: u64) -> Vec<usize> {
-    let mut slots = vec![0usize; per_slot_bytes.len()];
-    let mut left = slot_budget;
-    loop {
-        let mut progressed = false;
-        for (l, &bytes) in per_slot_bytes.iter().enumerate() {
-            if slots[l] < n_expert && bytes <= left {
-                slots[l] += 1;
-                left -= bytes;
-                progressed = true;
-            }
+    plan_slots_seeded(per_slot_bytes, n_expert, slot_budget, &[])
+        .into_iter()
+        .map(|v| v.len())
+        .collect()
+}
+
+/// Ranks every `(layer, expert)` pair globally by `(count + 1) / bytes` using
+/// `prior` and returns the initial expert indices to cache in each layer under
+/// `slot_budget` bytes of VRAM.
+pub(super) fn plan_slots_seeded(
+    per_slot_bytes: &[u64],
+    n_expert: usize,
+    slot_budget: u64,
+    prior: &[[u16; 256]],
+) -> Vec<Vec<usize>> {
+    let mut chosen = vec![Vec::new(); per_slot_bytes.len()];
+    let min_bytes = per_slot_bytes
+        .iter()
+        .copied()
+        .filter(|&b| b > 0)
+        .min()
+        .unwrap_or(u64::MAX);
+    if slot_budget < min_bytes || n_expert == 0 {
+        return chosen;
+    }
+    let mut cands: Vec<(u32, u16, u16)> = Vec::with_capacity(per_slot_bytes.len() * n_expert);
+    for (l, &bytes) in per_slot_bytes.iter().enumerate() {
+        if bytes == 0 {
+            continue;
         }
-        if !progressed {
-            return slots;
+        for e in 0..n_expert {
+            let c = prior
+                .get(l)
+                .and_then(|row| row.get(e))
+                .copied()
+                .unwrap_or(0);
+            cands.push((u32::from(c) + 1, l as u16, e as u16));
         }
     }
+    cands.sort_by(|&(ca, la, ea), &(cb, lb, eb)| {
+        let ba = u128::from(per_slot_bytes[la as usize]);
+        let bb = u128::from(per_slot_bytes[lb as usize]);
+        (u128::from(ca) * bb)
+            .cmp(&(u128::from(cb) * ba))
+            .reverse()
+            .then_with(|| ea.cmp(&eb))
+            .then_with(|| la.cmp(&lb))
+    });
+    let mut left = slot_budget;
+    for (_, l, e) in cands {
+        let l = l as usize;
+        let bytes = per_slot_bytes[l];
+        if bytes <= left {
+            chosen[l].push(e as usize);
+            left -= bytes;
+            if left < min_bytes {
+                break;
+            }
+        }
+    }
+    chosen
+}
+
+/// Writes (or accumulates into an existing file at `path`) the per-`(layer, expert)`
+/// routing counts recorded when `PALITO_DUMP_EXPERT_PROFILE=<path>` is set.
+pub(super) fn write_router_profile(
+    path: &std::path::Path,
+    counts: &[u64],
+    n_expert: usize,
+) -> std::io::Result<()> {
+    use std::fmt::Write as _;
+    let mut merged = counts.to_vec();
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        let mut idx = 0usize;
+        for line in existing.lines() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for tok in line.split(|c: char| !c.is_ascii_digit()) {
+                if !tok.is_empty()
+                    && let Ok(v) = tok.parse::<u64>()
+                {
+                    if idx < merged.len() {
+                        merged[idx] = merged[idx].saturating_add(v);
+                    }
+                    idx += 1;
+                }
+            }
+        }
+    }
+    let layers = if n_expert > 0 {
+        merged.len() / n_expert
+    } else {
+        0
+    };
+    let mut out = String::from(
+        "// Generated by `PALITO_DUMP_EXPERT_PROFILE` on Qwen4-35B-A3B (41 layers x 256 experts).\n[\n",
+    );
+    for l in 0..layers {
+        let row = &merged[l * n_expert..(l + 1) * n_expert];
+        out.push_str("    [\n");
+        for chunk in row.chunks(32) {
+            out.push_str("        ");
+            for (i, &c) in chunk.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{}", c.min(u16::MAX as u64));
+            }
+            out.push_str(",\n");
+        }
+        out.push_str("    ],\n");
+    }
+    out.push_str("]\n");
+    std::fs::write(path, out)
 }
 
 #[cfg(test)]
@@ -276,12 +395,35 @@ mod tests {
         assert_eq!(super::offload_warps_per_row(19, 512, 8, 2048), 1);
     }
 
-    use super::plan_slots;
+    use super::{QWEN4_ROUTER_PRIOR, plan_slots, plan_slots_seeded};
 
     #[test]
     fn slots_are_shared_evenly_and_capped() {
         assert_eq!(plan_slots(&[10, 10, 10], 256, 75), vec![3, 2, 2]);
         assert_eq!(plan_slots(&[10, 20], 2, 1000), vec![2, 2]);
         assert_eq!(plan_slots(&[10, 10], 256, 0), vec![0, 0]);
+    }
+
+    #[test]
+    fn seeded_slots_rank_globally_by_count_plus_one_over_bytes() {
+        let mut prior = [[0u16; 256]; 2];
+        // Layer 0: experts 5 and 2 are hot; Layer 1: expert 7 is hottest, and its slots are half the size.
+        prior[0][5] = 29; // (29 + 1) / 20 = 1.5
+        prior[0][2] = 19; // (19 + 1) / 20 = 1.0
+        prior[1][7] = 19; // (19 + 1) / 10 = 2.0
+        prior[1][3] = 4;  // (4 + 1) / 10 = 0.5
+        // Budget 50 bytes: picks (1, 7) [10B, val 2.0], (0, 5) [20B, val 1.5], (0, 2) [20B, val 1.0].
+        let seeded = plan_slots_seeded(&[20, 10], 16, 50, &prior);
+        assert_eq!(seeded[0], vec![5, 2]);
+        assert_eq!(seeded[1], vec![7]);
+    }
+
+    #[test]
+    fn builtin_qwen4_router_prior_covers_all_41_layers() {
+        assert_eq!(QWEN4_ROUTER_PRIOR.len(), 41);
+        for (l, row) in QWEN4_ROUTER_PRIOR.iter().enumerate() {
+            let sum: u64 = row.iter().map(|&c| u64::from(c)).sum();
+            assert!(sum > 0, "layer {l} prior must be non-empty");
+        }
     }
 }

@@ -341,8 +341,10 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     pinned_tok: PinnedHostSlice<i32>,
     capacity: usize,
     /// `[layers * n_expert]` routing counts since the last expert-cache rebalance
-    /// (only when experts are offloaded).
+    /// (when experts are offloaded or `PALITO_DUMP_EXPERT_PROFILE` is set).
     expert_counts: Option<CudaSlice<u32>>,
+    dump_profile: Option<std::path::PathBuf>,
+    profile_counts: Vec<u64>,
     experts_moved: usize,
     routed_tokens_pending: usize,
     mtp: Option<DevMtp>,
@@ -358,6 +360,22 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
 
 impl Drop for Qwen4ExpCuda {
     fn drop(&mut self) {
+        if let Some(path) = self.dump_profile.take() {
+            if let Some(counts_dev) = self.expert_counts.as_ref()
+                && let Ok(counts) = self.stream.clone_dtoh(counts_dev)
+            {
+                for (acc, c) in self.profile_counts.iter_mut().zip(counts) {
+                    *acc += u64::from(c);
+                }
+            }
+            if let Err(e) = super::expert_cache::write_router_profile(
+                &path,
+                &self.profile_counts,
+                self.params.n_expert,
+            ) {
+                eprintln!("palito: failed writing router profile {}: {e}", path.display());
+            }
+        }
         self.stream.context().record_err(self.stream.synchronize());
     }
 }
@@ -931,12 +949,18 @@ impl Qwen4ExpCuda {
             // The MTP block (last layer) gets no VRAM slots: with experts offloaded,
             // drafting rarely pays, and its slots would come out of the trunk's.
             let trunk = per_slot.len() - usize::from(has_mtp);
-            let mut plan =
-                super::expert_cache::plan_slots(&per_slot[..trunk], p.n_expert, expert_slot_budget);
-            plan.resize(per_slot.len(), 0);
+            let prior = &super::expert_cache::QWEN4_ROUTER_PRIOR;
+            let mut plan = super::expert_cache::plan_slots_seeded(
+                &per_slot[..trunk],
+                p.n_expert,
+                expert_slot_budget,
+                prior,
+            );
+            plan.resize(per_slot.len(), Vec::new());
             let mut cached = 0usize;
-            for (cache, n) in caches.into_iter().zip(plan) {
-                cache.allocate_slots(n, &stream)?;
+            for (il, (cache, initial)) in caches.into_iter().zip(plan).enumerate() {
+                let layer_prior = prior.get(il).map_or(&[][..], |r| &r[..]);
+                cache.allocate_slots(&initial, layer_prior, &stream)?;
                 cached += cache.n_slots();
                 expert_host_bytes += cache.host_bytes();
                 weight_bytes_gpu += cache.bytes_per_slot() * cache.n_slots() as u64;
@@ -1181,14 +1205,18 @@ impl Qwen4ExpCuda {
             numerical_reservation_bytes: weight_bytes_gpu + kv_allocated_bytes + work_bytes_gpu,
         };
 
-        let expert_counts = if offload_experts {
-            Some(
-                stream
-                    .alloc_zeros::<u32>((p.layers + usize::from(has_mtp)) * p.n_expert)
-                    .map_err(failure)?,
-            )
+        let dump_profile =
+            std::env::var_os("PALITO_DUMP_EXPERT_PROFILE").map(std::path::PathBuf::from);
+        let n_counted = (p.layers + usize::from(has_mtp)) * p.n_expert;
+        let expert_counts = if (offload_experts || dump_profile.is_some()) && n_counted > 0 {
+            Some(stream.alloc_zeros::<u32>(n_counted).map_err(failure)?)
         } else {
             None
+        };
+        let profile_counts = if dump_profile.is_some() {
+            vec![0u64; n_counted]
+        } else {
+            Vec::new()
         };
         // The MTP block's inputs are only used with it; lookup drafting needs only
         // the verification buffers.
@@ -1254,6 +1282,8 @@ impl Qwen4ExpCuda {
             pinned_tok,
             capacity,
             expert_counts,
+            dump_profile,
+            profile_counts,
             experts_moved: 0,
             routed_tokens_pending: 0,
             mtp,
@@ -1272,18 +1302,23 @@ impl Qwen4ExpCuda {
         };
         let counts = self.stream.clone_dtoh(&*counts_dev).map_err(failure)?;
         self.stream.memset_zeros(counts_dev).map_err(failure)?;
+        for (acc, &c) in self.profile_counts.iter_mut().zip(&counts) {
+            *acc += u64::from(c);
+        }
         let n_expert = self.params.n_expert;
+        let mut any_offloaded = false;
         for (il, layer) in self.layers.iter_mut().enumerate() {
             if let DevFfn::Moe {
                 store: DevExpertStore::Offloaded { cache, .. },
                 ..
             } = &mut layer.ffn
             {
+                any_offloaded = true;
                 self.experts_moved += cache.rebalance(&counts[il * n_expert..(il + 1) * n_expert], &self.stream)?;
             }
         }
         self.routed_tokens_pending = 0;
-        if std::env::var("PALITO_EXPERT_STATS").is_ok_and(|v| v == "1") {
+        if any_offloaded && std::env::var("PALITO_EXPERT_STATS").is_ok_and(|v| v == "1") {
             let (mut hits, mut routed) = (0u64, 0u64);
             for layer in &self.layers {
                 if let DevFfn::Moe {
@@ -2337,8 +2372,9 @@ impl Qwen4ExpCuda {
                     &w_scale,
                     &zero_eps
                 );
-                if let (DevExpertStore::Offloaded { .. }, Some(counts)) =
-                    (store, self.expert_counts.as_mut())
+                if (matches!(store, DevExpertStore::Offloaded { .. })
+                    || self.dump_profile.is_some())
+                    && let Some(counts) = self.expert_counts.as_mut()
                 {
                     let n_sel = count_i32 * k_used_i32;
                     let ne = self.params.n_expert;

@@ -193,3 +193,19 @@ UD-IQ1_S 12 GiB (209, drafting probes).
 - Router top-k: 64-bit keys, only the winning lane rescans (GPU test vs CPU, also covers nemotron_h/inkling2 gating).
 - `w4_gdn_update_regs`: GDN state read and written once, coalesced, in registers (test vs the old kernel).
 - Left: `w4_matvec_fast` ~3 ms/token; ~1 us hyper-connection kernels need fusion.
+
+## Drafter selection flags (2026-12-19)
+
+`--draft auto|none|mtp|lookup|mtp+lookup`, `--draft-tokens N`, `--draft-adaptive on|off`
+(generate, chat, serve; `PALITO_DRAFT`, and `PALITO_MTP` / `PALITO_MTP_ADAPTIVE` still
+honored). Verification is shared; drafters are sources (`lookup.rs`, MTP block). The
+policy (`draft_policy.rs`) measures arms against plain decoding. `auto` = mtp+lookup
+(lookup alone without an MTP block). Verify buffers now count in the VRAM budget.
+
+CLI, UD-IQ1_S full GPU, 512 tokens, same output hash in every mode:
+prose 208 (none) / 220 (mtp) / 219 (mtp+lookup); rewrite-this-code 220 / 267 / 296
+(lookup accepted 238/252).
+
+Harness C1 (`results/qwen4-atomic/draft/`, thinking on, no repeated context), auto vs plain:
+UD-IQ1_S 205/207, 216/221, 217/221; AD-IQ3_S 80/82, 145/146, 189/195. Lookup has
+nothing to copy in these prompts and costs 1-3% in probes and misses there.

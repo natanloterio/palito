@@ -80,6 +80,9 @@ pub struct EngineOptions {
     /// CUDA: reuse the previous prompt's K/V when the next prompt starts with it
     /// (a chat resent with one more turn). Greedy output is unchanged.
     pub prefix_cache: bool,
+    /// CUDA speculative drafting (`--draft`).
+    #[cfg(feature = "cuda")]
+    pub draft: crate::cuda::DraftOptions,
 }
 
 impl Default for EngineOptions {
@@ -110,6 +113,8 @@ impl Default for EngineOptions {
             chat_template: None,
             mmproj: None,
             prefix_cache: true,
+            #[cfg(feature = "cuda")]
+            draft: crate::cuda::DraftOptions::default(),
         }
     }
 }

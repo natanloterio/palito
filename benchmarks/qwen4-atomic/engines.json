@@ -114,7 +114,9 @@
         "--gpu-memory-limit-bytes",
         "{limit_mib}MiB",
         "--temperature",
-        "0"
+        "0",
+        "--draft",
+        "none"
       ]
     },
     "palito-mtp": {
@@ -139,11 +141,37 @@
         "--gpu-memory-limit-bytes",
         "{limit_mib}MiB",
         "--temperature",
-        "0"
-      ],
-      "env": {
-        "PALITO_MTP": "1"
-      }
+        "0",
+        "--draft",
+        "mtp"
+      ]
+    },
+    "palito-auto": {
+      "label": "palito (auto: MTP+lookup)",
+      "cap_mode": "flag",
+      "cap_margin_mib": 640,
+      "cmd": [
+        "{palito_bin}",
+        "serve",
+        "--model",
+        "{model}",
+        "--host",
+        "{host}",
+        "--port",
+        "{port}",
+        "--context",
+        "{ctx}",
+        "--parallel",
+        "{parallel}",
+        "--backend",
+        "cuda",
+        "--gpu-memory-limit-bytes",
+        "{limit_mib}MiB",
+        "--temperature",
+        "0",
+        "--draft",
+        "auto"
+      ]
     },
     "atomic": {
       "label": "Atomic Engine r5",

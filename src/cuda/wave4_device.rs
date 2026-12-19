@@ -113,7 +113,8 @@ macro_rules! w4_project {
 mod inkling2;
 mod nemotron_h;
 mod expert_cache;
-mod mtp_policy;
+mod draft_policy;
+mod lookup;
 mod qwen4exp;
 
 use crate::cuda::{

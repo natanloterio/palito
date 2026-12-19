@@ -143,6 +143,55 @@ pub enum KvCacheType {
     F32,
 }
 
+/// Which drafter proposes tokens for greedy speculative decoding. Output is the
+/// same as plain greedy decoding; only speed changes. Models without a drafter
+/// (all but qwen4exp today) decode plainly whatever the mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, clap::ValueEnum)]
+pub enum DraftMode {
+    /// Every drafter the model has (as `mtp+lookup`, or `lookup` without an MTP
+    /// block), used only while drafting measures faster than plain decoding.
+    #[default]
+    Auto,
+    /// Plain decoding.
+    None,
+    /// The model's MTP (`nextn`) block.
+    Mtp,
+    /// Continue a sequence already seen in the prompt or the output (no weights).
+    Lookup,
+    /// Lookup when the context has a match, else MTP.
+    #[value(name = "mtp+lookup")]
+    MtpLookup,
+}
+
+impl DraftMode {
+    pub fn uses_mtp(self) -> bool {
+        matches!(self, Self::Auto | Self::Mtp | Self::MtpLookup)
+    }
+
+    pub fn uses_lookup(self) -> bool {
+        matches!(self, Self::Auto | Self::Lookup | Self::MtpLookup)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct DraftOptions {
+    pub mode: DraftMode,
+    /// Most draft tokens per verification batch; None: the backend's default.
+    pub tokens: Option<u32>,
+    /// Draft only while it measures faster than plain decoding.
+    pub adaptive: bool,
+}
+
+impl Default for DraftOptions {
+    fn default() -> Self {
+        Self {
+            mode: DraftMode::Auto,
+            tokens: None,
+            adaptive: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CudaOptions {
     pub device: usize,
@@ -168,6 +217,8 @@ pub struct CudaOptions {
     pub prefix_cache: bool,
     /// Sequences held at once, each with the full context (see `slots`).
     pub slots: u32,
+    /// Speculative drafting (see `DraftOptions`).
+    pub draft: DraftOptions,
 }
 
 impl Default for CudaOptions {
@@ -183,6 +234,7 @@ impl Default for CudaOptions {
             fit_context: false,
             prefix_cache: false,
             slots: 1,
+            draft: DraftOptions::default(),
         }
     }
 }

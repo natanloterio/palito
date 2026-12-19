@@ -191,6 +191,7 @@ fn open_cuda_profiles<B: Backend + ?Sized>(
             fit_context: fit,
             prefix_cache: options.prefix_cache,
             slots,
+            draft: options.draft,
         };
         let error = match open_backend(path, &config, cuda) {
             Ok(backend) => {

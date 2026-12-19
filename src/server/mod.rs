@@ -118,6 +118,9 @@ pub(crate) struct ServeArgs {
         help_heading = "Backend"
     )]
     sparse_kv: Option<u32>,
+    #[cfg(feature = "cuda")]
+    #[command(flatten)]
+    draft: crate::runtime_args::DraftArgs,
     /// Require `Authorization: Bearer <key>` or `x-api-key: <key>` on /v1 routes.
     #[arg(long, env = "PALITO_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
@@ -182,6 +185,8 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
         sparse_kv_tokens: args.sparse_kv,
         mmproj: args.mmproj.clone(),
         prefix_cache: !args.no_prefix_cache,
+        #[cfg(feature = "cuda")]
+        draft: args.draft.options(),
         ..EngineOptions::default()
     };
     let sampling = args.sampling.sampling(&Sampling::GREEDY);

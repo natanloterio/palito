@@ -36,6 +36,53 @@ const CUDA_CONTEXT_MAX: u32 = 65535;
 const DEFAULT_BATCH_TOKENS: u32 = 128;
 const DEFAULT_PREFILL_CHUNK: u32 = 64;
 
+/// Speculative drafting flags shared by the local commands and `serve`.
+#[cfg(feature = "cuda")]
+#[derive(Args, Clone, Debug, Default)]
+pub(crate) struct DraftArgs {
+    /// Drafter for speculative decoding [default: auto]. Output is the same as
+    /// plain greedy decoding; only speed differs.
+    #[arg(long, value_enum, env = "PALITO_DRAFT", help_heading = "Speculative decoding")]
+    draft: Option<palito::cuda::DraftMode>,
+    /// Most draft tokens per verification [default: 2 with MTP, 3 with lookup].
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=7),
+        help_heading = "Speculative decoding")]
+    draft_tokens: Option<u32>,
+    /// Draft only while it measures faster than plain decoding: on or off [default: on].
+    #[arg(long, value_name = "on|off", value_parser = parse_on_off,
+        help_heading = "Speculative decoding")]
+    draft_adaptive: Option<bool>,
+}
+
+#[cfg(feature = "cuda")]
+fn parse_on_off(value: &str) -> std::result::Result<bool, String> {
+    match value {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        _ => Err(format!("expected on or off, got {value:?}")),
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl DraftArgs {
+    /// The options, with the older `PALITO_MTP` / `PALITO_MTP_ADAPTIVE` variables
+    /// still honored when the flags are absent.
+    pub(crate) fn options(&self) -> palito::cuda::DraftOptions {
+        use palito::cuda::DraftMode;
+        let legacy_mode = match std::env::var("PALITO_MTP").as_deref() {
+            Ok("1") => Some(DraftMode::Mtp),
+            Ok("0") => Some(DraftMode::None),
+            _ => None,
+        };
+        let legacy_adaptive = std::env::var("PALITO_MTP_ADAPTIVE").ok().map(|v| v != "0");
+        palito::cuda::DraftOptions {
+            mode: self.draft.or(legacy_mode).unwrap_or_default(),
+            tokens: self.draft_tokens,
+            adaptive: self.draft_adaptive.or(legacy_adaptive).unwrap_or(true),
+        }
+    }
+}
+
 /// Backend, model and execution-plan options shared by every local model command.
 #[derive(Args)]
 pub(crate) struct RuntimeArgs {
@@ -181,6 +228,9 @@ pub(crate) struct RuntimeArgs {
     #[cfg(feature = "cuda")]
     #[arg(long, help_heading = "CUDA", hide_short_help = true)]
     no_prefix_cache: bool,
+    #[cfg(feature = "cuda")]
+    #[command(flatten)]
+    pub(crate) draft: DraftArgs,
     /// --context defaulted to the model's trained context (chat): CUDA may shrink it
     /// to fit device memory.
     #[arg(skip)]
@@ -338,6 +388,7 @@ impl RuntimeArgs {
         options.sparse_kv_tokens = self.sparse_kv;
         options.decode_graph = self.cuda_decode_graph || (is_plt1 && !self.no_cuda_decode_graph);
         options.fit_context = self.model_context;
+        options.draft = self.draft.options();
         options
     }
 
@@ -389,6 +440,7 @@ impl RuntimeArgs {
             chat_template: None,
             mmproj: None,
             prefix_cache: !self.no_prefix_cache,
+            draft: self.draft.options(),
         })
     }
 

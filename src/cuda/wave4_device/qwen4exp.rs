@@ -174,6 +174,9 @@ struct MtpWork {
     proposed: u64,
     accepted: u64,
     batches: u64,
+    /// The part of `proposed` / `accepted` that came from lookup.
+    lookup_proposed: u64,
+    lookup_accepted: u64,
     /// `PALITO_MTP_PROFILE=1`: synced wall time (ns) of draft, verify, re-eval.
     profile: Option<[u64; 3]>,
 }
@@ -182,8 +185,53 @@ struct MtpWork {
 /// short chunks); each selection is computed exactly as alone.
 const MOE_GROUP: usize = 4;
 
-/// Draft tokens per verification batch (llama.cpp `--spec-draft-n-max 2`).
+/// MTP draft tokens per verification batch without `--draft-tokens`
+/// (llama.cpp `--spec-draft-n-max 2`).
 const MTP_DRAFT_MAX: usize = 2;
+
+/// A drafting strategy the policy measures against plain decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftArm {
+    /// The MTP block.
+    Mtp,
+    /// Lookup in the sequence; plain decoding when nothing matches.
+    Lookup,
+    /// Lookup when the sequence has a match, else the MTP block.
+    MtpLookup,
+}
+
+impl DraftArm {
+    fn uses_mtp(self) -> bool {
+        matches!(self, Self::Mtp | Self::MtpLookup)
+    }
+
+    fn uses_lookup(self) -> bool {
+        matches!(self, Self::Lookup | Self::MtpLookup)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mtp => "mtp",
+            Self::Lookup => "lookup",
+            Self::MtpLookup => "mtp+lookup",
+        }
+    }
+}
+
+/// The arms `mode` asks for, given whether the model has an MTP block.
+fn draft_arms(mode: crate::cuda::DraftMode, has_mtp: bool) -> Vec<DraftArm> {
+    use crate::cuda::DraftMode;
+    match (mode, has_mtp) {
+        (DraftMode::None, _) | (DraftMode::Mtp, false) => vec![],
+        (DraftMode::Mtp, true) => vec![DraftArm::Mtp],
+        (DraftMode::Lookup, _) | (DraftMode::MtpLookup | DraftMode::Auto, false) => {
+            vec![DraftArm::Lookup]
+        }
+        // Lookup only drafts on a 3-token repeat, so with the MTP block it never
+        // measured slower than the block alone; measuring both arms only cost probes.
+        (DraftMode::MtpLookup | DraftMode::Auto, true) => vec![DraftArm::MtpLookup],
+    }
+}
 
 struct SlotCache {
     keys: Vec<KvBuffer>,
@@ -202,7 +250,7 @@ struct SlotCache {
     mtp_pending_h: Option<CudaSlice<f32>>,
     mtp_pending_pos: Option<usize>,
     /// Drafting on or off, from measured tokens per second (`PALITO_MTP_ADAPTIVE=0`: always on).
-    mtp_policy: super::mtp_policy::MtpPolicy,
+    draft_policy: super::draft_policy::DraftPolicy,
     mtp_last_end: Option<std::time::Instant>,
 }
 
@@ -293,8 +341,14 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     experts_moved: usize,
     routed_tokens_pending: usize,
     mtp: Option<DevMtp>,
+    /// Verification buffers and statistics, present whenever any arm is.
     mtp_work: Option<MtpWork>,
-    mtp_adaptive: bool,
+    /// Drafting strategies in the policy's order; empty: plain decoding only.
+    draft_arms: Vec<DraftArm>,
+    /// Measure the arms against plain decoding (else always the first arm).
+    draft_adaptive: bool,
+    mtp_draft_max: usize,
+    lookup_draft_max: usize,
 }
 
 impl Drop for Qwen4ExpCuda {
@@ -314,7 +368,7 @@ enum Opened {
 
 impl Qwen4ExpCuda {
     pub fn open(path: &Path, config: &Config, options: CudaOptions) -> Result<Self> {
-        let want_mtp = std::env::var("PALITO_MTP").is_ok_and(|v| v == "1");
+        let want_mtp = options.draft.mode.uses_mtp();
         match Self::open_with(path, config, options.clone(), want_mtp)? {
             Opened::Ready(backend) => Ok(backend),
             Opened::MtpNeedsOffload => {
@@ -520,6 +574,28 @@ impl Qwen4ExpCuda {
                     * 4) as u64
         };
 
+        let draft_arms = draft_arms(options.draft.mode, mtp_model.is_some());
+        if options.draft.mode == crate::cuda::DraftMode::Mtp && mtp_model.is_none() {
+            eprintln!("palito: qwen4exp --draft mtp: the model has no MTP block; decoding plainly");
+        }
+        let mtp_draft_max = options.draft.tokens.map_or(MTP_DRAFT_MAX, |t| t as usize);
+        let lookup_draft_max =
+            options.draft.tokens.map_or(super::lookup::DEFAULT_TOKENS, |t| t as usize);
+        let verify_max = 1 + draft_arms
+            .iter()
+            .map(|a| if a.uses_lookup() { lookup_draft_max.max(mtp_draft_max) } else { mtp_draft_max })
+            .max()
+            .unwrap_or(0);
+        // Verification snapshots of the recurrent state, the pending MTP input and
+        // one logits row per verified token.
+        let verify_floats = if draft_arms.is_empty() {
+            0
+        } else {
+            num_gdn_layers * (gdn_hist_elems + gdn_state_elems)
+                + ple_hist_elems
+                + hc_dim
+                + verify_max * (p.vocab + 1)
+        };
         let calc_work_bytes = |cap: usize, ctx: usize| -> u64 {
             let n_pool = if p.kpool > 0 {
                 (ctx / p.kpool).max(1)
@@ -538,7 +614,12 @@ impl Qwen4ExpCuda {
                     + 2 * p.hc
                     + 2 * max_dense_ff)
                 + p.vocab
-                + ARGMAX_BLOCKS;
+                + ARGMAX_BLOCKS
+                + verify_floats;
+            if mtp_model.is_some() {
+                // MTP block inputs: `h_in`, `h_norm`, `res_alt`, `eh_in` and `e_norm`.
+                floats += cap * (5 * hc_dim + w);
+            }
             if p.ple.is_some() {
                 floats += cap * (ple_emb_dim + w + 5 * hc_dim);
             }
@@ -922,7 +1003,7 @@ impl Qwen4ExpCuda {
                 tok_history: Vec::with_capacity(context.min(4096)),
                 mtp_pending_h: if has_mtp { Some(alloc_f32(hc_dim)?) } else { None },
                 mtp_pending_pos: None,
-                mtp_policy: super::mtp_policy::MtpPolicy::default(),
+                draft_policy: super::draft_policy::DraftPolicy::new(draft_arms.len()),
                 mtp_last_end: None,
                 logits: vec![0.0; p.vocab],
                 sampled_token: None,
@@ -1113,15 +1194,18 @@ impl Qwen4ExpCuda {
         } else {
             None
         };
-        let mtp_work = if has_mtp {
+        // The MTP block's inputs are only used with it; lookup drafting needs only
+        // the verification buffers.
+        let mtp_cap = if has_mtp { capacity } else { 1 };
+        let mtp_work = if !draft_arms.is_empty() {
             Some(MtpWork {
-                h_in: alloc_f32(capacity * hc_dim)?,
-                e_norm: alloc_f32(capacity * w)?,
-                h_norm: alloc_f32(capacity * hc_dim)?,
-                eh_in: alloc_f32(capacity * hc_dim * 2)?,
-                res_alt: alloc_f32(capacity * hc_dim)?,
-                verify_ids: alloc_i32(MTP_DRAFT_MAX + 1)?,
-                verify_logits: alloc_f32((MTP_DRAFT_MAX + 1) * p.vocab)?,
+                h_in: alloc_f32(mtp_cap * hc_dim)?,
+                e_norm: alloc_f32(mtp_cap * w)?,
+                h_norm: alloc_f32(mtp_cap * hc_dim)?,
+                eh_in: alloc_f32(mtp_cap * hc_dim * 2)?,
+                res_alt: alloc_f32(mtp_cap * hc_dim)?,
+                verify_ids: alloc_i32(verify_max)?,
+                verify_logits: alloc_f32(verify_max * p.vocab)?,
                 snap_conv: (0..num_gdn_layers)
                     .map(|_| alloc_f32(gdn_hist_elems))
                     .collect::<Result<_>>()?,
@@ -1137,6 +1221,8 @@ impl Qwen4ExpCuda {
                 proposed: 0,
                 accepted: 0,
                 batches: 0,
+                lookup_proposed: 0,
+                lookup_accepted: 0,
                 profile: std::env::var("PALITO_MTP_PROFILE")
                     .is_ok_and(|v| v == "1")
                     .then_some([0; 3]),
@@ -1144,8 +1230,13 @@ impl Qwen4ExpCuda {
         } else {
             None
         };
-        if has_mtp {
-            eprintln!("palito: qwen4exp MTP drafting enabled (nextn block, {MTP_DRAFT_MAX} draft tokens)");
+        if !draft_arms.is_empty() {
+            let names: Vec<&str> = draft_arms.iter().map(|a| a.name()).collect();
+            eprintln!(
+                "palito: qwen4exp drafting: {} ({}; up to {mtp_draft_max} MTP / {lookup_draft_max} lookup tokens)",
+                names.join(", "),
+                if options.draft.adaptive { "adaptive" } else { "always on" },
+            );
         }
         stream.synchronize().map_err(failure)?;
         Ok(Opened::Ready(Self {
@@ -1177,7 +1268,10 @@ impl Qwen4ExpCuda {
             routed_tokens_pending: 0,
             mtp,
             mtp_work,
-            mtp_adaptive: !std::env::var("PALITO_MTP_ADAPTIVE").is_ok_and(|v| v == "0"),
+            draft_arms,
+            draft_adaptive: options.draft.adaptive,
+            mtp_draft_max,
+            lookup_draft_max,
         }))
     }
 
@@ -1418,7 +1512,7 @@ impl Qwen4ExpCuda {
             // Prompt chunks and drafting windows feed the MTP block; a window
             // without drafting only keeps the pending `h` (its KV gets a gap that
             // costs some acceptance later, never correctness).
-            if count > 1 || !self.mtp_adaptive || slot.mtp_policy.draft() {
+            if count > 1 || self.slot_arm(slot).is_some_and(DraftArm::uses_mtp) {
                 self.mtp_absorb(tokens, start_pos)?;
             } else {
                 self.mtp_keep_pending(count, start_pos)?;
@@ -3039,37 +3133,39 @@ impl Qwen4ExpCuda {
         Ok(())
     }
 
-    /// Greedy speculative step: drafts up to `MTP_DRAFT_MAX` tokens with the MTP
-    /// block, verifies `[g0, drafts]` in one trunk batch, and returns the accepted
-    /// tokens plus the trunk's next token. Output equals plain greedy decoding.
-    fn mtp_sample_tokens(&mut self, maximum: usize, mode: GenerationMode) -> Result<Vec<i32>> {
+    /// The drafting arm the slot's next sampling call uses, or None for plain decoding.
+    fn slot_arm(&self, slot: &SlotCache) -> Option<DraftArm> {
+        if self.draft_arms.is_empty() {
+            None
+        } else if !self.draft_adaptive {
+            Some(self.draft_arms[0])
+        } else {
+            slot.draft_policy.arm().map(|i| self.draft_arms[i])
+        }
+    }
+
+    /// Greedy speculative step: drafts tokens with `arm` (lookup in the sequence
+    /// first when the arm has it, else the MTP block), verifies `[g0, drafts]` in
+    /// one trunk batch, and returns the accepted tokens plus the trunk's next
+    /// token. Output equals plain greedy decoding.
+    fn speculative_step(
+        &mut self,
+        arm: DraftArm,
+        maximum: usize,
+        mode: GenerationMode,
+    ) -> Result<Vec<i32>> {
         let slot_idx = self.active_slot;
         let g0 = self.sample_greedy()?;
         let position = self.slots[slot_idx].state.position;
         let stop = |this: &Self, t: i32| mode == GenerationMode::UntilEog && this.eog.contains(&t);
         let room = (self.info.context_tokens as usize).saturating_sub(position + 1);
-        let n_draft = MTP_DRAFT_MAX
-            .min(maximum.saturating_sub(1))
-            .min(room.saturating_sub(1))
-            .min(self.capacity.saturating_sub(1));
-        if n_draft == 0
-            || stop(self, g0)
-            || self.slots[slot_idx].mtp_pending_pos != Some(position - 1)
-        {
+        let limit = |n: usize| {
+            n.min(maximum.saturating_sub(1))
+                .min(room.saturating_sub(1))
+                .min(self.capacity.saturating_sub(1))
+        };
+        if stop(self, g0) {
             return Ok(vec![g0]);
-        }
-
-        // Draft: the chain starts from the trunk residual of the last position.
-        let hc_dim = self.params.hc_dim();
-        {
-            let slot = &self.slots[slot_idx];
-            let mw = self.mtp_work.as_mut().expect("mtp work");
-            self.stream
-                .memcpy_dtod(
-                    &slot.mtp_pending_h.as_ref().expect("pending").slice(..),
-                    &mut mw.h_in.slice_mut(0..hc_dim),
-                )
-                .map_err(failure)?;
         }
         let profiling = self.mtp_work.as_ref().is_some_and(|m| m.profile.is_some());
         let mut t0 = std::time::Instant::now();
@@ -3084,6 +3180,51 @@ impl Qwen4ExpCuda {
             }
             Ok(())
         };
+        let lookup_drafts = if arm.uses_lookup() {
+            super::lookup::draft(
+                &self.slots[slot_idx].tok_history,
+                g0,
+                limit(self.lookup_draft_max),
+            )
+        } else {
+            Vec::new()
+        };
+        let from_lookup = !lookup_drafts.is_empty();
+        let drafts = if from_lookup {
+            lookup_drafts
+        } else if arm.uses_mtp()
+            && limit(self.mtp_draft_max) > 0
+            && self.slots[slot_idx].mtp_pending_pos == Some(position - 1)
+        {
+            self.mtp_draft(g0, position, limit(self.mtp_draft_max), &stop)?
+        } else {
+            return Ok(vec![g0]);
+        };
+        lap(self, 0)?;
+        self.verify_drafts(g0, drafts, from_lookup, maximum, &stop, &mut lap)
+    }
+
+    /// Up to `n_draft` tokens after `g0` from the MTP block, stopping after a stop token.
+    fn mtp_draft(
+        &mut self,
+        g0: i32,
+        position: usize,
+        n_draft: usize,
+        stop: &dyn Fn(&Self, i32) -> bool,
+    ) -> Result<Vec<i32>> {
+        let slot_idx = self.active_slot;
+        // Draft: the chain starts from the trunk residual of the last position.
+        let hc_dim = self.params.hc_dim();
+        {
+            let slot = &self.slots[slot_idx];
+            let mw = self.mtp_work.as_mut().expect("mtp work");
+            self.stream
+                .memcpy_dtod(
+                    &slot.mtp_pending_h.as_ref().expect("pending").slice(..),
+                    &mut mw.h_in.slice_mut(0..hc_dim),
+                )
+                .map_err(failure)?;
+        }
         let mut drafts = Vec::with_capacity(n_draft);
         let mut tok = g0;
         for k in 0..n_draft {
@@ -3096,9 +3237,22 @@ impl Qwen4ExpCuda {
             }
             tok = next;
         }
+        Ok(drafts)
+    }
 
-        lap(self, 0)?;
-        // Verify `[g0, drafts]` at `position..` with one trunk batch.
+    /// Verifies `[g0, drafts]` at the slot's position with one trunk batch and
+    /// keeps the trunk's state at the last accepted token.
+    fn verify_drafts(
+        &mut self,
+        g0: i32,
+        drafts: Vec<i32>,
+        from_lookup: bool,
+        maximum: usize,
+        stop: &dyn Fn(&Self, i32) -> bool,
+        lap: &mut dyn FnMut(&mut Self, usize) -> Result<()>,
+    ) -> Result<Vec<i32>> {
+        let slot_idx = self.active_slot;
+        let position = self.slots[slot_idx].state.position;
         self.mtp_snapshot(false)?;
         let history_len = self.slots[slot_idx].tok_history.len();
         let mut batch = Vec::with_capacity(drafts.len() + 1);
@@ -3142,6 +3296,10 @@ impl Qwen4ExpCuda {
         mw.proposed += drafts.len() as u64;
         mw.accepted += accepted as u64;
         mw.batches += 1;
+        if from_lookup {
+            mw.lookup_proposed += drafts.len() as u64;
+            mw.lookup_accepted += accepted as u64;
+        }
 
         // Every returned token but the last must be evaluated.
         let evaluated = out.len() - 1;
@@ -3247,30 +3405,35 @@ impl Backend for Qwen4ExpCuda {
             return Err(Error::Invalid("sample maximum must be positive".into()));
         }
         let slot = self.active_slot;
-        if self.mtp.is_none() || self.slots[slot].sampled_token.is_none() {
+        if self.draft_arms.is_empty() || self.slots[slot].sampled_token.is_none() {
             return Ok(vec![self.sample_greedy()?]);
         }
-        let out = if !self.mtp_adaptive || self.slots[slot].mtp_policy.draft() {
-            self.mtp_sample_tokens(maximum, mode)?
-        } else {
-            vec![self.sample_greedy()?]
+        let out = match self.slot_arm(&self.slots[slot]) {
+            Some(arm) => self.speculative_step(arm, maximum, mode)?,
+            None => vec![self.sample_greedy()?],
         };
         let now = std::time::Instant::now();
         let s = &mut self.slots[slot];
         if let Some(prev) = s.mtp_last_end {
-            s.mtp_policy.record(out.len(), (now - prev).as_nanos() as u64);
+            s.draft_policy.record(out.len(), (now - prev).as_nanos() as u64);
         }
         s.mtp_last_end = Some(now);
         Ok(out)
     }
 
     fn speculation_stats(&self) -> Option<SpeculationStats> {
-        if let Some(p) = self.mtp_work.as_ref().and_then(|m| m.profile) {
+        if let Some(mw) = self.mtp_work.as_ref().filter(|m| m.profile.is_some()) {
+            let p = mw.profile.expect("profile");
             eprintln!(
-                "palito: mtp profile ms draft={:.1} verify={:.1} reeval={:.1}",
+                "palito: draft profile ms draft={:.1} verify={:.1} reeval={:.1}; \
+                 lookup {}/{} accepted, mtp {}/{} accepted",
                 p[0] as f64 / 1e6,
                 p[1] as f64 / 1e6,
-                p[2] as f64 / 1e6
+                p[2] as f64 / 1e6,
+                mw.lookup_accepted,
+                mw.lookup_proposed,
+                mw.accepted - mw.lookup_accepted,
+                mw.proposed - mw.lookup_proposed,
             );
         }
         self.mtp_work.as_ref().map(|mw| SpeculationStats {

@@ -157,8 +157,8 @@ struct DevMtp {
     head: DevHcHead,
 }
 
-/// MTP scratch: draft inputs, the swap residual, verify ids and the recurrent-state
-/// snapshot taken before a verification batch.
+/// MTP scratch: draft inputs, the swap residual, verify ids and per-row
+/// recurrent-state snapshots written by the GDN/PLE kernels during verification.
 struct MtpWork {
     h_in: CudaSlice<f32>,
     e_norm: CudaSlice<f32>,
@@ -167,10 +167,7 @@ struct MtpWork {
     res_alt: CudaSlice<f32>,
     verify_ids: CudaSlice<i32>,
     verify_logits: CudaSlice<f32>,
-    snap_conv: Vec<CudaSlice<f32>>,
-    snap_state: Vec<CudaSlice<f32>>,
-    snap_ple: Option<CudaSlice<f32>>,
-    snap_pending: CudaSlice<f32>,
+    snap_recurrent: CudaSlice<f32>,
     proposed: u64,
     accepted: u64,
     batches: u64,
@@ -238,9 +235,7 @@ struct SlotCache {
     values: Vec<KvBuffer>,
     idx_k_raw: Vec<CudaSlice<f32>>,
     idx_k_pooled: Vec<CudaSlice<f32>>,
-    gdn_conv_hists: Vec<CudaSlice<f32>>,
-    gdn_states: Vec<CudaSlice<f32>>,
-    ple_conv_hist: Option<CudaSlice<f32>>,
+    recurrent_state: CudaSlice<f32>,
     tok_history: Vec<i32>,
     logits: Vec<f32>,
     sampled_token: Option<i32>,
@@ -319,6 +314,11 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     eog: Vec<i32>,
     params: Qwen4ExpParams,
     num_qsa_layers: usize,
+    num_gdn_layers: usize,
+    gdn_hist_elems: usize,
+    gdn_state_elems: usize,
+    ple_hist_elems: usize,
+    rec_elems: usize,
     n_pool_max: usize,
     sel_stride: usize,
     matmul: CudaMatmul,
@@ -586,15 +586,13 @@ impl Qwen4ExpCuda {
             .map(|a| if a.uses_lookup() { lookup_draft_max.max(mtp_draft_max) } else { mtp_draft_max })
             .max()
             .unwrap_or(0);
-        // Verification snapshots of the recurrent state, the pending MTP input and
-        // one logits row per verified token.
+        let rec_elems = num_gdn_layers * (gdn_hist_elems + gdn_state_elems) + ple_hist_elems;
+        let snap_rows = verify_max.saturating_sub(1).max(1);
+        // Per-row verification snapshots of the recurrent state and one logits row per verified token.
         let verify_floats = if draft_arms.is_empty() {
             0
         } else {
-            num_gdn_layers * (gdn_hist_elems + gdn_state_elems)
-                + ple_hist_elems
-                + hc_dim
-                + verify_max * (p.vocab + 1)
+            snap_rows * rec_elems + verify_max * (p.vocab + 1)
         };
         let calc_work_bytes = |cap: usize, ctx: usize| -> u64 {
             let n_pool = if p.kpool > 0 {
@@ -981,25 +979,12 @@ impl Qwen4ExpCuda {
                     1
                 })?);
             }
-            let mut gdn_conv_hists = Vec::with_capacity(num_gdn_layers);
-            let mut gdn_states = Vec::with_capacity(num_gdn_layers);
-            for _ in 0..num_gdn_layers {
-                gdn_conv_hists.push(alloc_f32(gdn_hist_elems)?);
-                gdn_states.push(alloc_f32(gdn_state_elems)?);
-            }
-            let ple_conv_hist = if ple_hist_elems > 0 {
-                Some(alloc_f32(ple_hist_elems)?)
-            } else {
-                None
-            };
             slots.push(SlotCache {
                 keys,
                 values,
                 idx_k_raw,
                 idx_k_pooled,
-                gdn_conv_hists,
-                gdn_states,
-                ple_conv_hist,
+                recurrent_state: alloc_f32(rec_elems)?,
                 tok_history: Vec::with_capacity(context.min(4096)),
                 mtp_pending_h: if has_mtp { Some(alloc_f32(hc_dim)?) } else { None },
                 mtp_pending_pos: None,
@@ -1206,18 +1191,7 @@ impl Qwen4ExpCuda {
                 res_alt: alloc_f32(mtp_cap * hc_dim)?,
                 verify_ids: alloc_i32(verify_max)?,
                 verify_logits: alloc_f32(verify_max * p.vocab)?,
-                snap_conv: (0..num_gdn_layers)
-                    .map(|_| alloc_f32(gdn_hist_elems))
-                    .collect::<Result<_>>()?,
-                snap_state: (0..num_gdn_layers)
-                    .map(|_| alloc_f32(gdn_state_elems))
-                    .collect::<Result<_>>()?,
-                snap_ple: if ple_hist_elems > 0 {
-                    Some(alloc_f32(ple_hist_elems)?)
-                } else {
-                    None
-                },
-                snap_pending: alloc_f32(hc_dim)?,
+                snap_recurrent: alloc_f32(snap_rows * rec_elems)?,
                 proposed: 0,
                 accepted: 0,
                 batches: 0,
@@ -1248,6 +1222,11 @@ impl Qwen4ExpCuda {
             eog: model.eog,
             params: model.params,
             num_qsa_layers,
+            num_gdn_layers,
+            gdn_hist_elems,
+            gdn_state_elems,
+            ple_hist_elems,
+            rec_elems,
             n_pool_max,
             sel_stride,
             matmul: options.matmul,
@@ -1315,15 +1294,9 @@ impl Qwen4ExpCuda {
     }
 
     fn reset_slot_state(&mut self, slot: usize) -> Result<()> {
-        for h in &mut self.slots[slot].gdn_conv_hists {
-            self.stream.memset_zeros(h).map_err(failure)?;
-        }
-        for s in &mut self.slots[slot].gdn_states {
-            self.stream.memset_zeros(s).map_err(failure)?;
-        }
-        if let Some(ph) = &mut self.slots[slot].ple_conv_hist {
-            self.stream.memset_zeros(ph).map_err(failure)?;
-        }
+        self.stream
+            .memset_zeros(&mut self.slots[slot].recurrent_state)
+            .map_err(failure)?;
         self.slots[slot].tok_history.clear();
         self.slots[slot].state = State::default();
         self.slots[slot].sampled_token = None;
@@ -1451,6 +1424,28 @@ impl Qwen4ExpCuda {
 
     fn forward_chunk(&mut self, tokens: &[i32], start_pos: usize) -> Result<()> {
         let count = tokens.len();
+        self.forward_chunk_inner(tokens, start_pos, false)?;
+        if self.mtp.is_some() {
+            let slot = &self.slots[self.active_slot];
+            // Prompt chunks and drafting windows feed the MTP block; a window
+            // without drafting only keeps the pending `h` (its KV gets a gap that
+            // costs some acceptance later, never correctness).
+            if count > 1 || self.slot_arm(slot).is_some_and(DraftArm::uses_mtp) {
+                self.mtp_absorb(tokens, start_pos)?;
+            } else {
+                self.mtp_keep_pending(count, start_pos)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn forward_chunk_inner(
+        &mut self,
+        tokens: &[i32],
+        start_pos: usize,
+        save_snaps: bool,
+    ) -> Result<()> {
+        let count = tokens.len();
         let w = self.params.width;
         let w_i32 = w as i32;
         let slot_idx = self.active_slot;
@@ -1506,19 +1501,7 @@ impl Qwen4ExpCuda {
             &w_i32
         );
 
-        self.forward_chunk_from_emb(count, start_pos)?;
-        if self.mtp.is_some() {
-            let slot = &self.slots[self.active_slot];
-            // Prompt chunks and drafting windows feed the MTP block; a window
-            // without drafting only keeps the pending `h` (its KV gets a gap that
-            // costs some acceptance later, never correctness).
-            if count > 1 || self.slot_arm(slot).is_some_and(DraftArm::uses_mtp) {
-                self.mtp_absorb(tokens, start_pos)?;
-            } else {
-                self.mtp_keep_pending(count, start_pos)?;
-            }
-        }
-        Ok(())
+        self.forward_chunk_from_emb(count, start_pos, save_snaps)
     }
 
     fn forward_chunk_embeddings(&mut self, embeddings: &[f32], start_pos: usize) -> Result<()> {
@@ -1539,10 +1522,15 @@ impl Qwen4ExpCuda {
         self.stream
             .memcpy_htod(embeddings, &mut self.work.emb.slice_mut(0..count * w))
             .map_err(failure)?;
-        self.forward_chunk_from_emb(count, start_pos)
+        self.forward_chunk_from_emb(count, start_pos, false)
     }
 
-    fn forward_chunk_from_emb(&mut self, count: usize, start_pos: usize) -> Result<()> {
+    fn forward_chunk_from_emb(
+        &mut self,
+        count: usize,
+        start_pos: usize,
+        save_snaps: bool,
+    ) -> Result<()> {
         const REBALANCE_EVERY_TOKENS: usize = 16;
         if self.expert_counts.is_some() && self.routed_tokens_pending >= REBALANCE_EVERY_TOKENS {
             self.rebalance_experts()?;
@@ -1564,7 +1552,7 @@ impl Qwen4ExpCuda {
         );
 
         for il in 0..self.params.layers {
-            self.run_layer(il, count, start_pos)?;
+            self.run_layer(il, count, start_pos, save_snaps)?;
         }
         Ok(())
     }
@@ -1572,7 +1560,13 @@ impl Qwen4ExpCuda {
 
     /// One decoder layer (`self.layers[il]`) over the `count` rows of `work.res_hc`
     /// at positions `start_pos..`. Also runs the MTP block (`il == params.layers`).
-    fn run_layer(&mut self, il: usize, count: usize, start_pos: usize) -> Result<()> {
+    fn run_layer(
+        &mut self,
+        il: usize,
+        count: usize,
+        start_pos: usize,
+        save_snaps: bool,
+    ) -> Result<()> {
         let count_i32 = count as i32;
         let w = self.params.width;
         let w_i32 = w as i32;
@@ -1648,10 +1642,24 @@ impl Qwen4ExpCuda {
             let kern_i32 = ps.conv_kernel as i32;
             let dil_i32 = ps.ngram_size as i32;
             let conv_w_ref = &self.layers[il].ple.as_ref().unwrap().conv1d;
-            let ple_hist = self.slots[slot_idx]
-                .ple_conv_hist
-                .as_mut()
-                .expect("PLE conv_hist allocated");
+            let ple_off = self.num_gdn_layers * (self.gdn_hist_elems + self.gdn_state_elems);
+            let mut ple_hist = self.slots[slot_idx]
+                .recurrent_state
+                .slice_mut(ple_off..ple_off + self.ple_hist_elems);
+            let snap_stride = if save_snaps && count > 1 {
+                self.rec_elems as u64
+            } else {
+                0u64
+            };
+            let mut snap_view = if snap_stride > 0 {
+                self.mtp_work
+                    .as_mut()
+                    .expect("mtp work")
+                    .snap_recurrent
+                    .slice_mut(ple_off..)
+            } else {
+                self.work.dummy_f32.slice_mut(..)
+            };
             let cfg_p = LaunchConfig {
                 grid_dim: ((hc_dim as u32).div_ceil(256), 1, 1),
                 block_dim: (256, 1, 1),
@@ -1664,11 +1672,13 @@ impl Qwen4ExpCuda {
             args_p.arg(&self.work.ple_gated);
             args_p.arg(&self.work.ple_norm_c);
             args_p.arg(conv_w_ref);
-            args_p.arg(ple_hist);
+            args_p.arg(&mut ple_hist);
             args_p.arg(&hc_dim_i32);
             args_p.arg(&kern_i32);
             args_p.arg(&dil_i32);
             args_p.arg(&count_i32);
+            args_p.arg(&mut snap_view);
+            args_p.arg(&snap_stride);
             unsafe { args_p.launch(cfg_p) }.map_err(failure)?;
         }
 
@@ -1780,8 +1790,26 @@ impl Qwen4ExpCuda {
                     }
                 }
 
+                let hist_off = g_idx * (self.gdn_hist_elems + self.gdn_state_elems);
+                let state_off = hist_off + self.gdn_hist_elems;
+                let snap_stride = if save_snaps && count > 1 {
+                    self.rec_elems as u64
+                } else {
+                    0u64
+                };
                 {
-                    let conv_hist = &mut self.slots[slot_idx].gdn_conv_hists[g_idx];
+                    let mut conv_hist = self.slots[slot_idx]
+                        .recurrent_state
+                        .slice_mut(hist_off..hist_off + self.gdn_hist_elems);
+                    let mut snap_view = if snap_stride > 0 {
+                        self.mtp_work
+                            .as_mut()
+                            .expect("mtp work")
+                            .snap_recurrent
+                            .slice_mut(hist_off..)
+                    } else {
+                        self.work.dummy_f32.slice_mut(..)
+                    };
                     let total_heads = (2 * self.params.k_heads + self.params.v_heads) as u32;
                     let cfg_c = LaunchConfig {
                         grid_dim: (total_heads, 1, 1),
@@ -1791,7 +1819,7 @@ impl Qwen4ExpCuda {
                     let mut args_c =
                         self.stream.launch_builder(&self.functions["w4_gdn_conv_l2"]);
                     args_c.arg(&mut self.work.gdn_qkv);
-                    args_c.arg(conv_hist);
+                    args_c.arg(&mut conv_hist);
                     args_c.arg(&g.conv1d);
                     args_c.arg(&k_heads_i32);
                     args_c.arg(&v_heads_i32);
@@ -1799,11 +1827,24 @@ impl Qwen4ExpCuda {
                     args_c.arg(&kern_i32);
                     args_c.arg(&count_i32);
                     args_c.arg(&eps);
+                    args_c.arg(&mut snap_view);
+                    args_c.arg(&snap_stride);
                     unsafe { args_c.launch(cfg_c) }.map_err(failure)?;
                 }
 
                 {
-                    let gdn_state = &mut self.slots[slot_idx].gdn_states[g_idx];
+                    let mut gdn_state = self.slots[slot_idx]
+                        .recurrent_state
+                        .slice_mut(state_off..state_off + self.gdn_state_elems);
+                    let mut snap_view = if snap_stride > 0 {
+                        self.mtp_work
+                            .as_mut()
+                            .expect("mtp work")
+                            .snap_recurrent
+                            .slice_mut(state_off..)
+                    } else {
+                        self.work.dummy_f32.slice_mut(..)
+                    };
                     let cfg_u = LaunchConfig {
                         grid_dim: (
                             self.params.v_heads as u32,
@@ -1823,12 +1864,14 @@ impl Qwen4ExpCuda {
                     args_u.arg(&self.work.gdn_qkv);
                     args_u.arg(&self.work.gdn_decay);
                     args_u.arg(&self.work.gdn_beta);
-                    args_u.arg(gdn_state);
+                    args_u.arg(&mut gdn_state);
                     args_u.arg(&mut self.work.gdn_out);
                     args_u.arg(&k_heads_i32);
                     args_u.arg(&v_heads_i32);
                     args_u.arg(&state_dim_i32);
                     args_u.arg(&count_i32);
+                    args_u.arg(&mut snap_view);
+                    args_u.arg(&snap_stride);
                     unsafe { args_u.launch(cfg_u) }.map_err(failure)?;
                 }
 
@@ -2975,7 +3018,7 @@ impl Qwen4ExpCuda {
             let mw = self.mtp_work.as_ref().expect("mtp work");
             w4_project!(self, &mtp.eh_proj, &mw.eh_in, &mut self.work.res_hc, n_i32 * hc as i32);
         }
-        self.run_layer(self.params.layers, n, pos0)?;
+        self.run_layer(self.params.layers, n, pos0, false)?;
         if !draft {
             return Ok(None);
         }
@@ -3175,28 +3218,6 @@ impl Qwen4ExpCuda {
         Ok(())
     }
 
-    /// Copies the active slot's recurrent state (GDN, PLE conv, MTP pending `h`)
-    /// aside, or (`restore`) back.
-    fn mtp_snapshot(&mut self, restore: bool) -> Result<()> {
-        let slot = &mut self.slots[self.active_slot];
-        let mw = self.mtp_work.as_mut().expect("mtp work");
-        let pairs = slot
-            .gdn_conv_hists
-            .iter_mut()
-            .zip(mw.snap_conv.iter_mut())
-            .chain(slot.gdn_states.iter_mut().zip(mw.snap_state.iter_mut()))
-            .chain(slot.ple_conv_hist.iter_mut().zip(mw.snap_ple.iter_mut()))
-            .chain(slot.mtp_pending_h.iter_mut().zip(std::iter::once(&mut mw.snap_pending)));
-        for (live, snap) in pairs {
-            if restore {
-                self.stream.memcpy_dtod(&*snap, live).map_err(failure)?;
-            } else {
-                self.stream.memcpy_dtod(&*live, snap).map_err(failure)?;
-            }
-        }
-        Ok(())
-    }
-
     /// The drafting arm the slot's next sampling call uses, or None for plain decoding.
     fn slot_arm(&self, slot: &SlotCache) -> Option<DraftArm> {
         if self.draft_arms.is_empty() {
@@ -3305,7 +3326,7 @@ impl Qwen4ExpCuda {
     }
 
     /// Verifies `[g0, drafts]` at the slot's position with one trunk batch and
-    /// keeps the trunk's state at the last accepted token.
+    /// keeps the trunk's state at the last accepted token via per-row snapshots.
     fn verify_drafts(
         &mut self,
         g0: i32,
@@ -3317,14 +3338,12 @@ impl Qwen4ExpCuda {
     ) -> Result<Vec<i32>> {
         let slot_idx = self.active_slot;
         let position = self.slots[slot_idx].state.position;
-        self.mtp_snapshot(false)?;
-        let history_len = self.slots[slot_idx].tok_history.len();
         let mut batch = Vec::with_capacity(drafts.len() + 1);
         batch.push(g0);
         batch.extend_from_slice(&drafts);
         self.slots[slot_idx].state.begin(&batch, position as u32, &self.info)?;
         self.slots[slot_idx].sampled_token = None;
-        self.forward_chunk(&batch, position)?;
+        self.forward_chunk_inner(&batch, position, true)?;
         self.verify_argmax(batch.len())?;
         let mut ids = vec![0i32; batch.len()];
         {
@@ -3338,7 +3357,6 @@ impl Qwen4ExpCuda {
             return Err(Error::Backend("nonfinite qwen4exp CUDA logits during verify".into()));
         }
 
-        lap(self, 1)?;
         // ids[r] is the trunk's token after batch[r].
         let mut out = vec![g0];
         let mut accepted = 0usize;
@@ -3356,36 +3374,67 @@ impl Qwen4ExpCuda {
         if !last_is_stop && out.len() < maximum {
             out.push(ids[accepted]);
         }
-        let mw = self.mtp_work.as_mut().expect("mtp work");
-        mw.proposed += drafts.len() as u64;
-        mw.accepted += accepted as u64;
-        mw.batches += 1;
-        if from_lookup {
-            mw.lookup_proposed += drafts.len() as u64;
-            mw.lookup_accepted += accepted as u64;
+        {
+            let mw = self.mtp_work.as_mut().expect("mtp work");
+            mw.proposed += drafts.len() as u64;
+            mw.accepted += accepted as u64;
+            mw.batches += 1;
+            if from_lookup {
+                mw.lookup_proposed += drafts.len() as u64;
+                mw.lookup_accepted += accepted as u64;
+            }
         }
 
-        // Every returned token but the last must be evaluated.
+        // Every returned token but the last must be evaluated (`1 <= evaluated <= batch.len()`).
         let evaluated = out.len() - 1;
         if evaluated == batch.len() {
-            self.slots[slot_idx].state.finish(batch.len());
+            if self.mtp.is_some() {
+                let uses_mtp = self.slot_arm(&self.slots[slot_idx]).is_some_and(DraftArm::uses_mtp);
+                if uses_mtp {
+                    self.mtp_absorb(&out[..evaluated], position)?;
+                } else {
+                    self.mtp_keep_pending(evaluated, position)?;
+                }
+            }
+            let new_pos = position + evaluated;
+            self.memory.kv_live_bytes =
+                (self.num_qsa_layers * 2 * new_pos * self.params.kv_width() * 4) as u64;
+            self.slots[slot_idx].state.finish(evaluated);
             self.slots[slot_idx].sampled_token = None;
+            lap(self, 1)?;
             return Ok(out);
         }
-        self.mtp_snapshot(true)?;
-        let slot = &mut self.slots[slot_idx];
-        slot.tok_history.truncate(history_len);
-        slot.mtp_pending_pos = Some(position - 1);
-        slot.state = State {
-            position,
-            valid: true,
-            failed: false,
-            rope_delta: 0,
-        };
-        slot.sampled_token = Some(g0);
-        if evaluated > 0 {
-            self.run_eval(&out[..evaluated], position as u32, false)?;
+
+        lap(self, 1)?;
+        // Restore recurrent state after token `evaluated - 1` (`0 <= evaluated - 1 < batch.len() - 1`)
+        // with one device-to-device memcpy; no trunk re-evaluation needed.
+        if self.rec_elems > 0 {
+            let snap_off = (evaluated - 1) * self.rec_elems;
+            let mw = self.mtp_work.as_ref().expect("mtp work");
+            self.stream
+                .memcpy_dtod(
+                    &mw.snap_recurrent.slice(snap_off..snap_off + self.rec_elems),
+                    &mut self.slots[slot_idx].recurrent_state,
+                )
+                .map_err(failure)?;
         }
+        self.slots[slot_idx].tok_history.truncate(position + evaluated);
+        if self.mtp.is_some() {
+            let uses_mtp = self.slot_arm(&self.slots[slot_idx]).is_some_and(DraftArm::uses_mtp);
+            if !from_lookup && evaluated == 1 {
+                // `mtp_draft` step k=0 already absorbed `(h_{pos-1}, g0)` at `position`.
+                self.mtp_keep_pending(1, position)?;
+            } else if uses_mtp {
+                self.mtp_absorb(&out[..evaluated], position)?;
+            } else {
+                self.mtp_keep_pending(evaluated, position)?;
+            }
+        }
+        let new_pos = position + evaluated;
+        self.memory.kv_live_bytes =
+            (self.num_qsa_layers * 2 * new_pos * self.params.kv_width() * 4) as u64;
+        self.slots[slot_idx].state.finish(evaluated);
+        self.slots[slot_idx].sampled_token = None;
         lap(self, 2)?;
         Ok(out)
     }

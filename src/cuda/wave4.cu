@@ -2284,10 +2284,12 @@ extern "C" __global__ void w4_ple_gate_value(const float *key_n, const float *qu
 
 // Qwen4 PLE causal dilated depthwise Conv1d (`kern = 4, dil = ngram_size = 3, hist_cols = 9`)
 // + SiLU + `res_hc += gated + conv_out` (`qwen4exp.cpp:1226-1255`).
+// When `snap_stride > 0`, writes post-row `t` (`t + 1 < count`) history to `snap_hist + t * snap_stride`.
 // Grid: (ceil(hc_dim / 256), 1, 1), Block: 256
 extern "C" __global__ void w4_ple_dilated_conv_add(
     float *res_hc, const float *gated, const float *norm_conv, const float *conv_w,
-    float *conv_hist, int hc_dim, int kern, int dil, int count) {
+    float *conv_hist, int hc_dim, int kern, int dil, int count,
+    float *snap_hist, u64 snap_stride) {
     int ch = blockIdx.x * 256 + threadIdx.x;
     if (ch >= hc_dim) return;
 
@@ -2307,6 +2309,15 @@ extern "C" __global__ void w4_ple_dilated_conv_add(
         float conv_silu = acc / (1.0f + expf(-acc));
         u64 idx = (u64)t * hc_dim + ch;
         res_hc[idx] += gated[idx] + conv_silu;
+        if (snap_stride > 0 && t + 1 < count) {
+            float *sp = snap_hist + (u64)t * snap_stride + (u64)ch * hist_cols;
+            int step = t + 1;
+            for (int k = 0; k < hist_cols; ++k) {
+                sp[k] = (step + k < hist_cols)
+                    ? h[step + k]
+                    : norm_conv[(u64)(step + k - hist_cols) * hc_dim + ch];
+            }
+        }
     }
 
     float next_h[64];
@@ -2358,7 +2369,8 @@ extern "C" __global__ void w4_gdn_gates(
 // Grid: (2 * k_heads + v_heads, 1, 1), Block: 256 (`state_dim <= 256`)
 extern "C" __global__ void w4_gdn_conv_l2(
     float *qkv, float *conv_hist, const float *conv_w, int k_heads, int v_heads,
-    int state_dim, int kern, int count, float eps) {
+    int state_dim, int kern, int count, float eps,
+    float *snap_hist, u64 snap_stride) {
     int b = blockIdx.x;
     int d = threadIdx.x;
     int conv_ch = (2 * k_heads + v_heads) * state_dim;
@@ -2377,6 +2389,10 @@ extern "C" __global__ void w4_gdn_conv_l2(
             sum += xin * wp[hist_len];
             for (int k = 0; k + 1 < hist_len; ++k) hp[k] = hp[k + 1];
             hp[hist_len - 1] = xin;
+            if (snap_stride > 0 && t + 1 < count) {
+                float *sp = snap_hist + (u64)t * snap_stride + (u64)ch * hist_len;
+                for (int k = 0; k < hist_len; ++k) sp[k] = hp[k];
+            }
             val = sum / (1.0f + expf(-sum));
         }
         if (b < 2 * k_heads) {
@@ -2395,7 +2411,8 @@ extern "C" __global__ void w4_gdn_conv_l2(
 // Grid: (v_heads, ceil(state_dim / 16), 1), Block: 128 (`tx = tid & 15` = 16 V-cols, `ty = tid >> 4` = 8 K-row groups)
 extern "C" __global__ void __launch_bounds__(128) w4_gdn_update(
     const float *qkv, const float *decay, const float *beta, float *state, float *output,
-    int k_heads, int v_heads, int state_dim, int count) {
+    int k_heads, int v_heads, int state_dim, int count,
+    float *snap_state, u64 snap_stride) {
     __shared__ float sq[256];
     __shared__ float sk[256];
     __shared__ float s_red[8][16];
@@ -2445,9 +2462,13 @@ extern "C" __global__ void __launch_bounds__(128) w4_gdn_update(
 
         float mix_part = 0.0f;
         if (j < state_dim) {
+            float *snap_row = (snap_stride > 0 && t + 1 < count)
+                ? (snap_state + (u64)t * snap_stride + ((u64)h * state_dim + j) * state_dim)
+                : nullptr;
             for (int i = ty; i < state_dim; i += 8) {
                 float sv = st_row[i] + delta * sk[i];
                 st_row[i] = sv;
+                if (snap_row) snap_row[i] = sv;
                 mix_part += sv * sq[i];
             }
         }
@@ -2469,7 +2490,8 @@ extern "C" __global__ void __launch_bounds__(128) w4_gdn_update(
 // are warp shuffles. Same grid (v_heads, ceil(state_dim / 16)), block 128.
 extern "C" __global__ void __launch_bounds__(128) w4_gdn_update_regs(
     const float *qkv, const float *decay, const float *beta, float *state, float *output,
-    int k_heads, int v_heads, int state_dim, int count) {
+    int k_heads, int v_heads, int state_dim, int count,
+    float *snap_state, u64 snap_stride) {
     __shared__ float sq[128];
     __shared__ float sk[128];
     int h = blockIdx.x;
@@ -2523,6 +2545,17 @@ extern "C" __global__ void __launch_bounds__(128) w4_gdn_update_regs(
             }
             mix = warp_sum(mix);
             if (lane == 0 && j < state_dim) output[(u64)t * inner + h * state_dim + j] = mix * inv_sqrt_s;
+        }
+        if (snap_stride > 0 && t + 1 < count) {
+            float *snap_t = snap_state + (u64)t * snap_stride;
+#pragma unroll
+            for (int c = 0; c < 4; c++) {
+                int j = j0 + c;
+#pragma unroll
+                for (int m = 0; m < 4; m++)
+                    if (j < state_dim && m < m_rows)
+                        snap_t[((u64)h * state_dim + j) * state_dim + lane + 32 * m] = st[c][m];
+            }
         }
         __syncthreads();
     }

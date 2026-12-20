@@ -39,6 +39,10 @@ pub fn slot_context(total: u32, slots: u32) -> Result<u32> {
 /// methods act on the active slot.
 pub trait SlotBackend: Backend {
     fn slot_count(&self) -> usize;
+    /// Whether `slot`'s device buffers are already allocated.
+    fn slot_allocated(&self, _slot: usize) -> bool {
+        true
+    }
     /// Waits for the device to finish and makes `slot` the active one.
     fn select_slot(&mut self, slot: usize) -> Result<()>;
     /// Tokens of `prompt` the cache of `slot` would restore, without changing it.
@@ -237,16 +241,18 @@ pub struct SlotCandidate {
     pub slot: usize,
     /// Prompt tokens its prefix cache would restore.
     pub restorable: usize,
+    /// Whether the slot's device buffers are already allocated.
+    pub allocated: bool,
     /// Larger is more recent.
     pub last_used: u64,
 }
 
-/// The slot restoring the most tokens; on a tie, the least recently used, then
-/// the lowest index.
+/// The slot restoring the most tokens; on a tie, an already-allocated slot,
+/// then the least recently used, then the lowest index.
 pub fn pick_slot(free: &[SlotCandidate]) -> Option<usize> {
     use std::cmp::Reverse;
     free.iter()
-        .max_by_key(|c| (c.restorable, Reverse(c.last_used), Reverse(c.slot)))
+        .max_by_key(|c| (c.restorable, c.allocated, Reverse(c.last_used), Reverse(c.slot)))
         .map(|c| c.slot)
 }
 
@@ -277,10 +283,27 @@ mod tests {
         let c = |slot, restorable, last_used| SlotCandidate {
             slot,
             restorable,
+            allocated: true,
             last_used,
         };
         assert_eq!(pick_slot(&[c(0, 0, 1), c(1, 512, 9)]), Some(1));
         assert_eq!(pick_slot(&[c(0, 512, 9), c(1, 512, 2)]), Some(1));
         assert_eq!(pick_slot(&[]), None);
+    }
+
+    #[test]
+    fn prefers_allocated_slot_on_restorable_tie() {
+        let c = |slot, restorable, allocated, last_used| SlotCandidate {
+            slot,
+            restorable,
+            allocated,
+            last_used,
+        };
+        // Reuse allocated slot 0 over cold unallocated slot 1 when nothing is restorable.
+        assert_eq!(pick_slot(&[c(0, 0, true, 5), c(1, 0, false, 0)]), Some(0));
+        // Still prefer a prefix-cache hit over allocation state.
+        assert_eq!(pick_slot(&[c(0, 0, true, 5), c(1, 128, false, 0)]), Some(1));
+        // When all allocated slots are absent, pick the lowest unallocated slot.
+        assert_eq!(pick_slot(&[c(1, 0, false, 0), c(2, 0, false, 0)]), Some(1));
     }
 }

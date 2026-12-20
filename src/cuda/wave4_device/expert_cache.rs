@@ -199,6 +199,51 @@ impl ExpertLayerCache {
         self.place(&initial[..n_slots], stream)
     }
 
+    /// Returns the `keep` hottest currently resident expert indices for shrinking.
+    pub fn top_resident_experts(&self, keep: usize) -> Vec<usize> {
+        let mut res: Vec<usize> = (0..self.n_expert).filter(|&e| self.slot_of[e] >= 0).collect();
+        res.sort_by(|&a, &b| {
+            self.score[b]
+                .total_cmp(&self.score[a])
+                .then_with(|| self.prior[b].cmp(&self.prior[a]))
+                .then_with(|| a.cmp(&b))
+        });
+        res.truncate(keep.min(self.n_expert));
+        res
+    }
+
+    /// Frees this layer's VRAM slot buffers immediately so callers can allocate
+    /// lazy KV slots before re-allocating a smaller expert cache slab.
+    pub fn drop_vram_slots(&mut self) -> u64 {
+        let freed = self.bytes_per_slot() * self.n_slots as u64;
+        for t in &mut self.tensors {
+            t.slots = None;
+            t.slots_dptr = 0;
+        }
+        self.owner.clear();
+        self.slot_of.fill(-1);
+        self.n_slots = 0;
+        self.swap_pending = false;
+        freed
+    }
+
+    /// Re-allocates VRAM slots for `keep` (after `drop_vram_slots`) and updates
+    /// both resident and host-fallback pointer tables on `stream`.
+    pub fn realloc_vram_slots(&mut self, keep: &[usize], stream: &Arc<CudaStream>) -> Result<()> {
+        let n_slots = keep.len().min(self.n_expert);
+        self.n_slots = n_slots;
+        self.owner = vec![-1; n_slots];
+        if n_slots > 0 {
+            for t in &mut self.tensors {
+                let slots =
+                    unsafe { stream.alloc::<u8>(n_slots * t.expert_bytes) }.map_err(failure)?;
+                t.slots_dptr = slots.device_ptr(stream).0;
+                t.slots = Some(slots);
+            }
+        }
+        self.place(&keep[..n_slots], stream)
+    }
+
     /// Updates this layer's hit statistics and decayed routing scores from `counts`,
     /// then appends hysteresis-filtered swap proposals to `out`.
     pub fn update_and_propose(
@@ -392,6 +437,32 @@ pub(in crate::cuda) fn offload_warps_per_row(kind: i32, rows: u32, selections: u
     warps
 }
 
+/// Computes how many resident expert slots each layer keeps when reclaiming at
+/// least `need_bytes` of VRAM. Drops one slot at a time from the layer with the
+/// most slots so hit rates stay balanced across layers.
+pub(super) fn plan_shrink(
+    current_slots: &[usize],
+    per_slot_bytes: &[u64],
+    need_bytes: u64,
+) -> Vec<usize> {
+    let mut keep = current_slots.to_vec();
+    let mut freed = 0u64;
+    while freed < need_bytes {
+        let best = keep
+            .iter()
+            .enumerate()
+            .filter(|&(il, &n)| n > 0 && per_slot_bytes.get(il).copied().unwrap_or(0) > 0)
+            .max_by_key(|&(il, &n)| (n, per_slot_bytes[il], std::cmp::Reverse(il)))
+            .map(|(il, _)| il);
+        let Some(il) = best else {
+            break;
+        };
+        keep[il] -= 1;
+        freed += per_slot_bytes[il];
+    }
+    keep
+}
+
 /// Splits `slot_budget` bytes of VRAM over the layers, one expert at a time to
 /// the layer with the fewest slots so far, so every layer gets an equal share.
 #[cfg(test)]
@@ -525,8 +596,8 @@ mod tests {
     }
 
     use super::{
-        QWEN4_ROUTER_PRIOR, SwapProposal, cap_window_swaps, plan_slots, plan_slots_seeded,
-        propose_layer_swaps,
+        QWEN4_ROUTER_PRIOR, SwapProposal, cap_window_swaps, plan_shrink, plan_slots,
+        plan_slots_seeded, propose_layer_swaps,
     };
 
     #[test]
@@ -601,5 +672,19 @@ mod tests {
         assert_eq!(props.len(), 2);
         assert_eq!((props[0].layer, props[0].incoming), (1, 20));
         assert_eq!((props[1].layer, props[1].incoming), (3, 40));
+    }
+
+    #[test]
+    fn plan_shrink_drops_from_fullest_layers_until_need_met() {
+        let keep = plan_shrink(&[10, 12, 10], &[100, 100, 100], 350);
+        assert_eq!(keep, vec![9, 9, 10]);
+        let freed: u64 = [10, 12, 10]
+            .iter()
+            .zip(&keep)
+            .map(|(old, new)| (old - new) as u64 * 100)
+            .sum();
+        assert!(freed >= 350);
+        assert_eq!(plan_shrink(&[1, 1], &[100, 100], 500), vec![0, 0]);
+        assert_eq!(plan_shrink(&[5, 5], &[100, 100], 0), vec![5, 5]);
     }
 }

@@ -778,10 +778,14 @@ impl Qwen4ExpCuda {
 
         // Experts that do not fit go to mapped host memory with a VRAM cache of the
         // hottest ones (see `expert_cache`). `PALITO_EXPERT_OFFLOAD=1` forces it.
-        // Only `slots[0]` is allocated eagerly; `slots[1..]` are allocated lazily in `select_slot`.
+        // Only `slots[0]` is allocated eagerly; `slots[1..]` are allocated lazily in
+        // `select_slot`, reclaiming expert-cache VRAM on demand so peak VRAM never
+        // exceeds the cap even under concurrent requests. Enable offloading whenever
+        // all requested slots would not fit without a shrinkable expert cache.
         let offload_experts = p.n_expert > 0
             && (force_offload
-                || weight_bytes_gpu + work_bytes_gpu + slot_kv_bytes > budget);
+                || weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes
+                    > budget);
         let draft_arms = draft_arms(options.draft.mode, mtp_model.is_some(), offload_experts);
         let verify_max = 1 + draft_arms
             .iter()
@@ -1602,31 +1606,130 @@ impl Qwen4ExpCuda {
         let context = self.info.context_tokens as usize;
         let kv_w = self.params.kv_width();
         let hc_dim = self.params.hc_dim();
+        let mtp_pending_bytes = if self.mtp.is_some() {
+            (self.verify_max.max(1) * hc_dim * 4) as u64
+        } else {
+            0
+        };
+        let need_bytes = (self.slot_kv_bytes + mtp_pending_bytes).next_multiple_of(32 << 20);
+
+        // Drain any async expert-cache swap before resizing slabs or allocating KV.
+        if self.swap_in_flight {
+            self.swap_event.synchronize().map_err(failure)?;
+            self.swap_in_flight = false;
+            for layer in &mut self.layers {
+                if let DevFfn::Moe {
+                    store: DevExpertStore::Offloaded { cache, .. },
+                    ..
+                } = &mut layer.ffn
+                {
+                    cache.swap_pending = false;
+                }
+            }
+        }
+
+        // Drop affected expert-cache slabs before allocating the new slot so peak
+        // VRAM strictly decreases during the transition (no double-buffered spike).
+        let mut current_slots = Vec::new();
+        let mut per_slot_bytes = Vec::new();
+        let mut offloaded_layers = Vec::new();
+        for (il, layer) in self.layers.iter().enumerate() {
+            if let DevFfn::Moe {
+                store: DevExpertStore::Offloaded { cache, .. },
+                ..
+            } = &layer.ffn
+            {
+                offloaded_layers.push(il);
+                current_slots.push(cache.n_slots());
+                per_slot_bytes.push(cache.bytes_per_slot());
+            }
+        }
+        let mut dropped: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut dropped_bytes = 0u64;
+        if !offloaded_layers.is_empty() {
+            let target_slots =
+                super::expert_cache::plan_shrink(&current_slots, &per_slot_bytes, need_bytes);
+            for (idx, &il) in offloaded_layers.iter().enumerate() {
+                let keep_n = target_slots[idx];
+                if keep_n < current_slots[idx]
+                    && let DevFfn::Moe {
+                        store: DevExpertStore::Offloaded { cache, .. },
+                        ..
+                    } = &mut self.layers[il].ffn
+                {
+                    let keep = cache.top_resident_experts(keep_n);
+                    dropped_bytes += cache.drop_vram_slots();
+                    dropped.push((il, keep));
+                }
+            }
+        }
+
         let alloc_f32 = |n: usize| self.stream.alloc_zeros::<f32>(n.max(1)).map_err(failure);
         let mut keys = Vec::with_capacity(self.num_qsa_layers);
         let mut values = Vec::with_capacity(self.num_qsa_layers);
         let mut idx_k_raw = Vec::with_capacity(self.num_qsa_layers);
         let mut idx_k_pooled = Vec::with_capacity(self.num_qsa_layers);
-        for _ in 0..self.num_qsa_layers {
-            keys.push(KvBuffer::zeros(&self.stream, context * kv_w, self.kv_format)?);
-            values.push(KvBuffer::zeros(&self.stream, context * kv_w, self.kv_format)?);
-            idx_k_raw.push(alloc_f32(if self.params.kpool > 0 {
-                IDX_RAW_RING * self.params.idx_head_dim
+        let alloc_result = (|| -> Result<_> {
+            for _ in 0..self.num_qsa_layers {
+                keys.push(KvBuffer::zeros(&self.stream, context * kv_w, self.kv_format)?);
+                values.push(KvBuffer::zeros(&self.stream, context * kv_w, self.kv_format)?);
+                idx_k_raw.push(alloc_f32(if self.params.kpool > 0 {
+                    IDX_RAW_RING * self.params.idx_head_dim
+                } else {
+                    1
+                })?);
+                idx_k_pooled.push(alloc_f32(if self.params.kpool > 0 {
+                    self.n_pool_max * self.params.idx_head_dim
+                } else {
+                    1
+                })?);
+            }
+            let recurrent_state = alloc_f32(self.rec_elems)?;
+            let mtp_pending_h = if self.mtp.is_some() {
+                Some(alloc_f32(self.verify_max.max(1) * hc_dim)?)
             } else {
-                1
-            })?);
-            idx_k_pooled.push(alloc_f32(if self.params.kpool > 0 {
-                self.n_pool_max * self.params.idx_head_dim
-            } else {
-                1
-            })?);
+                None
+            };
+            Ok((recurrent_state, mtp_pending_h))
+        })();
+
+        let mut kept_bytes = 0u64;
+        for (il, keep) in &dropped {
+            if let DevFfn::Moe {
+                store: DevExpertStore::Offloaded { cache, .. },
+                ..
+            } = &mut self.layers[*il].ffn
+            {
+                cache.realloc_vram_slots(keep, &self.stream)?;
+                kept_bytes += cache.bytes_per_slot() * cache.n_slots() as u64;
+            }
         }
-        let recurrent_state = alloc_f32(self.rec_elems)?;
-        let mtp_pending_h = if self.mtp.is_some() {
-            Some(alloc_f32(self.verify_max.max(1) * hc_dim)?)
-        } else {
-            None
-        };
+        let freed_bytes = dropped_bytes.saturating_sub(kept_bytes);
+        if freed_bytes > 0 {
+            let remaining: usize = self
+                .layers
+                .iter()
+                .filter_map(|l| match &l.ffn {
+                    DevFfn::Moe {
+                        store: DevExpertStore::Offloaded { cache, .. },
+                        ..
+                    } => Some(cache.n_slots()),
+                    _ => None,
+                })
+                .sum();
+            self.memory.weights_allocated_bytes =
+                self.memory.weights_allocated_bytes.saturating_sub(freed_bytes);
+            self.memory.numerical_reservation_bytes = self
+                .memory
+                .numerical_reservation_bytes
+                .saturating_sub(freed_bytes);
+            eprintln!(
+                "palito: qwen4exp lazy slot {slot}: reclaimed {:.1} MiB from expert cache ({remaining} experts left)",
+                freed_bytes as f64 / (1u64 << 20) as f64
+            );
+        }
+
+        let (recurrent_state, mtp_pending_h) = alloc_result?;
         let s = &mut self.slots[slot];
         s.keys = keys;
         s.values = values;
@@ -4508,6 +4611,10 @@ impl Backend for Qwen4ExpCuda {
 impl SlotBackend for Qwen4ExpCuda {
     fn slot_count(&self) -> usize {
         self.slots.len()
+    }
+
+    fn slot_allocated(&self, slot: usize) -> bool {
+        self.slots.get(slot).is_some_and(|s| s.allocated)
     }
 
     fn select_slot(&mut self, slot: usize) -> Result<()> {

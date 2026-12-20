@@ -280,6 +280,7 @@ impl<T: SlotTask> Scheduler<T> {
             .map(|slot| SlotCandidate {
                 slot,
                 restorable: backend.restorable(slot, task.prompt()),
+                allocated: backend.slot_allocated(slot),
                 last_used: self.last_used[slot],
             })
             .collect();

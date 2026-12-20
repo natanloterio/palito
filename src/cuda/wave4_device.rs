@@ -111,7 +111,7 @@ macro_rules! w4_project {
 
 mod inkling2;
 mod nemotron_h;
-mod expert_cache;
+pub(in crate::cuda) mod expert_cache;
 mod draft_policy;
 mod lookup;
 mod qwen4exp;
@@ -138,7 +138,9 @@ pub(in crate::cuda) const WAVE4_KERNELS: &[&str] = &[
     "w4_packed_qkv_rows",
     "w4_gdn_update_regs",
     "w4_packed_gate_up_rows",
+    "w4_packed_gate_up_rows_ptrs",
     "w4_iq_gate_up_rows",
+    "w4_iq_gate_up_rows_ptrs",
     "prefill_matmul",
     "prefill_matmul_8",
     "w4_matvec_fast",

@@ -118,33 +118,51 @@ __device__ __forceinline__ float w4_q8_0_row_part(const u8 *w, const float *x, u
     return warp_sum(acc);
 }
 
+// Decode 8 IQ4_XS 4-bit nibbles from `q` (low nibbles -> xa.{x,y,z,w}, high nibbles -> xb.{x,y,z,w})
+// via register-only `__byte_perm` lookups into the 16-entry `kvalues_iq4nl` table
+// (mirrors Atomic `src/kernels/cuda/iq_kernels.cu:67-92`).
+__device__ __forceinline__ float iq4_xs_dot(unsigned int q, float4 xa, float4 xb) {
+    constexpr unsigned int t0 = 0xbfad9881u, t1 = 0xf6eaddcfu, t2 = 0x26190d01u, t3 = 0x71594535u;
+    unsigned int sel = 0x32103210u | ((q & 0x88888888u) >> 1);
+    unsigned int lo0 = __byte_perm(t0, t1, q);
+    unsigned int hi0 = __byte_perm(t2, t3, q);
+    unsigned int tmp0 = __byte_perm(lo0, hi0, sel);
+    unsigned int q16 = q >> 16;
+    unsigned int lo1 = __byte_perm(t0, t1, q16);
+    unsigned int hi1 = __byte_perm(t2, t3, q16);
+    unsigned int tmp1 = __byte_perm(lo1, hi1, sel >> 16);
+    unsigned int qa = __byte_perm(tmp0, tmp1, 0x6420);
+    unsigned int qb = __byte_perm(tmp0, tmp1, 0x7531);
+    return (float)(signed char)(qa & 0xffu) * xa.x
+        + (float)(signed char)((qa >> 8) & 0xffu) * xa.y
+        + (float)(signed char)((qa >> 16) & 0xffu) * xa.z
+        + (float)(signed char)((qa >> 24) & 0xffu) * xa.w
+        + (float)(signed char)(qb & 0xffu) * xb.x
+        + (float)(signed char)((qb >> 8) & 0xffu) * xb.y
+        + (float)(signed char)((qb >> 16) & 0xffu) * xb.z
+        + (float)(signed char)((qb >> 24) & 0xffu) * xb.w;
+}
+
 // IQ4_XS row part (kind 23): one warp covers a 256-element super-block of 136 bytes
 // (f16 d, 2-byte high scale bits, 4 bytes of low scale nibbles, 128 bytes of codes).
 // Lane = (sub-block ib, quarter l): four code bytes give elements 4l..4l+3 (low
 // nibbles) and 16+4l..16+4l+3 (high nibbles) of the 32-element sub-block.
 __device__ __forceinline__ float iq4_xs_row_part(const u8 *w, const float *x, u64 offset,
                                                  int width, int lane, int part, int warps) {
-    constexpr signed char cb[16] = {
-        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
-    };
     int nsb = width >> 8;
     const u8 *row = w + (offset >> 8) * 136;
     int ib = lane >> 2, l = lane & 3;
     float acc = 0.0f;
     for (int sb = part; sb < nsb; sb += warps) {
         const u8 *p = row + (u64)sb * 136;
-        unsigned int scales_h = (unsigned int)p[2] | ((unsigned int)p[3] << 8);
+        unsigned int q = *(const unsigned int *)(p + 8 + ib * 16 + l * 4);
+        unsigned int scales_h = *(const unsigned short *)(p + 2);
         int lo = (p[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15;
         int hi = (scales_h >> (2 * ib)) & 3;
         float dl = half_value(p) * (float)((lo | (hi << 4)) - 32);
-        unsigned int q = *(const unsigned int *)(p + 8 + ib * 16 + l * 4);
         const float *xs = x + ((u64)sb << 8) + ib * 32 + l * 4;
         float4 xa = *(const float4 *)xs, xb = *(const float4 *)(xs + 16);
-        float dot = (float)cb[q & 15] * xa.x + (float)cb[(q >> 8) & 15] * xa.y
-            + (float)cb[(q >> 16) & 15] * xa.z + (float)cb[(q >> 24) & 15] * xa.w
-            + (float)cb[(q >> 4) & 15] * xb.x + (float)cb[(q >> 12) & 15] * xb.y
-            + (float)cb[(q >> 20) & 15] * xb.z + (float)cb[q >> 28] * xb.w;
-        acc += dl * dot;
+        acc += dl * iq4_xs_dot(q, xa, xb);
     }
     return warp_sum(acc);
 }
@@ -153,11 +171,13 @@ __device__ __forceinline__ float iq4_xs_row_part(const u8 *w, const float *x, u6
 // one warp covers a 256-element super-block, lane = 8-element group (ib, l), so
 // each lane does one grid lookup and eight multiply-adds.
 __device__ __forceinline__ float iq_row_part(const u8 *w, int kind, const float *x, u64 offset,
-                                             int width, int lane, int part, int warps) {
+                                             int width, int lane, int part, int warps,
+                                             const unsigned int *s_iq3s = nullptr) {
     int bs = kind == 16 ? 66 : kind == 17 ? 74 : kind == 19 ? 50 : kind == 21 ? 110 : 56;
     int nsb = width >> 8;
     const u8 *row = w + (offset >> 8) * bs;
     int ib = lane >> 2, l = lane & 3;
+    const unsigned int *grid3 = s_iq3s ? s_iq3s : iq3s_grid;
     float acc = 0.0f;
     for (int sb = part; sb < nsb; sb += warps) {
         const u8 *p = row + (u64)sb * bs;
@@ -213,14 +233,15 @@ __device__ __forceinline__ float iq_row_part(const u8 *w, int kind, const float 
             grid_hi = (unsigned int)(g >> 32);
             signs = ksigns_iq2xs[q >> 9];
         } else {
+            unsigned int qs = *(const unsigned short *)(p + 2 + 8 * ib + 2 * l);
+            unsigned int qh = p[66 + ib];
+            signs = p[74 + 4 * ib + l];
             unsigned int sc = p[106 + (ib >> 1)];
             db = half_value(p) * (float)(1 + 2 * ((sc >> (4 * (ib & 1))) & 15));
-            unsigned int qh = p[66 + ib];
-            unsigned int i1 = (unsigned int)p[2 + 8 * ib + 2 * l] | ((qh << (8 - 2 * l)) & 256u);
-            unsigned int i2 = (unsigned int)p[3 + 8 * ib + 2 * l] | ((qh << (7 - 2 * l)) & 256u);
-            grid_lo = iq3s_grid[i1];
-            grid_hi = iq3s_grid[i2];
-            signs = p[74 + 4 * ib + l];
+            unsigned int i1 = (qs & 255u) | ((qh << (8 - 2 * l)) & 256u);
+            unsigned int i2 = (qs >> 8) | ((qh << (7 - 2 * l)) & 256u);
+            grid_lo = grid3[i1];
+            grid_hi = grid3[i2];
         }
 #pragma unroll
         for (int j = 0; j < 8; j++) {
@@ -233,48 +254,104 @@ __device__ __forceinline__ float iq_row_part(const u8 *w, int kind, const float 
     return warp_sum(acc);
 }
 
+// Warps per row for per-expert pointer launches, where some experts sit in
+// device-mapped host memory: the more warps per row, the more PCIe reads in
+// flight, which matters more there than the instruction cost of i-quants.
+// Must match `expert_cache::offload_warps_per_row`.
+__device__ __forceinline__ int w4_offload_warps_per_row(int kind, int rows, int selections,
+                                                        int width) {
+    if (q4k_wide(kind, width)) return matvec_warps_per_row(kind, rows, selections, width);
+    // 1-2 bit i-quants carry few bytes per weight: decoding, not PCIe, limits them.
+    if (kind == 16 || kind == 17 || kind == 19 || kind == 29)
+        return matvec_warps_per_row(kind, rows, selections, width);
+    int blocks = width / 256 > 0 ? width / 256 : 1, warps = 1;
+    while (warps < 8 && warps < blocks && rows * selections * warps < 16384) warps *= 2;
+    return warps;
+}
+
 // Dedicated fused gate+up+SwiGLU for IQ super-block kinds (16, 17, 19, 21, 23, 29)
 // where `gate` and `up` have the same `kind`, `width % 256 == 0`, and `rows`:
 // loads input `x` once per super-block and keeps register count low (~56 regs -> 4 CTAs/SM).
-extern "C" __global__ void w4_iq_gate_up_rows(
-    const u8 *gate, const u8 *up, int kind, const float *x, float *y,
-    int width, int rows, const int *ids, int moe, int batched) {
+__device__ __forceinline__ void w4_iq_gate_up_rows_impl(
+    const u8 *gate_dense, const u8 *up_dense, const u8 *const *gate_ptrs, const u8 *const *up_ptrs,
+    int kind, const float *x, float *y, int width, int rows, const int *ids, int moe, int batched) {
+    __shared__ unsigned int s_iq3s[512];
     __shared__ float partial[2][8];
+    if (kind == 21) {
+        s_iq3s[threadIdx.x] = iq3s_grid[threadIdx.x];
+        s_iq3s[threadIdx.x + 256] = iq3s_grid[threadIdx.x + 256];
+        __syncthreads();
+    }
     int lane = threadIdx.x & 31, warp = threadIdx.x / 32, selected = blockIdx.y;
-    int warps = matvec_warps_per_row(kind, rows, moe ? gridDim.y : 1, width);
+    int warps = gate_ptrs ? w4_offload_warps_per_row(kind, rows, gridDim.y, width)
+                          : matvec_warps_per_row(kind, rows, moe ? gridDim.y : 1, width);
     int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
     float acc_g = 0.0f, acc_u = 0.0f;
     if (row < rows) {
         int expert = moe ? ids[selected] : 0;
-        u64 offset = ((u64)expert * rows + row) * width;
+        const u8 *gate = gate_ptrs ? gate_ptrs[expert] : gate_dense;
+        const u8 *up = up_ptrs ? up_ptrs[expert] : up_dense;
+        u64 offset = ((u64)(gate_ptrs ? 0 : expert) * rows + row) * width;
         const float *input = x + (batched > 0 ? (u64)(selected / batched) * width : 0);
         int nsb = width >> 8;
         int ib = lane >> 2, l = lane & 3;
         if (kind == 23) {
-            constexpr signed char cb[16] = {
-                -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
-            };
             const u8 *rg = gate + (offset >> 8) * 136;
             const u8 *ru = up + (offset >> 8) * 136;
             for (int sb = part; sb < nsb; sb += warps) {
                 const float *xs = input + ((u64)sb << 8) + ib * 32 + l * 4;
                 float4 xa = *(const float4 *)xs, xb = *(const float4 *)(xs + 16);
-                for (int m = 0; m < 2; m++) {
-                    const u8 *p = (m == 0 ? rg : ru) + (u64)sb * 136;
-                    unsigned int scales_h = (unsigned int)p[2] | ((unsigned int)p[3] << 8);
-                    int lo = (p[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15;
-                    int hi = (scales_h >> (2 * ib)) & 3;
-                    float dl = half_value(p) * (float)((lo | (hi << 4)) - 32);
-                    unsigned int q = *(const unsigned int *)(p + 8 + ib * 16 + l * 4);
-                    float dot = (float)cb[q & 15] * xa.x + (float)cb[(q >> 8) & 15] * xa.y
-                        + (float)cb[(q >> 16) & 15] * xa.z + (float)cb[(q >> 24) & 15] * xa.w
-                        + (float)cb[(q >> 4) & 15] * xb.x + (float)cb[(q >> 12) & 15] * xb.y
-                        + (float)cb[(q >> 20) & 15] * xb.z + (float)cb[q >> 28] * xb.w;
-                    if (m == 0) acc_g += dl * dot; else acc_u += dl * dot;
+                const u8 *pg = rg + (u64)sb * 136;
+                const u8 *pu = ru + (u64)sb * 136;
+                unsigned int q_g = *(const unsigned int *)(pg + 8 + ib * 16 + l * 4);
+                unsigned int q_u = *(const unsigned int *)(pu + 8 + ib * 16 + l * 4);
+                unsigned int sh_g = *(const unsigned short *)(pg + 2);
+                unsigned int sh_u = *(const unsigned short *)(pu + 2);
+                int lo_g = (pg[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15;
+                int lo_u = (pu[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15;
+                int hi_g = (sh_g >> (2 * ib)) & 3;
+                int hi_u = (sh_u >> (2 * ib)) & 3;
+                float dl_g = half_value(pg) * (float)((lo_g | (hi_g << 4)) - 32);
+                float dl_u = half_value(pu) * (float)((lo_u | (hi_u << 4)) - 32);
+                acc_g += dl_g * iq4_xs_dot(q_g, xa, xb);
+                acc_u += dl_u * iq4_xs_dot(q_u, xa, xb);
+            }
+        } else if (kind == 21) {
+            const u8 *rg = gate + (offset >> 8) * 110;
+            const u8 *ru = up + (offset >> 8) * 110;
+            for (int sb = part; sb < nsb; sb += warps) {
+                const float *xs = input + ((u64)sb << 8) + ib * 32 + l * 8;
+                float4 xa = *(const float4 *)xs, xb = *(const float4 *)(xs + 4);
+                float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                const u8 *pg = rg + (u64)sb * 110;
+                const u8 *pu = ru + (u64)sb * 110;
+                unsigned int qs_g = *(const unsigned short *)(pg + 2 + 8 * ib + 2 * l);
+                unsigned int qs_u = *(const unsigned short *)(pu + 2 + 8 * ib + 2 * l);
+                unsigned int qh_g = pg[66 + ib], qh_u = pu[66 + ib];
+                unsigned int signs_g = pg[74 + 4 * ib + l], signs_u = pu[74 + 4 * ib + l];
+                unsigned int sc_g = pg[106 + (ib >> 1)], sc_u = pu[106 + (ib >> 1)];
+                float dg = half_value(pg), du = half_value(pu);
+                float db_g = dg * (float)(1 + 2 * ((sc_g >> (4 * (ib & 1))) & 15));
+                float db_u = du * (float)(1 + 2 * ((sc_u >> (4 * (ib & 1))) & 15));
+                unsigned int gl_g = s_iq3s[(qs_g & 255u) | ((qh_g << (8 - 2 * l)) & 256u)];
+                unsigned int gh_g = s_iq3s[(qs_g >> 8) | ((qh_g << (7 - 2 * l)) & 256u)];
+                unsigned int gl_u = s_iq3s[(qs_u & 255u) | ((qh_u << (8 - 2 * l)) & 256u)];
+                unsigned int gh_u = s_iq3s[(qs_u >> 8) | ((qh_u << (7 - 2 * l)) & 256u)];
+                float dot_g = 0.0f, dot_u = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    unsigned int gg = ((j < 4 ? gl_g : gh_g) >> (8 * (j & 3))) & 255u;
+                    float vg = (float)gg * xv[j];
+                    dot_g += (signs_g & (1u << j)) ? -vg : vg;
+                    unsigned int gu = ((j < 4 ? gl_u : gh_u) >> (8 * (j & 3))) & 255u;
+                    float vu = (float)gu * xv[j];
+                    dot_u += (signs_u & (1u << j)) ? -vu : vu;
                 }
+                acc_g += db_g * dot_g;
+                acc_u += db_u * dot_u;
             }
         } else {
-            int bs = kind == 16 ? 66 : kind == 17 ? 74 : kind == 19 ? 50 : kind == 21 ? 110 : 56;
+            int bs = kind == 16 ? 66 : kind == 17 ? 74 : kind == 19 ? 50 : 56;
             const u8 *rg = gate + (offset >> 8) * bs;
             const u8 *ru = up + (offset >> 8) * bs;
             for (int sb = part; sb < nsb; sb += warps) {
@@ -323,7 +400,7 @@ extern "C" __global__ void w4_iq_gate_up_rows(
                         grid_lo = (unsigned int)g;
                         grid_hi = (unsigned int)(g >> 32);
                         signs = ksigns_iq2xs[(aux1 >> (7 * l)) & 127];
-                    } else if (kind == 17) {
+                    } else {
                         unsigned int sc = p[66 + ib];
                         db = half_value(p) * (0.5f + (float)((sc >> (4 * (l >> 1))) & 15)) * 0.25f;
                         unsigned int q = iq_u16(p + 2 + 2 * (4 * ib + l));
@@ -331,15 +408,6 @@ extern "C" __global__ void w4_iq_gate_up_rows(
                         grid_lo = (unsigned int)g;
                         grid_hi = (unsigned int)(g >> 32);
                         signs = ksigns_iq2xs[q >> 9];
-                    } else {
-                        unsigned int sc = p[106 + (ib >> 1)];
-                        db = half_value(p) * (float)(1 + 2 * ((sc >> (4 * (ib & 1))) & 15));
-                        unsigned int qh = p[66 + ib];
-                        unsigned int i1 = (unsigned int)p[2 + 8 * ib + 2 * l] | ((qh << (8 - 2 * l)) & 256u);
-                        unsigned int i2 = (unsigned int)p[3 + 8 * ib + 2 * l] | ((qh << (7 - 2 * l)) & 256u);
-                        grid_lo = iq3s_grid[i1];
-                        grid_hi = iq3s_grid[i2];
-                        signs = p[74 + 4 * ib + l];
                     }
 #pragma unroll
                     for (int j = 0; j < 8; j++) {
@@ -367,6 +435,18 @@ extern "C" __global__ void w4_iq_gate_up_rows(
         }
     }
     if (lane == 0 && row < rows) y[(u64)selected * rows + row] = acc_g / (1.0f + expf(-acc_g)) * acc_u;
+}
+
+extern "C" __global__ void w4_iq_gate_up_rows(
+    const u8 *gate, const u8 *up, int kind, const float *x, float *y,
+    int width, int rows, const int *ids, int moe, int batched) {
+    w4_iq_gate_up_rows_impl(gate, up, nullptr, nullptr, kind, x, y, width, rows, ids, moe, batched);
+}
+
+extern "C" __global__ void w4_iq_gate_up_rows_ptrs(
+    const u8 *const *gate_ptrs, const u8 *const *up_ptrs, int kind, const float *x, float *y,
+    int width, int rows, const int *ids, int batched) {
+    w4_iq_gate_up_rows_impl(nullptr, nullptr, gate_ptrs, up_ptrs, kind, x, y, width, rows, ids, 1, batched);
 }
 
 // Row part for the packed dense kinds of `matvec_packed_*_rows`, with the wave4
@@ -417,17 +497,21 @@ extern "C" __global__ void w4_packed_qkv_rows(
 // `matvec_packed_gate_up_rows` (gate/up plus SwiGLU) with `w4_packed_row_part`.
 // `batched`: when `moe != 0`, `batched = k_used` shares each token's input across its
 // `k_used` selections; when `moe == 0`, `gridDim.y = count` and `batched = 1` runs `count` columns.
-extern "C" __global__ void w4_packed_gate_up_rows(
-    const u8 *gate, int gate_kind, const u8 *up, int up_kind, const float *x, float *y,
-    int width, int rows, const int *ids, int moe, int batched) {
+__device__ __forceinline__ void w4_packed_gate_up_rows_impl(
+    const u8 *gate_dense, const u8 *const *gate_ptrs, int gate_kind,
+    const u8 *up_dense, const u8 *const *up_ptrs, int up_kind,
+    const float *x, float *y, int width, int rows, const int *ids, int moe, int batched) {
     __shared__ float partial[2][8];
     int lane = threadIdx.x & 31, warp = threadIdx.x / 32, selected = blockIdx.y;
-    int warps = matvec_warps_per_row(gate_kind, rows, moe ? gridDim.y : 1, width);
+    int warps = gate_ptrs ? w4_offload_warps_per_row(gate_kind, rows, gridDim.y, width)
+                          : matvec_warps_per_row(gate_kind, rows, moe ? gridDim.y : 1, width);
     int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
     float g = 0.0f, u = 0.0f;
     if (row < rows) {
         int expert = moe ? ids[selected] : 0;
-        u64 offset = ((u64)expert * rows + row) * width;
+        const u8 *gate = gate_ptrs ? gate_ptrs[expert] : gate_dense;
+        const u8 *up = up_ptrs ? up_ptrs[expert] : up_dense;
+        u64 offset = ((u64)(gate_ptrs ? 0 : expert) * rows + row) * width;
         const float *input = x + (batched > 0 ? (u64)(selected / batched) * width : 0);
         g = w4_packed_row_part(gate, gate_kind, input, offset, width, lane, part, warps);
         u = w4_packed_row_part(up, up_kind, input, offset, width, lane, part, warps);
@@ -447,24 +531,22 @@ extern "C" __global__ void w4_packed_gate_up_rows(
     if (lane == 0 && row < rows) y[(u64)selected * rows + row] = g / (1.0f + expf(-g)) * u;
 }
 
-// Warps per row for per-expert pointer launches, where some experts sit in
-// device-mapped host memory: the more warps per row, the more PCIe reads in
-// flight, which matters more there than the instruction cost of i-quants.
-// Must match `expert_cache::offload_warps_per_row`.
-__device__ __forceinline__ int w4_offload_warps_per_row(int kind, int rows, int selections,
-                                                        int width) {
-    if (q4k_wide(kind, width)) return matvec_warps_per_row(kind, rows, selections, width);
-    // 1-2 bit i-quants carry few bytes per weight: decoding, not PCIe, limits them.
-    if (kind == 16 || kind == 17 || kind == 19 || kind == 29)
-        return matvec_warps_per_row(kind, rows, selections, width);
-    int blocks = width / 256 > 0 ? width / 256 : 1, warps = 1;
-    while (warps < 8 && warps < blocks && rows * selections * warps < 16384) warps *= 2;
-    return warps;
+extern "C" __global__ void w4_packed_gate_up_rows(
+    const u8 *gate, int gate_kind, const u8 *up, int up_kind, const float *x, float *y,
+    int width, int rows, const int *ids, int moe, int batched) {
+    w4_packed_gate_up_rows_impl(gate, nullptr, gate_kind, up, nullptr, up_kind, x, y, width, rows, ids, moe, batched);
+}
+
+extern "C" __global__ void w4_packed_gate_up_rows_ptrs(
+    const u8 *const *gate_ptrs, int gate_kind, const u8 *const *up_ptrs, int up_kind,
+    const float *x, float *y, int width, int rows, const int *ids, int batched) {
+    w4_packed_gate_up_rows_impl(nullptr, gate_ptrs, gate_kind, nullptr, up_ptrs, up_kind, x, y, width, rows, ids, 1, batched);
 }
 
 __device__ __forceinline__ float w4_single_row_part(const u8 *w, int kind, const float *input,
                                                     u64 offset, int width, int lane, int part,
-                                                    int warps) {
+                                                    int warps,
+                                                    const unsigned int *s_iq3s = nullptr) {
     if (kind == 12 && width % 256 == 0) {
         return q4k_wide_row_part(w, input, offset, width, lane, part, warps);
     } else if (kind == 13 && width % 256 == 0) {
@@ -480,7 +562,7 @@ __device__ __forceinline__ float w4_single_row_part(const u8 *w, int kind, const
     } else if (kind == 23 && width % 256 == 0) {
         return iq4_xs_row_part(w, input, offset, width, lane, part, warps);
     } else if (PALITO_IQ_KIND(kind) && width % 256 == 0) {
-        return iq_row_part(w, kind, input, offset, width, lane, part, warps);
+        return iq_row_part(w, kind, input, offset, width, lane, part, warps, s_iq3s);
     } else if (kind == 42 && width % 64 == 0) {
         return q2_0_row_part(w, input, offset, width, lane, part, warps);
     } else if (kind == 1 && width % 256 == 0) {
@@ -524,7 +606,13 @@ __device__ __forceinline__ void w4_matvec_impl(const u8 *w_dense, const u8 *cons
                                                const float *x, float *y, int width, int rows,
                                                const int *ids, int moe, int batched,
                                                int ncols) {
+    __shared__ unsigned int s_iq3s[512];
     __shared__ float partial[8];
+    if (kind == 21 && width % 256 == 0) {
+        s_iq3s[threadIdx.x] = iq3s_grid[threadIdx.x];
+        s_iq3s[threadIdx.x + 256] = iq3s_grid[threadIdx.x + 256];
+        __syncthreads();
+    }
     int lane = threadIdx.x & 31, warp = threadIdx.x / 32, selected = blockIdx.y;
     int warps = ptrs ? w4_offload_warps_per_row(kind, rows, gridDim.y, width)
                      : matvec_warps_per_row(kind, rows, gridDim.y, width);
@@ -542,7 +630,8 @@ __device__ __forceinline__ void w4_matvec_impl(const u8 *w_dense, const u8 *cons
         // batched = 1: one input per selection; batched = n > 1: n consecutive selections
         // share an input (the experts of one token when several tokens go together).
         const float *input = x + (batched ? (u64)(selected / batched) * width : 0);
-        sum = w4_single_row_part(w, kind, input, offset, width, lane, part, warps);
+        sum = w4_single_row_part(w, kind, input, offset, width, lane, part, warps,
+                                 kind == 21 ? s_iq3s : nullptr);
     }
     if (warps > 1) {
         if (lane == 0) partial[warp] = sum;

@@ -379,7 +379,7 @@ pub(super) fn cap_window_swaps(proposals: &mut Vec<SwapProposal>, max_swaps: usi
 /// Warps per row of `w4_matvec_fast_ptrs` (must match `w4_offload_warps_per_row`
 /// in wave4.cu): experts in host memory want more PCIe reads in flight than the
 /// VRAM-only rule gives i-quants.
-pub(super) fn offload_warps_per_row(kind: i32, rows: u32, selections: u32, width: u32) -> u32 {
+pub(in crate::cuda) fn offload_warps_per_row(kind: i32, rows: u32, selections: u32, width: u32) -> u32 {
     // 1-2 bit i-quants carry few bytes per weight: decoding, not PCIe, limits them.
     if matches!(kind, 16 | 17 | 19 | 29) || (matches!(kind, 12 | 13) && width % 256 == 0) {
         return crate::cuda::matvec_warps_per_row(kind, rows, selections, width);

@@ -663,6 +663,110 @@ fn wave4_cols_all_kinds_bit_identical_to_single_decode() -> Result<()> {
     Ok(())
 }
 
+/// `w4_packed_gate_up_rows_ptrs` and `w4_iq_gate_up_rows_ptrs` (per-expert pointer
+/// tables for offloaded MoE layers) produce bit-identical IEEE-754 outputs to
+/// `w4_matvec_fast_ptrs(gate)` + `w4_matvec_fast_ptrs(up)` + `w4_swiglu`.
+#[test]
+fn wave4_gate_up_rows_ptrs_bit_identical_to_separate_ptrs() -> Result<()> {
+    use cudarc::driver::DevicePtr;
+    let Ok(context) = CudaContext::new(0) else {
+        return Ok(());
+    };
+    let module = wave4_module(&context, false)?;
+    let stream = context.default_stream();
+    let fast_ptrs = module.load_function("w4_matvec_fast_ptrs").map_err(failure)?;
+    let packed_ptrs = module.load_function("w4_packed_gate_up_rows_ptrs").map_err(failure)?;
+    let iq_ptrs = module.load_function("w4_iq_gate_up_rows_ptrs").map_err(failure)?;
+    let swiglu = module.load_function("w4_swiglu").map_err(failure)?;
+
+    let (width, rows, n_exp, k_used, tokens) = (2048usize, 512usize, 6usize, 8usize, 3usize);
+    let sel = tokens * k_used;
+    let ids_host: Vec<i32> = (0..sel).map(|i| ((i * 5 + 1) % n_exp) as i32).collect();
+    let d_ids = stream.clone_htod(&ids_host).map_err(failure)?;
+    let x: Vec<f32> = (0..tokens * width)
+        .map(|i| ((i * 7919 + 3) % 1000) as f32 / 333.3 - 1.5)
+        .collect();
+    let d_x = stream.clone_htod(&x).map_err(failure)?;
+
+    for &(kind, sz) in &[(12i32, 144usize), (13, 176), (19, 50), (16, 66), (21, 110), (23, 136), (29, 56)] {
+        let exp_bytes = rows * (width / 256) * sz;
+        let make_w = |seed: usize| -> Vec<u8> {
+            if kind == 12 || kind == 13 {
+                let mut b: Vec<u8> = (0..n_exp * exp_bytes)
+                    .map(|i| (((i + seed) * 2654435761usize) >> 7) as u8)
+                    .collect();
+                for blk in b.chunks_mut(sz) {
+                    blk[..4].copy_from_slice(&[0x00, 0x20, 0x00, 0x1c]);
+                }
+                b
+            } else {
+                iq_fixture(kind as u32, sz, width, n_exp * rows)
+            }
+        };
+        let d_gate = stream.clone_htod(&make_w(1)).map_err(failure)?;
+        let d_up = stream.clone_htod(&make_w(2)).map_err(failure)?;
+        let g_base = d_gate.device_ptr(&stream).0;
+        let u_base = d_up.device_ptr(&stream).0;
+        let g_ptrs_host: Vec<u64> = (0..n_exp).map(|e| g_base + (e * exp_bytes) as u64).collect();
+        let u_ptrs_host: Vec<u64> = (0..n_exp).map(|e| u_base + (e * exp_bytes) as u64).collect();
+        let d_g_ptrs = stream.clone_htod(&g_ptrs_host).map_err(failure)?;
+        let d_u_ptrs = stream.clone_htod(&u_ptrs_host).map_err(failure)?;
+
+        let (width_i32, rows_i32, k_i32) = (width as i32, rows as i32, k_used as i32);
+        let warps = crate::cuda::wave4_device::expert_cache::offload_warps_per_row(
+            kind,
+            rows as u32,
+            sel as u32,
+            width as u32,
+        );
+        let cfg = LaunchConfig {
+            grid_dim: ((rows as u32 * warps).div_ceil(8), sel as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut yg = stream.alloc_zeros::<f32>(sel * rows).map_err(failure)?;
+        let mut yu = stream.alloc_zeros::<f32>(sel * rows).map_err(failure)?;
+        let mut ag = stream.launch_builder(&fast_ptrs);
+        ag.arg(&d_g_ptrs).arg(&kind).arg(&d_x).arg(&mut yg).arg(&width_i32).arg(&rows_i32)
+            .arg(&d_ids).arg(&1i32).arg(&k_i32);
+        unsafe { ag.launch(cfg) }.map_err(failure)?;
+        let mut au = stream.launch_builder(&fast_ptrs);
+        au.arg(&d_u_ptrs).arg(&kind).arg(&d_x).arg(&mut yu).arg(&width_i32).arg(&rows_i32)
+            .arg(&d_ids).arg(&1i32).arg(&k_i32);
+        unsafe { au.launch(cfg) }.map_err(failure)?;
+        let tot_elems = (sel * rows) as i32;
+        let mut asw = stream.launch_builder(&swiglu);
+        asw.arg(&mut yg).arg(&yu).arg(&tot_elems);
+        unsafe {
+            asw.launch(LaunchConfig {
+                grid_dim: ((tot_elems as u32).div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        let ref_acts = stream.clone_dtoh(&yg).map_err(failure)?;
+
+        let mut d_out = stream.alloc_zeros::<f32>(sel * rows).map_err(failure)?;
+        if kind == 12 || kind == 13 {
+            let mut args = stream.launch_builder(&packed_ptrs);
+            args.arg(&d_g_ptrs).arg(&kind).arg(&d_u_ptrs).arg(&kind).arg(&d_x).arg(&mut d_out)
+                .arg(&width_i32).arg(&rows_i32).arg(&d_ids).arg(&k_i32);
+            unsafe { args.launch(cfg) }.map_err(failure)?;
+        } else {
+            let mut args = stream.launch_builder(&iq_ptrs);
+            args.arg(&d_g_ptrs).arg(&d_u_ptrs).arg(&kind).arg(&d_x).arg(&mut d_out)
+                .arg(&width_i32).arg(&rows_i32).arg(&d_ids).arg(&k_i32);
+            unsafe { args.launch(cfg) }.map_err(failure)?;
+        }
+        let got_acts = stream.clone_dtoh(&d_out).map_err(failure)?;
+        for (i, (g, w)) in got_acts.iter().zip(&ref_acts).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "gate_up_ptrs kind {kind} elem {i}: {g} vs {w}");
+        }
+    }
+    Ok(())
+}
+
 /// Per-row snapshots written by `w4_gdn_conv_l2`, `w4_gdn_update_regs`,
 /// `w4_gdn_update`, and `w4_ple_dilated_conv_add` during a `count = 3` verify
 /// batch are bit-identical to running those kernels on `count = 1` and `count = 2`.

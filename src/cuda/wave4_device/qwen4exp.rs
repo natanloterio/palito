@@ -2836,17 +2836,77 @@ impl Qwen4ExpCuda {
                                     &sel_i32
                                 );
                             } else {
-                                launch_ptrs(&cache.tensors[0], &in_t, &mut self.work.moe_acts, in_batched)?;
-                                launch_ptrs(&cache.tensors[1], &in_t, &mut self.work.moe_gate_up, in_batched)?;
-                                let tot_exp = (sel * n_ff_exp) as i32;
-                                w4_launch!(
-                                    self,
-                                    "w4_swiglu",
-                                    ((tot_exp as u32).div_ceil(256), 1, 1),
-                                    &mut self.work.moe_acts,
-                                    &self.work.moe_gate_up,
-                                    &tot_exp
-                                );
+                                let gate = &cache.tensors[0];
+                                let up = &cache.tensors[1];
+                                if fast
+                                    && gate.kind == up.kind
+                                    && gate.width == up.width
+                                    && gate.rows == up.rows
+                                    && gate.width % 256 == 0
+                                    && matches!(gate.kind, 8 | 12 | 13 | 14 | 42)
+                                {
+                                    let warps = super::expert_cache::offload_warps_per_row(
+                                        gate.kind,
+                                        gate.rows as u32,
+                                        sel_u32,
+                                        gate.width as u32,
+                                    );
+                                    w4_launch!(
+                                        self,
+                                        "w4_packed_gate_up_rows_ptrs",
+                                        ((gate.rows as u32 * warps).div_ceil(8), sel_u32, 1),
+                                        &gate.ptrs,
+                                        &gate.kind,
+                                        &up.ptrs,
+                                        &up.kind,
+                                        &in_t,
+                                        &mut self.work.moe_acts,
+                                        &gate.width,
+                                        &gate.rows,
+                                        &ids_t,
+                                        &in_batched
+                                    );
+                                } else if (g > 1 || matches!(gate.kind, 21 | 23))
+                                    && fast
+                                    && gate.kind == up.kind
+                                    && gate.width == up.width
+                                    && gate.rows == up.rows
+                                    && gate.width % 256 == 0
+                                    && matches!(gate.kind, 16 | 17 | 19 | 21 | 23 | 29)
+                                {
+                                    let warps = super::expert_cache::offload_warps_per_row(
+                                        gate.kind,
+                                        gate.rows as u32,
+                                        sel_u32,
+                                        gate.width as u32,
+                                    );
+                                    w4_launch!(
+                                        self,
+                                        "w4_iq_gate_up_rows_ptrs",
+                                        ((gate.rows as u32 * warps).div_ceil(8), sel_u32, 1),
+                                        &gate.ptrs,
+                                        &up.ptrs,
+                                        &gate.kind,
+                                        &in_t,
+                                        &mut self.work.moe_acts,
+                                        &gate.width,
+                                        &gate.rows,
+                                        &ids_t,
+                                        &in_batched
+                                    );
+                                } else {
+                                    launch_ptrs(gate, &in_t, &mut self.work.moe_acts, in_batched)?;
+                                    launch_ptrs(up, &in_t, &mut self.work.moe_gate_up, in_batched)?;
+                                    let tot_exp = (sel * n_ff_exp) as i32;
+                                    w4_launch!(
+                                        self,
+                                        "w4_swiglu",
+                                        ((tot_exp as u32).div_ceil(256), 1, 1),
+                                        &mut self.work.moe_acts,
+                                        &self.work.moe_gate_up,
+                                        &tot_exp
+                                    );
+                                }
                             }
                             let down = cache.tensors.last().expect("down_exps");
                             let acts = self.work.moe_acts.slice(..);

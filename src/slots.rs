@@ -43,6 +43,10 @@ pub trait SlotBackend: Backend {
     fn slot_allocated(&self, _slot: usize) -> bool {
         true
     }
+    /// Most tokens a slot may request in one turn while other slots are active.
+    fn shared_burst_tokens(&self) -> usize {
+        1
+    }
     /// Waits for the device to finish and makes `slot` the active one.
     fn select_slot(&mut self, slot: usize) -> Result<()>;
     /// Tokens of `prompt` the cache of `slot` would restore, without changing it.

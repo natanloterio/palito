@@ -1056,7 +1056,12 @@ impl SlotRun {
 
     fn sample_burst(&mut self, backend: &mut dyn SlotBackend, alone: bool) -> Result<()> {
         let remaining = self.budget - self.generated;
-        let maximum = if alone { remaining.min(SOLO_BURST_TOKENS as usize) } else { 1 };
+        let turn_limit = if alone {
+            SOLO_BURST_TOKENS as usize
+        } else {
+            backend.shared_burst_tokens().clamp(1, SOLO_BURST_TOKENS as usize)
+        };
+        let maximum = remaining.min(turn_limit);
         let vocabulary = backend.info().vocab_tokens;
         let (output, generated, last, cancel_flag) = (
             &mut self.output,

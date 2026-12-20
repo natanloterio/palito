@@ -1702,6 +1702,9 @@ impl Qwen4ExpCuda {
         if self.slots[slot].allocated {
             return Ok(());
         }
+        // Drain in-flight work on `self.stream` before shrinking expert-cache slabs
+        // or allocating KV buffers for the newly activated slot.
+        self.stream.synchronize().map_err(failure)?;
         let context = self.info.context_tokens as usize;
         let kv_w = self.params.kv_width();
         let hc_dim = self.params.hc_dim();
@@ -4239,19 +4242,24 @@ impl Qwen4ExpCuda {
     }
 
     /// Records an MTP round of verification width `width` (`1..=4`) and `committed`
-    /// accepted tokens (`1..=width`) into `slot.mtp_window` when the cache is warm.
-    fn record_mtp_round(&mut self, width: usize, committed: usize, probs: &[f32]) {
-        let now = std::time::Instant::now();
+    /// accepted tokens (`1..=width`) into `slot.mtp_window` using the slot's own turn
+    /// duration (`turn_start.elapsed()`), when the cache is warm.
+    fn record_mtp_round(
+        &mut self,
+        turn_start: std::time::Instant,
+        width: usize,
+        committed: usize,
+        probs: &[f32],
+    ) {
         let warm = self.expert_counts.is_none() || self.rebalances_done >= 4;
         let rebalanced = self.rebalanced_this_step;
         let slot = &mut self.slots[self.active_slot];
-        if warm && !rebalanced && let Some(prev) = slot.mtp_last_end {
-            let ms = (now - prev).as_secs_f64() * 1000.0;
+        if warm && !rebalanced {
+            let ms = turn_start.elapsed().as_secs_f64() * 1000.0;
             if ms > 0.0 && ms <= 1000.0 {
                 slot.mtp_window.observe(width, committed, probs, ms, false);
             }
         }
-        slot.mtp_last_end = Some(now);
     }
 
     fn flush_deferred_eval(&mut self) -> Result<()> {
@@ -4284,12 +4292,13 @@ impl Qwen4ExpCuda {
                 .min(room)
                 .min(self.capacity.saturating_sub(1))
         };
-        if stop(self, anchor) || room == 0 {
+        if maximum <= 1 || stop(self, anchor) || room == 0 {
             self.flush_deferred_eval()?;
             return Ok(vec![self.sample_greedy()?]);
         }
         let profiling = self.mtp_work.as_ref().is_some_and(|m| m.profile.is_some());
-        let mut t0 = std::time::Instant::now();
+        let turn_start = std::time::Instant::now();
+        let mut t0 = turn_start;
         let mut lap = |this: &mut Self, i: usize| -> Result<()> {
             if profiling {
                 this.stream.synchronize().map_err(failure)?;
@@ -4321,7 +4330,7 @@ impl Qwen4ExpCuda {
             if d.is_empty() {
                 self.flush_deferred_eval()?;
                 let out = vec![self.sample_greedy()?];
-                self.record_mtp_round(1, 1, &[]);
+                self.record_mtp_round(turn_start, 1, 1, &[]);
                 return Ok(out);
             }
             (d, p)
@@ -4331,7 +4340,17 @@ impl Qwen4ExpCuda {
         };
         self.slots[slot_idx].deferred_token = None;
         lap(self, 0)?;
-        self.verify_drafts(anchor, drafts, probs, from_lookup, maximum, true, &stop, &mut lap)
+        self.verify_drafts(
+            anchor,
+            drafts,
+            probs,
+            from_lookup,
+            maximum,
+            true,
+            turn_start,
+            &stop,
+            &mut lap,
+        )
     }
 
     /// Greedy speculative step when `g0` was already evaluated: drafts tokens with
@@ -4356,7 +4375,8 @@ impl Qwen4ExpCuda {
             return Ok(vec![g0]);
         }
         let profiling = self.mtp_work.as_ref().is_some_and(|m| m.profile.is_some());
-        let mut t0 = std::time::Instant::now();
+        let turn_start = std::time::Instant::now();
+        let mut t0 = turn_start;
         let mut lap = |this: &mut Self, i: usize| -> Result<()> {
             if profiling {
                 this.stream.synchronize().map_err(failure)?;
@@ -4393,7 +4413,17 @@ impl Qwen4ExpCuda {
             return Ok(vec![g0]);
         };
         lap(self, 0)?;
-        self.verify_drafts(g0, drafts, probs, from_lookup, maximum, false, &stop, &mut lap)
+        self.verify_drafts(
+            g0,
+            drafts,
+            probs,
+            from_lookup,
+            maximum,
+            false,
+            turn_start,
+            &stop,
+            &mut lap,
+        )
     }
 
     /// Up to `n_draft` tokens after `g0` from the MTP block, joining any unabsorbed
@@ -4480,6 +4510,7 @@ impl Qwen4ExpCuda {
         from_lookup: bool,
         maximum: usize,
         anchor_already_emitted: bool,
+        turn_start: std::time::Instant,
         stop: &dyn Fn(&Self, i32) -> bool,
         lap: &mut dyn FnMut(&mut Self, usize) -> Result<()>,
     ) -> Result<Vec<i32>> {
@@ -4635,7 +4666,7 @@ impl Qwen4ExpCuda {
             self.rebalance_experts()?;
         }
         if !from_lookup {
-            self.record_mtp_round(batch.len(), evaluated, &probs);
+            self.record_mtp_round(turn_start, batch.len(), evaluated, &probs);
         }
         Ok(out)
     }
@@ -4842,11 +4873,14 @@ impl SlotBackend for Qwen4ExpCuda {
         self.slots.get(slot).is_some_and(|s| s.allocated)
     }
 
+    fn shared_burst_tokens(&self) -> usize {
+        if self.draft_arms.is_empty() { 1 } else { 4 }
+    }
+
     fn select_slot(&mut self, slot: usize) -> Result<()> {
         if slot >= self.slots.len() {
             return Err(Error::Invalid(format!("slot {slot} out of range")));
         }
-        self.stream.synchronize().map_err(failure)?;
         self.ensure_slot_allocated(slot)?;
         self.active_slot = slot;
         Ok(())

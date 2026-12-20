@@ -70,6 +70,11 @@ impl DraftPolicy {
         }
     }
 
+    /// True while measuring a drafting arm or plain decoding.
+    pub(super) fn is_probing(&self) -> bool {
+        matches!(self.phase, Phase::ProbeArm(_) | Phase::ProbePlain)
+    }
+
     /// One sampling call: `tokens` emitted in `elapsed_ns` since the previous call ended.
     pub(super) fn record(&mut self, tokens: usize, elapsed_ns: u64) {
         self.calls += 1;

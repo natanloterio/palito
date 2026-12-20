@@ -216,8 +216,10 @@ impl DraftArm {
     }
 }
 
-/// The arms `mode` asks for, given whether the model has an MTP block.
-fn draft_arms(mode: crate::cuda::DraftMode, has_mtp: bool) -> Vec<DraftArm> {
+/// The arms `mode` asks for, given whether the model has an MTP block and whether
+/// experts are offloaded (when offloaded, 3-token lookup batches cost extra VRAM
+/// snapshot rows and unjoined `mtp_absorb` passes, so `Auto` uses pure `Mtp`).
+fn draft_arms(mode: crate::cuda::DraftMode, has_mtp: bool, offload_experts: bool) -> Vec<DraftArm> {
     use crate::cuda::DraftMode;
     match (mode, has_mtp) {
         (DraftMode::None, _) | (DraftMode::Mtp, false) => vec![],
@@ -225,7 +227,8 @@ fn draft_arms(mode: crate::cuda::DraftMode, has_mtp: bool) -> Vec<DraftArm> {
         (DraftMode::Lookup, _) | (DraftMode::MtpLookup | DraftMode::Auto, false) => {
             vec![DraftArm::Lookup]
         }
-        // Lookup only drafts on a 3-token repeat, so with the MTP block it never
+        (DraftMode::Auto, true) if offload_experts => vec![DraftArm::Mtp],
+        // Lookup only drafts on a 3-token repeat, so with the MTP block in VRAM it never
         // measured slower than the block alone; measuring both arms only cost probes.
         (DraftMode::MtpLookup | DraftMode::Auto, true) => vec![DraftArm::MtpLookup],
     }
@@ -356,6 +359,8 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     dump_profile: Option<std::path::PathBuf>,
     profile_counts: Vec<u64>,
     experts_moved: usize,
+    rebalances_done: usize,
+    rebalanced_this_step: bool,
     routed_tokens_pending: usize,
     mtp: Option<DevMtp>,
     /// Verification buffers and statistics, present whenever any arm is.
@@ -391,31 +396,10 @@ impl Drop for Qwen4ExpCuda {
     }
 }
 
-/// Why `open_with` gave no backend.
-enum Opened {
-    Ready(Qwen4ExpCuda),
-    /// The experts do not all fit in VRAM with the MTP block loaded. Drafting
-    /// lost in every such case measured, and its weights would take VRAM from
-    /// the trunk's expert cache, so the model is opened again without it.
-    MtpNeedsOffload,
-}
-
 impl Qwen4ExpCuda {
     pub fn open(path: &Path, config: &Config, options: CudaOptions) -> Result<Self> {
         let want_mtp = options.draft.mode.uses_mtp();
-        match Self::open_with(path, config, options.clone(), want_mtp)? {
-            Opened::Ready(backend) => Ok(backend),
-            Opened::MtpNeedsOffload => {
-                eprintln!(
-                    "palito: qwen4exp MTP disabled: the experts do not all fit in VRAM \
-                     (PALITO_MTP_OFFLOAD=1 keeps it)"
-                );
-                match Self::open_with(path, config, options, false)? {
-                    Opened::Ready(backend) => Ok(backend),
-                    Opened::MtpNeedsOffload => unreachable!("opened without MTP"),
-                }
-            }
-        }
+        Self::open_with(path, config, options, want_mtp)
     }
 
     fn open_with(
@@ -423,7 +407,7 @@ impl Qwen4ExpCuda {
         config: &Config,
         options: CudaOptions,
         want_mtp: bool,
-    ) -> Result<Opened> {
+    ) -> Result<Self> {
         config.validate()?;
         if options.sparse_kv_tokens.is_some() {
             return Err(invalid("--sparse-kv is not supported for qwen4exp"));
@@ -612,27 +596,35 @@ impl Qwen4ExpCuda {
                     * 4) as u64
         };
 
-        let draft_arms = draft_arms(options.draft.mode, mtp_model.is_some());
-        if options.draft.mode == crate::cuda::DraftMode::Mtp && mtp_model.is_none() {
-            eprintln!("palito: qwen4exp --draft mtp: the model has no MTP block; decoding plainly");
-        }
+        let force_offload = std::env::var("PALITO_EXPERT_OFFLOAD").is_ok_and(|v| v == "1");
+        let prelim_arms = draft_arms(options.draft.mode, mtp_model.is_some(), false);
         let mtp_draft_max = options.draft.tokens.map_or(MTP_DRAFT_MAX, |t| t as usize);
         let lookup_draft_max =
             options.draft.tokens.map_or(super::lookup::DEFAULT_TOKENS, |t| t as usize);
-        let verify_max = 1 + draft_arms
-            .iter()
-            .map(|a| if a.uses_lookup() { lookup_draft_max.max(mtp_draft_max) } else { mtp_draft_max })
-            .max()
-            .unwrap_or(0);
         let rec_elems = num_gdn_layers * (gdn_hist_elems + gdn_state_elems) + ple_hist_elems;
-        let snap_rows = verify_max.saturating_sub(1).max(1);
-        // Per-row verification snapshots of the recurrent state and one logits row per verified token.
-        let verify_floats = if draft_arms.is_empty() {
-            0
-        } else {
-            snap_rows * rec_elems + verify_max * (p.vocab + 1)
+        let calc_verify_floats = |arms: &[DraftArm]| -> usize {
+            if arms.is_empty() {
+                return 0;
+            }
+            let vmax = 1 + arms
+                .iter()
+                .map(|a| {
+                    if a.uses_lookup() {
+                        lookup_draft_max.max(mtp_draft_max)
+                    } else {
+                        mtp_draft_max
+                    }
+                })
+                .max()
+                .unwrap_or(0);
+            let srows = vmax.saturating_sub(1).max(1);
+            srows * rec_elems + vmax * (p.vocab + 1)
         };
-        let calc_work_bytes = |cap: usize, ctx: usize| -> u64 {
+        let mut verify_floats = calc_verify_floats(&prelim_arms);
+        if options.draft.mode == crate::cuda::DraftMode::Mtp && mtp_model.is_none() {
+            eprintln!("palito: qwen4exp --draft mtp: the model has no MTP block; decoding plainly");
+        }
+        let calc_work_bytes = |cap: usize, ctx: usize, v_floats: usize| -> u64 {
             let n_pool = if p.kpool > 0 {
                 (ctx / p.kpool).max(1)
             } else {
@@ -651,7 +643,7 @@ impl Qwen4ExpCuda {
                     + 2 * max_dense_ff)
                 + p.vocab
                 + MOE_GROUP * ARGMAX_BLOCKS
-                + verify_floats;
+                + v_floats;
             if mtp_model.is_some() {
                 // MTP block inputs: `h_in`, `h_norm`, `res_alt`, `eh_in` and `e_norm`.
                 floats += cap * (5 * hc_dim + w);
@@ -680,19 +672,23 @@ impl Qwen4ExpCuda {
         };
 
         let mut slot_kv_bytes = calc_slot_bytes(context, kv_format);
-        let mut work_bytes_gpu = calc_work_bytes(capacity, context);
+        let mut work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats);
 
         // Experts that do not fit go to mapped host memory with a VRAM cache of the
         // hottest ones (see `expert_cache`). `PALITO_EXPERT_OFFLOAD=1` forces it.
-        let force_offload = std::env::var("PALITO_EXPERT_OFFLOAD").is_ok_and(|v| v == "1");
         let offload_experts = p.n_expert > 0
             && (force_offload
                 || weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes
                     > budget);
-        let keep_mtp_offloaded = std::env::var("PALITO_MTP_OFFLOAD").is_ok_and(|v| v == "1");
-        if offload_experts && mtp_model.is_some() && !keep_mtp_offloaded {
-            return Ok(Opened::MtpNeedsOffload);
-        }
+        let draft_arms = draft_arms(options.draft.mode, mtp_model.is_some(), offload_experts);
+        let verify_max = 1 + draft_arms
+            .iter()
+            .map(|a| if a.uses_lookup() { lookup_draft_max.max(mtp_draft_max) } else { mtp_draft_max })
+            .max()
+            .unwrap_or(0);
+        let snap_rows = verify_max.saturating_sub(1).max(1);
+        verify_floats = calc_verify_floats(&draft_arms);
+        work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats);
         if offload_experts {
             weight_bytes_gpu -= expert_bytes_gpu;
             // Per-tensor pointer tables: at most 3 expert tensors per MoE layer.
@@ -721,7 +717,7 @@ impl Qwen4ExpCuda {
                     > budget
             {
                 capacity = (capacity / 2).max(16);
-                work_bytes_gpu = calc_work_bytes(capacity, context);
+                work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats);
             }
             if options.fit_context {
                 while context > 256
@@ -730,7 +726,7 @@ impl Qwen4ExpCuda {
                 {
                     context = (context / 2).max(256);
                     slot_kv_bytes = calc_slot_bytes(context, kv_format);
-                    work_bytes_gpu = calc_work_bytes(capacity, context);
+                    work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats);
                 }
             }
             if weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes > budget {
@@ -961,17 +957,13 @@ impl Qwen4ExpCuda {
                 })
                 .collect();
             let per_slot: Vec<u64> = caches.iter().map(|c| c.bytes_per_slot()).collect();
-            // The MTP block (last layer) gets no VRAM slots: with experts offloaded,
-            // drafting rarely pays, and its slots would come out of the trunk's.
-            let trunk = per_slot.len() - usize::from(has_mtp);
             let prior = &super::expert_cache::QWEN4_ROUTER_PRIOR;
-            let mut plan = super::expert_cache::plan_slots_seeded(
-                &per_slot[..trunk],
+            let plan = super::expert_cache::plan_slots_seeded(
+                &per_slot,
                 p.n_expert,
                 expert_slot_budget,
                 prior,
             );
-            plan.resize(per_slot.len(), Vec::new());
             let mut cached = 0usize;
             for (il, (cache, initial)) in caches.into_iter().zip(plan).enumerate() {
                 let layer_prior = prior.get(il).map_or(&[][..], |r| &r[..]);
@@ -1277,7 +1269,7 @@ impl Qwen4ExpCuda {
             );
         }
         stream.synchronize().map_err(failure)?;
-        Ok(Opened::Ready(Self {
+        Ok(Self {
             stream,
             functions,
             info: model.info,
@@ -1319,6 +1311,8 @@ impl Qwen4ExpCuda {
             dump_profile,
             profile_counts,
             experts_moved: 0,
+            rebalances_done: 0,
+            rebalanced_this_step: false,
             routed_tokens_pending: 0,
             mtp,
             mtp_work,
@@ -1326,7 +1320,7 @@ impl Qwen4ExpCuda {
             draft_adaptive: options.draft.adaptive,
             mtp_draft_max,
             lookup_draft_max,
-        }))
+        })
     }
 
     /// Enqueues an async D2H copy of `expert_counts` into `pinned_counts` and zeroes
@@ -1361,10 +1355,12 @@ impl Qwen4ExpCuda {
     /// Promotes the most-routed experts of every offloaded layer into VRAM on
     /// `self.swap_stream` using hysteresis and a global per-window swap cap.
     fn rebalance_experts(&mut self) -> Result<()> {
-        if !self.counts_staged {
+        if ! self.counts_staged {
             return Ok(());
         }
         self.counts_staged = false;
+        self.rebalances_done += 1;
+        self.rebalanced_this_step = true;
         let Some(pinned_counts) = self.pinned_counts.as_ref() else {
             return Ok(());
         };
@@ -1475,6 +1471,8 @@ impl Qwen4ExpCuda {
         self.slots[slot].deferred_token = None;
         self.slots[slot].mtp_last_end = None;
         self.prompt_rebalance_pending = true;
+        self.rebalances_done = 0;
+        self.rebalanced_this_step = false;
         Ok(())
     }
 
@@ -1732,7 +1730,15 @@ impl Qwen4ExpCuda {
         }
         const REBALANCE_EVERY_TOKENS: usize = 16;
         self.routed_tokens_pending += count;
-        if self.expert_counts.is_some() && self.routed_tokens_pending >= REBALANCE_EVERY_TOKENS {
+        let probing = self.draft_adaptive
+            && !self.draft_arms.is_empty()
+            && self.rebalances_done >= 4
+            && self.slots[self.active_slot].draft_policy.is_probing();
+        if self.expert_counts.is_some()
+            && !probing
+            && (self.prompt_rebalance_pending
+                || self.routed_tokens_pending >= REBALANCE_EVERY_TOKENS)
+        {
             self.stage_expert_counts()?;
         }
         Ok(())
@@ -2785,6 +2791,7 @@ impl Qwen4ExpCuda {
                             if self.swap_in_flight && cache.swap_pending {
                                 self.stream.wait(&self.swap_event).map_err(failure)?;
                                 self.swap_in_flight = false;
+                                self.rebalanced_this_step = true;
                             }
                             let ptr_fn = &self.functions["w4_matvec_fast_ptrs"];
                             let stream = &self.stream;
@@ -3891,6 +3898,7 @@ impl Backend for Qwen4ExpCuda {
         if maximum == 0 {
             return Err(Error::Invalid("sample maximum must be positive".into()));
         }
+        self.rebalanced_this_step = false;
         let slot = self.active_slot;
         if self.draft_arms.is_empty() {
             return Ok(vec![self.sample_greedy()?]);
@@ -3909,8 +3917,10 @@ impl Backend for Qwen4ExpCuda {
             return Ok(vec![self.sample_greedy()?]);
         };
         let now = std::time::Instant::now();
+        let warm = self.expert_counts.is_none() || self.rebalances_done >= 4;
+        let rebalanced = self.rebalanced_this_step;
         let s = &mut self.slots[slot];
-        if let Some(prev) = s.mtp_last_end {
+        if warm && !rebalanced && let Some(prev) = s.mtp_last_end {
             s.draft_policy.record(out.len(), (now - prev).as_nanos() as u64);
         }
         s.mtp_last_end = Some(now);

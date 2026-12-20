@@ -1611,7 +1611,16 @@ impl Qwen4ExpCuda {
         } else {
             0
         };
-        let need_bytes = (self.slot_kv_bytes + mtp_pending_bytes).next_multiple_of(32 << 20);
+        // Absorb CUDA driver 32 MiB segment rounding and slab fragmentation across
+        // repeated drop/realloc cycles of the per-layer expert caches so C2..C8
+        // stay >= 128 MiB under the VRAM cap without costing C1 any cache slots.
+        let alloc_pad_bytes = if self.slots.iter().filter(|s| s.allocated).count() <= 1 {
+            128 << 20
+        } else {
+            64 << 20
+        };
+        let need_bytes = (self.slot_kv_bytes + mtp_pending_bytes + alloc_pad_bytes)
+            .next_multiple_of(32 << 20);
 
         // Drain any async expert-cache swap before resizing slabs or allocating KV.
         if self.swap_in_flight {

@@ -60,19 +60,27 @@ macro_rules! w4_project {
         } else if n_i32 <= 4 && $self.matmul.f32_tiled() {
             // Short batches (MTP verification): decode each weight block once in
             // registers for all NC = 2..4 inputs, bit-identical to single-input decode.
+            // Keep high-register kernels (q4k_c4, q5k_c{2,3,4}, q6k_c4) for tensors
+            // larger than 32 MiB where single-pass DRAM reads beat SM occupancy.
+            const LARGE_BYTES: usize = 32 * 1024 * 1024;
+            let large = t.bytes.len() > LARGE_BYTES;
             let cols_kernel = match (t.kind, n_i32) {
                 (8, 2) if t.width % 32 == 0 => Some("w4_matvec_q8_0_c2"),
                 (8, 3) if t.width % 32 == 0 => Some("w4_matvec_q8_0_c3"),
                 (8, 4) if t.width % 32 == 0 => Some("w4_matvec_q8_0_c4"),
                 (12, 2) if t.width % 256 == 0 => Some("w4_matvec_q4k_c2"),
                 (12, 3) if t.width % 256 == 0 => Some("w4_matvec_q4k_c3"),
-                (12, 4) if t.width % 256 == 0 => Some("w4_matvec_q4k_c4"),
-                (13, 2) if t.width % 256 == 0 => Some("w4_matvec_q5k_c2"),
-                (13, 3) if t.width % 256 == 0 => Some("w4_matvec_q5k_c3"),
-                (13, 4) if t.width % 256 == 0 => Some("w4_matvec_q5k_c4"),
+                (12, 4) if t.width % 256 == 0 => Some(if large {
+                    "w4_matvec_q4k_c4"
+                } else {
+                    "w4_matvec_q4k_cols"
+                }),
+                (13, 2) if large && t.width % 256 == 0 => Some("w4_matvec_q5k_c2"),
+                (13, 3) if large && t.width % 256 == 0 => Some("w4_matvec_q5k_c3"),
+                (13, 4) if large && t.width % 256 == 0 => Some("w4_matvec_q5k_c4"),
                 (14, 2) if t.width % 256 == 0 => Some("w4_matvec_q6k_c2"),
                 (14, 3) if t.width % 256 == 0 => Some("w4_matvec_q6k_c3"),
-                (14, 4) if t.width % 256 == 0 => Some("w4_matvec_q6k_c4"),
+                (14, 4) if large && t.width % 256 == 0 => Some("w4_matvec_q6k_c4"),
                 (30, _) if t.width % 256 == 0 => Some("w4_matvec_bf16_cols"),
                 (1, _) if t.width % 256 == 0 => Some("w4_matvec_f16_cols"),
                 (0, _) if t.width % 128 == 0 => Some("w4_matvec_f32_cols"),
@@ -411,7 +419,8 @@ mod wave4_cols_tests {
     fn wave4_cols_match_single_decode_bits() {
         let cuda = CudaContext::new(0).unwrap();
         let stream = cuda.default_stream();
-        let f = compile_wave4_functions(&cuda, 12, 0, None, KvFormat::F32).unwrap();
+        let (major, minor) = cuda.compute_capability().unwrap();
+        let f = compile_wave4_functions(&cuda, major, minor, None, KvFormat::F32).unwrap();
         let cases: &[(i32, [&str; 3], &[(usize, usize)])] = &[
             (
                 8,

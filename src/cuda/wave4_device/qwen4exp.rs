@@ -23,7 +23,8 @@ use crate::{
     tokenizer::Tokenizer,
     transformer::invalid,
 };
-use cudarc::driver::PinnedHostSlice;
+use crate::cuda::split_memory::MappedHostBuffer;
+use cudarc::driver::{CudaEvent, DevicePtr, PinnedHostSlice};
 use std::{path::Path, sync::Arc};
 
 enum DevHcDown {
@@ -343,6 +344,15 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     /// `[layers * n_expert]` routing counts since the last expert-cache rebalance
     /// (when experts are offloaded or `PALITO_DUMP_EXPERT_PROFILE` is set).
     expert_counts: Option<CudaSlice<u32>>,
+    pinned_counts: Option<MappedHostBuffer<u32>>,
+    pinned_ptrs: Option<MappedHostBuffer<u64>>,
+    swap_stream: Arc<CudaStream>,
+    compute_event: CudaEvent,
+    counts_event: CudaEvent,
+    swap_event: CudaEvent,
+    swap_in_flight: bool,
+    counts_staged: bool,
+    prompt_rebalance_pending: bool,
     dump_profile: Option<std::path::PathBuf>,
     profile_counts: Vec<u64>,
     experts_moved: usize,
@@ -376,6 +386,7 @@ impl Drop for Qwen4ExpCuda {
                 eprintln!("palito: failed writing router profile {}: {e}", path.display());
             }
         }
+        self.stream.context().record_err(self.swap_stream.synchronize());
         self.stream.context().record_err(self.stream.synchronize());
     }
 }
@@ -537,6 +548,10 @@ impl Qwen4ExpCuda {
 
         crate::cuda::nvrtc::ensure_libraries().map_err(failure)?;
         let cuda = CudaContext::new(options.device).map_err(failure)?;
+        // Stream ordering between `stream` and `swap_stream` is managed explicitly
+        // via `compute_event`, `counts_event`, and `swap_event`; disable cudarc's
+        // per-argument `cuStreamWaitEvent`/`cuEventRecord` tracking across all 650+ launches/tok.
+        unsafe { cuda.disable_event_tracking() };
         let major = cuda
             .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
             .map_err(failure)?;
@@ -1208,11 +1223,21 @@ impl Qwen4ExpCuda {
         let dump_profile =
             std::env::var_os("PALITO_DUMP_EXPERT_PROFILE").map(std::path::PathBuf::from);
         let n_counted = (p.layers + usize::from(has_mtp)) * p.n_expert;
-        let expert_counts = if (offload_experts || dump_profile.is_some()) && n_counted > 0 {
-            Some(stream.alloc_zeros::<u32>(n_counted).map_err(failure)?)
-        } else {
-            None
-        };
+        let (expert_counts, pinned_counts, pinned_ptrs) =
+            if (offload_experts || dump_profile.is_some()) && n_counted > 0 {
+                (
+                    Some(stream.alloc_zeros::<u32>(n_counted).map_err(failure)?),
+                    Some(MappedHostBuffer::<u32>::alloc_zeroed(&cuda, n_counted)?),
+                    Some(MappedHostBuffer::<u64>::alloc_zeroed(&cuda, 3 * n_counted)?),
+                )
+            } else {
+                (None, None, None)
+            };
+        let swap_stream = cuda.new_stream().map_err(failure)?;
+        let ev_flags = Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING);
+        let compute_event = cuda.new_event(ev_flags).map_err(failure)?;
+        let counts_event = cuda.new_event(ev_flags).map_err(failure)?;
+        let swap_event = cuda.new_event(ev_flags).map_err(failure)?;
         let profile_counts = if dump_profile.is_some() {
             vec![0u64; n_counted]
         } else {
@@ -1282,6 +1307,15 @@ impl Qwen4ExpCuda {
             pinned_tok,
             capacity,
             expert_counts,
+            pinned_counts,
+            pinned_ptrs,
+            swap_stream,
+            compute_event,
+            counts_event,
+            swap_event,
+            swap_in_flight: false,
+            counts_staged: false,
+            prompt_rebalance_pending: true,
             dump_profile,
             profile_counts,
             experts_moved: 0,
@@ -1295,18 +1329,71 @@ impl Qwen4ExpCuda {
         }))
     }
 
-    /// Promotes the most-routed experts of every offloaded layer into VRAM.
-    fn rebalance_experts(&mut self) -> Result<()> {
-        let Some(counts_dev) = self.expert_counts.as_mut() else {
+    /// Enqueues an async D2H copy of `expert_counts` into `pinned_counts` and zeroes
+    /// `expert_counts` on `self.stream` without synchronizing the host thread, so the
+    /// copy completes alongside the subsequent LM-head / argmax readback.
+    fn stage_expert_counts(&mut self) -> Result<()> {
+        let (Some(counts_dev), Some(pinned_counts)) =
+            (self.expert_counts.as_mut(), self.pinned_counts.as_mut())
+        else {
             return Ok(());
         };
-        let counts = self.stream.clone_dtoh(&*counts_dev).map_err(failure)?;
-        self.stream.memset_zeros(counts_dev).map_err(failure)?;
-        for (acc, &c) in self.profile_counts.iter_mut().zip(&counts) {
+        let counts_dptr = counts_dev.device_ptr(&self.stream).0;
+        let counts_len = pinned_counts.len();
+        let cu_stream = self.stream.cu_stream();
+        unsafe {
+            cuda_result::memcpy_dtoh_async(
+                pinned_counts.as_mut_slice(),
+                counts_dptr,
+                cu_stream,
+            )
+            .map_err(failure)?;
+            sys::cuMemsetD32Async(counts_dptr, 0, counts_len, cu_stream)
+                .result()
+                .map_err(failure)?;
+        }
+        self.counts_event.record(&self.stream).map_err(failure)?;
+        self.counts_staged = true;
+        self.routed_tokens_pending = 0;
+        Ok(())
+    }
+
+    /// Promotes the most-routed experts of every offloaded layer into VRAM on
+    /// `self.swap_stream` using hysteresis and a global per-window swap cap.
+    fn rebalance_experts(&mut self) -> Result<()> {
+        if !self.counts_staged {
+            return Ok(());
+        }
+        self.counts_staged = false;
+        let Some(pinned_counts) = self.pinned_counts.as_ref() else {
+            return Ok(());
+        };
+        if self.swap_in_flight {
+            self.swap_event.synchronize().map_err(failure)?;
+            self.swap_in_flight = false;
+            for layer in &mut self.layers {
+                if let DevFfn::Moe {
+                    store: DevExpertStore::Offloaded { cache, .. },
+                    ..
+                } = &mut layer.ffn
+                {
+                    cache.swap_pending = false;
+                }
+            }
+        }
+        self.counts_event.synchronize().map_err(failure)?;
+        self.compute_event.record(&self.stream).map_err(failure)?;
+        self.swap_stream
+            .wait(&self.compute_event)
+            .map_err(failure)?;
+
+        let counts = pinned_counts.as_slice();
+        for (acc, &c) in self.profile_counts.iter_mut().zip(counts) {
             *acc += u64::from(c);
         }
         let n_expert = self.params.n_expert;
         let mut any_offloaded = false;
+        let mut proposals = Vec::new();
         for (il, layer) in self.layers.iter_mut().enumerate() {
             if let DevFfn::Moe {
                 store: DevExpertStore::Offloaded { cache, .. },
@@ -1314,10 +1401,47 @@ impl Qwen4ExpCuda {
             } = &mut layer.ffn
             {
                 any_offloaded = true;
-                self.experts_moved += cache.rebalance(&counts[il * n_expert..(il + 1) * n_expert], &self.stream)?;
+                cache.update_and_propose(
+                    il,
+                    &counts[il * n_expert..(il + 1) * n_expert],
+                    &mut proposals,
+                );
             }
         }
-        self.routed_tokens_pending = 0;
+        let max_swaps = if self.prompt_rebalance_pending {
+            self.prompt_rebalance_pending = false;
+            super::expert_cache::MAX_SWAPS_PER_WINDOW * 8
+        } else {
+            super::expert_cache::MAX_SWAPS_PER_WINDOW
+        };
+        if !proposals.is_empty() {
+            super::expert_cache::cap_window_swaps(&mut proposals, max_swaps);
+            proposals.sort_by_key(|p| p.layer);
+            let pinned_ptrs = self.pinned_ptrs.as_mut().expect("pinned_ptrs").as_mut_slice();
+            let mut idx = 0;
+            let mut layer_swaps = Vec::with_capacity(proposals.len().min(n_expert));
+            while idx < proposals.len() {
+                let il = proposals[idx].layer;
+                layer_swaps.clear();
+                while idx < proposals.len() && proposals[idx].layer == il {
+                    layer_swaps.push((proposals[idx].incoming, proposals[idx].victim));
+                    idx += 1;
+                }
+                if let DevFfn::Moe {
+                    store: DevExpertStore::Offloaded { cache, .. },
+                    ..
+                } = &mut self.layers[il].ffn
+                {
+                    let ptr_slice = &mut pinned_ptrs[il * 3 * n_expert..(il + 1) * 3 * n_expert];
+                    self.experts_moved +=
+                        cache.apply_swaps(&layer_swaps, ptr_slice, &self.swap_stream)?;
+                }
+            }
+            self.swap_event
+                .record(&self.swap_stream)
+                .map_err(failure)?;
+            self.swap_in_flight = true;
+        }
         if any_offloaded && std::env::var("PALITO_EXPERT_STATS").is_ok_and(|v| v == "1") {
             let (mut hits, mut routed) = (0u64, 0u64);
             for layer in &self.layers {
@@ -1350,6 +1474,7 @@ impl Qwen4ExpCuda {
         self.slots[slot].mtp_unabsorbed.clear();
         self.slots[slot].deferred_token = None;
         self.slots[slot].mtp_last_end = None;
+        self.prompt_rebalance_pending = true;
         Ok(())
     }
 
@@ -1484,6 +1609,9 @@ impl Qwen4ExpCuda {
                 self.mtp_keep_pending(count, start_pos)?;
             }
         }
+        if count > 1 && self.counts_staged {
+            self.rebalance_experts()?;
+        }
         Ok(())
     }
 
@@ -1493,6 +1621,9 @@ impl Qwen4ExpCuda {
         start_pos: usize,
         save_snaps: bool,
     ) -> Result<()> {
+        if self.counts_staged {
+            self.rebalance_experts()?;
+        }
         let count = tokens.len();
         let w = self.params.width;
         let w_i32 = w as i32;
@@ -1581,11 +1712,6 @@ impl Qwen4ExpCuda {
         start_pos: usize,
         save_snaps: bool,
     ) -> Result<()> {
-        const REBALANCE_EVERY_TOKENS: usize = 16;
-        if self.expert_counts.is_some() && self.routed_tokens_pending >= REBALANCE_EVERY_TOKENS {
-            self.rebalance_experts()?;
-        }
-        self.routed_tokens_pending += count;
         let w = self.params.width;
         let w_i32 = w as i32;
         let hc = self.params.hc;
@@ -1603,6 +1729,11 @@ impl Qwen4ExpCuda {
 
         for il in 0..self.params.layers {
             self.run_layer(il, count, start_pos, save_snaps)?;
+        }
+        const REBALANCE_EVERY_TOKENS: usize = 16;
+        self.routed_tokens_pending += count;
+        if self.expert_counts.is_some() && self.routed_tokens_pending >= REBALANCE_EVERY_TOKENS {
+            self.stage_expert_counts()?;
         }
         Ok(())
     }
@@ -2651,6 +2782,10 @@ impl Qwen4ExpCuda {
                             );
                         }
                         DevExpertStore::Offloaded { cache, fused } => {
+                            if self.swap_in_flight && cache.swap_pending {
+                                self.stream.wait(&self.swap_event).map_err(failure)?;
+                                self.swap_in_flight = false;
+                            }
                             let ptr_fn = &self.functions["w4_matvec_fast_ptrs"];
                             let stream = &self.stream;
                             let launch_ptrs = |t: &super::expert_cache::OffloadTensor,
@@ -3655,6 +3790,9 @@ impl Qwen4ExpCuda {
             lap(self, 1)?;
         } else {
             lap(self, 2)?;
+        }
+        if self.counts_staged {
+            self.rebalance_experts()?;
         }
         Ok(out)
     }

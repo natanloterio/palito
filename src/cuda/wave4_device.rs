@@ -195,6 +195,7 @@ pub(in crate::cuda) const WAVE4_KERNELS: &[&str] = &[
     "w4_gdn_gates",
     "w4_gdn_conv_l2",
     "w4_gdn_update",
+    "w4_gdn_commit_ro",
     "w4_gdn_norm_sigmoid_gate",
     "w4_qwen4_dense_prep",
     "w4_qsa_store_raw_k",

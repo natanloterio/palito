@@ -18,7 +18,7 @@ use crate::{
     Config, Error, Result,
     backend::{MemoryUsage, ModelInfo, SpeculationStats, l2_normalize},
     GenerationMode,
-    gguf::{Gguf, Tensor},
+    gguf::{Gguf, Storage, Tensor},
     slots::SlotBackend,
     tokenizer::Tokenizer,
     transformer::invalid,
@@ -158,8 +158,76 @@ struct DevMtp {
     head: DevHcHead,
 }
 
-/// MTP scratch: draft inputs, the swap residual, verify ids and per-row
-/// recurrent-state snapshots written by the GDN/PLE kernels during verification.
+enum DevEmbedding {
+    Gpu(DeviceTensor),
+    HostMapped {
+        _host: MappedHostBuffer<u8>,
+        dptr: u64,
+        kind: i32,
+    },
+}
+
+impl DevEmbedding {
+    fn load_host_mapped(tensor: Tensor, ctx: &Arc<CudaContext>) -> Result<Self> {
+        match tensor.storage {
+            Storage::DeferredPacked {
+                file,
+                offset,
+                length,
+                kind,
+                name,
+            } => {
+                use std::os::unix::fs::FileExt;
+                let mut host = MappedHostBuffer::<u8>::alloc_uninit(ctx, length)?;
+                let f = file
+                    .lock()
+                    .map_err(|_| failure("poisoned GGUF stream file lock"))?;
+                f.read_exact_at(&mut host.as_mut_slice()[..length], offset)
+                    .map_err(|e| invalid(format!("reading {name}: {e}")))?;
+                let dptr = host.device_ptr();
+                Ok(Self::HostMapped {
+                    _host: host,
+                    dptr,
+                    kind: kind as i32,
+                })
+            }
+            Storage::Packed { kind, bytes } => {
+                let mut host = MappedHostBuffer::<u8>::alloc_uninit(ctx, bytes.len())?;
+                host.as_mut_slice().copy_from_slice(&bytes);
+                let dptr = host.device_ptr();
+                Ok(Self::HostMapped {
+                    _host: host,
+                    dptr,
+                    kind: kind as i32,
+                })
+            }
+            Storage::F32(values) => {
+                let byte_len = values.len() * 4;
+                let mut host = MappedHostBuffer::<u8>::alloc_uninit(ctx, byte_len.max(4))?;
+                let raw = unsafe {
+                    std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), byte_len)
+                };
+                host.as_mut_slice()[..byte_len].copy_from_slice(raw);
+                let dptr = host.device_ptr();
+                Ok(Self::HostMapped {
+                    _host: host,
+                    dptr,
+                    kind: 0,
+                })
+            }
+        }
+    }
+
+    fn as_gpu(&self) -> Option<&DeviceTensor> {
+        match self {
+            Self::Gpu(t) => Some(t),
+            Self::HostMapped { .. } => None,
+        }
+    }
+}
+
+/// MTP scratch: draft inputs, the swap residual, verify ids, conv-history
+/// snapshots, and the GDN read-only verify stash (`ro_qkv`, `ro_decay`, `ro_beta`).
 struct MtpWork {
     h_in: CudaSlice<f32>,
     e_norm: CudaSlice<f32>,
@@ -169,6 +237,9 @@ struct MtpWork {
     verify_ids: CudaSlice<i32>,
     verify_logits: CudaSlice<f32>,
     snap_recurrent: CudaSlice<f32>,
+    ro_qkv: CudaSlice<f32>,
+    ro_decay: CudaSlice<f32>,
+    ro_beta: CudaSlice<f32>,
     proposed: u64,
     accepted: u64,
     batches: u64,
@@ -182,6 +253,10 @@ struct MtpWork {
 /// Tokens whose routed experts go through one launch per expert matrix (MTP verify,
 /// short chunks); each selection is computed exactly as alone.
 const MOE_GROUP: usize = 4;
+
+/// Power-of-two ring capacity (in token positions) for unpooled QSA raw indexer keys
+/// (`>= capacity (<= 128) + kpool (64)` so an in-progress pool is never overwritten before pooling).
+const IDX_RAW_RING: usize = 256;
 
 /// MTP draft tokens per verification batch without `--draft-tokens`
 /// (Atomic `MtpWindow` selects per-step width `T` in `1..=4`, i.e. up to 3 drafts).
@@ -238,6 +313,7 @@ fn draft_arms(mode: crate::cuda::DraftMode, has_mtp: bool, offload_experts: bool
 }
 
 struct SlotCache {
+    allocated: bool,
     keys: Vec<KvBuffer>,
     values: Vec<KvBuffer>,
     idx_k_raw: Vec<CudaSlice<f32>>,
@@ -334,11 +410,17 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     gdn_hist_elems: usize,
     gdn_state_elems: usize,
     ple_hist_elems: usize,
+    hist_rec_elems: usize,
     rec_elems: usize,
+    snap_elems: usize,
+    use_gdn_ro: bool,
+    verify_max: usize,
+    kv_format: KvFormat,
+    slot_kv_bytes: u64,
     n_pool_max: usize,
     sel_stride: usize,
     matmul: CudaMatmul,
-    embedding: DeviceTensor,
+    embedding: DevEmbedding,
     /// Host-resident `Storage::DeferredPacked` 160M-row N-gram PLE table (never uploaded to GPU!).
     ple_table: Option<Tensor>,
     hc_head: DevHcHead,
@@ -434,7 +516,9 @@ impl Qwen4ExpCuda {
         let mtp_model = model.mtp.take();
 
         // Compute GPU weight footprint (explicitly EXCLUDING host `ple_table`!)
-        let mut weight_bytes_gpu = tensor_gpu_bytes(&model.embedding)
+        let embedding_bytes = tensor_gpu_bytes(&model.embedding);
+        let has_separate_output = model.output.is_some();
+        let mut weight_bytes_gpu = embedding_bytes
             + (model.hc_head.norm.len() * 4) as u64
             + tensor_gpu_bytes(&model.hc_head.down)
             + tensor_gpu_bytes(&model.hc_head.up)
@@ -591,7 +675,7 @@ impl Qwen4ExpCuda {
                     .bytes_for_elements((ctx * kv_w) as u64)
                     .expect("aligned Qwen4Exp KV elements");
             let idx_per_layer = if p.kpool > 0 {
-                (ctx + n_pool) * p.idx_head_dim
+                (IDX_RAW_RING + n_pool) * p.idx_head_dim
             } else {
                 0
             };
@@ -608,7 +692,13 @@ impl Qwen4ExpCuda {
         let mtp_draft_max = options.draft.tokens.map_or(MTP_DRAFT_MAX, |t| t as usize);
         let lookup_draft_max =
             options.draft.tokens.map_or(super::lookup::DEFAULT_TOKENS, |t| t as usize);
-        let rec_elems = num_gdn_layers * (gdn_hist_elems + gdn_state_elems) + ple_hist_elems;
+        let hist_rec_elems = num_gdn_layers * gdn_hist_elems + ple_hist_elems;
+        let rec_elems = hist_rec_elems + num_gdn_layers * gdn_state_elems;
+        let use_gdn_ro = num_gdn_layers > 0
+            && p.state_dim > 0
+            && p.state_dim.is_multiple_of(32)
+            && p.state_dim <= 128;
+        let snap_elems = if use_gdn_ro { hist_rec_elems } else { rec_elems };
         let calc_verify_floats = |arms: &[DraftArm]| -> usize {
             if arms.is_empty() {
                 return 0;
@@ -625,7 +715,12 @@ impl Qwen4ExpCuda {
                 .max()
                 .unwrap_or(0);
             let srows = vmax.saturating_sub(1).max(1);
-            srows * rec_elems + vmax * (p.vocab + 1)
+            let ro_floats = if use_gdn_ro {
+                num_gdn_layers * vmax * (conv_ch + 2 * p.v_heads)
+            } else {
+                0
+            };
+            srows * snap_elems + vmax * (p.vocab + 1) + ro_floats
         };
         let mut verify_floats = calc_verify_floats(&prelim_arms);
         if options.draft.mode == crate::cuda::DraftMode::Mtp && mtp_model.is_none() {
@@ -683,10 +778,10 @@ impl Qwen4ExpCuda {
 
         // Experts that do not fit go to mapped host memory with a VRAM cache of the
         // hottest ones (see `expert_cache`). `PALITO_EXPERT_OFFLOAD=1` forces it.
+        // Only `slots[0]` is allocated eagerly; `slots[1..]` are allocated lazily in `select_slot`.
         let offload_experts = p.n_expert > 0
             && (force_offload
-                || weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes
-                    > budget);
+                || weight_bytes_gpu + work_bytes_gpu + slot_kv_bytes > budget);
         let draft_arms = draft_arms(options.draft.mode, mtp_model.is_some(), offload_experts);
         let verify_max = 1 + draft_arms
             .iter()
@@ -695,21 +790,25 @@ impl Qwen4ExpCuda {
             .unwrap_or(0);
         let snap_rows = verify_max.saturating_sub(1).max(1);
         verify_floats = calc_verify_floats(&draft_arms);
-        work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats);
         if offload_experts {
+            capacity = capacity.min(32);
             weight_bytes_gpu -= expert_bytes_gpu;
+            if has_separate_output {
+                weight_bytes_gpu -= embedding_bytes;
+            }
             // Per-tensor pointer tables: at most 3 expert tensors per MoE layer.
             weight_bytes_gpu += moe_layers * 3 * p.n_expert as u64 * 8;
         }
+        work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats);
 
         if num_qsa_layers > 0
             && options.kv_cache == KvCacheType::Auto
             && kv_format == KvFormat::F16
             && can_block_kv
-            && weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes > budget
+            && weight_bytes_gpu + work_bytes_gpu + slot_kv_bytes > budget
         {
             let q8_bytes = calc_slot_bytes(context, KvFormat::Q8);
-            if weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * q8_bytes <= budget {
+            if weight_bytes_gpu + work_bytes_gpu + q8_bytes <= budget {
                 kv_format = KvFormat::Q8;
                 slot_kv_bytes = q8_bytes;
             } else {
@@ -718,28 +817,26 @@ impl Qwen4ExpCuda {
             }
         }
 
-        if weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes > budget {
+        if weight_bytes_gpu + work_bytes_gpu + slot_kv_bytes > budget {
             while capacity > 16
-                && weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes
-                    > budget
+                && weight_bytes_gpu + work_bytes_gpu + slot_kv_bytes > budget
             {
                 capacity = (capacity / 2).max(16);
                 work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats);
             }
             if options.fit_context {
                 while context > 256
-                    && weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes
-                        > budget
+                    && weight_bytes_gpu + work_bytes_gpu + slot_kv_bytes > budget
                 {
                     context = (context / 2).max(256);
                     slot_kv_bytes = calc_slot_bytes(context, kv_format);
                     work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats);
                 }
             }
-            if weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes > budget {
+            if weight_bytes_gpu + work_bytes_gpu + slot_kv_bytes > budget {
                 return Err(invalid(format!(
                     "qwen4exp CUDA requires {} bytes (budget {} bytes)",
-                    weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes,
+                    weight_bytes_gpu + work_bytes_gpu + slot_kv_bytes,
                     budget
                 )));
             }
@@ -748,10 +845,7 @@ impl Qwen4ExpCuda {
         const OFFLOAD_MARGIN: u64 = 128 << 20;
         let expert_slot_budget = if offload_experts {
             budget.saturating_sub(
-                weight_bytes_gpu
-                    + work_bytes_gpu
-                    + (options.slots as u64) * slot_kv_bytes
-                    + OFFLOAD_MARGIN,
+                weight_bytes_gpu + work_bytes_gpu + slot_kv_bytes + OFFLOAD_MARGIN,
             )
         } else {
             0
@@ -776,7 +870,11 @@ impl Qwen4ExpCuda {
         let mut staging = Vec::new();
         let mut upload = |t: Tensor| DeviceTensor::upload_with_staging(t, &stream, &mut staging);
 
-        let embedding = upload(model.embedding)?;
+        let embedding = if offload_experts && has_separate_output {
+            DevEmbedding::load_host_mapped(model.embedding, &cuda)?
+        } else {
+            DevEmbedding::Gpu(upload(model.embedding)?)
+        };
         let hc_head = DevHcHead {
             norm: stream.clone_htod(&model.hc_head.norm).map_err(failure)?,
             down: upload(model.hc_head.down)?,
@@ -1003,45 +1101,53 @@ impl Qwen4ExpCuda {
         };
 
         let mut slots = Vec::with_capacity(options.slots as usize);
-        for _ in 0..options.slots {
-            let mut keys = Vec::with_capacity(num_qsa_layers);
-            let mut values = Vec::with_capacity(num_qsa_layers);
-            let mut idx_k_raw = Vec::with_capacity(num_qsa_layers);
-            let mut idx_k_pooled = Vec::with_capacity(num_qsa_layers);
-            for _ in 0..num_qsa_layers {
-                keys.push(KvBuffer::zeros(&stream, context * kv_w, kv_format)?);
-                values.push(KvBuffer::zeros(&stream, context * kv_w, kv_format)?);
-                idx_k_raw.push(alloc_f32(if p.kpool > 0 {
-                    context * p.idx_head_dim
-                } else {
-                    1
-                })?);
-                idx_k_pooled.push(alloc_f32(if p.kpool > 0 {
-                    n_pool_max * p.idx_head_dim
-                } else {
-                    1
-                })?);
+        for slot_i in 0..options.slots {
+            let eager = slot_i == 0;
+            let mut keys = Vec::new();
+            let mut values = Vec::new();
+            let mut idx_k_raw = Vec::new();
+            let mut idx_k_pooled = Vec::new();
+            if eager {
+                keys.reserve(num_qsa_layers);
+                values.reserve(num_qsa_layers);
+                idx_k_raw.reserve(num_qsa_layers);
+                idx_k_pooled.reserve(num_qsa_layers);
+                for _ in 0..num_qsa_layers {
+                    keys.push(KvBuffer::zeros(&stream, context * kv_w, kv_format)?);
+                    values.push(KvBuffer::zeros(&stream, context * kv_w, kv_format)?);
+                    idx_k_raw.push(alloc_f32(if p.kpool > 0 {
+                        IDX_RAW_RING * p.idx_head_dim
+                    } else {
+                        1
+                    })?);
+                    idx_k_pooled.push(alloc_f32(if p.kpool > 0 {
+                        n_pool_max * p.idx_head_dim
+                    } else {
+                        1
+                    })?);
+                }
             }
             slots.push(SlotCache {
+                allocated: eager,
                 keys,
                 values,
                 idx_k_raw,
                 idx_k_pooled,
-                recurrent_state: alloc_f32(rec_elems)?,
-                tok_history: Vec::with_capacity(context.min(4096)),
-                mtp_pending_h: if has_mtp {
+                recurrent_state: alloc_f32(if eager { rec_elems } else { 1 })?,
+                tok_history: Vec::with_capacity(if eager { context.min(4096) } else { 0 }),
+                mtp_pending_h: if eager && has_mtp {
                     Some(alloc_f32(verify_max.max(1) * hc_dim)?)
                 } else {
                     None
                 },
                 mtp_pending_pos: None,
                 mtp_kv_pos: 0,
-                mtp_unabsorbed: Vec::with_capacity(verify_max),
+                mtp_unabsorbed: Vec::with_capacity(if eager { verify_max } else { 0 }),
                 deferred_token: None,
                 draft_policy: super::draft_policy::DraftPolicy::new(draft_arms.len()),
                 mtp_window: super::draft_policy::MtpWindow::new(),
                 mtp_last_end: None,
-                logits: vec![0.0; p.vocab],
+                logits: if eager { vec![0.0; p.vocab] } else { Vec::new() },
                 sampled_token: None,
                 state: State::default(),
             });
@@ -1205,7 +1311,7 @@ impl Qwen4ExpCuda {
         let pinned_tok = unsafe { cuda.alloc_pinned::<i32>(2) }.map_err(failure)?;
         let gdn_ple_live =
             ((num_gdn_layers * (gdn_hist_elems + gdn_state_elems) + ple_hist_elems) * 4) as u64;
-        let kv_allocated_bytes = (options.slots as u64) * slot_kv_bytes;
+        let kv_allocated_bytes = slot_kv_bytes;
         let logits_allocated_bytes = (p.vocab * 4) as u64;
         let memory = MemoryUsage {
             allocation_domain: "cuda",
@@ -1256,7 +1362,22 @@ impl Qwen4ExpCuda {
                 res_alt: alloc_f32(mtp_cap * hc_dim)?,
                 verify_ids: alloc_i32(verify_max)?,
                 verify_logits: alloc_f32(verify_max * p.vocab)?,
-                snap_recurrent: alloc_f32(snap_rows * rec_elems)?,
+                snap_recurrent: alloc_f32(snap_rows * snap_elems)?,
+                ro_qkv: alloc_f32(if use_gdn_ro {
+                    num_gdn_layers * verify_max * conv_ch
+                } else {
+                    1
+                })?,
+                ro_decay: alloc_f32(if use_gdn_ro {
+                    num_gdn_layers * verify_max * p.v_heads
+                } else {
+                    1
+                })?,
+                ro_beta: alloc_f32(if use_gdn_ro {
+                    num_gdn_layers * verify_max * p.v_heads
+                } else {
+                    1
+                })?,
                 proposed: 0,
                 accepted: 0,
                 batches: 0,
@@ -1291,7 +1412,13 @@ impl Qwen4ExpCuda {
             gdn_hist_elems,
             gdn_state_elems,
             ple_hist_elems,
+            hist_rec_elems,
             rec_elems,
+            snap_elems,
+            use_gdn_ro,
+            verify_max,
+            kv_format,
+            slot_kv_bytes,
             n_pool_max,
             sel_stride,
             matmul: options.matmul,
@@ -1468,10 +1595,93 @@ impl Qwen4ExpCuda {
         Ok(())
     }
 
+    fn ensure_slot_allocated(&mut self, slot: usize) -> Result<()> {
+        if self.slots[slot].allocated {
+            return Ok(());
+        }
+        let context = self.info.context_tokens as usize;
+        let kv_w = self.params.kv_width();
+        let hc_dim = self.params.hc_dim();
+        let alloc_f32 = |n: usize| self.stream.alloc_zeros::<f32>(n.max(1)).map_err(failure);
+        let mut keys = Vec::with_capacity(self.num_qsa_layers);
+        let mut values = Vec::with_capacity(self.num_qsa_layers);
+        let mut idx_k_raw = Vec::with_capacity(self.num_qsa_layers);
+        let mut idx_k_pooled = Vec::with_capacity(self.num_qsa_layers);
+        for _ in 0..self.num_qsa_layers {
+            keys.push(KvBuffer::zeros(&self.stream, context * kv_w, self.kv_format)?);
+            values.push(KvBuffer::zeros(&self.stream, context * kv_w, self.kv_format)?);
+            idx_k_raw.push(alloc_f32(if self.params.kpool > 0 {
+                IDX_RAW_RING * self.params.idx_head_dim
+            } else {
+                1
+            })?);
+            idx_k_pooled.push(alloc_f32(if self.params.kpool > 0 {
+                self.n_pool_max * self.params.idx_head_dim
+            } else {
+                1
+            })?);
+        }
+        let recurrent_state = alloc_f32(self.rec_elems)?;
+        let mtp_pending_h = if self.mtp.is_some() {
+            Some(alloc_f32(self.verify_max.max(1) * hc_dim)?)
+        } else {
+            None
+        };
+        let s = &mut self.slots[slot];
+        s.keys = keys;
+        s.values = values;
+        s.idx_k_raw = idx_k_raw;
+        s.idx_k_pooled = idx_k_pooled;
+        s.recurrent_state = recurrent_state;
+        s.mtp_pending_h = mtp_pending_h;
+        s.logits = vec![0.0; self.params.vocab];
+        s.tok_history.reserve(context.min(4096));
+        s.mtp_unabsorbed.reserve(self.verify_max);
+        s.allocated = true;
+        self.memory.kv_allocated_bytes += self.slot_kv_bytes;
+        self.memory.numerical_reservation_bytes += self.slot_kv_bytes;
+        Ok(())
+    }
+
+    fn launch_prefill_embedding(&mut self, count: usize) -> Result<()> {
+        let w = self.params.width;
+        let w_i32 = w as i32;
+        let grid = ((w as u32).div_ceil(256), count as u32, 1);
+        match &self.embedding {
+            DevEmbedding::Gpu(t) => {
+                w4_launch!(
+                    self,
+                    "prefill_embedding",
+                    grid,
+                    &t.bytes,
+                    &t.kind,
+                    &self.work.tokens,
+                    &mut self.work.emb,
+                    &w_i32
+                );
+            }
+            DevEmbedding::HostMapped { dptr, kind, .. } => {
+                w4_launch!(
+                    self,
+                    "prefill_embedding",
+                    grid,
+                    dptr,
+                    kind,
+                    &self.work.tokens,
+                    &mut self.work.emb,
+                    &w_i32
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn reset_slot_state(&mut self, slot: usize) -> Result<()> {
-        self.stream
-            .memset_zeros(&mut self.slots[slot].recurrent_state)
-            .map_err(failure)?;
+        if self.slots[slot].allocated {
+            self.stream
+                .memset_zeros(&mut self.slots[slot].recurrent_state)
+                .map_err(failure)?;
+        }
         self.slots[slot].tok_history.clear();
         self.slots[slot].state = State::default();
         self.slots[slot].sampled_token = None;
@@ -1631,8 +1841,6 @@ impl Qwen4ExpCuda {
             self.rebalance_experts()?;
         }
         let count = tokens.len();
-        let w = self.params.width;
-        let w_i32 = w as i32;
         let slot_idx = self.active_slot;
 
         self.slots[slot_idx].tok_history.truncate(start_pos);
@@ -1675,16 +1883,7 @@ impl Qwen4ExpCuda {
             .memcpy_htod(tokens, &mut self.work.tokens.slice_mut(0..count))
             .map_err(failure)?;
 
-        w4_launch!(
-            self,
-            "prefill_embedding",
-            ((w as u32).div_ceil(256), count as u32, 1),
-            &self.embedding.bytes,
-            &self.embedding.kind,
-            &self.work.tokens,
-            &mut self.work.emb,
-            &w_i32
-        );
+        self.launch_prefill_embedding(count)?;
 
         self.forward_chunk_from_emb(count, start_pos, save_snaps)
     }
@@ -1740,6 +1939,7 @@ impl Qwen4ExpCuda {
         self.routed_tokens_pending += count;
         let probing = self.draft_adaptive
             && !self.draft_arms.is_empty()
+            && !self.draft_arms[0].uses_mtp()
             && self.rebalances_done >= 4
             && self.slots[self.active_slot].draft_policy.is_probing();
         if self.expert_counts.is_some()
@@ -1848,12 +2048,12 @@ impl Qwen4ExpCuda {
             let kern_i32 = ps.conv_kernel as i32;
             let dil_i32 = ps.ngram_size as i32;
             let conv_w_ref = &self.layers[il].ple.as_ref().unwrap().conv1d;
-            let ple_off = self.num_gdn_layers * (self.gdn_hist_elems + self.gdn_state_elems);
+            let ple_off = self.num_gdn_layers * self.gdn_hist_elems;
             let mut ple_hist = self.slots[slot_idx]
                 .recurrent_state
                 .slice_mut(ple_off..ple_off + self.ple_hist_elems);
             let snap_stride = if save_snaps && count > 1 {
-                self.rec_elems as u64
+                self.snap_elems as u64
             } else {
                 0u64
             };
@@ -1996,10 +2196,10 @@ impl Qwen4ExpCuda {
                     }
                 }
 
-                let hist_off = g_idx * (self.gdn_hist_elems + self.gdn_state_elems);
-                let state_off = hist_off + self.gdn_hist_elems;
+                let hist_off = g_idx * self.gdn_hist_elems;
+                let state_off = self.hist_rec_elems + g_idx * self.gdn_state_elems;
                 let snap_stride = if save_snaps && count > 1 {
-                    self.rec_elems as u64
+                    self.snap_elems as u64
                 } else {
                     0u64
                 };
@@ -2038,11 +2238,46 @@ impl Qwen4ExpCuda {
                     unsafe { args_c.launch(cfg_c) }.map_err(failure)?;
                 }
 
+                if save_snaps && count > 1 && self.use_gdn_ro {
+                    let vmax = self.verify_max;
+                    let v_heads = self.params.v_heads;
+                    let qkv_off = g_idx * vmax * conv_ch;
+                    let gate_off = g_idx * vmax * v_heads;
+                    let mw = self.mtp_work.as_mut().expect("mtp work");
+                    self.stream
+                        .memcpy_dtod(
+                            &self.work.gdn_qkv.slice(0..count * conv_ch),
+                            &mut mw.ro_qkv.slice_mut(qkv_off..qkv_off + count * conv_ch),
+                        )
+                        .map_err(failure)?;
+                    self.stream
+                        .memcpy_dtod(
+                            &self.work.gdn_decay.slice(0..count * v_heads),
+                            &mut mw.ro_decay.slice_mut(gate_off..gate_off + count * v_heads),
+                        )
+                        .map_err(failure)?;
+                    self.stream
+                        .memcpy_dtod(
+                            &self.work.gdn_beta.slice(0..count * v_heads),
+                            &mut mw.ro_beta.slice_mut(gate_off..gate_off + count * v_heads),
+                        )
+                        .map_err(failure)?;
+                }
+
                 {
                     let mut gdn_state = self.slots[slot_idx]
                         .recurrent_state
                         .slice_mut(state_off..state_off + self.gdn_state_elems);
-                    let mut snap_view = if snap_stride > 0 {
+                    let state_snap_stride = if save_snaps && count > 1 {
+                        if self.use_gdn_ro {
+                            u64::MAX
+                        } else {
+                            self.snap_elems as u64
+                        }
+                    } else {
+                        0u64
+                    };
+                    let mut snap_view = if state_snap_stride > 0 && state_snap_stride != u64::MAX {
                         self.mtp_work
                             .as_mut()
                             .expect("mtp work")
@@ -2077,7 +2312,7 @@ impl Qwen4ExpCuda {
                     args_u.arg(&state_dim_i32);
                     args_u.arg(&count_i32);
                     args_u.arg(&mut snap_view);
-                    args_u.arg(&snap_stride);
+                    args_u.arg(&state_snap_stride);
                     unsafe { args_u.launch(cfg_u) }.map_err(failure)?;
                 }
 
@@ -2130,6 +2365,7 @@ impl Qwen4ExpCuda {
                         count_i32
                     );
 
+                    let raw_ring_i32 = IDX_RAW_RING as i32;
                     {
                         let raw_cache = &mut self.slots[slot_idx].idx_k_raw[q_idx];
                         let cfg_r = LaunchConfig {
@@ -2144,6 +2380,7 @@ impl Qwen4ExpCuda {
                         args_r.arg(raw_cache);
                         args_r.arg(&idx_dim_i32);
                         args_r.arg(&start_pos_i32);
+                        args_r.arg(&raw_ring_i32);
                         unsafe { args_r.launch(cfg_r) }.map_err(failure)?;
                     }
 
@@ -2174,6 +2411,7 @@ impl Qwen4ExpCuda {
                         args_b.arg(&rot_i32);
                         args_b.arg(&eps);
                         args_b.arg(&rope_base);
+                        args_b.arg(&raw_ring_i32);
                         unsafe { args_b.launch(cfg_b) }.map_err(failure)?;
                     }
 
@@ -3093,7 +3331,11 @@ impl Qwen4ExpCuda {
 
         let vocab_i32 = self.params.vocab as i32;
         let last_hidden = self.work.mixed.slice(0..self.params.width);
-        let head = self.output.as_ref().unwrap_or(&self.embedding);
+        let head = self
+            .output
+            .as_ref()
+            .or_else(|| self.embedding.as_gpu())
+            .expect("lm head");
         w4_project!(self, head, &last_hidden, &mut self.work.logits, 1);
 
         if copy_logits {
@@ -3253,12 +3495,31 @@ impl Qwen4ExpCuda {
         slot.values[q_idx].zero_rows(&self.stream, from_pos, to_pos, kv_w)?;
         if self.params.kpool > 0 {
             let idx_dim = self.params.idx_head_dim;
-            let raw_start = from_pos * idx_dim;
-            let raw_end = (to_pos * idx_dim).min(slot.idx_k_raw[q_idx].len());
-            if raw_start < raw_end {
+            let span = to_pos - from_pos;
+            if span >= IDX_RAW_RING {
                 self.stream
-                    .memset_zeros(&mut slot.idx_k_raw[q_idx].slice_mut(raw_start..raw_end))
+                    .memset_zeros(&mut slot.idx_k_raw[q_idx])
                     .map_err(failure)?;
+            } else {
+                let s = from_pos & (IDX_RAW_RING - 1);
+                let e = to_pos & (IDX_RAW_RING - 1);
+                if s < e {
+                    self.stream
+                        .memset_zeros(&mut slot.idx_k_raw[q_idx].slice_mut(s * idx_dim..e * idx_dim))
+                        .map_err(failure)?;
+                } else {
+                    self.stream
+                        .memset_zeros(
+                            &mut slot.idx_k_raw[q_idx]
+                                .slice_mut(s * idx_dim..IDX_RAW_RING * idx_dim),
+                        )
+                        .map_err(failure)?;
+                    if e > 0 {
+                        self.stream
+                            .memset_zeros(&mut slot.idx_k_raw[q_idx].slice_mut(0..e * idx_dim))
+                            .map_err(failure)?;
+                    }
+                }
             }
             let p_start = (from_pos / self.params.kpool) * idx_dim;
             let p_end = (to_pos.div_ceil(self.params.kpool) * idx_dim)
@@ -3296,16 +3557,7 @@ impl Qwen4ExpCuda {
         self.stream
             .memcpy_htod(tokens, &mut self.work.tokens.slice_mut(0..n))
             .map_err(failure)?;
-        w4_launch!(
-            self,
-            "prefill_embedding",
-            ((w as u32).div_ceil(256), n as u32, 1),
-            &self.embedding.bytes,
-            &self.embedding.kind,
-            &self.work.tokens,
-            &mut self.work.emb,
-            &w_i32
-        );
+        self.launch_prefill_embedding(n)?;
         {
             let mtp = self.mtp.as_ref().expect("mtp");
             let mw = self.mtp_work.as_mut().expect("mtp work");
@@ -3475,7 +3727,11 @@ impl Qwen4ExpCuda {
         let draft_vocab = self.params.vocab.min(MTP_DRAFT_VOCAB);
         let draft_vocab_i32 = draft_vocab as i32;
         let last_hidden = self.work.mixed.slice(0..self.params.width);
-        let head = self.output.as_ref().unwrap_or(&self.embedding);
+        let head = self
+            .output
+            .as_ref()
+            .or_else(|| self.embedding.as_gpu())
+            .expect("lm head");
         let kernel = if self.matmul.f32_tiled() {
             "w4_matvec_fast"
         } else {
@@ -3574,7 +3830,11 @@ impl Qwen4ExpCuda {
 
         let vocab_i32 = self.params.vocab as i32;
         let n_parts = ARGMAX_BLOCKS as i32;
-        let head = self.output.as_ref().unwrap_or(&self.embedding);
+        let head = self
+            .output
+            .as_ref()
+            .or_else(|| self.embedding.as_gpu())
+            .expect("lm head");
         let mw = self.mtp_work.as_mut().expect("mtp work");
         w4_project!(self, head, &self.work.mixed, &mut mw.verify_logits, rows_i32);
         w4_launch!(
@@ -3956,15 +4216,53 @@ impl Qwen4ExpCuda {
             out.len() - 1
         };
 
+        if self.use_gdn_ro && batch.len() > 1 {
+            let k_heads_i32 = self.params.k_heads as i32;
+            let v_heads_i32 = self.params.v_heads as i32;
+            let state_dim_i32 = self.params.state_dim as i32;
+            let eval_i32 = evaluated as i32;
+            let stride_rows_i32 = self.verify_max as i32;
+            let state_base = self.hist_rec_elems;
+            let state_total = self.num_gdn_layers * self.gdn_state_elems;
+            let mut states = self.slots[slot_idx]
+                .recurrent_state
+                .slice_mut(state_base..state_base + state_total);
+            let mw = self.mtp_work.as_ref().expect("mtp work");
+            let cfg_c = LaunchConfig {
+                grid_dim: (
+                    self.params.v_heads as u32,
+                    (self.params.state_dim as u32).div_ceil(16),
+                    self.num_gdn_layers as u32,
+                ),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut args_c = self
+                .stream
+                .launch_builder(&self.functions["w4_gdn_commit_ro"]);
+            args_c.arg(&mw.ro_qkv);
+            args_c.arg(&mw.ro_decay);
+            args_c.arg(&mw.ro_beta);
+            args_c.arg(&mut states);
+            args_c.arg(&k_heads_i32);
+            args_c.arg(&v_heads_i32);
+            args_c.arg(&state_dim_i32);
+            args_c.arg(&eval_i32);
+            args_c.arg(&stride_rows_i32);
+            unsafe { args_c.launch(cfg_c) }.map_err(failure)?;
+        }
+
         if evaluated < batch.len() {
             lap(self, 1)?;
-            if self.rec_elems > 0 {
-                let snap_off = (evaluated - 1) * self.rec_elems;
+            if self.snap_elems > 0 {
+                let snap_off = (evaluated - 1) * self.snap_elems;
                 let mw = self.mtp_work.as_ref().expect("mtp work");
                 self.stream
                     .memcpy_dtod(
-                        &mw.snap_recurrent.slice(snap_off..snap_off + self.rec_elems),
-                        &mut self.slots[slot_idx].recurrent_state,
+                        &mw.snap_recurrent.slice(snap_off..snap_off + self.snap_elems),
+                        &mut self.slots[slot_idx]
+                            .recurrent_state
+                            .slice_mut(0..self.snap_elems),
                     )
                     .map_err(failure)?;
             }
@@ -4065,6 +4363,9 @@ impl Backend for Qwen4ExpCuda {
             self.slots[slot_idx].state.failed = false;
             self.slots[slot_idx].sampled_token = None;
             self.slots[slot_idx].deferred_token = Some(tokens[0]);
+            if self.slots[slot_idx].mtp_last_end.is_none() {
+                self.slots[slot_idx].mtp_last_end = Some(std::time::Instant::now());
+            }
             return Ok(());
         }
         self.run_eval(tokens, position, false)
@@ -4214,6 +4515,7 @@ impl SlotBackend for Qwen4ExpCuda {
             return Err(Error::Invalid(format!("slot {slot} out of range")));
         }
         self.stream.synchronize().map_err(failure)?;
+        self.ensure_slot_allocated(slot)?;
         self.active_slot = slot;
         Ok(())
     }

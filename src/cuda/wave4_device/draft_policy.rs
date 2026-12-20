@@ -233,7 +233,8 @@ impl MtpWindow {
             }
         }
         let s = &self.samples[oldest];
-        if s.count < 2 || self.step.saturating_sub(s.last) >= 96 {
+        let interval = if limit <= 2 { 24 } else { 96 };
+        if s.count < 2 || self.step.saturating_sub(s.last) >= interval {
             oldest
         } else {
             0

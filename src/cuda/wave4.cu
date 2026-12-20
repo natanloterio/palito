@@ -2701,7 +2701,7 @@ extern "C" __global__ void __launch_bounds__(128) w4_gdn_update_regs(
             mix = warp_sum(mix);
             if (lane == 0 && j < state_dim) output[(u64)t * inner + h * state_dim + j] = mix * inv_sqrt_s;
         }
-        if (snap_stride > 0 && t + 1 < count) {
+        if (snap_stride > 0 && snap_stride != ~0ULL && t + 1 < count) {
             float *snap_t = snap_state + (u64)t * snap_stride;
 #pragma unroll
             for (int c = 0; c < 4; c++) {
@@ -2714,6 +2714,92 @@ extern "C" __global__ void __launch_bounds__(128) w4_gdn_update_regs(
         }
         __syncthreads();
     }
+    if (snap_stride != ~0ULL) {
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int j = j0 + c;
+#pragma unroll
+            for (int m = 0; m < 4; m++)
+                if (j < state_dim && m < m_rows)
+                    state[((u64)h * state_dim + j) * state_dim + lane + 32 * m] = st[c][m];
+        }
+    }
+}
+
+// Commits `evaluated` verified GDN rows (`0..evaluated`) from the read-only verify
+// stash (`ro_qkv`, `ro_decay`, `ro_beta`) into `states` across all `num_gdn_layers`
+// in a single launch (`blockIdx.z = g_idx`).
+// Grid: (v_heads, ceil(state_dim / 16), num_gdn_layers), Block: (128, 1, 1)
+extern "C" __global__ void __launch_bounds__(128) w4_gdn_commit_ro(
+    const float *ro_qkv, const float *ro_decay, const float *ro_beta,
+    float *states, int k_heads, int v_heads, int state_dim,
+    int evaluated, int stride_rows) {
+    __shared__ float sk[128];
+    __shared__ float sv[16];
+
+    int h = blockIdx.x;
+    int g_idx = blockIdx.z;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int j0 = (int)blockIdx.y * 16 + warp * 4;
+    int kh = h % k_heads;
+    int conv_ch = (2 * k_heads + v_heads) * state_dim;
+    int m_rows = state_dim >> 5;
+
+    const float *qkv = ro_qkv + (u64)g_idx * stride_rows * conv_ch;
+    const float *decay = ro_decay + (u64)g_idx * stride_rows * v_heads;
+    const float *beta = ro_beta + (u64)g_idx * stride_rows * v_heads;
+    float *state = states + (u64)g_idx * v_heads * state_dim * state_dim;
+
+    float st[4][4];
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+        int j = j0 + c;
+#pragma unroll
+        for (int m = 0; m < 4; m++)
+            st[c][m] = (j < state_dim && m < m_rows)
+                ? state[((u64)h * state_dim + j) * state_dim + lane + 32 * m]
+                : 0.0f;
+    }
+
+    for (int t = 0; t < evaluated; ++t) {
+        const float *row = qkv + (u64)t * conv_ch;
+        const float *k_ptr = row + (k_heads + kh) * state_dim;
+        const float *v_ptr = row + (2 * k_heads + h) * state_dim;
+        if (tid < state_dim) sk[tid] = k_ptr[tid];
+        if (tid < 16) {
+            int j = (int)blockIdx.y * 16 + tid;
+            sv[tid] = (j < state_dim) ? v_ptr[j] : 0.0f;
+        }
+        __syncthreads();
+
+        float dec = decay[(u64)t * v_heads + h];
+        float bet = beta[(u64)t * v_heads + h];
+
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            float res = 0.0f;
+#pragma unroll
+            for (int m = 0; m < 4; m++) {
+                if (m < m_rows) {
+                    float k_val = sk[lane + 32 * m];
+                    st[c][m] *= dec;
+                    res += st[c][m] * k_val;
+                }
+            }
+            res = warp_sum(res);
+            float delta = (sv[warp * 4 + c] - res) * bet;
+#pragma unroll
+            for (int m = 0; m < 4; m++) {
+                if (m < m_rows) {
+                    st[c][m] += delta * sk[lane + 32 * m];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
 #pragma unroll
     for (int c = 0; c < 4; c++) {
         int j = j0 + c;
@@ -2836,11 +2922,12 @@ extern "C" __global__ void w4_qwen4_dense_prep(
 // `mean(k_raw) -> rms_norm(idx_k_norm) -> NeoX RoPE(p_idx * kpool)` into `idx_k_pooled[p_idx]`.
 // Grid: (count, 1, 1), Block: 256 (`idx_dim <= 256`)
 extern "C" __global__ void w4_qsa_store_raw_k(const float *k_raw_batch, float *idx_k_raw_cache,
-                                              int idx_dim, int start_pos) {
+                                              int idx_dim, int start_pos, int raw_ring) {
     int t = blockIdx.x;
     int i = threadIdx.x;
     if (i < idx_dim) {
-        idx_k_raw_cache[(u64)(start_pos + t) * idx_dim + i] = k_raw_batch[(u64)t * idx_dim + i];
+        int slot = (start_pos + t) & (raw_ring - 1);
+        idx_k_raw_cache[(u64)slot * idx_dim + i] = k_raw_batch[(u64)t * idx_dim + i];
     }
 }
 
@@ -2848,7 +2935,8 @@ extern "C" __global__ void w4_qsa_store_raw_k(const float *k_raw_batch, float *i
 // Grid: (num_new_pools, 1, 1), Block: 256 (`idx_dim <= 256`)
 extern "C" __global__ void w4_qsa_build_pools(
     const float *idx_k_raw_cache, const u8 *idx_k_norm_bytes, float *idx_k_pooled,
-    int first_pool, int kpool, int idx_dim, int rotary_dim, float eps, float rope_base) {
+    int first_pool, int kpool, int idx_dim, int rotary_dim, float eps, float rope_base,
+    int raw_ring) {
     __shared__ float rot_buf[256];
     int p_idx = first_pool + blockIdx.x;
     int i = threadIdx.x;
@@ -2858,7 +2946,8 @@ extern "C" __global__ void w4_qsa_build_pools(
     float mean_v = 0.0f;
     if (i < idx_dim) {
         for (int m = 0; m < kpool; ++m) {
-            mean_v += idx_k_raw_cache[(u64)(first_pos + m) * idx_dim + i];
+            int slot = (first_pos + m) & (raw_ring - 1);
+            mean_v += idx_k_raw_cache[(u64)slot * idx_dim + i];
         }
         mean_v /= (float)kpool;
     }

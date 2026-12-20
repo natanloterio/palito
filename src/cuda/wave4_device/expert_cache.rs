@@ -44,13 +44,19 @@ pub(super) struct OffloadTensor {
     host_ptrs: Vec<u64>,
     slots: Option<CudaSlice<u8>>,
     slots_dptr: u64,
-    expert_bytes: usize,
+    pub expert_bytes: usize,
     pub kind: i32,
     pub width: i32,
     pub rows: i32,
     /// `[n_expert]` device pointers handed to `w4_matvec_fast_ptrs`.
     pub ptrs: CudaSlice<u64>,
     ptrs_dptr: u64,
+    /// `[n_expert]` device pointers for zero-slot doorbell execution: resident
+    /// experts point to their VRAM slot, cold experts point to `zero_dptr`.
+    host_zptrs: Vec<u64>,
+    pub zptrs: CudaSlice<u64>,
+    zptrs_dptr: u64,
+    zero_dptr: u64,
 }
 
 impl OffloadTensor {
@@ -85,6 +91,9 @@ impl OffloadTensor {
         let host_ptrs: Vec<u64> = (0..n_expert).map(|e| base + (e * expert_bytes) as u64).collect();
         let ptrs = stream.clone_htod(&host_ptrs).map_err(failure)?;
         let ptrs_dptr = ptrs.device_ptr(stream).0;
+        let host_zptrs = host_ptrs.clone();
+        let zptrs = stream.clone_htod(&host_zptrs).map_err(failure)?;
+        let zptrs_dptr = zptrs.device_ptr(stream).0;
         Ok(Self {
             host,
             host_ptrs,
@@ -96,7 +105,21 @@ impl OffloadTensor {
             rows: rows as i32,
             ptrs,
             ptrs_dptr,
+            host_zptrs,
+            zptrs,
+            zptrs_dptr,
+            zero_dptr: 0,
         })
+    }
+
+    pub fn host_meta(&self) -> super::cpu_bell::TensorHostMeta {
+        super::cpu_bell::TensorHostMeta {
+            base: self.host.as_slice().as_ptr() as usize,
+            expert_bytes: self.expert_bytes,
+            kind: self.kind,
+            width: self.width,
+            rows: self.rows,
+        }
     }
 
     fn host_ptr(&self, expert: usize) -> u64 {
@@ -172,6 +195,44 @@ impl ExpertLayerCache {
 
     pub fn n_slots(&self) -> usize {
         self.n_slots
+    }
+
+    /// Sets the shared zeroed VRAM expert buffer pointer used by `zptrs` for cold
+    /// experts during doorbell execution, and uploads the updated `zptrs` tables.
+    pub fn set_zero_slot(&mut self, zero_dptr: u64, stream: &Arc<CudaStream>) -> Result<()> {
+        for t in &mut self.tensors {
+            t.zero_dptr = zero_dptr;
+            let slot_base = t.slots_dptr;
+            let eb = t.expert_bytes;
+            for e in 0..self.n_expert {
+                let s = self.slot_of[e];
+                t.host_zptrs[e] = if s >= 0 && slot_base != 0 {
+                    slot_base + (s as usize * eb) as u64
+                } else {
+                    zero_dptr
+                };
+            }
+            stream.memcpy_htod(&t.host_zptrs, &mut t.zptrs).map_err(failure)?;
+        }
+        Ok(())
+    }
+
+    pub fn host_meta(&self, fused: bool) -> super::cpu_bell::LayerHostMeta {
+        let mut tensors = [super::cpu_bell::TensorHostMeta::EMPTY; 3];
+        let n_tensors = self.tensors.len().min(3);
+        for (i, t) in self.tensors.iter().take(3).enumerate() {
+            tensors[i] = t.host_meta();
+        }
+        let width = self.tensors[0].width as usize;
+        let n_ff = self.tensors[0].rows as usize;
+        super::cpu_bell::LayerHostMeta {
+            tensors,
+            n_tensors,
+            fused,
+            n_expert: self.n_expert,
+            width,
+            n_ff,
+        }
     }
 
     /// Allocates VRAM slots for `initial` (at most `n_expert` expert IDs), seeds
@@ -274,6 +335,7 @@ impl ExpertLayerCache {
         &mut self,
         swaps: &[(usize, usize)],
         pinned_ptrs: &mut [u64],
+        pinned_zptrs: Option<&mut [u64]>,
         swap_stream: &Arc<CudaStream>,
     ) -> Result<usize> {
         if swaps.is_empty() {
@@ -299,9 +361,14 @@ impl ExpertLayerCache {
                 let incoming_slot = t.slots_dptr + (slot * eb) as u64;
                 t.host_ptrs[victim] = victim_ptr;
                 t.host_ptrs[incoming] = incoming_slot;
+                if t.zero_dptr != 0 {
+                    t.host_zptrs[victim] = t.zero_dptr;
+                    t.host_zptrs[incoming] = incoming_slot;
+                }
             }
         }
         let n_exp = self.n_expert;
+        let mut pz = pinned_zptrs;
         for (ti, t) in self.tensors.iter_mut().enumerate() {
             let staged = &mut pinned_ptrs[ti * n_exp..(ti + 1) * n_exp];
             staged.copy_from_slice(&t.host_ptrs);
@@ -309,6 +376,16 @@ impl ExpertLayerCache {
                 cudarc::driver::result::memcpy_htod_async(t.ptrs_dptr, staged, cu_stream)
             }
             .map_err(failure)?;
+            if t.zero_dptr != 0
+                && let Some(ref mut zbuf) = pz
+            {
+                let zstaged = &mut zbuf[ti * n_exp..(ti + 1) * n_exp];
+                zstaged.copy_from_slice(&t.host_zptrs);
+                unsafe {
+                    cudarc::driver::result::memcpy_htod_async(t.zptrs_dptr, zstaged, cu_stream)
+                }
+                .map_err(failure)?;
+            }
         }
         self.swap_pending = true;
         Ok(swaps.len())
@@ -354,8 +431,18 @@ impl ExpertLayerCache {
                 } else {
                     t.host_ptr(e)
                 };
+                if t.zero_dptr != 0 {
+                    t.host_zptrs[e] = if s >= 0 && slot_base != 0 {
+                        slot_base + (s as usize * eb) as u64
+                    } else {
+                        t.zero_dptr
+                    };
+                }
             }
             stream.memcpy_htod(&t.host_ptrs, &mut t.ptrs).map_err(failure)?;
+            if t.zero_dptr != 0 {
+                stream.memcpy_htod(&t.host_zptrs, &mut t.zptrs).map_err(failure)?;
+            }
         }
         stream.synchronize().map_err(failure)?;
         Ok(())

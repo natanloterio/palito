@@ -438,6 +438,13 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     expert_counts: Option<CudaSlice<u32>>,
     pinned_counts: Option<MappedHostBuffer<u32>>,
     pinned_ptrs: Option<MappedHostBuffer<u64>>,
+    pinned_zptrs: Option<MappedHostBuffer<u64>>,
+    #[allow(dead_code)]
+    zero_slot: Option<CudaSlice<u8>>,
+    zero_dptr: u64,
+    bell_seq: Option<CudaSlice<u32>>,
+    bell_force_warps1: bool,
+    cpu_bell: Option<super::cpu_bell::CpuBell>,
     swap_stream: Arc<CudaStream>,
     compute_event: CudaEvent,
     counts_event: CudaEvent,
@@ -464,6 +471,10 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
 
 impl Drop for Qwen4ExpCuda {
     fn drop(&mut self) {
+        if let Some(bell) = self.cpu_bell.as_mut() {
+            // Abort any pending GPU bell wait before synchronizing streams.
+            bell.shutdown();
+        }
         if let Some(path) = self.dump_profile.take() {
             if let Some(counts_dev) = self.expert_counts.as_ref()
                 && let Ok(counts) = self.stream.clone_dtoh(counts_dev)
@@ -1054,18 +1065,22 @@ impl Qwen4ExpCuda {
         drop(staging);
 
         let mut expert_host_bytes = 0u64;
+        let mut max_expert_tensor_bytes = 0usize;
+        let mut any_fused_offload = false;
+        let mut cached_total = 0usize;
+        let mut expert_total = 0usize;
         if offload_experts {
-            let caches: Vec<&mut super::expert_cache::ExpertLayerCache> = layers
+            let caches: Vec<(&mut super::expert_cache::ExpertLayerCache, bool)> = layers
                 .iter_mut()
                 .filter_map(|l| match &mut l.ffn {
                     DevFfn::Moe {
-                        store: DevExpertStore::Offloaded { cache, .. },
+                        store: DevExpertStore::Offloaded { cache, fused },
                         ..
-                    } => Some(cache),
+                    } => Some((cache, *fused)),
                     _ => None,
                 })
                 .collect();
-            let per_slot: Vec<u64> = caches.iter().map(|c| c.bytes_per_slot()).collect();
+            let per_slot: Vec<u64> = caches.iter().map(|(c, _)| c.bytes_per_slot()).collect();
             let prior = &super::expert_cache::QWEN4_ROUTER_PRIOR;
             let plan = super::expert_cache::plan_slots_seeded(
                 &per_slot,
@@ -1074,21 +1089,80 @@ impl Qwen4ExpCuda {
                 prior,
             );
             let mut cached = 0usize;
-            for (il, (cache, initial)) in caches.into_iter().zip(plan).enumerate() {
+            for (il, ((cache, fused), initial)) in caches.into_iter().zip(plan).enumerate() {
+                if fused {
+                    any_fused_offload = true;
+                }
+                for t in &cache.tensors {
+                    max_expert_tensor_bytes = max_expert_tensor_bytes.max(t.expert_bytes);
+                }
                 let layer_prior = prior.get(il).map_or(&[][..], |r| &r[..]);
                 cache.allocate_slots(&initial, layer_prior, &stream)?;
                 cached += cache.n_slots();
                 expert_host_bytes += cache.host_bytes();
                 weight_bytes_gpu += cache.bytes_per_slot() * cache.n_slots() as u64;
             }
+            cached_total = cached;
+            expert_total = p.n_expert * per_slot.len();
             eprintln!(
-                "palito: qwen4exp expert offload: {cached} of {} experts cached in VRAM \
+                "palito: qwen4exp expert offload: {cached} of {expert_total} experts cached in VRAM \
                  ({:.2} GiB slots), {:.2} GiB in mapped host memory",
-                p.n_expert * per_slot.len(),
                 expert_slot_budget as f64 / (1u64 << 30) as f64,
                 expert_host_bytes as f64 / (1u64 << 30) as f64
             );
         }
+
+        // Zero-slot + CPU doorbell pays off when a material fraction of experts miss
+        // VRAM (e.g. AD-IQ3_S at 8G/12G). At high cached fractions (>= 78%, e.g.
+        // UD-IQ1_S at 8G or AD-IQ3_S at 16G), direct zero-copy PCIe reads are faster
+        // because they avoid per-layer bell_ring/bell_add launches and host round-trips.
+        let bell_env = std::env::var("PALITO_BELL").ok();
+        let bell_auto = expert_total > 0 && cached_total * 100 < 78 * expert_total;
+        let want_bell = offload_experts
+            && !any_fused_offload
+            && max_expert_tensor_bytes > 0
+            && match bell_env.as_deref() {
+                Some("0") => false,
+                Some("1") => true,
+                _ => bell_auto,
+            };
+        let bell_force_warps1 =
+            want_bell && std::env::var("PALITO_BELL_WARPS").as_deref() != Ok("0");
+        let (zero_slot, zero_dptr, bell_seq, cpu_bell) = if want_bell {
+            let zslot = stream.alloc_zeros::<u8>(256).map_err(failure)?;
+            let zdptr = zslot.device_ptr(&stream).0;
+            let bseq = stream.alloc_zeros::<u32>(2).map_err(failure)?;
+            let mut layer_metas = Vec::with_capacity(layers.len());
+            for layer in &mut layers {
+                if let DevFfn::Moe {
+                    store: DevExpertStore::Offloaded { cache, fused },
+                    ..
+                } = &mut layer.ffn
+                {
+                    cache.set_zero_slot(zdptr, &stream)?;
+                    layer_metas.push(cache.host_meta(*fused));
+                } else {
+                    layer_metas.push(super::cpu_bell::LayerHostMeta {
+                        tensors: [super::cpu_bell::TensorHostMeta::EMPTY; 3],
+                        n_tensors: 0,
+                        fused: false,
+                        n_expert: 0,
+                        width: w,
+                        n_ff: p.n_ff_exp,
+                    });
+                }
+            }
+            let bell = super::cpu_bell::CpuBell::new(
+                &cuda,
+                layer_metas,
+                w,
+                MOE_GROUP,
+                bell_force_warps1,
+            )?;
+            (Some(zslot), zdptr, Some(bseq), Some(bell))
+        } else {
+            (None, 0, None, None)
+        };
 
         let alloc_f32 = |n: usize| stream.alloc_zeros::<f32>(n.max(1)).map_err(failure);
         let alloc_i32 = |n: usize| stream.alloc_zeros::<i32>(n.max(1)).map_err(failure);
@@ -1334,15 +1408,18 @@ impl Qwen4ExpCuda {
         let dump_profile =
             std::env::var_os("PALITO_DUMP_EXPERT_PROFILE").map(std::path::PathBuf::from);
         let n_counted = (p.layers + usize::from(has_mtp)) * p.n_expert;
-        let (expert_counts, pinned_counts, pinned_ptrs) =
+        let (expert_counts, pinned_counts, pinned_ptrs, pinned_zptrs) =
             if (offload_experts || dump_profile.is_some()) && n_counted > 0 {
                 (
                     Some(stream.alloc_zeros::<u32>(n_counted).map_err(failure)?),
                     Some(MappedHostBuffer::<u32>::alloc_zeroed(&cuda, n_counted)?),
                     Some(MappedHostBuffer::<u64>::alloc_zeroed(&cuda, 3 * n_counted)?),
+                    want_bell
+                        .then(|| MappedHostBuffer::<u64>::alloc_zeroed(&cuda, 3 * n_counted))
+                        .transpose()?,
                 )
             } else {
-                (None, None, None)
+                (None, None, None, None)
             };
         let swap_stream = cuda.new_stream().map_err(failure)?;
         let ev_flags = Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING);
@@ -1441,6 +1518,12 @@ impl Qwen4ExpCuda {
             expert_counts,
             pinned_counts,
             pinned_ptrs,
+            pinned_zptrs,
+            zero_slot,
+            zero_dptr,
+            bell_seq,
+            bell_force_warps1,
+            cpu_bell,
             swap_stream,
             compute_event,
             counts_event,
@@ -1554,6 +1637,7 @@ impl Qwen4ExpCuda {
             super::expert_cache::cap_window_swaps(&mut proposals, max_swaps);
             proposals.sort_by_key(|p| p.layer);
             let pinned_ptrs = self.pinned_ptrs.as_mut().expect("pinned_ptrs").as_mut_slice();
+            let mut pinned_zptrs = self.pinned_zptrs.as_mut().map(|b| b.as_mut_slice());
             let mut idx = 0;
             let mut layer_swaps = Vec::with_capacity(proposals.len().min(n_expert));
             while idx < proposals.len() {
@@ -1569,8 +1653,11 @@ impl Qwen4ExpCuda {
                 } = &mut self.layers[il].ffn
                 {
                     let ptr_slice = &mut pinned_ptrs[il * 3 * n_expert..(il + 1) * 3 * n_expert];
+                    let zptr_slice = pinned_zptrs
+                        .as_deref_mut()
+                        .map(|z| &mut z[il * 3 * n_expert..(il + 1) * 3 * n_expert]);
                     self.experts_moved +=
-                        cache.apply_swaps(&layer_swaps, ptr_slice, &self.swap_stream)?;
+                        cache.apply_swaps(&layer_swaps, ptr_slice, zptr_slice, &self.swap_stream)?;
                 }
             }
             self.swap_event
@@ -1590,8 +1677,20 @@ impl Qwen4ExpCuda {
                     routed += cache.routed;
                 }
             }
+            let bell_suffix = if let Some(bell) = self.cpu_bell.as_ref() {
+                let st = bell.stats();
+                format!(
+                    ", bell rings={} jobs={} unique={} ({:.1}x dedup)",
+                    st.rings,
+                    st.jobs,
+                    st.unique_experts,
+                    st.jobs as f64 / st.unique_experts.max(1) as f64
+                )
+            } else {
+                String::new()
+            };
             eprintln!(
-                "palito: expert cache hit rate {:.1}% ({hits} of {routed} expert reads), {} experts moved",
+                "palito: expert cache hit rate {:.1}% ({hits} of {routed} expert reads), {} experts moved{bell_suffix}",
                 100.0 * hits as f64 / routed.max(1) as f64,
                 self.experts_moved
             );
@@ -2044,6 +2143,11 @@ impl Qwen4ExpCuda {
             &hc_i32
         );
 
+        if count <= MOE_GROUP
+            && let Some(bell) = self.cpu_bell.as_ref()
+        {
+            bell.wake();
+        }
         for il in 0..self.params.layers {
             self.run_layer(il, count, start_pos, save_snaps)?;
         }
@@ -2884,6 +2988,47 @@ impl Qwen4ExpCuda {
                     unsafe { args.launch(cfg) }.map_err(failure)?;
                 }
 
+                let use_bell = count <= MOE_GROUP
+                    && matches!(store, DevExpertStore::Offloaded { .. })
+                    && self.cpu_bell.is_some()
+                    && self.bell_seq.is_some();
+                if use_bell
+                    && let DevExpertStore::Offloaded { cache, .. } = store
+                {
+                    if self.swap_in_flight && cache.swap_pending {
+                        self.stream.wait(&self.swap_event).map_err(failure)?;
+                        self.swap_in_flight = false;
+                        self.rebalanced_this_step = true;
+                    }
+                    let bell = self.cpu_bell.as_ref().expect("cpu_bell");
+                    let bell_dptr = bell.header_dptr();
+                    let hx_dptr = bell.h_x_dptr();
+                    let zero_dptr = self.zero_dptr;
+                    let il_i32 = il as i32;
+                    let gate_zptrs = &cache.tensors[0].zptrs;
+                    let bell_seq = self.bell_seq.as_mut().expect("bell_seq");
+                    let cfg = LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut args = self.stream.launch_builder(&self.functions["w4_bell_ring"]);
+                    args.arg(gate_zptrs)
+                        .arg(&zero_dptr)
+                        .arg(&self.work.selected_ids)
+                        .arg(&self.work.selected_weights)
+                        .arg(&n_exp_i32)
+                        .arg(&k_used_i32)
+                        .arg(&il_i32)
+                        .arg(&self.work.mixed)
+                        .arg(&hx_dptr)
+                        .arg(&w_i32)
+                        .arg(&count_i32)
+                        .arg(&bell_dptr)
+                        .arg(bell_seq);
+                    unsafe { args.launch(cfg) }.map_err(failure)?;
+                }
+
                 let has_shexp = shared.is_some();
                 if let Some(sh) = shared {
                     if count <= 4
@@ -3146,31 +3291,50 @@ impl Qwen4ExpCuda {
                             );
                         }
                         DevExpertStore::Offloaded { cache, fused } => {
-                            if self.swap_in_flight && cache.swap_pending {
+                            if !use_bell && self.swap_in_flight && cache.swap_pending {
                                 self.stream.wait(&self.swap_event).map_err(failure)?;
                                 self.swap_in_flight = false;
                                 self.rebalanced_this_step = true;
                             }
-                            let ptr_fn = &self.functions["w4_matvec_fast_ptrs"];
+                            let zero_dptr = self.zero_dptr;
+                            let fw1 = i32::from(self.bell_force_warps1);
+                            let ptr_fn = if use_bell {
+                                &self.functions["w4_matvec_fast_ptrs_z"]
+                            } else {
+                                &self.functions["w4_matvec_fast_ptrs"]
+                            };
                             let stream = &self.stream;
+                            let warps_for = |t: &super::expert_cache::OffloadTensor| -> u32 {
+                                if use_bell && self.bell_force_warps1 {
+                                    crate::cuda::matvec_warps_per_row(
+                                        t.kind,
+                                        t.rows as u32,
+                                        sel_u32,
+                                        t.width as u32,
+                                    )
+                                } else {
+                                    super::expert_cache::offload_warps_per_row(
+                                        t.kind,
+                                        t.rows as u32,
+                                        sel_u32,
+                                        t.width as u32,
+                                    )
+                                }
+                            };
                             let launch_ptrs = |t: &super::expert_cache::OffloadTensor,
                                                x: &cudarc::driver::CudaView<f32>,
                                                y: &mut CudaSlice<f32>,
                                                batched: i32|
                              -> Result<()> {
-                                let warps = super::expert_cache::offload_warps_per_row(
-                                    t.kind,
-                                    t.rows as u32,
-                                    sel_u32,
-                                    t.width as u32,
-                                );
+                                let warps = warps_for(t);
                                 let cfg = LaunchConfig {
                                     grid_dim: ((t.rows as u32 * warps).div_ceil(8), sel_u32, 1),
                                     block_dim: (256, 1, 1),
                                     shared_mem_bytes: 0,
                                 };
+                                let pslice = if use_bell { &t.zptrs } else { &t.ptrs };
                                 let mut args = stream.launch_builder(ptr_fn);
-                                args.arg(&t.ptrs)
+                                args.arg(pslice)
                                     .arg(&t.kind)
                                     .arg(x)
                                     .arg(y)
@@ -3179,6 +3343,9 @@ impl Qwen4ExpCuda {
                                     .arg(&ids_t)
                                     .arg(&1i32)
                                     .arg(&batched);
+                                if use_bell {
+                                    args.arg(&zero_dptr).arg(&fw1);
+                                }
                                 unsafe { args.launch(cfg) }.map_err(failure)?;
                                 Ok(())
                             };
@@ -3203,27 +3370,42 @@ impl Qwen4ExpCuda {
                                     && gate.width % 256 == 0
                                     && matches!(gate.kind, 8 | 12 | 13 | 14 | 42)
                                 {
-                                    let warps = super::expert_cache::offload_warps_per_row(
-                                        gate.kind,
-                                        gate.rows as u32,
-                                        sel_u32,
-                                        gate.width as u32,
-                                    );
-                                    w4_launch!(
-                                        self,
-                                        "w4_packed_gate_up_rows_ptrs",
-                                        ((gate.rows as u32 * warps).div_ceil(8), sel_u32, 1),
-                                        &gate.ptrs,
-                                        &gate.kind,
-                                        &up.ptrs,
-                                        &up.kind,
-                                        &in_t,
-                                        &mut self.work.moe_acts,
-                                        &gate.width,
-                                        &gate.rows,
-                                        &ids_t,
-                                        &in_batched
-                                    );
+                                    let warps = warps_for(gate);
+                                    if use_bell {
+                                        w4_launch!(
+                                            self,
+                                            "w4_packed_gate_up_rows_ptrs_z",
+                                            ((gate.rows as u32 * warps).div_ceil(8), sel_u32, 1),
+                                            &gate.zptrs,
+                                            &gate.kind,
+                                            &up.zptrs,
+                                            &up.kind,
+                                            &in_t,
+                                            &mut self.work.moe_acts,
+                                            &gate.width,
+                                            &gate.rows,
+                                            &ids_t,
+                                            &in_batched,
+                                            &zero_dptr,
+                                            &fw1
+                                        );
+                                    } else {
+                                        w4_launch!(
+                                            self,
+                                            "w4_packed_gate_up_rows_ptrs",
+                                            ((gate.rows as u32 * warps).div_ceil(8), sel_u32, 1),
+                                            &gate.ptrs,
+                                            &gate.kind,
+                                            &up.ptrs,
+                                            &up.kind,
+                                            &in_t,
+                                            &mut self.work.moe_acts,
+                                            &gate.width,
+                                            &gate.rows,
+                                            &ids_t,
+                                            &in_batched
+                                        );
+                                    }
                                 } else if (g > 1 || matches!(gate.kind, 21 | 23))
                                     && fast
                                     && gate.kind == up.kind
@@ -3232,26 +3414,40 @@ impl Qwen4ExpCuda {
                                     && gate.width % 256 == 0
                                     && matches!(gate.kind, 16 | 17 | 19 | 21 | 23 | 29)
                                 {
-                                    let warps = super::expert_cache::offload_warps_per_row(
-                                        gate.kind,
-                                        gate.rows as u32,
-                                        sel_u32,
-                                        gate.width as u32,
-                                    );
-                                    w4_launch!(
-                                        self,
-                                        "w4_iq_gate_up_rows_ptrs",
-                                        ((gate.rows as u32 * warps).div_ceil(8), sel_u32, 1),
-                                        &gate.ptrs,
-                                        &up.ptrs,
-                                        &gate.kind,
-                                        &in_t,
-                                        &mut self.work.moe_acts,
-                                        &gate.width,
-                                        &gate.rows,
-                                        &ids_t,
-                                        &in_batched
-                                    );
+                                    let warps = warps_for(gate);
+                                    if use_bell {
+                                        w4_launch!(
+                                            self,
+                                            "w4_iq_gate_up_rows_ptrs_z",
+                                            ((gate.rows as u32 * warps).div_ceil(8), sel_u32, 1),
+                                            &gate.zptrs,
+                                            &up.zptrs,
+                                            &gate.kind,
+                                            &in_t,
+                                            &mut self.work.moe_acts,
+                                            &gate.width,
+                                            &gate.rows,
+                                            &ids_t,
+                                            &in_batched,
+                                            &zero_dptr,
+                                            &fw1
+                                        );
+                                    } else {
+                                        w4_launch!(
+                                            self,
+                                            "w4_iq_gate_up_rows_ptrs",
+                                            ((gate.rows as u32 * warps).div_ceil(8), sel_u32, 1),
+                                            &gate.ptrs,
+                                            &up.ptrs,
+                                            &gate.kind,
+                                            &in_t,
+                                            &mut self.work.moe_acts,
+                                            &gate.width,
+                                            &gate.rows,
+                                            &ids_t,
+                                            &in_batched
+                                        );
+                                    }
                                 } else {
                                     launch_ptrs(gate, &in_t, &mut self.work.moe_acts, in_batched)?;
                                     launch_ptrs(up, &in_t, &mut self.work.moe_gate_up, in_batched)?;
@@ -3303,6 +3499,23 @@ impl Qwen4ExpCuda {
                         &w_i32,
                         &k_used_i32
                     );
+                    if use_bell {
+                        let bell = self.cpu_bell.as_ref().expect("cpu_bell");
+                        let bell_dptr = bell.header_dptr();
+                        let hy_dptr = bell.h_y_dptr();
+                        let bell_seq = self.bell_seq.as_ref().expect("bell_seq");
+                        let tot_i32 = (g * w) as i32;
+                        w4_launch!(
+                            self,
+                            "w4_bell_add",
+                            (1, 1, 1); 512,
+                            &bell_dptr,
+                            bell_seq,
+                            &hy_dptr,
+                            &mut out_t,
+                            &tot_i32
+                        );
+                    }
                 }
             }
         }
@@ -3760,6 +3973,9 @@ impl Qwen4ExpCuda {
                     &mut self.work.res_hc.slice_mut(0..hc_dim),
                 )
                 .map_err(failure)?;
+        }
+        if let Some(bell) = self.cpu_bell.as_ref() {
+            bell.wake();
         }
         self.run_layer_ffn(self.params.layers, 1)?;
         {

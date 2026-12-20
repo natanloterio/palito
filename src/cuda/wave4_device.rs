@@ -112,6 +112,8 @@ macro_rules! w4_project {
 mod inkling2;
 mod nemotron_h;
 pub(in crate::cuda) mod expert_cache;
+#[allow(unsafe_op_in_unsafe_fn)]
+mod cpu_bell;
 mod draft_policy;
 mod lookup;
 mod qwen4exp;
@@ -139,12 +141,17 @@ pub(in crate::cuda) const WAVE4_KERNELS: &[&str] = &[
     "w4_gdn_update_regs",
     "w4_packed_gate_up_rows",
     "w4_packed_gate_up_rows_ptrs",
+    "w4_packed_gate_up_rows_ptrs_z",
     "w4_iq_gate_up_rows",
     "w4_iq_gate_up_rows_ptrs",
+    "w4_iq_gate_up_rows_ptrs_z",
     "prefill_matmul",
     "prefill_matmul_8",
     "w4_matvec_fast",
     "w4_matvec_fast_ptrs",
+    "w4_matvec_fast_ptrs_z",
+    "w4_bell_ring",
+    "w4_bell_add",
     "w4_expert_count",
     "w4_mtp_concat",
     "w4_matvec_cols",

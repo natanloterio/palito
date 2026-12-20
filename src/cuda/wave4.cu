@@ -274,7 +274,19 @@ __device__ __forceinline__ int w4_offload_warps_per_row(int kind, int rows, int 
 // loads input `x` once per super-block and keeps register count low (~56 regs -> 4 CTAs/SM).
 __device__ __forceinline__ void w4_iq_gate_up_rows_impl(
     const u8 *gate_dense, const u8 *up_dense, const u8 *const *gate_ptrs, const u8 *const *up_ptrs,
-    int kind, const float *x, float *y, int width, int rows, const int *ids, int moe, int batched) {
+    int kind, const float *x, float *y, int width, int rows, const int *ids, int moe, int batched,
+    unsigned long long zero_dptr = 0, int force_warps1 = 0) {
+    int lane = threadIdx.x & 31, warp = threadIdx.x / 32, selected = blockIdx.y;
+    int warps = (gate_ptrs && !force_warps1)
+                    ? w4_offload_warps_per_row(kind, rows, gridDim.y, width)
+                    : matvec_warps_per_row(kind, rows, moe ? gridDim.y : 1, width);
+    int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
+    if (zero_dptr && gate_ptrs && moe) {
+        if ((unsigned long long)gate_ptrs[ids[selected]] == zero_dptr) {
+            if (part == 0 && lane == 0 && row < rows) y[(u64)selected * rows + row] = 0.0f;
+            return;
+        }
+    }
     __shared__ unsigned int s_iq3s[512];
     __shared__ float partial[2][8];
     if (kind == 21) {
@@ -282,10 +294,6 @@ __device__ __forceinline__ void w4_iq_gate_up_rows_impl(
         s_iq3s[threadIdx.x + 256] = iq3s_grid[threadIdx.x + 256];
         __syncthreads();
     }
-    int lane = threadIdx.x & 31, warp = threadIdx.x / 32, selected = blockIdx.y;
-    int warps = gate_ptrs ? w4_offload_warps_per_row(kind, rows, gridDim.y, width)
-                          : matvec_warps_per_row(kind, rows, moe ? gridDim.y : 1, width);
-    int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
     float acc_g = 0.0f, acc_u = 0.0f;
     if (row < rows) {
         int expert = moe ? ids[selected] : 0;
@@ -446,7 +454,15 @@ extern "C" __global__ void w4_iq_gate_up_rows(
 extern "C" __global__ void w4_iq_gate_up_rows_ptrs(
     const u8 *const *gate_ptrs, const u8 *const *up_ptrs, int kind, const float *x, float *y,
     int width, int rows, const int *ids, int batched) {
-    w4_iq_gate_up_rows_impl(nullptr, nullptr, gate_ptrs, up_ptrs, kind, x, y, width, rows, ids, 1, batched);
+    w4_iq_gate_up_rows_impl(nullptr, nullptr, gate_ptrs, up_ptrs, kind, x, y, width, rows, ids, 1, batched, 0, 0);
+}
+
+extern "C" __global__ void w4_iq_gate_up_rows_ptrs_z(
+    const u8 *const *gate_ptrs, const u8 *const *up_ptrs, int kind, const float *x, float *y,
+    int width, int rows, const int *ids, int batched, unsigned long long zero_dptr,
+    int force_warps1) {
+    w4_iq_gate_up_rows_impl(nullptr, nullptr, gate_ptrs, up_ptrs, kind, x, y, width, rows, ids, 1,
+                            batched, zero_dptr, force_warps1);
 }
 
 // Row part for the packed dense kinds of `matvec_packed_*_rows`, with the wave4
@@ -500,12 +516,20 @@ extern "C" __global__ void w4_packed_qkv_rows(
 __device__ __forceinline__ void w4_packed_gate_up_rows_impl(
     const u8 *gate_dense, const u8 *const *gate_ptrs, int gate_kind,
     const u8 *up_dense, const u8 *const *up_ptrs, int up_kind,
-    const float *x, float *y, int width, int rows, const int *ids, int moe, int batched) {
-    __shared__ float partial[2][8];
+    const float *x, float *y, int width, int rows, const int *ids, int moe, int batched,
+    unsigned long long zero_dptr = 0, int force_warps1 = 0) {
     int lane = threadIdx.x & 31, warp = threadIdx.x / 32, selected = blockIdx.y;
-    int warps = gate_ptrs ? w4_offload_warps_per_row(gate_kind, rows, gridDim.y, width)
-                          : matvec_warps_per_row(gate_kind, rows, moe ? gridDim.y : 1, width);
+    int warps = (gate_ptrs && !force_warps1)
+                    ? w4_offload_warps_per_row(gate_kind, rows, gridDim.y, width)
+                    : matvec_warps_per_row(gate_kind, rows, moe ? gridDim.y : 1, width);
     int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
+    if (zero_dptr && gate_ptrs && moe) {
+        if ((unsigned long long)gate_ptrs[ids[selected]] == zero_dptr) {
+            if (part == 0 && lane == 0 && row < rows) y[(u64)selected * rows + row] = 0.0f;
+            return;
+        }
+    }
+    __shared__ float partial[2][8];
     float g = 0.0f, u = 0.0f;
     if (row < rows) {
         int expert = moe ? ids[selected] : 0;
@@ -540,7 +564,15 @@ extern "C" __global__ void w4_packed_gate_up_rows(
 extern "C" __global__ void w4_packed_gate_up_rows_ptrs(
     const u8 *const *gate_ptrs, int gate_kind, const u8 *const *up_ptrs, int up_kind,
     const float *x, float *y, int width, int rows, const int *ids, int batched) {
-    w4_packed_gate_up_rows_impl(nullptr, gate_ptrs, gate_kind, nullptr, up_ptrs, up_kind, x, y, width, rows, ids, 1, batched);
+    w4_packed_gate_up_rows_impl(nullptr, gate_ptrs, gate_kind, nullptr, up_ptrs, up_kind, x, y, width, rows, ids, 1, batched, 0, 0);
+}
+
+extern "C" __global__ void w4_packed_gate_up_rows_ptrs_z(
+    const u8 *const *gate_ptrs, int gate_kind, const u8 *const *up_ptrs, int up_kind,
+    const float *x, float *y, int width, int rows, const int *ids, int batched,
+    unsigned long long zero_dptr, int force_warps1) {
+    w4_packed_gate_up_rows_impl(nullptr, gate_ptrs, gate_kind, nullptr, up_ptrs, up_kind, x, y,
+                                width, rows, ids, 1, batched, zero_dptr, force_warps1);
 }
 
 __device__ __forceinline__ float w4_single_row_part(const u8 *w, int kind, const float *input,
@@ -605,7 +637,22 @@ __device__ __forceinline__ float w4_single_row_part(const u8 *w, int kind, const
 __device__ __forceinline__ void w4_matvec_impl(const u8 *w_dense, const u8 *const *ptrs, int kind,
                                                const float *x, float *y, int width, int rows,
                                                const int *ids, int moe, int batched,
-                                               int ncols) {
+                                               int ncols, unsigned long long zero_dptr = 0,
+                                               int force_warps1 = 0) {
+    int lane = threadIdx.x & 31, warp = threadIdx.x / 32, selected = blockIdx.y;
+    int warps = (ptrs && !force_warps1)
+                    ? w4_offload_warps_per_row(kind, rows, gridDim.y, width)
+                    : matvec_warps_per_row(kind, rows, gridDim.y, width);
+    int col = blockIdx.x % ncols;
+    int part = warp % warps, row = (blockIdx.x / ncols) * (8 / warps) + warp / warps;
+    if (zero_dptr && ptrs && moe) {
+        if ((unsigned long long)ptrs[ids[selected]] == zero_dptr) {
+            if (part == 0 && lane == 0 && row < rows) {
+                y[(u64)col * rows + (u64)selected * rows + row] = 0.0f;
+            }
+            return;
+        }
+    }
     __shared__ unsigned int s_iq3s[512];
     __shared__ float partial[8];
     if (kind == 21 && width % 256 == 0) {
@@ -613,15 +660,10 @@ __device__ __forceinline__ void w4_matvec_impl(const u8 *w_dense, const u8 *cons
         s_iq3s[threadIdx.x + 256] = iq3s_grid[threadIdx.x + 256];
         __syncthreads();
     }
-    int lane = threadIdx.x & 31, warp = threadIdx.x / 32, selected = blockIdx.y;
-    int warps = ptrs ? w4_offload_warps_per_row(kind, rows, gridDim.y, width)
-                     : matvec_warps_per_row(kind, rows, gridDim.y, width);
     // ncols > 1: `ncols` independent inputs share each row block; their blocks are
     // adjacent so the weights come from DRAM once and from L2 after that.
-    int col = blockIdx.x % ncols;
     x += (u64)col * width;
     y += (u64)col * rows;
-    int part = warp % warps, row = (blockIdx.x / ncols) * (8 / warps) + warp / warps;
     float sum = 0.0f;
     if (row < rows) {
         int expert = moe ? ids[selected] : 0;
@@ -658,7 +700,125 @@ extern "C" __global__ void w4_matvec_cols(const u8 *w, int kind, const float *x,
 extern "C" __global__ void w4_matvec_fast_ptrs(const u8 *const *ptrs, int kind, const float *x,
                                                float *y, int width, int rows, const int *ids,
                                                int moe, int batched) {
-    w4_matvec_impl(nullptr, ptrs, kind, x, y, width, rows, ids, moe, batched, 1);
+    w4_matvec_impl(nullptr, ptrs, kind, x, y, width, rows, ids, moe, batched, 1, 0, 0);
+}
+
+extern "C" __global__ void w4_matvec_fast_ptrs_z(const u8 *const *ptrs, int kind, const float *x,
+                                                 float *y, int width, int rows, const int *ids,
+                                                 int moe, int batched,
+                                                 unsigned long long zero_dptr,
+                                                 int force_warps1) {
+    w4_matvec_impl(nullptr, ptrs, kind, x, y, width, rows, ids, moe, batched, 1, zero_dptr,
+                   force_warps1);
+}
+
+// ============================================================================
+// GPU-to-CPU Doorbell for Zero-Slot Cold MoE Experts
+// ============================================================================
+
+#define W4_BELL_MAX_JOBS 64
+
+struct W4BellHeader {
+    unsigned int ring;
+    unsigned int ack;
+    unsigned int abort;
+    int layer;
+    int n_jobs;
+    int rows;
+    int e[W4_BELL_MAX_JOBS];
+    int row[W4_BELL_MAX_JOBS];
+    float w[W4_BELL_MAX_JOBS];
+};
+
+__device__ __forceinline__ unsigned int w4_bell_peek(const unsigned int *p) {
+    unsigned int v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void w4_bell_poke(unsigned int *p, unsigned int v) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+
+extern "C" __global__ void w4_bell_ring(const u8 *const *__restrict__ zptrs,
+                                        unsigned long long zero_dptr,
+                                        const int *__restrict__ ids,
+                                        const float *__restrict__ w,
+                                        int n_expert, int k_used, int layer,
+                                        const float *__restrict__ x,
+                                        unsigned long long hx_dptr,
+                                        int width, int rows,
+                                        unsigned long long bell_dptr,
+                                        unsigned int *__restrict__ seq) {
+    W4BellHeader *bell = (W4BellHeader *)bell_dptr;
+    float *hx = (float *)hx_dptr;
+    __shared__ int s_jobs;
+    if (threadIdx.x == 0) {
+        if (w4_bell_peek(&bell->abort)) {
+            s_jobs = 0;
+        } else {
+            int j = 0;
+            for (int t = 0; t < rows; ++t) {
+                for (int u = 0; u < k_used; ++u) {
+                    int k = t * k_used + u;
+                    int e = ids[k];
+                    if (e < 0 || e >= n_expert) continue;
+                    if ((unsigned long long)zptrs[e] == zero_dptr) {
+                        if (j < W4_BELL_MAX_JOBS) {
+                            bell->e[j] = e;
+                            bell->row[j] = t;
+                            bell->w[j] = w[k];
+                            ++j;
+                        }
+                    }
+                }
+            }
+            s_jobs = j;
+        }
+    }
+    __syncthreads();
+    if (s_jobs == 0) {
+        if (threadIdx.x == 0) seq[1] = 0;
+        return;
+    }
+    int total = rows * width;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) {
+        hx[i] = x[i];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        bell->layer = layer;
+        bell->n_jobs = s_jobs;
+        bell->rows = rows;
+        __threadfence_system();
+        unsigned int s = ++seq[0];
+        if (s == 0) s = ++seq[0];
+        w4_bell_poke(&bell->ring, s);
+        __threadfence_system();
+        seq[1] = s;
+    }
+}
+
+extern "C" __global__ void w4_bell_add(unsigned long long bell_dptr,
+                                       const unsigned int *__restrict__ seq,
+                                       unsigned long long hy_dptr,
+                                       float *__restrict__ acc,
+                                       int total) {
+    unsigned int s = seq[1];
+    if (s == 0) return;
+    const W4BellHeader *bell = (const W4BellHeader *)bell_dptr;
+    const float *hy = (const float *)hy_dptr;
+    if (threadIdx.x == 0) {
+        while ((int)(w4_bell_peek(&bell->ack) - s) < 0 && !w4_bell_peek(&bell->abort)) {
+            asm volatile("nanosleep.u32 64;");
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    for (int i = threadIdx.x; i < total; i += blockDim.x) {
+        acc[i] += *(volatile const float *)(hy + i);
+    }
 }
 
 // Q4_K block of `q4k_wide_block` against NC inputs (x + c * stride): each weight is

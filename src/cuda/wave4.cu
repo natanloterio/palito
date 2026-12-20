@@ -1216,6 +1216,72 @@ extern "C" __global__ void w4_argmax_stage2(const float *part_scores, const int 
     }
 }
 
+// Single-block top-1 argmax + softmax probability over `vocab` logits (`out_tok_prob[0]` = token id,
+// `out_tok_prob[1]` = `__float_as_int(prob)`), mirroring Atomic's `likeliest_kernel`
+// (`engine/src/poly/kernels.cu:3265-3303`).
+extern "C" __global__ void w4_likeliest(const float *__restrict__ x, int n,
+                                        int *__restrict__ out_tok_prob) {
+    __shared__ float sv[256];
+    __shared__ int si[256];
+    int tid = threadIdx.x;
+    int n4 = (((u64)x & 15u) == 0) ? (n / 4) : 0;
+    const float4 *__restrict__ x4 = (const float4 *)x;
+    float m = -__int_as_float(0x7f800000);
+#pragma unroll 4
+    for (int i = tid; i < n4; i += 256) {
+        float4 v = x4[i];
+        m = fmaxf(m, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+    }
+    for (int i = 4 * n4 + tid; i < n; i += 256) {
+        m = fmaxf(m, x[i]);
+    }
+    sv[tid] = m;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sv[tid] = fmaxf(sv[tid], sv[tid + stride]);
+        }
+        __syncthreads();
+    }
+    m = sv[0];
+    int at = n;
+    float sum = 0.0f;
+#pragma unroll 4
+    for (int i = tid; i < n4; i += 256) {
+        float4 v = x4[i];
+        int base = 4 * i;
+        if (v.x == m) at = min(at, base);
+        if (v.x > m - 20.0f) sum += expf(v.x - m);
+        if (v.y == m) at = min(at, base + 1);
+        if (v.y > m - 20.0f) sum += expf(v.y - m);
+        if (v.z == m) at = min(at, base + 2);
+        if (v.z > m - 20.0f) sum += expf(v.z - m);
+        if (v.w == m) at = min(at, base + 3);
+        if (v.w > m - 20.0f) sum += expf(v.w - m);
+    }
+    for (int i = 4 * n4 + tid; i < n; i += 256) {
+        float v = x[i];
+        if (v == m) at = min(at, i);
+        if (v > m - 20.0f) sum += expf(v - m);
+    }
+    sv[tid] = sum;
+    si[tid] = at;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sv[tid] += sv[tid + stride];
+            si[tid] = min(si[tid], si[tid + stride]);
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float tot = sv[0];
+        float prob = (tot > 0.0f && isfinite(tot)) ? (1.0f / tot) : 0.0f;
+        out_tok_prob[0] = si[0] < n ? si[0] : -1;
+        out_tok_prob[1] = __float_as_int(prob);
+    }
+}
+
 // ============================================================================
 // Architecture 1: Nemotron-H Mamba-2 + NoPE GQA Kernels
 // ============================================================================

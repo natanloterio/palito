@@ -184,8 +184,11 @@ struct MtpWork {
 const MOE_GROUP: usize = 4;
 
 /// MTP draft tokens per verification batch without `--draft-tokens`
-/// (llama.cpp `--spec-draft-n-max 2`).
-const MTP_DRAFT_MAX: usize = 2;
+/// (Atomic `MtpWindow` selects per-step width `T` in `1..=4`, i.e. up to 3 drafts).
+const MTP_DRAFT_MAX: usize = 3;
+
+/// Truncated MTP draft LM-head vocabulary size (`engine/src/poly/qwen4.hpp:189` `guess_vocab`).
+const MTP_DRAFT_VOCAB: usize = 131_072;
 
 /// A drafting strategy the policy measures against plain decoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,6 +250,8 @@ struct SlotCache {
     /// Trunk residuals (`(mtp_unabsorbed.len() + 1) * hc_dim`) waiting to feed the MTP block.
     mtp_pending_h: Option<CudaSlice<f32>>,
     mtp_pending_pos: Option<usize>,
+    /// Next position in the MTP block's KV cache that has not yet been written or zeroed.
+    mtp_kv_pos: usize,
     /// Verified tokens before `mtp_pending_pos` whose trunk residuals are in `mtp_pending_h`
     /// but have not yet been absorbed into the MTP KV cache.
     mtp_unabsorbed: Vec<i32>,
@@ -255,6 +260,8 @@ struct SlotCache {
     deferred_token: Option<i32>,
     /// Drafting on or off, from measured tokens per second (`PALITO_MTP_ADAPTIVE=0`: always on).
     draft_policy: super::draft_policy::DraftPolicy,
+    /// Per-step confidence-adaptive MTP width controller (`1..=4`).
+    mtp_window: super::draft_policy::MtpWindow,
     mtp_last_end: Option<std::time::Instant>,
 }
 
@@ -1028,9 +1035,11 @@ impl Qwen4ExpCuda {
                     None
                 },
                 mtp_pending_pos: None,
+                mtp_kv_pos: 0,
                 mtp_unabsorbed: Vec::with_capacity(verify_max),
                 deferred_token: None,
                 draft_policy: super::draft_policy::DraftPolicy::new(draft_arms.len()),
+                mtp_window: super::draft_policy::MtpWindow::new(),
                 mtp_last_end: None,
                 logits: vec![0.0; p.vocab],
                 sampled_token: None,
@@ -1188,12 +1197,12 @@ impl Qwen4ExpCuda {
             logits: alloc_f32(p.vocab)?,
             argmax_scores: alloc_f32(MOE_GROUP * ARGMAX_BLOCKS)?,
             argmax_ids: alloc_i32(MOE_GROUP * ARGMAX_BLOCKS)?,
-            argmax_out: alloc_i32(1)?,
+            argmax_out: alloc_i32(2)?,
             dummy_f32: alloc_f32(1)?,
         };
 
         let ple_n_heads = p.ple.as_ref().map_or(0, |ps| ps.n_heads);
-        let pinned_tok = unsafe { cuda.alloc_pinned::<i32>(1) }.map_err(failure)?;
+        let pinned_tok = unsafe { cuda.alloc_pinned::<i32>(2) }.map_err(failure)?;
         let gdn_ple_live =
             ((num_gdn_layers * (gdn_hist_elems + gdn_state_elems) + ple_hist_elems) * 4) as u64;
         let kv_allocated_bytes = (options.slots as u64) * slot_kv_bytes;
@@ -1467,11 +1476,11 @@ impl Qwen4ExpCuda {
         self.slots[slot].state = State::default();
         self.slots[slot].sampled_token = None;
         self.slots[slot].mtp_pending_pos = None;
+        self.slots[slot].mtp_kv_pos = 0;
         self.slots[slot].mtp_unabsorbed.clear();
         self.slots[slot].deferred_token = None;
         self.slots[slot].mtp_last_end = None;
         self.prompt_rebalance_pending = true;
-        self.rebalances_done = 0;
         self.rebalanced_this_step = false;
         Ok(())
     }
@@ -1597,11 +1606,10 @@ impl Qwen4ExpCuda {
         let count = tokens.len();
         self.forward_chunk_inner(tokens, start_pos, false)?;
         if self.mtp.is_some() {
-            let slot = &self.slots[self.active_slot];
-            // Prompt chunks and drafting windows feed the MTP block; a window
-            // without drafting only keeps the pending `h` (its KV gets a gap that
-            // costs some acceptance later, never correctness).
-            if count > 1 || self.slot_arm(slot).is_some_and(DraftArm::uses_mtp) {
+            // Prompt chunks feed the MTP block; a 1-token plain evaluation only
+            // keeps the pending `h` (`mtp_zero_kv_gap` zeroes skipped KV rows when
+            // drafting resumes).
+            if count > 1 {
                 self.mtp_absorb(tokens, start_pos)?;
             } else {
                 self.mtp_keep_pending(count, start_pos)?;
@@ -3232,12 +3240,51 @@ impl Qwen4ExpCuda {
         Ok(())
     }
 
+    /// Zeroes skipped MTP KV and QSA indexer rows `[from_pos, to_pos)` before writing at `to_pos`.
+    fn mtp_zero_kv_gap(&mut self, from_pos: usize, to_pos: usize) -> Result<()> {
+        if to_pos <= from_pos || self.mtp.is_none() {
+            return Ok(());
+        }
+        let slot_idx = self.active_slot;
+        let q_idx = self.num_qsa_layers.saturating_sub(1);
+        let kv_w = self.params.kv_width();
+        let slot = &mut self.slots[slot_idx];
+        slot.keys[q_idx].zero_rows(&self.stream, from_pos, to_pos, kv_w)?;
+        slot.values[q_idx].zero_rows(&self.stream, from_pos, to_pos, kv_w)?;
+        if self.params.kpool > 0 {
+            let idx_dim = self.params.idx_head_dim;
+            let raw_start = from_pos * idx_dim;
+            let raw_end = (to_pos * idx_dim).min(slot.idx_k_raw[q_idx].len());
+            if raw_start < raw_end {
+                self.stream
+                    .memset_zeros(&mut slot.idx_k_raw[q_idx].slice_mut(raw_start..raw_end))
+                    .map_err(failure)?;
+            }
+            let p_start = (from_pos / self.params.kpool) * idx_dim;
+            let p_end = (to_pos.div_ceil(self.params.kpool) * idx_dim)
+                .min(slot.idx_k_pooled[q_idx].len());
+            if p_start < p_end {
+                self.stream
+                    .memset_zeros(&mut slot.idx_k_pooled[q_idx].slice_mut(p_start..p_end))
+                    .map_err(failure)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Runs the MTP block on `tokens.len()` pairs whose `h` rows are in
     /// `mtp_work.h_in`, at positions `pos0..`. With `draft`, also returns the
-    /// greedy token after the last pair and leaves that pair's output residual in
-    /// `h_in` row 0 for the next chained draft. The trunk's `work.res_hc` is kept.
-    fn mtp_forward(&mut self, tokens: &[i32], pos0: usize, draft: bool) -> Result<Option<i32>> {
+    /// greedy token and top-1 softmax probability after the last pair and leaves
+    /// that pair's output residual in `h_in` row 0 for the next chained draft.
+    /// The trunk's `work.res_hc` is kept.
+    fn mtp_forward(&mut self, tokens: &[i32], pos0: usize, draft: bool) -> Result<Option<(i32, f32)>> {
         let n = tokens.len();
+        let slot_idx = self.active_slot;
+        let kv_pos = self.slots[slot_idx].mtp_kv_pos;
+        if kv_pos < pos0 {
+            self.mtp_zero_kv_gap(kv_pos, pos0)?;
+        }
+        self.slots[slot_idx].mtp_kv_pos = pos0 + n;
         let w = self.params.width;
         let w_i32 = w as i32;
         let hc = self.params.hc;
@@ -3315,7 +3362,7 @@ impl Qwen4ExpCuda {
         hc: usize,
         pos0: usize,
         draft: bool,
-    ) -> Result<Option<i32>> {
+    ) -> Result<Option<(i32, f32)>> {
         let hc_dim = self.params.hc_dim();
         let eh_w = 2 * self.params.width;
         {
@@ -3361,8 +3408,8 @@ impl Qwen4ExpCuda {
                 .map_err(failure)?;
         }
         self.hc_head_mix(0, true)?;
-        let tok = self.argmax_from_mixed(None)?;
-        Ok(Some(tok))
+        let (tok, prob) = self.draft_argmax_prob()?;
+        Ok(Some((tok, prob)))
     }
 
     /// The hyper-connection head over row `row` of `work.res_hc` into `work.mixed`,
@@ -3422,47 +3469,51 @@ impl Qwen4ExpCuda {
         Ok(())
     }
 
-    /// Output projection of `work.mixed` and its argmax. With `store`, the id is
-    /// copied on the device to `mtp_work.verify_ids[store]` and not read back.
-    fn argmax_from_mixed(&mut self, store: Option<usize>) -> Result<i32> {
-        let vocab_i32 = self.params.vocab as i32;
+    /// Truncated MTP draft LM head (`131,072` rows) + GPU top-1 argmax and softmax
+    /// probability (`w4_likeliest`), returning `(token_id, prob)` via a single 8-byte D2H copy.
+    fn draft_argmax_prob(&mut self) -> Result<(i32, f32)> {
+        let draft_vocab = self.params.vocab.min(MTP_DRAFT_VOCAB);
+        let draft_vocab_i32 = draft_vocab as i32;
         let last_hidden = self.work.mixed.slice(0..self.params.width);
         let head = self.output.as_ref().unwrap_or(&self.embedding);
-        w4_project!(self, head, &last_hidden, &mut self.work.logits, 1);
-        let n_parts = ARGMAX_BLOCKS as i32;
+        let kernel = if self.matmul.f32_tiled() {
+            "w4_matvec_fast"
+        } else {
+            crate::cuda::generic_matvec_kernel("matvec", head.kind)
+        };
+        let grid = matvec_grid(self.matmul, head.kind, draft_vocab_i32, 1, head.width);
         w4_launch!(
             self,
-            "w4_argmax_stage1",
-            (ARGMAX_BLOCKS as u32, 1, 1),
-            &self.work.logits,
-            &vocab_i32,
-            &mut self.work.argmax_scores,
-            &mut self.work.argmax_ids
+            kernel,
+            grid,
+            &head.bytes,
+            &head.kind,
+            &last_hidden,
+            &mut self.work.logits,
+            &head.width,
+            &draft_vocab_i32,
+            &self.work.zero_ids,
+            &0i32,
+            &0i32
         );
         w4_launch!(
             self,
-            "w4_argmax_stage2",
+            "w4_likeliest",
             (1, 1, 1),
-            &self.work.argmax_scores,
-            &self.work.argmax_ids,
-            &n_parts,
+            &self.work.logits,
+            &draft_vocab_i32,
             &mut self.work.argmax_out
         );
-        if let Some(i) = store {
-            let mw = self.mtp_work.as_mut().expect("mtp work");
-            self.stream
-                .memcpy_dtod(&self.work.argmax_out.slice(0..1), &mut mw.verify_ids.slice_mut(i..i + 1))
-                .map_err(failure)?;
-            return Ok(-1);
-        }
         self.stream
             .memcpy_dtoh(&self.work.argmax_out, &mut self.pinned_tok)
             .map_err(failure)?;
-        let tok = self.pinned_tok.as_slice().map_err(failure)?[0];
-        if tok < 0 || tok as usize >= self.params.vocab {
-            return Err(Error::Backend("nonfinite qwen4exp CUDA logits during argmax".into()));
+        let out = self.pinned_tok.as_slice().map_err(failure)?;
+        let tok = out[0];
+        let prob = f32::from_bits(out[1] as u32);
+        if tok < 0 || tok as usize >= draft_vocab {
+            return Err(Error::Backend("nonfinite qwen4exp CUDA logits during draft argmax".into()));
         }
-        Ok(tok)
+        Ok((tok, prob))
     }
 
     /// Greedy token after each of the first `rows` trunk rows, into
@@ -3548,14 +3599,71 @@ impl Qwen4ExpCuda {
     }
 
     /// The drafting arm the slot's next sampling call uses, or None for plain decoding.
+    /// MTP arms are governed per step by `SlotCache::mtp_window` (`1..=4`).
     fn slot_arm(&self, slot: &SlotCache) -> Option<DraftArm> {
         if self.draft_arms.is_empty() {
             None
-        } else if !self.draft_adaptive {
+        } else if !self.draft_adaptive || self.draft_arms[0].uses_mtp() {
             Some(self.draft_arms[0])
         } else {
             slot.draft_policy.arm().map(|i| self.draft_arms[i])
         }
+    }
+
+    /// Recent trunk expert-cache hit fraction (`1.0` when all experts reside in VRAM).
+    fn expert_hit_rate(&self) -> f64 {
+        let (mut hits, mut routed) = (0u64, 0u64);
+        for layer in &self.layers[..self.params.layers] {
+            if let DevFfn::Moe {
+                store: DevExpertStore::Offloaded { cache, .. },
+                ..
+            } = &layer.ffn
+            {
+                hits += cache.hits;
+                routed += cache.routed;
+            }
+        }
+        if routed < 64 {
+            1.0
+        } else {
+            hits as f64 / routed as f64
+        }
+    }
+
+    /// Maximum verification width `1..=4` (`1 + max_drafts`) allowed for `MtpWindow`
+    /// given `max_drafts` and current expert-cache hit rate.
+    fn mtp_window_limit(&self, max_drafts: usize) -> usize {
+        if max_drafts == 0 {
+            return 1;
+        }
+        let max_w = (1 + max_drafts).min(4);
+        if !self.draft_adaptive {
+            return max_w;
+        }
+        let hit = self.expert_hit_rate();
+        if hit < 0.90 {
+            max_w.min(2)
+        } else if hit < 0.97 {
+            max_w.min(3)
+        } else {
+            max_w
+        }
+    }
+
+    /// Records an MTP round of verification width `width` (`1..=4`) and `committed`
+    /// accepted tokens (`1..=width`) into `slot.mtp_window` when the cache is warm.
+    fn record_mtp_round(&mut self, width: usize, committed: usize, probs: &[f32]) {
+        let now = std::time::Instant::now();
+        let warm = self.expert_counts.is_none() || self.rebalances_done >= 4;
+        let rebalanced = self.rebalanced_this_step;
+        let slot = &mut self.slots[self.active_slot];
+        if warm && !rebalanced && let Some(prev) = slot.mtp_last_end {
+            let ms = (now - prev).as_secs_f64() * 1000.0;
+            if ms > 0.0 && ms <= 1000.0 {
+                slot.mtp_window.observe(width, committed, probs, ms, false);
+            }
+        }
+        slot.mtp_last_end = Some(now);
     }
 
     fn flush_deferred_eval(&mut self) -> Result<()> {
@@ -3615,20 +3723,27 @@ impl Qwen4ExpCuda {
             Vec::new()
         };
         let from_lookup = !lookup_drafts.is_empty();
-        let drafts = if from_lookup {
-            lookup_drafts
+        let (drafts, probs) = if from_lookup {
+            (lookup_drafts, Vec::new())
         } else if arm.uses_mtp()
             && limit(self.mtp_draft_max) > 0
             && self.slots[slot_idx].mtp_pending_pos == Some(position - 1)
         {
-            self.mtp_draft(anchor, position, limit(self.mtp_draft_max), &stop)?
+            let (d, p) = self.mtp_draft(anchor, position, limit(self.mtp_draft_max), &stop)?;
+            if d.is_empty() {
+                self.flush_deferred_eval()?;
+                let out = vec![self.sample_greedy()?];
+                self.record_mtp_round(1, 1, &[]);
+                return Ok(out);
+            }
+            (d, p)
         } else {
             self.flush_deferred_eval()?;
             return Ok(vec![self.sample_greedy()?]);
         };
         self.slots[slot_idx].deferred_token = None;
         lap(self, 0)?;
-        self.verify_drafts(anchor, drafts, from_lookup, maximum, true, &stop, &mut lap)
+        self.verify_drafts(anchor, drafts, probs, from_lookup, maximum, true, &stop, &mut lap)
     }
 
     /// Greedy speculative step when `g0` was already evaluated: drafts tokens with
@@ -3675,30 +3790,49 @@ impl Qwen4ExpCuda {
             Vec::new()
         };
         let from_lookup = !lookup_drafts.is_empty();
-        let drafts = if from_lookup {
-            lookup_drafts
+        let (drafts, probs) = if from_lookup {
+            (lookup_drafts, Vec::new())
         } else if arm.uses_mtp()
             && limit(self.mtp_draft_max) > 0
             && self.slots[slot_idx].mtp_pending_pos == Some(position - 1)
         {
-            self.mtp_draft(g0, position, limit(self.mtp_draft_max), &stop)?
+            let (d, p) = self.mtp_draft(g0, position, limit(self.mtp_draft_max), &stop)?;
+            if d.is_empty() {
+                return Ok(vec![g0]);
+            }
+            (d, p)
         } else {
             return Ok(vec![g0]);
         };
         lap(self, 0)?;
-        self.verify_drafts(g0, drafts, from_lookup, maximum, false, &stop, &mut lap)
+        self.verify_drafts(g0, drafts, probs, from_lookup, maximum, false, &stop, &mut lap)
     }
 
     /// Up to `n_draft` tokens after `g0` from the MTP block, joining any unabsorbed
-    /// verified tokens from the previous window into the first MTP pass.
+    /// verified tokens from the previous window into the first MTP pass and choosing
+    /// verification width `1..=4` (`0..=3` drafts) via `MtpWindow`.
     fn mtp_draft(
         &mut self,
         g0: i32,
         position: usize,
         n_draft: usize,
         stop: &dyn Fn(&Self, i32) -> bool,
-    ) -> Result<Vec<i32>> {
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
         let slot_idx = self.active_slot;
+        let max_w = self.mtp_window_limit(n_draft);
+        let probe = if self.draft_adaptive {
+            self.slots[slot_idx].mtp_window.probe(max_w)
+        } else {
+            max_w
+        };
+        let should_start = if self.draft_adaptive {
+            probe > 1 || (probe == 0 && self.slots[slot_idx].mtp_window.start(false))
+        } else {
+            max_w > 1
+        };
+        if !should_start {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let hc_dim = self.params.hc_dim();
         let mut first_toks = {
             let slot = &mut self.slots[slot_idx];
@@ -3715,24 +3849,36 @@ impl Qwen4ExpCuda {
         let first_pos = position - first_toks.len();
         first_toks.push(g0);
         let mut drafts = Vec::with_capacity(n_draft);
-        let first_next = self
+        let mut probs = Vec::with_capacity(n_draft);
+        let (first_next, first_prob) = self
             .mtp_forward(&first_toks, first_pos, true)?
             .expect("draft token");
         drafts.push(first_next);
+        probs.push(first_prob);
         if !stop(self, first_next) {
             let mut tok = first_next;
-            for k in 1..n_draft {
-                let next = self
+            let mut width = 2usize;
+            while width < max_w
+                && if probe != 0 {
+                    width < probe
+                } else {
+                    self.slots[slot_idx].mtp_window.extend(width, &probs)
+                }
+            {
+                let k = width - 1;
+                let (next, prob) = self
                     .mtp_forward(&[tok], position + k, true)?
                     .expect("draft token");
                 drafts.push(next);
+                probs.push(prob);
+                width += 1;
                 if stop(self, next) {
                     break;
                 }
                 tok = next;
             }
         }
-        Ok(drafts)
+        Ok((drafts, probs))
     }
 
     /// Verifies `[g0, drafts]` at the slot's position with one trunk batch and
@@ -3742,6 +3888,7 @@ impl Qwen4ExpCuda {
         &mut self,
         g0: i32,
         drafts: Vec<i32>,
+        probs: Vec<f32>,
         from_lookup: bool,
         maximum: usize,
         anchor_already_emitted: bool,
@@ -3861,6 +4008,9 @@ impl Qwen4ExpCuda {
         if self.counts_staged {
             self.rebalance_experts()?;
         }
+        if !from_lookup {
+            self.record_mtp_round(batch.len(), evaluated, &probs);
+        }
         Ok(out)
     }
 }
@@ -3976,14 +4126,16 @@ impl Backend for Qwen4ExpCuda {
         } else {
             return Ok(vec![self.sample_greedy()?]);
         };
-        let now = std::time::Instant::now();
-        let warm = self.expert_counts.is_none() || self.rebalances_done >= 4;
-        let rebalanced = self.rebalanced_this_step;
-        let s = &mut self.slots[slot];
-        if warm && !rebalanced && let Some(prev) = s.mtp_last_end {
-            s.draft_policy.record(out.len(), (now - prev).as_nanos() as u64);
+        if !self.draft_arms.first().is_some_and(|a| a.uses_mtp()) {
+            let now = std::time::Instant::now();
+            let warm = self.expert_counts.is_none() || self.rebalances_done >= 4;
+            let rebalanced = self.rebalanced_this_step;
+            let s = &mut self.slots[slot];
+            if warm && !rebalanced && let Some(prev) = s.mtp_last_end {
+                s.draft_policy.record(out.len(), (now - prev).as_nanos() as u64);
+            }
+            s.mtp_last_end = Some(now);
         }
-        s.mtp_last_end = Some(now);
         Ok(out)
     }
 

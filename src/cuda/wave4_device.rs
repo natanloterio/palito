@@ -162,6 +162,7 @@ pub(in crate::cuda) const WAVE4_KERNELS: &[&str] = &[
     "w4_softcap_inplace",
     "w4_argmax_stage1",
     "w4_argmax_stage2",
+    "w4_likeliest",
     "w4_mamba2_conv_silu",
     "w4_mamba2_scan",
     "w4_grouped_rms_norm_inplace",

@@ -699,6 +699,60 @@ impl KvBuffer {
             }
         })
     }
+
+    /// Zeroes rows `[from_row, to_row)` (`row_width` elements per row).
+    pub(super) fn zero_rows(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        from_row: usize,
+        to_row: usize,
+        row_width: usize,
+    ) -> Result<()> {
+        if to_row <= from_row {
+            return Ok(());
+        }
+        match self {
+            Self::F32(buf) => {
+                let start = from_row * row_width;
+                let end = (to_row * row_width).min(buf.len());
+                if start < end {
+                    stream
+                        .memset_zeros(&mut buf.slice_mut(start..end))
+                        .map_err(failure)?;
+                }
+            }
+            Self::F16(buf) => {
+                let start = from_row * row_width;
+                let end = (to_row * row_width).min(buf.len());
+                if start < end {
+                    stream
+                        .memset_zeros(&mut buf.slice_mut(start..end))
+                        .map_err(failure)?;
+                }
+            }
+            Self::Q8(buf) => {
+                let rw = (row_width / 32) * 9;
+                let start = from_row * rw;
+                let end = (to_row * rw).min(buf.len());
+                if start < end {
+                    stream
+                        .memset_zeros(&mut buf.slice_mut(start..end))
+                        .map_err(failure)?;
+                }
+            }
+            Self::Q4(buf) => {
+                let rw = (row_width / 32) * 5;
+                let start = from_row * rw;
+                let end = (to_row * rw).min(buf.len());
+                if start < end {
+                    stream
+                        .memset_zeros(&mut buf.slice_mut(start..end))
+                        .map_err(failure)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 // Launch arguments: the device pointer of whichever buffer the profile holds; the

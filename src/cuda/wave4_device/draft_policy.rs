@@ -156,9 +156,153 @@ impl DraftPolicy {
     }
 }
 
+/// Compare actual verification widths `1..=4`. A deeper proposal earns a token only
+/// when every preceding proposal matches, even if its own confidence is high
+/// (mirrors Atomic `engine/src/poly/mtp_window.hpp`).
+#[derive(Clone, Debug, Default)]
+pub(super) struct MtpWindow {
+    samples: [MtpSample; 5],
+    acceptance: [MtpAcceptance; 3],
+    step: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MtpSample {
+    rows: f64,
+    ms: f64,
+    rounds: f64,
+    count: u64,
+    last: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MtpAcceptance {
+    trials: f64,
+    hits: f64,
+    predicted: f64,
+}
+
+impl MtpAcceptance {
+    fn mean(&self) -> f64 {
+        (self.hits + 2.0) / (self.trials + 3.0)
+    }
+
+    fn calibrated(&self, p: f64) -> f64 {
+        (p * (self.hits + 4.0) / (self.predicted + 4.0)).clamp(0.0, 1.0)
+    }
+}
+
+impl MtpWindow {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    fn cost(&self, w: usize) -> f64 {
+        let s = &self.samples[w];
+        if s.rounds > 0.0 {
+            s.ms / s.rounds
+        } else {
+            0.0
+        }
+    }
+
+    pub(super) fn rate(&self, w: usize) -> f64 {
+        let s = &self.samples[w];
+        if s.ms > 0.0 {
+            1000.0 * s.rows / s.ms
+        } else {
+            0.0
+        }
+    }
+
+    /// Zero lets confidence decide. Occasionally measure an exact legal
+    /// width so even a chain previously judged too costly can recover.
+    pub(super) fn probe(&self, limit: usize) -> usize {
+        if limit < 2 {
+            return 1;
+        }
+        let limit = limit.min(4);
+        let mut oldest = 2usize;
+        for w in 1..=limit {
+            let a = &self.samples[w];
+            let b = &self.samples[oldest];
+            if (a.count < 2 && b.count >= 2)
+                || ((a.count < 2) == (b.count < 2) && a.last < b.last)
+            {
+                oldest = w;
+            }
+        }
+        let s = &self.samples[oldest];
+        if s.count < 2 || self.step.saturating_sub(s.last) >= 96 {
+            oldest
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn start(&self, ready: bool) -> bool {
+        ready || self.rate(1) <= 1.03 * self.rate(2)
+    }
+
+    /// Decide before paying for the next draft. Its confidence is unknown,
+    /// so use its acceptance conditional on reaching that depth.
+    pub(super) fn extend(&self, width: usize, p: &[f32]) -> bool {
+        if !(2..=3).contains(&width) {
+            return false;
+        }
+        let mut prefix = 1.0f64;
+        let mut rows = 1.0f64;
+        for (i, &pi) in p.iter().take(width - 1).enumerate() {
+            prefix *= self.acceptance[i].calibrated(pi as f64);
+            rows += prefix;
+        }
+        let gain = prefix * self.acceptance[width - 1].mean();
+        let current = self.cost(width);
+        let extra = (self.cost(width + 1) - current).max(0.0);
+        gain * current > rows * extra
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        width: usize,
+        committed: usize,
+        p: &[f32],
+        ms: f64,
+        recorded: bool,
+    ) {
+        if recorded || !(ms > 0.0) || !ms.is_finite() || !(1..=4).contains(&width) {
+            return;
+        }
+        for s in &mut self.samples {
+            s.rows *= 0.97;
+            s.ms *= 0.97;
+            s.rounds *= 0.97;
+        }
+        self.step += 1;
+        let s = &mut self.samples[width];
+        s.rows += committed as f64;
+        s.ms += ms;
+        s.rounds += 1.0;
+        s.count += 1;
+        s.last = self.step;
+        // The first mismatch is a rejection. Later proposals were never
+        // independently checked and provide no conditional hit evidence.
+        for (i, &pi) in p
+            .iter()
+            .enumerate()
+            .take((width - 1).min(committed).min(self.acceptance.len()))
+        {
+            let a = &mut self.acceptance[i];
+            a.trials = 0.96 * a.trials + 1.0;
+            a.hits = 0.96 * a.hits + if i + 1 < committed { 1.0 } else { 0.0 };
+            a.predicted = 0.96 * a.predicted + pi as f64;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DraftPolicy, EXPLOIT_CALLS, LOSING_WINDOWS, PROBE_CALLS};
+    use super::{DraftPolicy, EXPLOIT_CALLS, LOSING_WINDOWS, MtpWindow, PROBE_CALLS};
 
     /// Runs `calls` sampling calls; arm `i` emits `arm_tokens[i]` tokens in
     /// `arm_ns[i]`, plain decoding 1 token in `plain_ns`.
@@ -252,5 +396,46 @@ mod tests {
         let mut p = DraftPolicy::new(2);
         run(&mut p, 3 * PROBE_CALLS, &[1, 2], &[6_000_000, 12_000_000], 5_000_000);
         assert_eq!(p.arm(), None);
+    }
+
+    #[test]
+    fn mtp_window_probes_calibrates_and_drops_to_one_when_losing() {
+        let mut plan = MtpWindow::new();
+        let high = [0.99f32, 0.99, 0.99];
+        let low = [0.05f32, 0.99, 0.99];
+        plan.observe(2, 2, &high, 900.0, true);
+        plan.observe(2, 2, &high, 0.0, false);
+        assert_eq!(plan.rate(2), 0.0);
+        assert_eq!(plan.probe(4), 2);
+        assert_eq!(plan.probe(1), 1);
+        for _ in 0..8 {
+            let w = plan.probe(4);
+            assert!((1..=4).contains(&w));
+            plan.observe(w, w, &high, 10.0 + 3.0 * w as f64, false);
+        }
+        assert_eq!(plan.probe(4), 0);
+        assert!(plan.start(false));
+        assert!(plan.extend(2, &high));
+        assert!(!plan.extend(2, &low));
+        assert!(plan.extend(3, &high));
+        assert!(!plan.extend(3, &low));
+        for _ in 0..100 {
+            plan.observe(2, 1, &high, 30.0, false);
+        }
+        assert!(!plan.start(false));
+        assert!(plan.start(true));
+        assert_eq!(plan.probe(2), 1);
+        assert!(plan.probe(4) >= 1);
+        for _ in 0..50 {
+            plan.observe(3, 3, &high, 100.0, false);
+        }
+        assert!(!plan.extend(2, &high));
+
+        let mut reject = MtpWindow::new();
+        for _ in 0..60 {
+            reject.observe(2, 2, &high, 16.0, false);
+            reject.observe(3, 2, &high, 19.0, false);
+        }
+        assert!(!reject.extend(2, &high));
     }
 }

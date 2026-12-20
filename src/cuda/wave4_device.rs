@@ -57,41 +57,54 @@ macro_rules! w4_project {
                 &t.rows,
                 &n_i32
             );
-        } else if n_i32 <= 4
-            && $self.matmul.f32_tiled()
-            && t.kind == 12
-            && t.width % 256 == 0
-        {
-            // Short Q4_K batches (MTP verification): each weight decoded once for all
-            // inputs, every column bit-identical to its single-input decode.
-            let grid = matvec_grid($self.matmul, t.kind, t.rows, 1, t.width);
-            w4_launch!(
-                $self,
-                "w4_matvec_q4k_cols",
-                grid,
-                &t.bytes,
-                $x,
-                $y,
-                &t.width,
-                &t.rows,
-                &n_i32
-            );
         } else if n_i32 <= 4 && $self.matmul.f32_tiled() {
-            // Short batches (MTP verification): decode numerics per row, weights
-            // read once (column blocks of a row block are adjacent).
+            // Short batches (MTP verification): decode each weight block once in
+            // registers for all NC = 2..4 inputs, bit-identical to single-input decode.
+            let cols_kernel = match (t.kind, n_i32) {
+                (8, 2) if t.width % 32 == 0 => Some("w4_matvec_q8_0_c2"),
+                (8, 3) if t.width % 32 == 0 => Some("w4_matvec_q8_0_c3"),
+                (8, 4) if t.width % 32 == 0 => Some("w4_matvec_q8_0_c4"),
+                (12, 2) if t.width % 256 == 0 => Some("w4_matvec_q4k_c2"),
+                (12, 3) if t.width % 256 == 0 => Some("w4_matvec_q4k_c3"),
+                (12, 4) if t.width % 256 == 0 => Some("w4_matvec_q4k_c4"),
+                (13, 2) if t.width % 256 == 0 => Some("w4_matvec_q5k_c2"),
+                (13, 3) if t.width % 256 == 0 => Some("w4_matvec_q5k_c3"),
+                (13, 4) if t.width % 256 == 0 => Some("w4_matvec_q5k_c4"),
+                (14, 2) if t.width % 256 == 0 => Some("w4_matvec_q6k_c2"),
+                (14, 3) if t.width % 256 == 0 => Some("w4_matvec_q6k_c3"),
+                (14, 4) if t.width % 256 == 0 => Some("w4_matvec_q6k_c4"),
+                (30, _) if t.width % 256 == 0 => Some("w4_matvec_bf16_cols"),
+                (1, _) if t.width % 256 == 0 => Some("w4_matvec_f16_cols"),
+                (0, _) if t.width % 128 == 0 => Some("w4_matvec_f32_cols"),
+                _ => None,
+            };
             let (gx, gy, gz) = matvec_grid($self.matmul, t.kind, t.rows, 1, t.width);
-            w4_launch!(
-                $self,
-                "w4_matvec_cols",
-                (gx * n_i32 as u32, gy, gz),
-                &t.bytes,
-                &t.kind,
-                $x,
-                $y,
-                &t.width,
-                &t.rows,
-                &n_i32
-            );
+            if let Some(kernel) = cols_kernel {
+                w4_launch!(
+                    $self,
+                    kernel,
+                    (gx, gy, gz),
+                    &t.bytes,
+                    $x,
+                    $y,
+                    &t.width,
+                    &t.rows,
+                    &n_i32
+                );
+            } else {
+                w4_launch!(
+                    $self,
+                    "w4_matvec_cols",
+                    (gx * n_i32 as u32, gy, gz),
+                    &t.bytes,
+                    &t.kind,
+                    $x,
+                    $y,
+                    &t.width,
+                    &t.rows,
+                    &n_i32
+                );
+            }
         } else {
             w4_launch!(
                 $self,
@@ -156,6 +169,21 @@ pub(in crate::cuda) const WAVE4_KERNELS: &[&str] = &[
     "w4_mtp_concat",
     "w4_matvec_cols",
     "w4_matvec_q4k_cols",
+    "w4_matvec_q8_0_c2",
+    "w4_matvec_q8_0_c3",
+    "w4_matvec_q8_0_c4",
+    "w4_matvec_q4k_c2",
+    "w4_matvec_q4k_c3",
+    "w4_matvec_q4k_c4",
+    "w4_matvec_q5k_c2",
+    "w4_matvec_q5k_c3",
+    "w4_matvec_q5k_c4",
+    "w4_matvec_q6k_c2",
+    "w4_matvec_q6k_c3",
+    "w4_matvec_q6k_c4",
+    "w4_matvec_bf16_cols",
+    "w4_matvec_f16_cols",
+    "w4_matvec_f32_cols",
     "w4_add_inplace",
     "w4_add_row_bias",
     "w4_rms_norm",
@@ -227,10 +255,11 @@ pub(in crate::cuda) fn compile_wave4_functions(
         KvFormat::Q4 => "#define CUDA_KV_Q4 1\n#define W4_KV_FMT_Q4 1\n",
     };
     let cu_src = format!(
-        "{kv_define}#define CUDA_PACKED_DECODE\n#define CUDA_NATIVE_HALF 1\n{}\n{}\n{}",
+        "{kv_define}#define CUDA_PACKED_DECODE\n#define CUDA_NATIVE_HALF 1\n{}\n{}\n{}\n{}",
         include_str!("kernels.cu"),
         include_str!("prefill.cu"),
-        include_str!("wave4.cu")
+        include_str!("wave4.cu"),
+        include_str!("wave4_cols.cu")
     );
     let ptx = cache::compile(
         cache_dir,
@@ -307,5 +336,173 @@ pub(in crate::cuda) fn open_slots(
             )?))
         }
         _ => Err(invalid("unsupported Wave-4 CUDA architecture")),
+    }
+}
+
+#[cfg(test)]
+mod wave4_cols_tests {
+    use super::*;
+    use crate::cuda::{CudaMatmul, matvec_grid};
+    use cudarc::driver::{LaunchConfig, PushKernelArg};
+
+    fn make_weights(kind: i32, width: usize, rows: usize) -> Vec<u8> {
+        let mut seed = 0x1234_5678_9abc_def0u64 ^ ((kind as u64) << 16) ^ (width as u64);
+        let mut next = || -> u32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 32) as u32
+        };
+        let (bs, nb) = match kind {
+            0 => (1, 4),
+            1 => (1, 2),
+            8 => (32, 34),
+            12 => (256, 144),
+            13 => (256, 176),
+            14 => (256, 210),
+            30 => (1, 2),
+            _ => unreachable!(),
+        };
+        let total_blocks = (rows * width) / bs;
+        let mut out = vec![0u8; total_blocks * nb];
+        for b in 0..total_blocks {
+            let off = b * nb;
+            match kind {
+                0 => {
+                    let v = (((next() & 0xffff) as f32) / 32768.0 - 1.0) * 0.5;
+                    out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                }
+                1 => {
+                    let v = (((next() & 0xffff) as f32) / 32768.0 - 1.0) * 0.5;
+                    out[off..off + 2].copy_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes());
+                }
+                30 => {
+                    let v = (((next() & 0xffff) as f32) / 32768.0 - 1.0) * 0.5;
+                    out[off..off + 2].copy_from_slice(&half::bf16::from_f32(v).to_bits().to_le_bytes());
+                }
+                8 => {
+                    let d = half::f16::from_f32(0.01 + ((next() & 0xff) as f32) * 0.0002).to_bits();
+                    out[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                    for j in 2..34 {
+                        out[off + j] = (next() & 0xff) as u8;
+                    }
+                }
+                12 | 13 => {
+                    let d = half::f16::from_f32(0.01 + ((next() & 0x3f) as f32) * 0.0005).to_bits();
+                    let dm = half::f16::from_f32(0.005 + ((next() & 0x3f) as f32) * 0.0003).to_bits();
+                    out[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                    out[off + 2..off + 4].copy_from_slice(&dm.to_le_bytes());
+                    for j in 4..nb {
+                        out[off + j] = (next() & 0xff) as u8;
+                    }
+                }
+                14 => {
+                    for j in 0..208 {
+                        out[off + j] = (next() & 0xff) as u8;
+                    }
+                    let d = half::f16::from_f32(0.01 + ((next() & 0x3f) as f32) * 0.0005).to_bits();
+                    out[off + 208..off + 210].copy_from_slice(&d.to_le_bytes());
+                }
+                _ => unreachable!(),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn wave4_cols_match_single_decode_bits() {
+        let cuda = CudaContext::new(0).unwrap();
+        let stream = cuda.default_stream();
+        let f = compile_wave4_functions(&cuda, 12, 0, None, KvFormat::F32).unwrap();
+        let cases: &[(i32, [&str; 3], &[(usize, usize)])] = &[
+            (
+                8,
+                ["w4_matvec_q8_0_c2", "w4_matvec_q8_0_c3", "w4_matvec_q8_0_c4"],
+                &[(256, 260), (512, 2048), (2048, 257), (4096, 17), (8192, 260), (96, 33)],
+            ),
+            (
+                12,
+                ["w4_matvec_q4k_c2", "w4_matvec_q4k_c3", "w4_matvec_q4k_c4"],
+                &[(256, 260), (512, 257), (2048, 260), (4096, 17)],
+            ),
+            (
+                13,
+                ["w4_matvec_q5k_c2", "w4_matvec_q5k_c3", "w4_matvec_q5k_c4"],
+                &[(256, 17), (512, 257), (2048, 260), (4096, 17)],
+            ),
+            (
+                14,
+                ["w4_matvec_q6k_c2", "w4_matvec_q6k_c3", "w4_matvec_q6k_c4"],
+                &[(256, 17), (512, 257), (2048, 260)],
+            ),
+            (
+                30,
+                ["w4_matvec_bf16_cols"; 3],
+                &[(256, 17), (2048, 128), (2048, 257)],
+            ),
+            (1, ["w4_matvec_f16_cols"; 3], &[(256, 17), (2048, 257)]),
+            (0, ["w4_matvec_f32_cols"; 3], &[(128, 17), (2048, 256)]),
+        ];
+        for &(kind, kernels, shapes) in cases {
+            for &(width, rows) in shapes {
+                let w_host = make_weights(kind, width, rows);
+                let d_w = stream.clone_htod(&w_host).unwrap();
+                let x_host: Vec<f32> = (0..4 * width)
+                    .map(|i| (((i * 37 + 13) % 1009) as f32 - 504.0) / 300.0)
+                    .collect();
+                let d_x = stream.clone_htod(&x_host).unwrap();
+                let d_zero = stream.alloc_zeros::<i32>(1).unwrap();
+                let w_i32 = width as i32;
+                let r_i32 = rows as i32;
+                let grid = matvec_grid(CudaMatmul::Int8Fast, kind, r_i32, 1, w_i32);
+                let cfg = LaunchConfig {
+                    grid_dim: grid,
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+
+                // Reference: 4 separate single-input w4_matvec_fast calls.
+                let mut refs = Vec::new();
+                for c in 0..4usize {
+                    let xc = d_x.slice(c * width..(c + 1) * width);
+                    let mut yc = stream.alloc_zeros::<f32>(rows).unwrap();
+                    let mut b = stream.launch_builder(&f["w4_matvec_fast"]);
+                    b.arg(&d_w)
+                        .arg(&kind)
+                        .arg(&xc)
+                        .arg(&mut yc)
+                        .arg(&w_i32)
+                        .arg(&r_i32)
+                        .arg(&d_zero)
+                        .arg(&0i32)
+                        .arg(&0i32);
+                    unsafe { b.launch(cfg) }.unwrap();
+                    refs.push(stream.clone_dtoh(&yc).unwrap());
+                }
+
+                for (idx, ncols) in [2i32, 3, 4].into_iter().enumerate() {
+                    let kernel = kernels[idx];
+                    let mut d_y = stream.alloc_zeros::<f32>(ncols as usize * rows).unwrap();
+                    let mut b = stream.launch_builder(&f[kernel]);
+                    b.arg(&d_w)
+                        .arg(&d_x)
+                        .arg(&mut d_y)
+                        .arg(&w_i32)
+                        .arg(&r_i32)
+                        .arg(&ncols);
+                    unsafe { b.launch(cfg) }.unwrap();
+                    let got = stream.clone_dtoh(&d_y).unwrap();
+                    for c in 0..ncols as usize {
+                        for r in 0..rows {
+                            let g = got[c * rows + r];
+                            let e = refs[c][r];
+                            assert_eq!(
+                                g.to_bits(),
+                                e.to_bits(),
+                                "{kernel} kind={kind} w={width} r={rows} nc={ncols} c={c} row={r}: got={g} exp={e}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

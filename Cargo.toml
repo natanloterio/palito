@@ -160,3 +160,7 @@ jsonschema = { version = "0.29", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 metal = { version = "0.32", optional = true }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

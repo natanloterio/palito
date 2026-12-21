@@ -530,8 +530,13 @@ mod wave4_cols_tests {
         let f = compile_wave4_functions(&cuda, major, minor, None, KvFormat::F32).unwrap();
         let kind = 8i32;
 
-        // 1. Packed QKV: test exact Qwen4 shape (2048 -> 8192/512/512) and a small misaligned shape.
-        for &(width, q_rows, k_rows, v_rows) in &[(2048usize, 8192usize, 512usize, 512usize), (256, 35, 19, 17)] {
+        // 1. Packed QKV: test exact Qwen4 shape (2048 -> 8192/512/512), a small misaligned shape,
+        // and warps > 1 with a partial CTA tile (rows < 8 / warps).
+        for &(width, q_rows, k_rows, v_rows) in &[
+            (2048usize, 8192usize, 512usize, 512usize),
+            (256, 35, 19, 17),
+            (512, 1, 1, 1),
+        ] {
             let d_wq = stream.clone_htod(&make_weights(kind, width, q_rows)).unwrap();
             let d_wk = stream.clone_htod(&make_weights(kind, width, k_rows)).unwrap();
             let d_wv = stream.clone_htod(&make_weights(kind, width, v_rows)).unwrap();
@@ -590,8 +595,9 @@ mod wave4_cols_tests {
             }
         }
 
-        // 2. Packed gate/up + SwiGLU: test exact Qwen4 shape (2048 -> 512) and a small misaligned shape.
-        for &(width, rows) in &[(2048usize, 512usize), (256, 37)] {
+        // 2. Packed gate/up + SwiGLU: test exact Qwen4 shape (2048 -> 512), a small misaligned shape,
+        // and warps > 1 with a partial CTA tile (rows < 8 / warps).
+        for &(width, rows) in &[(2048usize, 512usize), (256, 37), (512, 3)] {
             let d_gate = stream.clone_htod(&make_weights(kind, width, rows)).unwrap();
             let d_up = stream.clone_htod(&make_weights(kind, width, rows)).unwrap();
             let d_zero = stream.alloc_zeros::<i32>(4).unwrap();

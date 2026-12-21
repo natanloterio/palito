@@ -81,11 +81,61 @@ __device__ __forceinline__ void w4_matvec_q8_0_cols_impl(const u8 *__restrict__ 
     const int row = (int)blockIdx.x * (8 / warps) + warp / warps;
 
     float acc[NC];
-    if (row < rows) {
-        w4_q8_0_row_part_n<NC>(w, x, (u64)row * width, width, lane, part, warps, acc);
-    } else {
 #pragma unroll
-        for (int c = 0; c < NC; c++) acc[c] = 0.0f;
+    for (int c = 0; c < NC; c++) acc[c] = 0.0f;
+
+    if (row < rows) {
+        const int num_blocks = width >> 5;
+        const u8 *row_ptr = w + (u64)row * (u64)num_blocks * 34;
+        const int sub = lane >> 3;
+        const int elem = (lane & 7) << 2;
+        const int stride = warps << 2;
+        int b = (part << 2) + sub;
+
+        for (; b + 3 * stride < num_blocks; b += 4 * stride) {
+            float d[4];
+            unsigned int q[4];
+#pragma unroll
+            for (int u = 0; u < 4; u++) {
+                const u8 *p = row_ptr + (u64)(b + u * stride) * 34;
+                d[u] = half_value_bits(__ldg((const unsigned short *)p));
+                unsigned short lo = __ldg((const unsigned short *)(p + 2 + elem));
+                unsigned short hi = __ldg((const unsigned short *)(p + 4 + elem));
+                q[u] = (unsigned int)lo | ((unsigned int)hi << 16);
+            }
+#pragma unroll
+            for (int u = 0; u < 4; u++) {
+                float w0 = (float)(signed char)(q[u] & 0xffu);
+                float w1 = (float)(signed char)((q[u] >> 8) & 0xffu);
+                float w2 = (float)(signed char)((q[u] >> 16) & 0xffu);
+                float w3 = (float)(signed char)(q[u] >> 24);
+                float du = d[u];
+                int xb = ((b + u * stride) << 5) + elem;
+#pragma unroll
+                for (int c = 0; c < NC; c++) {
+                    float4 xv = __ldg((const float4 *)(x + (u64)c * width + xb));
+                    acc[c] += du * (w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w);
+                }
+            }
+        }
+        for (; b < num_blocks; b += stride) {
+            const u8 *p = row_ptr + (u64)b * 34;
+            float d = half_value_bits(__ldg((const unsigned short *)p));
+            unsigned short lo = __ldg((const unsigned short *)(p + 2 + elem));
+            unsigned short hi = __ldg((const unsigned short *)(p + 4 + elem));
+            float w0 = (float)(signed char)(lo & 0xffu);
+            float w1 = (float)(signed char)(lo >> 8);
+            float w2 = (float)(signed char)(hi & 0xffu);
+            float w3 = (float)(signed char)(hi >> 8);
+            int xb = (b << 5) + elem;
+#pragma unroll
+            for (int c = 0; c < NC; c++) {
+                float4 xv = __ldg((const float4 *)(x + (u64)c * width + xb));
+                acc[c] += d * (w0 * xv.x + w1 * xv.y + w2 * xv.z + w3 * xv.w);
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; c++) acc[c] = warp_sum(acc[c]);
     }
 
     if (warps > 1) {
@@ -106,19 +156,19 @@ __device__ __forceinline__ void w4_matvec_q8_0_cols_impl(const u8 *__restrict__ 
     }
 }
 
-extern "C" __global__ void __launch_bounds__(256, 4)
+extern "C" __global__ void __launch_bounds__(256)
 w4_matvec_q8_0_c2(const u8 *__restrict__ w, const float *__restrict__ x,
                   float *__restrict__ y, int width, int rows, int /*ncols*/) {
     w4_matvec_q8_0_cols_impl<2>(w, x, y, width, rows);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 4)
+extern "C" __global__ void __launch_bounds__(256)
 w4_matvec_q8_0_c3(const u8 *__restrict__ w, const float *__restrict__ x,
                   float *__restrict__ y, int width, int rows, int /*ncols*/) {
     w4_matvec_q8_0_cols_impl<3>(w, x, y, width, rows);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 4)
+extern "C" __global__ void __launch_bounds__(256)
 w4_matvec_q8_0_c4(const u8 *__restrict__ w, const float *__restrict__ x,
                   float *__restrict__ y, int width, int rows, int /*ncols*/) {
     w4_matvec_q8_0_cols_impl<4>(w, x, y, width, rows);
@@ -126,7 +176,8 @@ w4_matvec_q8_0_c4(const u8 *__restrict__ w, const float *__restrict__ x,
 
 // ----------------------------------------------------------------------------
 // Packed QKV Q8_0 (NC = 2, 3, 4) — bit-exact FP32, single weight read.
-// `__launch_bounds__(256, 4)` holds NC=2..4 at <=64 regs (0 spills, 4 CTAs/SM).
+// Plain `__launch_bounds__(256)` keeps <=64 regs / 0 spills on sm_120 without
+// inflating register allocation on sm_80/sm_89.
 // Grid: matvec_grid(matmul, 8, q_rows + k_rows + v_rows, 1, width).
 // ----------------------------------------------------------------------------
 template <int NC>
@@ -185,7 +236,7 @@ __device__ __forceinline__ void w4_packed_qkv_q8_0_cols_impl(
     }
 }
 
-extern "C" __global__ void __launch_bounds__(256, 4)
+extern "C" __global__ void __launch_bounds__(256)
 w4_packed_qkv_q8_0_c2(const u8 *__restrict__ wq, int q_rows, float *__restrict__ yq,
                       const u8 *__restrict__ wk, int k_rows, float *__restrict__ yk,
                       const u8 *__restrict__ wv, int v_rows, float *__restrict__ yv,
@@ -193,7 +244,7 @@ w4_packed_qkv_q8_0_c2(const u8 *__restrict__ wq, int q_rows, float *__restrict__
     w4_packed_qkv_q8_0_cols_impl<2>(wq, q_rows, yq, wk, k_rows, yk, wv, v_rows, yv, x, width);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 4)
+extern "C" __global__ void __launch_bounds__(256)
 w4_packed_qkv_q8_0_c3(const u8 *__restrict__ wq, int q_rows, float *__restrict__ yq,
                       const u8 *__restrict__ wk, int k_rows, float *__restrict__ yk,
                       const u8 *__restrict__ wv, int v_rows, float *__restrict__ yv,
@@ -201,7 +252,7 @@ w4_packed_qkv_q8_0_c3(const u8 *__restrict__ wq, int q_rows, float *__restrict__
     w4_packed_qkv_q8_0_cols_impl<3>(wq, q_rows, yq, wk, k_rows, yk, wv, v_rows, yv, x, width);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 4)
+extern "C" __global__ void __launch_bounds__(256)
 w4_packed_qkv_q8_0_c4(const u8 *__restrict__ wq, int q_rows, float *__restrict__ yq,
                       const u8 *__restrict__ wk, int k_rows, float *__restrict__ yk,
                       const u8 *__restrict__ wv, int v_rows, float *__restrict__ yv,
@@ -212,7 +263,8 @@ w4_packed_qkv_q8_0_c4(const u8 *__restrict__ wq, int q_rows, float *__restrict__
 // ----------------------------------------------------------------------------
 // Packed Gate/Up + SwiGLU Q8_0 (NC = 2, 3, 4) — bit-exact FP32, single weight read.
 // Reads `gate` then `up` so `x` stays L1-hot and prefetch registers stay low.
-// `__launch_bounds__(256, 4)` holds NC=2..4 at <=64 regs (4 CTAs/SM, 1 wave for 512 rows).
+// Plain `__launch_bounds__(256)` keeps <=64 regs / 0 spills on sm_120 without
+// inflating register allocation on sm_80/sm_89.
 // Grid: matvec_grid(matmul, 8, rows, 1, width).
 // ----------------------------------------------------------------------------
 template <int NC>
@@ -263,21 +315,21 @@ __device__ __forceinline__ void w4_packed_gate_up_q8_0_cols_impl(
     }
 }
 
-extern "C" __global__ void __launch_bounds__(256, 4)
+extern "C" __global__ void __launch_bounds__(256)
 w4_packed_gate_up_q8_0_c2(const u8 *__restrict__ gate, const u8 *__restrict__ up,
                           const float *__restrict__ x, float *__restrict__ y,
                           int width, int rows) {
     w4_packed_gate_up_q8_0_cols_impl<2>(gate, up, x, y, width, rows);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 4)
+extern "C" __global__ void __launch_bounds__(256)
 w4_packed_gate_up_q8_0_c3(const u8 *__restrict__ gate, const u8 *__restrict__ up,
                           const float *__restrict__ x, float *__restrict__ y,
                           int width, int rows) {
     w4_packed_gate_up_q8_0_cols_impl<3>(gate, up, x, y, width, rows);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 4)
+extern "C" __global__ void __launch_bounds__(256)
 w4_packed_gate_up_q8_0_c4(const u8 *__restrict__ gate, const u8 *__restrict__ up,
                           const float *__restrict__ x, float *__restrict__ y,
                           int width, int rows) {

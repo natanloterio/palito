@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -15,10 +16,11 @@ from accuracy import extract_final_number, grade_tool_call, load_gsm8k, numbers_
 from plot import summary as plot_summary  # noqa: E402
 from run_matrix import (ab_schedule, cfg_with_palito_bin, compute_ab_stats,  # noqa: E402
                         extract_cell_metrics, format_ab_summary, format_cell_summary,
-                        parse_args, summarize_ab_cell)
+                        parse_args, student_t_crit, summarize_ab_cell)
 from servers import load_config, palito_extra_args, render_cmd  # noqa: E402
 from tool_cases import CASES, TOOLS  # noqa: E402
-from workloads import repeat_means, summarize_samples  # noqa: E402
+import workloads  # noqa: E402
+from workloads import C1_PROMPTS, repeat_means, run_c1, summarize_samples  # noqa: E402
 
 
 class FinalNumber(unittest.TestCase):
@@ -118,11 +120,14 @@ class Templates(unittest.TestCase):
             "--palito-extra-args=--foo bar",
             "--ab", "/tmp/a", "/tmp/b",
             "--ab-rounds", "2",
+            "--warmup",
         ])
         self.assertEqual(args.fixed_width, 3)
         self.assertEqual(args.palito_extra_args, "--foo bar")
         self.assertEqual(args.ab, ["/tmp/a", "/tmp/b"])
         self.assertEqual(args.ab_rounds, 2)
+        self.assertTrue(args.warmup)
+        self.assertFalse(parse_args([]).warmup)
 
 
 class StatsAndAB(unittest.TestCase):
@@ -163,6 +168,8 @@ class StatsAndAB(unittest.TestCase):
         # Identical distributions -> 0% delta
         same = compute_ab_stats([250.0, 254.0], [250.0, 254.0])
         self.assertAlmostEqual(same["delta_pct"], 0.0)
+        self.assertEqual(same["df"], 2)
+        self.assertAlmostEqual(same["t_crit"], 4.303)
         self.assertTrue(same["within_noise"])
         self.assertAlmostEqual(same["half_range_pct"], 2.0 / 252.0 * 100.0)
         # Strong signal (+10% with tiny noise)
@@ -171,6 +178,135 @@ class StatsAndAB(unittest.TestCase):
         self.assertFalse(sig["within_noise"])
         self.assertGreater(sig["snr"], 10.0)
         self.assertIsNone(compute_ab_stats([], [1.0]))
+
+    def test_student_t_thresholds(self):
+        self.assertIsNone(student_t_crit(0))
+        self.assertAlmostEqual(student_t_crit(1), 12.706)
+        self.assertAlmostEqual(student_t_crit(2), 4.303)
+        self.assertAlmostEqual(student_t_crit(6), 2.447)
+        self.assertAlmostEqual(student_t_crit(30), 2.042)
+        self.assertAlmostEqual(student_t_crit(31), 1.96)
+        self.assertAlmostEqual(student_t_crit(200), 1.96)
+
+        # df=1 (n_a=2, n_b=1): a_sd=sqrt(2), se=sqrt(2*(1/2+1))=sqrt(3)
+        # diff=10 -> t=10/sqrt(3)=5.77 (exceeds 2.0, still < 12.706)
+        df1 = compute_ab_stats([99.0, 101.0], [110.0])
+        self.assertEqual(df1["df"], 1)
+        self.assertAlmostEqual(df1["t_crit"], 12.706)
+        self.assertGreater(df1["snr"], 2.0)
+        self.assertLess(df1["snr"], 12.706)
+        self.assertTrue(df1["within_noise"])
+
+        # df=2 (n_a=2, n_b=2): a_sd=b_sd=sqrt(2), se=sqrt(2*(1/2+1/2))=sqrt(2)
+        # diff=4.2 -> t=4.2/sqrt(2)=2.97 (exceeds old 2.0, still < 4.303)
+        df2_noise = compute_ab_stats([99.0, 101.0], [103.2, 105.2])
+        self.assertEqual(df2_noise["df"], 2)
+        self.assertAlmostEqual(df2_noise["t_crit"], 4.303)
+        self.assertTrue(df2_noise["within_noise"])
+
+        # df=2 with diff=7.0 -> t=7.0/sqrt(2)=4.95 (> 4.303) -> signal
+        df2_sig = compute_ab_stats([99.0, 101.0], [106.0, 108.0])
+        self.assertFalse(df2_sig["within_noise"])
+        self.assertGreater(df2_sig["snr"], 4.303)
+
+        # df=6 (n_a=4, n_b=4): sd=1.0, se=sqrt(1*(1/4+1/4))=sqrt(0.5)
+        # diff=1.6 -> t=2.26 (< 2.447) -> noise; diff=2.0 -> t=2.83 (> 2.447) -> signal
+        base4 = [99.0, 99.0, 101.0, 101.0]  # var=4/3
+        df6_noise = compute_ab_stats(base4, [x + 1.8 for x in base4])
+        self.assertEqual(df6_noise["df"], 6)
+        self.assertAlmostEqual(df6_noise["t_crit"], 2.447)
+        self.assertGreater(df6_noise["snr"], 2.0)
+        self.assertTrue(df6_noise["within_noise"])
+        df6_sig = compute_ab_stats(base4, [x + 2.2 for x in base4])
+        self.assertFalse(df6_sig["within_noise"])
+
+        # df=0 (n_a=1, n_b=1): cannot compute SE -> within_noise=None
+        df0 = compute_ab_stats([250.0], [260.0])
+        self.assertEqual(df0["df"], 0)
+        self.assertIsNone(df0["t_crit"])
+        self.assertIsNone(df0["within_noise"])
+
+    def test_zero_variance_ab_verdict(self):
+        equal = compute_ab_stats([250.0, 250.0], [250.0, 250.0])
+        self.assertEqual(equal["noise_pct"], 0.0)
+        self.assertEqual(equal["snr"], 0.0)
+        self.assertTrue(equal["within_noise"])
+
+        diff = compute_ab_stats([250.0, 250.0], [255.0, 255.0])
+        self.assertEqual(diff["noise_pct"], 0.0)
+        self.assertIsNone(diff["snr"])
+        self.assertFalse(diff["within_noise"])
+
+        zeros = compute_ab_stats([0.0, 0.0], [0.0, 0.0])
+        self.assertIsNone(zeros["within_noise"])
+
+    def test_format_ab_summary_t_df_zero_var_and_empty_cell(self):
+        cell_empty = summarize_ab_cell("palito-mtp", "ad-iq3_s", 12,
+                                       [{"status": "ok", "c1": {"decode_tok_s_mean": 250.0}}],
+                                       [{"status": "error", "error": "boom"}])
+        self.assertEqual(cell_empty["n_a"], 1)
+        self.assertEqual(cell_empty["n_b"], 0)
+        self.assertEqual(cell_empty["metrics"], {})
+
+        cell_sig = {
+            "engine": "palito-mtp", "model": "ad-iq3_s", "cap_gib": 16,
+            "n_a": 2, "n_b": 2,
+            "metrics": {
+                "c1": compute_ab_stats([99.0, 101.0], [106.0, 108.0]),
+                "c1:zero": compute_ab_stats([250.0, 250.0], [255.0, 255.0]),
+                "c1:same": compute_ab_stats([250.0, 250.0], [250.0, 250.0]),
+            },
+        }
+        txt = format_ab_summary({"bin_a": "/a", "bin_b": "/b", "rounds": 1,
+                                 "warmup": True, "cells": [cell_empty, cell_sig]})
+        self.assertIn("(no comparable runs: n_a=1, n_b=0)", txt)
+        self.assertIn("signal t=4.9 (df=2)", txt)
+        self.assertIn("signal t=inf (df=2)", txt)
+        self.assertIn("| noise |", txt)
+        self.assertNotIn("σ", txt)
+        self.assertIn("warmup = per-prompt (unrecorded)", txt)
+        self.assertIn("df=2", txt)
+        self.assertIn("--ab-rounds 2", txt)
+
+        txt_r2 = format_ab_summary({"bin_a": "/a", "bin_b": "/b", "rounds": 2, "cells": [cell_sig]})
+        self.assertNotIn("note: ABBA x1", txt_r2)
+
+    def test_run_c1_warmup_per_prompt(self):
+        class FakeResp:
+            def __init__(self, tok_s):
+                self.tok_s = tok_s
+
+            def to_json(self):
+                return {"completion_tokens": 512, "decode_tok_s": self.tok_s}
+
+        calls = []
+
+        def fake_one(_base_url, prompt, _thinking):
+            name = next(n for n, p in C1_PROMPTS if p == prompt)
+            calls.append(name)
+            idx = calls.count(name)
+            # First call is cold (100.0), subsequent calls are warm (250.0 + idx)
+            return FakeResp(100.0 if idx == 1 else 250.0 + idx)
+
+        with mock.patch.object(workloads, "_one", side_effect=fake_one):
+            res_cold = run_c1("http://unused", thinking=True, repeats=3, warmup_per_prompt=False)
+        self.assertEqual(len(calls), len(C1_PROMPTS) * 3)
+        self.assertFalse(res_cold["warmup_per_prompt"])
+        for row in res_cold["per_prompt"]:
+            self.assertEqual(row["decode_tok_s_runs"], [100.0, 252.0, 253.0])
+
+        calls.clear()
+        with mock.patch.object(workloads, "_one", side_effect=fake_one):
+            res_warm = run_c1("http://unused", thinking=True, repeats=3, warmup_per_prompt=True)
+        self.assertEqual(len(calls), len(C1_PROMPTS) * 4)
+        self.assertTrue(res_warm["warmup_per_prompt"])
+        # Warmup ran immediately before each prompt's 3 repeats
+        expected_order = [n for n, _ in C1_PROMPTS for _ in range(4)]
+        self.assertEqual(calls, expected_order)
+        for row in res_warm["per_prompt"]:
+            self.assertEqual(row["decode_tok_s_runs"], [252.0, 253.0, 254.0])
+            self.assertEqual(len(row["runs"]), 3)
+        self.assertAlmostEqual(res_warm["decode_tok_s_mean"], 253.0)
 
     def test_extract_format_and_legacy_plot_summary(self):
         cell_a = {
@@ -206,6 +342,7 @@ class StatsAndAB(unittest.TestCase):
         ab_cell = summarize_ab_cell("palito-mtp", "ad-iq3_s", 12, [cell_a, cell_a], [cell_b, cell_b])
         ab_txt = format_ab_summary({"bin_a": "/a", "bin_b": "/b", "rounds": 1, "cells": [ab_cell]})
         self.assertIn("+2.00%", ab_txt)
+        self.assertIn("signal t=inf (df=2)", ab_txt)
         # Backward-compat plot.summary on a legacy cell without *_stats or loadavg
         legacy = {
             "engine": "palito-mtp", "model": "ad-iq3_s", "cap_gib": 12,

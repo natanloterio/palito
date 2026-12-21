@@ -76,11 +76,19 @@ def _fmt_stats(stats: dict | None) -> str:
             f"max={stats['max']:.1f} sd={stats['stdev']:.1f} (n={stats['n']})")
 
 
-def run_c1(base_url: str, thinking: bool = True, repeats: int = 3) -> dict:
+def run_c1(base_url: str, thinking: bool = True, repeats: int = 3,
+           warmup_per_prompt: bool = False) -> dict:
     """Each prompt alone, one after another, `repeats` times; the median run per
-    prompt is reported (one sample can be off by 20% when the GPU clocks shift)."""
+    prompt is reported (one sample can be off by 20% when the GPU clocks shift).
+
+    When `warmup_per_prompt` is True, one unrecorded pass runs immediately before
+    each prompt's recorded repeats to warm the cache for that prompt.
+    """
     per_prompt = []
     for name, prompt in C1_PROMPTS:
+        if warmup_per_prompt:
+            print(f"    C1 {name:8s} warmup (unrecorded)", flush=True)
+            _one(base_url, prompt, thinking)
         runs = [_one(base_url, prompt, thinking).to_json() for _ in range(repeats)]
         speeds = sorted(r["decode_tok_s"] or 0 for r in runs)
         median = speeds[len(speeds) // 2]
@@ -105,6 +113,7 @@ def run_c1(base_url: str, thinking: bool = True, repeats: int = 3) -> dict:
         "thinking": thinking,
         "gen_tokens": GEN_TOKENS,
         "repeats": repeats,
+        "warmup_per_prompt": warmup_per_prompt,
         "per_prompt": per_prompt,
         "decode_tok_s_mean": mean_of_med,
         "decode_tok_s_repeat_means": rep_means,

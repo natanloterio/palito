@@ -42,6 +42,25 @@ from workloads import repeat_means, run_c1, run_concurrency_sweep, summarize_sam
 REPO = HERE.parent.parent
 DEFAULT_OUT = REPO / "results" / "qwen4-atomic"
 
+# Two-sided 95% Student's t critical values (t_{0.975, df}) for df = 1..30; 1.96 above 30.
+T_CRIT_95 = {
+    1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571,
+    6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228,
+    11: 2.201, 12: 2.179, 13: 2.160, 14: 2.145, 15: 2.131,
+    16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093, 20: 2.086,
+    21: 2.080, 22: 2.074, 23: 2.069, 24: 2.064, 25: 2.060,
+    26: 2.056, 27: 2.052, 28: 2.048, 29: 2.045, 30: 2.042,
+}
+
+
+def student_t_crit(df: int) -> float | None:
+    """Two-sided 95% Student's t critical value for `df` degrees of freedom."""
+    if df <= 0:
+        return None
+    if df <= 30:
+        return T_CRIT_95[df]
+    return 1.96
+
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -55,6 +74,8 @@ def parse_args(argv=None):
                    help="caps at which GSM8K + tool calls run (default: 16; the weights "
                         "are the same at every cap, so once per model/engine is enough)")
     p.add_argument("--c1-repeats", type=int, default=3, help="runs per C1 prompt (median kept)")
+    p.add_argument("--warmup", action="store_true",
+                   help="run one unrecorded warmup pass per prompt before C1 repeats")
     p.add_argument("--conc-repeats", type=int, default=3, help="runs per concurrency level (median kept)")
     p.add_argument("--levels", nargs="+", type=int, default=[1, 2, 4, 8])
     p.add_argument("--skip", nargs="*", default=[], choices=["c1", "concurrency", "accuracy"])
@@ -227,6 +248,7 @@ def compute_ab_stats(a_vals: list[float], b_vals: list[float]) -> dict | None:
     delta_abs = b_mean - a_mean
     delta_pct = (delta_abs / a_mean * 100.0) if a_mean != 0 else None
     df = n_a + n_b - 2
+    t_crit = student_t_crit(df)
     if df > 0:
         pooled_var = ((n_a - 1) * a_sd * a_sd + (n_b - 1) * b_sd * b_sd) / df
         se_diff = math.sqrt(pooled_var * (1.0 / n_a + 1.0 / n_b))
@@ -235,8 +257,19 @@ def compute_ab_stats(a_vals: list[float], b_vals: list[float]) -> dict | None:
     noise_pct = (se_diff / a_mean * 100.0) if (se_diff is not None and a_mean != 0) else None
     half_range = max((max(xs) - min(xs)) / 2.0, (max(ys) - min(ys)) / 2.0)
     half_range_pct = (half_range / a_mean * 100.0) if a_mean != 0 else None
-    snr = (abs(delta_pct) / noise_pct) if (delta_pct is not None and noise_pct is not None and noise_pct > 0) else None
-    within_noise = (abs(delta_pct) < 2.0 * noise_pct) if (delta_pct is not None and noise_pct is not None and noise_pct > 0) else None
+    if delta_pct is None or noise_pct is None or t_crit is None:
+        snr = None
+        within_noise = None
+    elif noise_pct == 0.0:
+        if delta_pct == 0.0:
+            snr = 0.0
+            within_noise = True
+        else:
+            snr = None
+            within_noise = False
+    else:
+        snr = abs(delta_pct) / noise_pct
+        within_noise = snr < t_crit
     return {
         "a_runs": xs,
         "b_runs": ys,
@@ -248,6 +281,8 @@ def compute_ab_stats(a_vals: list[float], b_vals: list[float]) -> dict | None:
         "b_stdev": b_sd,
         "delta_abs": delta_abs,
         "delta_pct": delta_pct,
+        "df": df,
+        "t_crit": t_crit,
         "se_diff": se_diff,
         "noise_pct": noise_pct,
         "half_range_pct": half_range_pct,
@@ -290,29 +325,46 @@ def summarize_ab_cell(engine: str, model: str, cap: int,
 
 
 def format_ab_summary(ab_report: dict) -> str:
+    rounds = ab_report.get("rounds", 1)
     lines = [
-        f"A/B summary (order=ABBA x{ab_report.get('rounds', 1)}):",
+        f"A/B summary (order=ABBA x{rounds}):",
         f"  A = {ab_report['bin_a']}",
         f"  B = {ab_report['bin_b']}",
     ]
     if ab_report.get("palito_extra_args"):
         lines.append(f"  palito_extra_args = {' '.join(ab_report['palito_extra_args'])}")
+    if ab_report.get("warmup"):
+        lines.append("  warmup = per-prompt (unrecorded)")
+    if rounds == 1:
+        lines.append("  note: ABBA x1 has df=2 (t_crit=4.303 at 95%); use --ab-rounds 2 for df=6 (t_crit=2.447)")
     lines.append("  | cell | metric | A mean (runs) | B mean (runs) | delta | noise (±SE%) | half-rng | verdict |")
     lines.append("  |---|---|---|---|---|---|---|---|")
     for cell in ab_report.get("cells", []):
         cname = f"{cell['engine']} {cell['model']} {cell['cap_gib']}G"
-        for metric, st in cell.get("metrics", {}).items():
+        metrics = cell.get("metrics") or {}
+        if not metrics:
+            n_a = cell.get("n_a", 0)
+            n_b = cell.get("n_b", 0)
+            lines.append(
+                f"  | {cname} | – | – | – | – | – | – | (no comparable runs: n_a={n_a}, n_b={n_b}) |"
+            )
+        for metric, st in metrics.items():
             a_str = f"{st['a_mean']:.1f} ({', '.join(f'{x:.1f}' for x in st['a_runs'])})"
             b_str = f"{st['b_mean']:.1f} ({', '.join(f'{x:.1f}' for x in st['b_runs'])})"
             d_str = f"{st['delta_abs']:+.1f} ({st['delta_pct']:+.2f}%)" if st["delta_pct"] is not None else "–"
             n_str = f"±{st['noise_pct']:.2f}%" if st["noise_pct"] is not None else "–"
             hr_str = f"±{st['half_range_pct']:.2f}%" if st["half_range_pct"] is not None else "–"
+            df = st.get("df")
+            if df is None:
+                df = len(st.get("a_runs") or ()) + len(st.get("b_runs") or ()) - 2
             if st["within_noise"] is None:
                 verdict = "n/a"
             elif st["within_noise"]:
                 verdict = "noise"
+            elif st.get("snr") is not None:
+                verdict = f"signal t={st['snr']:.1f} (df={df})"
             else:
-                verdict = f"signal ({st['snr']:.1f}σ)"
+                verdict = f"signal t=inf (df={df})"
             lines.append(f"  | {cname} | {metric} | {a_str} | {b_str} | {d_str} | {n_str} | {hr_str} | {verdict} |")
         if cell.get("loadavg_1m_min") is not None:
             lines.append(f"  loadavg(1m) across {cname}: {cell['loadavg_1m_min']:.2f}..{cell['loadavg_1m_max']:.2f}")
@@ -368,7 +420,8 @@ def _run_server_cell(cfg, args, engine, model, cap, cell, cmd, log, gpu) -> dict
         cell["loadavg_start"] = os.getloadavg()
         with PeakSampler(srv.pid, gpu) as peak:
             if "c1" not in args.skip:
-                cell["c1"] = run_c1(srv.base_url, thinking=True, repeats=args.c1_repeats)
+                cell["c1"] = run_c1(srv.base_url, thinking=True, repeats=args.c1_repeats,
+                                    warmup_per_prompt=getattr(args, "warmup", False))
             if "concurrency" not in args.skip and cap in args.concurrency_caps:
                 cell["concurrency"] = run_concurrency_sweep(srv.base_url, args.levels, repeats=args.conc_repeats)
             if "accuracy" not in args.skip and cap in args.accuracy_caps:
@@ -438,6 +491,8 @@ def main(argv=None) -> int:
         sys.exit(f"--ab-rounds must be >= 1, got {args.ab_rounds}")
 
     if args.dry_run:
+        if args.warmup:
+            print("(# --warmup: 1 unrecorded pass per C1 prompt before repeats)")
         if args.ab:
             sched = ab_schedule(args.ab[0], args.ab[1], args.ab_rounds)
             for engine in args.engines:
@@ -502,6 +557,7 @@ def main(argv=None) -> int:
             "rounds": args.ab_rounds,
             "palito_extra_args": extra_args,
             "fixed_width": args.fixed_width,
+            "warmup": args.warmup,
             "cells": ab_cells,
         }
         (args.out / "ab_summary.json").write_text(json.dumps(ab_report, indent=2))

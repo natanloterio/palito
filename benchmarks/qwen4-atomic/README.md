@@ -116,11 +116,13 @@ copied from the cell's previous JSON (listed under `phases_from_previous_run`). 
 `--caps 16 --skip c1 accuracy` redoes only the concurrency sweep.
 
 Useful flags: `--models ud-iq1_s`, `--caps 8 12`, `--skip accuracy`, `--gsm8k-limit 20` (smoke
-test), `--accuracy-thinking` (see below), `--concurrency-caps 8 12 16`, `--fixed-width N`
-(passes `--draft-adaptive off --draft-tokens N` to palito engines to remove adaptive MTP jitter),
-`--palito-extra-args="..."` (any extra flags for palito engines), and `--ab BIN_A BIN_B`
-(interleaves two palito binaries per cell in ABBA order and writes `ab/` + `ab_summary.json`
-with per-cell delta % and pooled-SE noise estimate; `--ab-rounds N` repeats ABBA N times).
+test), `--accuracy-thinking` (see below), `--concurrency-caps 8 12 16`, `--warmup` (runs one
+unrecorded pass per C1 prompt immediately before its recorded repeats to avoid cold-cache skew),
+`--fixed-width N` (passes `--draft-adaptive off --draft-tokens N` to palito engines to remove
+adaptive MTP jitter), `--palito-extra-args="..."` (any extra flags for palito engines), and
+`--ab BIN_A BIN_B` (interleaves two palito binaries per cell in ABBA order and writes `ab/` +
+`ab_summary.json` with per-cell delta %, pooled-SE noise estimate, and Student's *t* 95% verdict;
+`--ab-rounds N` repeats ABBA N times — use `>= 2` for `df=6`, `t_crit=2.447`).
 Paths can also come from `LLAMA_DIR` and `PALITO_BIN`.
 
 ```bash

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shlex
 import signal
 import subprocess
 import time
@@ -32,7 +33,24 @@ def engine_env(cfg: dict, engine: str) -> dict:
     return {k: str(v) for k, v in cfg["engines"][engine].get("env", {}).items()}
 
 
-def render_cmd(cfg: dict, engine: str, model: str, cap_gib: int, n_cpu_moe: int | None) -> list[str]:
+def palito_extra_args(raw: str | None = None, fixed_width: int | None = None) -> list[str]:
+    """Build extra CLI flags appended to palito server commands.
+
+    `fixed_width` expands to `--draft-adaptive off --draft-tokens <N>` (1..=7).
+    `raw` is parsed with shell-style splitting (`shlex.split`).
+    """
+    extra: list[str] = []
+    if fixed_width is not None:
+        if not (1 <= fixed_width <= 7):
+            raise ValueError(f"fixed_width must be in 1..=7, got {fixed_width}")
+        extra.extend(["--draft-adaptive", "off", "--draft-tokens", str(fixed_width)])
+    if raw:
+        extra.extend(shlex.split(raw))
+    return extra
+
+
+def render_cmd(cfg: dict, engine: str, model: str, cap_gib: int, n_cpu_moe: int | None,
+               extra_args: list[str] | None = None) -> list[str]:
     spec = cfg["engines"][engine]
     srv = cfg["server"]
     cap_mib = cap_gib * 1024
@@ -46,7 +64,10 @@ def render_cmd(cfg: dict, engine: str, model: str, cap_gib: int, n_cpu_moe: int 
         "cap_mib": cap_mib,
         "limit_mib": cap_mib - int(spec.get("cap_margin_mib", 0)),
     }
-    return [str(part).format(**values) for part in spec["cmd"]]
+    cmd = [str(part).format(**values) for part in spec["cmd"]]
+    if extra_args and engine.startswith("palito"):
+        cmd.extend(str(a) for a in extra_args)
+    return cmd
 
 
 @dataclass

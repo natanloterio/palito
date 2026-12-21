@@ -116,13 +116,31 @@ copied from the cell's previous JSON (listed under `phases_from_previous_run`). 
 `--caps 16 --skip c1 accuracy` redoes only the concurrency sweep.
 
 Useful flags: `--models ud-iq1_s`, `--caps 8 12`, `--skip accuracy`, `--gsm8k-limit 20` (smoke
-test), `--accuracy-thinking` (see below), `--concurrency-caps 8 12 16`. Paths can also come
-from `LLAMA_DIR` and `PALITO_BIN`.
+test), `--accuracy-thinking` (see below), `--concurrency-caps 8 12 16`, `--fixed-width N`
+(passes `--draft-adaptive off --draft-tokens N` to palito engines to remove adaptive MTP jitter),
+`--palito-extra-args="..."` (any extra flags for palito engines), and `--ab BIN_A BIN_B`
+(interleaves two palito binaries per cell in ABBA order and writes `ab/` + `ab_summary.json`
+with per-cell delta % and pooled-SE noise estimate; `--ab-rounds N` repeats ABBA N times).
+Paths can also come from `LLAMA_DIR` and `PALITO_BIN`.
+
+```bash
+# Fixed MTP width N=3 (max_w=4, no adaptive window switching)
+PALITO_BIN=/path/to/palito python3 run_matrix.py \
+  --engines palito-mtp --models ad-iq3_s --caps 12 --skip accuracy concurrency --fixed-width 3
+
+# Interleaved ABBA comparison between two palito binaries
+python3 run_matrix.py --engines palito-mtp --models ad-iq3_s --caps 12 \
+  --skip accuracy concurrency --fixed-width 3 \
+  --ab /path/to/palito-a /path/to/palito-b --out /tmp/ab-run
+```
 
 Output in `results/qwen4-atomic/`:
 
 - `raw/<engine>__<model>__<cap>g.json`: everything for one cell (command, engine version, GPU,
-  `n_cpu_moe`, VRAM idle/peak, per-request timings, every GSM8K and tool-call answer).
+  `n_cpu_moe`, VRAM idle/peak, `loadavg_start`/`loadavg_end`, per-request timings, per-repeat
+  `*_stats` with median/mean/min/max/stdev, every GSM8K and tool-call answer).
+- `ab/<tag>__<engine>__<model>__<cap>g.json` and `ab_summary.json`: per-run JSONs and delta/noise
+  table for `--ab` runs (kept separate from `raw/` so `plot.py` never collides keys).
 - `calibration.json`: the `--n-cpu-moe` probes for llama.cpp.
 - `logs/`: server logs for every run and calibration probe.
 - `qwen4-atomic.png`: one row per model, C1 bars grouped by VRAM cap on the left, the

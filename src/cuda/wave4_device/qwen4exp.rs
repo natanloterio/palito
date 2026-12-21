@@ -4269,43 +4269,15 @@ impl Qwen4ExpCuda {
         }
     }
 
-    /// Recent trunk expert-cache hit fraction (`1.0` when all experts reside in VRAM).
-    fn expert_hit_rate(&self) -> f64 {
-        let (mut hits, mut routed) = (0u64, 0u64);
-        for layer in &self.layers[..self.params.layers] {
-            if let DevFfn::Moe {
-                store: DevExpertStore::Offloaded { cache, .. },
-                ..
-            } = &layer.ffn
-            {
-                hits += cache.hits;
-                routed += cache.routed;
-            }
-        }
-        if routed < 64 {
-            1.0
-        } else {
-            hits as f64 / routed as f64
-        }
-    }
-
-    /// Maximum verification width `1..=4` (`1 + max_drafts`) allowed for `MtpWindow`
-    /// given `max_drafts` and current expert-cache hit rate.
+    /// Maximum verification width `1..=4` (`1 + max_drafts`) allowed for `MtpWindow`.
+    /// Width selection relies on `MtpWindow`'s measured per-width verify cost and
+    /// acceptance rather than clipping on cumulative expert hit rate (fixed `w=4`
+    /// beats `w=3` on offloaded AD 12G math even below 0.97 hit).
     fn mtp_window_limit(&self, max_drafts: usize) -> usize {
         if max_drafts == 0 {
-            return 1;
-        }
-        let max_w = (1 + max_drafts).min(4);
-        if !self.draft_adaptive {
-            return max_w;
-        }
-        let hit = self.expert_hit_rate();
-        if hit < 0.90 {
-            max_w.min(2)
-        } else if hit < 0.97 {
-            max_w.min(3)
+            1
         } else {
-            max_w
+            (1 + max_drafts).min(4)
         }
     }
 
@@ -4322,6 +4294,7 @@ impl Qwen4ExpCuda {
         let warm = self.expert_counts.is_none() || self.rebalances_done >= 4;
         let rebalanced = self.rebalanced_this_step;
         let slot = &mut self.slots[self.active_slot];
+        slot.mtp_window.on_position(slot.state.position);
         if warm && !rebalanced {
             let ms = turn_start.elapsed().as_secs_f64() * 1000.0;
             if ms > 0.0 && ms <= 1000.0 {

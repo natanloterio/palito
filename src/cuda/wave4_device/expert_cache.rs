@@ -13,7 +13,20 @@ use crate::cuda::{CudaContext, CudaSlice, CudaStream, failure};
 use crate::gguf::{Storage, Tensor};
 use crate::{Result, transformer::invalid};
 use cudarc::driver::DevicePtr;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+/// Count of live `ExpertLayerCache` instances whose VRAM cache does not hold
+/// every expert (`n_slots < n_expert`).
+static PARTIAL_EXPERT_LAYERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns true when at least one live offloaded expert layer caches fewer
+/// than all of its experts in VRAM.
+pub(in crate::cuda) fn has_partial_expert_cache() -> bool {
+    PARTIAL_EXPERT_LAYERS.load(Ordering::Relaxed) > 0
+}
 
 /// Maximum number of experts promoted into VRAM across all layers in one
 /// 16-token rebalance window, bounding per-window PCIe H2D transfer time.
@@ -149,6 +162,14 @@ pub(super) struct ExpertLayerCache {
     pub routed: u64,
     /// True when an async H2D upload into this layer's slots is in flight on `swap_stream`.
     pub swap_pending: bool,
+    /// True while this layer is counted in `PARTIAL_EXPERT_LAYERS`.
+    counted_partial: bool,
+}
+
+impl Drop for ExpertLayerCache {
+    fn drop(&mut self) {
+        self.set_partial(false);
+    }
 }
 
 impl ExpertLayerCache {
@@ -181,7 +202,18 @@ impl ExpertLayerCache {
             hits: 0,
             routed: 0,
             swap_pending: false,
+            counted_partial: false,
         })
+    }
+
+    fn set_partial(&mut self, partial: bool) {
+        if partial && !self.counted_partial {
+            PARTIAL_EXPERT_LAYERS.fetch_add(1, Ordering::Relaxed);
+            self.counted_partial = true;
+        } else if !partial && self.counted_partial {
+            PARTIAL_EXPERT_LAYERS.fetch_sub(1, Ordering::Relaxed);
+            self.counted_partial = false;
+        }
     }
 
     /// VRAM bytes one cached expert takes across this layer's tensors.
@@ -245,6 +277,7 @@ impl ExpertLayerCache {
     ) -> Result<()> {
         let n_slots = initial.len().min(self.n_expert);
         self.n_slots = n_slots;
+        self.set_partial(n_slots < self.n_expert);
         self.owner = vec![-1; n_slots];
         let copy_n = prior.len().min(self.n_expert);
         self.prior[..copy_n].copy_from_slice(&prior[..copy_n]);
@@ -284,6 +317,7 @@ impl ExpertLayerCache {
         self.owner.clear();
         self.slot_of.fill(-1);
         self.n_slots = 0;
+        self.set_partial(self.n_expert > 0);
         self.swap_pending = false;
         freed
     }
@@ -293,6 +327,7 @@ impl ExpertLayerCache {
     pub fn realloc_vram_slots(&mut self, keep: &[usize], stream: &Arc<CudaStream>) -> Result<()> {
         let n_slots = keep.len().min(self.n_expert);
         self.n_slots = n_slots;
+        self.set_partial(n_slots < self.n_expert);
         self.owner = vec![-1; n_slots];
         if n_slots > 0 {
             for t in &mut self.tensors {

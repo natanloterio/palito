@@ -3570,23 +3570,26 @@ impl Qwen4ExpCuda {
                         &w_i32,
                         &k_used_i32
                     );
-                    if use_bell {
-                        let bell = self.cpu_bell.as_ref().expect("cpu_bell");
-                        let bell_dptr = bell.header_dptr();
-                        let hy_dptr = bell.h_y_dptr();
-                        let bell_seq = self.bell_seq.as_ref().expect("bell_seq");
-                        let tot_i32 = (g * w) as i32;
-                        w4_launch!(
-                            self,
-                            "w4_bell_add",
-                            (1, 1, 1); 512,
-                            &bell_dptr,
-                            bell_seq,
-                            &hy_dptr,
-                            &mut out_t,
-                            &tot_i32
-                        );
-                    }
+                }
+                if use_bell {
+                    // `w4_bell_ring` runs once for all `count` rows, so add `h_y[0..count * w]`
+                    // once after the `t0` loop (when `!fast`, `group == 1` iterates per row).
+                    let bell = self.cpu_bell.as_ref().expect("cpu_bell");
+                    let bell_dptr = bell.header_dptr();
+                    let hy_dptr = bell.h_y_dptr();
+                    let bell_seq = self.bell_seq.as_ref().expect("bell_seq");
+                    let tot_i32 = (count * w) as i32;
+                    let mut out_all = self.work.block_out.slice_mut(0..count * w);
+                    w4_launch!(
+                        self,
+                        "w4_bell_add",
+                        (1, 1, 1); 512,
+                        &bell_dptr,
+                        bell_seq,
+                        &hy_dptr,
+                        &mut out_all,
+                        &tot_i32
+                    );
                 }
             }
         }

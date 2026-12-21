@@ -2705,7 +2705,43 @@ impl Qwen4ExpCuda {
                 }
 
                 // Main QG / K / V projections + prep
-                if count <= 4
+                if count >= 2
+                    && count <= 4
+                    && fast
+                    && qsa.wq_full.width % 256 == 0
+                    && qsa.wq_full.kind == 8
+                    && qsa.wk.kind == 8
+                    && qsa.wv.kind == 8
+                {
+                    let (gx, _, gz) = matvec_grid(
+                        self.matmul,
+                        8,
+                        qsa.wq_full.rows + qsa.wk.rows + qsa.wv.rows,
+                        1,
+                        qsa.wq_full.width,
+                    );
+                    let kernel = match count {
+                        2 => "w4_packed_qkv_q8_0_c2",
+                        3 => "w4_packed_qkv_q8_0_c3",
+                        _ => "w4_packed_qkv_q8_0_c4",
+                    };
+                    w4_launch!(
+                        self,
+                        kernel,
+                        (gx, 1, gz),
+                        &qsa.wq_full.bytes,
+                        &qsa.wq_full.rows,
+                        &mut self.work.qg_full,
+                        &qsa.wk.bytes,
+                        &qsa.wk.rows,
+                        &mut self.work.k,
+                        &qsa.wv.bytes,
+                        &qsa.wv.rows,
+                        &mut self.work.v,
+                        &self.work.mixed,
+                        &qsa.wq_full.width
+                    );
+                } else if count <= 4
                     && fast
                     && qsa.wq_full.width % 256 == 0
                     && matches!(qsa.wq_full.kind, 8 | 12 | 13 | 14 | 42)
@@ -3034,7 +3070,39 @@ impl Qwen4ExpCuda {
 
                 let has_shexp = shared.is_some();
                 if let Some(sh) = shared {
-                    if count <= 4
+                    if count >= 2
+                        && count <= 4
+                        && fast
+                        && sh.gate.kind == 8
+                        && sh.up.kind == 8
+                        && sh.gate.width == sh.up.width
+                        && sh.gate.rows == sh.up.rows
+                        && sh.gate.width % 256 == 0
+                    {
+                        let (gx, _, gz) = matvec_grid(
+                            self.matmul,
+                            8,
+                            sh.gate.rows,
+                            1,
+                            sh.gate.width,
+                        );
+                        let kernel = match count {
+                            2 => "w4_packed_gate_up_q8_0_c2",
+                            3 => "w4_packed_gate_up_q8_0_c3",
+                            _ => "w4_packed_gate_up_q8_0_c4",
+                        };
+                        w4_launch!(
+                            self,
+                            kernel,
+                            (gx, 1, gz),
+                            &sh.gate.bytes,
+                            &sh.up.bytes,
+                            &self.work.mixed,
+                            &mut self.work.ffn_gate,
+                            &sh.gate.width,
+                            &sh.gate.rows
+                        );
+                    } else if count <= 4
                         && fast
                         && sh.gate.kind == sh.up.kind
                         && sh.gate.width == sh.up.width

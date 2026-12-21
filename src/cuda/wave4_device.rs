@@ -181,6 +181,12 @@ pub(in crate::cuda) const WAVE4_KERNELS: &[&str] = &[
     "w4_matvec_q8_0_c2",
     "w4_matvec_q8_0_c3",
     "w4_matvec_q8_0_c4",
+    "w4_packed_qkv_q8_0_c2",
+    "w4_packed_qkv_q8_0_c3",
+    "w4_packed_qkv_q8_0_c4",
+    "w4_packed_gate_up_q8_0_c2",
+    "w4_packed_gate_up_q8_0_c3",
+    "w4_packed_gate_up_q8_0_c4",
     "w4_matvec_q4k_c2",
     "w4_matvec_q4k_c3",
     "w4_matvec_q4k_c4",
@@ -511,6 +517,123 @@ mod wave4_cols_tests {
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave4_packed_q8_0_cols_match_rows_bits() {
+        let cuda = CudaContext::new(0).unwrap();
+        let stream = cuda.default_stream();
+        let (major, minor) = cuda.compute_capability().unwrap();
+        let f = compile_wave4_functions(&cuda, major, minor, None, KvFormat::F32).unwrap();
+        let kind = 8i32;
+
+        // 1. Packed QKV: test exact Qwen4 shape (2048 -> 8192/512/512) and a small misaligned shape.
+        for &(width, q_rows, k_rows, v_rows) in &[(2048usize, 8192usize, 512usize, 512usize), (256, 35, 19, 17)] {
+            let d_wq = stream.clone_htod(&make_weights(kind, width, q_rows)).unwrap();
+            let d_wk = stream.clone_htod(&make_weights(kind, width, k_rows)).unwrap();
+            let d_wv = stream.clone_htod(&make_weights(kind, width, v_rows)).unwrap();
+            let x_host: Vec<f32> = (0..4 * width)
+                .map(|i| (((i * 29 + 7) % 997) as f32 - 498.0) / 250.0)
+                .collect();
+            let d_x = stream.clone_htod(&x_host).unwrap();
+            let (w_i32, qr, kr, vr) = (width as i32, q_rows as i32, k_rows as i32, v_rows as i32);
+            let (gx, _, gz) = matvec_grid(CudaMatmul::Int8Fast, kind, qr + kr + vr, 1, w_i32);
+
+            for (idx, ncols) in [2usize, 3, 4].into_iter().enumerate() {
+                let mut ref_q = stream.alloc_zeros::<f32>(ncols * q_rows).unwrap();
+                let mut ref_k = stream.alloc_zeros::<f32>(ncols * k_rows).unwrap();
+                let mut ref_v = stream.alloc_zeros::<f32>(ncols * v_rows).unwrap();
+                let mut b = stream.launch_builder(&f["w4_packed_qkv_rows"]);
+                b.arg(&d_wq).arg(&kind).arg(&qr).arg(&mut ref_q)
+                    .arg(&d_wk).arg(&kind).arg(&kr).arg(&mut ref_k)
+                    .arg(&d_wv).arg(&kind).arg(&vr).arg(&mut ref_v)
+                    .arg(&d_x).arg(&w_i32);
+                unsafe {
+                    b.launch(LaunchConfig {
+                        grid_dim: (gx, ncols as u32, gz),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
+
+                let mut got_q = stream.alloc_zeros::<f32>(ncols * q_rows).unwrap();
+                let mut got_k = stream.alloc_zeros::<f32>(ncols * k_rows).unwrap();
+                let mut got_v = stream.alloc_zeros::<f32>(ncols * v_rows).unwrap();
+                let kname = ["w4_packed_qkv_q8_0_c2", "w4_packed_qkv_q8_0_c3", "w4_packed_qkv_q8_0_c4"][idx];
+                let mut b = stream.launch_builder(&f[kname]);
+                b.arg(&d_wq).arg(&qr).arg(&mut got_q)
+                    .arg(&d_wk).arg(&kr).arg(&mut got_k)
+                    .arg(&d_wv).arg(&vr).arg(&mut got_v)
+                    .arg(&d_x).arg(&w_i32);
+                unsafe {
+                    b.launch(LaunchConfig {
+                        grid_dim: (gx, 1, gz),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
+
+                for (tag, got, exp) in [
+                    ("q", stream.clone_dtoh(&got_q).unwrap(), stream.clone_dtoh(&ref_q).unwrap()),
+                    ("k", stream.clone_dtoh(&got_k).unwrap(), stream.clone_dtoh(&ref_k).unwrap()),
+                    ("v", stream.clone_dtoh(&got_v).unwrap(), stream.clone_dtoh(&ref_v).unwrap()),
+                ] {
+                    for (i, (g, e)) in got.iter().zip(&exp).enumerate() {
+                        assert_eq!(g.to_bits(), e.to_bits(), "{kname} {tag} w={width} nc={ncols} i={i}: {g} != {e}");
+                    }
+                }
+            }
+        }
+
+        // 2. Packed gate/up + SwiGLU: test exact Qwen4 shape (2048 -> 512) and a small misaligned shape.
+        for &(width, rows) in &[(2048usize, 512usize), (256, 37)] {
+            let d_gate = stream.clone_htod(&make_weights(kind, width, rows)).unwrap();
+            let d_up = stream.clone_htod(&make_weights(kind, width, rows)).unwrap();
+            let d_zero = stream.alloc_zeros::<i32>(4).unwrap();
+            let x_host: Vec<f32> = (0..4 * width)
+                .map(|i| (((i * 41 + 11) % 1013) as f32 - 506.0) / 300.0)
+                .collect();
+            let d_x = stream.clone_htod(&x_host).unwrap();
+            let (w_i32, r_i32) = (width as i32, rows as i32);
+            let (gx, _, gz) = matvec_grid(CudaMatmul::Int8Fast, kind, r_i32, 1, w_i32);
+
+            for (idx, ncols) in [2usize, 3, 4].into_iter().enumerate() {
+                let mut ref_y = stream.alloc_zeros::<f32>(ncols * rows).unwrap();
+                let mut b = stream.launch_builder(&f["w4_packed_gate_up_rows"]);
+                b.arg(&d_gate).arg(&kind).arg(&d_up).arg(&kind)
+                    .arg(&d_x).arg(&mut ref_y).arg(&w_i32).arg(&r_i32)
+                    .arg(&d_zero).arg(&0i32).arg(&1i32);
+                unsafe {
+                    b.launch(LaunchConfig {
+                        grid_dim: (gx, ncols as u32, gz),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
+
+                let mut got_y = stream.alloc_zeros::<f32>(ncols * rows).unwrap();
+                let kname = ["w4_packed_gate_up_q8_0_c2", "w4_packed_gate_up_q8_0_c3", "w4_packed_gate_up_q8_0_c4"][idx];
+                let mut b = stream.launch_builder(&f[kname]);
+                b.arg(&d_gate).arg(&d_up).arg(&d_x).arg(&mut got_y).arg(&w_i32).arg(&r_i32);
+                unsafe {
+                    b.launch(LaunchConfig {
+                        grid_dim: (gx, 1, gz),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    })
+                }
+                .unwrap();
+
+                let got = stream.clone_dtoh(&got_y).unwrap();
+                let exp = stream.clone_dtoh(&ref_y).unwrap();
+                for (i, (g, e)) in got.iter().zip(&exp).enumerate() {
+                    assert_eq!(g.to_bits(), e.to_bits(), "{kname} w={width} r={rows} nc={ncols} i={i}: {g} != {e}");
                 }
             }
         }

@@ -563,8 +563,8 @@ impl<T: SlotTask> LpmQueue<T> {
 }
 
 /// Default cap on concurrently active decode slots when expert offloading is
-/// active (matching Atomic r9 `max_active_decode='auto'`).
-const AUTO_OFFLOAD_MAX_ACTIVE_DECODE: usize = 2;
+/// active (avoids lazy-slot VRAM reclaim and multi-prompt cache thrash).
+const AUTO_OFFLOAD_MAX_ACTIVE_DECODE: usize = 1;
 
 fn expert_cache_is_partial() -> bool {
     #[cfg(feature = "cuda")]
@@ -937,11 +937,12 @@ mod tests {
 
     #[test]
     fn parse_max_active_decode_respects_auto_override_and_zero() {
-        // Offloaded model defaults to 2 when max_slots > 2; cached model stays unlimited.
-        assert_eq!(parse_max_active_decode_env(None, true, 8).0, Some(2));
-        assert_eq!(parse_max_active_decode_env(Some(""), true, 8).0, Some(2));
-        assert_eq!(parse_max_active_decode_env(Some("auto"), true, 8).0, Some(2));
-        assert_eq!(parse_max_active_decode_env(None, true, 2).0, None);
+        // Offloaded model defaults to 1 when max_slots > 1; cached model stays unlimited.
+        assert_eq!(parse_max_active_decode_env(None, true, 8).0, Some(1));
+        assert_eq!(parse_max_active_decode_env(Some(""), true, 8).0, Some(1));
+        assert_eq!(parse_max_active_decode_env(Some("auto"), true, 8).0, Some(1));
+        assert_eq!(parse_max_active_decode_env(None, true, 2).0, Some(1));
+        assert_eq!(parse_max_active_decode_env(None, true, 1).0, None);
         assert_eq!(parse_max_active_decode_env(None, false, 8).0, None);
         // Explicit 0 disables the cap even when offloaded.
         assert_eq!(parse_max_active_decode_env(Some("0"), true, 8).0, None);
@@ -949,7 +950,7 @@ mod tests {
         assert_eq!(parse_max_active_decode_env(Some("4"), false, 8).0, Some(4));
         assert_eq!(parse_max_active_decode_env(Some("16"), true, 8).0, Some(8));
         // Invalid values fall back to auto.
-        assert_eq!(parse_max_active_decode_env(Some("bogus"), true, 8).0, Some(2));
+        assert_eq!(parse_max_active_decode_env(Some("bogus"), true, 8).0, Some(1));
         assert_eq!(parse_max_active_decode_env(Some("bogus"), false, 8).0, None);
     }
 }

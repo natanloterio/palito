@@ -1067,20 +1067,23 @@ impl Qwen4ExpCuda {
         let mut expert_host_bytes = 0u64;
         let mut max_expert_tensor_bytes = 0usize;
         let mut any_fused_offload = false;
+        let mut trunk_bell_avx2 = true;
         let mut cached_total = 0usize;
         let mut expert_total = 0usize;
         if offload_experts {
-            let caches: Vec<(&mut super::expert_cache::ExpertLayerCache, bool)> = layers
+            let n_trunk_layers = layers.len() - usize::from(has_mtp);
+            let caches: Vec<(bool, &mut super::expert_cache::ExpertLayerCache, bool)> = layers
                 .iter_mut()
-                .filter_map(|l| match &mut l.ffn {
+                .enumerate()
+                .filter_map(|(layer_idx, l)| match &mut l.ffn {
                     DevFfn::Moe {
                         store: DevExpertStore::Offloaded { cache, fused },
                         ..
-                    } => Some((cache, *fused)),
+                    } => Some((layer_idx < n_trunk_layers, cache, *fused)),
                     _ => None,
                 })
                 .collect();
-            let per_slot: Vec<u64> = caches.iter().map(|(c, _)| c.bytes_per_slot()).collect();
+            let per_slot: Vec<u64> = caches.iter().map(|(_, c, _)| c.bytes_per_slot()).collect();
             let prior = &super::expert_cache::QWEN4_ROUTER_PRIOR;
             let plan = super::expert_cache::plan_slots_seeded(
                 &per_slot,
@@ -1089,12 +1092,16 @@ impl Qwen4ExpCuda {
                 prior,
             );
             let mut cached = 0usize;
-            for (il, ((cache, fused), initial)) in caches.into_iter().zip(plan).enumerate() {
+            for (il, ((is_trunk, cache, fused), initial)) in caches.into_iter().zip(plan).enumerate()
+            {
                 if fused {
                     any_fused_offload = true;
                 }
                 for t in &cache.tensors {
                     max_expert_tensor_bytes = max_expert_tensor_bytes.max(t.expert_bytes);
+                    if is_trunk && !super::cpu_bell::has_avx2_kernel(t.kind, t.width as usize) {
+                        trunk_bell_avx2 = false;
+                    }
                 }
                 let layer_prior = prior.get(il).map_or(&[][..], |r| &r[..]);
                 cache.allocate_slots(&initial, layer_prior, &stream)?;
@@ -1113,11 +1120,16 @@ impl Qwen4ExpCuda {
         }
 
         // Zero-slot + CPU doorbell pays off when a material fraction of experts miss
-        // VRAM (e.g. AD-IQ3_S at 8G/12G). At high cached fractions (>= 78%, e.g.
-        // UD-IQ1_S at 8G or AD-IQ3_S at 16G), direct zero-copy PCIe reads are faster
-        // because they avoid per-layer bell_ring/bell_add launches and host round-trips.
+        // VRAM and all offloaded trunk layers have AVX2 kernels (e.g. AD-IQ3_S at
+        // 8G/12G, 32-60% cached). At high cached fractions (>= 70%, e.g. UD-IQ1_S at
+        // 8G ~76.5-81.8% or AD-IQ3_S at 16G ~84-87%) or on scalar-only quants
+        // (IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS), direct zero-copy PCIe reads are faster because
+        // they avoid per-layer bell_ring/bell_add launches and host round-trips.
         let bell_env = std::env::var("PALITO_BELL").ok();
-        let bell_auto = expert_total > 0 && cached_total * 100 < 78 * expert_total;
+        let bell_auto = expert_total > 0
+            && cached_total * 100 < 70 * expert_total
+            && trunk_bell_avx2
+            && super::cpu_bell::is_avx2();
         let want_bell = offload_experts
             && !any_fused_offload
             && max_expert_tensor_bytes > 0

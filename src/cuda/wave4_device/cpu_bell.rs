@@ -736,7 +736,7 @@ fn run_phase_tasks(shared: &WorkerShared) {
 }
 
 #[inline]
-fn is_avx2() -> bool {
+pub(super) fn is_avx2() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         std::is_x86_feature_detected!("avx2")
@@ -744,6 +744,17 @@ fn is_avx2() -> bool {
     #[cfg(not(target_arch = "x86_64"))]
     {
         false
+    }
+}
+
+/// Whether [`dot_row_multi`] has an AVX2 implementation for `(kind, width)`.
+/// Kinds without AVX2 kernels fall back to scalar FP32 across all doorbell threads.
+#[inline]
+pub(super) fn has_avx2_kernel(kind: i32, width: usize) -> bool {
+    match kind {
+        21 | 23 => true,
+        12 => width == 512,
+        _ => false,
     }
 }
 
@@ -1656,6 +1667,19 @@ mod tests {
         assert_eq!(std::mem::offset_of!(BellHeader, e), 24);
         assert_eq!(std::mem::offset_of!(BellHeader, row), 24 + BELL_MAX_JOBS * 4);
         assert_eq!(std::mem::offset_of!(BellHeader, w), 24 + BELL_MAX_JOBS * 8);
+    }
+
+    #[test]
+    fn has_avx2_kernel_matches_dispatch_table() {
+        assert!(has_avx2_kernel(21, 2048)); // IQ3_S
+        assert!(has_avx2_kernel(23, 512)); // IQ4_XS
+        assert!(has_avx2_kernel(23, 2048));
+        assert!(has_avx2_kernel(12, 512)); // Q4_K width=512
+        assert!(!has_avx2_kernel(12, 2048)); // Q4_K width!=512 is scalar-only
+        assert!(!has_avx2_kernel(16, 512)); // IQ2_XXS
+        assert!(!has_avx2_kernel(17, 512)); // IQ2_XS
+        assert!(!has_avx2_kernel(19, 2048)); // IQ1_S
+        assert!(!has_avx2_kernel(29, 2048)); // IQ1_M
     }
 
     #[test]

@@ -194,12 +194,24 @@ impl CpuBell {
             threads: std::sync::Mutex::new(Vec::with_capacity(n_workers)),
         });
 
+        let pin_threads = std::env::var("PALITO_BELL_PIN").as_deref() != Ok("0");
+        let cpu_ids = if pin_threads {
+            crate::cpu::tmac::preferred_cpu_ids_for_pool(n_total_threads)
+        } else {
+            None
+        };
         let mut workers = Vec::with_capacity(n_workers);
-        for _ in 0..n_workers {
+        for wi in 0..n_workers {
             let s = Arc::clone(&shared);
+            let pin_cpu = cpu_ids.as_ref().and_then(|ids| ids.get(wi + 1).copied());
             let h = thread::Builder::new()
                 .name("palito-bell-w".into())
-                .spawn(move || worker_loop(s))
+                .spawn(move || {
+                    if let Some(cpu) = pin_cpu {
+                        crate::cpu::tmac::pin_current_thread_to_cpu(cpu);
+                    }
+                    worker_loop(s);
+                })
                 .map_err(failure)?;
             shared.threads.lock().expect("bell threads").push(h.thread().clone());
             workers.push(h);
@@ -216,10 +228,14 @@ impl CpuBell {
         let r_srv = Arc::clone(&rings);
         let j_srv = Arc::clone(&jobs_served);
         let u_srv = Arc::clone(&unique_served);
+        let srv_pin_cpu = cpu_ids.as_ref().and_then(|ids| ids.first().copied());
 
         let server = thread::Builder::new()
             .name("palito-bell-srv".into())
             .spawn(move || {
+                if let Some(cpu) = srv_pin_cpu {
+                    crate::cpu::tmac::pin_current_thread_to_cpu(cpu);
+                }
                 server_loop(
                     hdr_raw,
                     x_raw,

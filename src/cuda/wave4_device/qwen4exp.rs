@@ -3996,7 +3996,7 @@ impl Qwen4ExpCuda {
                     );
                 }
 
-                let count_grouped = (count / MOE_GROUP) * MOE_GROUP;
+                let count_grouped = count;
                 let use_grouped_prefill = fast
                     && !use_bell
                     && count_grouped >= 8

@@ -164,3 +164,9 @@ metal = { version = "0.32", optional = true }
 [profile.release]
 codegen-units = 1
 lto = "thin"
+
+[profile.release-dev]
+inherits = "release"
+codegen-units = 16
+lto = false
+incremental = true

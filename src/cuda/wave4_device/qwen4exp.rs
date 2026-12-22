@@ -27,6 +27,783 @@ use crate::cuda::split_memory::MappedHostBuffer;
 use cudarc::driver::{CudaEvent, DevicePtr, PinnedHostSlice};
 use std::{path::Path, sync::Arc};
 
+const W4_PREFILL_FAST_CU: &str = r#"
+typedef unsigned char u8;
+typedef unsigned long long u64;
+
+__device__ __forceinline__ float q4e_half_to_f32(unsigned short bits) {
+    float value;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(value) : "h"(bits));
+    return value;
+}
+
+__device__ __forceinline__ float q4e_warp_sum_down(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float q4e_warp_sum_xor(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float q4e_small_uint_float(unsigned int value) {
+    return __int_as_float(0x4b000000 | value) - 8388608.0f;
+}
+
+__device__ __forceinline__ float q4e_fold_parts(float *parts) {
+    parts[0] += parts[4];
+    parts[1] += parts[5];
+    parts[2] += parts[6];
+    parts[3] += parts[7];
+    parts[0] += parts[2];
+    parts[1] += parts[3];
+    return parts[0] + parts[1];
+}
+
+// Bit-exact pure-FP32 Q8_0 prefill matmul (kind=8, width % 32 == 0):
+// Matches `prefill_matmul_8` (src/cuda/prefill.cu:15-45) thread-for-thread:
+// 256 threads (8 warps = 8 Q8_0 blocks/iter, element `e = lane & 31`), accumulating
+// `(d * q) * x` striding by 256, then reducing `128 -> 64 -> 32 -> shfl_down`.
+// Reuses each decoded Q8_0 weight across 8 tokens and each `x` float across 4 rows.
+// Grid: (ceil(rows / 4), ceil(tokens / 8), 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256) q4e_q8_0_c8_4r(
+    const u8 *__restrict__ w, const float *__restrict__ x, float *__restrict__ y,
+    int width, int rows, int tokens) {
+    __shared__ float partial[4][8][128];
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int elem = tid & 31;
+    const int r0 = (int)blockIdx.x * 4;
+    const int first = (int)blockIdx.y * 8;
+    if (r0 >= rows) return;
+    const int n_rows = min(4, rows - r0);
+    const int n_tile = min(8, tokens - first);
+    const int nb = width >> 5;
+    float a[4][8] = {};
+
+    if (n_rows == 4 && n_tile == 8) {
+        for (int b = warp; b < nb; b += 8) {
+            float wt[4];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const u8 *p = w + ((u64)(r0 + r) * (u64)nb + b) * 34;
+                float d = q4e_half_to_f32(__ldg((const unsigned short *)p));
+                float q = (float)__ldg((const signed char *)(p + 2 + elem));
+                wt[r] = d * q;
+            }
+            const int xb = (b << 5) + elem;
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                float xv = __ldg(x + (u64)(first + t) * width + xb);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    a[r][t] += wt[r] * xv;
+                }
+            }
+        }
+        if (tid >= 128) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) partial[r][t][tid - 128] = a[r][t];
+            }
+        }
+        __syncthreads();
+        if (tid < 128) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) a[r][t] += partial[r][t][tid];
+            }
+        }
+        __syncthreads();
+        if (tid >= 64 && tid < 128) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) partial[r][t][tid - 64] = a[r][t];
+            }
+        }
+        __syncthreads();
+        if (tid < 64) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) a[r][t] += partial[r][t][tid];
+            }
+        }
+        __syncthreads();
+        if (tid >= 32 && tid < 64) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) partial[r][t][tid - 32] = a[r][t];
+            }
+        }
+        __syncthreads();
+        if (tid < 32) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    float s = q4e_warp_sum_down(a[r][t] + partial[r][t][tid]);
+                    if (tid == 0) y[(u64)(first + t) * rows + r0 + r] = s;
+                }
+            }
+        }
+        return;
+    }
+
+    for (int b = warp; b < nb; b += 8) {
+        float wt[4] = {};
+        for (int r = 0; r < n_rows; ++r) {
+            const u8 *p = w + ((u64)(r0 + r) * (u64)nb + b) * 34;
+            float d = q4e_half_to_f32(__ldg((const unsigned short *)p));
+            float q = (float)__ldg((const signed char *)(p + 2 + elem));
+            wt[r] = d * q;
+        }
+        const int xb = (b << 5) + elem;
+        for (int t = 0; t < n_tile; ++t) {
+            float xv = __ldg(x + (u64)(first + t) * width + xb);
+            for (int r = 0; r < n_rows; ++r) {
+                a[r][t] += wt[r] * xv;
+            }
+        }
+    }
+    if (tid >= 128) {
+        for (int r = 0; r < n_rows; ++r) {
+            for (int t = 0; t < n_tile; ++t) partial[r][t][tid - 128] = a[r][t];
+        }
+    }
+    __syncthreads();
+    if (tid < 128) {
+        for (int r = 0; r < n_rows; ++r) {
+            for (int t = 0; t < n_tile; ++t) a[r][t] += partial[r][t][tid];
+        }
+    }
+    __syncthreads();
+    if (tid >= 64 && tid < 128) {
+        for (int r = 0; r < n_rows; ++r) {
+            for (int t = 0; t < n_tile; ++t) partial[r][t][tid - 64] = a[r][t];
+        }
+    }
+    __syncthreads();
+    if (tid < 64) {
+        for (int r = 0; r < n_rows; ++r) {
+            for (int t = 0; t < n_tile; ++t) a[r][t] += partial[r][t][tid];
+        }
+    }
+    __syncthreads();
+    if (tid >= 32 && tid < 64) {
+        for (int r = 0; r < n_rows; ++r) {
+            for (int t = 0; t < n_tile; ++t) partial[r][t][tid - 32] = a[r][t];
+        }
+    }
+    __syncthreads();
+    if (tid < 32) {
+        for (int r = 0; r < n_rows; ++r) {
+            for (int t = 0; t < n_tile; ++t) {
+                float s = q4e_warp_sum_down(a[r][t] + partial[r][t][tid]);
+                if (tid == 0) y[(u64)(first + t) * rows + r0 + r] = s;
+            }
+        }
+    }
+}
+
+// Single-CTA CSR grouping of routed expert assignments (n_expert <= 1024).
+extern "C" __global__ void q4e_group_moe_ids(
+    const int *__restrict__ ids, int *__restrict__ exp_off, int *__restrict__ exp_sel,
+    int n_expert, int n_sel) {
+    __shared__ int s_cnt[1024];
+    __shared__ int s_cur[1024];
+    const int tid = threadIdx.x;
+    for (int e = tid; e < n_expert; e += 256) s_cnt[e] = 0;
+    __syncthreads();
+    for (int i = tid; i < n_sel; i += 256) {
+        int e = ids[i];
+        if (e >= 0 && e < n_expert) atomicAdd(&s_cnt[e], 1);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int acc = 0;
+        for (int e = 0; e < n_expert; ++e) {
+            exp_off[e] = acc;
+            s_cur[e] = acc;
+            acc += s_cnt[e];
+        }
+        exp_off[n_expert] = acc;
+    }
+    __syncthreads();
+    for (int i = tid; i < n_sel; i += 256) {
+        int e = ids[i];
+        if (e >= 0 && e < n_expert) {
+            int pos = atomicAdd(&s_cur[e], 1);
+            exp_sel[pos] = i;
+        }
+    }
+}
+
+__device__ __forceinline__ float q4e_iq4_xs_dot(unsigned int q, float4 xa, float4 xb) {
+    constexpr unsigned int t0 = 0xbfad9881u, t1 = 0xf6eaddcfu, t2 = 0x26190d01u, t3 = 0x71594535u;
+    unsigned int sel = 0x32103210u | ((q & 0x88888888u) >> 1);
+    unsigned int lo0 = __byte_perm(t0, t1, q);
+    unsigned int hi0 = __byte_perm(t2, t3, q);
+    unsigned int tmp0 = __byte_perm(lo0, hi0, sel);
+    unsigned int q16 = q >> 16;
+    unsigned int lo1 = __byte_perm(t0, t1, q16);
+    unsigned int hi1 = __byte_perm(t2, t3, q16);
+    unsigned int tmp1 = __byte_perm(lo1, hi1, sel >> 16);
+    unsigned int qa = __byte_perm(tmp0, tmp1, 0x6420);
+    unsigned int qb = __byte_perm(tmp0, tmp1, 0x7531);
+    return (float)(signed char)(qa & 0xffu) * xa.x
+        + (float)(signed char)((qa >> 8) & 0xffu) * xa.y
+        + (float)(signed char)((qa >> 16) & 0xffu) * xa.z
+        + (float)(signed char)((qa >> 24) & 0xffu) * xa.w
+        + (float)(signed char)(qb & 0xffu) * xb.x
+        + (float)(signed char)((qb >> 8) & 0xffu) * xb.y
+        + (float)(signed char)((qb >> 16) & 0xffu) * xb.z
+        + (float)(signed char)((qb >> 24) & 0xffu) * xb.w;
+}
+
+// Grouped fused gate+up+SwiGLU for IQ4_XS (kind=23) offloaded experts via ptr tables.
+// Reads each unique active expert's gate & up row ONCE (for all routed tokens in the chunk).
+// Grid: (ceil(rows / 8), n_expert, 1), Block: (256, 1, 1) (8 warps = 8 rows/CTA).
+extern "C" __global__ void q4e_grouped_iq4xs_gate_up_ptrs(
+    const u8 *const *__restrict__ gate_ptrs, const u8 *const *__restrict__ up_ptrs,
+    const float *__restrict__ x, float *__restrict__ y,
+    int width, int rows, const int *__restrict__ exp_off, const int *__restrict__ exp_sel,
+    int k_used) {
+    const int expert = blockIdx.y;
+    const int start = exp_off[expert];
+    const int end = exp_off[expert + 1];
+    if (start >= end) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = (int)blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+
+    const u8 *gate = gate_ptrs[expert];
+    const u8 *up = up_ptrs[expert];
+    const int nsb = width >> 8;
+    const int ib = lane >> 2;
+    const int l = lane & 3;
+    const u8 *rg = gate + (u64)row * nsb * 136;
+    const u8 *ru = up + (u64)row * nsb * 136;
+
+    if (nsb == 8) {
+        unsigned int qg[8], qu[8];
+        float dlg[8], dlu[8];
+        #pragma unroll
+        for (int sb = 0; sb < 8; ++sb) {
+            const u8 *pg = rg + (u64)sb * 136;
+            const u8 *pu = ru + (u64)sb * 136;
+            qg[sb] = __ldg((const unsigned int *)(pg + 8 + ib * 16 + l * 4));
+            qu[sb] = __ldg((const unsigned int *)(pu + 8 + ib * 16 + l * 4));
+            unsigned int sh_g = __ldg((const unsigned short *)(pg + 2));
+            unsigned int sh_u = __ldg((const unsigned short *)(pu + 2));
+            int lo_g = (__ldg(pg + 4 + (ib >> 1)) >> (4 * (ib & 1))) & 15;
+            int lo_u = (__ldg(pu + 4 + (ib >> 1)) >> (4 * (ib & 1))) & 15;
+            int hi_g = (sh_g >> (2 * ib)) & 3;
+            int hi_u = (sh_u >> (2 * ib)) & 3;
+            dlg[sb] = q4e_half_to_f32(__ldg((const unsigned short *)pg)) * (float)((lo_g | (hi_g << 4)) - 32);
+            dlu[sb] = q4e_half_to_f32(__ldg((const unsigned short *)pu)) * (float)((lo_u | (hi_u << 4)) - 32);
+        }
+        for (int idx = start; idx < end; ++idx) {
+            int sel = exp_sel[idx];
+            int tok = sel / k_used;
+            const float *inp = x + (u64)tok * width;
+            float acc_g = 0.0f, acc_u = 0.0f;
+            #pragma unroll
+            for (int sb = 0; sb < 8; ++sb) {
+                const float *xs = inp + ((u64)sb << 8) + ib * 32 + l * 4;
+                float4 xa = __ldg((const float4 *)xs);
+                float4 xb = __ldg((const float4 *)(xs + 16));
+                acc_g += dlg[sb] * q4e_iq4_xs_dot(qg[sb], xa, xb);
+                acc_u += dlu[sb] * q4e_iq4_xs_dot(qu[sb], xa, xb);
+            }
+            acc_g = q4e_warp_sum_xor(acc_g);
+            acc_u = q4e_warp_sum_xor(acc_u);
+            if (lane == 0) y[(u64)sel * rows + row] = acc_g / (1.0f + expf(-acc_g)) * acc_u;
+        }
+        return;
+    }
+
+    for (int t0 = start; t0 < end; t0 += 8) {
+        int m = min(8, end - t0);
+        float acc_g[8] = {}, acc_u[8] = {};
+        int tok_idx[8];
+        for (int k = 0; k < m; ++k) tok_idx[k] = exp_sel[t0 + k] / k_used;
+        for (int sb = 0; sb < nsb; ++sb) {
+            const u8 *pg = rg + (u64)sb * 136;
+            const u8 *pu = ru + (u64)sb * 136;
+            unsigned int q_g = __ldg((const unsigned int *)(pg + 8 + ib * 16 + l * 4));
+            unsigned int q_u = __ldg((const unsigned int *)(pu + 8 + ib * 16 + l * 4));
+            unsigned int sh_g = __ldg((const unsigned short *)(pg + 2));
+            unsigned int sh_u = __ldg((const unsigned short *)(pu + 2));
+            int lo_g = (__ldg(pg + 4 + (ib >> 1)) >> (4 * (ib & 1))) & 15;
+            int lo_u = (__ldg(pu + 4 + (ib >> 1)) >> (4 * (ib & 1))) & 15;
+            int hi_g = (sh_g >> (2 * ib)) & 3;
+            int hi_u = (sh_u >> (2 * ib)) & 3;
+            float dl_g = q4e_half_to_f32(__ldg((const unsigned short *)pg)) * (float)((lo_g | (hi_g << 4)) - 32);
+            float dl_u = q4e_half_to_f32(__ldg((const unsigned short *)pu)) * (float)((lo_u | (hi_u << 4)) - 32);
+            for (int k = 0; k < m; ++k) {
+                const float *xs = x + (u64)tok_idx[k] * width + ((u64)sb << 8) + ib * 32 + l * 4;
+                float4 xa = __ldg((const float4 *)xs);
+                float4 xb = __ldg((const float4 *)(xs + 16));
+                acc_g[k] += dl_g * q4e_iq4_xs_dot(q_g, xa, xb);
+                acc_u[k] += dl_u * q4e_iq4_xs_dot(q_u, xa, xb);
+            }
+        }
+        for (int k = 0; k < m; ++k) {
+            float g = q4e_warp_sum_xor(acc_g[k]);
+            float u = q4e_warp_sum_xor(acc_u[k]);
+            if (lane == 0) y[(u64)exp_sel[t0 + k] * rows + row] = g / (1.0f + expf(-g)) * u;
+        }
+    }
+}
+
+// Grouped fused gate+up+SwiGLU for IQ3_S (kind=21) offloaded experts via ptr tables.
+// Reads each unique active expert's gate & up row ONCE (for all routed tokens in the chunk).
+// Grid: (ceil(rows / 8), n_expert, 1), Block: (256, 1, 1) (8 warps = 8 rows/CTA).
+extern "C" __global__ void q4e_grouped_iq3s_gate_up_ptrs(
+    const u8 *const *__restrict__ gate_ptrs, const u8 *const *__restrict__ up_ptrs,
+    const float *__restrict__ x, float *__restrict__ y,
+    int width, int rows, const int *__restrict__ exp_off, const int *__restrict__ exp_sel,
+    int k_used) {
+    const int expert = blockIdx.y;
+    const int start = exp_off[expert];
+    const int end = exp_off[expert + 1];
+    if (start >= end) return;
+    __shared__ unsigned int s_iq3s[512];
+    s_iq3s[threadIdx.x] = iq3s_grid[threadIdx.x];
+    s_iq3s[threadIdx.x + 256] = iq3s_grid[threadIdx.x + 256];
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = (int)blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+
+    const u8 *gate = gate_ptrs[expert];
+    const u8 *up = up_ptrs[expert];
+    const int nsb = width >> 8;
+    const int ib = lane >> 2;
+    const int l = lane & 3;
+    const u8 *rg = gate + (u64)row * nsb * 110;
+    const u8 *ru = up + (u64)row * nsb * 110;
+
+    if (nsb == 8) {
+        unsigned int gl_g[8], gh_g[8], gl_u[8], gh_u[8];
+        unsigned char sg_g[8], sg_u[8];
+        float db_g[8], db_u[8];
+        #pragma unroll
+        for (int sb = 0; sb < 8; ++sb) {
+            const u8 *pg = rg + (u64)sb * 110;
+            const u8 *pu = ru + (u64)sb * 110;
+            unsigned int qs_g = __ldg((const unsigned short *)(pg + 2 + 8 * ib + 2 * l));
+            unsigned int qs_u = __ldg((const unsigned short *)(pu + 2 + 8 * ib + 2 * l));
+            unsigned int qh_g = __ldg(pg + 66 + ib);
+            unsigned int qh_u = __ldg(pu + 66 + ib);
+            sg_g[sb] = __ldg(pg + 74 + 4 * ib + l);
+            sg_u[sb] = __ldg(pu + 74 + 4 * ib + l);
+            unsigned int sc_g = __ldg(pg + 106 + (ib >> 1));
+            unsigned int sc_u = __ldg(pu + 106 + (ib >> 1));
+            db_g[sb] = q4e_half_to_f32(__ldg((const unsigned short *)pg))
+                     * (float)(1 + 2 * ((sc_g >> (4 * (ib & 1))) & 15));
+            db_u[sb] = q4e_half_to_f32(__ldg((const unsigned short *)pu))
+                     * (float)(1 + 2 * ((sc_u >> (4 * (ib & 1))) & 15));
+            gl_g[sb] = s_iq3s[(qs_g & 255u) | ((qh_g << (8 - 2 * l)) & 256u)];
+            gh_g[sb] = s_iq3s[(qs_g >> 8) | ((qh_g << (7 - 2 * l)) & 256u)];
+            gl_u[sb] = s_iq3s[(qs_u & 255u) | ((qh_u << (8 - 2 * l)) & 256u)];
+            gh_u[sb] = s_iq3s[(qs_u >> 8) | ((qh_u << (7 - 2 * l)) & 256u)];
+        }
+        for (int idx = start; idx < end; ++idx) {
+            int sel = exp_sel[idx];
+            int tok = sel / k_used;
+            const float *inp = x + (u64)tok * width;
+            float acc_g = 0.0f, acc_u = 0.0f;
+            #pragma unroll
+            for (int sb = 0; sb < 8; ++sb) {
+                const float *xs = inp + ((u64)sb << 8) + ib * 32 + l * 8;
+                float4 xa = __ldg((const float4 *)xs);
+                float4 xb = __ldg((const float4 *)(xs + 4));
+                float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                float dot_g = 0.0f, dot_u = 0.0f;
+                unsigned int sgn_g = sg_g[sb], sgn_u = sg_u[sb];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    unsigned int gg = ((j < 4 ? gl_g[sb] : gh_g[sb]) >> (8 * (j & 3))) & 255u;
+                    float vg = (float)gg * xv[j];
+                    dot_g += (sgn_g & (1u << j)) ? -vg : vg;
+                    unsigned int gu = ((j < 4 ? gl_u[sb] : gh_u[sb]) >> (8 * (j & 3))) & 255u;
+                    float vu = (float)gu * xv[j];
+                    dot_u += (sgn_u & (1u << j)) ? -vu : vu;
+                }
+                acc_g += db_g[sb] * dot_g;
+                acc_u += db_u[sb] * dot_u;
+            }
+            acc_g = q4e_warp_sum_xor(acc_g);
+            acc_u = q4e_warp_sum_xor(acc_u);
+            if (lane == 0) y[(u64)sel * rows + row] = acc_g / (1.0f + expf(-acc_g)) * acc_u;
+        }
+        return;
+    }
+
+    for (int t0 = start; t0 < end; t0 += 8) {
+        int m = min(8, end - t0);
+        float acc_g[8] = {}, acc_u[8] = {};
+        int tok_idx[8];
+        for (int k = 0; k < m; ++k) tok_idx[k] = exp_sel[t0 + k] / k_used;
+        for (int sb = 0; sb < nsb; ++sb) {
+            const u8 *pg = rg + (u64)sb * 110;
+            const u8 *pu = ru + (u64)sb * 110;
+            unsigned int qs_g = __ldg((const unsigned short *)(pg + 2 + 8 * ib + 2 * l));
+            unsigned int qs_u = __ldg((const unsigned short *)(pu + 2 + 8 * ib + 2 * l));
+            unsigned int qh_g = __ldg(pg + 66 + ib);
+            unsigned int qh_u = __ldg(pu + 66 + ib);
+            unsigned int sg = __ldg(pg + 74 + 4 * ib + l);
+            unsigned int su = __ldg(pu + 74 + 4 * ib + l);
+            unsigned int sc_g = __ldg(pg + 106 + (ib >> 1));
+            unsigned int sc_u = __ldg(pu + 106 + (ib >> 1));
+            float dg = q4e_half_to_f32(__ldg((const unsigned short *)pg))
+                     * (float)(1 + 2 * ((sc_g >> (4 * (ib & 1))) & 15));
+            float du = q4e_half_to_f32(__ldg((const unsigned short *)pu))
+                     * (float)(1 + 2 * ((sc_u >> (4 * (ib & 1))) & 15));
+            unsigned int glg = s_iq3s[(qs_g & 255u) | ((qh_g << (8 - 2 * l)) & 256u)];
+            unsigned int ghg = s_iq3s[(qs_g >> 8) | ((qh_g << (7 - 2 * l)) & 256u)];
+            unsigned int glu = s_iq3s[(qs_u & 255u) | ((qh_u << (8 - 2 * l)) & 256u)];
+            unsigned int ghu = s_iq3s[(qs_u >> 8) | ((qh_u << (7 - 2 * l)) & 256u)];
+            for (int k = 0; k < m; ++k) {
+                const float *xs = x + (u64)tok_idx[k] * width + ((u64)sb << 8) + ib * 32 + l * 8;
+                float4 xa = __ldg((const float4 *)xs);
+                float4 xb = __ldg((const float4 *)(xs + 4));
+                float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                float dot_g = 0.0f, dot_u = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    unsigned int gg = ((j < 4 ? glg : ghg) >> (8 * (j & 3))) & 255u;
+                    float vg = (float)gg * xv[j];
+                    dot_g += (sg & (1u << j)) ? -vg : vg;
+                    unsigned int gu = ((j < 4 ? glu : ghu) >> (8 * (j & 3))) & 255u;
+                    float vu = (float)gu * xv[j];
+                    dot_u += (su & (1u << j)) ? -vu : vu;
+                }
+                acc_g[k] += dg * dot_g;
+                acc_u[k] += du * dot_u;
+            }
+        }
+        for (int k = 0; k < m; ++k) {
+            float g = q4e_warp_sum_xor(acc_g[k]);
+            float u = q4e_warp_sum_xor(acc_u[k]);
+            if (lane == 0) y[(u64)exp_sel[t0 + k] * rows + row] = g / (1.0f + expf(-g)) * u;
+        }
+    }
+}
+
+// Grouped down projection for IQ4_XS (kind=23) offloaded experts via ptr tables.
+// Reads each unique active expert's down row ONCE (for all routed tokens in the chunk).
+// Grid: (ceil(rows / 8), n_expert, 1), Block: (256, 1, 1) (8 warps = 8 rows/CTA).
+extern "C" __global__ void q4e_grouped_iq4xs_down_ptrs(
+    const u8 *const *__restrict__ down_ptrs,
+    const float *__restrict__ x, float *__restrict__ y,
+    int width, int rows, const int *__restrict__ exp_off, const int *__restrict__ exp_sel) {
+    const int expert = blockIdx.y;
+    const int start = exp_off[expert];
+    const int end = exp_off[expert + 1];
+    if (start >= end) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = (int)blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+
+    const u8 *down = down_ptrs[expert];
+    const int nsb = width >> 8;
+    const int ib = lane >> 2;
+    const int l = lane & 3;
+    const u8 *rd = down + (u64)row * nsb * 136;
+
+    if (nsb == 2) {
+        unsigned int q[2];
+        float dl[2];
+        #pragma unroll
+        for (int sb = 0; sb < 2; ++sb) {
+            const u8 *p = rd + (u64)sb * 136;
+            q[sb] = __ldg((const unsigned int *)(p + 8 + ib * 16 + l * 4));
+            unsigned int sh = __ldg((const unsigned short *)(p + 2));
+            int lo = (__ldg(p + 4 + (ib >> 1)) >> (4 * (ib & 1))) & 15;
+            int hi = (sh >> (2 * ib)) & 3;
+            dl[sb] = q4e_half_to_f32(__ldg((const unsigned short *)p)) * (float)((lo | (hi << 4)) - 32);
+        }
+        for (int idx = start; idx < end; ++idx) {
+            int sel = exp_sel[idx];
+            const float *xt = x + (u64)sel * width;
+            float sum = 0.0f;
+            #pragma unroll
+            for (int sb = 0; sb < 2; ++sb) {
+                const float *xs = xt + ((u64)sb << 8) + ib * 32 + l * 4;
+                float4 xa = __ldg((const float4 *)xs);
+                float4 xb = __ldg((const float4 *)(xs + 16));
+                sum += dl[sb] * q4e_iq4_xs_dot(q[sb], xa, xb);
+            }
+            sum = q4e_warp_sum_xor(sum);
+            if (lane == 0) y[(u64)sel * rows + row] = sum;
+        }
+        return;
+    }
+
+    for (int t0 = start; t0 < end; t0 += 8) {
+        int m_cnt = min(8, end - t0);
+        float acc[8] = {};
+        int sel_idx[8];
+        for (int k = 0; k < m_cnt; ++k) sel_idx[k] = exp_sel[t0 + k];
+        for (int sb = 0; sb < nsb; ++sb) {
+            const u8 *p = rd + (u64)sb * 136;
+            unsigned int q = __ldg((const unsigned int *)(p + 8 + ib * 16 + l * 4));
+            unsigned int sh = __ldg((const unsigned short *)(p + 2));
+            int lo = (__ldg(p + 4 + (ib >> 1)) >> (4 * (ib & 1))) & 15;
+            int hi = (sh >> (2 * ib)) & 3;
+            float dl = q4e_half_to_f32(__ldg((const unsigned short *)p)) * (float)((lo | (hi << 4)) - 32);
+            for (int k = 0; k < m_cnt; ++k) {
+                const float *xs = x + (u64)sel_idx[k] * width + ((u64)sb << 8) + ib * 32 + l * 4;
+                float4 xa = __ldg((const float4 *)xs);
+                float4 xb = __ldg((const float4 *)(xs + 16));
+                acc[k] += dl * q4e_iq4_xs_dot(q, xa, xb);
+            }
+        }
+        for (int k = 0; k < m_cnt; ++k) {
+            float sum = q4e_warp_sum_xor(acc[k]);
+            if (lane == 0) y[(u64)sel_idx[k] * rows + row] = sum;
+        }
+    }
+}
+
+// Grouped down projection for Q4_K (kind=12) offloaded experts via ptr tables.
+// Bit-exact with `w4_matvec_fast_ptrs` (`warps = 1`): `q4k_half_row_512` (nsb == 2),
+// `packed_lane_span<12>` (nsb == 1), and `q4k_wide_block` (nsb >= 3).
+// Grid: (ceil(rows / 8), n_expert, 1), Block: (256, 1, 1) (8 warps = 8 rows/CTA).
+extern "C" __global__ void q4e_grouped_q4k_down_ptrs(
+    const u8 *const *__restrict__ down_ptrs,
+    const float *__restrict__ x, float *__restrict__ y,
+    int width, int rows, const int *__restrict__ exp_off, const int *__restrict__ exp_sel) {
+    const int expert = blockIdx.y;
+    const int start = exp_off[expert];
+    const int end = exp_off[expert + 1];
+    if (start >= end) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = (int)blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+
+    const u8 *down = down_ptrs[expert];
+    const int nsb = width >> 8;
+    const u8 *rd = down + (u64)row * nsb * 144;
+
+    if (nsb == 2) {
+        const int blk = lane >> 4;
+        const int sub = lane & 15;
+        const int pair = sub >> 2;
+        const int col8 = (sub & 3) << 3;
+        const int first = blk << 8;
+        const u8 *p = rd + blk * 144;
+        unsigned int dd = __ldg((const unsigned int *)p);
+        float d = q4e_half_to_f32((unsigned short)(dd & 0xffffu));
+        float dm = q4e_half_to_f32((unsigned short)(dd >> 16));
+        const unsigned int *sw = (const unsigned int *)(p + 4);
+        unsigned int s0 = __ldg(sw), s1 = __ldg(sw + 1), s2 = __ldg(sw + 2);
+        uint2 qv = __ldg((const uint2 *)(p + 16 + (pair << 5) + col8));
+        float ds[2], ms[2];
+        int xbase[2];
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            int group = 2 * pair + half, shift = 8 * (group & 3);
+            unsigned int lo = (s0 >> shift) & 255u, mid = (s1 >> shift) & 255u,
+                         hi = (s2 >> shift) & 255u;
+            int scale = group < 4 ? (int)(lo & 63u) : (int)((hi & 15u) | ((lo >> 6) << 4));
+            int minimum = group < 4 ? (int)(mid & 63u) : (int)((hi >> 4) | ((mid >> 6) << 4));
+            ds[half] = d * (float)scale;
+            ms[half] = dm * (float)minimum;
+            xbase[half] = first + 32 * group + col8;
+        }
+        for (int idx = start; idx < end; ++idx) {
+            int sel = exp_sel[idx];
+            const float *xt = x + (u64)sel * width;
+            float acc = 0.0f;
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                int nsh = half << 2;
+                const float *xb = xt + xbase[half];
+                float4 xa = __ldg((const float4 *)xb);
+                float4 xc = __ldg((const float4 *)(xb + 4));
+                acc += (ds[half] * q4e_small_uint_float((qv.x >> (0 + nsh)) & 15u) - ms[half]) * xa.x;
+                acc += (ds[half] * q4e_small_uint_float((qv.x >> (8 + nsh)) & 15u) - ms[half]) * xa.y;
+                acc += (ds[half] * q4e_small_uint_float((qv.x >> (16 + nsh)) & 15u) - ms[half]) * xa.z;
+                acc += (ds[half] * q4e_small_uint_float((qv.x >> (24 + nsh)) & 15u) - ms[half]) * xa.w;
+                acc += (ds[half] * q4e_small_uint_float((qv.y >> (0 + nsh)) & 15u) - ms[half]) * xc.x;
+                acc += (ds[half] * q4e_small_uint_float((qv.y >> (8 + nsh)) & 15u) - ms[half]) * xc.y;
+                acc += (ds[half] * q4e_small_uint_float((qv.y >> (16 + nsh)) & 15u) - ms[half]) * xc.z;
+                acc += (ds[half] * q4e_small_uint_float((qv.y >> (24 + nsh)) & 15u) - ms[half]) * xc.w;
+            }
+            float sum = q4e_warp_sum_xor(acc);
+            if (lane == 0) y[(u64)sel * rows + row] = sum;
+        }
+        return;
+    }
+
+    if (nsb == 1) {
+        const int g = (lane / 8) * 2;
+        const int col = (lane & 7) * 4;
+        unsigned int q = __ldg((const unsigned int *)(rd + 16 + (g / 2) * 32 + col));
+        unsigned int dd = __ldg((const unsigned int *)rd);
+        float d = q4e_half_to_f32((unsigned short)(dd & 0xffffu));
+        float dm = q4e_half_to_f32((unsigned short)(dd >> 16));
+        const unsigned int *sw = (const unsigned int *)(rd + 4);
+        unsigned int s0 = __ldg(sw), s1 = __ldg(sw + 1), s2 = __ldg(sw + 2);
+        float ds[2], ms[2];
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            int group = g + half, shift = 8 * (group & 3);
+            unsigned int lo = (s0 >> shift) & 255u, mid = (s1 >> shift) & 255u,
+                         hi = (s2 >> shift) & 255u;
+            int scale = group < 4 ? (int)(lo & 63u) : (int)((hi & 15u) | ((lo >> 6) << 4));
+            int minimum = group < 4 ? (int)(mid & 63u) : (int)((hi >> 4) | ((mid >> 6) << 4));
+            ds[half] = d * (float)scale;
+            ms[half] = dm * (float)minimum;
+        }
+        for (int idx = start; idx < end; ++idx) {
+            int sel = exp_sel[idx];
+            const float *xt = x + (u64)sel * width;
+            float parts[8] = {};
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                float4 xv = __ldg((const float4 *)(xt + (g + half) * 32 + col));
+                float xs[4] = {xv.x, xv.y, xv.z, xv.w};
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float decoded = ds[half] * q4e_small_uint_float((q >> (j * 8 + half * 4)) & 15u) - ms[half];
+                    parts[half * 4 + j] += decoded * xs[j];
+                }
+            }
+            float sum = q4e_warp_sum_xor(q4e_fold_parts(parts));
+            if (lane == 0) y[(u64)sel * rows + row] = sum;
+        }
+        return;
+    }
+
+    const int sub = lane & 7;
+    const int pair = sub >> 1;
+    for (int t0 = start; t0 < end; t0 += 8) {
+        int m_cnt = min(8, end - t0);
+        float parts[8][8] = {};
+        int sel_idx[8];
+        for (int k = 0; k < m_cnt; ++k) sel_idx[k] = exp_sel[t0 + k];
+        for (int sb = (lane >> 3); sb < nsb; sb += 4) {
+            const u8 *p = rd + (u64)sb * 144;
+            uint4 qv = __ldg((const uint4 *)(p + 16 + sub * 16));
+            unsigned int dd = __ldg((const unsigned int *)p);
+            float d = q4e_half_to_f32((unsigned short)(dd & 0xffffu));
+            float dm = q4e_half_to_f32((unsigned short)(dd >> 16));
+            const unsigned int *sw = (const unsigned int *)(p + 4);
+            unsigned int s0 = __ldg(sw), s1 = __ldg(sw + 1), s2 = __ldg(sw + 2);
+            unsigned int qw[4] = {qv.x, qv.y, qv.z, qv.w};
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                int group = 2 * pair + half, shift = 8 * (group & 3);
+                unsigned int lo = (s0 >> shift) & 255u, mid = (s1 >> shift) & 255u,
+                             hi = (s2 >> shift) & 255u;
+                int scale = group < 4 ? (int)(lo & 63u) : (int)((hi & 15u) | ((lo >> 6) << 4));
+                int minimum = group < 4 ? (int)(mid & 63u) : (int)((hi >> 4) | ((mid >> 6) << 4));
+                float ds = d * (float)scale, ms = dm * (float)minimum;
+                int xb_off = (sb << 8) + 32 * group + (sub & 1) * 16;
+                #pragma unroll
+                for (int word = 0; word < 4; ++word) {
+                    float dec[4];
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        dec[b] = ds * q4e_small_uint_float((qw[word] >> (8 * b + 4 * half)) & 15u) - ms;
+                    }
+                    for (int k = 0; k < m_cnt; ++k) {
+                        float4 xv = __ldg((const float4 *)(x + (u64)sel_idx[k] * width + xb_off + 4 * word));
+                        parts[k][half * 4 + 0] += dec[0] * xv.x;
+                        parts[k][half * 4 + 1] += dec[1] * xv.y;
+                        parts[k][half * 4 + 2] += dec[2] * xv.z;
+                        parts[k][half * 4 + 3] += dec[3] * xv.w;
+                    }
+                }
+            }
+        }
+        for (int k = 0; k < m_cnt; ++k) {
+            float sum = q4e_warp_sum_xor(q4e_fold_parts(parts[k]));
+            if (lane == 0) y[(u64)sel_idx[k] * rows + row] = sum;
+        }
+    }
+}
+"#;
+
+fn compile_prefill_fast_functions(
+    cuda: &Arc<CudaContext>,
+    major: i32,
+    minor: i32,
+    cache_dir: Option<&Path>,
+    functions: &mut HashMap<&'static str, CudaFunction>,
+) -> Result<()> {
+    let k_src = include_str!("../kernels.cu");
+    let g_start = k_src
+        .find("static __device__ const unsigned int iq3s_grid[512]")
+        .expect("iq3s_grid start");
+    let g_end = k_src[g_start..].find("};").expect("iq3s_grid end") + g_start + 2;
+    let pf_src = format!("{}\n{}", &k_src[g_start..g_end], W4_PREFILL_FAST_CU);
+    let ptx = crate::cuda::cache::compile(
+        cache_dir,
+        &pf_src,
+        crate::cuda::CompileOptions {
+            fmad: Some(false),
+            options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+            ..Default::default()
+        },
+    )?;
+    let mod_pf = cuda.load_module(ptx).map_err(failure)?;
+    for &name in &[
+        "q4e_q8_0_c8_4r",
+        "q4e_group_moe_ids",
+        "q4e_grouped_iq4xs_gate_up_ptrs",
+        "q4e_grouped_iq3s_gate_up_ptrs",
+        "q4e_grouped_iq4xs_down_ptrs",
+        "q4e_grouped_q4k_down_ptrs",
+    ] {
+        functions.insert(name, mod_pf.load_function(name).map_err(failure)?);
+    }
+    Ok(())
+}
+
+macro_rules! q4e_project {
+    ($self:ident, $t:expr, $x:expr, $y:expr, $n:expr) => {{
+        let t: &DeviceTensor = $t;
+        let n_i32: i32 = $n;
+        if n_i32 >= 8 && t.kind == 8 && t.width % 32 == 0 && t.rows >= 64 {
+            w4_launch!(
+                $self,
+                "q4e_q8_0_c8_4r",
+                ((t.rows as u32).div_ceil(4), (n_i32 as u32).div_ceil(8), 1); 256,
+                &t.bytes,
+                $x,
+                $y,
+                &t.width,
+                &t.rows,
+                &n_i32
+            );
+        } else {
+            w4_project!($self, t, $x, $y, n_i32);
+        }
+    }};
+}
+
 enum DevHcDown {
     Merged(DeviceTensor),
     Split {
@@ -385,6 +1162,8 @@ struct Work {
     router_logits: CudaSlice<f32>,
     selected_ids: CudaSlice<i32>,
     selected_weights: CudaSlice<f32>,
+    exp_off: CudaSlice<i32>,
+    exp_sel: CudaSlice<i32>,
     moe_gate_up: CudaSlice<f32>,
     moe_acts: CudaSlice<f32>,
     moe_downs: CudaSlice<f32>,
@@ -737,7 +1516,7 @@ impl Qwen4ExpCuda {
         if options.draft.mode == crate::cuda::DraftMode::Mtp && mtp_model.is_none() {
             eprintln!("palito: qwen4exp --draft mtp: the model has no MTP block; decoding plainly");
         }
-        let calc_work_bytes = |cap: usize, ctx: usize, v_floats: usize| -> u64 {
+        let calc_work_bytes = |cap: usize, ctx: usize, v_floats: usize, offload: bool| -> u64 {
             let n_pool = if p.kpool > 0 {
                 (ctx / p.kpool).max(1)
             } else {
@@ -779,13 +1558,20 @@ impl Qwen4ExpCuda {
             }
             if p.n_expert > 0 {
                 floats += cap * (p.n_expert + p.n_expert_used + w + 1)
-                    + p.n_expert_used * (3 * p.n_ff_exp + w);
+                    + MOE_GROUP * p.n_expert_used * 2 * p.n_ff_exp;
+                if offload {
+                    floats += cap * p.n_expert_used * (p.n_ff_exp + w)
+                        + (p.n_expert + 1)
+                        + cap * p.n_expert_used;
+                } else {
+                    floats += MOE_GROUP * p.n_expert_used * (p.n_ff_exp + w);
+                }
             }
             (floats * 4 + cap * 16 + 8192) as u64
         };
 
         let mut slot_kv_bytes = calc_slot_bytes(context, kv_format);
-        let mut work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats);
+        let mut work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats, false);
 
         // Experts that do not fit go to mapped host memory with a VRAM cache of the
         // hottest ones (see `expert_cache`). `PALITO_EXPERT_OFFLOAD=1` forces it.
@@ -806,7 +1592,8 @@ impl Qwen4ExpCuda {
         let snap_rows = verify_max.saturating_sub(1).max(1);
         verify_floats = calc_verify_floats(&draft_arms);
         if offload_experts {
-            capacity = capacity.min(32);
+            let default_cap = if budget >= (14u64 << 30) { 96 } else { 32 };
+            capacity = capacity.min(default_cap);
             weight_bytes_gpu -= expert_bytes_gpu;
             if has_separate_output {
                 weight_bytes_gpu -= embedding_bytes;
@@ -814,7 +1601,7 @@ impl Qwen4ExpCuda {
             // Per-tensor pointer tables: at most 3 expert tensors per MoE layer.
             weight_bytes_gpu += moe_layers * 3 * p.n_expert as u64 * 8;
         }
-        work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats);
+        work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats, offload_experts);
 
         if num_qsa_layers > 0
             && options.kv_cache == KvCacheType::Auto
@@ -837,7 +1624,7 @@ impl Qwen4ExpCuda {
                 && weight_bytes_gpu + work_bytes_gpu + slot_kv_bytes > budget
             {
                 capacity = (capacity / 2).max(16);
-                work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats);
+                work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats, offload_experts);
             }
             if options.fit_context {
                 while context > 256
@@ -845,7 +1632,7 @@ impl Qwen4ExpCuda {
                 {
                     context = (context / 2).max(256);
                     slot_kv_bytes = calc_slot_bytes(context, kv_format);
-                    work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats);
+                    work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats, offload_experts);
                 }
             }
             if weight_bytes_gpu + work_bytes_gpu + slot_kv_bytes > budget {
@@ -874,12 +1661,19 @@ impl Qwen4ExpCuda {
             cuda.name().map_err(failure)?
         );
 
-        let functions = compile_wave4_functions(
+        let mut functions = compile_wave4_functions(
             &cuda,
             major,
             minor,
             options.kernel_cache_dir.as_deref(),
             kv_format,
+        )?;
+        compile_prefill_fast_functions(
+            &cuda,
+            major,
+            minor,
+            options.kernel_cache_dir.as_deref(),
+            &mut functions,
         )?;
         let stream = cuda.default_stream();
         let mut staging = Vec::new();
@@ -1377,17 +2171,31 @@ impl Qwen4ExpCuda {
             } else {
                 1
             })?,
+            exp_off: alloc_i32(if has_moe && offload_experts {
+                p.n_expert + 1
+            } else {
+                1
+            })?,
+            exp_sel: alloc_i32(if has_moe && offload_experts {
+                capacity * p.n_expert_used
+            } else {
+                1
+            })?,
             moe_gate_up: alloc_f32(if has_moe {
                 MOE_GROUP * p.n_expert_used * 2 * p.n_ff_exp
             } else {
                 1
             })?,
             moe_acts: alloc_f32(if has_moe {
-                MOE_GROUP * p.n_expert_used * p.n_ff_exp
+                (if offload_experts { capacity } else { MOE_GROUP }) * p.n_expert_used * p.n_ff_exp
             } else {
                 1
             })?,
-            moe_downs: alloc_f32(if has_moe { MOE_GROUP * p.n_expert_used * w } else { 1 })?,
+            moe_downs: alloc_f32(if has_moe {
+                (if offload_experts { capacity } else { MOE_GROUP }) * p.n_expert_used * w
+            } else {
+                1
+            })?,
             shexp_gate: alloc_f32(if has_moe { capacity } else { 1 })?,
             shexp_out: alloc_f32(if has_moe { capacity * w } else { 1 })?,
             logits: alloc_f32(p.vocab)?,
@@ -1959,7 +2767,7 @@ impl Qwen4ExpCuda {
         };
         match down_ref {
             DevHcDown::Merged(w_di) => {
-                w4_project!(
+                q4e_project!(
                     self,
                     w_di,
                     &self.work.hc_xn,
@@ -1979,14 +2787,14 @@ impl Qwen4ExpCuda {
                 );
             }
             DevHcDown::Split { down, inject } => {
-                w4_project!(
+                q4e_project!(
                     self,
                     down,
                     &self.work.hc_xn,
                     &mut self.work.hc_lo,
                     count_i32
                 );
-                w4_project!(
+                q4e_project!(
                     self,
                     inject,
                     &self.work.hc_xn,
@@ -2019,7 +2827,7 @@ impl Qwen4ExpCuda {
         } else {
             &self.layers[il].hc_attn.up
         };
-        w4_project!(
+        q4e_project!(
             self,
             up_ref,
             &self.work.hc_lo,
@@ -2336,7 +3144,7 @@ impl Qwen4ExpCuda {
 
                 match &g.qkvz {
                     DevGdnQkvz::Merged(wqkvz) => {
-                        w4_project!(
+                        q4e_project!(
                             self,
                             wqkvz,
                             &self.work.mixed,
@@ -2357,14 +3165,14 @@ impl Qwen4ExpCuda {
                         );
                     }
                     DevGdnQkvz::Split { qkv, z } => {
-                        w4_project!(
+                        q4e_project!(
                             self,
                             qkv,
                             &self.work.mixed,
                             &mut self.work.gdn_qkv,
                             count_i32
                         );
-                        w4_project!(
+                        q4e_project!(
                             self,
                             z,
                             &self.work.mixed,
@@ -2376,7 +3184,7 @@ impl Qwen4ExpCuda {
 
                 match &g.beta_alpha {
                     DevGdnBetaAlpha::Merged(wba) => {
-                        w4_project!(
+                        q4e_project!(
                             self,
                             wba,
                             &self.work.mixed,
@@ -2398,14 +3206,14 @@ impl Qwen4ExpCuda {
                         );
                     }
                     DevGdnBetaAlpha::Split { beta, alpha } => {
-                        w4_project!(
+                        q4e_project!(
                             self,
                             beta,
                             &self.work.mixed,
                             &mut self.work.gdn_ba,
                             count_i32
                         );
-                        w4_project!(
+                        q4e_project!(
                             self,
                             alpha,
                             &self.work.mixed,
@@ -2559,7 +3367,7 @@ impl Qwen4ExpCuda {
                     &eps
                 );
 
-                w4_project!(
+                q4e_project!(
                     self,
                     &g.ssm_out,
                     &self.work.gdn_out,
@@ -2788,15 +3596,15 @@ impl Qwen4ExpCuda {
                         &qsa.wq_full.width
                     );
                 } else {
-                    w4_project!(
+                    q4e_project!(
                         self,
                         &qsa.wq_full,
                         &self.work.mixed,
                         &mut self.work.qg_full,
                         count_i32
                     );
-                    w4_project!(self, &qsa.wk, &self.work.mixed, &mut self.work.k, count_i32);
-                    w4_project!(self, &qsa.wv, &self.work.mixed, &mut self.work.v, count_i32);
+                    q4e_project!(self, &qsa.wk, &self.work.mixed, &mut self.work.k, count_i32);
+                    q4e_project!(self, &qsa.wv, &self.work.mixed, &mut self.work.v, count_i32);
                 }
 
                 {
@@ -2925,7 +3733,7 @@ impl Qwen4ExpCuda {
                     &self.work.q_gate,
                     &tot_q
                 );
-                w4_project!(
+                q4e_project!(
                     self,
                     &qsa.wo,
                     &self.work.attended,
@@ -3149,14 +3957,14 @@ impl Qwen4ExpCuda {
                         );
                     } else {
                         let sh_elems = count_i32 * sh.gate.rows;
-                        w4_project!(
+                        q4e_project!(
                             self,
                             &sh.gate,
                             &self.work.mixed,
                             &mut self.work.ffn_gate,
                             count_i32
                         );
-                        w4_project!(
+                        q4e_project!(
                             self,
                             &sh.up,
                             &self.work.mixed,
@@ -3172,14 +3980,14 @@ impl Qwen4ExpCuda {
                             &sh_elems
                         );
                     }
-                    w4_project!(
+                    q4e_project!(
                         self,
                         &sh.down,
                         &self.work.ffn_gate,
                         &mut self.work.shexp_out,
                         count_i32
                     );
-                    w4_project!(
+                    q4e_project!(
                         self,
                         &sh.gate_inp,
                         &self.work.mixed,
@@ -3188,8 +3996,117 @@ impl Qwen4ExpCuda {
                     );
                 }
 
+                let count_grouped = (count / MOE_GROUP) * MOE_GROUP;
+                let use_grouped_prefill = fast
+                    && !use_bell
+                    && count_grouped >= 8
+                    && self.params.n_expert <= 1024
+                    && count_grouped * k_used <= self.work.exp_sel.len()
+                    && matches!(
+                        store,
+                        DevExpertStore::Offloaded { cache, fused: false }
+                        if cache.tensors.len() == 3
+                            && matches!(cache.tensors[0].kind, 21 | 23)
+                            && cache.tensors[0].kind == cache.tensors[1].kind
+                            && matches!(cache.tensors[2].kind, 12 | 23)
+                            && cache.tensors[0].width == cache.tensors[1].width
+                            && cache.tensors[0].rows == cache.tensors[1].rows
+                            && cache.tensors[0].width % 256 == 0
+                            && cache.tensors[2].width % 256 == 0
+                    );
+
                 let group = if fast { MOE_GROUP } else { 1 };
-                for t0 in (0..count).step_by(group) {
+                let start_t0 = if use_grouped_prefill
+                    && let DevExpertStore::Offloaded { cache, .. } = store
+                {
+                    if self.swap_in_flight && cache.swap_pending {
+                        self.stream.wait(&self.swap_event).map_err(failure)?;
+                        self.swap_in_flight = false;
+                        self.rebalanced_this_step = true;
+                    }
+                    let n_sel_i32 = (count_grouped * k_used) as i32;
+                    w4_launch!(
+                        self,
+                        "q4e_group_moe_ids",
+                        (1, 1, 1); 256,
+                        &self.work.selected_ids,
+                        &mut self.work.exp_off,
+                        &mut self.work.exp_sel,
+                        &n_exp_i32,
+                        &n_sel_i32
+                    );
+                    let gate = &cache.tensors[0];
+                    let up = &cache.tensors[1];
+                    let down = &cache.tensors[2];
+                    let gu_kernel = if gate.kind == 21 {
+                        "q4e_grouped_iq3s_gate_up_ptrs"
+                    } else {
+                        "q4e_grouped_iq4xs_gate_up_ptrs"
+                    };
+                    w4_launch!(
+                        self,
+                        gu_kernel,
+                        ((gate.rows as u32).div_ceil(8), self.params.n_expert as u32, 1); 256,
+                        &gate.ptrs,
+                        &up.ptrs,
+                        &self.work.mixed,
+                        &mut self.work.moe_acts,
+                        &gate.width,
+                        &gate.rows,
+                        &self.work.exp_off,
+                        &self.work.exp_sel,
+                        &k_used_i32
+                    );
+                    let down_kernel = if down.kind == 23 {
+                        "q4e_grouped_iq4xs_down_ptrs"
+                    } else {
+                        "q4e_grouped_q4k_down_ptrs"
+                    };
+                    w4_launch!(
+                        self,
+                        down_kernel,
+                        ((down.rows as u32).div_ceil(8), self.params.n_expert as u32, 1); 256,
+                        &down.ptrs,
+                        &self.work.moe_acts,
+                        &mut self.work.moe_downs,
+                        &down.width,
+                        &down.rows,
+                        &self.work.exp_off,
+                        &self.work.exp_sel
+                    );
+                    let w_t = self.work.selected_weights.slice(0..count_grouped * k_used);
+                    let downs_t = self.work.moe_downs.slice(0..count_grouped * k_used * w);
+                    let sh_t = if has_shexp {
+                        self.work.shexp_out.slice(0..count_grouped * w)
+                    } else {
+                        self.work.dummy_f32.slice(0..1)
+                    };
+                    let sh_g = if has_shexp {
+                        self.work.shexp_gate.slice(0..count_grouped)
+                    } else {
+                        self.work.dummy_f32.slice(0..1)
+                    };
+                    let has_sh_i32 = i32::from(has_shexp);
+                    let mut out_t = self.work.block_out.slice_mut(0..count_grouped * w);
+                    w4_launch!(
+                        self,
+                        "w4_moe_combine",
+                        ((w as u32).div_ceil(256), count_grouped as u32, 1),
+                        &downs_t,
+                        &w_t,
+                        &sh_t,
+                        &sh_g,
+                        &has_sh_i32,
+                        &has_sh_i32,
+                        &mut out_t,
+                        &w_i32,
+                        &k_used_i32
+                    );
+                    count_grouped
+                } else {
+                    0
+                };
+                for t0 in (start_t0..count).step_by(group) {
                     let g = group.min(count - t0);
                     let sel = g * k_used;
                     let sel_u32 = sel as u32;
@@ -5090,6 +6007,276 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    fn test_wave(n: usize, mul: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * mul) % 1999) as f32 - 999.0) / 512.0)
+            .collect()
+    }
+
+    fn q8_0_bytes(rows: usize, width: usize, seed: u32) -> Vec<u8> {
+        let nb = width / 32;
+        let mut out = vec![0u8; rows * nb * 34];
+        let mut s = seed;
+        let scales: [u16; 4] = [0x3c00, 0x3800, 0xb400, 0x2e00];
+        for b in 0..rows * nb {
+            let p = &mut out[b * 34..(b + 1) * 34];
+            let d = scales[(b + seed as usize) % scales.len()];
+            p[0..2].copy_from_slice(&d.to_le_bytes());
+            for j in 0..32 {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                p[2 + j] = (s >> 24) as u8;
+            }
+        }
+        out
+    }
+
+    fn fill_quant_expert(bytes: usize, block_bytes: usize, scale_off: usize, seed: u32) -> Vec<u8> {
+        let mut out = vec![0u8; bytes];
+        let mut s = seed;
+        let scales: [u16; 4] = [0x3400, 0x2c00, 0xb000, 0x3000];
+        for b in 0..bytes / block_bytes {
+            let p = &mut out[b * block_bytes..(b + 1) * block_bytes];
+            for i in 0..block_bytes {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                p[i] = (s >> 24) as u8;
+            }
+            let d = scales[(b + seed as usize) % scales.len()];
+            p[scale_off..scale_off + 2].copy_from_slice(&d.to_le_bytes());
+            if block_bytes == 144 {
+                let dm = scales[(b + seed as usize + 1) % scales.len()];
+                p[2..4].copy_from_slice(&dm.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn setup_fns() -> (Arc<CudaContext>, Arc<cudarc::driver::CudaStream>, HashMap<&'static str, CudaFunction>) {
+        let cuda = CudaContext::new(0).expect("cuda device");
+        let (major, minor) = cuda.compute_capability().expect("compute capability");
+        let stream = cuda.default_stream();
+        let mut fns = compile_wave4_functions(&cuda, major, minor, None, KvFormat::F16).expect("wave4");
+        compile_prefill_fast_functions(&cuda, major, minor, None, &mut fns).expect("prefill_fast");
+        (cuda, stream, fns)
+    }
+
+    #[test]
+    fn qwen4_prefill_q8_0_c8_4r_matches_prefill_matmul_8_bits() {
+        let (_cuda, stream, fns) = setup_fns();
+        let kind = 8i32;
+        for &(rows, width, tokens) in &[
+            (64usize, 512usize, 16usize),
+            (67, 512, 11),
+            (5, 96, 13),
+            (19, 2048, 9),
+            (512, 2048, 64),
+        ] {
+            let w_host = q8_0_bytes(rows, width, (rows * 31 + width) as u32);
+            let x_host = test_wave(tokens * width, 73);
+            let d_w = stream.clone_htod(&w_host).unwrap();
+            let d_x = stream.clone_htod(&x_host).unwrap();
+            let mut y_ref = stream.alloc_zeros::<f32>(tokens * rows).unwrap();
+            let mut y_got = stream.alloc_zeros::<f32>(tokens * rows).unwrap();
+            let (w_i32, r_i32, t_i32) = (width as i32, rows as i32, tokens as i32);
+            unsafe {
+                let mut a = stream.launch_builder(&fns["prefill_matmul_8"]);
+                a.arg(&d_w).arg(&kind).arg(&d_x).arg(&mut y_ref).arg(&w_i32).arg(&r_i32).arg(&t_i32);
+                a.launch(LaunchConfig {
+                    grid_dim: (rows as u32, (tokens as u32).div_ceil(8), 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                }).unwrap();
+                let mut b = stream.launch_builder(&fns["q4e_q8_0_c8_4r"]);
+                b.arg(&d_w).arg(&d_x).arg(&mut y_got).arg(&w_i32).arg(&r_i32).arg(&t_i32);
+                b.launch(LaunchConfig {
+                    grid_dim: ((rows as u32).div_ceil(4), (tokens as u32).div_ceil(8), 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                }).unwrap();
+            }
+            let h_ref = stream.clone_dtoh(&y_ref).unwrap();
+            let h_got = stream.clone_dtoh(&y_got).unwrap();
+            for (i, (r, g)) in h_ref.iter().zip(h_got.iter()).enumerate() {
+                assert_eq!(
+                    r.to_bits(),
+                    g.to_bits(),
+                    "q4e_q8_0_c8_4r mismatch at ({rows}x{width}, T={tokens}) idx={i}: ref={r} got={g}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_prefill_group_moe_ids_builds_exact_csr() {
+        let (_cuda, stream, fns) = setup_fns();
+        let n_expert = 8usize;
+        let ids: Vec<i32> = vec![7, 0, 3, 7, 7, 1, 3, 0, 7, 7, 7, 7, 7, 7, 7, 7, 7, 1];
+        let n_sel = ids.len();
+        let d_ids = stream.clone_htod(&ids).unwrap();
+        let mut d_off = stream.alloc_zeros::<i32>(n_expert + 1).unwrap();
+        let mut d_sel = stream.alloc_zeros::<i32>(n_sel).unwrap();
+        let (ne_i32, ns_i32) = (n_expert as i32, n_sel as i32);
+        unsafe {
+            let mut a = stream.launch_builder(&fns["q4e_group_moe_ids"]);
+            a.arg(&d_ids).arg(&mut d_off).arg(&mut d_sel).arg(&ne_i32).arg(&ns_i32);
+            a.launch(LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            }).unwrap();
+        }
+        let off = stream.clone_dtoh(&d_off).unwrap();
+        let sel = stream.clone_dtoh(&d_sel).unwrap();
+        assert_eq!(off[0], 0);
+        assert_eq!(off[n_expert], n_sel as i32);
+        let mut seen = vec![false; n_sel];
+        for e in 0..n_expert {
+            let expected = ids.iter().filter(|&&x| x == e as i32).count() as i32;
+            assert_eq!(off[e + 1] - off[e], expected, "expert {e} count");
+            for pos in off[e]..off[e + 1] {
+                let idx = sel[pos as usize] as usize;
+                assert_eq!(ids[idx], e as i32);
+                assert!(!seen[idx]);
+                seen[idx] = true;
+            }
+        }
+        assert!(seen.into_iter().all(|v| v));
+    }
+
+    #[test]
+    fn qwen4_prefill_grouped_moe_kernels_match_ptrs_bits() {
+        let (_cuda, stream, fns) = setup_fns();
+        let n_expert = 4usize;
+        let k_used = 2usize;
+        // Expert 0 gets 10 assignments (exercises >8 fallback loop), expert 1 gets 0,
+        // expert 2 gets 1, expert 3 gets 3.
+        let tokens = 7usize;
+        let ids: Vec<i32> = vec![0, 2, 0, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0];
+        assert_eq!(ids.len(), tokens * k_used);
+        let n_sel = ids.len();
+        let d_ids = stream.clone_htod(&ids).unwrap();
+        let mut d_off = stream.alloc_zeros::<i32>(n_expert + 1).unwrap();
+        let mut d_sel = stream.alloc_zeros::<i32>(n_sel).unwrap();
+        let (ne_i32, ns_i32, k_i32) = (n_expert as i32, n_sel as i32, k_used as i32);
+        let zero_dptr = 0u64;
+        let fw1 = 1i32;
+        unsafe {
+            let mut a = stream.launch_builder(&fns["q4e_group_moe_ids"]);
+            a.arg(&d_ids).arg(&mut d_off).arg(&mut d_sel).arg(&ne_i32).arg(&ns_i32);
+            a.launch(LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            }).unwrap();
+        }
+
+        // Gate+up parity for IQ4_XS (23) and IQ3_S (21), covering nsb=8 fast path and nsb=2 fallback.
+        // Use rows % 8 != 0 and rows * n_sel >= 4096 so reference `w4_iq_gate_up_rows_ptrs_z` runs warps=1.
+        for &(kind, block_bytes, gu_name) in &[
+            (23i32, 136usize, "q4e_grouped_iq4xs_gate_up_ptrs"),
+            (21i32, 110usize, "q4e_grouped_iq3s_gate_up_ptrs"),
+        ] {
+            for &(rows, width) in &[(517usize, 2048usize), (515usize, 512usize)] {
+                let exp_bytes = rows * (width / 256) * block_bytes;
+                let mut g_bufs = Vec::with_capacity(n_expert);
+                let mut u_bufs = Vec::with_capacity(n_expert);
+                let mut g_ptrs = Vec::with_capacity(n_expert);
+                let mut u_ptrs = Vec::with_capacity(n_expert);
+                for e in 0..n_expert {
+                    let gb = stream.clone_htod(&fill_quant_expert(exp_bytes, block_bytes, 0, 100 + e as u32 * 17 + kind as u32)).unwrap();
+                    let ub = stream.clone_htod(&fill_quant_expert(exp_bytes, block_bytes, 0, 500 + e as u32 * 23 + kind as u32)).unwrap();
+                    g_ptrs.push(gb.device_ptr(&stream).0);
+                    u_ptrs.push(ub.device_ptr(&stream).0);
+                    g_bufs.push(gb);
+                    u_bufs.push(ub);
+                }
+                let d_gp = stream.clone_htod(&g_ptrs).unwrap();
+                let d_up = stream.clone_htod(&u_ptrs).unwrap();
+                let d_x = stream.clone_htod(&test_wave(tokens * width, 41)).unwrap();
+                let mut y_ref = stream.alloc_zeros::<f32>(n_sel * rows).unwrap();
+                let mut y_got = stream.alloc_zeros::<f32>(n_sel * rows).unwrap();
+                let (w_i32, r_i32) = (width as i32, rows as i32);
+                unsafe {
+                    let mut a = stream.launch_builder(&fns["w4_iq_gate_up_rows_ptrs_z"]);
+                    a.arg(&d_gp).arg(&d_up).arg(&kind).arg(&d_x).arg(&mut y_ref)
+                        .arg(&w_i32).arg(&r_i32).arg(&d_ids).arg(&k_i32).arg(&zero_dptr).arg(&fw1);
+                    a.launch(LaunchConfig {
+                        grid_dim: ((rows as u32).div_ceil(8), n_sel as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    }).unwrap();
+                    let mut b = stream.launch_builder(&fns[gu_name]);
+                    b.arg(&d_gp).arg(&d_up).arg(&d_x).arg(&mut y_got)
+                        .arg(&w_i32).arg(&r_i32).arg(&d_off).arg(&d_sel).arg(&k_i32);
+                    b.launch(LaunchConfig {
+                        grid_dim: ((rows as u32).div_ceil(8), n_expert as u32, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    }).unwrap();
+                }
+                let h_ref = stream.clone_dtoh(&y_ref).unwrap();
+                let h_got = stream.clone_dtoh(&y_got).unwrap();
+                for (i, (r, g)) in h_ref.iter().zip(h_got.iter()).enumerate() {
+                    assert_eq!(
+                        r.to_bits(),
+                        g.to_bits(),
+                        "{gu_name} mismatch (rows={rows}, width={width}) idx={i}: ref={r} got={g}"
+                    );
+                }
+            }
+        }
+
+        // Down parity for IQ4_XS (23: nsb=2 fast, nsb=4 fallback) and Q4_K (12: nsb=2, nsb=1, nsb=3).
+        for &(kind, block_bytes, down_name, width) in &[
+            (23i32, 136usize, "q4e_grouped_iq4xs_down_ptrs", 512usize),
+            (23i32, 136usize, "q4e_grouped_iq4xs_down_ptrs", 1024usize),
+            (12i32, 144usize, "q4e_grouped_q4k_down_ptrs", 512usize),
+            (12i32, 144usize, "q4e_grouped_q4k_down_ptrs", 256usize),
+            (12i32, 144usize, "q4e_grouped_q4k_down_ptrs", 768usize),
+        ] {
+            let rows = 515usize;
+            let exp_bytes = rows * (width / 256) * block_bytes;
+            let mut d_bufs = Vec::with_capacity(n_expert);
+            let mut d_ptrs = Vec::with_capacity(n_expert);
+            for e in 0..n_expert {
+                let db = stream.clone_htod(&fill_quant_expert(exp_bytes, block_bytes, 0, 900 + e as u32 * 29 + width as u32)).unwrap();
+                d_ptrs.push(db.device_ptr(&stream).0);
+                d_bufs.push(db);
+            }
+            let d_dp = stream.clone_htod(&d_ptrs).unwrap();
+            let d_x = stream.clone_htod(&test_wave(n_sel * width, 59)).unwrap();
+            let mut y_ref = stream.alloc_zeros::<f32>(n_sel * rows).unwrap();
+            let mut y_got = stream.alloc_zeros::<f32>(n_sel * rows).unwrap();
+            let (w_i32, r_i32, moe, batched) = (width as i32, rows as i32, 1i32, 1i32);
+            unsafe {
+                let mut a = stream.launch_builder(&fns["w4_matvec_fast_ptrs_z"]);
+                a.arg(&d_dp).arg(&kind).arg(&d_x).arg(&mut y_ref)
+                    .arg(&w_i32).arg(&r_i32).arg(&d_ids).arg(&moe).arg(&batched).arg(&zero_dptr).arg(&fw1);
+                a.launch(LaunchConfig {
+                    grid_dim: ((rows as u32).div_ceil(8), n_sel as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                }).unwrap();
+                let mut b = stream.launch_builder(&fns[down_name]);
+                b.arg(&d_dp).arg(&d_x).arg(&mut y_got)
+                    .arg(&w_i32).arg(&r_i32).arg(&d_off).arg(&d_sel);
+                b.launch(LaunchConfig {
+                    grid_dim: ((rows as u32).div_ceil(8), n_expert as u32, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                }).unwrap();
+            }
+            let h_ref = stream.clone_dtoh(&y_ref).unwrap();
+            let h_got = stream.clone_dtoh(&y_got).unwrap();
+            for (i, (r, g)) in h_ref.iter().zip(h_got.iter()).enumerate() {
+                assert_eq!(
+                    r.to_bits(),
+                    g.to_bits(),
+                    "{down_name} mismatch (rows={rows}, width={width}) idx={i}: ref={r} got={g}"
+                );
             }
         }
     }

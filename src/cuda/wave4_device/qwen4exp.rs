@@ -3381,15 +3381,25 @@ impl Qwen4ExpCuda {
                                 self.rebalanced_this_step = true;
                             }
                             let zero_dptr = self.zero_dptr;
-                            let fw1 = i32::from(self.bell_force_warps1);
-                            let ptr_fn = if use_bell {
+                            // Use `matvec_warps_per_row` on offloaded MoE pointer launches even
+                            // when `cpu_bell` is off so `warps` does not shift with `count`
+                            // (4 -> 2 -> 2 -> 1 on IQ3_S/IQ4_XS 512x2048), keeping multi-row
+                            // verify bit-identical to single-row decode.
+                            let force_warps1 = if use_bell {
+                                self.bell_force_warps1
+                            } else {
+                                true
+                            };
+                            let fw1 = i32::from(force_warps1);
+                            let use_ptrs_z = use_bell || force_warps1;
+                            let ptr_fn = if use_ptrs_z {
                                 &self.functions["w4_matvec_fast_ptrs_z"]
                             } else {
                                 &self.functions["w4_matvec_fast_ptrs"]
                             };
                             let stream = &self.stream;
                             let warps_for = |t: &super::expert_cache::OffloadTensor| -> u32 {
-                                if use_bell && self.bell_force_warps1 {
+                                if force_warps1 {
                                     crate::cuda::matvec_warps_per_row(
                                         t.kind,
                                         t.rows as u32,
@@ -3427,7 +3437,7 @@ impl Qwen4ExpCuda {
                                     .arg(&ids_t)
                                     .arg(&1i32)
                                     .arg(&batched);
-                                if use_bell {
+                                if use_ptrs_z {
                                     args.arg(&zero_dptr).arg(&fw1);
                                 }
                                 unsafe { args.launch(cfg) }.map_err(failure)?;
@@ -3455,14 +3465,16 @@ impl Qwen4ExpCuda {
                                     && matches!(gate.kind, 8 | 12 | 13 | 14 | 42)
                                 {
                                     let warps = warps_for(gate);
-                                    if use_bell {
+                                    if use_ptrs_z {
+                                        let g_ptrs = if use_bell { &gate.zptrs } else { &gate.ptrs };
+                                        let u_ptrs = if use_bell { &up.zptrs } else { &up.ptrs };
                                         w4_launch!(
                                             self,
                                             "w4_packed_gate_up_rows_ptrs_z",
                                             ((gate.rows as u32 * warps).div_ceil(8), sel_u32, 1),
-                                            &gate.zptrs,
+                                            g_ptrs,
                                             &gate.kind,
-                                            &up.zptrs,
+                                            u_ptrs,
                                             &up.kind,
                                             &in_t,
                                             &mut self.work.moe_acts,
@@ -3499,13 +3511,15 @@ impl Qwen4ExpCuda {
                                     && matches!(gate.kind, 16 | 17 | 19 | 21 | 23 | 29)
                                 {
                                     let warps = warps_for(gate);
-                                    if use_bell {
+                                    if use_ptrs_z {
+                                        let g_ptrs = if use_bell { &gate.zptrs } else { &gate.ptrs };
+                                        let u_ptrs = if use_bell { &up.zptrs } else { &up.ptrs };
                                         w4_launch!(
                                             self,
                                             "w4_iq_gate_up_rows_ptrs_z",
                                             ((gate.rows as u32 * warps).div_ceil(8), sel_u32, 1),
-                                            &gate.zptrs,
-                                            &up.zptrs,
+                                            g_ptrs,
+                                            u_ptrs,
                                             &gate.kind,
                                             &in_t,
                                             &mut self.work.moe_acts,
@@ -4957,5 +4971,126 @@ impl SlotBackend for Qwen4ExpCuda {
 
     fn device_alive(&mut self) -> Result<()> {
         self.stream.synchronize().map_err(failure)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cuda::wave4_device::compile_wave4_functions;
+
+    /// Verifies that offloaded MoE pointer launches with `zero_dptr = 0, force_warps1 = 1`
+    /// (`matvec_warps_per_row`) produce bit-identical IEEE-754 outputs across verify batch
+    /// sizes `count = 1..=4` (`sel = 8, 16, 24, 32`) on AD-IQ3_S expert shapes.
+    #[test]
+    fn qwen4_offloaded_moe_ptrs_z_fw1_matches_single_row_bits() {
+        let Ok(cuda) = CudaContext::new(0) else {
+            return;
+        };
+        let stream = cuda.default_stream();
+        let (major, minor) = cuda.compute_capability().unwrap();
+        let f = compile_wave4_functions(&cuda, major, minor, None, KvFormat::F32).unwrap();
+
+        let (width, rows, n_exp, k_used, max_t) = (2048usize, 512usize, 4usize, 8usize, 4usize);
+        let x_host: Vec<f32> = (0..max_t * width)
+            .map(|i| (((i * 7919 + 17) % 1009) as f32 - 504.0) / 300.0)
+            .collect();
+        let d_x = stream.clone_htod(&x_host).unwrap();
+        let ids_host: Vec<i32> = (0..max_t * k_used)
+            .map(|i| ((i * 3 + 1) % n_exp) as i32)
+            .collect();
+        let d_ids = stream.clone_htod(&ids_host).unwrap();
+        let (w_i32, r_i32, zero_dptr, fw1) = (width as i32, rows as i32, 0u64, 1i32);
+
+        for &(kind, block_bytes) in &[(21i32, 110usize), (23, 136), (12, 144)] {
+            // Confirm `offload_warps_per_row` indeed shifts with `count` for IQ3_S/IQ4_XS,
+            // while `matvec_warps_per_row` stays constant at 1 across count = 1..=4.
+            for c in 1..=max_t {
+                assert_eq!(
+                    crate::cuda::matvec_warps_per_row(kind, rows as u32, (c * k_used) as u32, width as u32),
+                    1
+                );
+            }
+            if matches!(kind, 21 | 23) {
+                assert_eq!(super::super::expert_cache::offload_warps_per_row(kind, 512, 8, 2048), 4);
+                assert_eq!(super::super::expert_cache::offload_warps_per_row(kind, 512, 32, 2048), 1);
+            }
+
+            let exp_bytes = rows * (width / 256) * block_bytes;
+            let make_w = |seed: usize| -> Vec<u8> {
+                let mut b: Vec<u8> = (0..n_exp * exp_bytes)
+                    .map(|i| (((i.wrapping_add(seed)).wrapping_mul(2654435761)) >> 11) as u8)
+                    .collect();
+                for blk in b.chunks_mut(block_bytes) {
+                    // Valid small positive f16 scale(s) (`0x2400` = 0.015625, `0x2000` = 0.0078125).
+                    blk[0..2].copy_from_slice(&0x2400u16.to_le_bytes());
+                    if kind == 12 {
+                        blk[2..4].copy_from_slice(&0x2000u16.to_le_bytes());
+                    }
+                }
+                b
+            };
+            let d_gate = stream.clone_htod(&make_w(1)).unwrap();
+            let d_up = stream.clone_htod(&make_w(7)).unwrap();
+            let g_base = d_gate.device_ptr(&stream).0;
+            let u_base = d_up.device_ptr(&stream).0;
+            let g_ptrs: Vec<u64> = (0..n_exp).map(|e| g_base + (e * exp_bytes) as u64).collect();
+            let u_ptrs: Vec<u64> = (0..n_exp).map(|e| u_base + (e * exp_bytes) as u64).collect();
+            let d_g_ptrs = stream.clone_htod(&g_ptrs).unwrap();
+            let d_u_ptrs = stream.clone_htod(&u_ptrs).unwrap();
+
+            let launch_gu = |x_view: &cudarc::driver::CudaView<f32>,
+                             ids_view: &cudarc::driver::CudaView<i32>,
+                             y_out: &mut CudaSlice<f32>,
+                             count: usize| {
+                let sel = (count * k_used) as u32;
+                let batched = if count > 1 { k_used as i32 } else { 0i32 };
+                let cfg = LaunchConfig {
+                    grid_dim: ((rows as u32).div_ceil(8), sel, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                if kind == 12 {
+                    let mut b = stream.launch_builder(&f["w4_packed_gate_up_rows_ptrs_z"]);
+                    b.arg(&d_g_ptrs).arg(&kind).arg(&d_u_ptrs).arg(&kind)
+                        .arg(x_view).arg(y_out).arg(&w_i32).arg(&r_i32)
+                        .arg(ids_view).arg(&batched).arg(&zero_dptr).arg(&fw1);
+                    unsafe { b.launch(cfg) }.unwrap();
+                } else {
+                    let mut b = stream.launch_builder(&f["w4_iq_gate_up_rows_ptrs_z"]);
+                    b.arg(&d_g_ptrs).arg(&d_u_ptrs).arg(&kind)
+                        .arg(x_view).arg(y_out).arg(&w_i32).arg(&r_i32)
+                        .arg(ids_view).arg(&batched).arg(&zero_dptr).arg(&fw1);
+                    unsafe { b.launch(cfg) }.unwrap();
+                }
+            };
+
+            let mut refs = Vec::with_capacity(max_t);
+            for t in 0..max_t {
+                let xv = d_x.slice(t * width..(t + 1) * width);
+                let idv = d_ids.slice(t * k_used..(t + 1) * k_used);
+                let mut y = stream.alloc_zeros::<f32>(k_used * rows).unwrap();
+                launch_gu(&xv, &idv, &mut y, 1);
+                refs.push(stream.clone_dtoh(&y).unwrap());
+            }
+
+            for count in 2..=max_t {
+                let xv = d_x.slice(0..count * width);
+                let idv = d_ids.slice(0..count * k_used);
+                let mut y = stream.alloc_zeros::<f32>(count * k_used * rows).unwrap();
+                launch_gu(&xv, &idv, &mut y, count);
+                let got = stream.clone_dtoh(&y).unwrap();
+                for t in 0..count {
+                    let slice = &got[t * k_used * rows..(t + 1) * k_used * rows];
+                    for (i, (g, e)) in slice.iter().zip(&refs[t]).enumerate() {
+                        assert_eq!(
+                            g.to_bits(),
+                            e.to_bits(),
+                            "kind={kind} count={count} t={t} elem={i}: got={g} exp={e}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

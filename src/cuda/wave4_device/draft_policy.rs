@@ -199,11 +199,18 @@ impl MtpWindow {
         Self::default()
     }
 
+    /// Clear prompt-specific acceptance history and tracked position when a slot
+    /// is reset for a new request, keeping the measured hardware cost curve.
+    pub(super) fn reset_acceptance(&mut self) {
+        self.acceptance = [MtpAcceptance::default(); 3];
+        self.last_pos = None;
+    }
+
     /// Track the slot's token position so a new request (position drop) resets
     /// prompt-specific acceptance while keeping the measured hardware cost curve.
     pub(super) fn on_position(&mut self, pos: usize) {
         if self.last_pos.is_some_and(|prev| pos < prev) {
-            self.acceptance = [MtpAcceptance::default(); 3];
+            self.reset_acceptance();
         }
         self.last_pos = Some(pos);
     }
@@ -570,5 +577,43 @@ mod tests {
         plan.on_position(16);
         assert!(plan.start(false), "new request clears stale rejection history");
         assert!(plan.rate(4) > 0.0, "hardware cost curve is preserved across requests");
+    }
+
+    #[test]
+    fn mtp_window_reset_acceptance_clears_stale_history_on_longer_prompt_switch() {
+        let mut plan = MtpWindow::new();
+        let high = [0.95f32, 0.95, 0.95];
+        for _ in 0..2 {
+            plan.observe(1, 1, &[], 5.0, false);
+        }
+        for _ in 0..20 {
+            plan.observe(2, 2, &high, 6.2, false);
+            plan.observe(3, 3, &high, 7.4, false);
+            plan.observe(4, 4, &high, 8.6, false);
+        }
+        // Request 1 ends early at pos=80 with poor acceptance, locking start(false) off.
+        plan.on_position(80);
+        for _ in 0..45 {
+            plan.observe(2, 1, &high, 6.2, false);
+        }
+        assert!(!plan.start(false));
+        assert!(plan.probe(4) >= 1);
+
+        // Slot reset before Request 2 (longer prompt at pos=200 >= 80) clears
+        // acceptance and last_pos immediately (no 1-2 round lag, works even when pos >= prev).
+        plan.reset_acceptance();
+        assert!(
+            plan.start(false),
+            "reset_acceptance clears stale rejection history immediately before first draft"
+        );
+        plan.on_position(200);
+        assert!(
+            plan.start(false),
+            "longer prompt after reset_acceptance must not inherit prior rejection history"
+        );
+        assert!(
+            plan.rate(4) > 0.0,
+            "hardware cost curve is preserved across reset_acceptance"
+        );
     }
 }

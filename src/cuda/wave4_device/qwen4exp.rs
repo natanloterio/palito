@@ -1904,6 +1904,7 @@ impl Qwen4ExpCuda {
         self.slots[slot].mtp_unabsorbed.clear();
         self.slots[slot].deferred_token = None;
         self.slots[slot].mtp_last_end = None;
+        self.slots[slot].mtp_window.reset_acceptance();
         self.prompt_rebalance_pending = true;
         self.rebalanced_this_step = false;
         Ok(())

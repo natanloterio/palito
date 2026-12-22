@@ -857,7 +857,7 @@ impl Qwen4ExpCuda {
             }
         }
 
-        const OFFLOAD_MARGIN: u64 = 128 << 20;
+        const OFFLOAD_MARGIN: u64 = 64 << 20;
         let expert_slot_budget = if offload_experts {
             budget.saturating_sub(
                 weight_bytes_gpu + work_bytes_gpu + slot_kv_bytes + OFFLOAD_MARGIN,

@@ -22,7 +22,7 @@ use palito::{
         LayerGraphIr, Plt2Sections, apply_swiglu_channel_perm, compute_swiglu_channel_perm,
         recommend_plt2_plan,
     },
-    speculative::{DEFAULT_MOE_EXPERT_BUDGET, SpecTree, TokenExpertCache},
+    speculative::{DEFAULT_MOE_EXPERT_BUDGET, SpecTree, TokenExpertCache, mask384_from_u128},
 };
 use std::{fs::File, io::BufWriter, path::PathBuf};
 
@@ -248,9 +248,9 @@ fn tier1_to_tier2_container_host_isa_cache_vnni_and_eb_mtp_pipeline() {
 
     // 5. `EB-MTP` (`E_max = 24`) tree pruning & TokenExpertCache check.
     let mut tok_cache = TokenExpertCache::new(8);
-    tok_cache.observe(10, 0x00FF);
-    tok_cache.observe(11, 0x03FC);
-    tok_cache.observe(12, 0xFF00_0000_0000);
+    tok_cache.observe(10, mask384_from_u128(0x00FF)); // experts 0..8
+    tok_cache.observe(11, mask384_from_u128(0x03FC)); // experts 2..10 (union 10 <= 12)
+    tok_cache.observe(12, mask384_from_u128(0xFF00_0000_0000)); // experts 40..48 (+8 -> 18 > 12)
     let raw_tree = SpecTree::from_nodes(&[(10, -1), (11, 0), (12, 0)]);
     let masks = tok_cache.predict_tree_masks(&raw_tree);
     let (pruned, kept) = raw_tree.prune_expert_budget(&masks, Some(&[1.0, 0.9, 0.5]), 12);

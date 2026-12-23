@@ -912,9 +912,9 @@ kind = "vlm"
 source = "registry:qwen3-vl-4b"
 residency = "pinned_gpu"
 
-[models.planner_14b]
+[models.planner_8b]
 kind = "llm"
-source = "registry:qwen3-14b"
+source = "registry:qwen3-8b"
 residency = "pinned_gpu"
 
 [models.grounder_4b]
@@ -955,7 +955,7 @@ tts = "tts"
 min_vram_mb = 20480
 
 [profiles.dual_24gb.roles]
-planner = "planner_14b"
+planner = "planner_8b"
 grounder = "grounder_4b"
 stt = "stt"
 tts = "tts"

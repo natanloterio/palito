@@ -35,8 +35,10 @@ and `r5-acc` (local run outputs, not committed). The llama.cpp baseline is summa
 `results/qwen4-atomic/README.md`; [docs/performance.md](../../docs/performance.md#qwen4-35b-a3b-under-a-vram-cap-vs-atomic-engine-r9-and-llamacpp)
 puts all three side by side.
 
-The Atomic binary reports its version as `atomic-v0.1.66-r5` in `engine_version` even from the
-r9 install; the r9 identification comes from `ATOMIC_DIR`.
+The raw JSON of this run records `engine_version` as `atomic-v0.1.66-r5` for the Atomic cells
+even though the server ran from the r9 install: the harness used to label Atomic from its default
+install. `run_matrix.py` now takes the label from the install it actually runs (`ATOMIC_DIR`, else
+`paths.atomic_dir`), so new runs record `atomic-v0.1.66-r9 <rev>` for r9.
 
 | Workload | What is measured | Where |
 |---|---|---|

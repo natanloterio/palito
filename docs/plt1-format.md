@@ -104,7 +104,7 @@ Sizes such as `--gpu-memory-limit-bytes`, `--memory-limit-bytes` and `--prefix-c
 | `--gpu-device N` | GPU index (`--cuda-device` still works) |
 | `--gpu-memory-limit SIZE` | Caps Palito's device buffers (e.g. `12GiB`); MoE models that do not fit keep cold experts in host RAM (see below) |
 | `--draft auto\|none\|mtp\|lookup\|mtp+lookup` | Speculative drafter (CUDA, `PALITO_DRAFT`; default `auto`). Output is identical to plain greedy decoding |
-| `--draft-tokens N`, `--draft-adaptive on\|off` | Most draft tokens per verify step (1-7), and whether to stop drafting while it measures slower than plain decoding (default `on`) |
+| `--draft-tokens N`, `--draft-adaptive on\|off` | Most draft tokens per verify step (1-7, default 3 for both MTP and lookup), and whether to stop drafting while it measures slower than plain decoding (default `on`) |
 | `--mmproj FILE` | Vision projector GGUF (`mmproj-*.gguf`, `PALITO_MMPROJ`) for Qwen2-VL / Qwen2.5-VL / Qwen3-VL models |
 | `--auto-tune` | Living Model 1-bit auto-tuning of cold weights (GGUF on CPU or CUDA; see [living-model-autotune.md](living-model-autotune.md)) |
 
@@ -170,7 +170,7 @@ Tuning and diagnostic variables (defaults are what the benchmarks use):
 
 ### Several models from one manifest (`palito serve --config`)
 
-`palito serve --config palito.toml` loads a set of models (`llm`, `vlm`, `stt`, `tts`, `embed`) declared in a TOML manifest and routes requests to them by role. Each model has a `source` (`registry:<name>`, `hf:<org>/<repo>[:<file>]`, or a local path; `registry:` and `hf:` sources are downloaded on first use) and a `residency` (`pinned_gpu`, `evictable_gpu` or `cpu_only`). Profiles select different role assignments by available VRAM, and `--profile` overrides the choice:
+`palito serve --config palito.toml` loads a set of models (`llm`, `vlm`, `stt`, `tts`, `embed`) declared in a TOML manifest and routes requests to them by role. Each model has a `source` (`registry:<name>`, `hf:<org>/<repo>[:<file>]`, or a local path; `registry:` and `hf:` sources are downloaded on first use; `gcs://`, `az://` and `http(s)://` sources are not supported yet and fail manifest validation with an error) and a `residency` (`pinned_gpu`, `evictable_gpu` or `cpu_only`). Profiles select different role assignments by available VRAM, and `--profile` overrides the choice:
 
 ```toml
 manifest_version = 1
@@ -202,7 +202,7 @@ stt = "stt"
 tts = "tts"
 ```
 
-`palito check --manifest palito.toml [--profile NAME]` prints the VRAM estimate per model and exits with an error if the selected profile does not fit; without `--manifest` it reads `./palito.toml` or the built-in default (profiles `compact_8gb` and `dual_24gb`).
+`palito check --manifest palito.toml [--profile NAME]` prints the VRAM estimate per model and exits with an error if the selected profile does not fit; without `--manifest` it reads `./palito.toml` or the built-in default (profiles `compact_8gb`, a single `qwen3-vl-4b` for planner and grounder, and `dual_24gb`, a `qwen3-8b` planner with a `qwen3-vl-4b` grounder). It never loads model weights; `--dry-run` is accepted for compatibility and changes nothing.
 
 In this mode the server exposes `POST /v1/chat/completions`, `/v1/completions`, `/v1/messages`, `GET /v1/models` (models and `role:<name>` entries), `GET /health`, and two audio endpoints:
 

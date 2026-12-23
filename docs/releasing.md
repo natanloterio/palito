@@ -9,7 +9,7 @@ One version for everything: `Cargo.toml` `[package] version`. The bindings follo
    python3 scripts/sync_versions.py --check  # exit 1 if any is stale
    ```
 
-   Also update the version in the README's download command (`palito-X.Y.Z-linux-x86_64.tar.gz`, three places).
+   Also update the `PALITO_VERSION=X.Y.Z` example in the README's install section.
 
 2. Commit (`chore: release X.Y.Z`). On a machine with an NVIDIA GPU, from a clean checkout of the commit to be tagged, build the CUDA bundle and test it:
 

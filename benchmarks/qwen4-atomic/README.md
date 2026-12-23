@@ -2,9 +2,43 @@
 
 Reproduces the protocol of the public post "Atomic Engine r5 vs llama.cpp 8b8662c (+MTP)"
 (Qwen4-35B-A3B, 8 / 12 / 16 GiB of VRAM) on one RTX 5090 (32 GiB) with 125 GiB of DDR5, for
-palito and for llama.cpp at the post's commit. Plan: `docs/superpowers/plans/2026-12-18-qwen4-atomic-benchmark-parity.md` (workstream W5).
+palito, for llama.cpp at the post's commit, and for Atomic Engine itself. Plan: `docs/superpowers/plans/2026-12-18-qwen4-atomic-benchmark-parity.md` (workstream W5).
 
-Matrix: {UD-IQ1_S, AD-IQ3_S} × {8, 12, 16 GiB} × {palito, palito +MTP, llama.cpp, llama.cpp +MTP}.
+Matrix: {UD-IQ1_S, AD-IQ3_S} × {8, 12, 16 GiB} × engines. The engines in `engines.json` are
+`palito` (`--draft none`), `palito-mtp` (`--draft mtp`), `palito-auto` (`--draft auto`),
+`llamacpp`, `llamacpp-mtp`, `atomic` (its default embedded MTP) and `atomic-nodraft`.
+
+## Latest results (palito master after 0.28.0 vs Atomic Engine r9)
+
+RTX 5090, i9-14900K, `palito-mtp` against `atomic` with `ATOMIC_DIR` pointing at an r9 install,
+back to back in one session. Decode tok/s:
+
+| Cell | palito +MTP | Atomic r9 |
+|---|---|---|
+| UD-IQ1_S 12 GiB, C1 | **293** | 247 |
+| UD-IQ1_S 16 GiB, C1 | **299** | 264 |
+| UD-IQ1_S 16 GiB, C1 / C2 / C4 / C8 aggregate | **274 / 297 / 282 / 282** | 266 / 287 / 266 / 264 |
+| AD-IQ3_S 12 GiB, C1 | **273** | 230 |
+| AD-IQ3_S 16 GiB, C1 | **326** | 283 |
+| AD-IQ3_S 16 GiB, C1 / C2 / C4 / C8 aggregate | **303 / 321 / 280 / 286** | 269 / 285 / 269 / 265 |
+| UD-IQ1_S 8 GiB, C1 (Atomic from an earlier run) | **289** | 267 |
+| AD-IQ3_S 8 GiB, C1 (Atomic from an earlier run) | **186** | 176 |
+
+An earlier session with the same r9 install (`r2-q0-atomic-r9`, 2026-12-20) measured Atomic
+higher at C1: 277 / 279 (UD-IQ1_S 12 / 16 GiB) and 259 / 294 (AD-IQ3_S 12 / 16 GiB). palito
+leads those too, by about 6% at UD-IQ1_S 12 GiB; Atomic varies 4-13% between sessions, depending on the cell.
+
+Accuracy at 16 GiB (thinking off): GSM8K 242/250 (96.8%) and tool calls 30/30 for palito on
+both quants (no accuracy run of Atomic r9 exists; Atomic r5 scored 242/250 and 239/250). Greedy output is byte-identical with and without MTP. Every palito cell stayed
+within its cap (`within_cap`). The raw JSON is in `results/qwen4-atomic/r5-b9-h2h`, `r5-b9-ab`
+and `r5-acc` (local run outputs, not committed). The llama.cpp baseline is summarized in
+`results/qwen4-atomic/README.md`; [docs/performance.md](../../docs/performance.md#qwen4-35b-a3b-under-a-vram-cap-vs-atomic-engine-r9-and-llamacpp)
+puts all three side by side.
+
+The raw JSON of this run records `engine_version` as `atomic-v0.1.66-r5` for the Atomic cells
+even though the server ran from the r9 install: the harness used to label Atomic from its default
+install. `run_matrix.py` now takes the label from the install it actually runs (`ATOMIC_DIR`, else
+`paths.atomic_dir`), so new runs record `atomic-v0.1.66-r9 <rev>` for r9.
 
 | Workload | What is measured | Where |
 |---|---|---|
@@ -44,8 +78,11 @@ whether it stayed under the cap.
   cached in `results/qwen4-atomic/calibration.json`; `--recalibrate` redoes them.
 - **palito** is given the cap directly: `--gpu-memory-limit-bytes` (maps to
   `CudaOptions::memory_limit_bytes`). That limit covers device buffers only, not the driver
-  context or JIT, so check `vram_peak_mib` after the run. If it is over the cap, set
-  `cap_margin_mib` for the palito engines in `engines.json` (the flag gets cap − margin).
+  context or JIT, so check `vram_peak_mib` after the run. The palito engines use
+  `cap_margin_mib: 640` (the flag gets cap − 640 MiB); raise it if a cell goes over.
+- **Atomic Engine** sizes itself by free VRAM and has no cap flag, so `cap_mode: "ballast"`
+  starts `ballast.py`, which allocates the GPU's free VRAM minus the cap in a separate process
+  and holds it for the run (the "hard VRAM pin" of the original post).
 
 Both servers run with the same context (32768 tokens, unified across 8 slots) and 8 parallel
 slots in every cell, so C1 and C8 use the same memory layout.
@@ -151,28 +188,42 @@ Output in `results/qwen4-atomic/`:
 
 ## Running the palito side
 
-The palito engines are already in `engines.json`. Once the engine work in the plan has landed
-(W1 multi-shard + IQ quants, W2 kernels, W3 expert offload, W4 MTP):
+The palito engines call `{palito_bin} serve ... --backend cuda --gpu-memory-limit-bytes
+{limit_mib}MiB --temperature 0 --draft <mode>`.
 
-1. Build and install the binary from the branch that has it (`cargo build --release --features cuda`),
-   or point `PALITO_BIN` at `target/release/palito`.
-2. Check the MTP flag name. `engines.json` uses `--mtp` for `palito-mtp` as a placeholder;
-   change the last element of its `cmd` to whatever W4 adds (for example a
-   `--speculative-mtp 2` draft count, to match the post's `--spec-draft-n-max 2`).
-3. Smoke test one cell:
+1. Build with `cargo build --release --features cuda` (the `release` profile is reproducible,
+   so A/B differences are not build noise) and point `PALITO_BIN` at `target/release/palito`.
+2. Smoke test one cell:
    ```bash
    PALITO_BIN=../../target/release/palito python3 run_matrix.py \
-     --engines palito --models ud-iq1_s --caps 16 --gsm8k-limit 20 --out /tmp/qwen4-smoke
+     --engines palito-mtp --models ud-iq1_s --caps 16 --gsm8k-limit 20 --out /tmp/qwen4-smoke
    ```
    Check in the JSON that `within_cap` is true and that `c1.per_prompt[*].completion_tokens`
    is 512. palito has no `ignore_eos`; if a prompt stops early its tok/s is still valid, but
    say so in the comparison.
-4. Full run, then re-plot (the chart picks up every engine found in `raw/`):
+3. Full run, then re-plot (the chart picks up every engine found in `raw/`):
    ```bash
    python3 run_matrix.py --engines palito palito-mtp
    python3 plot.py
    ```
-5. If `within_cap` is false, raise `cap_margin_mib` in the palito entries and rerun that cell.
+4. If `within_cap` is false, raise `cap_margin_mib` in the palito entries and rerun that cell.
+
+Under partial expert offload palito decodes one request at a time by default; the server log
+says `capping active decode slots to 1`. To change it, export `PALITO_MAX_ACTIVE_DECODE` before
+`run_matrix.py` (the servers inherit the environment) or add it to the engine's `env` block in
+`engines.json`.
+
+## Running Atomic Engine
+
+`atomic_serve.py` starts Atomic's own OpenAI-compatible server from an install at `ATOMIC_DIR`
+(default `/media/loterio/workspace/opt/atomic-engine-r5`): `bin/strata-poly`, the source
+checkout in `src/`, a `venv/`, and the tokenizer packs in `packs/<model key>/tokenizer`. Run it
+like any other engine, for example for the r9 head-to-head:
+
+```bash
+ATOMIC_DIR=/path/to/atomic-engine-r9 PALITO_BIN=/path/to/palito python3 run_matrix.py \
+  --engines palito-mtp atomic --models ud-iq1_s ad-iq3_s --caps 12 16 --skip accuracy
+```
 
 ## Choices that differ from, or are not stated in, the post
 

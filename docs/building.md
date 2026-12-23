@@ -1,6 +1,6 @@
 # Building from source
 
-The [Linux bundle](../README.md#download) is the quickest way to run Palito on Linux. Build from source on macOS, Windows, AMD or Intel GPUs, or to work on Palito itself.
+The [installer](../README.md#1-install) is the quickest way to run Palito on Linux. Build from source on macOS, Windows, AMD or Intel GPUs, or to work on Palito itself.
 
 You need a recent stable Rust toolchain ([rustup](https://rustup.rs)).
 
@@ -39,11 +39,25 @@ cargo build --release --features cuda,qtip-research --bin palito
 
 | Feature | Adds |
 | :--- | :--- |
+| `hub` (default) | `palito pull`, `list --available` and automatic downloads from Hugging Face and Ollama |
 | `cuda` | NVIDIA backend |
 | `vulkan` | Vulkan backend |
 | `metal` | Metal backend (macOS) |
 | `qtip-research` | `palito convert` and the `.palito` quantizer |
 | `ktransformers` | `palito remote`, a client for a KTransformers server |
+
+### Release profiles
+
+The `release` profile builds with `codegen-units = 1` and thin LTO. Builds take longer, but the same source gives the same binary, so a 1-2% speed difference between two builds comes from the code and not from code layout. Use it for anything you benchmark or ship.
+
+For day-to-day work, `release-dev` keeps the release optimization level but uses 16 codegen units, no LTO and incremental compilation, which builds from clean in about 75 s with CUDA (a full `release` build takes 4-5 minutes):
+
+```sh
+cargo build --profile release-dev --features cuda --bin palito
+./target/release-dev/palito --version
+```
+
+Do not compare benchmark numbers from a `release-dev` binary with numbers from a `release` one.
 
 ## Build a bundle
 

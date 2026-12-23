@@ -75,6 +75,8 @@ Palito works with models from four sources out of the box:
 | `palito list --available` | Show curated ready-to-run models |
 | `palito rm <model>` | Delete a local model (`--yes` skips confirmation) |
 | `palito serve --model <model>` | Start the OpenAI & Anthropic-compatible API server |
+| `palito serve --config palito.toml` | Serve several models (LLM, vision, speech-to-text, text-to-speech) by role from one manifest |
+| `palito check --manifest palito.toml` | Validate a manifest and estimate whether its models fit in VRAM, without loading weights |
 | `palito convert -i in.gguf -o out.palito` | Convert a GGUF model to the faster, smaller `.palito` format |
 | `palito tune <model>` | Compress rarely used GGUF weights/experts to 1-bit in an active overlay |
 | `palito reset <model>` | Remove the active 1-bit overlay and restore original Vault weights |
@@ -132,6 +134,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=unused claude
 
 - **OpenAI API:** `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `GET /v1/models`, `GET /health`
 - **Anthropic API:** `POST /v1/messages`, `/v1/messages/count_tokens`
+- **Audio (with `--config`):** `POST /v1/audio/transcriptions` (Whisper) and `POST /v1/audio/speech` (OuteTTS)
 - **Features:** Streaming, universal tool calling across all chat families, strict JSON schemas (`1.46×` faster via jump-forward decoding), and `--log-file <path.jsonl>` audit logging.
 
 See [Works with OpenAI & Anthropic-compatible apps](#works-with-openai--anthropic-compatible-apps) below for the full list of supported UIs, editors, and frameworks.
@@ -149,6 +152,7 @@ Embed Palito directly in your own applications:
 - **Fast out of the box:** Beats `llama.cpp` on pure decode, time-to-first-token, and long-context workloads on RTX 5090 — and starts in **~1 second** (100× faster than vLLM/SGLang).
 - **Tiny memory footprint:** Streams weights straight to VRAM with **<500 MiB of host RAM** (up to **98% less RAM** than `llama.cpp` on 30B–40B models).
 - **Runs models larger than your GPU:** Automatic 3-tier offloading (VRAM → Pinned RAM → SSD) with an adaptive MoE expert cache runs 56 GB models like `Qwen4-35B-A3B Q8_0` at **97.8 tok/s** on a single 32 GiB GPU.
+- **MoE under a tight VRAM cap:** With `--gpu-memory-limit 12GiB`, `Qwen4-35B-A3B` keeps its hot experts in VRAM, serves cold ones from pinned RAM, and drafts with its own MTP head: 273–326 tok/s on an RTX 5090 at 12–16 GiB, ahead of Atomic Engine r9 in every cell of a same-session head-to-head (by about 5% or more against an earlier, faster Atomic session), with greedy output byte-identical to plain decoding (see [Qwen4 under a VRAM cap](docs/performance.md#qwen4-35b-a3b-under-a-vram-cap-vs-atomic-engine-r9-and-llamacpp)).
 - **Living Model 1-bit auto-tuning (`--auto-tune`):** Monitors which MoE experts and 256-column blocks fire during your workload, shrinks cold paths to ~1.07 bits/weight in RAM (**-37.5% / -1.5 GiB** on `OLMoE-1B-7B`), and surgically auto-heals from the untouched `.gguf` Vault when you switch topics — see the [Living Model report & charts](docs/living-model-autotune.md).
 - **Optional `.palito` format:** Convert any GGUF into a GPU-native `.palito` file to shrink weights (~3.7 GiB for 8B, ~11.1 GiB for 30B-A3B) and unlock even higher speeds.
 
@@ -210,10 +214,11 @@ With automatic `F16 → Q8_0 → Q4_0` KV cache quantization and Quest sparse at
 - **65k Long-Context & 100% RULER 32k:** Quest `--sparse-kv 2048` hits **295.0 tok/s @ 32k** / **193.5 tok/s @ 65k** with **100% (6/6)** RULER 32k recall.
 - **CPU (24T AVX-VNNI):** Beats `llama.cpp` on `OLMoE-1B-7B` (**59.1** vs `48.3 tok/s`) and `Phi-3-mini` (**20.4** vs `19.5 tok/s`).
 - **Hybrid 3-tier offloading:** Runs `Qwen4-35B-A3B Q8_0` (55.9 GB) at **97.8 tok/s** (`199.6 ms` TTFT) on a 32 GiB RTX 5090 with 100% bit-exact greedy parity.
+- **`Qwen4-35B-A3B` under a VRAM cap (vs Atomic Engine r9, same session, C1 decode tok/s):** `UD-IQ1_S` 293 vs 247 at 12 GiB and 299 vs 264 at 16 GiB; `AD-IQ3_S` 273 vs 230 at 12 GiB and 326 vs 283 at 16 GiB (an earlier Atomic r9 session measured 277 / 279 / 259 / 294). GSM8K 96.8% and 30/30 tool calls at 16 GiB on both quants. Method and raw data: [benchmarks/qwen4-atomic](benchmarks/qwen4-atomic/README.md).
 
 </details>
 
-Full reports and reproduction steps: [Big 5 Benchmark Report](benchmarks/big5/README.md) · [Performance Summary](docs/performance.md) · [Identical-GGUF vs llama.cpp](benchmarks/vs-llama-cpp/README.md).
+Full reports and reproduction steps: [Big 5 Benchmark Report](benchmarks/big5/README.md) · [Performance Summary](docs/performance.md) · [Identical-GGUF vs llama.cpp](benchmarks/vs-llama-cpp/README.md) · [Qwen4-35B-A3B under a VRAM cap](benchmarks/qwen4-atomic/README.md).
 
 ---
 
@@ -224,7 +229,10 @@ Palito supports most popular open-weight model families out of the box:
 - **Qwen:** Qwen 2 / 2.5 / 2.5-Coder, Qwen 3 (dense, `30B-A3B` MoE, `Qwen3-Embedding`), Qwen 3.5 / 3.6 / 3.8, and **Qwen 4**
 - **Google Gemma:** Gemma 2, Gemma 3, **Gemma 4** (`e2b`–`26b`), MedGemma 2, EmbeddingGemma 2
 - **Meta, NVIDIA, IBM & Liquid AI:** Llama 3 / 3.1 / 3.2, Muse-Glimmer, NVIDIA Nemotron 3.5 Lightning, IBM Granite 4.2, Liquid AI LFM3
+- **DeepSeek:** DeepSeek-V4.1 Flash (`deepseek41`, experimental, CUDA with offloaded 384-expert MoE)
 - **Other families:** Mistral, SmolLM2, Phi-3, StarCoder2, OLMo / OLMo 2 / OLMoE, Inkling-2-Mini, Flint 1.1, Bonsai 2, Molmo 3, MiMo v2.6, GPT-2, Pythia, BLOOM, Mamba
+- **Vision:** Qwen2-VL / Qwen2.5-VL / UI-TARS (`qwen2vl`) and Qwen3-VL (`qwen3vl`) with an `mmproj` projector (`--mmproj`, `--image`); no accuracy numbers in-tree yet
+- **Speech:** Whisper speech-to-text (whisper.cpp `.bin`) and OuteTTS + WavTokenizer text-to-speech (GGUF), served through `palito serve --config`; experimental, no quality numbers in-tree
 
 See the full [compatibility matrix](docs/technical-reference.md) for architecture-level details.
 
@@ -235,7 +243,7 @@ See the full [compatibility matrix](docs/technical-reference.md) for architectur
 - [`.palito` (`PLT1`) format, CLI and server reference](docs/plt1-format.md)
 - [`.palito v2` (`PLT2`) Blackwell `NVFP4`, Paged `K4V4` & `LayerGraphIr` architecture](docs/plt2-architecture.md)
 - [Living Model 1-bit auto-tuning, Vault auto-healing & memory lifecycle charts](docs/living-model-autotune.md)
-- [Performance](docs/performance.md) and [benchmarks vs `llama.cpp`](benchmarks/vs-llama-cpp/README.md)
+- [Performance](docs/performance.md), [benchmarks vs `llama.cpp`](benchmarks/vs-llama-cpp/README.md) and the [Qwen4-35B-A3B VRAM-cap benchmark](benchmarks/qwen4-atomic/README.md)
 - [Language bindings](bindings/README.md)
 - [Building from source](docs/building.md)
 - [Technical reference](docs/technical-reference.md) and [architecture](docs/architecture.md)

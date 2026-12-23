@@ -19,6 +19,36 @@ Full tables, raw JSON telemetry, version digests, and reproduction instructions 
 
 ---
 
+## Qwen4-35B-A3B under a VRAM cap (vs Atomic Engine r9 and llama.cpp)
+
+`Qwen4-35B-A3B` with two public 2-shard GGUFs, `UD-IQ1_S` (unsloth) and `AD-IQ3_S` (AtomicChat), served with `palito serve --gpu-memory-limit <cap> --parallel 8 --context 32768 --draft mtp` on the RTX 5090. Experts that do not fit under the cap live in pinned host RAM (see [MoE expert offload](plt1-format.md#moe-expert-offload-under-a-vram-cap-qwen4exp)). The harness, prompts and VRAM accounting are in [benchmarks/qwen4-atomic](../benchmarks/qwen4-atomic/README.md): thinking on, 512 generated tokens, temperature 0, decode tok/s = (tokens - 1) / (last token - first token), median of 3 runs per prompt, mean over 4 prompts. Palito's measured VRAM peak (`nvidia-smi`, whole process) stayed under the cap in every cell.
+
+**C1 decode tok/s.** Atomic Engine r9 and Palito were run back to back in the same session at 12 and 16 GiB. The 8 GiB Atomic numbers are from an earlier session (2026-12-20, `results/qwen4-atomic/r2-q0-atomic-r9`) of the same harness. That session also measured Atomic r9 higher at 12 and 16 GiB than the head-to-head did: 277 / 279 (`UD-IQ1_S` 12 / 16 GiB) and 259 / 294 (`AD-IQ3_S` 12 / 16 GiB), against 247 / 264 and 230 / 283. Palito still leads every C1 cell against either session, but by less: `UD-IQ1_S` at 12 GiB is about 6% ahead (293 vs 277) rather than 19%. Atomic's spread between sessions is 4-13% depending on the cell.
+
+| Model | Cap | Palito (`--draft mtp`) | Atomic Engine r9 | llama.cpp `8b8662c` (best of with/without MTP) |
+| :--- | :---: | :---: | :---: | :---: |
+| `UD-IQ1_S` | 8 GiB | **289** | 267 (earlier run) | 92 |
+| `UD-IQ1_S` | 12 GiB | **293** | 247 | 277 |
+| `UD-IQ1_S` | 16 GiB | **299** | 264 | 273 |
+| `AD-IQ3_S` | 8 GiB | **186** | 176 (earlier run) | 51 |
+| `AD-IQ3_S` | 12 GiB | **273** | 230 | 72 |
+| `AD-IQ3_S` | 16 GiB | **326** | 283 | 112 |
+
+**Concurrency at 16 GiB, aggregate tok/s (C1 / C2 / C4 / C8).**
+
+| Model | Palito | Atomic Engine r9 | llama.cpp `8b8662c` (best of with/without MTP) |
+| :--- | :---: | :---: | :---: |
+| `UD-IQ1_S` | **274** / 297 / 282 / 282 | 266 / 287 / 266 / 264 | 259 / **424 / 473 / 562** |
+| `AD-IQ3_S` | **303 / 321 / 280 / 286** | 269 / 285 / 269 / 265 | 113 / 151 / 160 / 216 |
+
+Palito's aggregate stays roughly flat from C2 up: its slots take turns on one engine instead of decoding as one batch, and with part of the experts in host RAM (`AD-IQ3_S` at 16 GiB keeps 8,837 of 10,496 experts in VRAM) it also decodes one request at a time by default (`PALITO_MAX_ACTIVE_DECODE`). `UD-IQ1_S` fits entirely in VRAM at 12 and 16 GiB (peak 10,104 and 11,192 MiB, 9.9 and 10.9 GiB), so no experts are offloaded there. llama.cpp batches decoding across requests; on `UD-IQ1_S`, which it holds entirely in VRAM at 16 GiB, that gives it the highest C4 and C8 throughput. Its numbers come from an earlier session (2026-12-18) of the same harness, with the cap emulated through `--n-cpu-moe`, while other jobs were compiling on the machine (load average 5-11); treat them as approximate, C4 and C8 especially (on `UD-IQ1_S` C4, +MTP gave 390 and plain 473). The C1 column of this table is the concurrency sweep's own C1 run, so it differs from the C1 table above (for llama.cpp `UD-IQ1_S`, 259 here vs 273 there).
+
+**Accuracy at 16 GiB** (thinking off): GSM8K 250-question subset 96.8% (242/250) and tool calls 30/30 on both quants, Atomic Engine r5 scored 96.8% (`AD-IQ3_S`) and 95.6% (`UD-IQ1_S`), also with 30/30 tool calls, in an earlier run (2026-12-18); there is no accuracy run of Atomic r9. Greedy output is byte-identical with and without `--draft mtp`.
+
+Raw per-cell JSON (local, not committed): `results/qwen4-atomic/r5-b9-h2h` (head-to-head), `r5-b9-ab` (8 GiB and A/B runs), `r5-acc` (accuracy); the llama.cpp baseline is in [`results/qwen4-atomic/README.md`](../results/qwen4-atomic/README.md).
+
+---
+
 ## 1. Pure Single-Token Decode (No Speculative Decoding)
 
 Measured token-by-token (`PALITO_NO_EAGLE3=1`, CUDA Graph, `tokens=128–256`, median across interleaved ABBA rounds) against `llama.cpp` CUDA (`-fa on`, no speculation):

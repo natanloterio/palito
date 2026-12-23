@@ -118,78 +118,29 @@ __device__ __forceinline__ float w4_q8_0_row_part(const u8 *w, const float *x, u
     return warp_sum(acc);
 }
 
-// Row part for the packed dense kinds of `matvec_packed_*_rows`, with the wave4
-// Q8_0 path (four blocks in flight per lane) for kind 8.
-__device__ __forceinline__ float w4_packed_row_part(const u8 *w, int kind, const float *x,
-                                                    u64 offset, int width, int lane, int part,
-                                                    int warps) {
-    return kind == 8  ? w4_q8_0_row_part(w, x, offset, width, lane, part, warps)
-         : kind == 42 ? q2_0_row_part(w, x, offset, width, lane, part, warps)
-         : kind == 30 ? bf16_wide_row_part(w, x, offset, width, lane, part, warps)
-         : kind == 1  ? f16_wide_row_part(w, x, offset, width, lane, part, warps)
-         : kind == 12 ? packed_row_part<12>(w, x, offset, width, lane, part, warps)
-         : kind == 13 ? q5k_wide_row_part(w, x, offset, width, lane, part, warps)
-                      : packed_row_part<14>(w, x, offset, width, lane, part, warps);
-}
-
-// `matvec_packed_qkv_rows` with `w4_packed_row_part`.
-extern "C" __global__ void w4_packed_qkv_rows(
-    const u8 *wq, int q_kind, int q_rows, float *yq,
-    const u8 *wk, int k_kind, int k_rows, float *yk,
-    const u8 *wv, int v_kind, int v_rows, float *yv,
-    const float *x, int width) {
-    __shared__ float partial[8];
-    int total = q_rows + k_rows + v_rows;
-    int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
-    int warps = matvec_warps_per_row(q_kind, total, 1, width);
-    int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
-    const u8 *w = wq;
-    int kind = q_kind, local = row;
-    float *y = yq;
-    if (row >= q_rows + k_rows) {
-        w = wv; kind = v_kind; y = yv; local = row - q_rows - k_rows;
-    } else if (row >= q_rows) {
-        w = wk; kind = k_kind; y = yk; local = row - q_rows;
-    }
-    float sum = 0.0f;
-    if (row < total) sum = w4_packed_row_part(w, kind, x, (u64)local * width, width, lane, part, warps);
-    if (warps > 1) {
-        if (lane == 0) partial[warp] = sum;
-        __syncthreads();
-        if (part != 0) return;
-        for (int i = 1; i < warps; i++) sum += partial[warp + i];
-    }
-    if (lane == 0 && row < total) y[local] = sum;
-}
-
-// `matvec_packed_gate_up_rows` (gate/up plus SwiGLU) with `w4_packed_row_part`.
-extern "C" __global__ void w4_packed_gate_up_rows(
-    const u8 *gate, int gate_kind, const u8 *up, int up_kind, const float *x, float *y,
-    int width, int rows, const int *ids, int moe) {
-    __shared__ float partial[2][8];
-    int lane = threadIdx.x & 31, warp = threadIdx.x / 32, selected = blockIdx.y;
-    int warps = matvec_warps_per_row(gate_kind, rows, gridDim.y, width);
-    int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
-    float g = 0.0f, u = 0.0f;
-    if (row < rows) {
-        int expert = moe ? ids[selected] : 0;
-        u64 offset = ((u64)expert * rows + row) * width;
-        g = w4_packed_row_part(gate, gate_kind, x, offset, width, lane, part, warps);
-        u = w4_packed_row_part(up, up_kind, x, offset, width, lane, part, warps);
-    }
-    if (warps > 1) {
-        if (lane == 0) {
-            partial[0][warp] = g;
-            partial[1][warp] = u;
-        }
-        __syncthreads();
-        if (part != 0) return;
-        for (int i = 1; i < warps; i++) {
-            g += partial[0][warp + i];
-            u += partial[1][warp + i];
-        }
-    }
-    if (lane == 0 && row < rows) y[(u64)selected * rows + row] = g / (1.0f + expf(-g)) * u;
+// Decode 8 IQ4_XS 4-bit nibbles from `q` (low nibbles -> xa.{x,y,z,w}, high nibbles -> xb.{x,y,z,w})
+// via register-only `__byte_perm` lookups into the 16-entry `kvalues_iq4nl` table
+// (mirrors Atomic `src/kernels/cuda/iq_kernels.cu:67-92`).
+__device__ __forceinline__ float iq4_xs_dot(unsigned int q, float4 xa, float4 xb) {
+    constexpr unsigned int t0 = 0xbfad9881u, t1 = 0xf6eaddcfu, t2 = 0x26190d01u, t3 = 0x71594535u;
+    unsigned int sel = 0x32103210u | ((q & 0x88888888u) >> 1);
+    unsigned int lo0 = __byte_perm(t0, t1, q);
+    unsigned int hi0 = __byte_perm(t2, t3, q);
+    unsigned int tmp0 = __byte_perm(lo0, hi0, sel);
+    unsigned int q16 = q >> 16;
+    unsigned int lo1 = __byte_perm(t0, t1, q16);
+    unsigned int hi1 = __byte_perm(t2, t3, q16);
+    unsigned int tmp1 = __byte_perm(lo1, hi1, sel >> 16);
+    unsigned int qa = __byte_perm(tmp0, tmp1, 0x6420);
+    unsigned int qb = __byte_perm(tmp0, tmp1, 0x7531);
+    return (float)(signed char)(qa & 0xffu) * xa.x
+        + (float)(signed char)((qa >> 8) & 0xffu) * xa.y
+        + (float)(signed char)((qa >> 16) & 0xffu) * xa.z
+        + (float)(signed char)((qa >> 24) & 0xffu) * xa.w
+        + (float)(signed char)(qb & 0xffu) * xb.x
+        + (float)(signed char)((qb >> 8) & 0xffu) * xb.y
+        + (float)(signed char)((qb >> 16) & 0xffu) * xb.z
+        + (float)(signed char)((qb >> 24) & 0xffu) * xb.w;
 }
 
 // IQ4_XS row part (kind 23): one warp covers a 256-element super-block of 136 bytes
@@ -198,27 +149,20 @@ extern "C" __global__ void w4_packed_gate_up_rows(
 // nibbles) and 16+4l..16+4l+3 (high nibbles) of the 32-element sub-block.
 __device__ __forceinline__ float iq4_xs_row_part(const u8 *w, const float *x, u64 offset,
                                                  int width, int lane, int part, int warps) {
-    constexpr signed char cb[16] = {
-        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
-    };
     int nsb = width >> 8;
     const u8 *row = w + (offset >> 8) * 136;
     int ib = lane >> 2, l = lane & 3;
     float acc = 0.0f;
     for (int sb = part; sb < nsb; sb += warps) {
         const u8 *p = row + (u64)sb * 136;
-        unsigned int scales_h = (unsigned int)p[2] | ((unsigned int)p[3] << 8);
+        unsigned int q = *(const unsigned int *)(p + 8 + ib * 16 + l * 4);
+        unsigned int scales_h = *(const unsigned short *)(p + 2);
         int lo = (p[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15;
         int hi = (scales_h >> (2 * ib)) & 3;
         float dl = half_value(p) * (float)((lo | (hi << 4)) - 32);
-        unsigned int q = *(const unsigned int *)(p + 8 + ib * 16 + l * 4);
         const float *xs = x + ((u64)sb << 8) + ib * 32 + l * 4;
         float4 xa = *(const float4 *)xs, xb = *(const float4 *)(xs + 16);
-        float dot = (float)cb[q & 15] * xa.x + (float)cb[(q >> 8) & 15] * xa.y
-            + (float)cb[(q >> 16) & 15] * xa.z + (float)cb[(q >> 24) & 15] * xa.w
-            + (float)cb[(q >> 4) & 15] * xb.x + (float)cb[(q >> 12) & 15] * xb.y
-            + (float)cb[(q >> 20) & 15] * xb.z + (float)cb[q >> 28] * xb.w;
-        acc += dl * dot;
+        acc += dl * iq4_xs_dot(q, xa, xb);
     }
     return warp_sum(acc);
 }
@@ -227,11 +171,13 @@ __device__ __forceinline__ float iq4_xs_row_part(const u8 *w, const float *x, u6
 // one warp covers a 256-element super-block, lane = 8-element group (ib, l), so
 // each lane does one grid lookup and eight multiply-adds.
 __device__ __forceinline__ float iq_row_part(const u8 *w, int kind, const float *x, u64 offset,
-                                             int width, int lane, int part, int warps) {
+                                             int width, int lane, int part, int warps,
+                                             const unsigned int *s_iq3s = nullptr) {
     int bs = kind == 16 ? 66 : kind == 17 ? 74 : kind == 19 ? 50 : kind == 21 ? 110 : 56;
     int nsb = width >> 8;
     const u8 *row = w + (offset >> 8) * bs;
     int ib = lane >> 2, l = lane & 3;
+    const unsigned int *grid3 = s_iq3s ? s_iq3s : iq3s_grid;
     float acc = 0.0f;
     for (int sb = part; sb < nsb; sb += warps) {
         const u8 *p = row + (u64)sb * bs;
@@ -287,14 +233,15 @@ __device__ __forceinline__ float iq_row_part(const u8 *w, int kind, const float 
             grid_hi = (unsigned int)(g >> 32);
             signs = ksigns_iq2xs[q >> 9];
         } else {
+            unsigned int qs = *(const unsigned short *)(p + 2 + 8 * ib + 2 * l);
+            unsigned int qh = p[66 + ib];
+            signs = p[74 + 4 * ib + l];
             unsigned int sc = p[106 + (ib >> 1)];
             db = half_value(p) * (float)(1 + 2 * ((sc >> (4 * (ib & 1))) & 15));
-            unsigned int qh = p[66 + ib];
-            unsigned int i1 = (unsigned int)p[2 + 8 * ib + 2 * l] | ((qh << (8 - 2 * l)) & 256u);
-            unsigned int i2 = (unsigned int)p[3 + 8 * ib + 2 * l] | ((qh << (7 - 2 * l)) & 256u);
-            grid_lo = iq3s_grid[i1];
-            grid_hi = iq3s_grid[i2];
-            signs = p[74 + 4 * ib + l];
+            unsigned int i1 = (qs & 255u) | ((qh << (8 - 2 * l)) & 256u);
+            unsigned int i2 = (qs >> 8) | ((qh << (7 - 2 * l)) & 256u);
+            grid_lo = grid3[i1];
+            grid_hi = grid3[i2];
         }
 #pragma unroll
         for (int j = 0; j < 8; j++) {
@@ -322,22 +269,401 @@ __device__ __forceinline__ int w4_offload_warps_per_row(int kind, int rows, int 
     return warps;
 }
 
+// Dedicated fused gate+up+SwiGLU for IQ super-block kinds (16, 17, 19, 21, 23, 29)
+// where `gate` and `up` have the same `kind`, `width % 256 == 0`, and `rows`:
+// loads input `x` once per super-block and keeps register count low (~56 regs -> 4 CTAs/SM).
+__device__ __forceinline__ void w4_iq_gate_up_rows_impl(
+    const u8 *gate_dense, const u8 *up_dense, const u8 *const *gate_ptrs, const u8 *const *up_ptrs,
+    int kind, const float *x, float *y, int width, int rows, const int *ids, int moe, int batched,
+    unsigned long long zero_dptr = 0, int force_warps1 = 0) {
+    int lane = threadIdx.x & 31, warp = threadIdx.x / 32, selected = blockIdx.y;
+    int warps = (gate_ptrs && !force_warps1)
+                    ? w4_offload_warps_per_row(kind, rows, gridDim.y, width)
+                    : matvec_warps_per_row(kind, rows, moe ? gridDim.y : 1, width);
+    int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
+    if (zero_dptr && gate_ptrs && moe) {
+        if ((unsigned long long)gate_ptrs[ids[selected]] == zero_dptr) {
+            if (part == 0 && lane == 0 && row < rows) y[(u64)selected * rows + row] = 0.0f;
+            return;
+        }
+    }
+    __shared__ unsigned int s_iq3s[512];
+    __shared__ float partial[2][8];
+    if (kind == 21) {
+        s_iq3s[threadIdx.x] = iq3s_grid[threadIdx.x];
+        s_iq3s[threadIdx.x + 256] = iq3s_grid[threadIdx.x + 256];
+        __syncthreads();
+    }
+    float acc_g = 0.0f, acc_u = 0.0f;
+    if (row < rows) {
+        int expert = moe ? ids[selected] : 0;
+        const u8 *gate = gate_ptrs ? gate_ptrs[expert] : gate_dense;
+        const u8 *up = up_ptrs ? up_ptrs[expert] : up_dense;
+        u64 offset = ((u64)(gate_ptrs ? 0 : expert) * rows + row) * width;
+        const float *input = x + (batched > 0 ? (u64)(selected / batched) * width : 0);
+        int nsb = width >> 8;
+        int ib = lane >> 2, l = lane & 3;
+        if (kind == 23) {
+            const u8 *rg = gate + (offset >> 8) * 136;
+            const u8 *ru = up + (offset >> 8) * 136;
+            for (int sb = part; sb < nsb; sb += warps) {
+                const float *xs = input + ((u64)sb << 8) + ib * 32 + l * 4;
+                float4 xa = *(const float4 *)xs, xb = *(const float4 *)(xs + 16);
+                const u8 *pg = rg + (u64)sb * 136;
+                const u8 *pu = ru + (u64)sb * 136;
+                unsigned int q_g = *(const unsigned int *)(pg + 8 + ib * 16 + l * 4);
+                unsigned int q_u = *(const unsigned int *)(pu + 8 + ib * 16 + l * 4);
+                unsigned int sh_g = *(const unsigned short *)(pg + 2);
+                unsigned int sh_u = *(const unsigned short *)(pu + 2);
+                int lo_g = (pg[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15;
+                int lo_u = (pu[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15;
+                int hi_g = (sh_g >> (2 * ib)) & 3;
+                int hi_u = (sh_u >> (2 * ib)) & 3;
+                float dl_g = half_value(pg) * (float)((lo_g | (hi_g << 4)) - 32);
+                float dl_u = half_value(pu) * (float)((lo_u | (hi_u << 4)) - 32);
+                acc_g += dl_g * iq4_xs_dot(q_g, xa, xb);
+                acc_u += dl_u * iq4_xs_dot(q_u, xa, xb);
+            }
+        } else if (kind == 21) {
+            const u8 *rg = gate + (offset >> 8) * 110;
+            const u8 *ru = up + (offset >> 8) * 110;
+            for (int sb = part; sb < nsb; sb += warps) {
+                const float *xs = input + ((u64)sb << 8) + ib * 32 + l * 8;
+                float4 xa = *(const float4 *)xs, xb = *(const float4 *)(xs + 4);
+                float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                const u8 *pg = rg + (u64)sb * 110;
+                const u8 *pu = ru + (u64)sb * 110;
+                unsigned int qs_g = *(const unsigned short *)(pg + 2 + 8 * ib + 2 * l);
+                unsigned int qs_u = *(const unsigned short *)(pu + 2 + 8 * ib + 2 * l);
+                unsigned int qh_g = pg[66 + ib], qh_u = pu[66 + ib];
+                unsigned int signs_g = pg[74 + 4 * ib + l], signs_u = pu[74 + 4 * ib + l];
+                unsigned int sc_g = pg[106 + (ib >> 1)], sc_u = pu[106 + (ib >> 1)];
+                float dg = half_value(pg), du = half_value(pu);
+                float db_g = dg * (float)(1 + 2 * ((sc_g >> (4 * (ib & 1))) & 15));
+                float db_u = du * (float)(1 + 2 * ((sc_u >> (4 * (ib & 1))) & 15));
+                unsigned int gl_g = s_iq3s[(qs_g & 255u) | ((qh_g << (8 - 2 * l)) & 256u)];
+                unsigned int gh_g = s_iq3s[(qs_g >> 8) | ((qh_g << (7 - 2 * l)) & 256u)];
+                unsigned int gl_u = s_iq3s[(qs_u & 255u) | ((qh_u << (8 - 2 * l)) & 256u)];
+                unsigned int gh_u = s_iq3s[(qs_u >> 8) | ((qh_u << (7 - 2 * l)) & 256u)];
+                float dot_g = 0.0f, dot_u = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    unsigned int gg = ((j < 4 ? gl_g : gh_g) >> (8 * (j & 3))) & 255u;
+                    float vg = (float)gg * xv[j];
+                    dot_g += (signs_g & (1u << j)) ? -vg : vg;
+                    unsigned int gu = ((j < 4 ? gl_u : gh_u) >> (8 * (j & 3))) & 255u;
+                    float vu = (float)gu * xv[j];
+                    dot_u += (signs_u & (1u << j)) ? -vu : vu;
+                }
+                acc_g += db_g * dot_g;
+                acc_u += db_u * dot_u;
+            }
+        } else {
+            int bs = kind == 16 ? 66 : kind == 17 ? 74 : kind == 19 ? 50 : 56;
+            const u8 *rg = gate + (offset >> 8) * bs;
+            const u8 *ru = up + (offset >> 8) * bs;
+            for (int sb = part; sb < nsb; sb += warps) {
+                const float *xs = input + ((u64)sb << 8) + ib * 32 + l * 8;
+                float4 xa = *(const float4 *)xs, xb = *(const float4 *)(xs + 4);
+                float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                for (int m = 0; m < 2; m++) {
+                    const u8 *p = (m == 0 ? rg : ru) + (u64)sb * bs;
+                    float dot = 0.0f;
+                    if (kind == 19 || kind == 29) {
+                        float dl, delta;
+                        unsigned int idx;
+                        if (kind == 19) {
+                            unsigned int qh = iq_u16(p + 34 + 2 * ib);
+                            dl = half_value(p) * (float)(2 * ((qh >> 12) & 7) + 1);
+                            delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+                            idx = (unsigned int)p[2 + 4 * ib + l] | (((qh >> (3 * l)) & 7u) << 8);
+                        } else {
+                            unsigned int s0 = iq_u16(p + 48), s1 = iq_u16(p + 50);
+                            unsigned int s2 = iq_u16(p + 52), s3 = iq_u16(p + 54);
+                            unsigned int dbits = (s0 >> 12) | ((s1 >> 8) & 0x00f0u)
+                                | ((s2 >> 4) & 0x0f00u) | (s3 & 0xf000u);
+                            unsigned int sc = iq_u16(p + 48 + 2 * (ib >> 1));
+                            int shift = 6 * (ib & 1) + 3 * (l >> 1);
+                            dl = half_value_bits(dbits) * (float)(2 * ((sc >> shift) & 7) + 1);
+                            unsigned int qh = p[32 + 2 * ib + (l >> 1)];
+                            unsigned int hi = (l & 1) ? ((qh << 4) & 0x700u) : ((qh << 8) & 0x700u);
+                            idx = (unsigned int)p[4 * ib + l] | hi;
+                            delta = (qh & ((l & 1) ? 0x80u : 0x08u)) ? -0.125f : 0.125f;
+                        }
+                        unsigned long long g = iq1s_grid[idx];
+#pragma unroll
+                        for (int j = 0; j < 8; j++)
+                            dot += ((float)(signed char)((g >> (8 * j)) & 255u) + delta) * xv[j];
+                        if (m == 0) acc_g += dl * dot; else acc_u += dl * dot;
+                        continue;
+                    }
+                    float db;
+                    unsigned int grid_lo, grid_hi, signs;
+                    if (kind == 16) {
+                        const u8 *q = p + 2 + 8 * ib;
+                        unsigned int aux1 = (unsigned int)q[4] | ((unsigned int)q[5] << 8)
+                            | ((unsigned int)q[6] << 16) | ((unsigned int)q[7] << 24);
+                        db = half_value(p) * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+                        unsigned long long g = iq2xxs_grid[q[l]];
+                        grid_lo = (unsigned int)g;
+                        grid_hi = (unsigned int)(g >> 32);
+                        signs = ksigns_iq2xs[(aux1 >> (7 * l)) & 127];
+                    } else {
+                        unsigned int sc = p[66 + ib];
+                        db = half_value(p) * (0.5f + (float)((sc >> (4 * (l >> 1))) & 15)) * 0.25f;
+                        unsigned int q = iq_u16(p + 2 + 2 * (4 * ib + l));
+                        unsigned long long g = iq2xs_grid[q & 511];
+                        grid_lo = (unsigned int)g;
+                        grid_hi = (unsigned int)(g >> 32);
+                        signs = ksigns_iq2xs[q >> 9];
+                    }
+#pragma unroll
+                    for (int j = 0; j < 8; j++) {
+                        unsigned int g = ((j < 4 ? grid_lo : grid_hi) >> (8 * (j & 3))) & 255u;
+                        float v = (float)g * xv[j];
+                        dot += (signs & (1u << j)) ? -v : v;
+                    }
+                    if (m == 0) acc_g += db * dot; else acc_u += db * dot;
+                }
+            }
+        }
+        acc_g = warp_sum(acc_g);
+        acc_u = warp_sum(acc_u);
+    }
+    if (warps > 1) {
+        if (lane == 0) {
+            partial[0][warp] = acc_g;
+            partial[1][warp] = acc_u;
+        }
+        __syncthreads();
+        if (part != 0) return;
+        for (int i = 1; i < warps; i++) {
+            acc_g += partial[0][warp + i];
+            acc_u += partial[1][warp + i];
+        }
+    }
+    if (lane == 0 && row < rows) y[(u64)selected * rows + row] = acc_g / (1.0f + expf(-acc_g)) * acc_u;
+}
+
+extern "C" __global__ void w4_iq_gate_up_rows(
+    const u8 *gate, const u8 *up, int kind, const float *x, float *y,
+    int width, int rows, const int *ids, int moe, int batched) {
+    w4_iq_gate_up_rows_impl(gate, up, nullptr, nullptr, kind, x, y, width, rows, ids, moe, batched);
+}
+
+extern "C" __global__ void w4_iq_gate_up_rows_ptrs(
+    const u8 *const *gate_ptrs, const u8 *const *up_ptrs, int kind, const float *x, float *y,
+    int width, int rows, const int *ids, int batched) {
+    w4_iq_gate_up_rows_impl(nullptr, nullptr, gate_ptrs, up_ptrs, kind, x, y, width, rows, ids, 1, batched, 0, 0);
+}
+
+extern "C" __global__ void w4_iq_gate_up_rows_ptrs_z(
+    const u8 *const *gate_ptrs, const u8 *const *up_ptrs, int kind, const float *x, float *y,
+    int width, int rows, const int *ids, int batched, unsigned long long zero_dptr,
+    int force_warps1) {
+    w4_iq_gate_up_rows_impl(nullptr, nullptr, gate_ptrs, up_ptrs, kind, x, y, width, rows, ids, 1,
+                            batched, zero_dptr, force_warps1);
+}
+
+// Row part for the packed dense kinds of `matvec_packed_*_rows`, with the wave4
+// Q8_0 path (four blocks in flight per lane) for kind 8.
+__device__ __forceinline__ float w4_packed_row_part(const u8 *w, int kind, const float *x,
+                                                    u64 offset, int width, int lane, int part,
+                                                    int warps) {
+    return kind == 8  ? w4_q8_0_row_part(w, x, offset, width, lane, part, warps)
+         : kind == 42 ? q2_0_row_part(w, x, offset, width, lane, part, warps)
+         : kind == 30 ? bf16_wide_row_part(w, x, offset, width, lane, part, warps)
+         : kind == 1  ? f16_wide_row_part(w, x, offset, width, lane, part, warps)
+         : kind == 12 ? packed_row_part<12>(w, x, offset, width, lane, part, warps)
+         : kind == 13 ? q5k_wide_row_part(w, x, offset, width, lane, part, warps)
+                      : packed_row_part<14>(w, x, offset, width, lane, part, warps);
+}
+
+// `matvec_packed_qkv_rows` with `w4_packed_row_part`. Supports `gridDim.y = count` columns.
+extern "C" __global__ void w4_packed_qkv_rows(
+    const u8 *wq, int q_kind, int q_rows, float *yq,
+    const u8 *wk, int k_kind, int k_rows, float *yk,
+    const u8 *wv, int v_kind, int v_rows, float *yv,
+    const float *x, int width) {
+    __shared__ float partial[8];
+    int total = q_rows + k_rows + v_rows;
+    int lane = threadIdx.x & 31, warp = threadIdx.x / 32, col = blockIdx.y;
+    int warps = matvec_warps_per_row(q_kind, total, 1, width);
+    int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
+    x += (u64)col * width;
+    const u8 *w = wq;
+    int kind = q_kind, local = row;
+    float *y = yq + (u64)col * q_rows;
+    if (row >= q_rows + k_rows) {
+        w = wv; kind = v_kind; y = yv + (u64)col * v_rows; local = row - q_rows - k_rows;
+    } else if (row >= q_rows) {
+        w = wk; kind = k_kind; y = yk + (u64)col * k_rows; local = row - q_rows;
+    }
+    float sum = 0.0f;
+    if (row < total) sum = w4_packed_row_part(w, kind, x, (u64)local * width, width, lane, part, warps);
+    if (warps > 1) {
+        if (lane == 0) partial[warp] = sum;
+        __syncthreads();
+        if (part != 0) return;
+        for (int i = 1; i < warps; i++) sum += partial[warp + i];
+    }
+    if (lane == 0 && row < total) y[local] = sum;
+}
+
+// `matvec_packed_gate_up_rows` (gate/up plus SwiGLU) with `w4_packed_row_part`.
+// `batched`: when `moe != 0`, `batched = k_used` shares each token's input across its
+// `k_used` selections; when `moe == 0`, `gridDim.y = count` and `batched = 1` runs `count` columns.
+__device__ __forceinline__ void w4_packed_gate_up_rows_impl(
+    const u8 *gate_dense, const u8 *const *gate_ptrs, int gate_kind,
+    const u8 *up_dense, const u8 *const *up_ptrs, int up_kind,
+    const float *x, float *y, int width, int rows, const int *ids, int moe, int batched,
+    unsigned long long zero_dptr = 0, int force_warps1 = 0) {
+    int lane = threadIdx.x & 31, warp = threadIdx.x / 32, selected = blockIdx.y;
+    int warps = (gate_ptrs && !force_warps1)
+                    ? w4_offload_warps_per_row(gate_kind, rows, gridDim.y, width)
+                    : matvec_warps_per_row(gate_kind, rows, moe ? gridDim.y : 1, width);
+    int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
+    if (zero_dptr && gate_ptrs && moe) {
+        if ((unsigned long long)gate_ptrs[ids[selected]] == zero_dptr) {
+            if (part == 0 && lane == 0 && row < rows) y[(u64)selected * rows + row] = 0.0f;
+            return;
+        }
+    }
+    __shared__ float partial[2][8];
+    float g = 0.0f, u = 0.0f;
+    if (row < rows) {
+        int expert = moe ? ids[selected] : 0;
+        const u8 *gate = gate_ptrs ? gate_ptrs[expert] : gate_dense;
+        const u8 *up = up_ptrs ? up_ptrs[expert] : up_dense;
+        u64 offset = ((u64)(gate_ptrs ? 0 : expert) * rows + row) * width;
+        const float *input = x + (batched > 0 ? (u64)(selected / batched) * width : 0);
+        g = w4_packed_row_part(gate, gate_kind, input, offset, width, lane, part, warps);
+        u = w4_packed_row_part(up, up_kind, input, offset, width, lane, part, warps);
+    }
+    if (warps > 1) {
+        if (lane == 0) {
+            partial[0][warp] = g;
+            partial[1][warp] = u;
+        }
+        __syncthreads();
+        if (part != 0) return;
+        for (int i = 1; i < warps; i++) {
+            g += partial[0][warp + i];
+            u += partial[1][warp + i];
+        }
+    }
+    if (lane == 0 && row < rows) y[(u64)selected * rows + row] = g / (1.0f + expf(-g)) * u;
+}
+
+extern "C" __global__ void w4_packed_gate_up_rows(
+    const u8 *gate, int gate_kind, const u8 *up, int up_kind, const float *x, float *y,
+    int width, int rows, const int *ids, int moe, int batched) {
+    w4_packed_gate_up_rows_impl(gate, nullptr, gate_kind, up, nullptr, up_kind, x, y, width, rows, ids, moe, batched);
+}
+
+extern "C" __global__ void w4_packed_gate_up_rows_ptrs(
+    const u8 *const *gate_ptrs, int gate_kind, const u8 *const *up_ptrs, int up_kind,
+    const float *x, float *y, int width, int rows, const int *ids, int batched) {
+    w4_packed_gate_up_rows_impl(nullptr, gate_ptrs, gate_kind, nullptr, up_ptrs, up_kind, x, y, width, rows, ids, 1, batched, 0, 0);
+}
+
+extern "C" __global__ void w4_packed_gate_up_rows_ptrs_z(
+    const u8 *const *gate_ptrs, int gate_kind, const u8 *const *up_ptrs, int up_kind,
+    const float *x, float *y, int width, int rows, const int *ids, int batched,
+    unsigned long long zero_dptr, int force_warps1) {
+    w4_packed_gate_up_rows_impl(nullptr, gate_ptrs, gate_kind, nullptr, up_ptrs, up_kind, x, y,
+                                width, rows, ids, 1, batched, zero_dptr, force_warps1);
+}
+
+__device__ __forceinline__ float w4_single_row_part(const u8 *w, int kind, const float *input,
+                                                    u64 offset, int width, int lane, int part,
+                                                    int warps,
+                                                    const unsigned int *s_iq3s = nullptr) {
+    if (kind == 12 && width % 256 == 0) {
+        return q4k_wide_row_part(w, input, offset, width, lane, part, warps);
+    } else if (kind == 13 && width % 256 == 0) {
+        return q5k_wide_row_part(w, input, offset, width, lane, part, warps);
+    } else if (kind == 14 && width % 256 == 0) {
+        return q6k_wide_row_part(w, input, offset, width, lane, part, warps);
+    } else if (kind == 6 && width % 32 == 0) {
+        return q5_0_row_part(w, input, offset, width, lane, part, warps);
+    } else if (kind == 8 && width % 32 == 0) {
+        return w4_q8_0_row_part(w, input, offset, width, lane, part, warps);
+    } else if (kind == 20 && width % 32 == 0) {
+        return iq4_nl_row_part(w, input, offset, width, lane, part, warps);
+    } else if (kind == 23 && width % 256 == 0) {
+        return iq4_xs_row_part(w, input, offset, width, lane, part, warps);
+    } else if (PALITO_IQ_KIND(kind) && width % 256 == 0) {
+        return iq_row_part(w, kind, input, offset, width, lane, part, warps, s_iq3s);
+    } else if (kind == 42 && width % 64 == 0) {
+        return q2_0_row_part(w, input, offset, width, lane, part, warps);
+    } else if (kind == 1 && width % 256 == 0) {
+        return f16_wide_row_part(w, input, offset, width, lane, part, warps);
+    } else if (kind == 0 && width % 128 == 0) {
+        return f32_wide_row_part(w, input, offset, width, lane, part, warps);
+    } else {
+        switch (kind) {
+#define W4_SCALAR_ROW(K) warp_scalar_row<K>(w, input, offset, width, lane, part, warps)
+            case 0: return W4_SCALAR_ROW(0);
+            case 1: return W4_SCALAR_ROW(1);
+            case 2: return W4_SCALAR_ROW(2);
+            case 3: return W4_SCALAR_ROW(3);
+            case 6: return W4_SCALAR_ROW(6);
+            case 7: return W4_SCALAR_ROW(7);
+            case 8: return W4_SCALAR_ROW(8);
+            case 10: return W4_SCALAR_ROW(10);
+            case 11: return W4_SCALAR_ROW(11);
+            case 12: return W4_SCALAR_ROW(12);
+            case 13: return W4_SCALAR_ROW(13);
+            case 14: return W4_SCALAR_ROW(14);
+            case 20: return W4_SCALAR_ROW(20);
+            case 23: return W4_SCALAR_ROW(23);
+            case 16: return W4_SCALAR_ROW(16);
+            case 17: return W4_SCALAR_ROW(17);
+            case 19: return W4_SCALAR_ROW(19);
+            case 21: return W4_SCALAR_ROW(21);
+            case 29: return W4_SCALAR_ROW(29);
+            case 30: return W4_SCALAR_ROW(30);
+            case 39: return W4_SCALAR_ROW(39);
+            case 42: return W4_SCALAR_ROW(42);
+#undef W4_SCALAR_ROW
+            default: return __int_as_float(0x7fffffff);
+        }
+    }
+}
+
 // `ptrs != nullptr`: per-expert base pointers (VRAM cache slot or device-mapped
 // pinned host memory for offloaded experts); each expert's rows start at offset 0.
 __device__ __forceinline__ void w4_matvec_impl(const u8 *w_dense, const u8 *const *ptrs, int kind,
                                                const float *x, float *y, int width, int rows,
                                                const int *ids, int moe, int batched,
-                                               int ncols) {
-    __shared__ float partial[8];
+                                               int ncols, unsigned long long zero_dptr = 0,
+                                               int force_warps1 = 0) {
     int lane = threadIdx.x & 31, warp = threadIdx.x / 32, selected = blockIdx.y;
-    int warps = ptrs ? w4_offload_warps_per_row(kind, rows, gridDim.y, width)
-                     : matvec_warps_per_row(kind, rows, gridDim.y, width);
+    int warps = (ptrs && !force_warps1)
+                    ? w4_offload_warps_per_row(kind, rows, gridDim.y, width)
+                    : matvec_warps_per_row(kind, rows, gridDim.y, width);
+    int col = blockIdx.x % ncols;
+    int part = warp % warps, row = (blockIdx.x / ncols) * (8 / warps) + warp / warps;
+    if (zero_dptr && ptrs && moe) {
+        if ((unsigned long long)ptrs[ids[selected]] == zero_dptr) {
+            if (part == 0 && lane == 0 && row < rows) {
+                y[(u64)col * rows + (u64)selected * rows + row] = 0.0f;
+            }
+            return;
+        }
+    }
+    __shared__ unsigned int s_iq3s[512];
+    __shared__ float partial[8];
+    if (kind == 21 && width % 256 == 0) {
+        s_iq3s[threadIdx.x] = iq3s_grid[threadIdx.x];
+        s_iq3s[threadIdx.x + 256] = iq3s_grid[threadIdx.x + 256];
+        __syncthreads();
+    }
     // ncols > 1: `ncols` independent inputs share each row block; their blocks are
     // adjacent so the weights come from DRAM once and from L2 after that.
-    int col = blockIdx.x % ncols;
     x += (u64)col * width;
     y += (u64)col * rows;
-    int part = warp % warps, row = (blockIdx.x / ncols) * (8 / warps) + warp / warps;
     float sum = 0.0f;
     if (row < rows) {
         int expert = moe ? ids[selected] : 0;
@@ -346,57 +672,8 @@ __device__ __forceinline__ void w4_matvec_impl(const u8 *w_dense, const u8 *cons
         // batched = 1: one input per selection; batched = n > 1: n consecutive selections
         // share an input (the experts of one token when several tokens go together).
         const float *input = x + (batched ? (u64)(selected / batched) * width : 0);
-        if (kind == 12 && width % 256 == 0) {
-            sum = q4k_wide_row_part(w, input, offset, width, lane, part, warps);
-        } else if (kind == 13 && width % 256 == 0) {
-            sum = q5k_wide_row_part(w, input, offset, width, lane, part, warps);
-        } else if (kind == 14 && width % 256 == 0) {
-            sum = q6k_wide_row_part(w, input, offset, width, lane, part, warps);
-        } else if (kind == 6 && width % 32 == 0) {
-            sum = q5_0_row_part(w, input, offset, width, lane, part, warps);
-        } else if (kind == 8 && width % 32 == 0) {
-            sum = w4_q8_0_row_part(w, input, offset, width, lane, part, warps);
-        } else if (kind == 20 && width % 32 == 0) {
-            sum = iq4_nl_row_part(w, input, offset, width, lane, part, warps);
-        } else if (kind == 23 && width % 256 == 0) {
-            sum = iq4_xs_row_part(w, input, offset, width, lane, part, warps);
-        } else if (PALITO_IQ_KIND(kind) && width % 256 == 0) {
-            sum = iq_row_part(w, kind, input, offset, width, lane, part, warps);
-        } else if (kind == 42 && width % 64 == 0) {
-            sum = q2_0_row_part(w, input, offset, width, lane, part, warps);
-        } else if (kind == 1 && width % 256 == 0) {
-            sum = f16_wide_row_part(w, input, offset, width, lane, part, warps);
-        } else if (kind == 0 && width % 128 == 0) {
-            sum = f32_wide_row_part(w, input, offset, width, lane, part, warps);
-        } else {
-            switch (kind) {
-#define W4_SCALAR_ROW(K) warp_scalar_row<K>(w, input, offset, width, lane, part, warps)
-                case 0: sum = W4_SCALAR_ROW(0); break;
-                case 1: sum = W4_SCALAR_ROW(1); break;
-                case 2: sum = W4_SCALAR_ROW(2); break;
-                case 3: sum = W4_SCALAR_ROW(3); break;
-                case 6: sum = W4_SCALAR_ROW(6); break;
-                case 7: sum = W4_SCALAR_ROW(7); break;
-                case 8: sum = W4_SCALAR_ROW(8); break;
-                case 10: sum = W4_SCALAR_ROW(10); break;
-                case 11: sum = W4_SCALAR_ROW(11); break;
-                case 12: sum = W4_SCALAR_ROW(12); break;
-                case 13: sum = W4_SCALAR_ROW(13); break;
-                case 14: sum = W4_SCALAR_ROW(14); break;
-                case 20: sum = W4_SCALAR_ROW(20); break;
-                case 23: sum = W4_SCALAR_ROW(23); break;
-                case 16: sum = W4_SCALAR_ROW(16); break;
-                case 17: sum = W4_SCALAR_ROW(17); break;
-                case 19: sum = W4_SCALAR_ROW(19); break;
-                case 21: sum = W4_SCALAR_ROW(21); break;
-                case 29: sum = W4_SCALAR_ROW(29); break;
-                case 30: sum = W4_SCALAR_ROW(30); break;
-                case 39: sum = W4_SCALAR_ROW(39); break;
-                case 42: sum = W4_SCALAR_ROW(42); break;
-#undef W4_SCALAR_ROW
-                default: sum = __int_as_float(0x7fffffff); break;
-            }
-        }
+        sum = w4_single_row_part(w, kind, input, offset, width, lane, part, warps,
+                                 kind == 21 ? s_iq3s : nullptr);
     }
     if (warps > 1) {
         if (lane == 0) partial[warp] = sum;
@@ -423,7 +700,125 @@ extern "C" __global__ void w4_matvec_cols(const u8 *w, int kind, const float *x,
 extern "C" __global__ void w4_matvec_fast_ptrs(const u8 *const *ptrs, int kind, const float *x,
                                                float *y, int width, int rows, const int *ids,
                                                int moe, int batched) {
-    w4_matvec_impl(nullptr, ptrs, kind, x, y, width, rows, ids, moe, batched, 1);
+    w4_matvec_impl(nullptr, ptrs, kind, x, y, width, rows, ids, moe, batched, 1, 0, 0);
+}
+
+extern "C" __global__ void w4_matvec_fast_ptrs_z(const u8 *const *ptrs, int kind, const float *x,
+                                                 float *y, int width, int rows, const int *ids,
+                                                 int moe, int batched,
+                                                 unsigned long long zero_dptr,
+                                                 int force_warps1) {
+    w4_matvec_impl(nullptr, ptrs, kind, x, y, width, rows, ids, moe, batched, 1, zero_dptr,
+                   force_warps1);
+}
+
+// ============================================================================
+// GPU-to-CPU Doorbell for Zero-Slot Cold MoE Experts
+// ============================================================================
+
+#define W4_BELL_MAX_JOBS 64
+
+struct W4BellHeader {
+    unsigned int ring;
+    unsigned int ack;
+    unsigned int abort;
+    int layer;
+    int n_jobs;
+    int rows;
+    int e[W4_BELL_MAX_JOBS];
+    int row[W4_BELL_MAX_JOBS];
+    float w[W4_BELL_MAX_JOBS];
+};
+
+__device__ __forceinline__ unsigned int w4_bell_peek(const unsigned int *p) {
+    unsigned int v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void w4_bell_poke(unsigned int *p, unsigned int v) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+
+extern "C" __global__ void w4_bell_ring(const u8 *const *__restrict__ zptrs,
+                                        unsigned long long zero_dptr,
+                                        const int *__restrict__ ids,
+                                        const float *__restrict__ w,
+                                        int n_expert, int k_used, int layer,
+                                        const float *__restrict__ x,
+                                        unsigned long long hx_dptr,
+                                        int width, int rows,
+                                        unsigned long long bell_dptr,
+                                        unsigned int *__restrict__ seq) {
+    W4BellHeader *bell = (W4BellHeader *)bell_dptr;
+    float *hx = (float *)hx_dptr;
+    __shared__ int s_jobs;
+    if (threadIdx.x == 0) {
+        if (w4_bell_peek(&bell->abort)) {
+            s_jobs = 0;
+        } else {
+            int j = 0;
+            for (int t = 0; t < rows; ++t) {
+                for (int u = 0; u < k_used; ++u) {
+                    int k = t * k_used + u;
+                    int e = ids[k];
+                    if (e < 0 || e >= n_expert) continue;
+                    if ((unsigned long long)zptrs[e] == zero_dptr) {
+                        if (j < W4_BELL_MAX_JOBS) {
+                            bell->e[j] = e;
+                            bell->row[j] = t;
+                            bell->w[j] = w[k];
+                            ++j;
+                        }
+                    }
+                }
+            }
+            s_jobs = j;
+        }
+    }
+    __syncthreads();
+    if (s_jobs == 0) {
+        if (threadIdx.x == 0) seq[1] = 0;
+        return;
+    }
+    int total = rows * width;
+    for (int i = threadIdx.x; i < total; i += blockDim.x) {
+        hx[i] = x[i];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        bell->layer = layer;
+        bell->n_jobs = s_jobs;
+        bell->rows = rows;
+        __threadfence_system();
+        unsigned int s = ++seq[0];
+        if (s == 0) s = ++seq[0];
+        w4_bell_poke(&bell->ring, s);
+        __threadfence_system();
+        seq[1] = s;
+    }
+}
+
+extern "C" __global__ void w4_bell_add(unsigned long long bell_dptr,
+                                       const unsigned int *__restrict__ seq,
+                                       unsigned long long hy_dptr,
+                                       float *__restrict__ acc,
+                                       int total) {
+    unsigned int s = seq[1];
+    if (s == 0) return;
+    const W4BellHeader *bell = (const W4BellHeader *)bell_dptr;
+    const float *hy = (const float *)hy_dptr;
+    if (threadIdx.x == 0) {
+        while ((int)(w4_bell_peek(&bell->ack) - s) < 0 && !w4_bell_peek(&bell->abort)) {
+            asm volatile("nanosleep.u32 64;");
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    for (int i = threadIdx.x; i < total; i += blockDim.x) {
+        acc[i] += *(volatile const float *)(hy + i);
+    }
 }
 
 // Q4_K block of `q4k_wide_block` against NC inputs (x + c * stride): each weight is
@@ -464,8 +859,8 @@ __device__ __forceinline__ void q4k_wide_block_n(const u8 *p, const float *x, in
     }
 }
 
-// `w4_matvec_fast` for Q4_K rows wider than 512 over NC inputs x[NC][width] ->
-// y[NC][rows], weights read and decoded once; bit-identical to NC single launches.
+// `w4_matvec_fast` for Q4_K rows over NC inputs x[NC][width] -> y[NC][rows],
+// weights read and decoded once; bit-identical to NC single launches.
 template <int NC>
 __device__ __forceinline__ void w4_matvec_q4k_cols_impl(const u8 *w, const float *x, float *y,
                                                         int width, int rows) {
@@ -478,15 +873,98 @@ __device__ __forceinline__ void w4_matvec_q4k_cols_impl(const u8 *w, const float
     for (int c = 0; c < NC; c++) sum[c] = 0.0f;
     if (row < rows) {
         u64 offset = (u64)row * width;
-        float parts[NC][8];
+        if (width == 256) {
+            if (part == 0) {
+                const u8 *p = w + (offset / 256) * 144;
+                int g = (lane / 8) * 2, col = (lane & 7) * 4;
+                unsigned int q = *(const unsigned int *)(p + 16 + (g / 2) * 32 + col);
+                unsigned int dd = *(const unsigned int *)p;
+                float d = half_value_bits(dd & 0xffff), dm = half_value_bits(dd >> 16);
+                const unsigned int *sw = (const unsigned int *)(p + 4);
+                unsigned int s0 = sw[0], s1 = sw[1], s2 = sw[2];
+                float dec[2][4];
 #pragma unroll
-        for (int c = 0; c < NC; c++)
+                for (int half = 0; half < 2; half++) {
+                    int group = g + half, shift = 8 * (group & 3);
+                    unsigned int lo = (s0 >> shift) & 255, mid = (s1 >> shift) & 255;
+                    unsigned int hi = (s2 >> shift) & 255;
+                    int scale = group < 4 ? lo & 63 : (hi & 15) | ((lo >> 6) << 4);
+                    int minimum = group < 4 ? mid & 63 : (hi >> 4) | ((mid >> 6) << 4);
+                    float ds = d * (float)scale, ms = dm * (float)minimum;
 #pragma unroll
-            for (int i = 0; i < 8; i++) parts[c][i] = 0.0f;
-        for (int first = (part * 4 + (lane >> 3)) * 256; first < width; first += warps * 1024)
-            q4k_wide_block_n<NC>(w + ((offset + first) / 256) * 144, x + first, width, lane & 7, parts);
+                    for (int j = 0; j < 4; j++)
+                        dec[half][j] = ds * small_uint_float((q >> (j * 8 + half * 4)) & 15) - ms;
+                }
 #pragma unroll
-        for (int c = 0; c < NC; c++) sum[c] = warp_sum(fold_parts(parts[c]));
+                for (int c = 0; c < NC; c++) {
+                    float parts[8] = {};
+#pragma unroll
+                    for (int half = 0; half < 2; half++) {
+                        float4 xv = *(const float4 *)(x + (u64)c * 256 + (g + half) * 32 + col);
+                        float xs[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+                        for (int j = 0; j < 4; j++) parts[half * 4 + j] += dec[half][j] * xs[j];
+                    }
+                    sum[c] = warp_sum(fold_parts(parts));
+                }
+            }
+        } else if (width == 512) {
+            if (part == 0) {
+                int blk = lane >> 4, sub = lane & 15, pair = sub >> 2, col8 = (sub & 3) << 3;
+                int first = blk << 8;
+                const u8 *p = w + ((offset + first) >> 8) * 144;
+                unsigned int dd = __ldg((const unsigned int *)p);
+                float d = half_value_bits(dd & 0xffffu), dm = half_value_bits(dd >> 16);
+                const unsigned int *sw = (const unsigned int *)(p + 4);
+                unsigned int s0 = __ldg(sw), s1 = __ldg(sw + 1), s2 = __ldg(sw + 2);
+                uint2 qv = __ldg((const uint2 *)(p + 16 + (pair << 5) + col8));
+                float acc[NC] = {};
+#pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    int group = 2 * pair + half, shift = 8 * (group & 3);
+                    unsigned int lo = (s0 >> shift) & 255u, mid = (s1 >> shift) & 255u,
+                                 hi = (s2 >> shift) & 255u;
+                    int scale = group < 4 ? (int)(lo & 63u) : (int)((hi & 15u) | ((lo >> 6) << 4));
+                    int minimum = group < 4 ? (int)(mid & 63u) : (int)((hi >> 4) | ((mid >> 6) << 4));
+                    float ds = d * (float)scale, ms = dm * (float)minimum;
+                    int nsh = half << 2;
+                    float w0 = ds * small_uint_float((qv.x >> (0 + nsh)) & 15u) - ms;
+                    float w1 = ds * small_uint_float((qv.x >> (8 + nsh)) & 15u) - ms;
+                    float w2 = ds * small_uint_float((qv.x >> (16 + nsh)) & 15u) - ms;
+                    float w3 = ds * small_uint_float((qv.x >> (24 + nsh)) & 15u) - ms;
+                    float w4 = ds * small_uint_float((qv.y >> (0 + nsh)) & 15u) - ms;
+                    float w5 = ds * small_uint_float((qv.y >> (8 + nsh)) & 15u) - ms;
+                    float w6 = ds * small_uint_float((qv.y >> (16 + nsh)) & 15u) - ms;
+                    float w7 = ds * small_uint_float((qv.y >> (24 + nsh)) & 15u) - ms;
+                    int xo = first + 32 * group + col8;
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        float4 xa = __ldg((const float4 *)(x + (u64)c * 512 + xo));
+                        float4 xc = __ldg((const float4 *)(x + (u64)c * 512 + xo + 4));
+                        acc[c] += w0 * xa.x;
+                        acc[c] += w1 * xa.y;
+                        acc[c] += w2 * xa.z;
+                        acc[c] += w3 * xa.w;
+                        acc[c] += w4 * xc.x;
+                        acc[c] += w5 * xc.y;
+                        acc[c] += w6 * xc.z;
+                        acc[c] += w7 * xc.w;
+                    }
+                }
+#pragma unroll
+                for (int c = 0; c < NC; ++c) sum[c] = warp_sum(acc[c]);
+            }
+        } else {
+            float parts[NC][8];
+#pragma unroll
+            for (int c = 0; c < NC; c++)
+#pragma unroll
+                for (int i = 0; i < 8; i++) parts[c][i] = 0.0f;
+            for (int first = (part * 4 + (lane >> 3)) * 256; first < width; first += warps * 1024)
+                q4k_wide_block_n<NC>(w + ((offset + first) / 256) * 144, x + first, width, lane & 7, parts);
+#pragma unroll
+            for (int c = 0; c < NC; c++) sum[c] = warp_sum(fold_parts(parts[c]));
+        }
     }
     if (warps > 1) {
         if (lane == 0)
@@ -508,7 +986,11 @@ extern "C" __global__ void w4_matvec_q4k_cols(const u8 *w, const float *x, float
     switch (ncols) {
         case 2: w4_matvec_q4k_cols_impl<2>(w, x, y, width, rows); break;
         case 3: w4_matvec_q4k_cols_impl<3>(w, x, y, width, rows); break;
-        default: w4_matvec_q4k_cols_impl<4>(w, x, y, width, rows); break;
+        default:
+            w4_matvec_q4k_cols_impl<2>(w, x, y, width, rows);
+            if (matvec_warps_per_row(12, rows, 1, width) > 1) __syncthreads();
+            w4_matvec_q4k_cols_impl<2>(w, x + (u64)2 * width, y + (u64)2 * rows, width, rows);
+            break;
     }
 }
 
@@ -791,6 +1273,14 @@ extern "C" __global__ void w4_moe_combine(const float *downs, const float *selec
                                           int width, int k_used) {
     int d = blockIdx.x * 256 + threadIdx.x;
     if (d >= width) return;
+    int t = blockIdx.y;
+    downs += (u64)t * k_used * width;
+    selected_weights += (u64)t * k_used;
+    if (has_shexp) {
+        shexp_out += (u64)t * width;
+        if (has_shexp_gate) shexp_gate += t;
+    }
+    out += (u64)t * width;
     float acc = 0.0f;
     if (has_shexp) {
         float sg = has_shexp_gate ? (1.0f / (1.0f + expf(-shexp_gate[0]))) : 1.0f;
@@ -815,6 +1305,10 @@ extern "C" __global__ void w4_argmax_stage1(const float *logits, int vocab, floa
     __shared__ int si[256];
     int tid = threadIdx.x;
     int blocks = gridDim.x;
+    int row = blockIdx.y;
+    logits += (u64)row * vocab;
+    part_scores += (u64)row * blocks;
+    part_ids += (u64)row * blocks;
     float best_v = -__int_as_float(0x7f800000);
     int best_i = -1;
     for (int idx = blockIdx.x * 256 + tid; idx < vocab; idx += blocks * 256) {
@@ -849,6 +1343,10 @@ extern "C" __global__ void w4_argmax_stage2(const float *part_scores, const int 
     __shared__ float sv[256];
     __shared__ int si[256];
     int tid = threadIdx.x;
+    int row = blockIdx.y;
+    part_scores += (u64)row * n_parts;
+    part_ids += (u64)row * n_parts;
+    out_token += row;
     float best_v = -__int_as_float(0x7f800000);
     int best_i = -1;
     for (int i = tid; i < n_parts; i += 256) {
@@ -875,6 +1373,72 @@ extern "C" __global__ void w4_argmax_stage2(const float *part_scores, const int 
     }
     if (tid == 0) {
         out_token[0] = si[0];
+    }
+}
+
+// Single-block top-1 argmax + softmax probability over `vocab` logits (`out_tok_prob[0]` = token id,
+// `out_tok_prob[1]` = `__float_as_int(prob)`), mirroring Atomic's `likeliest_kernel`
+// (`engine/src/poly/kernels.cu:3265-3303`).
+extern "C" __global__ void w4_likeliest(const float *__restrict__ x, int n,
+                                        int *__restrict__ out_tok_prob) {
+    __shared__ float sv[256];
+    __shared__ int si[256];
+    int tid = threadIdx.x;
+    int n4 = (((u64)x & 15u) == 0) ? (n / 4) : 0;
+    const float4 *__restrict__ x4 = (const float4 *)x;
+    float m = -__int_as_float(0x7f800000);
+#pragma unroll 4
+    for (int i = tid; i < n4; i += 256) {
+        float4 v = x4[i];
+        m = fmaxf(m, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+    }
+    for (int i = 4 * n4 + tid; i < n; i += 256) {
+        m = fmaxf(m, x[i]);
+    }
+    sv[tid] = m;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sv[tid] = fmaxf(sv[tid], sv[tid + stride]);
+        }
+        __syncthreads();
+    }
+    m = sv[0];
+    int at = n;
+    float sum = 0.0f;
+#pragma unroll 4
+    for (int i = tid; i < n4; i += 256) {
+        float4 v = x4[i];
+        int base = 4 * i;
+        if (v.x == m) at = min(at, base);
+        if (v.x > m - 20.0f) sum += expf(v.x - m);
+        if (v.y == m) at = min(at, base + 1);
+        if (v.y > m - 20.0f) sum += expf(v.y - m);
+        if (v.z == m) at = min(at, base + 2);
+        if (v.z > m - 20.0f) sum += expf(v.z - m);
+        if (v.w == m) at = min(at, base + 3);
+        if (v.w > m - 20.0f) sum += expf(v.w - m);
+    }
+    for (int i = 4 * n4 + tid; i < n; i += 256) {
+        float v = x[i];
+        if (v == m) at = min(at, i);
+        if (v > m - 20.0f) sum += expf(v - m);
+    }
+    sv[tid] = sum;
+    si[tid] = at;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sv[tid] += sv[tid + stride];
+            si[tid] = min(si[tid], si[tid + stride]);
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float tot = sv[0];
+        float prob = (tot > 0.0f && isfinite(tot)) ? (1.0f / tot) : 0.0f;
+        out_tok_prob[0] = si[0] < n ? si[0] : -1;
+        out_tok_prob[1] = __float_as_int(prob);
     }
 }
 
@@ -1170,8 +1734,8 @@ extern "C" __global__ void w4_nope_attend_batch(const float *q, const w4_kv_t *k
     }
 }
 
-// Split-K decode for NoPE / QSA dense attention (`count == 1`).
-// Grid: (heads, num_splits, 1), Block: 256
+// Split-K decode for NoPE / QSA dense attention (`count == 1` or `gridDim.z == count`).
+// Grid: (heads, num_splits, count), Block: 256
 __device__ __forceinline__ void w4_attend_split_decode_impl(
     const float *q, const w4_kv_t *k_cache, const w4_kv_t *v_cache, float *partials, int heads,
     int kv_heads, int head_dim, int pos, int num_splits) {
@@ -1182,6 +1746,14 @@ __device__ __forceinline__ void w4_attend_split_decode_impl(
 
     int h = blockIdx.x;
     int split = blockIdx.y;
+    int r = blockIdx.z;
+    if (gridDim.z > 1) {
+        pos += r;
+        num_splits = w4_decode_splits(pos, 128);
+        if (split >= num_splits) return;
+        q += (u64)r * heads * head_dim;
+        partials += (u64)r * heads * 128 * (head_dim + 2);
+    }
     int kv_head = h / (heads / kv_heads);
     int kv_w = kv_heads * head_dim;
     int lane = threadIdx.x & 31;
@@ -1303,7 +1875,7 @@ extern "C" __global__ void w4_attend_split_decode_graph(const float *q, const w4
 
 // Split-K combine with optional constant `zero_sink` (`has_zero_sink != 0` adds `exp(0 - m_max)`
 // for Inkling-2's token-dependent sink trick!).
-// Grid: (heads, 1, 1), Block: 256
+// Grid: (heads, count, 1), Block: 256
 __device__ __forceinline__ void w4_attend_combine_decode_impl(const float *partials, float *out,
                                                               int head_dim, int num_splits,
                                                               int has_zero_sink) {
@@ -1312,7 +1884,14 @@ __device__ __forceinline__ void w4_attend_combine_decode_impl(const float *parti
     __shared__ float sh_w[256];
 
     int h = blockIdx.x;
+    int r = blockIdx.y;
     int tid = threadIdx.x;
+    if (num_splits < 0) {
+        int pos_r = (-num_splits - 1) + r;
+        num_splits = w4_decode_splits(pos_r, 128);
+        partials += (u64)r * gridDim.x * 128 * (head_dim + 2);
+        out += (u64)r * gridDim.x * head_dim;
+    }
     const float *h_part = partials + (u64)h * num_splits * (head_dim + 2);
 
     float m_s = -__int_as_float(0x7f800000);
@@ -2020,10 +2599,12 @@ extern "C" __global__ void w4_ple_gate_value(const float *key_n, const float *qu
 
 // Qwen4 PLE causal dilated depthwise Conv1d (`kern = 4, dil = ngram_size = 3, hist_cols = 9`)
 // + SiLU + `res_hc += gated + conv_out` (`qwen4exp.cpp:1226-1255`).
+// When `snap_stride > 0`, writes post-row `t` (`t + 1 < count`) history to `snap_hist + t * snap_stride`.
 // Grid: (ceil(hc_dim / 256), 1, 1), Block: 256
 extern "C" __global__ void w4_ple_dilated_conv_add(
     float *res_hc, const float *gated, const float *norm_conv, const float *conv_w,
-    float *conv_hist, int hc_dim, int kern, int dil, int count) {
+    float *conv_hist, int hc_dim, int kern, int dil, int count,
+    float *snap_hist, u64 snap_stride) {
     int ch = blockIdx.x * 256 + threadIdx.x;
     if (ch >= hc_dim) return;
 
@@ -2043,6 +2624,15 @@ extern "C" __global__ void w4_ple_dilated_conv_add(
         float conv_silu = acc / (1.0f + expf(-acc));
         u64 idx = (u64)t * hc_dim + ch;
         res_hc[idx] += gated[idx] + conv_silu;
+        if (snap_stride > 0 && t + 1 < count) {
+            float *sp = snap_hist + (u64)t * snap_stride + (u64)ch * hist_cols;
+            int step = t + 1;
+            for (int k = 0; k < hist_cols; ++k) {
+                sp[k] = (step + k < hist_cols)
+                    ? h[step + k]
+                    : norm_conv[(u64)(step + k - hist_cols) * hc_dim + ch];
+            }
+        }
     }
 
     float next_h[64];
@@ -2094,7 +2684,8 @@ extern "C" __global__ void w4_gdn_gates(
 // Grid: (2 * k_heads + v_heads, 1, 1), Block: 256 (`state_dim <= 256`)
 extern "C" __global__ void w4_gdn_conv_l2(
     float *qkv, float *conv_hist, const float *conv_w, int k_heads, int v_heads,
-    int state_dim, int kern, int count, float eps) {
+    int state_dim, int kern, int count, float eps,
+    float *snap_hist, u64 snap_stride) {
     int b = blockIdx.x;
     int d = threadIdx.x;
     int conv_ch = (2 * k_heads + v_heads) * state_dim;
@@ -2113,6 +2704,10 @@ extern "C" __global__ void w4_gdn_conv_l2(
             sum += xin * wp[hist_len];
             for (int k = 0; k + 1 < hist_len; ++k) hp[k] = hp[k + 1];
             hp[hist_len - 1] = xin;
+            if (snap_stride > 0 && t + 1 < count) {
+                float *sp = snap_hist + (u64)t * snap_stride + (u64)ch * hist_len;
+                for (int k = 0; k < hist_len; ++k) sp[k] = hp[k];
+            }
             val = sum / (1.0f + expf(-sum));
         }
         if (b < 2 * k_heads) {
@@ -2131,7 +2726,8 @@ extern "C" __global__ void w4_gdn_conv_l2(
 // Grid: (v_heads, ceil(state_dim / 16), 1), Block: 128 (`tx = tid & 15` = 16 V-cols, `ty = tid >> 4` = 8 K-row groups)
 extern "C" __global__ void __launch_bounds__(128) w4_gdn_update(
     const float *qkv, const float *decay, const float *beta, float *state, float *output,
-    int k_heads, int v_heads, int state_dim, int count) {
+    int k_heads, int v_heads, int state_dim, int count,
+    float *snap_state, u64 snap_stride) {
     __shared__ float sq[256];
     __shared__ float sk[256];
     __shared__ float s_red[8][16];
@@ -2181,9 +2777,13 @@ extern "C" __global__ void __launch_bounds__(128) w4_gdn_update(
 
         float mix_part = 0.0f;
         if (j < state_dim) {
+            float *snap_row = (snap_stride > 0 && t + 1 < count)
+                ? (snap_state + (u64)t * snap_stride + ((u64)h * state_dim + j) * state_dim)
+                : nullptr;
             for (int i = ty; i < state_dim; i += 8) {
                 float sv = st_row[i] + delta * sk[i];
                 st_row[i] = sv;
+                if (snap_row) snap_row[i] = sv;
                 mix_part += sv * sq[i];
             }
         }
@@ -2205,7 +2805,8 @@ extern "C" __global__ void __launch_bounds__(128) w4_gdn_update(
 // are warp shuffles. Same grid (v_heads, ceil(state_dim / 16)), block 128.
 extern "C" __global__ void __launch_bounds__(128) w4_gdn_update_regs(
     const float *qkv, const float *decay, const float *beta, float *state, float *output,
-    int k_heads, int v_heads, int state_dim, int count) {
+    int k_heads, int v_heads, int state_dim, int count,
+    float *snap_state, u64 snap_stride) {
     __shared__ float sq[128];
     __shared__ float sk[128];
     int h = blockIdx.x;
@@ -2260,8 +2861,105 @@ extern "C" __global__ void __launch_bounds__(128) w4_gdn_update_regs(
             mix = warp_sum(mix);
             if (lane == 0 && j < state_dim) output[(u64)t * inner + h * state_dim + j] = mix * inv_sqrt_s;
         }
+        if (snap_stride > 0 && snap_stride != ~0ULL && t + 1 < count) {
+            float *snap_t = snap_state + (u64)t * snap_stride;
+#pragma unroll
+            for (int c = 0; c < 4; c++) {
+                int j = j0 + c;
+#pragma unroll
+                for (int m = 0; m < 4; m++)
+                    if (j < state_dim && m < m_rows)
+                        snap_t[((u64)h * state_dim + j) * state_dim + lane + 32 * m] = st[c][m];
+            }
+        }
         __syncthreads();
     }
+    if (snap_stride != ~0ULL) {
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int j = j0 + c;
+#pragma unroll
+            for (int m = 0; m < 4; m++)
+                if (j < state_dim && m < m_rows)
+                    state[((u64)h * state_dim + j) * state_dim + lane + 32 * m] = st[c][m];
+        }
+    }
+}
+
+// Commits `evaluated` verified GDN rows (`0..evaluated`) from the read-only verify
+// stash (`ro_qkv`, `ro_decay`, `ro_beta`) into `states` across all `num_gdn_layers`
+// in a single launch (`blockIdx.z = g_idx`).
+// Grid: (v_heads, ceil(state_dim / 16), num_gdn_layers), Block: (128, 1, 1)
+extern "C" __global__ void __launch_bounds__(128) w4_gdn_commit_ro(
+    const float *ro_qkv, const float *ro_decay, const float *ro_beta,
+    float *states, int k_heads, int v_heads, int state_dim,
+    int evaluated, int stride_rows) {
+    __shared__ float sk[128];
+    __shared__ float sv[16];
+
+    int h = blockIdx.x;
+    int g_idx = blockIdx.z;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int j0 = (int)blockIdx.y * 16 + warp * 4;
+    int kh = h % k_heads;
+    int conv_ch = (2 * k_heads + v_heads) * state_dim;
+    int m_rows = state_dim >> 5;
+
+    const float *qkv = ro_qkv + (u64)g_idx * stride_rows * conv_ch;
+    const float *decay = ro_decay + (u64)g_idx * stride_rows * v_heads;
+    const float *beta = ro_beta + (u64)g_idx * stride_rows * v_heads;
+    float *state = states + (u64)g_idx * v_heads * state_dim * state_dim;
+
+    float st[4][4];
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+        int j = j0 + c;
+#pragma unroll
+        for (int m = 0; m < 4; m++)
+            st[c][m] = (j < state_dim && m < m_rows)
+                ? state[((u64)h * state_dim + j) * state_dim + lane + 32 * m]
+                : 0.0f;
+    }
+
+    for (int t = 0; t < evaluated; ++t) {
+        const float *row = qkv + (u64)t * conv_ch;
+        const float *k_ptr = row + (k_heads + kh) * state_dim;
+        const float *v_ptr = row + (2 * k_heads + h) * state_dim;
+        if (tid < state_dim) sk[tid] = k_ptr[tid];
+        if (tid < 16) {
+            int j = (int)blockIdx.y * 16 + tid;
+            sv[tid] = (j < state_dim) ? v_ptr[j] : 0.0f;
+        }
+        __syncthreads();
+
+        float dec = decay[(u64)t * v_heads + h];
+        float bet = beta[(u64)t * v_heads + h];
+
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            float res = 0.0f;
+#pragma unroll
+            for (int m = 0; m < 4; m++) {
+                if (m < m_rows) {
+                    float k_val = sk[lane + 32 * m];
+                    st[c][m] *= dec;
+                    res += st[c][m] * k_val;
+                }
+            }
+            res = warp_sum(res);
+            float delta = (sv[warp * 4 + c] - res) * bet;
+#pragma unroll
+            for (int m = 0; m < 4; m++) {
+                if (m < m_rows) {
+                    st[c][m] += delta * sk[lane + 32 * m];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
 #pragma unroll
     for (int c = 0; c < 4; c++) {
         int j = j0 + c;
@@ -2384,11 +3082,12 @@ extern "C" __global__ void w4_qwen4_dense_prep(
 // `mean(k_raw) -> rms_norm(idx_k_norm) -> NeoX RoPE(p_idx * kpool)` into `idx_k_pooled[p_idx]`.
 // Grid: (count, 1, 1), Block: 256 (`idx_dim <= 256`)
 extern "C" __global__ void w4_qsa_store_raw_k(const float *k_raw_batch, float *idx_k_raw_cache,
-                                              int idx_dim, int start_pos) {
+                                              int idx_dim, int start_pos, int raw_ring) {
     int t = blockIdx.x;
     int i = threadIdx.x;
     if (i < idx_dim) {
-        idx_k_raw_cache[(u64)(start_pos + t) * idx_dim + i] = k_raw_batch[(u64)t * idx_dim + i];
+        int slot = (start_pos + t) & (raw_ring - 1);
+        idx_k_raw_cache[(u64)slot * idx_dim + i] = k_raw_batch[(u64)t * idx_dim + i];
     }
 }
 
@@ -2396,7 +3095,8 @@ extern "C" __global__ void w4_qsa_store_raw_k(const float *k_raw_batch, float *i
 // Grid: (num_new_pools, 1, 1), Block: 256 (`idx_dim <= 256`)
 extern "C" __global__ void w4_qsa_build_pools(
     const float *idx_k_raw_cache, const u8 *idx_k_norm_bytes, float *idx_k_pooled,
-    int first_pool, int kpool, int idx_dim, int rotary_dim, float eps, float rope_base) {
+    int first_pool, int kpool, int idx_dim, int rotary_dim, float eps, float rope_base,
+    int raw_ring) {
     __shared__ float rot_buf[256];
     int p_idx = first_pool + blockIdx.x;
     int i = threadIdx.x;
@@ -2406,7 +3106,8 @@ extern "C" __global__ void w4_qsa_build_pools(
     float mean_v = 0.0f;
     if (i < idx_dim) {
         for (int m = 0; m < kpool; ++m) {
-            mean_v += idx_k_raw_cache[(u64)(first_pos + m) * idx_dim + i];
+            int slot = (first_pos + m) & (raw_ring - 1);
+            mean_v += idx_k_raw_cache[(u64)slot * idx_dim + i];
         }
         mean_v /= (float)kpool;
     }

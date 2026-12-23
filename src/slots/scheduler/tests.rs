@@ -2120,3 +2120,39 @@ fn bounded_prefill_guarantees_forward_progress_when_single_chunk_exceeds_budget(
     }
     assert_eq!(tok_p.borrow().len(), 3);
 }
+
+#[test]
+fn max_active_decode_caps_concurrent_slots_and_zero_disables_cap() {
+    use crate::sampling::Sampling;
+
+    let log = Log::default();
+    let device = SampledDevice::with_prompt_chunks(8, 16, 64);
+
+    let mut capped = Scheduler::with_overlap(8, false).with_max_active_decode(Some(2));
+    assert_eq!(capped.max_active_slots(), 2);
+    assert!(capped.has_free_slot());
+
+    let (t0, _, _) = make_run_task_with_prompt("t0", vec![1, 2], Sampling::GREEDY, None, 2, &log);
+    let (t1, _, _) = make_run_task_with_prompt("t1", vec![3, 4], Sampling::GREEDY, None, 2, &log);
+    capped.admit(&device, t0);
+    assert_eq!(capped.active_count(), 1);
+    assert!(capped.has_free_slot());
+    capped.admit(&device, t1);
+    assert_eq!(capped.active_count(), 2);
+    assert!(!capped.has_free_slot());
+
+    // Direct admit past the cap fails cleanly instead of occupying slot 2.
+    let (t2, _, _) = make_run_task_with_prompt("t2", vec![5, 6], Sampling::GREEDY, None, 2, &log);
+    capped.admit(&device, t2);
+    assert_eq!(capped.active_count(), 2);
+    assert_eq!(capped.slot_state(2), Some(SlotState::Empty));
+    assert!(log.borrow().contains(&Seen::Failed("t2")));
+
+    // Some(0) and None disable the cap (all 8 slots usable).
+    let uncapped_zero = Scheduler::<RunTask>::with_overlap(8, false)
+        .with_max_active_decode(Some(0));
+    assert_eq!(uncapped_zero.max_active_slots(), 8);
+    let uncapped_none = Scheduler::<RunTask>::with_overlap(8, false)
+        .with_max_active_decode(None);
+    assert_eq!(uncapped_none.max_active_slots(), 8);
+}

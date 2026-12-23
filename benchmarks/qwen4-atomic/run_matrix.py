@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import platform
 import re
+import statistics
 import subprocess
 import sys
 import time
@@ -33,12 +35,31 @@ sys.path.insert(0, str(HERE))
 from accuracy import run_gsm8k, run_tool_calls  # noqa: E402
 from ballast_ctl import Ballast  # noqa: E402
 from servers import (Server, base_url, calibrate_n_cpu_moe, engine_env, load_config,  # noqa: E402
-                     render_cmd)
+                     palito_extra_args, render_cmd)
 from vram import PeakSampler, other_compute_apps, wait_settled  # noqa: E402
-from workloads import run_c1, run_concurrency_sweep, warmup  # noqa: E402
+from workloads import repeat_means, run_c1, run_concurrency_sweep, summarize_samples, warmup  # noqa: E402
 
 REPO = HERE.parent.parent
 DEFAULT_OUT = REPO / "results" / "qwen4-atomic"
+
+# Two-sided 95% Student's t critical values (t_{0.975, df}) for df = 1..30; 1.96 above 30.
+T_CRIT_95 = {
+    1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571,
+    6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228,
+    11: 2.201, 12: 2.179, 13: 2.160, 14: 2.145, 15: 2.131,
+    16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093, 20: 2.086,
+    21: 2.080, 22: 2.074, 23: 2.069, 24: 2.064, 25: 2.060,
+    26: 2.056, 27: 2.052, 28: 2.048, 29: 2.045, 30: 2.042,
+}
+
+
+def student_t_crit(df: int) -> float | None:
+    """Two-sided 95% Student's t critical value for `df` degrees of freedom."""
+    if df <= 0:
+        return None
+    if df <= 30:
+        return T_CRIT_95[df]
+    return 1.96
 
 
 def parse_args(argv=None):
@@ -53,6 +74,8 @@ def parse_args(argv=None):
                    help="caps at which GSM8K + tool calls run (default: 16; the weights "
                         "are the same at every cap, so once per model/engine is enough)")
     p.add_argument("--c1-repeats", type=int, default=3, help="runs per C1 prompt (median kept)")
+    p.add_argument("--warmup", action="store_true",
+                   help="run one unrecorded warmup pass per prompt before C1 repeats")
     p.add_argument("--conc-repeats", type=int, default=3, help="runs per concurrency level (median kept)")
     p.add_argument("--levels", nargs="+", type=int, default=[1, 2, 4, 8])
     p.add_argument("--skip", nargs="*", default=[], choices=["c1", "concurrency", "accuracy"])
@@ -62,6 +85,16 @@ def parse_args(argv=None):
     p.add_argument("--gsm8k-max-tokens", type=int, default=1024)
     p.add_argument("--out", type=Path, default=DEFAULT_OUT)
     p.add_argument("--recalibrate", action="store_true", help="ignore cached --n-cpu-moe values")
+    p.add_argument("--fixed-width", type=int, default=None, choices=range(1, 8),
+                   metavar="N",
+                   help="pass --draft-adaptive off --draft-tokens N to palito engines (1..=7)")
+    p.add_argument("--palito-extra-args", type=str, default=None,
+                   help="extra CLI flags for palito engines (use = and quotes, e.g. "
+                        "'--palito-extra-args=\"--draft-adaptive off --draft-tokens 3\"')")
+    p.add_argument("--ab", nargs=2, metavar=("BIN_A", "BIN_B"), default=None,
+                   help="interleave two palito binaries per cell in ABBA order and print delta %% + noise")
+    p.add_argument("--ab-rounds", type=int, default=1,
+                   help="number of ABBA rounds per cell in --ab mode (default: 1 = A1,B1,B2,A2)")
     p.add_argument("--dry-run", action="store_true", help="print the server commands and exit")
     return p.parse_args(argv)
 
@@ -114,7 +147,232 @@ class CalibrationCache:
         self.path.write_text(json.dumps(self.data, indent=2, sort_keys=True))
 
 
-def run_cell(cfg, args, engine, model, cap, calib: CalibrationCache) -> dict:
+def cfg_with_palito_bin(cfg: dict, bin_path: str) -> dict:
+    """Return a shallow copy of `cfg` pointing `paths.palito_bin` at `bin_path`."""
+    out = dict(cfg)
+    paths = dict(cfg.get("paths", {}))
+    paths["palito_bin"] = bin_path
+    out["paths"] = paths
+    return out
+
+
+def ab_schedule(bin_a: str, bin_b: str, rounds: int = 1) -> list[tuple[str, str, str]]:
+    """Return interleaved ABBA run list: [(side, tag, binary), ...]."""
+    if rounds < 1:
+        raise ValueError(f"ab_rounds must be >= 1, got {rounds}")
+    sched: list[tuple[str, str, str]] = []
+    idx_a = 1
+    idx_b = 1
+    for _ in range(rounds):
+        sched.append(("A", f"A{idx_a}", bin_a)); idx_a += 1
+        sched.append(("B", f"B{idx_b}", bin_b)); idx_b += 1
+        sched.append(("B", f"B{idx_b}", bin_b)); idx_b += 1
+        sched.append(("A", f"A{idx_a}", bin_a)); idx_a += 1
+    return sched
+
+
+def fmt_loadavg_tuple(la) -> str:
+    if not la:
+        return "–"
+    return "/".join(f"{float(x):.2f}" for x in la)
+
+
+def _cell_c1_stats(cell: dict) -> dict | None:
+    c1 = cell.get("c1") or {}
+    if c1.get("decode_tok_s_stats"):
+        return c1["decode_tok_s_stats"]
+    return summarize_samples(repeat_means(c1.get("per_prompt") or []))
+
+
+def format_cell_summary(cell: dict) -> str:
+    """Human-readable per-cell summary with repeat stats and loadavg."""
+    parts = [
+        f"  summary: {cell.get('engine')} | {cell.get('model')} | {cell.get('cap_gib')} GiB",
+        f"status={cell.get('status')}",
+        f"vram_peak={cell.get('vram_peak_mib')} MiB",
+        f"loadavg={fmt_loadavg_tuple(cell.get('loadavg_start'))} -> "
+        f"{fmt_loadavg_tuple(cell.get('loadavg_end'))}",
+    ]
+    lines = ["  ".join(parts)]
+    c1 = cell.get("c1")
+    if c1:
+        st = _cell_c1_stats(cell)
+        mom = c1.get("decode_tok_s_mean")
+        if st:
+            lines.append(
+                f"    C1: mean_of_med={mom:.1f}  "
+                f"median={st['median']:.1f} min={st['min']:.1f} "
+                f"max={st['max']:.1f} stdev={st['stdev']:.1f} (n={st['n']})"
+                if mom is not None else
+                f"    C1: median={st['median']:.1f} min={st['min']:.1f} "
+                f"max={st['max']:.1f} stdev={st['stdev']:.1f} (n={st['n']})"
+            )
+    for entry in cell.get("concurrency") or []:
+        lv = entry.get("concurrency")
+        st = entry.get("aggregate_tok_s_stats") or summarize_samples(entry.get("aggregate_tok_s_runs") or [])
+        if st:
+            lines.append(
+                f"    C{lv}: median={st['median']:.1f} min={st['min']:.1f} "
+                f"max={st['max']:.1f} stdev={st['stdev']:.1f} (n={st['n']})"
+            )
+    return "\n".join(lines)
+
+
+def extract_cell_metrics(cell: dict) -> dict[str, float]:
+    """Extract comparable scalar metrics from one finished cell JSON."""
+    metrics: dict[str, float] = {}
+    c1 = cell.get("c1") or {}
+    if c1.get("decode_tok_s_mean") is not None:
+        metrics["c1"] = float(c1["decode_tok_s_mean"])
+    for p in c1.get("per_prompt") or []:
+        if p.get("prompt") and p.get("decode_tok_s") is not None:
+            metrics[f"c1:{p['prompt']}"] = float(p["decode_tok_s"])
+    for entry in cell.get("concurrency") or []:
+        lv = entry.get("concurrency")
+        if lv is not None and entry.get("aggregate_tok_s") is not None:
+            metrics[f"C{lv}"] = float(entry["aggregate_tok_s"])
+    return metrics
+
+
+def compute_ab_stats(a_vals: list[float], b_vals: list[float]) -> dict | None:
+    """Compare B against A: means, medians, spread, delta %, and pooled SE% noise estimate."""
+    xs = [float(v) for v in a_vals if v is not None]
+    ys = [float(v) for v in b_vals if v is not None]
+    if not xs or not ys:
+        return None
+    n_a, n_b = len(xs), len(ys)
+    a_mean = statistics.fmean(xs)
+    b_mean = statistics.fmean(ys)
+    a_sd = statistics.stdev(xs) if n_a >= 2 else 0.0
+    b_sd = statistics.stdev(ys) if n_b >= 2 else 0.0
+    delta_abs = b_mean - a_mean
+    delta_pct = (delta_abs / a_mean * 100.0) if a_mean != 0 else None
+    df = n_a + n_b - 2
+    t_crit = student_t_crit(df)
+    if df > 0:
+        pooled_var = ((n_a - 1) * a_sd * a_sd + (n_b - 1) * b_sd * b_sd) / df
+        se_diff = math.sqrt(pooled_var * (1.0 / n_a + 1.0 / n_b))
+    else:
+        se_diff = None
+    noise_pct = (se_diff / a_mean * 100.0) if (se_diff is not None and a_mean != 0) else None
+    half_range = max((max(xs) - min(xs)) / 2.0, (max(ys) - min(ys)) / 2.0)
+    half_range_pct = (half_range / a_mean * 100.0) if a_mean != 0 else None
+    if delta_pct is None or noise_pct is None or t_crit is None:
+        snr = None
+        within_noise = None
+    elif noise_pct == 0.0:
+        if delta_pct == 0.0:
+            snr = 0.0
+            within_noise = True
+        else:
+            snr = None
+            within_noise = False
+    else:
+        snr = abs(delta_pct) / noise_pct
+        within_noise = snr < t_crit
+    return {
+        "a_runs": xs,
+        "b_runs": ys,
+        "a_mean": a_mean,
+        "b_mean": b_mean,
+        "a_median": statistics.median(xs),
+        "b_median": statistics.median(ys),
+        "a_stdev": a_sd,
+        "b_stdev": b_sd,
+        "delta_abs": delta_abs,
+        "delta_pct": delta_pct,
+        "df": df,
+        "t_crit": t_crit,
+        "se_diff": se_diff,
+        "noise_pct": noise_pct,
+        "half_range_pct": half_range_pct,
+        "snr": snr,
+        "within_noise": within_noise,
+    }
+
+
+def summarize_ab_cell(engine: str, model: str, cap: int,
+                      a_cells: list[dict], b_cells: list[dict]) -> dict:
+    a_metrics = [extract_cell_metrics(c) for c in a_cells if c.get("status") == "ok"]
+    b_metrics = [extract_cell_metrics(c) for c in b_cells if c.get("status") == "ok"]
+    keys = []
+    for m in a_metrics + b_metrics:
+        for k in m:
+            if k not in keys:
+                keys.append(k)
+    metric_stats = {}
+    for k in keys:
+        st = compute_ab_stats([m[k] for m in a_metrics if k in m],
+                              [m[k] for m in b_metrics if k in m])
+        if st is not None:
+            metric_stats[k] = st
+    loads = []
+    for c in a_cells + b_cells:
+        if c.get("loadavg_start"):
+            loads.append(float(c["loadavg_start"][0]))
+        if c.get("loadavg_end"):
+            loads.append(float(c["loadavg_end"][0]))
+    return {
+        "engine": engine,
+        "model": model,
+        "cap_gib": cap,
+        "n_a": len(a_metrics),
+        "n_b": len(b_metrics),
+        "loadavg_1m_min": min(loads) if loads else None,
+        "loadavg_1m_max": max(loads) if loads else None,
+        "metrics": metric_stats,
+    }
+
+
+def format_ab_summary(ab_report: dict) -> str:
+    rounds = ab_report.get("rounds", 1)
+    lines = [
+        f"A/B summary (order=ABBA x{rounds}):",
+        f"  A = {ab_report['bin_a']}",
+        f"  B = {ab_report['bin_b']}",
+    ]
+    if ab_report.get("palito_extra_args"):
+        lines.append(f"  palito_extra_args = {' '.join(ab_report['palito_extra_args'])}")
+    if ab_report.get("warmup"):
+        lines.append("  warmup = per-prompt (unrecorded)")
+    if rounds == 1:
+        lines.append("  note: ABBA x1 has df=2 (t_crit=4.303 at 95%); use --ab-rounds 2 for df=6 (t_crit=2.447)")
+    lines.append("  | cell | metric | A mean (runs) | B mean (runs) | delta | noise (±SE%) | half-rng | verdict |")
+    lines.append("  |---|---|---|---|---|---|---|---|")
+    for cell in ab_report.get("cells", []):
+        cname = f"{cell['engine']} {cell['model']} {cell['cap_gib']}G"
+        metrics = cell.get("metrics") or {}
+        if not metrics:
+            n_a = cell.get("n_a", 0)
+            n_b = cell.get("n_b", 0)
+            lines.append(
+                f"  | {cname} | – | – | – | – | – | – | (no comparable runs: n_a={n_a}, n_b={n_b}) |"
+            )
+        for metric, st in metrics.items():
+            a_str = f"{st['a_mean']:.1f} ({', '.join(f'{x:.1f}' for x in st['a_runs'])})"
+            b_str = f"{st['b_mean']:.1f} ({', '.join(f'{x:.1f}' for x in st['b_runs'])})"
+            d_str = f"{st['delta_abs']:+.1f} ({st['delta_pct']:+.2f}%)" if st["delta_pct"] is not None else "–"
+            n_str = f"±{st['noise_pct']:.2f}%" if st["noise_pct"] is not None else "–"
+            hr_str = f"±{st['half_range_pct']:.2f}%" if st["half_range_pct"] is not None else "–"
+            df = st.get("df")
+            if df is None:
+                df = len(st.get("a_runs") or ()) + len(st.get("b_runs") or ()) - 2
+            if st["within_noise"] is None:
+                verdict = "n/a"
+            elif st["within_noise"]:
+                verdict = "noise"
+            elif st.get("snr") is not None:
+                verdict = f"signal t={st['snr']:.1f} (df={df})"
+            else:
+                verdict = f"signal t=inf (df={df})"
+            lines.append(f"  | {cname} | {metric} | {a_str} | {b_str} | {d_str} | {n_str} | {hr_str} | {verdict} |")
+        if cell.get("loadavg_1m_min") is not None:
+            lines.append(f"  loadavg(1m) across {cname}: {cell['loadavg_1m_min']:.2f}..{cell['loadavg_1m_max']:.2f}")
+    return "\n".join(lines)
+
+
+def run_cell(cfg, args, engine, model, cap, calib: CalibrationCache,
+             extra_args: list[str] | None = None, log_prefix: str = "") -> dict:
     spec = cfg["engines"][engine]
     gpu = cfg["server"].get("gpu", 0)
     logs = args.out / "logs"
@@ -125,6 +383,10 @@ def run_cell(cfg, args, engine, model, cap, calib: CalibrationCache) -> dict:
         "server": cfg["server"], "gpu": gpu_info(), "host": platform.node(),
         "started_at": datetime.now(timezone.utc).isoformat(),
     }
+    if extra_args and engine.startswith("palito"):
+        cell["palito_extra_args"] = list(extra_args)
+    if getattr(args, "fixed_width", None) is not None and engine.startswith("palito"):
+        cell["fixed_width"] = args.fixed_width
     n_cpu_moe = None
     if spec["cap_mode"] == "n_cpu_moe":
         key = calib.key(cfg, engine, model, cap)
@@ -138,11 +400,11 @@ def run_cell(cfg, args, engine, model, cap, calib: CalibrationCache) -> dict:
             cell["status"] = "does_not_fit"
             return cell
         n_cpu_moe = result["n_cpu_moe"]
-    cmd = render_cmd(cfg, engine, model, cap, n_cpu_moe)
+    cmd = render_cmd(cfg, engine, model, cap, n_cpu_moe, extra_args=extra_args)
     cell["cmd"] = cmd
     cell["n_cpu_moe"] = n_cpu_moe
 
-    log = logs / f"{engine}-{model}-{cap}g.log"
+    log = logs / f"{log_prefix}{engine}-{model}-{cap}g.log"
     with Ballast.for_cap(spec, cap, gpu) as ballast:
         cell["ballast_mib"] = ballast.mib
         return _run_server_cell(cfg, args, engine, model, cap, cell, cmd, log, gpu)
@@ -158,7 +420,8 @@ def _run_server_cell(cfg, args, engine, model, cap, cell, cmd, log, gpu) -> dict
         cell["loadavg_start"] = os.getloadavg()
         with PeakSampler(srv.pid, gpu) as peak:
             if "c1" not in args.skip:
-                cell["c1"] = run_c1(srv.base_url, thinking=True, repeats=args.c1_repeats)
+                cell["c1"] = run_c1(srv.base_url, thinking=True, repeats=args.c1_repeats,
+                                    warmup_per_prompt=getattr(args, "warmup", False))
             if "concurrency" not in args.skip and cap in args.concurrency_caps:
                 cell["concurrency"] = run_concurrency_sweep(srv.base_url, args.levels, repeats=args.conc_repeats)
             if "accuracy" not in args.skip and cap in args.accuracy_caps:
@@ -218,16 +481,88 @@ def main(argv=None) -> int:
     cfg = load_config(args.config)
     models = args.models or list(cfg["models"])
     caps = args.caps or cfg["caps_gib"]
+    extra_args = palito_extra_args(args.palito_extra_args, args.fixed_width)
     for engine in args.engines:
         if engine not in cfg["engines"]:
             sys.exit(f"unknown engine {engine!r}; known: {', '.join(cfg['engines'])}")
+        if args.ab and not engine.startswith("palito"):
+            sys.exit(f"--ab only supports palito engines, got {engine!r}")
+    if args.ab_rounds < 1:
+        sys.exit(f"--ab-rounds must be >= 1, got {args.ab_rounds}")
 
     if args.dry_run:
-        for engine in args.engines:
-            for model in models:
-                for cap in caps:
-                    print(f"[{engine} {model} {cap}G]", " ".join(render_cmd(cfg, engine, model, cap, None)))
+        if args.warmup:
+            print("(# --warmup: 1 unrecorded pass per C1 prompt before repeats)")
+        if args.ab:
+            sched = ab_schedule(args.ab[0], args.ab[1], args.ab_rounds)
+            for engine in args.engines:
+                for model in models:
+                    for cap in caps:
+                        for side, tag, bin_path in sched:
+                            c = cfg_with_palito_bin(cfg, bin_path)
+                            print(f"[{tag} {engine} {model} {cap}G]",
+                                  " ".join(render_cmd(c, engine, model, cap, None, extra_args=extra_args)))
+        else:
+            for engine in args.engines:
+                for model in models:
+                    for cap in caps:
+                        print(f"[{engine} {model} {cap}G]",
+                              " ".join(render_cmd(cfg, engine, model, cap, None, extra_args=extra_args)))
         return 0
+
+    if args.ab:
+        bin_a, bin_b = args.ab
+        for label, bp in (("BIN_A", bin_a), ("BIN_B", bin_b)):
+            if not Path(bp).exists():
+                sys.exit(f"--ab {label} not found: {bp}")
+        ab_dir = args.out / "ab"
+        ab_dir.mkdir(parents=True, exist_ok=True)
+        calib = CalibrationCache(args.out / "calibration.json", enabled=not args.recalibrate)
+        sched = ab_schedule(bin_a, bin_b, args.ab_rounds)
+        failures = 0
+        ab_cells = []
+        for model in models:
+            why = model_ready(cfg["models"][model])
+            if why:
+                print(f"skip {model}: {why} ({cfg['models'][model]})", flush=True)
+                continue
+            for engine in args.engines:
+                for cap in caps:
+                    a_cells: list[dict] = []
+                    b_cells: list[dict] = []
+                    for side, tag, bin_path in sched:
+                        print(f"== {tag} ({side}) | {engine} | {model} | {cap} GiB | {bin_path}", flush=True)
+                        c = cfg_with_palito_bin(cfg, bin_path)
+                        try:
+                            cell = run_cell(c, args, engine, model, cap, calib,
+                                            extra_args=extra_args, log_prefix=f"{tag}-")
+                        except Exception as exc:
+                            failures += 1
+                            cell = {"engine": engine, "model": model, "cap_gib": cap,
+                                    "status": "error", "error": str(exc)}
+                            print(f"  ERROR: {exc}", flush=True)
+                        cell["ab_side"] = side
+                        cell["ab_tag"] = tag
+                        cell["ab_bin"] = bin_path
+                        out = ab_dir / f"{tag}__{engine}__{model}__{cap}g.json"
+                        out.write_text(json.dumps(cell, indent=2))
+                        print(format_cell_summary(cell), flush=True)
+                        print(f"  -> {out.relative_to(REPO) if out.is_relative_to(REPO) else out}", flush=True)
+                        (a_cells if side == "A" else b_cells).append(cell)
+                    ab_cells.append(summarize_ab_cell(engine, model, cap, a_cells, b_cells))
+        ab_report = {
+            "bin_a": bin_a,
+            "bin_b": bin_b,
+            "order": "ABBA",
+            "rounds": args.ab_rounds,
+            "palito_extra_args": extra_args,
+            "fixed_width": args.fixed_width,
+            "warmup": args.warmup,
+            "cells": ab_cells,
+        }
+        (args.out / "ab_summary.json").write_text(json.dumps(ab_report, indent=2))
+        print("\n" + format_ab_summary(ab_report), flush=True)
+        return 1 if failures else 0
 
     raw = args.out / "raw"
     raw.mkdir(parents=True, exist_ok=True)
@@ -242,7 +577,7 @@ def main(argv=None) -> int:
             for cap in caps:
                 print(f"== {engine} | {model} | {cap} GiB", flush=True)
                 try:
-                    cell = run_cell(cfg, args, engine, model, cap, calib)
+                    cell = run_cell(cfg, args, engine, model, cap, calib, extra_args=extra_args)
                 except Exception as exc:
                     failures += 1
                     cell = {"engine": engine, "model": model, "cap_gib": cap,
@@ -251,8 +586,8 @@ def main(argv=None) -> int:
                 out = raw / f"{engine}__{model}__{cap}g.json"
                 cell = merge_previous(out, cell)
                 out.write_text(json.dumps(cell, indent=2))
-                print(f"  -> {out.relative_to(REPO) if out.is_relative_to(REPO) else out} "
-                      f"[{cell['status']}] vram_peak={cell.get('vram_peak_mib')} MiB", flush=True)
+                print(format_cell_summary(cell), flush=True)
+                print(f"  -> {out.relative_to(REPO) if out.is_relative_to(REPO) else out}", flush=True)
     return 1 if failures else 0
 
 

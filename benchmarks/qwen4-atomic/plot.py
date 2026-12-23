@@ -13,14 +13,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
-HERE = Path(__file__).resolve().parent
+from workloads import repeat_means, summarize_samples  # noqa: E402
+
 DEFAULT_OUT = HERE.parent.parent / "results" / "qwen4-atomic"
 
 # Color follows the engine, fixed order, whether or not every engine has data.
@@ -133,28 +138,61 @@ def fmt(v, spec=".1f"):
     return "–" if v is None else format(v, spec)
 
 
+def _c1_stats(cell: dict) -> dict | None:
+    c1 = cell.get("c1") or {}
+    if c1.get("decode_tok_s_stats"):
+        return c1["decode_tok_s_stats"]
+    return summarize_samples(repeat_means(c1.get("per_prompt") or []))
+
+
+def _conc_stats(entry: dict | None) -> dict | None:
+    if not entry:
+        return None
+    if entry.get("aggregate_tok_s_stats"):
+        return entry["aggregate_tok_s_stats"]
+    return summarize_samples(entry.get("aggregate_tok_s_runs") or [])
+
+
+def _fmt_loadavg(cell: dict) -> str:
+    s = cell.get("loadavg_start")
+    e = cell.get("loadavg_end")
+    if not s and not e:
+        return "–"
+    fs = f"{s[0]:.2f}" if s else "–"
+    fe = f"{e[0]:.2f}" if e else "–"
+    return f"{fs}→{fe}"
+
+
 def summary(cells, out: Path) -> Path:
     rows = []
-    lines = ["| model | engine | cap | n-cpu-moe | VRAM peak MiB | C1 tok/s | C8 agg tok/s | "
-             "GSM8K | tools | status |", "|---|---|---|---|---|---|---|---|---|---|"]
+    lines = ["| model | engine | cap | n-cpu-moe | VRAM peak MiB | C1 tok/s | C1 med±sd | "
+             "C8 agg tok/s | loadavg 1m | GSM8K | tools | status |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for c in sorted(cells, key=lambda c: (c["model"], ENGINES.index(c["engine"])
                                           if c["engine"] in ENGINES else 9, c["cap_gib"])):
-        c8 = next((s.get("aggregate_tok_s") for s in c.get("concurrency") or []
-                   if s.get("concurrency") == 8), None)
+        c8_entry = next((s for s in c.get("concurrency") or []
+                         if s.get("concurrency") == 8), None)
+        c8 = c8_entry.get("aggregate_tok_s") if c8_entry else None
+        c1_st = _c1_stats(c)
+        c8_st = _conc_stats(c8_entry)
         g, t = c.get("gsm8k"), c.get("tool_calls")
         row = {"model": c["model"], "engine": c["engine"], "cap_gib": c["cap_gib"],
                "n_cpu_moe": c.get("n_cpu_moe"), "vram_peak_mib": c.get("vram_peak_mib"),
                "within_cap": c.get("within_cap"), "c1_tok_s": c1_speed(c), "c8_tok_s": c8,
+               "c1_stats": c1_st, "c8_stats": c8_st,
+               "loadavg_start": c.get("loadavg_start"), "loadavg_end": c.get("loadavg_end"),
                "c1_per_prompt": {p["prompt"]: p["decode_tok_s"]
                                  for p in (c.get("c1") or {}).get("per_prompt", [])},
                "gsm8k": g and g["accuracy"], "tool_calls": t and t["accuracy"],
                "status": c.get("status")}
         rows.append(row)
+        c1_med_sd = (f"{c1_st['median']:.1f}±{c1_st['stdev']:.1f}"
+                     if c1_st else "–")
         lines.append(" | ".join([
             f"| {c['model']}", LABELS.get(c["engine"], c["engine"]), f"{c['cap_gib']} GiB",
             str(row["n_cpu_moe"] if row["n_cpu_moe"] is not None else "–"),
             f"{row['vram_peak_mib'] or '–'}{'' if row['within_cap'] in (None, True) else ' (over cap)'}",
-            fmt(row["c1_tok_s"]), fmt(c8),
+            fmt(row["c1_tok_s"]), c1_med_sd, fmt(c8), _fmt_loadavg(c),
             f"{g['correct']}/{g['n']}" if g else "–", f"{t['passed']}/{t['n']}" if t else "–",
             f"{row['status']} |"]))
     (out / "summary.json").write_text(json.dumps(rows, indent=2))

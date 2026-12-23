@@ -2915,6 +2915,12 @@ pub fn is_available(device: usize) -> bool {
         && CudaContext::new(device).is_ok()
 }
 
+/// Returns true when at least one live offloaded MoE layer caches fewer than
+/// all of its experts in VRAM.
+pub fn has_partial_expert_cache() -> bool {
+    wave4_device::has_partial_expert_cache()
+}
+
 /// Open the native CUDA backend for the model's architecture.
 pub fn open_backend(
     path: &Path,

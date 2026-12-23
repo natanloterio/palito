@@ -37,28 +37,87 @@ def warmup(base_url: str) -> None:
     _one(base_url, "Say hello in five words.", thinking=False, max_tokens=16)
 
 
-def run_c1(base_url: str, thinking: bool = True, repeats: int = 3) -> dict:
+def summarize_samples(values) -> dict | None:
+    """Compute median, mean, min, max, sample stdev, and count over numeric values."""
+    xs = [float(v) for v in values if v is not None]
+    if not xs:
+        return None
+    return {
+        "n": len(xs),
+        "median": statistics.median(xs),
+        "mean": statistics.fmean(xs),
+        "min": min(xs),
+        "max": max(xs),
+        "stdev": statistics.stdev(xs) if len(xs) >= 2 else 0.0,
+    }
+
+
+def repeat_means(per_prompt: list[dict]) -> list[float]:
+    """Mean decode tok/s across prompts for each repeat index."""
+    if not per_prompt:
+        return []
+    n_repeats = max((len(p.get("decode_tok_s_runs") or []) for p in per_prompt), default=0)
+    out = []
+    for i in range(n_repeats):
+        vals = []
+        for p in per_prompt:
+            runs = p.get("decode_tok_s_runs") or []
+            if i < len(runs) and runs[i] is not None:
+                vals.append(float(runs[i]))
+        if vals:
+            out.append(statistics.fmean(vals))
+    return out
+
+
+def _fmt_stats(stats: dict | None) -> str:
+    if not stats:
+        return "–"
+    return (f"med={stats['median']:.1f} min={stats['min']:.1f} "
+            f"max={stats['max']:.1f} sd={stats['stdev']:.1f} (n={stats['n']})")
+
+
+def run_c1(base_url: str, thinking: bool = True, repeats: int = 3,
+           warmup_per_prompt: bool = False) -> dict:
     """Each prompt alone, one after another, `repeats` times; the median run per
-    prompt is reported (one sample can be off by 20% when the GPU clocks shift)."""
+    prompt is reported (one sample can be off by 20% when the GPU clocks shift).
+
+    When `warmup_per_prompt` is True, one unrecorded pass runs immediately before
+    each prompt's recorded repeats to warm the cache for that prompt.
+    """
     per_prompt = []
     for name, prompt in C1_PROMPTS:
+        if warmup_per_prompt:
+            print(f"    C1 {name:8s} warmup (unrecorded)", flush=True)
+            _one(base_url, prompt, thinking)
         runs = [_one(base_url, prompt, thinking).to_json() for _ in range(repeats)]
         speeds = sorted(r["decode_tok_s"] or 0 for r in runs)
         median = speeds[len(speeds) // 2]
         best = next(r for r in runs if (r["decode_tok_s"] or 0) == median)
+        run_speeds = [r["decode_tok_s"] for r in runs]
+        row_stats = summarize_samples(run_speeds)
         row = {"prompt": name, **best,
-               "decode_tok_s_runs": [r["decode_tok_s"] for r in runs], "runs": runs}
+               "decode_tok_s_runs": run_speeds,
+               "decode_tok_s_stats": row_stats,
+               "runs": runs}
         per_prompt.append(row)
         print(f"    C1 {name:8s} {row['completion_tokens']:4d} tok  "
-              f"{row['decode_tok_s'] or 0:7.1f} tok/s (runs: "
-              f"{', '.join(f'{x or 0:.0f}' for x in row['decode_tok_s_runs'])})", flush=True)
+              f"{row['decode_tok_s'] or 0:7.1f} tok/s  [{_fmt_stats(row_stats)}] "
+              f"(runs: {', '.join(f'{x or 0:.0f}' for x in run_speeds)})", flush=True)
     speeds = [r["decode_tok_s"] for r in per_prompt if r["decode_tok_s"]]
+    rep_means = repeat_means(per_prompt)
+    rep_stats = summarize_samples(rep_means)
+    mean_of_med = statistics.fmean(speeds) if speeds else None
+    print(f"    C1 summary: mean_of_med={mean_of_med or 0:.1f} tok/s  "
+          f"repeats[{_fmt_stats(rep_stats)}]", flush=True)
     return {
         "thinking": thinking,
         "gen_tokens": GEN_TOKENS,
         "repeats": repeats,
+        "warmup_per_prompt": warmup_per_prompt,
         "per_prompt": per_prompt,
-        "decode_tok_s_mean": statistics.fmean(speeds) if speeds else None,
+        "decode_tok_s_mean": mean_of_med,
+        "decode_tok_s_repeat_means": rep_means,
+        "decode_tok_s_stats": rep_stats,
     }
 
 
@@ -118,6 +177,9 @@ def run_concurrency_sweep(base_url: str, levels=(1, 2, 4, 8), thinking: bool = T
             sweep.append(runs[-1])
             continue
         chosen = dict(ok[len(ok) // 2])
-        chosen["aggregate_tok_s_runs"] = [r.get("aggregate_tok_s") for r in runs]
+        agg_runs = [r.get("aggregate_tok_s") for r in runs]
+        chosen["aggregate_tok_s_runs"] = agg_runs
+        chosen["aggregate_tok_s_stats"] = summarize_samples(agg_runs)
+        print(f"    C{level} stats: {_fmt_stats(chosen['aggregate_tok_s_stats'])}", flush=True)
         sweep.append(chosen)
     return sweep

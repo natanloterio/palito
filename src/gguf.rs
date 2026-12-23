@@ -3,7 +3,7 @@ use half::f16;
 use std::{collections::HashMap, fs, path::Path};
 
 mod iq;
-mod iq_tables;
+pub(crate) mod iq_tables;
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(format!("GGUF: {}", message.into()))

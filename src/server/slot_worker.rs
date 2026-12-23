@@ -562,6 +562,52 @@ impl<T: SlotTask> LpmQueue<T> {
     }
 }
 
+/// Default cap on concurrently active decode slots when expert offloading is
+/// active (avoids lazy-slot VRAM reclaim and multi-prompt cache thrash).
+const AUTO_OFFLOAD_MAX_ACTIVE_DECODE: usize = 1;
+
+fn expert_cache_is_partial() -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        palito::cuda::has_partial_expert_cache()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        false
+    }
+}
+
+fn parse_max_active_decode_env(
+    raw: Option<&str>,
+    partial_expert_cache: bool,
+    max_slots: usize,
+) -> (Option<usize>, &'static str) {
+    let auto = || {
+        if partial_expert_cache && max_slots > AUTO_OFFLOAD_MAX_ACTIVE_DECODE {
+            (
+                Some(AUTO_OFFLOAD_MAX_ACTIVE_DECODE),
+                "auto: partial expert cache",
+            )
+        } else {
+            (None, "unlimited")
+        }
+    };
+    match raw.map(str::trim) {
+        None | Some("") | Some("auto") | Some("AUTO") => auto(),
+        Some("0") => (None, "PALITO_MAX_ACTIVE_DECODE=0"),
+        Some(val) => match val.parse::<usize>() {
+            Ok(n) if n > 0 => (Some(n.min(max_slots)), "PALITO_MAX_ACTIVE_DECODE"),
+            _ => {
+                eprintln!(
+                    "palito: ignoring invalid PALITO_MAX_ACTIVE_DECODE={val:?}; \
+                     expected non-negative integer or 'auto'"
+                );
+                auto()
+            }
+        },
+    }
+}
+
 pub(super) fn serve_slots(mut engine: SlotEngine, inbox: Receiver<WorkerItem>) {
     const FIRST_COALESCE: Duration = Duration::from_micros(2000);
     const BURST_COALESCE: Duration = Duration::from_micros(1600);
@@ -569,7 +615,14 @@ pub(super) fn serve_slots(mut engine: SlotEngine, inbox: Receiver<WorkerItem>) {
 
     let coalesce_enabled = std::env::var_os("PALITO_NO_SLOT_COALESCE").is_none();
     let max_slots = engine.slots();
-    let mut scheduler = Scheduler::new(max_slots);
+    let env_cap = std::env::var("PALITO_MAX_ACTIVE_DECODE").ok();
+    let (max_active_decode, cap_reason) =
+        parse_max_active_decode_env(env_cap.as_deref(), expert_cache_is_partial(), max_slots);
+    if let Some(cap) = max_active_decode {
+        eprintln!("palito: capping active decode slots to {cap} of {max_slots} ({cap_reason})");
+    }
+    let mut scheduler = Scheduler::new(max_slots).with_max_active_decode(max_active_decode);
+    let admit_cap = scheduler.max_active_slots();
     let mut pending: LpmQueue<ServerTask> = LpmQueue::new();
     let mut inbox_closed = false;
 
@@ -615,7 +668,7 @@ pub(super) fn serve_slots(mut engine: SlotEngine, inbox: Receiver<WorkerItem>) {
         // bursts sharing an uncached prefix) so they enter the same batched prefill round.
         if woke_from_idle && coalesce_enabled && !inbox_closed && !pending.is_empty() {
             let mut burst_cap: Option<Instant> = None;
-            while pending.len() < max_slots {
+            while pending.len() < admit_cap {
                 let next = match next_job(&inbox, false) {
                     Next::Empty => {
                         let cap = *burst_cap.get_or_insert_with(|| Instant::now() + MAX_COALESCE);
@@ -880,5 +933,24 @@ mod tests {
         // Finally second_old_miss is popped.
         assert_eq!(queue.pop_best(&backend, before_cap).unwrap().id, "second_old_miss");
         assert!(queue.pop_best(&backend, at_cap).is_none());
+    }
+
+    #[test]
+    fn parse_max_active_decode_respects_auto_override_and_zero() {
+        // Offloaded model defaults to 1 when max_slots > 1; cached model stays unlimited.
+        assert_eq!(parse_max_active_decode_env(None, true, 8).0, Some(1));
+        assert_eq!(parse_max_active_decode_env(Some(""), true, 8).0, Some(1));
+        assert_eq!(parse_max_active_decode_env(Some("auto"), true, 8).0, Some(1));
+        assert_eq!(parse_max_active_decode_env(None, true, 2).0, Some(1));
+        assert_eq!(parse_max_active_decode_env(None, true, 1).0, None);
+        assert_eq!(parse_max_active_decode_env(None, false, 8).0, None);
+        // Explicit 0 disables the cap even when offloaded.
+        assert_eq!(parse_max_active_decode_env(Some("0"), true, 8).0, None);
+        // Explicit positive integer overrides auto and clamps to max_slots.
+        assert_eq!(parse_max_active_decode_env(Some("4"), false, 8).0, Some(4));
+        assert_eq!(parse_max_active_decode_env(Some("16"), true, 8).0, Some(8));
+        // Invalid values fall back to auto.
+        assert_eq!(parse_max_active_decode_env(Some("bogus"), true, 8).0, Some(1));
+        assert_eq!(parse_max_active_decode_env(Some("bogus"), false, 8).0, None);
     }
 }

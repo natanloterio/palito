@@ -18,6 +18,7 @@ struct FakeSlots {
     eog_at: Option<u32>,
     evaluated: Vec<(usize, u32)>,
     sample_maximums: Vec<usize>,
+    shared_burst: usize,
     logits: Vec<f32>,
 }
 
@@ -41,6 +42,7 @@ impl FakeSlots {
             eog_at: None,
             evaluated: vec![],
             sample_maximums: vec![],
+            shared_burst: 1,
             logits: vec![0.0; VOCABULARY],
         }
     }
@@ -113,6 +115,9 @@ impl Backend for FakeSlots {
 impl SlotBackend for FakeSlots {
     fn slot_count(&self) -> usize {
         1
+    }
+    fn shared_burst_tokens(&self) -> usize {
+        self.shared_burst
     }
     fn select_slot(&mut self, _: usize) -> Result<()> {
         Ok(())
@@ -237,6 +242,19 @@ fn generates_one_token_per_turn_when_shared() {
     let (mut fake, mut run, _) = ready_to_generate(16);
     run.advance(&mut fake, false).unwrap();
     assert_eq!(fake.sample_maximums, [1]);
+}
+
+#[test]
+fn honors_backend_shared_burst_tokens_when_shared() {
+    let (mut fake, mut run, _) = ready_to_generate(16);
+    fake.shared_burst = 4;
+    run.advance(&mut fake, false).unwrap();
+    assert_eq!(fake.sample_maximums, [4]);
+
+    let (mut fake, mut run, _) = ready_to_generate(3);
+    fake.shared_burst = 4;
+    run.advance(&mut fake, false).unwrap();
+    assert_eq!(fake.sample_maximums, [2]);
 }
 
 #[test]

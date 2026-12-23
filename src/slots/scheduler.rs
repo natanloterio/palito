@@ -221,6 +221,7 @@ pub struct Scheduler<T: SlotTask> {
     overlap: Option<PendingOverlap>,
     overlap_allowed: bool,
     prefill_interleave_budget: usize,
+    max_active_decode: Option<usize>,
 }
 
 fn overlap_env_enabled() -> bool {
@@ -251,6 +252,7 @@ impl<T: SlotTask> Scheduler<T> {
             overlap: None,
             overlap_allowed,
             prefill_interleave_budget: prefill_interleave_budget_env(),
+            max_active_decode: None,
         }
     }
 
@@ -265,8 +267,25 @@ impl<T: SlotTask> Scheduler<T> {
         self
     }
 
+    /// Caps concurrently active decode slots (`None` or `Some(0)` means unlimited).
+    pub fn with_max_active_decode(mut self, max_active: Option<usize>) -> Self {
+        self.max_active_decode = max_active.filter(|&n| n > 0);
+        self
+    }
+
+    /// Effective upper bound on concurrently active slots.
+    pub fn max_active_slots(&self) -> usize {
+        self.max_active_decode
+            .map_or(self.tasks.len(), |cap| cap.min(self.tasks.len()))
+    }
+
+    /// Number of currently occupied slots.
+    pub fn active_count(&self) -> usize {
+        self.tasks.iter().filter(|t| t.is_some()).count()
+    }
+
     pub fn has_free_slot(&self) -> bool {
-        self.tasks.iter().any(Option::is_none)
+        self.active_count() < self.max_active_slots()
     }
 
     pub fn is_idle(&self) -> bool {
@@ -275,11 +294,16 @@ impl<T: SlotTask> Scheduler<T> {
 
     /// Puts `task` in the free slot that restores most of its prompt.
     pub fn admit(&mut self, backend: &dyn SlotBackend, task: T) {
+        if !self.has_free_slot() {
+            task.fail("no free slot".into());
+            return;
+        }
         let free: Vec<SlotCandidate> = (0..self.tasks.len())
             .filter(|&slot| self.tasks[slot].is_none())
             .map(|slot| SlotCandidate {
                 slot,
                 restorable: backend.restorable(slot, task.prompt()),
+                allocated: backend.slot_allocated(slot),
                 last_used: self.last_used[slot],
             })
             .collect();

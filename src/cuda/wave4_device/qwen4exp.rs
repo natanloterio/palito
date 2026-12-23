@@ -1110,6 +1110,17 @@ impl DraftArm {
     }
 }
 
+/// UD-IQ1_S expert kinds handled by `q4e_grouped_ud_*`: IQ2_XXS 16, IQ2_XS 17, IQ1_S 19,
+/// IQ1_M 29.
+fn is_ud_expert_kind(t: &Tensor) -> bool {
+    match &t.storage {
+        Storage::Packed { kind, .. } | Storage::DeferredPacked { kind, .. } => {
+            matches!(kind, 16 | 17 | 19 | 29)
+        }
+        Storage::F32(_) => false,
+    }
+}
+
 /// The arms `mode` asks for, given whether the model has an MTP block and whether
 /// experts are offloaded (when offloaded, 3-token lookup batches cost extra VRAM
 /// snapshot rows and unjoined `mtp_absorb` passes, so `Auto` uses pure `Mtp`).
@@ -1274,6 +1285,9 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     /// Bit-exact Q4_K/Q5_K prefill matmuls (`q4e_q{4,5}k_c16`); `PALITO_Q4E_QK_PREFILL=0`
     /// falls back to `prefill_matmul_8`.
     q4e_qk_prefill: bool,
+    /// Grouped UD-IQ1_S MoE prefill (`q4e_grouped_ud_*`, resident and offloaded);
+    /// `PALITO_Q4E_UD_GROUPED=0` falls back to the per-chunk path everywhere.
+    q4e_ud_grouped: bool,
     profile_counts: Vec<u64>,
     experts_moved: usize,
     rebalances_done: usize,
@@ -1360,6 +1374,10 @@ impl Qwen4ExpCuda {
         let mut num_gdn_layers = 0usize;
         let mut expert_bytes_gpu = 0u64;
         let mut moe_layers = 0u64;
+        // Split MoE layers whose gate/up/down are all UD-IQ1_S i-quant kinds, i.e. the
+        // only layers the grouped UD prefill (`q4e_grouped_ud_*`) can run on.
+        let mut has_ud_experts = false;
+        let q4e_ud_grouped = std::env::var("PALITO_Q4E_UD_GROUPED").map_or(true, |v| v != "0");
         if let Some(m) = &mtp_model {
             weight_bytes_gpu += tensor_gpu_bytes(&m.eh_proj)
                 + tensor_gpu_bytes(&m.head.down)
@@ -1441,6 +1459,8 @@ impl Qwen4ExpCuda {
                         Qwen4MoeExperts::Split { gate, up } => {
                             weight_bytes_gpu += tensor_gpu_bytes(gate) + tensor_gpu_bytes(up);
                             expert_bytes_gpu += tensor_gpu_bytes(gate) + tensor_gpu_bytes(up);
+                            has_ud_experts |=
+                                [gate, up, down_exps].iter().all(|t| is_ud_expert_kind(t));
                         }
                     }
                     if let Some(sh) = shared {
@@ -1690,9 +1710,11 @@ impl Qwen4ExpCuda {
         // path (`q4e_grouped_ud_*`), which needs the `capacity`-sized routing and activation
         // buffers the offloaded layout already has. Add them only when they still fit, after
         // the offload decision, so the extra ~10 MiB never pushes a cell into offloading.
+        // Skipped when no MoE layer has UD expert kinds (e.g. AD-IQ3_S): the path never runs.
         let grouped_resident = if !offload_experts
             && p.n_expert > 0
-            && std::env::var("PALITO_Q4E_UD_GROUPED").map_or(true, |v| v != "0")
+            && q4e_ud_grouped
+            && has_ud_experts
         {
             let extra = calc_work_bytes(capacity, context, verify_floats, true)
                 .saturating_sub(work_bytes_gpu);
@@ -2415,6 +2437,7 @@ impl Qwen4ExpCuda {
             prompt_rebalance_pending: true,
             dump_profile,
             q4e_qk_prefill: std::env::var("PALITO_Q4E_QK_PREFILL").map_or(true, |v| v != "0"),
+            q4e_ud_grouped,
             profile_counts,
             experts_moved: 0,
             rebalances_done: 0,
@@ -4083,6 +4106,7 @@ impl Qwen4ExpCuda {
                     gk == uk && gw == uw && gr == ur && ud_warps1(gk, gr, gw)
                 };
                 let use_grouped_ud = grouped_ok
+                    && self.q4e_ud_grouped
                     && match store {
                         DevExpertStore::Device {
                             experts: DevMoeExperts::Split { gate, up },

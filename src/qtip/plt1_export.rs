@@ -815,6 +815,36 @@ pub fn pack_palito_bundle(
     })
 }
 
+/// Architectures whose every tensor and op the PLT2 runtime reproduces:
+/// GQA softmax attention (optional per-head QK-norm), SwiGLU or top-k
+/// renormalised softmax MoE, and RMSNorm. Anything else converted "fine" but
+/// wrote a file that failed to load or ran with the wrong math.
+const PLT2_NVFP4_ARCHITECTURES: [&str; 3] = ["llama", "qwen3", "qwen3moe"];
+
+/// Refuses a GGUF the PLT2 runtime cannot run, before any quantization work.
+/// Example: OLMoE uses full-width (`[n_heads * head_dim]`) QK-norm and
+/// un-renormalised top-k routing; it converted, then failed at load with
+/// `blk.0.attn_q_norm.weight: expected shape [128], got [2048]`.
+fn check_plt2_nvfp4_supported(model: &Gguf) -> Result<()> {
+    let arch = model.text("general.architecture").unwrap_or("unknown");
+    if !PLT2_NVFP4_ARCHITECTURES.contains(&arch) {
+        return Err(Error::Invalid(format!(
+            "--codec nvfp4 does not support architecture `{arch}` (supported: {}); \
+             the PLT2 runtime cannot run it. Use the GGUF directly",
+            PLT2_NVFP4_ARCHITECTURES.join(", ")
+        )));
+    }
+    for suffix in ["attn_q.bias", "attn_k.bias", "attn_v.bias", "attn_output.bias"] {
+        if model.tensors.contains_key(&format!("blk.0.{suffix}")) {
+            return Err(Error::Invalid(format!(
+                "--codec nvfp4: `{arch}` model has blk.0.{suffix}; the PLT2 runtime has no \
+                 attention biases. Use the GGUF directly"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Converts a GGUF model into a `PALITO2\0` (`PLT2`) layers container using
 /// Blackwell-native `Codec::NvFp4Blk16` (`E2M1 + UE4M3` block-16), `Codec::RouterFp16`
 /// (10-bit mantissa folded MoE routers), `Codec::LmHeadTwoStage` (coarse + Top-256 FP16),
@@ -841,6 +871,7 @@ pub fn export_gguf_to_plt2_nvfp4(
     };
 
     let model = Gguf::open(input, false)?;
+    check_plt2_nvfp4_supported(&model)?;
     let mut names: Vec<String> = model
         .tensors
         .keys()
@@ -1162,7 +1193,13 @@ pub fn export_gguf_to_plt2_nvfp4(
 
             FfnKind::SparseMoe {
                 n_experts: n_experts as u32,
-                top_k: 8u32.min(n_experts as u32),
+                top_k: model
+                    .integer(&format!("{arch}.expert_used_count"))
+                    .ok()
+                    .and_then(|k| u32::try_from(k).ok())
+                    .filter(|&k| k > 0)
+                    .unwrap_or(8)
+                    .min(n_experts as u32),
                 expert_inter_dim: rows_gu as u32,
             }
         } else {
@@ -1322,4 +1359,64 @@ pub fn export_gguf_to_plt2_nvfp4(
     let mut verify_file = File::open(output)?;
     let index = Plt1Index::read_from(&mut verify_file)?;
     Ok((reports, index))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GGUF v3 with `general.architecture = arch` and `blk.0.attn_q.weight`
+    /// (F32 `[256, 256]`), plus `blk.0.attn_q.bias` when `bias`.
+    fn write_arch_gguf(path: &Path, arch: &str, bias: bool) {
+        let string = |s: &str| [&(s.len() as u64).to_le_bytes()[..], s.as_bytes()].concat();
+        let mut tensors: Vec<(&str, Vec<u64>)> = vec![("blk.0.attn_q.weight", vec![256, 256])];
+        if bias {
+            tensors.push(("blk.0.attn_q.bias", vec![256]));
+        }
+        let mut header = b"GGUF".to_vec();
+        header.extend(3u32.to_le_bytes());
+        header.extend((tensors.len() as u64).to_le_bytes());
+        header.extend(1u64.to_le_bytes());
+        header.extend(string("general.architecture"));
+        header.extend(8u32.to_le_bytes());
+        header.extend(string(arch));
+        let mut data = Vec::new();
+        for (name, dims) in &tensors {
+            header.extend(string(name));
+            header.extend((dims.len() as u32).to_le_bytes());
+            dims.iter().for_each(|d| header.extend(d.to_le_bytes()));
+            header.extend(0u32.to_le_bytes());
+            header.extend((data.len() as u64).to_le_bytes());
+            let n: u64 = dims.iter().product();
+            data.extend((0..n).flat_map(|i| ((i % 7) as f32 * 0.01).to_le_bytes()));
+            data.resize(data.len().div_ceil(32) * 32, 0);
+        }
+        header.resize(header.len().div_ceil(32) * 32, 0);
+        std::fs::write(path, [header, data].concat()).unwrap();
+    }
+
+    fn plt2_export_error(arch: &str, bias: bool) -> String {
+        let dir = std::env::temp_dir().join(format!(
+            "palito-plt2-arch-{}-{arch}-{bias}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (input, output) = (dir.join("in.gguf"), dir.join("out.palito"));
+        write_arch_gguf(&input, arch, bias);
+        let err = export_gguf_to_plt2_nvfp4(&input, &output, true, None, |_, _, _| {})
+            .expect_err("unsupported model must be refused");
+        assert!(!output.exists(), "refused export must not write {}", output.display());
+        let _ = std::fs::remove_dir_all(&dir);
+        err.to_string()
+    }
+
+    #[test]
+    fn plt2_nvfp4_export_refuses_architectures_the_runtime_cannot_run() {
+        let err = plt2_export_error("olmoe", false);
+        assert!(err.contains("`olmoe`") && err.contains("qwen3moe"), "{err}");
+        let err = plt2_export_error("qwen2", false);
+        assert!(err.contains("`qwen2`"), "{err}");
+        let err = plt2_export_error("llama", true);
+        assert!(err.contains("attn_q.bias"), "{err}");
+    }
 }

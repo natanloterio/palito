@@ -4,6 +4,7 @@ pub mod backend;
 pub mod chat;
 pub mod engine;
 pub mod expert_io;
+pub mod expert_ram;
 pub mod grammar;
 pub mod ffi;
 pub mod hub;

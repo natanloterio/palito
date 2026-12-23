@@ -241,7 +241,7 @@ See the full [compatibility matrix](docs/technical-reference.md) for architectur
 ## Documentation
 
 - [`.palito` (`PLT1`) format, CLI and server reference](docs/plt1-format.md)
-- [`.palito v2` (`PLT2`) Blackwell `NVFP4`, Paged `K4V4` & `LayerGraphIr` architecture](docs/plt2-architecture.md)
+- [`.palito v2` (`PLT2`) Blackwell `NVFP4` format (experimental)](docs/plt2-architecture.md)
 - [Living Model 1-bit auto-tuning, Vault auto-healing & memory lifecycle charts](docs/living-model-autotune.md)
 - [Performance](docs/performance.md), [benchmarks vs `llama.cpp`](benchmarks/vs-llama-cpp/README.md) and the [Qwen4-35B-A3B VRAM-cap benchmark](benchmarks/qwen4-atomic/README.md)
 - [Language bindings](bindings/README.md)

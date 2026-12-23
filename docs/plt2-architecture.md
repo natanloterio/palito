@@ -24,6 +24,7 @@
 ### Tier 2 — Lossless `EB-MTP` (`E_max = 24`) & `>32 GiB` Hybrid VRAM/DDR5 Execution
 - **Two-Tier Expert-Budgeted Multi-Token Verification (`src/speculative.rs`, `src/cuda/eb_mtp.rs`):**
   - Solves the MoE speculative fanout explosion (`38–42` union experts on `M=8`) by pre-pruning candidate trees via `TokenExpertCache` and enforcing an in-layer `uint4` 128-bit active-expert union cap (`DEFAULT_MOE_EXPERT_BUDGET = 24`) while always protecting root node `0` (100% lossless under both `verify_greedy` and SpecInfer `verify_stochastic`).
+  - Cold-miss budgeting is cache-aware: `MoeExpertCache` (`src/cuda/moe_cache.rs`, Zipfian frequency with TinyLFU admission and `L -> L+1` router-probe prefetch) keeps a 384-bit `[u64; 6]` VRAM-resident expert mask, so verification counts only experts that would miss VRAM against the budget, for models with up to 384 experts.
   - Includes `FastMtpHeadRuntime` (`SectionKind::FastMtpHead = 12`) sharing `PagedKvArena` pages with zero duplicate draft KV allocation, lifting auto-speculation up to `EB_MTP_MAX_AUTO_CONTEXT = 65,536`.
 - **Concurrent Split-MoE & Zero-Copy Paged DDR5 KV (`src/cpu/vnni_moe.rs`, `src/cuda/split_memory.rs`):**
   - `SplitMoeLayerRuntime` overlaps GDDR7 `NVFP4` hot experts with `8P`-pinned `AVX-VNNI` (`_mm256_dpbusd_avx_epi32`) DDR5 cold experts over pinned PCIe 5.0 `8 KiB` hidden-state buffers.
@@ -34,6 +35,7 @@
   - Replaces `PLT1`'s fixed 7-projection layer lock-in with `SectionKind::LayerGraphIr`, supporting arbitrary mixes of `SeqMixerKind::{GqaSoftmax, GatedDeltaNet, AbsorbedMla, SlidingWindowGqa}` and `FfnKind::{DenseSwiGlu, SparseMoe, SharedPlusSparseMoe}` with captured `CudaGraph` decode replay.
   - Keeps `GatedDeltaNet` `[n_v_heads, state_dim, state_dim]` recurrent states in L2-resident `BF16` (`36 MiB` for 36 layers inside RTX 5090's `96 MiB L2`), executes `C = 64` linear-time WY chunkwise prefill, and pairs `PagedKvArena` with `DeltaStateCheckpointer` (`4,096`-token async pinned-DDR5 ring snapshots) for exact multi-turn prefix restoration across hybrid layers.
 - **Token-ID Deterministic `Engram` DDR5 Conditional Memory (`src/cuda/engram.rs`):**
+  - Tiered storage (`src/cuda/engram_store.rs`): a row-level L1 cache in front of a batched `io_uring` backing store, with retry and desync handling.
   - Resolves rolling `N = 3` N-gram buckets at `t = 0` from input token IDs before Layer 0 begins, streams rows over a non-blocking PCIe 5.0 `dma_stream` overlapped with early GPU layers, and applies context-gated residual injection at `inject_layers` with `< 1 µs` net stall.
 
 ---

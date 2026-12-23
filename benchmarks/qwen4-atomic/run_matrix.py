@@ -107,6 +107,33 @@ def git_rev(path: str) -> str | None:
         return None
 
 
+def git_describe(path: str) -> str | None:
+    """`git describe --tags`, except that when several tags point at HEAD (release
+    tags often share a commit) the highest version wins rather than an arbitrary one."""
+    def run(*args: str) -> str:
+        return subprocess.run(["git", "-C", path, *args], capture_output=True, text=True,
+                              check=True).stdout.strip()
+    try:
+        at_head = run("tag", "--points-at", "HEAD", "--sort=-version:refname").splitlines()
+        return at_head[0] if at_head else (run("describe", "--tags") or None)
+    except (subprocess.SubprocessError, OSError):
+        return None
+
+
+def atomic_dir(cfg: dict) -> str:
+    """The Atomic install atomic_serve.py runs: ATOMIC_DIR, else paths.atomic_dir."""
+    return os.environ.get("ATOMIC_DIR") or cfg["paths"]["atomic_dir"]
+
+
+def atomic_version(cfg: dict) -> str | None:
+    src = os.path.join(atomic_dir(cfg), "src")
+    rev = git_rev(src)
+    tag = git_describe(src)
+    if tag and rev:
+        return f"{tag} {rev}"
+    return tag or rev
+
+
 def gpu_info() -> str:
     try:
         return subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version,memory.total",
@@ -120,7 +147,7 @@ def engine_version(cfg: dict, engine: str) -> str | None:
     if engine.startswith("llamacpp"):
         return git_rev(cfg["paths"]["llama_dir"])
     if engine.startswith("atomic"):
-        return "atomic-v0.1.66-r5 " + (git_rev(cfg["paths"]["atomic_dir"] + "/src") or "")
+        return atomic_version(cfg)
     try:
         return subprocess.run([cfg["paths"]["palito_bin"], "--version"], capture_output=True,
                               text=True, check=True).stdout.strip()

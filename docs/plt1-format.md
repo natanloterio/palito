@@ -29,7 +29,7 @@ Standard GGUF files were designed for CPU SIMD, which forces GPUs to waste cycle
 
 ### Prerequisites
 - Linux x86_64 with an NVIDIA GPU and a CUDA 13 driver.
-- `palito` with `convert`: the [Linux bundle](../README.md#download) includes it. From source, build with `--features cuda,qtip-research` (see [building from source](building.md)).
+- `palito` with `convert`: the Linux bundle from the [installer](../README.md#1-install) includes it. From source, build with `--features cuda,qtip-research` (see [building from source](building.md)).
 
 ### Step 1 — Convert Any GGUF Model to `.palito` in One Command
 
@@ -102,11 +102,23 @@ Sizes such as `--gpu-memory-limit-bytes`, `--memory-limit-bytes` and `--prefix-c
 | `--chat-template-file FILE` | Uses a Jinja template instead of the model's chat template |
 | `--backend cpu\|cuda\|vulkan\|metal` | Picks the backend (`palito run <model> [prompt]` auto-selects GPU & auto-pulls) |
 | `--gpu-device N` | GPU index (`--cuda-device` still works) |
+| `--gpu-memory-limit SIZE` | Caps Palito's device buffers (e.g. `12GiB`); MoE models that do not fit keep cold experts in host RAM (see below) |
+| `--draft auto\|none\|mtp\|lookup\|mtp+lookup` | Speculative drafter (CUDA, `PALITO_DRAFT`; default `auto`). Output is identical to plain greedy decoding |
+| `--draft-tokens N`, `--draft-adaptive on\|off` | Most draft tokens per verify step (1-7, default 3 for both MTP and lookup), and whether to stop drafting while it measures slower than plain decoding (default `on`) |
+| `--mmproj FILE` | Vision projector GGUF (`mmproj-*.gguf`, `PALITO_MMPROJ`) for Qwen2-VL / Qwen2.5-VL / Qwen3-VL models |
+| `--auto-tune` | Living Model 1-bit auto-tuning of cold weights (GGUF on CPU or CUDA; see [living-model-autotune.md](living-model-autotune.md)) |
+
+`palito run <model> [prompt]` takes the same `--mmproj`, plus `--image FILE` (repeatable) to attach images to a one-shot prompt:
+
+```sh
+palito run ./Qwen3-VL-4B-Instruct-Q4_K_M.gguf --mmproj ./mmproj-Qwen3-VL-4B-F16.gguf \
+  --image screenshot.png "Where is the Save button?"
+```
 
 Inside the chat, `/help` lists the commands, `/reset` clears the conversation and `/exit` (or Ctrl-D) quits. Ctrl-C stops the reply being generated; at the prompt it quits. To send text that starts with `/`, type it as `//text`. With input piped in (`echo question | palito chat ...`), a failed reply makes `palito` exit with status 1.
 
 ### `palito serve` Details
-- **Options:** `--host` (default `127.0.0.1`), `--port` (default `8080`), `--backend`, `--context`, `--kv-cache` (`--ctk`), `--sparse-kv`, `--model-name` (the id `/v1/models` reports), `--parallel` / `-np`, `--queue`, `--api-key`, `--log-file <PATH>` (`PALITO_LOG_FILE`, zero-latency JSONL request/response & SSE audit log), `--no-prefix-cache`, `--gpu-device`, `--gpu-memory-limit-bytes`, and the sampling defaults of `chat`.
+- **Options:** `--model` or `--config` (one is required), `--host` (default `127.0.0.1`), `--port` (default `8080`), `--uds <PATH>` (also listen on a Unix domain socket), `--backend`, `--context`, `--kv-cache` (`--ctk`), `--sparse-kv`, `--model-name` (the id `/v1/models` reports), `--parallel` / `-np`, `--queue`, `--api-key`, `--log-file <PATH>` (`PALITO_LOG_FILE`, zero-latency JSONL request/response & SSE audit log), `--no-prefix-cache`, `--gpu-device`, `--gpu-memory-limit-bytes`, `--mmproj` (enables `image_url` parts in chat requests), `--draft` / `--draft-tokens` / `--draft-adaptive`, `--auto-tune` (needs `--parallel 1`), and the sampling defaults of `chat`.
 - **Startup:** the port is opened before the model loads, so a busy port fails at once; on a terminal, `serve` prints the Palito banner.
 - **Endpoints:**
   - `POST /v1/chat/completions` & `POST /v1/completions` (streaming SSE + `usage.prompt_tokens_details.cached_tokens`)
@@ -119,6 +131,85 @@ Inside the chat, `/help` lists the commands, `/reset` clears the conversation an
 - **Universal Tool Calling:** Supports `tools`, `tool_choice` (`auto`, `required`, `none`, or named function), `parallel_tool_calls`, and multi-turn `tool` history across **all** supported chat families (Llama 3.1/3.2, Qwen 2.5/3/3.5, Mistral, Gemma 2/3, Phi-3, SmolLM2, OLMo-2).
 - **Concurrency:** `--parallel N` (`-np N`, CUDA) serves up to N concurrent requests with `--queue` (default 16) and automatic `F16 -> Q8_0 -> Q4_0` slot KV planning.
 - **Security:** Bound to `127.0.0.1` by default. Accepts both `Authorization: Bearer <key>` and `x-api-key: <key>` when `--api-key` (`PALITO_API_KEY`) is set.
+
+### Speculative drafting (`--draft`)
+
+`--draft` picks where draft tokens come from; the target model then checks them all in one multi-row verify step and keeps the longest prefix that matches its own greedy choice, so the text is the same as without drafting. Today the flag drives the `qwen4exp` (Qwen4-35B-A3B) CUDA path; other models keep their existing speculation (`EAGLE-3` / `SuffixDecoding` for `.palito`, `EB-MTP` for `PLT2`).
+
+| Mode | Drafter |
+|---|---|
+| `auto` (default) | The model's MTP block plus prompt lookup when it has one, lookup alone when it does not. With experts offloaded, MTP only |
+| `mtp` | The model's MTP (`nextn`) block. Falls back to plain decoding, with a notice, if the GGUF has none |
+| `lookup` | Continues a sequence of at least 8 tokens already seen in the prompt or the output. No extra weights |
+| `mtp+lookup` | Lookup when the context has a match, MTP otherwise |
+| `none` | Plain decoding |
+
+With `--draft-adaptive on` (the default) Palito times each verify width against plain decoding and narrows or stops drafting while it does not pay; an MTP step drafts up to 3 tokens. `--draft-adaptive off --draft-tokens N` fixes the width, which is useful for benchmarks. The older `PALITO_MTP=1|0` and `PALITO_MTP_ADAPTIVE=0` variables still work when the flags are absent.
+
+### MoE expert offload under a VRAM cap (`qwen4exp`)
+
+When the weights, work buffers and the KV cache of every `--parallel` slot do not fit in the budget (`--gpu-memory-limit`, or free VRAM), the `qwen4exp` path moves the routed experts to pinned host RAM and keeps a VRAM expert cache:
+
+- The cache is seeded from a static router profile and rebalanced asynchronously from measured routing, with hysteresis and a per-window swap cap so it does not thrash when the prompt changes.
+- A miss is read over PCIe directly by the GPU kernel. When less than 70% of the experts are cached and every offloaded layer has an AVX2 kernel (for example `AD-IQ3_S` at 8-12 GiB), a CPU "doorbell" computes the cold experts on the host instead, with bit-exact AVX2 kernels on threads pinned to physical cores.
+- Only slot 0 is allocated at start; other slots take VRAM from the expert cache when a request needs them, so peak VRAM stays under the cap at any concurrency.
+- With part of the experts in host RAM, the server decodes one request at a time by default (`palito: capping active decode slots to 1` in the log) to keep the cache from thrashing between prompts; the other requests wait in the queue and start in turn. Set `PALITO_MAX_ACTIVE_DECODE=N` to allow N, or `0` for no cap.
+- KV cache precision steps down from `F16` to `Q8_0` and `Q4_0` under `--kv-cache auto` when needed to fit.
+
+Tuning and diagnostic variables (defaults are what the benchmarks use):
+
+| Variable | Effect |
+|---|---|
+| `PALITO_MAX_ACTIVE_DECODE` | `auto` (default: 1 under partial offload, else unlimited), `N`, or `0` (no cap) |
+| `PALITO_BELL` | `1` forces the CPU doorbell on, `0` off; unset chooses automatically |
+| `PALITO_BELL_THREADS` | Doorbell thread count (1-32) |
+| `PALITO_BELL_PIN` | `0` stops pinning doorbell threads to physical cores |
+| `PALITO_EXPERT_OFFLOAD` | `1` offloads experts even when they would fit |
+| `PALITO_EXPERT_STATS` | `1` prints expert cache hit statistics |
+| `PALITO_Q4E_UD_GROUPED`, `PALITO_Q4E_QK_PREFILL` | `0` turns off the grouped `UD-IQ1_S` MoE prefill or the `Q4_K`/`Q5_K` prefill matmuls (kill switches; output is bit-identical either way) |
+
+### Several models from one manifest (`palito serve --config`)
+
+`palito serve --config palito.toml` loads a set of models (`llm`, `vlm`, `stt`, `tts`, `embed`) declared in a TOML manifest and routes requests to them by role. Each model has a `source` (`registry:<name>`, `hf:<org>/<repo>[:<file>]`, or a local path; `registry:` and `hf:` sources are downloaded on first use; `gcs://`, `az://` and `http(s)://` sources are not supported yet and fail manifest validation with an error) and a `residency` (`pinned_gpu`, `evictable_gpu` or `cpu_only`). Profiles select different role assignments by available VRAM, and `--profile` overrides the choice:
+
+```toml
+manifest_version = 1
+
+[runtime]
+backend = "auto"
+
+[models.vlm_4b]
+kind = "vlm"
+source = "registry:qwen3-vl-4b"
+residency = "pinned_gpu"
+
+[models.stt]
+kind = "stt"
+source = "registry:whisper-small"
+residency = "cpu_only"
+cpu_fallback = true
+
+[models.tts]
+kind = "tts"
+source = "registry:outetts-0.3-500m"
+vocoder = "registry:wavtokenizer-large-75"
+residency = "cpu_only"
+cpu_fallback = true
+
+[roles]
+planner = "vlm_4b"
+stt = "stt"
+tts = "tts"
+```
+
+`palito check --manifest palito.toml [--profile NAME]` prints the VRAM estimate per model and exits with an error if the selected profile does not fit; without `--manifest` it reads `./palito.toml` or the built-in default (profiles `compact_8gb`, a single `qwen3-vl-4b` for planner and grounder, and `dual_24gb`, a `qwen3-8b` planner with a `qwen3-vl-4b` grounder). It never loads model weights; `--dry-run` is accepted for compatibility and changes nothing.
+
+In this mode the server exposes `POST /v1/chat/completions`, `/v1/completions`, `/v1/messages`, `GET /v1/models` (models and `role:<name>` entries), `GET /health`, and two audio endpoints:
+
+- `POST /v1/audio/transcriptions`: OpenAI-style `multipart/form-data` with a `file` field (WAV or 16-bit PCM), or JSON with base64 `audio`. `response_format` is `json` (default), `text` or `verbose_json`.
+- `POST /v1/audio/speech`: JSON `{"input": "...", "voice": ..., "speed": ...}`, answered as `wav` (default), `pcm` or `pcm_f32`.
+
+The `model` field takes a model id or `role:<name>`; it may be omitted when only one model or a `default` role exists. An `x-palito-priority: realtime|interactive|standard|background` header sets the request's scheduling lane. `/v1/responses`, `/v1/embeddings` and `/v1/messages/count_tokens` are only served in `--model` mode.
 
 ### C Library (`libpalito.so`)
 

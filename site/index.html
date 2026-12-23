@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Palito: fast local AI inference</title>
+<meta name="description" content="Run LLMs on your own machine from one Rust binary. CUDA, Metal, Vulkan or CPU, with an OpenAI and Anthropic compatible API server.">
+<link rel="icon" href="favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:ital,wdth,wght@0,62..125,100..900;1,62..125,100..900&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --paper: #ffffff;
+    --ink: #000000;
+    --body: #3a3f47;
+    --muted: #70757e;
+    --rule: #e6e7ea;
+    --term: #15181e;
+    --term-text: #d7dae0;
+    --orange: #ff6b00;
+    --green: #8be33a;
+    --sans: "Archivo", system-ui, sans-serif;
+    --mono: "IBM Plex Mono", ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--body);
+    font: 400 17px/1.6 var(--sans);
+    font-stretch: 100%;
+  }
+  a { color: var(--ink); }
+  a:focus-visible, button:focus-visible {
+    outline: 2px solid var(--orange);
+    outline-offset: 3px;
+    border-radius: 4px;
+  }
+  .wrap { width: min(760px, 100% - 40px); margin: 0 auto; }
+
+  /* top bar */
+  .bar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 22px 0;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; }
+  .brand img { width: 34px; height: 34px; border-radius: 9px; }
+  .brand span {
+    font-weight: 800; font-style: italic; font-stretch: 125%;
+    font-size: 21px; letter-spacing: -0.02em; color: var(--ink);
+  }
+  .bar nav { display: flex; gap: 22px; }
+  .bar nav a { text-decoration: none; color: var(--body); font-size: 15px; }
+  .bar nav a:hover { color: var(--ink); }
+
+  /* hero */
+  .hero { text-align: center; padding: 72px 0 40px; }
+  .hero h1 {
+    margin: 0;
+    color: var(--ink);
+    font-weight: 850; font-style: italic; font-stretch: 125%;
+    font-size: clamp(44px, 9vw, 86px);
+    line-height: 0.98; letter-spacing: -0.035em;
+  }
+  .dot {
+    display: inline-block; width: 0.17em; height: 0.17em;
+    background: var(--orange); border-radius: 0.03em;
+    margin-left: 0.04em; transform: skewX(-12deg);
+  }
+  .hero p {
+    max-width: 34em; margin: 26px auto 0;
+    font-size: 19px; color: var(--body);
+  }
+
+  /* install */
+  .install { margin: 40px auto 0; max-width: 620px; }
+  .tabs { display: flex; justify-content: center; gap: 4px; margin-bottom: 10px; }
+  .tabs button {
+    font: 500 14px var(--sans); color: var(--muted);
+    background: none; border: 0; padding: 6px 12px; border-radius: 999px; cursor: pointer;
+  }
+  .tabs button[aria-selected="true"] { color: var(--ink); background: #f1f2f4; }
+  .cmd {
+    display: flex; align-items: center; gap: 12px;
+    border: 1px solid var(--rule); border-radius: 12px;
+    padding: 14px 14px 14px 18px; text-align: left;
+  }
+  .cmd code {
+    flex: 1; overflow-x: auto; white-space: nowrap;
+    font: 400 14.5px/1.4 var(--mono); color: var(--ink);
+    scrollbar-width: none;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+            mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent);
+  }
+  .cmd code::-webkit-scrollbar { display: none; }
+  .cmd code::before { content: "$ "; color: var(--muted); }
+  .cmd.win code::before { content: "> "; }
+  .copy {
+    flex: none; font: 500 14px var(--sans);
+    border: 1px solid var(--rule); background: var(--paper); color: var(--ink);
+    padding: 7px 14px; border-radius: 8px; cursor: pointer;
+  }
+  .copy:hover { border-color: #c9ccd2; }
+  .platforms { margin: 12px 0 0; text-align: center; font-size: 14px; color: var(--muted); }
+
+  /* terminal: the one loud thing */
+  .term {
+    margin: 64px auto 0;
+    background: var(--term); color: var(--term-text);
+    border-radius: 14px; padding: 22px 24px 20px;
+    font: 400 14px/1.65 var(--mono);
+    min-height: 236px;
+    position: relative;
+  }
+  .term .line { white-space: pre-wrap; word-break: break-word; }
+  .term .prompt { color: #8a909c; }
+  .term .you { color: #ffffff; }
+  .term .out { color: var(--term-text); }
+  .term .caret {
+    display: inline-block; width: 0.6em; height: 1.1em; vertical-align: -0.2em;
+    background: var(--term-text); animation: blink 1s steps(1) infinite;
+  }
+  .term .meter {
+    position: absolute; right: 20px; bottom: 16px;
+    font: 500 13px var(--mono); color: var(--green);
+  }
+  .term-note { margin: 10px 0 0; text-align: center; font-size: 13.5px; color: var(--muted); }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  /* sections */
+  section { padding: 88px 0 0; }
+  h2 {
+    margin: 0 0 14px; color: var(--ink);
+    font-weight: 800; font-stretch: 112%; font-size: 30px; letter-spacing: -0.02em; line-height: 1.15;
+  }
+  section > .wrap > p { margin: 0 0 18px; max-width: 38em; }
+  .facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 36px; margin-top: 8px; }
+  .facts h3 { margin: 0 0 6px; color: var(--ink); font-size: 17px; font-weight: 700; }
+  .facts p { margin: 0; font-size: 15.5px; }
+  .facts code, p code { font: 400 0.9em var(--mono); color: var(--ink); }
+
+  /* speed bars */
+  .bench { margin-top: 26px; }
+  .row { display: grid; grid-template-columns: 112px 1fr 52px; align-items: center; gap: 14px; margin: 10px 0; }
+  .row .name { font-size: 15px; color: var(--ink); }
+  .row .track { height: 12px; }
+  .row .fill { height: 100%; border-radius: 3px; background: #c9ccd2; width: 0; transition: width 900ms cubic-bezier(.2,.7,.2,1); }
+  .row.us .fill { background: var(--ink); }
+  .row.us .name { font-weight: 700; }
+  .row .val { font: 500 14px var(--mono); color: var(--ink); text-align: right; }
+  .group { margin-top: 22px; }
+  .group h3 { margin: 0 0 2px; font-size: 15px; font-weight: 600; color: var(--body); }
+  .fine { font-size: 14px; color: var(--muted); margin-top: 18px; max-width: 40em; }
+
+  pre.code {
+    margin: 0; background: #f6f7f8; border-radius: 12px; padding: 18px 20px;
+    font: 400 13.5px/1.6 var(--mono); color: var(--ink); overflow-x: auto;
+  }
+
+  footer { margin-top: 110px; border-top: 1px solid var(--rule); padding: 26px 0 40px; font-size: 14px; color: var(--muted); }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 10px 24px; justify-content: space-between; }
+  footer a { color: var(--body); }
+
+  @media (max-width: 640px) {
+    .bar nav { gap: 14px; }
+    .bar nav a.hide-sm { display: none; }
+    .hero { padding-top: 44px; }
+    .facts { grid-template-columns: 1fr; gap: 22px; }
+    .row { grid-template-columns: 92px 1fr 46px; }
+    .term { font-size: 12.5px; padding: 18px 16px 34px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .term .caret { animation: none; }
+    .row .fill { transition: none; }
+  }
+</style>
+</head>
+<body>
+
+<header class="wrap bar">
+  <a class="brand" href="./" aria-label="Palito home">
+    <img src="mark.png" alt="" width="34" height="34">
+    <span>Palito</span>
+  </a>
+  <nav>
+    <a href="https://github.com/natanloterio/palito#readme" class="hide-sm">Docs</a>
+    <a href="https://github.com/natanloterio/palito/releases/latest">Download</a>
+    <a href="https://github.com/natanloterio/palito">GitHub</a>
+  </nav>
+</header>
+
+<main>
+  <div class="wrap hero">
+    <h1>Local AI,<br>fast<span class="dot" aria-hidden="true"></span></h1>
+    <p>Run open models on your own machine from a single Rust binary. NVIDIA, Apple Silicon, AMD, Intel or plain CPU, with an OpenAI and Anthropic compatible API built in.</p>
+
+    <div class="install">
+      <div class="tabs" role="tablist" aria-label="Operating system">
+        <button role="tab" aria-selected="true" data-os="unix">macOS &amp; Linux</button>
+        <button role="tab" aria-selected="false" data-os="win">Windows</button>
+      </div>
+      <div class="cmd" id="cmd">
+        <code id="cmd-text">curl -fsSL https://raw.githubusercontent.com/natanloterio/palito/master/install.sh | sh</code>
+        <button class="copy" id="copy" type="button">Copy</button>
+      </div>
+      <p class="platforms">CUDA on Linux, Metal on Apple Silicon, Vulkan on Windows. Falls back to CPU when there is no GPU.</p>
+    </div>
+  </div>
+
+  <div class="wrap">
+    <div class="term" id="term" aria-label="Example terminal session" role="img">
+      <div class="line"><span class="prompt">$ </span><span class="you" id="t-cmd"></span><span class="caret" id="caret"></span></div>
+      <div class="line out" id="t-out"></div>
+      <div class="meter" id="meter" aria-hidden="true"></div>
+    </div>
+    <p class="term-note">Qwen3 8B at Q6_K decodes at about 215 tokens per second on an RTX 5090. The model downloads itself on first run.</p>
+  </div>
+
+  <section>
+    <div class="wrap">
+      <h2>Bring any model</h2>
+      <div class="facts">
+        <div>
+          <h3>From anywhere</h3>
+          <p>Curated names like <code>qwen3-8b</code>, the Ollama library, Hugging Face GGUF repos, or a file on disk.</p>
+        </div>
+        <div>
+          <h3>On any GPU</h3>
+          <p>Hand-written CUDA, Metal and Vulkan kernels. No Python, no llama.cpp, nothing else to install.</p>
+        </div>
+        <div>
+          <h3>Behind a familiar API</h3>
+          <p><code>palito serve</code> speaks the OpenAI and Anthropic APIs, so existing clients just change their base URL.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2>Big models on small VRAM</h2>
+      <p>Qwen4-35B-A3B keeps its busiest experts on the GPU and the rest in system RAM, and drafts ahead with its own MTP head. Output stays byte-identical to plain decoding.</p>
+
+      <div class="bench" id="bench">
+        <div class="group">
+          <h3>AD-IQ3_S, 16 GiB VRAM cap</h3>
+          <div class="row us"><span class="name">Palito</span><div class="track"><div class="fill" data-v="326"></div></div><span class="val">326</span></div>
+          <div class="row"><span class="name">Atomic r9</span><div class="track"><div class="fill" data-v="283"></div></div><span class="val">283</span></div>
+        </div>
+        <div class="group">
+          <h3>UD-IQ1_S, 12 GiB VRAM cap</h3>
+          <div class="row us"><span class="name">Palito</span><div class="track"><div class="fill" data-v="293"></div></div><span class="val">293</span></div>
+          <div class="row"><span class="name">Atomic r9</span><div class="track"><div class="fill" data-v="247"></div></div><span class="val">247</span></div>
+        </div>
+      </div>
+      <p class="fine">Single-request decode speed in tokens per second, RTX 5090, same-session head-to-head. Atomic measured faster in an earlier session and Palito still led every cell; llama.cpp is ahead at 2 to 8 concurrent requests on UD-IQ1_S. <a href="https://github.com/natanloterio/palito/blob/master/docs/performance.md">Full results and method</a>.</p>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2>Serve it</h2>
+      <p>Start a server, then point any OpenAI or Anthropic client at it.</p>
+<pre class="code">palito serve --model qwen3-8b
+
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "qwen3-8b", "messages": [{"role": "user", "content": "Hi"}]}'</pre>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Palito is open source under AGPL-3.0, with a commercial license available.</span>
+    <span><a href="https://github.com/natanloterio/palito">GitHub</a> &nbsp; <a href="https://github.com/natanloterio/palito/releases">Releases</a> &nbsp; <a href="https://github.com/natanloterio/palito/blob/master/docs/plt1-format.md">CLI reference</a></span>
+  </div>
+</footer>
+
+<script>
+  // OS tabs and copy
+  const cmds = {
+    unix: "curl -fsSL https://raw.githubusercontent.com/natanloterio/palito/master/install.sh | sh",
+    win: "irm https://raw.githubusercontent.com/natanloterio/palito/master/install.ps1 | iex"
+  };
+  const cmdBox = document.getElementById("cmd"), cmdText = document.getElementById("cmd-text");
+  document.querySelectorAll(".tabs button").forEach(b => b.addEventListener("click", () => {
+    document.querySelectorAll(".tabs button").forEach(x => x.setAttribute("aria-selected", x === b));
+    cmdText.textContent = cmds[b.dataset.os];
+    cmdBox.classList.toggle("win", b.dataset.os === "win");
+  }));
+  if (/Win/.test(navigator.platform || "")) document.querySelector('[data-os="win"]').click();
+  const copy = document.getElementById("copy");
+  copy.addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(cmdText.textContent); copy.textContent = "Copied"; }
+    catch { copy.textContent = "Select and copy"; }
+    setTimeout(() => copy.textContent = "Copy", 1600);
+  });
+
+  // Terminal: one orchestrated moment
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const command = 'palito run Qwen/Qwen3-8B-GGUF:Q6_K "Why is Rust memory safe?"';
+  const answer = "Rust tracks who owns each value at compile time. Every value has one owner, borrows are checked so you can have many readers or one writer but never both, and memory is freed when the owner goes out of scope. That removes use-after-free, double frees and data races without a garbage collector.";
+  const tCmd = document.getElementById("t-cmd"), tOut = document.getElementById("t-out"),
+        caret = document.getElementById("caret"), meter = document.getElementById("meter");
+  function finish() {
+    tCmd.textContent = command; tOut.textContent = answer; caret.remove();
+    meter.textContent = "215 tok/s";
+  }
+  function run() {
+    if (reduce) return finish();
+    let i = 0;
+    const typing = setInterval(() => {
+      tCmd.textContent = command.slice(0, ++i);
+      if (i >= command.length) {
+        clearInterval(typing);
+        setTimeout(stream, 450);
+      }
+    }, 34);
+  }
+  function stream() {
+    caret.remove();
+    tOut.appendChild(caret);
+    const words = answer.split(/(?<= )/);
+    let n = 0, t0 = performance.now();
+    const tick = setInterval(() => {
+      caret.insertAdjacentText("beforebegin", words[n++] || "");
+      // ~1.3 tokens per word; show a steady meter close to the measured rate
+      meter.textContent = Math.round(205 + Math.random() * 18) + " tok/s";
+      if (n >= words.length) { clearInterval(tick); meter.textContent = "215 tok/s"; }
+    }, 1000 / (215 / 1.3));
+  }
+  const io = new IntersectionObserver(es => {
+    if (es[0].isIntersecting) { io.disconnect(); run(); }
+  }, { threshold: 0.4 });
+  io.observe(document.getElementById("term"));
+
+  // Bars fill once, scaled to the largest value
+  const fills = [...document.querySelectorAll(".fill")];
+  const max = Math.max(...fills.map(f => +f.dataset.v));
+  const bo = new IntersectionObserver(es => {
+    if (es[0].isIntersecting) { bo.disconnect(); fills.forEach(f => f.style.width = (f.dataset.v / max * 100) + "%"); }
+  }, { threshold: 0.3 });
+  bo.observe(document.getElementById("bench"));
+</script>
+</body>
+</html>

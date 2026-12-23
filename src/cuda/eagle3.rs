@@ -2751,6 +2751,58 @@ mod tests {
         Ok(())
     }
 
+    /// Greedy output with the EAGLE-3 head must equal greedy output of the same backend
+    /// with the head removed (what `PALITO_NO_EAGLE3=1` loads). Short prompts (16 tokens
+    /// or fewer) once took another prefill path whenever the head was loaded, so
+    /// Llama-3.1-8B diverged from the first token. Set `PALITO_TEST_EAGLE3_BUNDLE`.
+    #[test]
+    #[ignore = "requires CUDA 13 and PALITO_TEST_EAGLE3_BUNDLE; run serially in release mode"]
+    fn eagle3_greedy_matches_backend_without_head() -> Result<()> {
+        use crate::{Config, GenerationMode, backend::Backend, cuda::CudaOptions};
+        let path =
+            std::path::PathBuf::from(std::env::var("PALITO_TEST_EAGLE3_BUNDLE").map_err(failure)?);
+        let mut b = CudaBackend::open(
+            &path,
+            &Config {
+                context_tokens: 1024,
+                batch_tokens: 128,
+                prefill_chunk: 64,
+                threads: 4,
+            },
+            CudaOptions {
+                matmul: CudaMatmul::Int8Fast,
+                decode_graph: true,
+                ..Default::default()
+            },
+        )?;
+        assert!(b.eagle3.is_some(), "the bundle has no EAGLE-3 head");
+        let prompts = [
+            "Here is a Rust function that implements an LRU cache:",
+            "Question: A train travels 120 km in 1.5 hours, then 200 km in 2.5 hours. \
+             What is its average speed for the whole trip? Show each step.\nAnswer:",
+        ];
+        let run = |b: &mut CudaBackend, prompt: &[i32]| -> Result<Vec<i32>> {
+            b.reset()?;
+            b.restore_prefix(prompt)?;
+            b.evaluate_for_sampling(prompt, 0)?;
+            b.store_prefix(prompt)?;
+            b.sample_tokens(128, GenerationMode::FixedLength)
+        };
+        for text in prompts {
+            let prompt = b.tokenize(text)?;
+            let with_head = run(&mut b, &prompt)?;
+            let head = b.eagle3.take();
+            let without_head = run(&mut b, &prompt);
+            b.eagle3 = head;
+            let without_head = without_head?;
+            assert_eq!(
+                with_head, without_head,
+                "EAGLE-3 greedy output differs from plain greedy output for {text:?}"
+            );
+        }
+        Ok(())
+    }
+
     /// Set `PALITO_TEST_RECYCLING_MODEL` to a dense `.palito` file without a draft head.
     #[test]
     #[ignore = "requires CUDA 13 and PALITO_TEST_RECYCLING_MODEL; run serially in release mode"]

@@ -26,7 +26,7 @@ back to back in one session. Decode tok/s:
 
 An earlier session with the same r9 install (`r2-q0-atomic-r9`, 2026-12-20) measured Atomic
 higher at C1: 277 / 279 (UD-IQ1_S 12 / 16 GiB) and 259 / 294 (AD-IQ3_S 12 / 16 GiB). palito
-leads those too, by about 6% at UD-IQ1_S 12 GiB; Atomic varies about 10-12% between sessions.
+leads those too, by about 6% at UD-IQ1_S 12 GiB; Atomic varies 4-13% between sessions, depending on the cell.
 
 Accuracy at 16 GiB (thinking off): GSM8K 242/250 (96.8%) and tool calls 30/30 for palito on
 both quants (no accuracy run of Atomic r9 exists; Atomic r5 scored 242/250 and 239/250). Greedy output is byte-identical with and without MTP. Every palito cell stayed

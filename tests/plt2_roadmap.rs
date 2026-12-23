@@ -1,6 +1,6 @@
 //! End-to-end public-API integration suite for the `.palito v2` (`PLT2`) Tier 1 -> Tier 3 roadmap:
 //! - Tier 1: `PALITO2\0` container, `NvFp4Blk16`, `RouterFp16`, `LmHeadTwoStage`,
-//!   `HostIsaCache::optimize_palito_file` (`AVX2` `T-MAC` `vpshufb` + `Block-TEAL`), and `PagedKvArena`.
+//!   `TmacMatrix` (`AVX2` `T-MAC` `vpshufb` + `Block-TEAL`), and `PagedKvArena`.
 //! - Tier 2: `EbMtpController` (`E_max = 24`), `8P` `AVX-VNNI` `VnniColdExpertPool`,
 //!   `SplitMoeLayerRuntime`, and `ZeroCopyPagedKvPool`.
 //! - Tier 3: `CudaPlt2Runtime` (`3:1 GatedDeltaNet` L2-resident `BF16` + `PagedK4V4` +
@@ -9,7 +9,7 @@
 
 use palito::{
     cpu::{
-        tmac::{BlockTealMode, HostIsaCache, HybridCpuDispatcher},
+        tmac::{BlockTealMode, HybridCpuDispatcher, TmacMatrix},
         vnni_moe::{VnniColdExpertPool, VnniExpertWeights},
     },
     nvfp4::{LmHeadTwoStageHost, NvFp4TensorHost, RouterFp16Host, calibrate_block_teal_thresholds},
@@ -49,14 +49,10 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[test]
-fn tier1_to_tier2_container_host_isa_cache_vnni_and_eb_mtp_pipeline() {
+fn tier1_to_tier2_container_tmac_vnni_and_eb_mtp_pipeline() {
     let tmp_dir = std::env::temp_dir().join(format!("palito-plt2-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
-    let isa_dir = tmp_dir.join("isa-cache");
-    unsafe {
-        std::env::set_var("PALITO_ISA_CACHE_DIR", &isa_dir);
-    }
 
     // 1. Adaptive planner check for RTX 5090 (32 GiB).
     let plan = recommend_plt2_plan(30_530_000_000, 128, 4, 32 * 1024 * 1024 * 1024);
@@ -220,10 +216,9 @@ fn tier1_to_tier2_container_host_isa_cache_vnni_and_eb_mtp_pipeline() {
     assert_eq!(idx.header.version, PLT2_VERSION);
     assert_eq!(Plt2Sections::read_layer_graph(&idx, &mut rf).unwrap().unwrap(), ir);
 
-    // 3. `palito pull --optimize-host` path: transcode NVFP4 -> host AVX2 T-MAC slabs & run Block-TEAL!
-    let cached_n = HostIsaCache::optimize_palito_file(&plt2_path, Some("sha-e2e-test"), 3).unwrap();
-    assert_eq!(cached_n, 1);
-    let tmac_down = HostIsaCache::load_tensor("sha-e2e-test", "blk.0.ffn_down.weight", 3).unwrap();
+    // 3. T-MAC `vpshufb` slabs & Block-TEAL check.
+    let tmac_down =
+        TmacMatrix::quantize(&wd_nvfp4.dequantize(), d_model, inter_k, 3, None, teal_t).unwrap();
     let mut y_tmac = vec![0.0f32; d_model];
     let stats = tmac_down
         .gemv_with_mode(

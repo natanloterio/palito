@@ -363,6 +363,7 @@ fn open_plt1_streaming(
     host_scratch: &mut [u8],
     n_experts: usize,
 ) -> Result<(Plt1VkRuntime, Option<Vec<f32>>, bool)> {
+    crate::plt1::reject_plt2_for_backend(path, "vulkan")?;
     let mut file = File::open(path)?;
     let index = Plt1Index::read_from(&mut file)?;
 
@@ -649,6 +650,7 @@ impl VulkanBackend {
                 "Vulkan requires a positive device budget and context <= 65535",
             ));
         }
+        crate::plt1::reject_plt2_for_backend(path, "vulkan")?;
         let is_plt1 = crate::plt1::is_plt1_file(path);
         let mut raw = Weights::open_deferred(path, config)?;
         if raw.position_embedding.is_some()

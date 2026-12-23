@@ -403,6 +403,7 @@ fn open_plt1_streaming(
     device: &MtlDevice,
     n_experts: usize,
 ) -> Result<(Plt1MtlRuntime, Option<Vec<f32>>, bool)> {
+    crate::plt1::reject_plt2_for_backend(path, "metal")?;
     let mut file = File::open(path)?;
     let index = Plt1Index::read_from(&mut file)?;
 
@@ -643,6 +644,7 @@ impl MetalBackend {
                 "Metal requires a positive device budget and context <= 65535",
             ));
         }
+        crate::plt1::reject_plt2_for_backend(path, "metal")?;
         let is_plt1 = crate::plt1::is_plt1_file(path);
         let all = MtlDevice::all();
         let device = if options.device == 0 {

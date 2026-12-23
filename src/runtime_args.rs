@@ -44,7 +44,7 @@ pub(crate) struct DraftArgs {
     /// plain greedy decoding; only speed differs.
     #[arg(long, value_enum, env = "PALITO_DRAFT", help_heading = "Speculative decoding")]
     draft: Option<palito::cuda::DraftMode>,
-    /// Most draft tokens per verification [default: 2 with MTP, 3 with lookup].
+    /// Most draft tokens per verification [default: 3].
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=7),
         help_heading = "Speculative decoding")]
     draft_tokens: Option<u32>,

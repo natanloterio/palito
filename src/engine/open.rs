@@ -368,8 +368,12 @@ fn profile_name(matmul: crate::cuda::CudaMatmul) -> &'static str {
     }
 }
 
+/// Default NVRTC kernel cache directory: `$PALITO_CUDA_KERNEL_CACHE`, else
+/// `$XDG_CACHE_HOME/palito/kernels`, else `$HOME/.cache/palito/kernels`.
+/// Shared by every CLI path (`run`, `chat`, `serve`, `generate`) so kernels
+/// compile once per machine instead of once per process.
 #[cfg(feature = "cuda")]
-fn default_kernel_cache() -> Option<std::path::PathBuf> {
+pub fn default_kernel_cache() -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
     let from_env = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
     if let Some(dir) = from_env("PALITO_CUDA_KERNEL_CACHE") {

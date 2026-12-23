@@ -11,7 +11,7 @@
   - Encodes weights in 4-bit `E2M1` nibbles with 16-element `UE4M3` microscaling factors (`4.50 bpw`, `+4.53 dB` higher SQNR than `QtipHybQ5 3.0 bpw`).
   - NVRTC automatically compiles with `--gpu-architecture=compute_120a` on Blackwell (`compute_cap == (12, 0)`), dispatching zero-spill `cvt.rn.f16x2.e2m1x2` Warp-GEMV for `M = 1..4`, `W4A16` MMA for `M = 8..64` verification, and native `OMMA.SF.16864` (`W4A4`) Tensor Cores for large-`M` prefill.
 - **Tail-Weight Compression (`Codec::RouterFp16 = 22`, `Codec::LmHeadTwoStage = 23`):**
-  - `RouterFp16` folds `ffn_norm * R_1` + `FWHT-256` into 10-bit-mantissa `FP16` (`0.000%` Top-8 routing flip rate vs `F32`, halving router traffic).
+  - `RouterFp16` folds `R_1` + `FWHT-256` (not `ffn_norm`, which stays a runtime vector) into 10-bit-mantissa `FP16` (`0.000%` Top-8 routing flip rate vs `F32`, halving router traffic).
   - `LmHeadTwoStage` runs a fast Stage-1 `NVFP4` full-vocabulary scan followed by an exact Stage-2 `FP16` dot-product rescore on the `Top-256` candidates (`100%` Top-1/Top-5 recall, `8×` lower KL divergence than `Q6_K`).
 - **Lossless SwiGLU Channel-Sorting `P` + `Block-TEAL` (`K_BLK = 16`):**
   - Keeps `R_1` Hadamard rotation on the residual stream (`QKV`, `Gate+Up`), leaves the SwiGLU intermediate unrotated, and sorts channels offline by magnitude (`W_gate P`, `W_up P`, `P^T W_down`) so `K_BLK = 16` skips entire cold `128 B` GDDR7 lines and `> 4 KiB` CPU pages.

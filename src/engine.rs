@@ -12,6 +12,8 @@ mod slots;
 mod text;
 mod tools;
 
+#[cfg(feature = "cuda")]
+pub use open::default_kernel_cache;
 pub use output::SlotReply;
 pub use slots::{PreparedSlotRun, PromptPreparer, SlotEngine};
 pub use tools::ToolCompletion;

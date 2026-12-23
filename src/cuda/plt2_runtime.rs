@@ -188,6 +188,63 @@ plt2_rmsnorm_k(
     }
 }
 
+// RMSNorm for PLT2 files converted with R_1 folding (`FOLDED_RESIDUAL_RHT`):
+// the converter folded `W * diag(s) * H_256` into every residual-input
+// projection (QKV, gate/up, router, LM head), so the runtime feeds them
+// `y = H_256 * (gamma' * rmsnorm(x))` with `gamma' = gamma * s` (or `s` alone
+// when `FOLDED_RMSNORM` also folded gamma). Same launch shape as
+// `plt2_rmsnorm_k`: one 256-thread block per row; d_model % 256 == 0.
+extern "C" __global__ void __launch_bounds__(256)
+plt2_rmsnorm_r1_k(
+    const float *__restrict__ x,
+    const float *__restrict__ gamma,
+    float *__restrict__ y,
+    int d_model,
+    float eps
+) {
+    __shared__ float s_red[8];
+    __shared__ float s_h[256];
+    const int m = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    const float *xr = x + (size_t)m * (size_t)d_model;
+    float *yr = y + (size_t)m * (size_t)d_model;
+
+    float sq = 0.0f;
+    for (int i = tid; i < d_model; i += 256) {
+        float v = xr[i];
+        sq += v * v;
+    }
+    sq = p2_warp_sum(sq);
+    if (lane == 0) s_red[warp_id] = sq;
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float v = (lane < 8) ? s_red[lane] : 0.0f;
+        v = p2_warp_sum(v);
+        if (lane == 0) s_red[0] = rsqrtf(v / (float)d_model + eps);
+    }
+    __syncthreads();
+
+    const float scale = s_red[0];
+    for (int base = 0; base < d_model; base += 256) {
+        const int i = base + tid;
+        float v = xr[i] * scale * gamma[i];
+        // Orthonormal FWHT-256 (Sylvester order, 1/16), matching
+        // `nvfp4::fwht256_slice` used by the converter.
+        for (int h = 1; h < 256; h <<= 1) {
+            s_h[tid] = v;
+            __syncthreads();
+            const float other = s_h[tid ^ h];
+            v = (tid & h) ? (other - v) : (v + other);
+            __syncthreads();
+        }
+        yr[i] = v * 0.0625f;
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(256)
 plt2_residual_add_k(
     float *__restrict__ x,
@@ -2050,6 +2107,8 @@ struct Plt2Kernels {
     prepare_decode_seq: CudaFunction,
     embed_batch_f16: CudaFunction,
     rmsnorm: CudaFunction,
+    /// `plt2_rmsnorm_r1_k`; swapped into `rmsnorm` for R_1-folded files.
+    rmsnorm_r1: CudaFunction,
     residual_add: CudaFunction,
     swiglu: CudaFunction,
     shared_expert_gate: CudaFunction,
@@ -2117,6 +2176,24 @@ impl Drop for CudaPlt2Runtime {
 }
 
 impl CudaPlt2Runtime {
+    /// Switches every residual RMSNorm (attention input, FFN input, final) to
+    /// `plt2_rmsnorm_r1_k`, which applies the online `H_256 * diag(s)` rotation
+    /// matching weights converted with R_1 folding. The norm vectors must
+    /// already be multiplied by the R_1 signs (`Plt2ModelHost::from_palito_file`
+    /// does that). Call before the first decode so a captured graph never
+    /// mixes both kernels.
+    pub(crate) fn enable_residual_r1_rotation(&mut self) -> Result<()> {
+        if !self.d_model.is_multiple_of(256) {
+            return Err(Error::Invalid(format!(
+                "R_1-folded PLT2 needs d_model % 256 == 0, got {}",
+                self.d_model
+            )));
+        }
+        self.decode_graph = None;
+        self.kernels.rmsnorm = self.kernels.rmsnorm_r1.clone();
+        Ok(())
+    }
+
     /// Opens a `CudaPlt2Runtime` on `device` (e.g. `0` for RTX 5090 `sm_120a`).
     pub fn open_on_device(
         device: usize,
@@ -2186,6 +2263,7 @@ impl CudaPlt2Runtime {
             prepare_decode_seq: load("plt2_prepare_decode_seq_k")?,
             embed_batch_f16: load("plt2_embed_batch_f16_k")?,
             rmsnorm: load("plt2_rmsnorm_k")?,
+            rmsnorm_r1: load("plt2_rmsnorm_r1_k")?,
             residual_add: load("plt2_residual_add_k")?,
             swiglu: load("plt2_swiglu_k")?,
             shared_expert_gate: load("plt2_shared_expert_gate_k")?,
@@ -3218,16 +3296,21 @@ impl CudaPlt2Runtime {
 
         if has_recurrent {
             let stride = self.checkpointer.stride();
-            if stride == 0 || prompt_tokens.len() < stride {
+            // Like the KV-only path below, always leave at least one prompt token unrestored so
+            // the caller still evaluates something and gets logits for it.
+            let max_ckpt_len = (prompt_tokens.len().saturating_sub(1) / stride.max(1)) * stride;
+            if stride == 0 || max_ckpt_len == 0 {
                 return Ok(0);
             }
-            let max_ckpt_len = (prompt_tokens.len() / stride) * stride;
 
             // Find how many tokens PagedKvArena can also match so BOTH pools restore at the
-            // exact same aligned boundary!
+            // exact same aligned boundary! The radix match clamps to `clamp_prefix_tokens(len)`,
+            // so probe with one token past `max_ckpt_len` (it exists: `max_ckpt_len < len`);
+            // probing with exactly `max_ckpt_len` tokens would cap the match one page short and
+            // the stride rounding below would then drop a whole checkpoint.
             let kv_avail_len = if let Some((arena, _)) = &mut self.paged_kv {
                 let (kv_matched, matched_blocks) =
-                    arena.match_and_acquire_prefix(&prompt_tokens[..max_ckpt_len]);
+                    arena.match_and_acquire_prefix(&prompt_tokens[..max_ckpt_len + 1]);
                 for pid in matched_blocks {
                     arena.allocator.release(pid);
                 }
@@ -3261,9 +3344,25 @@ impl CudaPlt2Runtime {
                 let (arena, seq) = self.paged_kv.as_mut().unwrap();
                 // Capture existing seq buffer addresses if a CudaGraph is bound, or copy into `seq`
                 // in-place so `seq.seq_len_d` / `seq.block_table_d` device pointers stay invariant!
+                //
+                // `restore_sequence_from_prefix` clamps its match to
+                // `clamp_prefix_tokens(len)` so at least one token is left to evaluate. Passing
+                // exactly `restored_len` tokens would therefore restore one page (16 tokens) less
+                // than the DeltaNet checkpoint, leaving the KV cache 16 positions behind the
+                // recurrent state. Pass one extra token so the clamp lands on `restored_len`
+                // (`restored_len <= max_ckpt_len < prompt_tokens.len()`).
                 let (got_len, restored_seq) =
-                    arena.restore_sequence_from_prefix(&prompt_tokens[..restored_len])?;
-                debug_assert_eq!(got_len, restored_len);
+                    arena.restore_sequence_from_prefix(&prompt_tokens[..restored_len + 1])?;
+                if got_len != restored_len {
+                    for pid in &restored_seq.block_table {
+                        arena.allocator.release(*pid);
+                    }
+                    self.reset_state()?;
+                    return Err(Error::Invalid(format!(
+                        "dual prefix restore: KV pool restored {got_len} tokens but the DeltaNet \
+                         checkpoint covers {restored_len}"
+                    )));
+                }
                 seq.seq_len = restored_seq.seq_len;
                 seq.paged_len = restored_seq.paged_len;
                 seq.block_table = restored_seq.block_table.clone();
@@ -4984,7 +5083,11 @@ impl Plt2ModelHost {
     /// Loads a self-contained `.palito v2` (`PALITO2\0`) bundle produced by
     /// `palito convert --codec nvfp4` (embedding `BaseGguf` + `LayerGraphIr` +
     /// `NvFp4Blk16` / `RouterFp16` / `LmHeadTwoStage` slabs).
-    pub(crate) fn from_palito_file(path: &Path) -> Result<(Self, crate::gguf::Gguf, u64)> {
+    ///
+    /// The returned flag is true when the converter folded R_1 into the
+    /// residual-input projections: the norm vectors then already carry the
+    /// R_1 signs and the runtime must call `enable_residual_r1_rotation`.
+    pub(crate) fn from_palito_file(path: &Path) -> Result<(Self, crate::gguf::Gguf, u64, bool)> {
         use crate::plt1::{Codec, Plt1Index, TensorDesc};
         use crate::plt2::Plt2Sections;
         use std::{
@@ -5031,8 +5134,6 @@ impl Plt2ModelHost {
             t.row(0, &mut out);
             Ok(out)
         }
-        let final_norm = read_gguf_vec(&mut gguf, "output_norm.weight", d_model)?;
-
         let desc_map: HashMap<&str, &TensorDesc> =
             idx.tensors.iter().map(|d| (d.name.as_str(), d)).collect();
         let read_raw = |f_ref: &mut File, name: &str| -> Result<(&TensorDesc, Vec<u8>)> {
@@ -5046,11 +5147,60 @@ impl Plt2ModelHost {
             Ok((desc, buf))
         };
 
+        // R_1-folded files: every residual norm becomes `gamma * s` followed by
+        // FWHT-256 (see `plt2_rmsnorm_r1_k`); gamma is 1 when FOLDED_RMSNORM.
+        let folded_r1 = idx.header.flags & crate::plt1::flags::FOLDED_RESIDUAL_RHT != 0;
+        let folded_gamma = idx.header.flags & crate::plt1::flags::FOLDED_RMSNORM != 0;
+        if folded_gamma && !folded_r1 {
+            return Err(Error::Invalid(
+                "PLT2 file folds RMSNorm without R_1; this runtime does not support that layout".into(),
+            ));
+        }
+        let r1_signs = if folded_r1 {
+            if !d_model.is_multiple_of(256) {
+                return Err(Error::Invalid(format!(
+                    "R_1-folded PLT2 needs d_model % 256 == 0, got {d_model}"
+                )));
+            }
+            let (_, raw) = read_raw(&mut f, "plt1.r1_signs")?;
+            if raw.len() != d_model * 4 {
+                return Err(Error::Invalid(format!(
+                    "plt1.r1_signs has {} bytes, expected {} (f32 x d_model)",
+                    raw.len(),
+                    d_model * 4
+                )));
+            }
+            let signs: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            if signs.iter().any(|&v| v != 1.0 && v != -1.0) {
+                return Err(Error::Invalid("plt1.r1_signs holds values other than +-1".into()));
+            }
+            Some(signs)
+        } else {
+            None
+        };
+        // Norm vector handed to the residual RMSNorm kernel: gamma (unfolded),
+        // the R_1 signs (gamma folded), or gamma * signs (only R_1 folded).
+        let norm_vec = |gguf: &mut crate::gguf::Gguf, name: &str| -> Result<Vec<f32>> {
+            match &r1_signs {
+                Some(signs) if folded_gamma => Ok(signs.clone()),
+                Some(signs) => Ok(read_gguf_vec(gguf, name, d_model)?
+                    .iter()
+                    .zip(signs)
+                    .map(|(g, s)| g * s)
+                    .collect()),
+                None => read_gguf_vec(gguf, name, d_model),
+            }
+        };
+        let final_norm = norm_vec(&mut gguf, "output_norm.weight")?;
+
         let mut layers = Vec::with_capacity(ir.layers.len());
         for l_desc in &ir.layers {
             let l = l_desc.layer_idx;
-            let input_norm = read_gguf_vec(&mut gguf, &format!("blk.{l}.attn_norm.weight"), d_model)?;
-            let post_attn_norm = read_gguf_vec(&mut gguf, &format!("blk.{l}.ffn_norm.weight"), d_model)?;
+            let input_norm = norm_vec(&mut gguf, &format!("blk.{l}.attn_norm.weight"))?;
+            let post_attn_norm = norm_vec(&mut gguf, &format!("blk.{l}.ffn_norm.weight"))?;
 
             let seq_mixer = match &l_desc.seq_mixer {
                 SeqMixerKind::GqaSoftmax {
@@ -5197,6 +5347,7 @@ impl Plt2ModelHost {
             },
             gguf,
             file_bytes,
+            folded_r1,
         ))
     }
 }
@@ -5336,7 +5487,7 @@ fn build_plt2_backend(
             "--parallel above 1 is not yet supported for PLT2 models".into(),
         ));
     }
-    let (model, gguf, file_bytes) = Plt2ModelHost::from_palito_file(path)?;
+    let (model, gguf, file_bytes, folded_r1) = Plt2ModelHost::from_palito_file(path)?;
     let vocab = model.vocab_size;
     let eos = gguf.integer("tokenizer.ggml.eos_token_id").unwrap_or(0);
     let mut eog = vec![eos as i32];
@@ -5379,12 +5530,15 @@ fn build_plt2_backend(
         max_delta_checkpoints: 8,
         checkpoint_stride_override: None,
     };
-    let rt = CudaPlt2Runtime::open_on_device(
+    let mut rt = CudaPlt2Runtime::open_on_device(
         options.device,
         model,
         rt_cfg,
         options.kernel_cache_dir.as_deref(),
     )?;
+    if folded_r1 {
+        rt.enable_residual_r1_rotation()?;
+    }
 
     let info = crate::backend::ModelInfo {
         backend: "cuda-plt2".into(),
@@ -5886,6 +6040,13 @@ mod tests {
             "expected dual prefix restore of 128 tokens (2 checkpoints)"
         );
         assert_eq!(rt.current_seq_len(), 128);
+        // Both pools must land on the same boundary: the paged KV sequence has to cover the
+        // same 128 tokens the DeltaNet checkpoint restored (it used to stop one page short).
+        {
+            let (_, kv_seq) = rt.paged_kv.as_ref().expect("hybrid model has paged KV");
+            assert_eq!(kv_seq.seq_len, 128, "paged KV restored length");
+            assert_eq!(kv_seq.paged_len, 128, "paged KV sealed length");
+        }
 
         let logits_from_restored = rt
             .prefill(&prompt_turn2[restored_tokens..])

@@ -103,8 +103,8 @@ jobs:
           "$bin" generate --backend cpu --model "$model" --prompt "The capital of France is" --tokens 8 > cpu.json
           grep -q '"text":" Paris' cpu.json || { cat cpu.json; exit 1; }
           echo "MODEL=$model" >> "$GITHUB_ENV"
-      # The GPU backend must produce the CPU's tokens (greedy). Metal refuses
-      # .palito models; Vulkan runs valid .palito bundles and rejects corrupt ones.
+      # The GPU backend must produce the CPU's tokens (greedy). Both Metal and
+      # Vulkan open .palito bundles and must reject corrupt ones (checked below).
       # Hosted Windows runners have no Vulkan device: reported, not failed.
       - name: GPU smoke test (${{ matrix.features }})
         env:

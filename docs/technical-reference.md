@@ -458,12 +458,14 @@ and CUDA 13 NVRTC libraries on `LD_LIBRARY_PATH`.
 - `--backend reference` is a slow, independently computed packed CPU oracle for
   these model layouts, including MoE. It is not the optimized default CPU engine
   and does not provide its numerical-memory budget, prefix cache, or speculation.
-- `--cuda-kernel-cache PATH` opts into a persistent compilation cache in a trusted,
-  private directory. Identity includes all compiled CUDA source, target architecture,
+- `--cuda-kernel-cache PATH` sets the persistent compilation cache directory (trusted,
+  private). Without it, every CUDA command (`run`, `chat`, `serve`, `generate`) uses
+  `$PALITO_CUDA_KERNEL_CACHE`, else `$XDG_CACHE_HOME/palito/kernels` (or
+  `~/.cache/palito/kernels`). Identity includes all compiled CUDA source, target architecture,
   compilation options, NVRTC-reported version and Cargo lockfile; PTX is checksummed
   and published atomically. Invalid entries or I/O errors fail explicitly rather
   than silently recompiling; remove the named corrupt entry to rebuild. CUDA/NVRTC
-  libraries are still required on cache hits. The cache is disabled by default.
+  libraries are still required on cache hits.
 
 With an existing CUDA installation and already provisioned model:
 

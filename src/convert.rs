@@ -45,9 +45,15 @@ pub(crate) struct ConvertArgs {
     /// Skip per-expert `ffn_down_exps` Hessians on MoE models (saves RAM/disk).
     #[arg(long)]
     pub(crate) skip_down_exps: bool,
-    /// Do not fold RMSNorm and residual R_1 Hadamard rotation into weights.
+    /// `hyb` only: do not fold RMSNorm and the residual R_1 Hadamard rotation into weights.
     #[arg(long)]
     pub(crate) no_fold_rht: bool,
+    /// `nvfp4` only: fold the residual R_1 Hadamard rotation into the weights
+    /// (the runtime rotates activations to match). Off by default: on WikiText-2
+    /// it lowered PPL on Qwen3-0.6B (30.5 -> 27.0) but raised it on Qwen3-8B and
+    /// Llama-3.2-1B.
+    #[arg(long, conflicts_with = "no_fold_rht")]
+    pub(crate) fold_rht: bool,
     /// Optional limit on layers to convert (for quick smoke tests).
     #[arg(long)]
     pub(crate) max_layers: Option<usize>,
@@ -197,11 +203,20 @@ pub(crate) fn run(args: ConvertArgs) -> Result<()> {
     };
 
     let is_nvfp4 = args.codec == "nvfp4";
+    if args.fold_rht && !is_nvfp4 {
+        return Err(Error::Invalid(
+            "--fold-rht applies to --codec nvfp4; hyb folds by default (see --no-fold-rht)".into(),
+        ));
+    }
 
     // Step 1/3: Calibration Hessians (not needed for direct NVFP4 + R_1 Hadamard).
     let hessians = if is_nvfp4 || args.no_hessians {
         if is_nvfp4 {
-            eprintln!("[1/3] PLT2 NVFP4 mode: using offline R_1 Hadamard + channel-sorted SwiGLU (zero Hessian pass)");
+            if args.fold_rht {
+                eprintln!("[1/3] PLT2 NVFP4 mode: offline R_1 Hadamard folding (--fold-rht; RMSNorm gamma kept at runtime), channel-sorted SwiGLU (zero Hessian pass)");
+            } else {
+                eprintln!("[1/3] PLT2 NVFP4 mode: no R_1 folding (pass --fold-rht to fold), channel-sorted SwiGLU (zero Hessian pass)");
+            }
         } else {
             eprintln!("[1/3] Skipping Hessian calibration (--no-hessians: using identity H = I)");
         }
@@ -265,7 +280,7 @@ pub(crate) fn run(args: ConvertArgs) -> Result<()> {
         export_gguf_to_plt2_nvfp4(
             &args.input,
             &layers_tmp,
-            false,
+            args.fold_rht,
             args.max_layers,
             |report, done, total| {
                 eprintln!(

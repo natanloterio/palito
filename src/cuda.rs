@@ -9420,12 +9420,20 @@ impl CudaBackend {
     /// prefix cache resumes at the exact divergence token. `PALITO_NO_EXACT_PREFIX=1`
     /// restores chunk-start resumption.
     pub(crate) fn prompt_chunk_invariant(&self) -> bool {
+        self.prompt_prefill_forced() && self.eagle3.is_none()
+    }
+
+    /// Whether every prompt chunk takes the large-batch (int8 tensor-core) prefill
+    /// path, including chunks of up to 16 tokens. This decides the prompt's bytes, so
+    /// it must not depend on whether an EAGLE-3 head is loaded: greedy output with
+    /// the head has to equal greedy output without it. Only the exact prefix-cache
+    /// resumption in `prompt_chunk_invariant` stays off with EAGLE-3.
+    pub(crate) fn prompt_prefill_forced(&self) -> bool {
         #[cfg(feature = "qtip-research")]
         {
             self.plt1_hyb.is_some()
                 && self.weights.spec.experts == 0
                 && self.matmul.tensor_prefill()
-                && self.eagle3.is_none()
                 && self.diagnostic.is_none()
                 && std::env::var_os("PALITO_NO_EXACT_PREFIX").is_none()
         }
@@ -10240,7 +10248,7 @@ impl CudaBackend {
             self.eagle3_pending_start = position as usize;
         }
         let width = self.weights.spec.width;
-        let invariant = self.prompt_open && self.prompt_chunk_invariant();
+        let invariant = self.prompt_open && self.prompt_prefill_forced();
         for (index, chunk) in tokens.chunks(capacity).enumerate() {
             let offset = index * capacity;
             let output_logits = offset + chunk.len() == tokens.len();

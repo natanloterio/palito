@@ -25,9 +25,6 @@ pub(crate) enum LocalBackend {
     Reference,
 }
 
-/// Read only by the CUDA backend, so a global setting never breaks CPU runs.
-#[cfg(feature = "cuda")]
-const KERNEL_CACHE_ENV: &str = "PALITO_CUDA_KERNEL_CACHE";
 const DEFAULT_GENERATED_TOKENS: u32 = 32;
 const DEFAULT_CONTEXT_TOKENS: u32 = 512;
 /// Largest CUDA context (CudaBackend::open).
@@ -170,7 +167,8 @@ pub(crate) struct RuntimeArgs {
     #[arg(long, alias = "gpu-memory-limit", value_name = "SIZE", value_parser = cli_ui::parse_size,
         help_heading = "CUDA")]
     gpu_memory_limit_bytes: Option<u64>,
-    /// Directory for the persistent CUDA kernel cache [default: $PALITO_CUDA_KERNEL_CACHE].
+    /// Directory for the persistent CUDA kernel cache
+    /// [default: $PALITO_CUDA_KERNEL_CACHE, else $XDG_CACHE_HOME/palito/kernels or ~/.cache/palito/kernels].
     #[cfg(feature = "cuda")]
     #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath, help_heading = "CUDA",
         hide_short_help = true)]
@@ -420,11 +418,12 @@ impl RuntimeArgs {
         if let Some(limit) = self.gpu_memory_limit_bytes {
             options.memory_limit_bytes = limit;
         }
-        options.kernel_cache_dir = self.cuda_kernel_cache.clone().or_else(|| {
-            std::env::var_os(KERNEL_CACHE_ENV)
-                .filter(|dir| !dir.is_empty())
-                .map(PathBuf::from)
-        });
+        // Same default as `run`/`chat`/`serve` (Engine::open): without it,
+        // `generate` recompiled every NVRTC kernel on each run (~46 s load).
+        options.kernel_cache_dir = self
+            .cuda_kernel_cache
+            .clone()
+            .or_else(palito::engine::default_kernel_cache);
         let is_plt1 = palito::plt1::is_plt1_file(&self.model);
         options.matmul = self.cuda_matmul.unwrap_or(if is_plt1 {
             palito::cuda::CudaMatmul::Int8Fast

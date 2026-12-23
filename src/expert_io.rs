@@ -27,6 +27,7 @@ mod platform {
     use crate::{Error, Result};
     use std::alloc::{Layout, alloc_zeroed, dealloc};
     use std::collections::VecDeque;
+    use std::fmt;
     use std::fs::{File, OpenOptions};
     use std::io::{self, ErrorKind};
     use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -190,6 +191,7 @@ mod platform {
     #[derive(Debug)]
     pub(super) enum DirectReadFailure {
         FallbackToBuffered,
+        OneShotBuffered,
         Error(Error),
     }
 
@@ -289,6 +291,15 @@ mod platform {
     pub struct ExpertReader {
         shared: Arc<SharedPool>,
         workers: Vec<JoinHandle<()>>,
+    }
+
+    impl fmt::Debug for ExpertReader {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("ExpertReader")
+                .field("files", &self.shared.files.len())
+                .field("threads", &self.workers.len())
+                .finish()
+        }
     }
 
     impl ExpertReader {
@@ -441,17 +452,17 @@ mod platform {
                 });
             }
 
-            let wait_guard = {
+            let wait_guard;
+            {
                 let mut guard = self
                     .shared
                     .queue
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 guard.items.reserve(total_pieces);
-                let wait_guard = BatchWaitGuard(&batch);
+                wait_guard = BatchWaitGuard(&batch);
                 guard.items.extend(work_items);
-                wait_guard
-            };
+            }
 
             if total_pieces == 1 {
                 self.shared.available.notify_one();
@@ -459,7 +470,6 @@ mod platform {
                 self.shared.available.notify_all();
             }
 
-            batch.wait_all();
             drop(wait_guard);
 
             match batch.take_error() {
@@ -548,6 +558,7 @@ mod platform {
                 ) {
                     Ok(()) => return Ok(()),
                     Err(DirectReadFailure::Error(err)) => return Err(err),
+                    Err(DirectReadFailure::OneShotBuffered) => {}
                     Err(DirectReadFailure::FallbackToBuffered) => {
                         file.direct_enabled.store(false, Ordering::Release);
                     }
@@ -580,14 +591,14 @@ mod platform {
         while copied_until < piece_end {
             let rem = piece_end - cur_aligned_off;
             let Some(aligned_rem) = rem.div_ceil(align_u64).checked_mul(align_u64) else {
-                return Err(DirectReadFailure::FallbackToBuffered);
+                return Err(DirectReadFailure::OneShotBuffered);
             };
             let read_len = aligned_rem.min(max_bounce as u64) as usize;
             let Some(read_end) = cur_aligned_off.checked_add(read_len as u64) else {
-                return Err(DirectReadFailure::FallbackToBuffered);
+                return Err(DirectReadFailure::OneShotBuffered);
             };
             if read_end > i64::MAX as u64 {
-                return Err(DirectReadFailure::FallbackToBuffered);
+                return Err(DirectReadFailure::OneShotBuffered);
             }
 
             match file.read_at(&mut bounce[..read_len], cur_aligned_off) {
@@ -595,7 +606,7 @@ mod platform {
                     return Err(DirectReadFailure::Error(short_read_error(
                         path,
                         span_offset,
-                        copied_until,
+                        cur_aligned_off,
                         piece_end,
                     )));
                 }
@@ -697,6 +708,7 @@ mod platform {
 
     /// Stub on non-Linux platforms; [`ExpertReader::open`] always returns a
     /// "Linux only" [`Error::Invalid`].
+    #[derive(Debug)]
     pub struct ExpertReader {
         _private: (),
     }
@@ -995,7 +1007,7 @@ mod tests {
             .unwrap();
 
         let mut fail_buf = vec![0u8; 4_096];
-        let offset = 16_384u64;
+        let offset = 16_500u64;
         let mut fail_jobs: Vec<(ReadSpan, &mut [u8])> = vec![(
             ReadSpan { file: 0, offset, len: fail_buf.len() },
             &mut fail_buf,
@@ -1003,7 +1015,13 @@ mod tests {
         let err = reader.read_many(&mut fail_jobs).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains(&file.path.display().to_string()), "got: {msg}");
-        assert!(msg.contains(&offset.to_string()), "got: {msg}");
+        assert!(msg.contains(&format!("offset {offset}")), "got: {msg}");
+        if reader.is_direct(0) {
+            assert!(
+                msg.contains("EOF at 16384"),
+                "direct read Ok(0) at aligned offset 16384 should report EOF at 16384, got: {msg}"
+            );
+        }
     }
 
     #[test]
@@ -1139,6 +1157,45 @@ mod tests {
         let err2 = reader.read_many(&mut aligned_bad_jobs).unwrap_err().to_string();
         assert!(err2.contains(&aligned_file.path.display().to_string()), "got: {err2}");
         assert!(err2.contains("offset 4097"), "got: {err2}");
+    }
+
+    #[test]
+    fn offset_near_i64_max_preserves_o_direct() {
+        let data = pattern_bytes(8_192, 16);
+        let file = TempFile::new_in(&direct_temp_dir(), "near-i64-max", &data);
+        let reader = ExpertReader::open(&[file.path()], 2).unwrap();
+        let was_direct = reader.is_direct(0);
+
+        let mut buf = vec![0u8; 100];
+        let near_max = (i64::MAX as u64) - 100;
+        let mut bad_jobs: Vec<(ReadSpan, &mut [u8])> = vec![(
+            ReadSpan { file: 0, offset: near_max, len: buf.len() },
+            &mut buf,
+        )];
+        assert!(reader.read_many(&mut bad_jobs).is_err());
+        assert_eq!(
+            reader.is_direct(0),
+            was_direct,
+            "offset near i64::MAX must not disable O_DIRECT for the file"
+        );
+
+        let mut ok_buf = vec![0u8; 4_096];
+        let mut ok_jobs: Vec<(ReadSpan, &mut [u8])> = vec![(
+            ReadSpan { file: 0, offset: 123, len: ok_buf.len() },
+            &mut ok_buf,
+        )];
+        reader.read_many(&mut ok_jobs).unwrap();
+        assert_eq!(ok_buf, data[123..4_219]);
+    }
+
+    #[test]
+    fn debug_format_omits_buffers_and_pointers() {
+        let data = pattern_bytes(4_096, 17);
+        let file = TempFile::new_in(&direct_temp_dir(), "debug-fmt", &data);
+        let reader = ExpertReader::open(&[file.path()], 3).unwrap();
+        let formatted = format!("{reader:?}");
+        assert_eq!(formatted, "ExpertReader { files: 1, threads: 3 }");
+        assert!(!formatted.contains("0x"));
     }
 
     #[test]

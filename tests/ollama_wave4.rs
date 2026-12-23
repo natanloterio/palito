@@ -2092,3 +2092,588 @@ fn validate_real_wave4_model_from_env() {
     assert!(greedy_match, "greedy mismatch: prefill ({cpu_t1} vs {gpu_t1}), decode ({cpu_t2} vs {gpu_t2})");
     assert!(rss_mib < 600.0, "streaming Host RSS {rss_mib:.1} MiB >= 600 MiB");
 }
+
+#[test]
+fn trace_lists_routed_experts() {
+    use palito::{
+        Executor, GenerationMode,
+        cuda::{DraftMode, DraftOptions},
+    };
+
+    let specials = [
+        ("<|endoftext|>", 3),
+        ("<|im_start|>", 3),
+        ("<|im_end|>", 3),
+        ("<|image_pad|>", 3),
+        ("<think>", 3),
+        ("</think>", 3),
+    ];
+    let (tokens, types, merges, vocab) = gpt2_vocab_with_specials(&specials);
+    let pad_eos_id = tokens.iter().position(|t| t == "<|endoftext|>").unwrap() as u32;
+    let im_end_id = tokens.iter().position(|t| t == "<|im_end|>").unwrap() as u32;
+    let img_id = tokens.iter().position(|t| t == "<|image_pad|>").unwrap() as u32;
+
+    let width = 256usize;
+    let hc = 4usize;
+    let hc_lr = 32usize;
+    let hc_dim = hc * width;
+    let heads = 4usize;
+    let kv_heads = 2usize;
+    let head_dim = 64usize;
+    let rotary_dim = 32usize;
+    let idx_heads = 4usize;
+    let idx_dim = 64usize;
+    let idx_top_k = 8usize;
+    let kpool = 4usize;
+
+    let k_heads = 2usize;
+    let v_heads = 4usize;
+    let state_dim = 64usize;
+    let inner = v_heads * state_dim;
+    let conv_ch = 2 * k_heads * state_dim + inner;
+
+    let ple_ngram = 3usize;
+    let ple_h_per = 4usize;
+    let ple_n_heads = 8usize;
+    let ple_head_dim = 32usize;
+    let ple_emb_dim = ple_n_heads * ple_head_dim;
+    let ple_head_vocab: Vec<u64> = vec![127, 131, 137, 139, 149, 151, 157, 163];
+    let mut ple_offsets = Vec::with_capacity(ple_n_heads);
+    let mut cur_off = 0u64;
+    for &sz in &ple_head_vocab {
+        ple_offsets.push(cur_off);
+        cur_off += sz;
+    }
+    let ple_total_rows = (cur_off as usize) + 16;
+
+    let n_expert = 8usize;
+    let n_expert_used = 2usize;
+    let n_ff_exp = 256usize;
+    let n_ff_shexp = 256usize;
+
+    let kvs = vec![
+        ("general.architecture", KvVal::Str("qwen4exp".into())),
+        ("qwen4exp.block_count", KvVal::U32(5)),
+        ("qwen4exp.nextn_predict_layers", KvVal::U32(1)),
+        ("qwen4exp.context_length", KvVal::U32(512)),
+        ("qwen4exp.embedding_length", KvVal::U32(width as u32)),
+        (
+            "qwen4exp.embedding_length_per_layer_input",
+            KvVal::U32(ple_head_dim as u32),
+        ),
+        ("qwen4exp.hyper_connection.count", KvVal::U32(hc as u32)),
+        ("qwen4exp.hyper_connection.low_rank", KvVal::U32(hc_lr as u32)),
+        (
+            "qwen4exp.attention.recurrent_layers",
+            KvVal::BoolArr(vec![true, true, true, false, false]),
+        ),
+        (
+            "qwen4exp.attention.compress_ratios",
+            KvVal::U32Arr(vec![0, 0, 0, kpool as u32, kpool as u32]),
+        ),
+        ("qwen4exp.attention.head_count", KvVal::U32(heads as u32)),
+        ("qwen4exp.attention.head_count_kv", KvVal::U32(kv_heads as u32)),
+        ("qwen4exp.attention.key_length", KvVal::U32(head_dim as u32)),
+        ("qwen4exp.attention.value_length", KvVal::U32(head_dim as u32)),
+        (
+            "qwen4exp.attention.layer_norm_rms_epsilon",
+            KvVal::F32(1e-6),
+        ),
+        (
+            "qwen4exp.attention.indexer.head_count",
+            KvVal::U32(idx_heads as u32),
+        ),
+        (
+            "qwen4exp.attention.indexer.key_length",
+            KvVal::U32(idx_dim as u32),
+        ),
+        ("qwen4exp.attention.indexer.top_k", KvVal::U32(idx_top_k as u32)),
+        ("qwen4exp.rope.dimension_count", KvVal::U32(rotary_dim as u32)),
+        (
+            "qwen4exp.rope.dimension_sections",
+            KvVal::I32Arr(vec![8, 4, 4, 0]),
+        ),
+        ("qwen4exp.rope.freq_base", KvVal::F32(10_000_000.0)),
+        ("qwen4exp.ssm.conv_kernel", KvVal::U32(4)),
+        ("qwen4exp.ssm.group_count", KvVal::U32(k_heads as u32)),
+        ("qwen4exp.ssm.time_step_rank", KvVal::U32(v_heads as u32)),
+        ("qwen4exp.ssm.state_size", KvVal::U32(state_dim as u32)),
+        ("qwen4exp.ssm.inner_size", KvVal::U32(inner as u32)),
+        ("qwen4exp.ple.layers", KvVal::U32Arr(vec![1])),
+        ("qwen4exp.ple.ngram_size", KvVal::U32(ple_ngram as u32)),
+        ("qwen4exp.ple.heads_per_ngram", KvVal::U32(ple_h_per as u32)),
+        ("qwen4exp.ple.conv_kernel", KvVal::U32(4)),
+        ("qwen4exp.ple.eos_token_id", KvVal::U32(pad_eos_id)),
+        ("qwen4exp.ple.image_token_id", KvVal::U32(img_id)),
+        (
+            "qwen4exp.ple.layer_multipliers",
+            KvVal::U64Arr(vec![23703573157769, 20109073645365, 8052911324071]),
+        ),
+        ("qwen4exp.ple.head_offsets", KvVal::U64Arr(ple_offsets)),
+        ("qwen4exp.ple.head_vocab_sizes", KvVal::U64Arr(ple_head_vocab)),
+        ("qwen4exp.expert_count", KvVal::U32(n_expert as u32)),
+        ("qwen4exp.expert_used_count", KvVal::U32(n_expert_used as u32)),
+        (
+            "qwen4exp.expert_feed_forward_length",
+            KvVal::U32(n_ff_exp as u32),
+        ),
+        (
+            "qwen4exp.expert_shared_feed_forward_length",
+            KvVal::U32(n_ff_shexp as u32),
+        ),
+        ("tokenizer.ggml.model", KvVal::Str("gpt2".into())),
+        ("tokenizer.ggml.pre", KvVal::Str("qwen4".into())),
+        ("tokenizer.ggml.bos_token_id", KvVal::U32(pad_eos_id)),
+        ("tokenizer.ggml.eos_token_id", KvVal::U32(im_end_id)),
+        ("tokenizer.ggml.padding_token_id", KvVal::U32(pad_eos_id)),
+        ("tokenizer.ggml.tokens", KvVal::StrArr(tokens)),
+        ("tokenizer.ggml.token_type", KvVal::I32Arr(types)),
+        ("tokenizer.ggml.merges", KvVal::StrArr(merges)),
+    ];
+
+    let mut tdefs = vec![
+        TensorDef {
+            name: "token_embd.weight".into(),
+            dims: vec![width as u64, vocab as u64],
+            kind: 12,
+            bytes: det_q4_k(2001, width * vocab, 0.3),
+        },
+        TensorDef {
+            name: "per_layer_token_embd.weight".into(),
+            dims: vec![ple_head_dim as u64, ple_total_rows as u64],
+            kind: 6,
+            bytes: det_q5_0(2002, ple_head_dim * ple_total_rows, 0.35),
+        },
+        TensorDef {
+            name: "output_hc_norm.weight".into(),
+            dims: vec![hc_dim as u64],
+            kind: 0,
+            bytes: det_pos_f32(2003, hc_dim, 0.8, 0.4),
+        },
+        TensorDef {
+            name: "output_hc_down.weight".into(),
+            dims: vec![hc_dim as u64, hc_lr as u64],
+            kind: 12,
+            bytes: det_q4_k(2004, hc_dim * hc_lr, 0.3),
+        },
+        TensorDef {
+            name: "output_hc_up.weight".into(),
+            dims: vec![hc_lr as u64, hc_dim as u64],
+            kind: 6,
+            bytes: det_q5_0(2005, hc_lr * hc_dim, 0.3),
+        },
+        TensorDef {
+            name: "output.weight".into(),
+            dims: vec![width as u64, vocab as u64],
+            kind: 14,
+            bytes: det_q6_k(2006, width * vocab, 0.35),
+        },
+    ];
+
+    // 4 trunk layers (0..4) + 1 complete MTP layer (4)
+    for il in 0..5usize {
+        let s = 3000 + (il as u64) * 50;
+        for (ti, tag) in ["attn", "ffn"].iter().enumerate() {
+            let ts = s + (ti as u64) * 5;
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.hc_{tag}_norm.weight"),
+                dims: vec![hc_dim as u64],
+                kind: 0,
+                bytes: det_pos_f32(ts + 1, hc_dim, 0.8, 0.4),
+            });
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.hc_{tag}_down_inject.weight"),
+                dims: vec![hc_dim as u64, (hc_lr + hc) as u64],
+                kind: 12,
+                bytes: det_q4_k(ts + 2, hc_dim * (hc_lr + hc), 0.3),
+            });
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.hc_{tag}_up.weight"),
+                dims: vec![hc_lr as u64, hc_dim as u64],
+                kind: 6,
+                bytes: det_q5_0(ts + 3, hc_lr * hc_dim, 0.3),
+            });
+        }
+
+        if il < 3 {
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.attn_qkv_gate.weight"),
+                dims: vec![width as u64, (conv_ch + inner) as u64],
+                kind: 14,
+                bytes: det_q6_k(s + 11, width * (conv_ch + inner), 0.25),
+            });
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.ssm_beta_alpha.weight"),
+                dims: vec![width as u64, (2 * v_heads) as u64],
+                kind: 12,
+                bytes: det_q4_k(s + 12, width * 2 * v_heads, 0.25),
+            });
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.ssm_conv1d.weight"),
+                dims: vec![4, conv_ch as u64],
+                kind: 0,
+                bytes: det_f32(s + 13, 4 * conv_ch, 0.25),
+            });
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.ssm_dt.bias"),
+                dims: vec![v_heads as u64],
+                kind: 0,
+                bytes: det_f32(s + 14, v_heads, 0.3),
+            });
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.ssm_a"),
+                dims: vec![v_heads as u64],
+                kind: 0,
+                bytes: det_neg_f32(s + 15, v_heads, 0.8),
+            });
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.ssm_norm.weight"),
+                dims: vec![state_dim as u64],
+                kind: 0,
+                bytes: det_pos_f32(s + 16, state_dim, 0.8, 0.4),
+            });
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.ssm_out.weight"),
+                dims: vec![inner as u64, width as u64],
+                kind: 12,
+                bytes: det_q4_k(s + 17, inner * width, 0.25),
+            });
+        } else {
+            let q_w = heads * head_dim;
+            let kv_w = kv_heads * head_dim;
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.attn_q.weight"),
+                dims: vec![width as u64, (2 * q_w) as u64],
+                kind: 12,
+                bytes: det_q4_k(s + 11, width * 2 * q_w, 0.3),
+            });
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.attn_k.weight"),
+                dims: vec![width as u64, kv_w as u64],
+                kind: 12,
+                bytes: det_q4_k(s + 12, width * kv_w, 0.3),
+            });
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.attn_v.weight"),
+                dims: vec![width as u64, kv_w as u64],
+                kind: 14,
+                bytes: det_q6_k(s + 13, width * kv_w, 0.3),
+            });
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.attn_output.weight"),
+                dims: vec![q_w as u64, width as u64],
+                kind: 12,
+                bytes: det_q4_k(s + 14, q_w * width, 0.3),
+            });
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.attn_q_norm.weight"),
+                dims: vec![head_dim as u64],
+                kind: 0,
+                bytes: det_pos_f32(s + 15, head_dim, 0.8, 0.4),
+            });
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.attn_k_norm.weight"),
+                dims: vec![head_dim as u64],
+                kind: 0,
+                bytes: det_pos_f32(s + 16, head_dim, 0.8, 0.4),
+            });
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.indexer.q_proj.weight"),
+                dims: vec![width as u64, (idx_heads * idx_dim) as u64],
+                kind: 30,
+                bytes: det_bf16(s + 17, width * idx_heads * idx_dim, 0.4),
+            });
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.indexer.k_proj.weight"),
+                dims: vec![width as u64, idx_dim as u64],
+                kind: 30,
+                bytes: det_bf16(s + 18, width * idx_dim, 0.4),
+            });
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.indexer.q_norm.weight"),
+                dims: vec![idx_dim as u64],
+                kind: 0,
+                bytes: det_pos_f32(s + 19, idx_dim, 0.8, 0.4),
+            });
+            tdefs.push(TensorDef {
+                name: format!("blk.{il}.indexer.k_norm.weight"),
+                dims: vec![idx_dim as u64],
+                kind: 0,
+                bytes: det_pos_f32(s + 20, idx_dim, 0.8, 0.4),
+            });
+        }
+
+        if il == 1 {
+            tdefs.push(TensorDef {
+                name: "blk.1.ple_key.weight".into(),
+                dims: vec![ple_emb_dim as u64, hc_dim as u64],
+                kind: 12,
+                bytes: det_q4_k(s + 21, ple_emb_dim * hc_dim, 0.3),
+            });
+            tdefs.push(TensorDef {
+                name: "blk.1.ple_value.weight".into(),
+                dims: vec![ple_emb_dim as u64, width as u64],
+                kind: 12,
+                bytes: det_q4_k(s + 22, ple_emb_dim * width, 0.3),
+            });
+            tdefs.push(TensorDef {
+                name: "blk.1.ple_norm_key.weight".into(),
+                dims: vec![hc_dim as u64],
+                kind: 0,
+                bytes: det_pos_f32(s + 23, hc_dim, 0.8, 0.4),
+            });
+            tdefs.push(TensorDef {
+                name: "blk.1.ple_norm_query.weight".into(),
+                dims: vec![hc_dim as u64],
+                kind: 0,
+                bytes: det_pos_f32(s + 24, hc_dim, 0.8, 0.4),
+            });
+            tdefs.push(TensorDef {
+                name: "blk.1.ple_norm_conv.weight".into(),
+                dims: vec![hc_dim as u64],
+                kind: 0,
+                bytes: det_pos_f32(s + 25, hc_dim, 0.8, 0.4),
+            });
+            tdefs.push(TensorDef {
+                name: "blk.1.ple_conv1d.weight".into(),
+                dims: vec![4, hc_dim as u64],
+                kind: 1,
+                bytes: det_f16(s + 26, 4 * hc_dim, 0.3),
+            });
+        }
+
+        tdefs.push(TensorDef {
+            name: format!("blk.{il}.ffn_gate_inp.weight"),
+            dims: vec![width as u64, n_expert as u64],
+            kind: 0,
+            bytes: det_f32(s + 30, width * n_expert, 0.4),
+        });
+        tdefs.push(TensorDef {
+            name: format!("blk.{il}.ffn_gate_exps.weight"),
+            dims: vec![width as u64, n_ff_exp as u64, n_expert as u64],
+            kind: 12,
+            bytes: det_q4_k(s + 31, width * n_ff_exp * n_expert, 0.25),
+        });
+        tdefs.push(TensorDef {
+            name: format!("blk.{il}.ffn_up_exps.weight"),
+            dims: vec![width as u64, n_ff_exp as u64, n_expert as u64],
+            kind: 12,
+            bytes: det_q4_k(s + 32, width * n_ff_exp * n_expert, 0.25),
+        });
+        tdefs.push(TensorDef {
+            name: format!("blk.{il}.ffn_down_exps.weight"),
+            dims: vec![n_ff_exp as u64, width as u64, n_expert as u64],
+            kind: 14,
+            bytes: det_q6_k(s + 33, n_ff_exp * width * n_expert, 0.25),
+        });
+        tdefs.push(TensorDef {
+            name: format!("blk.{il}.ffn_gate_inp_shexp.weight"),
+            dims: vec![width as u64],
+            kind: 0,
+            bytes: det_f32(s + 34, width, 0.3),
+        });
+        tdefs.push(TensorDef {
+            name: format!("blk.{il}.ffn_gate_shexp.weight"),
+            dims: vec![width as u64, n_ff_shexp as u64],
+            kind: 12,
+            bytes: det_q4_k(s + 35, width * n_ff_shexp, 0.25),
+        });
+        tdefs.push(TensorDef {
+            name: format!("blk.{il}.ffn_up_shexp.weight"),
+            dims: vec![width as u64, n_ff_shexp as u64],
+            kind: 12,
+            bytes: det_q4_k(s + 36, width * n_ff_shexp, 0.25),
+        });
+        tdefs.push(TensorDef {
+            name: format!("blk.{il}.ffn_down_shexp.weight"),
+            dims: vec![n_ff_shexp as u64, width as u64],
+            kind: 14,
+            bytes: det_q6_k(s + 37, n_ff_shexp * width, 0.25),
+        });
+    }
+
+    tdefs.push(TensorDef {
+        name: "blk.4.nextn.enorm.weight".into(),
+        dims: vec![width as u64],
+        kind: 0,
+        bytes: det_pos_f32(4001, width, 1.0, 0.0),
+    });
+    tdefs.push(TensorDef {
+        name: "blk.4.nextn.hnorm.weight".into(),
+        dims: vec![hc_dim as u64],
+        kind: 0,
+        bytes: det_pos_f32(4002, hc_dim, 1.0, 0.0),
+    });
+    tdefs.push(TensorDef {
+        name: "blk.4.nextn.eh_proj.weight".into(),
+        dims: vec![(2 * width) as u64, width as u64],
+        kind: 12,
+        bytes: det_q4_k(4003, 2 * width * width, 0.25),
+    });
+    tdefs.push(TensorDef {
+        name: "blk.4.nextn.hc_head_norm.weight".into(),
+        dims: vec![hc_dim as u64],
+        kind: 0,
+        bytes: det_pos_f32(4004, hc_dim, 0.8, 0.4),
+    });
+    tdefs.push(TensorDef {
+        name: "blk.4.nextn.hc_head_down.weight".into(),
+        dims: vec![hc_dim as u64, hc_lr as u64],
+        kind: 12,
+        bytes: det_q4_k(4005, hc_dim * hc_lr, 0.3),
+    });
+    tdefs.push(TensorDef {
+        name: "blk.4.nextn.hc_head_up.weight".into(),
+        dims: vec![hc_lr as u64, hc_dim as u64],
+        kind: 6,
+        bytes: det_q5_0(4006, hc_lr * hc_dim, 0.3),
+    });
+
+    let model_path = temp_gguf_path("qwen4exp_trace");
+    fs::write(&model_path, encode_gguf(&kvs, &tdefs)).unwrap();
+
+    let cfg = Config {
+        context_tokens: 128,
+        batch_tokens: 64,
+        prefill_chunk: 6,
+        threads: 2,
+    };
+    let prompt = vec![10i32, 11, 12, 13, 14, 15, 16, 17];
+
+    // 1. Plain decode (`DraftMode::None`): 4 trunk MoE layers, prefill + decode.
+    let plain_trace = temp_gguf_path("qwen4exp_trace_plain").with_extension("jsonl");
+    unsafe { std::env::set_var("PALITO_EXPERT_TRACE", &plain_trace) };
+    {
+        let gpu = open_backend(
+            &model_path,
+            &cfg,
+            CudaOptions {
+                matmul: CudaMatmul::F32Tiled,
+                kv_cache: KvCacheType::F32,
+                draft: DraftOptions {
+                    mode: DraftMode::None,
+                    tokens: None,
+                    adaptive: false,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut exec = Executor::new(gpu, cfg.clone()).unwrap();
+        let _sample = exec
+            .generate(&prompt, 4, GenerationMode::FixedLength)
+            .unwrap();
+    }
+    unsafe { std::env::remove_var("PALITO_EXPERT_TRACE") };
+
+    let plain_raw = fs::read_to_string(&plain_trace)
+        .expect("PALITO_EXPERT_TRACE must create and write trace file");
+    let plain_lines: Vec<serde_json::Value> = plain_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSON line"))
+        .collect();
+    assert!(!plain_lines.is_empty(), "plain trace must not be empty");
+    let mut saw_prefill = false;
+    let mut saw_decode = false;
+    for line in &plain_lines {
+        let _pos = line["pos"].as_u64().expect("pos u32");
+        let kind = line["kind"].as_str().expect("kind string");
+        if kind == "prefill" {
+            saw_prefill = true;
+        } else if kind == "decode" {
+            saw_decode = true;
+        }
+        let layers = line["layers"].as_array().expect("layers array");
+        assert_eq!(layers.len(), 4, "plain mode has 4 trunk MoE layers");
+        let tokens_n = line["tokens"].as_u64().expect("tokens count") as usize;
+        for layer in layers {
+            let ids = layer.as_array().expect("layer expert list");
+            assert_eq!(ids.len(), tokens_n * n_expert_used);
+            for id in ids {
+                let eid = id.as_u64().expect("expert id u64") as usize;
+                assert!(eid < n_expert, "expert id {eid} >= n_expert {n_expert}");
+            }
+        }
+    }
+    assert!(saw_prefill, "plain trace must contain prefill batches");
+    assert!(saw_decode, "plain trace must contain decode batches");
+
+    // 2. MTP speculative decode (`DraftMode::Mtp`): 5 MoE layers (4 trunk + 1 MTP),
+    //    must contain prefill, mtp_draft, and verify batches.
+    let mtp_trace = temp_gguf_path("qwen4exp_trace_mtp").with_extension("jsonl");
+    unsafe { std::env::set_var("PALITO_EXPERT_TRACE", &mtp_trace) };
+    {
+        let gpu = open_backend(
+            &model_path,
+            &cfg,
+            CudaOptions {
+                matmul: CudaMatmul::F32Tiled,
+                kv_cache: KvCacheType::F32,
+                draft: DraftOptions {
+                    mode: DraftMode::Mtp,
+                    tokens: Some(2),
+                    adaptive: false,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut exec = Executor::new(gpu, cfg.clone()).unwrap();
+        let sample = exec
+            .generate(&prompt, 6, GenerationMode::FixedLength)
+            .unwrap();
+        assert_eq!(sample.generated_tokens.len(), 6);
+    }
+    unsafe { std::env::remove_var("PALITO_EXPERT_TRACE") };
+
+    let mtp_raw = fs::read_to_string(&mtp_trace)
+        .expect("PALITO_EXPERT_TRACE must write MTP trace file");
+    let mtp_lines: Vec<serde_json::Value> = mtp_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSON line"))
+        .collect();
+    let mut saw_mtp_prefill = false;
+    let mut saw_mtp_draft = false;
+    let mut saw_verify = false;
+    let mut committed_decode = 0u64;
+    for line in &mtp_lines {
+        let _pos = line["pos"].as_u64().expect("pos u32");
+        let kind = line["kind"].as_str().expect("kind string");
+        let layers = line["layers"].as_array().expect("layers array");
+        assert_eq!(layers.len(), 5, "MTP mode has 5 MoE layers (4 trunk + 1 MTP)");
+        for layer in layers {
+            for id in layer.as_array().expect("layer expert list") {
+                let eid = id.as_u64().expect("expert id u64") as usize;
+                assert!(eid < n_expert, "expert id {eid} >= n_expert {n_expert}");
+            }
+        }
+        match kind {
+            "prefill" => saw_mtp_prefill = true,
+            "mtp_draft" => {
+                saw_mtp_draft = true;
+                assert_eq!(layers[4].as_array().unwrap().len(), n_expert_used);
+            }
+            "verify" => {
+                saw_verify = true;
+                assert!(line["speculative"].as_bool().unwrap());
+                assert!(line["drafts"].as_u64().unwrap() >= 1);
+                committed_decode += line["committed"].as_u64().unwrap();
+            }
+            "decode" => {
+                committed_decode += line["committed"].as_u64().unwrap();
+            }
+            other => panic!("unexpected trace kind: {other}"),
+        }
+    }
+    assert!(saw_mtp_prefill, "MTP trace must contain prefill batches");
+    assert!(saw_mtp_draft, "MTP trace must contain mtp_draft batches");
+    assert!(saw_verify, "MTP trace must contain verify batches");
+    assert_eq!(
+        committed_decode, 5,
+        "6 generated tokens = 1 from prefill + 5 decode tokens"
+    );
+
+    let _ = fs::remove_file(&plain_trace);
+    let _ = fs::remove_file(&mtp_trace);
+    let _ = fs::remove_file(&model_path);
+}

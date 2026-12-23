@@ -1166,6 +1166,178 @@ struct SlotCache {
     /// Per-step confidence-adaptive MTP width controller (`1..=4`).
     mtp_window: super::draft_policy::MtpWindow,
     mtp_last_end: Option<std::time::Instant>,
+    /// True once at least one token has been sampled since the last `reset()`,
+    /// distinguishing 1-token prefill tails from 1-token decode steps in traces.
+    in_decode: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TraceBatchKind {
+    Prefill,
+    Decode,
+    Verify,
+    MtpDraft,
+}
+
+impl TraceBatchKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Prefill => "prefill",
+            Self::Decode => "decode",
+            Self::Verify => "verify",
+            Self::MtpDraft => "mtp_draft",
+        }
+    }
+}
+
+/// Optional per-batch MoE routing trace enabled by `PALITO_EXPERT_TRACE=<file>`.
+/// Not allocated when the env var is unset, so disabled runs pay zero overhead.
+struct ExpertTrace {
+    writer: std::io::BufWriter<std::fs::File>,
+    /// Maps decoder layer index `il` (`0..layers.len()`) to its index among MoE layers.
+    moe_layer_idx: Vec<Option<usize>>,
+    n_trunk_moe: usize,
+    n_moe_layers: usize,
+    k_used: usize,
+    dev_buf: CudaSlice<i32>,
+    host_buf: Vec<i32>,
+}
+
+impl ExpertTrace {
+    fn open(
+        path: &Path,
+        layers: &[DevLayer],
+        n_trunk_layers: usize,
+        capacity: usize,
+        k_used: usize,
+        stream: &Arc<CudaStream>,
+    ) -> Result<Option<Self>> {
+        let mut moe_layer_idx = Vec::with_capacity(layers.len());
+        let mut n_moe_layers = 0usize;
+        let mut n_trunk_moe = 0usize;
+        for (il, layer) in layers.iter().enumerate() {
+            if matches!(layer.ffn, DevFfn::Moe { .. }) {
+                moe_layer_idx.push(Some(n_moe_layers));
+                n_moe_layers += 1;
+                if il < n_trunk_layers {
+                    n_trunk_moe += 1;
+                }
+            } else {
+                moe_layer_idx.push(None);
+            }
+        }
+        if n_moe_layers == 0 || k_used == 0 {
+            return Ok(None);
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|e| Error::Invalid(format!("opening PALITO_EXPERT_TRACE {}: {e}", path.display())))?;
+        let max_elems = (n_trunk_moe.max(1) * capacity * k_used).max(k_used);
+        let dev_buf = stream.alloc_zeros::<i32>(max_elems).map_err(failure)?;
+        Ok(Some(Self {
+            writer: std::io::BufWriter::new(file),
+            moe_layer_idx,
+            n_trunk_moe,
+            n_moe_layers,
+            k_used,
+            dev_buf,
+            host_buf: vec![0i32; max_elems],
+        }))
+    }
+
+    fn flush_trunk_batch(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        pos: u32,
+        kind: TraceBatchKind,
+        tokens: usize,
+        committed: usize,
+        verify_meta: Option<(usize, usize)>,
+    ) -> Result<()> {
+        use std::io::Write as _;
+        let stride = tokens * self.k_used;
+        let total = self.n_trunk_moe * stride;
+        if total > 0 {
+            stream
+                .memcpy_dtoh(&self.dev_buf.slice(0..total), &mut self.host_buf[..total])
+                .map_err(failure)?;
+        }
+        let speculative = kind == TraceBatchKind::Verify;
+        let w = &mut self.writer;
+        if let Some((accepted, drafts)) = verify_meta {
+            write!(
+                w,
+                "{{\"pos\":{pos},\"kind\":\"{}\",\"tokens\":{tokens},\"committed\":{committed},\"accepted\":{accepted},\"drafts\":{drafts},\"speculative\":{speculative},\"layers\":[",
+                kind.as_str(),
+            )
+            .map_err(|e| failure(format!("writing expert trace: {e}")))?;
+        } else {
+            write!(
+                w,
+                "{{\"pos\":{pos},\"kind\":\"{}\",\"tokens\":{tokens},\"committed\":{committed},\"speculative\":{speculative},\"layers\":[",
+                kind.as_str(),
+            )
+            .map_err(|e| failure(format!("writing expert trace: {e}")))?;
+        }
+        for m in 0..self.n_moe_layers {
+            if m > 0 {
+                w.write_all(b",").map_err(|e| failure(format!("writing expert trace: {e}")))?;
+            }
+            w.write_all(b"[").map_err(|e| failure(format!("writing expert trace: {e}")))?;
+            if m < self.n_trunk_moe {
+                let row = &self.host_buf[m * stride..(m + 1) * stride];
+                for (i, &id) in row.iter().enumerate() {
+                    if i > 0 {
+                        w.write_all(b",").map_err(|e| failure(format!("writing expert trace: {e}")))?;
+                    }
+                    write!(w, "{id}").map_err(|e| failure(format!("writing expert trace: {e}")))?;
+                }
+            }
+            w.write_all(b"]").map_err(|e| failure(format!("writing expert trace: {e}")))?;
+        }
+        w.write_all(b"]}\n").map_err(|e| failure(format!("writing expert trace: {e}")))?;
+        Ok(())
+    }
+
+    fn flush_mtp_draft(&mut self, stream: &Arc<CudaStream>, pos: u32, mtp_moe_idx: usize) -> Result<()> {
+        use std::io::Write as _;
+        let k = self.k_used;
+        stream
+            .memcpy_dtoh(&self.dev_buf.slice(0..k), &mut self.host_buf[..k])
+            .map_err(failure)?;
+        let w = &mut self.writer;
+        write!(
+            w,
+            "{{\"pos\":{pos},\"kind\":\"{}\",\"tokens\":1,\"committed\":0,\"speculative\":true,\"layers\":[",
+            TraceBatchKind::MtpDraft.as_str(),
+        )
+        .map_err(|e| failure(format!("writing expert trace: {e}")))?;
+        for m in 0..self.n_moe_layers {
+            if m > 0 {
+                w.write_all(b",").map_err(|e| failure(format!("writing expert trace: {e}")))?;
+            }
+            w.write_all(b"[").map_err(|e| failure(format!("writing expert trace: {e}")))?;
+            if m == mtp_moe_idx {
+                for (i, &id) in self.host_buf[..k].iter().enumerate() {
+                    if i > 0 {
+                        w.write_all(b",").map_err(|e| failure(format!("writing expert trace: {e}")))?;
+                    }
+                    write!(w, "{id}").map_err(|e| failure(format!("writing expert trace: {e}")))?;
+                }
+            }
+            w.write_all(b"]").map_err(|e| failure(format!("writing expert trace: {e}")))?;
+        }
+        w.write_all(b"]}\n").map_err(|e| failure(format!("writing expert trace: {e}")))?;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        use std::io::Write as _;
+        self.writer.flush()
+    }
 }
 
 struct Work {
@@ -1282,6 +1454,7 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     counts_staged: bool,
     prompt_rebalance_pending: bool,
     dump_profile: Option<std::path::PathBuf>,
+    expert_trace: Option<ExpertTrace>,
     /// Bit-exact Q4_K/Q5_K prefill matmuls (`q4e_q{4,5}k_c16`); `PALITO_Q4E_QK_PREFILL=0`
     /// falls back to `prefill_matmul_8`.
     q4e_qk_prefill: bool,
@@ -1325,6 +1498,11 @@ impl Drop for Qwen4ExpCuda {
             ) {
                 eprintln!("palito: failed writing router profile {}: {e}", path.display());
             }
+        }
+        if let Some(trace) = self.expert_trace.as_mut()
+            && let Err(e) = trace.flush()
+        {
+            eprintln!("palito: failed flushing expert trace: {e}");
         }
         self.stream.context().record_err(self.swap_stream.synchronize());
         self.stream.context().record_err(self.stream.synchronize());
@@ -2115,6 +2293,7 @@ impl Qwen4ExpCuda {
                 draft_policy: super::draft_policy::DraftPolicy::new(draft_arms.len()),
                 mtp_window: super::draft_policy::MtpWindow::new(),
                 mtp_last_end: None,
+                in_decode: false,
                 logits: if eager { vec![0.0; p.vocab] } else { Vec::new() },
                 sampled_token: None,
                 state: State::default(),
@@ -2311,6 +2490,17 @@ impl Qwen4ExpCuda {
 
         let dump_profile =
             std::env::var_os("PALITO_DUMP_EXPERT_PROFILE").map(std::path::PathBuf::from);
+        let expert_trace = match std::env::var_os("PALITO_EXPERT_TRACE").filter(|v| !v.is_empty()) {
+            Some(path) => ExpertTrace::open(
+                Path::new(&path),
+                &layers,
+                p.layers,
+                capacity,
+                p.n_expert_used,
+                &stream,
+            )?,
+            None => None,
+        };
         let n_counted = (p.layers + usize::from(has_mtp)) * p.n_expert;
         let (expert_counts, pinned_counts, pinned_ptrs, pinned_zptrs) =
             if (offload_experts || dump_profile.is_some()) && n_counted > 0 {
@@ -2436,6 +2626,7 @@ impl Qwen4ExpCuda {
             counts_staged: false,
             prompt_rebalance_pending: true,
             dump_profile,
+            expert_trace,
             q4e_qk_prefill: std::env::var("PALITO_Q4E_QK_PREFILL").map_or(true, |v| v != "0"),
             q4e_ud_grouped,
             profile_counts,
@@ -2810,6 +3001,7 @@ impl Qwen4ExpCuda {
         self.slots[slot].mtp_unabsorbed.clear();
         self.slots[slot].deferred_token = None;
         self.slots[slot].mtp_last_end = None;
+        self.slots[slot].in_decode = false;
         self.slots[slot].mtp_window.reset_acceptance();
         self.prompt_rebalance_pending = true;
         self.rebalanced_this_step = false;
@@ -2933,9 +3125,17 @@ impl Qwen4ExpCuda {
         Ok(())
     }
 
-    fn forward_chunk(&mut self, tokens: &[i32], start_pos: usize) -> Result<()> {
+    fn forward_chunk(
+        &mut self,
+        tokens: &[i32],
+        start_pos: usize,
+        trace_kind: TraceBatchKind,
+    ) -> Result<()> {
         let count = tokens.len();
         self.forward_chunk_inner(tokens, start_pos, false)?;
+        if let Some(trace) = self.expert_trace.as_mut() {
+            trace.flush_trunk_batch(&self.stream, start_pos as u32, trace_kind, count, count, None)?;
+        }
         if self.mtp.is_some() {
             // Prompt chunks feed the MTP block; a 1-token plain evaluation only
             // keeps the pending `h` (`mtp_zero_kv_gap` zeroes skipped KV rows when
@@ -3009,7 +3209,12 @@ impl Qwen4ExpCuda {
         self.forward_chunk_from_emb(count, start_pos, save_snaps)
     }
 
-    fn forward_chunk_embeddings(&mut self, embeddings: &[f32], start_pos: usize) -> Result<()> {
+    fn forward_chunk_embeddings(
+        &mut self,
+        embeddings: &[f32],
+        start_pos: usize,
+        trace_kind: TraceBatchKind,
+    ) -> Result<()> {
         let w = self.params.width;
         let count = embeddings.len() / w;
         let slot_idx = self.active_slot;
@@ -3029,7 +3234,11 @@ impl Qwen4ExpCuda {
         self.stream
             .memcpy_htod(embeddings, &mut self.work.emb.slice_mut(0..count * w))
             .map_err(failure)?;
-        self.forward_chunk_from_emb(count, start_pos, false)
+        self.forward_chunk_from_emb(count, start_pos, false)?;
+        if let Some(trace) = self.expert_trace.as_mut() {
+            trace.flush_trunk_batch(&self.stream, start_pos as u32, trace_kind, count, count, None)?;
+        }
+        Ok(())
     }
 
     fn forward_chunk_from_emb(
@@ -3917,6 +4126,22 @@ impl Qwen4ExpCuda {
                     &w_scale,
                     &zero_eps
                 );
+                if let Some(trace) = self.expert_trace.as_mut()
+                    && let Some(moe_idx) = trace.moe_layer_idx[il]
+                {
+                    let n_sel = count * k_used;
+                    let dst_off = if moe_idx < trace.n_trunk_moe {
+                        moe_idx * n_sel
+                    } else {
+                        0
+                    };
+                    self.stream
+                        .memcpy_dtod(
+                            &self.work.selected_ids.slice(0..n_sel),
+                            &mut trace.dev_buf.slice_mut(dst_off..dst_off + n_sel),
+                        )
+                        .map_err(failure)?;
+                }
                 if (matches!(store, DevExpertStore::Offloaded { .. })
                     || self.dump_profile.is_some())
                     && let Some(counts) = self.expert_counts.as_mut()
@@ -4872,6 +5097,11 @@ impl Qwen4ExpCuda {
 
     fn run_eval(&mut self, tokens: &[i32], position: u32, copy_logits: bool) -> Result<()> {
         let slot_idx = self.active_slot;
+        let trace_kind = if tokens.len() > 1 || position == 0 || (!copy_logits && !self.slots[slot_idx].in_decode) {
+            TraceBatchKind::Prefill
+        } else {
+            TraceBatchKind::Decode
+        };
         self.slots[slot_idx]
             .state
             .begin(tokens, position, &self.info)?;
@@ -4881,7 +5111,11 @@ impl Qwen4ExpCuda {
         let mut last_count = 0usize;
         while offset < tokens.len() {
             let take = (tokens.len() - offset).min(self.capacity);
-            self.forward_chunk(&tokens[offset..offset + take], position as usize + offset)?;
+            self.forward_chunk(
+                &tokens[offset..offset + take],
+                position as usize + offset,
+                trace_kind,
+            )?;
             offset += take;
             last_count = take;
         }
@@ -4903,6 +5137,11 @@ impl Qwen4ExpCuda {
         }
         let total = embeddings.len() / w;
         let slot_idx = self.active_slot;
+        let trace_kind = if total > 1 || position == 0 || (!copy_logits && !self.slots[slot_idx].in_decode) {
+            TraceBatchKind::Prefill
+        } else {
+            TraceBatchKind::Decode
+        };
         self.slots[slot_idx]
             .state
             .begin_embeddings(total, position, &self.info)?;
@@ -4913,7 +5152,7 @@ impl Qwen4ExpCuda {
         while offset < total {
             let take = (total - offset).min(self.capacity);
             let slice = &embeddings[offset * w..(offset + take) * w];
-            self.forward_chunk_embeddings(slice, position as usize + offset)?;
+            self.forward_chunk_embeddings(slice, position as usize + offset, trace_kind)?;
             offset += take;
             last_count = take;
         }
@@ -5254,6 +5493,11 @@ impl Qwen4ExpCuda {
             bell.wake();
         }
         self.run_layer_ffn(self.params.layers, 1)?;
+        if let Some(trace) = self.expert_trace.as_mut()
+            && let Some(mtp_moe_idx) = trace.moe_layer_idx[self.params.layers]
+        {
+            trace.flush_mtp_draft(&self.stream, (pos0 + n - 1) as u32, mtp_moe_idx)?;
+        }
         {
             let mw = self.mtp_work.as_mut().expect("mtp work");
             self.stream
@@ -5820,6 +6064,16 @@ impl Qwen4ExpCuda {
         } else {
             out.len() - 1
         };
+        if let Some(trace) = self.expert_trace.as_mut() {
+            trace.flush_trunk_batch(
+                &self.stream,
+                position as u32,
+                TraceBatchKind::Verify,
+                batch.len(),
+                evaluated,
+                Some((accepted, drafts.len())),
+            )?;
+        }
 
         if self.use_gdn_ro && batch.len() > 1 {
             let k_heads_i32 = self.params.k_heads as i32;
@@ -5996,10 +6250,11 @@ impl Backend for Qwen4ExpCuda {
 
     fn sample_greedy(&mut self) -> Result<i32> {
         self.flush_deferred_eval()?;
-        let slot = &self.slots[self.active_slot];
+        let slot = &mut self.slots[self.active_slot];
         if slot.state.failed || slot.state.position == 0 {
             return Err(Error::Invalid("no valid evaluation to sample from".into()));
         }
+        slot.in_decode = true;
         if let Some(tok) = slot.sampled_token {
             return Ok(tok);
         }
@@ -6042,6 +6297,7 @@ impl Backend for Qwen4ExpCuda {
             }
             s.mtp_last_end = Some(now);
         }
+        self.slots[slot].in_decode = true;
         Ok(out)
     }
 
@@ -6091,7 +6347,7 @@ impl Backend for Qwen4ExpCuda {
         let mut last_count = 0usize;
         while offset < tokens.len() {
             let take = (tokens.len() - offset).min(self.capacity);
-            self.forward_chunk(&tokens[offset..offset + take], offset)?;
+            self.forward_chunk(&tokens[offset..offset + take], offset, TraceBatchKind::Prefill)?;
             offset += take;
             last_count = take;
         }

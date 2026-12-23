@@ -46,6 +46,15 @@ pub(super) fn open(path: &Path, options: &EngineOptions) -> Result<Opened> {
             ));
         }
     }
+    if options.device != Device::Cuda {
+        let backend = match options.device {
+            Device::Cpu => "cpu",
+            Device::Vulkan => "vulkan",
+            Device::Metal => "metal",
+            Device::Cuda => unreachable!(),
+        };
+        crate::plt1::reject_plt2_for_backend(path, backend)?;
+    }
     let trained = crate::model_context_tokens(path)?;
     match options.device {
         Device::Cpu => open_cpu(path, options, trained),

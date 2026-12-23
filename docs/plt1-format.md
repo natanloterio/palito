@@ -2,7 +2,7 @@
 
 This guide covers the technical details behind Palito's GPU-native **`.palito` (`PLT1`)** model format, how to convert GGUF models to `PLT1`, how to bundle an `EAGLE-3` draft head, and all advanced CLI, server, and C API options.
 
-> **`.palito v2` (`PLT2`):** For Blackwell `sm_120a` native `NVFP4`, `RouterFp16`, `LmHeadTwoStage`, Paged Hadamard `K4V4` KV, Dual-ISA `AVX2` `T-MAC` CPU caches (`--optimize-host`), lossless `EB-MTP (E_max=24)`, Split-MoE / Zero-Copy DDR5 KV, and Tier 3 `3:1 Gated-DeltaNet` + `Engram` hybrid models (`--codec nvfp4`), see [plt2-architecture.md](plt2-architecture.md).
+> **`.palito v2` (`PLT2`)** is an experimental NVFP4 format for Blackwell GPUs. It runs only on CUDA, only for llama, qwen3 and qwen3moe models, and is much slower than PLT1 today. See [plt2-architecture.md](plt2-architecture.md) for what works.
 
 ---
 

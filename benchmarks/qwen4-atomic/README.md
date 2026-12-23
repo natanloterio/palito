@@ -8,7 +8,7 @@ Matrix: {UD-IQ1_S, AD-IQ3_S} × {8, 12, 16 GiB} × engines. The engines in `engi
 `palito` (`--draft none`), `palito-mtp` (`--draft mtp`), `palito-auto` (`--draft auto`),
 `llamacpp`, `llamacpp-mtp`, `atomic` (its default embedded MTP) and `atomic-nodraft`.
 
-## Latest results (palito 0.29 vs Atomic Engine r9)
+## Latest results (palito master after 0.28.0 vs Atomic Engine r9)
 
 RTX 5090, i9-14900K, `palito-mtp` against `atomic` with `ATOMIC_DIR` pointing at an r9 install,
 back to back in one session. Decode tok/s:
@@ -24,8 +24,12 @@ back to back in one session. Decode tok/s:
 | UD-IQ1_S 8 GiB, C1 (Atomic from an earlier run) | **289** | 267 |
 | AD-IQ3_S 8 GiB, C1 (Atomic from an earlier run) | **186** | 176 |
 
+An earlier session with the same r9 install (`r2-q0-atomic-r9`, 2026-12-20) measured Atomic
+higher at C1: 277 / 279 (UD-IQ1_S 12 / 16 GiB) and 259 / 294 (AD-IQ3_S 12 / 16 GiB). palito
+leads those too, by about 6% at UD-IQ1_S 12 GiB; Atomic varies about 10-12% between sessions.
+
 Accuracy at 16 GiB (thinking off): GSM8K 242/250 (96.8%) and tool calls 30/30 for palito on
-both quants. Greedy output is byte-identical with and without MTP. Every palito cell stayed
+both quants (no accuracy run of Atomic r9 exists; Atomic r5 scored 242/250 and 239/250). Greedy output is byte-identical with and without MTP. Every palito cell stayed
 within its cap (`within_cap`). The raw JSON is in `results/qwen4-atomic/r5-b9-h2h`, `r5-b9-ab`
 and `r5-acc` (local run outputs, not committed). The llama.cpp baseline is summarized in
 `results/qwen4-atomic/README.md`; [docs/performance.md](../../docs/performance.md#qwen4-35b-a3b-under-a-vram-cap-vs-atomic-engine-r9-and-llamacpp)

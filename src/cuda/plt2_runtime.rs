@@ -3261,9 +3261,26 @@ impl CudaPlt2Runtime {
                 let (arena, seq) = self.paged_kv.as_mut().unwrap();
                 // Capture existing seq buffer addresses if a CudaGraph is bound, or copy into `seq`
                 // in-place so `seq.seq_len_d` / `seq.block_table_d` device pointers stay invariant!
-                let (got_len, restored_seq) =
-                    arena.restore_sequence_from_prefix(&prompt_tokens[..restored_len])?;
-                debug_assert_eq!(got_len, restored_len);
+                //
+                // `restore_sequence_from_prefix` clamps its match to
+                // `clamp_prefix_tokens(len)` so at least one token is left to evaluate. Passing
+                // exactly `restored_len` tokens would therefore restore one page (16 tokens) less
+                // than the DeltaNet checkpoint, leaving the KV cache 16 positions behind the
+                // recurrent state. Pass one extra token so the clamp lands on `restored_len`
+                // (`restored_len < prompt_tokens.len()` because `kv_avail_len` was clamped the
+                // same way above).
+                let kv_probe = &prompt_tokens[..(restored_len + 1).min(prompt_tokens.len())];
+                let (got_len, restored_seq) = arena.restore_sequence_from_prefix(kv_probe)?;
+                if got_len != restored_len {
+                    for pid in &restored_seq.block_table {
+                        arena.allocator.release(*pid);
+                    }
+                    self.reset_state()?;
+                    return Err(Error::Invalid(format!(
+                        "dual prefix restore: KV pool restored {got_len} tokens but the DeltaNet \
+                         checkpoint covers {restored_len}"
+                    )));
+                }
                 seq.seq_len = restored_seq.seq_len;
                 seq.paged_len = restored_seq.paged_len;
                 seq.block_table = restored_seq.block_table.clone();
@@ -5886,6 +5903,13 @@ mod tests {
             "expected dual prefix restore of 128 tokens (2 checkpoints)"
         );
         assert_eq!(rt.current_seq_len(), 128);
+        // Both pools must land on the same boundary: the paged KV sequence has to cover the
+        // same 128 tokens the DeltaNet checkpoint restored (it used to stop one page short).
+        {
+            let (_, kv_seq) = rt.paged_kv.as_ref().expect("hybrid model has paged KV");
+            assert_eq!(kv_seq.seq_len, 128, "paged KV restored length");
+            assert_eq!(kv_seq.paged_len, 128, "paged KV sealed length");
+        }
 
         let logits_from_restored = rt
             .prefill(&prompt_turn2[restored_tokens..])

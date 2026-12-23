@@ -6,7 +6,7 @@
 //! reloaded until every covering [`Lease`] is dropped.
 
 use crate::{Error, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::ptr;
@@ -127,6 +127,8 @@ struct CacheState {
     lru_tail: u32,
     lru_len: usize,
     waiters: usize,
+    next_cap_ticket: u64,
+    cap_queue: VecDeque<u64>,
     stats: RamTierStats,
 }
 
@@ -147,6 +149,8 @@ impl CacheState {
             lru_tail: NONE,
             lru_len: 0,
             waiters: 0,
+            next_cap_ticket: 0,
+            cap_queue: VecDeque::new(),
             stats: RamTierStats::default(),
         }
     }
@@ -329,6 +333,30 @@ impl<S: SlotStore> Drop for LoadGuard<'_, S> {
     fn drop(&mut self) {
         if !self.committed {
             self.inner.rollback_load(self.pinned_hits, self.loading_jobs);
+        }
+    }
+}
+
+/// Ensures a capacity-waiter ticket is removed from `cap_queue` (and remaining
+/// waiters notified) if an `acquire` call unwinds before popping its ticket.
+struct TicketGuard<'a, S: SlotStore> {
+    inner: &'a TierInner<S>,
+    ticket: Option<u64>,
+}
+
+impl<S: SlotStore> Drop for TicketGuard<'_, S> {
+    fn drop(&mut self) {
+        if let Some(t) = self.ticket.take() {
+            let should_notify = {
+                let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = st.cap_queue.iter().position(|&x| x == t) {
+                    st.cap_queue.remove(pos);
+                }
+                st.waiters > 0
+            };
+            if should_notify {
+                self.inner.cv.notify_all();
+            }
         }
     }
 }
@@ -607,11 +635,20 @@ impl<S: SlotStore> RamTier<S> {
     /// - If another thread is currently loading one of `keys`, this call waits
     ///   without holding any slots. When that load succeeds, the waited key is
     ///   served as a cache hit; if it fails or panics, this call retries.
+    /// - **FIFO fairness for capacity waits:** acquires that cannot fit right
+    ///   away join a FIFO ticket queue so smaller concurrent acquires (both hits
+    ///   and misses) queue behind them instead of starving large requests.
+    ///   When no acquire is queued for capacity, uncontended acquires bypass
+    ///   the queue with zero heap allocation. An acquire waiting solely on an
+    ///   in-flight load (when enough capacity exists) does not enqueue, so
+    ///   unrelated acquires can proceed concurrently.
     /// - Requesting more unique keys than the cache's total `slots` returns
     ///   [`Error::Invalid`] immediately instead of waiting.
-    /// - **Re-entrancy restriction:** a thread must not call `acquire` while it
-    ///   already holds a [`Lease`] whose pinned slots block the new `acquire`
-    ///   from fitting, as the thread would wait forever on itself.
+    /// - **Re-entrancy restriction:** because queued capacity waiters block all
+    ///   subsequent acquires until they are served, a thread that already holds
+    ///   **any** [`Lease`] from this `RamTier` must not call `acquire` again
+    ///   until it has dropped that [`Lease`]. Doing so can deadlock behind a
+    ///   queued waiter that needs the slot held by the thread's first lease.
     pub fn acquire(&self, keys: &[ExpertKey]) -> Result<Lease> {
         if keys.is_empty() {
             return Ok(Lease {
@@ -632,10 +669,32 @@ impl<S: SlotStore> RamTier<S> {
 
         let mut scratch = SlotScratch::new(ukeys.len());
         let slot_scratch = scratch.as_mut_slice(ukeys.len());
+        let mut ticket_guard = TicketGuard {
+            inner: &self.inner,
+            ticket: None,
+        };
 
         loop {
-            let (pinned_hits, jobs) = {
+            let (pinned_hits, jobs, notify_after_unlock) = {
                 let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+
+                // Fairness gate: when uncontended, `cap_queue.front()` is a single
+                // `len == 0` check with zero allocation. If another waiter is ahead
+                // of us, enqueue (once) and wait without holding any slots.
+                if let Some(&front) = st.cap_queue.front() {
+                    if ticket_guard.ticket != Some(front) {
+                        if ticket_guard.ticket.is_none() {
+                            let t = st.next_cap_ticket;
+                            st.next_cap_ticket = t.wrapping_add(1);
+                            st.cap_queue.push_back(t);
+                            ticket_guard.ticket = Some(t);
+                        }
+                        st.waiters += 1;
+                        let mut st = self.inner.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        st.waiters -= 1;
+                        continue;
+                    }
+                }
 
                 let mut has_loading = false;
                 let mut unpinned_hits = 0usize;
@@ -650,8 +709,8 @@ impl<S: SlotStore> RamTier<S> {
                             }
                         }
                         Some(&Entry::Loading(_)) => {
+                            slot_scratch[i] = NONE;
                             has_loading = true;
-                            break;
                         }
                         None => {
                             slot_scratch[i] = NONE;
@@ -660,30 +719,52 @@ impl<S: SlotStore> RamTier<S> {
                     }
                 }
 
-                if has_loading {
-                    st.waiters += 1;
-                    let mut st = self.inner.cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                    st.waiters -= 1;
-                    continue;
-                }
-
                 // All-hit fast path: pin directly without allocating or scanning.
-                if absent_misses == 0 {
+                if !has_loading && absent_misses == 0 {
                     for &slot in slot_scratch.iter() {
                         st.pin_resident(slot);
                     }
                     st.stats.hits += ukeys.len() as u64;
+                    let popped = if let Some(my_t) = ticket_guard.ticket.take() {
+                        let front = st.cap_queue.pop_front();
+                        debug_assert_eq!(front, Some(my_t));
+                        true
+                    } else {
+                        false
+                    };
+                    let notify = popped && st.waiters > 0;
                     drop(st);
+                    if notify {
+                        self.inner.cv.notify_all();
+                    }
                     return Ok(self.build_lease(ukeys, slot_scratch));
                 }
 
                 let reclaimable = st.free_list.len() + st.lru_len;
-                if reclaimable < unpinned_hits + absent_misses {
+                let lacks_capacity = reclaimable < unpinned_hits + absent_misses;
+                if lacks_capacity || has_loading {
+                    // Only join the capacity queue when blocked on capacity (even if
+                    // a key is also loading). If we already hold the front ticket,
+                    // keep it across loading wakeups so new arrivals cannot starve us.
+                    if lacks_capacity && ticket_guard.ticket.is_none() {
+                        let t = st.next_cap_ticket;
+                        st.next_cap_ticket = t.wrapping_add(1);
+                        st.cap_queue.push_back(t);
+                        ticket_guard.ticket = Some(t);
+                    }
                     st.waiters += 1;
                     let mut st = self.inner.cv.wait(st).unwrap_or_else(|e| e.into_inner());
                     st.waiters -= 1;
                     continue;
                 }
+
+                let popped = if let Some(my_t) = ticket_guard.ticket.take() {
+                    let front = st.cap_queue.pop_front();
+                    debug_assert_eq!(front, Some(my_t));
+                    true
+                } else {
+                    false
+                };
 
                 // Pin all hits first so none of them remain in the LRU list and
                 // therefore none can be chosen as an eviction victim for misses.
@@ -704,8 +785,13 @@ impl<S: SlotStore> RamTier<S> {
                     }
                 }
 
-                (pinned_hits, jobs)
+                let notify = popped && st.waiters > 0;
+                (pinned_hits, jobs, notify)
             };
+
+            if notify_after_unlock {
+                self.inner.cv.notify_all();
+            }
 
             let mut guard = LoadGuard {
                 inner: &self.inner,
@@ -799,7 +885,6 @@ mod tests {
         // and concurrent reads from pinned slots without creating aliasing `&mut`.
         buf: Box<[UnsafeCell<u8>]>,
         load_calls: AtomicUsize,
-        loaded_keys: Mutex<Vec<ExpertKey>>,
         per_key_loads: Mutex<HashMap<ExpertKey, usize>>,
         fail_next: AtomicUsize,
         panic_next: AtomicBool,
@@ -830,7 +915,6 @@ mod tests {
                 slot_bytes,
                 buf: vec.into_boxed_slice(),
                 load_calls: AtomicUsize::new(0),
-                loaded_keys: Mutex::new(Vec::new()),
                 per_key_loads: Mutex::new(HashMap::new()),
                 fail_next: AtomicUsize::new(0),
                 panic_next: AtomicBool::new(false),
@@ -933,10 +1017,8 @@ mod tests {
                 }
             }
 
-            let mut loaded = self.loaded_keys.lock().unwrap();
             let mut counts = self.per_key_loads.lock().unwrap();
             for &(key, _) in jobs {
-                loaded.push(key);
                 *counts.entry(key).or_insert(0) += 1;
             }
             Ok(())
@@ -949,6 +1031,34 @@ mod tests {
 
     fn key(layer: u16, expert: u16) -> ExpertKey {
         ExpertKey { layer, expert }
+    }
+
+    fn wait_for_waiters<S: SlotStore>(tier: &RamTier<S>, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if tier.inner.state.lock().unwrap().waiters >= expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {expected} waiters"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn wait_for_cap_queue_len<S: SlotStore>(tier: &RamTier<S>, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if tier.inner.state.lock().unwrap().cap_queue.len() >= expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for cap_queue len >= {expected}"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
@@ -1118,18 +1228,24 @@ mod tests {
         // Pre-populate `resident`.
         drop(tier.acquire(&[resident]).unwrap());
         assert!(tier.contains(resident));
+        assert_eq!(store.loads_for(resident), 1);
 
-        // Fail a batch containing `resident` + two misses.
-        store.fail_next.store(1, Ordering::SeqCst);
+        // Fail mid-batch on `bad_b` AFTER `bad_a`'s slot has already been written.
+        *store.fail_on_key.lock().unwrap() = Some(bad_b);
         assert!(tier.acquire(&[resident, bad_a, bad_b]).is_err());
+        *store.fail_on_key.lock().unwrap() = None;
 
         // `resident` stays valid and unpinned; neither failed key is resident.
         assert!(tier.contains(resident));
         assert!(!tier.contains(bad_a));
         assert!(!tier.contains(bad_b));
 
-        // All 3 slots remain usable (none leaked): can acquire all 3 now.
+        // All 3 slots remain usable (none leaked): can acquire all 3 now, and
+        // `resident` must NOT be reloaded.
         let lease = tier.acquire(&[resident, bad_a, bad_b]).unwrap();
+        assert_eq!(store.loads_for(resident), 1);
+        assert_eq!(store.loads_for(bad_a), 1);
+        assert_eq!(store.loads_for(bad_b), 1);
         assert_eq!(
             FakeStore::read_slot(lease.ptr(resident), FAKE_SLOT_BYTES),
             FakeStore::expected_bytes(resident, FAKE_SLOT_BYTES)
@@ -1193,8 +1309,8 @@ mod tests {
             (lease.ptr(k) as usize, bytes)
         });
 
-        // Give t2 time to enter the wait on `k` being loaded.
-        thread::sleep(Duration::from_millis(20));
+        // Deterministically wait until t2 has entered `cv.wait` on `k`.
+        wait_for_waiters(&tier, 1);
         {
             let mut r = release.0.lock().unwrap();
             *r = true;
@@ -1257,7 +1373,7 @@ mod tests {
             FakeStore::read_slot(lease.ptr(k), FAKE_SLOT_BYTES)
         });
 
-        thread::sleep(Duration::from_millis(20));
+        wait_for_waiters(&tier, 1);
         {
             let mut r = release.0.lock().unwrap();
             *r = true;
@@ -1287,7 +1403,7 @@ mod tests {
             FakeStore::read_slot(l2.ptr(key(0, 2)), FAKE_SLOT_BYTES)
         });
 
-        thread::sleep(Duration::from_millis(30));
+        wait_for_waiters(&tier, 1);
         assert!(
             !acquired.load(Ordering::SeqCst),
             "second acquire must wait while all slots are leased"
@@ -1498,6 +1614,350 @@ mod tests {
     }
 
     #[test]
+    fn large_acquire_does_not_starve_under_continuous_small_acquires() {
+        let capacity = 4usize;
+        let store = FakeStore::new(capacity);
+        let tier = Arc::new(RamTier::new(Arc::clone(&store), capacity, 1).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(Barrier::new(5)); // 4 workers + main
+
+        // Pre-populate one hot key so workers exercise both hit and miss paths.
+        drop(tier.acquire(&[key(0, 0)]).unwrap());
+
+        let mut workers = Vec::new();
+        for wid in 0..4usize {
+            let tier = Arc::clone(&tier);
+            let stop = Arc::clone(&stop);
+            let started = Arc::clone(&started);
+            workers.push(thread::spawn(move || {
+                started.wait();
+                let mut step = wid;
+                while !stop.load(Ordering::Relaxed) {
+                    let k = if step % 2 == 0 {
+                        key(0, 0) // hit path
+                    } else {
+                        key(0, 1 + (step % 5) as u16) // miss/eviction path
+                    };
+                    let lease = tier.acquire(&[k]).unwrap();
+                    let _ = FakeStore::read_slot(lease.ptr(k), FAKE_SLOT_BYTES);
+                    thread::sleep(Duration::from_millis(2));
+                    drop(lease);
+                    step += 1;
+                }
+            }));
+        }
+
+        // Let workers get into steady state holding overlapping small leases.
+        started.wait();
+        thread::sleep(Duration::from_millis(5));
+
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let large_tier = Arc::clone(&tier);
+        let large_done = Arc::clone(&done);
+        let large_keys = [key(1, 0), key(1, 1), key(1, 2), key(1, 3)];
+        let large_handle = thread::spawn(move || {
+            let lease = large_tier.acquire(&large_keys).unwrap();
+            for &k in &large_keys {
+                assert_eq!(
+                    FakeStore::read_slot(lease.ptr(k), FAKE_SLOT_BYTES),
+                    FakeStore::expected_bytes(k, FAKE_SLOT_BYTES)
+                );
+            }
+            drop(lease);
+            let mut g = large_done.0.lock().unwrap();
+            *g = true;
+            large_done.1.notify_all();
+        });
+
+        let timeout = Duration::from_millis(400);
+        let deadline = Instant::now() + timeout;
+        let finished_in_time = {
+            let mut g = done.0.lock().unwrap();
+            while !*g {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (ng, wait_res) = done.1.wait_timeout(g, rem).unwrap();
+                g = ng;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+            *g
+        };
+
+        // Always stop and join workers before asserting so a failure never hangs.
+        stop.store(true, Ordering::SeqCst);
+        for w in workers {
+            w.join().unwrap();
+        }
+        large_handle.join().unwrap();
+
+        assert!(
+            finished_in_time,
+            "large acquire starved past {timeout:?} under continuous small acquires"
+        );
+    }
+
+    #[test]
+    fn loading_waiter_does_not_block_unrelated_acquires() {
+        let store = FakeStore::new(4);
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let k_loading = key(0, 0);
+        let k_other = key(0, 1);
+
+        {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            *store.on_load_enter.lock().unwrap() = Some(Arc::new(move |jobs| {
+                if jobs.iter().any(|&(k, _)| k == k_loading) {
+                    {
+                        let mut g = entered.0.lock().unwrap();
+                        *g = true;
+                        entered.1.notify_all();
+                    }
+                    let mut r = release.0.lock().unwrap();
+                    while !*r {
+                        r = release.1.wait(r).unwrap();
+                    }
+                }
+            }));
+        }
+
+        let tier = Arc::new(RamTier::new(Arc::clone(&store), 4, 1).unwrap());
+
+        // t1 starts loading `k_loading` and pauses inside `load`.
+        let t1_tier = Arc::clone(&tier);
+        let t1 = thread::spawn(move || {
+            let l = t1_tier.acquire(&[k_loading]).unwrap();
+            FakeStore::read_slot(l.ptr(k_loading), FAKE_SLOT_BYTES)
+        });
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+
+        // t2 waits for `k_loading` (has enough capacity, blocked only on loading).
+        let t2_tier = Arc::clone(&tier);
+        let t2 = thread::spawn(move || {
+            let l = t2_tier.acquire(&[k_loading]).unwrap();
+            FakeStore::read_slot(l.ptr(k_loading), FAKE_SLOT_BYTES)
+        });
+        wait_for_waiters(&tier, 1);
+        assert!(
+            tier.inner.state.lock().unwrap().cap_queue.is_empty(),
+            "loading-only waiter must not join cap_queue"
+        );
+
+        // t3 acquires an unrelated key while t1 is still inside `load` and t2 is waiting.
+        let l3 = tier.acquire(&[k_other]).unwrap();
+        assert_eq!(
+            FakeStore::read_slot(l3.ptr(k_other), FAKE_SLOT_BYTES),
+            FakeStore::expected_bytes(k_other, FAKE_SLOT_BYTES)
+        );
+        drop(l3);
+
+        // Release t1 and verify both t1 and t2 complete cleanly.
+        {
+            let mut r = release.0.lock().unwrap();
+            *r = true;
+            release.1.notify_all();
+        }
+        assert_eq!(
+            t1.join().unwrap(),
+            FakeStore::expected_bytes(k_loading, FAKE_SLOT_BYTES)
+        );
+        assert_eq!(
+            t2.join().unwrap(),
+            FakeStore::expected_bytes(k_loading, FAKE_SLOT_BYTES)
+        );
+    }
+
+    #[test]
+    fn queued_waiters_unblock_after_front_load_error_panic_retry_and_drop() {
+        // (A) Front queued waiter fails in `SlotStore::load` -> waiter behind it unblocks.
+        {
+            let store = FakeStore::new(2);
+            let tier = Arc::new(RamTier::new(Arc::clone(&store), 2, 1).unwrap());
+            let pin = tier.acquire(&[key(0, 0), key(0, 1)]).unwrap();
+
+            let t_front = {
+                let tier = Arc::clone(&tier);
+                thread::spawn(move || tier.acquire(&[key(1, 0), key(1, 1)]).is_err())
+            };
+            wait_for_cap_queue_len(&tier, 1);
+
+            let t_behind = {
+                let tier = Arc::clone(&tier);
+                thread::spawn(move || {
+                    let l = tier.acquire(&[key(2, 0)]).unwrap();
+                    FakeStore::read_slot(l.ptr(key(2, 0)), FAKE_SLOT_BYTES)
+                })
+            };
+            wait_for_cap_queue_len(&tier, 2);
+
+            store.fail_next.store(1, Ordering::SeqCst);
+            drop(pin);
+
+            assert!(t_front.join().unwrap(), "front waiter must observe error");
+            assert_eq!(
+                t_behind.join().unwrap(),
+                FakeStore::expected_bytes(key(2, 0), FAKE_SLOT_BYTES)
+            );
+            assert!(tier.inner.state.lock().unwrap().cap_queue.is_empty());
+        }
+
+        // (B) Front queued waiter panics in `SlotStore::load` -> waiter behind it unblocks.
+        {
+            let store = FakeStore::new(2);
+            let tier = Arc::new(RamTier::new(Arc::clone(&store), 2, 1).unwrap());
+            let pin = tier.acquire(&[key(0, 0), key(0, 1)]).unwrap();
+
+            let t_front = {
+                let tier = Arc::clone(&tier);
+                thread::spawn(move || {
+                    let _ = tier.acquire(&[key(3, 0), key(3, 1)]);
+                })
+            };
+            wait_for_cap_queue_len(&tier, 1);
+
+            let t_behind = {
+                let tier = Arc::clone(&tier);
+                thread::spawn(move || {
+                    let l = tier.acquire(&[key(4, 0)]).unwrap();
+                    FakeStore::read_slot(l.ptr(key(4, 0)), FAKE_SLOT_BYTES)
+                })
+            };
+            wait_for_cap_queue_len(&tier, 2);
+
+            store.panic_next.store(true, Ordering::SeqCst);
+            drop(pin);
+
+            assert!(t_front.join().is_err(), "front waiter must panic");
+            assert_eq!(
+                t_behind.join().unwrap(),
+                FakeStore::expected_bytes(key(4, 0), FAKE_SLOT_BYTES)
+            );
+            assert!(tier.inner.state.lock().unwrap().cap_queue.is_empty());
+        }
+
+        // (C) Front queued waiter waits on an in-flight load that fails, retries and
+        // succeeds -> waiter behind it unblocks and succeeds.
+        {
+            let store = FakeStore::new(2);
+            store.fail_next.store(1, Ordering::SeqCst);
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            {
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                let calls = AtomicUsize::new(0);
+                *store.on_load_enter.lock().unwrap() = Some(Arc::new(move |_| {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        {
+                            let mut g = entered.0.lock().unwrap();
+                            *g = true;
+                            entered.1.notify_all();
+                        }
+                        let mut r = release.0.lock().unwrap();
+                        while !*r {
+                            r = release.1.wait(r).unwrap();
+                        }
+                    }
+                }));
+            }
+
+            let tier = Arc::new(RamTier::new(Arc::clone(&store), 2, 1).unwrap());
+            let t_loader = {
+                let tier = Arc::clone(&tier);
+                thread::spawn(move || tier.acquire(&[key(5, 0), key(5, 1)]).is_err())
+            };
+            {
+                let mut g = entered.0.lock().unwrap();
+                while !*g {
+                    g = entered.1.wait(g).unwrap();
+                }
+            }
+
+            // `t_front` wants `key(5, 0)` (Loading) + `key(6, 0)` (Absent, 0 slots free):
+            // lacks capacity so joins `cap_queue` at front.
+            let t_front = {
+                let tier = Arc::clone(&tier);
+                thread::spawn(move || {
+                    let l = tier.acquire(&[key(5, 0), key(6, 0)]).unwrap();
+                    (
+                        FakeStore::read_slot(l.ptr(key(5, 0)), FAKE_SLOT_BYTES),
+                        FakeStore::read_slot(l.ptr(key(6, 0)), FAKE_SLOT_BYTES),
+                    )
+                })
+            };
+            wait_for_cap_queue_len(&tier, 1);
+
+            let t_behind = {
+                let tier = Arc::clone(&tier);
+                thread::spawn(move || {
+                    let l = tier.acquire(&[key(7, 0)]).unwrap();
+                    FakeStore::read_slot(l.ptr(key(7, 0)), FAKE_SLOT_BYTES)
+                })
+            };
+            wait_for_cap_queue_len(&tier, 2);
+
+            {
+                let mut r = release.0.lock().unwrap();
+                *r = true;
+                release.1.notify_all();
+            }
+
+            assert!(t_loader.join().unwrap(), "initial loader must fail");
+            let (b5, b6) = t_front.join().unwrap();
+            assert_eq!(b5, FakeStore::expected_bytes(key(5, 0), FAKE_SLOT_BYTES));
+            assert_eq!(b6, FakeStore::expected_bytes(key(6, 0), FAKE_SLOT_BYTES));
+            assert_eq!(
+                t_behind.join().unwrap(),
+                FakeStore::expected_bytes(key(7, 0), FAKE_SLOT_BYTES)
+            );
+            assert!(tier.inner.state.lock().unwrap().cap_queue.is_empty());
+        }
+
+        // (D) Dropping a `TicketGuard` directly removes the front ticket and unblocks
+        // any waiter queued behind it.
+        {
+            let store = FakeStore::new(2);
+            let tier = Arc::new(RamTier::new(Arc::clone(&store), 2, 1).unwrap());
+            let ticket_guard = {
+                let mut st = tier.inner.state.lock().unwrap();
+                let t = st.next_cap_ticket;
+                st.next_cap_ticket = t.wrapping_add(1);
+                st.cap_queue.push_back(t);
+                TicketGuard {
+                    inner: &tier.inner,
+                    ticket: Some(t),
+                }
+            };
+
+            let t_behind = {
+                let tier = Arc::clone(&tier);
+                thread::spawn(move || {
+                    let l = tier.acquire(&[key(8, 0)]).unwrap();
+                    FakeStore::read_slot(l.ptr(key(8, 0)), FAKE_SLOT_BYTES)
+                })
+            };
+            wait_for_cap_queue_len(&tier, 2);
+
+            drop(ticket_guard);
+            assert_eq!(
+                t_behind.join().unwrap(),
+                FakeStore::expected_bytes(key(8, 0), FAKE_SLOT_BYTES)
+            );
+            assert!(tier.inner.state.lock().unwrap().cap_queue.is_empty());
+        }
+    }
+
+    #[test]
     fn lease_outlives_ram_tier_and_is_send_sync() {
         fn assert_send_sync<T: Send + Sync + 'static>() {}
         assert_send_sync::<Lease>();
@@ -1594,7 +2054,7 @@ mod tests {
             FakeStore::read_slot(l.ptr(k), FAKE_SLOT_BYTES)
         });
 
-        thread::sleep(Duration::from_millis(20));
+        wait_for_waiters(&tier, 1);
         {
             let mut r = release.0.lock().unwrap();
             *r = true;

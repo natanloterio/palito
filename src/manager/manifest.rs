@@ -912,9 +912,9 @@ kind = "vlm"
 source = "registry:qwen3-vl-4b"
 residency = "pinned_gpu"
 
-[models.planner_14b]
+[models.planner_8b]
 kind = "llm"
-source = "registry:qwen3-14b"
+source = "registry:qwen3-8b"
 residency = "pinned_gpu"
 
 [models.grounder_4b]
@@ -955,7 +955,7 @@ tts = "tts"
 min_vram_mb = 20480
 
 [profiles.dual_24gb.roles]
-planner = "planner_14b"
+planner = "planner_8b"
 grounder = "grounder_4b"
 stt = "stt"
 tts = "tts"
@@ -1106,20 +1106,22 @@ impl Manifest {
                     "model '{id}' has an empty source"
                 )));
             }
-            SourceUri::parse(&spec.source).map_err(|err| {
+            let source = SourceUri::parse(&spec.source).map_err(|err| {
                 Error::Invalid(format!("model '{id}' has invalid source '{}': {err}", spec.source))
             })?;
+            reject_unloadable_source(id, "source", &spec.source, &source)?;
             if let Some(vocoder) = &spec.vocoder {
                 if vocoder.trim().is_empty() {
                     return Err(Error::Invalid(format!(
                         "model '{id}' has an empty vocoder source"
                     )));
                 }
-                SourceUri::parse(vocoder).map_err(|err| {
+                let vocoder_source = SourceUri::parse(vocoder).map_err(|err| {
                     Error::Invalid(format!(
                         "model '{id}' has invalid vocoder source '{vocoder}': {err}"
                     ))
                 })?;
+                reject_unloadable_source(id, "vocoder source", vocoder, &vocoder_source)?;
             }
             validate_model_consistency(id, spec, &self.runtime, None)?;
         }
@@ -1230,6 +1232,29 @@ fn is_gpu_backend(backend: &str) -> bool {
     GPU_BACKENDS
         .iter()
         .any(|b| b.eq_ignore_ascii_case(backend))
+}
+
+/// Rejects source schemes that parse but that the model loader cannot fetch yet
+/// (`gcs://`, `gs://`, `az://`, `http(s)://`), so the manifest fails at parse time
+/// instead of at model load.
+fn reject_unloadable_source(
+    id: &ModelId,
+    field: &str,
+    raw: &str,
+    source: &SourceUri,
+) -> Result<()> {
+    let scheme = match source {
+        SourceUri::Gcs { .. } => "gcs:// / gs://",
+        SourceUri::Azure { .. } => "az://",
+        SourceUri::Http { .. } => "http:// / https://",
+        SourceUri::Registry { .. } | SourceUri::HuggingFace { .. } | SourceUri::File { .. } => {
+            return Ok(());
+        }
+    };
+    Err(Error::Invalid(format!(
+        "model '{id}' {field} '{raw}': {scheme} sources are not supported yet; \
+         download the file and use a local path, registry:<name> or hf:<org>/<repo>[:<file>]"
+    )))
 }
 
 fn validate_backend_name(backend: &str, field: &str) -> Result<()> {

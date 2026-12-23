@@ -376,3 +376,23 @@ def test_atomic_command_gets_the_pack_name():
     cmd = render_cmd(cfg, "atomic", "ud-iq1_s", 8, None)
     assert cmd[cmd.index("--pack") + 1] == "ud-iq1_s"
     assert cmd[cmd.index("--draft") + 1] == "auto"
+
+
+def test_atomic_dir_follows_atomic_serve_env():
+    from run_matrix import atomic_dir
+    cfg = {"paths": {"atomic_dir": "/from/config"}}
+    with mock.patch.dict("os.environ", {"ATOMIC_DIR": "/from/env"}):
+        assert atomic_dir(cfg) == "/from/env"
+    with mock.patch.dict("os.environ", {}, clear=True):
+        assert atomic_dir(cfg) == "/from/config"
+
+
+def test_atomic_version_prefers_tag_and_falls_back_to_rev():
+    import run_matrix
+    cfg = {"paths": {"atomic_dir": "/x"}}
+    with mock.patch.object(run_matrix, "git_rev", return_value="abc"), \
+            mock.patch.object(run_matrix, "git_describe", return_value="atomic-v1-r9"):
+        assert run_matrix.atomic_version(cfg) == "atomic-v1-r9 abc"
+    with mock.patch.object(run_matrix, "git_rev", return_value="abc"), \
+            mock.patch.object(run_matrix, "git_describe", return_value=None):
+        assert run_matrix.atomic_version(cfg) == "abc"

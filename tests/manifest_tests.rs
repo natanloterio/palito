@@ -689,7 +689,8 @@ grounder = "grounder"
         "manifest with embedded SAS token in source URI must be rejected"
     );
 
-    // Clean gcs:// and az:// sources with sha256 pins must validate cleanly.
+    // Clean gcs:// and az:// URIs parse as SourceUri (above), but the loader
+    // cannot fetch them yet, so manifest validation rejects them up front.
     let clean_cloud_manifest = r#"
 manifest_version = 1
 
@@ -707,14 +708,24 @@ residency = "evictable_gpu"
 grounder = "gcp_grounder"
 backup_grounder = "az_grounder"
 "#;
-    let parsed = Manifest::from_toml_str(clean_cloud_manifest)
-        .expect("manifest with clean gcs:// and az:// URIs must parse");
-    assert!(
-        parsed
-            .models
-            .get(&ModelId::new("gcp_grounder"))
-            .unwrap()
-            .source_uri()
-            .is_ok()
-    );
+    let err = Manifest::from_toml_str(clean_cloud_manifest)
+        .expect_err("manifest with gcs:// / az:// sources must be rejected until supported")
+        .to_string();
+    assert!(err.contains("not supported yet"), "unexpected error: {err}");
+
+    let https_manifest = r#"
+manifest_version = 1
+
+[models.planner]
+kind = "llm"
+source = "https://cdn.example.com/models/qwen.gguf"
+residency = "pinned_gpu"
+
+[roles]
+planner = "planner"
+"#;
+    let err = Manifest::from_toml_str(https_manifest)
+        .expect_err("manifest with https:// source must be rejected until supported")
+        .to_string();
+    assert!(err.contains("not supported yet"), "unexpected error: {err}");
 }

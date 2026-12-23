@@ -163,7 +163,8 @@ enum Command {
     },
     /// Validate a palito.toml manifest and run a pre-flight VRAM dry-run check.
     Check {
-        /// Estimate VRAM usage and validate hardware fit without loading model weights.
+        /// No-op, kept for compatibility: check is always a dry run and never loads
+        /// model weights.
         #[arg(long)]
         dry_run: bool,
         /// Path to a palito.toml manifest (defaults to ./palito.toml if present, else embedded default).
@@ -360,12 +361,11 @@ fn parse_cli() -> Cli {
     Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
 }
 
-fn run_check(dry_run: bool, manifest_path: Option<PathBuf>, profile: Option<String>) -> Result<()> {
+fn run_check(manifest_path: Option<PathBuf>, profile: Option<String>) -> Result<()> {
     use palito::manager::manifest::{
         DefaultMetadataResolver, HardwareProbe, Manifest, PreflightStatus, estimate_vram,
     };
 
-    let _ = dry_run;
     let manifest = match manifest_path {
         Some(path) => {
             let text = std::fs::read_to_string(&path)?;
@@ -399,10 +399,10 @@ fn run_check(dry_run: bool, manifest_path: Option<PathBuf>, profile: Option<Stri
 fn execute() -> Result<()> {
     match parse_cli().command {
         Command::Check {
-            dry_run,
+            dry_run: _,
             manifest,
             profile,
-        } => run_check(dry_run, manifest, profile)?,
+        } => run_check(manifest, profile)?,
         Command::Completions { shell } => {
             clap_complete::generate(shell, &mut Cli::command(), "palito", &mut std::io::stdout());
         }

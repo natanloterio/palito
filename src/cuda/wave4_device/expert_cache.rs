@@ -487,10 +487,24 @@ impl ExpertLayerCache {
         res
     }
 
-    /// Frees this layer's VRAM slot buffers immediately so callers can allocate
-    /// lazy KV slots before re-allocating a smaller expert cache slab.
-    pub fn drop_vram_slots(&mut self) -> u64 {
+    /// Clears device pointer tables to cold fallbacks (`0` in `Tiered` mode, mapped
+    /// host pointers in `Full` mode) and frees this layer's VRAM slot buffers so no
+    /// table entry can ever point at freed VRAM even if a subsequent reallocation fails.
+    pub fn drop_vram_slots(&mut self, stream: &Arc<CudaStream>) -> Result<u64> {
         let freed = self.bytes_per_slot() * self.n_slots as u64;
+        for t in &mut self.tensors {
+            for e in 0..self.n_expert {
+                t.host_ptrs[e] = t.host_ptr(e);
+                if t.zero_dptr != 0 {
+                    t.host_zptrs[e] = t.zero_dptr;
+                }
+            }
+            stream.memcpy_htod(&t.host_ptrs, &mut t.ptrs).map_err(failure)?;
+            if t.zero_dptr != 0 {
+                stream.memcpy_htod(&t.host_zptrs, &mut t.zptrs).map_err(failure)?;
+            }
+        }
+        stream.synchronize().map_err(failure)?;
         for t in &mut self.tensors {
             t.slots = None;
             t.slots_dptr = 0;
@@ -500,29 +514,38 @@ impl ExpertLayerCache {
         self.n_slots = 0;
         self.set_partial(self.n_expert > 0);
         self.swap_pending = false;
-        freed
+        Ok(freed)
     }
 
     /// Re-allocates VRAM slots for `keep` (after `drop_vram_slots`) and updates
-    /// both resident and host-fallback pointer tables on `stream`.
+    /// both resident and host-fallback pointer tables on `stream`. On any error,
+    /// rolls back to 0 VRAM slots with cold pointer tables.
     pub fn realloc_vram_slots(&mut self, keep: &[usize], stream: &Arc<CudaStream>) -> Result<()> {
         let n_slots = keep.len().min(self.n_expert);
         self.n_slots = n_slots;
         self.set_partial(n_slots < self.n_expert);
         self.owner = vec![-1; n_slots];
-        if n_slots > 0 {
-            for t in &mut self.tensors {
-                let slots =
-                    unsafe { stream.alloc::<u8>(n_slots * t.expert_bytes) }.map_err(failure)?;
-                t.slots_dptr = slots.device_ptr(stream).0;
-                t.slots = Some(slots);
+        let res = (|| -> Result<()> {
+            if n_slots > 0 {
+                for t in &mut self.tensors {
+                    let slots =
+                        unsafe { stream.alloc::<u8>(n_slots * t.expert_bytes) }.map_err(failure)?;
+                    t.slots_dptr = slots.device_ptr(stream).0;
+                    t.slots = Some(slots);
+                }
             }
+            self.place(&keep[..n_slots], stream)
+        })();
+        if res.is_err() {
+            let _ = self.drop_vram_slots(stream);
         }
-        self.place(&keep[..n_slots], stream)
+        res
     }
 
     /// Re-allocates VRAM slots for `keep` (after `drop_vram_slots`) in `Tiered` mode,
     /// reading `keep` directly from disk via `loader` and updating `ptrs` (`0` for cold).
+    /// On any error (alloc or read), rolls back to 0 VRAM slots with `ptrs == 0` so
+    /// cold experts safely resolve through `RamTier`.
     pub fn realloc_vram_slots_tiered(
         &mut self,
         keep: &[usize],
@@ -533,15 +556,21 @@ impl ExpertLayerCache {
         self.n_slots = n_slots;
         self.set_partial(n_slots < self.n_expert);
         self.owner = vec![-1; n_slots];
-        if n_slots > 0 {
-            for t in &mut self.tensors {
-                let slots =
-                    unsafe { stream.alloc::<u8>(n_slots * t.expert_bytes) }.map_err(failure)?;
-                t.slots_dptr = slots.device_ptr(stream).0;
-                t.slots = Some(slots);
+        let res = (|| -> Result<()> {
+            if n_slots > 0 {
+                for t in &mut self.tensors {
+                    let slots =
+                        unsafe { stream.alloc::<u8>(n_slots * t.expert_bytes) }.map_err(failure)?;
+                    t.slots_dptr = slots.device_ptr(stream).0;
+                    t.slots = Some(slots);
+                }
             }
+            self.place_tiered(&keep[..n_slots], loader, stream)
+        })();
+        if res.is_err() {
+            let _ = self.drop_vram_slots(stream);
         }
-        self.place_tiered(&keep[..n_slots], loader, stream)
+        res
     }
 
     /// Updates this layer's hit statistics and decayed routing scores from `counts`,

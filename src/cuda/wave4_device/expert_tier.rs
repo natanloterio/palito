@@ -128,6 +128,10 @@ impl PinnedSlots {
         layers: Vec<TierLayerLayout>,
         loader: Arc<dyn ExpertSpanLoader>,
     ) -> Result<Self> {
+        if slots == 0 {
+            return Err(invalid("PinnedSlots requires at least 1 slot"));
+        }
+        validate_slot_layouts(&layers, slot_bytes)?;
         let total_bytes = slots
             .checked_mul(slot_bytes)
             .ok_or_else(|| invalid("tiered expert RAM slot buffer size overflow"))?;
@@ -223,6 +227,46 @@ impl SlotStore for PinnedSlots {
     }
 }
 
+/// Validates that every tensor in every layer fits within `[0..slot_bytes]` without
+/// overflow and that no two tensors in the same layer overlap. Enforces the safety
+/// precondition for `unsafe { slice::from_raw_parts_mut }` in `PinnedSlots::load`.
+pub(super) fn validate_slot_layouts(layers: &[TierLayerLayout], slot_bytes: usize) -> Result<()> {
+    if slot_bytes == 0 {
+        return Err(invalid("PinnedSlots slot_bytes must be non-zero"));
+    }
+    for (layer_idx, layer) in layers.iter().enumerate() {
+        for (ti, t) in layer.tensors.iter().enumerate() {
+            let end = t.slot_offset.checked_add(t.expert_bytes).ok_or_else(|| {
+                invalid(format!(
+                    "PinnedSlots layer {layer_idx} tensor {ti} offset ({}) + len ({}) overflows usize",
+                    t.slot_offset, t.expert_bytes
+                ))
+            })?;
+            if end > slot_bytes {
+                return Err(invalid(format!(
+                    "PinnedSlots layer {layer_idx} tensor {ti} range [{}..{end}) exceeds slot_bytes ({slot_bytes})",
+                    t.slot_offset
+                )));
+            }
+            for (tj, other) in layer.tensors.iter().enumerate().skip(ti + 1) {
+                let other_end = other.slot_offset.checked_add(other.expert_bytes).ok_or_else(|| {
+                    invalid(format!(
+                        "PinnedSlots layer {layer_idx} tensor {tj} offset ({}) + len ({}) overflows usize",
+                        other.slot_offset, other.expert_bytes
+                    ))
+                })?;
+                if t.slot_offset < other_end && other.slot_offset < end {
+                    return Err(invalid(format!(
+                        "PinnedSlots layer {layer_idx} tensors {ti} [{}..{end}) and {tj} [{}..{other_end}) overlap",
+                        t.slot_offset, other.slot_offset
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Shared device-mapped ring/ack header between `w4_tier_ring`/`w4_tier_wait` and
 /// the host server thread. Layout must match `struct W4TierHeader` in `src/cuda/wave4.cu`.
 #[repr(C)]
@@ -239,6 +283,7 @@ pub(super) struct TierHeader {
 struct TierServerShared {
     active: AtomicBool,
     shutdown: AtomicBool,
+    dead: AtomicBool,
     has_error: AtomicBool,
     error: Mutex<Option<Error>>,
     held_lease: Mutex<Option<Lease>>,
@@ -283,7 +328,7 @@ pub(super) fn validate_ram_limit(
     Ok(slots)
 }
 
-/// Owns the bounded pinned-RAM expert cache (`RamTier<Arc<PinnedSlots>>`), the
+/// Owns the bounded pinned-RAM expert cache (`RamTier<PinnedSlots>`), the
 /// mapped GPU/host ring buffers, the zeroed error-fallback slot, and the server thread.
 ///
 /// Drop ordering: callers MUST call `abort_and_stop()`, synchronize all GPU streams
@@ -336,6 +381,7 @@ impl ExpertTier {
         let shared = Arc::new(TierServerShared {
             active: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
             has_error: AtomicBool::new(false),
             error: Mutex::new(None),
             held_lease: Mutex::new(None),
@@ -452,18 +498,35 @@ impl ExpertTier {
     }
 
     #[inline]
-    pub fn has_error(&self) -> bool {
-        self.shared.has_error.load(Ordering::Acquire)
+    pub fn is_dead(&self) -> bool {
+        self.shared.dead.load(Ordering::Acquire)
     }
 
-    /// Clears the sticky request error flag and returns the first recorded error, if any.
+    #[inline]
+    pub fn has_error(&self) -> bool {
+        self.shared.has_error.load(Ordering::Acquire) || self.shared.dead.load(Ordering::Acquire)
+    }
+
+    /// Returns a clear error when the server thread has exited unexpectedly.
+    pub fn dead_error(&self) -> Error {
+        Error::Backend("tiered expert server thread exited unexpectedly".into())
+    }
+
+    /// Clears a transient per-request read error and returns the first recorded error,
+    /// if any. If the server thread died unexpectedly (`is_dead()`), the fatal state
+    /// remains latched so every later request on this engine also fails cleanly.
+    ///
     /// Caller MUST synchronize the GPU compute stream first so no queued kernels from
     /// the failed step remain in flight.
     pub fn take_error(&self) -> Option<Error> {
         let mut guard = self.shared.error.lock().unwrap_or_else(|e| e.into_inner());
         let err = guard.take();
-        self.shared.has_error.store(false, Ordering::Release);
-        err
+        if self.shared.dead.load(Ordering::Acquire) {
+            Some(err.unwrap_or_else(|| self.dead_error()))
+        } else {
+            self.shared.has_error.store(false, Ordering::Release);
+            err
+        }
     }
 
     pub fn stats(&self) -> RamTierStats {
@@ -508,6 +571,45 @@ impl Drop for ExpertTier {
     }
 }
 
+/// RAII guard installed at the entry of `server_loop`. Covers every exit path
+/// (panic, unwind, or unexpected return) except a normal `shutdown`:
+/// unconditionally publishes `header.abort = 1` so no `w4_tier_wait` kernel can
+/// spin forever, and latches `dead = true` + an error so the active request and
+/// every subsequent request on this engine fail cleanly without reading the
+/// fallback buffer as valid weights.
+struct ServerExitGuard {
+    hdr_ptr: *mut TierHeader,
+    shared: Arc<TierServerShared>,
+}
+
+impl Drop for ServerExitGuard {
+    fn drop(&mut self) {
+        // Always abort any spinning GPU wait kernel before the thread exits.
+        // SAFETY: `hdr_ptr` points to device-mapped pinned `TierHeader`, which
+        // stays alive until after `server.join()` in `ExpertTier::abort_and_stop`.
+        unsafe {
+            (&mut (*self.hdr_ptr).abort as *mut u32).write_volatile(1);
+        }
+        fence(Ordering::Release);
+        if !self.shared.shutdown.load(Ordering::Acquire) {
+            {
+                let mut err_guard = self
+                    .shared
+                    .error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if err_guard.is_none() {
+                    *err_guard = Some(Error::Backend(
+                        "tiered expert server thread exited unexpectedly".into(),
+                    ));
+                }
+            }
+            self.shared.dead.store(true, Ordering::Release);
+            self.shared.has_error.store(true, Ordering::Release);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn server_loop(
     hdr_raw: RawAddr,
@@ -520,6 +622,10 @@ fn server_loop(
     shared: Arc<TierServerShared>,
 ) {
     let hdr_ptr = hdr_raw.0 as *mut TierHeader;
+    let _exit_guard = ServerExitGuard {
+        hdr_ptr,
+        shared: Arc::clone(&shared),
+    };
     let list_ptr = list_raw.0 as *const i32;
     let dptrs_ptr = dptrs_raw.0 as *mut u64;
     let mut seen_ring = 0u32;
@@ -680,6 +786,99 @@ mod tests {
 
         let exact = validate_ram_limit(min_bytes, slot_bytes, n_expert).unwrap();
         assert_eq!(exact, 512);
+    }
+
+    #[test]
+    fn pinned_slots_refuses_overlapping_and_out_of_range_layouts() {
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        struct DummyLoader;
+        impl ExpertSpanLoader for DummyLoader {
+            fn read_many(&self, _jobs: &mut [(ReadSpan, &mut [u8])]) -> Result<()> {
+                Ok(())
+            }
+        }
+        let loader: Arc<dyn ExpertSpanLoader> = Arc::new(DummyLoader);
+
+        // Out-of-range: offset + len > slot_bytes.
+        let oob = vec![TierLayerLayout {
+            tensors: vec![TierTensorLayout {
+                file_idx: 0,
+                file_offset: 0,
+                expert_bytes: 300,
+                slot_offset: 256,
+            }],
+            expert_bytes_total: 300,
+        }];
+        let err = PinnedSlots::new(&ctx, 2, 512, oob, Arc::clone(&loader))
+            .err()
+            .expect("out-of-range tensor layout must be refused");
+        assert!(
+            err.to_string().contains("exceeds slot_bytes"),
+            "unexpected error: {err}"
+        );
+
+        // Overflow: offset + len overflows usize.
+        let overflow = vec![TierLayerLayout {
+            tensors: vec![TierTensorLayout {
+                file_idx: 0,
+                file_offset: 0,
+                expert_bytes: 64,
+                slot_offset: usize::MAX - 16,
+            }],
+            expert_bytes_total: 64,
+        }];
+        assert!(
+            PinnedSlots::new(&ctx, 2, 512, overflow, Arc::clone(&loader)).is_err(),
+            "overflowing tensor offset must be refused"
+        );
+
+        // Overlapping: tensor 0 [0..300) and tensor 1 [256..512) overlap on [256..300).
+        let overlap = vec![TierLayerLayout {
+            tensors: vec![
+                TierTensorLayout {
+                    file_idx: 0,
+                    file_offset: 0,
+                    expert_bytes: 300,
+                    slot_offset: 0,
+                },
+                TierTensorLayout {
+                    file_idx: 0,
+                    file_offset: 300,
+                    expert_bytes: 256,
+                    slot_offset: 256,
+                },
+            ],
+            expert_bytes_total: 556,
+        }];
+        let err = PinnedSlots::new(&ctx, 2, 512, overlap, Arc::clone(&loader))
+            .err()
+            .expect("overlapping tensor layouts must be refused");
+        assert!(
+            err.to_string().contains("overlap"),
+            "unexpected error: {err}"
+        );
+
+        // Valid disjoint layout within slot_bytes succeeds.
+        let valid = vec![TierLayerLayout {
+            tensors: vec![
+                TierTensorLayout {
+                    file_idx: 0,
+                    file_offset: 0,
+                    expert_bytes: 256,
+                    slot_offset: 0,
+                },
+                TierTensorLayout {
+                    file_idx: 0,
+                    file_offset: 256,
+                    expert_bytes: 256,
+                    slot_offset: 256,
+                },
+            ],
+            expert_bytes_total: 512,
+        }];
+        assert!(PinnedSlots::new(&ctx, 2, 512, valid, loader).is_ok());
     }
 
     #[test]

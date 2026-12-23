@@ -1210,6 +1210,23 @@ fn read_error_fails_request_only() {
         threads: 4,
     };
     let vram_limit = 4u64 << 30;
+    let prompt_text =
+        "Explain how NVMe queues and Linux O_DIRECT work together in high-throughput storage:";
+
+    // Clean reference run (all-in-RAM offload) to prove recovery has zero silent weight corruption.
+    let (prompt, ref_toks) = {
+        let mut ref_be = palito::cuda::open_backend(
+            path,
+            &config,
+            qwen4_ssd_options(vram_limit, None, palito::cuda::DraftMode::None, None),
+        )
+        .expect("open clean reference for recovery comparison");
+        let prompt = ref_be.tokenize(prompt_text).expect("tokenize");
+        let (toks, _) =
+            greedy_generate_tokens(ref_be.as_mut(), &prompt, 32).expect("clean reference decode");
+        (prompt, toks)
+    };
+
     let mut tier_be = palito::cuda::open_backend(
         path,
         &config,
@@ -1221,9 +1238,6 @@ fn read_error_fails_request_only() {
         ),
     )
     .expect("open tiered with injectable loader");
-    let prompt = tier_be
-        .tokenize("Explain how NVMe queues and Linux O_DIRECT work together in high-throughput storage:")
-        .expect("tokenize");
 
     // Arm the fault injector after model load so the 100th runtime read fails mid-request.
     armed.store(true, Ordering::Release);
@@ -1240,12 +1254,13 @@ fn read_error_fails_request_only() {
         "unexpected error: {err}"
     );
 
-    // Next request on the same engine must succeed cleanly and match a fresh run.
+    // Next request on the same engine must succeed cleanly and match the clean reference run.
     let (toks_after, _) = greedy_generate_tokens(tier_be.as_mut(), &prompt, 32)
         .expect("request 2 after read error must succeed");
     let (toks_repeat, _) = greedy_generate_tokens(tier_be.as_mut(), &prompt, 32)
         .expect("request 3 must also succeed");
-    assert_eq!(toks_after, toks_repeat, "recovered requests must be deterministic");
+    assert_eq!(toks_after, ref_toks, "recovered request 2 must match clean reference");
+    assert_eq!(toks_repeat, ref_toks, "recovered request 3 must match clean reference");
 }
 
 #[test]
@@ -1353,4 +1368,244 @@ fn ssd_tier_multi_slot_shrink() {
     let (toks1, _) = greedy_generate_tokens(sb.as_mut(), &prompt, 16).expect("slot 1 decode");
 
     assert_eq!(toks0, toks1, "slot 0 and shrunken slot 1 must match identically");
+}
+
+#[test]
+fn server_panic_fails_without_hang_and_poisons_engine() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let path = std::path::Path::new(QWEN4_IQ1S_PATH);
+    if !path.exists() {
+        eprintln!(
+            "skipping server_panic_fails_without_hang_and_poisons_engine: model missing at {}",
+            path.display()
+        );
+        return;
+    }
+
+    struct PanickingOnNthLoader {
+        inner: palito::expert_io::ExpertReader,
+        armed: Arc<AtomicBool>,
+        reads: Arc<AtomicUsize>,
+        panic_at: usize,
+    }
+
+    impl palito::cuda::ExpertSpanLoader for PanickingOnNthLoader {
+        fn read_many(
+            &self,
+            jobs: &mut [(palito::expert_io::ReadSpan, &mut [u8])],
+        ) -> palito::Result<()> {
+            if self.armed.load(Ordering::Acquire) {
+                let n = self.reads.fetch_add(1, Ordering::AcqRel) + 1;
+                if n == self.panic_at {
+                    panic!("injected loader panic on read #{n}");
+                }
+            }
+            self.inner.read_many(jobs)
+        }
+    }
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let factory = {
+        let armed = Arc::clone(&armed);
+        let reads = Arc::clone(&reads);
+        palito::cuda::ExpertLoaderFactory(Arc::new(move |paths: &[PathBuf]| {
+            let inner = palito::expert_io::ExpertReader::open(paths, 0)?;
+            Ok(Arc::new(PanickingOnNthLoader {
+                inner,
+                armed: Arc::clone(&armed),
+                reads: Arc::clone(&reads),
+                panic_at: 50,
+            }) as Arc<dyn palito::cuda::ExpertSpanLoader>)
+        }))
+    };
+
+    let config = Config {
+        context_tokens: 512,
+        batch_tokens: 512,
+        prefill_chunk: 96,
+        threads: 4,
+    };
+    let mut tier_be = palito::cuda::open_backend(
+        path,
+        &config,
+        qwen4_ssd_options(
+            4u64 << 30,
+            Some(QWEN4_IQ1S_EXPERT_BYTES / 4),
+            palito::cuda::DraftMode::None,
+            Some(factory),
+        ),
+    )
+    .expect("open tiered with panicking loader");
+    let prompt = tier_be
+        .tokenize("Describe how CUDA streams order memory fences between host and device:")
+        .expect("tokenize");
+
+    armed.store(true, Ordering::Release);
+    let t0 = std::time::Instant::now();
+    let err1 = greedy_generate_tokens(tier_be.as_mut(), &prompt, 128)
+        .expect_err("panicking server thread must fail the active request without hanging");
+    let dt1 = t0.elapsed();
+    let reads_seen = reads.load(Ordering::Acquire);
+    eprintln!(
+        "server_panic_fails_without_hang_and_poisons_engine: req1 failed in {:.3}s after {reads_seen} reads: {err1}",
+        dt1.as_secs_f64()
+    );
+    assert!(reads_seen >= 50, "expected panic on read #50, saw {reads_seen}");
+    assert!(
+        dt1 < std::time::Duration::from_secs(20),
+        "request took too long to fail after server panic: {dt1:?}"
+    );
+    assert!(
+        err1.to_string().contains("server thread exited unexpectedly"),
+        "unexpected req1 error: {err1}"
+    );
+
+    // Every later request on this engine must also fail cleanly and immediately,
+    // never hanging and never computing tokens from the zeroed fallback buffer.
+    let t1 = std::time::Instant::now();
+    let err2 = greedy_generate_tokens(tier_be.as_mut(), &prompt, 16)
+        .expect_err("subsequent request after server panic must also return Err");
+    let dt2 = t1.elapsed();
+    eprintln!(
+        "server_panic_fails_without_hang_and_poisons_engine: req2 failed in {:.3}s: {err2}",
+        dt2.as_secs_f64()
+    );
+    assert!(
+        dt2 < std::time::Duration::from_secs(5),
+        "subsequent request took too long to fail: {dt2:?}"
+    );
+    assert!(
+        err2.to_string().contains("server thread exited unexpectedly"),
+        "unexpected req2 error: {err2}"
+    );
+}
+
+#[test]
+fn shrink_read_error_preserves_slot0_exactness() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let path = std::path::Path::new(QWEN4_IQ1S_PATH);
+    if !path.exists() {
+        eprintln!(
+            "skipping shrink_read_error_preserves_slot0_exactness: model missing at {}",
+            path.display()
+        );
+        return;
+    }
+
+    struct ShrinkFailingLoader {
+        inner: palito::expert_io::ExpertReader,
+        fail_armed: Arc<AtomicBool>,
+        shrink_reads: Arc<AtomicUsize>,
+        fail_on: usize,
+    }
+
+    impl palito::cuda::ExpertSpanLoader for ShrinkFailingLoader {
+        fn read_many(
+            &self,
+            jobs: &mut [(palito::expert_io::ReadSpan, &mut [u8])],
+        ) -> palito::Result<()> {
+            if self.fail_armed.load(Ordering::Acquire) {
+                let n = self.shrink_reads.fetch_add(1, Ordering::AcqRel) + 1;
+                if n >= self.fail_on {
+                    return Err(palito::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!("injected shrink read failure on batch #{n}"),
+                    )));
+                }
+            }
+            self.inner.read_many(jobs)
+        }
+    }
+
+    let config = Config {
+        context_tokens: 512,
+        batch_tokens: 512,
+        prefill_chunk: 96,
+        threads: 4,
+    };
+    let vram_limit = 4u64 << 30;
+    let prompt_text =
+        "Explain how a two-level page cache avoids dangling pointers during slab reclamation:";
+
+    // Clean reference run (all-in-RAM offload) first, one engine at a time.
+    let (prompt, ref_toks) = {
+        let mut ref_be = palito::cuda::open_backend(
+            path,
+            &config,
+            qwen4_ssd_options(vram_limit, None, palito::cuda::DraftMode::None, None),
+        )
+        .expect("open clean reference for shrink error test");
+        let prompt = ref_be.tokenize(prompt_text).expect("tokenize");
+        let (toks, _) =
+            greedy_generate_tokens(ref_be.as_mut(), &prompt, 32).expect("ref decode");
+        (prompt, toks)
+    };
+
+    let fail_armed = Arc::new(AtomicBool::new(false));
+    let shrink_reads = Arc::new(AtomicUsize::new(0));
+    let factory = {
+        let fail_armed = Arc::clone(&fail_armed);
+        let shrink_reads = Arc::clone(&shrink_reads);
+        palito::cuda::ExpertLoaderFactory(Arc::new(move |paths: &[PathBuf]| {
+            let inner = palito::expert_io::ExpertReader::open(paths, 0)?;
+            Ok(Arc::new(ShrinkFailingLoader {
+                inner,
+                fail_armed: Arc::clone(&fail_armed),
+                shrink_reads: Arc::clone(&shrink_reads),
+                // Fail on the 3rd batch during shrink so layer 0 fails mid-place_tiered
+                // AND all remaining dropped layers stay un-reallocated.
+                fail_on: 3,
+            }) as Arc<dyn palito::cuda::ExpertSpanLoader>)
+        }))
+    };
+
+    let mut opts = qwen4_ssd_options(
+        vram_limit,
+        Some(QWEN4_IQ1S_EXPERT_BYTES / 4),
+        palito::cuda::DraftMode::None,
+        Some(factory),
+    );
+    opts.slots = 2;
+    let mut sb = palito::cuda::open_slot_backend(path, &config, opts)
+        .expect("open 2-slot tiered backend");
+
+    sb.select_slot(0).expect("select slot 0");
+    let (toks_before, _) =
+        greedy_generate_tokens(sb.as_mut(), &prompt, 32).expect("slot 0 before shrink");
+    assert_eq!(toks_before, ref_toks, "slot 0 before shrink must match reference");
+
+    // Trigger a read error mid-shrink when activating slot 1.
+    fail_armed.store(true, Ordering::Release);
+    let shrink_err = sb
+        .select_slot(1)
+        .expect_err("select_slot(1) must return Err when shrink read fails");
+    fail_armed.store(false, Ordering::Release);
+    eprintln!(
+        "shrink_read_error_preserves_slot0_exactness: slot 1 shrink failed as expected after {} batches: {shrink_err}",
+        shrink_reads.load(Ordering::Acquire)
+    );
+    assert!(
+        shrink_err.to_string().contains("injected shrink read failure"),
+        "unexpected shrink error: {shrink_err}"
+    );
+    assert!(!sb.slot_allocated(1), "slot 1 must remain unallocated after shrink failure");
+
+    // Slot 0 must remain fully usable with ZERO dangling freed-VRAM pointers, producing
+    // exact reference tokens through the RAM tier.
+    sb.select_slot(0).expect("select slot 0 after failed shrink");
+    let (toks_after, _) =
+        greedy_generate_tokens(sb.as_mut(), &prompt, 32).expect("slot 0 after failed shrink");
+    assert_eq!(
+        toks_after, ref_toks,
+        "slot 0 output after failed shrink must equal clean reference"
+    );
 }

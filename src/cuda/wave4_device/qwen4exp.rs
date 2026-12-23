@@ -2773,15 +2773,16 @@ impl Qwen4ExpCuda {
     /// Promotes the most-routed experts of every offloaded layer into VRAM on
     /// `self.swap_stream` using hysteresis and a global per-window swap cap.
     fn rebalance_experts(&mut self) -> Result<()> {
-        if ! self.counts_staged {
+        if !self.counts_staged {
             return Ok(());
         }
+        self.ensure_tier_alive()?;
         self.counts_staged = false;
         self.rebalances_done += 1;
         self.rebalanced_this_step = true;
-        let Some(pinned_counts) = self.pinned_counts.as_ref() else {
+        if self.pinned_counts.is_none() {
             return Ok(());
-        };
+        }
         if self.swap_in_flight || self.swap_lease.is_some() {
             self.swap_event.synchronize().map_err(failure)?;
             self.swap_in_flight = false;
@@ -2799,12 +2800,13 @@ impl Qwen4ExpCuda {
             }
         }
         self.counts_event.synchronize().map_err(failure)?;
+        self.check_tier_error()?;
         self.compute_event.record(&self.stream).map_err(failure)?;
         self.swap_stream
             .wait(&self.compute_event)
             .map_err(failure)?;
 
-        let counts = pinned_counts.as_slice();
+        let counts = self.pinned_counts.as_ref().expect("pinned_counts").as_slice();
         for (acc, &c) in self.profile_counts.iter_mut().zip(counts) {
             *acc += u64::from(c);
         }
@@ -2861,47 +2863,85 @@ impl Qwen4ExpCuda {
             } else {
                 None
             };
+            // Guard declared AFTER `promo_lease` so Rust drops it FIRST: on any error
+            // or unwind after queuing async HtoD copies on `swap_stream`, `swap_stream`
+            // is synchronized BEFORE `promo_lease` is dropped and unpins its RAM slots.
+            struct SwapDrainGuard<'a> {
+                stream: &'a CudaStream,
+                armed: bool,
+            }
+            impl Drop for SwapDrainGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let _ = self.stream.synchronize();
+                    }
+                }
+            }
+            let mut drain_guard = SwapDrainGuard {
+                stream: &self.swap_stream,
+                armed: true,
+            };
             let pinned_ptrs = self.pinned_ptrs.as_mut().expect("pinned_ptrs").as_mut_slice();
             let mut pinned_zptrs = self.pinned_zptrs.as_mut().map(|b| b.as_mut_slice());
             let mut idx = 0;
             let mut layer_swaps = Vec::with_capacity(proposals.len().min(n_expert));
-            while idx < proposals.len() {
-                let il = proposals[idx].layer;
-                layer_swaps.clear();
-                while idx < proposals.len() && proposals[idx].layer == il {
-                    layer_swaps.push((proposals[idx].incoming, proposals[idx].victim));
-                    idx += 1;
-                }
-                if let DevFfn::Moe {
-                    store: DevExpertStore::Offloaded { cache, .. },
-                    ..
-                } = &mut self.layers[il].ffn
-                {
-                    let ptr_slice = &mut pinned_ptrs[il * 3 * n_expert..(il + 1) * 3 * n_expert];
-                    if let Some(lease) = promo_lease.as_ref() {
-                        self.experts_moved += cache.apply_swaps_tiered(
-                            il,
-                            &layer_swaps,
-                            lease,
-                            ptr_slice,
-                            &self.swap_stream,
-                        )?;
-                    } else {
-                        let zptr_slice = pinned_zptrs
-                            .as_deref_mut()
-                            .map(|z| &mut z[il * 3 * n_expert..(il + 1) * 3 * n_expert]);
-                        self.experts_moved += cache.apply_swaps(
-                            &layer_swaps,
-                            ptr_slice,
-                            zptr_slice,
-                            &self.swap_stream,
-                        )?;
+            let swap_res: Result<()> = (|| {
+                while idx < proposals.len() {
+                    let il = proposals[idx].layer;
+                    layer_swaps.clear();
+                    while idx < proposals.len() && proposals[idx].layer == il {
+                        layer_swaps.push((proposals[idx].incoming, proposals[idx].victim));
+                        idx += 1;
+                    }
+                    if let DevFfn::Moe {
+                        store: DevExpertStore::Offloaded { cache, .. },
+                        ..
+                    } = &mut self.layers[il].ffn
+                    {
+                        let ptr_slice =
+                            &mut pinned_ptrs[il * 3 * n_expert..(il + 1) * 3 * n_expert];
+                        if let Some(lease) = promo_lease.as_ref() {
+                            self.experts_moved += cache.apply_swaps_tiered(
+                                il,
+                                &layer_swaps,
+                                lease,
+                                ptr_slice,
+                                &self.swap_stream,
+                            )?;
+                        } else {
+                            let zptr_slice = pinned_zptrs
+                                .as_deref_mut()
+                                .map(|z| &mut z[il * 3 * n_expert..(il + 1) * 3 * n_expert]);
+                            self.experts_moved += cache.apply_swaps(
+                                &layer_swaps,
+                                ptr_slice,
+                                zptr_slice,
+                                &self.swap_stream,
+                            )?;
+                        }
                     }
                 }
+                self.swap_event
+                    .record(&self.swap_stream)
+                    .map_err(failure)?;
+                Ok(())
+            })();
+            if let Err(err) = swap_res {
+                // `drain_guard` synchronizes `swap_stream` before `promo_lease` drops.
+                drop(drain_guard);
+                for layer in &mut self.layers {
+                    if let DevFfn::Moe {
+                        store: DevExpertStore::Offloaded { cache, .. },
+                        ..
+                    } = &mut layer.ffn
+                    {
+                        cache.swap_pending = false;
+                    }
+                }
+                drop(promo_lease);
+                return Err(err);
             }
-            self.swap_event
-                .record(&self.swap_stream)
-                .map_err(failure)?;
+            drain_guard.armed = false;
             self.swap_lease = promo_lease;
             self.swap_in_flight = true;
         }
@@ -2942,6 +2982,7 @@ impl Qwen4ExpCuda {
         if self.slots[slot].allocated {
             return Ok(());
         }
+        self.ensure_tier_alive()?;
         // Drain in-flight work on `self.stream` before shrinking expert-cache slabs
         // or allocating KV buffers for the newly activated slot.
         self.stream.synchronize().map_err(failure)?;
@@ -3014,7 +3055,9 @@ impl Qwen4ExpCuda {
                     } = &mut self.layers[il].ffn
                 {
                     let keep = cache.top_resident_experts(keep_n);
-                    dropped_bytes += cache.drop_vram_slots();
+                    // `drop_vram_slots` overwrites device `ptrs` with `0` (Tiered) or
+                    // mapped host pointers (Full) and synchronizes BEFORE freeing VRAM.
+                    dropped_bytes += cache.drop_vram_slots(&self.stream)?;
                     dropped.push((il, keep));
                 }
             }
@@ -3050,18 +3093,32 @@ impl Qwen4ExpCuda {
         })();
 
         let mut kept_bytes = 0u64;
+        let mut realloc_err: Option<Error> = None;
         for (il, keep) in &dropped {
             if let DevFfn::Moe {
                 store: DevExpertStore::Offloaded { cache, .. },
                 ..
             } = &mut self.layers[*il].ffn
             {
-                if let Some(tier) = self.expert_tier.as_ref() {
-                    cache.realloc_vram_slots_tiered(keep, tier.loader(), &self.stream)?;
+                let res = if let Some(tier) = self.expert_tier.as_ref() {
+                    cache.realloc_vram_slots_tiered(keep, tier.loader(), &self.stream)
                 } else {
-                    cache.realloc_vram_slots(keep, &self.stream)?;
+                    cache.realloc_vram_slots(keep, &self.stream)
+                };
+                match res {
+                    Ok(()) => {
+                        kept_bytes += cache.bytes_per_slot() * cache.n_slots() as u64;
+                    }
+                    Err(err) => {
+                        // The failing layer was already rolled back to 0 VRAM slots with
+                        // cold `ptrs` (`0` in Tiered mode), and all remaining layers in
+                        // `dropped` already had cold `ptrs` uploaded by `drop_vram_slots`.
+                        // Stop reallocating so no freed VRAM pointer exists anywhere and
+                        // slot 0 remains valid through the RAM tier.
+                        realloc_err = Some(err);
+                        break;
+                    }
                 }
-                kept_bytes += cache.bytes_per_slot() * cache.n_slots() as u64;
             }
         }
         let freed_bytes = dropped_bytes.saturating_sub(kept_bytes);
@@ -3089,6 +3146,9 @@ impl Qwen4ExpCuda {
             );
         }
 
+        if let Some(err) = realloc_err {
+            return Err(err);
+        }
         let (recurrent_state, mtp_pending_h) = alloc_result?;
         let s = &mut self.slots[slot];
         s.keys = keys;
@@ -3160,7 +3220,9 @@ impl Qwen4ExpCuda {
             }
             if let Some(tier) = self.expert_tier.as_ref() {
                 tier.release_lease();
-                let _ = tier.take_error();
+                if !tier.is_dead() {
+                    let _ = tier.take_error();
+                }
             }
         }
         if self.slots[slot].allocated {
@@ -3180,6 +3242,18 @@ impl Qwen4ExpCuda {
         self.slots[slot].mtp_window.reset_acceptance();
         self.prompt_rebalance_pending = true;
         self.rebalanced_this_step = false;
+        Ok(())
+    }
+
+    /// Returns `Err` immediately if the SSD tier server thread exited unexpectedly
+    /// so no subsequent request can hang or compute from the zeroed fallback buffer.
+    #[inline]
+    fn ensure_tier_alive(&self) -> Result<()> {
+        if let Some(tier) = self.expert_tier.as_ref()
+            && tier.is_dead()
+        {
+            return Err(tier.dead_error());
+        }
         Ok(())
     }
 
@@ -3378,6 +3452,7 @@ impl Qwen4ExpCuda {
         start_pos: usize,
         save_snaps: bool,
     ) -> Result<()> {
+        self.ensure_tier_alive()?;
         if self.counts_staged {
             self.rebalance_experts()?;
         }
@@ -3435,6 +3510,7 @@ impl Qwen4ExpCuda {
         start_pos: usize,
         trace_kind: TraceBatchKind,
     ) -> Result<()> {
+        self.ensure_tier_alive()?;
         let w = self.params.width;
         let count = embeddings.len() / w;
         let slot_idx = self.active_slot;
@@ -5722,6 +5798,7 @@ impl Qwen4ExpCuda {
     /// that pair's output residual in `h_in` row 0 for the next chained draft.
     /// The trunk's `work.res_hc` is kept.
     fn mtp_forward(&mut self, tokens: &[i32], pos0: usize, draft: bool) -> Result<Option<(i32, f32)>> {
+        self.ensure_tier_alive()?;
         let n = tokens.len();
         let slot_idx = self.active_slot;
         let kv_pos = self.slots[slot_idx].mtp_kv_pos;
@@ -6556,11 +6633,13 @@ impl Backend for Qwen4ExpCuda {
     }
 
     fn evaluate(&mut self, tokens: &[i32], position: u32) -> Result<()> {
+        self.ensure_tier_alive()?;
         self.slots[self.active_slot].deferred_token = None;
         self.run_eval(tokens, position, true)
     }
 
     fn evaluate_for_sampling(&mut self, tokens: &[i32], position: u32) -> Result<()> {
+        self.ensure_tier_alive()?;
         let slot_idx = self.active_slot;
         self.slots[slot_idx].deferred_token = None;
         if tokens.len() == 1 && !self.draft_arms.is_empty() {
@@ -6583,6 +6662,7 @@ impl Backend for Qwen4ExpCuda {
     }
 
     fn evaluate_embeddings(&mut self, embeddings: &[f32], position: u32) -> Result<()> {
+        self.ensure_tier_alive()?;
         self.slots[self.active_slot].deferred_token = None;
         self.run_eval_embeddings(embeddings, position, true)
     }
@@ -6592,11 +6672,13 @@ impl Backend for Qwen4ExpCuda {
         embeddings: &[f32],
         position: u32,
     ) -> Result<()> {
+        self.ensure_tier_alive()?;
         self.slots[self.active_slot].deferred_token = None;
         self.run_eval_embeddings(embeddings, position, false)
     }
 
     fn sample_greedy(&mut self) -> Result<i32> {
+        self.ensure_tier_alive()?;
         self.flush_deferred_eval()?;
         let slot = &mut self.slots[self.active_slot];
         if slot.state.failed || slot.state.position == 0 {
@@ -6614,6 +6696,7 @@ impl Backend for Qwen4ExpCuda {
     }
 
     fn sample_tokens(&mut self, maximum: usize, mode: GenerationMode) -> Result<Vec<i32>> {
+        self.ensure_tier_alive()?;
         if maximum == 0 {
             return Err(Error::Invalid("sample maximum must be positive".into()));
         }
@@ -6686,6 +6769,7 @@ impl Backend for Qwen4ExpCuda {
     }
 
     fn embed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        self.ensure_tier_alive()?;
         if tokens.is_empty()
             || tokens.len() > self.info.context_tokens as usize
             || tokens
@@ -6756,6 +6840,7 @@ impl SlotBackend for Qwen4ExpCuda {
     }
 
     fn device_alive(&mut self) -> Result<()> {
+        self.ensure_tier_alive()?;
         self.stream.synchronize().map_err(failure)?;
         if let Some(tier) = self.expert_tier.as_ref() {
             tier.release_lease();

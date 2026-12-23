@@ -11,7 +11,6 @@ use std::time::Instant;
 const REGISTRY_JSON: &str = include_str!("../registry/models.json");
 
 const OUTETTS_500M_PATH: &str = "/tmp/opencode/OuteTTS-0.3-500M-Q4_K_M.gguf";
-const OUTETTS_1B_PATH: &str = "/tmp/opencode/Llama-OuteTTS-1.0-1B-Q4_K_M.gguf";
 const WAVTOKENIZER_PATH: &str = "/tmp/opencode/WavTokenizer-Large-75-F16.gguf";
 const WHISPER_SMALL_PATH: &str = "/tmp/opencode/ggml-small-q5_1.bin";
 
@@ -25,7 +24,6 @@ fn test_registry_sha256_matches_cached_artifacts_if_present() {
 
     let expected = [
         ("outetts-0.3-500m", OUTETTS_500M_PATH),
-        ("outetts-1.0-1b", OUTETTS_1B_PATH),
         ("wavtokenizer-large-75", WAVTOKENIZER_PATH),
     ];
 

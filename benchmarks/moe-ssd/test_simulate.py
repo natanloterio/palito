@@ -140,6 +140,63 @@ class SimulateTests(unittest.TestCase):
             res = simulate.simulate_records(recs, vram_slots=0, ram_slots=1, policy="lru")
             self.assertAlmostEqual(res.ram_hit_rate, 0.25)
 
+    def test_mtp_draft_does_not_advance_rebalance_window(self):
+        records = [
+            {"pos": 0, "kind": "decode", "tokens": 1, "committed": 1, "speculative": False, "layers": [[0]]},
+            {"pos": 1, "kind": "decode", "tokens": 1, "committed": 1, "speculative": False, "layers": [[1, 1, 1, 1]]},
+            {"pos": 2, "kind": "mtp_draft", "tokens": 1, "committed": 0, "speculative": True, "layers": [[]]},
+            {"pos": 3, "kind": "mtp_draft", "tokens": 1, "committed": 0, "speculative": True, "layers": [[]]},
+            {"pos": 4, "kind": "mtp_draft", "tokens": 1, "committed": 0, "speculative": True, "layers": [[]]},
+            {"pos": 5, "kind": "mtp_draft", "tokens": 1, "committed": 0, "speculative": True, "layers": [[]]},
+        ]
+        res = simulate.simulate_records(
+            records,
+            vram_slots=1,
+            ram_slots=1,
+            policy="lru",
+            rebalance_every=4,
+        )
+        # Only 2 trunk tokens ran (< rebalance_every=4), so mtp_draft must not trigger rebalance.
+        self.assertEqual(res.vram_promotions, 0)
+
+    def test_cold_fill_counts_once_in_vram_score(self):
+        # Record 0 cold-fills expert 0 into VRAM (count=1). Record 1 accesses expert 1 twice (count=2).
+        # At rebalance (rebalance_every=2): score[0] must be 1.0 (not 1.95), so score[1]=2.0 >= 1.05*1.0+0.05=1.10
+        # promotes expert 1 into VRAM.
+        records = [
+            {"pos": 0, "kind": "decode", "tokens": 1, "committed": 1, "speculative": False, "layers": [[0]]},
+            {"pos": 1, "kind": "decode", "tokens": 1, "committed": 1, "speculative": False, "layers": [[1, 1]]},
+        ]
+        res = simulate.simulate_records(
+            records,
+            vram_slots=1,
+            ram_slots=1,
+            policy="lru",
+            rebalance_every=2,
+        )
+        self.assertEqual(res.vram_promotions, 1)
+
+    def test_vram_with_zero_ram_rates_sum_to_one(self):
+        records = [
+            {"pos": 0, "kind": "decode", "tokens": 1, "committed": 1, "speculative": False, "layers": [[0]]},
+            {"pos": 1, "kind": "decode", "tokens": 1, "committed": 1, "speculative": False, "layers": [[1, 1]]},
+            {"pos": 2, "kind": "decode", "tokens": 1, "committed": 1, "speculative": False, "layers": [[1]]},
+        ]
+        res = simulate.simulate_records(
+            records,
+            vram_slots=1,
+            ram_slots=0,
+            policy="lru",
+            expert_bytes=1_000_000,
+            rebalance_every=2,
+        )
+        self.assertEqual(res.vram_promotions, 1)
+        self.assertEqual(res.vram_hits, 1)
+        self.assertEqual(res.ram_hits, 0)
+        self.assertAlmostEqual(res.vram_hit_rate + res.ram_hit_rate + res.ssd_rate, 1.0)
+        # 2 demand misses + 1 background promotion read = 3 SSD expert reads total.
+        self.assertEqual(res.ssd_bytes_total, 3_000_000)
+
 
 if __name__ == "__main__":
     unittest.main()

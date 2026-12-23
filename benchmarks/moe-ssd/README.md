@@ -4,16 +4,17 @@ This directory contains the offline three-tier (VRAM → RAM → NVMe SSD) MoE e
 
 ## Decision
 
-- **Gate:** At least **10 tok/s** decode bandwidth ceiling with half of the experts in RAM (`6.2 GB/s` measured SSD bandwidth).
+- **Gate:** At least **10 tok/s** decode SSD-bandwidth ceiling with half of the experts in RAM (`6.2 GB/s` measured SSD bandwidth).
 - **Result:** **GO** — passes by **> 14× to 135×** across all 5 workloads, both eviction policies, and every tier interpretation:
-  - **VRAM 16 GiB (4,239 slots) × RAM 16 GiB (5,140 slots = 49.0% of experts), exclusive:** aggregate **1,356.6 tok/s** ceiling (LRU) / **1,358.6 tok/s** (decayed-freq), min workload **974.8 tok/s** (`4.57 MB/tok` from SSD — almost purely compulsory first-touch cold misses).
-  - **VRAM 16 GiB × RAM 16 GiB, non-inclusive (worst-case VRAM/RAM overlap):** aggregate **528.0 tok/s** (LRU, min **472.0 tok/s**) vs **352.5 tok/s** (decayed-freq).
+  - **VRAM 16 GiB (4,239 slots) × RAM 16 GiB (5,140 slots = 49.0% of experts), exclusive:** aggregate **1,356.78 tok/s** ceiling (LRU) / **1,358.57 tok/s** (decayed-freq), worst workload **974.77 tok/s** (`4.57 MB/tok` from SSD — almost purely compulsory first-touch cold misses).
+  - **VRAM 16 GiB × RAM 16 GiB, non-inclusive (worst-case VRAM/RAM overlap):** aggregate **579.14 tok/s** (LRU, worst workload **500.27 tok/s**) vs **350.66 tok/s** (decayed-freq).
   - **Strictest 50% total resident bound (5,248 / 10,496 experts across VRAM+RAM combined):**
-    - `VRAM 16 GiB (4,239) + RAM 3.14 GiB (1,009)`: **165.2 tok/s** (LRU, min **145.4 tok/s**).
-    - `VRAM 0 GiB + RAM 16.34 GiB (5,248)`: **170.1 tok/s** (LRU, min **145.8 tok/s**).
+    - `VRAM 16 GiB (4,239) + RAM 3.14 GiB (1,009)`: **163.83 tok/s** (LRU, worst workload **144.04 tok/s**).
+    - `VRAM 0 GiB + RAM 16.34 GiB (5,248)`: **170.05 tok/s** (LRU, worst workload **145.80 tok/s**).
+- **Important — What the Ceiling Measures:** The tok/s ceiling (`6.2 GB/s / SSD bytes per decode token`) counts **SSD bandwidth only** — it does **not** include GPU/CPU compute time, PCIe transfer time, or NVMe random-read latency, so it is an upper bound rather than an expected decode speed. Even when the SSD ceiling exceeds 1,000 tok/s, real decode speed is still bounded by GPU/CPU compute (today's all-in-RAM speed is **78.25 tok/s** mean) and by any unhidden NVMe read latency on cold misses.
 - **Policy selected for Task 3 (`RamTier`):** **LRU**.
-  - LRU outperforms decayed-frequency (`decay=0.95`, hysteresis `1.05 / 0.05` from `expert_cache.rs`) in every capacity-constrained regime: **-6.0%** SSD reads at exclusive `VRAM 16 GiB × RAM 8 GiB` (`434.3` vs `408.5 tok/s`), **-12.4% to -14.3%** across all 5 workloads at the strict 50%-total bound, and **-33.3% to -40.0%** in non-inclusive mode.
-  - Because `expert_cache.rs` (VRAM) already filters the hottest ~40% of experts (~89–92% of reads), RAM sees the remaining ~8–11% tail where local phase/topic recency dominates over long-horizon EWMA frequency. On an SSD miss, the 3.34 MB block is already in host memory, so unconditionally admitting it into RAM (LRU) avoids repeated misses caused by hysteresis blocking. LRU is also O(1) with no decay sweeps or tuning knobs.
+  - LRU outperforms decayed-frequency (`decay=0.95`, hysteresis `1.05 / 0.05` from `expert_cache.rs`) in every capacity-constrained regime: **-10.3%** SSD reads at exclusive `VRAM 16 GiB × RAM 8 GiB` (`434.99` vs `390.26 tok/s`), **-18.3% to -20.9%** across all 5 workloads at the strict 50%-total bound, and **-39.4% to -48.9%** in non-inclusive mode.
+  - Because `expert_cache.rs` (VRAM) already filters the hottest ~40% of experts (~89.8% of reads), RAM sees the remaining ~10% tail where local phase/topic recency dominates over long-horizon EWMA frequency. On an SSD miss, the 3.34 MB block is already in host memory, so unconditionally admitting it into RAM (LRU) avoids repeated misses caused by hysteresis blocking. LRU is also O(1) with no decay sweeps or tuning knobs.
 
 ## Hardware, Model, and Baseline All-in-RAM Speed
 
@@ -41,35 +42,35 @@ In every `verify` batch `[anchor, d_1, ..., d_k]` at `pos`, `anchor` is non-spec
 
 ## Simulation Results (Decode Only, Prefill Warms Cache)
 
+All aggregate percentages below are access-weighted across the 5 workloads (matching `results.json`).
+
 ### Primary Matrix: VRAM 16 GiB (4,239 slots) × RAM 8, 16, 24, 32 GiB (Exclusive Tiers)
 
-| RAM GiB (slots) | Policy | Mean VRAM hit | Mean RAM hit | Mean SSD miss | Mean SSD MB/tok | Aggregate Ceiling | Worst Workload Ceiling |
+| RAM GiB (slots) | Policy | VRAM hit | RAM hit | SSD miss | SSD MB/tok | Aggregate Ceiling | Worst Workload Ceiling |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **8 GiB** (2,570) | **LRU** | 90.41% | 8.12% | 1.46% | 14.27 | **434.34 tok/s** | 359.08 tok/s (`tool_calls`) |
-| **8 GiB** (2,570) | Decayed-freq | 90.40% | 8.04% | 1.55% | 15.18 | **408.52 tok/s** | 333.57 tok/s (`tool_calls`) |
-| **16 GiB** (5,140) | **LRU** | 90.41% | 9.12% | 0.47% | 4.57 | **1,356.58 tok/s** | 974.77 tok/s (`portuguese_chat`) |
-| **16 GiB** (5,140) | Decayed-freq | 90.41% | 9.12% | 0.47% | 4.56 | **1,358.57 tok/s** | 974.77 tok/s (`portuguese_chat`) |
-| **24 GiB** (7,710) | **LRU** | 90.41% | 9.13% | 0.47% | 4.53 | **1,368.39 tok/s** | 974.77 tok/s (`portuguese_chat`) |
-| **24 GiB** (7,710) | Decayed-freq | 90.41% | 9.13% | 0.47% | 4.53 | **1,368.39 tok/s** | 974.77 tok/s (`portuguese_chat`) |
-| **32 GiB** (10,280) | **LRU** | 90.41% | 9.13% | 0.47% | 4.53 | **1,368.39 tok/s** | 974.77 tok/s (`portuguese_chat`) |
-| **32 GiB** (10,280) | Decayed-freq | 90.41% | 9.13% | 0.47% | 4.53 | **1,368.39 tok/s** | 974.77 tok/s (`portuguese_chat`) |
+| **8 GiB** (2,570) | **LRU** | 89.80% | 8.74% | 1.46% | 14.25 | **434.99 tok/s** | 359.08 tok/s (`tool_calls`) |
+| **8 GiB** (2,570) | Decayed-freq | 89.79% | 8.58% | 1.63% | 15.89 | **390.26 tok/s** | 309.78 tok/s (`tool_calls`) |
+| **16 GiB** (5,140) | **LRU** | 89.80% | 9.73% | 0.47% | 4.57 | **1,356.78 tok/s** | 974.77 tok/s (`portuguese_chat`) |
+| **16 GiB** (5,140) | Decayed-freq | 89.80% | 9.73% | 0.47% | 4.56 | **1,358.57 tok/s** | 974.77 tok/s (`portuguese_chat`) |
+| **24 GiB** (7,710) | **LRU** | 89.80% | 9.74% | 0.46% | 4.53 | **1,368.39 tok/s** | 974.77 tok/s (`portuguese_chat`) |
+| **24 GiB** (7,710) | Decayed-freq | 89.80% | 9.74% | 0.46% | 4.53 | **1,368.39 tok/s** | 974.77 tok/s (`portuguese_chat`) |
+| **32 GiB** (10,280) | **LRU** | 89.80% | 9.74% | 0.46% | 4.53 | **1,368.39 tok/s** | 974.77 tok/s (`portuguese_chat`) |
+| **32 GiB** (10,280) | Decayed-freq | 89.80% | 9.74% | 0.46% | 4.53 | **1,368.39 tok/s** | 974.77 tok/s (`portuguese_chat`) |
 
 Why RAM 16 → 24 → 32 GiB plateaus at ~4.53 MB/tok: across a 1,000-token decode, each workload touches 8,639–9,608 unique experts total (of 10,496). Once `VRAM + RAM >= 9,379` slots (RAM 16 GiB exclusive), capacity misses drop near zero and remaining SSD traffic is almost purely compulsory first-touch cold misses for experts never seen during prefill (477 on `long_document` up to 1,903 on `portuguese_chat`).
 
 ### Sensitivity: Non-Inclusive RAM & Strict 50%-Total Bounds
 
-| Configuration | Policy | Mean SSD MB/tok | Aggregate Ceiling | Worst Workload Ceiling |
-|---|---|---:|---:|---:|
-| VRAM 16 GiB × RAM 8 GiB (non-inclusive) | **LRU** | 24.74 | **250.56 tok/s** | 222.21 tok/s |
-| VRAM 16 GiB × RAM 8 GiB (non-inclusive) | Decayed-freq | 41.27 | **150.22 tok/s** | 123.26 tok/s |
-| VRAM 16 GiB × RAM 16 GiB (non-inclusive) | **LRU** | 11.74 | **528.04 tok/s** | 472.01 tok/s |
-| VRAM 16 GiB × RAM 16 GiB (non-inclusive) | Decayed-freq | 17.59 | **352.47 tok/s** | 297.37 tok/s |
-| Strict 50% total: VRAM 16 GiB (4,239) + RAM 3.14 GiB (1,009) | **LRU** | 37.52 | **165.23 tok/s** | 145.43 tok/s |
-| Strict 50% total: VRAM 16 GiB (4,239) + RAM 3.14 GiB (1,009) | Decayed-freq | 42.84 | **144.71 tok/s** | 121.54 tok/s |
-| Strict 50% total: VRAM 0 GiB + RAM 16.34 GiB (5,248) | **LRU** | 36.46 | **170.05 tok/s** | 145.80 tok/s |
-| Strict 50% total: VRAM 0 GiB + RAM 16.34 GiB (5,248) | Decayed-freq | 42.54 | **145.74 tok/s** | 119.93 tok/s |
-
-**Caveat:** These ceilings bound steady-state SSD *bandwidth* (`6.2 GB/s / bytes_per_token`), not synchronous random-read tail latency. Real decode speed in Tasks 2–4 will depend on overlapping NVMe reads (e.g., parallel `pread`/`O_DIRECT` across missed experts in a layer) with GPU compute so cold misses do not serialize the forward pass.
+| Configuration | Policy | VRAM hit | RAM hit | SSD miss | SSD MB/tok | Aggregate Ceiling | Worst Workload Ceiling |
+|---|---|---:|---:|---:|---:|---:|---:|
+| VRAM 16 GiB × RAM 8 GiB (non-inclusive) | **LRU** | 89.80% | 7.88% | 2.32% | 22.61 | **274.24 tok/s** | 240.10 tok/s (`tool_calls`) |
+| VRAM 16 GiB × RAM 8 GiB (non-inclusive) | Decayed-freq | 89.75% | 5.71% | 4.54% | 44.26 | **140.07 tok/s** | 112.33 tok/s (`tool_calls`) |
+| VRAM 16 GiB × RAM 16 GiB (non-inclusive) | **LRU** | 89.80% | 9.10% | 1.10% | 10.71 | **579.14 tok/s** | 500.27 tok/s (`mixed`) |
+| VRAM 16 GiB × RAM 16 GiB (non-inclusive) | Decayed-freq | 89.80% | 8.39% | 1.81% | 17.68 | **350.66 tok/s** | 288.71 tok/s (`tool_calls`) |
+| Strict 50% total: VRAM 16 GiB (4,239) + RAM 3.14 GiB (1,009) | **LRU** | 89.85% | 6.26% | 3.88% | 37.84 | **163.83 tok/s** | 144.04 tok/s (`tool_calls`) |
+| Strict 50% total: VRAM 16 GiB (4,239) + RAM 3.14 GiB (1,009) | Decayed-freq | 89.75% | 5.50% | 4.75% | 46.29 | **133.95 tok/s** | 110.63 tok/s (`long_document`) |
+| Strict 50% total: VRAM 0 GiB + RAM 16.34 GiB (5,248) | **LRU** | 0.00% | 96.26% | 3.74% | 36.46 | **170.05 tok/s** | 145.80 tok/s (`tool_calls`) |
+| Strict 50% total: VRAM 0 GiB + RAM 16.34 GiB (5,248) | Decayed-freq | 0.00% | 95.27% | 4.73% | 46.08 | **134.54 tok/s** | 108.67 tok/s (`long_document`) |
 
 ## Usage
 

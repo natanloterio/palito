@@ -58,6 +58,8 @@ class SimResult:
     vram_hits: int
     ram_hits: int
     ssd_reads: int
+    ssd_demand_misses: int
+    ssd_promo_reads: int
     vram_promotions: int
     vram_hit_rate: float
     ram_hit_rate: float
@@ -191,7 +193,6 @@ class _RamDecayedFreq:
             cur_ts = self._last_used.get(k, 0)
             if raw != cur_raw or ts != cur_ts:
                 heapq.heappop(self._heap)
-                heapq.heappush(self._heap, (cur_raw, cur_ts, k))
                 continue
             return raw, k
         return None
@@ -290,7 +291,9 @@ def simulate_records(
         raise ValueError(f"unknown tier_mode: {tier_mode}")
 
     n_layers = len(records[0]["layers"])
-    # Distribute VRAM slots evenly across MoE layers (matching expert_cache::plan_slots).
+    # Cold-start uniform VRAM slot distribution across MoE layers (simplification vs
+    # production `expert_cache::plan_slots_seeded` + `QWEN4_ROUTER_PRIOR`, which
+    # preloads 75-133 slots/layer; uniform cold start is slightly more conservative).
     vram_cap = [0] * n_layers
     if vram_slots > 0 and n_layers > 0:
         base, rem = divmod(vram_slots, n_layers)
@@ -320,14 +323,15 @@ def simulate_records(
     decode_accesses = 0
     vram_hits = 0
     ram_hits = 0
-    ssd_reads = 0
+    ssd_demand_misses = 0
+    ssd_promo_reads = 0
     vram_promotions = 0
 
     routed_tokens_pending = 0
     prompt_rebalance_pending = True
 
     def rebalance_vram(is_decode: bool) -> None:
-        nonlocal vram_promotions, ssd_reads, prompt_rebalance_pending, routed_tokens_pending
+        nonlocal vram_promotions, ssd_promo_reads, prompt_rebalance_pending, routed_tokens_pending
         routed_tokens_pending = 0
         ram.on_decay_window()
 
@@ -362,7 +366,7 @@ def simulate_records(
                 in_ram = (l, e) in ram
                 if not in_ram:
                     if is_decode:
-                        ssd_reads += 1
+                        ssd_promo_reads += 1
                 elif tier_mode == "exclusive":
                     ram.remove((l, e))
                 vram_sets[l].add(e)
@@ -409,7 +413,7 @@ def simulate_records(
                     if ram_slots > 0:
                         continue
                     if is_decode:
-                        ssd_reads += 1
+                        ssd_promo_reads += 1
                 elif tier_mode == "exclusive":
                     ram.remove((l, inc))
                 vram_sets[l].remove(vic)
@@ -470,10 +474,9 @@ def simulate_records(
                     ram.touch(key, cnt)
                 else:
                     if not is_prefill:
-                        ssd_reads += 1
+                        ssd_demand_misses += 1
                     if len(vset) < vram_cap[l]:
                         vset.add(eid)
-                        vram_scores[l][eid] = vram_scores[l].get(eid, 0.0) + float(cnt)
                         if tier_mode == "non-inclusive":
                             ram.on_miss(key, cnt)
                         else:
@@ -481,15 +484,17 @@ def simulate_records(
                     else:
                         ram.on_miss(key, cnt)
 
-        routed_tokens_pending += tokens
-        if routed_tokens_pending >= rebalance_every:
-            rebalance_vram(is_decode=not is_prefill)
+        if kind != "mtp_draft":
+            routed_tokens_pending += tokens
+            if routed_tokens_pending >= rebalance_every:
+                rebalance_vram(is_decode=not is_prefill)
         prev_kind = kind
 
     total_acc = max(decode_accesses, 1)
     vram_hr = vram_hits / total_acc
     ram_hr = ram_hits / total_acc
-    ssd_r = ssd_reads / total_acc
+    ssd_r = ssd_demand_misses / total_acc
+    ssd_reads = ssd_demand_misses + ssd_promo_reads
     ssd_bytes_total = ssd_reads * expert_bytes
     ssd_bytes_per_token = ssd_bytes_total / decode_tokens if decode_tokens > 0 else 0.0
     ssd_mb_per_token = ssd_bytes_per_token / 1e6
@@ -520,6 +525,8 @@ def simulate_records(
         vram_hits=vram_hits,
         ram_hits=ram_hits,
         ssd_reads=ssd_reads,
+        ssd_demand_misses=ssd_demand_misses,
+        ssd_promo_reads=ssd_promo_reads,
         vram_promotions=vram_promotions,
         vram_hit_rate=vram_hr,
         ram_hit_rate=ram_hr,

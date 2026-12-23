@@ -43,6 +43,8 @@ One version for everything: `Cargo.toml` `[package] version`. The bindings follo
 
    Hosted macOS runners are sometimes cancelled for capacity; rerun the failed jobs on the same tag (`gh run rerun <run> --failed`). Maven Central can take 20 minutes or more to validate a deployment.
 
+**macOS runner.** The macOS jobs (`native` in `release.yml`, `bundle` in `cli-bundles.yml`) run on a self-hosted Apple Silicon runner with the labels `self-hosted`, `macOS`, `ARM64`, because hosted macOS arm64 runners are often stuck in the queue. That Mac has to be on and online when a tag is pushed or a release is published; otherwise the job waits for it. It needs full Xcode (for `xcrun metal`), `git`, `python3` and `gh`; the workflow installs Rust itself. Pull requests always use the hosted `macos-latest`, so code from forks never runs on the Mac. To use the hosted runner for a manual run instead, pick `macos_runner: github` when you start the workflow. To register the Mac: Settings > Actions > Runners > New self-hosted runner (macOS, ARM64), then run it as a service with `./svc.sh install && ./svc.sh start`.
+
 **Dry run:** Actions > release > Run workflow, with "dry_run" ticked (the default). Every package is built and checked (`cargo publish --dry-run`, `twine check`, `npm pack --dry-run`, `dotnet pack`, `mvn -P release verify`), and nothing is uploaded.
 
 The crates.io package holds only the library, the CLI, the C header and the CUDA kernels (`include` in `Cargo.toml`). The bindings load `libpalito` at run time from `$PALITO_LIBRARY` or the installed bundle, so their packages do not include it.

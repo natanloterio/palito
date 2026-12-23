@@ -2,6 +2,8 @@
 
 > Paths under `results/` name local run outputs (JSON checkpoints and summaries) that are not committed to the repository.
 
+> **This document is a snapshot of the code as of 2026-11-17.** Its evidence classes, line references and scope statements describe that revision. Much has been added since (the HTTP server, model hub, chat templates, many architectures, multi-model serving, audio and vision, MoE expert offload). [Subsystems added after the snapshot](#subsystems-added-after-the-snapshot) at the end lists them with pointers into the code; the [technical reference](technical-reference.md) and [CLI and server reference](plt1-format.md#3-cli--server-reference) describe current behavior.
+
 ## Scope, revision, and evidence
 
 This is a model of **the working tree refreshed on 2026-11-17**, including the
@@ -83,7 +85,7 @@ flowchart LR
 server. It loads a user-specified file; there is no model registry, discovery
 daemon, automatic download, listener, chat-template layer, token stream, or
 request scheduler. The remote adapter calls an existing service; it does not
-launch one. Provisioning scripts and benchmark service launchers are separate
+launch one. *(Snapshot statement; no longer true. See [Subsystems added after the snapshot](#subsystems-added-after-the-snapshot).)* Provisioning scripts and benchmark service launchers are separate
 entry points ([main.rs](../src/main.rs), `Command`;
 [download_model.py](../scripts/download_model.py), `main`, line 11;
 [benchmark_moe.py](../scripts/benchmark_moe.py), `server`, line 85).
@@ -1108,3 +1110,19 @@ application tests, inference workloads, model downloads or benchmarks were run.
 Keep both master copies synchronized and recheck parsing/rendering and readable
 layout after diagram edits. Revisit execution/memory and measurement provenance
 whenever ownership, dispatch, precision, reset or configuration semantics change.
+
+## Subsystems added after the snapshot
+
+Not covered by the evidence above, and not described with the same F/M/H/U rigor. Each entry names where to start reading.
+
+| Subsystem | Where | What it does |
+| --- | --- | --- |
+| HTTP server | `src/server/` (`mod.rs`, `openai.rs`, `anthropic.rs`, `responses.rs`, `embeddings.rs`, `slot_worker.rs`) | OpenAI and Anthropic APIs over axum, streaming, tool calling, JSON schema, `--parallel` slots with an active-decode cap |
+| Model hub | `src/hub/`, `registry/models.json` | `pull` / `list` / `rm`, curated registry names, Hugging Face and Ollama sources, resumable verified downloads |
+| Multi-model manager | `src/manager/`, `src/server/facade.rs` | `palito.toml` manifests with hardware profiles, VRAM arbiter (pinned, evictable, CPU-only), role routing, priority lanes, `palito check` pre-flight, UDS listener |
+| Vision | `src/vision/` (`cuda_vit.rs`, `qwen_vl.rs`) | Native CUDA Qwen-VL ViT encoder from an `mmproj` GGUF, 3D M-RoPE and DeepStack for `qwen2vl` / `qwen3vl` |
+| Audio | `src/audio/` (`cuda_stt.rs`, `loader.rs`, `tokenizer.rs`, `outetts.rs`, `wavtokenizer.rs`, `vad.rs`) | Whisper STT from whisper.cpp `.bin` files, OuteTTS + WavTokenizer 24 kHz TTS from GGUF, local VAD; `/v1/audio/*` endpoints |
+| Qwen4-35B-A3B (`qwen4exp`) | `src/cuda/wave4_device/qwen4exp.rs`, `cpu_bell.rs`, `draft_policy.rs`, `lookup.rs` | Expert offload to pinned host RAM under a VRAM cap with an async-rebalanced VRAM expert cache, CPU doorbell for cold experts, MTP / lookup drafting with multi-row verify, grouped MoE prefill, lazy slots |
+| DeepSeek-V4.1 Flash (`deepseek41`) | `src/cuda/deepseek41_device.rs`, `deepseek41.cu`, `engram.rs`, `engram_store.rs`, `moe_cache.rs` | mHC, CSA2/MLA, 3-tier (VRAM / host RAM / disk) 384-expert MoE with a TinyLFU expert cache, io_uring-backed Engram tables (experimental) |
+| Living Model auto-tune | `src/autotune/`, `src/tune_cmd.rs` | Usage telemetry, 1-bit overlays for cold experts and dense blocks on CPU and CUDA, Vault auto-healing ([living-model-autotune.md](living-model-autotune.md)) |
+| `.palito` formats | `src/plt1.rs`, `src/plt2.rs`, `src/cuda/plt2_runtime.rs` | GPU-native `PLT1` and `PLT2` containers ([plt1-format.md](plt1-format.md), [plt2-architecture.md](plt2-architecture.md)) |

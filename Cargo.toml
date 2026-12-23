@@ -5,14 +5,14 @@ edition = "2024"
 rust-version = "1.87"
 description = "Fast local LLM inference in Rust with custom CUDA, Vulkan, and Metal kernels, native Hugging Face & Ollama (GGUF + sharded safetensors) support, PLT1/PLT2 quantization, EAGLE-3 + SuffixDecoding speculative decoding, universal tool calling, and OpenAI/Anthropic-compatible APIs."
 default-run = "palito"
-license = "AGPL-3.0-only"
+license = "MIT"
 repository = "https://github.com/natanloterio/palito"
 homepage = "https://github.com/natanloterio/palito"
 readme = "README.md"
 keywords = ["llm", "gguf", "inference", "cuda", "qwen"]
 categories = ["science", "command-line-utilities"]
 # crates.io package: the library, the CLI, the C header and kernels only.
-include = ["/src/**", "/registry/models.json", "/include/**", "/build.rs", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/COMMERCIAL-LICENSE.md"]
+include = ["/src/**", "/registry/models.json", "/include/**", "/build.rs", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE"]
 
 [features]
 default = ["hub"]

@@ -571,12 +571,34 @@ impl Drop for ExpertTier {
     }
 }
 
+/// Publishes unexpected server-exit failure state (`error`, `dead`, `has_error`)
+/// strictly BEFORE releasing the GPU via `header.abort = 1`. That way any host
+/// thread whose `stream.synchronize()` / `memcpy_dtoh()` returns because the GPU
+/// observed `abort == 1` is guaranteed to see `dead == true`, `has_error == true`,
+/// and the recorded `error` in `check_tier_error()`.
+fn finish_server_exit(shared: &TierServerShared, mut write_abort: impl FnMut()) {
+    if !shared.shutdown.load(Ordering::Acquire) {
+        {
+            let mut err_guard = shared.error.lock().unwrap_or_else(|e| e.into_inner());
+            if err_guard.is_none() {
+                *err_guard = Some(Error::Backend(
+                    "tiered expert server thread exited unexpectedly".into(),
+                ));
+            }
+        }
+        shared.dead.store(true, Ordering::Release);
+        shared.has_error.store(true, Ordering::Release);
+        fence(Ordering::Release);
+    }
+    write_abort();
+    fence(Ordering::Release);
+}
+
 /// RAII guard installed at the entry of `server_loop`. Covers every exit path
 /// (panic, unwind, or unexpected return) except a normal `shutdown`:
-/// unconditionally publishes `header.abort = 1` so no `w4_tier_wait` kernel can
-/// spin forever, and latches `dead = true` + an error so the active request and
-/// every subsequent request on this engine fail cleanly without reading the
-/// fallback buffer as valid weights.
+/// latches `error`, `dead = true`, and `has_error = true` first, then publishes
+/// `header.abort = 1` so no `w4_tier_wait` kernel can spin forever and no caller
+/// can observe `abort` before the failure state is visible.
 struct ServerExitGuard {
     hdr_ptr: *mut TierHeader,
     shared: Arc<TierServerShared>,
@@ -584,29 +606,13 @@ struct ServerExitGuard {
 
 impl Drop for ServerExitGuard {
     fn drop(&mut self) {
-        // Always abort any spinning GPU wait kernel before the thread exits.
-        // SAFETY: `hdr_ptr` points to device-mapped pinned `TierHeader`, which
-        // stays alive until after `server.join()` in `ExpertTier::abort_and_stop`.
-        unsafe {
-            (&mut (*self.hdr_ptr).abort as *mut u32).write_volatile(1);
-        }
-        fence(Ordering::Release);
-        if !self.shared.shutdown.load(Ordering::Acquire) {
-            {
-                let mut err_guard = self
-                    .shared
-                    .error
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if err_guard.is_none() {
-                    *err_guard = Some(Error::Backend(
-                        "tiered expert server thread exited unexpectedly".into(),
-                    ));
-                }
+        finish_server_exit(&self.shared, || {
+            // SAFETY: `hdr_ptr` points to device-mapped pinned `TierHeader`, which
+            // stays alive until after `server.join()` in `ExpertTier::abort_and_stop`.
+            unsafe {
+                (&mut (*self.hdr_ptr).abort as *mut u32).write_volatile(1);
             }
-            self.shared.dead.store(true, Ordering::Release);
-            self.shared.has_error.store(true, Ordering::Release);
-        }
+        });
     }
 }
 
@@ -786,6 +792,52 @@ mod tests {
 
         let exact = validate_ram_limit(min_bytes, slot_bytes, n_expert).unwrap();
         assert_eq!(exact, 512);
+    }
+
+    #[test]
+    fn server_exit_publishes_error_before_abort() {
+        let make_shared = |shutdown: bool| TierServerShared {
+            active: AtomicBool::new(false),
+            shutdown: AtomicBool::new(shutdown),
+            dead: AtomicBool::new(false),
+            has_error: AtomicBool::new(false),
+            error: Mutex::new(None),
+            held_lease: Mutex::new(None),
+            rings: AtomicU64::new(0),
+            experts_served: AtomicU64::new(0),
+        };
+
+        // Unexpected exit: error, dead, and has_error MUST already be visible at the
+        // moment `header.abort = 1` is written.
+        let unexpected = make_shared(false);
+        let mut abort_written = false;
+        finish_server_exit(&unexpected, || {
+            assert!(
+                unexpected.dead.load(Ordering::Acquire),
+                "dead must be published before header.abort = 1"
+            );
+            assert!(
+                unexpected.has_error.load(Ordering::Acquire),
+                "has_error must be published before header.abort = 1"
+            );
+            assert!(
+                unexpected.error.lock().unwrap().is_some(),
+                "error must be recorded before header.abort = 1"
+            );
+            abort_written = true;
+        });
+        assert!(abort_written);
+
+        // Normal shutdown: abort is written without latching dead/has_error.
+        let normal = make_shared(true);
+        let mut shutdown_abort_written = false;
+        finish_server_exit(&normal, || {
+            assert!(!normal.dead.load(Ordering::Acquire));
+            assert!(!normal.has_error.load(Ordering::Acquire));
+            assert!(normal.error.lock().unwrap().is_none());
+            shutdown_abort_written = true;
+        });
+        assert!(shutdown_abort_written);
     }
 
     #[test]

@@ -3218,16 +3218,21 @@ impl CudaPlt2Runtime {
 
         if has_recurrent {
             let stride = self.checkpointer.stride();
-            if stride == 0 || prompt_tokens.len() < stride {
+            // Like the KV-only path below, always leave at least one prompt token unrestored so
+            // the caller still evaluates something and gets logits for it.
+            let max_ckpt_len = (prompt_tokens.len().saturating_sub(1) / stride.max(1)) * stride;
+            if stride == 0 || max_ckpt_len == 0 {
                 return Ok(0);
             }
-            let max_ckpt_len = (prompt_tokens.len() / stride) * stride;
 
             // Find how many tokens PagedKvArena can also match so BOTH pools restore at the
-            // exact same aligned boundary!
+            // exact same aligned boundary! The radix match clamps to `clamp_prefix_tokens(len)`,
+            // so probe with one token past `max_ckpt_len` (it exists: `max_ckpt_len < len`);
+            // probing with exactly `max_ckpt_len` tokens would cap the match one page short and
+            // the stride rounding below would then drop a whole checkpoint.
             let kv_avail_len = if let Some((arena, _)) = &mut self.paged_kv {
                 let (kv_matched, matched_blocks) =
-                    arena.match_and_acquire_prefix(&prompt_tokens[..max_ckpt_len]);
+                    arena.match_and_acquire_prefix(&prompt_tokens[..max_ckpt_len + 1]);
                 for pid in matched_blocks {
                     arena.allocator.release(pid);
                 }
@@ -3267,10 +3272,9 @@ impl CudaPlt2Runtime {
                 // exactly `restored_len` tokens would therefore restore one page (16 tokens) less
                 // than the DeltaNet checkpoint, leaving the KV cache 16 positions behind the
                 // recurrent state. Pass one extra token so the clamp lands on `restored_len`
-                // (`restored_len < prompt_tokens.len()` because `kv_avail_len` was clamped the
-                // same way above).
-                let kv_probe = &prompt_tokens[..(restored_len + 1).min(prompt_tokens.len())];
-                let (got_len, restored_seq) = arena.restore_sequence_from_prefix(kv_probe)?;
+                // (`restored_len <= max_ckpt_len < prompt_tokens.len()`).
+                let (got_len, restored_seq) =
+                    arena.restore_sequence_from_prefix(&prompt_tokens[..restored_len + 1])?;
                 if got_len != restored_len {
                     for pid in &restored_seq.block_table {
                         arena.allocator.release(*pid);

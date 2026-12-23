@@ -436,7 +436,12 @@ fn tier3_rtx5090_hybrid_deltanet_paged_k4v4_engram_and_graph_e2e() {
 
     // 2. Compare eager decode vs dual-checkpoint restore + captured CudaGraph replay bit-for-bit!
     let logits_eager = rt.step_decode(42, 128).unwrap();
-    let restored = rt.restore_prefix(&prompt_a).unwrap();
+    // `restore_prefix` always leaves at least one prompt token unrestored (the engine must
+    // evaluate it to get logits), so ask for `prompt_a + [42]`: the 128 cached tokens come
+    // back from the checkpoint and token 42 is the one replayed below.
+    let mut prompt_b = prompt_a.clone();
+    prompt_b.push(42);
+    let restored = rt.restore_prefix(&prompt_b).unwrap();
     assert_eq!(restored, 128);
     assert_eq!(rt.current_seq_len(), 128);
     rt.capture_decode_graph().unwrap();

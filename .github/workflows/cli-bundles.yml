@@ -20,6 +20,11 @@ on:
       tag:
         description: "Existing release tag to attach the bundles to (e.g. v0.16.0)"
         required: true
+      macos_runner:
+        description: "Where the macOS job runs: self-hosted (your Mac) or github (hosted macos-latest)"
+        type: choice
+        options: [self-hosted, github]
+        default: self-hosted
   pull_request:
     paths:
       - "scripts/package.sh"
@@ -58,7 +63,11 @@ jobs:
             features: vulkan
             exe: palito.exe
             archive: zip
-    runs-on: ${{ matrix.os }}
+    # macOS runs on the maintainer's self-hosted Apple Silicon runner for tag
+    # pushes, releases and manual runs (hosted macOS arm64 runners often sit in
+    # the queue). Pull requests always use the hosted runner, so code from forks
+    # never runs on that machine. Manual runs can pick macos_runner: github.
+    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name != 'pull_request' && inputs.macos_runner != 'github' && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.os }}
     defaults:
       run:
         shell: bash

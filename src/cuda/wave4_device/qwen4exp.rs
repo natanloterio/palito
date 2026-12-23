@@ -988,6 +988,7 @@ impl DevEmbedding {
                 length,
                 kind,
                 name,
+                ..
             } => {
                 use std::os::unix::fs::FileExt;
                 let mut host = MappedHostBuffer::<u8>::alloc_uninit(ctx, length)?;
@@ -1446,6 +1447,10 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     bell_seq: Option<CudaSlice<u32>>,
     bell_force_warps1: bool,
     cpu_bell: Option<super::cpu_bell::CpuBell>,
+    expert_tier: Option<super::expert_tier::ExpertTier>,
+    tier_seq: Option<CudaSlice<u32>>,
+    tier_eff_ptrs: Option<[CudaSlice<u64>; 3]>,
+    swap_lease: Option<crate::expert_ram::Lease>,
     swap_stream: Arc<CudaStream>,
     compute_event: CudaEvent,
     counts_event: CudaEvent,
@@ -1483,6 +1488,11 @@ impl Drop for Qwen4ExpCuda {
             // Abort any pending GPU bell wait before synchronizing streams.
             bell.shutdown();
         }
+        if let Some(tier) = self.expert_tier.as_mut() {
+            // Abort any spinning `w4_tier_wait` and join the server thread while mapped
+            // host buffers and `fallback_buf` are still alive, then drain both streams.
+            tier.abort_and_stop();
+        }
         if let Some(path) = self.dump_profile.take() {
             if let Some(counts_dev) = self.expert_counts.as_ref()
                 && let Ok(counts) = self.stream.clone_dtoh(counts_dev)
@@ -1506,6 +1516,10 @@ impl Drop for Qwen4ExpCuda {
         }
         self.stream.context().record_err(self.swap_stream.synchronize());
         self.stream.context().record_err(self.stream.synchronize());
+        self.swap_lease = None;
+        if let Some(tier) = self.expert_tier.as_mut() {
+            tier.release_lease();
+        }
     }
 }
 
@@ -1552,6 +1566,8 @@ impl Qwen4ExpCuda {
         let mut num_gdn_layers = 0usize;
         let mut expert_bytes_gpu = 0u64;
         let mut moe_layers = 0u64;
+        let mut max_tier_slot_bytes = 0usize;
+        let n_expert_cfg = model.params.n_expert.max(1);
         // Split MoE layers whose gate/up/down are all UD-IQ1_S i-quant kinds, i.e. the
         // only layers the grouped UD prefill (`q4e_grouped_ud_*`) can run on.
         let mut has_ud_experts = false;
@@ -1629,14 +1645,25 @@ impl Qwen4ExpCuda {
                     weight_bytes_gpu += tensor_gpu_bytes(router) + tensor_gpu_bytes(down_exps);
                     expert_bytes_gpu += tensor_gpu_bytes(down_exps);
                     moe_layers += 1;
+                    let down_eb = (tensor_gpu_bytes(down_exps) as usize) / n_expert_cfg;
                     match experts {
                         Qwen4MoeExperts::FusedGateUp(gu) => {
                             weight_bytes_gpu += tensor_gpu_bytes(gu);
                             expert_bytes_gpu += tensor_gpu_bytes(gu);
+                            let gu_eb = (tensor_gpu_bytes(gu) as usize) / n_expert_cfg;
+                            let layer_slot = super::expert_tier::align_up_256(gu_eb)
+                                + super::expert_tier::align_up_256(down_eb);
+                            max_tier_slot_bytes = max_tier_slot_bytes.max(layer_slot);
                         }
                         Qwen4MoeExperts::Split { gate, up } => {
                             weight_bytes_gpu += tensor_gpu_bytes(gate) + tensor_gpu_bytes(up);
                             expert_bytes_gpu += tensor_gpu_bytes(gate) + tensor_gpu_bytes(up);
+                            let gate_eb = (tensor_gpu_bytes(gate) as usize) / n_expert_cfg;
+                            let up_eb = (tensor_gpu_bytes(up) as usize) / n_expert_cfg;
+                            let layer_slot = super::expert_tier::align_up_256(gate_eb)
+                                + super::expert_tier::align_up_256(up_eb)
+                                + super::expert_tier::align_up_256(down_eb);
+                            max_tier_slot_bytes = max_tier_slot_bytes.max(layer_slot);
                             has_ud_experts |=
                                 [gate, up, down_exps].iter().all(|t| is_ud_expert_kind(t));
                         }
@@ -1823,6 +1850,17 @@ impl Qwen4ExpCuda {
             && (force_offload
                 || weight_bytes_gpu + work_bytes_gpu + (options.slots as u64) * slot_kv_bytes
                     > budget);
+        let tier_ram_limit = if offload_experts {
+            options
+                .ram_limit_bytes
+                .filter(|&limit| expert_bytes_gpu > limit)
+        } else {
+            None
+        };
+        let use_expert_tier = tier_ram_limit.is_some();
+        if let Some(ram_limit) = tier_ram_limit {
+            super::expert_tier::validate_ram_limit(ram_limit, max_tier_slot_bytes, p.n_expert)?;
+        }
         let draft_arms = draft_arms(options.draft.mode, mtp_model.is_some(), offload_experts);
         let verify_max = 1 + draft_arms
             .iter()
@@ -1954,6 +1992,8 @@ impl Qwen4ExpCuda {
         let output = model.output.map(&mut upload).transpose()?;
 
         let mut layers = Vec::with_capacity(model.layers.len());
+        let mut tier_file_paths: Vec<std::path::PathBuf> = Vec::new();
+        let mut tier_layouts: Vec<super::expert_tier::TierLayerLayout> = Vec::new();
         let mut qsa_cursor = 0usize;
         let mut gdn_cursor = 0usize;
 
@@ -2040,11 +2080,16 @@ impl Qwen4ExpCuda {
             };
 
             let ffn = match l.ffn {
-                Qwen4Ffn::Dense { gate, up, down } => DevFfn::Dense {
-                    gate: upload(gate)?,
-                    up: upload(up)?,
-                    down: upload(down)?,
-                },
+                Qwen4Ffn::Dense { gate, up, down } => {
+                    if use_expert_tier {
+                        tier_layouts.push(super::expert_tier::TierLayerLayout::default());
+                    }
+                    DevFfn::Dense {
+                        gate: upload(gate)?,
+                        up: upload(up)?,
+                        down: upload(down)?,
+                    }
+                }
                 Qwen4Ffn::Moe {
                     router,
                     experts,
@@ -2058,11 +2103,21 @@ impl Qwen4ExpCuda {
                                 (vec![gate, up, down_exps], false)
                             }
                         };
-                        DevExpertStore::Offloaded {
-                            cache: super::expert_cache::ExpertLayerCache::new(
-                                tensors, &cuda, &stream,
-                            )?,
-                            fused,
+                        if use_expert_tier {
+                            let (cache, layout) = super::expert_cache::ExpertLayerCache::new_tiered(
+                                tensors,
+                                &mut tier_file_paths,
+                                &stream,
+                            )?;
+                            tier_layouts.push(layout);
+                            DevExpertStore::Offloaded { cache, fused }
+                        } else {
+                            DevExpertStore::Offloaded {
+                                cache: super::expert_cache::ExpertLayerCache::new(
+                                    tensors, &cuda, &stream,
+                                )?,
+                                fused,
+                            }
                         }
                     } else {
                         let experts = match experts {
@@ -2120,6 +2175,27 @@ impl Qwen4ExpCuda {
         };
         drop(staging);
 
+        let (expert_tier, tier_seq, tier_eff_ptrs) = if let Some(ram_limit) = tier_ram_limit {
+            let tier = super::expert_tier::ExpertTier::new(
+                &cuda,
+                &tier_file_paths,
+                tier_layouts,
+                p.n_expert,
+                max_tier_slot_bytes,
+                ram_limit,
+                options.expert_loader,
+            )?;
+            let seq = stream.alloc_zeros::<u32>(2).map_err(failure)?;
+            let eff = [
+                stream.alloc_zeros::<u64>(p.n_expert).map_err(failure)?,
+                stream.alloc_zeros::<u64>(p.n_expert).map_err(failure)?,
+                stream.alloc_zeros::<u64>(p.n_expert).map_err(failure)?,
+            ];
+            (Some(tier), Some(seq), Some(eff))
+        } else {
+            (None, None, None)
+        };
+
         let mut expert_host_bytes = 0u64;
         let mut max_expert_tensor_bytes = 0usize;
         let mut any_fused_offload = false;
@@ -2160,19 +2236,35 @@ impl Qwen4ExpCuda {
                     }
                 }
                 let layer_prior = prior.get(il).map_or(&[][..], |r| &r[..]);
-                cache.allocate_slots(&initial, layer_prior, &stream)?;
+                if let Some(tier) = expert_tier.as_ref() {
+                    cache.allocate_slots_tiered(&initial, layer_prior, tier.loader(), &stream)?;
+                } else {
+                    cache.allocate_slots(&initial, layer_prior, &stream)?;
+                }
                 cached += cache.n_slots();
                 expert_host_bytes += cache.host_bytes();
                 weight_bytes_gpu += cache.bytes_per_slot() * cache.n_slots() as u64;
             }
             cached_total = cached;
             expert_total = p.n_expert * per_slot.len();
-            eprintln!(
-                "palito: qwen4exp expert offload: {cached} of {expert_total} experts cached in VRAM \
-                 ({:.2} GiB slots), {:.2} GiB in mapped host memory",
-                expert_slot_budget as f64 / (1u64 << 30) as f64,
-                expert_host_bytes as f64 / (1u64 << 30) as f64
-            );
+            if let Some(tier) = expert_tier.as_ref() {
+                let ram_bytes = (tier.slots() as u64) * (tier.slot_bytes() as u64);
+                eprintln!(
+                    "palito: qwen4exp expert SSD tier: {cached} of {expert_total} experts cached in VRAM \
+                     ({:.2} GiB slots), {} slots ({:.2} GiB) in pinned RAM cache, {:.2} GiB on SSD",
+                    expert_slot_budget as f64 / (1u64 << 30) as f64,
+                    tier.slots(),
+                    ram_bytes as f64 / (1u64 << 30) as f64,
+                    expert_host_bytes as f64 / (1u64 << 30) as f64
+                );
+            } else {
+                eprintln!(
+                    "palito: qwen4exp expert offload: {cached} of {expert_total} experts cached in VRAM \
+                     ({:.2} GiB slots), {:.2} GiB in mapped host memory",
+                    expert_slot_budget as f64 / (1u64 << 30) as f64,
+                    expert_host_bytes as f64 / (1u64 << 30) as f64
+                );
+            }
         }
 
         // Zero-slot + CPU doorbell pays off when a material fraction of experts miss
@@ -2181,12 +2273,14 @@ impl Qwen4ExpCuda {
         // 8G ~76.5-81.8% or AD-IQ3_S at 16G ~84-87%) or on scalar-only quants
         // (IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS), direct zero-copy PCIe reads are faster because
         // they avoid per-layer bell_ring/bell_add launches and host round-trips.
+        // In Tiered SSD mode the CPU doorbell is always off, whatever PALITO_BELL says.
         let bell_env = std::env::var("PALITO_BELL").ok();
         let bell_auto = expert_total > 0
             && cached_total * 100 < 70 * expert_total
             && trunk_bell_avx2
             && super::cpu_bell::is_avx2();
         let want_bell = offload_experts
+            && !use_expert_tier
             && !any_fused_offload
             && max_expert_tensor_bytes > 0
             && match bell_env.as_deref() {
@@ -2618,6 +2712,10 @@ impl Qwen4ExpCuda {
             bell_seq,
             bell_force_warps1,
             cpu_bell,
+            expert_tier,
+            tier_seq,
+            tier_eff_ptrs,
+            swap_lease: None,
             swap_stream,
             compute_event,
             counts_event,
@@ -2684,9 +2782,12 @@ impl Qwen4ExpCuda {
         let Some(pinned_counts) = self.pinned_counts.as_ref() else {
             return Ok(());
         };
-        if self.swap_in_flight {
+        if self.swap_in_flight || self.swap_lease.is_some() {
             self.swap_event.synchronize().map_err(failure)?;
             self.swap_in_flight = false;
+            // Drop the previous promotion's RAM lease BEFORE acquiring a new one so
+            // this thread never violates `RamTier`'s non-reentrancy contract.
+            self.swap_lease = None;
             for layer in &mut self.layers {
                 if let DevFfn::Moe {
                     store: DevExpertStore::Offloaded { cache, .. },
@@ -2724,15 +2825,42 @@ impl Qwen4ExpCuda {
                 );
             }
         }
-        let max_swaps = if self.prompt_rebalance_pending {
+        let mut max_swaps = if self.prompt_rebalance_pending {
             self.prompt_rebalance_pending = false;
             super::expert_cache::MAX_SWAPS_PER_WINDOW * 8
         } else {
             super::expert_cache::MAX_SWAPS_PER_WINDOW
         };
+        if let Some(tier) = self.expert_tier.as_ref() {
+            // In Tiered mode:
+            // 1. Only promote experts already resident in RAM (`tier.contains`).
+            // 2. Cap each promotion batch to `<= n_expert` keys so that with
+            //    `slots >= 2 * n_expert`, a promotion lease held while `swap_stream`
+            //    uploads can never block the server thread's `<= n_expert` layer
+            //    acquire (and vice versa).
+            proposals.retain(|p| {
+                tier.contains(crate::expert_ram::ExpertKey {
+                    layer: p.layer as u16,
+                    expert: p.incoming as u16,
+                })
+            });
+            max_swaps = max_swaps.min(n_expert);
+        }
         if !proposals.is_empty() {
             super::expert_cache::cap_window_swaps(&mut proposals, max_swaps);
             proposals.sort_by_key(|p| p.layer);
+            let promo_lease = if let Some(tier) = self.expert_tier.as_ref() {
+                let keys: Vec<crate::expert_ram::ExpertKey> = proposals
+                    .iter()
+                    .map(|p| crate::expert_ram::ExpertKey {
+                        layer: p.layer as u16,
+                        expert: p.incoming as u16,
+                    })
+                    .collect();
+                Some(tier.acquire_resident(&keys)?)
+            } else {
+                None
+            };
             let pinned_ptrs = self.pinned_ptrs.as_mut().expect("pinned_ptrs").as_mut_slice();
             let mut pinned_zptrs = self.pinned_zptrs.as_mut().map(|b| b.as_mut_slice());
             let mut idx = 0;
@@ -2750,16 +2878,31 @@ impl Qwen4ExpCuda {
                 } = &mut self.layers[il].ffn
                 {
                     let ptr_slice = &mut pinned_ptrs[il * 3 * n_expert..(il + 1) * 3 * n_expert];
-                    let zptr_slice = pinned_zptrs
-                        .as_deref_mut()
-                        .map(|z| &mut z[il * 3 * n_expert..(il + 1) * 3 * n_expert]);
-                    self.experts_moved +=
-                        cache.apply_swaps(&layer_swaps, ptr_slice, zptr_slice, &self.swap_stream)?;
+                    if let Some(lease) = promo_lease.as_ref() {
+                        self.experts_moved += cache.apply_swaps_tiered(
+                            il,
+                            &layer_swaps,
+                            lease,
+                            ptr_slice,
+                            &self.swap_stream,
+                        )?;
+                    } else {
+                        let zptr_slice = pinned_zptrs
+                            .as_deref_mut()
+                            .map(|z| &mut z[il * 3 * n_expert..(il + 1) * 3 * n_expert]);
+                        self.experts_moved += cache.apply_swaps(
+                            &layer_swaps,
+                            ptr_slice,
+                            zptr_slice,
+                            &self.swap_stream,
+                        )?;
+                    }
                 }
             }
             self.swap_event
                 .record(&self.swap_stream)
                 .map_err(failure)?;
+            self.swap_lease = promo_lease;
             self.swap_in_flight = true;
         }
         if any_offloaded && std::env::var("PALITO_EXPERT_STATS").is_ok_and(|v| v == "1") {
@@ -2822,9 +2965,10 @@ impl Qwen4ExpCuda {
             .next_multiple_of(32 << 20);
 
         // Drain any async expert-cache swap before resizing slabs or allocating KV.
-        if self.swap_in_flight {
+        if self.swap_in_flight || self.swap_lease.is_some() {
             self.swap_event.synchronize().map_err(failure)?;
             self.swap_in_flight = false;
+            self.swap_lease = None;
             for layer in &mut self.layers {
                 if let DevFfn::Moe {
                     store: DevExpertStore::Offloaded { cache, .. },
@@ -2834,6 +2978,10 @@ impl Qwen4ExpCuda {
                     cache.swap_pending = false;
                 }
             }
+        }
+        // `self.stream` is synchronized above, so release any held tier server lease.
+        if let Some(tier) = self.expert_tier.as_ref() {
+            tier.release_lease();
         }
 
         // Drop affected expert-cache slabs before allocating the new slot so peak
@@ -2908,7 +3056,11 @@ impl Qwen4ExpCuda {
                 ..
             } = &mut self.layers[*il].ffn
             {
-                cache.realloc_vram_slots(keep, &self.stream)?;
+                if let Some(tier) = self.expert_tier.as_ref() {
+                    cache.realloc_vram_slots_tiered(keep, tier.loader(), &self.stream)?;
+                } else {
+                    cache.realloc_vram_slots(keep, &self.stream)?;
+                }
                 kept_bytes += cache.bytes_per_slot() * cache.n_slots() as u64;
             }
         }
@@ -2988,6 +3140,29 @@ impl Qwen4ExpCuda {
     }
 
     fn reset_slot_state(&mut self, slot: usize) -> Result<()> {
+        if self.expert_tier.is_some() {
+            // Synchronize GPU streams before releasing the server's last lease and any
+            // in-flight promotion lease.
+            self.stream.synchronize().map_err(failure)?;
+            if self.swap_in_flight || self.swap_lease.is_some() {
+                self.swap_event.synchronize().map_err(failure)?;
+                self.swap_in_flight = false;
+                self.swap_lease = None;
+                for layer in &mut self.layers {
+                    if let DevFfn::Moe {
+                        store: DevExpertStore::Offloaded { cache, .. },
+                        ..
+                    } = &mut layer.ffn
+                    {
+                        cache.swap_pending = false;
+                    }
+                }
+            }
+            if let Some(tier) = self.expert_tier.as_ref() {
+                tier.release_lease();
+                let _ = tier.take_error();
+            }
+        }
         if self.slots[slot].allocated {
             self.stream
                 .memset_zeros(&mut self.slots[slot].recurrent_state)
@@ -3006,6 +3181,49 @@ impl Qwen4ExpCuda {
         self.prompt_rebalance_pending = true;
         self.rebalanced_this_step = false;
         Ok(())
+    }
+
+    /// Checks whether the SSD tier server recorded a read error during the current step.
+    /// On error: drains both CUDA streams, releases all leases, resets the tier's sticky
+    /// error flag so the next request starts clean, poisons the active slot, and returns `Err`.
+    fn check_tier_error(&mut self) -> Result<()> {
+        let has_err = self
+            .expert_tier
+            .as_ref()
+            .is_some_and(super::expert_tier::ExpertTier::has_error);
+        if !has_err {
+            return Ok(());
+        }
+        let _ = self.stream.synchronize();
+        if self.swap_in_flight || self.swap_lease.is_some() {
+            let _ = self.swap_event.synchronize();
+            self.swap_in_flight = false;
+            self.swap_lease = None;
+            for layer in &mut self.layers {
+                if let DevFfn::Moe {
+                    store: DevExpertStore::Offloaded { cache, .. },
+                    ..
+                } = &mut layer.ffn
+                {
+                    cache.swap_pending = false;
+                }
+            }
+        }
+        self.counts_staged = false;
+        self.routed_tokens_pending = 0;
+        let slot = &mut self.slots[self.active_slot];
+        slot.state.failed = true;
+        slot.deferred_token = None;
+        slot.sampled_token = None;
+        let err = self
+            .expert_tier
+            .as_ref()
+            .and_then(|t| {
+                t.release_lease();
+                t.take_error()
+            })
+            .unwrap_or_else(|| Error::Backend("tiered expert read failed".into()));
+        Err(err)
     }
 
     fn run_hc_mix_gpu(&mut self, il: usize, is_ffn: bool, count: usize) -> Result<()> {
@@ -3133,6 +3351,7 @@ impl Qwen4ExpCuda {
     ) -> Result<()> {
         let count = tokens.len();
         self.forward_chunk_inner(tokens, start_pos, false)?;
+        self.check_tier_error()?;
         if let Some(trace) = self.expert_trace.as_mut() {
             trace.flush_trunk_batch(&self.stream, start_pos as u32, trace_kind, count, count, None)?;
         }
@@ -3146,6 +3365,7 @@ impl Qwen4ExpCuda {
                 self.mtp_keep_pending(count, start_pos)?;
             }
         }
+        self.check_tier_error()?;
         if count > 1 && self.counts_staged {
             self.rebalance_experts()?;
         }
@@ -3262,6 +3482,9 @@ impl Qwen4ExpCuda {
             &hc_i32
         );
 
+        if let Some(tier) = self.expert_tier.as_ref() {
+            tier.wake();
+        }
         if count <= MOE_GROUP
             && let Some(bell) = self.cpu_bell.as_ref()
         {
@@ -4159,6 +4382,40 @@ impl Qwen4ExpCuda {
                     unsafe { args.launch(cfg) }.map_err(failure)?;
                 }
 
+                let use_tier = matches!(store, DevExpertStore::Offloaded { .. })
+                    && self.expert_tier.is_some();
+                if use_tier
+                    && let DevExpertStore::Offloaded { cache, .. } = store
+                {
+                    if self.swap_in_flight && cache.swap_pending {
+                        self.stream.wait(&self.swap_event).map_err(failure)?;
+                        self.swap_in_flight = false;
+                        self.rebalanced_this_step = true;
+                    }
+                    let tier = self.expert_tier.as_ref().expect("expert_tier");
+                    let hdr_dptr = tier.header_dptr();
+                    let miss_list_dptr = tier.miss_list_dptr();
+                    let tier_seq = self.tier_seq.as_mut().expect("tier_seq");
+                    let n_sel_i32 = (count * k_used) as i32;
+                    let il_i32 = il as i32;
+                    let base0 = &cache.tensors[0].ptrs;
+                    let cfg = LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut args = self.stream.launch_builder(&self.functions["w4_tier_ring"]);
+                    args.arg(base0)
+                        .arg(&self.work.selected_ids)
+                        .arg(&n_sel_i32)
+                        .arg(&n_exp_i32)
+                        .arg(&il_i32)
+                        .arg(&hdr_dptr)
+                        .arg(&miss_list_dptr)
+                        .arg(tier_seq);
+                    unsafe { args.launch(cfg) }.map_err(failure)?;
+                }
+
                 let use_bell = count <= MOE_GROUP
                     && matches!(store, DevExpertStore::Offloaded { .. })
                     && self.cpu_bell.is_some()
@@ -4370,6 +4627,59 @@ impl Qwen4ExpCuda {
                             && cache.tensors[2].width % 256 == 0
                     );
 
+                if use_tier
+                    && let DevExpertStore::Offloaded { cache, .. } = store
+                {
+                    let tier = self.expert_tier.as_ref().expect("expert_tier");
+                    let hdr_dptr = tier.header_dptr();
+                    let miss_list_dptr = tier.miss_list_dptr();
+                    let miss_dptrs_dptr = tier.miss_dptrs_dptr();
+                    let fallback_dptr = tier.fallback_dptr();
+                    let tier_seq = self.tier_seq.as_ref().expect("tier_seq");
+                    let n_tensors = cache.tensors.len();
+                    let n_tensors_i32 = n_tensors as i32;
+                    let base0 = &cache.tensors[0].ptrs;
+                    let base1 = &cache.tensors[1].ptrs;
+                    let base2 = if n_tensors >= 3 {
+                        &cache.tensors[2].ptrs
+                    } else {
+                        &cache.tensors[1].ptrs
+                    };
+                    let off0 = cache.tensors[0].slot_offset() as u64;
+                    let off1 = cache.tensors[1].slot_offset() as u64;
+                    let off2 = if n_tensors >= 3 {
+                        cache.tensors[2].slot_offset() as u64
+                    } else {
+                        0u64
+                    };
+                    let eff = self.tier_eff_ptrs.as_mut().expect("tier_eff_ptrs");
+                    let (e0, rest) = eff.split_at_mut(1);
+                    let (e1, e2) = rest.split_at_mut(1);
+                    let cfg = LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let mut args = self.stream.launch_builder(&self.functions["w4_tier_wait"]);
+                    args.arg(&hdr_dptr)
+                        .arg(&miss_list_dptr)
+                        .arg(&miss_dptrs_dptr)
+                        .arg(tier_seq)
+                        .arg(&fallback_dptr)
+                        .arg(base0)
+                        .arg(base1)
+                        .arg(base2)
+                        .arg(&mut e0[0])
+                        .arg(&mut e1[0])
+                        .arg(&mut e2[0])
+                        .arg(&off0)
+                        .arg(&off1)
+                        .arg(&off2)
+                        .arg(&n_tensors_i32)
+                        .arg(&n_exp_i32);
+                    unsafe { args.launch(cfg) }.map_err(failure)?;
+                }
+
                 let group = if fast { MOE_GROUP } else { 1 };
                 let start_t0 = if use_grouped_ud {
                     if let DevExpertStore::Offloaded { cache, .. } = store
@@ -4439,12 +4749,18 @@ impl Qwen4ExpCuda {
                         DevExpertStore::Offloaded { cache, .. } => {
                             let (gate, up, down) =
                                 (&cache.tensors[0], &cache.tensors[1], &cache.tensors[2]);
+                            let (gate_ptrs, up_ptrs, down_ptrs) = if use_tier {
+                                let eff = self.tier_eff_ptrs.as_ref().expect("tier_eff_ptrs");
+                                (&eff[0], &eff[1], &eff[2])
+                            } else {
+                                (&gate.ptrs, &up.ptrs, &down.ptrs)
+                            };
                             w4_launch!(
                                 self,
                                 "q4e_grouped_ud_gate_up_ptrs",
                                 gu_grid,
-                                &gate.ptrs,
-                                &up.ptrs,
+                                gate_ptrs,
+                                up_ptrs,
                                 &gate.kind,
                                 &self.work.mixed,
                                 &mut self.work.moe_acts,
@@ -4458,7 +4774,7 @@ impl Qwen4ExpCuda {
                                 self,
                                 "q4e_grouped_ud_down_ptrs",
                                 dn_grid,
-                                &down.ptrs,
+                                down_ptrs,
                                 &down.kind,
                                 &self.work.moe_acts,
                                 &mut self.work.moe_downs,
@@ -4521,6 +4837,12 @@ impl Qwen4ExpCuda {
                     let gate = &cache.tensors[0];
                     let up = &cache.tensors[1];
                     let down = &cache.tensors[2];
+                    let (gate_ptrs, up_ptrs, down_ptrs) = if use_tier {
+                        let eff = self.tier_eff_ptrs.as_ref().expect("tier_eff_ptrs");
+                        (&eff[0], &eff[1], &eff[2])
+                    } else {
+                        (&gate.ptrs, &up.ptrs, &down.ptrs)
+                    };
                     let gu_kernel = if gate.kind == 21 {
                         "q4e_grouped_iq3s_gate_up_ptrs"
                     } else {
@@ -4530,8 +4852,8 @@ impl Qwen4ExpCuda {
                         self,
                         gu_kernel,
                         ((gate.rows as u32).div_ceil(8), self.params.n_expert as u32, 1); 256,
-                        &gate.ptrs,
-                        &up.ptrs,
+                        gate_ptrs,
+                        up_ptrs,
                         &self.work.mixed,
                         &mut self.work.moe_acts,
                         &gate.width,
@@ -4549,7 +4871,7 @@ impl Qwen4ExpCuda {
                         self,
                         down_kernel,
                         ((down.rows as u32).div_ceil(8), self.params.n_expert as u32, 1); 256,
-                        &down.ptrs,
+                        down_ptrs,
                         &self.work.moe_acts,
                         &mut self.work.moe_downs,
                         &down.width,
@@ -4815,7 +5137,9 @@ impl Qwen4ExpCuda {
                                     )
                                 }
                             };
-                            let launch_ptrs = |t: &super::expert_cache::OffloadTensor,
+                            let eff_ptrs = self.tier_eff_ptrs.as_ref();
+                            let launch_ptrs = |ti: usize,
+                                               t: &super::expert_cache::OffloadTensor,
                                                x: &cudarc::driver::CudaView<f32>,
                                                y: &mut CudaSlice<f32>,
                                                batched: i32|
@@ -4826,7 +5150,13 @@ impl Qwen4ExpCuda {
                                     block_dim: (256, 1, 1),
                                     shared_mem_bytes: 0,
                                 };
-                                let pslice = if use_bell { &t.zptrs } else { &t.ptrs };
+                                let pslice = if use_tier {
+                                    &eff_ptrs.expect("tier_eff_ptrs")[ti]
+                                } else if use_bell {
+                                    &t.zptrs
+                                } else {
+                                    &t.ptrs
+                                };
                                 let mut args = stream.launch_builder(ptr_fn);
                                 args.arg(pslice)
                                     .arg(&t.kind)
@@ -4844,7 +5174,7 @@ impl Qwen4ExpCuda {
                                 Ok(())
                             };
                             if *fused {
-                                launch_ptrs(&cache.tensors[0], &in_t, &mut self.work.moe_gate_up, in_batched)?;
+                                launch_ptrs(0, &cache.tensors[0], &in_t, &mut self.work.moe_gate_up, in_batched)?;
                                 w4_launch!(
                                     self,
                                     "w4_fused_swiglu",
@@ -4857,6 +5187,20 @@ impl Qwen4ExpCuda {
                             } else {
                                 let gate = &cache.tensors[0];
                                 let up = &cache.tensors[1];
+                                let g_ptrs_eff = if use_tier {
+                                    &eff_ptrs.expect("tier_eff_ptrs")[0]
+                                } else if use_bell {
+                                    &gate.zptrs
+                                } else {
+                                    &gate.ptrs
+                                };
+                                let u_ptrs_eff = if use_tier {
+                                    &eff_ptrs.expect("tier_eff_ptrs")[1]
+                                } else if use_bell {
+                                    &up.zptrs
+                                } else {
+                                    &up.ptrs
+                                };
                                 if fast
                                     && gate.kind == up.kind
                                     && gate.width == up.width
@@ -4866,15 +5210,13 @@ impl Qwen4ExpCuda {
                                 {
                                     let warps = warps_for(gate);
                                     if use_ptrs_z {
-                                        let g_ptrs = if use_bell { &gate.zptrs } else { &gate.ptrs };
-                                        let u_ptrs = if use_bell { &up.zptrs } else { &up.ptrs };
                                         w4_launch!(
                                             self,
                                             "w4_packed_gate_up_rows_ptrs_z",
                                             ((gate.rows as u32 * warps).div_ceil(8), sel_u32, 1),
-                                            g_ptrs,
+                                            g_ptrs_eff,
                                             &gate.kind,
-                                            u_ptrs,
+                                            u_ptrs_eff,
                                             &up.kind,
                                             &in_t,
                                             &mut self.work.moe_acts,
@@ -4890,9 +5232,9 @@ impl Qwen4ExpCuda {
                                             self,
                                             "w4_packed_gate_up_rows_ptrs",
                                             ((gate.rows as u32 * warps).div_ceil(8), sel_u32, 1),
-                                            &gate.ptrs,
+                                            g_ptrs_eff,
                                             &gate.kind,
-                                            &up.ptrs,
+                                            u_ptrs_eff,
                                             &up.kind,
                                             &in_t,
                                             &mut self.work.moe_acts,
@@ -4912,14 +5254,12 @@ impl Qwen4ExpCuda {
                                 {
                                     let warps = warps_for(gate);
                                     if use_ptrs_z {
-                                        let g_ptrs = if use_bell { &gate.zptrs } else { &gate.ptrs };
-                                        let u_ptrs = if use_bell { &up.zptrs } else { &up.ptrs };
                                         w4_launch!(
                                             self,
                                             "w4_iq_gate_up_rows_ptrs_z",
                                             ((gate.rows as u32 * warps).div_ceil(8), sel_u32, 1),
-                                            g_ptrs,
-                                            u_ptrs,
+                                            g_ptrs_eff,
+                                            u_ptrs_eff,
                                             &gate.kind,
                                             &in_t,
                                             &mut self.work.moe_acts,
@@ -4935,8 +5275,8 @@ impl Qwen4ExpCuda {
                                             self,
                                             "w4_iq_gate_up_rows_ptrs",
                                             ((gate.rows as u32 * warps).div_ceil(8), sel_u32, 1),
-                                            &gate.ptrs,
-                                            &up.ptrs,
+                                            g_ptrs_eff,
+                                            u_ptrs_eff,
                                             &gate.kind,
                                             &in_t,
                                             &mut self.work.moe_acts,
@@ -4947,8 +5287,8 @@ impl Qwen4ExpCuda {
                                         );
                                     }
                                 } else {
-                                    launch_ptrs(gate, &in_t, &mut self.work.moe_acts, in_batched)?;
-                                    launch_ptrs(up, &in_t, &mut self.work.moe_gate_up, in_batched)?;
+                                    launch_ptrs(0, gate, &in_t, &mut self.work.moe_acts, in_batched)?;
+                                    launch_ptrs(1, up, &in_t, &mut self.work.moe_gate_up, in_batched)?;
                                     let tot_exp = (sel * n_ff_exp) as i32;
                                     w4_launch!(
                                         self,
@@ -4960,9 +5300,10 @@ impl Qwen4ExpCuda {
                                     );
                                 }
                             }
-                            let down = cache.tensors.last().expect("down_exps");
+                            let down_idx = cache.tensors.len() - 1;
+                            let down = &cache.tensors[down_idx];
                             let acts = self.work.moe_acts.slice(..);
-                            launch_ptrs(down, &acts, &mut self.work.moe_downs, 1)?;
+                            launch_ptrs(down_idx, down, &acts, &mut self.work.moe_downs, 1)?;
                         }
                     }
 
@@ -5183,7 +5524,8 @@ impl Qwen4ExpCuda {
             self.stream
                 .memcpy_dtoh(&self.work.logits, host_logits)
                 .map_err(failure)?;
-            if host_logits.iter().any(|x| !x.is_finite()) {
+            self.check_tier_error()?;
+            if self.slots[slot_idx].logits.iter().any(|x| !x.is_finite()) {
                 self.slots[slot_idx].state.failed = true;
                 return Err(Error::Backend("nonfinite qwen4exp CUDA logits".into()));
             }
@@ -5210,6 +5552,7 @@ impl Qwen4ExpCuda {
             self.stream
                 .memcpy_dtoh(&self.work.argmax_out, &mut self.pinned_tok)
                 .map_err(failure)?;
+            self.check_tier_error()?;
             let tok = self.pinned_tok.as_slice().map_err(failure)?[0];
             if tok < 0 || tok as usize >= self.params.vocab {
                 self.slots[slot_idx].state.failed = true;
@@ -5489,6 +5832,9 @@ impl Qwen4ExpCuda {
                 )
                 .map_err(failure)?;
         }
+        if let Some(tier) = self.expert_tier.as_ref() {
+            tier.wake();
+        }
         if let Some(bell) = self.cpu_bell.as_ref() {
             bell.wake();
         }
@@ -5611,6 +5957,7 @@ impl Qwen4ExpCuda {
         self.stream
             .memcpy_dtoh(&self.work.argmax_out, &mut self.pinned_tok)
             .map_err(failure)?;
+        self.check_tier_error()?;
         let out = self.pinned_tok.as_slice().map_err(failure)?;
         let tok = out[0];
         let prob = f32::from_bits(out[1] as u32);
@@ -6020,6 +6367,7 @@ impl Qwen4ExpCuda {
                 .memcpy_dtoh(&mw.verify_ids.slice(0..batch.len()), &mut ids)
                 .map_err(failure)?;
         }
+        self.check_tier_error()?;
         if ids.iter().any(|&t| t < 0 || t as usize >= self.params.vocab) {
             self.slots[slot_idx].state.failed = true;
             return Err(Error::Backend("nonfinite qwen4exp CUDA logits during verify".into()));
@@ -6327,6 +6675,12 @@ impl Backend for Qwen4ExpCuda {
         Some(self.memory.clone())
     }
 
+    fn expert_tier_stats(&self) -> Option<crate::expert_ram::RamTierStats> {
+        self.expert_tier
+            .as_ref()
+            .map(super::expert_tier::ExpertTier::stats)
+    }
+
     fn kv_precision(&self) -> Option<&'static str> {
         Some("f32")
     }
@@ -6357,6 +6711,7 @@ impl Backend for Qwen4ExpCuda {
         self.stream
             .memcpy_dtoh(&self.work.mixed.slice(0..w), &mut out)
             .map_err(failure)?;
+        self.check_tier_error()?;
         if out.iter().any(|x| !x.is_finite()) {
             return Err(Error::Backend("nonfinite qwen4exp CUDA embedding".into()));
         }
@@ -6401,7 +6756,11 @@ impl SlotBackend for Qwen4ExpCuda {
     }
 
     fn device_alive(&mut self) -> Result<()> {
-        self.stream.synchronize().map_err(failure)
+        self.stream.synchronize().map_err(failure)?;
+        if let Some(tier) = self.expert_tier.as_ref() {
+            tier.release_lease();
+        }
+        Ok(())
     }
 }
 

@@ -892,3 +892,465 @@ fn relaxed_prefill_profiles_match_f32_tiled_on_dense_projection_types() {
         }
     }
 }
+
+const QWEN4_IQ1S_PATH: &str =
+    "/media/loterio/workspace/models/llm/Qwen4-35B-A3B-GGUF/UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf";
+const QWEN4_Q8_0_PATH: &str =
+    "/media/loterio/workspace/models/llm/Qwen4-35B-A3B-Uncensored-GGUF/Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf";
+
+// Expert tensor bytes across all 41 MoE layers of Qwen4-35B-A3B UD-IQ1_S (7.312 GiB)
+// and Q8_0 (32.672 GiB).
+const QWEN4_IQ1S_EXPERT_BYTES: u64 = 7_851_737_088;
+const QWEN4_Q8_0_EXPERT_BYTES: u64 = 35_081_158_656;
+
+fn qwen4_ssd_options(
+    vram_limit: u64,
+    ram_limit: Option<u64>,
+    draft_mode: palito::cuda::DraftMode,
+    loader: Option<palito::cuda::ExpertLoaderFactory>,
+) -> CudaOptions {
+    CudaOptions {
+        memory_limit_bytes: vram_limit,
+        kernel_cache_dir: palito::engine::default_kernel_cache(),
+        matmul: CudaMatmul::F32Tiled,
+        draft: palito::cuda::DraftOptions {
+            mode: draft_mode,
+            tokens: None,
+            adaptive: false,
+        },
+        ram_limit_bytes: ram_limit,
+        expert_loader: loader,
+        ..CudaOptions::default()
+    }
+}
+
+fn greedy_generate_tokens(
+    backend: &mut dyn Backend,
+    prompt: &[i32],
+    count: usize,
+) -> palito::Result<(Vec<i32>, std::time::Duration)> {
+    backend.reset()?;
+    backend.evaluate_for_sampling(prompt, 0)?;
+    let mut pos = prompt.len() as u32;
+    let mut generated = Vec::with_capacity(count);
+    let t0 = std::time::Instant::now();
+    while generated.len() < count {
+        let want = count - generated.len();
+        let batch = backend.sample_tokens(want, GenerationMode::FixedLength)?;
+        assert!(!batch.is_empty());
+        let last = *batch.last().unwrap();
+        let eval_extra = batch.len().saturating_sub(1);
+        pos += eval_extra as u32;
+        generated.extend_from_slice(&batch);
+        if generated.len() < count {
+            backend.evaluate_for_sampling(&[last], pos)?;
+            pos += 1;
+        }
+    }
+    Ok((generated, t0.elapsed()))
+}
+
+#[test]
+fn ssd_tier_is_exact() {
+    let path = std::path::Path::new(QWEN4_IQ1S_PATH);
+    if !path.exists() {
+        eprintln!("skipping ssd_tier_is_exact: model missing at {}", path.display());
+        return;
+    }
+    let config = Config {
+        context_tokens: 512,
+        batch_tokens: 512,
+        prefill_chunk: 96,
+        threads: 4,
+    };
+    // 4 GiB VRAM leaves ~70% of IQ1_S experts outside VRAM so decode exercises the SSD tier.
+    let vram_limit = 4u64 << 30;
+    let prompt_text = "Write a concise technical explanation of how virtual memory page tables translate virtual addresses to physical addresses on x86-64:";
+
+    // First verify that an undersized RAM limit (< 2 * n_expert slots) is refused at load
+    // with a message naming the minimum in bytes.
+    let too_small_err = palito::cuda::open_backend(
+        path,
+        &config,
+        qwen4_ssd_options(vram_limit, Some(64 << 20), palito::cuda::DraftMode::None, None),
+    )
+    .err()
+    .expect("undersized RAM limit must be refused at load");
+    let msg = too_small_err.to_string();
+    assert!(
+        msg.contains("bytes"),
+        "undersized RAM error should state minimum in bytes, got: {msg}"
+    );
+
+    let (prompt, ref_plain, ref_plain_dt) = {
+        let mut ref_be = palito::cuda::open_backend(
+            path,
+            &config,
+            qwen4_ssd_options(vram_limit, None, palito::cuda::DraftMode::None, None),
+        )
+        .expect("open all-in-RAM reference (plain)");
+        assert!(ref_be.expert_tier_stats().is_none());
+        let prompt = ref_be.tokenize(prompt_text).expect("tokenize");
+        let (toks, dt) = greedy_generate_tokens(ref_be.as_mut(), &prompt, 256).expect("ref plain");
+        (prompt, toks, dt)
+    };
+    eprintln!(
+        "ssd_tier_is_exact ref plain: {:.2} tok/s ({:.2}s)",
+        256.0 / ref_plain_dt.as_secs_f64(),
+        ref_plain_dt.as_secs_f64()
+    );
+
+    let (ref_mtp, ref_mtp_dt) = {
+        let mut ref_be = palito::cuda::open_backend(
+            path,
+            &config,
+            qwen4_ssd_options(vram_limit, None, palito::cuda::DraftMode::Mtp, None),
+        )
+        .expect("open all-in-RAM reference (mtp)");
+        assert!(ref_be.expert_tier_stats().is_none());
+        greedy_generate_tokens(ref_be.as_mut(), &prompt, 256).expect("ref mtp")
+    };
+    assert_eq!(ref_mtp, ref_plain, "reference MTP must match reference plain");
+    eprintln!(
+        "ssd_tier_is_exact ref mtp:   {:.2} tok/s ({:.2}s)",
+        256.0 / ref_mtp_dt.as_secs_f64(),
+        ref_mtp_dt.as_secs_f64()
+    );
+
+    for (label, ram_limit) in [
+        ("25%", QWEN4_IQ1S_EXPERT_BYTES / 4),
+        ("50%", QWEN4_IQ1S_EXPERT_BYTES / 2),
+    ] {
+        for (draft_label, draft_mode, expected) in [
+            ("plain", palito::cuda::DraftMode::None, &ref_plain),
+            ("mtp", palito::cuda::DraftMode::Mtp, &ref_mtp),
+        ] {
+            let mut tier_be = palito::cuda::open_backend(
+                path,
+                &config,
+                qwen4_ssd_options(vram_limit, Some(ram_limit), draft_mode, None),
+            )
+            .unwrap_or_else(|e| panic!("open tiered ({label}, {draft_label}): {e}"));
+            let (toks, dt) = greedy_generate_tokens(tier_be.as_mut(), &prompt, 256)
+                .unwrap_or_else(|e| panic!("decode tiered ({label}, {draft_label}): {e}"));
+            let stats = tier_be
+                .expert_tier_stats()
+                .expect("expert_tier_stats must be Some in tiered mode");
+            let total = stats.hits + stats.misses;
+            let hit_rate = if total > 0 {
+                100.0 * stats.hits as f64 / total as f64
+            } else {
+                0.0
+            };
+            eprintln!(
+                "ssd_tier_is_exact {label} {draft_label}: {:.2} tok/s ({:.2}s), RAM hit={:.1}% (hits={} misses={} bytes_read={:.1} MiB evictions={})",
+                256.0 / dt.as_secs_f64(),
+                dt.as_secs_f64(),
+                hit_rate,
+                stats.hits,
+                stats.misses,
+                stats.bytes_read as f64 / (1024.0 * 1024.0),
+                stats.evictions
+            );
+            assert!(
+                stats.misses > 0 && stats.bytes_read > 0,
+                "tiered run ({label}, {draft_label}) must actually read experts from disk: {stats:?}"
+            );
+            if draft_mode == palito::cuda::DraftMode::Mtp {
+                let spec = tier_be
+                    .speculation_stats()
+                    .expect("speculation_stats for MTP");
+                assert!(
+                    spec.proposed_tokens > 0,
+                    "MTP drafting should propose tokens in tiered mode ({label})"
+                );
+            }
+            assert_eq!(
+                &toks, expected,
+                "greedy 256-token output mismatch at {label} ({draft_label})"
+            );
+        }
+    }
+}
+
+#[test]
+fn ssd_prefill_is_exact() {
+    let path = std::path::Path::new(QWEN4_IQ1S_PATH);
+    if !path.exists() {
+        eprintln!("skipping ssd_prefill_is_exact: model missing at {}", path.display());
+        return;
+    }
+    let config = Config {
+        context_tokens: 2560,
+        batch_tokens: 2560,
+        prefill_chunk: 96,
+        threads: 4,
+    };
+    let vram_limit = 4u64 << 30;
+    let base_text = "The quick brown fox jumps over the lazy dog while studying distributed systems, operating system kernels, page caches, direct I/O alignment, GPU memory hierarchies, and mixture-of-experts routing dynamics. ";
+
+    let (prompt, ref_logits) = {
+        let mut ref_be = palito::cuda::open_backend(
+            path,
+            &config,
+            qwen4_ssd_options(vram_limit, None, palito::cuda::DraftMode::None, None),
+        )
+        .expect("open all-in-RAM reference (prefill)");
+        let unit = ref_be.tokenize(base_text).expect("tokenize");
+        let mut prompt = Vec::with_capacity(2000);
+        while prompt.len() < 2000 {
+            prompt.extend_from_slice(&unit);
+        }
+        prompt.truncate(2000);
+        ref_be.evaluate(&prompt, 0).expect("ref prefill evaluate");
+        let logits = ref_be.logits().expect("ref logits").to_vec();
+        (prompt, logits)
+    };
+
+    let mut tier_be = palito::cuda::open_backend(
+        path,
+        &config,
+        qwen4_ssd_options(
+            vram_limit,
+            Some(QWEN4_IQ1S_EXPERT_BYTES / 4),
+            palito::cuda::DraftMode::None,
+            None,
+        ),
+    )
+    .expect("open tiered (prefill)");
+    tier_be.evaluate(&prompt, 0).expect("tiered prefill evaluate");
+    let tier_logits = tier_be.logits().expect("tiered logits").to_vec();
+    let stats = tier_be
+        .expert_tier_stats()
+        .expect("expert_tier_stats must be Some in tiered mode");
+    eprintln!(
+        "ssd_prefill_is_exact: 2000-tok prompt RAM hits={} misses={} bytes_read={:.1} MiB evictions={}",
+        stats.hits,
+        stats.misses,
+        stats.bytes_read as f64 / (1024.0 * 1024.0),
+        stats.evictions
+    );
+    assert!(
+        stats.misses > 0 && stats.bytes_read > 0,
+        "tiered prefill must read experts from disk: {stats:?}"
+    );
+    assert_eq!(tier_logits.len(), ref_logits.len());
+    for (i, (&a, &b)) in tier_logits.iter().zip(&ref_logits).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "prefill logit[{i}] differs: tiered={a} ({:#010x}) ref={b} ({:#010x})",
+            a.to_bits(),
+            b.to_bits()
+        );
+    }
+}
+
+#[test]
+fn read_error_fails_request_only() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let path = std::path::Path::new(QWEN4_IQ1S_PATH);
+    if !path.exists() {
+        eprintln!(
+            "skipping read_error_fails_request_only: model missing at {}",
+            path.display()
+        );
+        return;
+    }
+
+    struct FailingOnNthLoader {
+        inner: palito::expert_io::ExpertReader,
+        armed: Arc<AtomicBool>,
+        reads: Arc<AtomicUsize>,
+        fail_at: usize,
+    }
+
+    impl palito::cuda::ExpertSpanLoader for FailingOnNthLoader {
+        fn read_many(
+            &self,
+            jobs: &mut [(palito::expert_io::ReadSpan, &mut [u8])],
+        ) -> palito::Result<()> {
+            if self.armed.load(Ordering::Acquire) {
+                let n = self.reads.fetch_add(1, Ordering::AcqRel) + 1;
+                if n == self.fail_at {
+                    return Err(palito::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!("injected SSD read failure on read #{n}"),
+                    )));
+                }
+            }
+            self.inner.read_many(jobs)
+        }
+    }
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let factory = {
+        let armed = Arc::clone(&armed);
+        let reads = Arc::clone(&reads);
+        palito::cuda::ExpertLoaderFactory(Arc::new(move |paths: &[PathBuf]| {
+            let inner = palito::expert_io::ExpertReader::open(paths, 0)?;
+            Ok(Arc::new(FailingOnNthLoader {
+                inner,
+                armed: Arc::clone(&armed),
+                reads: Arc::clone(&reads),
+                fail_at: 100,
+            }) as Arc<dyn palito::cuda::ExpertSpanLoader>)
+        }))
+    };
+
+    let config = Config {
+        context_tokens: 512,
+        batch_tokens: 512,
+        prefill_chunk: 96,
+        threads: 4,
+    };
+    let vram_limit = 4u64 << 30;
+    let mut tier_be = palito::cuda::open_backend(
+        path,
+        &config,
+        qwen4_ssd_options(
+            vram_limit,
+            Some(QWEN4_IQ1S_EXPERT_BYTES / 4),
+            palito::cuda::DraftMode::None,
+            Some(factory),
+        ),
+    )
+    .expect("open tiered with injectable loader");
+    let prompt = tier_be
+        .tokenize("Explain how NVMe queues and Linux O_DIRECT work together in high-throughput storage:")
+        .expect("tokenize");
+
+    // Arm the fault injector after model load so the 100th runtime read fails mid-request.
+    armed.store(true, Ordering::Release);
+    let err = greedy_generate_tokens(tier_be.as_mut(), &prompt, 128)
+        .expect_err("request hitting 100th read failure must return Err");
+    let reads_seen = reads.load(Ordering::Acquire);
+    eprintln!("read_error_fails_request_only: request 1 failed as expected after {reads_seen} reads: {err}");
+    assert!(
+        reads_seen >= 100,
+        "expected injected 100th read to trigger, only saw {reads_seen} reads"
+    );
+    assert!(
+        err.to_string().contains("injected SSD read failure on read #100"),
+        "unexpected error: {err}"
+    );
+
+    // Next request on the same engine must succeed cleanly and match a fresh run.
+    let (toks_after, _) = greedy_generate_tokens(tier_be.as_mut(), &prompt, 32)
+        .expect("request 2 after read error must succeed");
+    let (toks_repeat, _) = greedy_generate_tokens(tier_be.as_mut(), &prompt, 32)
+        .expect("request 3 must also succeed");
+    assert_eq!(toks_after, toks_repeat, "recovered requests must be deterministic");
+}
+
+#[test]
+#[ignore = "runs Qwen4-35B-A3B Q8_0 (~33 GiB pinned RAM reference + SSD tier); run serially under GPU lock"]
+fn ssd_tier_q8_0_short_comparison() {
+    let path = std::path::Path::new(QWEN4_Q8_0_PATH);
+    if !path.exists() {
+        eprintln!("skipping Q8_0 comparison: model missing at {}", path.display());
+        return;
+    }
+    let config = Config {
+        context_tokens: 512,
+        batch_tokens: 512,
+        prefill_chunk: 96,
+        threads: 4,
+    };
+    let vram_limit = 16u64 << 30;
+    let prompt_text = "Explain how a CPU cache line interacts with DMA transfers across PCIe:";
+    let n_tokens = 32usize;
+
+    let (prompt, ref_toks, ref_dt) = {
+        let mut ref_be = palito::cuda::open_backend(
+            path,
+            &config,
+            qwen4_ssd_options(vram_limit, None, palito::cuda::DraftMode::None, None),
+        )
+        .expect("open Q8_0 reference");
+        let prompt = ref_be.tokenize(prompt_text).expect("tokenize");
+        let (toks, dt) = greedy_generate_tokens(ref_be.as_mut(), &prompt, n_tokens).expect("Q8_0 ref");
+        (prompt, toks, dt)
+    };
+    eprintln!(
+        "Q8_0 ref (16G VRAM, all-in-RAM): {:.2} tok/s ({:.2}s)",
+        n_tokens as f64 / ref_dt.as_secs_f64(),
+        ref_dt.as_secs_f64()
+    );
+
+    let (tier_toks, tier_dt, stats) = {
+        let mut tier_be = palito::cuda::open_backend(
+            path,
+            &config,
+            qwen4_ssd_options(
+                vram_limit,
+                Some(QWEN4_Q8_0_EXPERT_BYTES / 2),
+                palito::cuda::DraftMode::None,
+                None,
+            ),
+        )
+        .expect("open Q8_0 tiered 50%");
+        let (toks, dt) = greedy_generate_tokens(tier_be.as_mut(), &prompt, n_tokens).expect("Q8_0 tiered");
+        let stats = tier_be.expert_tier_stats().expect("Q8_0 tier stats");
+        (toks, dt, stats)
+    };
+    let total = stats.hits + stats.misses;
+    let hit_rate = 100.0 * stats.hits as f64 / total.max(1) as f64;
+    eprintln!(
+        "Q8_0 tiered 50% (16G VRAM, 16.3G RAM): {:.2} tok/s ({:.2}s), RAM hit={:.1}% (hits={} misses={} bytes_read={:.1} MiB evictions={})",
+        n_tokens as f64 / tier_dt.as_secs_f64(),
+        tier_dt.as_secs_f64(),
+        hit_rate,
+        stats.hits,
+        stats.misses,
+        stats.bytes_read as f64 / (1024.0 * 1024.0),
+        stats.evictions
+    );
+    assert!(stats.misses > 0 && stats.bytes_read > 0);
+    assert_eq!(tier_toks, ref_toks, "Q8_0 greedy tokens must match reference exactly");
+}
+
+#[test]
+fn ssd_tier_multi_slot_shrink() {
+    let path = std::path::Path::new(QWEN4_IQ1S_PATH);
+    if !path.exists() {
+        eprintln!(
+            "skipping ssd_tier_multi_slot_shrink: model missing at {}",
+            path.display()
+        );
+        return;
+    }
+    let config = Config {
+        context_tokens: 512,
+        batch_tokens: 512,
+        prefill_chunk: 96,
+        threads: 4,
+    };
+    let mut opts = qwen4_ssd_options(
+        4u64 << 30,
+        Some(QWEN4_IQ1S_EXPERT_BYTES / 4),
+        palito::cuda::DraftMode::None,
+        None,
+    );
+    opts.slots = 2;
+    let mut sb = palito::cuda::open_slot_backend(path, &config, opts)
+        .expect("open 2-slot tiered Qwen4 backend");
+    let prompt = sb
+        .tokenize("Summarize how PCIe scatter-gather DMA works in two sentences:")
+        .expect("tokenize");
+
+    sb.select_slot(0).expect("select slot 0");
+    let (toks0, _) = greedy_generate_tokens(sb.as_mut(), &prompt, 16).expect("slot 0 decode");
+
+    // Activating slot 1 lazily triggers `plan_shrink`, `drop_vram_slots`, and
+    // `realloc_vram_slots_tiered`.
+    sb.select_slot(1).expect("select slot 1 (triggers shrink)");
+    let (toks1, _) = greedy_generate_tokens(sb.as_mut(), &prompt, 16).expect("slot 1 decode");
+
+    assert_eq!(toks0, toks1, "slot 0 and shrunken slot 1 must match identically");
+}

@@ -230,6 +230,7 @@ fn open_cuda_profiles<B: Backend + ?Sized>(
                     .and_then(|v| v.parse::<usize>().ok())
             }),
             auto_tune: options.auto_tune.clone(),
+            ..CudaOptions::default()
         };
         let error = match open_backend(path, &config, cuda) {
             Ok(backend) => {

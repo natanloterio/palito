@@ -81,6 +81,7 @@ impl HostPleTokEmbd {
                 offset,
                 length,
                 name,
+                ..
             } => {
                 let (block, block_bytes, _) = layout(kind)?;
                 if !ple_row.is_multiple_of(block) {

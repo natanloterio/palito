@@ -821,6 +821,180 @@ extern "C" __global__ void w4_bell_add(unsigned long long bell_dptr,
     }
 }
 
+// ============================================================================
+// GPU-to-Host Ring / Wait for Tiered SSD -> Pinned-RAM MoE Experts
+// ============================================================================
+//
+// Memory-ordering contract (one writer, one reader per buffer):
+// - Ring (GPU -> Host):
+//     1. `w4_tier_ring` writes unique cold expert IDs into `miss_list[0..n_miss]`
+//        and sets `hdr->layer`, `hdr->n_miss`.
+//     2. `__threadfence_system()` flushes those writes to host-visible memory.
+//     3. `w4_bell_poke(&hdr->ring, s)` (`st.release.sys.global.u32`) + `__threadfence_system()`
+//        publishes the monotonic sequence number `s` (never 0).
+//     4. Host polls `hdr->ring` via volatile load, executes `fence(Acquire)`, then
+//        volatile-reads `hdr->layer`, `hdr->n_miss`, and `miss_list[0..n_miss]`.
+// - Ack (Host -> GPU):
+//     1. Host drops its previous layer's `Lease` (safe: same CUDA stream, in-order),
+//        acquires the new experts in `RamTier`, writes each expert's pinned-RAM slot
+//        device address (or `fallback_dptr` on error) to `miss_dptrs[0..n_miss]` via
+//        volatile writes, sets `hdr->status`, and stores the new `Lease`.
+//     2. Host executes `fence(Release)` and volatile-writes `hdr->ack = s`.
+//     3. `w4_tier_wait` polls `w4_bell_peek(&hdr->ack)` (`ld.acquire.sys.global.u32`)
+//        until `(int)(ack - s) >= 0` or `w4_bell_peek(&hdr->abort) != 0`, executes
+//        `__threadfence_system()`, and volatile-reads `miss_dptrs[0..n_miss]` into
+//        device pointer tables `eff0..2`.
+// - Abort / Zero-miss safety:
+//     `w4_tier_wait` initializes every cold (`base0[e] == nullptr`) entry of `eff0..2`
+//     to `fallback_dptr + off_t` before checking `seq[1]` or spinning, so no downstream
+//     `*_ptrs` kernel can ever dereference NULL or invalid memory even if aborted before
+//     `w4_tier_ring` or mid-spin.
+
+#define W4_TIER_MAX_EXPERTS 4096
+
+struct W4TierHeader {
+    unsigned int ring;
+    unsigned int ack;
+    unsigned int abort;
+    int layer;
+    int n_miss;
+    unsigned int status;
+};
+
+extern "C" __global__ void w4_tier_ring(const u8 *const *__restrict__ base_ptrs,
+                                        const int *__restrict__ ids,
+                                        int n_sel, int n_expert, int layer,
+                                        unsigned long long hdr_dptr,
+                                        unsigned long long miss_list_dptr,
+                                        unsigned int *__restrict__ seq) {
+    W4TierHeader *hdr = (W4TierHeader *)hdr_dptr;
+    int *miss_list = (int *)miss_list_dptr;
+    __shared__ unsigned int s_miss_bits[W4_TIER_MAX_EXPERTS / 32];
+    __shared__ int s_abort;
+
+    int n_words = (n_expert + 31) >> 5;
+    for (int w = threadIdx.x; w < n_words; w += blockDim.x) {
+        s_miss_bits[w] = 0u;
+    }
+    if (threadIdx.x == 0) {
+        s_abort = w4_bell_peek(&hdr->abort) != 0u ? 1 : 0;
+    }
+    __syncthreads();
+    if (s_abort) {
+        if (threadIdx.x == 0) seq[1] = 0u;
+        return;
+    }
+
+    for (int k = threadIdx.x; k < n_sel; k += blockDim.x) {
+        int e = ids[k];
+        if (e >= 0 && e < n_expert && base_ptrs[e] == nullptr) {
+            atomicOr(&s_miss_bits[e >> 5], 1u << (e & 31));
+        }
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        int n_miss = 0;
+        for (int w = 0; w < n_words; ++w) {
+            unsigned int bits = s_miss_bits[w];
+            while (bits) {
+                int b = __ffs(bits) - 1;
+                bits &= bits - 1u;
+                miss_list[n_miss++] = (w << 5) + b;
+            }
+        }
+        if (n_miss == 0) {
+            seq[1] = 0u;
+        } else {
+            hdr->layer = layer;
+            hdr->n_miss = n_miss;
+            __threadfence_system();
+            unsigned int s = ++seq[0];
+            if (s == 0u) s = ++seq[0];
+            w4_bell_poke(&hdr->ring, s);
+            __threadfence_system();
+            seq[1] = s;
+        }
+    }
+}
+
+extern "C" __global__ void w4_tier_wait(unsigned long long hdr_dptr,
+                                        unsigned long long miss_list_dptr,
+                                        unsigned long long miss_dptrs_dptr,
+                                        const unsigned int *__restrict__ seq,
+                                        unsigned long long fallback_dptr,
+                                        const u8 *const *__restrict__ base0,
+                                        const u8 *const *__restrict__ base1,
+                                        const u8 *const *__restrict__ base2,
+                                        unsigned long long *__restrict__ eff0,
+                                        unsigned long long *__restrict__ eff1,
+                                        unsigned long long *__restrict__ eff2,
+                                        unsigned long long off0,
+                                        unsigned long long off1,
+                                        unsigned long long off2,
+                                        int n_tensors,
+                                        int n_expert) {
+    // Always populate `eff0..2` first: VRAM-resident experts keep their VRAM slot address;
+    // cold experts start at `fallback_dptr + off_t` so aborting never exposes NULL.
+    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
+        unsigned long long p0 = (unsigned long long)base0[e];
+        if (p0 != 0ull) {
+            eff0[e] = p0;
+            eff1[e] = (unsigned long long)base1[e];
+            if (n_tensors >= 3) {
+                eff2[e] = (unsigned long long)base2[e];
+            }
+        } else {
+            eff0[e] = fallback_dptr + off0;
+            eff1[e] = fallback_dptr + off1;
+            if (n_tensors >= 3) {
+                eff2[e] = fallback_dptr + off2;
+            }
+        }
+    }
+
+    unsigned int s = seq[1];
+    if (s == 0u) {
+        return;
+    }
+
+    const W4TierHeader *hdr = (const W4TierHeader *)hdr_dptr;
+    __shared__ int s_aborted;
+    __shared__ int s_n_miss;
+    if (threadIdx.x == 0) {
+        int aborted = 0;
+        while ((int)(w4_bell_peek(&hdr->ack) - s) < 0) {
+            if (w4_bell_peek(&hdr->abort) != 0u) {
+                aborted = 1;
+                break;
+            }
+            asm volatile("nanosleep.u32 64;");
+        }
+        s_aborted = aborted;
+        s_n_miss = aborted ? 0 : *(volatile const int *)&hdr->n_miss;
+    }
+    __syncthreads();
+    if (s_aborted) {
+        return;
+    }
+    __threadfence_system();
+
+    int n_miss = s_n_miss;
+    const int *miss_list = (const int *)miss_list_dptr;
+    const unsigned long long *miss_dptrs = (const unsigned long long *)miss_dptrs_dptr;
+    for (int i = threadIdx.x; i < n_miss; i += blockDim.x) {
+        int e = *(volatile const int *)(miss_list + i);
+        unsigned long long slot_dptr = *(volatile const unsigned long long *)(miss_dptrs + i);
+        if (e >= 0 && e < n_expert && slot_dptr != 0ull) {
+            eff0[e] = slot_dptr + off0;
+            eff1[e] = slot_dptr + off1;
+            if (n_tensors >= 3) {
+                eff2[e] = slot_dptr + off2;
+            }
+        }
+    }
+}
+
 // Q4_K block of `q4k_wide_block` against NC inputs (x + c * stride): each weight is
 // decoded once and every column gets exactly the single-input operations.
 template <int NC>

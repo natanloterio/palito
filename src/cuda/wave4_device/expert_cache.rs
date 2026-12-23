@@ -8,11 +8,15 @@
 //! host copy; promotions only rewrite that table, so the forward pass never
 //! waits on the host to learn which experts were picked.
 
+use super::expert_tier::{TierLayerLayout, TierTensorLayout, align_up_256};
 use crate::cuda::split_memory::MappedHostBuffer;
-use crate::cuda::{CudaContext, CudaSlice, CudaStream, failure};
+use crate::cuda::{CudaContext, CudaSlice, CudaStream, ExpertSpanLoader, failure};
+use crate::expert_io::ReadSpan;
+use crate::expert_ram::{ExpertKey, Lease};
 use crate::gguf::{Storage, Tensor};
 use crate::{Result, transformer::invalid};
 use cudarc::driver::DevicePtr;
+use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -51,9 +55,22 @@ pub(super) struct SwapProposal {
     pub victim_prior: u16,
 }
 
+/// Host backing store for one offloaded expert tensor.
+pub(super) enum HostStore {
+    /// All `n_expert` experts live in a single device-mapped pinned host buffer.
+    Full(MappedHostBuffer<u8>),
+    /// Experts stay on SSD and are faulted into `ExpertTier`'s bounded pinned RAM cache.
+    /// Cold entries in `OffloadTensor::ptrs` are `0` (never a stale RAM pointer).
+    Tiered {
+        file_idx: usize,
+        file_offset: u64,
+        slot_offset: usize,
+    },
+}
+
 /// One `[width, rows, n_expert]` expert tensor (gate, up, fused gate_up or down).
 pub(super) struct OffloadTensor {
-    host: MappedHostBuffer<u8>,
+    host: HostStore,
     host_ptrs: Vec<u64>,
     slots: Option<CudaSlice<u8>>,
     slots_dptr: u64,
@@ -61,7 +78,8 @@ pub(super) struct OffloadTensor {
     pub kind: i32,
     pub width: i32,
     pub rows: i32,
-    /// `[n_expert]` device pointers handed to `w4_matvec_fast_ptrs`.
+    /// `[n_expert]` device pointers handed to `w4_matvec_fast_ptrs` (`Full` mode) or
+    /// VRAM-only base pointer table with `0` for cold experts (`Tiered` mode).
     pub ptrs: CudaSlice<u64>,
     ptrs_dptr: u64,
     /// `[n_expert]` device pointers for zero-slot doorbell execution: resident
@@ -108,7 +126,7 @@ impl OffloadTensor {
         let zptrs = stream.clone_htod(&host_zptrs).map_err(failure)?;
         let zptrs_dptr = zptrs.device_ptr(stream).0;
         Ok(Self {
-            host,
+            host: HostStore::Full(host),
             host_ptrs,
             slots: None,
             slots_dptr: 0,
@@ -125,18 +143,107 @@ impl OffloadTensor {
         })
     }
 
+    fn new_tiered(
+        tensor: Tensor,
+        file_paths: &mut Vec<PathBuf>,
+        slot_offset: usize,
+        stream: &Arc<CudaStream>,
+    ) -> Result<(Self, TierTensorLayout)> {
+        if tensor.dims.len() != 3 {
+            return Err(invalid("offloaded expert tensor must be 3-D"));
+        }
+        let (width, rows, n_expert) = (tensor.dims[0], tensor.dims[1], tensor.dims[2]);
+        let (file_path, kind, file_offset, bytes_len) = match tensor.storage {
+            Storage::DeferredPacked {
+                path,
+                kind,
+                offset,
+                length,
+                ..
+            } => (path, kind, offset, length),
+            Storage::Packed { .. } => {
+                return Err(invalid(
+                    "tiered SSD expert offload requires deferred GGUF storage",
+                ));
+            }
+            Storage::F32(_) => return Err(invalid("offloaded experts must be packed")),
+        };
+        if bytes_len % n_expert != 0 {
+            return Err(invalid("expert tensor bytes are not a whole number of experts"));
+        }
+        let file_idx = match file_paths.iter().position(|p| p == file_path.as_ref()) {
+            Some(idx) => idx,
+            None => {
+                let idx = file_paths.len();
+                file_paths.push((*file_path).clone());
+                idx
+            }
+        };
+        let expert_bytes = bytes_len / n_expert;
+        // Cold experts are always `0` in `ptrs` in Tiered mode: never a stale RAM address.
+        let host_ptrs = vec![0u64; n_expert];
+        let ptrs = stream.clone_htod(&host_ptrs).map_err(failure)?;
+        let ptrs_dptr = ptrs.device_ptr(stream).0;
+        let zptrs = stream.alloc_zeros::<u64>(1).map_err(failure)?;
+        let zptrs_dptr = zptrs.device_ptr(stream).0;
+        let layout = TierTensorLayout {
+            file_idx,
+            file_offset,
+            expert_bytes,
+            slot_offset,
+        };
+        Ok((
+            Self {
+                host: HostStore::Tiered {
+                    file_idx,
+                    file_offset,
+                    slot_offset,
+                },
+                host_ptrs,
+                slots: None,
+                slots_dptr: 0,
+                expert_bytes,
+                kind: kind as i32,
+                width: width as i32,
+                rows: rows as i32,
+                ptrs,
+                ptrs_dptr,
+                host_zptrs: Vec::new(),
+                zptrs,
+                zptrs_dptr,
+                zero_dptr: 0,
+            },
+            layout,
+        ))
+    }
+
     pub fn host_meta(&self) -> super::cpu_bell::TensorHostMeta {
-        super::cpu_bell::TensorHostMeta {
-            base: self.host.as_slice().as_ptr() as usize,
-            expert_bytes: self.expert_bytes,
-            kind: self.kind,
-            width: self.width,
-            rows: self.rows,
+        match &self.host {
+            HostStore::Full(buf) => super::cpu_bell::TensorHostMeta {
+                base: buf.as_slice().as_ptr() as usize,
+                expert_bytes: self.expert_bytes,
+                kind: self.kind,
+                width: self.width,
+                rows: self.rows,
+            },
+            HostStore::Tiered { .. } => super::cpu_bell::TensorHostMeta::EMPTY,
+        }
+    }
+
+    #[inline]
+    pub fn slot_offset(&self) -> usize {
+        match self.host {
+            HostStore::Full(_) => 0,
+            HostStore::Tiered { slot_offset, .. } => slot_offset,
         }
     }
 
     fn host_ptr(&self, expert: usize) -> u64 {
-        self.host.device_ptr() + (expert * self.expert_bytes) as u64
+        match &self.host {
+            HostStore::Full(buf) => buf.device_ptr() + (expert * self.expert_bytes) as u64,
+            // Recognisably "not in VRAM" so `w4_tier_ring`/`w4_tier_wait` resolve it.
+            HostStore::Tiered { .. } => 0,
+        }
     }
 }
 
@@ -204,6 +311,52 @@ impl ExpertLayerCache {
             swap_pending: false,
             counted_partial: false,
         })
+    }
+
+    /// Registers `tensors` as SSD-backed (`HostStore::Tiered`) without reading any
+    /// expert weights into host RAM, returning the layer's slot layout for `PinnedSlots`.
+    pub fn new_tiered(
+        tensors: Vec<Tensor>,
+        file_paths: &mut Vec<PathBuf>,
+        stream: &Arc<CudaStream>,
+    ) -> Result<(Self, TierLayerLayout)> {
+        let n_expert = tensors
+            .first()
+            .and_then(|t| t.dims.get(2).copied())
+            .ok_or_else(|| invalid("expert layer without tensors"))?;
+        if tensors.iter().any(|t| t.dims.get(2) != Some(&n_expert)) {
+            return Err(invalid("expert tensors disagree on n_expert"));
+        }
+        let mut built = Vec::with_capacity(tensors.len());
+        let mut layouts = Vec::with_capacity(tensors.len());
+        let mut slot_cursor = 0usize;
+        let mut expert_bytes_total = 0u64;
+        for t in tensors {
+            let (off_t, layout) = OffloadTensor::new_tiered(t, file_paths, slot_cursor, stream)?;
+            slot_cursor = align_up_256(slot_cursor + layout.expert_bytes);
+            expert_bytes_total += layout.expert_bytes as u64;
+            built.push(off_t);
+            layouts.push(layout);
+        }
+        Ok((
+            Self {
+                tensors: built,
+                n_expert,
+                n_slots: 0,
+                owner: Vec::new(),
+                slot_of: vec![-1; n_expert],
+                prior: vec![0; n_expert],
+                score: vec![0.0; n_expert],
+                hits: 0,
+                routed: 0,
+                swap_pending: false,
+                counted_partial: false,
+            },
+            TierLayerLayout {
+                tensors: layouts,
+                expert_bytes_total,
+            },
+        ))
     }
 
     fn set_partial(&mut self, partial: bool) {
@@ -293,6 +446,34 @@ impl ExpertLayerCache {
         self.place(&initial[..n_slots], stream)
     }
 
+    /// Allocates VRAM slots for `initial` in `Tiered` mode, filling them directly
+    /// from SSD via `loader` into a bounded staging buffer (never reading all
+    /// experts into RAM).
+    pub fn allocate_slots_tiered(
+        &mut self,
+        initial: &[usize],
+        prior: &[u16],
+        loader: &Arc<dyn ExpertSpanLoader>,
+        stream: &Arc<CudaStream>,
+    ) -> Result<()> {
+        let n_slots = initial.len().min(self.n_expert);
+        self.n_slots = n_slots;
+        self.set_partial(n_slots < self.n_expert);
+        self.owner = vec![-1; n_slots];
+        let copy_n = prior.len().min(self.n_expert);
+        self.prior[..copy_n].copy_from_slice(&prior[..copy_n]);
+        if n_slots == 0 {
+            return Ok(());
+        }
+        for t in &mut self.tensors {
+            let slots =
+                unsafe { stream.alloc::<u8>(n_slots * t.expert_bytes) }.map_err(failure)?;
+            t.slots_dptr = slots.device_ptr(stream).0;
+            t.slots = Some(slots);
+        }
+        self.place_tiered(&initial[..n_slots], loader, stream)
+    }
+
     /// Returns the `keep` hottest currently resident expert indices for shrinking.
     pub fn top_resident_experts(&self, keep: usize) -> Vec<usize> {
         let mut res: Vec<usize> = (0..self.n_expert).filter(|&e| self.slot_of[e] >= 0).collect();
@@ -338,6 +519,29 @@ impl ExpertLayerCache {
             }
         }
         self.place(&keep[..n_slots], stream)
+    }
+
+    /// Re-allocates VRAM slots for `keep` (after `drop_vram_slots`) in `Tiered` mode,
+    /// reading `keep` directly from disk via `loader` and updating `ptrs` (`0` for cold).
+    pub fn realloc_vram_slots_tiered(
+        &mut self,
+        keep: &[usize],
+        loader: &Arc<dyn ExpertSpanLoader>,
+        stream: &Arc<CudaStream>,
+    ) -> Result<()> {
+        let n_slots = keep.len().min(self.n_expert);
+        self.n_slots = n_slots;
+        self.set_partial(n_slots < self.n_expert);
+        self.owner = vec![-1; n_slots];
+        if n_slots > 0 {
+            for t in &mut self.tensors {
+                let slots =
+                    unsafe { stream.alloc::<u8>(n_slots * t.expert_bytes) }.map_err(failure)?;
+                t.slots_dptr = slots.device_ptr(stream).0;
+                t.slots = Some(slots);
+            }
+        }
+        self.place_tiered(&keep[..n_slots], loader, stream)
     }
 
     /// Updates this layer's hit statistics and decayed routing scores from `counts`,
@@ -388,7 +592,10 @@ impl ExpertLayerCache {
             self.owner[slot] = incoming as i32;
             for t in &mut self.tensors {
                 let eb = t.expert_bytes;
-                let src = &t.host.as_slice()[incoming * eb..(incoming + 1) * eb];
+                let HostStore::Full(ref host_buf) = t.host else {
+                    return Err(failure("apply_swaps called on tiered expert tensor"));
+                };
+                let src = &host_buf.as_slice()[incoming * eb..(incoming + 1) * eb];
                 let dst = t.slots_dptr + (slot * eb) as u64;
                 unsafe { cudarc::driver::result::memcpy_htod_async(dst, src, cu_stream) }
                     .map_err(failure)?;
@@ -426,6 +633,64 @@ impl ExpertLayerCache {
         Ok(swaps.len())
     }
 
+    /// Executes `swaps` (`(incoming, victim)` pairs) asynchronously on `swap_stream`
+    /// in `Tiered` mode, reading each promoted expert from its pinned RAM slot covered
+    /// by `lease`. Caller must keep `lease` alive until `swap_stream`'s event completes.
+    pub fn apply_swaps_tiered(
+        &mut self,
+        layer: usize,
+        swaps: &[(usize, usize)],
+        lease: &Lease,
+        pinned_ptrs: &mut [u64],
+        swap_stream: &Arc<CudaStream>,
+    ) -> Result<usize> {
+        if swaps.is_empty() {
+            return Ok(0);
+        }
+        let cu_stream = swap_stream.cu_stream();
+        for &(incoming, victim) in swaps {
+            let slot = self.slot_of[victim];
+            if slot < 0 || self.slot_of[incoming] >= 0 {
+                return Err(failure("expert cache swap slot accounting"));
+            }
+            let slot = slot as usize;
+            self.slot_of[victim] = -1;
+            self.slot_of[incoming] = slot as i32;
+            self.owner[slot] = incoming as i32;
+            let key = ExpertKey {
+                layer: layer as u16,
+                expert: incoming as u16,
+            };
+            let slot_base = lease.ptr(key);
+            for t in &mut self.tensors {
+                let eb = t.expert_bytes;
+                let HostStore::Tiered { slot_offset, .. } = t.host else {
+                    return Err(failure("apply_swaps_tiered called on full-RAM expert tensor"));
+                };
+                // SAFETY: `lease` pins `key`'s RAM slot in device-mapped pinned host
+                // memory until after `swap_event` completes.
+                let src = unsafe { std::slice::from_raw_parts(slot_base.add(slot_offset), eb) };
+                let dst = t.slots_dptr + (slot * eb) as u64;
+                unsafe { cudarc::driver::result::memcpy_htod_async(dst, src, cu_stream) }
+                    .map_err(failure)?;
+                // Cold victims must be `0` in `ptrs` (never a transient RAM address).
+                t.host_ptrs[victim] = 0;
+                t.host_ptrs[incoming] = dst;
+            }
+        }
+        let n_exp = self.n_expert;
+        for (ti, t) in self.tensors.iter_mut().enumerate() {
+            let staged = &mut pinned_ptrs[ti * n_exp..(ti + 1) * n_exp];
+            staged.copy_from_slice(&t.host_ptrs);
+            unsafe {
+                cudarc::driver::result::memcpy_htod_async(t.ptrs_dptr, staged, cu_stream)
+            }
+            .map_err(failure)?;
+        }
+        self.swap_pending = true;
+        Ok(swaps.len())
+    }
+
     /// Makes exactly the experts in `hot` resident, reusing slots of experts
     /// that stay hot, then rewrites the pointer tables.
     fn place(&mut self, hot: &[usize], stream: &Arc<CudaStream>) -> Result<()> {
@@ -447,7 +712,10 @@ impl ExpertLayerCache {
             let slot = free.next().ok_or_else(|| failure("expert cache slot accounting"))?;
             for t in &mut self.tensors {
                 let eb = t.expert_bytes;
-                let src = &t.host.as_slice()[e * eb..(e + 1) * eb];
+                let HostStore::Full(ref host_buf) = t.host else {
+                    return Err(failure("place called on tiered expert tensor"));
+                };
+                let src = &host_buf.as_slice()[e * eb..(e + 1) * eb];
                 let slots = t.slots.as_mut().expect("slots allocated");
                 let mut dst = slots.slice_mut(slot * eb..(slot + 1) * eb);
                 stream.memcpy_htod(src, &mut dst).map_err(failure)?;
@@ -478,6 +746,110 @@ impl ExpertLayerCache {
             if t.zero_dptr != 0 {
                 stream.memcpy_htod(&t.host_zptrs, &mut t.zptrs).map_err(failure)?;
             }
+        }
+        stream.synchronize().map_err(failure)?;
+        Ok(())
+    }
+
+    /// `Tiered`-mode counterpart of `place`: reads only the missing `hot` experts
+    /// directly from SSD in bounded batches into a small staging buffer and uploads
+    /// them into VRAM slots, setting cold entries in `ptrs` to `0`.
+    fn place_tiered(
+        &mut self,
+        hot: &[usize],
+        loader: &Arc<dyn ExpertSpanLoader>,
+        stream: &Arc<CudaStream>,
+    ) -> Result<()> {
+        let mut keep = vec![false; self.n_expert];
+        for &e in hot {
+            keep[e] = true;
+        }
+        for slot in 0..self.n_slots {
+            let e = self.owner[slot];
+            if e >= 0 && !keep[e as usize] {
+                self.slot_of[e as usize] = -1;
+                self.owner[slot] = -1;
+            }
+        }
+        let free_slots: Vec<usize> = (0..self.n_slots).filter(|&s| self.owner[s] < 0).collect();
+        let incoming: Vec<usize> = hot.iter().copied().filter(|&e| self.slot_of[e] < 0).collect();
+        if incoming.len() > free_slots.len() {
+            return Err(failure("expert cache slot accounting"));
+        }
+
+        if !incoming.is_empty() {
+            // Bounded staging buffer (~16 experts at a time) so initial VRAM fill and
+            // shrink realloc never materialize whole expert tensors in host RAM.
+            const STAGE_BATCH: usize = 16;
+            let per_expert_bytes: usize = self.tensors.iter().map(|t| t.expert_bytes).sum();
+            let batch_cap = incoming.len().min(STAGE_BATCH);
+            let mut stage = vec![0u8; batch_cap * per_expert_bytes];
+            let mut tensor_meta: Vec<(usize, u64, usize)> = Vec::with_capacity(self.tensors.len());
+            for t in &self.tensors {
+                let HostStore::Tiered {
+                    file_idx,
+                    file_offset,
+                    ..
+                } = t.host
+                else {
+                    return Err(failure("place_tiered called on full-RAM expert tensor"));
+                };
+                tensor_meta.push((file_idx, file_offset, t.expert_bytes));
+            }
+
+            let mut cursor = 0usize;
+            while cursor < incoming.len() {
+                let chunk_n = (incoming.len() - cursor).min(STAGE_BATCH);
+                let mut jobs: Vec<(ReadSpan, &mut [u8])> =
+                    Vec::with_capacity(chunk_n * tensor_meta.len());
+                let mut rem = &mut stage[..chunk_n * per_expert_bytes];
+                for &e in &incoming[cursor..cursor + chunk_n] {
+                    for &(file_idx, file_offset, eb) in &tensor_meta {
+                        let (dst, tail) = rem.split_at_mut(eb);
+                        rem = tail;
+                        jobs.push((
+                            ReadSpan {
+                                file: file_idx,
+                                offset: file_offset + (e as u64) * (eb as u64),
+                                len: eb,
+                            },
+                            dst,
+                        ));
+                    }
+                }
+                loader.read_many(&mut jobs)?;
+
+                let mut off = 0usize;
+                for i in 0..chunk_n {
+                    let e = incoming[cursor + i];
+                    let slot = free_slots[cursor + i];
+                    for t in &mut self.tensors {
+                        let eb = t.expert_bytes;
+                        let src = &stage[off..off + eb];
+                        let slots = t.slots.as_mut().expect("slots allocated");
+                        let mut dst = slots.slice_mut(slot * eb..(slot + 1) * eb);
+                        stream.memcpy_htod(src, &mut dst).map_err(failure)?;
+                        off += eb;
+                    }
+                    self.owner[slot] = e as i32;
+                    self.slot_of[e] = slot as i32;
+                }
+                cursor += chunk_n;
+            }
+        }
+
+        for t in &mut self.tensors {
+            let slot_base = t.slots_dptr;
+            let eb = t.expert_bytes;
+            for e in 0..self.n_expert {
+                let s = self.slot_of[e];
+                t.host_ptrs[e] = if s >= 0 && slot_base != 0 {
+                    slot_base + (s as usize * eb) as u64
+                } else {
+                    0
+                };
+            }
+            stream.memcpy_htod(&t.host_ptrs, &mut t.ptrs).map_err(failure)?;
         }
         stream.synchronize().map_err(failure)?;
         Ok(())

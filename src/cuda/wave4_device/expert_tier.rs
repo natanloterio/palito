@@ -1,0 +1,743 @@
+//! SSD -> pinned-RAM expert tier for Qwen4 MoE layers (`HostStore::Tiered`).
+//!
+//! # Protocol & Memory Ordering
+//! The GPU (`w4_tier_ring`, `w4_tier_wait` in `src/cuda/wave4.cu`) and the host
+//! server thread (`palito-tier-srv`) communicate through three device-mapped
+//! pinned host buffers (`CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_PORTABLE`):
+//!
+//! - `header` (`TierHeader`): `ring`, `layer`, `n_miss` are written only by the GPU;
+//!   `ack`, `status` are written only by the server thread; `abort` is written only
+//!   by the host during shutdown.
+//! - `miss_list` (`[n_expert]` of `i32`): written only by `w4_tier_ring` before
+//!   publishing `header.ring`, read only by the server thread and `w4_tier_wait`
+//!   after observing that ring.
+//! - `miss_dptrs` (`[n_expert]` of `u64`): written only by the server thread before
+//!   publishing `header.ack`, read only by `w4_tier_wait` after observing that ack.
+//!
+//! Ordering guarantees:
+//! 1. **Ring (GPU -> Host)**: `w4_tier_ring` writes `miss_list[0..n_miss]`,
+//!    `header.layer`, `header.n_miss`, issues `__threadfence_system()`, then
+//!    publishes monotonic sequence `s` (`s != 0`) via `st.release.sys.global.u32`
+//!    on `header.ring` followed by `__threadfence_system()`. The server polls
+//!    `header.ring` with `read_volatile`; on `r != seen_ring` it executes
+//!    `fence(Ordering::Acquire)` before volatile-reading `layer`, `n_miss`, and
+//!    `miss_list[0..n_miss]`.
+//! 2. **Ack (Host -> GPU)**: The server drops its previous layer's `Lease` (safe
+//!    because `w4_tier_ring` executes in-order on the same CUDA stream after the
+//!    previous layer's `*_ptrs` kernels completed), acquires the new experts from
+//!    `RamTier`, writes each slot's mapped device pointer (or `fallback_dptr` on
+//!    error) to `miss_dptrs[0..n_miss]` via `write_volatile`, stores the new `Lease`
+//!    in `held_lease`, executes `fence(Ordering::Release)`, and publishes
+//!    `header.ack = r` via `write_volatile`. `w4_tier_wait` polls `header.ack` via
+//!    `ld.acquire.sys.global.u32` until `(int)(ack - s) >= 0` (or `header.abort`),
+//!    executes `__threadfence_system()`, and builds the layer's device pointer
+//!    tables `eff0..2`.
+//!
+//! # Deadlock Freedom (`slots >= 2 * n_expert`)
+//! Only two threads ever call `RamTier::acquire`:
+//! - The server thread (`palito-tier-srv`), which always drops its previous layer's
+//!   `Lease` before calling `acquire` and requests at most `n_expert` unique keys
+//!   (one layer's misses, even for a 96-row prefill chunk).
+//! - The host thread during `rebalance_experts`, which always synchronizes
+//!   `swap_event` and drops its previous promotion `Lease` before acquiring, only
+//!   acquires keys reported resident by `contains()`, and caps each promotion batch
+//!   to at most `n_expert` unique keys.
+//!
+//! Because neither thread ever calls `acquire` while holding a `Lease` (satisfying
+//! `RamTier`'s non-reentrancy contract) and `slots >= 2 * n_expert`:
+//! - When the host holds a promotion lease (`<= n_expert` slots), at least
+//!   `slots - n_expert >= n_expert` slots remain free or unpinned in the LRU, so
+//!   the server's acquire (`<= n_expert` keys) always has `reclaimable >= needed`
+//!   and can never block waiting for the host's promotion lease.
+//! - Symmetrically, while the server holds a layer lease (`<= n_expert` slots),
+//!   at least `n_expert` slots remain reclaimable (and promotion only acquires
+//!   already-resident keys via the zero-eviction all-hit fast path), so promotion
+//!   can never block on the server's lease while waiting to launch the next step.
+
+use crate::cuda::split_memory::MappedHostBuffer;
+use crate::cuda::{CudaContext, ExpertLoaderFactory, ExpertSpanLoader, failure};
+use crate::expert_io::{DEFAULT_THREADS, ExpertReader, IS_SUPPORTED, LINUX_ONLY_ERROR, ReadSpan};
+use crate::expert_ram::{ExpertKey, Lease, RamTier, RamTierStats, SlotStore};
+use crate::{Error, Result, transformer::invalid};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// Byte alignment of each tensor inside a RAM expert slot so all vectorized CUDA
+/// loads (`uint4`, `uint2`, 128-bit) remain naturally aligned.
+pub(super) const SLOT_TENSOR_ALIGN: usize = 256;
+
+/// Must match `W4_TIER_MAX_EXPERTS` in `src/cuda/wave4.cu`.
+pub(super) const TIER_MAX_EXPERTS: usize = 4096;
+
+/// Spin window before the server thread parks when no rings arrive.
+const SERVER_SPIN_WINDOW: Duration = Duration::from_millis(10);
+
+/// Park interval while idle (woken immediately by `ExpertTier::wake()`).
+const SERVER_IDLE_PARK: Duration = Duration::from_millis(50);
+
+#[inline]
+pub(super) fn align_up_256(n: usize) -> usize {
+    n.next_multiple_of(SLOT_TENSOR_ALIGN)
+}
+
+/// Disk location and in-slot byte offset for one expert tensor of a layer.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TierTensorLayout {
+    pub file_idx: usize,
+    pub file_offset: u64,
+    pub expert_bytes: usize,
+    pub slot_offset: usize,
+}
+
+/// Disk and RAM-slot layout of all expert tensors in one MoE layer
+/// (`[gate_up, down]` if fused, `[gate, up, down]` if split; empty for dense layers).
+#[derive(Clone, Debug, Default)]
+pub(super) struct TierLayerLayout {
+    pub tensors: Vec<TierTensorLayout>,
+    pub expert_bytes_total: u64,
+}
+
+/// Device-mapped pinned host slot pool filled on demand by an [`ExpertSpanLoader`]
+/// (default [`ExpertReader`]). Cheaply cloneable handle over shared pinned storage.
+#[derive(Clone)]
+pub(super) struct PinnedSlots(Arc<PinnedSlotsInner>);
+
+struct PinnedSlotsInner {
+    buf: MappedHostBuffer<u8>,
+    slot_bytes: usize,
+    slots: usize,
+    layers: Vec<TierLayerLayout>,
+    loader: Arc<dyn ExpertSpanLoader>,
+}
+
+// SAFETY: `RamTier` guarantees that `load` writes only to exclusively reserved
+// `Loading` slots, and no slot is read while loading or written while pinned by
+// any `Lease`. `MappedHostBuffer<u8>` is `Send + Sync` (`CU_MEMHOSTALLOC_PORTABLE`)
+// and `loader` is `Send + Sync`.
+unsafe impl Send for PinnedSlotsInner {}
+unsafe impl Sync for PinnedSlotsInner {}
+
+impl PinnedSlots {
+    pub fn new(
+        ctx: &Arc<CudaContext>,
+        slots: usize,
+        slot_bytes: usize,
+        layers: Vec<TierLayerLayout>,
+        loader: Arc<dyn ExpertSpanLoader>,
+    ) -> Result<Self> {
+        let total_bytes = slots
+            .checked_mul(slot_bytes)
+            .ok_or_else(|| invalid("tiered expert RAM slot buffer size overflow"))?;
+        let buf = MappedHostBuffer::<u8>::alloc_uninit(ctx, total_bytes)?;
+        Ok(Self(Arc::new(PinnedSlotsInner {
+            buf,
+            slot_bytes,
+            slots,
+            layers,
+            loader,
+        })))
+    }
+
+    #[inline]
+    pub fn host_ptr_to_dptr(&self, ptr: *const u8) -> u64 {
+        let base = self.0.buf.host_ptr() as usize;
+        let off = (ptr as usize).checked_sub(base).expect("ptr within PinnedSlots");
+        debug_assert!(off < self.0.buf.len());
+        self.0.buf.device_ptr() + off as u64
+    }
+
+    #[inline]
+    pub fn loader(&self) -> &Arc<dyn ExpertSpanLoader> {
+        &self.0.loader
+    }
+
+    #[inline]
+    pub fn slots(&self) -> usize {
+        self.0.slots
+    }
+
+    #[inline]
+    pub fn slot_bytes(&self) -> usize {
+        self.0.slot_bytes
+    }
+}
+
+impl SlotStore for PinnedSlots {
+    fn slot_ptr(&self, slot: usize) -> *mut u8 {
+        assert!(
+            slot < self.0.slots,
+            "PinnedSlots slot {slot} out of bounds ({})",
+            self.0.slots
+        );
+        // SAFETY: `slot * self.0.slot_bytes` is strictly within `self.0.buf`.
+        unsafe { self.0.buf.host_ptr().add(slot * self.0.slot_bytes) }
+    }
+
+    fn load(&self, jobs: &[(ExpertKey, usize)]) -> Result<()> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let mut read_jobs: Vec<(ReadSpan, &mut [u8])> = Vec::with_capacity(jobs.len() * 3);
+        for &(key, slot) in jobs {
+            let layout = self.0.layers.get(key.layer as usize).ok_or_else(|| {
+                Error::Invalid(format!("tiered expert key layer {} out of range", key.layer))
+            })?;
+            if layout.tensors.is_empty() {
+                return Err(Error::Invalid(format!(
+                    "tiered expert key layer {} has no offloaded expert tensors",
+                    key.layer
+                )));
+            }
+            let base = self.slot_ptr(slot);
+            for t in &layout.tensors {
+                let offset = t
+                    .file_offset
+                    .checked_add((key.expert as u64).saturating_mul(t.expert_bytes as u64))
+                    .ok_or_else(|| Error::Invalid("expert tensor file offset overflow".into()))?;
+                let span = ReadSpan {
+                    file: t.file_idx,
+                    offset,
+                    len: t.expert_bytes,
+                };
+                // SAFETY: `RamTier` guarantees every `slot` in `jobs` is distinct and
+                // exclusively reserved (`Loading`), and each tensor `t` occupies a
+                // non-overlapping `[t.slot_offset .. t.slot_offset + t.expert_bytes]`
+                // region within `[0 .. self.0.slot_bytes]`.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(base.add(t.slot_offset), t.expert_bytes)
+                };
+                read_jobs.push((span, dst));
+            }
+        }
+        self.0.loader.read_many(&mut read_jobs)
+    }
+
+    fn expert_bytes(&self, key: ExpertKey) -> u64 {
+        self.0
+            .layers
+            .get(key.layer as usize)
+            .map_or(0, |l| l.expert_bytes_total)
+    }
+}
+
+/// Shared device-mapped ring/ack header between `w4_tier_ring`/`w4_tier_wait` and
+/// the host server thread. Layout must match `struct W4TierHeader` in `src/cuda/wave4.cu`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct TierHeader {
+    pub ring: u32,
+    pub ack: u32,
+    pub abort: u32,
+    pub layer: i32,
+    pub n_miss: i32,
+    pub status: u32,
+}
+
+struct TierServerShared {
+    active: AtomicBool,
+    shutdown: AtomicBool,
+    has_error: AtomicBool,
+    error: Mutex<Option<Error>>,
+    held_lease: Mutex<Option<Lease>>,
+    rings: AtomicU64,
+    experts_served: AtomicU64,
+}
+
+struct RawAddr(usize);
+unsafe impl Send for RawAddr {}
+
+/// Validates platform support, expert count, and RAM slot budget (`>= 2 * n_expert`).
+/// Returns the number of RAM slots to allocate.
+pub(super) fn validate_ram_limit(
+    ram_limit_bytes: u64,
+    slot_bytes: usize,
+    n_expert: usize,
+) -> Result<usize> {
+    if !IS_SUPPORTED {
+        return Err(invalid(LINUX_ONLY_ERROR));
+    }
+    if n_expert == 0 || n_expert > TIER_MAX_EXPERTS {
+        return Err(invalid(format!(
+            "tiered expert cache supports 1..={TIER_MAX_EXPERTS} experts per layer (got {n_expert})"
+        )));
+    }
+    if slot_bytes == 0 {
+        return Err(invalid("tiered expert slot_bytes must be non-zero"));
+    }
+    let min_slots = n_expert
+        .checked_mul(2)
+        .ok_or_else(|| invalid("tiered expert min_slots overflow"))?;
+    let min_bytes = (min_slots as u64)
+        .checked_mul(slot_bytes as u64)
+        .ok_or_else(|| invalid("tiered expert minimum RAM bytes overflow"))?;
+    let slots = (ram_limit_bytes / slot_bytes as u64) as usize;
+    if slots < min_slots {
+        return Err(invalid(format!(
+            "RAM limit ({ram_limit_bytes} bytes, {slots} slots) is too small for tiered expert cache: \
+             need at least {min_bytes} bytes ({min_slots} slots of {slot_bytes} bytes; 2 * n_expert)"
+        )));
+    }
+    Ok(slots)
+}
+
+/// Owns the bounded pinned-RAM expert cache (`RamTier<Arc<PinnedSlots>>`), the
+/// mapped GPU/host ring buffers, the zeroed error-fallback slot, and the server thread.
+///
+/// Drop ordering: callers MUST call `abort_and_stop()`, synchronize all GPU streams
+/// touching `header`/`miss_list`/`miss_dptrs`/`fallback_buf`/`PinnedSlots`, and
+/// drop any promotion `Lease` BEFORE `ExpertTier` is dropped.
+pub(super) struct ExpertTier {
+    ram_tier: Arc<RamTier<PinnedSlots>>,
+    pinned_slots: PinnedSlots,
+    header: MappedHostBuffer<TierHeader>,
+    miss_list: MappedHostBuffer<i32>,
+    miss_dptrs: MappedHostBuffer<u64>,
+    fallback_buf: MappedHostBuffer<u8>,
+    shared: Arc<TierServerShared>,
+    server_thread: Option<thread::Thread>,
+    server: Option<JoinHandle<()>>,
+}
+
+impl ExpertTier {
+    pub fn new(
+        ctx: &Arc<CudaContext>,
+        file_paths: &[PathBuf],
+        layers: Vec<TierLayerLayout>,
+        n_expert: usize,
+        slot_bytes: usize,
+        ram_limit_bytes: u64,
+        loader_factory: Option<ExpertLoaderFactory>,
+    ) -> Result<Self> {
+        let slots = validate_ram_limit(ram_limit_bytes, slot_bytes, n_expert)?;
+        let min_slots = 2 * n_expert;
+
+        let loader: Arc<dyn ExpertSpanLoader> = match loader_factory {
+            Some(factory) => (factory.0)(file_paths)?,
+            None => Arc::new(ExpertReader::open(file_paths, DEFAULT_THREADS)?),
+        };
+
+        let pinned_slots = PinnedSlots::new(
+            ctx,
+            slots,
+            slot_bytes,
+            layers,
+            loader,
+        )?;
+        let ram_tier = Arc::new(RamTier::new(pinned_slots.clone(), slots, min_slots)?);
+
+        let header = MappedHostBuffer::<TierHeader>::alloc_zeroed(ctx, 1)?;
+        let miss_list = MappedHostBuffer::<i32>::alloc_zeroed(ctx, n_expert)?;
+        let miss_dptrs = MappedHostBuffer::<u64>::alloc_zeroed(ctx, n_expert)?;
+        let fallback_buf = MappedHostBuffer::<u8>::alloc_zeroed(ctx, slot_bytes)?;
+
+        let shared = Arc::new(TierServerShared {
+            active: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            has_error: AtomicBool::new(false),
+            error: Mutex::new(None),
+            held_lease: Mutex::new(None),
+            rings: AtomicU64::new(0),
+            experts_served: AtomicU64::new(0),
+        });
+
+        let hdr_raw = RawAddr(header.host_ptr() as usize);
+        let list_raw = RawAddr(miss_list.host_ptr() as usize);
+        let dptrs_raw = RawAddr(miss_dptrs.host_ptr() as usize);
+        let fallback_dptr = fallback_buf.device_ptr();
+        let ram_srv = Arc::clone(&ram_tier);
+        let slots_srv = pinned_slots.clone();
+        let shared_srv = Arc::clone(&shared);
+
+        let server = thread::Builder::new()
+            .name("palito-tier-srv".into())
+            .spawn(move || {
+                server_loop(
+                    hdr_raw,
+                    list_raw,
+                    dptrs_raw,
+                    n_expert,
+                    fallback_dptr,
+                    ram_srv,
+                    slots_srv,
+                    shared_srv,
+                );
+            })
+            .map_err(failure)?;
+        let server_thread = Some(server.thread().clone());
+
+        Ok(Self {
+            ram_tier,
+            pinned_slots,
+            header,
+            miss_list,
+            miss_dptrs,
+            fallback_buf,
+            shared,
+            server_thread,
+            server: Some(server),
+        })
+    }
+
+    #[inline]
+    pub fn header_dptr(&self) -> u64 {
+        self.header.device_ptr()
+    }
+
+    #[inline]
+    pub fn miss_list_dptr(&self) -> u64 {
+        self.miss_list.device_ptr()
+    }
+
+    #[inline]
+    pub fn miss_dptrs_dptr(&self) -> u64 {
+        self.miss_dptrs.device_ptr()
+    }
+
+    #[inline]
+    pub fn fallback_dptr(&self) -> u64 {
+        self.fallback_buf.device_ptr()
+    }
+
+    #[inline]
+    pub fn loader(&self) -> &Arc<dyn ExpertSpanLoader> {
+        self.pinned_slots.loader()
+    }
+
+    #[inline]
+    pub fn slots(&self) -> usize {
+        self.pinned_slots.slots()
+    }
+
+    #[inline]
+    pub fn slot_bytes(&self) -> usize {
+        self.pinned_slots.slot_bytes()
+    }
+
+    /// Wakes the server thread so it is hot and spinning before MoE layers ring.
+    #[inline]
+    pub fn wake(&self) {
+        if !self.shared.active.swap(true, Ordering::AcqRel)
+            && let Some(t) = &self.server_thread
+        {
+            t.unpark();
+        }
+    }
+
+    /// Returns `true` if `key` is currently resident in `RamTier`.
+    #[inline]
+    pub fn contains(&self, key: ExpertKey) -> bool {
+        self.ram_tier.contains(key)
+    }
+
+    /// Acquires a `Lease` covering resident experts for VRAM promotion.
+    /// Caller MUST NOT hold any existing `Lease` and MUST pass at most `n_expert` keys.
+    pub fn acquire_resident(&self, keys: &[ExpertKey]) -> Result<Lease> {
+        self.ram_tier.acquire(keys)
+    }
+
+    /// Drops the server thread's held lease from the last layer of the previous step.
+    ///
+    /// SAFETY CONTRACT: caller MUST synchronize the GPU compute stream first so no
+    /// kernel is still reading from the leased RAM slots and no ring is in flight.
+    pub fn release_lease(&self) {
+        let mut guard = self
+            .shared
+            .held_lease
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    #[inline]
+    pub fn has_error(&self) -> bool {
+        self.shared.has_error.load(Ordering::Acquire)
+    }
+
+    /// Clears the sticky request error flag and returns the first recorded error, if any.
+    /// Caller MUST synchronize the GPU compute stream first so no queued kernels from
+    /// the failed step remain in flight.
+    pub fn take_error(&self) -> Option<Error> {
+        let mut guard = self.shared.error.lock().unwrap_or_else(|e| e.into_inner());
+        let err = guard.take();
+        self.shared.has_error.store(false, Ordering::Release);
+        err
+    }
+
+    pub fn stats(&self) -> RamTierStats {
+        self.ram_tier.stats()
+    }
+
+    #[allow(dead_code)]
+    pub fn server_counters(&self) -> (u64, u64) {
+        (
+            self.shared.rings.load(Ordering::Relaxed),
+            self.shared.experts_served.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Sets `header.abort = 1` so any spinning `w4_tier_wait` kernel exits immediately
+    /// (falling back to `fallback_buf`) and joins the server thread while keeping all
+    /// mapped host buffers alive until `Drop` runs after stream synchronization.
+    pub fn abort_and_stop(&mut self) {
+        if self.shared.shutdown.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hdr = &mut self.header.as_mut_slice()[0];
+        // SAFETY: `hdr.abort` is a device-mapped u32 polled with `ld.acquire.sys` on GPU.
+        unsafe {
+            (&mut hdr.abort as *mut u32).write_volatile(1);
+        }
+        fence(Ordering::Release);
+        self.shared.active.store(true, Ordering::Release);
+        if let Some(t) = &self.server_thread {
+            t.unpark();
+        }
+        if let Some(h) = self.server.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ExpertTier {
+    fn drop(&mut self) {
+        self.abort_and_stop();
+        self.release_lease();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn server_loop(
+    hdr_raw: RawAddr,
+    list_raw: RawAddr,
+    dptrs_raw: RawAddr,
+    n_expert: usize,
+    fallback_dptr: u64,
+    ram_tier: Arc<RamTier<PinnedSlots>>,
+    pinned_slots: PinnedSlots,
+    shared: Arc<TierServerShared>,
+) {
+    let hdr_ptr = hdr_raw.0 as *mut TierHeader;
+    let list_ptr = list_raw.0 as *const i32;
+    let dptrs_ptr = dptrs_raw.0 as *mut u64;
+    let mut seen_ring = 0u32;
+    let mut last_ring = Instant::now();
+    let mut spins = 0u32;
+    let mut keys_buf: Vec<ExpertKey> = Vec::with_capacity(n_expert);
+
+    loop {
+        // SAFETY: `hdr_ptr` points to device-mapped pinned `TierHeader`, valid until
+        // after `server.join()` completes in `abort_and_stop`.
+        let r = unsafe { (&(*hdr_ptr).ring as *const u32).read_volatile() };
+        if r != seen_ring {
+            // Pair with GPU's `__threadfence_system()` + `st.release.sys` on `hdr.ring`.
+            fence(Ordering::Acquire);
+            shared.active.store(true, Ordering::Release);
+            seen_ring = r;
+            last_ring = Instant::now();
+            spins = 0;
+
+            let (layer, n_miss) = unsafe {
+                let layer = (&(*hdr_ptr).layer as *const i32).read_volatile();
+                let n_miss = (&(*hdr_ptr).n_miss as *const i32).read_volatile();
+                (layer.max(0) as u16, (n_miss.max(0) as usize).min(n_expert))
+            };
+
+            // Drop the previous layer's lease BEFORE calling `RamTier::acquire` so this
+            // thread never violates `RamTier`'s non-reentrancy rule. Safe because
+            // `w4_tier_ring` runs in-order on the same CUDA stream after the previous
+            // layer's `*_ptrs` kernels completed.
+            {
+                let mut guard = shared.held_lease.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = None;
+            }
+
+            let status: u32 = if shared.has_error.load(Ordering::Acquire) {
+                // Request already failed on an earlier layer: acknowledge immediately
+                // with valid fallback pointers so remaining queued kernels drain safely.
+                for i in 0..n_miss {
+                    unsafe { dptrs_ptr.add(i).write_volatile(fallback_dptr) };
+                }
+                1
+            } else {
+                keys_buf.clear();
+                for i in 0..n_miss {
+                    let e = unsafe { list_ptr.add(i).read_volatile() };
+                    keys_buf.push(ExpertKey {
+                        layer,
+                        expert: e.clamp(0, (n_expert - 1) as i32) as u16,
+                    });
+                }
+
+                match ram_tier.acquire(&keys_buf) {
+                    Ok(lease) => {
+                        for (i, &key) in keys_buf.iter().enumerate() {
+                            let dptr = pinned_slots.host_ptr_to_dptr(lease.ptr(key));
+                            unsafe { dptrs_ptr.add(i).write_volatile(dptr) };
+                        }
+                        // Store the lease BEFORE acknowledging so the GPU cannot
+                        // complete and synchronize before `held_lease` is updated.
+                        {
+                            let mut guard =
+                                shared.held_lease.lock().unwrap_or_else(|e| e.into_inner());
+                            *guard = Some(lease);
+                        }
+                        0
+                    }
+                    Err(err) => {
+                        {
+                            let mut err_guard =
+                                shared.error.lock().unwrap_or_else(|e| e.into_inner());
+                            if err_guard.is_none() {
+                                *err_guard = Some(err);
+                            }
+                        }
+                        shared.has_error.store(true, Ordering::Release);
+                        for i in 0..n_miss {
+                            unsafe { dptrs_ptr.add(i).write_volatile(fallback_dptr) };
+                        }
+                        1
+                    }
+                }
+            };
+
+            unsafe { (&mut (*hdr_ptr).status as *mut u32).write_volatile(status) };
+            // Pair with GPU's `ld.acquire.sys` on `hdr.ack` + `__threadfence_system()`.
+            fence(Ordering::Release);
+            unsafe { (&mut (*hdr_ptr).ack as *mut u32).write_volatile(r) };
+
+            shared.rings.fetch_add(1, Ordering::Relaxed);
+            shared
+                .experts_served
+                .fetch_add(n_miss as u64, Ordering::Relaxed);
+            continue;
+        }
+
+        if shared.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+
+        if !shared.active.load(Ordering::Acquire) {
+            // Idle: stay parked without burning CPU; `wake()` unparks immediately.
+            thread::park_timeout(SERVER_IDLE_PARK);
+            if shared.active.load(Ordering::Acquire) {
+                last_ring = Instant::now();
+                spins = 0;
+            }
+            continue;
+        }
+
+        spins = spins.wrapping_add(1);
+        if (spins & 4095) == 0 && last_ring.elapsed() > SERVER_SPIN_WINDOW {
+            shared.active.store(false, Ordering::Release);
+            // Full barrier so a concurrent `wake()`'s `swap(true)` or GPU's ring write
+            // cannot be missed before parking.
+            fence(Ordering::SeqCst);
+            let r2 = unsafe { (&(*hdr_ptr).ring as *const u32).read_volatile() };
+            if r2 != seen_ring {
+                shared.active.store(true, Ordering::Release);
+                continue;
+            }
+            if shared.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            if !shared.active.load(Ordering::Acquire) {
+                thread::park_timeout(SERVER_IDLE_PARK);
+                if shared.active.load(Ordering::Acquire) {
+                    last_ring = Instant::now();
+                    spins = 0;
+                }
+            }
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn validate_ram_limit_refuses_under_two_n_expert_and_names_minimum_bytes() {
+        let slot_bytes = align_up_256(1024 * 1024);
+        let n_expert = 256;
+        let min_bytes = (2 * n_expert) as u64 * slot_bytes as u64;
+
+        let err = validate_ram_limit(min_bytes - 1, slot_bytes, n_expert).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&min_bytes.to_string()),
+            "expected error to name minimum bytes ({min_bytes}), got: {msg}"
+        );
+        assert!(
+            msg.contains("512"),
+            "expected error to name min_slots (512), got: {msg}"
+        );
+
+        let exact = validate_ram_limit(min_bytes, slot_bytes, n_expert).unwrap();
+        assert_eq!(exact, 512);
+    }
+
+    #[test]
+    fn idle_server_thread_uses_negligible_cpu() {
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        struct DummyLoader;
+        impl ExpertSpanLoader for DummyLoader {
+            fn read_many(&self, _jobs: &mut [(ReadSpan, &mut [u8])]) -> Result<()> {
+                Ok(())
+            }
+        }
+        let factory = ExpertLoaderFactory(Arc::new(|_| {
+            Ok(Arc::new(DummyLoader) as Arc<dyn ExpertSpanLoader>)
+        }));
+        let layout = vec![TierLayerLayout {
+            tensors: vec![TierTensorLayout {
+                file_idx: 0,
+                file_offset: 0,
+                expert_bytes: 256,
+                slot_offset: 0,
+            }],
+            expert_bytes_total: 256,
+        }];
+        let mut tier = ExpertTier::new(&ctx, &[], layout, 4, 256, 8 * 256, Some(factory)).unwrap();
+        // Let the server settle into idle park.
+        thread::sleep(Duration::from_millis(50));
+
+        // Sample the server thread's CPU ticks from /proc/self/task/<tid>/stat over 500 ms.
+        #[cfg(target_os = "linux")]
+        {
+            fn server_cpu_ticks() -> Option<u64> {
+                for entry in std::fs::read_dir("/proc/self/task").ok()?.flatten() {
+                    let comm = std::fs::read_to_string(entry.path().join("comm")).ok()?;
+                    if comm.trim() == "palito-tier-srv" {
+                        let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+                        let rparen = stat.rfind(')')?;
+                        let fields: Vec<&str> = stat[rparen + 2..].split_whitespace().collect();
+                        // utime is field 14 overall => index 11 after ')'; stime is index 12.
+                        let utime: u64 = fields.get(11)?.parse().ok()?;
+                        let stime: u64 = fields.get(12)?.parse().ok()?;
+                        return Some(utime + stime);
+                    }
+                }
+                None
+            }
+            let t0 = server_cpu_ticks().expect("find palito-tier-srv in /proc/self/task");
+            thread::sleep(Duration::from_millis(500));
+            let t1 = server_cpu_ticks().expect("find palito-tier-srv in /proc/self/task");
+            let delta = t1.saturating_sub(t0);
+            eprintln!("idle palito-tier-srv CPU ticks over 500 ms: {delta} (<= 2 expected, 0 = 0.0%)");
+            assert!(
+                delta <= 2,
+                "idle server thread burned {delta} ticks over 500 ms (expected ~0)"
+            );
+        }
+
+        tier.abort_and_stop();
+    }
+}

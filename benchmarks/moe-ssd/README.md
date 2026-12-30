@@ -72,6 +72,44 @@ Why RAM 16 → 24 → 32 GiB plateaus at ~4.53 MB/tok: across a 1,000-token deco
 | Strict 50% total: VRAM 0 GiB + RAM 16.34 GiB (5,248) | **LRU** | 0.00% | 96.26% | 3.74% | 36.46 | **170.05 tok/s** | 145.80 tok/s (`tool_calls`) |
 | Strict 50% total: VRAM 0 GiB + RAM 16.34 GiB (5,248) | Decayed-freq | 0.00% | 95.27% | 4.73% | 46.08 | **134.54 tok/s** | 108.67 tok/s (`long_document`) |
 
+## Measured Speed (Task 5)
+
+Same machine and Q8_0 file, 16 GiB VRAM, `int8-fast`, 256 greedy decode tokens after a
+2,000- or 300-token prompt, one run per row, fresh process each time. "RAM" is the share of
+expert bytes the RAM tier may hold; "all" is the normal offload path with the tier off.
+Every row of one prompt length produced the same tokens. Raw data: `data/`.
+
+| Prompt | Draft | RAM | Prefill tok/s | Decode tok/s | RAM hit | SSD MB/tok | SSD wait ms/tok | Total ms/tok |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 2,000 | mtp | all | 161.4 | 46.8 | - | - | - | 21.36 |
+| 2,000 | mtp | 50% | 148.1 | 42.0 | 88.0% | 10.68 | 2.43 | 23.79 |
+| 2,000 | mtp | 25% | 134.9 | 40.1 | 81.1% | 16.74 | 3.70 | 24.95 |
+| 300 | mtp | all | 70.8 | 92.1 | - | - | - | 10.85 |
+| 300 | mtp | 50% | 64.7 | 73.6 | 88.5% | 11.32 | 2.61 | 13.58 |
+| 300 | mtp | 25% | 54.5 | 65.6 | 80.0% | 19.57 | 4.30 | 15.25 |
+
+The time lost to the tier is now almost entirely the wait for SSD reads. The handshake
+between GPU and host costs under 0.02 ms per token. PCIe and compute are not separated: both
+modes run the same kernels on the same VRAM misses.
+
+What changed, in order (50% RAM):
+
+| Change | Effect |
+|---|---|
+| The server thread no longer sleeps in the middle of a GPU step | 2,000-token prompt, no draft: decode 14.1 -> 29.5, prefill 55.1 -> 114.0 tok/s |
+| A new prompt may promote up to `slots - n_expert` experts to VRAM instead of 256 | 2,000-token prompt, no draft: prefill 114.0 -> 138.1 tok/s |
+| RAM slots are filled at load with the most routed experts | 300-token prompt, mtp: decode 68.6 -> 73.6, prefill 50.3 -> 64.7 tok/s; load about 2 s longer |
+| Rejected: evict the RAM copy of promoted experts first | 300-token prompt, mtp: decode 73.6 -> 70.1 tok/s |
+
+With the tier off, `palito bench` against master (A-B-B-A, 3 runs each, 192 tokens) differs by
+-0.15% in decode time and -0.16% in prefill time.
+
+These speeds are far below the simulated ceiling, which counts SSD bandwidth only.
+
+```bash
+cargo run --profile release-dev --features cuda --example moe-ssd-bench -- MODEL.gguf 16 0.5 2000 256 int8-fast mtp
+```
+
 ## Usage
 
 ### Record a Trace

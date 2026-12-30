@@ -2175,7 +2175,7 @@ impl Qwen4ExpCuda {
         };
         drop(staging);
 
-        let (expert_tier, tier_seq, tier_eff_ptrs) = if let Some(ram_limit) = tier_ram_limit {
+        let (mut expert_tier, tier_seq, tier_eff_ptrs) = if let Some(ram_limit) = tier_ram_limit {
             let tier = super::expert_tier::ExpertTier::new(
                 &cuda,
                 &tier_file_paths,
@@ -2204,14 +2204,14 @@ impl Qwen4ExpCuda {
         let mut expert_total = 0usize;
         if offload_experts {
             let n_trunk_layers = layers.len() - usize::from(has_mtp);
-            let caches: Vec<(bool, &mut super::expert_cache::ExpertLayerCache, bool)> = layers
+            let caches: Vec<(usize, &mut super::expert_cache::ExpertLayerCache, bool)> = layers
                 .iter_mut()
                 .enumerate()
                 .filter_map(|(layer_idx, l)| match &mut l.ffn {
                     DevFfn::Moe {
                         store: DevExpertStore::Offloaded { cache, fused },
                         ..
-                    } => Some((layer_idx < n_trunk_layers, cache, *fused)),
+                    } => Some((layer_idx, cache, *fused)),
                     _ => None,
                 })
                 .collect();
@@ -2224,8 +2224,10 @@ impl Qwen4ExpCuda {
                 prior,
             );
             let mut cached = 0usize;
-            for (il, ((is_trunk, cache, fused), initial)) in caches.into_iter().zip(plan).enumerate()
+            let mut warm_candidates = Vec::new();
+            for (il, ((layer_idx, cache, fused), initial)) in caches.into_iter().zip(plan).enumerate()
             {
+                let is_trunk = layer_idx < n_trunk_layers;
                 if fused {
                     any_fused_offload = true;
                 }
@@ -2238,6 +2240,13 @@ impl Qwen4ExpCuda {
                 let layer_prior = prior.get(il).map_or(&[][..], |r| &r[..]);
                 if let Some(tier) = expert_tier.as_ref() {
                     cache.allocate_slots_tiered(&initial, layer_prior, tier.loader(), &stream)?;
+                    warm_candidates.extend((0..p.n_expert).filter(|e| !initial.contains(e)).map(|e| {
+                        let key = crate::expert_ram::ExpertKey {
+                            layer: layer_idx as u16,
+                            expert: e as u16,
+                        };
+                        (layer_prior.get(e).copied().unwrap_or(0), key)
+                    }));
                 } else {
                     cache.allocate_slots(&initial, layer_prior, &stream)?;
                 }
@@ -2247,7 +2256,8 @@ impl Qwen4ExpCuda {
             }
             cached_total = cached;
             expert_total = p.n_expert * per_slot.len();
-            if let Some(tier) = expert_tier.as_ref() {
+            if let Some(tier) = expert_tier.as_mut() {
+                tier.warm(warm_candidates)?;
                 let ram_bytes = (tier.slots() as u64) * (tier.slot_bytes() as u64);
                 eprintln!(
                     "palito: qwen4exp expert SSD tier: {cached} of {expert_total} experts cached in VRAM \

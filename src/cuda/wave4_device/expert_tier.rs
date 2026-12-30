@@ -355,6 +355,20 @@ pub(super) struct ExpertTier {
     shared: Arc<TierServerShared>,
     server_thread: Option<thread::Thread>,
     server: Option<JoinHandle<()>>,
+    n_expert: usize,
+    /// Reads done by `warm`, left out of `stats()` and `timing()`.
+    warm_stats: RamTierStats,
+    warm_load_ns: u64,
+}
+
+/// Picks the experts to load into the `slots` RAM slots before the first request:
+/// the most routed ones first, among `(routing count, key)` candidates not in VRAM.
+/// Ordered least routed first, so loading them in order leaves the most routed ones
+/// most recently used.
+fn warm_order(mut candidates: Vec<(u16, ExpertKey)>, slots: usize) -> Vec<ExpertKey> {
+    candidates.sort_by_key(|&(count, k)| (std::cmp::Reverse(count), k.expert, k.layer));
+    candidates.truncate(slots);
+    candidates.into_iter().rev().map(|(_, k)| k).collect()
 }
 
 impl ExpertTier {
@@ -437,6 +451,9 @@ impl ExpertTier {
             shared,
             server_thread,
             server: Some(server),
+            n_expert,
+            warm_stats: RamTierStats::default(),
+            warm_load_ns: 0,
         })
     }
 
@@ -543,15 +560,34 @@ impl ExpertTier {
         }
     }
 
+    /// Fills the RAM slots from SSD before the first request, so its experts are not
+    /// all first-time reads. `candidates` are `(routing count, key)` pairs outside VRAM.
+    pub fn warm(&mut self, candidates: Vec<(u16, ExpertKey)>) -> Result<()> {
+        for batch in warm_order(candidates, self.slots()).chunks(self.n_expert) {
+            // The lease drops right away: the experts stay resident but evictable.
+            drop(self.ram_tier.acquire(batch)?);
+        }
+        self.warm_stats = self.ram_tier.stats();
+        self.warm_load_ns = self.ram_tier.load_ns();
+        Ok(())
+    }
+
+    /// Cache statistics since `warm`.
     pub fn stats(&self) -> RamTierStats {
-        self.ram_tier.stats()
+        let (now, warm) = (self.ram_tier.stats(), self.warm_stats);
+        RamTierStats {
+            hits: now.hits - warm.hits,
+            misses: now.misses - warm.misses,
+            bytes_read: now.bytes_read - warm.bytes_read,
+            evictions: now.evictions - warm.evictions,
+        }
     }
 
     pub fn timing(&self) -> TierTiming {
         TierTiming {
             rings: self.shared.rings.load(Ordering::Relaxed),
             serve_ns: self.shared.serve_ns.load(Ordering::Relaxed),
-            load_ns: self.ram_tier.load_ns(),
+            load_ns: self.ram_tier.load_ns() - self.warm_load_ns,
         }
     }
 
@@ -976,6 +1012,18 @@ mod tests {
             expert_bytes_total: 512,
         }];
         assert!(PinnedSlots::new(&ctx, 2, 512, valid, loader).is_ok());
+    }
+
+    #[test]
+    fn warm_order_keeps_most_routed_and_loads_them_last() {
+        let key = |layer, expert| ExpertKey { layer, expert };
+        let cands = vec![(5, key(0, 0)), (0, key(0, 1)), (9, key(1, 0)), (7, key(1, 1))];
+        assert_eq!(
+            warm_order(cands.clone(), 3),
+            vec![key(0, 0), key(1, 1), key(1, 0)]
+        );
+        assert_eq!(warm_order(cands, 99).len(), 4);
+        assert!(warm_order(Vec::new(), 3).is_empty());
     }
 
     /// A GPU step can go longer than `SERVER_SPIN_WINDOW` between two rings (layers whose

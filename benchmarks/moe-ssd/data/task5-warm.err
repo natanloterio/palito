@@ -1,0 +1,8 @@
+palito: qwen4exp expert SSD tier: 4261 of 10496 experts cached in VRAM (13.26 GiB slots), 5248 slots (16.34 GiB) in pinned RAM cache, 32.67 GiB on SSD
+palito: qwen4exp drafting: mtp (always on; up to 3 MTP / 3 lookup tokens)
+palito: qwen4exp expert SSD tier: 4261 of 10496 experts cached in VRAM (13.26 GiB slots), 2624 slots (8.17 GiB) in pinned RAM cache, 32.67 GiB on SSD
+palito: qwen4exp drafting: mtp (always on; up to 3 MTP / 3 lookup tokens)
+palito: qwen4exp expert SSD tier: 4283 of 10496 experts cached in VRAM (13.33 GiB slots), 5248 slots (16.34 GiB) in pinned RAM cache, 32.67 GiB on SSD
+palito: qwen4exp drafting: mtp (always on; up to 3 MTP / 3 lookup tokens)
+palito: qwen4exp expert SSD tier: 4283 of 10496 experts cached in VRAM (13.33 GiB slots), 2624 slots (8.17 GiB) in pinned RAM cache, 32.67 GiB on SSD
+palito: qwen4exp drafting: mtp (always on; up to 3 MTP / 3 lookup tokens)

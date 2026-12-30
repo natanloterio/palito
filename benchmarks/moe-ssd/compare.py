@@ -26,7 +26,8 @@ from workloads import C1_PROMPTS  # noqa: E402
 GIB = 1 << 30
 VRAM_GIB, PORT, TOKENS = 16, 8393, 512
 # VRAM no engine may touch. With none left, the desktop cannot allocate its next frame and
-# GNOME freezes until the session restarts. The engines get it as an extra margin.
+# GNOME freezes until the session restarts. llama.cpp and tandem.cpp get it
+# as an extra margin; Palito, which takes a limit instead, gets that much less.
 DESKTOP_GIB = 1
 LONG = ("document", "Summarize this document, then list its five most important facts:\n\n"
         + (HERE.parents[1] / "docs/technical-reference.md").read_text()[:12000])
@@ -38,7 +39,7 @@ def command(engine: str, model: str, ram: int) -> list[str]:
     if engine == "palito":
         # 2 GiB for everything that is not experts, as tandem.cpp reserves.
         return [os.environ["PALITO_BIN"], "serve", "--model", model, "--backend", "cuda",
-                "--gpu-memory-limit", f"{VRAM_GIB}GiB", "--ram-limit", f"{ram - 2}GiB",
+                "--gpu-memory-limit", f"{VRAM_GIB - DESKTOP_GIB}GiB", "--ram-limit", f"{ram - 2}GiB",
                 "--context", "8192", "--parallel", "1", "--port", str(PORT)]
     if engine == "llama.cpp":
         return [os.environ["LLAMA_DIR"] + "/build/bin/llama-server", *llama, "--moe-cache-fit",

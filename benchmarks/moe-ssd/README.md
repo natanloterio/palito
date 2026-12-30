@@ -110,6 +110,56 @@ These speeds are far below the simulated ceiling, which counts SSD bandwidth onl
 cargo run --profile release-dev --features cuda --example moe-ssd-bench -- MODEL.gguf 16 0.5 2000 256 int8-fast mtp
 ```
 
+## Comparison with llama.cpp and tandem.cpp (Task 7)
+
+**The target is not met.** The plan asked for at least 90% of the faster competitor's decode
+speed at two of the three RAM limits. Palito reaches 49% at 16 GiB, 49% at 24 GiB and at most
+73% at 32 GiB.
+
+Same machine and Q8_0 file, 16 GiB VRAM, 8,192 context, one request at a time, each engine
+drafting with the MTP block inside the file. Five prompts (four of 57-85 tokens, one document
+of about 4,200), 512 tokens each, three rounds. Mean decode; median time to first token.
+
+| RAM | Engine | Decode tok/s | Short prompts | Document | First token, short | First token, document | SSD MB/tok |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 16 GiB | Palito | 48.9 | 54.2 | 27.5 | 2.79 s | 62.0 s | 36 |
+| 16 GiB | llama.cpp | 49.2 | 49.8 | 47.1 | 1.22 s | 3.8 s | 69 |
+| 16 GiB | tandem.cpp | 100.6 | 100.0 | 103.0 | 0.89 s | 3.2 s | 29 |
+| 24 GiB | Palito | 59.3 | 66.6 | 30.3 | 2.15 s | 52.6 s | 12 |
+| 24 GiB | llama.cpp | 70.9 | 71.2 | 69.6 | 0.79 s | 2.7 s | 31 |
+| 24 GiB | tandem.cpp | 121.8 | 119.5 | 131.1 | 0.39 s | 2.2 s | 10 |
+| 32 GiB | Palito | 65.1 | 73.7 | 30.5 | 2.07 s | 50.7 s | 2 |
+| 32 GiB | llama.cpp | 89.3 | 88.5 | 92.5 | 0.53 s | 2.0 s | 10 |
+| 32 GiB | tandem.cpp | pending | | | | | |
+
+What the numbers say:
+
+- **The SSD is not the main loss.** At 32 GiB Palito reads only 2 MB per token and is still
+  slower than llama.cpp, which reads 10. At 16 and 24 GiB it reads about as much as tandem.cpp
+  and takes twice as long per token. The loss is in the offload path the tier sits on.
+- **Long prompts are the worst case.** The document takes 51 s to the first token even when
+  almost nothing comes from the SSD. Palito evaluates a prompt in chunks of at most 128 tokens;
+  llama.cpp chose 8,192 here. Uploading the experts again for every chunk is the likely cause,
+  not yet profiled.
+- **Decode after the document is less than half of Palito's short-prompt speed.** The others
+  keep theirs. Not explained yet.
+
+Conditions to know about:
+
+- Builds: llama.cpp `0d80acad`, tandem.cpp `2fa26b70` (v0.8.0), Palito `f2aee99` (`release-dev`).
+- `compare.py` limits RAM with a cgroup and drops the file from the page cache with
+  `posix_fadvise` before each engine. MemAvailable never fell by more than the limit.
+- The 16 GiB rows and the two competitor rows at 24 GiB ran with no VRAM left for the desktop,
+  which froze GNOME from 14:00. The script now leaves it 1 GiB. Peak VRAM of llama.cpp is the
+  same before and after; Palito's rose from 15.1 to 16.2 thousand MiB, so its 24 and 32 GiB
+  rows had about 1 GiB more than the others.
+- tandem.cpp warns that a separate, newer MTP head would draft faster; it was not used.
+
+```bash
+PALITO_BIN=target/release-dev/palito LLAMA_DIR=... TANDEM_DIR=... MODEL=/path/to/Q8_0-00001-of-00002.gguf \
+  python3 benchmarks/moe-ssd/compare.py --out /tmp/compare.jsonl
+```
+
 ## Usage
 
 ### Record a Trace

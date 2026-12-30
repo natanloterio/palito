@@ -10,7 +10,7 @@
     <Description>Fast local LLM inference for C# and .NET powered by Rust, custom CUDA/Vulkan/Metal kernels, PLT1/QTIP quantization, and native EAGLE-3 + SuffixDecoding speculative decoding (up to 1,360+ tok/s on 1B and 1.3x faster than llama.cpp on 8B) — no llama.cpp required.</Description>
     <PackageTags>llm;gguf;inference;cuda;ai;local-llm;qwen;llama</PackageTags>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <PackageLicenseExpression>AGPL-3.0-only</PackageLicenseExpression>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/natanloterio/palito</PackageProjectUrl>
     <RepositoryUrl>https://github.com/natanloterio/palito</RepositoryUrl>
     <PackageReadmeFile>README.md</PackageReadmeFile>

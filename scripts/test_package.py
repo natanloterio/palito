@@ -48,7 +48,7 @@ class PackageTests(unittest.TestCase):
 
     def assert_common(self, name, paths, lib):
         for path in ["include/palito.h", "examples/c/chat.c", "bindings/python/pyproject.toml",
-                     "README.txt", "LICENSE", "COMMERCIAL-LICENSE.md", f"lib/{lib}"]:
+                     "README.txt", "LICENSE", f"lib/{lib}"]:
             self.assertIn(f"{name}/{path}", paths)
         self.assertFalse([p for p in paths if "node_modules" in p or "__pycache__" in p])
 

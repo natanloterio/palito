@@ -236,7 +236,7 @@ jobs:
       - name: npm with trusted publishing
         run: npm install -g npm@11.6.2
       - name: Include the license
-        run: cp ../../LICENSE ../../COMMERCIAL-LICENSE.md .
+        run: cp ../../LICENSE .
       - name: npm publish
         run: |
           published="$(../../scripts/is_published.sh "https://registry.npmjs.org/palito/${{ needs.version.outputs.version }}")"

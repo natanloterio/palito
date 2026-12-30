@@ -10,6 +10,12 @@
 # release.yml; environments pypi and nuget; NuGet policy palito-release for
 # user natanloterio). npm adds provenance on its own.
 #
+# Packages do not wait for platforms they do not contain: crates.io and Go are
+# source only, and PyPI gets the macOS wheel from a job of its own. npm, NuGet and
+# Maven Central hold all three libraries in one package, so they need every build.
+# Versions already published are skipped, so any run can be repeated. To publish
+# one package, run the workflow on the tag with "only".
+#
 # The GitHub release with the CUDA bundle stays manual (scripts/package.sh
 # linux-x86_64 needs a local NVRTC 13); publishing it starts cli-bundles.yml.
 name: release
@@ -23,6 +29,8 @@ on:
       - "Cargo.toml"
       - "bindings/**"
       - "scripts/sync_versions.py"
+      - "scripts/is_published.sh"
+      - "scripts/build_wheels.sh"
       - ".github/workflows/release.yml"
   workflow_dispatch:
     inputs:
@@ -35,6 +43,11 @@ on:
         type: choice
         options: [self-hosted, github]
         default: self-hosted
+      only:
+        description: "Publish one package only (pypi-macos: just the macOS wheel)"
+        type: choice
+        options: [all, crates, pypi, pypi-macos, npm, nuget, maven, go]
+        default: all
 
 permissions:
   contents: read
@@ -65,43 +78,54 @@ jobs:
 
   native:
     needs: version
+    if: ${{ !contains(fromJSON('["crates", "go", "pypi-macos"]'), inputs.only) }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             platform: linux-x64
-            features: vulkan
             src: target/release/libpalito.so
-          - os: macos-latest
-            platform: darwin-arm64
-            features: metal
-            src: target/release/libpalito.dylib
           - os: windows-latest
             platform: win32-x64
-            features: vulkan
             src: target/release/palito.dll
-    # macOS runs on the maintainer's self-hosted Apple Silicon runner for tag
-    # pushes, releases and manual runs (hosted macOS arm64 runners often sit in
-    # the queue). Pull requests always use the hosted runner, so code from forks
-    # never runs on that machine. Manual runs can pick macos_runner: github.
-    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name != 'pull_request' && inputs.macos_runner != 'github' && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.os }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Compile Metal shaders
-        if: matrix.features == 'metal'
-        run: xcrun -sdk macosx metal -c src/metal/shaders.metal -o "$RUNNER_TEMP/shaders.air"
       - name: Build libpalito (${{ matrix.platform }})
-        run: cargo build --release --lib --features ${{ matrix.features }}
+        run: cargo build --release --lib --features vulkan
       - name: Upload native library
         uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.platform }}
           path: ${{ matrix.src }}
 
+  # On the maintainer's self-hosted Apple Silicon runner for tag pushes and manual
+  # runs (hosted macOS arm64 runners often sit in the queue). Pull requests always
+  # use the hosted runner, so code from forks never runs on that machine. To use the
+  # hosted one: macos_runner: github in a manual run, or the repository variable
+  # MACOS_RUNNER=github for tag pushes.
+  native-macos:
+    needs: version
+    if: ${{ !contains(fromJSON('["crates", "go"]'), inputs.only) }}
+    runs-on: ${{ github.event_name != 'pull_request' && (inputs.macos_runner || vars.MACOS_RUNNER) != 'github' && fromJSON('["self-hosted", "macOS", "ARM64"]') || 'macos-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile Metal shaders
+        run: xcrun -sdk macosx metal -c src/metal/shaders.metal -o "$RUNNER_TEMP/shaders.air"
+      - name: Build libpalito (darwin-arm64)
+        run: cargo build --release --lib --features metal
+      - name: Upload native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-darwin-arm64
+          path: target/release/libpalito.dylib
+
   crates:
-    needs: [version, native]
+    needs: version
+    if: ${{ contains(fromJSON('["all", "crates"]'), inputs.only || 'all') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -110,7 +134,10 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
-          if [ "$PUBLISH" = true ]; then
+          published="$(scripts/is_published.sh "https://crates.io/api/v1/crates/palito/${{ needs.version.outputs.version }}")"
+          if [ "$PUBLISH" = true ] && [ "$published" = yes ]; then
+            echo "::notice::crates.io already has this version"
+          elif [ "$PUBLISH" = true ]; then
             cargo publish --locked
           else
             cargo publish --locked --dry-run
@@ -118,6 +145,7 @@ jobs:
 
   pypi:
     needs: [version, native]
+    if: ${{ contains(fromJSON('["all", "pypi"]'), inputs.only || 'all') }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -132,23 +160,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build per-OS platform wheels
+      - name: Build
         run: |
           python -m pip install --upgrade build setuptools wheel twine
-          mkdir -p bindings/python/dist
           python -m build --sdist bindings/python --outdir bindings/python/dist
-          for spec in \
-            "linux-x64:manylinux_2_17_x86_64:libpalito.so" \
-            "darwin-arm64:macosx_11_0_arm64:libpalito.dylib" \
-            "win32-x64:win_amd64:palito.dll"; do
-            IFS=: read -r plat tag lib <<< "$spec"
-            rm -rf bindings/python/palito/_lib bindings/python/build bindings/python/palito.egg-info /tmp/raw-wheel
-            mkdir -p "bindings/python/palito/_lib/$plat" /tmp/raw-wheel
-            cp "native-artifacts/native-$plat/$lib" "bindings/python/palito/_lib/$plat/$lib"
-            python -m build --wheel --no-isolation bindings/python --outdir /tmp/raw-wheel
-            wheel tags --remove --python-tag py3 --abi-tag none --platform-tag "$tag" /tmp/raw-wheel/*.whl
-            mv /tmp/raw-wheel/*.whl bindings/python/dist/
-          done
+          scripts/build_wheels.sh linux-x64 win32-x64
           ls -lh bindings/python/dist/
           python -m twine check bindings/python/dist/*
       - name: Upload
@@ -156,9 +172,42 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: bindings/python/dist
+          skip-existing: true
+
+  # PyPI accepts more files for a version later, so the macOS wheel can come when its build does.
+  pypi-macos:
+    needs: [version, native-macos]
+    if: ${{ contains(fromJSON('["all", "pypi", "pypi-macos"]'), inputs.only || 'all') }}
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: native-artifacts
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build
+        run: |
+          python -m pip install --upgrade build setuptools wheel twine
+          scripts/build_wheels.sh darwin-arm64
+          ls -lh bindings/python/dist/
+          python -m twine check bindings/python/dist/*
+      - name: Upload
+        if: env.PUBLISH == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: bindings/python/dist
+          skip-existing: true
 
   npm:
-    needs: [version, native]
+    needs: [version, native, native-macos]
+    if: ${{ contains(fromJSON('["all", "npm"]'), inputs.only || 'all') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -190,7 +239,10 @@ jobs:
         run: cp ../../LICENSE ../../COMMERCIAL-LICENSE.md .
       - name: npm publish
         run: |
-          if [ "$PUBLISH" = true ]; then
+          published="$(../../scripts/is_published.sh "https://registry.npmjs.org/palito/${{ needs.version.outputs.version }}")"
+          if [ "$PUBLISH" = true ] && [ "$published" = yes ]; then
+            echo "::notice::npm already has this version"
+          elif [ "$PUBLISH" = true ]; then
             npm publish --access public
           else
             # npm 11's publish --dry-run refuses versions already on npm.
@@ -198,7 +250,8 @@ jobs:
           fi
 
   nuget:
-    needs: [version, native]
+    needs: [version, native, native-macos]
+    if: ${{ contains(fromJSON('["all", "nuget"]'), inputs.only || 'all') }}
     runs-on: ubuntu-latest
     environment: nuget
     permissions:
@@ -237,7 +290,8 @@ jobs:
           --skip-duplicate
 
   maven:
-    needs: [version, native]
+    needs: [version, native, native-macos]
+    if: ${{ contains(fromJSON('["all", "maven"]'), inputs.only || 'all') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -267,7 +321,11 @@ jobs:
           MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         # Tests need libpalito and a model; they run outside this workflow.
         run: |
-          if [ "$PUBLISH" = true ]; then
+          version="${{ needs.version.outputs.version }}"
+          published="$(scripts/is_published.sh "https://repo1.maven.org/maven2/io/github/natanloterio/palito/$version/palito-$version.pom")"
+          if [ "$PUBLISH" = true ] && [ "$published" = yes ]; then
+            echo "::notice::Maven Central already has this version"
+          elif [ "$PUBLISH" = true ]; then
             mvn -B -f bindings/java/pom.xml -P release -DskipTests deploy
           else
             mvn -B -f bindings/java/pom.xml -P release -DskipTests -Dgpg.skip verify
@@ -276,7 +334,9 @@ jobs:
   go:
     # Go modules are published by tagging bindings/go/vX.Y.Z; proxy.golang.org
     # can only fetch them from a public repository.
-    needs: [version, crates, pypi, npm, nuget, maven]
+    needs: [version, crates]
+    # crates is skipped, not failed, when "only" is go.
+    if: ${{ !cancelled() && !failure() && contains(fromJSON('["all", "go"]'), inputs.only || 'all') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

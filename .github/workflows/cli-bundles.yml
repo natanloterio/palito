@@ -25,6 +25,11 @@ on:
         type: choice
         options: [self-hosted, github]
         default: self-hosted
+      platform:
+        description: "Which bundle to build and replace on the release"
+        type: choice
+        options: [all, macos-arm64, windows-x86_64]
+        default: all
   pull_request:
     paths:
       - "scripts/package.sh"
@@ -52,22 +57,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: macos-latest
-            platform: macos-arm64
-            features: metal
-            exe: palito
-            archive: tar.gz
-          - os: windows-latest
-            platform: windows-x86_64
-            features: vulkan
-            exe: palito.exe
-            archive: zip
+        include: >-
+          ${{ fromJSON(
+          inputs.platform == 'macos-arm64' && '[{"os":"macos-latest","platform":"macos-arm64","features":"metal","exe":"palito","archive":"tar.gz"}]' ||
+          inputs.platform == 'windows-x86_64' && '[{"os":"windows-latest","platform":"windows-x86_64","features":"vulkan","exe":"palito.exe","archive":"zip"}]' ||
+          '[{"os":"macos-latest","platform":"macos-arm64","features":"metal","exe":"palito","archive":"tar.gz"},{"os":"windows-latest","platform":"windows-x86_64","features":"vulkan","exe":"palito.exe","archive":"zip"}]') }}
     # macOS runs on the maintainer's self-hosted Apple Silicon runner for tag
     # pushes, releases and manual runs (hosted macOS arm64 runners often sit in
     # the queue). Pull requests always use the hosted runner, so code from forks
-    # never runs on that machine. Manual runs can pick macos_runner: github.
-    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name != 'pull_request' && inputs.macos_runner != 'github' && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.os }}
+    # never runs on that machine. Manual runs can pick macos_runner: github; the
+    # repository variable MACOS_RUNNER=github does it for published releases.
+    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name != 'pull_request' && (inputs.macos_runner || vars.MACOS_RUNNER) != 'github' && fromJSON('["self-hosted", "macOS", "ARM64"]') || matrix.os }}
     defaults:
       run:
         shell: bash

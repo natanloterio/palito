@@ -193,6 +193,32 @@ impl Default for DraftOptions {
     }
 }
 
+/// Backing span loader for tiered SSD expert slots. The default implementation
+/// delegates directly to [`crate::expert_io::ExpertReader`].
+#[doc(hidden)]
+pub trait ExpertSpanLoader: Send + Sync + 'static {
+    fn read_many(&self, jobs: &mut [(crate::expert_io::ReadSpan, &mut [u8])]) -> Result<()>;
+}
+
+impl ExpertSpanLoader for crate::expert_io::ExpertReader {
+    fn read_many(&self, jobs: &mut [(crate::expert_io::ReadSpan, &mut [u8])]) -> Result<()> {
+        crate::expert_io::ExpertReader::read_many(self, jobs)
+    }
+}
+
+/// Injectable factory constructing an [`ExpertSpanLoader`] for a set of GGUF shard paths.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ExpertLoaderFactory(
+    pub Arc<dyn Fn(&[PathBuf]) -> Result<Arc<dyn ExpertSpanLoader>> + Send + Sync>,
+);
+
+impl std::fmt::Debug for ExpertLoaderFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ExpertLoaderFactory(..)")
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CudaOptions {
     pub device: usize,
@@ -232,6 +258,13 @@ pub struct CudaOptions {
     /// Optional Living Model auto-tuning configuration (live telemetry, idle 1-bit
     /// quantization, zero-peak VRAM overlay loading, and surgical Vault auto-healing).
     pub auto_tune: Option<crate::autotune::AutoTuneConfig>,
+    /// Host RAM in bytes for offloaded Qwen4 MoE experts (`--ram-limit`). Experts beyond it
+    /// are read from SSD. `None` keeps every offloaded expert in RAM.
+    pub ram_limit_bytes: Option<u64>,
+    /// Internal injectable span loader factory for testing SSD read error handling.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub expert_loader: Option<ExpertLoaderFactory>,
 }
 
 impl Default for CudaOptions {
@@ -252,6 +285,8 @@ impl Default for CudaOptions {
             kv_pool_fraction: None,
             gpu_layers: None,
             auto_tune: None,
+            ram_limit_bytes: None,
+            expert_loader: None,
         }
     }
 }
@@ -740,6 +775,7 @@ pub(super) fn trim_default_mempool(device: usize) {
 pub(super) struct DeferredEmbedding {
     file: std::fs::File,
     shared_file: Arc<std::sync::Mutex<std::fs::File>>,
+    shared_path: Arc<PathBuf>,
     kind: u32,
     offset: u64,
     length: usize,
@@ -771,6 +807,7 @@ impl DeferredEmbedding {
     fn try_from_tensor(tensor: &mut Tensor, ctx: &Arc<CudaContext>) -> Result<Option<Self>> {
         let Storage::DeferredPacked {
             file,
+            path,
             kind,
             offset,
             length,
@@ -814,6 +851,7 @@ impl DeferredEmbedding {
         let out = Self {
             file: cloned,
             shared_file: Arc::clone(file),
+            shared_path: Arc::clone(path),
             kind: *kind,
             offset: *offset,
             length: *length,
@@ -838,6 +876,7 @@ impl DeferredEmbedding {
             dims: vec![self.width, self.rows],
             storage: Storage::DeferredPacked {
                 file: Arc::clone(&self.shared_file),
+                path: Arc::clone(&self.shared_path),
                 kind: self.kind,
                 offset: self.offset,
                 length: self.length,
@@ -1043,6 +1082,7 @@ impl DeviceTensor {
                 offset,
                 length,
                 name,
+                ..
             } => {
                 if kind == crate::gguf::NVFP4_KIND || kind == crate::gguf::FP8_BLOCK128_KIND {
                     let mut raw = vec![0u8; length];
@@ -1112,6 +1152,7 @@ impl DeviceTensor {
                 offset,
                 length,
                 name,
+                ..
             } => {
                 let (_, block_bytes, _) = crate::gguf::layout(kind)?;
                 let f = file

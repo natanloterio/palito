@@ -103,6 +103,7 @@ Sizes such as `--gpu-memory-limit-bytes`, `--memory-limit-bytes` and `--prefix-c
 | `--backend cpu\|cuda\|vulkan\|metal` | Picks the backend (`palito run <model> [prompt]` auto-selects GPU & auto-pulls) |
 | `--gpu-device N` | GPU index (`--cuda-device` still works) |
 | `--gpu-memory-limit SIZE` | Caps Palito's device buffers (e.g. `12GiB`); MoE models that do not fit keep cold experts in host RAM (see below) |
+| `--ram-limit SIZE` | Host RAM for the experts of a Qwen4 MoE model that do not fit in VRAM (e.g. `24GiB`; default: free RAM minus 4 GiB). Experts beyond it are read from SSD (Linux only) |
 | `--draft auto\|none\|mtp\|lookup\|mtp+lookup` | Speculative drafter (CUDA, `PALITO_DRAFT`; default `auto`). Output is identical to plain greedy decoding |
 | `--draft-tokens N`, `--draft-adaptive on\|off` | Most draft tokens per verify step (1-7, default 3 for both MTP and lookup), and whether to stop drafting while it measures slower than plain decoding (default `on`) |
 | `--mmproj FILE` | Vision projector GGUF (`mmproj-*.gguf`, `PALITO_MMPROJ`) for Qwen2-VL / Qwen2.5-VL / Qwen3-VL models |
@@ -154,6 +155,8 @@ When the weights, work buffers and the KV cache of every `--parallel` slot do no
 - A miss is read over PCIe directly by the GPU kernel. When less than 70% of the experts are cached and every offloaded layer has an AVX2 kernel (for example `AD-IQ3_S` at 8-12 GiB), a CPU "doorbell" computes the cold experts on the host instead, with bit-exact AVX2 kernels on threads pinned to physical cores.
 - Only slot 0 is allocated at start; other slots take VRAM from the expert cache when a request needs them, so peak VRAM stays under the cap at any concurrency.
 - With part of the experts in host RAM, the server decodes one request at a time by default (`palito: capping active decode slots to 1` in the log) to keep the cache from thrashing between prompts; the other requests wait in the queue and start in turn. Set `PALITO_MAX_ACTIVE_DECODE=N` to allow N, or `0` for no cap.
+- When the experts do not fit in `--ram-limit` either, pinned RAM becomes a cache and the rest is read from the GGUF file on SSD with direct I/O. Output is identical to the all-in-RAM run. The limit must hold at least two layers of experts; a smaller one is refused with the minimum. Loading prints the split (`palito: experts: … in VRAM, … in RAM, … on SSD`). Speeds are in [benchmarks/moe-ssd](../benchmarks/moe-ssd/README.md).
+- A long prompt is evaluated in chunks, and each chunk reads the experts it needs once. With `Q8_0` experts and a VRAM budget of at least 14 GiB a chunk holds up to 512 tokens; with other experts 96, and 32 below 14 GiB.
 - KV cache precision steps down from `F16` to `Q8_0` and `Q4_0` under `--kv-cache auto` when needed to fit.
 
 Tuning and diagnostic variables (defaults are what the benchmarks use):
@@ -165,7 +168,7 @@ Tuning and diagnostic variables (defaults are what the benchmarks use):
 | `PALITO_BELL_THREADS` | Doorbell thread count (1-32) |
 | `PALITO_BELL_PIN` | `0` stops pinning doorbell threads to physical cores |
 | `PALITO_EXPERT_OFFLOAD` | `1` offloads experts even when they would fit |
-| `PALITO_EXPERT_STATS` | `1` prints expert cache hit statistics |
+| `PALITO_EXPERT_STATS` | `1` prints expert cache hit statistics, plus the RAM hit rate and MB read from SSD per token when the SSD tier is on |
 | `PALITO_Q4E_UD_GROUPED`, `PALITO_Q4E_QK_PREFILL` | `0` turns off the grouped `UD-IQ1_S` MoE prefill or the `Q4_K`/`Q5_K` prefill matmuls (kill switches; output is bit-identical either way) |
 
 ### Several models from one manifest (`palito serve --config`)

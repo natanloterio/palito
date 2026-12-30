@@ -927,3 +927,31 @@ fn tune_cli_supports_decoupled_dense_and_moe_percentiles() {
     let _ = std::fs::remove_file(&model);
 }
 
+
+#[cfg(feature = "cuda")]
+#[test]
+fn ram_limit_parses() {
+    for command in ["run", "chat", "serve"] {
+        let help = palito(&[command, "--help"], None);
+        assert!(
+            String::from_utf8_lossy(&help.stdout).contains("--ram-limit"),
+            "{command} --help lacks --ram-limit"
+        );
+        // A good size gets past argument parsing (exit code 2) to the missing model.
+        for (size, parses) in [("24GiB", true), ("lots", false)] {
+            let model = ["--model", "/nonexistent.gguf", "--ram-limit", size];
+            let args: Vec<&str> = match command {
+                "run" => vec![command, "/nonexistent.gguf", "--ram-limit", size, "hi"],
+                _ => std::iter::once(command).chain(model).collect(),
+            };
+            let out = palito(&args, None);
+            assert!(!out.status.success());
+            assert_eq!(
+                stderr(&out).contains("--ram-limit"),
+                !parses,
+                "{command} {size}: {}",
+                stderr(&out)
+            );
+        }
+    }
+}

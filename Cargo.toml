@@ -1,6 +1,6 @@
 [package]
 name = "palito"
-version = "0.29.0"
+version = "0.30.0"
 edition = "2024"
 rust-version = "1.87"
 description = "Fast local LLM inference in Rust with custom CUDA, Vulkan, and Metal kernels, native Hugging Face & Ollama (GGUF + sharded safetensors) support, PLT1/PLT2 quantization, EAGLE-3 + SuffixDecoding speculative decoding, universal tool calling, and OpenAI/Anthropic-compatible APIs."
@@ -63,6 +63,11 @@ required-features = ["cuda", "qtip-research"]
 name = "hyb-bench"
 path = "examples/hyb_bench.rs"
 required-features = ["cuda", "qtip-research"]
+
+[[example]]
+name = "moe-ssd-bench"
+path = "examples/moe_ssd_bench.rs"
+required-features = ["cuda"]
 
 [[example]]
 name = "suffix-spec-bench"

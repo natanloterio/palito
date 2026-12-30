@@ -1,0 +1,1145 @@
+{
+  "model": "Qwen4-35B-A3B-Uncensored-Q8_0",
+  "model_path": "/media/loterio/workspace/models/llm/Qwen4-35B-A3B-Uncensored-GGUF/Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf",
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "flags": "--backend cuda --gpu-memory-limit 16GiB --context 8192 --cuda-matmul int8-fast",
+  "architecture": {
+    "moe_layers": 41,
+    "trunk_moe_layers": 40,
+    "mtp_moe_layers": 1,
+    "experts_per_layer": 256,
+    "experts_used_per_token": 8,
+    "total_experts": 10496,
+    "expert_bytes": 3342336,
+    "total_expert_gib": 32.672,
+    "vram_16gib_cached_experts": 4239,
+    "vram_16gib_overhead_gib": 2.8049
+  },
+  "ssd_gbps": 6.2,
+  "ceiling_note": "SSD bandwidth ceiling only (6.2 GB/s / SSD bytes per decode token); excludes GPU/CPU compute and NVMe random-read latency, so it is an upper bound rather than an expected decode speed.",
+  "gate": {
+    "threshold_tok_s": 10.0,
+    "decision": "GO",
+    "selected_policy_for_task_3": "lru"
+  },
+  "raw_traces_location": "/tmp/claude-1000/s/917381125225/scratchpad/exec/tmp-moe-ssd-task1/traces",
+  "workloads": {
+    "code": {
+      "prompt_tokens": 303,
+      "decode_tokens": 1000,
+      "non_speculative_tokens": 597,
+      "speculative_accepted_tokens": 403,
+      "speculative_proposed_tokens": 576,
+      "speculative_rejected_tokens": 173,
+      "speculative_share_pct": 40.3,
+      "batches": {
+        "prefill": 5,
+        "decode": 81,
+        "verify": 516,
+        "mtp_draft": 576
+      },
+      "all_in_ram_decode_tok_s_untraced": 92.28,
+      "all_in_ram_decode_tok_s_traced": 97.82,
+      "all_in_ram_ttft_ms_untraced": 5220.0
+    },
+    "portuguese_chat": {
+      "prompt_tokens": 351,
+      "decode_tokens": 1000,
+      "non_speculative_tokens": 558,
+      "speculative_accepted_tokens": 442,
+      "speculative_proposed_tokens": 556,
+      "speculative_rejected_tokens": 114,
+      "speculative_share_pct": 44.2,
+      "batches": {
+        "prefill": 6,
+        "decode": 53,
+        "verify": 505,
+        "mtp_draft": 556
+      },
+      "all_in_ram_decode_tok_s_untraced": 92.96,
+      "all_in_ram_decode_tok_s_traced": 91.92,
+      "all_in_ram_ttft_ms_untraced": 5726.9
+    },
+    "long_document": {
+      "prompt_tokens": 3110,
+      "decode_tokens": 1000,
+      "non_speculative_tokens": 439,
+      "speculative_accepted_tokens": 561,
+      "speculative_proposed_tokens": 796,
+      "speculative_rejected_tokens": 235,
+      "speculative_share_pct": 56.1,
+      "batches": {
+        "prefill": 49,
+        "decode": 3,
+        "verify": 436,
+        "mtp_draft": 796
+      },
+      "all_in_ram_decode_tok_s_untraced": 33.24,
+      "all_in_ram_decode_tok_s_traced": 35.03,
+      "all_in_ram_ttft_ms_untraced": 35088.3
+    },
+    "tool_calls": {
+      "prompt_tokens": 575,
+      "decode_tokens": 1000,
+      "non_speculative_tokens": 586,
+      "speculative_accepted_tokens": 414,
+      "speculative_proposed_tokens": 546,
+      "speculative_rejected_tokens": 132,
+      "speculative_share_pct": 41.4,
+      "batches": {
+        "prefill": 9,
+        "decode": 101,
+        "verify": 485,
+        "mtp_draft": 546
+      },
+      "all_in_ram_decode_tok_s_untraced": 82.44,
+      "all_in_ram_decode_tok_s_traced": 80.41,
+      "all_in_ram_ttft_ms_untraced": 11571.1
+    },
+    "mixed": {
+      "prompt_tokens": 373,
+      "decode_tokens": 1000,
+      "non_speculative_tokens": 558,
+      "speculative_accepted_tokens": 442,
+      "speculative_proposed_tokens": 559,
+      "speculative_rejected_tokens": 117,
+      "speculative_share_pct": 44.2,
+      "batches": {
+        "prefill": 6,
+        "decode": 48,
+        "verify": 510,
+        "mtp_draft": 559
+      },
+      "all_in_ram_decode_tok_s_untraced": 90.35,
+      "all_in_ram_decode_tok_s_traced": 90.16,
+      "all_in_ram_ttft_ms_untraced": 6846.8
+    }
+  },
+  "matrix_vram16_exclusive": {
+    "ram_8gib": {
+      "vram_slots": 4239,
+      "ram_slots": 2570,
+      "policies": {
+        "lru": {
+          "aggregate": {
+            "vram_hit_pct": 89.8,
+            "ram_hit_pct": 8.74,
+            "ssd_miss_pct": 1.46,
+            "ssd_mb_per_token": 14.25,
+            "tok_s_ceiling": 434.99,
+            "min_workload_tok_s_ceiling": 359.08,
+            "min_workload": "tool_calls"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.91,
+              "ram_hit_pct": 6.81,
+              "ssd_miss_pct": 1.29,
+              "ssd_mb_per_token": 12.86,
+              "tok_s_ceiling": 482.07
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.3,
+              "ram_hit_pct": 8.34,
+              "ssd_miss_pct": 1.35,
+              "ssd_mb_per_token": 12.79,
+              "tok_s_ceiling": 484.58
+            },
+            "long_document": {
+              "vram_hit_pct": 88.49,
+              "ram_hit_pct": 10.09,
+              "ssd_miss_pct": 1.41,
+              "ssd_mb_per_token": 14.0,
+              "tok_s_ceiling": 442.82
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.52,
+              "ram_hit_pct": 9.71,
+              "ssd_miss_pct": 1.77,
+              "ssd_mb_per_token": 17.27,
+              "tok_s_ceiling": 359.08
+            },
+            "mixed": {
+              "vram_hit_pct": 89.76,
+              "ram_hit_pct": 8.75,
+              "ssd_miss_pct": 1.49,
+              "ssd_mb_per_token": 14.34,
+              "tok_s_ceiling": 432.3
+            }
+          }
+        },
+        "decayed-freq": {
+          "aggregate": {
+            "vram_hit_pct": 89.79,
+            "ram_hit_pct": 8.58,
+            "ssd_miss_pct": 1.63,
+            "ssd_mb_per_token": 15.89,
+            "tok_s_ceiling": 390.26,
+            "min_workload_tok_s_ceiling": 309.78,
+            "min_workload": "tool_calls"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.91,
+              "ram_hit_pct": 6.88,
+              "ssd_miss_pct": 1.21,
+              "ssd_mb_per_token": 12.13,
+              "tok_s_ceiling": 511.16
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.3,
+              "ram_hit_pct": 8.34,
+              "ssd_miss_pct": 1.36,
+              "ssd_mb_per_token": 12.86,
+              "tok_s_ceiling": 481.94
+            },
+            "long_document": {
+              "vram_hit_pct": 88.48,
+              "ram_hit_pct": 9.61,
+              "ssd_miss_pct": 1.91,
+              "ssd_mb_per_token": 18.93,
+              "tok_s_ceiling": 327.45
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.51,
+              "ram_hit_pct": 9.45,
+              "ssd_miss_pct": 2.05,
+              "ssd_mb_per_token": 20.01,
+              "tok_s_ceiling": 309.78
+            },
+            "mixed": {
+              "vram_hit_pct": 89.75,
+              "ram_hit_pct": 8.64,
+              "ssd_miss_pct": 1.61,
+              "ssd_mb_per_token": 15.49,
+              "tok_s_ceiling": 400.21
+            }
+          }
+        }
+      }
+    },
+    "ram_16gib": {
+      "vram_slots": 4239,
+      "ram_slots": 5140,
+      "policies": {
+        "lru": {
+          "aggregate": {
+            "vram_hit_pct": 89.8,
+            "ram_hit_pct": 9.73,
+            "ssd_miss_pct": 0.47,
+            "ssd_mb_per_token": 4.57,
+            "tok_s_ceiling": 1356.78,
+            "min_workload_tok_s_ceiling": 974.77,
+            "min_workload": "portuguese_chat"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.91,
+              "ram_hit_pct": 7.48,
+              "ssd_miss_pct": 0.62,
+              "ssd_mb_per_token": 6.15,
+              "tok_s_ceiling": 1008.69
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.3,
+              "ram_hit_pct": 9.02,
+              "ssd_miss_pct": 0.67,
+              "ssd_mb_per_token": 6.36,
+              "tok_s_ceiling": 974.77
+            },
+            "long_document": {
+              "vram_hit_pct": 88.49,
+              "ram_hit_pct": 11.33,
+              "ssd_miss_pct": 0.18,
+              "ssd_mb_per_token": 1.76,
+              "tok_s_ceiling": 3513.24
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.52,
+              "ram_hit_pct": 11.18,
+              "ssd_miss_pct": 0.3,
+              "ssd_mb_per_token": 2.9,
+              "tok_s_ceiling": 2137.09
+            },
+            "mixed": {
+              "vram_hit_pct": 89.76,
+              "ram_hit_pct": 9.65,
+              "ssd_miss_pct": 0.59,
+              "ssd_mb_per_token": 5.68,
+              "tok_s_ceiling": 1092.46
+            }
+          }
+        },
+        "decayed-freq": {
+          "aggregate": {
+            "vram_hit_pct": 89.8,
+            "ram_hit_pct": 9.73,
+            "ssd_miss_pct": 0.47,
+            "ssd_mb_per_token": 4.56,
+            "tok_s_ceiling": 1358.57,
+            "min_workload_tok_s_ceiling": 974.77,
+            "min_workload": "portuguese_chat"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.91,
+              "ram_hit_pct": 7.48,
+              "ssd_miss_pct": 0.62,
+              "ssd_mb_per_token": 6.15,
+              "tok_s_ceiling": 1008.69
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.3,
+              "ram_hit_pct": 9.02,
+              "ssd_miss_pct": 0.67,
+              "ssd_mb_per_token": 6.36,
+              "tok_s_ceiling": 974.77
+            },
+            "long_document": {
+              "vram_hit_pct": 88.49,
+              "ram_hit_pct": 11.33,
+              "ssd_miss_pct": 0.18,
+              "ssd_mb_per_token": 1.74,
+              "tok_s_ceiling": 3567.29
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.52,
+              "ram_hit_pct": 11.18,
+              "ssd_miss_pct": 0.3,
+              "ssd_mb_per_token": 2.9,
+              "tok_s_ceiling": 2139.55
+            },
+            "mixed": {
+              "vram_hit_pct": 89.76,
+              "ram_hit_pct": 9.65,
+              "ssd_miss_pct": 0.59,
+              "ssd_mb_per_token": 5.68,
+              "tok_s_ceiling": 1092.46
+            }
+          }
+        }
+      }
+    },
+    "ram_24gib": {
+      "vram_slots": 4239,
+      "ram_slots": 7710,
+      "policies": {
+        "lru": {
+          "aggregate": {
+            "vram_hit_pct": 89.8,
+            "ram_hit_pct": 9.74,
+            "ssd_miss_pct": 0.46,
+            "ssd_mb_per_token": 4.53,
+            "tok_s_ceiling": 1368.39,
+            "min_workload_tok_s_ceiling": 974.77,
+            "min_workload": "portuguese_chat"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.91,
+              "ram_hit_pct": 7.48,
+              "ssd_miss_pct": 0.62,
+              "ssd_mb_per_token": 6.15,
+              "tok_s_ceiling": 1008.69
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.3,
+              "ram_hit_pct": 9.02,
+              "ssd_miss_pct": 0.67,
+              "ssd_mb_per_token": 6.36,
+              "tok_s_ceiling": 974.77
+            },
+            "long_document": {
+              "vram_hit_pct": 88.49,
+              "ram_hit_pct": 11.34,
+              "ssd_miss_pct": 0.16,
+              "ssd_mb_per_token": 1.59,
+              "tok_s_ceiling": 3888.87
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.52,
+              "ram_hit_pct": 11.18,
+              "ssd_miss_pct": 0.29,
+              "ssd_mb_per_token": 2.88,
+              "tok_s_ceiling": 2154.46
+            },
+            "mixed": {
+              "vram_hit_pct": 89.76,
+              "ram_hit_pct": 9.65,
+              "ssd_miss_pct": 0.59,
+              "ssd_mb_per_token": 5.68,
+              "tok_s_ceiling": 1092.46
+            }
+          }
+        },
+        "decayed-freq": {
+          "aggregate": {
+            "vram_hit_pct": 89.8,
+            "ram_hit_pct": 9.74,
+            "ssd_miss_pct": 0.46,
+            "ssd_mb_per_token": 4.53,
+            "tok_s_ceiling": 1368.39,
+            "min_workload_tok_s_ceiling": 974.77,
+            "min_workload": "portuguese_chat"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.91,
+              "ram_hit_pct": 7.48,
+              "ssd_miss_pct": 0.62,
+              "ssd_mb_per_token": 6.15,
+              "tok_s_ceiling": 1008.69
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.3,
+              "ram_hit_pct": 9.02,
+              "ssd_miss_pct": 0.67,
+              "ssd_mb_per_token": 6.36,
+              "tok_s_ceiling": 974.77
+            },
+            "long_document": {
+              "vram_hit_pct": 88.49,
+              "ram_hit_pct": 11.34,
+              "ssd_miss_pct": 0.16,
+              "ssd_mb_per_token": 1.59,
+              "tok_s_ceiling": 3888.87
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.52,
+              "ram_hit_pct": 11.18,
+              "ssd_miss_pct": 0.29,
+              "ssd_mb_per_token": 2.88,
+              "tok_s_ceiling": 2154.46
+            },
+            "mixed": {
+              "vram_hit_pct": 89.76,
+              "ram_hit_pct": 9.65,
+              "ssd_miss_pct": 0.59,
+              "ssd_mb_per_token": 5.68,
+              "tok_s_ceiling": 1092.46
+            }
+          }
+        }
+      }
+    },
+    "ram_32gib": {
+      "vram_slots": 4239,
+      "ram_slots": 10280,
+      "policies": {
+        "lru": {
+          "aggregate": {
+            "vram_hit_pct": 89.8,
+            "ram_hit_pct": 9.74,
+            "ssd_miss_pct": 0.46,
+            "ssd_mb_per_token": 4.53,
+            "tok_s_ceiling": 1368.39,
+            "min_workload_tok_s_ceiling": 974.77,
+            "min_workload": "portuguese_chat"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.91,
+              "ram_hit_pct": 7.48,
+              "ssd_miss_pct": 0.62,
+              "ssd_mb_per_token": 6.15,
+              "tok_s_ceiling": 1008.69
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.3,
+              "ram_hit_pct": 9.02,
+              "ssd_miss_pct": 0.67,
+              "ssd_mb_per_token": 6.36,
+              "tok_s_ceiling": 974.77
+            },
+            "long_document": {
+              "vram_hit_pct": 88.49,
+              "ram_hit_pct": 11.34,
+              "ssd_miss_pct": 0.16,
+              "ssd_mb_per_token": 1.59,
+              "tok_s_ceiling": 3888.87
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.52,
+              "ram_hit_pct": 11.18,
+              "ssd_miss_pct": 0.29,
+              "ssd_mb_per_token": 2.88,
+              "tok_s_ceiling": 2154.46
+            },
+            "mixed": {
+              "vram_hit_pct": 89.76,
+              "ram_hit_pct": 9.65,
+              "ssd_miss_pct": 0.59,
+              "ssd_mb_per_token": 5.68,
+              "tok_s_ceiling": 1092.46
+            }
+          }
+        },
+        "decayed-freq": {
+          "aggregate": {
+            "vram_hit_pct": 89.8,
+            "ram_hit_pct": 9.74,
+            "ssd_miss_pct": 0.46,
+            "ssd_mb_per_token": 4.53,
+            "tok_s_ceiling": 1368.39,
+            "min_workload_tok_s_ceiling": 974.77,
+            "min_workload": "portuguese_chat"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.91,
+              "ram_hit_pct": 7.48,
+              "ssd_miss_pct": 0.62,
+              "ssd_mb_per_token": 6.15,
+              "tok_s_ceiling": 1008.69
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.3,
+              "ram_hit_pct": 9.02,
+              "ssd_miss_pct": 0.67,
+              "ssd_mb_per_token": 6.36,
+              "tok_s_ceiling": 974.77
+            },
+            "long_document": {
+              "vram_hit_pct": 88.49,
+              "ram_hit_pct": 11.34,
+              "ssd_miss_pct": 0.16,
+              "ssd_mb_per_token": 1.59,
+              "tok_s_ceiling": 3888.87
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.52,
+              "ram_hit_pct": 11.18,
+              "ssd_miss_pct": 0.29,
+              "ssd_mb_per_token": 2.88,
+              "tok_s_ceiling": 2154.46
+            },
+            "mixed": {
+              "vram_hit_pct": 89.76,
+              "ram_hit_pct": 9.65,
+              "ssd_miss_pct": 0.59,
+              "ssd_mb_per_token": 5.68,
+              "tok_s_ceiling": 1092.46
+            }
+          }
+        }
+      }
+    }
+  },
+  "sensitivity_vram16_non_inclusive": {
+    "ram_8gib": {
+      "vram_slots": 4239,
+      "ram_slots": 2570,
+      "policies": {
+        "lru": {
+          "aggregate": {
+            "vram_hit_pct": 89.8,
+            "ram_hit_pct": 7.88,
+            "ssd_miss_pct": 2.32,
+            "ssd_mb_per_token": 22.61,
+            "tok_s_ceiling": 274.24,
+            "min_workload_tok_s_ceiling": 240.1,
+            "min_workload": "tool_calls"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.91,
+              "ram_hit_pct": 5.98,
+              "ssd_miss_pct": 2.12,
+              "ssd_mb_per_token": 21.14,
+              "tok_s_ceiling": 293.33
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.3,
+              "ram_hit_pct": 7.4,
+              "ssd_miss_pct": 2.3,
+              "ssd_mb_per_token": 21.72,
+              "tok_s_ceiling": 285.43
+            },
+            "long_document": {
+              "vram_hit_pct": 88.49,
+              "ram_hit_pct": 9.41,
+              "ssd_miss_pct": 2.09,
+              "ssd_mb_per_token": 20.75,
+              "tok_s_ceiling": 298.85
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.52,
+              "ram_hit_pct": 8.83,
+              "ssd_miss_pct": 2.64,
+              "ssd_mb_per_token": 25.82,
+              "tok_s_ceiling": 240.1
+            },
+            "mixed": {
+              "vram_hit_pct": 89.76,
+              "ram_hit_pct": 7.78,
+              "ssd_miss_pct": 2.46,
+              "ssd_mb_per_token": 23.61,
+              "tok_s_ceiling": 262.56
+            }
+          }
+        },
+        "decayed-freq": {
+          "aggregate": {
+            "vram_hit_pct": 89.75,
+            "ram_hit_pct": 5.71,
+            "ssd_miss_pct": 4.54,
+            "ssd_mb_per_token": 44.26,
+            "tok_s_ceiling": 140.07,
+            "min_workload_tok_s_ceiling": 112.33,
+            "min_workload": "tool_calls"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.86,
+              "ram_hit_pct": 4.3,
+              "ssd_miss_pct": 3.85,
+              "ssd_mb_per_token": 38.46,
+              "tok_s_ceiling": 161.22
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.27,
+              "ram_hit_pct": 5.18,
+              "ssd_miss_pct": 4.54,
+              "ssd_mb_per_token": 42.93,
+              "tok_s_ceiling": 144.41
+            },
+            "long_document": {
+              "vram_hit_pct": 88.46,
+              "ram_hit_pct": 8.06,
+              "ssd_miss_pct": 3.48,
+              "ssd_mb_per_token": 34.48,
+              "tok_s_ceiling": 179.82
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.42,
+              "ram_hit_pct": 5.93,
+              "ssd_miss_pct": 5.65,
+              "ssd_mb_per_token": 55.2,
+              "tok_s_ceiling": 112.33
+            },
+            "mixed": {
+              "vram_hit_pct": 89.7,
+              "ram_hit_pct": 5.08,
+              "ssd_miss_pct": 5.23,
+              "ssd_mb_per_token": 50.25,
+              "tok_s_ceiling": 123.39
+            }
+          }
+        }
+      }
+    },
+    "ram_16gib": {
+      "vram_slots": 4239,
+      "ram_slots": 5140,
+      "policies": {
+        "lru": {
+          "aggregate": {
+            "vram_hit_pct": 89.8,
+            "ram_hit_pct": 9.1,
+            "ssd_miss_pct": 1.1,
+            "ssd_mb_per_token": 10.71,
+            "tok_s_ceiling": 579.14,
+            "min_workload_tok_s_ceiling": 500.27,
+            "min_workload": "mixed"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.91,
+              "ram_hit_pct": 7.06,
+              "ssd_miss_pct": 1.04,
+              "ssd_mb_per_token": 10.34,
+              "tok_s_ceiling": 599.35
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.3,
+              "ram_hit_pct": 8.43,
+              "ssd_miss_pct": 1.27,
+              "ssd_mb_per_token": 12.02,
+              "tok_s_ceiling": 515.99
+            },
+            "long_document": {
+              "vram_hit_pct": 88.49,
+              "ram_hit_pct": 10.72,
+              "ssd_miss_pct": 0.78,
+              "ssd_mb_per_token": 7.75,
+              "tok_s_ceiling": 799.56
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.52,
+              "ram_hit_pct": 10.35,
+              "ssd_miss_pct": 1.13,
+              "ssd_mb_per_token": 11.02,
+              "tok_s_ceiling": 562.63
+            },
+            "mixed": {
+              "vram_hit_pct": 89.76,
+              "ram_hit_pct": 8.95,
+              "ssd_miss_pct": 1.29,
+              "ssd_mb_per_token": 12.39,
+              "tok_s_ceiling": 500.27
+            }
+          }
+        },
+        "decayed-freq": {
+          "aggregate": {
+            "vram_hit_pct": 89.8,
+            "ram_hit_pct": 8.39,
+            "ssd_miss_pct": 1.81,
+            "ssd_mb_per_token": 17.68,
+            "tok_s_ceiling": 350.66,
+            "min_workload_tok_s_ceiling": 288.71,
+            "min_workload": "tool_calls"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.9,
+              "ram_hit_pct": 6.35,
+              "ssd_miss_pct": 1.75,
+              "ssd_mb_per_token": 17.51,
+              "tok_s_ceiling": 354.14
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.3,
+              "ram_hit_pct": 7.64,
+              "ssd_miss_pct": 2.06,
+              "ssd_mb_per_token": 19.48,
+              "tok_s_ceiling": 318.34
+            },
+            "long_document": {
+              "vram_hit_pct": 88.49,
+              "ram_hit_pct": 10.64,
+              "ssd_miss_pct": 0.86,
+              "ssd_mb_per_token": 8.55,
+              "tok_s_ceiling": 725.17
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.51,
+              "ram_hit_pct": 9.29,
+              "ssd_miss_pct": 2.2,
+              "ssd_mb_per_token": 21.47,
+              "tok_s_ceiling": 288.71
+            },
+            "mixed": {
+              "vram_hit_pct": 89.75,
+              "ram_hit_pct": 8.02,
+              "ssd_miss_pct": 2.23,
+              "ssd_mb_per_token": 21.4,
+              "tok_s_ceiling": 289.75
+            }
+          }
+        }
+      }
+    },
+    "ram_24gib": {
+      "vram_slots": 4239,
+      "ram_slots": 7710,
+      "policies": {
+        "lru": {
+          "aggregate": {
+            "vram_hit_pct": 89.8,
+            "ram_hit_pct": 9.6,
+            "ssd_miss_pct": 0.6,
+            "ssd_mb_per_token": 5.82,
+            "tok_s_ceiling": 1064.62,
+            "min_workload_tok_s_ceiling": 886.71,
+            "min_workload": "portuguese_chat"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.91,
+              "ram_hit_pct": 7.42,
+              "ssd_miss_pct": 0.67,
+              "ssd_mb_per_token": 6.72,
+              "tok_s_ceiling": 922.42
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.3,
+              "ram_hit_pct": 8.96,
+              "ssd_miss_pct": 0.74,
+              "ssd_mb_per_token": 6.99,
+              "tok_s_ceiling": 886.71
+            },
+            "long_document": {
+              "vram_hit_pct": 88.49,
+              "ram_hit_pct": 11.22,
+              "ssd_miss_pct": 0.28,
+              "ssd_mb_per_token": 2.82,
+              "tok_s_ceiling": 2195.25
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.52,
+              "ram_hit_pct": 10.89,
+              "ssd_miss_pct": 0.58,
+              "ssd_mb_per_token": 5.7,
+              "tok_s_ceiling": 1087.33
+            },
+            "mixed": {
+              "vram_hit_pct": 89.76,
+              "ram_hit_pct": 9.53,
+              "ssd_miss_pct": 0.72,
+              "ssd_mb_per_token": 6.88,
+              "tok_s_ceiling": 901.36
+            }
+          }
+        },
+        "decayed-freq": {
+          "aggregate": {
+            "vram_hit_pct": 89.8,
+            "ram_hit_pct": 9.54,
+            "ssd_miss_pct": 0.67,
+            "ssd_mb_per_token": 6.49,
+            "tok_s_ceiling": 955.98,
+            "min_workload_tok_s_ceiling": 815.02,
+            "min_workload": "mixed"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.91,
+              "ram_hit_pct": 7.39,
+              "ssd_miss_pct": 0.7,
+              "ssd_mb_per_token": 7.04,
+              "tok_s_ceiling": 880.39
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.3,
+              "ram_hit_pct": 8.91,
+              "ssd_miss_pct": 0.79,
+              "ssd_mb_per_token": 7.42,
+              "tok_s_ceiling": 835.58
+            },
+            "long_document": {
+              "vram_hit_pct": 88.49,
+              "ram_hit_pct": 11.17,
+              "ssd_miss_pct": 0.34,
+              "ssd_mb_per_token": 3.36,
+              "tok_s_ceiling": 1843.93
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.52,
+              "ram_hit_pct": 10.76,
+              "ssd_miss_pct": 0.72,
+              "ssd_mb_per_token": 7.0,
+              "tok_s_ceiling": 886.28
+            },
+            "mixed": {
+              "vram_hit_pct": 89.76,
+              "ram_hit_pct": 9.45,
+              "ssd_miss_pct": 0.79,
+              "ssd_mb_per_token": 7.61,
+              "tok_s_ceiling": 815.02
+            }
+          }
+        }
+      }
+    },
+    "ram_32gib": {
+      "vram_slots": 4239,
+      "ram_slots": 10280,
+      "policies": {
+        "lru": {
+          "aggregate": {
+            "vram_hit_pct": 89.8,
+            "ram_hit_pct": 9.74,
+            "ssd_miss_pct": 0.46,
+            "ssd_mb_per_token": 4.53,
+            "tok_s_ceiling": 1368.39,
+            "min_workload_tok_s_ceiling": 974.77,
+            "min_workload": "portuguese_chat"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.91,
+              "ram_hit_pct": 7.48,
+              "ssd_miss_pct": 0.62,
+              "ssd_mb_per_token": 6.15,
+              "tok_s_ceiling": 1008.69
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.3,
+              "ram_hit_pct": 9.02,
+              "ssd_miss_pct": 0.67,
+              "ssd_mb_per_token": 6.36,
+              "tok_s_ceiling": 974.77
+            },
+            "long_document": {
+              "vram_hit_pct": 88.49,
+              "ram_hit_pct": 11.34,
+              "ssd_miss_pct": 0.16,
+              "ssd_mb_per_token": 1.59,
+              "tok_s_ceiling": 3888.87
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.52,
+              "ram_hit_pct": 11.18,
+              "ssd_miss_pct": 0.29,
+              "ssd_mb_per_token": 2.88,
+              "tok_s_ceiling": 2154.46
+            },
+            "mixed": {
+              "vram_hit_pct": 89.76,
+              "ram_hit_pct": 9.65,
+              "ssd_miss_pct": 0.59,
+              "ssd_mb_per_token": 5.68,
+              "tok_s_ceiling": 1092.46
+            }
+          }
+        },
+        "decayed-freq": {
+          "aggregate": {
+            "vram_hit_pct": 89.8,
+            "ram_hit_pct": 9.74,
+            "ssd_miss_pct": 0.46,
+            "ssd_mb_per_token": 4.53,
+            "tok_s_ceiling": 1368.39,
+            "min_workload_tok_s_ceiling": 974.77,
+            "min_workload": "portuguese_chat"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.91,
+              "ram_hit_pct": 7.48,
+              "ssd_miss_pct": 0.62,
+              "ssd_mb_per_token": 6.15,
+              "tok_s_ceiling": 1008.69
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.3,
+              "ram_hit_pct": 9.02,
+              "ssd_miss_pct": 0.67,
+              "ssd_mb_per_token": 6.36,
+              "tok_s_ceiling": 974.77
+            },
+            "long_document": {
+              "vram_hit_pct": 88.49,
+              "ram_hit_pct": 11.34,
+              "ssd_miss_pct": 0.16,
+              "ssd_mb_per_token": 1.59,
+              "tok_s_ceiling": 3888.87
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.52,
+              "ram_hit_pct": 11.18,
+              "ssd_miss_pct": 0.29,
+              "ssd_mb_per_token": 2.88,
+              "tok_s_ceiling": 2154.46
+            },
+            "mixed": {
+              "vram_hit_pct": 89.76,
+              "ram_hit_pct": 9.65,
+              "ssd_miss_pct": 0.59,
+              "ssd_mb_per_token": 5.68,
+              "tok_s_ceiling": 1092.46
+            }
+          }
+        }
+      }
+    }
+  },
+  "sensitivity_strict_50pct_total": {
+    "vram16_ram3.14gib": {
+      "vram_slots": 4239,
+      "ram_slots": 1009,
+      "policies": {
+        "lru": {
+          "aggregate": {
+            "vram_hit_pct": 89.85,
+            "ram_hit_pct": 6.26,
+            "ssd_miss_pct": 3.88,
+            "ssd_mb_per_token": 37.84,
+            "tok_s_ceiling": 163.83,
+            "min_workload_tok_s_ceiling": 144.04,
+            "min_workload": "tool_calls"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.94,
+              "ram_hit_pct": 4.97,
+              "ssd_miss_pct": 3.09,
+              "ssd_mb_per_token": 30.86,
+              "tok_s_ceiling": 200.91
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.31,
+              "ram_hit_pct": 5.96,
+              "ssd_miss_pct": 3.74,
+              "ssd_mb_per_token": 35.31,
+              "tok_s_ceiling": 175.58
+            },
+            "long_document": {
+              "vram_hit_pct": 88.5,
+              "ram_hit_pct": 7.28,
+              "ssd_miss_pct": 4.22,
+              "ssd_mb_per_token": 41.87,
+              "tok_s_ceiling": 148.09
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.64,
+              "ram_hit_pct": 6.96,
+              "ssd_miss_pct": 4.4,
+              "ssd_mb_per_token": 43.04,
+              "tok_s_ceiling": 144.04
+            },
+            "mixed": {
+              "vram_hit_pct": 89.88,
+              "ram_hit_pct": 6.15,
+              "ssd_miss_pct": 3.97,
+              "ssd_mb_per_token": 38.14,
+              "tok_s_ceiling": 162.55
+            }
+          }
+        },
+        "decayed-freq": {
+          "aggregate": {
+            "vram_hit_pct": 89.75,
+            "ram_hit_pct": 5.5,
+            "ssd_miss_pct": 4.75,
+            "ssd_mb_per_token": 46.29,
+            "tok_s_ceiling": 133.95,
+            "min_workload_tok_s_ceiling": 110.63,
+            "min_workload": "long_document"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 91.86,
+              "ram_hit_pct": 4.66,
+              "ssd_miss_pct": 3.48,
+              "ssd_mb_per_token": 34.76,
+              "tok_s_ceiling": 178.35
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 90.26,
+              "ram_hit_pct": 5.49,
+              "ssd_miss_pct": 4.25,
+              "ssd_mb_per_token": 40.15,
+              "tok_s_ceiling": 154.4
+            },
+            "long_document": {
+              "vram_hit_pct": 88.44,
+              "ram_hit_pct": 5.91,
+              "ssd_miss_pct": 5.65,
+              "ssd_mb_per_token": 56.04,
+              "tok_s_ceiling": 110.63
+            },
+            "tool_calls": {
+              "vram_hit_pct": 88.46,
+              "ram_hit_pct": 5.97,
+              "ssd_miss_pct": 5.57,
+              "ssd_mb_per_token": 54.47,
+              "tok_s_ceiling": 113.82
+            },
+            "mixed": {
+              "vram_hit_pct": 89.71,
+              "ram_hit_pct": 5.5,
+              "ssd_miss_pct": 4.79,
+              "ssd_mb_per_token": 46.0,
+              "tok_s_ceiling": 134.77
+            }
+          }
+        }
+      }
+    },
+    "vram0_ram16.34gib": {
+      "vram_slots": 0,
+      "ram_slots": 5248,
+      "policies": {
+        "lru": {
+          "aggregate": {
+            "vram_hit_pct": 0.0,
+            "ram_hit_pct": 96.26,
+            "ssd_miss_pct": 3.74,
+            "ssd_mb_per_token": 36.46,
+            "tok_s_ceiling": 170.05,
+            "min_workload_tok_s_ceiling": 145.8,
+            "min_workload": "tool_calls"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 0.0,
+              "ram_hit_pct": 96.92,
+              "ssd_miss_pct": 3.08,
+              "ssd_mb_per_token": 30.77,
+              "tok_s_ceiling": 201.5
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 0.0,
+              "ram_hit_pct": 96.44,
+              "ssd_miss_pct": 3.56,
+              "ssd_mb_per_token": 33.63,
+              "tok_s_ceiling": 184.37
+            },
+            "long_document": {
+              "vram_hit_pct": 0.0,
+              "ram_hit_pct": 95.88,
+              "ssd_miss_pct": 4.12,
+              "ssd_mb_per_token": 40.79,
+              "tok_s_ceiling": 152.0
+            },
+            "tool_calls": {
+              "vram_hit_pct": 0.0,
+              "ram_hit_pct": 95.65,
+              "ssd_miss_pct": 4.35,
+              "ssd_mb_per_token": 42.52,
+              "tok_s_ceiling": 145.8
+            },
+            "mixed": {
+              "vram_hit_pct": 0.0,
+              "ram_hit_pct": 96.4,
+              "ssd_miss_pct": 3.6,
+              "ssd_mb_per_token": 34.59,
+              "tok_s_ceiling": 179.23
+            }
+          }
+        },
+        "decayed-freq": {
+          "aggregate": {
+            "vram_hit_pct": 0.0,
+            "ram_hit_pct": 95.27,
+            "ssd_miss_pct": 4.73,
+            "ssd_mb_per_token": 46.08,
+            "tok_s_ceiling": 134.54,
+            "min_workload_tok_s_ceiling": 108.67,
+            "min_workload": "long_document"
+          },
+          "workloads": {
+            "code": {
+              "vram_hit_pct": 0.0,
+              "ram_hit_pct": 96.62,
+              "ssd_miss_pct": 3.38,
+              "ssd_mb_per_token": 33.82,
+              "tok_s_ceiling": 183.34
+            },
+            "portuguese_chat": {
+              "vram_hit_pct": 0.0,
+              "ram_hit_pct": 95.83,
+              "ssd_miss_pct": 4.17,
+              "ssd_mb_per_token": 39.39,
+              "tok_s_ceiling": 157.4
+            },
+            "long_document": {
+              "vram_hit_pct": 0.0,
+              "ram_hit_pct": 94.24,
+              "ssd_miss_pct": 5.76,
+              "ssd_mb_per_token": 57.05,
+              "tok_s_ceiling": 108.67
+            },
+            "tool_calls": {
+              "vram_hit_pct": 0.0,
+              "ram_hit_pct": 94.4,
+              "ssd_miss_pct": 5.6,
+              "ssd_mb_per_token": 54.8,
+              "tok_s_ceiling": 113.14
+            },
+            "mixed": {
+              "vram_hit_pct": 0.0,
+              "ram_hit_pct": 95.28,
+              "ssd_miss_pct": 4.72,
+              "ssd_mb_per_token": 45.36,
+              "tok_s_ceiling": 136.7
+            }
+          }
+        }
+      }
+    }
+  },
+  "all_in_ram_mean_decode_tok_s": 78.25
+}

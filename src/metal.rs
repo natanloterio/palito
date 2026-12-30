@@ -345,6 +345,7 @@ fn upload_tensor(device: &MtlDevice, tensor: Tensor) -> Result<DeviceTensor> {
             offset,
             length,
             name,
+            ..
         } => {
             if !matches!(kind, 1 | 6 | 8 | 12 | 13 | 14) {
                 return Err(invalid(format!(

@@ -1277,8 +1277,17 @@ fn synthetic_inkling2_loop_3pass_48slots_dynamic_shortconv_situ_iq4nl_and_replay
     let _ = fs::remove_file(&path);
 }
 
-#[test]
-fn synthetic_qwen4exp_lazy_pread_ple_hc4_gdn_sigmoid_and_qsa_sub_and_super_topk_parity() {
+struct SyntheticQwen4Exp {
+    path: PathBuf,
+    pad_eos_id: u32,
+    im_end_id: u32,
+    ple_head_dim: usize,
+    ple_total_rows: usize,
+    n_expert: usize,
+    n_expert_used: usize,
+}
+
+fn write_synthetic_qwen4exp_gguf(name: &str, full_mtp: bool) -> SyntheticQwen4Exp {
     let specials = [
         ("<|endoftext|>", 3),
         ("<|im_start|>", 3),
@@ -1489,7 +1498,8 @@ fn synthetic_qwen4exp_lazy_pread_ple_hc4_gdn_sigmoid_and_qsa_sub_and_super_topk_
         },
     ];
 
-    for il in 0..4usize {
+    let n_blocks = if full_mtp { 5usize } else { 4usize };
+    for il in 0..n_blocks {
         let s = 3000 + (il as u64) * 50;
         for (ti, tag) in ["attn", "ffn"].iter().enumerate() {
             let ts = s + (ti as u64) * 5;
@@ -1727,9 +1737,56 @@ fn synthetic_qwen4exp_lazy_pread_ple_hc4_gdn_sigmoid_and_qsa_sub_and_super_topk_
         kind: 0,
         bytes: det_pos_f32(4002, hc_dim, 1.0, 0.0),
     });
+    if full_mtp {
+        tdefs.push(TensorDef {
+            name: "blk.4.nextn.eh_proj.weight".into(),
+            dims: vec![(2 * width) as u64, width as u64],
+            kind: 12,
+            bytes: det_q4_k(4003, 2 * width * width, 0.25),
+        });
+        tdefs.push(TensorDef {
+            name: "blk.4.nextn.hc_head_norm.weight".into(),
+            dims: vec![hc_dim as u64],
+            kind: 0,
+            bytes: det_pos_f32(4004, hc_dim, 0.8, 0.4),
+        });
+        tdefs.push(TensorDef {
+            name: "blk.4.nextn.hc_head_down.weight".into(),
+            dims: vec![hc_dim as u64, hc_lr as u64],
+            kind: 12,
+            bytes: det_q4_k(4005, hc_dim * hc_lr, 0.3),
+        });
+        tdefs.push(TensorDef {
+            name: "blk.4.nextn.hc_head_up.weight".into(),
+            dims: vec![hc_lr as u64, hc_dim as u64],
+            kind: 6,
+            bytes: det_q5_0(4006, hc_lr * hc_dim, 0.3),
+        });
+    }
 
-    let path = temp_gguf_path("qwen4exp");
+    let path = temp_gguf_path(name);
     fs::write(&path, encode_gguf(&kvs, &tdefs)).unwrap();
+    SyntheticQwen4Exp {
+        path,
+        pad_eos_id,
+        im_end_id,
+        ple_head_dim,
+        ple_total_rows,
+        n_expert,
+        n_expert_used,
+    }
+}
+
+#[test]
+fn synthetic_qwen4exp_lazy_pread_ple_hc4_gdn_sigmoid_and_qsa_sub_and_super_topk_parity() {
+    let SyntheticQwen4Exp {
+        path,
+        pad_eos_id,
+        im_end_id,
+        ple_head_dim,
+        ple_total_rows,
+        ..
+    } = write_synthetic_qwen4exp_gguf("qwen4exp", false);
 
     // Verify `"qwen4"` tokenizer + Qwen4 Jinja template (`messages + [none]`, `message.get(...)`)
     let tok = Tokenizer::open(&path).unwrap();
@@ -2091,4 +2148,191 @@ fn validate_real_wave4_model_from_env() {
     assert!(min_cos >= 0.99999, "min_cosine {min_cos} < 0.99999");
     assert!(greedy_match, "greedy mismatch: prefill ({cpu_t1} vs {gpu_t1}), decode ({cpu_t2} vs {gpu_t2})");
     assert!(rss_mib < 600.0, "streaming Host RSS {rss_mib:.1} MiB >= 600 MiB");
+}
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &std::path::Path) -> Self {
+        let prev = std::env::var_os(key);
+        unsafe { std::env::set_var(key, value) };
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => unsafe { std::env::set_var(self.key, v) },
+            None => unsafe { std::env::remove_var(self.key) },
+        }
+    }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn trace_lists_routed_experts() {
+    use palito::{
+        Executor, GenerationMode,
+        cuda::{DraftMode, DraftOptions},
+    };
+
+    let SyntheticQwen4Exp {
+        path: model_path,
+        n_expert,
+        n_expert_used,
+        ..
+    } = write_synthetic_qwen4exp_gguf("qwen4exp_trace", true);
+    let _model_guard = TempFileGuard(model_path.clone());
+
+    let cfg = Config {
+        context_tokens: 128,
+        batch_tokens: 64,
+        prefill_chunk: 6,
+        threads: 2,
+    };
+    let prompt = vec![10i32, 11, 12, 13, 14, 15, 16, 17];
+
+    // 1. Plain decode (`DraftMode::None`): 4 trunk MoE layers, prefill + decode.
+    let plain_trace = temp_gguf_path("qwen4exp_trace_plain").with_extension("jsonl");
+    let _plain_guard = TempFileGuard(plain_trace.clone());
+    {
+        let _env = EnvVarGuard::set("PALITO_EXPERT_TRACE", &plain_trace);
+        let gpu = open_backend(
+            &model_path,
+            &cfg,
+            CudaOptions {
+                matmul: CudaMatmul::F32Tiled,
+                kv_cache: KvCacheType::F32,
+                draft: DraftOptions {
+                    mode: DraftMode::None,
+                    tokens: None,
+                    adaptive: false,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut exec = Executor::new(gpu, cfg.clone()).unwrap();
+        let _sample = exec
+            .generate(&prompt, 4, GenerationMode::FixedLength)
+            .unwrap();
+    }
+
+    let plain_raw = fs::read_to_string(&plain_trace)
+        .expect("PALITO_EXPERT_TRACE must create and write trace file");
+    let plain_lines: Vec<serde_json::Value> = plain_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSON line"))
+        .collect();
+    assert!(!plain_lines.is_empty(), "plain trace must not be empty");
+    let mut saw_prefill = false;
+    let mut saw_decode = false;
+    for line in &plain_lines {
+        let _pos = line["pos"].as_u64().expect("pos u32");
+        let kind = line["kind"].as_str().expect("kind string");
+        if kind == "prefill" {
+            saw_prefill = true;
+        } else if kind == "decode" {
+            saw_decode = true;
+        }
+        let layers = line["layers"].as_array().expect("layers array");
+        assert_eq!(layers.len(), 4, "plain mode has 4 trunk MoE layers");
+        let tokens_n = line["tokens"].as_u64().expect("tokens count") as usize;
+        for layer in layers {
+            let ids = layer.as_array().expect("layer expert list");
+            assert_eq!(ids.len(), tokens_n * n_expert_used);
+            for id in ids {
+                let eid = id.as_u64().expect("expert id u64") as usize;
+                assert!(eid < n_expert, "expert id {eid} >= n_expert {n_expert}");
+            }
+        }
+    }
+    assert!(saw_prefill, "plain trace must contain prefill batches");
+    assert!(saw_decode, "plain trace must contain decode batches");
+
+    // 2. MTP speculative decode (`DraftMode::Mtp`): 5 MoE layers (4 trunk + 1 MTP),
+    //    must contain prefill, mtp_draft, and verify batches.
+    let mtp_trace = temp_gguf_path("qwen4exp_trace_mtp").with_extension("jsonl");
+    let _mtp_guard = TempFileGuard(mtp_trace.clone());
+    {
+        let _env = EnvVarGuard::set("PALITO_EXPERT_TRACE", &mtp_trace);
+        let gpu = open_backend(
+            &model_path,
+            &cfg,
+            CudaOptions {
+                matmul: CudaMatmul::F32Tiled,
+                kv_cache: KvCacheType::F32,
+                draft: DraftOptions {
+                    mode: DraftMode::Mtp,
+                    tokens: Some(2),
+                    adaptive: false,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut exec = Executor::new(gpu, cfg.clone()).unwrap();
+        let sample = exec
+            .generate(&prompt, 6, GenerationMode::FixedLength)
+            .unwrap();
+        assert_eq!(sample.generated_tokens.len(), 6);
+    }
+
+    let mtp_raw = fs::read_to_string(&mtp_trace)
+        .expect("PALITO_EXPERT_TRACE must write MTP trace file");
+    let mtp_lines: Vec<serde_json::Value> = mtp_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid JSON line"))
+        .collect();
+    let mut saw_mtp_prefill = false;
+    let mut saw_mtp_draft = false;
+    let mut saw_verify = false;
+    let mut committed_decode = 0u64;
+    for line in &mtp_lines {
+        let _pos = line["pos"].as_u64().expect("pos u32");
+        let kind = line["kind"].as_str().expect("kind string");
+        let layers = line["layers"].as_array().expect("layers array");
+        assert_eq!(layers.len(), 5, "MTP mode has 5 MoE layers (4 trunk + 1 MTP)");
+        for layer in layers {
+            for id in layer.as_array().expect("layer expert list") {
+                let eid = id.as_u64().expect("expert id u64") as usize;
+                assert!(eid < n_expert, "expert id {eid} >= n_expert {n_expert}");
+            }
+        }
+        match kind {
+            "prefill" => saw_mtp_prefill = true,
+            "mtp_draft" => {
+                saw_mtp_draft = true;
+                assert_eq!(layers[4].as_array().unwrap().len(), n_expert_used);
+            }
+            "verify" => {
+                saw_verify = true;
+                assert!(line["speculative"].as_bool().unwrap());
+                assert!(line["drafts"].as_u64().unwrap() >= 1);
+                committed_decode += line["committed"].as_u64().unwrap();
+            }
+            "decode" => {
+                committed_decode += line["committed"].as_u64().unwrap();
+            }
+            other => panic!("unexpected trace kind: {other}"),
+        }
+    }
+    assert!(saw_mtp_prefill, "MTP trace must contain prefill batches");
+    assert!(saw_mtp_draft, "MTP trace must contain mtp_draft batches");
+    assert!(saw_verify, "MTP trace must contain verify batches");
+    assert_eq!(
+        committed_decode, 5,
+        "6 generated tokens = 1 from prefill + 5 decode tokens"
+    );
 }

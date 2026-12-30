@@ -1044,10 +1044,12 @@ mod tests {
         ));
         std::fs::write(&tmp, [0u8; 16]).unwrap();
         let file = Arc::new(Mutex::new(std::fs::File::open(&tmp).unwrap()));
+        let path = Arc::new(tmp.clone());
         let deferred_dense = AdaptiveDense::from_tensor(dummy_tensor(
             vec![512, 4],
             Storage::DeferredPacked {
                 file: Arc::clone(&file),
+                path: Arc::clone(&path),
                 kind: 2,
                 offset: 0,
                 length: 16,
@@ -1060,6 +1062,7 @@ mod tests {
             vec![256, 4, 2],
             Storage::DeferredPacked {
                 file,
+                path,
                 kind: 2,
                 offset: 0,
                 length: 16,

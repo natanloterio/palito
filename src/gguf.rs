@@ -35,6 +35,7 @@ pub(crate) enum Storage {
     #[allow(dead_code)]
     DeferredPacked {
         file: std::sync::Arc<std::sync::Mutex<fs::File>>,
+        path: std::sync::Arc<std::path::PathBuf>,
         kind: u32,
         offset: u64,
         length: usize,
@@ -128,6 +129,7 @@ impl Tensor {
             }
             Storage::DeferredPacked {
                 file,
+                path,
                 kind,
                 offset,
                 length,
@@ -138,6 +140,7 @@ impl Tensor {
                 let tail_len = *length - head_len;
                 let tail = Storage::DeferredPacked {
                     file: std::sync::Arc::clone(file),
+                    path: std::sync::Arc::clone(path),
                     kind: *kind,
                     offset: tail_offset,
                     length: tail_len,
@@ -1581,9 +1584,10 @@ impl Gguf {
         }
         let mut file = fs::File::open(path)?;
         let shared_file = if defer_packed || defer_ple {
-            Some(std::sync::Arc::new(std::sync::Mutex::new(fs::File::open(
-                path,
-            )?)))
+            Some((
+                std::sync::Arc::new(std::sync::Mutex::new(fs::File::open(path)?)),
+                std::sync::Arc::new(path.to_path_buf()),
+            ))
         } else {
             None
         };
@@ -1658,12 +1662,13 @@ impl Gguf {
                     return Err(invalid(format!("non-finite weights in {name}")));
                 }
                 Storage::F32(values)
-            } else if let Some(shared) = shared_file
+            } else if let Some((shared, shared_path)) = shared_file
                 .as_ref()
                 .filter(|_| defer_packed || (defer_ple && name == "per_layer_token_embd.weight"))
             {
                 Storage::DeferredPacked {
                     file: std::sync::Arc::clone(shared),
+                    path: std::sync::Arc::clone(shared_path),
                     kind,
                     offset: abs_offset,
                     length,

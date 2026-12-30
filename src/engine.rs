@@ -61,6 +61,9 @@ pub struct EngineOptions {
     pub gpu_device: usize,
     /// None: free device memory minus the 2 GiB headroom.
     pub gpu_memory_limit_bytes: Option<u64>,
+    /// CUDA: host RAM for offloaded Qwen4 MoE experts; the rest is read from SSD.
+    /// None: available RAM minus 4 GiB.
+    pub ram_limit_bytes: Option<u64>,
     /// None: $PALITO_CUDA_KERNEL_CACHE, else $XDG_CACHE_HOME (or ~/.cache)/palito/kernels.
     pub kernel_cache_dir: Option<PathBuf>,
     /// None: try int8-fast, then f32-tiled, then f32. Some: only this profile.
@@ -116,6 +119,7 @@ impl Default for EngineOptions {
             prefill_chunk: None,
             gpu_device: 0,
             gpu_memory_limit_bytes: None,
+            ram_limit_bytes: None,
             kernel_cache_dir: None,
             #[cfg(feature = "cuda")]
             cuda_matmul: None,

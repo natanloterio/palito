@@ -2049,6 +2049,18 @@ use simd_x86::{
     eval_panel_gemm_avx2,
 };
 
+/// Decodes one packed row; a block with a non-finite scale becomes NaN so callers can reject it.
+fn decode_row_or_nan(kind: u32, raw: &[u8], output: &mut [f32]) {
+    let (block, size, _) = layout(kind).expect("validated tensor type");
+    for (input, out) in raw.chunks_exact(size).zip(output.chunks_exact_mut(block)) {
+        if crate::gguf::finite_packed(kind, input) {
+            decode(kind, input, out);
+        } else {
+            out.fill(f32::NAN);
+        }
+    }
+}
+
 impl Tensor {
     pub fn allocated_bytes(&self) -> u64 {
         match &self.storage {
@@ -2122,17 +2134,45 @@ impl Tensor {
                         .read_exact(raw)
                         .expect("failed to read deferred GGUF row");
                 }
-                for (input, out_block) in raw
-                    .chunks_exact(size)
-                    .zip(output.chunks_exact_mut(block))
-                {
-                    if !crate::gguf::finite_packed(*kind, input) {
-                        out_block.fill(f32::NAN);
-                    } else {
-                        decode(*kind, input, out_block);
-                    }
-                }
+                decode_row_or_nan(*kind, raw, output);
             }
+        }
+    }
+
+    /// `row` for each of `indices`, into consecutive `dims[0]`-long parts of `output`.
+    ///
+    /// Rows that stay in the model file are read in parallel: they are small random reads,
+    /// and an SSD serves many of them in about the time of one.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub fn rows(&self, indices: &[usize], output: &mut [f32]) {
+        let width = self.dims[0];
+        assert_eq!(output.len(), indices.len() * width);
+        #[cfg(unix)]
+        if let Storage::DeferredPacked { file, kind, offset, length, .. } = &self.storage {
+            use rayon::prelude::*;
+            use std::os::unix::fs::FileExt;
+            let (block, size, _) = layout(*kind).expect("validated tensor type");
+            let row_bytes = width / block * size;
+            // Held once for the batch; positioned reads do not share a file offset.
+            let guard = file.lock().expect("deferred GGUF file lock");
+            let file: &std::fs::File = &guard;
+            output
+                .par_chunks_exact_mut(width)
+                .zip(indices.par_iter())
+                .for_each_init(
+                    || vec![0u8; row_bytes],
+                    |raw, (out, &index)| {
+                        let at = index.checked_mul(row_bytes).expect("row offset overflow");
+                        assert!(at + row_bytes <= *length, "deferred row out of bounds");
+                        file.read_exact_at(raw, *offset + at as u64)
+                            .expect("failed to pread deferred GGUF row");
+                        decode_row_or_nan(*kind, raw, out);
+                    },
+                );
+            return;
+        }
+        for (out, &index) in output.chunks_exact_mut(width).zip(indices) {
+            self.row(index, out);
         }
     }
 
@@ -3780,6 +3820,49 @@ impl Tensor {
 mod tests {
     use super::*;
     use half::f16;
+
+    #[cfg(unix)]
+    #[test]
+    fn rows_of_a_deferred_tensor_match_one_row_at_a_time() {
+        let (n_rows, width, header) = (300usize, 64usize, 77usize);
+        let row_bytes = width / 32 * 34;
+        let mut raw = vec![0u8; header + n_rows * row_bytes];
+        for (b, block) in raw[header..].chunks_mut(34).enumerate() {
+            block[..2].copy_from_slice(&(if b == 9 { 0x7e00u16 } else { 0x3800 }).to_le_bytes());
+            for (j, v) in block[2..].iter_mut().enumerate() {
+                *v = (b * 31 + j * 7) as u8;
+            }
+        }
+        let path = std::env::temp_dir().join(format!("palito-rows-{}.bin", std::process::id()));
+        std::fs::write(&path, &raw).unwrap();
+        let tensor = Tensor {
+            dims: vec![width, n_rows],
+            storage: Storage::DeferredPacked {
+                file: std::sync::Arc::new(std::sync::Mutex::new(std::fs::File::open(&path).unwrap())),
+                path: std::sync::Arc::new(path.clone()),
+                kind: 8,
+                offset: header as u64,
+                length: n_rows * row_bytes,
+                name: "rows".into(),
+            },
+            accelerated: false,
+            block_elements: 0,
+            int8_kernels: false,
+        };
+        // Repeated and unordered rows, with row 4 (a NaN scale in block 9) among them.
+        let indices: Vec<usize> = (0..1000).map(|i| i * 97 % n_rows).chain([4, 4]).collect();
+        let mut one = vec![0.0f32; indices.len() * width];
+        for (out, &i) in one.chunks_exact_mut(width).zip(&indices) {
+            tensor.row(i, out);
+        }
+        let mut many = vec![0.0f32; one.len()];
+        tensor.rows(&indices, &mut many);
+        std::fs::remove_file(&path).unwrap();
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&one), bits(&many));
+        assert!(many[many.len() - width..].iter().any(|v| v.is_nan()));
+        assert!(one[..width].iter().any(|v| *v != 0.0));
+    }
 
     #[test]
     fn packed_matmul_matches_expansion_across_formats_batches_and_rows() {

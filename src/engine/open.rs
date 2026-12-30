@@ -230,6 +230,10 @@ fn open_cuda_profiles<B: Backend + ?Sized>(
                     .and_then(|v| v.parse::<usize>().ok())
             }),
             auto_tune: options.auto_tune.clone(),
+            ram_limit_bytes: options
+                .ram_limit_bytes
+                .or_else(crate::offload::default_expert_ram_limit),
+            ..CudaOptions::default()
         };
         let error = match open_backend(path, &config, cuda) {
             Ok(backend) => {

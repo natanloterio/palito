@@ -98,6 +98,16 @@ pub(crate) struct RunArgs {
         help_heading = "Backend"
     )]
     gpu_memory_limit_bytes: Option<u64>,
+    /// RAM for the experts of a Qwen4 MoE model that do not fit in VRAM (e.g. 24GiB); the
+    /// rest is read from SSD as needed (Linux) [default: free RAM minus 4 GiB].
+    #[cfg(feature = "cuda")]
+    #[arg(
+        long = "ram-limit",
+        value_name = "SIZE",
+        value_parser = cli_ui::parse_size,
+        help_heading = "Backend"
+    )]
+    ram_limit_bytes: Option<u64>,
     /// CUDA KV cache precision: auto, f16, q8_0, q4_0, or f32 [default: auto].
     #[cfg(feature = "cuda")]
     #[arg(
@@ -445,6 +455,8 @@ fn open_run_engine(args: &RunArgs, template: Option<String>) -> Result<Engine> {
         threads: args.threads,
         gpu_device,
         gpu_memory_limit_bytes,
+        #[cfg(feature = "cuda")]
+        ram_limit_bytes: args.ram_limit_bytes,
         #[cfg(feature = "cuda")]
         kv_cache: args.kv_cache.unwrap_or_default(),
         chat_template: template.clone(),

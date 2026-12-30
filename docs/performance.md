@@ -49,6 +49,26 @@ Raw per-cell JSON (local, not committed): `results/qwen4-atomic/r5-b9-h2h` (head
 
 ---
 
+## Qwen4-35B-A3B with experts on SSD
+
+`Qwen4-35B-A3B` `Q8_0` (56 GB) on the RTX 5090, one request at a time, each engine drafting with the model's own MTP block. `RAM` is the host memory each engine may use for the model; experts beyond it are read from SSD. Four short prompts and one document of about 4,200 tokens, 512 generated tokens, three rounds. Decode is the mean over the five prompts; first token is the median.
+
+| RAM | Engine | Decode tok/s | First token, short prompt | First token, document |
+| :---: | :--- | :---: | :---: | :---: |
+| 16 GiB | Palito | 50.7 | 1.04 s | 15.2 s |
+| 16 GiB | llama.cpp | 49.2 | 1.22 s | 3.8 s |
+| 16 GiB | tandem.cpp | **100.6** | **0.89 s** | **3.2 s** |
+| 24 GiB | Palito | 57.3 | 0.62 s | 9.6 s |
+| 24 GiB | llama.cpp | 70.9 | 0.79 s | 2.7 s |
+| 24 GiB | tandem.cpp | **121.8** | **0.39 s** | **2.2 s** |
+| 32 GiB | Palito | 62.9 | 0.45 s | 8.1 s |
+| 32 GiB | llama.cpp | 89.3 | 0.53 s | **2.0 s** |
+| 32 GiB | tandem.cpp | **129.1** | **0.32 s** | 2.1 s |
+
+Palito is behind here: tandem.cpp decodes about twice as fast, and both engines start answering a long prompt sooner. The SSD is not the main reason, since Palito decodes at 65.5 tok/s with every expert in RAM. Palito ran with a 15 GiB VRAM limit in this table; the other engines ran earlier the same day in a 16 GiB budget. Method, builds, conditions and raw data: [benchmarks/moe-ssd](../benchmarks/moe-ssd/README.md).
+
+---
+
 ## 1. Pure Single-Token Decode (No Speculative Decoding)
 
 Measured token-by-token (`PALITO_NO_EAGLE3=1`, CUDA Graph, `tokens=128–256`, median across interleaved ABBA rounds) against `llama.cpp` CUDA (`-fa on`, no speculation):

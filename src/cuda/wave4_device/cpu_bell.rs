@@ -770,6 +770,7 @@ pub(super) fn has_avx2_kernel(kind: i32, width: usize) -> bool {
     match kind {
         21 | 23 => true,
         12 => width == 512,
+        8 => width % 32 == 0,
         _ => false,
     }
 }
@@ -950,6 +951,19 @@ unsafe fn dot_row_multi(
                 }
             }
             q4_k_row_scalar_multi(row, width, warps, xs, out);
+        }
+        8 => {
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 && width % 32 == 0 {
+                match m {
+                    1 => { out[0] = q8_0_row_avx2_m::<1>(row, width, warps, xs)[0]; return; }
+                    2 => { out[..2].copy_from_slice(&q8_0_row_avx2_m::<2>(row, width, warps, xs)); return; }
+                    3 => { out[..3].copy_from_slice(&q8_0_row_avx2_m::<3>(row, width, warps, xs)); return; }
+                    4 => { out[..4].copy_from_slice(&q8_0_row_avx2_m::<4>(row, width, warps, xs)); return; }
+                    _ => {}
+                }
+            }
+            q8_0_row_scalar_multi(row, width, warps, xs, out);
         }
         19 => iq1_s_row_scalar_multi(row, width, warps, xs, out),
         29 => iq1_m_row_scalar_multi(row, width, warps, xs, out),
@@ -1237,6 +1251,86 @@ unsafe fn q4_k_512_avx2_m<const M: usize>(
     let mut out = [0.0f32; M];
     for k in 0..M {
         out[k] = warp_sum_32_xmm(&lanes[k]);
+    }
+    out
+}
+
+/// `w4_q8_0_row_part` lane by lane: lane `8 * (block & 3) + i` sums the four products
+/// starting at element `4 * i` of its blocks, and `part` takes every `warps`-th group of
+/// four blocks.
+#[inline]
+unsafe fn q8_0_row_scalar_multi(row: *const u8, width: usize, warps: usize, xs: &[*const f32], out: &mut [f32]) {
+    let blocks = width / 32;
+    for part in 0..warps {
+        for (x, sum) in xs.iter().zip(out.iter_mut()) {
+            let mut lanes = [0.0f32; 32];
+            for b in (0..blocks).filter(|b| (b / 4) % warps == part) {
+                let p = row.add(b * 34);
+                let d = half_at(p);
+                for i in 0..8 {
+                    let product = |j: usize| *p.add(2 + 4 * i + j) as i8 as f32 * *x.add(b * 32 + 4 * i + j);
+                    lanes[(b & 3) * 8 + i] += d * (product(0) + product(1) + product(2) + product(3));
+                }
+            }
+            *sum += warp_sum_32(&mut lanes);
+        }
+    }
+}
+
+/// Same bits as [`q8_0_row_scalar_multi`]. Lanes stay in the order the in-register transpose
+/// leaves them, 0 2 4 6 | 1 3 5 7, until the final sum.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn q8_0_row_avx2_m<const M: usize>(
+    row: *const u8,
+    width: usize,
+    warps: usize,
+    xs: &[*const f32],
+) -> [f32; M] {
+    use std::arch::x86_64::*;
+    let blocks = width / 32;
+    let mut out = [0.0f32; M];
+    for part in 0..warps {
+        let mut lanes = [[_mm256_setzero_ps(); 4]; M];
+        let mut group = part * 4;
+        while group < blocks {
+            for sub in 0..4.min(blocks - group) {
+                let b = group + sub;
+                let p = row.add(b * 34);
+                let d = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(
+                    (p as *const u16).read_unaligned(),
+                ))));
+                let w: [__m256; 4] = std::array::from_fn(|q| {
+                    _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(p.add(2 + 8 * q) as *const __m128i)))
+                });
+                for k in 0..M {
+                    let x = xs[k].add(b * 32);
+                    let v0 = _mm256_mul_ps(w[0], _mm256_loadu_ps(x));
+                    let v1 = _mm256_mul_ps(w[1], _mm256_loadu_ps(x.add(8)));
+                    let v2 = _mm256_mul_ps(w[2], _mm256_loadu_ps(x.add(16)));
+                    let v3 = _mm256_mul_ps(w[3], _mm256_loadu_ps(x.add(24)));
+                    let t0 = _mm256_unpacklo_ps(v0, v1);
+                    let t1 = _mm256_unpackhi_ps(v0, v1);
+                    let t2 = _mm256_unpacklo_ps(v2, v3);
+                    let t3 = _mm256_unpackhi_ps(v2, v3);
+                    let p0 = _mm256_shuffle_ps::<0b01_00_01_00>(t0, t2);
+                    let p1 = _mm256_shuffle_ps::<0b11_10_11_10>(t0, t2);
+                    let p2 = _mm256_shuffle_ps::<0b01_00_01_00>(t1, t3);
+                    let p3 = _mm256_shuffle_ps::<0b11_10_11_10>(t1, t3);
+                    let dot = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(p0, p1), p2), p3);
+                    lanes[k][sub] = _mm256_add_ps(lanes[k][sub], _mm256_mul_ps(d, dot));
+                }
+            }
+            group += 4 * warps;
+        }
+        for k in 0..M {
+            // `warp_sum` pairs lanes 16, 8, 4, 2 and then 1 apart.
+            let l = &lanes[k];
+            let s8 = _mm256_add_ps(_mm256_add_ps(l[0], l[2]), _mm256_add_ps(l[1], l[3]));
+            let s4 = _mm256_add_ps(s8, _mm256_shuffle_ps::<0b01_00_11_10>(s8, s8));
+            let s2 = _mm256_add_ps(s4, _mm256_shuffle_ps::<0b10_11_00_01>(s4, s4));
+            out[k] += _mm_cvtss_f32(_mm_add_ss(_mm256_castps256_ps128(s2), _mm256_extractf128_ps::<1>(s2)));
+        }
     }
     out
 }
@@ -1692,6 +1786,9 @@ mod tests {
         assert!(has_avx2_kernel(23, 2048));
         assert!(has_avx2_kernel(12, 512)); // Q4_K width=512
         assert!(!has_avx2_kernel(12, 2048)); // Q4_K width!=512 is scalar-only
+        assert!(has_avx2_kernel(8, 512)); // Q8_0
+        assert!(has_avx2_kernel(8, 2048));
+        assert!(!has_avx2_kernel(8, 48)); // not a whole number of blocks
         assert!(!has_avx2_kernel(16, 512)); // IQ2_XXS
         assert!(!has_avx2_kernel(17, 512)); // IQ2_XS
         assert!(!has_avx2_kernel(19, 2048)); // IQ1_S
@@ -1799,6 +1896,45 @@ mod tests {
                     a_out[k],
                     s_out[k]
                 );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn q8_0_avx2_kernel_matches_scalar_bit_exact() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let xs: Vec<Vec<f32>> = (0..4)
+            .map(|k| (0..2048).map(|i| ((i + k * 97) as f32 * 0.017).sin() * 0.5).collect())
+            .collect();
+        let xptrs: Vec<*const f32> = xs.iter().map(|v| v.as_ptr()).collect();
+        let mut row: Vec<u8> = (0..64 * 34).map(|i| ((i * 59 + 17) & 0xff) as u8).collect();
+        for (b, block) in row.chunks_exact_mut(34).enumerate() {
+            // Different scales per block, so a block added to the wrong lane changes the sum.
+            block[..2].copy_from_slice(&f16::from_f32(0.01 + b as f32 * 0.003).to_bits().to_le_bytes());
+        }
+        for width in [512usize, 2048] {
+            for warps in [1usize, 2, 4, 8] {
+                for m in 1..=4usize {
+                    let mut scalar = vec![0.0f32; m];
+                    let mut simd = vec![0.0f32; m];
+                    unsafe {
+                        dot_row_multi(8, row.as_ptr(), width, warps, &xptrs[..m], &mut scalar, false);
+                        dot_row_multi(8, row.as_ptr(), width, warps, &xptrs[..m], &mut simd, true);
+                    }
+                    for k in 0..m {
+                        let exact: f64 = (0..width)
+                            .map(|i| {
+                                let b = &row[i / 32 * 34..];
+                                f64::from(half_at(b.as_ptr())) * f64::from(b[2 + i % 32] as i8) * f64::from(xs[k][i])
+                            })
+                            .sum();
+                        assert!((f64::from(scalar[k]) - exact).abs() < 1e-2, "{} vs {exact}", scalar[k]);
+                        assert_eq!(scalar[k].to_bits(), simd[k].to_bits(), "width={width} warps={warps} m={m} k={k}");
+                    }
+                }
             }
         }
     }

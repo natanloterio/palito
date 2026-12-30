@@ -2,13 +2,15 @@
 #![cfg(feature = "vulkan")]
 
 use palito::{
-    Config, GenerationMode,
+    Config, Error, GenerationMode,
     backend::Backend,
     cpu::{CpuBackend, CpuOptions},
     engine::{Device, Engine, EngineOptions, GenerationOptions},
+    plt1::{Plt1Writer, SectionKind},
+    plt2::Plt2Sections,
     vulkan::{VulkanBackend, VulkanOptions},
 };
-use std::path::Path;
+use std::{fs::File, io::BufWriter, path::Path};
 
 fn config() -> Config {
     Config {
@@ -102,6 +104,66 @@ fn vulkan_rejects_corrupt_palito_bundle() {
     let result = VulkanBackend::open(&path, &config(), VulkanOptions::default());
     let _ = std::fs::remove_file(&path);
     assert!(result.is_err(), "Vulkan accepted a corrupt .palito bundle");
+}
+
+#[test]
+fn vulkan_rejects_plt2_bundle_with_cuda_required_error() {
+    let path = std::env::temp_dir().join(format!("palito-vk-plt2-{}.palito", std::process::id()));
+    {
+        let hdr = Plt2Sections::new_v2_header(1200, 0, 1, 4, 4, 4);
+        let mut writer = Plt1Writer::new(hdr);
+        writer.add_section(
+            SectionKind::MetadataJson,
+            0,
+            br#"{"arch":"llama"}"#.to_vec(),
+        );
+        let mut bw = BufWriter::new(File::create(&path).unwrap());
+        writer.write_to(&mut bw).unwrap();
+    }
+
+    let err = match VulkanBackend::open(&path, &config(), VulkanOptions::default()) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&path);
+            panic!("Vulkan backend accepted a PLT2 bundle");
+        }
+        Err(err) => err,
+    };
+    let engine_err = match Engine::open(
+        &path,
+        &EngineOptions {
+            device: Device::Vulkan,
+            ..EngineOptions::default()
+        },
+    ) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&path);
+            panic!("Engine(Vulkan) accepted a PLT2 bundle");
+        }
+        Err(err) => err,
+    };
+    let _ = std::fs::remove_file(&path);
+
+    let msg = err.to_string();
+    assert!(
+        matches!(err, Error::Invalid(_))
+            && msg.contains("PLT2")
+            && msg.contains("CUDA")
+            && msg.to_ascii_lowercase().contains("vulkan"),
+        "expected PLT2 CUDA-required error naming vulkan backend, got: {msg}"
+    );
+    assert!(
+        !msg.contains("missing PLT1 HYB Q=5"),
+        "error should not mention missing PLT1 HYB Q=5 tensor, got: {msg}"
+    );
+
+    let engine_msg = engine_err.to_string();
+    assert!(
+        matches!(engine_err, Error::Invalid(_))
+            && engine_msg.contains("PLT2")
+            && engine_msg.contains("CUDA")
+            && engine_msg.to_ascii_lowercase().contains("vulkan"),
+        "expected Engine(Vulkan) PLT2 CUDA-required error naming vulkan backend, got: {engine_msg}"
+    );
 }
 
 #[test]

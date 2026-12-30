@@ -171,6 +171,7 @@ fn read_f32_slice_le(file: &mut File, dst: &mut [f32]) -> Result<()> {
 
 impl Plt1CpuRuntime {
     pub fn open(path: &Path) -> Result<Self> {
+        crate::plt1::reject_plt2_for_backend(path, "cpu")?;
         let mut file = File::open(path)?;
         let index = Plt1Index::read_from(&mut file)?;
 

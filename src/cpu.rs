@@ -1016,6 +1016,7 @@ impl CpuBackend {
         if options.speculative_window > config.batch_tokens {
             return Err(invalid("speculative window exceeds batch capacity"));
         }
+        crate::plt1::reject_plt2_for_backend(path, "cpu")?;
         let is_plt1 = crate::plt1::is_plt1_file(path);
         if let Some(at_cfg) = &options.auto_tune {
             if is_plt1 {

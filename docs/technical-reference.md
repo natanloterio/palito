@@ -100,7 +100,7 @@ mode, not to an entire architecture or to performance parity.
 | Other variants of the architectures above | Other layouts, formats or modes | Varies | Not validated | Not validated | Not validated |
 | Other model architectures in the pinned registry | All | All | Not supported | Not supported | Not supported |
 
-Speech models are not chat architectures and only load through `palito serve --config` (see [plt1-format.md](plt1-format.md#several-models-from-one-manifest-palito-serve---config)): Whisper speech-to-text reads whisper.cpp GGML `.bin` files (e.g. `ggml-small-q5_1.bin`) with its own BPE tokenizer and an n-gram repetition breaker in the greedy decoder, and text-to-speech runs OuteTTS (`outetts-0.3-500m`, `outetts-1.0-1b` GGUF) with the WavTokenizer GGUF vocoder at 24 kHz. Both are pinned with their SHA-256 in `registry/models.json`.
+Speech models are not chat architectures and only load through `palito serve --config` (see [plt1-format.md](plt1-format.md#several-models-from-one-manifest-palito-serve---config)): Whisper speech-to-text reads whisper.cpp GGML `.bin` files (e.g. `ggml-small-q5_1.bin`) with its own BPE tokenizer and an n-gram repetition breaker in the greedy decoder, and text-to-speech runs OuteTTS (`outetts-0.3-500m` GGUF) with the WavTokenizer GGUF vocoder at 24 kHz. Both are pinned with their SHA-256 in `registry/models.json`.
 
 To list all architecture names and backend statuses in the pinned registry,
 run `bash scripts/model_inventory.sh /path/to/llama.cpp`. The inventory

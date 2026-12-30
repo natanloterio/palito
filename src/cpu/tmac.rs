@@ -13,18 +13,16 @@
 //!    persistent workers via `sched_setaffinity`, dispatches `< 8 MiB` payloads exclusively to
 //!    P-cores (`8P`), and wakes `P + E` cores (`8P + 16E`) with lock-free `AtomicUsize` tile
 //!    work-stealing when active touched weight bytes `>= 8 MiB`.
-//! 4. **Install-Time Host ISA Cache (`HostIsaCache`)** with `$PALITO_ISA_CACHE_DIR` /
-//!    `$XDG_CACHE_HOME/palito/isa/<isa-tag>/` / `~/.cache/palito/isa/<isa-tag>/` resolution.
 
 use crate::{Error, Result, plt1::Codec};
 use half::f16;
 use std::{
     collections::BTreeMap,
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
 };
@@ -1974,203 +1972,6 @@ impl Default for HybridCpuDispatcher {
 }
 
 // ---------------------------------------------------------------------------
-// Install-Time Host ISA Cache (`HostIsaCache`)
-// ---------------------------------------------------------------------------
-
-/// Manages host-ISA specialized `TmacMatrix` artifacts on disk.
-pub struct HostIsaCache;
-
-impl HostIsaCache {
-    /// Returns the deterministic host ISA specialization tag used for cache directory isolation.
-    pub fn host_isa_tag() -> &'static str {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-                return "x86_64-avx2-vpshufb-k16";
-            }
-            return "x86_64-scalar-k16";
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            return "aarch64-neon-tbl-k16";
-        }
-        #[allow(unreachable_code)]
-        "generic-scalar-k16"
-    }
-
-    /// Resolves the base ISA cache directory:
-    /// 1. `$PALITO_ISA_CACHE_DIR/<isa-tag>` (hermetic override)
-    /// 2. `$XDG_CACHE_HOME/palito/isa/<isa-tag>`
-    /// 3. `~/.cache/palito/isa/<isa-tag>`
-    pub fn base_dir() -> PathBuf {
-        let isa_tag = Self::host_isa_tag();
-        if let Some(override_dir) = non_empty_env_path("PALITO_ISA_CACHE_DIR") {
-            return override_dir.join(isa_tag);
-        }
-        if let Some(xdg) = non_empty_env_path("XDG_CACHE_HOME") {
-            return xdg.join("palito").join("isa").join(isa_tag);
-        }
-        if let Some(home) = non_empty_env_path("HOME") {
-            return home.join(".cache").join("palito").join("isa").join(isa_tag);
-        }
-        PathBuf::from(".palito-isa-cache").join(isa_tag)
-    }
-
-    /// Computes the canonical host-ISA cache path for `(model_sha256, tensor_name, bits)`.
-    pub fn cache_path_for(model_sha256: &str, tensor_name: &str, bits: u8) -> PathBuf {
-        let model_dir = sanitize_component(model_sha256);
-        let tensor_stem = sanitize_component(tensor_name);
-        let name_hash = fnv1a_64(tensor_name.as_bytes());
-        let filename = format!("{tensor_stem}_{name_hash:016x}.b{bits}.tmac");
-        Self::base_dir().join(model_dir).join(filename)
-    }
-
-    /// Atomically serializes and saves `matrix` under the resolved host ISA cache path.
-    pub fn save_tensor(
-        model_sha256: &str,
-        tensor_name: &str,
-        matrix: &TmacMatrix,
-    ) -> Result<PathBuf> {
-        static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
-
-        let target_path = Self::cache_path_for(model_sha256, tensor_name, matrix.bits);
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let staging_path = target_path.with_extension(format!("tmac.staging.{pid}.{seq}"));
-        let payload = matrix.to_bytes();
-        fs::write(&staging_path, &payload)?;
-        if let Err(err) = fs::rename(&staging_path, &target_path) {
-            let _ = fs::remove_file(&staging_path);
-            return Err(Error::Io(err));
-        }
-        Ok(target_path)
-    }
-
-    /// Loads and validates a cached `TmacMatrix` for `(model_sha256, tensor_name, bits)`.
-    pub fn load_tensor(model_sha256: &str, tensor_name: &str, bits: u8) -> Result<TmacMatrix> {
-        let path = Self::cache_path_for(model_sha256, tensor_name, bits);
-        let bytes = fs::read(&path)?;
-        let mat = TmacMatrix::from_bytes(&bytes)?;
-        if mat.bits != bits {
-            return Err(Error::Invalid(format!(
-                "HostIsaCache::load_tensor bit mismatch: requested {bits}, cached {}",
-                mat.bits
-            )));
-        }
-        Ok(mat)
-    }
-
-    /// Transcodes eligible tensors inside a `.palito` (`PLT1`/`PLT2`) file into
-    /// host-native `TmacMatrix` bit-plane slabs under `~/.cache/palito/isa/<isa-tag>/`.
-    /// Returns the number of tensors cached.
-    pub fn optimize_palito_file(
-        path: &Path,
-        model_sha256: Option<&str>,
-        bits: u8,
-    ) -> Result<usize> {
-        use crate::{
-            nvfp4::NvFp4TensorHost,
-            plt1::{Codec, Plt1Index, is_plt1_file},
-        };
-        use std::io::{Read, Seek, SeekFrom};
-
-        if !is_plt1_file(path) {
-            return Ok(0);
-        }
-        let mut file = fs::File::open(path)?;
-        let index = Plt1Index::read_from(&mut file)?;
-        let fallback_id;
-        let model_id = match model_sha256 {
-            Some(s) if !s.is_empty() => s,
-            _ => {
-                let len = file.metadata().map_or(0, |m| m.len());
-                fallback_id = format!("{:016x}-{len}", fnv1a_64(path.to_string_lossy().as_bytes()));
-                &fallback_id
-            }
-        };
-
-        let mut cached_count = 0usize;
-        for desc in &index.tensors {
-            if Self::cache_path_for(model_id, &desc.name, bits).is_file() {
-                cached_count += 1;
-                continue;
-            }
-            match desc.codec {
-                Codec::NvFp4Blk16 => {
-                    file.seek(SeekFrom::Start(desc.data_offset))?;
-                    let mut raw = vec![0u8; desc.data_size as usize];
-                    file.read_exact(&mut raw)?;
-                    let host = NvFp4TensorHost::from_bytes(&raw, desc.rows as usize, desc.cols as usize)?;
-                    let f32_w = host.dequantize();
-                    let tmac = TmacMatrix::quantize(
-                        &f32_w,
-                        desc.rows as usize,
-                        desc.cols as usize,
-                        bits,
-                        None,
-                        desc.teal_thresholds,
-                    )?;
-                    Self::save_tensor(model_id, &desc.name, &tmac)?;
-                    cached_count += 1;
-                }
-                Codec::TmacBitPlane => {
-                    file.seek(SeekFrom::Start(desc.data_offset))?;
-                    let mut raw = vec![0u8; desc.data_size as usize];
-                    file.read_exact(&mut raw)?;
-                    let tmac = TmacMatrix::from_bytes(&raw)?;
-                    Self::save_tensor(model_id, &desc.name, &tmac)?;
-                    cached_count += 1;
-                }
-                _ => {}
-            }
-        }
-        Ok(cached_count)
-    }
-}
-
-fn non_empty_env_path(var: &str) -> Option<PathBuf> {
-    let val = std::env::var_os(var)?;
-    if val.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(val))
-}
-
-fn sanitize_component(raw: &str) -> String {
-    if raw.is_empty() {
-        return "_empty".into();
-    }
-    let mapped: String = raw
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if mapped == "." || mapped == ".." {
-        format!("_{}", mapped.len())
-    } else {
-        mapped
-    }
-}
-
-#[inline]
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
-// ---------------------------------------------------------------------------
 // Live Unit & Hardware Verification Tests (`i9-14900K`)
 // ---------------------------------------------------------------------------
 
@@ -2642,82 +2443,6 @@ mod tests {
             (big_stats.touched_bytes as f64) / best_big / 1e9,
             best_batch * 1e3,
             (batch_stats.touched_bytes as f64) / best_batch / 1e9
-        );
-    }
-
-    #[test]
-    fn host_isa_cache_round_trips_hermetically() {
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-        let _env_guard = ENV_LOCK.lock().unwrap();
-
-        let test_dir = std::env::current_dir()
-            .unwrap()
-            .join(format!(".palito-isa-cache-test-{}", std::process::id()));
-
-        struct CleanupGuard {
-            dir: PathBuf,
-            prev_env: Option<std::ffi::OsString>,
-        }
-
-        impl Drop for CleanupGuard {
-            fn drop(&mut self) {
-                match &self.prev_env {
-                    Some(val) => unsafe { std::env::set_var("PALITO_ISA_CACHE_DIR", val) },
-                    None => unsafe { std::env::remove_var("PALITO_ISA_CACHE_DIR") },
-                }
-                let _ = fs::remove_dir_all(&self.dir);
-            }
-        }
-
-        let _cleanup = CleanupGuard {
-            dir: test_dir.clone(),
-            prev_env: std::env::var_os("PALITO_ISA_CACHE_DIR"),
-        };
-
-        // SAFETY: Serialized by `ENV_LOCK` within unit tests.
-        unsafe {
-            std::env::set_var("PALITO_ISA_CACHE_DIR", &test_dir);
-        }
-
-        let model_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0";
-        let tensor_name = "blk.17.ffn_down_exps.weight/expert_3";
-
-        let expected_prefix = test_dir.join(HostIsaCache::host_isa_tag());
-        let resolved_path = HostIsaCache::cache_path_for(model_sha, tensor_name, 3);
-        assert!(
-            resolved_path.starts_with(&expected_prefix),
-            "cache_path_for ({resolved_path:?}) did not start with {expected_prefix:?}"
-        );
-
-        let mut rng = SplitMix64::new(0x51C0_1490_0004);
-        let rows = 128usize;
-        let cols = 64usize;
-        let weights: Vec<f32> = (0..rows * cols).map(|_| rng.next_normal() * 0.08).collect();
-        let perm: Vec<u16> = (0..cols as u16).rev().collect();
-        let thresholds = [0.05, 0.12, 0.19, 0.27];
-
-        let orig = TmacMatrix::quantize(&weights, rows, cols, 3, Some(perm), thresholds).unwrap();
-        let saved_path = HostIsaCache::save_tensor(model_sha, tensor_name, &orig).unwrap();
-        assert_eq!(saved_path, resolved_path);
-        assert!(saved_path.is_file());
-
-        let loaded = HostIsaCache::load_tensor(model_sha, tensor_name, 3).unwrap();
-        assert_eq!(orig, loaded);
-
-        // Verify bit-mismatch guard rejects loading with wrong bit width.
-        assert!(HostIsaCache::load_tensor(model_sha, tensor_name, 2).is_err());
-
-        // Verify GEMV parity after reload.
-        let x: Vec<f32> = (0..cols).map(|_| rng.next_normal()).collect();
-        let mut y_orig = vec![0.0f32; rows];
-        let mut y_load = vec![0.0f32; rows];
-        orig.gemv(&x, &mut y_orig, Some(1)).unwrap();
-        loaded.gemv(&x, &mut y_load, Some(1)).unwrap();
-        assert_eq!(y_orig, y_load);
-
-        println!(
-            "[Test 4] Hermetic HostIsaCache round-trip verified at {:?}",
-            saved_path
         );
     }
 }

@@ -109,6 +109,16 @@ pub fn is_plt2_file(path: &std::path::Path) -> bool {
     f.read_exact(&mut magic).is_ok() && magic == PLT2_MAGIC
 }
 
+/// Rejects `PLT2` files on backends other than CUDA with a clear error naming the selected backend.
+pub(crate) fn reject_plt2_for_backend(path: &std::path::Path, backend: &str) -> Result<()> {
+    if is_plt2_file(path) {
+        return Err(Error::Invalid(format!(
+            "PLT2 files require the CUDA backend (selected backend: {backend})"
+        )));
+    }
+    Ok(())
+}
+
 /// Returns `(offset, size)` of the embedded `BaseGguf` section in a `.palito` file.
 pub fn base_gguf_range(path: &std::path::Path) -> Result<(u64, u64)> {
     let mut f = std::fs::File::open(path)?;

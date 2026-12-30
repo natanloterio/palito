@@ -9,7 +9,7 @@
 > - Dense models give coherent output but are slow: Qwen3-8B decodes at 38.5 tok/s, against 343 tok/s for the same model as PLT1. The NVFP4 file (6.83 GB) is also larger than the Q6_K GGUF (6.73 GB).
 > - qwen3moe files run, but a full 30B model has not been checked end to end. This path has no expert offload, so the whole file must fit in VRAM.
 >
-> What is not usable yet: everything in Tier 2 and Tier 3 (EB-MTP, FastMtpHead, Split-MoE, Zero-Copy DDR5 KV, GatedDeltaNet, MLA, Engram, DeltaStateCheckpointer) exists only in the runtime's tests. The converter can't write those layers and the file loader refuses them. The T-MAC CPU path and `palito pull --optimize-host` do nothing: the command writes a cache that no code reads. Block-TEAL is switched off in the CLI backend.
+> What is not usable yet: everything in Tier 2 and Tier 3 (EB-MTP, FastMtpHead, Split-MoE, Zero-Copy DDR5 KV, GatedDeltaNet, MLA, Engram, DeltaStateCheckpointer) exists only in the runtime's tests. The converter can't write those layers and the file loader refuses them. The T-MAC CPU path is not wired into any CLI backend. Block-TEAL is switched off in the CLI backend.
 >
 > None of the headline figures below (SQNR gain, routing flip rate, KL divergence, stall and retrieval latencies, CPU bandwidth) has a benchmark or result file behind it in this repository.
 
@@ -34,7 +34,6 @@
 - **`DualStateArena` Pool A (`src/cuda/paged_kv.{cu,rs}`):**
   - 16-token paged KV blocks with inline warp-register `FWHT-128` key rotation (`K4V4Hadamard` = `544 B/tok/layer`, `3.76×` compression; `Fp8E4M3Hadamard` = `1.88×`), optional `64`-token exact `FP16` hot-tail ring, sequential-extent CoW page allocator, and chained 64-bit `RadixPrefixTable` for instant multi-turn `opencode` prefix reuse.
 - **Dual-ISA `T-MAC` CPU LUT & `8 MiB` Hybrid-Core Dispatcher (`src/cpu/tmac.rs`):**
-  - `palito pull <model> --optimize-host` transcodes eligible `.palito` tensors into Full-M `K_BLK = 16` `vpshufb` (`AVX2`) / `tbl` (`NEON`) bit-plane slabs under `~/.cache/palito/isa/`.
   - `HybridCpuDispatcher` disables SMT siblings and dispatches `< 8 MiB` payloads strictly to physical **P-cores** (`8P`) and `>= 8 MiB` payloads to **`P + E` physical cores** via lock-free atomic tile stealing (`54.45 GB/s` sustained on dual-channel DDR5).
 
 ### Tier 2 — Lossless `EB-MTP` (`E_max = 24`) & `>32 GiB` Hybrid VRAM/DDR5 Execution

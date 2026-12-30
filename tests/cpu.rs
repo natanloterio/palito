@@ -2,8 +2,11 @@ use palito::{
     Config, Error, Executor, GenerationMode,
     backend::Backend,
     cpu::{CpuBackend, CpuOptions},
+    engine::{Device, Engine, EngineOptions},
+    plt1::{Plt1Writer, SectionKind},
+    plt2::Plt2Sections,
 };
-use std::{fs, path::PathBuf};
+use std::{fs, io::Cursor, path::PathBuf};
 
 fn string(bytes: &mut Vec<u8>, value: &str) {
     bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
@@ -452,4 +455,54 @@ fn speculative_generation_matches_greedy_at_exact_capacity_and_eog_boundaries() 
             }
         }
     }
+}
+
+fn tiny_plt2() -> Vec<u8> {
+    let hdr = Plt2Sections::new_v2_header(1200, 0, 1, 4, 4, 4);
+    let mut writer = Plt1Writer::new(hdr);
+    writer.add_section(SectionKind::BaseGguf, 0, tiny_model());
+    let mut buf = Cursor::new(Vec::new());
+    writer.write_to(&mut buf).unwrap();
+    buf.into_inner()
+}
+
+#[test]
+fn cpu_rejects_plt2_bundle_with_cuda_required_error() {
+    let fixture = Fixture::new("plt2-cpu", &tiny_plt2());
+
+    let err = match CpuBackend::open(&fixture.0, &config(3)) {
+        Ok(_) => panic!("CPU backend accepted a PLT2 bundle"),
+        Err(err) => err,
+    };
+    let msg = err.to_string();
+    assert!(
+        matches!(err, Error::Invalid(_))
+            && msg.contains("PLT2")
+            && msg.contains("CUDA")
+            && msg.to_ascii_lowercase().contains("cpu"),
+        "expected PLT2 CUDA-required error naming cpu backend, got: {msg}"
+    );
+    assert!(
+        !msg.contains("missing PLT1 HYB Q=5"),
+        "error should not mention missing PLT1 HYB Q=5 tensor, got: {msg}"
+    );
+
+    let engine_err = match Engine::open(
+        &fixture.0,
+        &EngineOptions {
+            device: Device::Cpu,
+            ..EngineOptions::default()
+        },
+    ) {
+        Ok(_) => panic!("Engine(Cpu) accepted a PLT2 bundle"),
+        Err(err) => err,
+    };
+    let engine_msg = engine_err.to_string();
+    assert!(
+        matches!(engine_err, Error::Invalid(_))
+            && engine_msg.contains("PLT2")
+            && engine_msg.contains("CUDA")
+            && engine_msg.to_ascii_lowercase().contains("cpu"),
+        "expected Engine(Cpu) PLT2 CUDA-required error naming cpu backend, got: {engine_msg}"
+    );
 }

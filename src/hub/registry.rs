@@ -229,23 +229,7 @@ mod tests {
             "b53906ffb95c7d7f14c658fd342e036c1f41bf3ff57eb79a9edb412d424d0129"
         );
         assert!(outetts_500m.supported());
-
-        let outetts_1b = registry
-            .find("outetts-1.0-1b")
-            .expect("outetts-1.0-1b must exist in embedded registry");
-        assert_eq!(registry.find("llama-outetts-1.0-1b"), Some(outetts_1b));
-        assert_eq!(outetts_1b.repo, "OuteAI/Llama-OuteTTS-1.0-1B-GGUF");
-        assert_eq!(
-            outetts_1b.revision,
-            "f0a131bce9ca77922d38da5af18db11d29b6b768"
-        );
-        assert_eq!(outetts_1b.file, "Llama-OuteTTS-1.0-1B-Q4_K_M.gguf");
-        assert_eq!(outetts_1b.size, 818_168_800);
-        assert_eq!(
-            outetts_1b.sha256,
-            "4713e9f50ec53500bb6cff56a95940d944ad5e637f6abc8a4780f07e2a71d41f"
-        );
-        assert!(outetts_1b.supported());
+        assert!(registry.find("outetts-1.0-1b").is_none());
 
         let wavtokenizer = registry
             .find("wavtokenizer-large-75")

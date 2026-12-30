@@ -218,9 +218,33 @@ What was slow, found with `nsys`:
   bisection and picks the same tokens.
 - Sparse attention used one GPU block per head. It is now split like dense attention.
 
-The CPU path needs every expert in RAM, so with the SSD tier on only the two attention changes
-help. With the CPU path the greedy text can differ from the PCIe path: the sums are added in
+At that point the CPU path needed every expert in RAM, so the 24 GiB row gained only from the two
+attention changes. The next section removes that limit. With the CPU path the greedy text can differ from the PCIe path: the sums are added in
 another order. UD-IQ1_S at 8 GiB of VRAM gives the same tokens, within 0.6% of the speed before.
+
+## Decode With the SSD Tier After the CPU Path
+
+The CPU now also computes the experts that sit in the SSD tier's RAM slots. Before, the GPU read
+them over PCIe, which took 42% of the decode time at `--ram-limit 22GiB` (`nsys`, MTP); waiting
+for the tier, SSD reads included, took 26% and remains.
+
+Same script, server and prompts. "Before" is `8275e78`, the previous section's build. The binaries
+are named `palito-pr` (before) and `palito-ssd` (after) in `data/offload-decode.jsonl`.
+
+| RAM | Engine | All prompts | Short prompts | Document |
+|---:|---|---:|---:|---:|
+| 24 GiB | Palito, before | 63.8 | 66 | 56 |
+| 24 GiB | Palito, after (2 rounds) | 107.3 | 107 | 108 |
+| 24 GiB | tandem.cpp | 110.7 | 105 | 132 |
+| 16 GiB | Palito, before | 57.0 | 59 | 50 |
+| 16 GiB | Palito, after | 89.5 | 89 | 93 |
+| 16 GiB | tandem.cpp | 96.1 | 94 | 103 |
+
+One round each unless noted. In three other rounds one prompt fell to 7-12 tok/s: Palito before at
+24 GiB (document), Palito after at 16 GiB (prose) and tandem.cpp at 16 GiB (code). Each of the
+three stalled without reading more from the SSD than in its normal round, so the drive is the
+likely cause, but this was not confirmed. The table leaves those rounds out and the data file
+keeps them.
 
 ## Usage
 

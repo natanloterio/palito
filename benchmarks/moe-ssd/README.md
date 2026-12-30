@@ -139,9 +139,8 @@ What the numbers say:
   4% faster than at 32 GiB and still about half of tandem.cpp at 32 GiB. The loss is in the
   offload path the tier sits on.
 - **Long prompts are the worst case.** The document takes 50 s to the first token even when
-  nothing comes from the SSD. Palito evaluates a prompt in chunks of at most 128 tokens;
-  llama.cpp chose 8,192 here. Uploading the experts again for every chunk is the likely cause,
-  not yet profiled.
+  nothing comes from the SSD. Mostly fixed since; see
+  [Long Prompts After the Fix](#long-prompts-after-the-fix).
 - **Decode after the document is less than half of Palito's short-prompt speed.** The others
   keep theirs. Not explained yet.
 
@@ -184,7 +183,7 @@ What was slow, found with `nsys`:
   They are now read once per chunk, with the same bits.
 - The n-gram table takes 16 small random reads per token. They ran one at a time while the GPU
   waited, about 0.6 ms per token; they now run in parallel.
-- With offload a chunk was at most 96 tokens (not 128, as said above). With Q8_0 experts and at
+- With offload a chunk was at most 96 tokens. With Q8_0 experts and at
   least 14 GiB of VRAM it is now 512. One run of each at 16 and 44 GiB of RAM: the document's
   first token goes from 20.9 to 14.6 s and from 15.0 to 8.0 s, and short-prompt decode loses 5%
   because the buffers take VRAM from the expert cache.

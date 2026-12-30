@@ -2836,17 +2836,16 @@ impl Qwen4ExpCuda {
         if let Some(tier) = self.expert_tier.as_ref() {
             // In Tiered mode:
             // 1. Only promote experts already resident in RAM (`tier.contains`).
-            // 2. Cap each promotion batch to `<= n_expert` keys so that with
-            //    `slots >= 2 * n_expert`, a promotion lease held while `swap_stream`
-            //    uploads can never block the server thread's `<= n_expert` layer
-            //    acquire (and vice versa).
+            // 2. Leave `n_expert` RAM slots out of every promotion batch, so the lease
+            //    held while `swap_stream` uploads can never block the server thread's
+            //    `<= n_expert` layer acquire (and vice versa).
             proposals.retain(|p| {
                 tier.contains(crate::expert_ram::ExpertKey {
                     layer: p.layer as u16,
                     expert: p.incoming as u16,
                 })
             });
-            max_swaps = max_swaps.min(n_expert);
+            max_swaps = max_swaps.min(tier.slots().saturating_sub(n_expert));
         }
         if !proposals.is_empty() {
             super::expert_cache::cap_window_swaps(&mut proposals, max_swaps);

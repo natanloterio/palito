@@ -41,16 +41,16 @@
 //! - The host thread during `rebalance_experts`, which always synchronizes
 //!   `swap_event` and drops its previous promotion `Lease` before acquiring, only
 //!   acquires keys reported resident by `contains()`, and caps each promotion batch
-//!   to at most `n_expert` unique keys.
+//!   to at most `slots - n_expert` unique keys.
 //!
 //! Because neither thread ever calls `acquire` while holding a `Lease` (satisfying
 //! `RamTier`'s non-reentrancy contract) and `slots >= 2 * n_expert`:
-//! - When the host holds a promotion lease (`<= n_expert` slots), at least
-//!   `slots - n_expert >= n_expert` slots remain free or unpinned in the LRU, so
+//! - When the host holds a promotion lease (`<= slots - n_expert` slots), at least
+//!   `n_expert` slots remain free or unpinned in the LRU, so
 //!   the server's acquire (`<= n_expert` keys) always has `reclaimable >= needed`
 //!   and can never block waiting for the host's promotion lease.
 //! - Symmetrically, while the server holds a layer lease (`<= n_expert` slots),
-//!   at least `n_expert` slots remain reclaimable (and promotion only acquires
+//!   at least `slots - n_expert` slots remain reclaimable (and promotion only acquires
 //!   already-resident keys via the zero-eviction all-hit fast path), so promotion
 //!   can never block on the server's lease while waiting to launch the next step.
 
@@ -813,6 +813,9 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    /// Held by tests that start a server: one of them finds the thread by name.
+    static SERVER_TEST: Mutex<()> = Mutex::new(());
+
     #[test]
     fn validate_ram_limit_refuses_under_two_n_expert_and_names_minimum_bytes() {
         let slot_bytes = align_up_256(1024 * 1024);
@@ -980,6 +983,7 @@ mod tests {
     /// slept through such a gap would stall the whole step.
     #[test]
     fn ring_after_quiet_gap_is_served_promptly() {
+        let _serial = SERVER_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(ctx) = CudaContext::new(0) else {
             return;
         };
@@ -1051,6 +1055,7 @@ mod tests {
 
     #[test]
     fn idle_server_thread_uses_negligible_cpu() {
+        let _serial = SERVER_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(ctx) = CudaContext::new(0) else {
             return;
         };

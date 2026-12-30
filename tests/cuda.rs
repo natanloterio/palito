@@ -1083,7 +1083,8 @@ fn ssd_prefill_is_exact() {
     let config = Config {
         context_tokens: 2560,
         batch_tokens: 2560,
-        prefill_chunk: 96,
+        // As in chat, so that the chunk is as large as the VRAM limit allows.
+        prefill_chunk: 2560,
         threads: 4,
     };
     let vram_limit = 4u64 << 30;

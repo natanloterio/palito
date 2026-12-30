@@ -1071,24 +1071,48 @@ struct MtpWork {
 const MOE_GROUP: usize = 4;
 /// Row widths the grouped Q8_0 prefill kernels (`q4e_grouped_q8_0_*`) are built for.
 const Q8_GROUPED_WIDTHS: [i32; 3] = [512, 1024, 2048];
-/// Prompt tokens per chunk with offloaded Q8_0 experts. Each chunk reads the experts it
-/// needs over PCIe once, so larger chunks read less; the buffers take VRAM from the expert
-/// cache (about 0.3 GiB over 96 tokens, 5% of decode speed).
-const Q8_OFFLOAD_CHUNK: usize = 512;
-/// Smallest VRAM budget that gets the larger offload chunks.
-const LARGE_OFFLOAD_BUDGET: u64 = 14 << 30;
+/// Most prompt tokens per chunk with offloaded experts. Each chunk reads the experts it
+/// needs over PCIe once, so larger chunks read less.
+const OFFLOAD_CHUNK_MAX: usize = 512;
+/// Chunk that every offload budget starts from, before `offload_chunk` grows it.
+const OFFLOAD_CHUNK_MIN: usize = 32;
+/// The buffers of a larger chunk take VRAM from the expert cache: at most 1 / this of it.
+const OFFLOAD_CHUNK_CACHE_SHARE: u64 = 16;
+
+/// Tokens the n-gram layer and the MTP block take at a time within a chunk. Both run once per
+/// chunk and read no experts, so a small step costs little time, and their buffers, half of
+/// all per-token VRAM, stay small.
+const SIDE_CHUNK: usize = 64;
+
+/// Largest chunk (`base` doubled, up to `max`) whose buffers take at most
+/// 1/`OFFLOAD_CHUNK_CACHE_SHARE` of the `cache_bytes` left for experts with `base`.
+/// `work_bytes` gives the buffer size of a chunk.
+fn offload_chunk(
+    base: usize,
+    max: usize,
+    cache_bytes: u64,
+    work_bytes: impl Fn(usize) -> u64,
+) -> usize {
+    let allowed = work_bytes(base) + cache_bytes / OFFLOAD_CHUNK_CACHE_SHARE;
+    std::iter::successors(Some(base), |&c| (c < max).then(|| (c * 2).min(max)))
+        .take_while(|&c| c == base || work_bytes(c) <= allowed)
+        .last()
+        .unwrap_or(base)
+}
+
 /// Rows per CTA of `q4e_grouped_ud_gate_up*` / `q4e_grouped_ud_down*` (8 warps times
 /// `Q4E_UD_GU_ROWS` / `Q4E_UD_DN_ROWS` in qwen4exp_ud_prefill.cu).
 const UD_GU_ROWS_PER_CTA: u32 = 16;
 const UD_DN_ROWS_PER_CTA: u32 = 32;
 
 /// Power-of-two ring capacity (in token positions) for unpooled QSA raw indexer keys
-/// (`>= capacity (<= 128) + kpool (64)` so an in-progress pool is never overwritten before pooling).
+/// (`>= capacity + kpool (64)` so an in-progress pool is never overwritten before pooling).
 const IDX_RAW_RING: usize = 256;
-/// The same for `Q8_OFFLOAD_CHUNK`. Only Q8_0 models get it: it costs 0.5% of decode speed.
-const IDX_RAW_RING_Q8: usize = 1024;
+/// The same for `OFFLOAD_CHUNK_MAX`. Only chunks that need it get it: it costs 0.5% of
+/// decode speed.
+const IDX_RAW_RING_LARGE: usize = 1024;
 const _: () = assert!(
-    IDX_RAW_RING_Q8 >= Q8_OFFLOAD_CHUNK + 64 && IDX_RAW_RING_Q8.is_power_of_two()
+    IDX_RAW_RING_LARGE >= OFFLOAD_CHUNK_MAX + 64 && IDX_RAW_RING_LARGE.is_power_of_two()
 );
 
 /// MTP draft tokens per verification batch without `--draft-tokens`
@@ -1136,13 +1160,6 @@ fn is_ud_expert_kind(t: &Tensor) -> bool {
         }
         Storage::F32(_) => false,
     }
-}
-
-fn is_q8_0(t: &Tensor) -> bool {
-    matches!(
-        t.storage,
-        Storage::Packed { kind: 8, .. } | Storage::DeferredPacked { kind: 8, .. }
-    )
 }
 
 /// The arms `mode` asks for, given whether the model has an MTP block and whether
@@ -1458,7 +1475,7 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     ple_host_emb: Vec<f32>,
     pinned_tok: PinnedHostSlice<i32>,
     capacity: usize,
-    /// `IDX_RAW_RING` or `IDX_RAW_RING_Q8`.
+    /// `IDX_RAW_RING` or `IDX_RAW_RING_LARGE`.
     idx_raw_ring: usize,
     /// `[layers * n_expert]` routing counts since the last expert-cache rebalance
     /// (when experts are offloaded or `PALITO_DUMP_EXPERT_PROFILE` is set).
@@ -1600,8 +1617,6 @@ impl Qwen4ExpCuda {
         // Split MoE layers whose gate/up/down are all UD-IQ1_S i-quant kinds, i.e. the
         // only layers the grouped UD prefill (`q4e_grouped_ud_*`) can run on.
         let mut has_ud_experts = false;
-        // Every MoE layer has split Q8_0 experts, which the grouped Q8_0 prefill runs on.
-        let mut q8_experts = model.params.n_expert > 0;
         let q4e_ud_grouped = std::env::var("PALITO_Q4E_UD_GROUPED").map_or(true, |v| v != "0");
         if let Some(m) = &mtp_model {
             weight_bytes_gpu += tensor_gpu_bytes(&m.eh_proj)
@@ -1685,7 +1700,6 @@ impl Qwen4ExpCuda {
                             let layer_slot = super::expert_tier::align_up_256(gu_eb)
                                 + super::expert_tier::align_up_256(down_eb);
                             max_tier_slot_bytes = max_tier_slot_bytes.max(layer_slot);
-                            q8_experts = false;
                         }
                         Qwen4MoeExperts::Split { gate, up } => {
                             weight_bytes_gpu += tensor_gpu_bytes(gate) + tensor_gpu_bytes(up);
@@ -1698,7 +1712,6 @@ impl Qwen4ExpCuda {
                             max_tier_slot_bytes = max_tier_slot_bytes.max(layer_slot);
                             has_ud_experts |=
                                 [gate, up, down_exps].iter().all(|t| is_ud_expert_kind(t));
-                            q8_experts &= [gate, up, down_exps].iter().all(|t| is_q8_0(t));
                         }
                     }
                     if let Some(sh) = shared {
@@ -1744,7 +1757,7 @@ impl Qwen4ExpCuda {
 
         let mut context = config.context_tokens as usize;
         let mut capacity = (config.prefill_chunk.min(128) as usize).max(1);
-        let idx_raw_ring = if q8_experts { IDX_RAW_RING_Q8 } else { IDX_RAW_RING };
+        let mut idx_raw_ring = IDX_RAW_RING;
 
         let can_block_kv = num_qsa_layers > 0 && p.head_dim > 0 && p.head_dim.is_multiple_of(32);
         let block_kv_dim = if can_block_kv { p.head_dim } else { 16 };
@@ -1754,7 +1767,7 @@ impl Qwen4ExpCuda {
             options.kv_cache.resolve(options.matmul, block_kv_dim)
         };
 
-        let calc_slot_bytes = |ctx: usize, fmt: KvFormat| -> u64 {
+        let calc_slot_bytes = |ctx: usize, fmt: KvFormat, idx_raw_ring: usize| -> u64 {
             let n_pool = if p.kpool > 0 {
                 (ctx / p.kpool).max(1)
             } else {
@@ -1839,10 +1852,10 @@ impl Qwen4ExpCuda {
                 + v_floats;
             if mtp_model.is_some() {
                 // MTP block inputs: `h_in`, `h_norm`, `res_alt`, `eh_in` and `e_norm`.
-                floats += cap * (5 * hc_dim + w);
+                floats += cap.min(SIDE_CHUNK) * (5 * hc_dim + w);
             }
             if p.ple.is_some() {
-                floats += cap * (ple_emb_dim + w + 5 * hc_dim);
+                floats += cap * ple_emb_dim + cap.min(SIDE_CHUNK) * (w + 5 * hc_dim);
             }
             if num_gdn_layers > 0 {
                 floats += cap * (2 * conv_ch + 3 * p.inner + 5 * p.v_heads);
@@ -1871,7 +1884,7 @@ impl Qwen4ExpCuda {
             (floats * 4 + cap * 16 + 8192) as u64
         };
 
-        let mut slot_kv_bytes = calc_slot_bytes(context, kv_format);
+        let mut slot_kv_bytes = calc_slot_bytes(context, kv_format, idx_raw_ring);
         let mut work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats, false);
 
         // Experts that do not fit go to mapped host memory with a VRAM cache of the
@@ -1904,13 +1917,7 @@ impl Qwen4ExpCuda {
         let snap_rows = verify_max.saturating_sub(1).max(1);
         verify_floats = calc_verify_floats(&draft_arms);
         if offload_experts {
-            capacity = if budget < LARGE_OFFLOAD_BUDGET {
-                capacity.min(32)
-            } else if q8_experts {
-                (config.prefill_chunk as usize).clamp(1, Q8_OFFLOAD_CHUNK)
-            } else {
-                capacity.min(96)
-            };
+            capacity = capacity.min(OFFLOAD_CHUNK_MIN);
             weight_bytes_gpu -= expert_bytes_gpu;
             if has_separate_output {
                 weight_bytes_gpu -= embedding_bytes;
@@ -1926,13 +1933,13 @@ impl Qwen4ExpCuda {
             && can_block_kv
             && weight_bytes_gpu + work_bytes_gpu + slot_kv_bytes > budget
         {
-            let q8_bytes = calc_slot_bytes(context, KvFormat::Q8);
+            let q8_bytes = calc_slot_bytes(context, KvFormat::Q8, idx_raw_ring);
             if weight_bytes_gpu + work_bytes_gpu + q8_bytes <= budget {
                 kv_format = KvFormat::Q8;
                 slot_kv_bytes = q8_bytes;
             } else {
                 kv_format = KvFormat::Q4;
-                slot_kv_bytes = calc_slot_bytes(context, KvFormat::Q4);
+                slot_kv_bytes = calc_slot_bytes(context, KvFormat::Q4, idx_raw_ring);
             }
         }
 
@@ -1948,7 +1955,7 @@ impl Qwen4ExpCuda {
                     && weight_bytes_gpu + work_bytes_gpu + slot_kv_bytes > budget
                 {
                     context = (context / 2).max(256);
-                    slot_kv_bytes = calc_slot_bytes(context, kv_format);
+                    slot_kv_bytes = calc_slot_bytes(context, kv_format, idx_raw_ring);
                     work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats, offload_experts);
                 }
             }
@@ -1958,6 +1965,20 @@ impl Qwen4ExpCuda {
                     weight_bytes_gpu + work_bytes_gpu + slot_kv_bytes,
                     budget
                 )));
+            }
+        }
+
+        // Only now, so that a larger chunk never changes the KV format or the context.
+        if offload_experts {
+            let cache = budget.saturating_sub(weight_bytes_gpu + work_bytes_gpu + slot_kv_bytes);
+            let max = (config.prefill_chunk as usize).clamp(capacity, OFFLOAD_CHUNK_MAX);
+            capacity = offload_chunk(capacity, max, cache, |chunk| {
+                calc_work_bytes(chunk, context, verify_floats, true)
+            });
+            work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats, true);
+            if capacity + 64 > IDX_RAW_RING {
+                idx_raw_ring = IDX_RAW_RING_LARGE;
+                slot_kv_bytes = calc_slot_bytes(context, kv_format, idx_raw_ring);
             }
         }
 
@@ -2378,6 +2399,7 @@ impl Qwen4ExpCuda {
             (None, 0, None, None)
         };
 
+        let side_cap = capacity.min(SIDE_CHUNK);
         let alloc_f32 = |n: usize| stream.alloc_zeros::<f32>(n.max(1)).map_err(failure);
         let alloc_i32 = |n: usize| stream.alloc_zeros::<i32>(n.max(1)).map_err(failure);
 
@@ -2461,12 +2483,12 @@ impl Qwen4ExpCuda {
             mixed: alloc_f32(capacity * w)?,
             block_out: alloc_f32(capacity * w)?,
             ple_emb: alloc_f32(if has_ple { capacity * ple_emb_dim } else { 1 })?,
-            ple_key: alloc_f32(if has_ple { capacity * hc_dim } else { 1 })?,
-            ple_val: alloc_f32(if has_ple { capacity * w } else { 1 })?,
-            ple_key_n: alloc_f32(if has_ple { capacity * hc_dim } else { 1 })?,
-            ple_query_n: alloc_f32(if has_ple { capacity * hc_dim } else { 1 })?,
-            ple_gated: alloc_f32(if has_ple { capacity * hc_dim } else { 1 })?,
-            ple_norm_c: alloc_f32(if has_ple { capacity * hc_dim } else { 1 })?,
+            ple_key: alloc_f32(if has_ple { side_cap * hc_dim } else { 1 })?,
+            ple_val: alloc_f32(if has_ple { side_cap * w } else { 1 })?,
+            ple_key_n: alloc_f32(if has_ple { side_cap * hc_dim } else { 1 })?,
+            ple_query_n: alloc_f32(if has_ple { side_cap * hc_dim } else { 1 })?,
+            ple_gated: alloc_f32(if has_ple { side_cap * hc_dim } else { 1 })?,
+            ple_norm_c: alloc_f32(if has_ple { side_cap * hc_dim } else { 1 })?,
             gdn_qkvz: alloc_f32(if num_gdn_layers > 0 {
                 capacity * (conv_ch + p.inner)
             } else {
@@ -2673,7 +2695,7 @@ impl Qwen4ExpCuda {
         };
         // The MTP block's inputs are only used with it; lookup drafting needs only
         // the verification buffers.
-        let mtp_cap = if has_mtp { capacity } else { 1 };
+        let mtp_cap = if has_mtp { side_cap } else { 1 };
         let mtp_work = if !draft_arms.is_empty() {
             Some(MtpWork {
                 h_in: alloc_f32(mtp_cap * hc_dim)?,
@@ -3695,106 +3717,117 @@ impl Qwen4ExpCuda {
 
         // Optional PLE block on `ple.layers` (`il == 1`)
         if let (Some(ple_l), Some(ps)) = (&self.layers[il].ple, &self.params.ple) {
-            w4_project!(
-                self,
-                &ple_l.key,
-                &self.work.ple_emb,
-                &mut self.work.ple_key,
-                count_i32
-            );
-            w4_project!(
-                self,
-                &ple_l.value,
-                &self.work.ple_emb,
-                &mut self.work.ple_val,
-                count_i32
-            );
-            w4_launch!(
-                self,
-                "w4_hc_grouped_rms_norm",
-                (hc as u32, count as u32, 1),
-                &self.work.ple_key,
-                &ple_l.norm_key,
-                &mut self.work.ple_key_n,
-                &w_i32,
-                &hc_i32,
-                &eps
-            );
-            w4_launch!(
-                self,
-                "w4_hc_grouped_rms_norm",
-                (hc as u32, count as u32, 1),
-                &self.work.res_hc,
-                &ple_l.norm_query,
-                &mut self.work.ple_query_n,
-                &w_i32,
-                &hc_i32,
-                &eps
-            );
-            w4_launch!(
-                self,
-                "w4_ple_gate_value",
-                (hc as u32, count as u32, 1),
-                &self.work.ple_key_n,
-                &self.work.ple_query_n,
-                &self.work.ple_val,
-                &mut self.work.ple_gated,
-                &w_i32,
-                &hc_i32
-            );
-            w4_launch!(
-                self,
-                "w4_hc_grouped_rms_norm",
-                (hc as u32, count as u32, 1),
-                &self.work.ple_gated,
-                &ple_l.norm_conv,
-                &mut self.work.ple_norm_c,
-                &w_i32,
-                &hc_i32,
-                &eps
-            );
+            // Steps of `SIDE_CHUNK`; the convolution history carries over between them.
+            // Verification batches (`save_snaps`) always fit in one step.
+            debug_assert!(!save_snaps || count <= SIDE_CHUNK);
+            for first in (0..count).step_by(SIDE_CHUNK) {
+                let count = (count - first).min(SIDE_CHUNK);
+                let count_i32 = count as i32;
+                let emb_dim = ps.emb_dim();
+                let ple_emb = self.work.ple_emb.slice(first * emb_dim..(first + count) * emb_dim);
+                let mut res_hc =
+                    self.work.res_hc.slice_mut(first * hc_dim..(first + count) * hc_dim);
+                w4_project!(
+                    self,
+                    &ple_l.key,
+                    &ple_emb,
+                    &mut self.work.ple_key,
+                    count_i32
+                );
+                w4_project!(
+                    self,
+                    &ple_l.value,
+                    &ple_emb,
+                    &mut self.work.ple_val,
+                    count_i32
+                );
+                w4_launch!(
+                    self,
+                    "w4_hc_grouped_rms_norm",
+                    (hc as u32, count as u32, 1),
+                    &self.work.ple_key,
+                    &ple_l.norm_key,
+                    &mut self.work.ple_key_n,
+                    &w_i32,
+                    &hc_i32,
+                    &eps
+                );
+                w4_launch!(
+                    self,
+                    "w4_hc_grouped_rms_norm",
+                    (hc as u32, count as u32, 1),
+                    &mut res_hc,
+                    &ple_l.norm_query,
+                    &mut self.work.ple_query_n,
+                    &w_i32,
+                    &hc_i32,
+                    &eps
+                );
+                w4_launch!(
+                    self,
+                    "w4_ple_gate_value",
+                    (hc as u32, count as u32, 1),
+                    &self.work.ple_key_n,
+                    &self.work.ple_query_n,
+                    &self.work.ple_val,
+                    &mut self.work.ple_gated,
+                    &w_i32,
+                    &hc_i32
+                );
+                w4_launch!(
+                    self,
+                    "w4_hc_grouped_rms_norm",
+                    (hc as u32, count as u32, 1),
+                    &self.work.ple_gated,
+                    &ple_l.norm_conv,
+                    &mut self.work.ple_norm_c,
+                    &w_i32,
+                    &hc_i32,
+                    &eps
+                );
 
-            let kern_i32 = ps.conv_kernel as i32;
-            let dil_i32 = ps.ngram_size as i32;
-            let conv_w_ref = &self.layers[il].ple.as_ref().unwrap().conv1d;
-            let ple_off = self.num_gdn_layers * self.gdn_hist_elems;
-            let mut ple_hist = self.slots[slot_idx]
-                .recurrent_state
-                .slice_mut(ple_off..ple_off + self.ple_hist_elems);
-            let snap_stride = if save_snaps && count > 1 {
-                self.snap_elems as u64
-            } else {
-                0u64
-            };
-            let mut snap_view = if snap_stride > 0 {
-                self.mtp_work
-                    .as_mut()
-                    .expect("mtp work")
-                    .snap_recurrent
-                    .slice_mut(ple_off..)
-            } else {
-                self.work.dummy_f32.slice_mut(..)
-            };
-            let cfg_p = LaunchConfig {
-                grid_dim: ((hc_dim as u32).div_ceil(256), 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let mut args_p = self
-                .stream
-                .launch_builder(&self.functions["w4_ple_dilated_conv_add"]);
-            args_p.arg(&mut self.work.res_hc);
-            args_p.arg(&self.work.ple_gated);
-            args_p.arg(&self.work.ple_norm_c);
-            args_p.arg(conv_w_ref);
-            args_p.arg(&mut ple_hist);
-            args_p.arg(&hc_dim_i32);
-            args_p.arg(&kern_i32);
-            args_p.arg(&dil_i32);
-            args_p.arg(&count_i32);
-            args_p.arg(&mut snap_view);
-            args_p.arg(&snap_stride);
-            unsafe { args_p.launch(cfg_p) }.map_err(failure)?;
+                let kern_i32 = ps.conv_kernel as i32;
+                let dil_i32 = ps.ngram_size as i32;
+                let conv_w_ref = &self.layers[il].ple.as_ref().unwrap().conv1d;
+                let ple_off = self.num_gdn_layers * self.gdn_hist_elems;
+                let mut ple_hist = self.slots[slot_idx]
+                    .recurrent_state
+                    .slice_mut(ple_off..ple_off + self.ple_hist_elems);
+                let snap_stride = if save_snaps && count > 1 {
+                    self.snap_elems as u64
+                } else {
+                    0u64
+                };
+                let mut snap_view = if snap_stride > 0 {
+                    self.mtp_work
+                        .as_mut()
+                        .expect("mtp work")
+                        .snap_recurrent
+                        .slice_mut(ple_off..)
+                } else {
+                    self.work.dummy_f32.slice_mut(..)
+                };
+                let cfg_p = LaunchConfig {
+                    grid_dim: ((hc_dim as u32).div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut args_p = self
+                    .stream
+                    .launch_builder(&self.functions["w4_ple_dilated_conv_add"]);
+                args_p.arg(&mut res_hc);
+                args_p.arg(&self.work.ple_gated);
+                args_p.arg(&self.work.ple_norm_c);
+                args_p.arg(conv_w_ref);
+                args_p.arg(&mut ple_hist);
+                args_p.arg(&hc_dim_i32);
+                args_p.arg(&kern_i32);
+                args_p.arg(&dil_i32);
+                args_p.arg(&count_i32);
+                args_p.arg(&mut snap_view);
+                args_p.arg(&snap_stride);
+                unsafe { args_p.launch(cfg_p) }.map_err(failure)?;
+            }
         }
 
         // 1. Token mixer HC pre-mix -> `self.work.mixed` + `self.work.hc_inject`
@@ -5769,63 +5802,46 @@ impl Qwen4ExpCuda {
         let count = tokens.len();
         let hc_dim = self.params.hc_dim();
         let slot_idx = self.active_slot;
-        let mw = self.mtp_work.as_mut().expect("mtp work");
         let slot = &mut self.slots[slot_idx];
         let pending_ok = start_pos > 0 && slot.mtp_pending_pos == Some(start_pos - 1);
-        let u = if pending_ok { slot.mtp_unabsorbed.len() } else { 0 };
-        let pending = slot.mtp_pending_h.as_mut().expect("mtp pending buffer");
-        let mut absorb_toks = Vec::new();
-        let first_pos = if pending_ok {
-            if u + count > mw.h_in.len() / hc_dim {
-                slot.mtp_unabsorbed.clear();
-                self.stream
-                    .memcpy_dtod(
-                        &pending.slice(u * hc_dim..(u + 1) * hc_dim),
-                        &mut mw.h_in.slice_mut(0..hc_dim),
-                    )
-                    .map_err(failure)?;
-                if count > 1 {
-                    self.stream
-                        .memcpy_dtod(
-                            &self.work.res_hc.slice(0..(count - 1) * hc_dim),
-                            &mut mw.h_in.slice_mut(hc_dim..count * hc_dim),
-                        )
-                        .map_err(failure)?;
-                }
-                absorb_toks.extend_from_slice(tokens);
-                start_pos
-            } else {
-                self.stream
-                    .memcpy_dtod(
-                        &pending.slice(0..(u + 1) * hc_dim),
-                        &mut mw.h_in.slice_mut(0..(u + 1) * hc_dim),
-                    )
-                    .map_err(failure)?;
-                if count > 1 {
-                    self.stream
-                        .memcpy_dtod(
-                            &self.work.res_hc.slice(0..(count - 1) * hc_dim),
-                            &mut mw.h_in.slice_mut((u + 1) * hc_dim..(u + count) * hc_dim),
-                        )
-                        .map_err(failure)?;
-                }
-                absorb_toks.append(&mut slot.mtp_unabsorbed);
-                absorb_toks.extend_from_slice(tokens);
-                start_pos - u
-            }
+        let unabsorbed = std::mem::take(&mut slot.mtp_unabsorbed);
+        // The `h` rows to absorb: `held` from the pending buffer, then the trunk's rows
+        // `0..count - 1`. Row `i` pairs with `absorb_toks[i]`.
+        let (held, first_pos, absorb_toks) = if pending_ok {
+            let u = unabsorbed.len();
+            (u + 1, start_pos - u, [&unabsorbed[..], tokens].concat())
         } else {
-            slot.mtp_unabsorbed.clear();
-            if count > 1 {
+            (0, start_pos + 1, tokens[1..].to_vec())
+        };
+        let mut first = 0;
+        for toks in absorb_toks.chunks(SIDE_CHUNK) {
+            let end = first + toks.len();
+            let from_held = held.clamp(first, end) - first;
+            let mw = self.mtp_work.as_mut().expect("mtp work");
+            if from_held > 0 {
+                let pending = self.slots[slot_idx].mtp_pending_h.as_ref().expect("mtp pending buffer");
                 self.stream
                     .memcpy_dtod(
-                        &self.work.res_hc.slice(0..(count - 1) * hc_dim),
-                        &mut mw.h_in.slice_mut(0..(count - 1) * hc_dim),
+                        &pending.slice(first * hc_dim..(first + from_held) * hc_dim),
+                        &mut mw.h_in.slice_mut(0..from_held * hc_dim),
                     )
                     .map_err(failure)?;
-                absorb_toks.extend_from_slice(&tokens[1..]);
             }
-            start_pos + 1
-        };
+            if from_held < toks.len() {
+                let trunk = first + from_held - held..end - held;
+                self.stream
+                    .memcpy_dtod(
+                        &self.work.res_hc.slice(trunk.start * hc_dim..trunk.end * hc_dim),
+                        &mut mw.h_in.slice_mut(from_held * hc_dim..toks.len() * hc_dim),
+                    )
+                    .map_err(failure)?;
+            }
+            self.mtp_forward(toks, first_pos + first, false)?;
+            first = end;
+        }
+        // After the loop: the first step reads the rows this replaces.
+        let slot = &mut self.slots[slot_idx];
+        let pending = slot.mtp_pending_h.as_mut().expect("mtp pending buffer");
         self.stream
             .memcpy_dtod(
                 &self.work.res_hc.slice((count - 1) * hc_dim..count * hc_dim),
@@ -5833,9 +5849,6 @@ impl Qwen4ExpCuda {
             )
             .map_err(failure)?;
         slot.mtp_pending_pos = Some(start_pos + count - 1);
-        if !absorb_toks.is_empty() {
-            self.mtp_forward(&absorb_toks, first_pos, false)?;
-        }
         Ok(())
     }
 
@@ -6978,6 +6991,22 @@ mod tests {
     /// Verifies that offloaded MoE pointer launches with `zero_dptr = 0, force_warps1 = 1`
     /// (`matvec_warps_per_row`) produce bit-identical IEEE-754 outputs across verify batch
     /// sizes `count = 1..=4` (`sel = 8, 16, 24, 32`) on AD-IQ3_S expert shapes.
+    #[test]
+    fn offload_chunk_grows_only_while_the_expert_cache_can_pay() {
+        const MIB: u64 = 1 << 20;
+        let work = |chunk: usize| chunk as u64 * MIB;
+        // Plenty of cache: the largest chunk.
+        assert_eq!(offload_chunk(32, 512, 12_000 * MIB, work), 512);
+        // 1/16 of the cache pays for 160 more tokens: 128 fits, 256 does not.
+        assert_eq!(offload_chunk(32, 512, 2_560 * MIB, work), 128);
+        // No cache left: the starting chunk, also when the fit made it smaller.
+        assert_eq!(offload_chunk(32, 512, 0, work), 32);
+        assert_eq!(offload_chunk(16, 512, 0, work), 16);
+        // `--prefill-chunk` is the upper limit, power of two or not.
+        assert_eq!(offload_chunk(32, 100, 12_000 * MIB, work), 100);
+        assert_eq!(offload_chunk(8, 8, 12_000 * MIB, work), 8);
+    }
+
     #[test]
     fn qwen4_offloaded_moe_ptrs_z_fw1_matches_single_row_bits() {
         let Ok(cuda) = CudaContext::new(0) else {

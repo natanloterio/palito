@@ -246,6 +246,36 @@ three stalled without reading more from the SSD than in its normal round, so the
 likely cause, but this was not confirmed. The table leaves those rounds out and the data file
 keeps them.
 
+## 512-Token Prompt Chunks for Every Format
+
+Outside Q8_0 at 14 GiB or more, a prompt chunk was still 96 tokens, or 32 below 14 GiB, so the
+experts outside VRAM were read over PCIe again for every chunk. A chunk is now up to 512 tokens
+with every format, as long as its buffers take at most 1/16 of the VRAM left for experts. The
+n-gram layer and the MTP block work through it 64 tokens at a time, which cuts the buffers by
+about 40%.
+
+`palito bench`, the 4,200-token document, MTP, 256 tokens. "VRAM" is `--gpu-memory-limit`. Before
+is `f9822a2`. Every pair of runs generated the same tokens. Rows are in
+`data/prefill-chunk.jsonl`; where there are two runs the table has their mean.
+
+| Model | VRAM | RAM limit | First token before | After | Decode before | After |
+|---|---:|---:|---:|---:|---:|---:|
+| AD-IQ3_S | 7 GiB | none | 13.0 s | 6.4 s | 176 | 164 |
+| AD-IQ3_S | 15 GiB | none | 4.7 s | 4.3 s | 299 | 288 |
+| UD-IQ1_S | 4 GiB | none | 9.2 s | 6.3 s | 107 | 96 |
+| UD-IQ1_S | 7 GiB | none | 6.1 s | 4.6 s | 220 | 217 |
+| Q8_0 | 7 GiB | none | 32.9 s | 9.3 s | 69 | 65 |
+| Q8_0 | 7 GiB | 16 GiB | 46.7 s | 33.1 s | 47 | 44 |
+| Q8_0 | 15 GiB | none | 7.1 s | 7.0 s | 131 | 133 |
+| Q8_0 | 15 GiB | 22 GiB | 8.2 s | 8.5 s | 112 | 114 |
+
+Decode is slower because the buffers leave room for fewer experts. After a short prompt, over six
+runs of each build, it loses 4% with AD-IQ3_S at 7 GiB and UD-IQ1_S at 4 GiB, and 1% with AD-IQ3_S
+at 15 GiB.
+
+What is left: the Q8_0 matrices outside the experts (`q4e_q8_0_c8_4r`) take about 1.85 s of this
+document whatever the chunk, which is 46% of the prefill time with AD-IQ3_S at 15 GiB.
+
 ## Usage
 
 ### Record a Trace

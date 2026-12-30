@@ -240,6 +240,7 @@ fn upload_tensor_streaming(
             offset,
             length,
             name,
+            ..
         } => {
             if !is_supported_gguf_kind(kind) {
                 return Err(invalid(format!(

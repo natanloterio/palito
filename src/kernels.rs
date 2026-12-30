@@ -2143,6 +2143,7 @@ impl Tensor {
     ///
     /// Rows that stay in the model file are read in parallel: they are small random reads,
     /// and an SSD serves many of them in about the time of one.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub fn rows(&self, indices: &[usize], output: &mut [f32]) {
         let width = self.dims[0];
         assert_eq!(output.len(), indices.len() * width);

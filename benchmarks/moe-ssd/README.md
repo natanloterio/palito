@@ -162,6 +162,41 @@ PALITO_BIN=target/release-dev/palito LLAMA_DIR=... TANDEM_DIR=... MODEL=/path/to
   python3 benchmarks/moe-ssd/compare.py --out /tmp/compare.jsonl
 ```
 
+## Long Prompts After the Fix
+
+Same script and conditions as the comparison above, Palito only, three rounds. Raw data:
+`data/long-prompt.jsonl`.
+
+| RAM | First token, document: before | after | First token, short: before | after | Decode: before | after |
+|---:|---:|---:|---:|---:|---:|---:|
+| 16 GiB | 62.0 s | 15.2 s | 2.79 s | 1.04 s | 48.9 | 50.7 |
+| 24 GiB | 52.6 s | 9.6 s | 2.15 s | 0.62 s | 59.3 | 57.3 |
+| 32 GiB | 50.7 s | 8.1 s | 2.07 s | 0.45 s | 65.1 | 62.9 |
+| 44 GiB (no SSD use) | 49.9 s | 7.9 s | 2.00 s | 0.43 s | 67.4 | 65.5 |
+
+llama.cpp takes 2.0-3.8 s and tandem.cpp 2.1-3.2 s for the document. The decode columns do not
+compare one change: Palito's VRAM limit was 16 GiB before and 15 GiB after, to leave room for
+the desktop.
+
+What was slow, found with `nsys`:
+
+- Q8_0 experts outside VRAM were read over PCIe again for every prompt token that used them.
+  They are now read once per chunk, with the same bits.
+- The n-gram table takes 16 small random reads per token. They ran one at a time while the GPU
+  waited, about 0.6 ms per token; they now run in parallel.
+- With offload a chunk was at most 96 tokens (not 128, as said above). With Q8_0 experts and at
+  least 14 GiB of VRAM it is now 512. One run of each at 16 and 44 GiB of RAM: the document's
+  first token goes from 20.9 to 14.6 s and from 15.0 to 8.0 s, and short-prompt decode loses 5%
+  because the buffers take VRAM from the expert cache.
+
+What is left, at 512-token chunks: reading experts over PCIe was 42% of the prefill time when it
+was profiled. Decode after the document is still less than half of the short-prompt speed; there
+the experts outside VRAM take about 60% of the time and choosing attention tokens
+(`w4_qsa_select_tokens`) 21%.
+
+UD-IQ1_S, before and after in A-B-B-A order at 8 and 24 GiB of VRAM: same tokens, decode within
+0.6%.
+
 ## Usage
 
 ### Record a Trace

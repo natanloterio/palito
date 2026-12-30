@@ -1071,14 +1071,20 @@ struct MtpWork {
 const MOE_GROUP: usize = 4;
 /// Row widths the grouped Q8_0 prefill kernels (`q4e_grouped_q8_0_*`) are built for.
 const Q8_GROUPED_WIDTHS: [i32; 3] = [512, 1024, 2048];
+/// Prompt tokens per chunk with offloaded Q8_0 experts. Each chunk reads the experts it
+/// needs over PCIe once, so larger chunks read less; the buffers take VRAM from the expert
+/// cache (about 0.3 GiB over 96 tokens, 5% of decode speed).
+const Q8_OFFLOAD_CHUNK: usize = 512;
+/// Smallest VRAM budget that gets the larger offload chunks.
+const LARGE_OFFLOAD_BUDGET: u64 = 14 << 30;
 /// Rows per CTA of `q4e_grouped_ud_gate_up*` / `q4e_grouped_ud_down*` (8 warps times
 /// `Q4E_UD_GU_ROWS` / `Q4E_UD_DN_ROWS` in qwen4exp_ud_prefill.cu).
 const UD_GU_ROWS_PER_CTA: u32 = 16;
 const UD_DN_ROWS_PER_CTA: u32 = 32;
 
 /// Power-of-two ring capacity (in token positions) for unpooled QSA raw indexer keys
-/// (`>= capacity (<= 128) + kpool (64)` so an in-progress pool is never overwritten before pooling).
-const IDX_RAW_RING: usize = 256;
+/// (`>= capacity (<= Q8_OFFLOAD_CHUNK) + kpool (64)` so an in-progress pool is never overwritten before pooling).
+const IDX_RAW_RING: usize = 1024;
 
 /// MTP draft tokens per verification batch without `--draft-tokens`
 /// (Atomic `MtpWindow` selects per-step width `T` in `1..=4`, i.e. up to 3 drafts).
@@ -1125,6 +1131,13 @@ fn is_ud_expert_kind(t: &Tensor) -> bool {
         }
         Storage::F32(_) => false,
     }
+}
+
+fn is_q8_0(t: &Tensor) -> bool {
+    matches!(
+        t.storage,
+        Storage::Packed { kind: 8, .. } | Storage::DeferredPacked { kind: 8, .. }
+    )
 }
 
 /// The arms `mode` asks for, given whether the model has an MTP block and whether
@@ -1576,6 +1589,8 @@ impl Qwen4ExpCuda {
         // Split MoE layers whose gate/up/down are all UD-IQ1_S i-quant kinds, i.e. the
         // only layers the grouped UD prefill (`q4e_grouped_ud_*`) can run on.
         let mut has_ud_experts = false;
+        // Every MoE layer has split Q8_0 experts, which the grouped Q8_0 prefill runs on.
+        let mut q8_experts = model.params.n_expert > 0;
         let q4e_ud_grouped = std::env::var("PALITO_Q4E_UD_GROUPED").map_or(true, |v| v != "0");
         if let Some(m) = &mtp_model {
             weight_bytes_gpu += tensor_gpu_bytes(&m.eh_proj)
@@ -1659,6 +1674,7 @@ impl Qwen4ExpCuda {
                             let layer_slot = super::expert_tier::align_up_256(gu_eb)
                                 + super::expert_tier::align_up_256(down_eb);
                             max_tier_slot_bytes = max_tier_slot_bytes.max(layer_slot);
+                            q8_experts = false;
                         }
                         Qwen4MoeExperts::Split { gate, up } => {
                             weight_bytes_gpu += tensor_gpu_bytes(gate) + tensor_gpu_bytes(up);
@@ -1671,6 +1687,7 @@ impl Qwen4ExpCuda {
                             max_tier_slot_bytes = max_tier_slot_bytes.max(layer_slot);
                             has_ud_experts |=
                                 [gate, up, down_exps].iter().all(|t| is_ud_expert_kind(t));
+                            q8_experts &= [gate, up, down_exps].iter().all(|t| is_q8_0(t));
                         }
                     }
                     if let Some(sh) = shared {
@@ -1875,8 +1892,13 @@ impl Qwen4ExpCuda {
         let snap_rows = verify_max.saturating_sub(1).max(1);
         verify_floats = calc_verify_floats(&draft_arms);
         if offload_experts {
-            let default_cap = if budget >= (14u64 << 30) { 96 } else { 32 };
-            capacity = capacity.min(default_cap);
+            capacity = if budget < LARGE_OFFLOAD_BUDGET {
+                capacity.min(32)
+            } else if q8_experts {
+                (config.prefill_chunk as usize).clamp(1, Q8_OFFLOAD_CHUNK)
+            } else {
+                capacity.min(96)
+            };
             weight_bytes_gpu -= expert_bytes_gpu;
             if has_separate_output {
                 weight_bytes_gpu -= embedding_bytes;
@@ -3499,10 +3521,7 @@ impl Qwen4ExpCuda {
                 &mut self.ple_host_rows[..n_rows],
             );
             let emb_elems = count * ps.emb_dim();
-            for (idx, &row) in self.ple_host_rows[..n_rows].iter().enumerate() {
-                let dst = &mut self.ple_host_emb[idx * ps.head_dim..(idx + 1) * ps.head_dim];
-                tbl.row(row, dst);
-            }
+            tbl.rows(&self.ple_host_rows[..n_rows], &mut self.ple_host_emb[..emb_elems]);
             if self.ple_host_emb[..emb_elems].iter().any(|v| !v.is_finite()) {
                 self.slots[slot_idx].state.failed = true;
                 return Err(Error::Backend(

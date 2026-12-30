@@ -3373,16 +3373,39 @@ extern "C" __global__ void w4_qsa_score_pools(
     }
 }
 
-// Selects top `min(n_pool_vis, max_pools)` pools (sorted ascending for exact CPU summation order)
-// + incomplete tail `[n_pool_vis * kpool .. n_vis)` into `sel_indices[t * sel_stride ..]` and
-// writes `sel_counts[t]`.
+// Monotonic map from float to unsigned: a > b iff key(a) > key(b), and -0 equals +0.
+__device__ __forceinline__ unsigned int w4_score_key(float v) {
+    unsigned int bits = (unsigned int)__float_as_int(v == 0.0f ? 0.0f : v);
+    return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+}
+
+// Turns each thread's `sh[tid]` into the sum over the threads before it; returns the total.
+__device__ __forceinline__ int w4_block_prefix_sum(int *sh, int tid) {
+    int own = sh[tid];
+    for (int stride = 1; stride < 256; stride <<= 1) {
+        __syncthreads();
+        int add = tid >= stride ? sh[tid - stride] : 0;
+        __syncthreads();
+        sh[tid] += add;
+    }
+    __syncthreads();
+    int total = sh[255];
+    __syncthreads();
+    sh[tid] -= own;
+    __syncthreads();
+    return total;
+}
+
+// Selects top `min(n_pool_vis, max_pools)` pools (ties go to the lower pool; written in ascending
+// order for exact CPU summation order) + incomplete tail `[n_pool_vis * kpool .. n_vis)` into
+// `sel_indices[t * sel_stride ..]` and writes `sel_counts[t]`.
+// Bisects the 32 bits of the score of the last pool that gets in, so the cost does not grow with
+// `max_pools`. Each thread owns one contiguous run of pools, which keeps the output in order.
 // Grid: (count, 1, 1), Block: 256
 extern "C" __global__ void w4_qsa_select_tokens(
-    float *pool_scores, int *sel_indices, int *sel_counts, int start_pos, int kpool,
+    const float *pool_scores, int *sel_indices, int *sel_counts, int start_pos, int kpool,
     int max_pools, int n_pool_max, int sel_stride) {
-    __shared__ float sv[256];
-    __shared__ int si[256];
-    __shared__ int picked_pools[2048];
+    __shared__ int sh[256];
 
     int t = blockIdx.x;
     int tid = threadIdx.x;
@@ -3398,68 +3421,53 @@ extern "C" __global__ void w4_qsa_select_tokens(
         return;
     }
 
-    float *scores = pool_scores + (u64)t * n_pool_max;
-    int take_pools = min(max_pools, 2048);
+    const float *scores = pool_scores + (u64)t * n_pool_max;
+    int run = (n_pool_vis + 255) / 256;
+    int first = min(tid * run, n_pool_vis);
+    int last = min(first + run, n_pool_vis);
 
-    for (int k = 0; k < take_pools; ++k) {
-        float best_v = -__int_as_float(0x7f800000);
-        int best_i = -1;
-        for (int pi = tid; pi < n_pool_vis; pi += 256) {
-            float v = scores[pi];
-            if (best_i < 0 || v > best_v || (v == best_v && pi < best_i)) {
-                best_v = v;
-                best_i = pi;
-            }
-        }
-        sv[tid] = best_v;
-        si[tid] = best_i;
+    // Largest key that at least `max_pools` pools reach.
+    unsigned int cut = 0;
+    for (int bit = 31; bit >= 0; --bit) {
+        unsigned int candidate = cut | (1u << bit);
+        int n = 0;
+        for (int pi = first; pi < last; ++pi) n += w4_score_key(scores[pi]) >= candidate;
+        int lane = tid & 31;
+        n = (int)warp_sum((float)n);
+        if (lane == 0) sh[tid >> 5] = n;
         __syncthreads();
-        for (int stride = 128; stride > 0; stride >>= 1) {
-            if (tid < stride) {
-                float ov = sv[tid + stride];
-                int oi = si[tid + stride];
-                if (oi >= 0 && (si[tid] < 0 || ov > sv[tid] || (ov == sv[tid] && oi < si[tid]))) {
-                    sv[tid] = ov;
-                    si[tid] = oi;
-                }
-            }
-            __syncthreads();
-        }
-        if (tid == 0) {
-            int win = si[0];
-            picked_pools[k] = win;
-            scores[win] = -__int_as_float(0x7f800000);
-        }
+        int reached = 0;
+        for (int w = 0; w < 8; ++w) reached += sh[w];
+        if (reached >= max_pools) cut = candidate;
         __syncthreads();
     }
 
-    // Sort `picked_pools[0..take_pools]` ascending on thread 0 (`take_pools <= 512` typically)
-    if (tid == 0) {
-        for (int i = 1; i < take_pools; ++i) {
-            int key = picked_pools[i];
-            int j = i - 1;
-            while (j >= 0 && picked_pools[j] > key) {
-                picked_pools[j + 1] = picked_pools[j];
-                --j;
-            }
-            picked_pools[j + 1] = key;
-        }
+    int above = 0, equal = 0;
+    for (int pi = first; pi < last; ++pi) {
+        unsigned int key = w4_score_key(scores[pi]);
+        above += key > cut;
+        equal += key == cut;
     }
+    sh[tid] = above;
+    int ties = max_pools - w4_block_prefix_sum(sh, tid);
+    sh[tid] = equal;
+    w4_block_prefix_sum(sh, tid);
+    // Pools at the cut score this thread may take: those among the first `ties` of the block.
+    int take = min(max(ties - sh[tid], 0), equal);
     __syncthreads();
+    sh[tid] = above + take;
+    w4_block_prefix_sum(sh, tid);
 
-    int pool_toks = take_pools * kpool;
-    for (int idx = tid; idx < pool_toks; idx += 256) {
-        int p_id = picked_pools[idx / kpool];
-        out_sel[idx] = p_id * kpool + (idx % kpool);
+    int *out = out_sel + (u64)sh[tid] * kpool;
+    for (int pi = first; pi < last; ++pi) {
+        unsigned int key = w4_score_key(scores[pi]);
+        if (key < cut || (key == cut && take-- <= 0)) continue;
+        for (int i = 0; i < kpool; ++i) *out++ = pi * kpool + i;
     }
+    int pool_toks = max_pools * kpool;
     int n_tail = n_vis % kpool;
-    int tail_start = n_pool_vis * kpool;
-    if (tid < n_tail) {
-        out_sel[pool_toks + tid] = tail_start + tid;
-    }
-    if (tid == 0) {
-        sel_counts[t] = pool_toks + n_tail;
-    }
+    if (tid < n_tail) out_sel[pool_toks + tid] = n_pool_vis * kpool + tid;
+    if (tid == 0) sel_counts[t] = pool_toks + n_tail;
 }
 
 // Indexed sparse GQA attention over `sel_indices[t * sel_stride .. + sel_counts[t]]`.

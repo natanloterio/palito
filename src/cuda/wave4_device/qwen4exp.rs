@@ -7058,6 +7058,62 @@ mod tests {
         }
     }
 
+    /// `w4_qsa_select_tokens` keeps the best pools, ties to the lower pool, in ascending order.
+    #[test]
+    fn qsa_select_tokens_matches_a_sort() {
+        let Ok(cuda) = CudaContext::new(0) else {
+            return;
+        };
+        let stream = cuda.default_stream();
+        let (major, minor) = cuda.compute_capability().unwrap();
+        let f = compile_wave4_functions(&cuda, major, minor, None, KvFormat::F32).unwrap();
+        let (kpool, count) = (4usize, 4usize);
+        for (max_pools, start_pos) in [(512usize, 1000usize), (512, 2046), (512, 4214), (512, 8000), (3, 13), (512, 65_000)] {
+            let n_pool_max = (start_pos + count) / kpool + 3;
+            let stride = max_pools * kpool + kpool;
+            // Few distinct values (many ties), both zeros, negatives and one infinity.
+            for distinct in [5usize, 100_003] {
+                let scores: Vec<f32> = (0..count * n_pool_max)
+                    .map(|i| match i % 97 {
+                        0 => -0.0,
+                        1 => 0.0,
+                        2 => f32::NEG_INFINITY,
+                        _ => ((i * 7919 + 13) % distinct) as f32 * 0.37 - distinct as f32 * 0.2,
+                    })
+                    .collect();
+                let d_scores = stream.clone_htod(&scores).unwrap();
+                let mut d_sel = stream.clone_htod(&vec![-1i32; count * stride]).unwrap();
+                let mut d_counts = stream.alloc_zeros::<i32>(count).unwrap();
+                let args = [start_pos, kpool, max_pools, n_pool_max, stride].map(|v| v as i32);
+                let mut b = stream.launch_builder(&f["w4_qsa_select_tokens"]);
+                b.arg(&d_scores).arg(&mut d_sel).arg(&mut d_counts);
+                for a in &args {
+                    b.arg(a);
+                }
+                let cfg = LaunchConfig { grid_dim: (count as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+                unsafe { b.launch(cfg) }.unwrap();
+                let (sel, counts) = (stream.clone_dtoh(&d_sel).unwrap(), stream.clone_dtoh(&d_counts).unwrap());
+                for t in 0..count {
+                    let visible = start_pos + t + 1;
+                    let pools = visible / kpool;
+                    let row = &scores[t * n_pool_max..];
+                    let mut order: Vec<usize> = (0..pools).collect();
+                    order.sort_by(|&a, &b| row[b].partial_cmp(&row[a]).unwrap());
+                    order.truncate(max_pools);
+                    order.sort_unstable();
+                    let expected: Vec<i32> = order
+                        .iter()
+                        .flat_map(|p| p * kpool..(p + 1) * kpool)
+                        .chain(pools * kpool..visible)
+                        .map(|v| v as i32)
+                        .collect();
+                    assert_eq!(counts[t] as usize, expected.len(), "start={start_pos} t={t}");
+                    assert_eq!(sel[t * stride..][..expected.len()], expected[..], "start={start_pos} t={t} distinct={distinct}");
+                }
+            }
+        }
+    }
+
     fn test_wave(n: usize, mul: usize) -> Vec<f32> {
         (0..n)
             .map(|i| (((i * mul) % 1999) as f32 - 999.0) / 512.0)

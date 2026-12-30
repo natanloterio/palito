@@ -104,6 +104,10 @@ pub trait Backend {
     fn expert_tier_stats(&self) -> Option<crate::expert_ram::RamTierStats> {
         None
     }
+    /// Cumulative tiered-expert server timing, for profiling.
+    fn expert_tier_timing(&self) -> Option<crate::expert_ram::TierTiming> {
+        None
+    }
     fn restore_prefix(&mut self, _prompt: &[i32]) -> Result<usize> {
         Ok(0)
     }
@@ -228,6 +232,9 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
     }
     fn expert_tier_stats(&self) -> Option<crate::expert_ram::RamTierStats> {
         (**self).expert_tier_stats()
+    }
+    fn expert_tier_timing(&self) -> Option<crate::expert_ram::TierTiming> {
+        (**self).expert_tier_timing()
     }
     fn restore_prefix(&mut self, prompt: &[i32]) -> Result<usize> {
         (**self).restore_prefix(prompt)

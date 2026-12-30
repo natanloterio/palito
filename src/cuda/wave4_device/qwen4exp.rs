@@ -6764,6 +6764,12 @@ impl Backend for Qwen4ExpCuda {
             .map(super::expert_tier::ExpertTier::stats)
     }
 
+    fn expert_tier_timing(&self) -> Option<crate::expert_ram::TierTiming> {
+        self.expert_tier
+            .as_ref()
+            .map(super::expert_tier::ExpertTier::timing)
+    }
+
     fn kv_precision(&self) -> Option<&'static str> {
         Some("f32")
     }

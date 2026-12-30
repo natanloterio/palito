@@ -40,6 +40,18 @@ pub struct RamTierStats {
     pub evictions: u64,
 }
 
+/// Cumulative timing of the tiered expert server, for profiling.
+///
+/// - `rings`: layer requests the GPU sent to the server.
+/// - `serve_ns`: time from seeing a ring to acknowledging it (what the GPU waits on).
+/// - `load_ns`: part of `serve_ns` spent reading experts from SSD.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TierTiming {
+    pub rings: u64,
+    pub serve_ns: u64,
+    pub load_ns: u64,
+}
+
 /// Backing storage for fixed-size RAM expert slots (e.g., pinned host memory).
 pub trait SlotStore: Send + Sync + 'static {
     /// Returns a writable pointer to the start of `slot` (`0 <= slot < slots`).
@@ -275,6 +287,8 @@ struct TierInner<S: SlotStore> {
     capacity: usize,
     state: Mutex<CacheState>,
     cv: Condvar,
+    /// Wall time spent inside `SlotStore::load` (SSD reads), in nanoseconds.
+    load_ns: std::sync::atomic::AtomicU64,
 }
 
 impl<S: SlotStore> TierInner<S> {
@@ -619,6 +633,7 @@ impl<S: SlotStore> RamTier<S> {
                 capacity: slots,
                 state: Mutex::new(CacheState::new(slots)),
                 cv: Condvar::new(),
+                load_ns: std::sync::atomic::AtomicU64::new(0),
             }),
         })
     }
@@ -800,7 +815,13 @@ impl<S: SlotStore> RamTier<S> {
                 committed: false,
             };
 
-            self.inner.store.load(&jobs)?;
+            let load_t0 = std::time::Instant::now();
+            let load_result = self.inner.store.load(&jobs);
+            self.inner.load_ns.fetch_add(
+                load_t0.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            load_result?;
 
             let batch_bytes: u64 = jobs
                 .iter()
@@ -837,6 +858,11 @@ impl<S: SlotStore> RamTier<S> {
     pub fn contains(&self, key: ExpertKey) -> bool {
         let st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         matches!(st.map.get(&key), Some(Entry::Resident(_)))
+    }
+
+    /// Cumulative wall time spent reading experts from the store, in nanoseconds.
+    pub fn load_ns(&self) -> u64 {
+        self.inner.load_ns.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Returns a snapshot of cumulative cache statistics.

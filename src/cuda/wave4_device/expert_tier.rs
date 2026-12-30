@@ -57,7 +57,7 @@
 use crate::cuda::split_memory::MappedHostBuffer;
 use crate::cuda::{CudaContext, ExpertLoaderFactory, ExpertSpanLoader, failure};
 use crate::expert_io::{DEFAULT_THREADS, ExpertReader, IS_SUPPORTED, LINUX_ONLY_ERROR, ReadSpan};
-use crate::expert_ram::{ExpertKey, Lease, RamTier, RamTierStats, SlotStore};
+use crate::expert_ram::{ExpertKey, Lease, RamTier, RamTierStats, SlotStore, TierTiming};
 use crate::{Error, Result, transformer::invalid};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
@@ -72,8 +72,15 @@ pub(super) const SLOT_TENSOR_ALIGN: usize = 256;
 /// Must match `W4_TIER_MAX_EXPERTS` in `src/cuda/wave4.cu`.
 pub(super) const TIER_MAX_EXPERTS: usize = 4096;
 
-/// Spin window before the server thread parks when no rings arrive.
+/// Spin window after the last ring or `wake()` before the server backs off to short naps.
 const SERVER_SPIN_WINDOW: Duration = Duration::from_millis(10);
+
+/// How long after the last ring or `wake()` the server keeps polling for rings.
+/// Must exceed any quiet gap inside one GPU step: nothing unparks the server mid-step.
+const SERVER_POLL_WINDOW: Duration = Duration::from_secs(1);
+
+/// Nap between polls once the spin window has passed; bounds mid-step ring latency.
+const SERVER_POLL_NAP: Duration = Duration::from_micros(20);
 
 /// Park interval while idle (woken immediately by `ExpertTier::wake()`).
 const SERVER_IDLE_PARK: Duration = Duration::from_millis(50);
@@ -289,6 +296,10 @@ struct TierServerShared {
     held_lease: Mutex<Option<Lease>>,
     rings: AtomicU64,
     experts_served: AtomicU64,
+    serve_ns: AtomicU64,
+    /// Bumped by `wake()`, so the server restarts its polling window even when it is
+    /// still active from the previous step.
+    wakes: AtomicU64,
 }
 
 struct RawAddr(usize);
@@ -387,6 +398,8 @@ impl ExpertTier {
             held_lease: Mutex::new(None),
             rings: AtomicU64::new(0),
             experts_served: AtomicU64::new(0),
+            serve_ns: AtomicU64::new(0),
+            wakes: AtomicU64::new(0),
         });
 
         let hdr_raw = RawAddr(header.host_ptr() as usize);
@@ -465,6 +478,7 @@ impl ExpertTier {
     /// Wakes the server thread so it is hot and spinning before MoE layers ring.
     #[inline]
     pub fn wake(&self) {
+        self.shared.wakes.fetch_add(1, Ordering::Release);
         if !self.shared.active.swap(true, Ordering::AcqRel)
             && let Some(t) = &self.server_thread
         {
@@ -531,6 +545,14 @@ impl ExpertTier {
 
     pub fn stats(&self) -> RamTierStats {
         self.ram_tier.stats()
+    }
+
+    pub fn timing(&self) -> TierTiming {
+        TierTiming {
+            rings: self.shared.rings.load(Ordering::Relaxed),
+            serve_ns: self.shared.serve_ns.load(Ordering::Relaxed),
+            load_ns: self.ram_tier.load_ns(),
+        }
     }
 
     #[allow(dead_code)]
@@ -636,6 +658,7 @@ fn server_loop(
     let dptrs_ptr = dptrs_raw.0 as *mut u64;
     let mut seen_ring = 0u32;
     let mut last_ring = Instant::now();
+    let mut seen_wakes = 0u64;
     let mut spins = 0u32;
     let mut keys_buf: Vec<ExpertKey> = Vec::with_capacity(n_expert);
 
@@ -649,6 +672,7 @@ fn server_loop(
             shared.active.store(true, Ordering::Release);
             seen_ring = r;
             last_ring = Instant::now();
+            let serve_t0 = last_ring;
             spins = 0;
 
             let (layer, n_miss) = unsafe {
@@ -720,6 +744,9 @@ fn server_loop(
             fence(Ordering::Release);
             unsafe { (&mut (*hdr_ptr).ack as *mut u32).write_volatile(r) };
 
+            shared
+                .serve_ns
+                .fetch_add(serve_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             shared.rings.fetch_add(1, Ordering::Relaxed);
             shared
                 .experts_served
@@ -742,7 +769,18 @@ fn server_loop(
         }
 
         spins = spins.wrapping_add(1);
-        if (spins & 4095) == 0 && last_ring.elapsed() > SERVER_SPIN_WINDOW {
+        if (spins & 4095) != 0 && last_ring.elapsed() <= SERVER_SPIN_WINDOW {
+            std::hint::spin_loop();
+            continue;
+        }
+        let wakes = shared.wakes.load(Ordering::Acquire);
+        if wakes != seen_wakes {
+            seen_wakes = wakes;
+            last_ring = Instant::now();
+            continue;
+        }
+        let quiet = last_ring.elapsed();
+        if quiet > SERVER_POLL_WINDOW {
             shared.active.store(false, Ordering::Release);
             // Full barrier so a concurrent `wake()`'s `swap(true)` or GPU's ring write
             // cannot be missed before parking.
@@ -762,8 +800,10 @@ fn server_loop(
                     spins = 0;
                 }
             }
-        } else {
-            std::hint::spin_loop();
+        } else if quiet > SERVER_SPIN_WINDOW {
+            // The step may still be running: nothing unparks this thread when the GPU
+            // rings, so keep polling instead of parking.
+            thread::park_timeout(SERVER_POLL_NAP);
         }
     }
 }
@@ -805,6 +845,8 @@ mod tests {
             held_lease: Mutex::new(None),
             rings: AtomicU64::new(0),
             experts_served: AtomicU64::new(0),
+            serve_ns: AtomicU64::new(0),
+            wakes: AtomicU64::new(0),
         };
 
         // Unexpected exit: error, dead, and has_error MUST already be visible at the
@@ -931,6 +973,80 @@ mod tests {
             expert_bytes_total: 512,
         }];
         assert!(PinnedSlots::new(&ctx, 2, 512, valid, loader).is_ok());
+    }
+
+    /// A GPU step can go longer than `SERVER_SPIN_WINDOW` between two rings (layers whose
+    /// experts are all in VRAM never ring). The GPU spins until the ack, so a server that
+    /// slept through such a gap would stall the whole step.
+    #[test]
+    fn ring_after_quiet_gap_is_served_promptly() {
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        struct DummyLoader;
+        impl ExpertSpanLoader for DummyLoader {
+            fn read_many(&self, _jobs: &mut [(ReadSpan, &mut [u8])]) -> Result<()> {
+                Ok(())
+            }
+        }
+        let factory = ExpertLoaderFactory(Arc::new(|_| {
+            Ok(Arc::new(DummyLoader) as Arc<dyn ExpertSpanLoader>)
+        }));
+        let layout = vec![TierLayerLayout {
+            tensors: vec![TierTensorLayout {
+                file_idx: 0,
+                file_offset: 0,
+                expert_bytes: 256,
+                slot_offset: 0,
+            }],
+            expert_bytes_total: 256,
+        }];
+        let mut tier = ExpertTier::new(&ctx, &[], layout, 4, 256, 8 * 256, Some(factory)).unwrap();
+        let hdr = tier.header.host_ptr();
+
+        // Plays the GPU's part of the handshake and returns the ring-to-ack latency.
+        let mut seq = 0u32;
+        let mut ring = || {
+            seq += 1;
+            // SAFETY: `hdr` is valid until `tier` drops; no kernel runs in this test.
+            unsafe {
+                (&raw mut (*hdr).layer).write_volatile(0);
+                (&raw mut (*hdr).n_miss).write_volatile(1);
+                fence(Ordering::Release);
+                (&raw mut (*hdr).ring).write_volatile(seq);
+            }
+            let t0 = Instant::now();
+            while unsafe { (&raw const (*hdr).ack).read_volatile() } != seq {
+                assert!(t0.elapsed() < Duration::from_secs(2), "ring never acknowledged");
+                std::hint::spin_loop();
+            }
+            t0.elapsed()
+        };
+
+        // Median, so one preemption on a busy machine does not fail the test.
+        tier.wake();
+        let mut gaps: Vec<Duration> = (0..9)
+            .map(|_| {
+                thread::sleep(Duration::from_millis(25));
+                ring()
+            })
+            .collect();
+        gaps.sort();
+        assert!(gaps[4] < Duration::from_millis(2), "mid-step ring latency {gaps:?}");
+
+        // A wake while the server is still polling restarts its polling window.
+        let mut rewoken: Vec<Duration> = (0..3)
+            .map(|_| {
+                thread::sleep(SERVER_POLL_WINDOW * 3 / 4);
+                tier.wake();
+                thread::sleep(SERVER_POLL_WINDOW / 2);
+                ring()
+            })
+            .collect();
+        rewoken.sort();
+        assert!(rewoken[1] < Duration::from_millis(2), "latency after re-wake {rewoken:?}");
+
+        tier.abort_and_stop();
     }
 
     #[test]

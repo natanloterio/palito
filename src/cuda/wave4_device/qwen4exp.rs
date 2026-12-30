@@ -1083,8 +1083,13 @@ const UD_GU_ROWS_PER_CTA: u32 = 16;
 const UD_DN_ROWS_PER_CTA: u32 = 32;
 
 /// Power-of-two ring capacity (in token positions) for unpooled QSA raw indexer keys
-/// (`>= capacity (<= Q8_OFFLOAD_CHUNK) + kpool (64)` so an in-progress pool is never overwritten before pooling).
-const IDX_RAW_RING: usize = 1024;
+/// (`>= capacity (<= 128) + kpool (64)` so an in-progress pool is never overwritten before pooling).
+const IDX_RAW_RING: usize = 256;
+/// The same for `Q8_OFFLOAD_CHUNK`. Only Q8_0 models get it: it costs 0.5% of decode speed.
+const IDX_RAW_RING_Q8: usize = 1024;
+const _: () = assert!(
+    IDX_RAW_RING_Q8 >= Q8_OFFLOAD_CHUNK + 64 && IDX_RAW_RING_Q8.is_power_of_two()
+);
 
 /// MTP draft tokens per verification batch without `--draft-tokens`
 /// (Atomic `MtpWindow` selects per-step width `T` in `1..=4`, i.e. up to 3 drafts).
@@ -1453,6 +1458,8 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     ple_host_emb: Vec<f32>,
     pinned_tok: PinnedHostSlice<i32>,
     capacity: usize,
+    /// `IDX_RAW_RING` or `IDX_RAW_RING_Q8`.
+    idx_raw_ring: usize,
     /// `[layers * n_expert]` routing counts since the last expert-cache rebalance
     /// (when experts are offloaded or `PALITO_DUMP_EXPERT_PROFILE` is set).
     expert_counts: Option<CudaSlice<u32>>,
@@ -1733,6 +1740,7 @@ impl Qwen4ExpCuda {
 
         let mut context = config.context_tokens as usize;
         let mut capacity = (config.prefill_chunk.min(128) as usize).max(1);
+        let idx_raw_ring = if q8_experts { IDX_RAW_RING_Q8 } else { IDX_RAW_RING };
 
         let can_block_kv = num_qsa_layers > 0 && p.head_dim > 0 && p.head_dim.is_multiple_of(32);
         let block_kv_dim = if can_block_kv { p.head_dim } else { 16 };
@@ -1754,7 +1762,7 @@ impl Qwen4ExpCuda {
                     .bytes_for_elements((ctx * kv_w) as u64)
                     .expect("aligned Qwen4Exp KV elements");
             let idx_per_layer = if p.kpool > 0 {
-                (IDX_RAW_RING + n_pool) * p.idx_head_dim
+                (idx_raw_ring + n_pool) * p.idx_head_dim
             } else {
                 0
             };
@@ -2396,7 +2404,7 @@ impl Qwen4ExpCuda {
                     keys.push(KvBuffer::zeros(&stream, context * kv_w, kv_format)?);
                     values.push(KvBuffer::zeros(&stream, context * kv_w, kv_format)?);
                     idx_k_raw.push(alloc_f32(if p.kpool > 0 {
-                        IDX_RAW_RING * p.idx_head_dim
+                        idx_raw_ring * p.idx_head_dim
                     } else {
                         1
                     })?);
@@ -2743,6 +2751,7 @@ impl Qwen4ExpCuda {
             ple_host_emb: vec![0.0; capacity * ple_emb_dim],
             pinned_tok,
             capacity,
+            idx_raw_ring,
             expert_counts,
             pinned_counts,
             pinned_ptrs,
@@ -3122,7 +3131,7 @@ impl Qwen4ExpCuda {
                 keys.push(KvBuffer::zeros(&self.stream, context * kv_w, self.kv_format)?);
                 values.push(KvBuffer::zeros(&self.stream, context * kv_w, self.kv_format)?);
                 idx_k_raw.push(alloc_f32(if self.params.kpool > 0 {
-                    IDX_RAW_RING * self.params.idx_head_dim
+                    self.idx_raw_ring * self.params.idx_head_dim
                 } else {
                     1
                 })?);
@@ -4045,7 +4054,7 @@ impl Qwen4ExpCuda {
                         count_i32
                     );
 
-                    let raw_ring_i32 = IDX_RAW_RING as i32;
+                    let raw_ring_i32 = self.idx_raw_ring as i32;
                     {
                         let raw_cache = &mut self.slots[slot_idx].idx_k_raw[q_idx];
                         let cfg_r = LaunchConfig {
@@ -5826,15 +5835,16 @@ impl Qwen4ExpCuda {
         slot.keys[q_idx].zero_rows(&self.stream, from_pos, to_pos, kv_w)?;
         slot.values[q_idx].zero_rows(&self.stream, from_pos, to_pos, kv_w)?;
         if self.params.kpool > 0 {
+            let ring = self.idx_raw_ring;
             let idx_dim = self.params.idx_head_dim;
             let span = to_pos - from_pos;
-            if span >= IDX_RAW_RING {
+            if span >= ring {
                 self.stream
                     .memset_zeros(&mut slot.idx_k_raw[q_idx])
                     .map_err(failure)?;
             } else {
-                let s = from_pos & (IDX_RAW_RING - 1);
-                let e = to_pos & (IDX_RAW_RING - 1);
+                let s = from_pos & (ring - 1);
+                let e = to_pos & (ring - 1);
                 if s < e {
                     self.stream
                         .memset_zeros(&mut slot.idx_k_raw[q_idx].slice_mut(s * idx_dim..e * idx_dim))
@@ -5843,7 +5853,7 @@ impl Qwen4ExpCuda {
                     self.stream
                         .memset_zeros(
                             &mut slot.idx_k_raw[q_idx]
-                                .slice_mut(s * idx_dim..IDX_RAW_RING * idx_dim),
+                                .slice_mut(s * idx_dim..ring * idx_dim),
                         )
                         .map_err(failure)?;
                     if e > 0 {

@@ -764,10 +764,11 @@ fn compile_prefill_fast_functions(
         + g_start;
     let g_end = k_src[g1_start..].find("};").expect("iq1s_grid end") + g1_start + 2;
     let pf_src = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         &k_src[g_start..g_end],
         W4_PREFILL_FAST_CU,
-        include_str!("qwen4exp_ud_prefill.cu")
+        include_str!("qwen4exp_ud_prefill.cu"),
+        include_str!("qwen4exp_q8_prefill.cu")
     );
     let ptx = crate::cuda::cache::compile(
         cache_dir,
@@ -786,6 +787,8 @@ fn compile_prefill_fast_functions(
         "q4e_grouped_iq3s_gate_up_ptrs",
         "q4e_grouped_iq4xs_down_ptrs",
         "q4e_grouped_q4k_down_ptrs",
+        "q4e_grouped_q8_0_gate_up_ptrs",
+        "q4e_grouped_q8_0_down_ptrs",
         "q4e_grouped_ud_gate_up",
         "q4e_grouped_ud_down",
         "q4e_grouped_ud_gate_up_ptrs",
@@ -1066,6 +1069,8 @@ struct MtpWork {
 /// Tokens whose routed experts go through one launch per expert matrix (MTP verify,
 /// short chunks); each selection is computed exactly as alone.
 const MOE_GROUP: usize = 4;
+/// Row widths the grouped Q8_0 prefill kernels (`q4e_grouped_q8_0_*`) are built for.
+const Q8_GROUPED_WIDTHS: [i32; 3] = [512, 1024, 2048];
 /// Rows per CTA of `q4e_grouped_ud_gate_up*` / `q4e_grouped_ud_down*` (8 warps times
 /// `Q4E_UD_GU_ROWS` / `Q4E_UD_DN_ROWS` in qwen4exp_ud_prefill.cu).
 const UD_GU_ROWS_PER_CTA: u32 = 16;
@@ -4711,7 +4716,34 @@ impl Qwen4ExpCuda {
                         }
                         _ => false,
                     };
-                let use_grouped_prefill = grouped_ok
+                // Q8_0: the per-group path below gives a row more than one warp when few
+                // selections run together, which adds in another order. Only full groups of
+                // `MOE_GROUP` tokens are grouped here; the 1-3 tokens left take that path.
+                let q8_warps1 = |t: &super::expert_cache::OffloadTensor| {
+                    t.kind == 8
+                        && Q8_GROUPED_WIDTHS.contains(&t.width)
+                        && crate::cuda::matvec_warps_per_row(
+                            t.kind,
+                            t.rows as u32,
+                            (MOE_GROUP * k_used) as u32,
+                            t.width as u32,
+                        ) == 1
+                };
+                let use_grouped_q8 = grouped_ok
+                    && matches!(
+                        store,
+                        DevExpertStore::Offloaded { cache, fused: false }
+                        if cache.tensors.len() == 3
+                            && cache.tensors.iter().all(q8_warps1)
+                            && cache.tensors[0].width == cache.tensors[1].width
+                            && cache.tensors[0].rows == cache.tensors[1].rows
+                    );
+                let count_grouped = if use_grouped_q8 {
+                    count - count % MOE_GROUP
+                } else {
+                    count_grouped
+                };
+                let use_grouped_prefill = use_grouped_q8 || grouped_ok
                     && matches!(
                         store,
                         DevExpertStore::Offloaded { cache, fused: false }
@@ -4941,10 +4973,10 @@ impl Qwen4ExpCuda {
                     } else {
                         (&gate.ptrs, &up.ptrs, &down.ptrs)
                     };
-                    let gu_kernel = if gate.kind == 21 {
-                        "q4e_grouped_iq3s_gate_up_ptrs"
-                    } else {
-                        "q4e_grouped_iq4xs_gate_up_ptrs"
+                    let gu_kernel = match gate.kind {
+                        8 => "q4e_grouped_q8_0_gate_up_ptrs",
+                        21 => "q4e_grouped_iq3s_gate_up_ptrs",
+                        _ => "q4e_grouped_iq4xs_gate_up_ptrs",
                     };
                     w4_launch!(
                         self,
@@ -4960,10 +4992,10 @@ impl Qwen4ExpCuda {
                         &self.work.exp_sel,
                         &k_used_i32
                     );
-                    let down_kernel = if down.kind == 23 {
-                        "q4e_grouped_iq4xs_down_ptrs"
-                    } else {
-                        "q4e_grouped_q4k_down_ptrs"
+                    let down_kernel = match down.kind {
+                        8 => "q4e_grouped_q8_0_down_ptrs",
+                        23 => "q4e_grouped_iq4xs_down_ptrs",
+                        _ => "q4e_grouped_q4k_down_ptrs",
                     };
                     w4_launch!(
                         self,
@@ -7267,6 +7299,80 @@ mod tests {
         }
     }
 
+
+    /// The grouped Q8_0 prefill kernels must give the same bits as the per-selection kernels
+    /// they replace, for every width they accept, a partial last row block, an expert nobody
+    /// uses and one used by many tokens.
+    #[test]
+    fn qwen4_prefill_grouped_q8_0_kernels_match_ptrs_bits() {
+        let (_cuda, stream, fns) = setup_fns();
+        let (n_expert, k_used, tokens) = (4usize, 2usize, 7usize);
+        let ids: Vec<i32> = vec![0, 2, 0, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0];
+        let n_sel = ids.len();
+        assert_eq!(n_sel, tokens * k_used);
+        let d_ids = stream.clone_htod(&ids).unwrap();
+        let mut d_off = stream.alloc_zeros::<i32>(n_expert + 1).unwrap();
+        let mut d_sel = stream.alloc_zeros::<i32>(n_sel).unwrap();
+        let (ne_i32, ns_i32, k_i32) = (n_expert as i32, n_sel as i32, k_used as i32);
+        let (kind, zero_dptr, one) = (8i32, 0u64, 1i32);
+        let cfg = |x: u32, y: usize| LaunchConfig {
+            grid_dim: (x, y as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            let mut a = stream.launch_builder(&fns["q4e_group_moe_ids"]);
+            a.arg(&d_ids).arg(&mut d_off).arg(&mut d_sel).arg(&ne_i32).arg(&ns_i32);
+            a.launch(cfg(1, 1)).unwrap();
+        }
+        // rows * n_sel >= 16384 keeps the reference kernels at one warp per row.
+        let rows = 1173usize;
+        for width in Q8_GROUPED_WIDTHS.map(|w| w as usize) {
+            assert_eq!(
+                crate::cuda::matvec_warps_per_row(kind, rows as u32, n_sel as u32, width as u32),
+                1
+            );
+            let upload = |seed: u32| -> Vec<CudaSlice<u8>> {
+                (0..n_expert as u32)
+                    .map(|e| stream.clone_htod(&q8_0_bytes(rows, width, seed + e * 17)).unwrap())
+                    .collect()
+            };
+            let (gates, ups) = (upload(100), upload(500));
+            let ptrs = |v: &[CudaSlice<u8>]| {
+                let p: Vec<u64> = v.iter().map(|b| b.device_ptr(&stream).0).collect();
+                stream.clone_htod(&p).unwrap()
+            };
+            let (d_gp, d_up) = (ptrs(&gates), ptrs(&ups));
+            let d_x = stream.clone_htod(&test_wave(tokens * width, 41)).unwrap();
+            let d_acts = stream.clone_htod(&test_wave(n_sel * width, 59)).unwrap();
+            let mut out: Vec<CudaSlice<f32>> =
+                (0..4).map(|_| stream.alloc_zeros::<f32>(n_sel * rows).unwrap()).collect();
+            let (w_i32, r_i32) = (width as i32, rows as i32);
+            let gx = (rows as u32).div_ceil(8);
+            unsafe {
+                let mut a = stream.launch_builder(&fns["w4_packed_gate_up_rows_ptrs_z"]);
+                a.arg(&d_gp).arg(&kind).arg(&d_up).arg(&kind).arg(&d_x).arg(&mut out[0])
+                    .arg(&w_i32).arg(&r_i32).arg(&d_ids).arg(&k_i32).arg(&zero_dptr).arg(&one);
+                a.launch(cfg(gx, n_sel)).unwrap();
+                let mut b = stream.launch_builder(&fns["q4e_grouped_q8_0_gate_up_ptrs"]);
+                b.arg(&d_gp).arg(&d_up).arg(&d_x).arg(&mut out[1])
+                    .arg(&w_i32).arg(&r_i32).arg(&d_off).arg(&d_sel).arg(&k_i32);
+                b.launch(cfg(gx, n_expert)).unwrap();
+                let mut c = stream.launch_builder(&fns["w4_matvec_fast_ptrs_z"]);
+                c.arg(&d_gp).arg(&kind).arg(&d_acts).arg(&mut out[2]).arg(&w_i32).arg(&r_i32)
+                    .arg(&d_ids).arg(&one).arg(&one).arg(&zero_dptr).arg(&one);
+                c.launch(cfg(gx, n_sel)).unwrap();
+                let mut d = stream.launch_builder(&fns["q4e_grouped_q8_0_down_ptrs"]);
+                d.arg(&d_gp).arg(&d_acts).arg(&mut out[3]).arg(&w_i32).arg(&r_i32)
+                    .arg(&d_off).arg(&d_sel);
+                d.launch(cfg(gx, n_expert)).unwrap();
+            }
+            let host: Vec<Vec<f32>> = out.iter().map(|b| stream.clone_dtoh(b).unwrap()).collect();
+            assert!(host[0].iter().any(|v| *v != 0.0) && host[2].iter().any(|v| *v != 0.0));
+            assert_bits(&format!("gate_up width={width}"), &host[0], &host[1]);
+            assert_bits(&format!("down width={width}"), &host[2], &host[3]);
+        }
+    }
 
     fn ud_expert_bytes(kind: i32, n_expert: usize, rows: usize, width: usize, seed: u32) -> Vec<u8> {
         let bs = match kind {

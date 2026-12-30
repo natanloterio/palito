@@ -218,15 +218,23 @@ impl OffloadTensor {
     }
 
     pub fn host_meta(&self) -> super::cpu_bell::TensorHostMeta {
-        match &self.host {
-            HostStore::Full(buf) => super::cpu_bell::TensorHostMeta {
-                base: buf.as_slice().as_ptr() as usize,
-                expert_bytes: self.expert_bytes,
-                kind: self.kind,
-                width: self.width,
-                rows: self.rows,
+        super::cpu_bell::TensorHostMeta {
+            base: match &self.host {
+                HostStore::Full(buf) => buf.as_slice().as_ptr() as usize,
+                HostStore::Tiered { slot_offset, .. } => *slot_offset,
             },
-            HostStore::Tiered { .. } => super::cpu_bell::TensorHostMeta::EMPTY,
+            expert_bytes: self.expert_bytes,
+            kind: self.kind,
+            width: self.width,
+            rows: self.rows,
+        }
+    }
+
+    /// Pointer table for doorbell execution, where cold experts are marked for the CPU.
+    pub fn bell_ptrs(&self) -> &CudaSlice<u64> {
+        match self.host {
+            HostStore::Full(_) => &self.zptrs,
+            HostStore::Tiered { .. } => &self.ptrs,
         }
     }
 
@@ -383,9 +391,13 @@ impl ExpertLayerCache {
     }
 
     /// Sets the shared zeroed VRAM expert buffer pointer used by `zptrs` for cold
-    /// experts during doorbell execution, and uploads the updated `zptrs` tables.
+    /// experts during doorbell execution, and uploads the updated `zptrs` tables. In
+    /// `Tiered` mode `ptrs` already marks cold experts, so there is nothing to do.
     pub fn set_zero_slot(&mut self, zero_dptr: u64, stream: &Arc<CudaStream>) -> Result<()> {
         for t in &mut self.tensors {
+            if matches!(t.host, HostStore::Tiered { .. }) {
+                continue;
+            }
             t.zero_dptr = zero_dptr;
             let slot_base = t.slots_dptr;
             let eb = t.expert_bytes;

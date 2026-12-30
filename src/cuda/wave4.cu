@@ -74,6 +74,12 @@ __device__ __forceinline__ float iq4_nl_row_part(const u8 *w, const float *x, u6
     return warp_sum(acc);
 }
 
+// Whether the CPU computes this expert: its entry is the shared zero slot, or null in the
+// tables of the SSD tier.
+__device__ __forceinline__ bool w4_expert_is_cold(const u8 *p, unsigned long long zero_dptr) {
+    return p == nullptr || (unsigned long long)p == zero_dptr;
+}
+
 // Q8_0 row part for wave4 decode: like `q8_0_row_part`, with four blocks per lane
 // in flight per step (independent loads before the multiply-adds), since a single
 // 4-byte load per lane leaves the memory system half idle.
@@ -282,7 +288,7 @@ __device__ __forceinline__ void w4_iq_gate_up_rows_impl(
                     : matvec_warps_per_row(kind, rows, moe ? gridDim.y : 1, width);
     int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
     if (zero_dptr && gate_ptrs && moe) {
-        if ((unsigned long long)gate_ptrs[ids[selected]] == zero_dptr) {
+        if (w4_expert_is_cold(gate_ptrs[ids[selected]], zero_dptr)) {
             if (part == 0 && lane == 0 && row < rows) y[(u64)selected * rows + row] = 0.0f;
             return;
         }
@@ -524,7 +530,7 @@ __device__ __forceinline__ void w4_packed_gate_up_rows_impl(
                     : matvec_warps_per_row(gate_kind, rows, moe ? gridDim.y : 1, width);
     int part = warp % warps, row = blockIdx.x * (8 / warps) + warp / warps;
     if (zero_dptr && gate_ptrs && moe) {
-        if ((unsigned long long)gate_ptrs[ids[selected]] == zero_dptr) {
+        if (w4_expert_is_cold(gate_ptrs[ids[selected]], zero_dptr)) {
             if (part == 0 && lane == 0 && row < rows) y[(u64)selected * rows + row] = 0.0f;
             return;
         }
@@ -646,7 +652,7 @@ __device__ __forceinline__ void w4_matvec_impl(const u8 *w_dense, const u8 *cons
     int col = blockIdx.x % ncols;
     int part = warp % warps, row = (blockIdx.x / ncols) * (8 / warps) + warp / warps;
     if (zero_dptr && ptrs && moe) {
-        if ((unsigned long long)ptrs[ids[selected]] == zero_dptr) {
+        if (w4_expert_is_cold(ptrs[ids[selected]], zero_dptr)) {
             if (part == 0 && lane == 0 && row < rows) {
                 y[(u64)col * rows + (u64)selected * rows + row] = 0.0f;
             }
@@ -763,7 +769,7 @@ extern "C" __global__ void w4_bell_ring(const u8 *const *__restrict__ zptrs,
                     int k = t * k_used + u;
                     int e = ids[k];
                     if (e < 0 || e >= n_expert) continue;
-                    if ((unsigned long long)zptrs[e] == zero_dptr) {
+                    if (w4_expert_is_cold(zptrs[e], zero_dptr)) {
                         if (j < W4_BELL_MAX_JOBS) {
                             bell->e[j] = e;
                             bell->row[j] = t;

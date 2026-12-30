@@ -1507,6 +1507,10 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     lookup_draft_max: usize,
 }
 
+fn bell_dead_error() -> Error {
+    Error::Backend("CPU expert thread exited unexpectedly".into())
+}
+
 impl Drop for Qwen4ExpCuda {
     fn drop(&mut self) {
         if let Some(bell) = self.cpu_bell.as_mut() {
@@ -2321,14 +2325,13 @@ impl Qwen4ExpCuda {
         // 8G ~76.5-81.8% or AD-IQ3_S at 16G ~84-87%) or on scalar-only quants
         // (IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS), direct zero-copy PCIe reads are faster because
         // they avoid per-layer bell_ring/bell_add launches and host round-trips.
-        // In Tiered SSD mode the CPU doorbell is always off, whatever PALITO_BELL says.
+        // With the SSD tier the CPU reads the experts from the tier's RAM slots.
         let bell_env = std::env::var("PALITO_BELL").ok();
         let bell_auto = expert_total > 0
             && cached_total * 100 < 70 * expert_total
             && trunk_bell_avx2
             && super::cpu_bell::is_avx2();
         let want_bell = offload_experts
-            && !use_expert_tier
             && !any_fused_offload
             && max_expert_tensor_bytes > 0
             && match bell_env.as_deref() {
@@ -2368,6 +2371,7 @@ impl Qwen4ExpCuda {
                 w,
                 MOE_GROUP,
                 bell_force_warps1,
+                expert_tier.as_ref().map(super::expert_tier::ExpertTier::bell_source),
             )?;
             (Some(zslot), zdptr, Some(bseq), Some(bell))
         } else {
@@ -3303,7 +3307,7 @@ impl Qwen4ExpCuda {
         Ok(())
     }
 
-    /// Returns `Err` immediately if the SSD tier server thread exited unexpectedly
+    /// Returns `Err` immediately if the SSD tier or CPU expert thread exited unexpectedly
     /// so no subsequent request can hang or compute from the zeroed fallback buffer.
     #[inline]
     fn ensure_tier_alive(&self) -> Result<()> {
@@ -3312,7 +3316,16 @@ impl Qwen4ExpCuda {
         {
             return Err(tier.dead_error());
         }
+        if self.bell_is_dead() {
+            return Err(bell_dead_error());
+        }
         Ok(())
+    }
+
+    fn bell_is_dead(&self) -> bool {
+        self.cpu_bell
+            .as_ref()
+            .is_some_and(super::cpu_bell::CpuBell::is_dead)
     }
 
     /// Checks whether the SSD tier server recorded a read error during the current step.
@@ -3322,7 +3335,8 @@ impl Qwen4ExpCuda {
         let has_err = self
             .expert_tier
             .as_ref()
-            .is_some_and(super::expert_tier::ExpertTier::has_error);
+            .is_some_and(super::expert_tier::ExpertTier::has_error)
+            || self.bell_is_dead();
         if !has_err {
             return Ok(());
         }
@@ -3354,7 +3368,13 @@ impl Qwen4ExpCuda {
                 t.release_lease();
                 t.take_error()
             })
-            .unwrap_or_else(|| Error::Backend("tiered expert read failed".into()));
+            .unwrap_or_else(|| {
+                if self.bell_is_dead() {
+                    bell_dead_error()
+                } else {
+                    Error::Backend("tiered expert read failed".into())
+                }
+            });
         Err(err)
     }
 
@@ -4524,7 +4544,12 @@ impl Qwen4ExpCuda {
                     unsafe { args.launch(cfg) }.map_err(failure)?;
                 }
 
-                let use_tier = matches!(store, DevExpertStore::Offloaded { .. })
+                let use_bell = count <= MOE_GROUP
+                    && matches!(store, DevExpertStore::Offloaded { .. })
+                    && self.cpu_bell.is_some()
+                    && self.bell_seq.is_some();
+                let use_tier = !use_bell
+                    && matches!(store, DevExpertStore::Offloaded { .. })
                     && self.expert_tier.is_some();
                 if use_tier
                     && let DevExpertStore::Offloaded { cache, .. } = store
@@ -4558,10 +4583,6 @@ impl Qwen4ExpCuda {
                     unsafe { args.launch(cfg) }.map_err(failure)?;
                 }
 
-                let use_bell = count <= MOE_GROUP
-                    && matches!(store, DevExpertStore::Offloaded { .. })
-                    && self.cpu_bell.is_some()
-                    && self.bell_seq.is_some();
                 if use_bell
                     && let DevExpertStore::Offloaded { cache, .. } = store
                 {
@@ -4575,7 +4596,7 @@ impl Qwen4ExpCuda {
                     let hx_dptr = bell.h_x_dptr();
                     let zero_dptr = self.zero_dptr;
                     let il_i32 = il as i32;
-                    let gate_zptrs = &cache.tensors[0].zptrs;
+                    let gate_zptrs = cache.tensors[0].bell_ptrs();
                     let bell_seq = self.bell_seq.as_mut().expect("bell_seq");
                     let cfg = LaunchConfig {
                         grid_dim: (1, 1, 1),
@@ -5322,7 +5343,7 @@ impl Qwen4ExpCuda {
                                 let pslice = if use_tier {
                                     &eff_ptrs.expect("tier_eff_ptrs")[ti]
                                 } else if use_bell {
-                                    &t.zptrs
+                                    t.bell_ptrs()
                                 } else {
                                     &t.ptrs
                                 };
@@ -5359,14 +5380,14 @@ impl Qwen4ExpCuda {
                                 let g_ptrs_eff = if use_tier {
                                     &eff_ptrs.expect("tier_eff_ptrs")[0]
                                 } else if use_bell {
-                                    &gate.zptrs
+                                    gate.bell_ptrs()
                                 } else {
                                     &gate.ptrs
                                 };
                                 let u_ptrs_eff = if use_tier {
                                     &eff_ptrs.expect("tier_eff_ptrs")[1]
                                 } else if use_bell {
-                                    &up.zptrs
+                                    up.bell_ptrs()
                                 } else {
                                     &up.ptrs
                                 };

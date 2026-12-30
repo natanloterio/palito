@@ -14,6 +14,7 @@ use crate::cuda::split_memory::MappedHostBuffer;
 use crate::cuda::{CudaContext, failure};
 use crate::gguf::iq_tables::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, KSIGNS_IQ2XS};
 use crate::Result;
+use crate::expert_ram::{ExpertKey, Lease};
 use half::f16;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
@@ -43,7 +44,8 @@ pub(super) struct BellHeader {
 
 #[derive(Clone, Copy)]
 pub(super) struct TensorHostMeta {
-    pub base: usize, // *const u8 stored as usize for Send+Sync
+    /// Address of expert 0; with an [`ExpertSource`], the tensor's offset in an expert's slot.
+    pub base: usize,
     pub expert_bytes: usize,
     pub kind: i32,
     pub width: i32,
@@ -72,6 +74,13 @@ pub(super) struct LayerHostMeta {
     pub n_ff: usize,
 }
 
+/// Finds experts that do not have a fixed place in host memory (the SSD tier).
+pub(super) trait ExpertSource: Send + Sync {
+    /// Pins `experts` of `layer` in RAM, reading them from SSD if needed. `None` after an error,
+    /// which the source keeps for the thread that runs the model.
+    fn pin(&self, layer: usize, experts: &[u16]) -> Option<Lease>;
+}
+
 /// Statistics accumulated lock-free by the doorbell server thread.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct BellStats {
@@ -90,6 +99,8 @@ struct Job {
 /// Shared state between the doorbell server thread and its spin workers.
 struct WorkerShared {
     shutdown: AtomicBool,
+    /// The server thread panicked: outputs since then are not valid.
+    dead: AtomicBool,
     active: AtomicBool,
     parked: AtomicU32,
     epoch: AtomicU64,
@@ -116,6 +127,8 @@ struct WorkerShared {
     jobs: std::cell::UnsafeCell<[Job; BELL_MAX_JOBS]>,
     by: std::cell::UnsafeCell<[usize; BELL_MAX_JOBS]>,
     run_start: std::cell::UnsafeCell<[usize; BELL_MAX_JOBS + 1]>,
+    /// Host address of each unique expert's tensors for the current ring.
+    run_tensors: std::cell::UnsafeCell<[[usize; 3]; BELL_MAX_JOBS]>,
     acts: std::cell::UnsafeCell<Vec<f32>>,       // [BELL_MAX_JOBS * MAX_FF]
     down_vals: std::cell::UnsafeCell<Vec<f32>>,  // [BELL_MAX_JOBS * MAX_WIDTH]
     threads: std::sync::Mutex<Vec<thread::Thread>>,
@@ -151,6 +164,7 @@ impl CpuBell {
         width: usize,
         max_rows: usize,
         force_warps1: bool,
+        source: Option<Arc<dyn ExpertSource>>,
     ) -> Result<Self> {
         let header = MappedHostBuffer::<BellHeader>::alloc_zeroed(ctx, 1)?;
         let buf_elems = max_rows.max(MAX_ROWS) * width;
@@ -166,6 +180,7 @@ impl CpuBell {
 
         let shared = Arc::new(WorkerShared {
             shutdown: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
             active: AtomicBool::new(false),
             parked: AtomicU32::new(0),
             epoch: AtomicU64::new(0),
@@ -189,6 +204,7 @@ impl CpuBell {
             jobs: std::cell::UnsafeCell::new([Job { expert: 0, row: 0, weight: 0.0 }; BELL_MAX_JOBS]),
             by: std::cell::UnsafeCell::new([0; BELL_MAX_JOBS]),
             run_start: std::cell::UnsafeCell::new([0; BELL_MAX_JOBS + 1]),
+            run_tensors: std::cell::UnsafeCell::new([[0; 3]; BELL_MAX_JOBS]),
             acts: std::cell::UnsafeCell::new(vec![0.0; BELL_MAX_JOBS * MAX_FF]),
             down_vals: std::cell::UnsafeCell::new(vec![0.0; BELL_MAX_JOBS * width.max(MAX_WIDTH)]),
             threads: std::sync::Mutex::new(Vec::with_capacity(n_workers)),
@@ -242,6 +258,7 @@ impl CpuBell {
                     y_raw,
                     s_srv,
                     force_warps1,
+                    source,
                     r_srv,
                     j_srv,
                     u_srv,
@@ -284,6 +301,11 @@ impl CpuBell {
         {
             t.unpark();
         }
+    }
+
+    /// Whether the server thread exited unexpectedly. It never recovers.
+    pub fn is_dead(&self) -> bool {
+        self.shared.dead.load(Ordering::Acquire)
     }
 
     pub fn stats(&self) -> BellStats {
@@ -395,6 +417,25 @@ fn dispatch_phase(shared: &WorkerShared, phase: u32, n_tasks: u32) {
     }
 }
 
+/// If the doorbell thread panics, marks it dead and only then frees the waiting GPU, so whoever
+/// sees the aborted step's output also sees [`CpuBell::is_dead`].
+struct ServerExitGuard {
+    hdr_ptr: *mut BellHeader,
+    shared: Arc<WorkerShared>,
+}
+
+impl Drop for ServerExitGuard {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            return;
+        }
+        self.shared.dead.store(true, Ordering::Release);
+        fence(Ordering::Release);
+        // SAFETY: the mapped header outlives this thread, which `CpuBell::shutdown` joins.
+        unsafe { (&mut (*self.hdr_ptr).abort as *mut u32).write_volatile(1) };
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn server_loop(
     hdr_raw: RawPtr,
@@ -402,6 +443,7 @@ fn server_loop(
     y_raw: RawPtr,
     shared: Arc<WorkerShared>,
     force_warps1: bool,
+    source: Option<Arc<dyn ExpertSource>>,
     rings_stat: Arc<AtomicU64>,
     jobs_stat: Arc<AtomicU64>,
     unique_stat: Arc<AtomicU64>,
@@ -409,6 +451,7 @@ fn server_loop(
     let hdr_ptr = hdr_raw.0 as *mut BellHeader;
     let x_ptr = x_raw.0 as *const f32;
     let y_ptr = y_raw.0 as *mut f32;
+    let _exit_guard = ServerExitGuard { hdr_ptr, shared: Arc::clone(&shared) };
     let mut seen_ring = 0u32;
     let mut last_ring = Instant::now();
     let mut spins = 0u32;
@@ -423,7 +466,7 @@ fn server_loop(
             spins = 0;
 
             let (jobs_n, unique_n) = unsafe {
-                serve_one_ring(hdr_ptr, x_ptr, y_ptr, &shared, force_warps1)
+                serve_one_ring(hdr_ptr, x_ptr, y_ptr, &shared, force_warps1, source.as_deref())
             };
             fence(Ordering::Release);
             unsafe {
@@ -465,6 +508,7 @@ unsafe fn serve_one_ring(
     y_ptr: *mut f32,
     shared: &WorkerShared,
     force_warps1: bool,
+    source: Option<&dyn ExpertSource>,
 ) -> (usize, usize) {
     let hdr = &*hdr_ptr;
     let layer_idx = (hdr.layer as usize).min(shared.layers.len() - 1);
@@ -510,6 +554,30 @@ unsafe fn serve_one_ring(
         }
     }
     run_start[n_runs] = n_jobs;
+
+    // Held until the outputs are written, so no slot is reused while workers read it.
+    let mut lease = None;
+    if let Some(source) = source {
+        let mut experts = [0u16; BELL_MAX_JOBS];
+        for (u, e) in experts[..n_runs].iter_mut().enumerate() {
+            *e = jobs[by[run_start[u]]].expert as u16;
+        }
+        lease = source.pin(layer_idx, &experts[..n_runs]);
+        if lease.is_none() {
+            std::slice::from_raw_parts_mut(y_ptr, rows * width).fill(0.0);
+            return (n_jobs, n_runs);
+        }
+    }
+    let run_tensors = &mut *shared.run_tensors.get();
+    for (u, tensors) in run_tensors[..n_runs].iter_mut().enumerate() {
+        let expert = jobs[by[run_start[u]]].expert;
+        let slot = lease.as_ref().map(|l| {
+            l.ptr(ExpertKey { layer: layer_idx as u16, expert: expert as u16 }) as usize
+        });
+        for (addr, t) in tensors.iter_mut().zip(&meta.tensors[..meta.n_tensors]) {
+            *addr = t.base + slot.unwrap_or(expert * t.expert_bytes);
+        }
+    }
 
     let gate_meta = &meta.tensors[0];
     let down_meta = &meta.tensors[meta.n_tensors - 1];
@@ -589,6 +657,7 @@ fn run_phase_tasks(shared: &WorkerShared) {
     let jobs = unsafe { &*shared.jobs.get() };
     let by = unsafe { &*shared.by.get() };
     let run_start = unsafe { &*shared.run_start.get() };
+    let run_tensors = unsafe { &*shared.run_tensors.get() };
 
     if phase == 1 {
         let r_gu = shared.rows_per_gu_task.load(Ordering::Relaxed) as usize;
@@ -610,10 +679,9 @@ fn run_phase_tasks(shared: &WorkerShared) {
             let i0 = run_start[u];
             let i1 = run_start[u + 1];
             let m = i1 - i0;
-            let expert = jobs[by[i0]].expert;
 
-            let g_base = (gate_m.base + expert * gate_m.expert_bytes) as *const u8;
-            let u_base = (up_m.base + expert * up_m.expert_bytes) as *const u8;
+            let g_base = run_tensors[u][0] as *const u8;
+            let u_base = run_tensors[u][1] as *const u8;
             let g_row_bytes = gate_m.expert_bytes / n_ff;
             let u_row_bytes = up_m.expert_bytes / n_ff;
 
@@ -710,8 +778,7 @@ fn run_phase_tasks(shared: &WorkerShared) {
             let i0 = run_start[u];
             let i1 = run_start[u + 1];
             let m = i1 - i0;
-            let expert = jobs[by[i0]].expert;
-            let d_base = (down_m.base + expert * down_m.expert_bytes) as *const u8;
+            let d_base = run_tensors[u][meta.n_tensors - 1] as *const u8;
 
             let mut xs = [std::ptr::null::<f32>(); BELL_MAX_JOBS];
             for k in 0..m {

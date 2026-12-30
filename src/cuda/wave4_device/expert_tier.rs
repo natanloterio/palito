@@ -34,7 +34,10 @@
 //!    tables `eff0..2`.
 //!
 //! # Deadlock Freedom (`slots >= 2 * n_expert`)
-//! Only two threads ever call `RamTier::acquire`:
+//! Only these threads ever call `RamTier::acquire`:
+//! - The CPU doorbell thread (decode and MTP verify), which first drops the server
+//!   thread's lease, asks for at most one layer's misses and drops its own lease before it
+//!   acknowledges. It takes the place of the server thread below: never both at once.
 //! - The server thread (`palito-tier-srv`), which always drops its previous layer's
 //!   `Lease` before calling `acquire` and requests at most `n_expert` unique keys
 //!   (one layer's misses, even for a 96-row prefill chunk).
@@ -43,7 +46,7 @@
 //!   acquires keys reported resident by `contains()`, and caps each promotion batch
 //!   to at most `slots - n_expert` unique keys.
 //!
-//! Because neither thread ever calls `acquire` while holding a `Lease` (satisfying
+//! Because no thread ever calls `acquire` while holding a `Lease` (satisfying
 //! `RamTier`'s non-reentrancy contract) and `slots >= 2 * n_expert`:
 //! - When the host holds a promotion lease (`<= slots - n_expert` slots), at least
 //!   `n_expert` slots remain free or unpinned in the LRU, so
@@ -492,6 +495,14 @@ impl ExpertTier {
         self.pinned_slots.slot_bytes()
     }
 
+    /// Lets the CPU doorbell compute experts from this tier's RAM slots.
+    pub fn bell_source(&self) -> Arc<dyn super::cpu_bell::ExpertSource> {
+        Arc::new(BellSource {
+            ram_tier: Arc::clone(&self.ram_tier),
+            shared: Arc::clone(&self.shared),
+        })
+    }
+
     /// Wakes the server thread so it is hot and spinning before MoE layers ring.
     #[inline]
     pub fn wake(&self) {
@@ -619,6 +630,49 @@ impl ExpertTier {
         if let Some(h) = self.server.take() {
             let _ = h.join();
         }
+    }
+}
+
+/// Serves the CPU doorbell from the tier. Its rings and the tier server's come from the same
+/// CUDA stream, so only one of the two threads is ever serving.
+struct BellSource {
+    ram_tier: Arc<RamTier<PinnedSlots>>,
+    shared: Arc<TierServerShared>,
+}
+
+impl super::cpu_bell::ExpertSource for BellSource {
+    fn pin(&self, layer: usize, experts: &[u16]) -> Option<Lease> {
+        let t0 = Instant::now();
+        // The kernels that read the tier server's last lease ran before this ring. Dropping it
+        // keeps `n_expert` slots reclaimable (see "Deadlock Freedom").
+        *self.shared.held_lease.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if self.shared.has_error.load(Ordering::Acquire) {
+            return None;
+        }
+        let keys: Vec<ExpertKey> = experts
+            .iter()
+            .map(|&expert| ExpertKey { layer: layer as u16, expert })
+            .collect();
+        let lease = match self.ram_tier.acquire(&keys) {
+            Ok(lease) => Some(lease),
+            Err(err) => {
+                self.shared
+                    .error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert(err);
+                self.shared.has_error.store(true, Ordering::Release);
+                None
+            }
+        };
+        self.shared
+            .serve_ns
+            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        self.shared.rings.fetch_add(1, Ordering::Relaxed);
+        self.shared
+            .experts_served
+            .fetch_add(experts.len() as u64, Ordering::Relaxed);
+        lease
     }
 }
 
@@ -1012,6 +1066,167 @@ mod tests {
             expert_bytes_total: 512,
         }];
         assert!(PinnedSlots::new(&ctx, 2, 512, valid, loader).is_ok());
+    }
+
+    /// Serves Q8_0 blocks that differ by file offset; `fail` makes every read an error.
+    struct BlockLoader {
+        fail: Arc<AtomicBool>,
+    }
+
+    fn q8_0_blocks(offset: u64, out: &mut [u8]) {
+        for (b, block) in out.chunks_mut(34).enumerate() {
+            block[..2].copy_from_slice(&0x2c00u16.to_le_bytes()); // scale 0.25
+            for (i, v) in block[2..].iter_mut().enumerate() {
+                *v = (offset as usize / 34 * 7 + b * 31 + i * 13) as u8;
+            }
+        }
+    }
+
+    impl ExpertSpanLoader for BlockLoader {
+        fn read_many(&self, jobs: &mut [(ReadSpan, &mut [u8])]) -> Result<()> {
+            if self.fail.load(Ordering::Acquire) {
+                return Err(Error::Backend("injected read failure".into()));
+            }
+            for (span, out) in jobs.iter_mut() {
+                q8_0_blocks(span.offset, out);
+            }
+            Ok(())
+        }
+    }
+
+    /// The CPU must compute the same outputs from the tier's slots as from experts at fixed
+    /// addresses, while slots are evicted and reused, and a failed read must reach the caller.
+    #[test]
+    fn bell_computes_experts_from_tier_slots() {
+        use super::super::cpu_bell::{BellHeader, CpuBell, LayerHostMeta, TensorHostMeta};
+        let _serial = SERVER_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(ctx) = CudaContext::new(0) else {
+            return;
+        };
+        const W: usize = 64;
+        const FF: usize = 32;
+        const N_EXPERT: usize = 8;
+        // gate and up are [W, FF], down is [FF, W]: all take the same bytes in Q8_0.
+        let expert_bytes = W * FF / 32 * 34;
+        let slot_tensor = align_up_256(expert_bytes);
+        let layers = 4;
+        let file_offset = |layer: usize, t: usize| ((layer * 3 + t) * N_EXPERT * expert_bytes) as u64;
+        let mut ram = vec![0u8; layers * 3 * N_EXPERT * expert_bytes];
+        q8_0_blocks(0, &mut ram);
+        for (e, chunk) in ram.chunks_mut(expert_bytes).enumerate() {
+            q8_0_blocks((e * expert_bytes) as u64, chunk);
+        }
+
+        let layouts = (0..layers)
+            .map(|l| TierLayerLayout {
+                tensors: (0..3)
+                    .map(|t| TierTensorLayout {
+                        file_idx: 0,
+                        file_offset: file_offset(l, t),
+                        expert_bytes,
+                        slot_offset: t * slot_tensor,
+                    })
+                    .collect(),
+                expert_bytes_total: 3 * expert_bytes as u64,
+            })
+            .collect();
+        let metas = |base: &dyn Fn(usize, usize) -> usize| -> Vec<LayerHostMeta> {
+            (0..layers)
+                .map(|l| LayerHostMeta {
+                    tensors: std::array::from_fn(|t| TensorHostMeta {
+                        base: base(l, t),
+                        expert_bytes,
+                        kind: 8,
+                        width: if t == 2 { FF } else { W } as i32,
+                        rows: if t == 2 { W } else { FF } as i32,
+                    }),
+                    n_tensors: 3,
+                    fused: false,
+                    n_expert: N_EXPERT,
+                    width: W,
+                    n_ff: FF,
+                })
+                .collect()
+        };
+        let fail = Arc::new(AtomicBool::new(false));
+        let factory = {
+            let fail = Arc::clone(&fail);
+            ExpertLoaderFactory(Arc::new(move |_| {
+                Ok(Arc::new(BlockLoader { fail: Arc::clone(&fail) }) as Arc<dyn ExpertSpanLoader>)
+            }))
+        };
+        let slot_bytes = 3 * slot_tensor;
+        // Half of the experts fit, so later rings evict earlier ones.
+        let ram_limit = (2 * N_EXPERT * slot_bytes) as u64;
+        let tier =
+            ExpertTier::new(&ctx, &[], layouts, N_EXPERT, slot_bytes, ram_limit, Some(factory)).unwrap();
+        let ram_base = ram.as_ptr() as usize;
+        let fixed_metas = metas(&|l, t| ram_base + file_offset(l, t) as usize);
+        let mut fixed = CpuBell::new(&ctx, fixed_metas, W, 1, true, None).unwrap();
+        let slot_metas = metas(&|_, t| t * slot_tensor);
+        let mut tiered = CpuBell::new(&ctx, slot_metas, W, 1, true, Some(tier.bell_source())).unwrap();
+
+        // Plays the GPU's part of the handshake.
+        let ring = |bell: &mut CpuBell, seq: u32, layer: usize, jobs: &[(i32, i32)]| -> Vec<u32> {
+            for (i, x) in bell.h_x.as_mut_slice().iter_mut().enumerate() {
+                *x = ((i * 37 + seq as usize * 11) % 97) as f32 / 48.0 - 1.0;
+            }
+            let hdr: *mut BellHeader = bell.header.as_mut_slice().as_mut_ptr();
+            bell.wake();
+            // SAFETY: `hdr` is valid until `bell` drops; no kernel runs in this test.
+            unsafe {
+                for (j, &(expert, row)) in jobs.iter().enumerate() {
+                    (&raw mut (*hdr).e[j]).write_volatile(expert);
+                    (&raw mut (*hdr).row[j]).write_volatile(row);
+                    (&raw mut (*hdr).w[j]).write_volatile(0.5 + j as f32);
+                }
+                (&raw mut (*hdr).layer).write_volatile(layer as i32);
+                (&raw mut (*hdr).n_jobs).write_volatile(jobs.len() as i32);
+                (&raw mut (*hdr).rows).write_volatile(2);
+                fence(Ordering::Release);
+                (&raw mut (*hdr).ring).write_volatile(seq);
+                let t0 = Instant::now();
+                while (&raw const (*hdr).ack).read_volatile() != seq {
+                    assert!(t0.elapsed() < Duration::from_secs(5), "ring never acknowledged");
+                    std::hint::spin_loop();
+                }
+            }
+            fence(Ordering::Acquire);
+            bell.h_y.as_slice()[..2 * W].iter().map(|v| v.to_bits()).collect()
+        };
+
+        let mut seq = 0u32;
+        for round in 0..3i32 {
+            for layer in 0..layers {
+                seq += 1;
+                let e = |i: i32| (i * 3 + round) % N_EXPERT as i32;
+                // Expert `e(0)` serves both rows.
+                let jobs = [(e(0), 0), (e(1), 0), (e(2), 0), (e(0), 1), (e(3), 1), (e(4), 1)];
+                let want = ring(&mut fixed, seq, layer, &jobs);
+                assert!(want.iter().any(|&b| f32::from_bits(b) != 0.0));
+                assert_eq!(ring(&mut tiered, seq, layer, &jobs), want, "round {round} layer {layer}");
+            }
+        }
+        assert!(tier.stats().evictions > 0, "the test must reuse slots: {:?}", tier.stats());
+        assert!(!tier.has_error());
+
+        // Experts not used above, so they are read again; the ring is still acknowledged.
+        fail.store(true, Ordering::Release);
+        for layer in 0..layers {
+            seq += 1;
+            let jobs: Vec<(i32, i32)> = (0..N_EXPERT as i32).map(|e| (e, 0)).collect();
+            ring(&mut tiered, seq, layer, &jobs);
+        }
+        let err = tier.take_error().expect("the read error must be reported");
+        assert!(err.to_string().contains("injected read failure"), "unexpected error: {err}");
+        assert!(!tier.has_error());
+
+        // The next request works again.
+        fail.store(false, Ordering::Release);
+        seq += 1;
+        let jobs = [(1, 0), (6, 1)];
+        let want = ring(&mut fixed, seq, 0, &jobs);
+        assert_eq!(ring(&mut tiered, seq, 0, &jobs), want);
     }
 
     #[test]

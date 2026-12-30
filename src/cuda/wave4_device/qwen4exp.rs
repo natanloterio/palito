@@ -4290,7 +4290,8 @@ impl Qwen4ExpCuda {
                 {
                     let k_cache = &self.slots[slot_idx].keys[q_idx];
                     let v_cache = &self.slots[slot_idx].values[q_idx];
-                    if need_sparse {
+                    let split_rows = count <= MOE_GROUP && start_pos + 1 > 16;
+                    if need_sparse && !split_rows {
                         let sel_stride_i32 = self.sel_stride as i32;
                         let cfg_i = LaunchConfig {
                             grid_dim: (heads as u32, count as u32, 1),
@@ -4311,7 +4312,7 @@ impl Qwen4ExpCuda {
                         args_i.arg(&kv_heads_i32);
                         args_i.arg(&hd_i32);
                         unsafe { args_i.launch(cfg_i) }.map_err(failure)?;
-                    } else if count <= MOE_GROUP && start_pos + 1 > 16 {
+                    } else if split_rows {
                         // Decode attention per row (MTP verify, short chunks): row r is
                         // the query at position start_pos + r, launched in one grid.
                         let pos_i32 = start_pos as i32;
@@ -4325,7 +4326,11 @@ impl Qwen4ExpCuda {
                         };
                         let mut args_s = self
                             .stream
-                            .launch_builder(&self.functions["w4_attend_split_decode"]);
+                            .launch_builder(&self.functions[if need_sparse {
+                                "w4_qsa_attend_split"
+                            } else {
+                                "w4_attend_split_decode"
+                            }]);
                         args_s.arg(&self.work.q);
                         args_s.arg(k_cache);
                         args_s.arg(v_cache);
@@ -4335,6 +4340,12 @@ impl Qwen4ExpCuda {
                         args_s.arg(&hd_i32);
                         args_s.arg(&pos_i32);
                         args_s.arg(&max_splits_i32);
+                        let sel_stride_i32 = self.sel_stride as i32;
+                        if need_sparse {
+                            args_s.arg(&self.work.sel_indices);
+                            args_s.arg(&self.work.sel_counts);
+                            args_s.arg(&sel_stride_i32);
+                        }
                         unsafe { args_s.launch(cfg_s) }.map_err(failure)?;
 
                         let combine_splits = if count == 1 {
@@ -7111,6 +7122,61 @@ mod tests {
                     assert_eq!(sel[t * stride..][..expected.len()], expected[..], "start={start_pos} t={t} distinct={distinct}");
                 }
             }
+        }
+    }
+
+    /// The split decode kernels attend the selected tokens as `w4_qsa_attend_indexed` does.
+    #[test]
+    fn qsa_attend_split_matches_indexed() {
+        let Ok(cuda) = CudaContext::new(0) else {
+            return;
+        };
+        let stream = cuda.default_stream();
+        let (major, minor) = cuda.compute_capability().unwrap();
+        let f = compile_wave4_functions(&cuda, major, minor, None, KvFormat::F32).unwrap();
+        let (heads, kv_heads, head_dim, stride) = (16usize, 2usize, 256usize, 2052usize);
+        for (count, start_pos) in [(1usize, 2500usize), (4, 2500), (4, 2049)] {
+            let n_ctx = start_pos + count;
+            let q = stream.clone_htod(&test_wave(count * heads * head_dim, 7919)).unwrap();
+            let k = stream.clone_htod(&test_wave(n_ctx * kv_heads * head_dim, 104_729)).unwrap();
+            let v = stream.clone_htod(&test_wave(n_ctx * kv_heads * head_dim, 1_299_709)).unwrap();
+            let counts: Vec<i32> = (0..count).map(|t| 2048 + t as i32 % 4).collect();
+            let mut sel = vec![-1i32; count * stride];
+            for t in 0..count {
+                // Drop one run of tokens in the middle, a different one per row.
+                let skip = start_pos + t + 1 - counts[t] as usize;
+                let gap = 100 + 300 * t;
+                for (i, s) in sel[t * stride..][..counts[t] as usize].iter_mut().enumerate() {
+                    *s = (if i < gap { i } else { i + skip }) as i32;
+                }
+            }
+            let (d_sel, d_counts) = (stream.clone_htod(&sel).unwrap(), stream.clone_htod(&counts).unwrap());
+            let mut want = stream.alloc_zeros::<f32>(count * heads * head_dim).unwrap();
+            let mut got = stream.alloc_zeros::<f32>(count * heads * head_dim).unwrap();
+            let mut partials = stream.alloc_zeros::<f32>(count * heads * ATTN_MAX_SPLITS * (head_dim + 2)).unwrap();
+            let [h, kvh, hd, st, pos, splits] =
+                [heads, kv_heads, head_dim, stride, start_pos, ATTN_MAX_SPLITS].map(|x| x as i32);
+            let cfg = |y: usize, z: usize| LaunchConfig {
+                grid_dim: (heads as u32, y as u32, z as u32),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut b = stream.launch_builder(&f["w4_qsa_attend_indexed"]);
+            b.arg(&q).arg(&k).arg(&v).arg(&d_sel).arg(&d_counts).arg(&st).arg(&mut want).arg(&h).arg(&kvh).arg(&hd);
+            unsafe { b.launch(cfg(count, 1)) }.unwrap();
+            let mut b = stream.launch_builder(&f["w4_qsa_attend_split"]);
+            b.arg(&q).arg(&k).arg(&v).arg(&mut partials).arg(&h).arg(&kvh).arg(&hd).arg(&pos).arg(&splits);
+            b.arg(&d_sel).arg(&d_counts).arg(&st);
+            unsafe { b.launch(cfg(ATTN_MAX_SPLITS, count)) }.unwrap();
+            let combine = if count == 1 { splits } else { -(pos + 1) };
+            let mut b = stream.launch_builder(&f["w4_attend_combine_decode"]);
+            b.arg(&partials).arg(&mut got).arg(&hd).arg(&combine).arg(&0i32);
+            unsafe { b.launch(cfg(count, 1)) }.unwrap();
+            let (want, got) = (stream.clone_dtoh(&want).unwrap(), stream.clone_dtoh(&got).unwrap());
+            for (i, (w, g)) in want.iter().zip(&got).enumerate() {
+                assert!((w - g).abs() < 1e-3, "count={count} start={start_pos} i={i}: {w} vs {g}");
+            }
+            assert!(want.iter().any(|w| w.abs() > 0.01));
         }
     }
 

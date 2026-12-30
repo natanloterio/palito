@@ -2,7 +2,7 @@
 """Palito, llama.cpp and tandem.cpp on one MoE model that does not fit in VRAM plus RAM.
 
 Every cell starts a fresh server with 16 GiB of VRAM (a ballast process holds the rest,
-except 1 GiB left to the desktop), inside a cgroup limited to RAM GiB with no swap, after dropping the model file
+except what the desktop and the driver need), inside a cgroup limited to RAM GiB with no swap, after dropping the model file
 from the page cache (posix_fadvise, no root needed). Each round sends five prompts, one at
 a time, 512 tokens each. A tag at the start of every prompt keeps the prefix caches of the
 engines from answering a later round.
@@ -29,6 +29,9 @@ VRAM_GIB, PORT, TOKENS = 16, 8393, 512
 # GNOME freezes until the session restarts. llama.cpp and tandem.cpp get it
 # as an extra margin; Palito, which takes a limit instead, gets that much less.
 DESKTOP_GIB = 1
+# Palito's limit counts its buffers, not the CUDA context and kernels, which take up to 1 GiB
+# more. The ballast leaves this much on top so that DESKTOP_GIB really stays free.
+DRIVER_GIB = 1
 LONG = ("document", "Summarize this document, then list its five most important facts:\n\n"
         + (HERE.parents[1] / "docs/technical-reference.md").read_text()[:12000])
 PROMPTS = (*C1_PROMPTS, LONG)
@@ -43,9 +46,9 @@ def command(engine: str, model: str, ram: int) -> list[str]:
                 "--context", "8192", "--parallel", "1", "--port", str(PORT)]
     if engine == "llama.cpp":
         return [os.environ["LLAMA_DIR"] + "/build/bin/llama-server", *llama, "--moe-cache-fit",
-                "--fit-target", str(512 + DESKTOP_GIB * 1024), "--spec-type", "draft-mtp"]
+                "--fit-target", str(512 + (DESKTOP_GIB + DRIVER_GIB) * 1024), "--spec-type", "draft-mtp"]
     return [os.environ["TANDEM_DIR"] + "/build/bin/tandem-server", *llama,
-            "-cmoe", "--moe-cache-mib", "auto", "--moe-cache-margin-mib", str(512 + DESKTOP_GIB * 1024)]
+            "-cmoe", "--moe-cache-mib", "auto", "--moe-cache-margin-mib", str(512 + (DESKTOP_GIB + DRIVER_GIB) * 1024)]
 
 
 def mem_available() -> int:
@@ -82,7 +85,7 @@ def run_cell(engine: str, model: str, ram: int, rounds: int, log_dir: Path) -> d
     base = mem_available()
     log = open(log_dir / f"{engine}-{ram}g.log", "w")
     cmd = command(engine, model, ram)
-    with Ballast.for_cap({"cap_mode": "ballast"}, VRAM_GIB + DESKTOP_GIB):
+    with Ballast.for_cap({"cap_mode": "ballast"}, VRAM_GIB + DESKTOP_GIB + DRIVER_GIB):
         ram_sampler = RamSampler(base)
         ram_sampler.start()
         t0 = time.time()

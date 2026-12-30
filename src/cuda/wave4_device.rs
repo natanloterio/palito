@@ -257,6 +257,7 @@ pub(in crate::cuda) const WAVE4_KERNELS: &[&str] = &[
     "w4_qsa_score_pools",
     "w4_qsa_select_tokens",
     "w4_qsa_attend_indexed",
+    "w4_qsa_attend_split",
 ];
 
 pub(in crate::cuda) fn compile_wave4_functions(

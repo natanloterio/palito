@@ -196,6 +196,32 @@ the experts outside VRAM take about 60% of the time and choosing attention token
 UD-IQ1_S, before and after in A-B-B-A order at 8 and 24 GiB of VRAM: same tokens, decode within
 0.6%.
 
+## Decode After the Offload Fix
+
+Same script, server and prompts. Palito master is `24e74f3`. Raw data: `data/offload-decode.jsonl`.
+Mean decode tok/s, 512 tokens per prompt; two rounds at 44 GiB, one at 24 GiB.
+
+| RAM | Engine | All prompts | Short prompts | Document |
+|---:|---|---:|---:|---:|
+| 44 GiB (no SSD use) | Palito, before | 64.8 | 74 | 29 |
+| 44 GiB (no SSD use) | Palito, after | 132.3 | 136 | 116 |
+| 44 GiB (no SSD use) | tandem.cpp | 160.0 | 162 | 153 |
+| 24 GiB | Palito, before | 57.3 | 65 | 28 |
+| 24 GiB | Palito, after | 63.8 | 66 | 56 |
+
+What was slow, found with `nsys`:
+
+- The GPU read Q8_0 experts outside VRAM over PCIe while computing them: 45% of the decode time
+  without a drafter and 54% with MTP, where every row read the same expert again. The CPU now
+  computes them, as it already did for IQ3_S, IQ4_XS and Q4_K.
+- Past 2,048 tokens, choosing the attended tokens took 2.6 ms per attention layer. It now uses a
+  bisection and picks the same tokens.
+- Sparse attention used one GPU block per head. It is now split like dense attention.
+
+The CPU path needs every expert in RAM, so with the SSD tier on only the two attention changes
+help. With the CPU path the greedy text can differ from the PCIe path: the sums are added in
+another order. UD-IQ1_S at 8 GiB of VRAM gives the same tokens, within 0.6% of the speed before.
+
 ## Usage
 
 ### Record a Trace

@@ -109,6 +109,12 @@ pub(crate) struct ServeArgs {
     #[arg(long, alias = "gpu-memory-limit", value_name = "SIZE",
         value_parser = crate::cli_ui::parse_size, help_heading = "Backend")]
     gpu_memory_limit_bytes: Option<u64>,
+    /// RAM for the experts of a Qwen4 MoE model that do not fit in VRAM (e.g. 24GiB); the
+    /// rest is read from SSD as needed (Linux) [default: free RAM minus 4 GiB].
+    #[cfg(feature = "cuda")]
+    #[arg(long = "ram-limit", value_name = "SIZE",
+        value_parser = crate::cli_ui::parse_size, help_heading = "Backend")]
+    ram_limit_bytes: Option<u64>,
     /// Directory for the persistent CUDA kernel cache [default: ~/.cache/palito/kernels].
     #[arg(long, env = "PALITO_CUDA_KERNEL_CACHE", value_name = "DIR",
         value_hint = ValueHint::DirPath, help_heading = "Backend", hide_short_help = true)]
@@ -237,6 +243,8 @@ pub(crate) fn run(mut args: ServeArgs) -> palito::Result<()> {
         threads: args.threads,
         gpu_device: args.gpu_device,
         gpu_memory_limit_bytes: args.gpu_memory_limit_bytes,
+        #[cfg(feature = "cuda")]
+        ram_limit_bytes: args.ram_limit_bytes,
         kernel_cache_dir: args.cuda_kernel_cache.clone(),
         #[cfg(feature = "cuda")]
         kv_cache: args.kv_cache.unwrap_or_default(),

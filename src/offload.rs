@@ -147,6 +147,12 @@ pub fn build_layer_slab_layout(matrices: &[(usize, u32)], align: usize) -> Layer
     }
 }
 
+/// RAM budget for offloaded MoE experts when the user sets none: available RAM minus
+/// 4 GiB, or `None` (no limit) where available RAM cannot be read.
+pub fn default_expert_ram_limit() -> Option<u64> {
+    Some(available_host_ram_bytes(4 << 30)).filter(|&bytes| bytes > 0)
+}
+
 /// Returns available host RAM in bytes minus `safety_margin_bytes` (Linux `/proc/meminfo`).
 pub fn available_host_ram_bytes(safety_margin_bytes: u64) -> u64 {
     let Ok(text) = fs::read_to_string(Path::new("/proc/meminfo")) else {

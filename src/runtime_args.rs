@@ -167,6 +167,12 @@ pub(crate) struct RuntimeArgs {
     #[arg(long, alias = "gpu-memory-limit", value_name = "SIZE", value_parser = cli_ui::parse_size,
         help_heading = "CUDA")]
     gpu_memory_limit_bytes: Option<u64>,
+    /// RAM for the experts of a Qwen4 MoE model that do not fit in VRAM (e.g. 24GiB); the
+    /// rest is read from SSD as needed (Linux) [default: free RAM minus 4 GiB].
+    #[cfg(feature = "cuda")]
+    #[arg(long = "ram-limit", value_name = "SIZE", value_parser = cli_ui::parse_size,
+        help_heading = "CUDA")]
+    ram_limit_bytes: Option<u64>,
     /// Directory for the persistent CUDA kernel cache
     /// [default: $PALITO_CUDA_KERNEL_CACHE, else $XDG_CACHE_HOME/palito/kernels or ~/.cache/palito/kernels].
     #[cfg(feature = "cuda")]
@@ -323,6 +329,7 @@ impl RuntimeArgs {
             if backend != LocalBackend::Cuda
                 && (self.gpu_device.is_some()
                     || self.gpu_memory_limit_bytes.is_some()
+                    || self.ram_limit_bytes.is_some()
                     || self.cuda_kernel_cache.is_some()
                     || self
                         .cuda_matmul
@@ -418,6 +425,9 @@ impl RuntimeArgs {
         if let Some(limit) = self.gpu_memory_limit_bytes {
             options.memory_limit_bytes = limit;
         }
+        options.ram_limit_bytes = self
+            .ram_limit_bytes
+            .or_else(palito::offload::default_expert_ram_limit);
         // Same default as `run`/`chat`/`serve` (Engine::open): without it,
         // `generate` recompiled every NVRTC kernel on each run (~46 s load).
         options.kernel_cache_dir = self
@@ -477,6 +487,7 @@ impl RuntimeArgs {
             prefill_chunk: self.prefill_chunk,
             gpu_device: self.gpu_device.unwrap_or(0),
             gpu_memory_limit_bytes: self.gpu_memory_limit_bytes,
+            ram_limit_bytes: self.ram_limit_bytes,
             kernel_cache_dir: self.cuda_kernel_cache.clone(),
             cuda_matmul: self.cuda_matmul,
             kv_cache: self.kv_cache.unwrap_or_default(),

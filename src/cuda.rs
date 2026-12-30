@@ -258,9 +258,8 @@ pub struct CudaOptions {
     /// Optional Living Model auto-tuning configuration (live telemetry, idle 1-bit
     /// quantization, zero-peak VRAM overlay loading, and surgical Vault auto-healing).
     pub auto_tune: Option<crate::autotune::AutoTuneConfig>,
-    /// Internal RAM budget in bytes for tiered SSD MoE expert offloading (Task 6 adds `--ram-limit`).
-    /// `None` keeps the all-in-RAM offload path unchanged.
-    #[doc(hidden)]
+    /// Host RAM in bytes for offloaded Qwen4 MoE experts (`--ram-limit`). Experts beyond it
+    /// are read from SSD. `None` keeps every offloaded expert in RAM.
     pub ram_limit_bytes: Option<u64>,
     /// Internal injectable span loader factory for testing SSD read error handling.
     #[doc(hidden)]

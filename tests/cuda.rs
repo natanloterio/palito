@@ -1331,6 +1331,58 @@ fn ssd_tier_q8_0_short_comparison() {
 }
 
 #[test]
+fn ram_limit_too_small_names_minimum() {
+    let path = std::path::Path::new(QWEN4_IQ1S_PATH);
+    if !path.exists() {
+        eprintln!("skipping: model missing at {}", path.display());
+        return;
+    }
+    let config = Config { context_tokens: 512, batch_tokens: 512, prefill_chunk: 96, threads: 4 };
+    let options = qwen4_ssd_options(4 << 30, Some(1 << 20), palito::cuda::DraftMode::None, None);
+    let err = palito::cuda::open_backend(path, &config, options).err().expect("1 MiB must be refused");
+    let msg = err.to_string();
+    assert!(msg.contains("too small") && msg.contains("need at least"), "{msg}");
+}
+
+#[test]
+fn ram_limit_unused_when_it_fits() {
+    let path = std::path::Path::new(QWEN4_IQ1S_PATH);
+    if !path.exists() {
+        eprintln!("skipping: model missing at {}", path.display());
+        return;
+    }
+    let config = Config { context_tokens: 512, batch_tokens: 512, prefill_chunk: 96, threads: 4 };
+    let limit = Some(QWEN4_IQ1S_EXPERT_BYTES);
+    let options = qwen4_ssd_options(4 << 30, limit, palito::cuda::DraftMode::None, None);
+    let be = palito::cuda::open_backend(path, &config, options).expect("open");
+    assert!(be.expert_tier_stats().is_none(), "no SSD tier when all experts fit in RAM");
+}
+
+#[test]
+fn context_is_not_shrunk_before_offload() {
+    let path = std::path::Path::new(QWEN4_Q8_0_PATH);
+    if !path.exists() {
+        eprintln!("skipping: model missing at {}", path.display());
+        return;
+    }
+    // Through the engine, as `serve` does: the model needs 60 GB, so only offloading its
+    // experts leaves room for the context.
+    for context_tokens in [Some(8192), None] {
+        let engine = palito::engine::Engine::open(path, &palito::engine::EngineOptions {
+            device: palito::engine::Device::Cuda,
+            context_tokens,
+            gpu_memory_limit_bytes: Some(16 << 30),
+            ram_limit_bytes: Some(8 << 30),
+            ..Default::default()
+        })
+        .expect("open Q8_0 under 16 GiB");
+        let got = engine.context_tokens();
+        eprintln!("requested {context_tokens:?}, got {got}");
+        assert!(got >= 8192, "context shrunk to {got}");
+    }
+}
+
+#[test]
 fn ssd_tier_multi_slot_shrink() {
     let path = std::path::Path::new(QWEN4_IQ1S_PATH);
     if !path.exists() {

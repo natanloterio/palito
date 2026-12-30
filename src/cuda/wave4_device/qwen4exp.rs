@@ -2197,6 +2197,7 @@ impl Qwen4ExpCuda {
         };
 
         let mut expert_host_bytes = 0u64;
+        let mut expert_vram_bytes = 0u64;
         let mut max_expert_tensor_bytes = 0usize;
         let mut any_fused_offload = false;
         let mut trunk_bell_avx2 = true;
@@ -2252,20 +2253,22 @@ impl Qwen4ExpCuda {
                 }
                 cached += cache.n_slots();
                 expert_host_bytes += cache.host_bytes();
-                weight_bytes_gpu += cache.bytes_per_slot() * cache.n_slots() as u64;
+                let vram_bytes = cache.bytes_per_slot() * cache.n_slots() as u64;
+                expert_vram_bytes += vram_bytes;
+                weight_bytes_gpu += vram_bytes;
             }
             cached_total = cached;
             expert_total = p.n_expert * per_slot.len();
             if let Some(tier) = expert_tier.as_mut() {
                 tier.warm(warm_candidates)?;
-                let ram_bytes = (tier.slots() as u64) * (tier.slot_bytes() as u64);
+                let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+                let ram = (tier.slots() as u64 * tier.slot_bytes() as u64)
+                    .min(expert_host_bytes.saturating_sub(expert_vram_bytes));
                 eprintln!(
-                    "palito: qwen4exp expert SSD tier: {cached} of {expert_total} experts cached in VRAM \
-                     ({:.2} GiB slots), {} slots ({:.2} GiB) in pinned RAM cache, {:.2} GiB on SSD",
-                    expert_slot_budget as f64 / (1u64 << 30) as f64,
-                    tier.slots(),
-                    ram_bytes as f64 / (1u64 << 30) as f64,
-                    expert_host_bytes as f64 / (1u64 << 30) as f64
+                    "palito: experts: {:.2} GiB in VRAM, {:.2} GiB in RAM, {:.2} GiB on SSD",
+                    gib(expert_vram_bytes),
+                    gib(ram),
+                    gib(expert_host_bytes.saturating_sub(expert_vram_bytes + ram))
                 );
             } else {
                 eprintln!(
@@ -2955,7 +2958,7 @@ impl Qwen4ExpCuda {
             self.swap_in_flight = true;
         }
         if any_offloaded && std::env::var("PALITO_EXPERT_STATS").is_ok_and(|v| v == "1") {
-            let (mut hits, mut routed) = (0u64, 0u64);
+            let (mut hits, mut routed, mut moe_layers) = (0u64, 0u64, 0u64);
             for layer in &self.layers {
                 if let DevFfn::Moe {
                     store: DevExpertStore::Offloaded { cache, .. },
@@ -2964,6 +2967,7 @@ impl Qwen4ExpCuda {
                 {
                     hits += cache.hits;
                     routed += cache.routed;
+                    moe_layers += 1;
                 }
             }
             let bell_suffix = if let Some(bell) = self.cpu_bell.as_ref() {
@@ -2978,8 +2982,17 @@ impl Qwen4ExpCuda {
             } else {
                 String::new()
             };
+            let tier_suffix = self.expert_tier.as_ref().map_or_else(String::new, |tier| {
+                let st = tier.stats();
+                let tokens = routed / (moe_layers * self.params.n_expert_used as u64).max(1);
+                format!(
+                    ", RAM hit rate {:.1}%, {:.2} MB read from SSD per token",
+                    100.0 * st.hits as f64 / (st.hits + st.misses).max(1) as f64,
+                    st.bytes_read as f64 / 1e6 / tokens.max(1) as f64
+                )
+            });
             eprintln!(
-                "palito: expert cache hit rate {:.1}% ({hits} of {routed} expert reads), {} experts moved{bell_suffix}",
+                "palito: expert cache hit rate {:.1}% ({hits} of {routed} expert reads), {} experts moved{bell_suffix}{tier_suffix}",
                 100.0 * hits as f64 / routed.max(1) as f64,
                 self.experts_moved
             );

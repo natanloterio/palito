@@ -65,9 +65,9 @@ Raw per-cell JSON (local, not committed): `results/qwen4-atomic/r5-b9-h2h` (head
 | 32 GiB | llama.cpp | 89.3 | 0.53 s | **2.0 s** |
 | 32 GiB | tandem.cpp | **129.1** | **0.32 s** | 2.1 s |
 
-Palito is behind here: tandem.cpp decodes about twice as fast, and both engines start answering a long prompt sooner. The SSD is not the main reason, since Palito decodes at 65.5 tok/s with every expert in RAM. Palito ran with a 15 GiB VRAM limit in this table; the other engines ran earlier the same day in a 16 GiB budget. Method, builds, conditions and raw data: [benchmarks/moe-ssd](../benchmarks/moe-ssd/README.md).
+The Palito rows are 0.30.0, where tandem.cpp decoded about twice as fast and both engines started answering a long prompt sooner. The SSD was not the main reason, since that version decoded at 65.5 tok/s with every expert in RAM. Palito ran with a 15 GiB VRAM limit in this table; the other engines ran earlier the same day in a 16 GiB budget. Method, builds, conditions and raw data: [benchmarks/moe-ssd](../benchmarks/moe-ssd/README.md).
 
-Since 0.30.0 the CPU computes the experts that are not in VRAM. In shorter runs of the same test Palito decodes at 89.5 tok/s with 16 GiB and 107.3 with 24 GiB; tandem.cpp made 96.1 and 110.7 in the same session. See [Decode With the SSD Tier After the CPU Path](../benchmarks/moe-ssd/README.md#decode-with-the-ssd-tier-after-the-cpu-path).
+Since 0.31.0 the CPU computes the experts that are not in VRAM. In shorter runs of the same test Palito decodes at 89.5 tok/s with 16 GiB and 107.3 with 24 GiB; tandem.cpp made 96.1 and 110.7 in the same session. See [Decode With the SSD Tier After the CPU Path](../benchmarks/moe-ssd/README.md#decode-with-the-ssd-tier-after-the-cpu-path). Long prompts also start sooner, but both other engines are still ahead there.
 
 ---
 

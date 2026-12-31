@@ -1,0 +1,13 @@
+{"build": "before", "model": "AD-IQ3_S", "vram_limit_gib": 7, "ttft_s": 6.426, "decode_tok_s": 164.0, "log": "k-side-ad-7-1"}
+{"build": "after", "model": "AD-IQ3_S", "vram_limit_gib": 7, "ttft_s": 5.549, "decode_tok_s": 166.8, "log": "k-tile-ad-7-1"}
+{"build": "before", "model": "AD-IQ3_S", "vram_limit_gib": 15, "ttft_s": 4.294, "decode_tok_s": 286.6, "log": "k-side-ad-15-1"}
+{"build": "before", "model": "AD-IQ3_S", "vram_limit_gib": 15, "ttft_s": 4.299, "decode_tok_s": 285.9, "log": "k-side-ad-15-2"}
+{"build": "after", "model": "AD-IQ3_S", "vram_limit_gib": 15, "ttft_s": 3.399, "decode_tok_s": 292.6, "log": "k-tile-ad-15-1"}
+{"build": "after", "model": "AD-IQ3_S", "vram_limit_gib": 15, "ttft_s": 3.401, "decode_tok_s": 291.1, "log": "k-tile-ad-15-2"}
+{"build": "before", "model": "UD-IQ1_S", "vram_limit_gib": 7, "ttft_s": 4.72, "decode_tok_s": 212.4, "log": "k-side-ud-7-1"}
+{"build": "after", "model": "UD-IQ1_S", "vram_limit_gib": 7, "ttft_s": 4.653, "decode_tok_s": 217.4, "log": "k-tile-ud-7-1"}
+{"build": "before", "model": "Q8_0", "vram_limit_gib": 7, "ttft_s": 9.27, "decode_tok_s": 64.7, "log": "k-side-q8-7-1"}
+{"build": "after", "model": "Q8_0", "vram_limit_gib": 7, "ttft_s": 8.376, "decode_tok_s": 64.2, "log": "k-tile-q8-7-1"}
+{"build": "before", "model": "Q8_0", "vram_limit_gib": 15, "ttft_s": 7.07, "decode_tok_s": 130.4, "log": "k-side-q8-15-1"}
+{"build": "after", "model": "Q8_0", "vram_limit_gib": 15, "ttft_s": 6.145, "decode_tok_s": 132.6, "log": "k-tile-q8-15-1"}
+{"build": "after", "model": "Q8_0", "vram_limit_gib": 15, "ttft_s": 6.143, "decode_tok_s": 134.5, "log": "k-tile-q8-15-2"}

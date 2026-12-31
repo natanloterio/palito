@@ -246,6 +246,59 @@ three stalled without reading more from the SSD than in its normal round, so the
 likely cause, but this was not confirmed. The table leaves those rounds out and the data file
 keeps them.
 
+## 512-Token Prompt Chunks for Every Format
+
+Outside Q8_0 at 14 GiB or more, a prompt chunk was still 96 tokens, or 32 below 14 GiB, so the
+experts outside VRAM were read over PCIe again for every chunk. A chunk is now up to 512 tokens
+with every format, as long as its buffers take at most 1/16 of the VRAM left for experts. The
+n-gram layer and the MTP block work through it 64 tokens at a time, which cuts the buffers by
+about 40%.
+
+`palito bench`, the 4,200-token document, MTP, 256 tokens. "VRAM" is `--gpu-memory-limit`. Before
+is `f9822a2`. Every pair of runs generated the same tokens. Rows are in
+`data/prefill-chunk.jsonl`; where there are two runs the table has their mean.
+
+| Model | VRAM | RAM limit | First token before | After | Decode before | After |
+|---|---:|---:|---:|---:|---:|---:|
+| AD-IQ3_S | 7 GiB | none | 13.0 s | 6.4 s | 176 | 164 |
+| AD-IQ3_S | 15 GiB | none | 4.7 s | 4.3 s | 299 | 288 |
+| UD-IQ1_S | 4 GiB | none | 9.2 s | 6.3 s | 107 | 96 |
+| UD-IQ1_S | 7 GiB | none | 6.1 s | 4.6 s | 220 | 217 |
+| Q8_0 | 7 GiB | none | 32.9 s | 9.3 s | 69 | 65 |
+| Q8_0 | 7 GiB | 16 GiB | 46.7 s | 33.1 s | 47 | 44 |
+| Q8_0 | 15 GiB | none | 7.1 s | 7.0 s | 131 | 133 |
+| Q8_0 | 15 GiB | 22 GiB | 8.2 s | 8.5 s | 112 | 114 |
+
+Decode is slower because the buffers leave room for fewer experts. After a short prompt, over six
+runs of each build, it loses 4% with AD-IQ3_S at 7 GiB and UD-IQ1_S at 4 GiB, and 1% with AD-IQ3_S
+at 15 GiB.
+
+What was left: the Q8_0 matrices outside the experts (`q4e_q8_0_c8_4r`) took about 1.85 s of this
+document whatever the chunk, which was 46% of the prefill time with AD-IQ3_S at 15 GiB. The next
+section makes them faster.
+
+## Faster Q8_0 Matrices Outside the Experts
+
+`q4e_q8_0_tiled` computes 64 rows x 64 tokens per GPU block and reads each weight once for them.
+It is used when there are at least 128 such blocks, for example 8192 rows x 64 tokens; below that
+`q4e_q8_0_c8_4r` is faster and still runs. Same document and options as above. Rows are in
+`data/q8-tiled-prefill.jsonl`; the 15 GiB "after" rows and both AD-IQ3_S 15 GiB rows are means of
+two runs, the others one run.
+
+| Model | VRAM | First token before | After | Same 256 tokens |
+|---|---:|---:|---:|---|
+| AD-IQ3_S | 7 GiB | 6.4 s | 5.6 s | yes |
+| AD-IQ3_S | 15 GiB | 4.3 s | 3.4 s | yes |
+| UD-IQ1_S | 7 GiB | 4.7 s | 4.7 s | yes |
+| Q8_0 | 7 GiB | 9.3 s | 8.4 s | no, from token 51 |
+| Q8_0 | 15 GiB | 7.1 s | 6.1 s | no, from token 51 |
+
+**It is not bit-exact with the previous kernel.** It adds the same products in another order. One
+matrix differs by less than one part in a million, but the difference grows through the model: after
+this document the Q8_0 logits differ by at most 0.38 (cosine 0.9991), with the same five most likely
+tokens in the same order. Greedy text can therefore differ from earlier versions, and between chunk
+sizes. Five designs that kept the old order made no difference on the real model.
+
 ## Usage
 
 ### Record a Trace

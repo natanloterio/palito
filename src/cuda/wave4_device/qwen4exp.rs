@@ -764,11 +764,12 @@ fn compile_prefill_fast_functions(
         + g_start;
     let g_end = k_src[g1_start..].find("};").expect("iq1s_grid end") + g1_start + 2;
     let pf_src = format!(
-        "{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}",
         &k_src[g_start..g_end],
         W4_PREFILL_FAST_CU,
         include_str!("qwen4exp_ud_prefill.cu"),
-        include_str!("qwen4exp_q8_prefill.cu")
+        include_str!("qwen4exp_q8_prefill.cu"),
+        include_str!("qwen4exp_q8_tile.cu")
     );
     let ptx = crate::cuda::cache::compile(
         cache_dir,
@@ -782,6 +783,7 @@ fn compile_prefill_fast_functions(
     let mod_pf = cuda.load_module(ptx).map_err(failure)?;
     for &name in &[
         "q4e_q8_0_c8_4r",
+        "q4e_q8_0_tiled",
         "q4e_group_moe_ids",
         "q4e_grouped_iq4xs_gate_up_ptrs",
         "q4e_grouped_iq3s_gate_up_ptrs",
@@ -801,11 +803,35 @@ fn compile_prefill_fast_functions(
     Ok(())
 }
 
+/// Rows and tokens of one block of `q4e_q8_0_tiled` (`TILE` in the kernel).
+const Q8_TILE: u32 = 64;
+
+/// Whether `q4e_q8_0_tiled` beats `q4e_q8_0_c8_4r`. Its blocks are large, so it needs about 128
+/// of them to keep the GPU busy; with fewer it is up to 30 times slower (measured on an RTX 5090).
+fn q8_tiled_is_faster(rows: i32, tokens: i32) -> bool {
+    const MIN_TILES: i64 = 128;
+    let tile = i64::from(Q8_TILE);
+    i64::from(tokens) >= tile && i64::from(rows) * i64::from(tokens) >= MIN_TILES * tile * tile
+}
+
 macro_rules! q4e_project {
     ($self:ident, $t:expr, $x:expr, $y:expr, $n:expr) => {{
         let t: &DeviceTensor = $t;
         let n_i32: i32 = $n;
-        if n_i32 >= 8 && t.kind == 8 && t.width % 32 == 0 && t.rows >= 64 {
+        let q8_0 = n_i32 >= 8 && t.kind == 8 && t.width % 32 == 0 && t.rows >= 64;
+        if q8_0 && q8_tiled_is_faster(t.rows, n_i32) {
+            w4_launch!(
+                $self,
+                "q4e_q8_0_tiled",
+                ((n_i32 as u32).div_ceil(Q8_TILE), (t.rows as u32).div_ceil(Q8_TILE), 1); 256,
+                &t.bytes,
+                $x,
+                $y,
+                &t.width,
+                &t.rows,
+                &n_i32
+            );
+        } else if q8_0 {
             w4_launch!(
                 $self,
                 "q4e_q8_0_c8_4r",
@@ -7324,6 +7350,80 @@ mod tests {
                     g.to_bits(),
                     "q4e_q8_0_c8_4r mismatch at ({rows}x{width}, T={tokens}) idx={i}: ref={r} got={g}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_prefill_q8_0_tiled_needs_enough_blocks() {
+        // (rows, tokens, faster) as measured on an RTX 5090.
+        for (rows, tokens, faster) in [
+            (12288, 32, false),
+            (12288, 64, true),
+            (8192, 512, true),
+            (2048, 128, false),
+            (2048, 256, true),
+            (1024, 256, false),
+            (1024, 512, true),
+            (260, 512, false),
+        ] {
+            assert_eq!(q8_tiled_is_faster(rows, tokens), faster, "{rows} rows, {tokens} tokens");
+        }
+    }
+
+    /// The tiled kernel adds in another order than `prefill_matmul_8`, so it is held to the
+    /// exact sum (f64) instead of to the same bits: its error must stay at f32 rounding level.
+    #[test]
+    fn qwen4_prefill_q8_0_tiled_matches_the_exact_sum() {
+        let (_cuda, stream, fns) = setup_fns();
+        const GUARD: usize = 64;
+        for &(rows, width, tokens) in &[
+            (64usize, 512usize, 64usize),
+            (67, 512, 75),
+            (5, 96, 13),
+            (130, 2048, 129),
+            (1, 32, 1),
+        ] {
+            let w_host = q8_0_bytes(rows, width, (rows * 31 + width) as u32);
+            let x_host = test_wave(tokens * width, 73);
+            let d_w = stream.clone_htod(&w_host).unwrap();
+            let d_x = stream.clone_htod(&x_host).unwrap();
+            let mut d_y = stream.clone_htod(&vec![f32::NAN; tokens * rows + GUARD]).unwrap();
+            let (w_i32, r_i32, t_i32) = (width as i32, rows as i32, tokens as i32);
+            unsafe {
+                let mut a = stream.launch_builder(&fns["q4e_q8_0_tiled"]);
+                a.arg(&d_w).arg(&d_x).arg(&mut d_y).arg(&w_i32).arg(&r_i32).arg(&t_i32);
+                a.launch(LaunchConfig {
+                    grid_dim: (
+                        (tokens as u32).div_ceil(Q8_TILE),
+                        (rows as u32).div_ceil(Q8_TILE),
+                        1,
+                    ),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                }).unwrap();
+            }
+            let got = stream.clone_dtoh(&d_y).unwrap();
+            assert!(got[tokens * rows..].iter().all(|v| v.is_nan()), "wrote past the output");
+            let row_bytes = width / 32 * 34;
+            for t in 0..tokens {
+                for r in 0..rows {
+                    let (mut sum, mut size) = (0f64, 0f64);
+                    for (b, block) in w_host[r * row_bytes..][..row_bytes].chunks(34).enumerate() {
+                        let d = half::f16::from_le_bytes([block[0], block[1]]).to_f64();
+                        for e in 0..32 {
+                            let x = x_host[t * width + b * 32 + e] as f64;
+                            let term = d * (block[2 + e] as i8) as f64 * x;
+                            sum += term;
+                            size += term.abs();
+                        }
+                    }
+                    let g = got[t * rows + r] as f64;
+                    assert!(
+                        (g - sum).abs() <= 1e-6 * size,
+                        "({rows}x{width}, T={tokens}) row {r} token {t}: got {g}, exact {sum}"
+                    );
+                }
             }
         }
     }

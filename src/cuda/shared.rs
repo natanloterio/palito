@@ -99,9 +99,9 @@ pub(super) fn mmq_projection_source() -> String {
 /// quantize32_q8 (one s8 plane per 32 activations, llama.cpp's q8_1 precision)
 /// followed by the INT8 tensor-core MMQ of the main backend (output [token][rows]).
 pub(super) struct MmqWork {
-    values: cudarc::driver::CudaSlice<i8>,
-    scales: cudarc::driver::CudaSlice<f32>,
-    sums: cudarc::driver::CudaSlice<i32>,
+    pub(super) values: cudarc::driver::CudaSlice<i8>,
+    pub(super) scales: cudarc::driver::CudaSlice<f32>,
+    pub(super) sums: cudarc::driver::CudaSlice<i32>,
     status: cudarc::driver::CudaSlice<i32>,
     zero_ids: cudarc::driver::CudaSlice<i32>,
     shared: HashMap<&'static str, u32>,
@@ -122,8 +122,11 @@ pub(super) const MMQ_PAIR_KERNELS: [&str; 6] = [
     "mmq_splitk_reduce",
 ];
 
-/// Split-K partials of [`MmqWork::new_pair`] (floats): 32 MiB.
-const MMQ_PAIR_SPLIT_FLOATS: usize = 8 << 20;
+/// Blocks (128 rows x 32 tokens each) a split-K S16 projection may have: two per SM of an
+/// RTX 5090.
+const MMQ_PAIR_SPLIT_BLOCKS: u32 = 340;
+/// Split-K partials of [`MmqWork::new_pair`] (floats): what that many blocks write (5.3 MiB).
+const MMQ_PAIR_SPLIT_FLOATS: usize = MMQ_PAIR_SPLIT_BLOCKS as usize * 128 * 32;
 
 impl MmqWork {
     /// Loads [`MMQ_PROJECTION_KERNELS`] into `functions`, opts the pipelined kernels in to
@@ -173,14 +176,55 @@ impl MmqWork {
         Ok(work)
     }
 
+    /// VRAM of [`MmqWork::new_pair`] for `max_inputs` values.
+    pub(super) fn pair_bytes(max_inputs: usize) -> u64 {
+        let values = 2 * max_inputs.next_multiple_of(16);
+        // One s8 per value, an f32 scale and an i32 sum per 32 of them.
+        (values + values / 32 * 8 + MMQ_PAIR_SPLIT_FLOATS * 4) as u64
+    }
+
+    /// Whether `tokens` inputs of `width` values fit in the activation buffers.
+    pub(super) fn holds(&self, width: i32, tokens: usize) -> bool {
+        let planes = if self.pair { 2 } else { 1 };
+        planes * tokens * width as usize <= self.values.len()
+    }
+
+    /// Quantizes `x[..count]` into the two s8 planes `values[..count]` and `values[count..]`,
+    /// with a factor small enough for any s8 weights.
+    pub(super) fn quantize_pair(
+        &mut self,
+        stream: &Arc<cudarc::driver::CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        x: &cudarc::driver::CudaSlice<f32>,
+        count: i32,
+    ) -> crate::Result<()> {
+        debug_assert!(self.pair && count % 32 == 0);
+        debug_assert!(2 * count as usize <= self.values.len());
+        let mut args = stream.launch_builder(&functions["quantize32_residual_pair_q8w"]);
+        args.arg(x);
+        args.arg(&mut self.values);
+        args.arg(&mut self.scales);
+        args.arg(&mut self.sums);
+        args.arg(&count);
+        args.arg(&mut self.status);
+        unsafe {
+            args.launch(cudarc::driver::LaunchConfig {
+                grid_dim: ((count as u32).div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        Ok(())
+    }
+
     /// Whether a (kind, width, rows) projection of `tokens` inputs runs on MMQ:
     /// Q4_K / Q5_K / Q6_K / Q8_0, 256-multiple widths, whole 128-row tiles.
     pub(super) fn fits(&self, kind: i32, width: i32, rows: i32, tokens: usize) -> bool {
-        let planes = if self.pair { 2 } else { 1 };
         matches!(kind, 8 | 12 | 13 | 14)
             && width % 256 == 0
             && rows % 128 == 0
-            && planes * tokens * width as usize <= self.values.len()
+            && self.holds(width, tokens)
     }
 
     /// y[token][rows] = x[token][width] . W^T on INT8 tensor cores.
@@ -320,10 +364,9 @@ impl MmqWork {
 /// K splits (powers of two, each a multiple of 256 columns) bringing a few-block S16
 /// projection towards two blocks per SM (RTX 5090: 170 SMs), within the partials buffer.
 fn pair_splits(width: i32, rows: i32, tokens: i32, blocks: u32) -> u32 {
-    let max_blocks: u32 = 340;
     let mut splits = 1u32;
     while (width as u32).is_multiple_of(splits * 2 * 256)
-        && blocks * splits * 2 <= max_blocks
+        && blocks * splits * 2 <= MMQ_PAIR_SPLIT_BLOCKS
         && (splits as usize * 2) * tokens as usize * rows as usize <= MMQ_PAIR_SPLIT_FLOATS
     {
         splits *= 2;

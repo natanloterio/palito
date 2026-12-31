@@ -62,17 +62,19 @@ def _resolve_assets_root() -> Path:
 ROOT = _resolve_assets_root()
 WORKTREE_ROOT = Path(__file__).resolve().parent.parent.parent
 BIG5_DIR = Path(__file__).resolve().parent
-RAW_DIR = BIG5_DIR / "raw"
+RAW_DIR = Path(os.environ.get("BIG5_RAW_DIR", BIG5_DIR / "raw"))
 VENV_DIR = ROOT / "target" / "big5-venvs"
 BIG5_MODELS = ROOT / "target" / "big5-models"
 LOCK_PATH = "/tmp/palito-gpu.lock"
 
 PALITO_BIN = os.environ.get("PALITO_BIN", os.path.expanduser("~/.local/bin/palito"))
-LLAMA_SERVER_BIN = str(ROOT / "target/benchmark-llama-cuda13/bin/llama-server")
+LLAMA_SERVER_BIN = os.environ.get("LLAMA_SERVER_BIN", str(ROOT / "target/benchmark-llama-cuda13/bin/llama-server"))
 LLAMA_CUDA_LIB = str(ROOT / ".venv-cuda-bench/lib/python3.11/site-packages/nvidia/cu13/lib")
 OLLAMA_BIN = "/usr/local/bin/ollama"
 VLLM_BIN = "/home/loterio/anaconda3/bin/vllm"
 SGLANG_PY = str(VENV_DIR / "sglang/bin/python")
+# BIG5_NATIVE=1 runs vLLM and SGLang from the Python installs above instead of the Docker images.
+NATIVE_SERVERS = os.environ.get("BIG5_NATIVE") == "1"
 EXL3_PY = str(VENV_DIR / "exl3/bin/python")
 
 # Pinned Docker images by digest (verified via `docker images --digests`)
@@ -915,6 +917,9 @@ def launch_vllm(model_path: str, max_model_len: int = 8192, prefix_cache: bool =
         VLLM_IMAGE,
         *server_flags,
     ]
+    if NATIVE_SERVERS:
+        server_flags[1] = model_path
+        cmd = [VLLM_BIN, "serve", *server_flags]
     log_file = RAW_DIR / f"_vllm_{port}.log"
     t_spawn = time.perf_counter()
     with open(log_file, "w") as lf:
@@ -931,8 +936,8 @@ def launch_vllm(model_path: str, max_model_len: int = 8192, prefix_cache: bool =
             "sampler": sampler,
             "proc": proc,
             "log_file": log_file,
-            "docker_image": VLLM_IMAGE,
-            "docker_tag": VLLM_TAG,
+            "docker_image": None if NATIVE_SERVERS else VLLM_IMAGE,
+            "docker_tag": None if NATIVE_SERVERS else VLLM_TAG,
             "gpu_mem_util": gpu_mem_util,
             "non_default_flags": server_flags,
         }
@@ -964,6 +969,9 @@ def launch_sglang(model_path: str, context_len: int = 8192, prefix_cache: bool =
         "python3", "-m", "sglang.launch_server",
         *server_flags,
     ]
+    if NATIVE_SERVERS:
+        server_flags[1] = model_path
+        cmd = [SGLANG_PY, "-m", "sglang.launch_server", *server_flags]
     log_file = RAW_DIR / f"_sglang_{port}.log"
     t_spawn = time.perf_counter()
     with open(log_file, "w") as lf:
@@ -980,8 +988,8 @@ def launch_sglang(model_path: str, context_len: int = 8192, prefix_cache: bool =
             "sampler": sampler,
             "proc": proc,
             "log_file": log_file,
-            "docker_image": SGLANG_IMAGE,
-            "docker_tag": SGLANG_TAG,
+            "docker_image": None if NATIVE_SERVERS else SGLANG_IMAGE,
+            "docker_tag": None if NATIVE_SERVERS else SGLANG_TAG,
             "mem_frac": mem_frac,
             "non_default_flags": server_flags,
         }
@@ -1090,7 +1098,7 @@ def run_suite1(args):
                     ]
                     eng["sizes"][str(sz)] = summarize_samples(samps)
                 eng["telemetry"] = srv["sampler"].stop()
-                entry["engines"]["palito_v0.20_pure"] = eng
+                entry["engines"]["palito_pure_decode"] = eng
 
         # 2. llama.cpp CUDA 13 (fa-on, cache_prompt=False + symmetric cold nonce)
         with gpu_lock():
@@ -1935,7 +1943,7 @@ def run_suite5(args):
             save_json("suite5_concurrency.json", out)
 
     # 3. vLLM Qwen3-8B-FP8 (pinned Docker digest, prefix cache OFF & ON)
-    if Path(qwen8b_fp8).exists() and any(Path(qwen8b_fp8).glob("*.safetensors")) and shutil.which("docker"):
+    if Path(qwen8b_fp8).exists() and any(Path(qwen8b_fp8).glob("*.safetensors")) and (NATIVE_SERVERS or shutil.which("docker")):
         fstats = file_size_stats(Path(qwen8b_fp8))
         for pc in (False, True):
             key = f"vllm_0.26_qwen3_8b_fp8_pc_{'on' if pc else 'off'}"
@@ -1981,7 +1989,7 @@ def run_suite5(args):
             save_json("suite5_concurrency.json", out)
 
     # 4. SGLang Qwen3-8B-FP8 (pinned Docker digest, prefix cache OFF & ON)
-    if Path(qwen8b_fp8).exists() and any(Path(qwen8b_fp8).glob("*.safetensors")) and shutil.which("docker"):
+    if Path(qwen8b_fp8).exists() and any(Path(qwen8b_fp8).glob("*.safetensors")) and (NATIVE_SERVERS or shutil.which("docker")):
         fstats = file_size_stats(Path(qwen8b_fp8))
         for pc in (False, True):
             key = f"sglang_qwen3_8b_fp8_pc_{'on' if pc else 'off'}"

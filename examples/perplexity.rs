@@ -43,6 +43,10 @@ struct Args {
         default_value = "auto"
     )]
     kv_cache: palito::cuda::KvCacheType,
+    /// VRAM limit in GiB (default: free VRAM). A MoE model that does not fit keeps experts in RAM.
+    #[cfg(feature = "cuda")]
+    #[arg(long)]
+    gpu_memory_limit_gib: Option<u64>,
 }
 
 fn open(args: &Args) -> Result<Box<dyn Backend>> {
@@ -72,6 +76,7 @@ fn open(args: &Args) -> Result<Box<dyn Backend>> {
             palito::cuda::CudaOptions {
                 matmul,
                 kv_cache: args.kv_cache,
+                memory_limit_bytes: args.gpu_memory_limit_gib.map_or(u64::MAX, |gib| gib << 30),
                 ..Default::default()
             },
         );

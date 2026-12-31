@@ -7,7 +7,7 @@ use crate::cuda::{
     Backend, CudaContext, CudaFunction, CudaMatmul, CudaOptions, CudaSlice, CudaStream,
     DeviceTensor, HashMap, KvCacheType, LaunchConfig, PushKernelArg, failure,
     kv::{KvBuffer, KvFormat},
-    generic_matvec_kernel, matvec_grid, result as cuda_result, sys,
+    generic_matvec_kernel, matvec_grid, result as cuda_result, shared::MmqWork, sys,
 };
 use crate::reference::state::{State, greedy};
 use crate::reference::wave4::qwen4exp::{
@@ -803,6 +803,51 @@ fn compile_prefill_fast_functions(
     Ok(())
 }
 
+/// Loads the int8 tensor-core prompt projections (mmq.cu) other architectures use under
+/// `int8-fast`. Activations take two s8 planes (about 15 bits): as fast here as one plane, and
+/// 250 times closer to the f32 kernels.
+fn load_int8_prefill(
+    cuda: &Arc<CudaContext>,
+    major: i32,
+    minor: i32,
+    cache_dir: Option<&Path>,
+    stream: &Arc<CudaStream>,
+    functions: &mut HashMap<&'static str, CudaFunction>,
+    max_inputs: usize,
+) -> Result<MmqWork> {
+    let source = format!(
+        "#define CUDA_PACKED_DECODE 1\n#define CUDA_NATIVE_HALF 1\n{}\n{}",
+        include_str!("../kernels.cu"),
+        crate::cuda::shared::mmq_projection_source()
+    );
+    let ptx = crate::cuda::cache::compile(
+        cache_dir,
+        &source,
+        crate::cuda::CompileOptions {
+            fmad: Some(false),
+            options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+            ..Default::default()
+        },
+    )?;
+    let module = cuda.load_module(ptx).map_err(failure)?;
+    MmqWork::new_pair(cuda, &module, stream, functions, max_inputs)
+}
+
+/// Whether the int8 tensor-core projection beats the f32 kernels (measured on an RTX 5090):
+/// it needs enough work to pay for quantizing the activations. Decode and MTP batches have too
+/// few tokens, so they never take it.
+fn int8_prefill_is_faster(kind: i32, rows: i32, width: i32, tokens: i32) -> bool {
+    const MIN_TOKENS: i32 = 16;
+    let min_products: i64 = match kind {
+        12 | 13 => 1 << 24,
+        8 => 1 << 26,
+        _ => return false,
+    };
+    tokens >= MIN_TOKENS
+        && width % 256 == 0
+        && i64::from(rows) * i64::from(width) * i64::from(tokens) >= min_products
+}
+
 /// Rows and tokens of one block of `q4e_q8_0_tiled` (`TILE` in the kernel).
 const Q8_TILE: u32 = 64;
 
@@ -819,7 +864,23 @@ macro_rules! q4e_project {
         let t: &DeviceTensor = $t;
         let n_i32: i32 = $n;
         let q8_0 = n_i32 >= 8 && t.kind == 8 && t.width % 32 == 0 && t.rows >= 64;
-        if q8_0 && q8_tiled_is_faster(t.rows, n_i32) {
+        let int8 = $self.int8_prefill.as_mut().filter(|work| {
+            int8_prefill_is_faster(t.kind, t.rows, t.width, n_i32)
+                && work.holds(t.width, n_i32 as usize)
+        });
+        if let Some(work) = int8 {
+            work.project(
+                &$self.stream,
+                &$self.functions,
+                &t.bytes,
+                t.kind,
+                t.width,
+                t.rows,
+                $x,
+                $y,
+                n_i32,
+            )?;
+        } else if q8_0 && q8_tiled_is_faster(t.rows, n_i32) {
             w4_launch!(
                 $self,
                 "q4e_q8_0_tiled",
@@ -1528,6 +1589,9 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     prompt_rebalance_pending: bool,
     dump_profile: Option<std::path::PathBuf>,
     expert_trace: Option<ExpertTrace>,
+    /// Int8 tensor-core prompt projections (`int8-fast`, Ampere or newer);
+    /// `PALITO_Q4E_INT8_PREFILL=0` keeps the f32 kernels.
+    int8_prefill: Option<MmqWork>,
     /// Bit-exact Q4_K/Q5_K prefill matmuls (`q4e_q{4,5}k_c16`); `PALITO_Q4E_QK_PREFILL=0`
     /// falls back to `prefill_matmul_8`.
     q4e_qk_prefill: bool,
@@ -1856,6 +1920,10 @@ impl Qwen4ExpCuda {
         if options.draft.mode == crate::cuda::DraftMode::Mtp && mtp_model.is_none() {
             eprintln!("palito: qwen4exp --draft mtp: the model has no MTP block; decoding plainly");
         }
+        let use_int8_prefill = options.matmul == CudaMatmul::Int8Fast
+            && major >= 8
+            && std::env::var("PALITO_Q4E_INT8_PREFILL").map_or(true, |v| v != "0");
+        let max_projection_in = hc_dim.max(q_w).max(p.inner).max(max_dense_ff).max(w);
         let calc_work_bytes = |cap: usize, ctx: usize, v_floats: usize, offload: bool| -> u64 {
             let n_pool = if p.kpool > 0 {
                 (ctx / p.kpool).max(1)
@@ -1907,7 +1975,12 @@ impl Qwen4ExpCuda {
                     floats += MOE_GROUP * p.n_expert_used * (p.n_ff_exp + w);
                 }
             }
-            (floats * 4 + cap * 16 + 8192) as u64
+            let int8 = if use_int8_prefill {
+                MmqWork::pair_bytes(cap * max_projection_in)
+            } else {
+                0
+            };
+            (floats * 4 + cap * 16 + 8192) as u64 + int8
         };
 
         let mut slot_kv_bytes = calc_slot_bytes(context, kv_format, idx_raw_ring);
@@ -2062,6 +2135,19 @@ impl Qwen4ExpCuda {
             &mut functions,
         )?;
         let stream = cuda.default_stream();
+        let int8_prefill = if use_int8_prefill {
+            Some(load_int8_prefill(
+                &cuda,
+                major,
+                minor,
+                options.kernel_cache_dir.as_deref(),
+                &stream,
+                &mut functions,
+                capacity * max_projection_in,
+            )?)
+        } else {
+            None
+        };
         let mut staging = Vec::new();
         let mut upload = |t: Tensor| DeviceTensor::upload_with_staging(t, &stream, &mut staging);
 
@@ -2826,6 +2912,7 @@ impl Qwen4ExpCuda {
             prompt_rebalance_pending: true,
             dump_profile,
             expert_trace,
+            int8_prefill,
             q4e_qk_prefill: std::env::var("PALITO_Q4E_QK_PREFILL").map_or(true, |v| v != "0"),
             q4e_ud_grouped,
             profile_counts,
@@ -7426,6 +7513,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The int8 tensor-core path rounds activations to about 15 bits, so it is held to the
+    /// f32 kernels within that rounding, including row and token counts that end mid-tile.
+    #[test]
+    fn qwen4_prefill_int8_matches_the_f32_kernels() {
+        let (cuda, stream, mut fns) = setup_fns();
+        let (major, minor) = cuda.compute_capability().unwrap();
+        if major < 8 {
+            return;
+        }
+        const GUARD: usize = 64;
+        let mut int8 =
+            load_int8_prefill(&cuda, major, minor, None, &stream, &mut fns, 129 * 8192).unwrap();
+        for &(kind, rows, width, tokens) in &[
+            (12i32, 8192usize, 256usize, 64usize),
+            (12, 12288, 2048, 75),
+            (13, 2048, 4096, 129),
+            (13, 512, 2048, 16),
+            (8, 260, 8192, 75),
+            (8, 2048, 4096, 64),
+        ] {
+            let seed = (rows + width) as u32;
+            let (w_host, name, grid) = match kind {
+                8 => (q8_0_bytes(rows, width, seed), "q4e_q8_0_c8_4r", 8),
+                12 => (fill_quant_expert(rows * width / 256 * 144, 144, 0, seed), "q4e_q4k_c16", 16),
+                _ => (fill_quant_expert(rows * width / 256 * 176, 176, 0, seed), "q4e_q5k_c16", 16),
+            };
+            let d_w = stream.clone_htod(&w_host).unwrap();
+            let d_x = stream.clone_htod(&test_wave(tokens * width, 73)).unwrap();
+            let mut y_ref = stream.alloc_zeros::<f32>(tokens * rows).unwrap();
+            let mut y_got = stream.clone_htod(&vec![f32::NAN; tokens * rows + GUARD]).unwrap();
+            let (w_i32, r_i32, t_i32) = (width as i32, rows as i32, tokens as i32);
+            unsafe {
+                let mut a = stream.launch_builder(&fns[name]);
+                a.arg(&d_w).arg(&d_x).arg(&mut y_ref).arg(&w_i32).arg(&r_i32).arg(&t_i32);
+                a.launch(LaunchConfig {
+                    grid_dim: ((rows as u32).div_ceil(4), (tokens as u32).div_ceil(grid), 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                }).unwrap();
+            }
+            assert!(int8.holds(w_i32, tokens));
+            int8.project(&stream, &fns, &d_w, kind, w_i32, r_i32, &d_x, &mut y_got, t_i32).unwrap();
+            let (want, got) = (stream.clone_dtoh(&y_ref).unwrap(), stream.clone_dtoh(&y_got).unwrap());
+            assert!(got[tokens * rows..].iter().all(|v| v.is_nan()), "wrote past the output");
+            let (mut err, mut size) = (0f64, 0f64);
+            for (a, b) in want.iter().zip(&got) {
+                err += (*a as f64 - *b as f64).powi(2);
+                size += (*a as f64).powi(2);
+            }
+            let rel = (err / size).sqrt();
+            assert!(rel < 1e-4, "kind {kind} {rows}x{width} T={tokens}: relative error {rel:.2e}");
+        }
+        assert!(!int8.holds(8192, 4096), "more activations than the buffer has");
+    }
+
+    /// Small projections stay on the f32 kernels, and so does every decode and MTP batch.
+    #[test]
+    fn qwen4_prefill_int8_takes_only_large_projections() {
+        assert!(int8_prefill_is_faster(12, 8192, 256, 16));
+        assert!(int8_prefill_is_faster(13, 512, 2048, 64));
+        assert!(int8_prefill_is_faster(8, 260, 8192, 64));
+        assert!(!int8_prefill_is_faster(12, 12288, 2048, 8), "too few tokens");
+        assert!(!int8_prefill_is_faster(8, 64, 2048, 128), "too little work");
+        assert!(!int8_prefill_is_faster(8, 260, 8192, 16), "too little work");
+        assert!(!int8_prefill_is_faster(12, 8192, 384, 64), "width not a multiple of 256");
+        assert!(!int8_prefill_is_faster(30, 8192, 2048, 64), "format without an int8 kernel");
     }
 
     #[test]

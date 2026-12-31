@@ -230,6 +230,12 @@ impl OffloadTensor {
         }
     }
 
+    /// Device addresses of the VRAM slots: an entry of `ptrs` in this range is a resident expert.
+    pub fn slot_range(&self) -> std::ops::Range<u64> {
+        let bytes = self.slots.as_ref().map_or(0, |slots| slots.len() as u64);
+        self.slots_dptr..self.slots_dptr + bytes
+    }
+
     /// Pointer table for doorbell execution, where cold experts are marked for the CPU.
     pub fn bell_ptrs(&self) -> &CudaSlice<u64> {
         match self.host {

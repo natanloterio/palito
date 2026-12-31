@@ -217,18 +217,23 @@ extern "C" __global__ void __launch_bounds__(256) q4e_q8_0_c8_4r(
     }
 }
 
-// Single-CTA CSR grouping of routed expert assignments (n_expert <= 1024).
-extern "C" __global__ void q4e_group_moe_ids(
+// Single-CTA CSR grouping of routed expert assignments (n_expert <= 1024). With `table`, only
+// of the experts whose pointer is in `[lo, hi)` (`inside` = 1) or outside it (`inside` = 0).
+__device__ __forceinline__ void q4e_group_moe_ids_impl(
     const int *__restrict__ ids, int *__restrict__ exp_off, int *__restrict__ exp_sel,
-    int n_expert, int n_sel) {
+    int n_expert, int n_sel, const u64 *table, u64 lo, u64 hi, int inside) {
     __shared__ int s_cnt[1024];
     __shared__ int s_cur[1024];
+    __shared__ int s_take[1024];
     const int tid = threadIdx.x;
-    for (int e = tid; e < n_expert; e += 256) s_cnt[e] = 0;
+    for (int e = tid; e < n_expert; e += 256) {
+        s_cnt[e] = 0;
+        s_take[e] = !table || (table[e] >= lo && table[e] < hi) == (inside != 0);
+    }
     __syncthreads();
     for (int i = tid; i < n_sel; i += 256) {
         int e = ids[i];
-        if (e >= 0 && e < n_expert) atomicAdd(&s_cnt[e], 1);
+        if (e >= 0 && e < n_expert && s_take[e]) atomicAdd(&s_cnt[e], 1);
     }
     __syncthreads();
     if (tid == 0) {
@@ -243,11 +248,23 @@ extern "C" __global__ void q4e_group_moe_ids(
     __syncthreads();
     for (int i = tid; i < n_sel; i += 256) {
         int e = ids[i];
-        if (e >= 0 && e < n_expert) {
+        if (e >= 0 && e < n_expert && s_take[e]) {
             int pos = atomicAdd(&s_cur[e], 1);
             exp_sel[pos] = i;
         }
     }
+}
+
+extern "C" __global__ void q4e_group_moe_ids(
+    const int *__restrict__ ids, int *__restrict__ exp_off, int *__restrict__ exp_sel,
+    int n_expert, int n_sel) {
+    q4e_group_moe_ids_impl(ids, exp_off, exp_sel, n_expert, n_sel, nullptr, 0, 0, 0);
+}
+
+extern "C" __global__ void q4e_group_moe_ids_where(
+    const int *__restrict__ ids, int *__restrict__ exp_off, int *__restrict__ exp_sel,
+    int n_expert, int n_sel, const u64 *__restrict__ table, u64 lo, u64 hi, int inside) {
+    q4e_group_moe_ids_impl(ids, exp_off, exp_sel, n_expert, n_sel, table, lo, hi, inside);
 }
 
 __device__ __forceinline__ float q4e_iq4_xs_dot(unsigned int q, float4 xa, float4 xb) {
@@ -764,10 +781,11 @@ fn compile_prefill_fast_functions(
         + g_start;
     let g_end = k_src[g1_start..].find("};").expect("iq1s_grid end") + g1_start + 2;
     let pf_src = format!(
-        "{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}",
         &k_src[g_start..g_end],
         W4_PREFILL_FAST_CU,
         include_str!("qwen4exp_ud_prefill.cu"),
+        include_str!("qwen4exp_int8_moe.cu"),
         include_str!("qwen4exp_q8_prefill.cu"),
         include_str!("qwen4exp_q8_tile.cu")
     );
@@ -785,6 +803,7 @@ fn compile_prefill_fast_functions(
         "q4e_q8_0_c8_4r",
         "q4e_q8_0_tiled",
         "q4e_group_moe_ids",
+        "q4e_group_moe_ids_where",
         "q4e_grouped_iq4xs_gate_up_ptrs",
         "q4e_grouped_iq3s_gate_up_ptrs",
         "q4e_grouped_iq4xs_down_ptrs",
@@ -795,6 +814,8 @@ fn compile_prefill_fast_functions(
         "q4e_grouped_ud_down",
         "q4e_grouped_ud_gate_up_ptrs",
         "q4e_grouped_ud_down_ptrs",
+        "q4e_int8_moe_gate_up",
+        "q4e_int8_moe_down",
         "q4e_q4k_c16",
         "q4e_q5k_c16",
     ] {
@@ -846,6 +867,27 @@ fn int8_prefill_is_faster(kind: i32, rows: i32, width: i32, tokens: i32) -> bool
     tokens >= MIN_TOKENS
         && width % 256 == 0
         && i64::from(rows) * i64::from(width) * i64::from(tokens) >= min_products
+}
+
+/// Which experts of a prompt chunk one round of grouped kernels computes, and how.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MoePass {
+    F32All,
+    Int8All,
+    /// Experts in the VRAM cache.
+    Int8Resident,
+    /// Experts read over PCIe, where the f32 kernels win by reading each weight once.
+    F32Host,
+}
+
+/// Fewest prompt tokens for which the int8 expert kernels beat the f32 ones in every format
+/// (measured on an RTX 5090): with fewer, too few tokens share an expert to pay for unpacking
+/// its weights.
+const INT8_MOE_MIN_TOKENS: usize = 128;
+
+/// Whether `q4e_int8_moe_*` read experts of this format.
+fn int8_moe_kind(kind: i32) -> bool {
+    matches!(kind, 8 | 12 | 16 | 17 | 19 | 21 | 23 | 29)
 }
 
 /// Rows and tokens of one block of `q4e_q8_0_tiled` (`TILE` in the kernel).
@@ -1161,6 +1203,8 @@ const Q8_GROUPED_WIDTHS: [i32; 3] = [512, 1024, 2048];
 /// Most prompt tokens per chunk with offloaded experts. Each chunk reads the experts it
 /// needs over PCIe once, so larger chunks read less.
 const OFFLOAD_CHUNK_MAX: usize = 512;
+/// The same with every expert in VRAM: the int8 kernels gain nothing from larger chunks.
+const RESIDENT_CHUNK_MAX: usize = 512;
 /// Chunk that every offload budget starts from, before `offload_chunk` grows it.
 const OFFLOAD_CHUNK_MIN: usize = 32;
 /// The buffers of a larger chunk take VRAM from the expert cache: at most 1 / this of it.
@@ -1191,6 +1235,10 @@ fn offload_chunk(
 /// `Q4E_UD_GU_ROWS` / `Q4E_UD_DN_ROWS` in qwen4exp_ud_prefill.cu).
 const UD_GU_ROWS_PER_CTA: u32 = 16;
 const UD_DN_ROWS_PER_CTA: u32 = 32;
+/// Rows per CTA of `q4e_int8_moe_gate_up` / `q4e_int8_moe_down` (`Q4E_I8_ROWS`, which gate and
+/// up share).
+const INT8_MOE_GU_ROWS_PER_CTA: u32 = 64;
+const INT8_MOE_DN_ROWS_PER_CTA: u32 = 128;
 
 /// Power-of-two ring capacity (in token positions) for unpooled QSA raw indexer keys
 /// (`>= capacity + kpool (64)` so an in-progress pool is never overwritten before pooling).
@@ -1199,7 +1247,9 @@ const IDX_RAW_RING: usize = 256;
 /// decode speed.
 const IDX_RAW_RING_LARGE: usize = 1024;
 const _: () = assert!(
-    IDX_RAW_RING_LARGE >= OFFLOAD_CHUNK_MAX + 64 && IDX_RAW_RING_LARGE.is_power_of_two()
+    IDX_RAW_RING_LARGE >= OFFLOAD_CHUNK_MAX + 64
+        && IDX_RAW_RING_LARGE >= RESIDENT_CHUNK_MAX + 64
+        && IDX_RAW_RING_LARGE.is_power_of_two()
 );
 
 /// MTP draft tokens per verification batch without `--draft-tokens`
@@ -1241,11 +1291,14 @@ impl DraftArm {
 /// UD-IQ1_S expert kinds handled by `q4e_grouped_ud_*`: IQ2_XXS 16, IQ2_XS 17, IQ1_S 19,
 /// IQ1_M 29.
 fn is_ud_expert_kind(t: &Tensor) -> bool {
+    matches!(packed_kind(t), Some(16 | 17 | 19 | 29))
+}
+
+/// GGUF format of a quantized tensor.
+fn packed_kind(t: &Tensor) -> Option<i32> {
     match &t.storage {
-        Storage::Packed { kind, .. } | Storage::DeferredPacked { kind, .. } => {
-            matches!(kind, 16 | 17 | 19 | 29)
-        }
-        Storage::F32(_) => false,
+        Storage::Packed { kind, .. } | Storage::DeferredPacked { kind, .. } => Some(*kind as i32),
+        Storage::F32(_) => None,
     }
 }
 
@@ -1707,6 +1760,8 @@ impl Qwen4ExpCuda {
         // Split MoE layers whose gate/up/down are all UD-IQ1_S i-quant kinds, i.e. the
         // only layers the grouped UD prefill (`q4e_grouped_ud_*`) can run on.
         let mut has_ud_experts = false;
+        // Split MoE layers the int8 expert kernels (`q4e_int8_moe_*`) can run on.
+        let mut has_int8_experts = false;
         let q4e_ud_grouped = std::env::var("PALITO_Q4E_UD_GROUPED").map_or(true, |v| v != "0");
         if let Some(m) = &mtp_model {
             weight_bytes_gpu += tensor_gpu_bytes(&m.eh_proj)
@@ -1802,6 +1857,9 @@ impl Qwen4ExpCuda {
                             max_tier_slot_bytes = max_tier_slot_bytes.max(layer_slot);
                             has_ud_experts |=
                                 [gate, up, down_exps].iter().all(|t| is_ud_expert_kind(t));
+                            has_int8_experts |= [gate, up, down_exps]
+                                .iter()
+                                .all(|t| packed_kind(t).is_some_and(int8_moe_kind));
                         }
                     }
                     if let Some(sh) = shared {
@@ -2081,15 +2139,15 @@ impl Qwen4ExpCuda {
             }
         }
 
-        // Resident experts of the UD-IQ1_S i-quant kinds can take the grouped MoE prefill
-        // path (`q4e_grouped_ud_*`), which needs the `capacity`-sized routing and activation
-        // buffers the offloaded layout already has. Add them only when they still fit, after
-        // the offload decision, so the extra ~10 MiB never pushes a cell into offloading.
-        // Skipped when no MoE layer has UD expert kinds (e.g. AD-IQ3_S): the path never runs.
+        // Resident experts can take the grouped MoE prefill paths (`q4e_grouped_ud_*` for the
+        // UD-IQ1_S kinds, `q4e_int8_moe_*` for the others too), which need the
+        // `capacity`-sized routing and activation buffers the offloaded layout already has.
+        // Add them only when they still fit, after the offload decision, so the extra VRAM
+        // never pushes a cell into offloading.
+        let use_int8_experts = use_int8_prefill && has_int8_experts;
         let grouped_resident = if !offload_experts
             && p.n_expert > 0
-            && q4e_ud_grouped
-            && has_ud_experts
+            && (q4e_ud_grouped && has_ud_experts || use_int8_experts)
         {
             let extra = calc_work_bytes(capacity, context, verify_floats, true)
                 .saturating_sub(work_bytes_gpu);
@@ -2101,6 +2159,23 @@ impl Qwen4ExpCuda {
         } else {
             false
         };
+        // The int8 kernels only pay off with many tokens per expert: take the larger chunk
+        // when its buffers fit next to the KV cache of every slot.
+        if grouped_resident && use_int8_experts {
+            let larger = (config.prefill_chunk as usize).min(RESIDENT_CHUNK_MAX);
+            let work = calc_work_bytes(larger, context, verify_floats, true);
+            let slot = calc_slot_bytes(context, kv_format, IDX_RAW_RING_LARGE);
+            if larger > capacity
+                && weight_bytes_gpu + work + options.slots as u64 * slot <= budget
+            {
+                capacity = larger;
+                work_bytes_gpu = work;
+                if capacity + 64 > IDX_RAW_RING {
+                    idx_raw_ring = IDX_RAW_RING_LARGE;
+                    slot_kv_bytes = slot;
+                }
+            }
+        }
         let grouped_buffers = offload_experts || grouped_resident;
 
         const OFFLOAD_MARGIN: u64 = 64 << 20;
@@ -4944,11 +5019,6 @@ impl Qwen4ExpCuda {
                             && cache.tensors[0].width == cache.tensors[1].width
                             && cache.tensors[0].rows == cache.tensors[1].rows
                     );
-                let count_grouped = if use_grouped_q8 {
-                    count - count % MOE_GROUP
-                } else {
-                    count_grouped
-                };
                 let use_grouped_prefill = use_grouped_q8 || grouped_ok
                     && matches!(
                         store,
@@ -4962,6 +5032,46 @@ impl Qwen4ExpCuda {
                             && cache.tensors[0].width % 256 == 0
                             && cache.tensors[2].width % 256 == 0
                     );
+                // (kind, width, rows) of gate, up and down, for either expert layout.
+                let split_shapes = match store {
+                    DevExpertStore::Device {
+                        experts: DevMoeExperts::Split { gate, up },
+                        down_exps,
+                    } => Some([gate, up, down_exps].map(|t| (t.kind, t.width, t.rows))),
+                    DevExpertStore::Offloaded { cache, fused: false }
+                        if cache.tensors.len() == 3 =>
+                    {
+                        let t = &cache.tensors;
+                        Some([0, 1, 2].map(|i| (t[i].kind, t[i].width, t[i].rows)))
+                    }
+                    _ => None,
+                };
+                let use_int8_moe = grouped_ok
+                    && count >= INT8_MOE_MIN_TOKENS
+                    && count * k_used * w <= self.work.moe_downs.len()
+                    && self.int8_prefill.as_ref().is_some_and(|work| {
+                        work.holds(w_i32, count) && work.holds(n_ff_exp as i32, count * k_used)
+                    })
+                    // Experts in host memory stay on the f32 kernels, which read each once.
+                    && (matches!(store, DevExpertStore::Device { .. })
+                        || use_grouped_ud
+                        || use_grouped_prefill)
+                    && split_shapes.is_some_and(|[gate, up, down]| {
+                        int8_moe_kind(gate.0)
+                            && int8_moe_kind(down.0)
+                            && gate == up
+                            && gate.1 % 256 == 0
+                            && down.1 % 256 == 0
+                            && (gate.1 as usize, gate.2 as usize) == (w, n_ff_exp)
+                            && (down.1 as usize, down.2 as usize) == (n_ff_exp, w)
+                    });
+                let count_grouped = if use_int8_moe {
+                    count
+                } else if use_grouped_q8 {
+                    count - count % MOE_GROUP
+                } else {
+                    count_grouped
+                };
 
                 if use_tier
                     && let DevExpertStore::Offloaded { cache, .. } = store
@@ -5017,7 +5127,7 @@ impl Qwen4ExpCuda {
                 }
 
                 let group = if fast { MOE_GROUP } else { 1 };
-                let start_t0 = if use_grouped_ud {
+                let start_t0 = if use_int8_moe || use_grouped_ud || use_grouped_prefill {
                     if let DevExpertStore::Offloaded { cache, .. } = store
                         && self.swap_in_flight
                         && cache.swap_pending
@@ -5027,77 +5137,220 @@ impl Qwen4ExpCuda {
                         self.rebalanced_this_step = true;
                     }
                     let n_sel_i32 = (count_grouped * k_used) as i32;
-                    w4_launch!(
-                        self,
-                        "q4e_group_moe_ids",
-                        (1, 1, 1); 256,
-                        &self.work.selected_ids,
-                        &mut self.work.exp_off,
-                        &mut self.work.exp_sel,
-                        &n_exp_i32,
-                        &n_sel_i32
-                    );
-                    let n_ff_rows = n_ff_exp as i32;
-                    let gu_grid = (
-                        (n_ff_rows as u32).div_ceil(UD_GU_ROWS_PER_CTA),
-                        self.params.n_expert as u32,
-                        1,
-                    );
-                    let dn_grid = (
-                        (w as u32).div_ceil(UD_DN_ROWS_PER_CTA),
-                        self.params.n_expert as u32,
-                        1,
-                    );
-                    match store {
-                        DevExpertStore::Device {
-                            experts: DevMoeExperts::Split { gate, up },
-                            down_exps,
-                        } => {
+                    let offloaded = matches!(store, DevExpertStore::Offloaded { .. });
+                    let passes: &[MoePass] = match (use_int8_moe, offloaded) {
+                        (true, true) => &[MoePass::Int8Resident, MoePass::F32Host],
+                        (true, false) => &[MoePass::Int8All],
+                        (false, _) => &[MoePass::F32All],
+                    };
+                    for &pass in passes {
+                        if let DevExpertStore::Offloaded { cache, .. } = store
+                            && matches!(pass, MoePass::Int8Resident | MoePass::F32Host)
+                        {
+                            let slots = cache.tensors[0].slot_range();
+                            let inside = i32::from(pass == MoePass::Int8Resident);
+                            let table = match self.tier_eff_ptrs.as_ref().filter(|_| use_tier) {
+                                Some(eff) => &eff[0],
+                                None => &cache.tensors[0].ptrs,
+                            };
                             w4_launch!(
                                 self,
-                                "q4e_grouped_ud_gate_up",
-                                gu_grid,
-                                &gate.bytes,
-                                &up.bytes,
-                                &gate.kind,
-                                &self.work.mixed,
+                                "q4e_group_moe_ids_where",
+                                (1, 1, 1); 256,
+                                &self.work.selected_ids,
+                                &mut self.work.exp_off,
+                                &mut self.work.exp_sel,
+                                &n_exp_i32,
+                                &n_sel_i32,
+                                table,
+                                &slots.start,
+                                &slots.end,
+                                &inside
+                            );
+                        } else {
+                            w4_launch!(
+                                self,
+                                "q4e_group_moe_ids",
+                                (1, 1, 1); 256,
+                                &self.work.selected_ids,
+                                &mut self.work.exp_off,
+                                &mut self.work.exp_sel,
+                                &n_exp_i32,
+                                &n_sel_i32
+                            );
+                        }
+                        if matches!(pass, MoePass::Int8All | MoePass::Int8Resident) {
+                            let shapes = split_shapes.expect("use_int8_moe checked the shapes");
+                            let [gate, _, down] = shapes;
+                            // Whole tensors in VRAM, or one pointer per expert; 0 for the other.
+                            let (data, tables) = match store {
+                                DevExpertStore::Device {
+                                    experts: DevMoeExperts::Split { gate, up },
+                                    down_exps,
+                                } => (
+                                    [gate, up, down_exps].map(|t| t.bytes.device_ptr(&self.stream).0),
+                                    [0u64; 3],
+                                ),
+                                DevExpertStore::Offloaded { cache, .. } => {
+                                    let eff = self.tier_eff_ptrs.as_ref().filter(|_| use_tier);
+                                    let table = |i: usize| match eff {
+                                        Some(eff) => eff[i].device_ptr(&self.stream).0,
+                                        None => cache.tensors[i].ptrs.device_ptr(&self.stream).0,
+                                    };
+                                    ([0u64; 3], [table(0), table(1), table(2)])
+                                }
+                                DevExpertStore::Device { .. } => unreachable!("checked Split"),
+                            };
+                            let int8 = self.int8_prefill.as_mut().expect("checked int8_prefill");
+                            let n_expert = self.params.n_expert as u32;
+                            let plane = count_grouped as i32 * gate.1;
+                            int8.quantize_pair(&self.stream, &self.functions, &self.work.mixed, plane)?;
+                            w4_launch!(
+                                self,
+                                "q4e_int8_moe_gate_up",
+                                ((gate.2 as u32).div_ceil(INT8_MOE_GU_ROWS_PER_CTA), n_expert, 1); 256,
+                                &data[0],
+                                &data[1],
+                                &tables[0],
+                                &tables[1],
+                                &gate.0,
+                                &int8.values,
+                                &int8.scales,
+                                &int8.sums,
+                                &plane,
                                 &mut self.work.moe_acts,
-                                &gate.width,
-                                &gate.rows,
+                                &gate.1,
+                                &gate.2,
                                 &self.work.exp_off,
                                 &self.work.exp_sel,
                                 &k_used_i32
                             );
+                            let plane = n_sel_i32 * down.1;
+                            int8.quantize_pair(&self.stream, &self.functions, &self.work.moe_acts, plane)?;
                             w4_launch!(
                                 self,
-                                "q4e_grouped_ud_down",
-                                dn_grid,
-                                &down_exps.bytes,
-                                &down_exps.kind,
-                                &self.work.moe_acts,
+                                "q4e_int8_moe_down",
+                                ((down.2 as u32).div_ceil(INT8_MOE_DN_ROWS_PER_CTA), n_expert, 1); 256,
+                                &data[2],
+                                &tables[2],
+                                &down.0,
+                                &int8.values,
+                                &int8.scales,
+                                &int8.sums,
+                                &plane,
                                 &mut self.work.moe_downs,
-                                &down_exps.width,
-                                &down_exps.rows,
+                                &down.1,
+                                &down.2,
                                 &self.work.exp_off,
                                 &self.work.exp_sel
                             );
-                        }
-                        DevExpertStore::Offloaded { cache, .. } => {
-                            let (gate, up, down) =
-                                (&cache.tensors[0], &cache.tensors[1], &cache.tensors[2]);
+                        } else if use_grouped_ud {
+                            let n_ff_rows = n_ff_exp as i32;
+                            let gu_grid = (
+                                (n_ff_rows as u32).div_ceil(UD_GU_ROWS_PER_CTA),
+                                self.params.n_expert as u32,
+                                1,
+                            );
+                            let dn_grid = (
+                                (w as u32).div_ceil(UD_DN_ROWS_PER_CTA),
+                                self.params.n_expert as u32,
+                                1,
+                            );
+                            match store {
+                                DevExpertStore::Device {
+                                    experts: DevMoeExperts::Split { gate, up },
+                                    down_exps,
+                                } => {
+                                    w4_launch!(
+                                        self,
+                                        "q4e_grouped_ud_gate_up",
+                                        gu_grid,
+                                        &gate.bytes,
+                                        &up.bytes,
+                                        &gate.kind,
+                                        &self.work.mixed,
+                                        &mut self.work.moe_acts,
+                                        &gate.width,
+                                        &gate.rows,
+                                        &self.work.exp_off,
+                                        &self.work.exp_sel,
+                                        &k_used_i32
+                                    );
+                                    w4_launch!(
+                                        self,
+                                        "q4e_grouped_ud_down",
+                                        dn_grid,
+                                        &down_exps.bytes,
+                                        &down_exps.kind,
+                                        &self.work.moe_acts,
+                                        &mut self.work.moe_downs,
+                                        &down_exps.width,
+                                        &down_exps.rows,
+                                        &self.work.exp_off,
+                                        &self.work.exp_sel
+                                    );
+                                }
+                                DevExpertStore::Offloaded { cache, .. } => {
+                                    let (gate, up, down) =
+                                        (&cache.tensors[0], &cache.tensors[1], &cache.tensors[2]);
+                                    let (gate_ptrs, up_ptrs, down_ptrs) = if use_tier {
+                                        let eff = self.tier_eff_ptrs.as_ref().expect("tier_eff_ptrs");
+                                        (&eff[0], &eff[1], &eff[2])
+                                    } else {
+                                        (&gate.ptrs, &up.ptrs, &down.ptrs)
+                                    };
+                                    w4_launch!(
+                                        self,
+                                        "q4e_grouped_ud_gate_up_ptrs",
+                                        gu_grid,
+                                        gate_ptrs,
+                                        up_ptrs,
+                                        &gate.kind,
+                                        &self.work.mixed,
+                                        &mut self.work.moe_acts,
+                                        &gate.width,
+                                        &gate.rows,
+                                        &self.work.exp_off,
+                                        &self.work.exp_sel,
+                                        &k_used_i32
+                                    );
+                                    w4_launch!(
+                                        self,
+                                        "q4e_grouped_ud_down_ptrs",
+                                        dn_grid,
+                                        down_ptrs,
+                                        &down.kind,
+                                        &self.work.moe_acts,
+                                        &mut self.work.moe_downs,
+                                        &down.width,
+                                        &down.rows,
+                                        &self.work.exp_off,
+                                        &self.work.exp_sel
+                                    );
+                                }
+                                DevExpertStore::Device { .. } => unreachable!("use_grouped_ud checked Split"),
+                            }
+                        } else if let DevExpertStore::Offloaded { cache, .. } = store {
+                            let gate = &cache.tensors[0];
+                            let up = &cache.tensors[1];
+                            let down = &cache.tensors[2];
                             let (gate_ptrs, up_ptrs, down_ptrs) = if use_tier {
                                 let eff = self.tier_eff_ptrs.as_ref().expect("tier_eff_ptrs");
                                 (&eff[0], &eff[1], &eff[2])
                             } else {
                                 (&gate.ptrs, &up.ptrs, &down.ptrs)
                             };
+                            let gu_kernel = match gate.kind {
+                                8 => "q4e_grouped_q8_0_gate_up_ptrs",
+                                21 => "q4e_grouped_iq3s_gate_up_ptrs",
+                                _ => "q4e_grouped_iq4xs_gate_up_ptrs",
+                            };
                             w4_launch!(
                                 self,
-                                "q4e_grouped_ud_gate_up_ptrs",
-                                gu_grid,
+                                gu_kernel,
+                                ((gate.rows as u32).div_ceil(8), self.params.n_expert as u32, 1); 256,
                                 gate_ptrs,
                                 up_ptrs,
-                                &gate.kind,
                                 &self.work.mixed,
                                 &mut self.work.moe_acts,
                                 &gate.width,
@@ -5106,12 +5359,16 @@ impl Qwen4ExpCuda {
                                 &self.work.exp_sel,
                                 &k_used_i32
                             );
+                            let down_kernel = match down.kind {
+                                8 => "q4e_grouped_q8_0_down_ptrs",
+                                23 => "q4e_grouped_iq4xs_down_ptrs",
+                                _ => "q4e_grouped_q4k_down_ptrs",
+                            };
                             w4_launch!(
                                 self,
-                                "q4e_grouped_ud_down_ptrs",
-                                dn_grid,
+                                down_kernel,
+                                ((down.rows as u32).div_ceil(8), self.params.n_expert as u32, 1); 256,
                                 down_ptrs,
-                                &down.kind,
                                 &self.work.moe_acts,
                                 &mut self.work.moe_downs,
                                 &down.width,
@@ -5120,101 +5377,7 @@ impl Qwen4ExpCuda {
                                 &self.work.exp_sel
                             );
                         }
-                        DevExpertStore::Device { .. } => unreachable!("use_grouped_ud checked Split"),
                     }
-                    let w_t = self.work.selected_weights.slice(0..count_grouped * k_used);
-                    let downs_t = self.work.moe_downs.slice(0..count_grouped * k_used * w);
-                    let sh_t = if has_shexp {
-                        self.work.shexp_out.slice(0..count_grouped * w)
-                    } else {
-                        self.work.dummy_f32.slice(0..1)
-                    };
-                    let sh_g = if has_shexp {
-                        self.work.shexp_gate.slice(0..count_grouped)
-                    } else {
-                        self.work.dummy_f32.slice(0..1)
-                    };
-                    let has_sh_i32 = i32::from(has_shexp);
-                    let mut out_t = self.work.block_out.slice_mut(0..count_grouped * w);
-                    w4_launch!(
-                        self,
-                        "w4_moe_combine",
-                        ((w as u32).div_ceil(256), count_grouped as u32, 1),
-                        &downs_t,
-                        &w_t,
-                        &sh_t,
-                        &sh_g,
-                        &has_sh_i32,
-                        &has_sh_i32,
-                        &mut out_t,
-                        &w_i32,
-                        &k_used_i32
-                    );
-                    count_grouped
-                } else if use_grouped_prefill
-                    && let DevExpertStore::Offloaded { cache, .. } = store
-                {
-                    if self.swap_in_flight && cache.swap_pending {
-                        self.stream.wait(&self.swap_event).map_err(failure)?;
-                        self.swap_in_flight = false;
-                        self.rebalanced_this_step = true;
-                    }
-                    let n_sel_i32 = (count_grouped * k_used) as i32;
-                    w4_launch!(
-                        self,
-                        "q4e_group_moe_ids",
-                        (1, 1, 1); 256,
-                        &self.work.selected_ids,
-                        &mut self.work.exp_off,
-                        &mut self.work.exp_sel,
-                        &n_exp_i32,
-                        &n_sel_i32
-                    );
-                    let gate = &cache.tensors[0];
-                    let up = &cache.tensors[1];
-                    let down = &cache.tensors[2];
-                    let (gate_ptrs, up_ptrs, down_ptrs) = if use_tier {
-                        let eff = self.tier_eff_ptrs.as_ref().expect("tier_eff_ptrs");
-                        (&eff[0], &eff[1], &eff[2])
-                    } else {
-                        (&gate.ptrs, &up.ptrs, &down.ptrs)
-                    };
-                    let gu_kernel = match gate.kind {
-                        8 => "q4e_grouped_q8_0_gate_up_ptrs",
-                        21 => "q4e_grouped_iq3s_gate_up_ptrs",
-                        _ => "q4e_grouped_iq4xs_gate_up_ptrs",
-                    };
-                    w4_launch!(
-                        self,
-                        gu_kernel,
-                        ((gate.rows as u32).div_ceil(8), self.params.n_expert as u32, 1); 256,
-                        gate_ptrs,
-                        up_ptrs,
-                        &self.work.mixed,
-                        &mut self.work.moe_acts,
-                        &gate.width,
-                        &gate.rows,
-                        &self.work.exp_off,
-                        &self.work.exp_sel,
-                        &k_used_i32
-                    );
-                    let down_kernel = match down.kind {
-                        8 => "q4e_grouped_q8_0_down_ptrs",
-                        23 => "q4e_grouped_iq4xs_down_ptrs",
-                        _ => "q4e_grouped_q4k_down_ptrs",
-                    };
-                    w4_launch!(
-                        self,
-                        down_kernel,
-                        ((down.rows as u32).div_ceil(8), self.params.n_expert as u32, 1); 256,
-                        down_ptrs,
-                        &self.work.moe_acts,
-                        &mut self.work.moe_downs,
-                        &down.width,
-                        &down.rows,
-                        &self.work.exp_off,
-                        &self.work.exp_sel
-                    );
                     let w_t = self.work.selected_weights.slice(0..count_grouped * k_used);
                     let downs_t = self.work.moe_downs.slice(0..count_grouped * k_used * w);
                     let sh_t = if has_shexp {
@@ -7581,6 +7744,207 @@ mod tests {
         assert!(!int8_prefill_is_faster(8, 260, 8192, 16), "too little work");
         assert!(!int8_prefill_is_faster(12, 8192, 384, 64), "width not a multiple of 256");
         assert!(!int8_prefill_is_faster(30, 8192, 2048, 64), "format without an int8 kernel");
+    }
+
+    /// Bytes of random experts of `kind`, as `[n_expert][rows][width]`.
+    fn moe_expert_bytes(kind: i32, n_expert: usize, rows: usize, width: usize, seed: u32) -> Vec<u8> {
+        let blocks = n_expert * rows * width / 256;
+        match kind {
+            8 => q8_0_bytes(n_expert * rows, width, seed),
+            12 => fill_quant_expert(blocks * 144, 144, 0, seed),
+            21 => fill_quant_expert(blocks * 110, 110, 0, seed),
+            23 => fill_quant_expert(blocks * 136, 136, 0, seed),
+            _ => ud_expert_bytes(kind, n_expert, rows, width, seed),
+        }
+    }
+
+    fn relative_error(want: &[f32], got: &[f32]) -> f64 {
+        let (mut err, mut size) = (0f64, 0f64);
+        for (a, b) in want.iter().zip(got) {
+            err += (*a as f64 - *b as f64).powi(2);
+            size += (*a as f64).powi(2);
+        }
+        (err / size).sqrt()
+    }
+
+    /// Runs one expert projection with the f32 kernels and on int8 tensor cores. Returns both
+    /// outputs, after checking that the int8 kernel wrote nothing past its own.
+    #[allow(clippy::too_many_arguments)]
+    fn compare_moe_kernels(
+        stream: &Arc<cudarc::driver::CudaStream>,
+        fns: &HashMap<&'static str, CudaFunction>,
+        int8: &mut MmqWork,
+        (kind, gate_up): (i32, bool),
+        (n_expert, rows, width): (usize, usize, usize),
+        tokens: usize,
+        pointers: bool,
+    ) -> (Vec<f32>, Vec<f32>) {
+        const GUARD: usize = 64;
+        let k_used = 8usize;
+        let n_sel = tokens * k_used;
+        // Distinct experts per token, unevenly spread.
+        let ids: Vec<i32> = (0..n_sel)
+            .map(|i| {
+                let (t, k) = (i / k_used, i % k_used);
+                ((t * t * 7 + t * 3 + k * (n_expert / k_used)) % n_expert) as i32
+            })
+            .collect();
+        let d_ids = stream.clone_htod(&ids).unwrap();
+        let mut d_off = stream.alloc_zeros::<i32>(n_expert + 1).unwrap();
+        let mut d_sel = stream.alloc_zeros::<i32>(n_sel).unwrap();
+        let inputs = if gate_up { tokens } else { n_sel };
+        let a_w = stream.clone_htod(&moe_expert_bytes(kind, n_expert, rows, width, 11)).unwrap();
+        let b_w = stream.clone_htod(&moe_expert_bytes(kind, n_expert, rows, width, 37)).unwrap();
+        let bytes = (a_w.len() / n_expert) as u64;
+        let table = |base: u64| (0..n_expert as u64).map(|e| base + e * bytes).collect::<Vec<_>>();
+        let (a_base, b_base) = (a_w.device_ptr(stream).0, b_w.device_ptr(stream).0);
+        let a_ptrs = stream.clone_htod(&table(a_base)).unwrap();
+        let b_ptrs = stream.clone_htod(&table(b_base)).unwrap();
+        let d_x = stream.clone_htod(&test_wave(inputs * width, 73)).unwrap();
+        let mut y_ref = stream.alloc_zeros::<f32>(n_sel * rows).unwrap();
+        let mut y_got = stream.clone_htod(&vec![f32::NAN; n_sel * rows + GUARD]).unwrap();
+        let (ne, ns, k) = (n_expert as i32, n_sel as i32, k_used as i32);
+        let (w, r, plane) = (width as i32, rows as i32, (inputs * width) as i32);
+        let lc = |x: usize| LaunchConfig {
+            grid_dim: (x as u32, n_expert as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let ud = matches!(kind, 16 | 17 | 19 | 29);
+        let name = match (kind, gate_up) {
+            (8, true) => "q4e_grouped_q8_0_gate_up_ptrs",
+            (21, true) => "q4e_grouped_iq3s_gate_up_ptrs",
+            (23, true) => "q4e_grouped_iq4xs_gate_up_ptrs",
+            (_, true) => "q4e_grouped_ud_gate_up_ptrs",
+            (8, false) => "q4e_grouped_q8_0_down_ptrs",
+            (12, false) => "q4e_grouped_q4k_down_ptrs",
+            (23, false) => "q4e_grouped_iq4xs_down_ptrs",
+            (_, false) => "q4e_grouped_ud_down_ptrs",
+        };
+        let ref_grid = match (ud, gate_up) {
+            (true, true) => rows.div_ceil(UD_GU_ROWS_PER_CTA as usize),
+            (true, false) => rows.div_ceil(UD_DN_ROWS_PER_CTA as usize),
+            _ => rows.div_ceil(8),
+        };
+        unsafe {
+            let mut a = stream.launch_builder(&fns["q4e_group_moe_ids"]);
+            a.arg(&d_ids).arg(&mut d_off).arg(&mut d_sel).arg(&ne).arg(&ns);
+            a.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 })
+                .unwrap();
+        }
+        unsafe {
+            let mut a = stream.launch_builder(&fns[name]);
+            a.arg(&a_ptrs);
+            if gate_up {
+                a.arg(&b_ptrs);
+            }
+            if ud {
+                a.arg(&kind);
+            }
+            a.arg(&d_x).arg(&mut y_ref).arg(&w).arg(&r).arg(&d_off).arg(&d_sel);
+            if gate_up {
+                a.arg(&k);
+            }
+            a.launch(lc(ref_grid)).unwrap();
+        }
+        int8.quantize_pair(stream, fns, &d_x, plane).unwrap();
+        // Whole tensors, or pointer tables: the other one is null.
+        let (a_ptr, b_ptr, a_tab, b_tab) = if pointers {
+            (0, 0, a_ptrs.device_ptr(stream).0, b_ptrs.device_ptr(stream).0)
+        } else {
+            (a_base, b_base, 0, 0)
+        };
+        unsafe {
+            if gate_up {
+                let mut a = stream.launch_builder(&fns["q4e_int8_moe_gate_up"]);
+                a.arg(&a_ptr).arg(&b_ptr).arg(&a_tab).arg(&b_tab).arg(&kind)
+                    .arg(&int8.values).arg(&int8.scales).arg(&int8.sums).arg(&plane)
+                    .arg(&mut y_got).arg(&w).arg(&r).arg(&d_off).arg(&d_sel).arg(&k);
+                a.launch(lc(rows.div_ceil(INT8_MOE_GU_ROWS_PER_CTA as usize))).unwrap();
+            } else {
+                let mut a = stream.launch_builder(&fns["q4e_int8_moe_down"]);
+                a.arg(&a_ptr).arg(&a_tab).arg(&kind)
+                    .arg(&int8.values).arg(&int8.scales).arg(&int8.sums).arg(&plane)
+                    .arg(&mut y_got).arg(&w).arg(&r).arg(&d_off).arg(&d_sel);
+                a.launch(lc(rows.div_ceil(INT8_MOE_DN_ROWS_PER_CTA as usize))).unwrap();
+            }
+        }
+        let (want, got) = (stream.clone_dtoh(&y_ref).unwrap(), stream.clone_dtoh(&y_got).unwrap());
+        assert!(got[n_sel * rows..].iter().all(|v| v.is_nan()), "wrote past the output");
+        (want, got[..n_sel * rows].to_vec())
+    }
+
+    /// The int8 expert kernels must agree with the f32 ones for every format, in both layouts,
+    /// with experts of no, few and more than 32 tokens and a last block of fewer rows.
+    #[test]
+    fn qwen4_prefill_int8_experts_match_the_f32_kernels() {
+        let (cuda, stream, mut fns) = setup_fns();
+        let (major, minor) = cuda.compute_capability().unwrap();
+        if major < 8 {
+            return;
+        }
+        let mut int8 =
+            load_int8_prefill(&cuda, major, minor, None, &stream, &mut fns, 1 << 20).unwrap();
+        for &(kind, gate_up) in &[
+            (8, true), (8, false), (12, false), (16, true), (16, false), (17, true), (17, false),
+            (19, true), (19, false), (21, true), (23, true), (23, false), (29, true), (29, false),
+        ] {
+            for &(rows, width, tokens) in &[(200usize, 512usize, 5usize), (512, 2048, 60)] {
+                for pointers in [false, true] {
+                    let (want, got) = compare_moe_kernels(
+                        &stream, &fns, &mut int8, (kind, gate_up), (16, rows, width), tokens,
+                        pointers,
+                    );
+                    let rel = relative_error(&want, &got);
+                    assert!(
+                        rel < 2e-4,
+                        "kind {kind} gate_up {gate_up} {rows}x{width} T={tokens}: error {rel:.2e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The two halves of an offloaded chunk: experts whose pointer is in the VRAM range, and
+    /// the others. Together they must hold every selection once.
+    #[test]
+    fn qwen4_prefill_group_moe_ids_splits_resident_and_host_experts() {
+        let (_cuda, stream, fns) = setup_fns();
+        let ids: Vec<i32> = vec![3, 0, 2, 3, 1, 0, 3, 2];
+        let (n_expert, n_sel) = (4i32, ids.len() as i32);
+        let d_ids = stream.clone_htod(&ids).unwrap();
+        // Experts 0 and 3 are in [100, 200): the end is excluded.
+        let table = stream.clone_htod(&[100u64, 200, 99, 199]).unwrap();
+        for (inside, want_off, want_sel) in [
+            (1i32, vec![0, 2, 2, 2, 5], vec![vec![1, 5], vec![0, 3, 6]]),
+            (0, vec![0, 0, 1, 3, 3], vec![vec![4], vec![2, 7]]),
+        ] {
+            let mut d_off = stream.alloc_zeros::<i32>(5).unwrap();
+            let mut d_sel = stream.alloc_zeros::<i32>(ids.len()).unwrap();
+            unsafe {
+                let mut a = stream.launch_builder(&fns["q4e_group_moe_ids_where"]);
+                a.arg(&d_ids).arg(&mut d_off).arg(&mut d_sel).arg(&n_expert).arg(&n_sel)
+                    .arg(&table).arg(&100u64).arg(&200u64).arg(&inside);
+                a.launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                }).unwrap();
+            }
+            let off = stream.clone_dtoh(&d_off).unwrap();
+            let sel = stream.clone_dtoh(&d_sel).unwrap();
+            assert_eq!(off, want_off, "inside = {inside}");
+            let groups: Vec<Vec<i32>> = off
+                .windows(2)
+                .filter(|w| w[0] < w[1])
+                .map(|w| {
+                    let mut g = sel[w[0] as usize..w[1] as usize].to_vec();
+                    g.sort();
+                    g
+                })
+                .collect();
+            assert_eq!(groups, want_sel, "inside = {inside}");
+        }
     }
 
     #[test]

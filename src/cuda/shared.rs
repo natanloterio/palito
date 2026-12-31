@@ -99,9 +99,9 @@ pub(super) fn mmq_projection_source() -> String {
 /// quantize32_q8 (one s8 plane per 32 activations, llama.cpp's q8_1 precision)
 /// followed by the INT8 tensor-core MMQ of the main backend (output [token][rows]).
 pub(super) struct MmqWork {
-    values: cudarc::driver::CudaSlice<i8>,
-    scales: cudarc::driver::CudaSlice<f32>,
-    sums: cudarc::driver::CudaSlice<i32>,
+    pub(super) values: cudarc::driver::CudaSlice<i8>,
+    pub(super) scales: cudarc::driver::CudaSlice<f32>,
+    pub(super) sums: cudarc::driver::CudaSlice<i32>,
     status: cudarc::driver::CudaSlice<i32>,
     zero_ids: cudarc::driver::CudaSlice<i32>,
     shared: HashMap<&'static str, u32>,
@@ -187,6 +187,35 @@ impl MmqWork {
     pub(super) fn holds(&self, width: i32, tokens: usize) -> bool {
         let planes = if self.pair { 2 } else { 1 };
         planes * tokens * width as usize <= self.values.len()
+    }
+
+    /// Quantizes `x[..count]` into the two s8 planes `values[..count]` and `values[count..]`,
+    /// with a factor small enough for any s8 weights.
+    pub(super) fn quantize_pair(
+        &mut self,
+        stream: &Arc<cudarc::driver::CudaStream>,
+        functions: &HashMap<&'static str, CudaFunction>,
+        x: &cudarc::driver::CudaSlice<f32>,
+        count: i32,
+    ) -> crate::Result<()> {
+        debug_assert!(self.pair && count % 32 == 0);
+        debug_assert!(2 * count as usize <= self.values.len());
+        let mut args = stream.launch_builder(&functions["quantize32_residual_pair_q8w"]);
+        args.arg(x);
+        args.arg(&mut self.values);
+        args.arg(&mut self.scales);
+        args.arg(&mut self.sums);
+        args.arg(&count);
+        args.arg(&mut self.status);
+        unsafe {
+            args.launch(cudarc::driver::LaunchConfig {
+                grid_dim: ((count as u32).div_ceil(256), 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .map_err(failure)?;
+        Ok(())
     }
 
     /// Whether a (kind, width, rows) projection of `tokens` inputs runs on MMQ:

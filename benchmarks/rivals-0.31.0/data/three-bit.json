@@ -1,0 +1,83 @@
+{
+ "suite": "suite2_sub4bit_pareto",
+ "date_utc": "2026-12-31T17:44:18Z",
+ "gpu": {
+  "name": "NVIDIA GeForce RTX 5090",
+  "driver": "620.70.10",
+  "mem_total_mib": 32607,
+  "mem_used_mib": 760,
+  "mem_free_mib": 31404,
+  "temp_c": 41,
+  "power_w": 94.06,
+  "sm_clock_mhz": 2902
+ },
+ "tokens": 256,
+ "llama31_8b": {
+  "palito_llama31_plt1_3bpw": {
+   "bpw_approx": 3.15,
+   "file_gb": 3.74,
+   "context": 4096,
+   "wikitext2_ppl": 8.2534,
+   "ready_s": 6.266,
+   "summary": {
+    "n": 3,
+    "ttft_ms_median": 9.12,
+    "ttft_ms_min": 8.85,
+    "ttft_ms_max": 9.22,
+    "ttft_ms_spread": 0.37,
+    "decode_tps_median": 368.67,
+    "decode_tps_min": 368.02,
+    "decode_tps_max": 371.84,
+    "decode_tps_spread": 3.82,
+    "wall_tps_median": 365.3,
+    "wall_tps_min": 364.81,
+    "wall_tps_max": 368.35,
+    "bytes_per_s_median": 2035.0,
+    "generated_median": 256,
+    "cached_tokens_max": 0,
+    "finish_reasons": [
+     "length"
+    ]
+   }
+  },
+  "llamacpp_llama31_iq3xxs": {
+   "bpw_approx": 3.1,
+   "file_gb": 3.54,
+   "context": 4096,
+   "wikitext2_ppl": 9.0877,
+   "ready_s": 1.759,
+   "summary": {
+    "n": 3,
+    "ttft_ms_median": 10.97,
+    "ttft_ms_min": 10.62,
+    "ttft_ms_max": 11.01,
+    "ttft_ms_spread": 0.39,
+    "decode_tps_median": 377.67,
+    "decode_tps_min": 377.6,
+    "decode_tps_max": 378.93,
+    "decode_tps_spread": 1.33,
+    "wall_tps_median": 373.28,
+    "wall_tps_min": 373.02,
+    "wall_tps_max": 374.29,
+    "bytes_per_s_median": 1928.8,
+    "generated_median": 256,
+    "cached_tokens_max": 0,
+    "finish_reasons": [
+     "length"
+    ]
+   }
+  },
+  "exllamav3_llama31_exl3_3bpw": {
+   "load_s": 9.502,
+   "ttft_ms_median": 15.51,
+   "decode_tps_median": 220.84,
+   "peak_vram_torch_mib": 4085.4,
+   "wikitext2_ppl": 9.8579,
+   "bpw_approx": 3.0,
+   "file_gb": 4.08,
+   "context": 4096,
+   "baseline_vram_mib": 726
+  }
+ },
+ "qwen3_8b": {}
+}

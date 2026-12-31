@@ -149,10 +149,10 @@ Embed Palito directly in your own applications:
 
 ## Why Palito?
 
-- **Fast out of the box:** Beats `llama.cpp` on pure decode, time-to-first-token, and long-context workloads on RTX 5090 — and starts in **~1 second** (100× faster than vLLM/SGLang).
+- **Fast out of the box:** About level with the latest `llama.cpp` on decode, ahead of Ollama, vLLM and SGLang on an RTX 5090 ([0.31.0 results](benchmarks/rivals-0.31.0/README.md)) — and starts in **~1 second** (100× faster than vLLM/SGLang).
 - **Tiny memory footprint:** Streams weights straight to VRAM with **<500 MiB of host RAM** (up to **98% less RAM** than `llama.cpp` on 30B–40B models).
 - **Runs models larger than your GPU:** Automatic 3-tier offloading (VRAM → Pinned RAM → SSD) with an adaptive MoE expert cache runs 56 GB models like `Qwen4-35B-A3B Q8_0` at **97.8 tok/s** on a single 32 GiB GPU.
-- **MoE under a tight VRAM cap:** With `--gpu-memory-limit 12GiB`, `Qwen4-35B-A3B` keeps its hot experts in VRAM, serves cold ones from pinned RAM, and drafts with its own MTP head: 273–326 tok/s on an RTX 5090 at 12–16 GiB, ahead of Atomic Engine r9 in every cell of a same-session head-to-head (by about 5% or more against an earlier, faster Atomic session), with greedy output byte-identical to plain decoding (see [Qwen4 under a VRAM cap](docs/performance.md#qwen4-35b-a3b-under-a-vram-cap-vs-atomic-engine-r9-and-llamacpp)).
+- **MoE under a tight VRAM cap:** With `--gpu-memory-limit 12GiB`, `Qwen4-35B-A3B` keeps its hot experts in VRAM, serves cold ones from pinned RAM, and drafts with its own MTP head: 241–294 tok/s on an RTX 5090 at 12–16 GiB with 0.31.0. That is faster than Atomic Engine r9 and slower than tandem.cpp, and the first token of a long document takes longer than in either (see [0.31.0 against the other engines](benchmarks/rivals-0.31.0/README.md)).
 - **MoE larger than your RAM:** When the experts of `Qwen4-35B-A3B` fit in neither VRAM nor RAM, Palito reads the rest from the GGUF file on SSD. `--ram-limit 16GiB` sets how much RAM they may take. The 56 GB `Q8_0` file decodes at about 90 tok/s with 16 GiB of VRAM and 16 GiB of RAM for experts; tandem.cpp is about 7% faster there (see [Experts on SSD](docs/performance.md#qwen4-35b-a3b-with-experts-on-ssd)).
 - **Living Model 1-bit auto-tuning (`--auto-tune`):** Monitors which MoE experts and 256-column blocks fire during your workload, shrinks cold paths to ~1.07 bits/weight in RAM (**-37.5% / -1.5 GiB** on `OLMoE-1B-7B`), and surgically auto-heals from the untouched `.gguf` Vault when you switch topics — see the [Living Model report & charts](docs/living-model-autotune.md).
 - **Optional `.palito` format:** Convert any GGUF into a GPU-native `.palito` file to shrink weights (~3.7 GiB for 8B, ~11.1 GiB for 30B-A3B) and unlock even higher speeds.
@@ -215,7 +215,7 @@ With automatic `F16 → Q8_0 → Q4_0` KV cache quantization and Quest sparse at
 - **65k Long-Context & 100% RULER 32k:** Quest `--sparse-kv 2048` hits **295.0 tok/s @ 32k** / **193.5 tok/s @ 65k** with **100% (6/6)** RULER 32k recall.
 - **CPU (24T AVX-VNNI):** Beats `llama.cpp` on `OLMoE-1B-7B` (**59.1** vs `48.3 tok/s`) and `Phi-3-mini` (**20.4** vs `19.5 tok/s`).
 - **Hybrid 3-tier offloading:** Runs `Qwen4-35B-A3B Q8_0` (55.9 GB) at **97.8 tok/s** (`199.6 ms` TTFT) on a 32 GiB RTX 5090 with 100% bit-exact greedy parity.
-- **`Qwen4-35B-A3B` under a VRAM cap (vs Atomic Engine r9, same session, C1 decode tok/s):** `UD-IQ1_S` 293 vs 247 at 12 GiB and 299 vs 264 at 16 GiB; `AD-IQ3_S` 273 vs 230 at 12 GiB and 326 vs 283 at 16 GiB (an earlier Atomic r9 session measured 277 / 279 / 259 / 294). GSM8K 96.8% and 30/30 tool calls at 16 GiB on both quants. Method and raw data: [benchmarks/qwen4-atomic](benchmarks/qwen4-atomic/README.md).
+- **`Qwen4-35B-A3B` under a VRAM cap (vs Atomic Engine r9, before 0.30.0; [0.31.0 results](benchmarks/rivals-0.31.0/README.md) differ; C1 decode tok/s):** `UD-IQ1_S` 293 vs 247 at 12 GiB and 299 vs 264 at 16 GiB; `AD-IQ3_S` 273 vs 230 at 12 GiB and 326 vs 283 at 16 GiB (an earlier Atomic r9 session measured 277 / 279 / 259 / 294). GSM8K 96.8% and 30/30 tool calls at 16 GiB on both quants. Method and raw data: [benchmarks/qwen4-atomic](benchmarks/qwen4-atomic/README.md).
 
 </details>
 

@@ -14,3 +14,9 @@ bindings/node/package-lock.json
 .tasks/
 .worktrees/
 .superpowers/
+
+# Local files: editor settings, server logs of benchmark runs, working plans
+.idea/
+/benchmarks/big5/raw/_*.log
+/docs/superpowers/plans/2026-12-23-decision-endpoint.md
+/docs/superpowers/plans/2026-12-23-moe-ssd-tier.md

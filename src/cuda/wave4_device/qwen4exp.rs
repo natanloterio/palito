@@ -1202,13 +1202,20 @@ const MOE_GROUP: usize = 4;
 const Q8_GROUPED_WIDTHS: [i32; 3] = [512, 1024, 2048];
 /// Most prompt tokens per chunk with offloaded experts. Each chunk reads the experts it
 /// needs over PCIe once, so larger chunks read less.
-const OFFLOAD_CHUNK_MAX: usize = 512;
+const OFFLOAD_CHUNK_MAX: usize = 2048;
+/// The same when some experts stay on the SSD. Larger chunks touch almost every expert of a
+/// layer, and the rare ones push those the answer needs out of RAM.
+const TIERED_CHUNK_MAX: usize = 1024;
 /// The same with every expert in VRAM: the int8 kernels gain nothing from larger chunks.
 const RESIDENT_CHUNK_MAX: usize = 512;
 /// Chunk that every offload budget starts from, before `offload_chunk` grows it.
 const OFFLOAD_CHUNK_MIN: usize = 32;
 /// The buffers of a larger chunk take VRAM from the expert cache: at most 1 / this of it.
-const OFFLOAD_CHUNK_CACHE_SHARE: u64 = 16;
+const OFFLOAD_CHUNK_CACHE_SHARE: u64 = 10;
+
+/// Most tokens the attention half of a layer takes at a time within a chunk. Only the experts
+/// gain from larger chunks, and the attention buffers are the larger part of the VRAM per token.
+const ATTN_WINDOW: usize = 256;
 
 /// Tokens the n-gram layer and the MTP block take at a time within a chunk. Both run once per
 /// chunk and read no experts, so a small step costs little time, and their buffers, half of
@@ -1243,13 +1250,10 @@ const INT8_MOE_DN_ROWS_PER_CTA: u32 = 128;
 /// Power-of-two ring capacity (in token positions) for unpooled QSA raw indexer keys
 /// (`>= capacity + kpool (64)` so an in-progress pool is never overwritten before pooling).
 const IDX_RAW_RING: usize = 256;
-/// The same for `OFFLOAD_CHUNK_MAX`. Only chunks that need it get it: it costs 0.5% of
-/// decode speed.
+/// The same for `ATTN_WINDOW`. Only chunks that need it get it: it costs 0.5% of decode speed.
 const IDX_RAW_RING_LARGE: usize = 1024;
 const _: () = assert!(
-    IDX_RAW_RING_LARGE >= OFFLOAD_CHUNK_MAX + 64
-        && IDX_RAW_RING_LARGE >= RESIDENT_CHUNK_MAX + 64
-        && IDX_RAW_RING_LARGE.is_power_of_two()
+    IDX_RAW_RING_LARGE >= ATTN_WINDOW + 64 && IDX_RAW_RING_LARGE.is_power_of_two()
 );
 
 /// MTP draft tokens per verification batch without `--draft-tokens`
@@ -1614,7 +1618,10 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     ple_host_rows: Vec<usize>,
     ple_host_emb: Vec<f32>,
     pinned_tok: PinnedHostSlice<i32>,
+    /// Most tokens per chunk.
     capacity: usize,
+    /// Most of them that attention takes at a time: `capacity`, up to `ATTN_WINDOW`.
+    attn_window: usize,
     /// `IDX_RAW_RING` or `IDX_RAW_RING_LARGE`.
     idx_raw_ring: usize,
     /// `[layers * n_expert]` routing counts since the last expert-cache rebalance
@@ -1656,6 +1663,8 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     rebalances_done: usize,
     rebalanced_this_step: bool,
     routed_tokens_pending: usize,
+    /// Tokens behind the counts in `pinned_counts`.
+    staged_tokens: usize,
     mtp: Option<DevMtp>,
     /// Verification buffers and statistics, present whenever any arm is.
     mtp_work: Option<MtpWork>,
@@ -1982,6 +1991,11 @@ impl Qwen4ExpCuda {
             && major >= 8
             && std::env::var("PALITO_Q4E_INT8_PREFILL").map_or(true, |v| v != "0");
         let max_projection_in = hc_dim.max(q_w).max(p.inner).max(max_dense_ff).max(w);
+        // Attention projections take a window of tokens, the experts a whole chunk.
+        let max_ffn_in = w.max(max_dense_ff).max(p.n_expert_used * p.n_ff_exp);
+        let int8_inputs = |cap: usize| {
+            (cap.min(ATTN_WINDOW) * max_projection_in).max(cap * max_ffn_in)
+        };
         let calc_work_bytes = |cap: usize, ctx: usize, v_floats: usize, offload: bool| -> u64 {
             let n_pool = if p.kpool > 0 {
                 (ctx / p.kpool).max(1)
@@ -1993,12 +2007,9 @@ impl Qwen4ExpCuda {
             } else {
                 1
             };
-            let mut floats = cap
-                * (4 * w
-                    + 3 * hc_dim
-                    + 2 * p.hc_lr
-                    + 2 * p.hc
-                    + 2 * max_dense_ff)
+            let win = cap.min(ATTN_WINDOW);
+            let mut floats = cap * (3 * w + hc_dim + p.hc + 2 * max_dense_ff)
+                + win * (2 * hc_dim + 2 * p.hc_lr + p.hc)
                 + p.vocab
                 + MOE_GROUP * ARGMAX_BLOCKS
                 + v_floats;
@@ -2010,10 +2021,10 @@ impl Qwen4ExpCuda {
                 floats += cap * ple_emb_dim + cap.min(SIDE_CHUNK) * (w + 5 * hc_dim);
             }
             if num_gdn_layers > 0 {
-                floats += cap * (2 * conv_ch + 3 * p.inner + 5 * p.v_heads);
+                floats += win * (2 * conv_ch + 3 * p.inner + 5 * p.v_heads);
             }
             if num_qsa_layers > 0 {
-                floats += cap
+                floats += win
                     * (5 * q_w
                         + 2 * kv_w
                         + (1 + p.idx_heads) * p.idx_head_dim
@@ -2023,7 +2034,7 @@ impl Qwen4ExpCuda {
                     + MOE_GROUP * p.heads * ATTN_MAX_SPLITS * (p.head_dim + 2);
             }
             if p.n_expert > 0 {
-                floats += cap * (p.n_expert + p.n_expert_used + w + 1)
+                floats += cap * (p.n_expert + 2 * p.n_expert_used + w + 1)
                     + MOE_GROUP * p.n_expert_used * 2 * p.n_ff_exp;
                 if offload {
                     floats += cap * p.n_expert_used * (p.n_ff_exp + w)
@@ -2034,7 +2045,7 @@ impl Qwen4ExpCuda {
                 }
             }
             let int8 = if use_int8_prefill {
-                MmqWork::pair_bytes(cap * max_projection_in)
+                MmqWork::pair_bytes(int8_inputs(cap))
             } else {
                 0
             };
@@ -2128,12 +2139,13 @@ impl Qwen4ExpCuda {
         // Only now, so that a larger chunk never changes the KV format or the context.
         if offload_experts {
             let cache = budget.saturating_sub(weight_bytes_gpu + work_bytes_gpu + slot_kv_bytes);
-            let max = (config.prefill_chunk as usize).clamp(capacity, OFFLOAD_CHUNK_MAX);
+            let limit = if use_expert_tier { TIERED_CHUNK_MAX } else { OFFLOAD_CHUNK_MAX };
+            let max = (config.prefill_chunk as usize).clamp(capacity, limit);
             capacity = offload_chunk(capacity, max, cache, |chunk| {
                 calc_work_bytes(chunk, context, verify_floats, true)
             });
             work_bytes_gpu = calc_work_bytes(capacity, context, verify_floats, true);
-            if capacity + 64 > IDX_RAW_RING {
+            if capacity.min(ATTN_WINDOW) + 64 > IDX_RAW_RING {
                 idx_raw_ring = IDX_RAW_RING_LARGE;
                 slot_kv_bytes = calc_slot_bytes(context, kv_format, idx_raw_ring);
             }
@@ -2170,7 +2182,7 @@ impl Qwen4ExpCuda {
             {
                 capacity = larger;
                 work_bytes_gpu = work;
-                if capacity + 64 > IDX_RAW_RING {
+                if capacity.min(ATTN_WINDOW) + 64 > IDX_RAW_RING {
                     idx_raw_ring = IDX_RAW_RING_LARGE;
                     slot_kv_bytes = slot;
                 }
@@ -2218,7 +2230,7 @@ impl Qwen4ExpCuda {
                 options.kernel_cache_dir.as_deref(),
                 &stream,
                 &mut functions,
-                capacity * max_projection_in,
+                int8_inputs(capacity),
             )?)
         } else {
             None
@@ -2657,16 +2669,17 @@ impl Qwen4ExpCuda {
 
         let has_moe = p.n_expert > 0;
         let has_ple = p.ple.is_some();
+        let attn_window = capacity.min(ATTN_WINDOW);
         let work = Work {
             tokens: alloc_i32(capacity)?,
             zero_ids: alloc_i32(capacity.max(p.n_expert_used).max(4))?,
             emb: alloc_f32(capacity * w)?,
             res_hc: alloc_f32(capacity * hc_dim)?,
-            hc_xn: alloc_f32(capacity * hc_dim)?,
-            hc_lo_inj: alloc_f32(capacity * (p.hc_lr + p.hc))?,
-            hc_lo: alloc_f32(capacity * p.hc_lr)?,
+            hc_xn: alloc_f32(attn_window * hc_dim)?,
+            hc_lo_inj: alloc_f32(attn_window * (p.hc_lr + p.hc))?,
+            hc_lo: alloc_f32(attn_window * p.hc_lr)?,
             hc_inject: alloc_f32(capacity * p.hc)?,
-            hc_gate: alloc_f32(capacity * hc_dim)?,
+            hc_gate: alloc_f32(attn_window * hc_dim)?,
             mixed: alloc_f32(capacity * w)?,
             block_out: alloc_f32(capacity * w)?,
             ple_emb: alloc_f32(if has_ple { capacity * ple_emb_dim } else { 1 })?,
@@ -2677,72 +2690,72 @@ impl Qwen4ExpCuda {
             ple_gated: alloc_f32(if has_ple { side_cap * hc_dim } else { 1 })?,
             ple_norm_c: alloc_f32(if has_ple { side_cap * hc_dim } else { 1 })?,
             gdn_qkvz: alloc_f32(if num_gdn_layers > 0 {
-                capacity * (conv_ch + p.inner)
+                attn_window * (conv_ch + p.inner)
             } else {
                 1
             })?,
             gdn_qkv: alloc_f32(if num_gdn_layers > 0 {
-                capacity * conv_ch
+                attn_window * conv_ch
             } else {
                 1
             })?,
             gdn_z: alloc_f32(if num_gdn_layers > 0 {
-                capacity * p.inner
+                attn_window * p.inner
             } else {
                 1
             })?,
             gdn_ba: alloc_f32(if num_gdn_layers > 0 {
-                capacity * 2 * p.v_heads
+                attn_window * 2 * p.v_heads
             } else {
                 1
             })?,
             gdn_alpha: alloc_f32(if num_gdn_layers > 0 {
-                capacity * p.v_heads
+                attn_window * p.v_heads
             } else {
                 1
             })?,
             gdn_decay: alloc_f32(if num_gdn_layers > 0 {
-                capacity * p.v_heads
+                attn_window * p.v_heads
             } else {
                 1
             })?,
             gdn_beta: alloc_f32(if num_gdn_layers > 0 {
-                capacity * p.v_heads
+                attn_window * p.v_heads
             } else {
                 1
             })?,
             gdn_out: alloc_f32(if num_gdn_layers > 0 {
-                capacity * p.inner
+                attn_window * p.inner
             } else {
                 1
             })?,
             qg_full: alloc_f32(if num_qsa_layers > 0 {
-                capacity * 2 * q_w
+                attn_window * 2 * q_w
             } else {
                 1
             })?,
             q: alloc_f32(if num_qsa_layers > 0 {
-                capacity * q_w
+                attn_window * q_w
             } else {
                 1
             })?,
             q_gate: alloc_f32(if num_qsa_layers > 0 {
-                capacity * q_w
+                attn_window * q_w
             } else {
                 1
             })?,
             k: alloc_f32(if num_qsa_layers > 0 {
-                capacity * kv_w
+                attn_window * kv_w
             } else {
                 1
             })?,
             v: alloc_f32(if num_qsa_layers > 0 {
-                capacity * kv_w
+                attn_window * kv_w
             } else {
                 1
             })?,
             attended: alloc_f32(if num_qsa_layers > 0 {
-                capacity * q_w
+                attn_window * q_w
             } else {
                 1
             })?,
@@ -2752,27 +2765,27 @@ impl Qwen4ExpCuda {
                 1
             })?,
             idx_k_batch: alloc_f32(if num_qsa_layers > 0 && p.kpool > 0 {
-                capacity * p.idx_head_dim
+                attn_window * p.idx_head_dim
             } else {
                 1
             })?,
             idx_q_batch: alloc_f32(if num_qsa_layers > 0 && p.kpool > 0 {
-                capacity * p.idx_heads * p.idx_head_dim
+                attn_window * p.idx_heads * p.idx_head_dim
             } else {
                 1
             })?,
             pool_scores: alloc_f32(if num_qsa_layers > 0 && p.kpool > 0 {
-                capacity * n_pool_max
+                attn_window * n_pool_max
             } else {
                 1
             })?,
             sel_indices: alloc_i32(if num_qsa_layers > 0 && p.kpool > 0 {
-                capacity * sel_stride
+                attn_window * sel_stride
             } else {
                 1
             })?,
             sel_counts: alloc_i32(if num_qsa_layers > 0 && p.kpool > 0 {
-                capacity
+                attn_window
             } else {
                 1
             })?,
@@ -2964,6 +2977,7 @@ impl Qwen4ExpCuda {
             ple_host_emb: vec![0.0; capacity * ple_emb_dim],
             pinned_tok,
             capacity,
+            attn_window,
             idx_raw_ring,
             expert_counts,
             pinned_counts,
@@ -2995,6 +3009,7 @@ impl Qwen4ExpCuda {
             rebalances_done: 0,
             rebalanced_this_step: false,
             routed_tokens_pending: 0,
+            staged_tokens: 0,
             mtp,
             mtp_work,
             draft_arms,
@@ -3029,7 +3044,7 @@ impl Qwen4ExpCuda {
         }
         self.counts_event.record(&self.stream).map_err(failure)?;
         self.counts_staged = true;
-        self.routed_tokens_pending = 0;
+        self.staged_tokens = std::mem::take(&mut self.routed_tokens_pending);
         Ok(())
     }
 
@@ -3094,8 +3109,9 @@ impl Qwen4ExpCuda {
             self.prompt_rebalance_pending = false;
             super::expert_cache::MAX_SWAPS_PER_WINDOW * 8
         } else {
-            super::expert_cache::MAX_SWAPS_PER_WINDOW
-        };
+            0
+        }
+        .max(super::expert_cache::window_swap_limit(self.staged_tokens));
         if let Some(tier) = self.expert_tier.as_ref() {
             // In Tiered mode:
             // 1. Only promote experts already resident in RAM (`tier.contains`).
@@ -3588,7 +3604,17 @@ impl Qwen4ExpCuda {
         Err(err)
     }
 
-    fn run_hc_mix_gpu(&mut self, il: usize, is_ffn: bool, count: usize) -> Result<()> {
+    /// Mixes the hyper-connection streams of rows `row0..` of `work.res_hc` into rows `out0..`
+    /// of `work.mixed`, and their inject weights into `work.hc_inject`. `count` is at most
+    /// `attn_window`.
+    fn run_hc_mix_gpu(
+        &mut self,
+        il: usize,
+        is_ffn: bool,
+        row0: usize,
+        out0: usize,
+        count: usize,
+    ) -> Result<()> {
         let count_i32 = count as i32;
         let w = self.params.width;
         let w_i32 = w as i32;
@@ -3599,7 +3625,11 @@ impl Qwen4ExpCuda {
         let eps = self.params.epsilon;
         let inv_hc = 1.0f32 / hc as f32;
 
+        let hc_dim = self.params.hc_dim();
+        let inject_range = out0 * hc..(out0 + count) * hc;
+
         {
+            let res_hc = self.work.res_hc.slice(row0 * hc_dim..(row0 + count) * hc_dim);
             let norm_buf = if is_ffn {
                 &self.layers[il].hc_ffn.norm
             } else {
@@ -3609,7 +3639,7 @@ impl Qwen4ExpCuda {
                 self,
                 "w4_hc_grouped_rms_norm",
                 (hc as u32, count as u32, 1),
-                &self.work.res_hc,
+                &res_hc,
                 norm_buf,
                 &mut self.work.hc_xn,
                 &w_i32,
@@ -3633,13 +3663,14 @@ impl Qwen4ExpCuda {
                     count_i32
                 );
                 let stride_u = (hc_lr + hc) as u32;
+                let mut inject_out = self.work.hc_inject.slice_mut(inject_range);
                 w4_launch!(
                     self,
                     "w4_hc_split_lo_inject",
                     (stride_u.div_ceil(256), count as u32, 1),
                     &self.work.hc_lo_inj,
                     &mut self.work.hc_lo,
-                    &mut self.work.hc_inject,
+                    &mut inject_out,
                     &hc_lr_i32,
                     &hc_i32
                 );
@@ -3652,11 +3683,18 @@ impl Qwen4ExpCuda {
                     &mut self.work.hc_lo,
                     count_i32
                 );
+                // Projections write from the start of a buffer: later windows go through
+                // `hc_lo_inj`, which this layout does not use otherwise.
+                let inject_out = if out0 == 0 {
+                    &mut self.work.hc_inject
+                } else {
+                    &mut self.work.hc_lo_inj
+                };
                 q4e_project!(
                     self,
                     inject,
                     &self.work.hc_xn,
-                    &mut self.work.hc_inject,
+                    &mut *inject_out,
                     count_i32
                 );
                 let tot_lo = (count * hc_lr) as i32;
@@ -3673,10 +3711,18 @@ impl Qwen4ExpCuda {
                     self,
                     "w4_hc_scale_only",
                     ((tot_inj as u32).div_ceil(256), 1, 1),
-                    &mut self.work.hc_inject,
+                    inject_out,
                     &tot_inj,
                     &inv_hc
                 );
+                if out0 > 0 {
+                    self.stream
+                        .memcpy_dtod(
+                            &self.work.hc_lo_inj.slice(0..count * hc),
+                            &mut self.work.hc_inject.slice_mut(inject_range),
+                        )
+                        .map_err(failure)?;
+                }
             }
         }
 
@@ -3692,13 +3738,14 @@ impl Qwen4ExpCuda {
             &mut self.work.hc_gate,
             count_i32
         );
+        let mut mixed = self.work.mixed.slice_mut(out0 * w..(out0 + count) * w);
         w4_launch!(
             self,
             "w4_hc_pre_mix",
             ((w as u32).div_ceil(256), count as u32, 1),
             &self.work.hc_xn,
             &self.work.hc_gate,
-            &mut self.work.mixed,
+            &mut mixed,
             &w_i32,
             &hc_i32
         );
@@ -3881,13 +3928,20 @@ impl Qwen4ExpCuda {
         start_pos: usize,
         save_snaps: bool,
     ) -> Result<()> {
-        self.run_layer_attn(il, count, start_pos, save_snaps)?;
+        for first in (0..count).step_by(self.attn_window) {
+            let n = self.attn_window.min(count - first);
+            self.run_layer_attn(il, first, n, start_pos + first, save_snaps)?;
+        }
         self.run_layer_ffn(il, count)
     }
 
+    /// The attention half of layer `il` for the `count` rows of `work.res_hc` from `row0` on,
+    /// at positions `start_pos..`. `count` is at most `attn_window`: only `work.res_hc` and
+    /// `work.ple_emb` are indexed by `row0`, every other buffer from 0.
     fn run_layer_attn(
         &mut self,
         il: usize,
+        row0: usize,
         count: usize,
         start_pos: usize,
         save_snaps: bool,
@@ -3912,9 +3966,10 @@ impl Qwen4ExpCuda {
                 let count = (count - first).min(SIDE_CHUNK);
                 let count_i32 = count as i32;
                 let emb_dim = ps.emb_dim();
-                let ple_emb = self.work.ple_emb.slice(first * emb_dim..(first + count) * emb_dim);
+                let row = row0 + first;
+                let ple_emb = self.work.ple_emb.slice(row * emb_dim..(row + count) * emb_dim);
                 let mut res_hc =
-                    self.work.res_hc.slice_mut(first * hc_dim..(first + count) * hc_dim);
+                    self.work.res_hc.slice_mut(row * hc_dim..(row + count) * hc_dim);
                 w4_project!(
                     self,
                     &ple_l.key,
@@ -4019,7 +4074,7 @@ impl Qwen4ExpCuda {
         }
 
         // 1. Token mixer HC pre-mix -> `self.work.mixed` + `self.work.hc_inject`
-        self.run_hc_mix_gpu(il, false, count)?;
+        self.run_hc_mix_gpu(il, false, row0, 0, count)?;
 
         match &self.layers[il].mixer {
             DevMixer::Gdn(g) => {
@@ -4644,11 +4699,12 @@ impl Qwen4ExpCuda {
             }
         }
 
+        let mut res_hc = self.work.res_hc.slice_mut(row0 * hc_dim..(row0 + count) * hc_dim);
         w4_launch!(
             self,
             "w4_hc_post_combine",
             ((w as u32).div_ceil(256), hc as u32, count as u32),
-            &mut self.work.res_hc,
+            &mut res_hc,
             &self.work.block_out,
             &self.work.hc_inject,
             &w_i32,
@@ -4666,7 +4722,10 @@ impl Qwen4ExpCuda {
         let fast = self.matmul.f32_tiled();
 
         // 2. FFN HC pre-mix -> `self.work.mixed` + `self.work.hc_inject`
-        self.run_hc_mix_gpu(il, true, count)?;
+        for first in (0..count).step_by(self.attn_window) {
+            let n = self.attn_window.min(count - first);
+            self.run_hc_mix_gpu(il, true, first, first, n)?;
+        }
 
         match &self.layers[il].ffn {
             DevFfn::Dense { gate, up, down } => {
@@ -6294,7 +6353,7 @@ impl Qwen4ExpCuda {
                 w4_project!(self, &mtp.eh_proj, &mw.eh_in, &mut self.work.res_hc, n_i32 * hc as i32);
             }
         }
-        self.run_layer_attn(self.params.layers, n, pos0, false)?;
+        self.run_layer_attn(self.params.layers, 0, n, pos0, false)?;
         if !draft {
             return Ok(None);
         }
@@ -7273,8 +7332,10 @@ mod tests {
         let work = |chunk: usize| chunk as u64 * MIB;
         // Plenty of cache: the largest chunk.
         assert_eq!(offload_chunk(32, 512, 12_000 * MIB, work), 512);
-        // 1/16 of the cache pays for 160 more tokens: 128 fits, 256 does not.
-        assert_eq!(offload_chunk(32, 512, 2_560 * MIB, work), 128);
+        assert_eq!(offload_chunk(32, OFFLOAD_CHUNK_MAX, 30_000 * MIB, work), 2048);
+        assert_eq!(offload_chunk(32, OFFLOAD_CHUNK_MAX, 12_000 * MIB, work), 1024);
+        // 1/10 of the cache pays for 204 more tokens: 128 fits, 256 does not.
+        assert_eq!(offload_chunk(32, 512, 2_040 * MIB, work), 128);
         // No cache left: the starting chunk, also when the fit made it smaller.
         assert_eq!(offload_chunk(32, 512, 0, work), 32);
         assert_eq!(offload_chunk(16, 512, 0, work), 16);

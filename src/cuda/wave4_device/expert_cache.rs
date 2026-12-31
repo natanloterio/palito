@@ -36,6 +36,15 @@ pub(in crate::cuda) fn has_partial_expert_cache() -> bool {
 /// 16-token rebalance window, bounding per-window PCIe H2D transfer time.
 pub(super) const MAX_SWAPS_PER_WINDOW: usize = 160;
 
+/// Prompt tokens per `MAX_SWAPS_PER_WINDOW` promotions, so that a long prompt adapts the
+/// cache as much in a few large chunks as in many of this size.
+const TOKENS_PER_SWAP_WINDOW: usize = 512;
+
+/// Most experts to promote after a step that routed `tokens` tokens.
+pub(super) fn window_swap_limit(tokens: usize) -> usize {
+    MAX_SWAPS_PER_WINDOW * (tokens / TOKENS_PER_SWAP_WINDOW).max(1)
+}
+
 /// Slow EWMA decay with frequent rebalances (`REBALANCE_EVERY_TOKENS = 16`).
 const DECAY: f32 = 0.95;
 
@@ -1137,8 +1146,8 @@ mod tests {
     }
 
     use super::{
-        QWEN4_ROUTER_PRIOR, SwapProposal, cap_window_swaps, plan_shrink, plan_slots,
-        plan_slots_seeded, propose_layer_swaps,
+        MAX_SWAPS_PER_WINDOW, QWEN4_ROUTER_PRIOR, SwapProposal, cap_window_swaps, plan_shrink,
+        plan_slots, plan_slots_seeded, propose_layer_swaps, window_swap_limit,
     };
 
     #[test]
@@ -1199,6 +1208,14 @@ mod tests {
         out.clear();
         propose_layer_swaps(0, &slot_of, &[2.0, 2.0, 2.1, 0.0], &prior, &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn larger_chunks_promote_as_many_experts_per_token() {
+        // Decode windows and chunks up to 512 tokens keep the fixed cap.
+        assert_eq!(window_swap_limit(16), MAX_SWAPS_PER_WINDOW);
+        assert_eq!(window_swap_limit(512), MAX_SWAPS_PER_WINDOW);
+        assert_eq!(window_swap_limit(2048), 4 * window_swap_limit(512));
     }
 
     #[test]

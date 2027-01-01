@@ -16,7 +16,7 @@ use crate::expert_io::ReadSpan;
 use crate::expert_ram::{ExpertKey, Lease};
 use crate::gguf::{Storage, Tensor};
 use crate::{Result, transformer::invalid};
-use cudarc::driver::DevicePtr;
+use cudarc::driver::{CudaEvent, DevicePtr};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -45,6 +45,12 @@ const TOKENS_PER_SWAP_WINDOW: usize = 512;
 pub(super) fn window_swap_limit(tokens: usize) -> usize {
     MAX_SWAPS_PER_WINDOW * (tokens / TOKENS_PER_SWAP_WINDOW).max(1)
 }
+
+/// `u64`s of `FewCache` in qwen4exp_few_moe.cu.
+pub(super) const GPU_CACHE_WORDS: usize = 16;
+/// What the kernels' scores of a layer add up to after many tokens: 8 experts per token, and
+/// each token takes 1% off (`FEW_SCORE_DECAY`).
+const GPU_SCORE_SUM: f32 = 800.0;
 
 /// Slow EWMA decay with frequent rebalances (`REBALANCE_EVERY_TOKENS = 16`).
 const DECAY: f32 = 0.95;
@@ -246,6 +252,11 @@ impl OffloadTensor {
         self.slots_dptr..self.slots_dptr + bytes
     }
 
+    /// Whether the experts outside VRAM live on the SSD, without a fixed address in RAM.
+    pub fn is_tiered(&self) -> bool {
+        matches!(self.host, HostStore::Tiered { .. })
+    }
+
     /// Pointer table for doorbell execution, where cold experts are marked for the CPU.
     pub fn bell_ptrs(&self) -> &CudaSlice<u64> {
         match self.host {
@@ -275,6 +286,14 @@ impl OffloadTensor {
 /// MoE layers (40 trunk + 1 MTP), calibrated with `PALITO_DUMP_EXPERT_PROFILE`.
 pub(super) static QWEN4_ROUTER_PRIOR: [[u16; 256]; 41] = include!("qwen4_router_prior.inc");
 
+/// How much each layer's counts in `QWEN4_ROUTER_PRIOR` weigh when layers compete for VRAM slots,
+/// in percent. Counts alone ignore that some layers repeat their recent experts more than others.
+/// Fitted to the fewest misses in simulations of this cache on recorded prose and code.
+pub(super) static QWEN4_LAYER_WEIGHT: [u16; 41] = [
+    189, 116, 130, 169, 112, 100, 86, 77, 86, 86, 69, 69, 100, 100, 130, 77, 100, 100, 130, 59, 77,
+    77, 130, 100, 77, 77, 169, 77, 77, 100, 100, 100, 100, 100, 116, 100, 130, 130, 169, 169, 100,
+];
+
 /// The offloaded experts of one MoE layer and its VRAM slot cache.
 pub(super) struct ExpertLayerCache {
     pub tensors: Vec<OffloadTensor>,
@@ -292,7 +311,10 @@ pub(super) struct ExpertLayerCache {
     pub hits: u64,
     pub routed: u64,
     /// True when an async H2D upload into this layer's slots is in flight on `swap_stream`.
-    pub swap_pending: bool,
+    swap_pending: std::cell::Cell<bool>,
+    /// Recorded on `swap_stream` after this layer's uploads, so that a layer waits for its own
+    /// experts and not for those of every later layer.
+    swap_done: CudaEvent,
     /// True while this layer is counted in `PARTIAL_EXPERT_LAYERS`.
     counted_partial: bool,
 }
@@ -332,7 +354,8 @@ impl ExpertLayerCache {
             score: vec![0.0; n_expert],
             hits: 0,
             routed: 0,
-            swap_pending: false,
+            swap_pending: std::cell::Cell::new(false),
+            swap_done: ctx.new_event(None).map_err(failure)?,
             counted_partial: false,
         })
     }
@@ -373,7 +396,8 @@ impl ExpertLayerCache {
                 score: vec![0.0; n_expert],
                 hits: 0,
                 routed: 0,
-                swap_pending: false,
+                swap_pending: std::cell::Cell::new(false),
+                swap_done: stream.context().new_event(None).map_err(failure)?,
                 counted_partial: false,
             },
             TierLayerLayout {
@@ -391,6 +415,20 @@ impl ExpertLayerCache {
             PARTIAL_EXPERT_LAYERS.fetch_sub(1, Ordering::Relaxed);
             self.counted_partial = false;
         }
+    }
+
+    /// Makes `stream` wait for this layer's uploads in flight. Returns whether there were any.
+    pub fn wait_swaps(&self, stream: &CudaStream) -> Result<bool> {
+        let pending = self.swap_pending.replace(false);
+        if pending {
+            stream.wait(&self.swap_done).map_err(failure)?;
+        }
+        Ok(pending)
+    }
+
+    /// Call once the host has waited for the uploads.
+    pub fn clear_swaps(&self) {
+        self.swap_pending.set(false);
     }
 
     /// VRAM bytes one cached expert takes across this layer's tensors.
@@ -618,7 +656,7 @@ impl ExpertLayerCache {
         self.slot_of.fill(-1);
         self.n_slots = 0;
         self.set_partial(self.n_expert > 0);
-        self.swap_pending = false;
+        self.swap_pending.set(false);
         Ok(freed)
     }
 
@@ -701,6 +739,57 @@ impl ExpertLayerCache {
         propose_layer_swaps(layer, &self.slot_of, &self.score, &self.prior, out);
     }
 
+    /// This layer as the kernels see it (`FewCache` in qwen4exp_few_moe.cu).
+    pub fn gpu_words(&self, score: u64, stats: u64) -> [u64; GPU_CACHE_WORDS] {
+        let t = &self.tensors;
+        let each = |f: fn(&OffloadTensor) -> u64| [f(&t[0]), f(&t[1]), f(&t[2])];
+        let [p0, p1, p2] = each(|t| t.ptrs_dptr);
+        let [z0, z1, z2] = each(|t| if t.zero_dptr == 0 { 0 } else { t.zptrs_dptr });
+        let [r0, r1, r2] = each(|t| t.host_ptr(0));
+        let [b0, b1, b2] = each(|t| t.expert_bytes as u64);
+        let n = self.n_expert as u64;
+        [p0, p1, p2, z0, z1, z2, r0, r1, r2, b0, b1, b2, n, t[0].zero_dptr, score, stats]
+    }
+
+    /// The use of every expert on the scale of the kernels, whatever the prompt's length.
+    pub fn gpu_score(&self) -> Vec<f32> {
+        let sum: f32 = self.score.iter().sum();
+        let scale = if sum > 0.0 { GPU_SCORE_SUM / sum } else { 0.0 };
+        self.score.iter().map(|s| s * scale).collect()
+    }
+
+    /// Takes over what the kernels did to the cache: `ptrs` is the device's table of the first
+    /// tensor, `hits` and `routed` the selections since it was handed over.
+    pub fn adopt_gpu(&mut self, ptrs: &[u64], score: &[f32], hits: u32, routed: u32) -> Result<()> {
+        let (base, bytes) = (self.tensors[0].slots_dptr, self.tensors[0].expert_bytes as u64);
+        let slots = self.tensors[0].slot_range();
+        self.owner.fill(-1);
+        for (e, &ptr) in ptrs.iter().enumerate() {
+            self.slot_of[e] = -1;
+            if slots.contains(&ptr) {
+                let slot = (ptr - base) / bytes;
+                if self.owner[slot as usize] >= 0 {
+                    return Err(failure("two experts in one VRAM slot"));
+                }
+                self.slot_of[e] = slot as i32;
+                self.owner[slot as usize] = e as i32;
+            }
+        }
+        for t in &mut self.tensors {
+            for (e, &slot) in self.slot_of.iter().enumerate() {
+                let at = (slot >= 0).then(|| t.slots_dptr + slot as u64 * t.expert_bytes as u64);
+                t.host_ptrs[e] = at.unwrap_or_else(|| t.host_ptr(e));
+                if t.zero_dptr != 0 {
+                    t.host_zptrs[e] = at.unwrap_or(t.zero_dptr);
+                }
+            }
+        }
+        self.score.copy_from_slice(score);
+        self.hits += u64::from(hits);
+        self.routed += u64::from(routed);
+        Ok(())
+    }
+
     /// Executes `swaps` (`(incoming, victim)` pairs) asynchronously on `swap_stream`,
     /// staging the updated pointer tables into `pinned_ptrs` (`[t_idx * n_expert ..]`)
     /// so no pageable H2D copy or host synchronization occurs.
@@ -763,7 +852,8 @@ impl ExpertLayerCache {
                 .map_err(failure)?;
             }
         }
-        self.swap_pending = true;
+        self.swap_done.record(swap_stream).map_err(failure)?;
+        self.swap_pending.set(true);
         Ok(swaps.len())
     }
 
@@ -821,7 +911,8 @@ impl ExpertLayerCache {
             }
             .map_err(failure)?;
         }
-        self.swap_pending = true;
+        self.swap_done.record(swap_stream).map_err(failure)?;
+        self.swap_pending.set(true);
         Ok(swaps.len())
     }
 
@@ -1095,20 +1186,21 @@ pub(super) fn plan_shrink(
 /// the layer with the fewest slots so far, so every layer gets an equal share.
 #[cfg(test)]
 pub(super) fn plan_slots(per_slot_bytes: &[u64], n_expert: usize, slot_budget: u64) -> Vec<usize> {
-    plan_slots_seeded(per_slot_bytes, n_expert, slot_budget, &[])
+    plan_slots_seeded(per_slot_bytes, n_expert, slot_budget, &[], &[])
         .into_iter()
         .map(|v| v.len())
         .collect()
 }
 
-/// Ranks every `(layer, expert)` pair globally by `(count + 1) / bytes` using
-/// `prior` and returns the initial expert indices to cache in each layer under
+/// Ranks every `(layer, expert)` pair globally by `(count + 1) * weight / bytes` using
+/// `prior` and `layer_weight` (percent, 100 where missing) and returns the initial expert indices to cache in each layer under
 /// `slot_budget` bytes of VRAM.
 pub(super) fn plan_slots_seeded(
     per_slot_bytes: &[u64],
     n_expert: usize,
     slot_budget: u64,
     prior: &[[u16; 256]],
+    layer_weight: &[u16],
 ) -> Vec<Vec<usize>> {
     let mut chosen = vec![Vec::new(); per_slot_bytes.len()];
     let min_bytes = per_slot_bytes
@@ -1125,13 +1217,14 @@ pub(super) fn plan_slots_seeded(
         if bytes == 0 {
             continue;
         }
+        let weight = u32::from(layer_weight.get(l).copied().unwrap_or(100));
         for e in 0..n_expert {
             let c = prior
                 .get(l)
                 .and_then(|row| row.get(e))
                 .copied()
                 .unwrap_or(0);
-            cands.push((u32::from(c) + 1, l as u16, e as u16));
+            cands.push(((u32::from(c) + 1) * weight, l as u16, e as u16));
         }
     }
     cands.sort_by(|&(ca, la, ea), &(cb, lb, eb)| {
@@ -1244,9 +1337,13 @@ mod tests {
         prior[1][7] = 19; // (19 + 1) / 10 = 2.0
         prior[1][3] = 4;  // (4 + 1) / 10 = 0.5
         // Budget 50 bytes: picks (1, 7) [10B, val 2.0], (0, 5) [20B, val 1.5], (0, 2) [20B, val 1.0].
-        let seeded = plan_slots_seeded(&[20, 10], 16, 50, &prior);
+        let seeded = plan_slots_seeded(&[20, 10], 16, 50, &prior, &[]);
         assert_eq!(seeded[0], vec![5, 2]);
         assert_eq!(seeded[1], vec![7]);
+        // Weighing layer 1 four times puts (1, 3) at 2.0, ahead of (0, 2).
+        let seeded = plan_slots_seeded(&[20, 10], 16, 40, &prior, &[100, 400]);
+        assert_eq!(seeded[0], vec![5]);
+        assert_eq!(seeded[1], vec![7, 3]);
     }
 
     #[test]

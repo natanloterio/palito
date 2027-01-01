@@ -120,8 +120,11 @@ def stream_chat(base_url: str, payload: dict, *, api_key: str | None = None,
                        timeout=timeout) as resp:
         if resp.status_code != 200:
             raise RuntimeError(f"HTTP {resp.status_code} from {url}: {resp.text[:500]}")
-        for raw in resp.iter_lines(decode_unicode=True):
-            if not raw or not raw.startswith("data:"):
+        # Split bytes, not text: without a charset in the headers, requests decodes as latin-1,
+        # where a byte of a character such as U+2705 counts as a line break.
+        for line in resp.iter_lines():
+            raw = line.decode("utf-8")
+            if not raw.startswith("data:"):
                 continue
             data = raw[5:].strip()
             if data == "[DONE]":

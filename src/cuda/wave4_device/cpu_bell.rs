@@ -12,6 +12,7 @@
 
 use crate::cuda::split_memory::MappedHostBuffer;
 use crate::cuda::{CudaContext, failure};
+use super::cpu_int;
 use crate::gguf::iq_tables::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, KSIGNS_IQ2XS};
 use crate::Result;
 use crate::expert_ram::{ExpertKey, Lease};
@@ -131,6 +132,12 @@ struct WorkerShared {
     run_tensors: std::cell::UnsafeCell<[[usize; 3]; BELL_MAX_JOBS]>,
     acts: std::cell::UnsafeCell<Vec<f32>>,       // [BELL_MAX_JOBS * MAX_FF]
     down_vals: std::cell::UnsafeCell<Vec<f32>>,  // [BELL_MAX_JOBS * MAX_WIDTH]
+    /// Integer arithmetic, like the GPU's `q4e_few_moe_*`, where [`cpu_int::takes`] the experts;
+    /// else the f32 kernels, which match the GPU's f32 ones bit for bit.
+    int8: bool,
+    /// The quantized `h_x` rows, and the quantized `acts` of every job.
+    x_int: std::cell::UnsafeCell<cpu_int::IntInputs>,
+    acts_int: std::cell::UnsafeCell<cpu_int::IntInputs>,
     threads: std::sync::Mutex<Vec<thread::Thread>>,
 }
 
@@ -164,6 +171,7 @@ impl CpuBell {
         width: usize,
         max_rows: usize,
         force_warps1: bool,
+        int8: bool,
         source: Option<Arc<dyn ExpertSource>>,
     ) -> Result<Self> {
         let header = MappedHostBuffer::<BellHeader>::alloc_zeroed(ctx, 1)?;
@@ -207,6 +215,9 @@ impl CpuBell {
             run_tensors: std::cell::UnsafeCell::new([[0; 3]; BELL_MAX_JOBS]),
             acts: std::cell::UnsafeCell::new(vec![0.0; BELL_MAX_JOBS * MAX_FF]),
             down_vals: std::cell::UnsafeCell::new(vec![0.0; BELL_MAX_JOBS * width.max(MAX_WIDTH)]),
+            int8,
+            x_int: std::cell::UnsafeCell::new(cpu_int::IntInputs::new(MAX_ROWS, width)),
+            acts_int: std::cell::UnsafeCell::new(cpu_int::IntInputs::new(BELL_MAX_JOBS, MAX_FF)),
             threads: std::sync::Mutex::new(Vec::with_capacity(n_workers)),
         });
 
@@ -613,8 +624,23 @@ unsafe fn serve_one_ring(
     shared.x_ptr.store(x_ptr as u64, Ordering::Relaxed);
     shared.y_ptr.store(y_ptr as u64, Ordering::Relaxed);
 
+    let int8 = uses_int8(shared, meta);
+    if int8 {
+        let x_int = &mut *shared.x_int.get();
+        for row in 0..rows {
+            x_int.set(row, std::slice::from_raw_parts(x_ptr.add(row * width), width));
+        }
+    }
+
     // Phase 1: gate + up + SwiGLU (deduplicated per unique cold expert).
     dispatch_phase(shared, 1, (n_runs * gu_per_run) as u32);
+
+    if int8 {
+        let (acts, acts_int) = (&*shared.acts.get(), &mut *shared.acts_int.get());
+        for j in 0..n_jobs {
+            acts_int.set(j, &acts[j * n_ff..][..n_ff]);
+        }
+    }
 
     // Phase 2: down projection (deduplicated per unique cold expert).
     dispatch_phase(shared, 2, (n_runs * d_per_run) as u32);
@@ -643,6 +669,37 @@ unsafe fn serve_one_ring(
     (n_jobs, n_runs)
 }
 
+/// Whether this layer's experts run on the integer kernels.
+fn uses_int8(shared: &WorkerShared, meta: &LayerHostMeta) -> bool {
+    shared.int8 && meta.tensors[..meta.n_tensors].iter().all(|t| cpu_int::takes(t.kind, t.width as usize))
+}
+
+/// `dot_row_multi`, or the integer kernels when the inputs come quantized.
+///
+/// # Safety
+/// As [`dot_row_multi`] and [`cpu_int::dot_row`].
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn dot_row(
+    kind: i32,
+    row: *const u8,
+    width: usize,
+    warps: usize,
+    xs: &[*const f32],
+    xs_int: Option<&[cpu_int::IntInput]>,
+    out: &mut [f32],
+    use_avx2: bool,
+) {
+    match xs_int {
+        Some(xs) => {
+            for (xs, out) in xs.chunks(4).zip(out.chunks_mut(4)) {
+                cpu_int::dot_row(kind, row, width, xs, out);
+            }
+        }
+        None => dot_row_multi(kind, row, width, warps, xs, out, use_avx2),
+    }
+}
+
 fn run_phase_tasks(shared: &WorkerShared) {
     let phase = shared.phase.load(Ordering::Relaxed);
     let n_tasks = shared.n_tasks.load(Ordering::Relaxed);
@@ -658,6 +715,7 @@ fn run_phase_tasks(shared: &WorkerShared) {
     let by = unsafe { &*shared.by.get() };
     let run_start = unsafe { &*shared.run_start.get() };
     let run_tensors = unsafe { &*shared.run_tensors.get() };
+    let int8 = uses_int8(shared, meta);
 
     if phase == 1 {
         let r_gu = shared.rows_per_gu_task.load(Ordering::Relaxed) as usize;
@@ -690,6 +748,11 @@ fn run_phase_tasks(shared: &WorkerShared) {
                 let row_id = jobs[by[i0 + k]].row;
                 xs[k] = unsafe { x_base.add(row_id * width) };
             }
+            // SAFETY: written before this phase started.
+            let x_int = unsafe { &*shared.x_int.get() };
+            let inputs: [_; BELL_MAX_JOBS] =
+                std::array::from_fn(|k| x_int.get(if int8 && k < m { jobs[by[i0 + k]].row } else { 0 }));
+            let xs_int = int8.then_some(&inputs[..m]);
 
             let mut gs = [0.0f32; 32 * 4];
             let mut us = [0.0f32; 32 * 4];
@@ -702,12 +765,12 @@ fn run_phase_tasks(shared: &WorkerShared) {
                         prefetch_row_t0(unsafe { g_base.add((r0 + q + 2) * g_row_bytes) }, g_row_bytes);
                     }
                     unsafe {
-                        dot_row_multi(
+                        dot_row(
                             gate_m.kind,
                             row_ptr,
                             width,
                             warps_gu,
-                            &xs[..m],
+                            &xs[..m], xs_int,
                             &mut gs[q * m..(q + 1) * m],
                             use_avx2,
                         );
@@ -719,12 +782,12 @@ fn run_phase_tasks(shared: &WorkerShared) {
                         prefetch_row_t0(unsafe { u_base.add((r0 + q + 2) * u_row_bytes) }, u_row_bytes);
                     }
                     unsafe {
-                        dot_row_multi(
+                        dot_row(
                             up_m.kind,
                             row_ptr,
                             width,
                             warps_gu,
-                            &xs[..m],
+                            &xs[..m], xs_int,
                             &mut us[q * m..(q + 1) * m],
                             use_avx2,
                         );
@@ -747,8 +810,8 @@ fn run_phase_tasks(shared: &WorkerShared) {
                     let gp = unsafe { g_base.add(r * g_row_bytes) };
                     let up = unsafe { u_base.add(r * u_row_bytes) };
                     unsafe {
-                        dot_row_multi(gate_m.kind, gp, width, warps_gu, &xs[..m], &mut g_tmp[..m], use_avx2);
-                        dot_row_multi(up_m.kind, up, width, warps_gu, &xs[..m], &mut u_tmp[..m], use_avx2);
+                        dot_row(gate_m.kind, gp, width, warps_gu, &xs[..m], xs_int, &mut g_tmp[..m], use_avx2);
+                        dot_row(up_m.kind, up, width, warps_gu, &xs[..m], xs_int, &mut u_tmp[..m], use_avx2);
                     }
                     for k in 0..m {
                         let j = by[i0 + k];
@@ -785,6 +848,11 @@ fn run_phase_tasks(shared: &WorkerShared) {
                 let j = by[i0 + k];
                 xs[k] = unsafe { acts.as_ptr().add(j * n_ff) };
             }
+            // SAFETY: written before this phase started.
+            let acts_int = unsafe { &*shared.acts_int.get() };
+            let inputs: [_; BELL_MAX_JOBS] =
+                std::array::from_fn(|k| acts_int.get(if int8 && k < m { by[i0 + k] } else { 0 }));
+            let xs_int = int8.then_some(&inputs[..m]);
 
             if m <= 4 {
                 let mut out_tmp = [0.0f32; 4];
@@ -794,7 +862,7 @@ fn run_phase_tasks(shared: &WorkerShared) {
                         prefetch_row_t0(unsafe { d_base.add((r + 2) * d_row_bytes) }, d_row_bytes);
                     }
                     unsafe {
-                        dot_row_multi(down_m.kind, rp, n_ff, warps_d, &xs[..m], &mut out_tmp[..m], use_avx2);
+                        dot_row(down_m.kind, rp, n_ff, warps_d, &xs[..m], xs_int, &mut out_tmp[..m], use_avx2);
                     }
                     for k in 0..m {
                         let j = by[i0 + k];
@@ -806,7 +874,7 @@ fn run_phase_tasks(shared: &WorkerShared) {
                 for r in r0..r1 {
                     let rp = unsafe { d_base.add(r * d_row_bytes) };
                     unsafe {
-                        dot_row_multi(down_m.kind, rp, n_ff, warps_d, &xs[..m], &mut out_tmp[..m], use_avx2);
+                        dot_row(down_m.kind, rp, n_ff, warps_d, &xs[..m], xs_int, &mut out_tmp[..m], use_avx2);
                     }
                     for k in 0..m {
                         let j = by[i0 + k];
@@ -2002,6 +2070,54 @@ mod tests {
                         assert_eq!(scalar[k].to_bits(), simd[k].to_bits(), "width={width} warps={warps} m={m} k={k}");
                     }
                 }
+            }
+        }
+    }
+
+    /// The integer kernels agree with the f32 ones, and give a token the same bits whatever the
+    /// other tokens are.
+    #[test]
+    fn integer_kernels_match_f32() {
+        const WIDTH: usize = 2048;
+        let xs: Vec<Vec<f32>> = (0..4usize)
+            .map(|k| (0..WIDTH).map(|i| ((i + k * 97) as f32 * 0.017).sin() * 0.5).collect())
+            .collect();
+        let ptrs: Vec<*const f32> = xs.iter().map(|x| x.as_ptr()).collect();
+        let mut quantized = cpu_int::IntInputs::new(4, WIDTH);
+        for (k, x) in xs.iter().enumerate() {
+            quantized.set(k, x);
+        }
+        let inputs: Vec<_> = (0..4).map(|k| quantized.get(k)).collect();
+        for (kind, bytes, halves) in [(8, 34, 1), (12, 144, 2), (21, 110, 1), (23, 136, 1)] {
+            if !cpu_int::takes(kind, WIDTH) {
+                return;
+            }
+            let blocks = WIDTH / if kind == 8 { 32 } else { 256 };
+            let mut state = 7u32;
+            let mut row: Vec<u8> = (0..blocks * bytes)
+                .map(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (state >> 24) as u8
+                })
+                .collect();
+            for block in row.chunks_mut(bytes) {
+                for h in 0..halves {
+                    block[2 * h..2 * h + 2].copy_from_slice(&0x2800u16.to_le_bytes());
+                }
+            }
+            let (mut want, mut all) = ([0.0f32; 4], [0.0f32; 4]);
+            // SAFETY: `row` and the inputs hold `WIDTH` values.
+            unsafe {
+                dot_row_multi(kind, row.as_ptr(), WIDTH, 1, &ptrs, &mut want, false);
+                cpu_int::dot_row(kind, row.as_ptr(), WIDTH, &inputs, &mut all);
+            }
+            let size = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            for k in 0..4 {
+                assert!((want[k] - all[k]).abs() < 1e-3 * size, "kind {kind}: {} vs {}", all[k], want[k]);
+                let mut one = [0.0f32];
+                // SAFETY: as above.
+                unsafe { cpu_int::dot_row(kind, row.as_ptr(), WIDTH, &inputs[k..=k], &mut one) };
+                assert_eq!(one[0].to_bits(), all[k].to_bits(), "kind {kind} token {k}");
             }
         }
     }

@@ -136,8 +136,10 @@ pub(in crate::cuda) mod expert_cache;
 pub(in crate::cuda) use expert_cache::has_partial_expert_cache;
 mod expert_prefetch;
 mod expert_tier;
+mod ngram_reads;
 #[allow(unsafe_op_in_unsafe_fn)]
 mod cpu_bell;
+mod cpu_int;
 mod draft_policy;
 mod lookup;
 mod qwen4exp;

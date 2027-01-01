@@ -755,33 +755,38 @@ extern "C" __global__ void w4_bell_ring(const u8 *const *__restrict__ zptrs,
                                         unsigned long long hx_dptr,
                                         int width, int rows,
                                         unsigned long long bell_dptr,
-                                        unsigned int *__restrict__ seq) {
+                                        unsigned int *__restrict__ seq,
+                                        const int *__restrict__ on_cpu) {
+    // `on_cpu`: whether each selection is the CPU's, or null for every expert outside VRAM.
     W4BellHeader *bell = (W4BellHeader *)bell_dptr;
     float *hx = (float *)hx_dptr;
-    __shared__ int s_jobs;
-    if (threadIdx.x == 0) {
-        if (w4_bell_peek(&bell->abort)) {
-            s_jobs = 0;
-        } else {
-            int j = 0;
-            for (int t = 0; t < rows; ++t) {
-                for (int u = 0; u < k_used; ++u) {
-                    int k = t * k_used + u;
-                    int e = ids[k];
-                    if (e < 0 || e >= n_expert) continue;
-                    if (w4_expert_is_cold(zptrs[e], zero_dptr)) {
-                        if (j < W4_BELL_MAX_JOBS) {
-                            bell->e[j] = e;
-                            bell->row[j] = t;
-                            bell->w[j] = w[k];
-                            ++j;
-                        }
-                    }
-                }
+    __shared__ int s_jobs, s_job[256];
+    const int tid = threadIdx.x, n_sel = rows * k_used;
+    // All selections at once; only jobs are worth a look at the host's memory.
+    for (int base = 0; base < n_sel; base += 256) {
+        int mine = 0;
+        const int k = base + tid;
+        if (k < n_sel) {
+            const int e = ids[k];
+            mine = e >= 0 && e < n_expert
+                && (on_cpu ? on_cpu[k] != 0 : w4_expert_is_cold(zptrs[e], zero_dptr));
+        }
+        s_job[tid] = mine;
+        __syncthreads();
+        if (tid == 0) {
+            int j = base == 0 ? 0 : s_jobs;
+            for (int i = 0; i < 256 && base + i < n_sel; ++i) {
+                if (!s_job[i] || j >= W4_BELL_MAX_JOBS) continue;
+                bell->e[j] = ids[base + i];
+                bell->row[j] = (base + i) / k_used;
+                bell->w[j] = w[base + i];
+                ++j;
             }
             s_jobs = j;
         }
+        __syncthreads();
     }
+    if (tid == 0 && s_jobs > 0 && w4_bell_peek(&bell->abort)) s_jobs = 0;
     __syncthreads();
     if (s_jobs == 0) {
         if (threadIdx.x == 0) seq[1] = 0;

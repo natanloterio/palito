@@ -41,11 +41,22 @@ __device__ __forceinline__ unsigned int q4e_i8_signs(unsigned int v, unsigned in
     return (v ^ (ones * 255u)) + ones;
 }
 
-// 8 * g + 1 or 8 * g - 1 for the bytes g (-1, 0 or 1) of `v`.
-__device__ __forceinline__ unsigned int q4e_i8_ternary(unsigned int v, bool minus) {
-    unsigned int e = (v & 0x1f1f1f1fu) << 3;
-    if (!minus) return e | 0x01010101u;
-    return ((e | 0x80808080u) - 0x01010101u) ^ (~e & 0x80808080u);
+// 8 * g + 1 or 8 * g - 1 for the values g of 4 codes g + 1 of 2 bits each.
+__device__ __forceinline__ unsigned int q4e_i8_ternary(unsigned int codes, bool minus) {
+    unsigned int c = codes & 255u;
+    c = (c | (c << 12)) & 0x000f000fu;
+    c = (c | (c << 6)) & 0x03030303u;
+    return (((c << 3) | 0x80808080u) - (minus ? 0x09090909u : 0x07070707u)) ^ 0x80808080u;
+}
+
+// The IQ4 values of 4 nibbles, as bytes.
+__device__ __forceinline__ unsigned int q4e_i8_iq4(unsigned int nibbles) {
+    const unsigned int at = nibbles & 0x7777u;
+    unsigned int high = (nibbles >> 3) & 0x1111u;
+    high = (high | (high << 8)) & 0x00110011u;
+    high = ((high | (high << 4)) & 0x01010101u) * 255u;
+    return (__byte_perm(0xbfad9881u, 0xf6eaddcfu, at) & ~high)
+        | (__byte_perm(0x26190d01u, 0x71594535u, at) & high);
 }
 
 // Eight weights of super-block `p`: group `l` (0..3) of the 32 values `ib` (0..7). `w0` and
@@ -83,33 +94,41 @@ __device__ __forceinline__ void q4e_i8_unpack(const u8 *p, int ib, int l, unsign
             * (float)(1 + 2 * ((p[106 + (ib >> 1)] >> (4 * (ib & 1))) & 15));
     } else if (KIND == 23) {
         unsigned int q = *(const unsigned int *)(p + 8 + 16 * ib + 4 * l);
-        unsigned int lo = 0u, hi = 0u;
-        constexpr unsigned int t0 = 0xbfad9881u, t1 = 0xf6eaddcfu, t2 = 0x26190d01u,
-                               t3 = 0x71594535u;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            unsigned int n = (q >> (4 * j)) & 15u;
-            unsigned int v = (n & 8u) ? __byte_perm(t2, t3, n & 7u) : __byte_perm(t0, t1, n);
-            ((j & 1) ? hi : lo) |= (v & 255u) << (8 * (j >> 1));
-        }
-        w0 = lo;
-        w1 = hi;
+        // Low nibbles are values 4l .. 4l + 3, high nibbles the ones 16 later.
+        const unsigned int v0 = q4e_i8_iq4(q & 0xffffu), v1 = q4e_i8_iq4(q >> 16);
+        w0 = __byte_perm(v0, v1, 0x6420);
+        w1 = __byte_perm(v0, v1, 0x7531);
         at0 = l;
         at1 = 4 + l;
         unsigned int high = *(const unsigned short *)(p + 2);
         int ls = (int)(((p[4 + (ib >> 1)] >> (4 * (ib & 1))) & 15u) | (((high >> (2 * ib)) & 3u) << 4));
         scale = q4e_ud_half_bits(*(const unsigned short *)p) * (float)(ls - 32);
+    } else if (KIND == 19) {
+        const unsigned int qh = q4e_ud_u16(p + 34 + 2 * ib);
+        const unsigned int c =
+            q4e_iq1_codes[(unsigned int)p[2 + 4 * ib + l] | (((qh >> (3 * l)) & 7u) << 8)];
+        w0 = q4e_i8_ternary(c, qh & 0x8000u);
+        w1 = q4e_i8_ternary(c >> 8, qh & 0x8000u);
+        scale = q4e_ud_half_bits(q4e_ud_u16(p)) * (float)(2 * ((qh >> 12) & 7) + 1) * 0.125f;
+    } else if (KIND == 29) {
+        const unsigned int s0 = q4e_ud_u16(p + 48), s1 = q4e_ud_u16(p + 50),
+                           s2 = q4e_ud_u16(p + 52), s3 = q4e_ud_u16(p + 54);
+        const unsigned int dbits =
+            (s0 >> 12) | ((s1 >> 8) & 0x00f0u) | ((s2 >> 4) & 0x0f00u) | (s3 & 0xf000u);
+        const unsigned int sc = q4e_ud_u16(p + 48 + 2 * (ib >> 1));
+        const unsigned int qh = p[32 + 2 * ib + (l >> 1)];
+        const unsigned int high = (l & 1) ? ((qh << 4) & 0x700u) : ((qh << 8) & 0x700u);
+        const bool minus = qh & ((l & 1) ? 0x80u : 0x08u);
+        const unsigned int c = q4e_iq1_codes[(unsigned int)p[4 * ib + l] | high];
+        w0 = q4e_i8_ternary(c, minus);
+        w1 = q4e_i8_ternary(c >> 8, minus);
+        scale = q4e_ud_half_bits(dbits)
+            * (float)(2 * ((sc >> (6 * (ib & 1) + 3 * (l >> 1))) & 7) + 1) * 0.125f;
     } else {
         unsigned int lo, hi, aux;
         q4e_ud_decode<KIND>(p, ib, l, scale, lo, hi, aux);
-        if (KIND == 19 || KIND == 29) {
-            w0 = q4e_i8_ternary(lo, aux >> 31);
-            w1 = q4e_i8_ternary(hi, aux >> 31);
-            scale *= 0.125f;
-        } else {
-            w0 = q4e_i8_signs(lo, aux);
-            w1 = q4e_i8_signs(hi, aux >> 4);
-        }
+        w0 = q4e_i8_signs(lo, aux);
+        w1 = q4e_i8_signs(hi, aux >> 4);
     }
 }
 

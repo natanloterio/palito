@@ -887,12 +887,28 @@ fn int8_prefill_is_faster(kind: i32, rows: i32, width: i32, tokens: i32) -> bool
         && i64::from(rows) * i64::from(width) * i64::from(tokens) >= min_products
 }
 
+/// The offloaded layers with separate gate, up and down experts.
+fn split_caches(layers: &[DevLayer]) -> Vec<super::expert_prefetch::Layer<'_>> {
+    layers
+        .iter()
+        .enumerate()
+        .filter_map(|(il, layer)| match &layer.ffn {
+            DevFfn::Moe { store: DevExpertStore::Offloaded { cache, fused: false }, .. }
+                if cache.tensors.len() == 3 =>
+            {
+                Some((il, cache))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Which experts of a prompt chunk one round of grouped kernels computes, and how.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MoePass {
     F32All,
     Int8All,
-    /// Experts in the VRAM cache.
+    /// Experts in the VRAM cache, or copied ahead (`expert_prefetch`).
     Int8Resident,
     /// Experts read over PCIe, where the f32 kernels win by reading each weight once.
     F32Host,
@@ -902,6 +918,13 @@ enum MoePass {
 /// (measured on an RTX 5090): with fewer, too few tokens share an expert to pay for unpacking
 /// its weights.
 const INT8_MOE_MIN_TOKENS: usize = 128;
+/// Tokens in a chunk from which copying experts ahead (`expert_prefetch`) pays off: with fewer,
+/// many of the copied experts would not be used.
+const PREFETCH_MIN_TOKENS: usize = 512;
+/// Most expert bytes copied ahead per layer. More does not fit in the time the GPU spends on
+/// the rest of a 2,048-token chunk, and delays the layers after it (measured on an RTX 5090
+/// that reads host memory at 33-35 GB/s).
+const PREFETCH_MAX_BYTES: u64 = 384 << 20;
 
 /// Whether `q4e_int8_moe_*` read experts of this format.
 fn int8_moe_kind(kind: i32) -> bool {
@@ -1668,6 +1691,8 @@ pub(in crate::cuda) struct Qwen4ExpCuda {
     tier_seq: Option<CudaSlice<u32>>,
     tier_eff_ptrs: Option<[CudaSlice<u64>; 3]>,
     swap_lease: Option<crate::expert_ram::Lease>,
+    /// Copies experts of the next layer to VRAM during large prompt chunks.
+    expert_prefetch: Option<super::expert_prefetch::ExpertPrefetch>,
     swap_stream: Arc<CudaStream>,
     compute_event: CudaEvent,
     counts_event: CudaEvent,
@@ -1741,6 +1766,8 @@ impl Drop for Qwen4ExpCuda {
             eprintln!("palito: failed flushing expert trace: {e}");
         }
         self.stream.context().record_err(self.swap_stream.synchronize());
+        // Its copies read the host experts of `layers`: dropping it waits for them.
+        self.expert_prefetch = None;
         self.stream.context().record_err(self.stream.synchronize());
         self.swap_lease = None;
         if let Some(tier) = self.expert_tier.as_mut() {
@@ -2912,6 +2939,18 @@ impl Qwen4ExpCuda {
             } else {
                 (None, None, None, None)
             };
+        // With experts on SSD, only the router knows which ones to read.
+        let expert_prefetch = (offload_experts && !use_expert_tier && use_int8_experts)
+            .then(|| {
+                super::expert_prefetch::ExpertPrefetch::new(
+                    &cuda,
+                    &stream,
+                    PREFETCH_MAX_BYTES,
+                    p.layers,
+                    p.n_expert,
+                )
+            })
+            .transpose()?;
         let swap_stream = cuda.new_stream().map_err(failure)?;
         let ev_flags = Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING);
         let compute_event = cuda.new_event(ev_flags).map_err(failure)?;
@@ -3021,6 +3060,7 @@ impl Qwen4ExpCuda {
             tier_seq,
             tier_eff_ptrs,
             swap_lease: None,
+            expert_prefetch,
             swap_stream,
             compute_event,
             counts_event,
@@ -3927,9 +3967,20 @@ impl Qwen4ExpCuda {
         {
             bell.wake();
         }
-        for il in 0..self.params.layers {
-            self.run_layer(il, count, start_pos, save_snaps)?;
+        let prefetch = count >= PREFETCH_MIN_TOKENS;
+        let run = (|| {
+            if let Some(experts) = self.expert_prefetch.as_mut().filter(|_| prefetch) {
+                experts.begin(self.swap_in_flight.then_some(&self.swap_event))?;
+                experts.start(0, &split_caches(&self.layers), &self.stream)?;
+            }
+            (0..self.params.layers)
+                .try_for_each(|il| self.run_layer(il, count, start_pos, save_snaps))
+        })();
+        // Also after an error, or the lent slots would keep the experts of other layers.
+        if let Some(experts) = self.expert_prefetch.as_mut().filter(|_| prefetch) {
+            experts.finish(&split_caches(&self.layers), &self.stream)?;
         }
+        run?;
         const REBALANCE_EVERY_TOKENS: usize = 16;
         self.routed_tokens_pending += count;
         let probing = self.draft_adaptive
@@ -5222,7 +5273,8 @@ impl Qwen4ExpCuda {
                     && self.int8_prefill.as_ref().is_some_and(|work| {
                         work.holds(w_i32, count) && work.holds(n_ff_exp as i32, count * k_used)
                     })
-                    // Experts in host memory stay on the f32 kernels, which read each once.
+                    // Experts still in host memory then stay on the f32 kernels, which read
+                    // each once.
                     && (matches!(store, DevExpertStore::Device { .. })
                         || use_grouped_ud
                         || use_grouped_prefill)
@@ -5296,6 +5348,14 @@ impl Qwen4ExpCuda {
                     unsafe { args.launch(cfg) }.map_err(failure)?;
                 }
 
+                // Also for the other kernels: this layer's slots may be lent.
+                let prefetched = match self.expert_prefetch.as_mut() {
+                    Some(experts) if count >= PREFETCH_MIN_TOKENS => experts
+                        .take(il, &split_caches(&self.layers), &self.stream)?
+                        .filter(|_| use_int8_moe),
+                    _ => None,
+                };
+
                 let group = if fast { MOE_GROUP } else { 1 };
                 let start_t0 = if use_int8_moe || use_grouped_ud || use_grouped_prefill {
                     if let DevExpertStore::Offloaded { cache, .. } = store
@@ -5314,7 +5374,28 @@ impl Qwen4ExpCuda {
                         (false, _) => &[MoePass::F32All],
                     };
                     for &pass in passes {
-                        if let DevExpertStore::Offloaded { cache, .. } = store
+                        if let Some(tables) = &prefetched {
+                            let place = if pass == MoePass::Int8Resident {
+                                super::expert_prefetch::IN_VRAM
+                            } else {
+                                super::expert_prefetch::IN_HOST
+                            };
+                            let place_end = place + 1;
+                            w4_launch!(
+                                self,
+                                "q4e_group_moe_ids_where",
+                                (1, 1, 1); 256,
+                                &self.work.selected_ids,
+                                &mut self.work.exp_off,
+                                &mut self.work.exp_sel,
+                                &n_exp_i32,
+                                &n_sel_i32,
+                                &tables.place,
+                                &place,
+                                &place_end,
+                                &1i32
+                            );
+                        } else if let DevExpertStore::Offloaded { cache, .. } = store
                             && matches!(pass, MoePass::Int8Resident | MoePass::F32Host)
                         {
                             let slots = cache.tensors[0].slot_range();
@@ -5361,6 +5442,9 @@ impl Qwen4ExpCuda {
                                     [gate, up, down_exps].map(|t| t.bytes.device_ptr(&self.stream).0),
                                     [0u64; 3],
                                 ),
+                                DevExpertStore::Offloaded { .. } if prefetched.is_some() => {
+                                    ([0u64; 3], prefetched.as_ref().map_or([0; 3], |t| t.ptrs))
+                                }
                                 DevExpertStore::Offloaded { cache, .. } => {
                                     let eff = self.tier_eff_ptrs.as_ref().filter(|_| use_tier);
                                     let table = |i: usize| match eff {
@@ -5414,6 +5498,12 @@ impl Qwen4ExpCuda {
                                 &self.work.exp_off,
                                 &self.work.exp_sel
                             );
+                            if let Some(experts) = self.expert_prefetch.as_mut()
+                                && count >= PREFETCH_MIN_TOKENS
+                                && il + 1 < self.params.layers
+                            {
+                                experts.start(il + 1, &split_caches(&self.layers), &self.stream)?;
+                            }
                         } else if use_grouped_ud {
                             let n_ff_rows = n_ff_exp as i32;
                             let gu_grid = (

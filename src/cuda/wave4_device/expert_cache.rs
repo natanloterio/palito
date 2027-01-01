@@ -8,6 +8,7 @@
 //! host copy; promotions only rewrite that table, so the forward pass never
 //! waits on the host to learn which experts were picked.
 
+use super::expert_prefetch::{IN_HOST, IN_VRAM, place_experts};
 use super::expert_tier::{TierLayerLayout, TierTensorLayout, align_up_256};
 use crate::cuda::split_memory::MappedHostBuffer;
 use crate::cuda::{CudaContext, CudaSlice, CudaStream, ExpertSpanLoader, failure};
@@ -512,6 +513,83 @@ impl ExpertLayerCache {
         });
         res.truncate(keep.min(self.n_expert));
         res
+    }
+
+    /// Copies the most used experts outside VRAM into `areas` (start, bytes), as many as fit
+    /// in them and in `max_bytes`. `tables` receives `[n_expert]` pointers per tensor, then
+    /// each expert's place: in VRAM (a slot or `areas`) or in host memory.
+    pub fn copy_cold(
+        &self,
+        areas: &[(u64, u64)],
+        max_bytes: u64,
+        tables: &mut [u64],
+        stream: &CudaStream,
+    ) -> Result<usize> {
+        let n = self.n_expert;
+        let mut cold: Vec<usize> = (0..n).filter(|&e| self.slot_of[e] < 0).collect();
+        cold.sort_by(|&a, &b| {
+            self.score[b]
+                .total_cmp(&self.score[a])
+                .then_with(|| self.prior[b].cmp(&self.prior[a]))
+                .then_with(|| a.cmp(&b))
+        });
+        let bytes = areas.iter().map(|a| a.1).sum::<u64>().min(max_bytes);
+        let sizes: Vec<usize> = self.tensors.iter().map(|t| t.expert_bytes).collect();
+        let most = cold.len().min((bytes / self.bytes_per_slot().max(1)) as usize);
+        // The end of an area can be too small for an expert, so fewer may fit.
+        let placed = (1..=most).rev().find_map(|k| place_experts(areas, &sizes, k));
+        cold.truncate(placed.as_ref().map_or(0, |p| p[0].len()));
+        cold.sort_unstable();
+        let (ptrs, place) = tables.split_at_mut(self.tensors.len() * n);
+        for (e, place) in place.iter_mut().enumerate() {
+            *place = if self.slot_of[e] >= 0 { IN_VRAM } else { IN_HOST };
+        }
+        for &e in &cold {
+            place[e] = IN_VRAM;
+        }
+        for (i, (t, ptrs)) in self.tensors.iter().zip(ptrs.chunks_exact_mut(n)).enumerate() {
+            let HostStore::Full(host) = &t.host else {
+                return Err(failure("copy_cold called on a tiered expert tensor"));
+            };
+            ptrs.copy_from_slice(&t.host_ptrs);
+            let Some(placed) = &placed else { continue };
+            let eb = t.expert_bytes;
+            let pairs: Vec<(usize, u64)> = cold.iter().copied().zip(placed[i].iter().copied()).collect();
+            // Neighbours in both memories are copied together, but one copy cannot cross from
+            // an allocation (an area) to the next, even when their addresses meet.
+            let joins = |a: &(usize, u64), b: &(usize, u64)| {
+                a.0 + 1 == b.0
+                    && a.1 + eb as u64 == b.1
+                    && areas.iter().all(|&(start, _)| start != b.1)
+            };
+            for run in pairs.chunk_by(joins) {
+                let src = &host.as_slice()[run[0].0 * eb..][..run.len() * eb];
+                // SAFETY: the caller keeps `self` and `areas` until `stream` is done.
+                unsafe { cudarc::driver::result::memcpy_htod_async(run[0].1, src, stream.cu_stream()) }
+                    .map_err(failure)?;
+                for &(e, at) in run {
+                    ptrs[e] = at;
+                }
+            }
+        }
+        Ok(cold.len())
+    }
+
+    /// Copies every resident expert from host memory to its slot again.
+    pub fn refill_slots(&self, stream: &CudaStream) -> Result<()> {
+        for t in &self.tensors {
+            let HostStore::Full(host) = &t.host else {
+                return Err(failure("refill_slots called on a tiered expert tensor"));
+            };
+            for (slot, &e) in self.owner.iter().enumerate().filter(|(_, e)| **e >= 0) {
+                let src = &host.as_slice()[e as usize * t.expert_bytes..][..t.expert_bytes];
+                let dst = t.slots_dptr + (slot * t.expert_bytes) as u64;
+                // SAFETY: as in `copy_cold`.
+                unsafe { cudarc::driver::result::memcpy_htod_async(dst, src, stream.cu_stream()) }
+                    .map_err(failure)?;
+            }
+        }
+        Ok(())
     }
 
     /// Clears device pointer tables to cold fallbacks (`0` in `Tiered` mode, mapped

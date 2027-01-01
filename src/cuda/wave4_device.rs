@@ -134,6 +134,7 @@ mod inkling2;
 mod nemotron_h;
 pub(in crate::cuda) mod expert_cache;
 pub(in crate::cuda) use expert_cache::has_partial_expert_cache;
+mod expert_prefetch;
 mod expert_tier;
 #[allow(unsafe_op_in_unsafe_fn)]
 mod cpu_bell;

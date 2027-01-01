@@ -7,6 +7,10 @@ Measured on 2026-12-31 on one machine: RTX 5090 (32 GB), i9-14900K, 62 GB of RAM
 models that fit in VRAM. On `Qwen4-35B-A3B` tandem.cpp decodes faster in every case, and Palito takes
 the longest of all engines to start answering a long document.
 
+**After 0.31.0:** the master branch starts answering that document in 1.1 to 2.1 s instead of 3.4 to 6.8 s, at
+about the same decode speed. tandem.cpp still decodes faster in every case. See
+[Qwen4 on master](#qwen4-on-master-after-0310). These changes are not in a release yet.
+
 | Engine | Version |
 |---|---|
 | tandem.cpp | 0.8.0 (`2fa26b70`) |
@@ -55,6 +59,60 @@ engine drafts with the model's own MTP block. No engine went over its cap.
 - Atomic has no `Q8_0` row because this install has no tokenizer pack for that file.
 - tandem.cpp and llama.cpp were told to stay 512 MiB under the cap, and Palito's limit is set 640 MiB
   under it. Atomic uses all the free VRAM.
+
+## Qwen4 on master, after 0.31.0
+
+Measured on 2027-01-01 with Palito `277bd6e`, which has pull requests 184, 186 and 187. The setup, the other engines
+and their versions are the same as above, and all of them were measured again. Palito ran inside a copy of the 0.31.0
+bundle, and 0.31.0 itself was repeated right after it.
+
+**First token of the 4,235-token document, seconds:**
+
+| Model | Cap | Palito 0.31.0 | Palito master | tandem.cpp | Atomic r9 | llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|
+| `UD-IQ1_S` | 8 GiB | 4.44 | 1.17 | 0.87 | 2.35 | **0.81** |
+| `UD-IQ1_S` | 12 GiB | 4.46 | 1.10 | 0.88 | **0.68** | 0.73 |
+| `UD-IQ1_S` | 16 GiB | 4.49 | 1.09 | 0.63 | **0.49** | 0.75 |
+| `AD-IQ3_S` | 8 GiB | 5.78 | 1.53 | **0.68** | 0.91 | 1.12 |
+| `AD-IQ3_S` | 12 GiB | 4.39 | 1.26 | **0.71** | 0.79 | 0.81 |
+| `AD-IQ3_S` | 16 GiB | 3.37 | 1.18 | **0.65** | 0.66 | 0.71 |
+| `Q8_0` | 16 GiB | 6.82 | 2.10 | **1.27** | not supported here | 1.29 |
+
+Palito is now 1.4 to 2.3 times slower than the best engine here. In 0.31.0 it was 5 to 9 times slower.
+
+**Decode, tok/s** (mean of four short prompts):
+
+| Model | Cap | Palito 0.31.0 | Palito master | tandem.cpp | Atomic r9 | llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|
+| `UD-IQ1_S` | 8 GiB | 263 | 257 | **291** | 244 | 205 |
+| `UD-IQ1_S` | 12 GiB | 295 | 293 | **375** | 230 | 309 |
+| `UD-IQ1_S` | 16 GiB | 295 | 292 | **355** | 280 | 309 |
+| `AD-IQ3_S` | 8 GiB | 144 | 144 | **157** | 148 | 135 |
+| `AD-IQ3_S` | 12 GiB | 235 | 235 | **288** | 175 | 193 |
+| `AD-IQ3_S` | 16 GiB | 275 | 269 | **346** | 243 | 212 |
+| `Q8_0` | 16 GiB | 130 | 146 | **168** | not supported here | 108 |
+
+**Decode after the document, tok/s:**
+
+| Model | Cap | Palito 0.31.0 | Palito master | tandem.cpp | Atomic r9 | llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|
+| `UD-IQ1_S` | 8 GiB | 267 | 251 | **307** | 289 | 244 |
+| `UD-IQ1_S` | 12 GiB | 294 | 288 | **382** | 305 | 356 |
+| `UD-IQ1_S` | 16 GiB | 282 | 289 | **417** | 346 | 354 |
+| `AD-IQ3_S` | 8 GiB | 125 | 122 | 155 | **162** | 139 |
+| `AD-IQ3_S` | 12 GiB | 232 | 221 | **281** | 208 | 211 |
+| `AD-IQ3_S` | 16 GiB | 280 | 276 | **361** | 291 | 238 |
+| `Q8_0` | 16 GiB | 101 | 129 | **167** | not supported here | 115 |
+
+- The `Q8_0` row of 0.31.0 is not a gain for master: one of its runs was unusually slow (74 tok/s). The first session,
+  above, measured 150 tok/s for 0.31.0.
+- Palito writes different text in the two versions, and decode speed with drafting depends on the text. Gaps of a few
+  percent between them are within the noise.
+- Atomic at 12 GiB with `AD-IQ3_S` was slower than in the first session (199 tok/s on short prompts, 232 after the
+  document).
+
+The other models did not change. Inside the same bundle, both versions decode Qwen3-30B-A3B, Qwen3.5-4B, Gemma 4 E2B and
+Qwen3-8B `Q6_K` within 0.2% of each other, so the sections below were not repeated.
 
 ## The same GGUF files, all in VRAM
 
@@ -113,6 +171,10 @@ server for ExLlamaV3 rather than an engine of its own.
 - **Same GGUF files and serving:** `benchmarks/big5/run_big5.py suite1` and `suite5 --only pc_off`.
   `BIG5_NATIVE=1` runs vLLM and SGLang from their Python installs instead of Docker.
 - **3 bits:** `benchmarks/big5/run_quality_and_ruler.py suite2`.
+
+To measure a new build of Palito, replace `bin/palito` in a copy of a release bundle and run the bundle's `palito`
+script. A binary on its own compiles its kernels with the CUDA version installed on the system. With CUDA 12.8 instead
+of the bundled 13.3, Qwen3-30B-A3B decoded 4% slower.
 
 ExLlamaV3, vLLM and SGLang compile CUDA code when they start. Here they needed g++ 13; vLLM and SGLang
 also needed a newer `nvcc` than the system's 12.8 (13.3 worked).

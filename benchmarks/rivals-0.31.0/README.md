@@ -7,9 +7,10 @@ Measured on 2026-12-31 on one machine: RTX 5090 (32 GB), i9-14900K, 62 GB of RAM
 models that fit in VRAM. On `Qwen4-35B-A3B` tandem.cpp decodes faster in every case, and Palito takes
 the longest of all engines to start answering a long document.
 
-**After 0.31.0:** the master branch starts answering that document in 1.1 to 2.1 s instead of 3.4 to 6.8 s, at
-about the same decode speed. tandem.cpp still decodes faster in every case. See
-[Qwen4 on master](#qwen4-on-master-after-0310). These changes are not in a release yet.
+**After 0.31.0:** the master branch decodes `Qwen4-35B-A3B` faster than tandem.cpp in all seven cases, by 11 to 49%.
+It starts answering the long document in 1.1 to 2.1 s instead of 3.4 to 6.8 s, which is still slower than
+tandem.cpp. See [Qwen4 decode on master](#qwen4-decode-on-master-against-tandemcpp). These changes are not in a
+release yet.
 
 | Engine | Version |
 |---|---|
@@ -113,6 +114,31 @@ Palito is now 1.4 to 2.3 times slower than the best engine here. In 0.31.0 it wa
 
 The other models did not change. Inside the same bundle, both versions decode Qwen3-30B-A3B, Qwen3.5-4B, Gemma 4 E2B and
 Qwen3-8B `Q6_K` within 0.2% of each other, so the sections below were not repeated.
+
+## Qwen4 decode on master, against tandem.cpp
+
+Measured on 2027-01-01, later than the section above, after the decode kernels for 1 to 4 tokens, the expert cache
+managed by the GPU and the n-gram rows read ahead. Same setup, two rounds, both engines in one session. Only
+tandem.cpp was measured again, because it was the engine ahead of Palito.
+
+| Model | Cap | Palito, tok/s | tandem.cpp, tok/s | Gap | Palito after the document | tandem.cpp after the document | Palito first token | tandem.cpp first token |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `UD-IQ1_S` | 8 GiB | **433** | 300 | +44% | **432** | 300 | 1.15 s | **0.93 s** |
+| `UD-IQ1_S` | 12 GiB | **454** | 379 | +20% | **422** | 385 | 1.06 s | **0.83 s** |
+| `UD-IQ1_S` | 16 GiB | **452** | 343 | +32% | **426** | 397 | 1.05 s | **0.77 s** |
+| `AD-IQ3_S` | 8 GiB | **234** | 157 | +49% | **218** | 155 | 1.51 s | **0.71 s** |
+| `AD-IQ3_S` | 12 GiB | **345** | 289 | +20% | **338** | 284 | 1.25 s | **0.72 s** |
+| `AD-IQ3_S` | 16 GiB | **386** | 348 | +11% | **388** | 358 | 1.17 s | **0.64 s** |
+| `Q8_0` | 16 GiB | **188** | 166 | +13% | **172** | 166 | 2.13 s | **1.17 s** |
+
+- The first three numbers are means of four short prompts. "First token" is for the 4,235-token document.
+- `Q8_0` is the closest case, because it waits most for experts in RAM. Four more rounds of it gave 185 tok/s for
+  Palito. tandem.cpp dropped to 58-134 tok/s in some of those runs, for an unknown reason, and made about 170 in the
+  others.
+- Perplexity did not change measurably. Token by token on WikiText-2 (6,138 tokens), `Q8_0` gives 5.983, and the
+  version before gives 5.960 to 5.988 depending on the VRAM limit and the prompt kernels. `AD-IQ3_S` gives 5.991
+  against 5.975 to 5.991. `UD-IQ1_S` gives 5.935 against 5.932.
+- Data: [`qwen4-decode-after-0.31.0.jsonl`](data/qwen4-decode-after-0.31.0.jsonl).
 
 ## The same GGUF files, all in VRAM
 

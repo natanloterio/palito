@@ -1445,7 +1445,10 @@ impl Gemma4Cuda {
             include_str!("kernels.cu"),
             include_str!("prefill.cu"),
             include_str!("gemma4.cu"),
-            include_str!("attention_gqa_mma.cu")
+            concat!(
+                include_str!("attention_gqa_mma_core.cu"),
+                include_str!("attention_gqa_mma.cu")
+            )
         );
         let ptx = cache::compile(
             options.kernel_cache_dir.as_deref(),

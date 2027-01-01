@@ -1,6 +1,6 @@
 # Performance vs The Big 5 (`Ollama`, `llama.cpp`, `ExLlamaV3`, `SGLang`, `vLLM`)
 
-> **Newest results:** [Palito 0.31.0 against the other engines](../benchmarks/rivals-0.31.0/README.md) (2026-12-31), including tandem.cpp and Atomic Engine. The sections below were measured with older versions of Palito and of the other engines, and some of their rankings have changed.
+> **Newest results:** [Palito 0.31.0 against the other engines](../benchmarks/rivals-0.31.0/README.md) (2026-12-31), including tandem.cpp and Atomic Engine, with [Qwen4 on master](../benchmarks/rivals-0.31.0/README.md#qwen4-on-master-after-0310) measured again on 2027-01-01. The sections below were measured with older versions of Palito and of the other engines, and some of their rankings have changed.
 
 All benchmarks strictly separate **Pure Single-Token Decode (`PALITO_NO_EAGLE3=1`)** from **Speculative Decode (`EAGLE-3` + `SuffixDecoding`, `exact_parity=true`)** under interleaved ABBA or identical HTTP SSE streaming runs on an **NVIDIA GeForce RTX 5090 (32 GiB)** + **Intel Core i9-14900K (24C/32T)**.
 

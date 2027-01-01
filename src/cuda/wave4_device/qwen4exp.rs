@@ -781,9 +781,12 @@ fn compile_prefill_fast_functions(
         + g_start;
     let g_end = k_src[g1_start..].find("};").expect("iq1s_grid end") + g1_start + 2;
     let pf_src = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n#define CUDA_KV_F16 1\ntypedef unsigned short kv_f16;\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         &k_src[g_start..g_end],
         W4_PREFILL_FAST_CU,
+        include_str!("../attention_gqa_mma_core.cu"),
+        include_str!("qwen4exp_prefill_attn.cu"),
+        include_str!("qwen4exp_prefill_gdn.cu"),
         include_str!("qwen4exp_ud_prefill.cu"),
         include_str!("qwen4exp_int8_moe.cu"),
         include_str!("qwen4exp_q8_prefill.cu"),
@@ -802,6 +805,9 @@ fn compile_prefill_fast_functions(
     for &name in &[
         "q4e_q8_0_c8_4r",
         "q4e_q8_0_tiled",
+        "q4e_gdn_conv",
+        "q4e_gdn_update",
+        "q4e_merge_pools",
         "q4e_group_moe_ids",
         "q4e_group_moe_ids_where",
         "q4e_grouped_iq4xs_gate_up_ptrs",
@@ -820,6 +826,18 @@ fn compile_prefill_fast_functions(
         "q4e_q5k_c16",
     ] {
         functions.insert(name, mod_pf.load_function(name).map_err(failure)?);
+    }
+    if major >= 8 {
+        for name in ["q4e_attend_dense", "q4e_attend_pooled"] {
+            let function = mod_pf.load_function(name).map_err(failure)?;
+            function
+                .set_attribute(
+                    cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    PREFILL_ATTN_SHARED as i32,
+                )
+                .map_err(failure)?;
+            functions.insert(name, function);
+        }
     }
     Ok(())
 }
@@ -889,6 +907,16 @@ const INT8_MOE_MIN_TOKENS: usize = 128;
 fn int8_moe_kind(kind: i32) -> bool {
     matches!(kind, 8 | 12 | 16 | 17 | 19 | 21 | 23 | 29)
 }
+
+/// Dynamic shared memory of `q4e_attend_dense` and `q4e_attend_pooled`, in bytes.
+const PREFILL_ATTN_SHARED: u32 = 48 * 1024;
+
+/// Tokens of one block of the tensor-core prompt attention.
+const PREFILL_ATTN_TOKENS: u32 = 8;
+
+/// Fewest tokens for which the prompt versions of the attention and recurrent kernels
+/// run. Drafted tokens are verified in smaller batches, which keep the decode kernels.
+const PREFILL_KERNEL_MIN_TOKENS: usize = 32;
 
 /// Rows and tokens of one block of `q4e_q8_0_tiled` (`TILE` in the kernel).
 const Q8_TILE: u32 = 64;
@@ -2775,7 +2803,8 @@ impl Qwen4ExpCuda {
                 1
             })?,
             pool_scores: alloc_f32(if num_qsa_layers > 0 && p.kpool > 0 {
-                attn_window * n_pool_max
+                // `q4e_merge_pools` also counts the newest, unfinished pool.
+                attn_window * n_pool_max + 1
             } else {
                 1
             })?,
@@ -4086,6 +4115,10 @@ impl Qwen4ExpCuda {
                 let state_dim_i32 = self.params.state_dim as i32;
                 let kern_i32 = self.params.ssm_conv_kernel as i32;
                 let g_idx = g.gdn_idx;
+                let prompt_kernels = count >= PREFILL_KERNEL_MIN_TOKENS
+                    && !save_snaps
+                    && self.params.state_dim == 128
+                    && self.params.ssm_conv_kernel == 4;
 
                 match &g.qkvz {
                     DevGdnQkvz::Merged(wqkvz) => {
@@ -4207,20 +4240,34 @@ impl Qwen4ExpCuda {
                         block_dim: (256, 1, 1),
                         shared_mem_bytes: 0,
                     };
-                    let mut args_c =
-                        self.stream.launch_builder(&self.functions["w4_gdn_conv_l2"]);
-                    args_c.arg(&mut self.work.gdn_qkv);
-                    args_c.arg(&mut conv_hist);
-                    args_c.arg(&g.conv1d);
-                    args_c.arg(&k_heads_i32);
-                    args_c.arg(&v_heads_i32);
-                    args_c.arg(&state_dim_i32);
-                    args_c.arg(&kern_i32);
-                    args_c.arg(&count_i32);
-                    args_c.arg(&eps);
-                    args_c.arg(&mut snap_view);
-                    args_c.arg(&snap_stride);
-                    unsafe { args_c.launch(cfg_c) }.map_err(failure)?;
+                    if prompt_kernels {
+                        let mut args_c =
+                            self.stream.launch_builder(&self.functions["q4e_gdn_conv"]);
+                        args_c.arg(&mut self.work.gdn_qkv);
+                        args_c.arg(&mut conv_hist);
+                        args_c.arg(&g.conv1d);
+                        args_c.arg(&k_heads_i32);
+                        args_c.arg(&v_heads_i32);
+                        args_c.arg(&count_i32);
+                        args_c.arg(&eps);
+                        let cfg_c = LaunchConfig { block_dim: (128, 1, 1), ..cfg_c };
+                        unsafe { args_c.launch(cfg_c) }.map_err(failure)?;
+                    } else {
+                        let mut args_c =
+                            self.stream.launch_builder(&self.functions["w4_gdn_conv_l2"]);
+                        args_c.arg(&mut self.work.gdn_qkv);
+                        args_c.arg(&mut conv_hist);
+                        args_c.arg(&g.conv1d);
+                        args_c.arg(&k_heads_i32);
+                        args_c.arg(&v_heads_i32);
+                        args_c.arg(&state_dim_i32);
+                        args_c.arg(&kern_i32);
+                        args_c.arg(&count_i32);
+                        args_c.arg(&eps);
+                        args_c.arg(&mut snap_view);
+                        args_c.arg(&snap_stride);
+                        unsafe { args_c.launch(cfg_c) }.map_err(failure)?;
+                    }
                 }
 
                 if save_snaps && count > 1 && self.use_gdn_ro {
@@ -4286,19 +4333,33 @@ impl Qwen4ExpCuda {
                     } else {
                         "w4_gdn_update"
                     };
-                    let mut args_u = self.stream.launch_builder(&self.functions[update_fn]);
-                    args_u.arg(&self.work.gdn_qkv);
-                    args_u.arg(&self.work.gdn_decay);
-                    args_u.arg(&self.work.gdn_beta);
-                    args_u.arg(&mut gdn_state);
-                    args_u.arg(&mut self.work.gdn_out);
-                    args_u.arg(&k_heads_i32);
-                    args_u.arg(&v_heads_i32);
-                    args_u.arg(&state_dim_i32);
-                    args_u.arg(&count_i32);
-                    args_u.arg(&mut snap_view);
-                    args_u.arg(&state_snap_stride);
-                    unsafe { args_u.launch(cfg_u) }.map_err(failure)?;
+                    if prompt_kernels {
+                        let mut args_u =
+                            self.stream.launch_builder(&self.functions["q4e_gdn_update"]);
+                        args_u.arg(&self.work.gdn_qkv);
+                        args_u.arg(&self.work.gdn_decay);
+                        args_u.arg(&self.work.gdn_beta);
+                        args_u.arg(&mut gdn_state);
+                        args_u.arg(&mut self.work.gdn_out);
+                        args_u.arg(&k_heads_i32);
+                        args_u.arg(&v_heads_i32);
+                        args_u.arg(&count_i32);
+                        unsafe { args_u.launch(cfg_u) }.map_err(failure)?;
+                    } else {
+                        let mut args_u = self.stream.launch_builder(&self.functions[update_fn]);
+                        args_u.arg(&self.work.gdn_qkv);
+                        args_u.arg(&self.work.gdn_decay);
+                        args_u.arg(&self.work.gdn_beta);
+                        args_u.arg(&mut gdn_state);
+                        args_u.arg(&mut self.work.gdn_out);
+                        args_u.arg(&k_heads_i32);
+                        args_u.arg(&v_heads_i32);
+                        args_u.arg(&state_dim_i32);
+                        args_u.arg(&count_i32);
+                        args_u.arg(&mut snap_view);
+                        args_u.arg(&state_snap_stride);
+                        unsafe { args_u.launch(cfg_u) }.map_err(failure)?;
+                    }
                 }
 
                 w4_launch!(
@@ -4587,7 +4648,57 @@ impl Qwen4ExpCuda {
                     let k_cache = &self.slots[slot_idx].keys[q_idx];
                     let v_cache = &self.slots[slot_idx].values[q_idx];
                     let split_rows = count <= MOE_GROUP && start_pos + 1 > 16;
-                    if need_sparse && !split_rows {
+                    let tensor_cores = count >= PREFILL_KERNEL_MIN_TOKENS
+                        && self.int8_prefill.is_some()
+                        && self.kv_format == KvFormat::F16
+                        && hd == 256
+                        && heads == 8 * kv_heads
+                        && (!need_sparse || kpool == 4)
+                        && self.functions.contains_key("q4e_attend_dense");
+                    if tensor_cores {
+                        let blocks = (count as u32).div_ceil(PREFILL_ATTN_TOKENS);
+                        let sel_stride_i32 = self.sel_stride as i32;
+                        if need_sparse {
+                            let n_pool_max_i32 = self.n_pool_max as i32;
+                            w4_launch!(
+                                self,
+                                "q4e_merge_pools",
+                                (blocks, 1, 1),
+                                &mut self.work.pool_scores,
+                                &mut self.work.sel_indices,
+                                &mut self.work.sel_counts,
+                                &start_pos_i32,
+                                &count_i32,
+                                &n_pool_max_i32,
+                                &sel_stride_i32
+                            );
+                        }
+                        let scale = 1.0 / (hd as f32).sqrt();
+                        let mut args_t = self.stream.launch_builder(
+                            &self.functions
+                                [if need_sparse { "q4e_attend_pooled" } else { "q4e_attend_dense" }],
+                        );
+                        args_t.arg(&self.work.q);
+                        args_t.arg(k_cache);
+                        args_t.arg(v_cache);
+                        args_t.arg(&mut self.work.attended);
+                        args_t.arg(&heads_i32);
+                        args_t.arg(&kv_heads_i32);
+                        args_t.arg(&start_pos_i32);
+                        args_t.arg(&count_i32);
+                        args_t.arg(&scale);
+                        if need_sparse {
+                            args_t.arg(&self.work.sel_indices);
+                            args_t.arg(&self.work.sel_counts);
+                            args_t.arg(&sel_stride_i32);
+                        }
+                        let cfg_t = LaunchConfig {
+                            grid_dim: (blocks, kv_heads as u32, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: PREFILL_ATTN_SHARED,
+                        };
+                        unsafe { args_t.launch(cfg_t) }.map_err(failure)?;
+                    } else if need_sparse && !split_rows {
                         let sel_stride_i32 = self.sel_stride as i32;
                         let cfg_i = LaunchConfig {
                             grid_dim: (heads as u32, count as u32, 1),
@@ -6350,7 +6461,7 @@ impl Qwen4ExpCuda {
                     w4_project!(self, &mtp.eh_proj, &eh_r, &mut res_r, hc as i32);
                 }
             } else {
-                w4_project!(self, &mtp.eh_proj, &mw.eh_in, &mut self.work.res_hc, n_i32 * hc as i32);
+                q4e_project!(self, &mtp.eh_proj, &mw.eh_in, &mut self.work.res_hc, n_i32 * hc as i32);
             }
         }
         self.run_layer_attn(self.params.layers, 0, n, pos0, false)?;
@@ -7679,6 +7790,171 @@ mod tests {
             (260, 512, false),
         ] {
             assert_eq!(q8_tiled_is_faster(rows, tokens), faster, "{rows} rows, {tokens} tokens");
+        }
+    }
+
+    fn launch_cfg(grid: (u32, u32, u32), block: u32, shared: u32) -> LaunchConfig {
+        LaunchConfig { grid_dim: grid, block_dim: (block, 1, 1), shared_mem_bytes: shared }
+    }
+
+    fn f16_wave(n: usize, mul: usize) -> Vec<u16> {
+        test_wave(n, mul).iter().map(|&v| half::f16::from_f32(v).to_bits()).collect()
+    }
+
+    /// Tensor-core prompt attention, over every key or over the selected ones, against the
+    /// kernels that compute one head of one token at a time.
+    #[test]
+    fn qwen4_prefill_attention_matches_the_per_token_kernels() {
+        let (_cuda, stream, fns) = setup_fns();
+        if !fns.contains_key("q4e_attend_dense") {
+            return;
+        }
+        let (heads, kv_heads, dim, stride, kpool) = (16usize, 2usize, 256usize, 2052usize, 4usize);
+        let bench = std::env::var_os("Q4E_BENCH").is_some();
+        for (start, count, top) in
+            [(0usize, 256usize, 0usize), (0, 37, 0), (500, 33, 0), (1792, 256, 0), (3000, 256, 512), (2047, 77, 512), (43, 41, 3)]
+        {
+            let context = start + count;
+            let n_pool_max = context / kpool;
+            let q = stream.clone_htod(&test_wave(count * heads * dim, 7919)).unwrap();
+            let k = stream.clone_htod(&f16_wave(context * kv_heads * dim, 104_729)).unwrap();
+            let v = stream.clone_htod(&f16_wave(context * kv_heads * dim, 1_299_709)).unwrap();
+            let mut want = stream.alloc_zeros::<f32>(count * heads * dim).unwrap();
+            let mut got = stream.clone_htod(&vec![f32::NAN; count * heads * dim + 64]).unwrap();
+            let [h, kvh, d, st, pos, n, npm] =
+                [heads, kv_heads, dim, stride, start, count, n_pool_max].map(|x| x as i32);
+            let scale = 1.0 / (dim as f32).sqrt();
+            // Each token selects another set of pools, plus the keys of the unfinished pool.
+            let (mut sel, mut counts) = (vec![-1i32; count * stride], vec![0i32; count]);
+            for t in 0..count {
+                let (visible, row) = (start + t + 1, &mut sel[t * stride..][..stride]);
+                let pools = visible / kpool;
+                let skip = (t * 7) % (pools.saturating_sub(top) + 1);
+                let keys = (skip..skip + top.min(pools))
+                    .flat_map(|p| p * kpool..(p + 1) * kpool)
+                    .chain(pools * kpool..visible);
+                for key in keys {
+                    row[counts[t] as usize] = key as i32;
+                    counts[t] += 1;
+                }
+            }
+            let mut d_sel = stream.clone_htod(&sel).unwrap();
+            let mut d_counts = stream.clone_htod(&counts).unwrap();
+            let mut scratch =
+                stream.clone_htod(&vec![-1i32; count * n_pool_max + 1]).unwrap();
+            let grid = (n as u32).div_ceil(PREFILL_ATTN_TOKENS);
+            for round in 0..2 {
+                stream.synchronize().unwrap();
+                let started = std::time::Instant::now();
+                let name = if top == 0 { "w4_nope_attend_batch" } else { "w4_qsa_attend_indexed" };
+                let mut a = stream.launch_builder(&fns[name]);
+                a.arg(&q).arg(&k).arg(&v);
+                if top > 0 {
+                    a.arg(&d_sel).arg(&d_counts).arg(&st);
+                }
+                a.arg(&mut want).arg(&h).arg(&kvh).arg(&d);
+                if top == 0 {
+                    a.arg(&pos);
+                }
+                if round == 0 || top == 0 {
+                    unsafe { a.launch(launch_cfg((heads as u32, count as u32, 1), 256, 0)) }.unwrap();
+                }
+                stream.synchronize().unwrap();
+                let old = started.elapsed();
+                let started = std::time::Instant::now();
+                if top > 0 && round == 0 {
+                    let mut a = stream.launch_builder(&fns["q4e_merge_pools"]);
+                    a.arg(&mut scratch).arg(&mut d_sel).arg(&mut d_counts).arg(&pos).arg(&n).arg(&npm).arg(&st);
+                    unsafe { a.launch(launch_cfg((grid, 1, 1), 256, 0)) }.unwrap();
+                }
+                let name = if top == 0 { "q4e_attend_dense" } else { "q4e_attend_pooled" };
+                let mut a = stream.launch_builder(&fns[name]);
+                a.arg(&q).arg(&k).arg(&v).arg(&mut got).arg(&h).arg(&kvh).arg(&pos).arg(&n).arg(&scale);
+                if top > 0 {
+                    a.arg(&d_sel).arg(&d_counts).arg(&st);
+                }
+                unsafe { a.launch(launch_cfg((grid, kv_heads as u32, 1), 256, PREFILL_ATTN_SHARED)) }.unwrap();
+                stream.synchronize().unwrap();
+                if bench {
+                    println!("BENCH attention start={start} n={count} top={top}: {old:?} -> {:?}", started.elapsed());
+                }
+            }
+            let (want, got) = (stream.clone_dtoh(&want).unwrap(), stream.clone_dtoh(&got).unwrap());
+            assert!(got[want.len()..].iter().all(|v| v.is_nan()), "wrote past the output");
+            let err = relative_error(&want, &got[..want.len()]);
+            assert!(err < 3e-3, "start={start} count={count} top={top}: error {err}");
+            assert!(want.iter().any(|w| w.abs() > 0.01));
+        }
+    }
+
+    /// The prompt versions of the recurrent kernels: the state stays bit-exact, the
+    /// outputs differ by rounding.
+    #[test]
+    fn qwen4_prefill_recurrent_kernels_match_the_decode_kernels() {
+        let (_cuda, stream, fns) = setup_fns();
+        let (k_heads, v_heads, dim) = (16usize, 32usize, 128usize);
+        let conv_ch = (2 * k_heads + v_heads) * dim;
+        let bench = std::env::var_os("Q4E_BENCH").is_some();
+        for count in [256usize, 32, 37] {
+            let scaled = |n: usize, mul: usize, by: f32, add: f32| -> Vec<f32> {
+                test_wave(n, mul).iter().map(|v| v * by + add).collect()
+            };
+            let mut qkv = [0; 2].map(|_| stream.clone_htod(&test_wave(count * conv_ch, 7919)).unwrap());
+            let mut hist = [0; 2].map(|_| stream.clone_htod(&test_wave(conv_ch * 3, 31)).unwrap());
+            let mut state = [0; 2].map(|_| stream.clone_htod(&scaled(v_heads * dim * dim, 97, 0.1, 0.0)).unwrap());
+            let mut out = [0; 2].map(|_| stream.alloc_zeros::<f32>(count * v_heads * dim).unwrap());
+            let weights = stream.clone_htod(&test_wave(conv_ch * 4, 53)).unwrap();
+            let decay = stream.clone_htod(&scaled(count * v_heads, 41, 0.05, 0.9)).unwrap();
+            let beta = stream.clone_htod(&scaled(count * v_heads, 43, 0.2, 0.5)).unwrap();
+            let mut dummy = stream.alloc_zeros::<f32>(1).unwrap();
+            let [kh, vh, d, n, kern] = [k_heads, v_heads, dim, count, 4].map(|x| x as i32);
+            let (eps, stride) = (1e-6f32, 0u64);
+            let mut times = Vec::new();
+            for new in [0usize, 1] {
+                stream.synchronize().unwrap();
+                let started = std::time::Instant::now();
+                let mut a = stream.launch_builder(&fns[["w4_gdn_conv_l2", "q4e_gdn_conv"][new]]);
+                a.arg(&mut qkv[new]).arg(&mut hist[new]).arg(&weights).arg(&kh).arg(&vh);
+                if new == 0 {
+                    a.arg(&d).arg(&kern);
+                }
+                a.arg(&n).arg(&eps);
+                if new == 0 {
+                    a.arg(&mut dummy).arg(&stride);
+                }
+                let heads = (2 * k_heads + v_heads) as u32;
+                unsafe { a.launch(launch_cfg((heads, 1, 1), [256, 128][new], 0)) }.unwrap();
+                stream.synchronize().unwrap();
+                times.push(started.elapsed());
+                let started = std::time::Instant::now();
+                let mut a = stream.launch_builder(&fns[["w4_gdn_update_regs", "q4e_gdn_update"][new]]);
+                // Both read the same inputs, so that the states can be compared bit by bit.
+                a.arg(&qkv[0]).arg(&decay).arg(&beta).arg(&mut state[new]).arg(&mut out[new]).arg(&kh).arg(&vh);
+                if new == 0 {
+                    a.arg(&d);
+                }
+                a.arg(&n);
+                if new == 0 {
+                    a.arg(&mut dummy).arg(&stride);
+                }
+                unsafe { a.launch(launch_cfg((v_heads as u32, 8, 1), 128, 0)) }.unwrap();
+                stream.synchronize().unwrap();
+                times.push(started.elapsed());
+            }
+            if bench {
+                println!("BENCH recurrent n={count}: conv {:?} -> {:?}, update {:?} -> {:?}", times[0], times[2], times[1], times[3]);
+            }
+            let read = |b: &[CudaSlice<f32>; 2]| [0, 1].map(|i| stream.clone_dtoh(&b[i]).unwrap());
+            let [want, got] = read(&qkv);
+            let err = relative_error(&want, &got);
+            assert!(err < 1e-6, "conv, {count} tokens: error {err}");
+            let [want, got] = read(&out);
+            let err = relative_error(&want, &got);
+            assert!(err < 1e-6, "output, {count} tokens: error {err}");
+            for (what, buffers) in [("history", &hist), ("state", &state)] {
+                let [want, got] = read(buffers);
+                assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()), "{what}, {count} tokens");
+            }
         }
     }
 

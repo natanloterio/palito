@@ -159,6 +159,7 @@ When the weights, work buffers and the KV cache of every `--parallel` slot do no
 - A long prompt is evaluated in chunks, and each chunk reads the experts it needs once. A chunk holds up to 2,048 tokens, or 1,024 when some experts are on the SSD. It is smaller (down to 32) when its buffers would take more than 1/10 of the VRAM left for experts, which happens at about 4 GiB for `UD-IQ1_S`. Only the experts see the whole chunk at once: attention takes it 256 tokens at a time, which keeps the buffers small. With `serve --parallel` above 1, a prompt advances at most 512 tokens per turn, so its chunks stay at 512. The chunk size also decides which kernel computes the large Q8_0 matrices outside the experts, and the two add in different orders, so greedy text can differ slightly between chunk sizes.
 - With `--cuda-matmul int8-fast` (what `run`, `chat` and `serve` try first) on an Ampere or newer GPU, the large `Q4_K`, `Q5_K` and `Q8_0` matrices outside the experts are multiplied on int8 tensor cores while the prompt is read. Activations are rounded to about 15 bits, so results differ from the f32 kernels by about 0.002% per matrix and the generated text can change. Generation itself still uses the f32 kernels.
 - The same switch covers the experts, for parts of a prompt with at least 128 tokens and every expert format of `UD-IQ1_S`, `AD-IQ3_S` and `Q8_0`. Only experts in VRAM take the int8 kernels; the ones in RAM keep the f32 kernels, which read each weight over PCIe once. Which experts are in VRAM depends on earlier requests, so with offloaded experts the same prompt can give slightly different text. With every expert in VRAM, a chunk holds up to 512 tokens when its buffers fit, else 128.
+- It also moves attention to FP16 tensor cores for parts of a prompt with at least 32 tokens, when the KV cache is `F16`: 8 tokens and 8 heads share each key and value read, and with sparse attention the keys that any of the 8 tokens selected. Results differ from the per-token kernels by rounding. A KV cache in `Q8_0` or `Q4_0` keeps the per-token kernels.
 - KV cache precision steps down from `F16` to `Q8_0` and `Q4_0` under `--kv-cache auto` when needed to fit.
 
 Tuning and diagnostic variables (defaults are what the benchmarks use):
@@ -171,7 +172,7 @@ Tuning and diagnostic variables (defaults are what the benchmarks use):
 | `PALITO_BELL_PIN` | `0` stops pinning doorbell threads to physical cores |
 | `PALITO_EXPERT_OFFLOAD` | `1` offloads experts even when they would fit |
 | `PALITO_EXPERT_STATS` | `1` prints expert cache hit statistics, plus the RAM hit rate and MB read from SSD per token when the SSD tier is on |
-| `PALITO_Q4E_INT8_PREFILL` | `0` keeps the prompt matrices and experts of Qwen4 on the f32 kernels (kill switch; the output can differ slightly) |
+| `PALITO_Q4E_INT8_PREFILL` | `0` keeps the prompt matrices, experts and attention of Qwen4 on the f32 kernels (kill switch; the output can differ slightly) |
 | `PALITO_Q4E_UD_GROUPED`, `PALITO_Q4E_QK_PREFILL` | `0` turns off the grouped `UD-IQ1_S` MoE prefill or the `Q4_K`/`Q5_K` prefill matmuls (kill switches; output is bit-identical either way) |
 
 ### Several models from one manifest (`palito serve --config`)

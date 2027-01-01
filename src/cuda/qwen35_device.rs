@@ -1316,7 +1316,10 @@ pub(in crate::cuda) fn open(
         include_str!("attention.cu"),
         include_str!("decode.cu"),
         include_str!("qwen35_delta.cu"),
-        include_str!("attention_gqa_mma.cu")
+        concat!(
+            include_str!("attention_gqa_mma_core.cu"),
+            include_str!("attention_gqa_mma.cu")
+        )
     );
     let ptx = cache::compile(
         options.kernel_cache_dir.as_deref(),

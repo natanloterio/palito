@@ -2156,15 +2156,40 @@ impl Tensor {
             // Held once for the batch; positioned reads do not share a file offset.
             let guard = file.lock().expect("deferred GGUF file lock");
             let file: &std::fs::File = &guard;
+            let position = |index: usize| {
+                let at = index.checked_mul(row_bytes).expect("row offset overflow");
+                assert!(at + row_bytes <= *length, "deferred row out of bounds");
+                *offset + at as u64
+            };
+            // A few rows: the SSD gets all of them at once from this thread, which then finds them
+            // in memory. Waking other threads would take longer than the reads.
+            #[cfg(target_os = "linux")]
+            if indices.len() <= 64 {
+                use std::os::fd::AsRawFd;
+                unsafe extern "C" {
+                    fn posix_fadvise64(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+                }
+                const POSIX_FADV_WILLNEED: i32 = 3;
+                for &index in indices {
+                    let (fd, at) = (file.as_raw_fd(), position(index) as i64);
+                    // SAFETY: only announces a read. If it fails, the read below just waits longer.
+                    unsafe { posix_fadvise64(fd, at, row_bytes as i64, POSIX_FADV_WILLNEED) };
+                }
+                let mut raw = vec![0u8; row_bytes];
+                for (out, &index) in output.chunks_exact_mut(width).zip(indices) {
+                    file.read_exact_at(&mut raw, position(index))
+                        .expect("failed to pread deferred GGUF row");
+                    decode_row_or_nan(*kind, &raw, out);
+                }
+                return;
+            }
             output
                 .par_chunks_exact_mut(width)
                 .zip(indices.par_iter())
                 .for_each_init(
                     || vec![0u8; row_bytes],
                     |raw, (out, &index)| {
-                        let at = index.checked_mul(row_bytes).expect("row offset overflow");
-                        assert!(at + row_bytes <= *length, "deferred row out of bounds");
-                        file.read_exact_at(raw, *offset + at as u64)
+                        file.read_exact_at(raw, position(index))
                             .expect("failed to pread deferred GGUF row");
                         decode_row_or_nan(*kind, raw, out);
                     },
@@ -3857,9 +3882,14 @@ mod tests {
         }
         let mut many = vec![0.0f32; one.len()];
         tensor.rows(&indices, &mut many);
+        // A few rows take a path of their own.
+        let few = indices.len() - 40;
+        let mut last = vec![0.0f32; 40 * width];
+        tensor.rows(&indices[few..], &mut last);
         std::fs::remove_file(&path).unwrap();
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&one), bits(&many));
+        assert_eq!(bits(&one[few * width..]), bits(&last));
         assert!(many[many.len() - width..].iter().any(|v| v.is_nan()));
         assert!(one[..width].iter().any(|v| *v != 0.0));
     }

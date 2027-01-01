@@ -1162,9 +1162,9 @@ mod tests {
             ExpertTier::new(&ctx, &[], layouts, N_EXPERT, slot_bytes, ram_limit, Some(factory)).unwrap();
         let ram_base = ram.as_ptr() as usize;
         let fixed_metas = metas(&|l, t| ram_base + file_offset(l, t) as usize);
-        let mut fixed = CpuBell::new(&ctx, fixed_metas, W, 1, true, None).unwrap();
+        let mut fixed = CpuBell::new(&ctx, fixed_metas, W, 1, true, false, None).unwrap();
         let slot_metas = metas(&|_, t| t * slot_tensor);
-        let mut tiered = CpuBell::new(&ctx, slot_metas, W, 1, true, Some(tier.bell_source())).unwrap();
+        let mut tiered = CpuBell::new(&ctx, slot_metas, W, 1, true, false, Some(tier.bell_source())).unwrap();
 
         // Plays the GPU's part of the handshake.
         let ring = |bell: &mut CpuBell, seq: u32, layer: usize, jobs: &[(i32, i32)]| -> Vec<u32> {

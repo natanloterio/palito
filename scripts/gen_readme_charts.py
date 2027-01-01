@@ -108,9 +108,20 @@ ollama_recent = chart(
      ("ollama:inkling-2-mini", "inkling2_loop 3-pass looped MoE", [(47.6, ORANGE, "47.6"), (0.0, GRAY, "Unsupported")], "Only Palito")],
     850, [0, 200, 400, 600, 800])
 
+qwen4 = chart(
+    "Qwen4-35B-A3B under a VRAM cap on RTX 5090 (tokens/s, higher is better, MTP drafting)",
+    [("Palito 0.32.0", ORANGE), ("tandem.cpp 0.8.0", GRAY)],
+    [(model, f"{cap} GiB VRAM", [(p, ORANGE, f"{p}"), (t, GRAY, f"{t}")], f"+{gap}%")
+     for model, cap, p, t, gap in [
+         ("UD-IQ1_S", 8, 433, 300, 44), ("UD-IQ1_S", 12, 454, 379, 20), ("UD-IQ1_S", 16, 452, 343, 32),
+         ("AD-IQ3_S", 8, 234, 157, 49), ("AD-IQ3_S", 12, 345, 289, 20), ("AD-IQ3_S", 16, 386, 348, 11),
+         ("Q8_0", 16, 188, 166, 13)]],
+    500, [0, 100, 200, 300, 400, 500])
+
 out = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent / "docs" / "charts"
 out.mkdir(parents=True, exist_ok=True)
 (out / "decode-vs-llama-cpp.svg").write_text(decode)
 (out / "long-context-decode.svg").write_text(longctx)
 (out / "prefill-ttft-vs-llama-cpp.svg").write_text(ttft)
 (out / "ollama-recent-vs-llama-cpp.svg").write_text(ollama_recent)
+(out / "qwen4-vram-cap.svg").write_text(qwen4)

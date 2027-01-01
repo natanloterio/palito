@@ -1,6 +1,6 @@
 # Performance vs The Big 5 (`Ollama`, `llama.cpp`, `ExLlamaV3`, `SGLang`, `vLLM`)
 
-> **Newest results:** [Palito 0.31.0 against the other engines](../benchmarks/rivals-0.31.0/README.md) (2026-12-31), including tandem.cpp and Atomic Engine, with [Qwen4 on master](../benchmarks/rivals-0.31.0/README.md#qwen4-decode-on-master-against-tandemcpp) measured again on 2027-01-01, where Palito now decodes faster than tandem.cpp. The sections below were measured with older versions of Palito and of the other engines, and some of their rankings have changed.
+> **Newest results:** [Palito 0.31.0 against the other engines](../benchmarks/rivals-0.31.0/README.md) (2026-12-31), including tandem.cpp and Atomic Engine, with [Qwen4 in 0.32.0](../benchmarks/rivals-0.31.0/README.md#qwen4-decode-in-0320-against-tandemcpp) measured again on 2027-01-01, where Palito decodes faster than tandem.cpp. The sections below were measured with older versions of Palito and of the other engines, and some of their rankings have changed.
 
 All benchmarks strictly separate **Pure Single-Token Decode (`PALITO_NO_EAGLE3=1`)** from **Speculative Decode (`EAGLE-3` + `SuffixDecoding`, `exact_parity=true`)** under interleaved ABBA or identical HTTP SSE streaming runs on an **NVIDIA GeForce RTX 5090 (32 GiB)** + **Intel Core i9-14900K (24C/32T)**.
 
@@ -21,7 +21,34 @@ Full tables, raw JSON telemetry, version digests, and reproduction instructions 
 
 ---
 
-## Qwen4-35B-A3B under a VRAM cap (vs Atomic Engine r9 and llama.cpp)
+## Qwen4-35B-A3B under a VRAM cap (0.32.0 vs tandem.cpp)
+
+<p align="center">
+  <img src="charts/qwen4-vram-cap.svg" alt="Qwen4-35B-A3B decode speed under a VRAM cap: Palito vs tandem.cpp" width="720">
+</p>
+
+Measured on 2027-01-01 on the RTX 5090, both engines in one session, one request at a time, 8,192-token context, 512 generated tokens, two rounds. Both draft with the model's own MTP block. Decode is the mean of four short prompts; first token is for a 4,235-token document.
+
+| Model | Cap | Palito 0.31.0 | Palito 0.32.0 | tandem.cpp 0.8.0 | First token, 0.31.0 | First token, 0.32.0 | First token, tandem.cpp |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `UD-IQ1_S` | 8 GiB | 263 | **433** | 300 | 4.4 s | 1.2 s | **0.9 s** |
+| `UD-IQ1_S` | 12 GiB | 295 | **454** | 379 | 4.5 s | 1.1 s | **0.8 s** |
+| `UD-IQ1_S` | 16 GiB | 295 | **452** | 343 | 4.5 s | 1.1 s | **0.8 s** |
+| `AD-IQ3_S` | 8 GiB | 144 | **234** | 157 | 5.8 s | 1.5 s | **0.7 s** |
+| `AD-IQ3_S` | 12 GiB | 235 | **345** | 289 | 4.4 s | 1.3 s | **0.7 s** |
+| `AD-IQ3_S` | 16 GiB | 275 | **386** | 348 | 3.4 s | 1.2 s | **0.6 s** |
+| `Q8_0` | 16 GiB | 130 | **188** | 166 | 6.8 s | 2.1 s | **1.2 s** |
+
+- The 0.31.0 columns are from an earlier session the same day. Its `Q8_0` run was unusually slow; another session measured 150 tok/s.
+- With 28 GiB of VRAM, 0.32.0 decodes `Q8_0` at 284 tok/s.
+- With several requests at once, the total stays about level, because slots take turns. A short test with four prompts of 192 tokens gave 427 / 458 / 429 tok/s for 1 / 2 / 4 clients on `UD-IQ1_S` at 15 GiB (273 / 280 / 281 before the new decode kernels), and 247 / 286 / 263 on `AD-IQ3_S` at 11 GiB (208 / 232 / 205 before).
+- Perplexity did not change measurably, but the generated text can differ from 0.31.0.
+
+Atomic Engine and llama.cpp on the same test, the method and the raw data: [benchmarks/rivals-0.31.0](../benchmarks/rivals-0.31.0/README.md#qwen4-on-master-after-0310).
+
+---
+
+## Qwen4-35B-A3B before 0.30.0 (vs Atomic Engine r9 and llama.cpp)
 
 `Qwen4-35B-A3B` with two public 2-shard GGUFs, `UD-IQ1_S` (unsloth) and `AD-IQ3_S` (AtomicChat), served with `palito serve --gpu-memory-limit <cap> --parallel 8 --context 32768 --draft mtp` on the RTX 5090. Experts that do not fit under the cap live in pinned host RAM (see [MoE expert offload](plt1-format.md#moe-expert-offload-under-a-vram-cap-qwen4exp)). The harness, prompts and VRAM accounting are in [benchmarks/qwen4-atomic](../benchmarks/qwen4-atomic/README.md): thinking on, 512 generated tokens, temperature 0, decode tok/s = (tokens - 1) / (last token - first token), median of 3 runs per prompt, mean over 4 prompts. Palito's measured VRAM peak (`nvidia-smi`, whole process) stayed under the cap in every cell.
 

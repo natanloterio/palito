@@ -241,21 +241,21 @@
   <section>
     <div class="wrap">
       <h2>Big models on small VRAM</h2>
-      <p>Qwen4-35B-A3B keeps its busiest experts on the GPU and the rest in system RAM, and drafts ahead with its own MTP head. Output stays byte-identical to plain decoding.</p>
+      <p>Qwen4-35B-A3B keeps its busiest experts on the GPU and the rest in system RAM, and drafts ahead with its own MTP head.</p>
 
       <div class="bench" id="bench">
         <div class="group">
           <h3>AD-IQ3_S, 16 GiB VRAM cap</h3>
-          <div class="row us"><span class="name">Palito</span><div class="track"><div class="fill" data-v="326"></div></div><span class="val">326</span></div>
-          <div class="row"><span class="name">Atomic r9</span><div class="track"><div class="fill" data-v="283"></div></div><span class="val">283</span></div>
+          <div class="row us"><span class="name">Palito</span><div class="track"><div class="fill" data-v="386"></div></div><span class="val">386</span></div>
+          <div class="row"><span class="name">tandem.cpp</span><div class="track"><div class="fill" data-v="348"></div></div><span class="val">348</span></div>
         </div>
         <div class="group">
           <h3>UD-IQ1_S, 12 GiB VRAM cap</h3>
-          <div class="row us"><span class="name">Palito</span><div class="track"><div class="fill" data-v="293"></div></div><span class="val">293</span></div>
-          <div class="row"><span class="name">Atomic r9</span><div class="track"><div class="fill" data-v="247"></div></div><span class="val">247</span></div>
+          <div class="row us"><span class="name">Palito</span><div class="track"><div class="fill" data-v="454"></div></div><span class="val">454</span></div>
+          <div class="row"><span class="name">tandem.cpp</span><div class="track"><div class="fill" data-v="379"></div></div><span class="val">379</span></div>
         </div>
       </div>
-      <p class="fine">Single-request decode speed in tokens per second, RTX 5090, same-session head-to-head. Atomic measured faster in an earlier session and Palito still led every cell; llama.cpp is ahead at 2 to 8 concurrent requests on UD-IQ1_S. <a href="https://github.com/natanloterio/palito/blob/master/docs/performance.md">Full results and method</a>.</p>
+      <p class="fine">Single-request decode speed in tokens per second, RTX 5090, same-session head-to-head. Palito 0.32.0 against tandem.cpp 0.8.0, which still starts answering long prompts sooner. <a href="https://github.com/natanloterio/palito/blob/master/docs/performance.md">Full results and method</a>.</p>
     </div>
   </section>
 

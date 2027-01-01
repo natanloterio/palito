@@ -367,7 +367,10 @@ impl Tokenizer {
                 )),
                 3 | 4 => {
                     special.push((token.clone(), index as i32));
-                    decoded.push((*kind == 4).then(|| token.as_bytes().to_vec()));
+                    // Some Qwen4 files mark the thinking tags as controls; without their text
+                    // the whole answer would pass for reasoning.
+                    let shown = *kind == 4 || matches!(token.as_str(), "<think>" | "</think>");
+                    decoded.push(shown.then(|| token.as_bytes().to_vec()));
                 }
                 5 => decoded.push(None),
                 _ => return Err(invalid(format!("unsupported token type {kind}"))),
@@ -810,6 +813,23 @@ mod tests {
                 .detokenize(&[(tokenizer.vocab_tokens() - 1) as i32])
                 .is_err()
         );
+    }
+
+    /// Some Qwen4 files mark the thinking tags as controls. The server needs their text to tell
+    /// the reasoning from the answer.
+    #[test]
+    fn thinking_tags_marked_as_controls_stay_in_the_text() {
+        let mut metadata = metadata(&[]);
+        for tag in ["<think>", "</think>"] {
+            let Some(Value::Strings(tokens)) = metadata.get_mut("tokenizer.ggml.tokens") else { panic!() };
+            tokens.push(tag.into());
+            let Some(Value::Integers(types)) = metadata.get_mut("tokenizer.ggml.token_type") else { panic!() };
+            types.push(3);
+        }
+        let tokenizer = Tokenizer::from_metadata(&metadata).unwrap();
+        let tokens = tokenizer.tokenize("<s><think>a</think>b").unwrap();
+        assert_eq!(tokens.len(), 5);
+        assert_eq!(tokenizer.detokenize(&tokens).unwrap(), "<think>a</think>b");
     }
 
     #[test]

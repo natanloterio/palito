@@ -32,7 +32,7 @@ Accuracy at 16 GiB (thinking off): GSM8K 242/250 (96.8%) and tool calls 30/30 fo
 both quants (no accuracy run of Atomic r9 exists; Atomic r5 scored 242/250 and 239/250). Greedy output is byte-identical with and without MTP. Every palito cell stayed
 within its cap (`within_cap`). The raw JSON is in `results/qwen4-atomic/r5-b9-h2h`, `r5-b9-ab`
 and `r5-acc` (local run outputs, not committed). The llama.cpp baseline is summarized in
-`results/qwen4-atomic/README.md`; [docs/performance.md](../../docs/performance.md#qwen4-35b-a3b-under-a-vram-cap-vs-atomic-engine-r9-and-llamacpp)
+`results/qwen4-atomic/README.md`; [docs/performance.md](../../docs/performance.md#qwen4-35b-a3b-before-0300-vs-atomic-engine-r9-and-llamacpp)
 puts all three side by side.
 
 The raw JSON of this run records `engine_version` as `atomic-v0.1.66-r5` for the Atomic cells

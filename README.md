@@ -24,7 +24,7 @@ curl -fsSL https://raw.githubusercontent.com/natanloterio/palito/master/install.
 irm https://raw.githubusercontent.com/natanloterio/palito/master/install.ps1 | iex
 ```
 
-The installer downloads the right binary for your machine from the [latest release](https://github.com/natanloterio/palito/releases/latest), verifies its SHA-256 checksum, and adds `palito` to your `PATH`. Run it again anytime to upgrade (or set `PALITO_VERSION=0.31.0` for a specific version).
+The installer downloads the right binary for your machine from the [latest release](https://github.com/natanloterio/palito/releases/latest), verifies its SHA-256 checksum, and adds `palito` to your `PATH`. Run it again anytime to upgrade (or set `PALITO_VERSION=0.32.0` for a specific version).
 
 | Platform | GPU Support | Requirements |
 |---|---|---|
@@ -151,8 +151,8 @@ Embed Palito directly in your own applications:
 
 - **Fast out of the box:** About level with the latest `llama.cpp` on decode, ahead of Ollama, vLLM and SGLang on an RTX 5090 ([0.31.0 results](benchmarks/rivals-0.31.0/README.md)) — and starts in **~1 second** (100× faster than vLLM/SGLang).
 - **Tiny memory footprint:** Streams weights straight to VRAM with **<500 MiB of host RAM** (up to **98% less RAM** than `llama.cpp` on 30B–40B models).
-- **Runs models larger than your GPU:** Automatic 3-tier offloading (VRAM → Pinned RAM → SSD) with an adaptive MoE expert cache runs 56 GB models like `Qwen4-35B-A3B Q8_0` at **97.8 tok/s** on a single 32 GiB GPU.
-- **MoE under a tight VRAM cap:** With `--gpu-memory-limit 12GiB`, `Qwen4-35B-A3B` keeps its hot experts in VRAM, serves cold ones from pinned RAM, and drafts with its own MTP head: 241–294 tok/s on an RTX 5090 at 12–16 GiB with 0.31.0. That is faster than Atomic Engine r9 and slower than tandem.cpp, and the first token of a long document usually takes longer than in either. On master, not released yet, it decodes at 234–454 tok/s at 8–16 GiB, 11–49% faster than tandem.cpp, and a 4,235-token document starts getting its answer in 1.1–1.5 s instead of 3.4–5.8 s, still later than in tandem.cpp (see [0.31.0 and master against the other engines](benchmarks/rivals-0.31.0/README.md)).
+- **Runs models larger than your GPU:** Automatic 3-tier offloading (VRAM → Pinned RAM → SSD) with an adaptive MoE expert cache runs 56 GB models like `Qwen4-35B-A3B Q8_0` at **284 tok/s** with 28 GiB of VRAM on a single GPU.
+- **MoE under a tight VRAM cap:** With `--gpu-memory-limit 12GiB`, `Qwen4-35B-A3B` keeps its hot experts in VRAM, serves cold ones from pinned RAM, and drafts with its own MTP head: 345–454 tok/s on an RTX 5090 at 12–16 GiB, and 234–433 tok/s at 8 GiB. That is 11–49% faster than tandem.cpp. A 4,235-token document starts getting its answer in 1.1–1.5 s, later than in tandem.cpp (see [Palito against the other engines](benchmarks/rivals-0.31.0/README.md)).
 - **MoE larger than your RAM:** When the experts of `Qwen4-35B-A3B` fit in neither VRAM nor RAM, Palito reads the rest from the GGUF file on SSD. `--ram-limit 16GiB` sets how much RAM they may take. The 56 GB `Q8_0` file decodes at about 90 tok/s with 16 GiB of VRAM and 16 GiB of RAM for experts; tandem.cpp is about 7% faster there (see [Experts on SSD](docs/performance.md#qwen4-35b-a3b-with-experts-on-ssd)).
 - **Living Model 1-bit auto-tuning (`--auto-tune`):** Monitors which MoE experts and 256-column blocks fire during your workload, shrinks cold paths to ~1.07 bits/weight in RAM (**-37.5% / -1.5 GiB** on `OLMoE-1B-7B`), and surgically auto-heals from the untouched `.gguf` Vault when you switch topics — see the [Living Model report & charts](docs/living-model-autotune.md).
 - **Optional `.palito` format:** Convert any GGUF into a GPU-native `.palito` file to shrink weights (~3.7 GiB for 8B, ~11.1 GiB for 30B-A3B) and unlock even higher speeds.
@@ -176,6 +176,12 @@ Head-to-head against **Ollama, llama.cpp, ExLlamaV3, SGLang, and vLLM** on 8B mo
 
 <p align="center">
   <img src="benchmarks/big5/charts/suite2-pareto-8b.svg" alt="Palito vs llama.cpp, ExLlamaV3, SGLang, and vLLM on 8B models (RTX 5090)" width="720">
+</p>
+
+`Qwen4-35B-A3B`, a 35B MoE model, against **tandem.cpp** under a VRAM cap:
+
+<p align="center">
+  <img src="docs/charts/qwen4-vram-cap.svg" alt="Qwen4-35B-A3B decode speed under a VRAM cap: Palito vs tandem.cpp" width="720">
 </p>
 
 <details>
@@ -214,8 +220,8 @@ With automatic `F16 → Q8_0 → Q4_0` KV cache quantization and Quest sparse at
 - **Lossless speculative decoding (`EAGLE-3` + `SuffixDecoding`):** On Spec-Bench, Palito hits **572.2 tok/s** on `Llama-3.1-8B` (**1.66×** vs `llama.cpp` spec `345.5`), **432.2 tok/s** on `Qwen3-8B` (**2.09×** vs `207.0`), and **427.9 tok/s** on `Qwen3-30B-A3B` (**1.21×** vs `355.0`).
 - **65k Long-Context & 100% RULER 32k:** Quest `--sparse-kv 2048` hits **295.0 tok/s @ 32k** / **193.5 tok/s @ 65k** with **100% (6/6)** RULER 32k recall.
 - **CPU (24T AVX-VNNI):** Beats `llama.cpp` on `OLMoE-1B-7B` (**59.1** vs `48.3 tok/s`) and `Phi-3-mini` (**20.4** vs `19.5 tok/s`).
-- **Hybrid 3-tier offloading:** Runs `Qwen4-35B-A3B Q8_0` (55.9 GB) at **97.8 tok/s** (`199.6 ms` TTFT) on a 32 GiB RTX 5090 with 100% bit-exact greedy parity.
-- **`Qwen4-35B-A3B` under a VRAM cap (vs Atomic Engine r9, before 0.30.0; [0.31.0 results](benchmarks/rivals-0.31.0/README.md) differ; C1 decode tok/s):** `UD-IQ1_S` 293 vs 247 at 12 GiB and 299 vs 264 at 16 GiB; `AD-IQ3_S` 273 vs 230 at 12 GiB and 326 vs 283 at 16 GiB (an earlier Atomic r9 session measured 277 / 279 / 259 / 294). GSM8K 96.8% and 30/30 tool calls at 16 GiB on both quants. Method and raw data: [benchmarks/qwen4-atomic](benchmarks/qwen4-atomic/README.md).
+- **Hybrid 3-tier offloading:** Runs `Qwen4-35B-A3B Q8_0` (55.9 GB) at **284 tok/s** (`140 ms` TTFT on short prompts) with 28 GiB of VRAM on an RTX 5090, drafting with the model's own MTP block.
+- **`Qwen4-35B-A3B` under a VRAM cap (0.32.0 vs tandem.cpp 0.8.0, one request, decode tok/s):** `UD-IQ1_S` **433** vs 300 at 8 GiB, **454** vs 379 at 12 GiB and **452** vs 343 at 16 GiB; `AD-IQ3_S` **234** vs 157, **345** vs 289 and **386** vs 348; `Q8_0` **188** vs 166 at 16 GiB. tandem.cpp starts answering long prompts sooner. Method and raw data: [benchmarks/rivals-0.31.0](benchmarks/rivals-0.31.0/README.md#qwen4-decode-in-0320-against-tandemcpp). Before 0.30.0, GSM8K was 96.8% with 30/30 tool calls at 16 GiB on both small quants ([benchmarks/qwen4-atomic](benchmarks/qwen4-atomic/README.md)).
 
 </details>
 
